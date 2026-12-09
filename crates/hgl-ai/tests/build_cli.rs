@@ -224,6 +224,91 @@ fn text(o: &Output) -> String {
     )
 }
 
+#[cfg(feature = "integration-tests")]
+#[test]
+fn stop_stale_requires_local_proof_and_can_be_retried() {
+    use hgl_ai_build::{orphan::ForegroundRun, store};
+    use hgl_ai_proto::build::{BuildStatus, StepStatus, Summary};
+
+    let Some(hub) = Hub::start("stop-stale") else {
+        return;
+    };
+    let init = hub.run(&["init"]);
+    assert!(init.status.success(), "{}", text(&init));
+    let cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let bus = runtime.block_on(hgl_ai_bus::Bus::connect(&cfg)).unwrap();
+    let id = "20991207-180001-aaaaaa";
+    let run: Summary = serde_json::from_value(serde_json::json!({
+        "v": 1, "id": id, "repo": "demo", "host": cfg.host, "platform": platform(),
+        "executor": "local", "status": "paused", "started_at": "20991207T180001Z",
+        "log_dir": "", "steps": [
+            {"name": "first", "status": "pass"},
+            {"name": "second", "status": "running"}
+        ]
+    }))
+    .unwrap();
+    runtime.block_on(store::run_put(&bus, &run)).unwrap();
+    let stop = || hub.run(&["build", "stop", "--stale", id, "--json"]);
+    let unconfirmed = stop();
+    assert!(!unconfirmed.status.success(), "{}", text(&unconfirmed));
+    let supervisor = ForegroundRun::register(&cfg, id).unwrap();
+    supervisor.record_start(&run).unwrap();
+    let live = stop();
+    assert!(!live.status.success(), "{}", text(&live));
+    assert_eq!(
+        runtime.block_on(store::run_get(&bus, id)).unwrap(),
+        Some(run)
+    );
+    drop(supervisor);
+
+    let missing_flag = hub.run(&["build", "stop", id]);
+    assert!(!missing_flag.status.success(), "{}", text(&missing_flag));
+    let stopped = stop();
+    assert!(stopped.status.success(), "{}", text(&stopped));
+    let summary: Summary = serde_json::from_slice(&stopped.stdout).unwrap();
+    assert_eq!(summary.status, BuildStatus::Stopped);
+    assert_eq!(summary.steps[0].status, StepStatus::Pass);
+    assert_eq!(summary.steps[1].status, StepStatus::Stopped);
+    let (_, revision) = runtime
+        .block_on(store::run_revision(&bus, id))
+        .unwrap()
+        .unwrap();
+    let repeat = stop();
+    assert!(repeat.status.success(), "{}", text(&repeat));
+    assert_eq!(
+        runtime.block_on(store::run_revision(&bus, id)).unwrap(),
+        Some((summary.clone(), revision))
+    );
+
+    let mut legacy = summary;
+    legacy.id = "20991207-180002-bbbbbb".into();
+    legacy.status = BuildStatus::Running;
+    legacy.reason = None;
+    legacy.ended_at = None;
+    let log_root = hub.dir.0.join("legacy-logs");
+    let log_dir = log_root.join(&legacy.id);
+    std::fs::create_dir_all(&log_dir).unwrap();
+    store::write_status(&log_dir, &legacy).unwrap();
+    runtime.block_on(store::run_put(&bus, &legacy)).unwrap();
+    let stop_legacy = || {
+        hub.run(&[
+            "build",
+            "stop",
+            "--stale",
+            &legacy.id,
+            "--log-dir",
+            log_root.to_str().unwrap(),
+        ])
+    };
+    std::fs::write(log_dir.join("pid"), std::process::id().to_string()).unwrap();
+    let live = stop_legacy();
+    assert!(!live.status.success(), "{}", text(&live));
+    std::fs::write(log_dir.join("pid"), i32::MAX.to_string()).unwrap();
+    let gone = stop_legacy();
+    assert!(gone.status.success(), "{}", text(&gone));
+}
+
 /// hgl-ai#1066: the nightly comparison reads the separate cold and warm verdicts of the
 /// exact head, main and recipe, reports a difference, and agrees when their words agree.
 #[cfg(feature = "integration-tests")]

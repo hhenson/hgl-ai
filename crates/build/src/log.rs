@@ -61,6 +61,33 @@ fn read_saved(
     Some(read_in(dir, &s, step, bytes))
 }
 
+/// The PID file of a legacy foreground build, only if its local status identifies
+/// the same invocation as the hub summary.
+pub(crate) fn retained_pid(root: &Path, run: &Path, expected: &Summary) -> Option<libc::pid_t> {
+    let dir = open_file(&open_dir(root).ok()?, run).ok()?;
+    let saved = read_status(&dir)?;
+    if saved.builder_job
+        || saved.id != expected.id
+        || saved.host != expected.host
+        || saved.started_at != expected.started_at
+        || saved.repo != expected.repo
+        || saved.head != expected.head
+        || saved.requester != expected.requester
+    {
+        return None;
+    }
+    let pid = open_file(&dir, Path::new("pid")).ok()?;
+    if !pid.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut text = String::new();
+    pid.take(32).read_to_string(&mut text).ok()?;
+    text.trim()
+        .parse::<libc::pid_t>()
+        .ok()
+        .filter(|pid| *pid > 0)
+}
+
 fn read_in(
     dir: &std::fs::File,
     summary: &Summary,

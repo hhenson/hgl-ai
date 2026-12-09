@@ -172,6 +172,20 @@ impl Live {
         }
         Ok(out)
     }
+
+    /// Hold off a registration while checking or updating the hub record of this run.
+    pub(crate) fn try_idle(&self, id: &str) -> io::Result<Option<FileLock>> {
+        try_run_lock(&self.dir, id)
+    }
+}
+
+pub(crate) fn try_run_lock(dir: &Path, id: &str) -> io::Result<Option<FileLock>> {
+    hgl_ai_proto::build::check_build_id(id)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+    let path = dir.join(id);
+    // A successor can replace a stale file between open and lock. Leave that
+    // invocation for the next check if the lock protects a different inode.
+    Ok(FileLock::try_lock(&path)?.filter(|lock| lock.is_at(&path)))
 }
 
 impl Run {

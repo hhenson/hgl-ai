@@ -205,6 +205,25 @@ impl Bus {
         .await
     }
 
+    /// Trim only the revision that was inspected. A newly claimed run wins the race.
+    pub async fn build_del_revision(&self, key: &str, revision: u64) -> Result<()> {
+        check_kv_key(key)?;
+        let store = self.build_store().await?;
+        self.guarded(&self.kv_subject(KV_BUILD, key), async {
+            store
+                .purge_expect_revision(key, Some(revision))
+                .await
+                .map_err(|e| match e.kind() {
+                    kv::UpdateErrorKind::WrongLastRevision => BusError::Conflict {
+                        key: key.into(),
+                        expected: revision,
+                    },
+                    _ => nats(&format!("deleting {key}"), e),
+                })
+        })
+        .await
+    }
+
     /// The live keys of `HGL_BUILD` that start with `prefix`, sorted.
     pub async fn build_keys(&self, prefix: &str) -> Result<Vec<String>> {
         let store = self.build_store().await?;

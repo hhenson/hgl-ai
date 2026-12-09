@@ -312,14 +312,21 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     their jobs to the inbox. A replaced binary does not: the builder takes no new job,
     lets the running ones finish and publish, then exits 75 and the service manager
     starts the new binary (hgl-ai#1136); a Linux builder with two units hands over to
-    the other one instead (hgl-ai#1122). On restart a builder marks its abandoned running jobs
-    `not-run` before accepting deliveries. It also makes one pass over the leftover job
+    the other one instead (hgl-ai#1122). At startup and on the `builder-sweep` tick,
+    the owner closes orphaned running or paused records as `stopped`. A sweep
+    checks runs older than `[limits].turn_timeout`. Live jobs, saved builder results,
+    and runs with inconclusive evidence stay on the hub. Builders telemetry
+    omits the closed records. The builder also makes one pass over the leftover job
     directories and cache slots before taking jobs. A leftover it cannot remove does not
     hold the queue (hgl-ai#1250): the builder takes jobs, retries the pass each heartbeat
     beside them, keeping every job directory in use, and lends no slot until the cache
     is reconciled. Until the pass succeeds the record's `reason` (shown by `builder list`)
     says what is left. `hgl-ai build cancel ID` cancels a queued
     build atomically. A builder reports the cancellation when it receives that job.
+    On the host that ran a foreground or native builder job, use
+    `hgl-ai build stop --stale ID` to close a confirmed orphan without waiting for
+    a sweep. Pass `--log-dir DIR` for a legacy foreground run with retained custom
+    logs. Proxy lanes reconcile once they can establish ownership on the remote.
   - A build slot (hgl-ai#1064) belongs to one change of one repository: `pr/<n>`, or
     `head/<sha>` for a job without a pull request. It is a directory in
     `cargo-cache/<platform>/` under the executor's work directory, with the change's

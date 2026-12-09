@@ -2746,6 +2746,14 @@ async fn restart_abandons_owned_runs_and_skips_cancelled_deliveries() {
     foreground.id = "20261127-150000-cacaca".into();
     foreground.builder_job = false;
     store::run_put(&r.bus, &foreground).await.unwrap();
+    let mut stopped_foreground = foreground.clone();
+    stopped_foreground.id = "20261127-150000-eeeeee".into();
+    stopped_foreground.status = BuildStatus::Paused;
+    let owner =
+        hgl_ai_build::orphan::ForegroundRun::register(&r.cfg, &stopped_foreground.id).unwrap();
+    owner.record_start(&stopped_foreground).unwrap();
+    store::run_put(&r.bus, &stopped_foreground).await.unwrap();
+    drop(owner);
     let mut foreign = running.clone();
     foreign.id = "20261127-150000-dadada".into();
     foreign.host = "other".into();
@@ -2760,7 +2768,7 @@ async fn restart_abandons_owned_runs_and_skips_cancelled_deliveries() {
     r.stop = stop;
     r.svc = Some(svc);
     for (id, reason) in [
-        (&job.id, store::ABANDONED),
+        (&job.id, "owner restarted"),
         (&cancelled.id, store::CANCELLED),
     ] {
         let refusal = r.receipt(id).await;
@@ -2768,12 +2776,84 @@ async fn restart_abandons_owned_runs_and_skips_cancelled_deliveries() {
         assert_eq!(refusal.reason.as_deref(), Some(reason));
         assert!(refusal.steps.is_empty());
     }
+    for id in [&job.id, &stopped_foreground.id] {
+        let stopped = store::run_get(&r.bus, id).await.unwrap().unwrap();
+        assert_eq!(stopped.status, BuildStatus::Stopped);
+        assert_eq!(stopped.reason.as_deref(), Some("owner restarted"));
+        assert!(stopped.ended_at.is_some());
+    }
     for expected in [foreground, foreign] {
         assert_eq!(
             store::run_get(&r.bus, &expected.id).await.unwrap(),
             Some(expected)
         );
     }
+    r.stop().await;
+}
+
+#[tokio::test]
+async fn a_sweep_stops_old_unheld_runs_and_preserves_recent_and_live_runs() {
+    use hgl_ai_proto::timer::{PendingTick, SCHEDULE_BUILDER_SWEEP, TimerName, tick_event_id};
+
+    let Some(r) = Rig::start().await else {
+        return;
+    };
+    until("builder startup", || async {
+        r.bus
+            .builders()
+            .await
+            .unwrap()
+            .iter()
+            .any(|b| b.label == r.lane.label)
+    })
+    .await;
+    let now = chrono::Utc::now().timestamp();
+    let builder = r.lane.record();
+    let build = |id, started| {
+        let mut run = hgl_ai_build::request::queued(&r.job(id, &r.heads[0]), &builder);
+        run.started_at = hgl_ai_proto::timer::secs_to_stamp(started);
+        run.status = BuildStatus::Paused;
+        run
+    };
+    let old = now - r.cfg.turn_timeout().as_secs() as i64 - 600;
+    let gone = build("20261127-150000-000001", old);
+    let live = build("20261127-150000-000002", old);
+    let recent = build("20261127-150000-000003", now);
+    // This also represents an outgoing process whose jobs outlive the new lane's lease.
+    let path = r.lane.logs.with_extension("live").join(&live.id);
+    let _held = hgl_ai_build::lock::FileLock::try_lock(&path)
+        .unwrap()
+        .unwrap();
+    for run in [&gone, &live, &recent] {
+        store::run_put(&r.bus, run).await.unwrap();
+    }
+    let schedule = TimerName::new(SCHEDULE_BUILDER_SWEEP).unwrap();
+    let tick = PendingTick {
+        id: tick_event_id(&schedule, i128::from(now), 1, 1),
+        seq: 1,
+        due: now,
+        fired_at: now,
+        not_after: now + 120,
+        manual: true,
+    };
+    r.bus
+        .publish_hub_event(&tick.to_event(&schedule, "scheduler"))
+        .await
+        .unwrap();
+    until("orphan sweep", || async {
+        store::run_get(&r.bus, &gone.id)
+            .await
+            .unwrap()
+            .is_some_and(|s| s.status == BuildStatus::Stopped)
+    })
+    .await;
+    for expected in [live, recent] {
+        assert_eq!(
+            store::run_get(&r.bus, &expected.id).await.unwrap(),
+            Some(expected)
+        );
+    }
+    r.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3133,6 +3213,14 @@ async fn a_failed_remote_takeover_keeps_the_local_lane_running() {
     else {
         return;
     };
+    let previous = r.job("20261208-115900-dddddd", &r.heads[0]);
+    let mut orphan = hgl_ai_build::request::queued(&previous, &r.lane.record());
+    orphan.host = "win1".into();
+    orphan.proxy = Some("lab1".into());
+    orphan.platform = hgl_ai_proto::build::Platform::Windows;
+    orphan.executor = "ssh".into();
+    orphan.status = BuildStatus::Running;
+    store::run_put(&r.bus, &orphan).await.unwrap();
     let started = r.root.join("started");
     let finish = r.root.join("finish");
     let recipe = format!(
@@ -3160,6 +3248,10 @@ async fn a_failed_remote_takeover_keeps_the_local_lane_running() {
         })
     })
     .await;
+    assert_eq!(
+        store::run_get(&r.bus, &orphan.id).await.unwrap(),
+        Some(orphan.clone())
+    );
     std::fs::write(&finish, "").unwrap();
     let s = r.receipt(&local.id).await;
     assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
@@ -3177,6 +3269,9 @@ async fn a_failed_remote_takeover_keeps_the_local_lane_running() {
     std::fs::remove_file(r.root.join("remote/owner")).unwrap();
     let s = r.receipt(&remote.id).await;
     assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+    let stopped = store::run_get(&r.bus, &orphan.id).await.unwrap().unwrap();
+    assert_eq!(stopped.status, BuildStatus::Stopped);
+    assert_eq!(stopped.reason.as_deref(), Some("owner restarted"));
     until("the remote lane to report recovery", || async {
         r.bus
             .builders()

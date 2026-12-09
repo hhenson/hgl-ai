@@ -186,6 +186,17 @@ pub const SHUTDOWN_REQUEUE: &str = "stopped by the builder's shutdown; the job i
 pub const CARGO_CACHE_MISS: &str =
     "offline builder Cargo cache cannot satisfy the dependency fetch";
 
+pub(crate) fn recorded_refusal(run: &Summary) -> Option<&str> {
+    let reason = run.reason.as_deref()?;
+    (crate::orphan::is_orphan_stop(run)
+        || run.status == BuildStatus::NotRun
+            && matches!(
+                reason,
+                CANCELLED | ABANDONED | crate::orphan::RESTARTED | crate::orphan::STALE
+            ))
+    .then_some(reason)
+}
+
 pub async fn run_update(bus: &Bus, s: &Summary, revision: u64) -> Result<(), StoreError> {
     let bytes = serde_json::to_vec(&bounded(s)).map_err(|e| StoreError::Other(e.to_string()))?;
     bus.build_update(&run_key(&s.id), &bytes, revision).await?;
@@ -664,14 +675,18 @@ pub async fn trim(bus: &Bus, keep: usize) -> Result<usize, StoreError> {
             continue;
         };
         if let Ok(s) = serde_json::from_slice::<Summary>(&e.value)
-            && e.created > cutoff
-            && (!s.status.is_final() || matches!(s.reason.as_deref(), Some(CANCELLED | ABANDONED)))
+            && (crate::orphan::active(s.status)
+                || e.created > cutoff
+                    && (s.status == BuildStatus::Queued || recorded_refusal(&s).is_some()))
         {
-            // A queued delivery can still arrive, including one the operator cancelled.
+            // Keep active runs for their owner and refusals while a delivery can still arrive.
             continue;
         }
-        bus.build_del(key).await?;
-        removed += 1;
+        match bus.build_del_revision(key, e.revision).await {
+            Ok(()) => removed += 1,
+            Err(BusError::Conflict { .. }) => {}
+            Err(e) => return Err(e.into()),
+        }
     }
     Ok(removed)
 }
