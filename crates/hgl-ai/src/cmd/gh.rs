@@ -118,7 +118,19 @@ enum Cmd {
     /// Build a release-back commit and record preview from the working fork (`--dry-run`).
     ReleaseBack(release_back::Args),
     /// Run one full-history release pass per [release.repos] entry on each release-back tick.
-    ReleaseBackWatch,
+    ReleaseBackWatch {
+        /// Mint release and fleet tokens before each fresh tick using this service configuration.
+        #[arg(long, value_name = "FILE")]
+        apps: Option<std::path::PathBuf>,
+        /// Check all working-fork candidate mappings and both App grants, then exit before subscribing.
+        #[arg(long, requires = "apps")]
+        verify_credentials: bool,
+    },
+    /// Serve one release-scoped fleet token on the connected systemd socket.
+    ReleaseBackFleetToken {
+        #[arg(long, value_name = "FILE")]
+        apps: std::path::PathBuf,
+    },
     /// Run an owner-authorised release from the imported release.toml, or preview it.
     Bump(bump::Args),
     /// The Homebrew tap.
@@ -965,7 +977,11 @@ pub fn run(
                 result
             })
         }
-        Cmd::ReleaseBackWatch => Box::pin(release_back::watch(ctx)),
+        Cmd::ReleaseBackWatch {
+            apps,
+            verify_credentials,
+        } => Box::pin(release_back::watch(ctx, apps, verify_credentials)),
+        Cmd::ReleaseBackFleetToken { apps } => Box::pin(release_back::fleet_token(ctx, apps)),
         _ => Box::pin(run_github(ctx, args)),
     }
 }
@@ -1629,7 +1645,8 @@ async fn run_github_inner(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         }
         Cmd::Bump(_)
         | Cmd::ReleaseBack(_)
-        | Cmd::ReleaseBackWatch
+        | Cmd::ReleaseBackWatch { .. }
+        | Cmd::ReleaseBackFleetToken { .. }
         | Cmd::Release {
             cmd: ReleaseCmd::Import(_) | ReleaseCmd::Publish(_) | ReleaseCmd::Supersede(_),
         } => {
@@ -2301,6 +2318,39 @@ wrapper = "beta"
     }
 
     #[test]
+    fn release_back_units_invoke_scoped_commands_under_separate_users() {
+        use clap::Parser;
+        let watch = include_str!("../../../../packaging/release-back/hgl-release.service");
+        let fleet = include_str!("../../../../packaging/release-back/hgl-fleet-mint@.service");
+        let socket = include_str!("../../../../packaging/release-back/hgl-fleet-mint.socket");
+        fn field<'a>(unit: &'a str, prefix: &str) -> &'a str {
+            unit.lines().find_map(|s| s.strip_prefix(prefix)).unwrap()
+        }
+        let command = |unit| {
+            let argv = field(unit, "ExecStart=").split_whitespace();
+            let crate::Command::Gh(args) = crate::Cli::try_parse_from(argv).unwrap().command else {
+                panic!("expected gh service");
+            };
+            *args.cmd
+        };
+        let Cmd::ReleaseBackWatch {
+            apps: Some(watch_apps),
+            verify_credentials: false,
+        } = command(watch)
+        else {
+            panic!("watcher must mint on delivery");
+        };
+        let Cmd::ReleaseBackFleetToken { apps: fleet_apps } = command(fleet) else {
+            panic!("signer must serve the scoped fleet token");
+        };
+        assert_eq!(watch_apps, fleet_apps);
+        assert_ne!(field(watch, "User="), field(fleet, "User="));
+        assert_eq!(field(socket, "SocketUser="), field(watch, "User="));
+        assert_eq!(field(socket, "SocketMode="), "0600");
+        assert_eq!(field(fleet, "StandardInput="), "socket");
+    }
+
+    #[test]
     fn release_back_cli_parses_default_full_and_squash() {
         use clap::Parser;
         use hgl_ai_gh::release_back::History;
@@ -2308,7 +2358,13 @@ wrapper = "beta"
         let crate::Command::Gh(args) = parsed.command else {
             panic!("expected gh command");
         };
-        assert!(matches!(*args.cmd, Cmd::ReleaseBackWatch));
+        assert!(matches!(
+            *args.cmd,
+            Cmd::ReleaseBackWatch {
+                apps: None,
+                verify_credentials: false
+            }
+        ));
 
         for (argv, expected_history, expected_dry_run) in [
             (

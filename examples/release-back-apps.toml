@@ -1,0 +1,12 @@
+# Replace the example numeric IDs with each App and its own installation on the public owner.
+socket = "/run/hgl-fleet-mint.sock"
+
+[release]
+app_id = 101
+installation_id = 201
+private_key = "/etc/hgl-release/release/app.pem"
+
+[fleet]
+app_id = 102
+installation_id = 202
+private_key = "/etc/hgl-release/fleet/app.pem"

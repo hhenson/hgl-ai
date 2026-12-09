@@ -93,6 +93,17 @@ pub async fn watch(
     providers: &ConfiguredProviders,
     shutdown: impl Future<Output = ()>,
 ) -> Result<()> {
+    watch_with_refresh(bus, settings, providers, async || Ok(()), shutdown).await
+}
+
+/// Refresh both forge credentials before using them on a fresh delivery or redelivery.
+pub async fn watch_with_refresh(
+    bus: &Bus,
+    settings: &Settings,
+    providers: &ConfiguredProviders,
+    refresh: impl AsyncFn() -> Result<()>,
+    shutdown: impl Future<Output = ()>,
+) -> Result<()> {
     let config = settings
         .release_config
         .as_ref()
@@ -119,7 +130,7 @@ pub async fn watch(
             tick = subscriber.next(Duration::from_secs(30)) => tick?,
         };
         let Some(delivery) = delivery else { continue };
-        dispatch(&delivery, &UtcClock, async |tick| {
+        dispatch(&delivery, &UtcClock, &refresh, async |tick| {
             let mut retry = false;
             for repo in config.repos.keys() {
                 if tick.expired() {
@@ -170,11 +181,20 @@ pub async fn watch(
 pub(super) async fn dispatch(
     delivery: &TickDelivery<impl TickMessage>,
     clock: &dyn TickClock,
+    refresh: impl AsyncFnOnce() -> Result<()>,
     mut run: impl AsyncFnMut(ScheduledTick<'_>) -> bool,
 ) -> Result<()> {
     let tick = ScheduledTick::from_delivery(delivery, clock);
     // The underlying pull may have waited after sampling the subscriber's clock.
-    if !tick.expired() && run(tick).await && !tick.expired() {
+    let retry = if tick.expired() {
+        false
+    } else if let Err(error) = refresh().await {
+        tracing::warn!(%error, "release credentials unavailable; will retry tick");
+        true
+    } else {
+        !tick.expired() && run(tick).await
+    };
+    if retry && !tick.expired() {
         delivery.nak(RETRY).await?;
     } else {
         delivery.ack().await?;
@@ -275,6 +295,7 @@ mod tests {
             message(4, SCHEDULE_RELEASE_BACK, 30, true),
             message(4, SCHEDULE_RELEASE_BACK, 30, true),
             message(4, SCHEDULE_RELEASE_BACK, 30, true),
+            message(4, SCHEDULE_RELEASE_BACK, 30, true),
         ]));
         let clock = ScriptedClock::new(12);
         let mut subscriber =
@@ -282,18 +303,31 @@ mod tests {
         let last_fresh = subscriber.next(Duration::ZERO).await.unwrap().unwrap();
         assert_eq!(last_fresh.seq(), 3);
         clock.advance(1);
-        dispatch(&last_fresh, &clock, async |_| {
-            panic!("expired after pulling")
-        })
+        dispatch(
+            &last_fresh,
+            &clock,
+            async || panic!("minted on expired tick"),
+            async |_| panic!("expired after pulling"),
+        )
         .await
         .unwrap();
-        for retry in [true, false] {
+        for (mint_ok, pass_retries) in [(false, false), (true, true), (true, false)] {
             let manual = subscriber.next(Duration::ZERO).await.unwrap().unwrap();
             assert!(manual.is_manual());
-            dispatch(&manual, &clock, async |tick| {
-                assert_eq!(tick.id, "tick-4");
-                retry
-            })
+            dispatch(
+                &manual,
+                &clock,
+                async || {
+                    mint_ok
+                        .then_some(())
+                        .ok_or_else(|| invalid("fixture mint failed"))
+                },
+                async |tick| {
+                    assert!(mint_ok, "used old credentials after mint failed");
+                    assert_eq!(tick.id, "tick-4");
+                    pass_retries
+                },
+            )
             .await
             .unwrap();
         }
@@ -304,6 +338,7 @@ mod tests {
                 (1, true),
                 (2, true),
                 (3, true),
+                (4, false),
                 (4, false),
                 (4, true),
                 (4, true)
