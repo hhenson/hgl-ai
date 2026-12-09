@@ -228,6 +228,7 @@ pub fn permissions(role: Role) -> Option<Permissions> {
             }
             if role != Role::Coord {
                 deny.push(format!("$KV.{KV_STATE}.authors.>"));
+                deny.push(format!("$KV.{KV_STATE}.idle-intake.>"));
             }
             // FORGE-5's finding records: only the controller, the lander and the coordinator
             // write them; a seat or a builder reads them (hgl-ai#833).
@@ -254,6 +255,7 @@ pub fn permissions(role: Role) -> Option<Permissions> {
             if role != Role::Controller {
                 deny.extend(
                     [
+                        "idle-intake-ack.>",
                         hgl_ai_proto::SCHEDULE_STATE_KEYS,
                         hgl_ai_proto::SEQUENCE_STATE_KEYS,
                         hgl_ai_proto::usage_dispatch::KEY,

@@ -1,6 +1,48 @@
 use super::*;
 
 #[tokio::test]
+async fn idle_intake_incidents_and_acknowledgements_have_separate_writers() {
+    let keys = [
+        ("idle-intake.alpha", Role::Coord, "hub-coord"),
+        ("idle-intake-ack.alpha", Role::Controller, "hub-controller"),
+    ];
+    for accounts in [false, true] {
+        let hub = Hub::start_layout(accounts, &[], |_, conf| conf).unwrap();
+        hub.bus("hub-admin").await.provision().await.unwrap();
+        for (key, _, who) in keys {
+            hub.bus(who).await.state_put(key, who).await.unwrap();
+        }
+
+        let viewer = (!accounts).then_some((Role::Viewer, "viewer"));
+        for (role, who) in ROLE_USERS.into_iter().chain(viewer) {
+            let client = hub.raw(who).await;
+            for (key, writer, _) in keys {
+                if role == writer {
+                    continue;
+                }
+                let mut subject = format!("$KV.{}.{key}", hgl_ai_proto::KV_STATE);
+                if accounts {
+                    subject = local_subject(&subject);
+                }
+                assert_eq!(
+                    ask(&client, &subject, serde_json::json!(who)).await,
+                    None,
+                    "accounts {accounts}: {role} wrote {key}"
+                );
+            }
+        }
+        let reader = hub.bus("build-1").await;
+        for (key, _, who) in keys {
+            assert_eq!(
+                reader.state_get(key).await.unwrap().unwrap().value,
+                who,
+                "accounts {accounts}: {key}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn roles_hold_and_seats_cannot_speak_as_the_owner() {
     let Some(hub) = Hub::start() else { return };
     let admin = hub.bus("hub-admin").await;

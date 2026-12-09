@@ -23,6 +23,11 @@ pub struct Fleet {
     /// Most open pull requests per repository; a repository not listed has no cap.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub open_prs: BTreeMap<String, u32>,
+    /// Minutes of continuous spare intake capacity before each alert.
+    pub idle_intake_minutes: std::num::NonZeroU32,
+    /// Optional repository-specific subset of the implementor pool for intake alerts.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub intake_seats: BTreeMap<String, BTreeSet<Seat>>,
     /// Seat and model preferences per work class, in order; the first matching row wins.
     #[serde(rename = "prefer", skip_serializing_if = "Vec::is_empty")]
     pub prefer: Vec<Preference>,
@@ -47,6 +52,8 @@ impl Default for Fleet {
     fn default() -> Self {
         Self {
             open_prs: BTreeMap::new(),
+            idle_intake_minutes: std::num::NonZeroU32::new(30).unwrap(),
+            intake_seats: BTreeMap::new(),
             prefer: Vec::new(),
             track: Vec::new(),
             owner_only: default_owner_only(),
@@ -175,6 +182,15 @@ impl Fleet {
                     "fleet.open_prs: {repo:?}: use the bare, lower-case repository name"
                 ));
             }
+        }
+        if let Some(repo) = self
+            .intake_seats
+            .keys()
+            .find(|repo| !self.open_prs.contains_key(*repo))
+        {
+            return Err(format!(
+                "fleet.intake_seats.{repo}: configure an open_prs cap for this repository"
+            ));
         }
         if self.open_prs.len() > MAX_CAPS || self.track.len() > MAX_TRACK {
             return Err(format!(

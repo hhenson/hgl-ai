@@ -2,8 +2,8 @@
 # and C++ conformance/core_conformance runs on Linux; the compiler also builds on macOS.
 # Import: hgl-ai build recipe import recipes/hgl_core.toml
 #
-# Compiler pin: hgl-compiler main at d92d91d159c84a02343112bb92c667efd7983e41
-# (2026.12.1, HGRAPH_TAG 0.9.35). The newest release (0.2.13, HGRAPH_TAG 0.9.32)
+# Compiler pin: hgl-compiler main at aaac9c46c56101e46b8ca1a7667e3701292a26e6
+# (2026.12.2, HGRAPH_TAG 0.9.35). The newest release (0.2.13, HGRAPH_TAG 0.9.32)
 # predates native and compiler support that Core main already relies on
 # (including cmp_outcome_number, OPS-13 duration remainder, and FMT-5 text
 # conversions).
@@ -19,7 +19,7 @@ env = { CARGO_TERM_COLOR = "never", HGL_NATIVE_CACHE = "$HGL_AI_BUILD_DIR/native
 [[git]]
 name = "compiler"
 repo = "hgl-compiler"
-rev = "d92d91d159c84a02343112bb92c667efd7983e41"
+rev = "aaac9c46c56101e46b8ca1a7667e3701292a26e6"
 cargo = true
 
 [[git]]

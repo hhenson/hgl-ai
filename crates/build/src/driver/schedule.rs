@@ -93,6 +93,7 @@ impl<'a> Schedule<'a> {
         let slot = &self.slots[index];
         let step = slot.step;
         let mut st = StepSummary::new(&step.name, StepStatus::Running);
+        st.index = u32::try_from(index + 1).ok();
         st.selection = slot.plan.selection;
         st.trigger_skip = slot.plan.trigger_skip;
         if external.is_cancelled() {

@@ -553,7 +553,8 @@ function formatStepText(step: string | null, index: number | null, total: number
   if (step && index !== null && total !== null) return `${step} ${index}/${total}`;
   if (step && index !== null) return `${step} #${index}`;
   if (step) return step;
-  if (total !== null) return `preparing (0/${total})`;
+  if (index && total !== null) return `${index}/${total} steps finished`;
+  if (index) return `${index} steps finished`;
   return "preparing";
 }
 
@@ -608,7 +609,7 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
 
   /** Running turns by `host/seat`. */
   const turns = new Map<string, Json>();
-  const seatRecords: { id: string; hostName: string; host: Record<string, unknown>; power: string; seat: Json; revision?: number; written: number }[] = [];
+  const seatRecords: { id: string; host: Record<string, unknown>; power: string; seat: Json; revision?: number; written: number }[] = [];
   out.hosts = [];
   out.builders = [];
   const records = new Map<string, Json>();
@@ -654,7 +655,6 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
     for (const s of seats) {
       seatRecords.push({
         id: `${v.host}/${s.seat}`,
-        hostName: v.host,
         host,
         power,
         seat: s,
@@ -683,7 +683,7 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
     if (!key.startsWith("run.")) continue;
     const s = json(rawVal);
     if (!s || typeof s.id !== "string") continue;
-    const status = runStatus(s, sleepingBuilders);
+    const status = s.status === "queued" ? s.status : runStatus(s, sleepingBuilders);
     if (!["running", "paused", "queued"].includes(status)) {
       finishedRunIds.add(s.id);
       continue;
@@ -691,25 +691,18 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
     const snap = snapRunsById.get(s.id);
     const steps = Array.isArray(s.steps) ? (s.steps as Json[]) : [];
     const running = steps.filter((step) => step?.status === "running");
-    let currentStep = running[0]?.name;
-    let stepIndex: number | null = null;
-    if (typeof currentStep === "string") {
-      stepIndex = steps.length;
-      if (running.length > 1) {
-        currentStep += ` +${running.length - 1}`;
-        stepIndex -= running.length;
-      }
-    } else {
-      currentStep = null;
-    }
+    const active = running[0];
+    const currentStep = active ? active.name + (running.length > 1 ? ` +${running.length - 1}` : "") : null;
+    const stepIndex = active ? active.index ?? steps.indexOf(active) + 1 : steps.length;
     const rawIssue = typeof s.issue === "number" && s.issue > 0 ? s.issue : (snap?.issue ?? null);
-    let pr: number | null = carByJob.get(s.id) ?? snap?.pr ?? null;
-    if (pr === null && rawIssue !== null) {
-      pr = taskPr.get(`${s.repo}#${rawIssue}`) ?? (s.base || openPrSet.has(`${s.repo}#${rawIssue}`) ? rawIssue : null);
-    }
+    let pr: number | null = carByJob.get(s.id) ?? null;
     if (pr === null && typeof s.head === "string") {
       pr = carByHead.get(`${s.repo}#${s.head}#${s.base ?? ""}`) ?? prByHead.get(`${s.repo}#${s.head}`) ?? null;
     }
+    if (pr === null && rawIssue !== null) {
+      pr = s.base || openPrSet.has(`${s.repo}#${rawIssue}`) ? rawIssue : taskPr.get(`${s.repo}#${rawIssue}`) ?? null;
+    }
+    pr ??= snap?.pr ?? null;
     let issue = rawIssue;
     if (issue === null && pr === null && typeof s.requester === "string") {
       const seatTree = (activeTreesBySeat.get(s.requester) ?? []).find((t) => t.repo === s.repo);
@@ -723,7 +716,7 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
       repo: s.repo,
       issue,
       pr,
-      title: snap?.title ?? null,
+      title: snap && snap.repo === s.repo && snap.pr === pr ? snap.title : null,
       head: typeof s.head === "string" ? s.head : (snap?.head ?? null),
       base: typeof s.base === "string" ? s.base : (snap?.base ?? null),
       host: s.host,
@@ -731,14 +724,14 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
       status,
       started_at: s.started_at ?? snap?.started_at ?? "",
       requester: typeof s.requester === "string" ? s.requester : (snap?.requester ?? null),
-      current_step: currentStep ?? snap?.current_step ?? null,
-      step_index: stepIndex ?? snap?.step_index ?? null,
+      current_step: currentStep,
+      step_index: stepIndex,
       total_steps: typeof s.total_steps === "number" ? s.total_steps : (snap?.total_steps ?? null),
     });
   }
   for (const [id, snap] of snapRunsById) {
     if (!activeRunsById.has(id) && !finishedRunIds.has(id)) {
-      const status = sleepingBuilders.has(snap.host) && ["running", "queued"].includes(snap.status) ? "paused" : snap.status;
+      const status = sleepingBuilders.has(snap.host) && snap.status === "running" ? "paused" : snap.status;
       activeRunsById.set(id, { ...snap, status });
     }
   }
@@ -801,7 +794,7 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
     const busy = preferLive ? Number(live.busy ?? 0) : (snap ? snap.busy : Number(live?.busy ?? 0));
     const slots = preferLive ? Number(live.slots ?? 0) : (snap ? snap.slots : Number(live?.slots ?? 0));
     const baseState = snap ? (snap.advertised_state || snap.state) : String(live?.state ?? "active");
-    const effectiveState = !reachable ? "unreachable" : (snap?.state && snap.state !== "unreachable" ? snap.state : baseState);
+    const effectiveState = !reachable ? "unreachable" : baseState;
     const executorRaw = preferLive ? (live.proxy ? `${live.executor} via ${live.proxy}` : live.executor) : (snap ? (snap.proxy ? `${snap.executor} via ${snap.proxy}` : snap.executor) : "");
     const toolObj = ((preferLive ? live.toolchains : snap?.toolchains ?? live?.toolchains) ?? {}) as Record<string, string>;
     const tools = Object.entries(toolObj).map(([k, t]) => `${k} ${t}`);
@@ -827,7 +820,7 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
   }
 
   const seatRows = new Map<string, { revision?: number; written: number; row: Row; turn: Json }>();
-  for (const { id, hostName, host, power, seat: s, revision, written } of seatRecords) {
+  for (const { id, host, power, seat: s, revision, written } of seatRecords) {
     const existing = seatRows.get(id);
     if (existing && (existing.revision !== undefined && revision !== undefined
       ? existing.revision > revision
@@ -852,8 +845,8 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
       doing = "inbox: notes outside a task";
     } else {
       const seatTrees = (activeTreesByHostSeat.get(id) ?? activeTreesBySeat.get(s.seat) ?? [])
-        .filter((tr) => tr.last !== undefined)
-        .sort((a, b) => (b.last?.at ?? "").localeCompare(a.last?.at ?? ""));
+        .slice()
+        .sort((a, b) => (b.last?.at ?? b.created).localeCompare(a.last?.at ?? a.created));
       const primaryTree = seatTrees[0];
       if (primaryTree) {
         const key = `${primaryTree.repo}#${primaryTree.issue}`;
@@ -877,34 +870,33 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
             url = gh.issue(b.repo, b.issue);
           }
         }
-      } else if (primaryTree && primaryTree.last) {
+      } else if (primaryTree) {
         const st = stage(primaryTree.last, !!primaryTree.review);
-        if (!primaryTree.review) {
-          if (st === "ready" || st === "approved") {
-            const prKey = pr !== undefined ? `${primaryTree.repo}#${pr}` : null;
-            const reviewers = prKey ? (activeReviewByRepoPr.get(prKey) ?? []).filter((r) => r.last?.kind !== "receipt") : [];
-            const prBuilds = prKey ? (activeBuildsByRepoPr.get(prKey) ?? carActiveByRepoPr.get(prKey) ?? []) : [];
-            seatState = "waiting";
-            if (reviewers.length) {
-              doing = `waiting: review ${reviewers.map((r) => r.seat).join(", ")}`;
-            } else if (prBuilds.length) {
-              doing = `waiting: build ${prBuilds.map(formatBuildWait).join(", ")}`;
-            } else {
-              doing = st === "approved" ? "waiting: landing" : "waiting: review";
-            }
-          } else if (st === "blocked") {
-            seatState = "waiting";
-            doing = "waiting: blocked";
-          } else {
-            seatState = "waiting";
-            doing = "waiting: turn";
-          }
+        const heldPr = primaryTree.review ? primaryTree.issue : pr;
+        const prKey = heldPr === undefined ? null : `${primaryTree.repo}#${heldPr}`;
+        const prBuilds = prKey
+          ? (activeBuildsByRepoPr.get(prKey) ?? carActiveByRepoPr.get(prKey) ?? []).filter((b) => !finishedRunIds.has(b.id))
+          : [];
+        const reviewers = prKey && !primaryTree.review
+          ? (activeReviewByRepoPr.get(prKey) ?? []).filter((r) => r.last?.kind !== "receipt")
+          : [];
+        seatState = "waiting";
+        if (primaryTree.review && primaryTree.last?.kind === "receipt") {
+          doing = "waiting: controller";
+        } else if (st === "blocked") {
+          doing = "waiting: blocked";
+        } else if (prBuilds.length) {
+          doing = `waiting: build ${prBuilds.map(formatBuildWait).join(", ")}`;
+        } else if (reviewers.length) {
+          doing = `waiting: review ${reviewers.map((r) => r.seat).join(", ")}`;
+        } else if (st === "approved") {
+          doing = "waiting: landing";
+        } else if (st === "ready" || (st === "in review" && !primaryTree.review)) {
+          doing = "waiting: review";
         } else {
-          seatState = "waiting";
-          doing = primaryTree.last.kind === "receipt" ? "waiting: controller" : "waiting: turn";
+          doing = "waiting: turn";
         }
       }
-      void hostName;
     }
     seatRows.set(id, { revision, written, turn: t, row: {
       id,

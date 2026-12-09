@@ -89,7 +89,7 @@ pub(super) async fn check<F: Forge>(
     let threads = bus.threads_strict::<Thread>().await?;
     Ok(threads
         .iter()
-        .filter_map(|thread| thread.open_question_issue(|repo| s.full(repo)))
+        .filter_map(|t| t.open_question_issue(|repo| s.full(repo)))
         .any(|issue| scope.contains(&issue))
         .then_some(OwnerQuestion::Thread))
 }

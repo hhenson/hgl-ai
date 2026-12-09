@@ -247,23 +247,21 @@ pub(crate) fn clipped(s: &str, max: usize) -> std::borrow::Cow<'_, str> {
 }
 
 impl Thread {
-    /// The normalized Forge issue of an open owner question. Resolve bare repository
-    /// names using the caller's Forge configuration.
+    /// Issue covered by this open question; qualify a bare name with its configured owner.
     pub fn open_question_issue(
         &self,
-        full_repo: impl FnOnce(&str) -> String,
+        qualify: impl FnOnce(&str) -> String,
     ) -> Option<(String, u64)> {
         if self.kind != ThreadKind::Question || self.state != ThreadState::Open {
             return None;
         }
         let (repo, number) = self.issue.as_deref()?.rsplit_once('#')?;
-        let number = number.parse().ok()?;
         let full = if repo.contains('/') {
             repo.to_owned()
         } else {
-            full_repo(repo)
+            qualify(repo)
         };
-        Some((full.to_ascii_lowercase(), number))
+        Some((full.to_ascii_lowercase(), number.parse().ok()?))
     }
 
     /// Keep the record within [`RECORD_MAX`]: long texts shortened, the newest

@@ -288,6 +288,22 @@ repository per day.
   owner status report at 60 minutes. Seats in `[github.implementor_pool] exclude`
   raise no idle alert. Alerts wait during `hold` or `drain`.
   The console viewer needs read access to `HGL_STATE/dispatch.idle`.
+- On each complete PR observation the coordinator checks each repository in
+  `[fleet.open_prs]`. Below cap, a free implementor in the configured pool starts
+  a repository incident. Optional `[fleet.intake_seats]` entries narrow the pool
+  for this alert by repository. Holds, family bindings, active work and draining
+  bridges exclude seats. A cap reached, loss of eligibility, fleet drain or an
+  incomplete observation clears the incident.
+- After `[fleet] idle_intake_minutes` (default 30) the controller receives the
+  open unassigned issues, including unlabelled work, their open Forge dependencies,
+  work labels and linked owner questions, and seat eligibility. Resolve free-text
+  prerequisites during triage. Acknowledge with the incident-specific
+  `hgl-ai state put idle-intake-ack.<repo> <id>` command in the note, using the
+  controller credential. Another full interval after controller delivery without
+  acknowledgement sends one note to the operator seat. Incident state survives
+  coordinator restart. Deployment updates the coordinator configuration and hub
+  role grants. The coordinator uses its existing scan cadence through the #742
+  scheduler migration. #1463 tracks inactivity on already assigned priority work.
 - `HGL_METRICS/<repo>.<YYYYMMDD>`: `{repo, date, open, opened, closed, labels,
   taken_at}`, rewritten each backlog round; the day's last write is its sample.
 - A tree's stage is the kind of its seat's last note about the task (sent, got, or to
