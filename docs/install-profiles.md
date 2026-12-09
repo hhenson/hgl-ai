@@ -1609,19 +1609,18 @@ them as unprobed. The owner's token is never used for a probe.
 **API limits.** Nothing limits a fleet user's requests: `[quota]` (storage) is off, and
 the 15.0.12 binary has no setting for a request limit.
 
-**Database: SQLite, WAL.** `ci/forge-sqlite-bench.py DIR` measures write transactions
-(one issue, comment and action row each, `synchronous=FULL`, a full fsync per commit) in
-one and in several processes. On the development Mac, SQLite 3.54.1, one writer took
-235 per second (median 4.2 ms, p99 6.0 ms), four 229, sixteen 215. The fleet's load is
-tens of pull requests and hundreds of comments a day, under one write a minute. At
-one write a second (86,400 a day, about a hundred times that) SQLite would be at under
-half a percent of what it took. With sixteen writers saturating it, one waited up to 5.5 s:
-contention shows only at the saturation point, which the fleet is far from. This measures the
-engine on that Mac's disk, not the forge on the hub's: rerun the script on the hub's data
-filesystem before relying on the figure, and the integration tier measures the forge
-itself. Choose another database (`database = "postgres"`, whose connection settings
-are the owner's to add to `app.ini`) when the measured rate of the hub's own load
-approaches a tenth of the saturation figure.
+**Database: SQLite, WAL.** A one-off benchmark (`ci/forge-sqlite-bench.py`, removed in
+hgl-ai#1448) measured write transactions (one issue, comment and action row each,
+`synchronous=FULL`, a full fsync per commit) in one and in several processes. On the
+development Mac, SQLite 3.54.1, one writer took 235 per second (median 4.2 ms, p99 6.0 ms),
+four 229, sixteen 215. The fleet's load is tens of pull requests and hundreds of comments a
+day, under one write a minute. At one write a second (86,400 a day, about a hundred times
+that) SQLite would be at under half a percent of what it took. With sixteen writers saturating
+it, one waited up to 5.5 s: contention shows only at the saturation point, which the fleet is
+far from. This measures the engine on that Mac's disk, not the forge on the hub's; the
+integration tier measures the forge itself. Choose another database (`database =
+"postgres"`, whose connection settings are the owner's to add to `app.ini`) when the
+measured rate of the hub's own load approaches a tenth of the saturation figure.
 
 The forge's own commands were checked on Linux against Forgejo 15.0.12 in the review of
 hgl-ai#858: the four secret generators, migration, admin user create and list, raw token
