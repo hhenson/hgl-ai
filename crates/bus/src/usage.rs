@@ -9,8 +9,8 @@ use async_nats::jetstream::kv;
 use async_nats::jetstream::message::StreamMessage;
 use async_nats::jetstream::stream::{LastRawMessageErrorKind, Stream};
 use hgl_ai_proto::{
-    KV_USAGE, ProviderTurnUsage, QuotaRefusal, STREAM_USAGE, UsageLabel, UsageRecord,
-    check_account, check_label, parse_stamp, usage_label_key, utc_now_stamp,
+    KV_USAGE, ProviderTurnUsage, QuotaRefusal, Runtime, STREAM_USAGE, UsageLabel, UsageRecord,
+    check_account, check_label, parse_stamp, usage_key, usage_label_key, utc_now_stamp,
 };
 
 /// Quota events link back to the last observation on the same subject, or 0 if none.
@@ -32,50 +32,70 @@ pub enum UsagePut {
 }
 
 impl Bus {
+    /// Read the exact subscription observation, failing on an unreadable or mis-keyed record.
+    pub async fn usage_observation(
+        &self,
+        runtime: Runtime,
+        account: &str,
+    ) -> Result<Option<UsageRecord>> {
+        check_account(account)?;
+        let key = usage_key(runtime, account);
+        let store = self.store(&self.usage, KV_USAGE).await?;
+        let Some(entry) = live_entry(store, &key).await? else {
+            return Ok(None);
+        };
+        let record: UsageRecord = serde_json::from_slice(&entry.value)
+            .map_err(|_| nats("reading usage observation", "invalid record"))?;
+        record.validate()?;
+        if record.key() != key {
+            return Err(nats(
+                "reading usage observation",
+                "record key does not match",
+            ));
+        }
+        Ok(Some(record))
+    }
+
     /// Write `HGL_USAGE/<runtime>.<account>` if `rec` is newer than what it holds
     /// (compare-and-set on `observed_at`, so of several hosts reporting one login the
     /// newest observation stays), then publish it to the history.
     pub async fn usage_put(&self, rec: &UsageRecord) -> Result<UsagePut> {
         rec.validate()?;
         let key = rec.key();
-        let value = serde_json::to_vec(rec).map_err(|e| nats(&format!("encoding {key}"), e))?;
-        if value.len() > MAX_VALUE_BYTES {
-            return Err(BusError::Nats(format!(
-                "usage {key} would be {} bytes; the limit is {MAX_VALUE_BYTES}",
-                value.len()
-            )));
-        }
         let new_at = parse_stamp(&rec.observed_at);
         let store = self.store(&self.usage, KV_USAGE).await?;
         let kv_subject = self.kv_subject(KV_USAGE, &key);
-        let mut revision = None;
         for attempt in 0..APPEND_ATTEMPTS {
             let held = live_entry(store, &key).await?;
-            let expected = match &held {
-                None => 0,
-                Some(e) => {
-                    if let Ok(old) = serde_json::from_slice::<UsageRecord>(&e.value)
-                        && let Some(old_at) = parse_stamp(&old.observed_at)
-                        && Some(old_at) >= new_at
-                    {
-                        if Some(old_at) == new_at && !self.usage_in_history(&old).await? {
-                            // The history missed it (a stop between the two writes):
-                            // send the held record and its event now. A stale poll whose
-                            // history is intact publishes nothing, even past dedup windows.
-                            self.usage_history(&old, e.value.to_vec()).await?;
-                            self.publish_hub_event_best_effort(&hgl_ai_proto::Event::for_usage(
-                                &old,
-                            ))
-                            .await;
-                        }
-                        return Ok(UsagePut::Stale {
-                            host: old.host,
-                            observed_at: old.observed_at,
-                        });
-                    }
-                    e.revision
+            let previous = held
+                .as_ref()
+                .and_then(|entry| serde_json::from_slice::<UsageRecord>(&entry.value).ok());
+            if let Some((entry, old)) = held.as_ref().zip(previous.as_ref())
+                && let Some(old_at) = parse_stamp(&old.observed_at)
+                && Some(old_at) >= new_at
+            {
+                if Some(old_at) == new_at && !self.usage_in_history(old).await? {
+                    // A stop between the two writes can leave the held record out of history.
+                    self.usage_history(old, entry.value.to_vec()).await?;
+                    self.publish_hub_event_best_effort(&hgl_ai_proto::Event::for_usage(old))
+                        .await;
                 }
-            };
+                return Ok(UsagePut::Stale {
+                    host: old.host.clone(),
+                    observed_at: old.observed_at.clone(),
+                });
+            }
+            let expected = held.as_ref().map_or(0, |entry| entry.revision);
+            let mut observed = rec.clone();
+            observed.inherit_exhaustion(previous.as_ref());
+            let value =
+                serde_json::to_vec(&observed).map_err(|e| nats(&format!("encoding {key}"), e))?;
+            if value.len() > MAX_VALUE_BYTES {
+                return Err(BusError::Nats(format!(
+                    "usage {key} would be {} bytes; the limit is {MAX_VALUE_BYTES}",
+                    value.len()
+                )));
+            }
             let res = self
                 .guarded(&kv_subject, async {
                     if expected == 0 {
@@ -99,24 +119,20 @@ impl Bus {
                 })
                 .await;
             match res {
-                Ok(r) => {
-                    revision = Some(r);
-                    break;
+                Ok(revision) => {
+                    let history_seq = self.usage_history(&observed, value).await?;
+                    self.publish_hub_event_best_effort(&hgl_ai_proto::Event::for_usage(&observed))
+                        .await;
+                    return Ok(UsagePut::Written {
+                        revision,
+                        history_seq,
+                    });
                 }
                 Err(BusError::Conflict { .. }) => tokio::time::sleep(backoff(attempt)).await,
                 Err(e) => return Err(e),
             }
         }
-        let Some(revision) = revision else {
-            return Err(conflict(&key, 0));
-        };
-        let history_seq = self.usage_history(rec, value).await?;
-        self.publish_hub_event_best_effort(&hgl_ai_proto::Event::for_usage(rec))
-            .await;
-        Ok(UsagePut::Written {
-            revision,
-            history_seq,
-        })
+        Err(conflict(&key, 0))
     }
 
     /// After `rec`, a host's current login of its runtime, was reported: mark the other

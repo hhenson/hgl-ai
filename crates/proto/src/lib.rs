@@ -19,6 +19,7 @@ pub mod screen;
 pub mod task_tree;
 pub mod timer;
 pub mod usage;
+pub mod usage_dispatch;
 pub use events::{
     EVENT_ID_MAX, EVENT_PROGRESS_MAX, EVENT_RESPONDERS, EVENT_VERSION, EVENT_WHY_MAX,
     EVENTS_DUPLICATE_WINDOW, EVENTS_MAX_AGE, EVENTS_PREFIX, Event, EventEnding, EventKind,

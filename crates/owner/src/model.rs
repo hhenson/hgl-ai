@@ -405,6 +405,14 @@ impl Thread {
     }
 }
 
+/// The first configured owner-question label found on a Forge issue or pull request.
+pub fn matching_question_label<'a>(found: &[String], configured: &'a [String]) -> Option<&'a str> {
+    configured
+        .iter()
+        .find(|name| found.iter().any(|label| label.eq_ignore_ascii_case(name)))
+        .map(String::as_str)
+}
+
 /// `repo#number` → `(repo, number)`.
 pub fn parse_issue(s: &str) -> Option<(String, u64)> {
     let (r, n) = s.rsplit_once('#')?;

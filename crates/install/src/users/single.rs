@@ -265,6 +265,7 @@ pub fn permissions(role: Role) -> Option<Permissions> {
                         "idle-intake-ack.>",
                         hgl_ai_proto::SCHEDULE_STATE_KEYS,
                         hgl_ai_proto::SEQUENCE_STATE_KEYS,
+                        hgl_ai_proto::usage_dispatch::KEY,
                     ]
                     .map(|keys| format!("$KV.{KV_STATE}.{keys}")),
                 );
@@ -321,6 +322,7 @@ pub fn permissions(role: Role) -> Option<Permissions> {
                 [
                     hgl_ai_proto::SCHEDULE_STATE_KEYS,
                     hgl_ai_proto::SEQUENCE_STATE_KEYS,
+                    hgl_ai_proto::usage_dispatch::KEY,
                 ]
                 .map(|keys| format!("$KV.{KV_STATE}.{keys}")),
             );

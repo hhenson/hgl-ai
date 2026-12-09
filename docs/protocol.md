@@ -252,6 +252,30 @@ in `landed.log`. Bind the due item to adopt a manually started PR. This records 
 predecessor's proof and binds the successor together. Status is read-only and supports
 `--json`.
 
+The dispatch decision is shown separately from landing progress. A due item keeps its
+place while blocked. Status reports the serving host, assignment, record references,
+and clearance conditions. Without a record timestamp, a reason uses the evaluation
+time for a due item and the sequence revision time for an item awaiting landing.
+Set an item's optional `related_issues` to the issue or PR numbers in the parent
+repository whose owner questions and configured labels also apply.
+
+The controller or console writes the shared `HGL_STATE/usage.dispatch` document via
+`hgl-ai state put usage.dispatch - --if-revision REV` on a hub with NKey roles. Use
+`{"guards":{},"reservations":[]}` for a fleet without metered-seat guards. Each guard,
+keyed by seat, specifies `runtime`, `profile`, `model`, the account fingerprint
+`account`, `max_age_s`, and `limits` with `scope`, `window`, and an optional
+`stop_at_pct`. An observation must be younger than the maximum age. A threshold
+blocks starting at equality. A limit without a threshold still checks exhaustion.
+The observation must come from the seat's serving host and expected profile.
+
+A guard's optional `waivers` list names the exact `task` (`repo` and `issue`), the
+guard's `account`, and the Forge `owner_comment` recording the ruling on that task.
+A waiver applies to percentage thresholds. Usage collection and reporting continue,
+and known exhaustion requires a fresh observation at or after the same account's
+reset. Set `require_seat` in the waiver when the ruling requires the task to stay
+with that seat and account. Each fallback reservation names `id`, `runtime`, `account`, `seat`, `since`,
+and optional `until`. Reservations are active from `since` until `until` or removal.
+
 The coordinator records routing decisions in `HGL_ROUTING`, on
 `hgl.routing.event.<repo>.<number>`, before their effects. The repository token
 is lowercased, with each dot encoded as `=2e`. Events are retained for 30 days,

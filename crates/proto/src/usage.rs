@@ -83,6 +83,15 @@ pub struct UsageBucket {
     pub resets_at: Option<String>,
 }
 
+/// Observed exhaustion that still awaits a new window on this account.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageExhaustion {
+    pub scope: String,
+    pub window: String,
+    pub observed_at: String,
+    pub resets_at: String,
+}
+
 /// `HGL_USAGE/<runtime>.<account>` (PROTO-23).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UsageRecord {
@@ -105,6 +114,9 @@ pub struct UsageRecord {
     /// `collected_at − observed_at`, seconds.
     pub source_age_s: u64,
     pub buckets: Vec<UsageBucket>,
+    /// Known reset deadlines surviving a newer observation in the same window.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exhaustion: Vec<UsageExhaustion>,
     /// The limit the source says was reached, if any (codex `rate_limit_reached_type`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit_reached: Option<String>,
@@ -119,6 +131,41 @@ pub struct UsageRecord {
 }
 
 impl UsageRecord {
+    /// A lower later reading cannot reopen a window before its observed reset.
+    pub fn inherit_exhaustion(&mut self, previous: Option<&Self>) {
+        let observed = crate::parse_stamp(&self.observed_at);
+        let mut pending = std::collections::BTreeMap::<_, UsageExhaustion>::new();
+        if let Some(previous) = previous
+            .filter(|previous| previous.account == self.account && previous.runtime == self.runtime)
+        {
+            let newly_exhausted = previous.buckets.iter().filter_map(|bucket| {
+                let reset = bucket
+                    .resets_at
+                    .as_ref()
+                    .filter(|_| bucket.used_pct == 100.0)?;
+                Some(UsageExhaustion {
+                    scope: bucket.scope.clone(),
+                    window: bucket.window.clone(),
+                    observed_at: previous.observed_at.clone(),
+                    resets_at: reset.clone(),
+                })
+            });
+            for spent in previous.exhaustion.iter().cloned().chain(newly_exhausted) {
+                if crate::parse_stamp(&spent.resets_at) <= observed {
+                    continue;
+                }
+                let key = (spent.scope.clone(), spent.window.clone());
+                if pending
+                    .get(&key)
+                    .is_none_or(|held| held.resets_at < spent.resets_at)
+                {
+                    pending.insert(key, spent);
+                }
+            }
+        }
+        self.exhaustion = pending.into_values().collect();
+    }
+
     pub fn key(&self) -> String {
         usage_key(self.runtime, &self.account)
     }
@@ -141,6 +188,10 @@ impl UsageRecord {
             if let Some(r) = &b.resets_at {
                 crate::check_stamp(r)?;
             }
+        }
+        for spent in &self.exhaustion {
+            crate::check_stamp(&spent.observed_at)?;
+            crate::check_stamp(&spent.resets_at)?;
         }
         Ok(())
     }
@@ -258,6 +309,7 @@ mod tests {
                 used_pct: 19.0,
                 resets_at: Some("20261203T135517Z".into()),
             }],
+            exhaustion: vec![],
             limit_reached: None,
             unparsed: vec![],
             replaced_by: None,

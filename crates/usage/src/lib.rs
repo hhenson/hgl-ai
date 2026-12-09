@@ -183,6 +183,7 @@ fn record(
         collected_at: utc_stamp(collected_at),
         source_age_s: u64::try_from((collected_at - observed_at).num_seconds()).unwrap_or(0),
         buckets: parsed.buckets,
+        exhaustion: vec![],
         limit_reached,
         unparsed: parsed.unparsed,
         replaced_by: None,

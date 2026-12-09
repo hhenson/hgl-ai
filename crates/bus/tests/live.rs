@@ -220,6 +220,7 @@ fn usage(host: &str, observed_at: &str) -> hgl_ai_proto::UsageRecord {
             used_pct: 20.0,
             resets_at: Some("20261204T060000Z".into()),
         }],
+        exhaustion: vec![],
         limit_reached: None,
         unparsed: vec![],
         replaced_by: None,

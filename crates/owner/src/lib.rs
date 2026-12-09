@@ -21,8 +21,8 @@ pub use event::{
     disk_alert, fold,
 };
 pub use model::{
-    Answer, Choice, Message, Priority, QOption, Thread, ThreadKind, ThreadState, check_id, new_id,
-    parse_issue,
+    Answer, Choice, Message, Priority, QOption, Thread, ThreadKind, ThreadState, check_id,
+    matching_question_label, new_id, parse_issue,
 };
 
 pub use hgl_ai_bus::{DECISION_LINE_MAX, DECISIONS_KEEP};

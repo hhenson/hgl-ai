@@ -1094,6 +1094,7 @@ mod tests {
                 "$KV.HGL_STATE.idle-intake-ack.>".into(),
                 "$KV.HGL_STATE.schedule.>".into(),
                 "$KV.HGL_STATE.sequence.>".into(),
+                "$KV.HGL_STATE.usage.dispatch".into(),
             ],
         );
         // And the capability table it writes with the owner (hgl-ai#1069).
@@ -1164,6 +1165,7 @@ mod tests {
                 "$KV.HGL_STATE.decisions.log",
                 "$KV.HGL_STATE.schedule.>",
                 "$KV.HGL_STATE.sequence.>",
+                "$KV.HGL_STATE.usage.dispatch",
                 "$KV.HGL_THREADS.>",
                 "hgl.events.decision-owner",
                 "hgl.notes.*",

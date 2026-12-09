@@ -1092,6 +1092,7 @@ mod tests {
             collected_at: "20261205T041100Z".into(),
             source_age_s: 0,
             buckets: vec![],
+            exhaustion: vec![],
             limit_reached: None,
             unparsed: vec![],
             replaced_by: None,
