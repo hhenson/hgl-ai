@@ -6,9 +6,11 @@ env = { CARGO_TERM_COLOR = "never" }
 
 [[step]]
 name = "deployment-literals"
+# Imported recipes run on Python-era checkouts too. The CI package name
+# in their own recipe distinguishes a missing manifest from that older layout.
 run = """
-if [ ! -f crates/ci/Cargo.toml ] && [ -f recipes/hgl-ai.toml ] && ! grep -Eq '^[[:space:]]*name[[:space:]]*=[[:space:]]*["'"'"']deployment-literals["'"'"']' recipes/hgl-ai.toml; then
-  echo 'skipped: no deployment-literal guard in this checkout'
+if [ ! -f crates/ci/Cargo.toml ] && [ -f recipes/hgl-ai.toml ] && ! grep -Fq 'hgl-ai-ci' recipes/hgl-ai.toml; then
+  echo 'skipped: no Rust deployment-literal guard in this checkout'
 else
   cargo test --locked -p hgl-ai-ci --features integration-tests --test deployment &&
   cargo run --locked -p hgl-ai-ci -- deployment-literals
@@ -24,18 +26,17 @@ needs = ["tool:cargo", "tool:git"]
 name = "structure"
 # The structure ratchet (docs/design.md §13, CRATE-5, CRATE-6): judged against the
 # baseline at the merge base with HGL_AI_STRUCTURE_BASE if set (only that ref), else
-# origin/main, then main; the checkout must hold it. Skipped only for a checkout from
-# before the check: neither it nor that merge base holds the checker.
+# origin/main, then main; the checkout must hold it. Skip the Rust check when both
+# the checkout and merge base predate the CI crate.
 run = """
 if [ -n "${HGL_AI_STRUCTURE_BASE:-}" ]; then
   base=$(git merge-base HEAD "$HGL_AI_STRUCTURE_BASE" 2>/dev/null)
 else
   base=$(git merge-base HEAD origin/main 2>/dev/null || git merge-base HEAD main 2>/dev/null)
 fi
-if [ ! -f crates/ci/Cargo.toml ] && [ -f recipes/hgl-ai.toml ] && ! grep -Eq '^[[:space:]]*name[[:space:]]*=[[:space:]]*["'"'"']structure["'"'"']' recipes/hgl-ai.toml &&
-  [ -n "$base" ] && ! git cat-file -e "$base:ci/structure-baseline.tsv" 2>/dev/null &&
-  ! git cat-file -e "$base:crates/ci/Cargo.toml" 2>/dev/null; then
-  echo 'skipped: no structure check in this checkout or at its merge base'
+if [ ! -f crates/ci/Cargo.toml ] && [ -f recipes/hgl-ai.toml ] && ! grep -Fq 'hgl-ai-ci' recipes/hgl-ai.toml &&
+  [ -n "$base" ] && ! git cat-file -e "$base:crates/ci/Cargo.toml" 2>/dev/null; then
+  echo 'skipped: no Rust structure check in this checkout or at its merge base'
 else
   cargo test --locked -p hgl-ai-ci --features integration-tests --test structure &&
   cargo run --locked -p hgl-ai-ci -- structure
@@ -53,8 +54,8 @@ name = "test-time"
 # The test-time ratchet (design/4-non-functional.md Tests 1, hgl-ai#1072): no unit-tier
 # test sleeps, reads the wall clock or starts a real process beyond the counted baseline.
 run = """
-if [ ! -f crates/ci/Cargo.toml ] && [ -f recipes/hgl-ai.toml ] && ! grep -Eq '^[[:space:]]*name[[:space:]]*=[[:space:]]*["'"'"']test-time["'"'"']' recipes/hgl-ai.toml; then
-  echo 'skipped: no test-time ratchet in this checkout'
+if [ ! -f crates/ci/Cargo.toml ] && [ -f recipes/hgl-ai.toml ] && ! grep -Fq 'hgl-ai-ci' recipes/hgl-ai.toml; then
+  echo 'skipped: no Rust test-time ratchet in this checkout'
 else
   cargo test --locked -p hgl-ai-ci --features integration-tests --test test_time &&
   cargo run --locked -p hgl-ai-ci -- test-time
@@ -73,8 +74,8 @@ name = "timer-loops"
 # no production job loop or timer-unit generator outside the Q3-option-a allowlist beyond the
 # counted baseline.
 run = """
-if [ ! -f crates/ci/Cargo.toml ] && [ -f recipes/hgl-ai.toml ] && ! grep -Eq '^[[:space:]]*name[[:space:]]*=[[:space:]]*["'"'"']timer-loops["'"'"']' recipes/hgl-ai.toml; then
-  echo 'skipped: no timer-loop ratchet in this checkout'
+if [ ! -f crates/ci/Cargo.toml ] && [ -f recipes/hgl-ai.toml ] && ! grep -Fq 'hgl-ai-ci' recipes/hgl-ai.toml; then
+  echo 'skipped: no Rust timer-loop ratchet in this checkout'
 else
   cargo test --locked -p hgl-ai-ci --features integration-tests --test timer_loops &&
   cargo run --locked -p hgl-ai-ci -- timer-loops
@@ -155,10 +156,10 @@ needs = ["tool:cargo"]
 name = "test-workspace"
 # The parallel workspace test runner: unit tests, binary stability, and coloured Cargo output (#1335, #1353).
 run = """
-if [ -f crates/ci/Cargo.toml ]; then
-  CARGO_TERM_COLOR=always cargo test --locked -p hgl-ai-ci --features integration-tests --test workspace
-else
+if [ ! -f crates/ci/Cargo.toml ] && [ -f recipes/hgl-ai.toml ] && ! grep -Fq 'hgl-ai-ci' recipes/hgl-ai.toml; then
   echo 'skipped: no Rust workspace test runner regression in this checkout'
+else
+  CARGO_TERM_COLOR=always cargo test --locked -p hgl-ai-ci --features integration-tests --test workspace
 fi
 """
 platforms = ["linux", "macos"]
@@ -173,10 +174,10 @@ name = "test"
 # The live tests use nats-server from PATH and skip without it.
 # Builders also run this imported recipe against checkouts predating the runner.
 run = """
-if [ -f crates/ci/Cargo.toml ]; then
-  cargo run --locked -p hgl-ai-ci -- test-workspace --message-format=json --verify-test-list
-else
+if [ ! -f crates/ci/Cargo.toml ] && [ -f recipes/hgl-ai.toml ] && ! grep -Fq 'hgl-ai-ci' recipes/hgl-ai.toml; then
   cargo test --workspace --locked --message-format=json
+else
+  cargo run --locked -p hgl-ai-ci -- test-workspace --message-format=json --verify-test-list
 fi
 """
 platforms = ["linux", "macos"]

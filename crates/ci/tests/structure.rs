@@ -1,6 +1,10 @@
 #![cfg(all(unix, feature = "integration-tests"))]
 
-use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+use std::{
+    fs,
+    os::unix::fs::{PermissionsExt, symlink},
+    process::Command,
+};
 
 #[path = "support/git.rs"]
 mod git;
@@ -234,20 +238,46 @@ fn measures_references_at_a_pre_bridge_ratchet_merge_base() {
     check(&repo, 1, &["seat-vendor: total 2 rises above 1"]);
 }
 
-fn recipe_step(repo: &Fixture, reference: Option<&str>) -> std::process::Output {
-    let source = include_str!("../../../recipes/hgl-ai.toml");
-    let recipe: toml::Value = toml::from_str(source).unwrap();
+const RECIPE: &str = include_str!("../../../recipes/hgl-ai.toml");
+const MIGRATED: &[&str] = &[
+    "deployment-literals",
+    "structure",
+    "test-time",
+    "timer-loops",
+    "test-workspace",
+    "test",
+];
+
+fn recipe_step(repo: &Fixture, name: &str, reference: Option<&str>) -> std::process::Output {
+    let recipe: toml::Value = toml::from_str(RECIPE).unwrap();
     let run = recipe["step"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|step| step["name"].as_str() == Some(COMMAND))
+        .find(|step| step["name"].as_str() == Some(name))
         .unwrap()["run"]
         .as_str()
         .unwrap();
     // Let the recipe run its normal checker command against this fixture.
     // The outer recipe already ran this integration test.
-    let cargo = repo.write("bin/cargo", "#!/bin/sh\ncase \"$1\" in\n  test) exit 0 ;;\n  run) while [ \"$1\" != -- ]; do shift; done; shift; exec \"$CI_FIXTURE_BIN\" \"$@\" --root \"$PWD\" ;;\n  *) exit 2 ;;\nesac\n");
+    let cargo = repo.write(
+        "bin/cargo",
+        r#"#!/bin/sh
+if [ "$*" = 'test --workspace --locked --message-format=json' ]; then
+  echo 'legacy workspace test'
+  exit 0
+fi
+if [ ! -f crates/ci/Cargo.toml ]; then
+  echo 'missing crates/ci/Cargo.toml' >&2
+  exit 101
+fi
+case "$1" in
+  test) exit 0 ;;
+  run) while [ "$1" != -- ]; do shift; done; shift; exec "$CI_FIXTURE_BIN" "$@" --root "$PWD" ;;
+  *) exit 2 ;;
+esac
+"#,
+    );
     fs::set_permissions(cargo, fs::Permissions::from_mode(0o755)).unwrap();
     let mut path = vec![repo.root().join("bin")];
     path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
@@ -264,33 +294,60 @@ fn recipe_step(repo: &Fixture, reference: Option<&str>) -> std::process::Output 
 }
 
 #[test]
-fn recipe_skips_only_when_the_checkout_and_merge_base_predate_structure() {
+fn imported_recipe_handles_python_era_worktrees_and_missing_rust_manifests() {
     let repo = Fixture::new();
     repo.init();
-    repo.write("recipes/hgl-ai.toml", "[[step]]\nname = 'fmt'\n");
-    branch(&repo);
-    assert_output(
-        recipe_step(&repo, None),
-        0,
-        &["skipped: no structure check"],
-    );
-    assert_output(
-        recipe_step(&repo, Some("missing")),
-        2,
-        &["no merge base with missing"],
-    );
-    repo.git(&["checkout", "main"]);
+    let old_recipe = MIGRATED
+        .iter()
+        .map(|step| format!("[[step]]\nname = '{step}'\nrun = 'python3 legacy.py'\n"))
+        .collect::<String>();
+    repo.write("recipes/hgl-ai.toml", &old_recipe);
     repo.write(BASE, HEADER);
-    repo.commit();
-    repo.git(&["checkout", "-B", "change"]);
-    fs::remove_file(repo.root().join(BASE)).unwrap();
-    repo.commit();
-    let (stdout, _) = assert_output(
-        recipe_step(&repo, None),
-        1,
-        &["missing bridge ratchet header"],
+    repo.write("ci/check-structure.py", "# Legacy checker\n");
+    branch(&repo);
+
+    for &step in MIGRATED {
+        let expected = if step == "test" {
+            "legacy workspace test"
+        } else {
+            "skipped:"
+        };
+        assert_output(recipe_step(&repo, step, None), 0, &[expected]);
+    }
+    assert_output(
+        recipe_step(&repo, COMMAND, Some("missing")),
+        101,
+        &["missing crates/ci/Cargo.toml"],
     );
-    assert!(!stdout.contains("skipped"), "{stdout}");
+
+    // A branch can adopt the Rust recipe before its base does. The recipe
+    // marker must still make losing the manifest a failure in every step.
+    repo.write("recipes/hgl-ai.toml", RECIPE);
+    for &step in MIGRATED {
+        assert_output(
+            recipe_step(&repo, step, None),
+            101,
+            &["missing crates/ci/Cargo.toml"],
+        );
+    }
+}
+
+#[test]
+fn structure_refuses_loss_of_both_migration_markers_after_a_rust_base() {
+    let repo = Fixture::new();
+    repo.init();
+    repo.write("recipes/hgl-ai.toml", RECIPE);
+    repo.write("crates/ci/Cargo.toml", "");
+    repo.write(BASE, HEADER);
+    branch(&repo);
+    fs::remove_file(repo.root().join("crates/ci/Cargo.toml")).unwrap();
+    repo.write("recipes/hgl-ai.toml", "[[step]]\nname = 'structure'\n");
+    repo.commit();
+    assert_output(
+        recipe_step(&repo, COMMAND, None),
+        101,
+        &["missing crates/ci/Cargo.toml"],
+    );
 }
 
 #[test]
@@ -310,11 +367,11 @@ fn recipe_accepts_marked_prototypes_and_rejects_farm_references_and_new_exceptio
         );
     }
     repo.stage();
-    assert_output(recipe_step(&repo, None), 0, &["structure: pass"]);
+    assert_output(recipe_step(&repo, COMMAND, None), 0, &["structure: pass"]);
     fs::remove_file(repo.root().join("scratch-prototypes/README.md")).unwrap();
     repo.stage();
     assert_output(
-        recipe_step(&repo, None),
+        recipe_step(&repo, COMMAND, None),
         1,
         &["document the standalone prototype directory"],
     );
@@ -336,13 +393,13 @@ fn recipe_accepts_marked_prototypes_and_rejects_farm_references_and_new_exceptio
         repo.write(file, source);
         repo.stage();
         assert_output(
-            recipe_step(&repo, None),
+            recipe_step(&repo, COMMAND, None),
             1,
             &[file, "farm inputs may not reference scratch-prototypes/"],
         );
         fs::remove_file(repo.root().join(file)).unwrap();
     }
-    std::os::unix::fs::symlink(
+    symlink(
         "scratch-prototypes/demo.py",
         repo.root().join("prototype-alias"),
     )
@@ -353,7 +410,7 @@ fn recipe_accepts_marked_prototypes_and_rejects_farm_references_and_new_exceptio
     repo.write("ci/legacy-scripts.txt", "legacy.py\ntools/demo.py\n");
     repo.stage();
     assert_output(
-        recipe_step(&repo, None),
+        recipe_step(&repo, COMMAND, None),
         1,
         &[
             "new exception for tools/demo.py",
@@ -364,4 +421,58 @@ fn recipe_accepts_marked_prototypes_and_rejects_farm_references_and_new_exceptio
     );
     fs::remove_file(repo.root().join("legacy.py")).unwrap();
     check(&repo, 1, &["stale exception for legacy.py"]);
+}
+
+#[test]
+fn recipe_checks_farm_symlink_contents_resolved_targets_and_directories() {
+    let repo = Fixture::new();
+    repo.init();
+    repo.write(BASE, HEADER);
+    repo.write("crates/ci/Cargo.toml", "");
+    branch(&repo);
+    repo.write("scratch-prototypes/README.md", "# Standalone prototypes\n");
+    repo.write("scratch-prototypes/demo.py", "# Standalone prototype\n");
+    repo.write("docs/safe.txt", "run = 'cargo fmt'\n");
+    fs::create_dir_all(repo.root().join("recipes")).unwrap();
+    symlink("../docs/safe.txt", repo.root().join("recipes/safe.toml")).unwrap();
+    symlink(
+        "../docs/future.txt",
+        repo.root().join("recipes/future.toml"),
+    )
+    .unwrap();
+    repo.stage();
+    assert_output(recipe_step(&repo, COMMAND, None), 0, &["structure: pass"]);
+
+    repo.write(
+        "docs/launcher.txt",
+        "\nrun = 'python3 scratch-prototypes/demo.py'\n",
+    );
+    repo.write(
+        "crates/hgl-ai/tests/launcher.txt",
+        "\nfn f() { Command::new(\"python3\").arg(\"scratch-prototypes/demo.py\"); }\n",
+    );
+    fs::create_dir_all(repo.root().join("crates/hgl-ai/src")).unwrap();
+    for (link, target) in [
+        ("recipes/linked.toml", "../docs/launcher.txt"),
+        ("ci/run.sh", "../docs/launcher.txt"),
+        ("crates/hgl-ai/src/main.rs", "../tests/launcher.txt"),
+        ("ci/sub", "../docs"),
+        ("docs/prototypes", "../scratch-prototypes"),
+        ("ci/chain", "../docs/prototypes/demo.py"),
+        ("ci/broken", "../scratch-prototypes/absent.py"),
+    ] {
+        symlink(target, repo.root().join(link)).unwrap();
+    }
+    repo.stage();
+    let (_, stderr) = assert_output(recipe_step(&repo, COMMAND, None), 1, &[]);
+    for diagnostic in [
+        "recipes/linked.toml:2: farm inputs may not reference scratch-prototypes/",
+        "ci/run.sh:2: farm inputs may not reference scratch-prototypes/",
+        "crates/hgl-ai/src/main.rs:2: farm inputs may not reference scratch-prototypes/",
+        "ci/sub: directory symlink in farm inputs is forbidden",
+        "ci/chain: symlink to scratch-prototypes/ is forbidden",
+        "ci/broken: symlink to scratch-prototypes/ is forbidden",
+    ] {
+        assert!(stderr.contains(diagnostic), "{stderr}");
+    }
 }

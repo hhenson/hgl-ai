@@ -75,6 +75,8 @@ fn uses_scratch(text: &str) -> Option<usize> {
 }
 
 pub(crate) fn check(root: &Path, commit: &str, files: &BTreeSet<String>) -> Result<Vec<String>> {
+    let scratch = root.canonicalize()?.join(SCRATCH);
+    let scratch = scratch.canonicalize().unwrap_or(scratch);
     let text = optional(root, BASELINE)?;
     let current = baseline_paths(&text)?;
     let previous = at(root, commit, BASELINE)?;
@@ -122,16 +124,41 @@ pub(crate) fn check(root: &Path, commit: &str, files: &BTreeSet<String>) -> Resu
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error).with_context(|| format!("read {path}")),
         };
-        if meta.is_symlink() {
-            let target = fs::read_link(&file)?;
+        let farm = farm_input(path);
+        let (file, meta) = if meta.is_symlink() {
+            let target = fs::read_link(&file).with_context(|| format!("read link {path}"))?;
             let joined = normalize_join(parent(path), &target.to_string_lossy());
             if in_scratch(&joined)
                 || joined == SCRATCH
                 || uses_scratch(&target.to_string_lossy()).is_some()
             {
                 errors.push(format!("{path}: symlink to {SCRATCH}/ is forbidden"));
+                continue;
             }
-        } else if meta.is_file() && farm_input(path) {
+            let resolved = match file.canonicalize() {
+                Ok(resolved) => resolved,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error).with_context(|| format!("resolve link {path}")),
+            };
+            if resolved.starts_with(&scratch) {
+                errors.push(format!("{path}: symlink to {SCRATCH}/ is forbidden"));
+                continue;
+            }
+            if !farm {
+                continue;
+            }
+            let meta = fs::metadata(&resolved).with_context(|| format!("read {path}"))?;
+            if meta.is_dir() {
+                errors.push(format!(
+                    "{path}: directory symlink in farm inputs is forbidden"
+                ));
+                continue;
+            }
+            (resolved, meta)
+        } else {
+            (file, meta)
+        };
+        if farm && meta.is_file() {
             let bytes = fs::read(file).with_context(|| format!("read {path}"))?;
             if !bytes.contains(&0) {
                 let text = String::from_utf8_lossy(&bytes);
