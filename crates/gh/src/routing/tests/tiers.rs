@@ -98,19 +98,102 @@ async fn staged_pool_replays_reviewer_choices() {
 
     let mut legacy = settings();
     let pool = legacy.review_pools.get_mut("alpha").unwrap();
-    pool.tier1 = None;
-    pool.seats = seats(&["r1"]);
-    pool.tier2 = Some(Vec::new());
+    pool.tier1 = Some(seats(&["r2", "r1"]));
+    pool.tier2 = Some(seats(&["offline", "r2"]));
+    pool.tier3 = Some(seats(&["r1"]));
     let mut controller = Config::new("test");
     controller.github.review_pools = legacy.review_pools.clone();
     controller.github.gate = legacy.gates.clone();
+    controller.github.review_pools.insert(
+        "other".into(),
+        ReviewPool {
+            seats: seats(&["r1"]),
+            ..Default::default()
+        },
+    );
     let mut lander = controller.clone();
-    lander.github.review_pools.get_mut("alpha").unwrap().manual = true;
+    let lander_pool = lander.github.review_pools.get_mut("alpha").unwrap();
+    lander_pool.seats = seats(&["r2"]);
+    lander_pool.tier1 = None;
+    lander_pool.tier2 = Some(Vec::new());
+    lander_pool.tier3 = Some(seats(&["r2"]));
+    lander.github.review_pools.get_mut("other").unwrap().manual = true;
     let migration = PoolMigration::new(&controller, &lander);
+    let migration: PoolMigration =
+        serde_json::from_slice(&serde_json::to_vec(&migration).unwrap()).unwrap();
+    migration.check().unwrap();
+    assert!(migration.controller.automatic_review.contains("other"));
+    assert!(!migration.lander.automatic_review.contains("other"));
 
-    for (source, policy) in [
-        (&controller, &migration.controller),
-        (&lander, &migration.lander),
+    let mut untiered = controller.clone();
+    untiered.github.review_pools.insert(
+        "alpha".into(),
+        ReviewPool {
+            seats: seats(&["r2", "r1"]),
+            ..Default::default()
+        },
+    );
+    let mut manual = untiered.clone();
+    manual.github.review_pools.get_mut("alpha").unwrap().manual = true;
+    let fallback = PoolMigration::new(&untiered, &manual);
+
+    for (source, policy, cases) in [
+        (
+            &controller,
+            &migration.controller,
+            &[
+                ("docs/readme.md", &[][..], Family::Claude, [0, 0], "r1"),
+                ("docs/readme.md", &[][..], Family::Claude, [1, 0], "r2"),
+                ("docs/readme.md", &[][..], Family::Gpt, [0, 0], "r2"),
+                (
+                    "docs/readme.md",
+                    &[][..],
+                    Family::Claude,
+                    [2, 2],
+                    "reviewer pool full",
+                ),
+                ("src/lib.rs", &[][..], Family::Claude, [0, 0], "r2"),
+                ("sensitive/gate.rs", &[][..], Family::Claude, [0, 0], "r1"),
+                (
+                    "docs/readme.md",
+                    &["tier-3"][..],
+                    Family::Gpt,
+                    [0, 0],
+                    "no eligible reviewer",
+                ),
+            ][..],
+        ),
+        (
+            &lander,
+            &migration.lander,
+            &[
+                ("docs/readme.md", &[][..], Family::Claude, [0, 0], "r2"),
+                (
+                    "src/lib.rs",
+                    &[][..],
+                    Family::Claude,
+                    [0, 0],
+                    "no eligible reviewer",
+                ),
+                ("sensitive/gate.rs", &[][..], Family::Claude, [0, 0], "r2"),
+            ][..],
+        ),
+        (
+            &untiered,
+            &fallback.controller,
+            &[("src/lib.rs", &["tier-3"][..], Family::Claude, [0, 0], "r1")][..],
+        ),
+        (
+            &manual,
+            &fallback.lander,
+            &[(
+                "src/lib.rs",
+                &[][..],
+                Family::Claude,
+                [0, 0],
+                "manual routing",
+            )][..],
+        ),
     ] {
         let mut original = legacy.clone();
         original.review_pools = source.github.review_pools.clone();
@@ -132,19 +215,8 @@ async fn staged_pool_replays_reviewer_choices() {
                 });
             }
         }
-        for (path, labels, family, expected) in [
-            ("docs/readme.md", &[][..], Family::Claude, Some("r1")),
-            ("docs/readme.md", &[][..], Family::Gpt, None),
-            ("src/lib.rs", &[][..], Family::Claude, None),
-            (
-                "docs/readme.md",
-                &["tier-3"][..],
-                Family::Claude,
-                Some("r2"),
-            ),
-            ("sensitive/gate.rs", &[][..], Family::Claude, Some("r2")),
-        ] {
-            let expected = expected.filter(|_| !source.github.review_pools["alpha"].manual);
+        for &(path, labels, family, loads, expected) in cases {
+            let mut actions = Vec::new();
             for mut settings in [original.clone(), staged.clone()] {
                 let gh = script(FakeGh::default(), &settings, FIRST, path, labels);
                 let mut infos = Vec::new();
@@ -155,13 +227,35 @@ async fn staged_pool_replays_reviewer_choices() {
                     &[(980, BRANCH)],
                 );
                 f.hosts[0].seats[0].family = family;
-                let action = f.plan(&gh, &ready(980, FIRST)).await.unwrap();
-                match action {
-                    Action::Review { to, .. } => assert_eq!(Some(to.as_str()), expected),
-                    Action::Forward { .. } => assert_eq!(expected, None, "{path} {labels:?}"),
-                    other => panic!("{other:?}"),
+                for (index, load) in loads.into_iter().enumerate() {
+                    let seat = f.hosts[0].seats[index].seat.clone();
+                    for slot in 0..load {
+                        f.history
+                            .pulls
+                            .entry(TaskKey {
+                                repo: "alpha".into(),
+                                issue: 10 + (2 * index + slot) as u64,
+                            })
+                            .or_default()
+                            .older_pending
+                            .insert(seat.clone());
+                    }
                 }
+                let action = f.plan(&gh, &ready(980, FIRST)).await.unwrap();
+                let result = match &action {
+                    Action::Review { to, .. } => to.as_str(),
+                    Action::Forward { to, ready } => {
+                        assert_eq!(*to, f.settings.controller);
+                        ready
+                            .as_ref()
+                            .map_or("manual routing", |handoff| handoff.reason.text())
+                    }
+                    other => panic!("{other:?}"),
+                };
+                assert_eq!(result, expected, "{path} {labels:?}, load {loads:?}");
+                actions.push(serde_json::to_value(action).unwrap());
             }
+            assert_eq!(actions[0], actions[1]);
         }
     }
 }

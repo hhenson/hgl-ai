@@ -367,6 +367,15 @@ preference order, including model-only preferences and their time zone. The land
 copy keeps its own rules. Existing routing reads `cap.*` and the deployed policy
 during C1c. The staged grid is stored at `migration.pools` until the C1d cutover.
 
+The deterministic fixtures compare the legacy and staged worker and reviewer
+choices using the existing pickers. They exercise both sources, worker ordering
+and model ties, busy and ineligible seats, review load and ties, all three
+review tiers, manual routing, and absent and explicitly empty tier lists. The
+preference fixture compares the rendered controller policy for every example
+preference and an ordered seat list with an overnight window. The recorded-week
+replay lacks decision-time inputs. The owner's ruling on the replacement check
+is pending in hgl-ai#1070. C1d pool removal also requires the owner's grid confirmation.
+
 When ROLE-11 requires a receipt, its reviewer is never of the author's family.
 A change a GPT model wrote needs a Neon or Carbon receipt in that case.
 The controller routes specification and Core reviews by hand, following the

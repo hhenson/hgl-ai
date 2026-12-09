@@ -182,4 +182,62 @@ seats = ["w3", "w2"]
         partial.controller.cells.pop();
         assert!(partial.check().is_err());
     }
+
+    #[test]
+    fn replays_the_preference_rows_in_the_controller_policy() {
+        use crate::fleet::{parse_hours, render};
+        use hgl_ai_proto::TaskClass;
+
+        let mut source = Config::new("test");
+        let example: toml::Table =
+            toml::from_str(include_str!("../../../examples/hgl-fleet.toml")).unwrap();
+        source.fleet = example["fleet"].clone().try_into().unwrap();
+        source.owner.timezone = toml::from_str::<crate::Owner>("timezone = 'Asia/Dubai'")
+            .unwrap()
+            .timezone;
+        let first = Preference {
+            class: source.fleet.prefer[0].class,
+            seats: ["w2", "w1"]
+                .into_iter()
+                .map(|name| Seat::new(name).unwrap())
+                .collect(),
+            hours: Some("22:00-06:00".into()),
+            ..Preference::default()
+        };
+        source.fleet.prefer.insert(0, first.clone());
+        let mut lander = source.clone();
+        lander.fleet.prefer.reverse();
+        let staged = PoolMigration::new(&source, &lander);
+
+        for (source, policy) in [(&source, staged.controller), (&lander, staged.lander)] {
+            let mut generated = source.clone();
+            generated.fleet.prefer = policy.prefer;
+            generated.owner.timezone = policy.timezone;
+            assert_eq!(generated.fleet.prefer, source.fleet.prefer);
+            assert_eq!(render(&generated), render(source));
+            let rendered = render(&generated);
+            let (_, preferences) = rendered
+                .split_once("Work preferences (first matching row):\n")
+                .unwrap();
+            assert_eq!(preferences.lines().count(), source.fleet.prefer.len());
+            let index = generated
+                .fleet
+                .prefer
+                .iter()
+                .position(|row| row == &first)
+                .unwrap();
+            assert!(
+                preferences
+                    .lines()
+                    .nth(index)
+                    .unwrap()
+                    .contains("22:00-06:00 Asia/Dubai: seats w2, w1")
+            );
+            assert_eq!(generated.fleet.prefer[index].class, Some(TaskClass::Simple));
+            assert_eq!(
+                parse_hours(generated.fleet.prefer[index].hours.as_deref().unwrap()),
+                Some((1320, 360))
+            );
+        }
+    }
 }
