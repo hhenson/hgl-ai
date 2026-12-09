@@ -269,6 +269,7 @@ async fn a_seat_another_hosts_bridge_serves_is_not_served() {
             effort: None,
             turn: None,
             held: None,
+            activity: None,
         }],
         memcap_gb: 64,
         work_root_free_gb: 500,

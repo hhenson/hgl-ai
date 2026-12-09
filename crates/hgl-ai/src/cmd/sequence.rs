@@ -130,6 +130,9 @@ fn print_status(ctx: &Ctx, status: Option<Status>) -> anyhow::Result<()> {
     if let Some(binding) = status.binding {
         println!("PR #{} at {}", binding.pr, binding.head);
     }
+    if let Some(hold) = &status.hold {
+        println!("Held: {}", single_line(hold, 300));
+    }
     println!(
         "Responder {} · generation {}",
         if status.responder { "on" } else { "off" },
@@ -320,7 +323,7 @@ fn print_outcome(ctx: &Ctx, outcome: &Outcome) -> anyhow::Result<()> {
 }
 
 /// The Forgejo port of a configured parent repository and its landing branch.
-fn port(
+pub(super) fn port(
     cfg: &hgl_ai_config::Config,
     settings: &Settings,
     task: &TaskKey,

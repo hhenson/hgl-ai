@@ -172,6 +172,15 @@ impl Sequence {
     }
 }
 
+/// The explicit priority a registered sequence records for its task (hgl-ai#1467). Only
+/// the controller, the console and the coordinator write sequences.
+pub fn recorded_priority(task: &TaskKey, value: &str) -> Result<Priority> {
+    let sequence: Sequence =
+        serde_json::from_str(value).map_err(|_| invalid("invalid task sequence record"))?;
+    sequence.check(task)?;
+    Ok(sequence.plan.priority)
+}
+
 /// One key per task, including repositories whose names would exceed the KV key limit.
 pub fn key(task: &TaskKey) -> String {
     format!("{SEQUENCE_PREFIX}{}", digest(task))
@@ -211,6 +220,10 @@ pub struct Status {
     pub intent: Option<Intent>,
     /// The blockers the responder last persisted and reported, if any.
     pub recorded: Option<Recorded>,
+    /// A dispatch hold covering the assigned seat, which also suppresses the idle
+    /// priority-seat exception (hgl-ai#1467).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hold: Option<String>,
 }
 
 /// The existing Forge and hub ports for one parent task.
@@ -683,6 +696,7 @@ impl<F: Forge> TaskSequence<'_, F> {
             None
         };
         let recorded = responder::recorded(self.bus, self.task).await?;
+        let hold = self.covering_hold(settings, &sequence.plan.seat).await;
         Ok(Some(Status {
             task: sequence.task,
             revision,
@@ -698,6 +712,7 @@ impl<F: Forge> TaskSequence<'_, F> {
             generation: sequence.generation,
             intent: sequence.intent,
             recorded,
+            hold,
         }))
     }
 }

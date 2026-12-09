@@ -7,6 +7,7 @@
 //! enforced by the directory's turn lock. Beside the seats: a heartbeat (`HGL_HOSTS`, and
 //! the seat leases' refresh) and a daily report of stale trees and disk use.
 
+mod activity;
 mod assign_drops;
 pub mod bus;
 mod cleanup;
@@ -294,6 +295,8 @@ pub struct SeatRt {
     turn: Mutex<Option<(u64, SeatTurn)>>,
     /// The dispatch hold on the seat as the seat loop last saw it, for the heartbeat.
     held: Mutex<Option<hgl_ai_proto::SeatHeld>>,
+    /// The seat's turn activity, for the heartbeat (hgl-ai#1467).
+    activity: Mutex<activity::Activity>,
 }
 
 /// Marks of turns started, for [`TurnMark`].
@@ -342,6 +345,9 @@ impl TurnMark {
 
 impl Drop for TurnMark {
     fn drop(&mut self) {
+        // Every turn that started ends here, whichever way it ended; recorded before the
+        // heartbeat can show the seat without its turn.
+        lock(&self.seat.activity).turn_ended(chrono::Utc::now());
         let mut t = lock(&self.seat.turn);
         if t.as_ref().is_some_and(|(id, _)| *id == self.id) {
             *t = None;
@@ -369,6 +375,7 @@ impl SeatRt {
             failed_over_at: Mutex::new(None),
             turn: Mutex::new(None),
             held: Mutex::new(None),
+            activity: Mutex::default(),
         }
     }
     /// The predecessor may still be writing these when its successor starts.
@@ -378,6 +385,8 @@ impl SeatRt {
         *lock(&self.ended) = EndedTasks::load(bridge.join("ended").join(&file));
         *lock(&self.assign_drops) = AssignDrops::load(bridge.join("assign-drops").join(&file));
         *lock(&self.cleanup) = Cleanup::load(bridge.join("cleanup").join(&file));
+        *lock(&self.activity) =
+            activity::Activity::load(bridge.join("activity").join(&file), chrono::Utc::now());
     }
     pub fn name(&self) -> &Seat {
         &self.cfg.name

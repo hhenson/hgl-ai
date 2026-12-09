@@ -244,7 +244,24 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             );
             let bus = Bus::connect(&cfg).await?;
             let now = chrono::Utc::now();
-            let snapshot = fleet_health::read(&bus, now).await?;
+            let mut snapshot = fleet_health::read(&bus, now).await?;
+            // The owner-priority join reads Forge (hgl-ai#1467).
+            match hgl_ai_gh::Settings::from_config(&cfg) {
+                Ok(settings) => {
+                    (snapshot.priority, snapshot.priority_gaps) = hgl_ai_gh::fleet_priority::read(
+                        &bus,
+                        &settings,
+                        &snapshot.bridges,
+                        now,
+                        |task| super::sequence::port(&cfg, &settings, task).map(|p| p.forge),
+                    )
+                    .await;
+                }
+                Err(_) => snapshot.priority_gaps.push(fleet_health::EvidenceGap {
+                    reference: "configuration".into(),
+                    detail: "the forge settings could not be loaded".into(),
+                }),
+            }
             let findings = fleet_health::evaluate(&cfg.fleet, cfg.turn_timeout(), &snapshot, now);
             report_health(&findings, ctx.json, std::io::stdout().lock())
         }

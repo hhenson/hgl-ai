@@ -1124,6 +1124,11 @@ inbox), `"review": true` in a review tree, and when it started. `held` is the
 dispatch hold on the seat (§8 `dispatch.hold`), absent when none: `{"id","reason","queued"}`,
 `id` absent when the hold could not be read, `queued` the notes the bridge keeps for the
 clear. `hgl-ai bridge status` and `hgl-ai hold list` print it.
+`activity` is the seat's turn evidence (hgl-ai#1467), absent from older bridges:
+`{"observed_since","last_turn_ended_at"}`. The host saw every turn of the seat end since
+`observed_since`; `last_turn_ended_at` is absent when none has. The bridge keeps it in
+`<data_dir>/bridge/activity/<seat>.json` across restarts. A gap of over two minutes in
+serving the seat starts `observed_since` again and forgets the last turn.
 
 `host` is a configured label, never a network name or address.
 During an upgrade, the two bridges publish independently and transfer seats

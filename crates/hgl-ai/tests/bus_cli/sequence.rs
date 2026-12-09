@@ -20,9 +20,9 @@ const MERGE: &str = "4444444444444444444444444444444444444444";
 const NEXT_MERGE: &str = "5555555555555555555555555555555555555555";
 
 #[derive(Default)]
-struct Fixture {
+pub(super) struct Fixture {
     pulls: Mutex<BTreeMap<u64, Value>>,
-    parent: Mutex<Value>,
+    pub(super) parent: Mutex<Value>,
     labels: Mutex<BTreeMap<u64, Value>>,
     race: Mutex<Option<Arc<Barrier>>>,
 }
@@ -38,7 +38,7 @@ impl Fixture {
     }
 }
 
-async fn serve(fixture: Arc<Fixture>) -> String {
+pub(super) async fn serve(fixture: Arc<Fixture>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move {
@@ -89,7 +89,7 @@ async fn serve(fixture: Arc<Fixture>) -> String {
     url
 }
 
-fn configure_forge(hub: &Hub, url: &str) {
+pub(super) fn configure_forge(hub: &Hub, url: &str) {
     let mut cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
     cfg.github.repos = vec!["alpha".into()];
     cfg.github.branch_prefix = "codex/".into();
@@ -468,6 +468,10 @@ async fn sequence_edits_and_observation_on_live_jetstream() {
         assert_eq!(blocked["next_due"], due["next_due"]);
         assert_eq!(blocked["dispatch"]["item"], "B");
         assert_eq!(
+            blocked["hold"],
+            "#1 every seat: maintenance (by controller at 20261207T175939Z)"
+        );
+        assert_eq!(
             dispatch_codes(&blocked),
             [
                 "drain",
@@ -486,7 +490,9 @@ async fn sequence_edits_and_observation_on_live_jetstream() {
         );
         let human = ok(&run(&hub, &seat_cred, &["sequence", "status", "alpha", "7"]).await);
         assert!(
-            human.contains("B is blocked") && human.contains("q-linked"),
+            human.contains("B is blocked")
+                && human.contains("q-linked")
+                && human.contains("Held: #1 every seat: maintenance"),
             "{human}"
         );
         bus.state_put("mode", "normal").await.unwrap();
@@ -494,7 +500,9 @@ async fn sequence_edits_and_observation_on_live_jetstream() {
         host.seats[0].turn = None;
         bus.host_put(&host).await.unwrap();
         fixture.labels.lock().unwrap().insert(99, json!([]));
-        assert_eq!(dispatch_codes(&report().await), ["owner_question"]);
+        let cleared = report().await;
+        assert!(cleared.get("hold").is_none(), "{cleared}");
+        assert_eq!(dispatch_codes(&cleared), ["owner_question"]);
         other["state"] = json!("open");
         bus.thread_put("q-other", &other, other_rev).await.unwrap();
         thread["state"] = json!("answered");
