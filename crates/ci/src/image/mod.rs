@@ -137,7 +137,10 @@ impl Runtime for Podman {
             .status()
             .context("start podman")?;
         if !status.success() {
-            bail!("podman {} failed: {status}", args.join(" "));
+            bail!(
+                "podman {} failed: {status}",
+                args.first().map_or("", String::as_str)
+            );
         }
         Ok(())
     }

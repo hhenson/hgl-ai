@@ -95,7 +95,9 @@ impl Builder<'_> {
             args.push(format!("{name}={value}"));
         }
         args.push(".".into());
-        podman.stream(&args, self.root)?;
+        podman
+            .stream(&args, self.root)
+            .with_context(|| format!("build the {role} image"))?;
         let id = fs::read_to_string(&iidfile).with_context(|| format!("read {role} image id"))?;
         let image = id.trim().trim_start_matches("sha256:").to_owned();
         println!("{tag} {}", digest(podman, role, &image)?);
