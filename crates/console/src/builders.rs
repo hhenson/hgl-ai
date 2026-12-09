@@ -424,6 +424,8 @@ async fn snapshot(bus: &Bus, app: &App) -> Result<BuildersResponse, hgl_ai_bus::
 
     for s in summaries.iter().flatten() {
         seen.insert(s.id.as_str());
+        // The owning host closes confirmed orphans in the run KV. Keep other
+        // active rows even when a builder heartbeat or an inbox delivery is absent.
         if s.status.is_final() {
             continue;
         }

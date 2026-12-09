@@ -9,6 +9,7 @@ pub mod fleet_health;
 pub mod live;
 pub mod lock;
 pub mod log;
+pub mod orphan;
 pub mod parse;
 pub mod preflight;
 pub mod recipe;

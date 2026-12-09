@@ -24,6 +24,7 @@ fn open(path: &Path) -> std::io::Result<std::fs::File> {
     std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
+        .read(true)
         .write(true)
         .open(path)
 }
@@ -71,6 +72,16 @@ impl FileLock {
         f.set_len(0)?;
         f.seek(std::io::SeekFrom::Start(0))?;
         f.write_all(bytes)
+    }
+
+    /// Read a bounded value from the same file descriptor that holds the lock.
+    pub(crate) fn read(&self, limit: u64) -> std::io::Result<String> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut file = &self.0;
+        file.seek(SeekFrom::Start(0))?;
+        let mut text = String::new();
+        file.take(limit).read_to_string(&mut text)?;
+        Ok(text)
     }
 
     /// Whether `path` still names the locked file: another process may have removed a
