@@ -278,7 +278,7 @@ pub fn resolve_rust(
     };
     let Some(rh) = &rustup_home else {
         return Err(ResolveError::Other(
-            "cargo is a rustup proxy, and no rustup home resolves for the builder account".into(),
+            "cargo is a rustup proxy with no usable rustup home. Set RUSTUP_HOME to the builder account's rustup directory".into(),
         ));
     };
     if limit.is_zero() {
