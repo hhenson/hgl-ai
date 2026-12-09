@@ -1,5 +1,5 @@
 # Structure ratchet baseline (docs/design.md §13, CRATE-5; hgl-ai#946), taken at e0fc79ab.
-# Checked by ci/check-structure.py; rows are kind, key, value and reason, tab-separated.
+# Checked by the structure recipe step; rows are kind, key, value and reason, tab-separated.
 # group: a crates/gh module (path without .rs) and its group. Every module needs one.
 # http-client, link-header: a file in non-test code; the value is 1.
 # provider-branch, gh-bound: a file and its count of ForgeProvider:: uses (outside

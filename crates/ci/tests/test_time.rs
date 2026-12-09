@@ -1,0 +1,152 @@
+#![cfg(feature = "integration-tests")]
+
+#[path = "support/git.rs"]
+mod git;
+mod support;
+
+use support::{Fixture, assert_output};
+
+const BASE: &str = "ci/test-time-baseline.tsv";
+const COMMAND: &str = "test-time";
+
+#[test]
+fn counts_unit_calls_and_holds_the_baseline_exactly() {
+    let repo = Fixture::new();
+    repo.init();
+    repo.write(
+        "crates/demo/src/lib.rs",
+        r#"
+fn production() { std::thread::sleep(nap); }
+#[cfg(test)]
+mod tests {
+    fn unit() {
+        std::thread::sleep(nap);
+        std::time::Instant::now();
+        Command::new("echo");
+        TestHub::try_start();
+        HubOptions::default().start();
+    }
+}
+"#,
+    );
+    repo.stage();
+    let (stdout, _) = assert_output(repo.check(COMMAND, &["--print"]), 0, &[]);
+    assert_eq!(
+        stdout,
+        concat!(
+            "sleep\tcrates/demo/src/lib.rs\t1\tTODO\n",
+            "clock\tcrates/demo/src/lib.rs\t1\tTODO\n",
+            "process\tcrates/demo/src/lib.rs\t1\tTODO\n",
+            "hub\tcrates/demo/src/lib.rs\t2\tTODO\n",
+        )
+    );
+    assert_output(
+        repo.check(COMMAND, &[]),
+        1,
+        &["lib.rs:6: sleep counted 1 with no baseline entry"],
+    );
+    repo.write(BASE, &stdout.replace("TODO", "fixture"));
+    assert_output(
+        repo.check(COMMAND, &[]),
+        0,
+        &["sleep 1, clock 1, process 1, hub 2"],
+    );
+    repo.write(
+        BASE,
+        &stdout.replace(
+            "hub\tcrates/demo/src/lib.rs\t2",
+            "hub\tcrates/demo/src/lib.rs\t1",
+        ),
+    );
+    assert_output(
+        repo.check(COMMAND, &[]),
+        1,
+        &["baseline hub 1, counted 2; a rise is rejected"],
+    );
+    repo.write(
+        BASE,
+        &stdout.replace(
+            "hub\tcrates/demo/src/lib.rs\t2",
+            "hub\tcrates/demo/src/lib.rs\t3",
+        ),
+    );
+    assert_output(
+        repo.check(COMMAND, &[]),
+        1,
+        &["baseline hub 3, counted 2; lower the entry"],
+    );
+    repo.write(BASE, &format!("{stdout}{stdout}"));
+    assert_output(repo.check(COMMAND, &[]), 2, &["duplicate sleep entry"]);
+    repo.write(BASE, "sleep\tcrates/demo/tests/gone.rs\t1\told fixture\n");
+    assert_output(
+        repo.check(COMMAND, &[]),
+        1,
+        &["gone.rs: baseline sleep entry 1 is stale"],
+    );
+}
+
+#[test]
+fn resolves_inline_paths_and_test_binary_roots_and_masks_integration() {
+    let repo = Fixture::new();
+    repo.init();
+    repo.write(
+        "crates/demo/src/lib.rs",
+        r#"
+#[cfg(test)]
+#[path = "side/../suite"]
+mod tests {
+    mod unit;
+    #[cfg(all(feature = "integration-tests", unix))]
+    mod live;
+}
+"#,
+    );
+    let unit = "crates/demo/src/suite/unit.rs";
+    repo.write(
+        unit,
+        r#"
+use tokio::time::Instant;
+#[tokio::test(start_paused = true)]
+async fn paused() { timeout(window, task).await; Instant::now(); }
+#[cfg(any(feature = "integration-tests", all(unix, feature = "integration-tests")))]
+fn live() { Command::new("unused"); }
+fn unit() { tokio::time::Instant::now(); std::time::Instant::now(); }
+"#,
+    );
+    repo.write(
+        "crates/demo/src/suite/live.rs",
+        "fn live() { TestHub::start(); }",
+    );
+    repo.write("crates/demo/tests/root.rs", "mod sidecar;\n");
+    repo.write(
+        "crates/demo/tests/sidecar.rs",
+        "fn sidecar() { Command::new(\"helper\"); }",
+    );
+    repo.write(
+        "crates/demo/tests/live.rs",
+        "#![cfg(feature = \"integration-tests\")]\nfn live() { TestHub::start(); }",
+    );
+    repo.stage();
+    let (stdout, _) = assert_output(repo.check(COMMAND, &["--print"]), 0, &[]);
+    assert_eq!(
+        stdout,
+        format!("clock\t{unit}\t1\tTODO\nprocess\tcrates/demo/tests/sidecar.rs\t1\tTODO\n")
+    );
+}
+
+#[test]
+fn named_watchdogs_are_ignored() {
+    let repo = Fixture::new();
+    repo.init();
+    repo.write("crates/roles/src/lib.rs", "#[cfg(test)]\nmod tests;\n");
+    repo.write(
+        "crates/roles/src/tests.rs",
+        "fn join_paused() { std::thread::sleep(nap); }\nfn real() { std::thread::sleep(nap); }\n",
+    );
+    repo.stage();
+    assert_output(
+        repo.check(COMMAND, &[]),
+        1,
+        &["tests.rs:2: sleep counted 1"],
+    );
+}

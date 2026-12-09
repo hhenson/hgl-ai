@@ -1,0 +1,83 @@
+use std::{path::PathBuf, process::ExitCode};
+
+use clap::{Args, Parser, Subcommand};
+
+#[macro_use]
+mod common;
+mod deployment;
+mod rust_source;
+mod scripts;
+mod structure;
+mod test_time;
+mod timer_loops;
+mod workspace;
+
+#[derive(Parser)]
+#[command(about = "Repository CI checkers and workspace test runner")]
+struct Cli {
+    #[command(subcommand)]
+    command: Check,
+}
+
+#[derive(Subcommand)]
+enum Check {
+    DeploymentLiterals {
+        #[arg(long)]
+        root: Option<PathBuf>,
+        #[arg(long)]
+        inventory: bool,
+    },
+    Structure {
+        #[command(flatten)]
+        scan: ScanArgs,
+        #[arg(long, env = "HGL_AI_STRUCTURE_BASE")]
+        base: Option<String>,
+    },
+    TestTime(ScanArgs),
+    TimerLoops(ScanArgs),
+    TestWorkspace(workspace::Options),
+}
+
+#[derive(Args)]
+struct ScanArgs {
+    #[arg(long)]
+    root: Option<PathBuf>,
+    #[arg(long)]
+    print: bool,
+}
+
+fn root(path: Option<PathBuf>) -> PathBuf {
+    path.unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."))
+}
+
+fn main() -> ExitCode {
+    let (name, failure, result) = match Cli::parse().command {
+        Check::DeploymentLiterals {
+            root: path,
+            inventory,
+        } => ("", 2, deployment::run(&root(path), inventory)),
+        Check::Structure { scan, base } => (
+            "structure: ",
+            2,
+            structure::run(&root(scan.root), base.as_deref(), scan.print),
+        ),
+        Check::TestTime(scan) => (
+            "test-time: ",
+            2,
+            test_time::run(&root(scan.root), scan.print),
+        ),
+        Check::TimerLoops(scan) => (
+            "timer-loops: ",
+            2,
+            timer_loops::run(&root(scan.root), scan.print),
+        ),
+        Check::TestWorkspace(options) => ("", 1, workspace::run(&options)),
+    };
+    match result {
+        Ok(code) => ExitCode::from(code),
+        Err(error) => {
+            eprintln!("{name}{error:#}");
+            ExitCode::from(failure)
+        }
+    }
+}
