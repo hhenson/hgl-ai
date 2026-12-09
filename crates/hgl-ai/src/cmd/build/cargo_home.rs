@@ -8,10 +8,14 @@ mod config;
 
 /// Seed a task's Cargo home once. Cargo handles locking its own cache after publication.
 pub(super) fn prepare(task: &Path, src: &Path) -> io::Result<PathBuf> {
-    let source = std::env::var_os("CARGO_HOME")
-        .filter(|v| !v.is_empty())
-        .map(|home| src.join(home))
-        .or_else(|| hgl_ai_config::expand("~/.cargo").ok());
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let paths = hgl_ai_config::AccountPaths::current();
+    let source = match home {
+        Some(home) => Some(src.join(paths.cargo_home(&home))),
+        None => std::env::var_os("CARGO_HOME")
+            .filter(|v| !v.is_empty())
+            .map(|v| src.join(v)),
+    };
     seed(task, source.as_deref())
 }
 

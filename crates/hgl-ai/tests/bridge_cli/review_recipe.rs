@@ -1,0 +1,367 @@
+use super::*;
+use hgl_ai_bridge::note_send::{Draft, Endpoint, Handler, ImportedRecipe, ReviewRecipe, Sent};
+use hgl_ai_bus::{Bus, parse_credential};
+use hgl_ai_config::forge::{Forge, ForgeProfile, ForgeProvider};
+use hgl_ai_gh::Settings;
+use hgl_ai_install::{nats, users};
+use hgl_ai_tree::TaskFile;
+use serde_json::json;
+use std::os::unix::fs::PermissionsExt as _;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+const REVIEW: &str = "repo='demo'\n[[step]]\nname='review-step'\nrun='echo verified-review-step'\n";
+
+async fn forge(head: &str, other: &str) -> (String, Arc<AtomicU8>) {
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", socket.local_addr().unwrap());
+    let pulls = json!([
+        {"number": 41, "head": {"ref": "codex/q1-recipe", "sha": head, "repo": {"full_name": "fixture/demo"}}, "body": "Part of #1"},
+        {"number": 42, "head": {"ref": "codex/q2-other", "sha": other, "repo": {"full_name": "fixture/demo"}}, "body": "Part of #2"}
+    ]);
+    let mut moved_pulls = pulls.clone();
+    moved_pulls[0]["head"]["sha"] = json!(other);
+    // 0: stable, 1: move during the next recipe read, 2: moved.
+    let head_state = Arc::new(AtomicU8::new(0));
+    let state = head_state.clone();
+    let recipe = json!({
+        "type": "file", "encoding": "base64", "sha": "a".repeat(40),
+        "content": "cmVwbz0nZGVtbycKW1tzdGVwXV0KbmFtZT0ncmV2aWV3LXN0ZXAnCnJ1bj0nZWNobyB2ZXJpZmllZC1yZXZpZXctc3RlcCcK"
+    });
+    let recipe_path = format!("/api/v1/repos/fixture/demo/contents/recipes/demo.toml?ref={head}");
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = socket.accept().await {
+            let mut request = Vec::new();
+            let mut buffer = [0; 4096];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut buffer).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => request.extend_from_slice(&buffer[..n]),
+                }
+            }
+            let request = String::from_utf8_lossy(&request);
+            let body = match request.split_whitespace().nth(1).unwrap_or_default() {
+                path if path.starts_with("/api/v1/repos/fixture/demo/pulls?state=open") => Some(
+                    if state.load(Ordering::Relaxed) == 2 {
+                        &moved_pulls
+                    } else {
+                        &pulls
+                    }
+                    .to_string(),
+                ),
+                path if path.ends_with("/issues/1") => {
+                    Some(json!({"number": 1, "state": "open", "title": "Recipe"}).to_string())
+                }
+                path if path.ends_with("/issues/2") => {
+                    Some(json!({"number": 2, "state": "open", "title": "Other"}).to_string())
+                }
+                path if path == recipe_path => {
+                    let _ = state.compare_exchange(1, 2, Ordering::Relaxed, Ordering::Relaxed);
+                    Some(recipe.to_string())
+                }
+                _ => None,
+            };
+            let status = if body.is_some() {
+                "200 OK"
+            } else {
+                "404 Not Found"
+            };
+            let body = body.unwrap_or_else(|| "{}".into());
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nX-Total-Count: 2\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+        }
+    });
+    (address, head_state)
+}
+
+#[test]
+fn seat_imports_only_its_current_forge_recipe_and_runs_the_review_step() {
+    let d = Scratch::new("review-recipe");
+    let mut registry = users::Registry::default();
+    let cred = |registry: &mut users::Registry, name, role| {
+        let text = registry.issue(name, role, false).unwrap();
+        let path = d.0.join(format!("{name}.cred"));
+        std::fs::write(&path, &text).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        (parse_credential(&text).unwrap(), path)
+    };
+    let (admin, _) = cred(&mut registry, "admin", users::Role::Admin);
+    let (assigner, _) = cred(&mut registry, "assigner", users::Role::Controller);
+    let (seat_credential, seat_cred) = cred(&mut registry, "seat", users::Role::Seat);
+    let (writer, _) = cred(&mut registry, "review-writer", users::Role::ReviewRecipe);
+    let store = d.0.join("jetstream");
+    std::fs::create_dir(&store).unwrap();
+    let hub = hgl_ai_test_hub::HubOptions::conf(nats::render_conf(
+        "127.0.0.1",
+        0,
+        &store,
+        &nats::Auth::Accounts(&registry),
+    ))
+    .dir(&d.0)
+    .require(true)
+    .try_start()
+    .unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (admin, assigner, active) = rt.block_on(async {
+        let admin = Bus::connect_with(hub.url(), admin).await.unwrap();
+        let assigner = Bus::connect_with(hub.url(), assigner).await.unwrap();
+        admin.provision().await.unwrap();
+        let active = admin
+            .build_put(
+                "recipe.demo",
+                b"repo='demo'\n[[step]]\nname='gate'\nrun='true'\n",
+            )
+            .await
+            .unwrap();
+        (admin, assigner, active)
+    });
+    let g = git(&d.0);
+    let (bare, seed) = remote(&g, &d.0, "demo");
+    g.run(&seed, ["switch", "-c", "codex/q1-recipe"]).unwrap();
+    std::fs::create_dir(seed.join("recipes")).unwrap();
+    let stale = hgl_ai_tree::testing::commit(&g, &seed, "recipes/demo.toml", REVIEW, "recipe");
+    let head = hgl_ai_tree::testing::commit(&g, &seed, "change", "1", "own head");
+    g.run(&seed, ["switch", "-c", "codex/q2-other", &stale])
+        .unwrap();
+    let other = hgl_ai_tree::testing::commit(&g, &seed, "change", "2", "other head");
+    g.run(
+        &seed,
+        ["push", "origin", "codex/q1-recipe", "codex/q2-other"],
+    )
+    .unwrap();
+
+    let (address, forge_head) = rt.block_on(forge(&head, &other));
+    let (mut cfg, path) = config(&d.0, hub.url(), &seat_cred);
+    cfg.github.repos = vec!["demo".into()];
+    cfg.github.owner = "fixture".into();
+    let token = d.0.join("forge.token");
+    std::fs::write(&token, "fixture-token\n").unwrap();
+    std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+    cfg.github
+        .profile_tokens
+        .insert("fixture".into(), token.display().to_string());
+    cfg.forge = Some(Forge {
+        default_profile: Some("fixture".into()),
+        profiles: [(
+            "fixture".into(),
+            ForgeProfile {
+                provider: ForgeProvider::Forgejo,
+                owner: "fixture".into(),
+                web_base: address.clone(),
+                api_base: format!("{address}/api/v1"),
+                clone_url: cfg.github.clone_url.clone(),
+            },
+        )]
+        .into(),
+        ..Forge::default()
+    });
+    cfg.save(&path).unwrap();
+    let notes = rt
+        .block_on(Bus::connect_with(hub.url(), seat_credential))
+        .unwrap();
+    let writer = rt.block_on(Bus::connect_with(hub.url(), writer)).unwrap();
+    let task_dir = d.0.join("task");
+    std::fs::create_dir(&task_dir).unwrap();
+    let checkout = task_dir.join("src");
+    g.run(
+        &seed,
+        ["clone", bare.to_str().unwrap(), checkout.to_str().unwrap()],
+    )
+    .unwrap();
+    g.run(&checkout, ["switch", "codex/q1-recipe"]).unwrap();
+
+    let mut note = Note::new(
+        Seat::new("claude").unwrap(),
+        Seat::new("w1").unwrap(),
+        Kind::Assign,
+        "Recipe",
+    );
+    note.repo = Some("demo".into());
+    note.issue = 1;
+    let assignment = rt.block_on(assigner.send(&note)).unwrap().seq;
+    let mut forged = note.clone();
+    forged.body = "Forged assignment".into();
+    let forged = rt.block_on(notes.send(&forged)).unwrap().seq;
+    let task: TaskFile = serde_json::from_value(json!({
+        "seat": "w1", "repo": "demo", "issue": 1, "branch": "codex/q1-recipe",
+        "base": "origin/main", "start": head, "created_at": "20261209T000000Z",
+        "seq": assignment,
+    }))
+    .unwrap();
+    let task = Arc::new(Mutex::new(task));
+    let handler = Turn {
+        notes,
+        writer,
+        settings: Settings::from_config(&cfg).unwrap(),
+        trusted: vec![assigner.nkey_public().unwrap()],
+        task: task.clone(),
+    };
+    let endpoint = rt.block_on(Endpoint::bind()).unwrap();
+    let (address, token) = (endpoint.address(), endpoint.token().to_string());
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let serving = rt.spawn(async move { endpoint.serve(stopped, &handler).await });
+    let command = |args: &[&str], token: &str| {
+        hgl(&path, args)
+            .current_dir(&checkout)
+            .env("HGL_AI_TASK_DIR", &task_dir)
+            .env("HGL_AI_TURN", "fixture")
+            .env("HGL_AI_SEAT", "other-seat")
+            .env("HGL_AI_NOTE_ENDPOINT", &address)
+            .env("HGL_AI_NOTE_TOKEN", token)
+            .output()
+            .unwrap()
+    };
+    let review = |file: &str| command(&["build", "recipe", "import", "--review", file], &token);
+    let refusal = |o: Output, why: &str| {
+        assert!(
+            !o.status.success() && err(&o).contains(why),
+            "{}\n{}",
+            out(&o),
+            err(&o)
+        );
+    };
+
+    refusal(
+        command(
+            &["build", "recipe", "import", "--review", "recipes/demo.toml"],
+            "wrong",
+        ),
+        "refused the turn token",
+    );
+    for rejected in [&other, &stale] {
+        g.run(&checkout, ["switch", "--detach", rejected]).unwrap();
+        refusal(
+            review("recipes/demo.toml"),
+            "current Forge pull request head",
+        );
+    }
+    g.run(&checkout, ["switch", "codex/q1-recipe"]).unwrap();
+    std::fs::write(
+        checkout.join("modified.toml"),
+        format!("{REVIEW}# modified\n"),
+    )
+    .unwrap();
+    refusal(review("modified.toml"), "must match the recipe");
+    refusal(
+        command(&["build", "recipe", "import", "recipes/demo.toml"], &token),
+        "may not publish",
+    );
+
+    note.recipient = Seat::new("w2").unwrap();
+    let foreign_assignment = rt.block_on(assigner.send(&note)).unwrap().seq;
+    for rejected in [foreign_assignment, forged] {
+        task.lock().unwrap().seq = Some(rejected);
+        refusal(
+            review("recipes/demo.toml"),
+            "not signed by a trusted assigner for this seat",
+        );
+    }
+    task.lock().unwrap().seq = Some(assignment);
+    forge_head.store(1, Ordering::Relaxed);
+    refusal(
+        review("recipes/demo.toml"),
+        "current Forge pull request head",
+    );
+    assert_eq!(forge_head.swap(0, Ordering::Relaxed), 2);
+    assert!(
+        rt.block_on(admin.build_get("review-recipe.demo"))
+            .unwrap()
+            .is_none()
+    );
+
+    let imported = review("recipes/demo.toml");
+    assert!(imported.status.success(), "{}", err(&imported));
+    let output = out(&imported);
+    let revision = output
+        .trim()
+        .strip_prefix("review-recipe.demo revision ")
+        .unwrap();
+    let result = command(
+        &[
+            "--json",
+            "build",
+            "run",
+            "demo",
+            "--recipe-rev",
+            revision,
+            "--steps",
+            "review-step",
+        ],
+        &token,
+    );
+    assert!(
+        result.status.success(),
+        "{}\n{}",
+        out(&result),
+        err(&result)
+    );
+    let summary: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(summary["status"], "pass", "{summary}");
+    assert_eq!(summary["head"], head, "{summary}");
+    assert_eq!(summary["steps"][0]["name"], "review-step", "{summary}");
+    rt.block_on(async {
+        let review = admin
+            .build_get("review-recipe.demo")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            review.value,
+            format!("# imported-by: w1\n{REVIEW}").as_bytes()
+        );
+        assert_eq!(summary["recipe_rev"], review.revision);
+        assert_eq!(
+            admin
+                .build_get("recipe.demo")
+                .await
+                .unwrap()
+                .unwrap()
+                .revision,
+            active
+        );
+    });
+    stop.send(true).unwrap();
+    rt.block_on(serving).unwrap();
+}
+
+struct Turn {
+    notes: Bus,
+    writer: Bus,
+    settings: Settings,
+    trusted: Vec<String>,
+    task: Arc<Mutex<TaskFile>>,
+}
+
+impl Handler for Turn {
+    fn send(
+        &self,
+        _: Draft,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<Sent, String>> + Send + '_>> {
+        unreachable!("this turn only imports recipes");
+    }
+
+    fn import_review(
+        &self,
+        draft: ReviewRecipe,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<ImportedRecipe, String>> + Send + '_>> {
+        let task = self.task.lock().unwrap().clone();
+        Box::pin(async move {
+            hgl_ai_gh::review_recipe::import(
+                &self.notes,
+                &self.writer,
+                &self.settings,
+                &self.trusted,
+                &task,
+                draft,
+            )
+            .await
+        })
+    }
+}

@@ -71,6 +71,7 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                             "inbox.release.>" => ("inbox.release.seed", "seed.a"),
                             "schedule.>" => ("schedule.seed", "seed.a"),
                             hgl_ai_proto::SEQUENCE_STATE_KEYS => ("sequence.seed", "seed.a"),
+                            hgl_ai_proto::usage_dispatch::KEY => (keys.as_str(), "seed.a"),
                             "st.>" => ("st.seed", "seed.a"),
                             "hb" => ("hb", "seed.a"),
                             "timer.generator" => ("timer.generator", "seed.a"),
@@ -82,13 +83,13 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                             "seed"
                         };
                         let got = get(key).await;
-                        // An exact-key row another role in this loop writes (`rules` by
-                        // precheck-rules, `controller.runbook` by the lander,
-                        // `timer.generator` by the scheduler) already holds that writer's
-                        // `ok` for roles after it and `seed` before it.
+                        // Exact-key rows already hold a preceding role's `ok` or the seed.
                         if matches!(
                             keys.as_str(),
-                            "rules" | "controller.runbook" | "timer.generator"
+                            "rules"
+                                | "controller.runbook"
+                                | "timer.generator"
+                                | hgl_ai_proto::usage_dispatch::KEY
                         ) {
                             assert!(
                                 matches!(got.as_deref(), Some("seed") | Some("ok")),
@@ -361,6 +362,11 @@ async fn check_write_rows(roles: &[(Role, &str)]) {
     let Some(hub) = Hub::accounts() else { return };
     let admin = seeded(&hub).await;
     let tick_subject = hgl_ai_proto::EventKind::Tick.subject();
+    let usage_dispatch_subject = format!(
+        "$KV.{}.{}",
+        hgl_ai_proto::KV_STATE,
+        hgl_ai_proto::usage_dispatch::KEY
+    );
     // Every kind's subject is probed, including the forge's own kinds, which have no
     // publisher yet, so a role without the row is refused for each kind.
     let patterns: Vec<String> = access_table()
@@ -375,6 +381,7 @@ async fn check_write_rows(roles: &[(Role, &str)]) {
     for &(role, who) in roles {
         // The backup durable needs seeded ticks to exercise the pull reply route.
         let tick_before = last_stored_sequence(&admin, &tick_subject).await;
+        let usage_dispatch_before = last_stored_sequence(&admin, &usage_dispatch_subject).await;
         let decisions_before = admin
             .get_key_value(hgl_ai_proto::KV_STATE)
             .await
@@ -584,6 +591,9 @@ async fn check_write_rows(roles: &[(Role, &str)]) {
             } else if s == &tick_subject {
                 let after = last_stored_sequence(&admin, s).await;
                 assert_eq!(after, tick_before, "{who} ({role}) wrote {s}");
+            } else if s == &usage_dispatch_subject {
+                let after = last_stored_sequence(&admin, s).await;
+                assert_eq!(after, usage_dispatch_before, "{who} ({role}) wrote {s}");
             } else {
                 assert!(!stored(&admin, s).await, "{who} ({role}) wrote {s}");
             }

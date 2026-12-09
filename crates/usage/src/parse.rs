@@ -328,7 +328,7 @@ fn is_address(id: &str) -> bool {
 
 // ---- codex --------------------------------------------------------------------------
 
-/// The one field of `~/.codex/auth.json` read: `tokens.account_id`. Every other field,
+/// The one field of the Codex login file read: `tokens.account_id`. Every other field,
 /// the tokens among them, is skipped by the parser and never kept.
 #[derive(Deserialize)]
 struct CodexAuth {

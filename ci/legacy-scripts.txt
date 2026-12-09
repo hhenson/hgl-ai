@@ -1,0 +1,15 @@
+# Exact pre-existing scripts and Ruby test data. Delete each row with its file.
+# Forge migration (#1448), release tooling and test data (#1449).
+ci/forge-api-spike.py
+ci/forge-dump-check.py
+ci/forge-snapshot-to-dump.py
+ci/forge-sqlite-bench.py
+ci/next-release-version.py
+ci/test_forge_dump_check.py
+ci/test_forge_snapshot_to_dump.py
+crates/build/tests/two_uid_namespace.py
+crates/build/tests/two_uid_namespace_test.py
+crates/gh/tests/fixtures/bottle.rb
+crates/gh/tests/fixtures/formula-no-bottle.rb
+crates/gh/tests/fixtures/formula-with-bottle.rb
+crates/gh/tests/golden/hgl-ai.rb

@@ -92,6 +92,175 @@ async fn selects_the_computed_tier_and_honors_higher_labels() {
 }
 
 #[tokio::test]
+async fn staged_pool_replays_reviewer_choices() {
+    use hgl_ai_config::{Config, pool_migration::PoolMigration};
+    use hgl_ai_proto::Role;
+
+    let mut legacy = settings();
+    let pool = legacy.review_pools.get_mut("alpha").unwrap();
+    pool.tier1 = Some(seats(&["r2", "r1"]));
+    pool.tier2 = Some(seats(&["offline", "r2"]));
+    pool.tier3 = Some(seats(&["r1"]));
+    let mut controller = Config::new("test");
+    controller.github.review_pools = legacy.review_pools.clone();
+    controller.github.gate = legacy.gates.clone();
+    controller.github.review_pools.insert(
+        "other".into(),
+        ReviewPool {
+            seats: seats(&["r1"]),
+            ..Default::default()
+        },
+    );
+    let mut lander = controller.clone();
+    let lander_pool = lander.github.review_pools.get_mut("alpha").unwrap();
+    lander_pool.seats = seats(&["r2"]);
+    lander_pool.tier1 = None;
+    lander_pool.tier2 = Some(Vec::new());
+    lander_pool.tier3 = Some(seats(&["r2"]));
+    lander.github.review_pools.get_mut("other").unwrap().manual = true;
+    let migration = PoolMigration::new(&controller, &lander);
+    let migration: PoolMigration =
+        serde_json::from_slice(&serde_json::to_vec(&migration).unwrap()).unwrap();
+    migration.check().unwrap();
+    assert!(migration.controller.automatic_review.contains("other"));
+    assert!(!migration.lander.automatic_review.contains("other"));
+
+    let mut untiered = controller.clone();
+    untiered.github.review_pools.insert(
+        "alpha".into(),
+        ReviewPool {
+            seats: seats(&["r2", "r1"]),
+            ..Default::default()
+        },
+    );
+    let mut manual = untiered.clone();
+    manual.github.review_pools.get_mut("alpha").unwrap().manual = true;
+    let fallback = PoolMigration::new(&untiered, &manual);
+
+    for (source, policy, cases) in [
+        (
+            &controller,
+            &migration.controller,
+            &[
+                ("docs/readme.md", &[][..], Family::Claude, [0, 0], "r1"),
+                ("docs/readme.md", &[][..], Family::Claude, [1, 0], "r2"),
+                ("docs/readme.md", &[][..], Family::Gpt, [0, 0], "r2"),
+                (
+                    "docs/readme.md",
+                    &[][..],
+                    Family::Claude,
+                    [2, 2],
+                    "reviewer pool full",
+                ),
+                ("src/lib.rs", &[][..], Family::Claude, [0, 0], "r2"),
+                ("sensitive/gate.rs", &[][..], Family::Claude, [0, 0], "r1"),
+                (
+                    "docs/readme.md",
+                    &["tier-3"][..],
+                    Family::Gpt,
+                    [0, 0],
+                    "no eligible reviewer",
+                ),
+            ][..],
+        ),
+        (
+            &lander,
+            &migration.lander,
+            &[
+                ("docs/readme.md", &[][..], Family::Claude, [0, 0], "r2"),
+                (
+                    "src/lib.rs",
+                    &[][..],
+                    Family::Claude,
+                    [0, 0],
+                    "no eligible reviewer",
+                ),
+                ("sensitive/gate.rs", &[][..], Family::Claude, [0, 0], "r2"),
+            ][..],
+        ),
+        (
+            &untiered,
+            &fallback.controller,
+            &[("src/lib.rs", &["tier-3"][..], Family::Claude, [0, 0], "r1")][..],
+        ),
+        (
+            &manual,
+            &fallback.lander,
+            &[(
+                "src/lib.rs",
+                &[][..],
+                Family::Claude,
+                [0, 0],
+                "manual routing",
+            )][..],
+        ),
+    ] {
+        let mut original = legacy.clone();
+        original.review_pools = source.github.review_pools.clone();
+        let mut staged = legacy.clone();
+        staged.gates = policy.gate.clone();
+        staged.spec_repos = policy.spec_repos.clone();
+        staged.review_pools = policy.review_pools.clone();
+        for pool in staged.review_pools.values_mut() {
+            for list in std::iter::once(&mut pool.seats).chain(
+                [&mut pool.tier1, &mut pool.tier2, &mut pool.tier3]
+                    .into_iter()
+                    .flatten(),
+            ) {
+                list.retain(|seat| {
+                    policy
+                        .cells
+                        .iter()
+                        .any(|cell| cell.role == Role::Reviewer && &cell.seat == seat)
+                });
+            }
+        }
+        for &(path, labels, family, loads, expected) in cases {
+            let mut actions = Vec::new();
+            for mut settings in [original.clone(), staged.clone()] {
+                let gh = script(FakeGh::default(), &settings, FIRST, path, labels);
+                let mut infos = Vec::new();
+                let mut f = facts(
+                    &mut settings,
+                    &mut infos,
+                    &[(7, FIRST, BRANCH)],
+                    &[(980, BRANCH)],
+                );
+                f.hosts[0].seats[0].family = family;
+                for (index, load) in loads.into_iter().enumerate() {
+                    let seat = f.hosts[0].seats[index].seat.clone();
+                    for slot in 0..load {
+                        f.history
+                            .pulls
+                            .entry(TaskKey {
+                                repo: "alpha".into(),
+                                issue: 10 + (2 * index + slot) as u64,
+                            })
+                            .or_default()
+                            .older_pending
+                            .insert(seat.clone());
+                    }
+                }
+                let action = f.plan(&gh, &ready(980, FIRST)).await.unwrap();
+                let result = match &action {
+                    Action::Review { to, .. } => to.as_str(),
+                    Action::Forward { to, ready } => {
+                        assert_eq!(*to, f.settings.controller);
+                        ready
+                            .as_ref()
+                            .map_or("manual routing", |handoff| handoff.reason.text())
+                    }
+                    other => panic!("{other:?}"),
+                };
+                assert_eq!(result, expected, "{path} {labels:?}, load {loads:?}");
+                actions.push(serde_json::to_value(action).unwrap());
+            }
+            assert_eq!(actions[0], actions[1]);
+        }
+    }
+}
+
+#[tokio::test]
 async fn sensitive_task_risk_raises_the_review_tier() {
     use hgl_ai_proto::{CAP_VERSION, Capability, Complexity, Risk};
 

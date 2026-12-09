@@ -124,15 +124,34 @@ impl Spec {
             Service::Scheduler => vec!["scheduler", "run"],
             _ => vec!["bridge", "run"],
         };
+        let mut vars = vec![
+            ("PATH".into(), env.service_path(&exe)),
+            (
+                "HGL_AI_CONFIG".into(),
+                env.config_path.display().to_string(),
+            ),
+        ];
+        if matches!(service, Service::Bridge | Service::Builder) {
+            vars.extend(
+                env.account_paths
+                    .overrides()
+                    .filter(|(key, _)| {
+                        service == Service::Bridge
+                            || matches!(
+                                *key,
+                                "XDG_CONFIG_HOME"
+                                    | "XDG_DATA_HOME"
+                                    | "XDG_CACHE_HOME"
+                                    | "CARGO_HOME"
+                                    | "RUSTUP_HOME"
+                            )
+                    })
+                    .map(|(k, p)| (k.into(), p.display().to_string())),
+            );
+        }
         Spec {
             service,
-            env: vec![
-                ("PATH".into(), env.service_path(&exe)),
-                (
-                    "HGL_AI_CONFIG".into(),
-                    env.config_path.display().to_string(),
-                ),
-            ],
+            env: vars,
             program: exe,
             args: args.into_iter().map(String::from).collect(),
             log: Some(log_path(data_dir, service)),
@@ -664,7 +683,7 @@ pub fn log_path(data_dir: &Path, s: Service) -> PathBuf {
 pub fn unit_path(sys: &dyn System, s: Service) -> PathBuf {
     let env = sys.env();
     match env.os {
-        Os::Linux => env.xdg_config_home.join("systemd/user").join(s.unit()),
+        Os::Linux => env.xdg_config_home().join("systemd/user").join(s.unit()),
         Os::MacOs => env
             .home
             .join("Library/LaunchAgents")

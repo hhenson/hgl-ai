@@ -450,6 +450,84 @@ async fn the_page_watches_as_the_viewer() {
     let Some(hub) = Hub::start() else { return };
     let admin = hub.bus("hub-admin").await;
     admin.provision().await.unwrap();
+    let mut controller = hgl_ai_config::Config::new("test");
+    controller.github.implementor_pool.seats = vec![seat("w1")];
+    controller.fleet.prefer.push(hgl_ai_config::Preference {
+        seats: vec![seat("w1")],
+        ..Default::default()
+    });
+    let mut lander = controller.clone();
+    lander.github.implementor_pool.seats = vec![seat("w2")];
+    let migration = hgl_ai_config::pool_migration::PoolMigration::new(&controller, &lander);
+    let writer_bus = hub.bus("hub-controller").await;
+    let active = hgl_ai_proto::Capability {
+        v: hgl_ai_proto::CAP_VERSION,
+        seat: seat("w1"),
+        role: hgl_ai_proto::Role::Implementor,
+        complexity: Some(hgl_ai_proto::Complexity::Standard),
+        risk: Some(hgl_ai_proto::Risk::Low),
+        family: Some(hgl_ai_proto::Family::Gpt),
+    };
+    writer_bus
+        .caps_set(&active, "active fixture", Some(0))
+        .await
+        .unwrap();
+    let coordinator = hub.bus("hub-coord").await;
+    let active_before = coordinator.caps_list().await.unwrap();
+    assert_eq!(active_before.len(), 1);
+    assert_eq!(active_before[0].cell, active);
+    assert!(matches!(
+        writer_bus
+            .caps_stage_pools(&migration, "C1c fixture", 0)
+            .await
+            .unwrap(),
+        hgl_ai_bus::CapsWrite::Changed(_)
+    ));
+    assert_eq!(coordinator.caps_list().await.unwrap(), active_before);
+    let (stored, revision) = writer_bus.caps_pool_migration().await.unwrap().unwrap();
+    assert_eq!(stored, migration);
+    assert_eq!(
+        writer_bus
+            .caps_stage_pools(&migration, "retry", 0)
+            .await
+            .unwrap(),
+        hgl_ai_bus::CapsWrite::Unchanged(revision)
+    );
+    let mut other = migration.clone();
+    other.lander.prefer.clear();
+    assert_eq!(
+        writer_bus
+            .caps_stage_pools(&other, "conflict", 0)
+            .await
+            .unwrap(),
+        hgl_ai_bus::CapsWrite::Stale {
+            expected: 0,
+            current: revision
+        }
+    );
+    assert!(
+        hub.bus("viewer")
+            .await
+            .caps_stage_pools(&other, "refused", revision)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        writer_bus.caps_pool_migration().await.unwrap(),
+        Some((migration, revision))
+    );
+    assert_eq!(
+        writer_bus
+            .state_get("decisions.log")
+            .await
+            .unwrap()
+            .unwrap()
+            .value
+            .lines()
+            .filter(|line| line.contains("capability stage pools"))
+            .count(),
+        1
+    );
     let seat_bus = hub.bus("build-1").await;
     seat_bus.state_put("mode", "drain").await.unwrap();
     seat_bus

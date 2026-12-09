@@ -1,7 +1,7 @@
 use hgl_ai_proto::build::{COMPLETION_KEYS, KV_BUILD};
 use hgl_ai_proto::{KV_CONSOLE, KV_METRICS};
 
-use super::{Access, Row, all, keys, row};
+use super::{Access, Row, Target, all, keys, kv, row};
 
 pub(super) fn rows() -> Vec<Row> {
     use Access::{No, R, RW, W};
@@ -25,7 +25,16 @@ pub(super) fn rows() -> Vec<Row> {
         Row {
             lander: W,
             controller: W,
+            review_recipe: W,
             ..row(keys(KV_BUILD, "review-recipe.>"), [No; 9])
+        },
+        Row {
+            review_recipe: R,
+            ..row(Target::AccountInfo, [No; 9])
+        },
+        Row {
+            review_recipe: R,
+            ..row(Target::StreamInfo(kv(KV_BUILD)), [No; 9])
         },
         Row {
             lander: W,

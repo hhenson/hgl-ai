@@ -1,0 +1,27 @@
+# Native account-relative defaults for CLI state and XDG paths.
+config = ".config"
+data = ".local/share"
+cache = ".cache"
+work = "hgl-ai/work"
+cargo = ".cargo"
+rustup = ".rustup"
+git = ".gitconfig"
+
+[runtime.claude]
+home = ".claude"
+variable = "CLAUDE_CONFIG_DIR"
+skills = "skills"
+
+[runtime.codex]
+home = ".codex"
+variable = "CODEX_HOME"
+skills = "skills"
+
+[runtime.agy]
+home = ".gemini"
+skills = "config/skills"
+
+[runtime.kimi]
+home = ".kimi-code"
+variable = "KIMI_CODE_HOME"
+skills = "skills"

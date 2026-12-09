@@ -239,8 +239,11 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   `not-run` before any step, naming both, so a missing manifest is not recorded as
   the recipe repository's failure (hgl-ai#887).
   Exit status 0 pass, 1 fail, 3 not run. Build ids are `YYYYMMDD-HHMMSS-xxxxxx` (UTC).
-  To review a proposed step before changing the gate, an admin, the lander or the controller inspects
-  its commands and runs `hgl-ai build recipe import --review FILE`. This returns a
+  To test a proposed step, run `hgl-ai build recipe import --review FILE`.
+  An implementor on an enabled macOS bridge runs this in the assigned task turn,
+  after pushing and opening the Forge PR. Pass `recipes/<repo>.toml` from its current
+  head. The bridge checks the signed handoff, open PR head and exact file bytes.
+  An admin, the lander or the controller can also stage a file directly. The command returns a
   revision in `review-recipe.<repo>`, whose first line records the importing seat
   (`# imported-by: SEAT`). From the review checkout, run
   `hgl-ai build run REPO --recipe-rev REV --steps STEP`. Add `--platform P --head SHA
@@ -338,14 +341,21 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     their jobs to the inbox. A replaced binary does not: the builder takes no new job,
     lets the running ones finish and publish, then exits 75 and the service manager
     starts the new binary (hgl-ai#1136); a Linux builder with two units hands over to
-    the other one instead (hgl-ai#1122). On restart a builder marks its abandoned running jobs
-    `not-run` before accepting deliveries. It also makes one pass over the leftover job
+    the other one instead (hgl-ai#1122). At startup and on the `builder-sweep` tick,
+    the owner closes orphaned running or paused records as `stopped`. A sweep
+    checks runs older than `[limits].turn_timeout`. Live jobs, saved builder results,
+    and runs with inconclusive evidence stay on the hub. Builders telemetry
+    omits the closed records. The builder also makes one pass over the leftover job
     directories and cache slots before taking jobs. A leftover it cannot remove does not
     hold the queue (hgl-ai#1250): the builder takes jobs, retries the pass each heartbeat
     beside them, keeping every job directory in use, and lends no slot until the cache
     is reconciled. Until the pass succeeds the record's `reason` (shown by `builder list`)
     says what is left. `hgl-ai build cancel ID` cancels a queued
     build atomically. A builder reports the cancellation when it receives that job.
+    On the host that ran a foreground or native builder job, use
+    `hgl-ai build stop --stale ID` to close a confirmed orphan without waiting for
+    a sweep. Pass `--log-dir DIR` for a legacy foreground run with retained custom
+    logs. Proxy lanes reconcile once they can establish ownership on the remote.
   - A build slot (hgl-ai#1064) belongs to one change of one repository: `pr/<n>`, or
     `head/<sha>` for a job without a pull request. It is a directory in
     `cargo-cache/<platform>/` under the executor's work directory, with the change's
@@ -1419,11 +1429,14 @@ the merge queue does the merging.
 
 ## Linux role images
 
-Run `python3 containers/build.py all` from a Linux checkout with rootless
-Podman and Python 3.12 or newer. Use `builder` or `seats` in place of `all`
-to build one role and its toolchain. The command prints the local tag and
+Run `cargo run --locked -p hgl-ai-ci -- image build all` from a Linux
+checkout with rootless Podman. Use `builder` or `seats` in place of `all`
+to build one role and its toolchain, or `check-base-sources` to classify the
+base image's Ubuntu sources only. The command prints the local tag and
 OCI manifest digest for each image. It checks the installed versions offline
-as the role user on a read-only root, including a deliberately wrong NATS pin.
+as the role user on a read-only root, including a deliberately wrong NATS pin,
+and runs the builder image's native and container lanes on the same commits.
+`image context` builds hgl-ai from the files `containers/context.ignore` admits.
 
 `containers/versions.toml` lists supported native platforms, the Ubuntu
 base digest, dated Ubuntu snapshot, package versions, Rust toolchains and CLI pins.
@@ -1431,7 +1444,8 @@ Pass `--artifact-lock FILE` to the build to select another lock. Its
 `artifact_sources` path is relative to the lock and names the NATS URL template,
 Ubuntu source families and mirrors, base repository, agent archive origin and
 local image tag prefix. Copy both files to change a mirror and retain the digests.
-CI selects the same NATS inputs with the `ARTIFACT_LOCK` repository variable.
+CI selects the same NATS inputs with the `ARTIFACT_LOCK` repository variable
+and `image nats PLATFORM`.
 Source URLs are credential-free and appear in build output.
 The Linux deps recipe selects the uv URL and SHA-256 for the host architecture
 from the step environment.

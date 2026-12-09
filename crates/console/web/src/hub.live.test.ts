@@ -41,6 +41,13 @@ describe.skipIf(!url || !seed)("the page against a live hub", () => {
       // What the hub held before: a value of a key the page reads, and a host.
       await until("mode", () => fleet().mode === "drain");
       await until("a host", () => store.rows("hosts").some((r) => r.host === "lab1"));
+      await until("staged capability rows", () => {
+        const rows = store.rows("capabilities");
+        return rows.some((r) => r.seat === "w1" && r.source === "Live" && r.risk === "low") &&
+          rows.some((r) => r.seat === "w1" && r.source === "Staged controller") &&
+          rows.some((r) => r.seat === "w2" && r.source === "Staged lander") &&
+          store.rows("pool-preferences").some((r) => r.seats === "w1");
+      });
       // A later write (the Rust test keeps writing `hold`) comes live.
       await until("hold", () => fleet().hold === "landing");
       expect(errors).toEqual([]);

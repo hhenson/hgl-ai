@@ -220,12 +220,15 @@ pub async fn install(sys: &dyn System, hub: &impl Hub, o: &ServerOpts) -> Result
     let existing = load_config(sys, env)?;
     let created = existing.is_none();
     let mut cfg =
-        existing.unwrap_or_else(|| Config::new(o.host.as_deref().unwrap_or(DEFAULT_HOST)));
+        existing.unwrap_or_else(|| env.new_config(o.host.as_deref().unwrap_or(DEFAULT_HOST)));
     if let Some(h) = &o.host {
         cfg.host = h.clone();
     }
     let fresh_server = cfg.server.is_none();
-    let mut srv = cfg.server.clone().unwrap_or_default();
+    let mut srv = cfg.server.clone().unwrap_or_else(|| hgl_ai_config::Server {
+        store_dir: env.contract(&env.expand(&cfg.paths.data_dir).join("nats")),
+        ..Default::default()
+    });
     if let Some(path) = &o.artifact_lock {
         srv.artifact_lock = Some(env.contract(&absolute(env.expand(path))));
     }
@@ -315,6 +318,13 @@ pub async fn install(sys: &dyn System, hub: &impl Hub, o: &ServerOpts) -> Result
 
     let (nats_bin, src) = match &o.nats_server {
         Some(p) => nats::ensure_chosen(sys, &data_dir, &srv.nats_version, &artifacts, p)?,
+        None if o.units == hgl_ai_config::Units::System && !o.services => nats::ensure_chosen(
+            sys,
+            &data_dir,
+            &srv.nats_version,
+            &artifacts,
+            &nats::release_path(&data_dir),
+        )?,
         None => nats::ensure_server_with(sys, &data_dir, &srv.nats_version, &artifacts, o.brew)?,
     };
     let how = match src {
@@ -972,9 +982,9 @@ pub fn status(sys: &dyn System) -> Result<bool> {
 pub fn uninstall(sys: &dyn System, purge: bool) -> Result<()> {
     let env = sys.env();
     let mut cfg = load_config(sys, env)?;
-    let data_dir = env.expand(
-        cfg.as_ref()
-            .map_or("~/.local/share/hgl-ai", |c| c.paths.data_dir.as_str()),
+    let data_dir = cfg.as_ref().map_or_else(
+        || env.account_paths.data_dir(&env.home),
+        |cfg| env.expand(&cfg.paths.data_dir),
     );
     for s in [
         Service::Console,
@@ -993,7 +1003,7 @@ pub fn uninstall(sys: &dyn System, purge: bool) -> Result<()> {
         .as_ref()
         .and_then(|c| c.server.as_ref())
         .map(|s| env.expand(&s.store_dir))
-        .unwrap_or_else(|| env.expand(&hgl_ai_config::Server::default().store_dir));
+        .unwrap_or_else(|| data_dir.join("nats"));
     if let Some(c) = cfg.as_mut().filter(|c| c.server.is_some()) {
         c.server = None;
         save_config(sys, env, c)?;
@@ -1055,6 +1065,50 @@ mod tests {
             },
         );
         f
+    }
+
+    #[tokio::test]
+    async fn installs_at_the_accounts_effective_config_data_and_store_paths() {
+        let d = tempfile::tempdir().unwrap();
+        let mut f = fake(d.path(), Os::Linux);
+        let settings = d.path().join("settings");
+        let data = d.path().join("data/hgl-ai");
+        f.env.account_paths = hgl_ai_config::AccountPaths::capture(|key| match key {
+            "XDG_CONFIG_HOME" => Some(settings.clone().into_os_string()),
+            "XDG_DATA_HOME" => Some(data.parent().unwrap().as_os_str().to_owned()),
+            _ => None,
+        });
+        let dir = settings.join("hgl-ai");
+        f.env.config_path = dir.join("config.toml");
+        let o = ServerOpts::default();
+        install(&f, &FakeHub::up(), &o).await.unwrap();
+        let mut cfg = Config::load(&f.env.config_path).unwrap();
+        assert_eq!(cfg.data_dir().unwrap(), data);
+        assert_eq!(
+            cfg.server.as_ref().unwrap().store_dir,
+            data.join("nats").display().to_string()
+        );
+        assert_eq!(
+            cfg.hub.token_file,
+            dir.join("hub.token").display().to_string()
+        );
+        let admin = dir.join("hub-users/hub-admin.cred");
+        assert_eq!(f.mode(&admin).unwrap(), 0o600);
+        let explicit_store = d.path().join("store");
+        cfg.paths.data_dir = d.path().join("explicit-data").display().to_string();
+        cfg.server.as_mut().unwrap().store_dir = explicit_store.display().to_string();
+        let seat = d.path().join("seat.cred");
+        cfg.hub.token_file = seat.display().to_string();
+        crate::save_config(&f, &f.env, &cfg).unwrap();
+        let installed = install(&f, &FakeHub::up(), &o).await.unwrap();
+        let conf =
+            std::fs::read_to_string(installed.data_dir().unwrap().join("nats.conf")).unwrap();
+        assert!(conf.contains(explicit_store.to_str().unwrap()));
+        assert_eq!(f.mode(&seat).unwrap(), 0o600);
+        assert_eq!(
+            token::read_credential(&f, &seat).unwrap().unwrap().role(),
+            Some("seat")
+        );
     }
 
     #[tokio::test]

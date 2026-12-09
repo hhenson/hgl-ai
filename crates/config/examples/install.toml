@@ -4,6 +4,11 @@ service_namespace = "io.github.hhenson.hgl-ai"
 previous_service_namespaces = []
 lander_user = "hgl-lander"
 
+# Optional XDG roots for dedicated accounts, relative to each account's home.
+# [target_paths]
+# config_home = "settings"
+# data_home = "state"
+
 [linux_server]
 user = "hgl-ai"
 home = "/var/lib/hgl-ai"

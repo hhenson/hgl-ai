@@ -14,6 +14,7 @@ pub mod screen;
 mod service;
 pub(crate) mod turn;
 
+pub use note_send::ReviewImporter;
 pub use service::{Deps, Service};
 
 /// Answers an issue's GitHub title, which names a new implementor branch (WORK §2 step 3);

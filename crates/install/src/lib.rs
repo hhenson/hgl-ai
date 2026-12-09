@@ -97,12 +97,7 @@ pub fn load_config(sys: &dyn System, env: &Env) -> Result<Option<hgl_ai_config::
         return Ok(None);
     }
     let text = sys.read_to_string(p).map_err(io_at(p))?;
-    let cfg: hgl_ai_config::Config =
-        toml::from_str(&text).map_err(|source| hgl_ai_config::ConfigError::Parse {
-            path: p.clone(),
-            source,
-        })?;
-    cfg.validate()?;
+    let cfg = hgl_ai_config::Config::parse_at(&text, p, &env.account_paths)?;
     Ok(Some(cfg))
 }
 

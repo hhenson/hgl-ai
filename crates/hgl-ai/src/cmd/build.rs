@@ -48,6 +48,15 @@ enum Cmd {
     },
     /// Cancel a queued build on the hub.
     Cancel { id: String },
+    /// Close an orphaned running or paused record on its owning host.
+    Stop {
+        #[arg(long, required = true)]
+        stale: bool,
+        id: String,
+        /// Root containing this foreground build's logs, if custom.
+        #[arg(long, value_name = "DIR")]
+        log_dir: Option<PathBuf>,
+    },
     /// Wait for a build to end and print its summary. Exit as `build run`.
     Wait {
         id: String,
@@ -134,7 +143,7 @@ struct RunArgs {
     /// A recipe file in place of the hub's (a local run).
     #[arg(long, value_name = "FILE", conflicts_with = "platform")]
     recipe: Option<PathBuf>,
-    /// Run these steps at an exact admin-imported revision (including review imports).
+    /// Run these steps at an exact imported recipe revision.
     #[arg(
         long,
         value_name = "REV",
@@ -236,7 +245,7 @@ enum RecipeCmd {
     /// Store FILE as the recipe of the repository it names.
     Import {
         file: PathBuf,
-        /// Store for review by revision, leaving the active gate recipe in place.
+        /// Stage an explicit review revision. In a seat turn, FILE must match the current PR head.
         #[arg(long)]
         review: bool,
         /// Activate even when a live builder does not report a tool a step needs.
@@ -289,6 +298,12 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             check_build_id(&id)?;
             let (_, bus) = connect(ctx).await?;
             print_summary(ctx, &store::cancel_queued(&bus, &id).await?);
+            Ok(EXIT_OK)
+        }
+        Cmd::Stop { id, log_dir, .. } => {
+            let (cfg, bus) = connect(ctx).await?;
+            let run = hgl_ai_build::orphan::stop_stale(&bus, &cfg, &id, log_dir.as_deref()).await?;
+            print_summary(ctx, &run);
             Ok(EXIT_OK)
         }
         Cmd::Wait {
@@ -476,6 +491,35 @@ fn review_importer() -> anyhow::Result<Seat> {
         bail!("a review import records its seat: set HGL_AI_SEAT to the importing seat");
     }
     Seat::new(s).map_err(|_| anyhow::anyhow!("HGL_AI_SEAT is not a valid seat name"))
+}
+
+async fn import_turn_review(text: &str, repo: Option<String>) -> anyhow::Result<(String, u64)> {
+    use hgl_ai_bridge::note_send::{self, ReviewRecipe};
+    use sha2::{Digest, Sha256};
+
+    let endpoint = std::env::var(note_send::ENDPOINT_ENV)
+        .context("review recipe imports need the bridge's turn endpoint")?;
+    let token = std::env::var(note_send::TOKEN_ENV)
+        .context("review recipe imports need the bridge's turn token")?;
+    let checkout = task_dir()
+        .context("review recipe imports need a task checkout")?
+        .join("src");
+    let head = Git::default()
+        .run(&checkout, ["rev-parse", "--verify", "HEAD"])?
+        .trim()
+        .to_owned();
+    let imported = note_send::submit_review(
+        &endpoint,
+        &token,
+        ReviewRecipe {
+            head,
+            digest: hex::encode(Sha256::digest(text.as_bytes())),
+            repo,
+        },
+    )
+    .await
+    .map_err(anyhow::Error::msg)?;
+    Ok((imported.repo, imported.revision))
 }
 
 async fn connect(ctx: &Ctx) -> anyhow::Result<(Config, Bus)> {
@@ -834,6 +878,18 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         return Ok(EXIT_OK);
     }
     std::fs::create_dir_all(&run_dir)?;
+    let foreground = if let Some(config) = cfg.as_ref().filter(|_| bus.is_some()) {
+        match hgl_ai_build::orphan::ForegroundRun::register(config, &id) {
+            Ok(run) => Some(Arc::new(run)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(e.into()),
+            Err(e) => {
+                tracing::warn!("registering build {id} for recovery: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
     write_pid(&run_dir, std::process::id())?;
 
     let status = git_out(
@@ -938,11 +994,18 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     let bus = bus.map(Arc::new);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Summary>();
     let fwd = {
-        let (bus, dir) = (bus.clone(), run_dir.clone());
+        let (bus, dir, foreground) = (bus.clone(), run_dir.clone(), foreground.clone());
         tokio::spawn(async move {
             let mut warned = false;
+            let mut recorded = false;
             while let Some(s) = rx.recv().await {
                 let _ = store::write_status(&dir, &s);
+                if !recorded && let Some(run) = &foreground {
+                    match run.record_start(&s) {
+                        Ok(()) => recorded = true,
+                        Err(e) => tracing::warn!("recording the start of build {}: {e}", s.id),
+                    }
+                }
                 if let Some(b) = &bus
                     && let Err(e) = store::run_put(b, &s).await
                     && !warned
@@ -977,8 +1040,13 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     }
     store::write_final(&run_dir, &s)?;
     if let Some(b) = &bus {
-        if let Err(e) = store::run_put(b, &s).await {
-            eprintln!("hgl-ai: keeping the run on the hub: {e}");
+        match store::run_put(b, &s).await {
+            Ok(()) => {
+                if let Some(run) = &foreground {
+                    run.forget();
+                }
+            }
+            Err(e) => eprintln!("hgl-ai: keeping the run on the hub: {e}"),
         }
         if let (Some(to), Some(c)) = (&a.notify, &cfg) {
             let from = hgl_ai_proto::build::builder_inbox(&c.host)
@@ -1253,13 +1321,12 @@ async fn wait_remote(
                 }
             }
         }
-        // The hub's final summary stands in for a receipt not (yet) published. A stopped
-        // run is queued again, so it is not final here.
+        // An orphan stop is terminal, even if the delivery never gets a receipt.
         if let Some(s) = store::run_get(bus, id).await?
-            && matches!(
+            && (matches!(
                 s.status,
                 BuildStatus::Pass | BuildStatus::Fail | BuildStatus::NotRun
-            )
+            ) || hgl_ai_build::orphan::is_orphan_stop(&s))
         {
             return Ok(Some(s));
         }
@@ -1651,6 +1718,17 @@ async fn status(ctx: &Ctx, id: &str, log_dir: Option<PathBuf>) -> anyhow::Result
     if let Some(d) = find_local(id, log_dir, cfg.as_ref())
         .filter(|d| local_run(d) || cfg.as_ref().is_some_and(|c| !c.power.can_sleep))
     {
+        if let Some(local) = store::read_status(&d).filter(|s| !s.status.is_final())
+            && let Some(cfg) = &cfg
+            && let Ok(bus) = Bus::connect(cfg).await
+            && let Ok(Some(run)) = store::run_get(&bus, id).await
+            && hgl_ai_build::orphan::is_orphan_stop(&run)
+            && run.host == local.host
+            && run.started_at == local.started_at
+        {
+            print_summary(ctx, &run);
+            return Ok(EXIT_OK);
+        }
         match local_status(&d) {
             Some(s) => print_summary(ctx, &s),
             None if local_process_gone(&d) => {
@@ -1957,6 +2035,14 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
                 "the recipe",
                 hgl_ai_bus::MAX_VALUE_BYTES,
             )?;
+            if review
+                && bus.credential_role() == Some("seat")
+                && std::env::var_os("HGL_AI_TURN").is_some()
+            {
+                let (repo, rev) = import_turn_review(&text, repo).await?;
+                println!("review-recipe.{repo} revision {rev}");
+                return Ok(EXIT_OK);
+            }
             let missing = if review {
                 Vec::new()
             } else {

@@ -409,6 +409,7 @@ pub use hosts::Registry;
 pub use hosts::TreeEntry;
 mod leases;
 pub use leases::LockSnapshot;
+pub use state::StateWatch;
 pub mod main_node;
 mod note_auth;
 mod notes;
@@ -1416,7 +1417,15 @@ async fn list_json<T: DeserializeOwned>(bus: &Bus, store: &kv::Store) -> Result<
 
 /// Every live value, failing the read if any record is unreadable.
 async fn list_json_strict<T: DeserializeOwned>(bus: &Bus, store: &kv::Store) -> Result<Vec<T>> {
-    let names = keys(bus, store, |_| true).await?;
+    list_json_strict_where(bus, store, |_| true).await
+}
+
+async fn list_json_strict_where<T: DeserializeOwned>(
+    bus: &Bus,
+    store: &kv::Store,
+    keep: impl Fn(&str) -> bool,
+) -> Result<Vec<T>> {
+    let names = keys(bus, store, keep).await?;
     let mut records = Vec::with_capacity(names.len());
     for key in names {
         check_kv_key(&key)?;

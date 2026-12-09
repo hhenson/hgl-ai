@@ -31,6 +31,7 @@
 pub mod findings;
 mod fleet;
 mod land;
+mod merge_event;
 mod numstat;
 pub use fleet::ForgejoFleet;
 mod reads;
@@ -293,6 +294,11 @@ fn sha_at<'a>(v: &'a Value, pointer: &str) -> Option<&'a str> {
     v.pointer(pointer)
         .and_then(Value::as_str)
         .filter(|s| hgl_ai_proto::check_head(s).is_ok())
+}
+
+/// Where Forgejo keeps a pull request's head.
+fn pull_ref(number: u64) -> String {
+    format!("refs/pull/{number}/head")
 }
 
 fn check_sha(what: &str, sha: &str) -> Result<()> {

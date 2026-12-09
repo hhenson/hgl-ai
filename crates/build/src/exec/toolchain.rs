@@ -380,7 +380,9 @@ pub(crate) fn ensure(e: &Ensure<'_>, cancel: &Cancel) -> Result<(), String> {
         return Ok(());
     };
     let rustup_home = rustup_home.ok_or_else(|| {
-        "cargo is a rustup proxy, and no rustup home resolves (RUSTUP_HOME, else ~/.rustup)"
+        "cargo is a rustup proxy with no usable rustup home for the builder account. \
+         Set RUSTUP_HOME to the builder account's rustup directory (the default is .rustup \
+         under the account's home)"
             .to_owned()
     })?;
     let _lock = lock(lock_path, cancel)?;
@@ -1123,6 +1125,47 @@ mod tests {
         let err = provision(&the_pin(), &mut empty).unwrap_err();
         assert!(err.msg.contains("incomplete"), "{err:?}");
         assert_eq!(err.label, Some("list"));
+    }
+
+    /// hgl-ai#1525: a rustup proxy and no rustup home for the builder account names
+    /// `RUSTUP_HOME`, its `.rustup` fallback under the account's home, and the account to
+    /// set it for, as the fetch diagnostic does. No process starts: the error is decided
+    /// at planning.
+    #[test]
+    fn a_rustup_proxy_without_a_home_names_rustup_home() {
+        let d = tempfile::tempdir().unwrap();
+        let bin = d.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let rustup = bin.join("rustup");
+        std::fs::write(&rustup, "#!/bin/sh\n").unwrap();
+        std::os::unix::fs::symlink("rustup", bin.join("cargo")).unwrap();
+        let cargo = bin.join("cargo");
+        let src = d.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(
+            src.join("rust-toolchain.toml"),
+            "[toolchain]\nchannel = \"1.100.0\"\n",
+        )
+        .unwrap();
+        let path = bin.into_os_string();
+        let e = Ensure {
+            src: &src,
+            cargo: Some(&cargo),
+            home: d.path(),
+            rustup_home: None,
+            path: &path,
+            root: d.path(),
+            lock: d.path(),
+            log_dir: d.path(),
+            launcher: &Launcher::unrecorded(),
+        };
+        let err = ensure(&e, &Cancel::default()).unwrap_err();
+        assert_eq!(
+            err,
+            "cargo is a rustup proxy with no usable rustup home for the builder account. \
+             Set RUSTUP_HOME to the builder account's rustup directory (the default is .rustup \
+             under the account's home)"
+        );
     }
 }
 

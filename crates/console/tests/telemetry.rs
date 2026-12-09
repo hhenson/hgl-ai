@@ -585,4 +585,21 @@ async fn telemetry_builders_reads_bus_builders_and_build_records() {
 
     assert_eq!(builders[2]["label"], "win1");
     assert_eq!(builders[2]["state"], "unreachable");
+
+    let mut reconciled = s_new;
+    reconciled.status = BuildStatus::Stopped;
+    reconciled.reason = Some("owner restarted".into());
+    admin
+        .build_put(
+            &run_key(&reconciled.id),
+            &serde_json::to_vec(&reconciled).unwrap(),
+        )
+        .await
+        .unwrap();
+    let resp = b.get("/api/telemetry/builders").await;
+    assert_eq!(resp.status(), 200);
+    let v: Value = resp.json().await.unwrap();
+    let running = v["builders"][0]["running"].as_array().unwrap();
+    assert_eq!(running.len(), 1);
+    assert_eq!(running[0]["id"], legacy_running["id"]);
 }

@@ -928,21 +928,30 @@ impl Conn {
         self.reachable.send_replace(false);
     }
 
-    /// The master runs and the remote answers.
+    /// The connection is up: this process's master runs and the remote answers, or, for a
+    /// connection without a master of this process (a borrowed or direct one), the remote
+    /// answers through the master it borrows or on a session of its own.
     pub fn check(&self) -> bool {
-        let alive = {
-            let mut s = self.lock();
-            match s.master.as_mut() {
-                Some(c) => matches!(c.try_wait(), Ok(None)),
-                None => false,
-            }
-        };
         let generation = self.generation();
-        let ok = alive
-            && self.control("check")
-            && self
-                .health()
-                .is_some_and(|boot| self.observe_health(generation, boot));
+        let ok = if self.owned {
+            let alive = {
+                let mut s = self.lock();
+                match s.master.as_mut() {
+                    Some(c) => matches!(c.try_wait(), Ok(None)),
+                    None => false,
+                }
+            };
+            alive
+                && self.control("check")
+                && self
+                    .health()
+                    .is_some_and(|boot| self.observe_health(generation, boot))
+        } else {
+            // No master child to check: answering is the whole test, as in
+            // `connect_via`'s borrower branch. The missing master is not a drop, and
+            // treating it as one would mark a healthy connection down every check.
+            self.answers() && self.observe_health(generation, None)
+        };
         if !ok && self.is_reachable() {
             self.mark_down("the connection dropped");
         }
@@ -3761,6 +3770,35 @@ mod tests {
             )
             .unwrap();
             assert!(conn.opts().iter().any(|o| o == "ControlPath=none"));
+        }
+    }
+
+    /// hgl-ai#1532: a direct connection has no master of this process. A check must not
+    /// read that as a drop: it left a healthy remote down every heartbeat, and a job
+    /// preparation landing in the gap was refused as unreachable.
+    #[test]
+    fn a_direct_connection_stays_reachable_across_checks() {
+        let tmp = tempfile::Builder::new().prefix("hbd").tempdir().unwrap();
+        let state = tmp.path().join("remote");
+        std::fs::create_dir_all(&state).unwrap();
+        let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/fake-ssh");
+        let conn = Conn::direct(
+            "r1",
+            state.to_str().unwrap(),
+            fake,
+            tmp.path(),
+            Dialect::Posix,
+        )
+        .unwrap();
+        assert!(conn.check(), "the remote answers");
+        let generation = conn.generation();
+        for _ in 0..5 {
+            assert!(conn.check(), "the remote answers again");
+            assert!(
+                conn.is_reachable(),
+                "a check marked a healthy connection down"
+            );
+            assert_eq!(conn.generation(), generation, "a check counted a drop");
         }
     }
 

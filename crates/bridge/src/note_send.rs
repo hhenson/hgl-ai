@@ -18,6 +18,7 @@ use std::time::Duration;
 use futures::StreamExt as _;
 use futures::stream::FuturesUnordered;
 use hgl_ai_bus::MAX_NOTE_BYTES;
+pub use hgl_ai_proto::build::{ImportedRecipe, ReviewRecipe};
 use hgl_ai_proto::redact::single_line;
 use hgl_ai_proto::{Kind, Note, NotePriority, Seat, TaskClass};
 use serde::{Deserialize, Serialize};
@@ -119,6 +120,13 @@ pub trait Handler: Sync {
         &'a self,
         draft: Draft,
     ) -> Pin<Box<dyn Future<Output = Result<Sent, String>> + Send + 'a>>;
+
+    fn import_review(
+        &self,
+        _recipe: ReviewRecipe,
+    ) -> Pin<Box<dyn Future<Output = Result<ImportedRecipe, String>> + Send + '_>> {
+        Box::pin(async { Err("review recipe imports are unavailable in this turn".into()) })
+    }
 }
 
 /// One turn's private listener.
@@ -190,20 +198,20 @@ impl Endpoint {
             Err(_) => return,
         };
         let reply = if read > MAX_REQUEST {
-            Reply::error("the note request is over the size limit")
+            encode_reply::<()>(Err("the turn request is over the size limit".into()))
         } else {
             match serde_json::from_slice::<Request>(&line) {
-                Ok(request) if tokens_equal(&request.token, &self.token) => {
-                    match handler.send(request.draft).await {
-                        Ok(sent) => Reply::ok(sent),
-                        Err(message) => Reply::error(message),
+                Ok(request) if tokens_equal(&request.token, &self.token) => match request.command {
+                    Command::Note { draft } => encode_reply(handler.send(draft).await),
+                    Command::Recipe { review_recipe } => {
+                        encode_reply(handler.import_review(review_recipe).await)
                     }
-                }
-                Ok(_) => Reply::error("the send endpoint refused the turn token"),
-                Err(e) => Reply::error(format!("not a note request: {e}")),
+                },
+                Ok(_) => encode_reply::<()>(Err("the send endpoint refused the turn token".into())),
+                Err(e) => encode_reply::<()>(Err(format!("not a turn request: {e}"))),
             }
         };
-        if let Ok(mut encoded) = serde_json::to_vec(&reply) {
+        if let Ok(mut encoded) = reply {
             encoded.push(b'\n');
             let _ = write.write_all(&encoded).await;
             let _ = write.flush().await;
@@ -214,35 +222,56 @@ impl Endpoint {
 #[derive(Serialize, Deserialize)]
 struct Request {
     token: String,
-    draft: Draft,
+    #[serde(flatten)]
+    command: Command,
 }
 
 #[derive(Serialize, Deserialize)]
-struct Reply {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    ok: Option<Sent>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+#[serde(untagged, deny_unknown_fields)]
+enum Command {
+    Note { draft: Draft },
+    Recipe { review_recipe: ReviewRecipe },
+}
+
+#[derive(Serialize, Deserialize)]
+struct Reply<T> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ok: Option<T>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
 }
 
-impl Reply {
-    fn ok(sent: Sent) -> Reply {
-        Reply {
-            ok: Some(sent),
+fn encode_reply<T: Serialize>(result: Result<T, String>) -> serde_json::Result<Vec<u8>> {
+    serde_json::to_vec(&match result {
+        Ok(value) => Reply {
+            ok: Some(value),
             error: None,
-        }
-    }
-
-    fn error(message: impl std::fmt::Display) -> Reply {
-        Reply {
+        },
+        Err(message) => Reply {
             ok: None,
             error: Some(refusal(message)),
-        }
-    }
+        },
+    })
 }
 
 /// Submit `draft` to the turn's bridge endpoint and return what it sent.
 pub async fn submit(endpoint: &str, token: &str, draft: Draft) -> Result<Sent, String> {
+    exchange(endpoint, token, Command::Note { draft }).await
+}
+
+pub async fn submit_review(
+    endpoint: &str,
+    token: &str,
+    review_recipe: ReviewRecipe,
+) -> Result<ImportedRecipe, String> {
+    exchange(endpoint, token, Command::Recipe { review_recipe }).await
+}
+
+async fn exchange<T: serde::de::DeserializeOwned>(
+    endpoint: &str,
+    token: &str,
+    command: Command,
+) -> Result<T, String> {
     let addr: SocketAddr = endpoint
         .parse()
         .map_err(|_| format!("invalid note send endpoint {endpoint:?}"))?;
@@ -255,7 +284,7 @@ pub async fn submit(endpoint: &str, token: &str, draft: Draft) -> Result<Sent, S
         })?;
         let request = Request {
             token: token.to_string(),
-            draft,
+            command,
         };
         let mut encoded = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
         encoded.push(b'\n');
@@ -276,7 +305,7 @@ pub async fn submit(endpoint: &str, token: &str, draft: Draft) -> Result<Sent, S
         if read == 0 {
             return Err("the bridge's note send endpoint closed without an answer".to_string());
         }
-        let reply: Reply =
+        let reply: Reply<T> =
             serde_json::from_slice(&line).map_err(|e| format!("not a note send answer: {e}"))?;
         match (reply.ok, reply.error) {
             (Some(sent), None) => Ok(sent),
@@ -323,6 +352,18 @@ fn token_from(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_review_request_has_no_active_import_variant() {
+        let review = serde_json::json!({
+            "token": "fixture", "review_recipe": {"head": "a".repeat(40), "digest": "b".repeat(64)}
+        });
+        let request: Request = serde_json::from_value(review.clone()).unwrap();
+        assert!(matches!(request.command, Command::Recipe { .. }));
+        let mut invalid = review;
+        invalid["active"] = true.into();
+        assert!(serde_json::from_value::<Request>(invalid).is_err());
+    }
 
     #[test]
     fn a_token_is_never_made_without_os_randomness() {

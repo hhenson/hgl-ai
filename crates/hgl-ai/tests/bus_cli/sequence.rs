@@ -2,13 +2,16 @@ use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt as _;
 use std::sync::{Arc, Mutex};
 
-use hgl_ai_proto::{Kind, Note, STREAM_NOTES, TaskKey, TreeRecord};
+use hgl_ai_proto::{HostRecord, Kind, Note, STREAM_NOTES, TaskKey, TreeRecord, utc_now_stamp};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::TcpListener;
 use tokio::sync::Barrier;
 
 use super::*;
+
+#[path = "sequence_responder.rs"]
+mod responder;
 
 const HEAD: &str = "1111111111111111111111111111111111111111";
 const REVIEWED: &str = "2222222222222222222222222222222222222222";
@@ -20,6 +23,7 @@ const NEXT_MERGE: &str = "5555555555555555555555555555555555555555";
 struct Fixture {
     pulls: Mutex<BTreeMap<u64, Value>>,
     parent: Mutex<Value>,
+    labels: Mutex<BTreeMap<u64, Value>>,
     race: Mutex<Option<Arc<Barrier>>>,
 }
 
@@ -53,6 +57,12 @@ async fn serve(fixture: Arc<Fixture>) -> String {
                             .unwrap();
                     }
                     Some(fixture.parent.lock().unwrap().clone())
+                } else if let Some(number) = path
+                    .strip_prefix("/api/v1/repos/example/alpha/issues/")
+                    .and_then(|path| path.strip_suffix("/labels"))
+                    .and_then(|n| n.parse().ok())
+                {
+                    fixture.labels.lock().unwrap().get(&number).cloned()
                 } else {
                     path.strip_prefix("/api/v1/repos/example/alpha/pulls/")
                         .and_then(|n| n.parse().ok())
@@ -130,6 +140,15 @@ async fn run(hub: &Hub, cred: &Path, args: &[&str]) -> Output {
         .unwrap()
 }
 
+fn dispatch_codes(status: &Value) -> Vec<&str> {
+    status["dispatch"]["reasons"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|reason| reason["code"].as_str().unwrap())
+        .collect()
+}
+
 fn revision(output: &Output) -> String {
     serde_json::from_str::<Value>(&ok(output)).unwrap()["revision"]
         .as_u64()
@@ -191,11 +210,22 @@ async fn sequence_edits_and_observation_on_live_jetstream() {
         .unwrap();
         let fixture = Arc::new(Fixture::default());
         *fixture.parent.lock().unwrap() = json!({"number":7,"state":"open","labels":[]});
+        fixture
+            .labels
+            .lock()
+            .unwrap()
+            .extend([(7, json!([])), (41, json!([])), (99, json!([]))]);
         fixture.pull(41, HEAD, None);
         fixture.pull(42, NEXT, None);
         configure_forge(&hub, &serve(fixture.clone()).await);
 
-        let item = |id| json!({"id":id,"instructions":format!("Implement {id}")});
+        let item = |id| {
+            let mut item = json!({"id":id,"instructions":format!("Implement {id}")});
+            if id == "B" {
+                item["related_issues"] = json!([99]);
+            }
+            item
+        };
         let plan = |seat, items| {
             json!({
             "seat": seat, "priority": {"level":"owner-priority","source":"owner request #7"}, "items": items
@@ -364,11 +394,179 @@ async fn sequence_edits_and_observation_on_live_jetstream() {
         assert_eq!(due["current"]["id"], "A");
         assert_eq!(due["next_due"]["id"], "B");
         assert_eq!(due["evidence"]["merge"], MERGE);
+        assert_eq!(due["dispatch"]["state"], "blocked");
+        assert!(dispatch_codes(&due).contains(&"seat_unavailable"));
+        assert!(dispatch_codes(&due).contains(&"record_unavailable"));
+        let policy_key = hgl_ai_proto::usage_dispatch::KEY;
+        let empty_policy = r#"{"guards":{},"reservations":[]}"#;
+        failure(
+            run(
+                &hub,
+                &seat_cred,
+                &["state", "put", policy_key, empty_policy],
+            )
+            .await,
+            "may not publish there",
+        );
+        ok(&run(
+            &hub,
+            &controller_cred,
+            &["state", "put", policy_key, empty_policy],
+        )
+        .await);
+        let mut host: HostRecord = serde_json::from_value(json!({
+            "host":"test-host","seats":[{
+                "seat":"w1","role":"implementor","runtime":"claude","family":"claude",
+                "model":"test-fable","profile":"test-profile"
+            }],
+            "memcap_gb":32,"work_root_free_gb":100,"updated_at":utc_now_stamp()
+        }))
+        .unwrap();
+        bus.host_put(&host).await.unwrap();
+        let due = report().await;
+        assert_eq!(due["dispatch"]["state"], "eligible", "{due:#}");
+        assert_eq!(due["dispatch"]["host"], "test-host");
         // Each CLI invocation starts a fresh process with no observation cache.
         assert_eq!(report().await, due);
+        fixture.labels.lock().unwrap().remove(&41);
+        assert_eq!(dispatch_codes(&report().await), ["record_unavailable"]);
+        fixture.labels.lock().unwrap().insert(41, json!([]));
+        fixture
+            .labels
+            .lock()
+            .unwrap()
+            .insert(7, json!([{"name":"needs-owner"}]));
+        assert_eq!(dispatch_codes(&report().await), ["owner_question_label"]);
+        fixture.labels.lock().unwrap().insert(7, json!([]));
+
+        let mut thread = json!({
+            "id":"q-linked", "kind":"question", "title":"Owner decision", "seat":"w1", "issue":"EXAMPLE/ALPHA#99",
+            "state":"open", "seq":1, "created_at":"20261207T175939Z", "updated_at":"20261207T175939Z"
+        });
+        let thread_rev = bus.thread_put("q-linked", &thread, 0).await.unwrap();
+        let mut other = thread.clone();
+        other["id"] = json!("q-other");
+        other["issue"] = json!("alpha#100");
+        other["state"] = json!("answered");
+        let other_rev = bus.thread_put("q-other", &other, 0).await.unwrap();
+        fixture
+            .labels
+            .lock()
+            .unwrap()
+            .insert(99, json!([{"name":"NEEDS-OWNER"}]));
+        bus.state_put("mode", "drain").await.unwrap();
+        bus.state_put("dispatch.hold", r#"{"next":2,"holds":[{"id":1,"reason":"maintenance","by":"controller","at":"20261207T175939Z"}]}"#).await.unwrap();
+        host.seats[0].turn = Some(
+            serde_json::from_value(json!({
+                "task":task,"through":64,"started_at":"20261207T175939Z"
+            }))
+            .unwrap(),
+        );
+        bus.host_put(&host).await.unwrap();
+        let blocked = report().await;
+        assert_eq!(blocked["revision"], due["revision"]);
+        assert_eq!(blocked["next_due"], due["next_due"]);
+        assert_eq!(blocked["dispatch"]["item"], "B");
+        assert_eq!(
+            dispatch_codes(&blocked),
+            [
+                "drain",
+                "active_turn",
+                "dispatch_hold",
+                "owner_question_label",
+                "owner_question",
+            ]
+        );
+        assert!(
+            blocked["dispatch"]["reasons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|reason| reason["reference"] == "q-linked")
+        );
+        let human = ok(&run(&hub, &seat_cred, &["sequence", "status", "alpha", "7"]).await);
+        assert!(
+            human.contains("B is blocked") && human.contains("q-linked"),
+            "{human}"
+        );
+        bus.state_put("mode", "normal").await.unwrap();
+        bus.state_put("dispatch.hold", "{}").await.unwrap();
+        host.seats[0].turn = None;
+        bus.host_put(&host).await.unwrap();
+        fixture.labels.lock().unwrap().insert(99, json!([]));
+        assert_eq!(dispatch_codes(&report().await), ["owner_question"]);
+        other["state"] = json!("open");
+        bus.thread_put("q-other", &other, other_rev).await.unwrap();
+        thread["state"] = json!("answered");
+        let thread_rev = bus
+            .thread_put("q-linked", &thread, thread_rev)
+            .await
+            .unwrap();
+        assert_eq!(report().await["dispatch"]["state"], "eligible");
+        thread["kind"] = json!("conversation");
+        thread["state"] = json!("open");
+        let thread_rev = bus
+            .thread_put("q-linked", &thread, thread_rev)
+            .await
+            .unwrap();
+        assert_eq!(report().await["dispatch"]["state"], "eligible");
+        thread["kind"] = json!("question");
+        thread["state"] = json!("withdrawn");
+        bus.thread_put("q-linked", &thread, thread_rev)
+            .await
+            .unwrap();
+        assert_eq!(report().await["dispatch"]["state"], "eligible");
+
+        let usage_policy = json!({"guards":{"w1":{
+            "runtime":"claude","profile":"test-profile","model":"test-fable","account":"0123456789ab",
+            "max_age_s":120,"limits":[{"scope":"all","window":"week","stop_at_pct":75}],
+            "waivers":[{"task":task,"account":"0123456789ab","owner_comment":321,"require_seat":true}]
+        }},"reservations":[]});
+        ok(&run(
+            &hub,
+            &console_cred,
+            &["state", "put", policy_key, &usage_policy.to_string()],
+        )
+        .await);
+        assert_eq!(dispatch_codes(&report().await), ["usage_missing"]);
+        let stamp = utc_now_stamp();
+        let observation = serde_json::from_value(json!({
+            "runtime":"claude","profile":"test-profile","host":"test-host","account":"0123456789ab",
+            "observed_at":stamp,"collected_at":stamp,"source_age_s":0,
+            "buckets":[{"scope":"all","window":"week","used_pct":75}]
+        }))
+        .unwrap();
+        bus.usage_put(&observation).await.unwrap();
+        let waived = report().await;
+        assert_eq!(waived["dispatch"]["state"], "eligible", "{waived:#}");
+        assert_eq!(waived["dispatch"]["waiver"], "example/alpha#7 comment 321");
+        let mut moved = tree.clone();
+        moved.seat = Seat::new("w2").unwrap();
+        moved.handoff_seq = Some(2);
+        bus.tree_put(&moved).await.unwrap();
+        let reassigned = report().await;
+        assert!(dispatch_codes(&reassigned).contains(&"reassigned"));
+        assert!(dispatch_codes(&reassigned).contains(&"usage_seat_required"));
+        assert_eq!(reassigned["dispatch"]["assignment"]["seat"], "w2");
+        assert_eq!(reassigned["next_due"]["id"], "B");
+        let mut returned = tree.clone();
+        returned.handoff_seq = Some(3);
+        bus.tree_put(&returned).await.unwrap();
+        assert_eq!(report().await["dispatch"]["state"], "eligible");
+        bus.ended_put(&tree.seat, &task, 4).await.unwrap();
+        assert_eq!(dispatch_codes(&report().await), ["assignment_ended"]);
+        returned.handoff_seq = Some(5);
+        bus.tree_put(&returned).await.unwrap();
+        assert_eq!(report().await["dispatch"]["state"], "eligible");
+
+        *fixture.parent.lock().unwrap() = json!({"number":7,"state":"unreadable","labels":[]});
+        let unreadable = report().await;
+        assert_eq!(unreadable["phase"], "parent_unavailable");
+        assert_eq!(dispatch_codes(&unreadable), ["record_unavailable"]);
         *fixture.parent.lock().unwrap() = json!({"number":7,"state":"closed","labels":[]});
         let closed = report().await;
         assert_eq!(closed["phase"], "parent_closed");
+        assert_eq!(closed["dispatch"]["state"], "complete");
         assert!(closed["next_due"].is_null());
         *fixture.parent.lock().unwrap() = json!({"number":7,"state":"open","labels":[]});
         failure(

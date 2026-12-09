@@ -664,6 +664,163 @@ mod tests {
     }
 
     #[test]
+    fn staged_pool_replays_worker_choices() {
+        use hgl_ai_config::pool_migration::{PoolMigration, PoolPolicy};
+
+        let (mut cfg, mut hosts) = fixtures();
+        cfg.github.implementor_pool.max_active = 1;
+        let mut alias = hosts[0].seats[1].clone();
+        alias.seat = Seat::new("alias").unwrap();
+        alias.model = "balanced-alias".into();
+        hosts[0].seats.push(alias);
+        let worker_pool = &mut cfg.github.implementor_pool;
+        worker_pool.balanced_models = vec!["balanced-alias".into()];
+        worker_pool.seats.extend(
+            ["alias", "offline", "duplicate", "sleeping"]
+                .into_iter()
+                .map(|name| Seat::new(name).unwrap()),
+        );
+        let mut duplicate = hosts[0].seats[1].clone();
+        duplicate.seat = Seat::new("duplicate").unwrap();
+        hosts[0].seats.extend([duplicate.clone(), duplicate]);
+        let mut sleeping = hosts[0].clone();
+        sleeping.host = "sleeping-test".into();
+        sleeping.seats = vec![hosts[0].seats[1].clone()];
+        sleeping.seats[0].seat = Seat::new("sleeping").unwrap();
+        sleeping.power = hgl_ai_proto::Power::Sleeping {
+            since: 1,
+            grace_until: 3,
+        };
+        hosts.push(sleeping);
+
+        let mut lander = cfg.clone();
+        let lander_pool = &mut lander.github.implementor_pool;
+        lander_pool.count_in_review = true;
+        lander_pool.seats.rotate_right(4); // The lander puts the alias before the balanced seat.
+        let migration = PoolMigration::new(&cfg, &lander);
+        let staged: PoolMigration =
+            serde_json::from_slice(&serde_json::to_vec(&migration).unwrap()).unwrap();
+        staged.check().unwrap();
+        let trees = [tree(1)];
+        let ready = Waiting::from([("demo", "work/issue-1")]);
+        let compare = |source: &Config,
+                       policy: &PoolPolicy,
+                       hosts: &[HostRecord],
+                       labels: &[&str],
+                       trees: &[TreeRecord],
+                       waiting: &Waiting<'_>,
+                       expected| {
+            let mut staged_pool = policy.implementor_pool.clone();
+            staged_pool.seats.retain(|seat| {
+                policy
+                    .cells
+                    .iter()
+                    .any(|cell| cell.role == Role::Implementor && &cell.seat == seat)
+            });
+            let labels = labels
+                .iter()
+                .map(|label| (*label).to_owned())
+                .collect::<Vec<_>>();
+            let run = |pool, models| {
+                pick(
+                    &labels,
+                    &[],
+                    &inspect(pool, hosts, trees),
+                    waiting,
+                    pool,
+                    models,
+                )
+            };
+            let old = run(&source.github.implementor_pool, &source.models);
+            assert_eq!(old.seat.as_ref().map(Seat::as_str), expected, "{labels:?}");
+            let generated = run(&staged_pool, &policy.models);
+            assert_eq!(generated, old);
+            generated
+        };
+        for (labels, trees, waiting, expected) in [
+            (&[][..], &[][..], Waiting::new(), "balanced"),
+            (&["complex"][..], &[][..], Waiting::new(), "frontier"),
+            (
+                &["complexity:standard", "risk:sensitive"][..],
+                &[][..],
+                Waiting::new(),
+                "balanced",
+            ),
+            (&[][..], &trees[..], Waiting::new(), "alias"),
+            (&[][..], &trees[..], ready.clone(), "balanced"),
+        ] {
+            compare(
+                &cfg,
+                &staged.controller,
+                &hosts,
+                labels,
+                trees,
+                &waiting,
+                Some(expected),
+            );
+        }
+
+        compare(
+            &lander,
+            &staged.lander,
+            &hosts,
+            &[],
+            &[],
+            &ready,
+            Some("alias"),
+        );
+        let mut plain = cfg.clone();
+        plain.github.implementor_pool.prefer_balanced = false;
+        let mut disabled = plain.clone();
+        disabled.github.implementor_pool.max_active = 0;
+        let fallback = PoolMigration::new(&plain, &disabled);
+        compare(
+            &plain,
+            &fallback.controller,
+            &hosts,
+            &[],
+            &[],
+            &ready,
+            Some("frontier"),
+        );
+        compare(&disabled, &fallback.lander, &hosts, &[], &[], &ready, None);
+
+        hosts[0].seats[4].turn = Some(serde_json::from_value(json!({"started_at":"now"})).unwrap());
+        compare(
+            &lander,
+            &staged.lander,
+            &hosts,
+            &[],
+            &trees,
+            &ready,
+            Some("frontier"),
+        );
+
+        hosts[0].seats[0].turn = hosts[0].seats[4].turn.clone();
+        let result = compare(&lander, &staged.lander, &hosts, &[], &trees, &ready, None);
+        for (name, expected) in [
+            ("frontier", Exclusion::InTurn),
+            ("balanced", Exclusion::TaskLimit),
+            ("excluded", Exclusion::ConfiguredExclusion),
+            ("reviewer", Exclusion::WrongRole),
+            ("offline", Exclusion::NoLiveRecord),
+            ("duplicate", Exclusion::DuplicateLiveRecords),
+            ("sleeping", Exclusion::Sleeping),
+        ] {
+            assert_eq!(
+                result
+                    .candidates
+                    .iter()
+                    .find(|candidate| candidate.seat.as_str() == name)
+                    .unwrap()
+                    .excluded_by,
+                Some(expected),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
     fn task_class_labels_match_capabilities_with_legacy_fallback() {
         let (cfg, hosts) = fixtures();
         let capability = |seat: &str, complexity, risk| Capability {

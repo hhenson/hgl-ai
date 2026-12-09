@@ -6,7 +6,7 @@ use std::pin::Pin;
 
 use futures::FutureExt as _;
 use hgl_ai_bridge::BusApi;
-use hgl_ai_bridge::note_send::{Draft, Handler, Sent, refusal};
+use hgl_ai_bridge::note_send::{Draft, Handler, ImportedRecipe, ReviewRecipe, Sent, refusal};
 use hgl_ai_proto::{Kind, Note, NotePriority, ReadyAuthors, Seat};
 use hgl_ai_tree::{Git, TaskFile};
 
@@ -136,6 +136,16 @@ impl TurnContext {
 pub struct TurnHandler<'a, B: BusApi> {
     pub context: &'a TurnContext,
     pub bus: &'a B,
+    pub review: Option<(&'a dyn ReviewImporter, &'a TaskFile)>,
+}
+
+/// The trusted publisher behind an implementor turn's review import.
+pub trait ReviewImporter: Send + Sync {
+    fn import<'a>(
+        &'a self,
+        task: &'a TaskFile,
+        draft: ReviewRecipe,
+    ) -> futures::future::BoxFuture<'a, Result<ImportedRecipe, String>>;
 }
 
 impl<B: BusApi> Handler for TurnHandler<'_, B> {
@@ -144,6 +154,18 @@ impl<B: BusApi> Handler for TurnHandler<'_, B> {
         draft: Draft,
     ) -> Pin<Box<dyn Future<Output = Result<Sent, String>> + Send + 'a>> {
         Box::pin(async move { self.context.send(self.bus, draft).await })
+    }
+
+    fn import_review(
+        &self,
+        draft: ReviewRecipe,
+    ) -> futures::future::BoxFuture<'_, Result<ImportedRecipe, String>> {
+        Box::pin(async move {
+            let (importer, task) = self
+                .review
+                .ok_or("review recipe imports need an implementor task and a configured bridge")?;
+            importer.import(task, draft).await
+        })
     }
 }
 
