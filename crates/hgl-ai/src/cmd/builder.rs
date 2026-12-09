@@ -536,7 +536,12 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
                     .paused()
                     .map(|p| format!(" {p}"))
                     .unwrap_or_default();
-                let health = if b.reachable {
+                let window = b.restart_window;
+                let health = if !b.reachable
+                    && window.is_some_and(|w| w.expects_outage(chrono::Utc::now()))
+                {
+                    "expected restart".to_string()
+                } else if b.reachable {
                     // A reachable builder's reason: leftovers it cannot remove (hgl-ai#1250).
                     match &b.reason {
                         Some(why) => format!("reachable ({why})"),
@@ -545,6 +550,17 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
                 } else {
                     format!("unreachable ({})", b.reason.as_deref().unwrap_or("?"))
                 };
+                let restart = window
+                    .map(|w| format!(" restart window {} to {}", w.starts_at, w.ends_at))
+                    .unwrap_or_default();
+                let boot = b
+                    .remote_boot
+                    .map_or_else(String::new, |boot| match boot.previous_at {
+                        Some(previous) => {
+                            format!(" remote reboot {} (previous boot {previous})", boot.at)
+                        }
+                        None => format!(" remote boot {}", boot.at),
+                    });
                 let free = b.free_gb.map(|g| format!(" free {g}G")).unwrap_or_default();
                 let tools: Vec<String> = b
                     .toolchains
@@ -570,7 +586,7 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
                     )
                 };
                 println!(
-                    "{} {} {}{via} {}{power} {health} busy {}/{}{free}{queue}{handover}{}{missing}",
+                    "{} {} {}{via} {}{power} {health} busy {}/{}{free}{queue}{handover}{restart}{boot}{}{missing}",
                     b.label,
                     b.platform,
                     b.executor,

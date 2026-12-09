@@ -361,6 +361,8 @@ async fn a_lost_running_with_a_queued_replacement_is_asked_once() {
         updated_at: hgl_ai_proto::utc_now_stamp(),
         restarts: None,
         outgoing: None,
+        remote_boot: None,
+        restart_window: None,
     };
     r.b.builder_put(&parked).await.unwrap();
     for (label, until, why) in [

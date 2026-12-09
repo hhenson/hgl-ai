@@ -554,6 +554,25 @@ describe("host records", () => {
 });
 
 describe("builders and seat waiting telemetry", () => {
+  it("shows an expected restart during the outage and the boot after recovery", () => {
+    const { s } = store();
+    const lane = { label: "win1", state: "draining", updated_at: "20261128T095900Z" };
+    s.put("HGL_HOSTS", "builder.win1", JSON.stringify({
+      ...lane, reachable: false, reason: "ssh timeout",
+      restart_window: { starts_at: "2026-11-28T09:58:00Z", ends_at: "2026-11-28T10:28:00Z" },
+    }));
+    s.flush();
+    expect(s.rows("builders")[0]).toMatchObject({ state: "expected restart", reachable: "no" });
+    s.put("HGL_HOSTS", "builder.win1", JSON.stringify({
+      ...lane, reachable: true, state: "active",
+      remote_boot: { at: "2026-11-28T09:59:00Z", previous_at: "2026-11-27T02:04:00Z" },
+    }));
+    s.flush();
+    expect(s.rows("builders")[0]).toMatchObject({
+      state: "active", remote_boot: "2026-11-28T09:59:00Z", remote_reboot: true,
+    });
+  });
+
   it("projects builders with nested running builds, queue depth and legacy compatibility", () => {
     const { s } = store();
     s.setContext({

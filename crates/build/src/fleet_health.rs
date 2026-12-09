@@ -163,7 +163,7 @@ pub fn evaluate(
     let mut findings = Vec::new();
     check_bridges(policy, &snapshot.bridges, now, &mut findings);
     for record in &snapshot.builders {
-        check_builder(policy, record, &mut findings);
+        check_builder(policy, record, now, &mut findings);
     }
     let mut requeues = BTreeMap::<_, BTreeSet<_>>::new();
     for event in &snapshot.shutdown_requeues {
@@ -271,8 +271,13 @@ fn check_bridges(
     }
 }
 
-fn check_builder(policy: &Fleet, record: &BuilderRecord, findings: &mut Vec<Finding>) {
-    if !record.reachable {
+fn check_builder(
+    policy: &Fleet,
+    record: &BuilderRecord,
+    now: DateTime<Utc>,
+    findings: &mut Vec<Finding>,
+) {
+    if !record.reachable && !record.restart_window.is_some_and(|w| w.expects_outage(now)) {
         findings.push(Finding::UnreachableBuilder {
             builder: record.label.clone(),
         });
@@ -283,7 +288,9 @@ fn check_builder(policy: &Fleet, record: &BuilderRecord, findings: &mut Vec<Find
         "active" | "retired" => true,
         "comparison" => record.image_digest.is_some(),
         "draining" => {
-            record.outgoing.is_some() || policy.builder_drains.contains_key(&record.label)
+            record.restart_window.is_some()
+                || record.outgoing.is_some()
+                || policy.builder_drains.contains_key(&record.label)
         }
         _ => false,
     };

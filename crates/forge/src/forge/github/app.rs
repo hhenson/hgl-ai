@@ -1,0 +1,211 @@
+//! Installation tokens for the two identities used on a scheduled release-back tick.
+
+mod service;
+pub use service::ReleaseCredentials;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+use chrono::{DateTime, Utc};
+use rustls::SignatureScheme;
+use rustls::pki_types::{PrivateKeyDer, pem::PemObject};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::super::http::{Method, Request, Transport};
+use crate::{Result, invalid};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct App {
+    pub app_id: u64,
+    pub installation_id: u64,
+    pub private_key: PathBuf,
+}
+
+#[derive(Clone, Copy)]
+enum Scope {
+    ReleasePush,
+    FleetReplies,
+}
+
+impl Scope {
+    fn permissions(self) -> Value {
+        match self {
+            Self::ReleasePush => json!({"contents": "write"}),
+            // runs_at reads Actions runs/jobs; item_state and replies use issue endpoints.
+            Self::FleetReplies => json!({"actions": "read", "issues": "write"}),
+        }
+    }
+}
+
+impl App {
+    fn jwt(&self, now: DateTime<Utc>) -> Result<String> {
+        let key = PrivateKeyDer::from_pem_file(&self.private_key)
+            .map_err(|_| invalid("cannot read App PEM key"))?;
+        let key = rustls::crypto::ring::sign::any_supported_type(&key)
+            .map_err(|_| invalid("invalid App signing key"))?;
+        let signer = key
+            .choose_scheme(&[SignatureScheme::RSA_PKCS1_SHA256])
+            .ok_or_else(|| invalid("App signing key must support RS256"))?;
+        let header = B64.encode(br#"{"alg":"RS256","typ":"JWT"}"#);
+        let claims = json!({"iss": self.app_id.to_string(), "iat": now.timestamp() - 60, "exp": now.timestamp() + 540});
+        let message = format!("{header}.{}", B64.encode(claims.to_string()));
+        let sig = signer
+            .sign(message.as_bytes())
+            .map_err(|_| invalid("App signing failed"))?;
+        Ok(format!("{message}.{}", B64.encode(sig)))
+    }
+
+    async fn mint(
+        &self,
+        http: &dyn Transport,
+        scope: Scope,
+        profile: &hgl_ai_config::ResolvedProfile,
+        repos: &[String],
+    ) -> Result<String> {
+        let now = Utc::now();
+        let jwt = self.jwt(now)?;
+        exchange(http, self.installation_id, scope, profile, repos, &jwt, now).await
+    }
+}
+
+fn valid_token(token: &str) -> bool {
+    (20..=4096).contains(&token.len())
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+async fn exchange(
+    http: &dyn Transport,
+    installation: u64,
+    scope: Scope,
+    profile: &hgl_ai_config::ResolvedProfile,
+    repos: &[String],
+    jwt: &str,
+    now: DateTime<Utc>,
+) -> Result<String> {
+    if !profile.api_base.starts_with("https://") || repos.is_empty() || installation == 0 {
+        return Err(invalid(
+            "App exchange requires HTTPS, an installation ID and selected repositories",
+        ));
+    }
+    let url = format!(
+        "{}/app/installations/{installation}/access_tokens",
+        profile.api_base.trim_end_matches('/')
+    );
+    let permissions = scope.permissions();
+    let request = json!({"permissions": permissions, "repositories": repos});
+    let reply = http
+        .send(Request::write(
+            Method::Post,
+            &url,
+            Some(&request),
+            Some(&format!("Bearer {jwt}")),
+            1024 * 1024,
+        ))
+        .await?;
+    if reply.status != 201 {
+        return Err(invalid(format!(
+            "App token exchange returned HTTP {}",
+            reply.status
+        )));
+    }
+    #[derive(Deserialize)]
+    struct Repo {
+        full_name: String,
+    }
+    #[derive(Deserialize)]
+    struct Grant {
+        token: String,
+        expires_at: DateTime<Utc>,
+        permissions: BTreeMap<String, String>,
+        repositories: Vec<Repo>,
+    }
+    let mut grant: Grant =
+        serde_json::from_str(&reply.body).map_err(|_| invalid("malformed App token grant"))?;
+    if grant
+        .permissions
+        .get("metadata")
+        .is_some_and(|v| v == "read")
+    {
+        grant.permissions.remove("metadata"); // implicit for every installation
+    }
+    let expected: BTreeSet<_> = repos
+        .iter()
+        .map(|repo| format!("{}/{repo}", profile.owner).to_ascii_lowercase())
+        .collect();
+    let actual: BTreeSet<_> = grant
+        .repositories
+        .into_iter()
+        .map(|r| r.full_name.to_ascii_lowercase())
+        .collect();
+    if actual != expected || json!(grant.permissions) != permissions {
+        return Err(invalid("App token grant differs from requested scope"));
+    }
+    if !(60..=3900).contains(&(grant.expires_at - now).num_seconds()) || !valid_token(&grant.token)
+    {
+        return Err(invalid("invalid installation token or expiry"));
+    }
+    Ok(grant.token)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::forge::http::{Reply, scripted::Scripted};
+
+    #[tokio::test]
+    async fn exchange_refuses_wrong_owner_missing_or_extra_repos_stale_and_overbroad_tokens() {
+        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let target = hgl_ai_config::ResolvedProfile {
+            profile_id: "public".into(),
+            provider: hgl_ai_config::ForgeProvider::Github,
+            owner: "outside".into(),
+            web_base: "https://example.test".into(),
+            api_base: "https://api.example.test".into(),
+            clone_url: "https://example.test/{owner}/{repo}.git".into(),
+            legacy_github: false,
+        };
+        let secret = "fixture-installation-token";
+        let valid = json!({
+            "repositories": [{"full_name":"outside/lib"}],
+            "permissions": {"contents":"write", "metadata":"read"},
+            "expires_at": now + chrono::Duration::hours(1),
+            "token": secret
+        });
+        for (field, value) in [
+            ("repositories", json!([])),
+            ("repositories", json!([{"full_name":"unrelated/lib"}])),
+            (
+                "repositories",
+                json!([{"full_name":"outside/lib"},{"full_name":"outside/another"}]),
+            ),
+            ("permissions", json!({"contents":"write","actions":"write"})),
+            ("permissions", json!({"issues":"write"})),
+            ("expires_at", json!(now)),
+            ("expires_at", json!(now + chrono::Duration::days(1))),
+            ("token", json!("malformed\ntoken")),
+        ] {
+            let mut grant = valid.clone();
+            grant[field] = value;
+            let http = Scripted::handler(&target.api_base, move |_| {
+                Ok(Reply::new(201, grant.to_string()))
+            });
+            let err = exchange(
+                &http,
+                7,
+                Scope::ReleasePush,
+                &target,
+                &["lib".into()],
+                "fixture-jwt",
+                now,
+            )
+            .await
+            .unwrap_err();
+            assert!(!err.to_string().contains(secret));
+        }
+    }
+}

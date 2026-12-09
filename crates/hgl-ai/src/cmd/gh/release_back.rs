@@ -1,11 +1,13 @@
 //! `hgl-ai gh release-back REPO [--history full|squash] [--dry-run | --once]` (hgl-ai#835, #836).
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use chrono::Utc;
 use hgl_ai_bus::Bus;
 use hgl_ai_gh::Settings;
 use hgl_ai_gh::exec::{GhCli, GhLaunch};
+use hgl_ai_gh::forge::github::app::ReleaseCredentials;
 use hgl_ai_gh::release_back::port::{ConfiguredProviders, providers_from_settings};
 use hgl_ai_gh::release_back::promote::{BusAlerts, PassOpts, PassOutcome, release_pass};
 use hgl_ai_gh::release_back::version::{self, VersionOpts, VersionOutcome, publish_pass};
@@ -51,9 +53,37 @@ fn release_providers(cfg: &hgl_ai_config::Config, settings: &Settings) -> Config
     providers_from_settings(settings, cfg.github.token_file.clone(), Some(gh_factory))
 }
 
-pub(super) async fn watch(ctx: &Ctx) -> anyhow::Result<i32> {
+pub(super) async fn fleet_token(ctx: &Ctx, path: PathBuf) -> anyhow::Result<i32> {
+    ReleaseCredentials::load(&ctx.load_config()?, &path)
+        .map_err(lift)?
+        .serve()
+        .await
+        .map_err(lift)?;
+    Ok(EXIT_OK)
+}
+
+pub(super) async fn watch(
+    ctx: &Ctx,
+    apps: Option<PathBuf>,
+    verify_credentials: bool,
+) -> anyhow::Result<i32> {
     let cfg = ctx.load_config()?;
+    if verify_credentials {
+        ReleaseCredentials::verify_rollout(&cfg).map_err(lift)?;
+    }
     let settings = Settings::from_config(&cfg)?;
+    let credentials = apps
+        .as_ref()
+        .map(|path| ReleaseCredentials::load(&cfg, path).map_err(lift))
+        .transpose()?;
+    if verify_credentials {
+        let service = credentials
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("--verify-credentials requires --apps"))?;
+        service.refresh(true).await.map_err(lift)?;
+        println!("Verified release and fleet installation grants");
+        return Ok(EXIT_OK);
+    }
     let bus = Bus::connect(&cfg).await?;
     let providers = release_providers(&cfg, &settings);
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -63,7 +93,13 @@ pub(super) async fn watch(ctx: &Ctx) -> anyhow::Result<i32> {
             _ = tokio::signal::ctrl_c() => {}
         }
     };
-    release_back::schedule::watch(&bus, &settings, &providers, shutdown)
+    let refresh = async || {
+        if let Some(service) = &credentials {
+            service.refresh(false).await?;
+        }
+        Ok(())
+    };
+    release_back::schedule::watch_with_refresh(&bus, &settings, &providers, refresh, shutdown)
         .await
         .map_err(lift)?;
     Ok(EXIT_OK)

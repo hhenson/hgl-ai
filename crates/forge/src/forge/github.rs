@@ -23,6 +23,7 @@ use super::{
     ReviewThreadComment, RoleCredential, Stop, Submission, TierIssue, TierPullSnapshot,
 };
 
+pub mod app;
 mod backlog;
 pub mod git;
 mod intake;

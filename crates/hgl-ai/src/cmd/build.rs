@@ -2396,6 +2396,8 @@ mod tests {
             updated_at: String::new(),
             restarts: None,
             outgoing: None,
+            remote_boot: None,
+            restart_window: None,
         }
     }
 

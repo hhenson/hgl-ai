@@ -703,6 +703,17 @@ parser = "lines"
 needs = ["tool:python3", "tool:forgejo", "tool:git"]
 
 [[step]]
+name = "release-back-credentials"
+# Two fixture App keys and an accepted Unix socket. GitHub replies are scripted.
+run = "cargo test -p hgl-ai-forge --locked --features integration-tests --lib -- forge::github::app::service::live_tests"
+platforms = ["linux", "macos"]
+paths = ["crates/hgl-ai/src/cmd/gh/release_back*", "crates/forge/src/forge/github/app.rs", "crates/forge/src/forge/github/app/**", "examples/release-back*.toml", "packaging/release-back/**", "recipes/hgl-ai.toml"]
+memcap_gb = 32
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo", "tool:openssl"]
+
+[[step]]
 name = "release-back-integration"
 # Live nats-server, real time: a release alert replayed after the hub's deduplication window
 # is found among the retained notes and not sent twice (hgl-ai#836). Fails without the server.
