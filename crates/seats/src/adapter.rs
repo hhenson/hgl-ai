@@ -184,7 +184,7 @@ fn cargo_path(
         .map(PathBuf::from)
         .or_else(|| {
             home.filter(|p| !p.is_empty())
-                .map(|p| PathBuf::from(p).join(".cargo"))
+                .map(|p| hgl_ai_config::AccountPaths::default().cargo_home(Path::new(&p)))
         })?;
     if !cargo.is_absolute() {
         return None;

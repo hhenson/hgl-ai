@@ -18,9 +18,9 @@ enum Sub {
     #[command(hide = true)]
     Run {
         #[arg(long, value_name = "FILE")]
-        nats_server: std::path::PathBuf,
+        nats_server: Option<std::path::PathBuf>,
         #[arg(long, value_name = "FILE")]
-        nats_conf: std::path::PathBuf,
+        nats_conf: Option<std::path::PathBuf>,
     },
     /// Start the hub services.
     Start {
@@ -91,7 +91,7 @@ struct InstallArgs {
     /// Client port from the server profile.
     #[arg(long)]
     port: Option<u16>,
-    /// JetStream store directory (default ~/.local/share/hgl-ai/nats).
+    /// JetStream store directory (defaults to nats under the server data directory).
     #[arg(long)]
     store: Option<String>,
     /// Host label when the configuration is new (default `hub`).
@@ -149,7 +149,7 @@ struct InstallArgs {
     #[arg(long, value_name = "DIR")]
     server_home: Option<std::path::PathBuf>,
     /// The OS user this host's client (bridge, agents) runs as, when not you: this
-    /// host's client credential goes to its ~/.config/hgl-ai/hub.token, not to you.
+    /// host's client credential goes beside that user's configuration.
     #[arg(long, value_name = "NAME")]
     client_user: Option<String>,
     /// Print the steps that need root as a script, and run none of them.
@@ -348,9 +348,13 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             nats_server,
             nats_conf,
         } => {
+            let cfg = ctx.load_config()?;
+            let data = cfg.data_dir()?;
+            let nats_server = nats_server.unwrap_or_else(|| install::nats::release_path(&data));
+            let nats_conf = nats_conf.unwrap_or_else(|| data.join("nats.conf"));
             server::run_hub(
                 &BusHub,
-                &ctx.load_config()?,
+                &cfg,
                 &real,
                 &nats_server,
                 &nats_conf,

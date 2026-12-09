@@ -29,8 +29,7 @@ pub struct Env {
     pub home: PathBuf,
     /// The `config.toml` in use.
     pub config_path: PathBuf,
-    /// `$XDG_CONFIG_HOME`, else `~/.config`.
-    pub xdg_config_home: PathBuf,
+    pub account_paths: hgl_ai_config::AccountPaths,
     /// `PATH` at install time; the bridge service gets this one.
     pub path_var: String,
     pub os: Os,
@@ -53,10 +52,12 @@ impl Env {
             .filter(|h| !h.is_empty())
             .map(PathBuf::from)
             .ok_or_else(|| other("HOME is not set"))?;
-        let xdg_config_home = match std::env::var_os("XDG_CONFIG_HOME") {
-            Some(x) if !x.is_empty() => PathBuf::from(x),
-            _ => home.join(".config"),
-        };
+        let account_paths = hgl_ai_config::AccountPaths::current();
+        for (key, path) in account_paths.overrides() {
+            if !path.to_str().is_some_and(|p| !p.contains(char::is_control)) {
+                return Err(other(format!("{key} is not a valid service path")));
+            }
+        }
         let config_path = std::path::absolute(&config_path).unwrap_or(config_path);
         let exe = std::env::current_exe()
             .map_err(|e| other(format!("locating the hgl-ai executable: {e}")))?;
@@ -68,7 +69,7 @@ impl Env {
             }),
             home,
             config_path,
-            xdg_config_home,
+            account_paths,
             path_var: std::env::var("PATH").unwrap_or_default(),
             os: Os::current(),
             arch: std::env::consts::ARCH.to_string(),
@@ -107,6 +108,17 @@ impl Env {
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."))
+    }
+
+    pub fn new_config(&self, host: impl Into<String>) -> hgl_ai_config::Config {
+        let mut cfg = hgl_ai_config::Config::new(host);
+        cfg.paths.data_dir = self.contract(&self.account_paths.data_dir(&self.home));
+        cfg.hub.token_file = self.contract(&self.client_token_path());
+        cfg
+    }
+
+    pub fn xdg_config_home(&self) -> PathBuf {
+        self.account_paths.config_home(&self.home)
     }
 
     /// Where `client install` keeps the hub token: beside `config.toml`.

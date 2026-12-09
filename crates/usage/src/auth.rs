@@ -15,8 +15,8 @@ use serde_json::Value;
 #[derive(Clone, Debug)]
 pub struct ProbeCredentials {
     claude: Option<PathBuf>,
-    codex: Option<PathBuf>,
-    agy: Option<PathBuf>,
+    pub(crate) codex: Option<PathBuf>,
+    pub(crate) agy: Option<PathBuf>,
     pub(crate) kimi: Option<PathBuf>,
     /// The Kimi CLI managed profile name from `[usage.kimi]`; set by
     /// [`Sources::with_kimi`]. Without it Kimi is never reported signed in.
@@ -26,6 +26,7 @@ pub struct ProbeCredentials {
     codex_env: bool,
     gemini_env: bool,
     gh_env: bool,
+    gh_enterprise_env: bool,
 }
 
 impl ProbeCredentials {
@@ -66,17 +67,17 @@ impl ProbeCredentials {
 
     /// Capture paths and presence flags only. Check files afresh at each probe.
     pub fn new(home: Option<&Path>, var: impl Fn(&str) -> Option<OsString>) -> Self {
-        let dir = |key: &str| var(key).filter(|v| !v.is_empty()).map(PathBuf::from);
+        let paths = hgl_ai_config::AccountPaths::capture(&var);
+        let base = home.unwrap_or(Path::new(""));
+        let available = |p: PathBuf| (home.is_some() || p.is_absolute()).then_some(p);
         let has =
             |key: &str| var(key).is_some_and(|v| v.to_str().is_some_and(|s| !s.trim().is_empty()));
         Self {
-            claude: dir("CLAUDE_CONFIG_DIR").or_else(|| home.map(|h| h.join(".claude"))),
-            codex: dir("CODEX_HOME").or_else(|| home.map(|h| h.join(".codex"))),
-            agy: home.map(|h| h.join(".gemini/antigravity-cli")),
-            kimi: dir("KIMI_CODE_HOME").or_else(|| home.map(|h| h.join(".kimi-code"))),
-            gh: dir("GH_CONFIG_DIR")
-                .or_else(|| dir("XDG_CONFIG_HOME").map(|d| d.join("gh")))
-                .or_else(|| home.map(|h| h.join(".config/gh"))),
+            claude: available(paths.runtime_home(base, Runtime::Claude)),
+            codex: available(paths.runtime_home(base, Runtime::Codex)),
+            agy: available(paths.agy_usage(base)),
+            kimi: available(paths.runtime_home(base, Runtime::Kimi)),
+            gh: available(paths.gh_dir(base)),
             kimi_managed: None,
             claude_env: has("CLAUDE_CODE_OAUTH_TOKEN")
                 || has("ANTHROPIC_API_KEY")
@@ -84,6 +85,7 @@ impl ProbeCredentials {
             codex_env: has("OPENAI_API_KEY"),
             gemini_env: has("GEMINI_API_KEY"),
             gh_env: has("GH_TOKEN") || has("GITHUB_TOKEN"),
+            gh_enterprise_env: has("GH_ENTERPRISE_TOKEN") || has("GITHUB_ENTERPRISE_TOKEN"),
         }
     }
 
@@ -120,8 +122,13 @@ impl ProbeCredentials {
         }
     }
 
-    pub fn github(&self) -> bool {
-        if self.gh_env {
+    pub fn github(&self, hostname: &str, public_host: &str) -> bool {
+        let env_token = if hostname.eq_ignore_ascii_case(public_host) {
+            self.gh_env
+        } else {
+            self.gh_enterprise_env
+        };
+        if env_token {
             return true;
         }
         let Some(bytes) = self
@@ -134,7 +141,7 @@ impl ProbeCredentials {
         let Ok(hosts) = serde_yaml_ng::from_slice::<serde_yaml_ng::Value>(&bytes) else {
             return false;
         };
-        let host = &hosts["github.com"];
+        let host = &hosts[hostname];
         // gh can retain inactive accounts and keyring-backed usernames. Only
         // the host-wide token or the active user's inline token authorizes a probe.
         let inline = |v: &serde_yaml_ng::Value| {
@@ -181,6 +188,29 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn saved_logins_follow_the_usage_override_and_selected_forge_host() {
+        let d = tempfile::tempdir().unwrap();
+        let agy = d.path().join("agy-state");
+        let xdg = d.path().join("settings");
+        let probe = ProbeCredentials::new(Some(d.path()), |key| match key {
+            "XDG_CONFIG_HOME" => Some(xdg.clone().into_os_string()),
+            "HGL_AI_USAGE_AGY_HOME" => Some(agy.clone().into_os_string()),
+            _ => None,
+        });
+        fs::create_dir_all(xdg.join("gh")).unwrap();
+        fs::write(
+            xdg.join("gh/hosts.yml"),
+            "first.example:\n  oauth_token: fixture\n",
+        )
+        .unwrap();
+        assert!(probe.github("first.example", "public.example"));
+        assert!(!probe.github("second.example", "public.example"));
+        fs::create_dir_all(&agy).unwrap();
+        fs::write(agy.join("antigravity-oauth-token"), "fixture").unwrap();
+        assert!(probe.present(Runtime::Agy));
+    }
+
+    #[test]
     fn checks_configured_credentials_and_rechecks_files_after_logout() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
@@ -193,7 +223,7 @@ mod tests {
         for rt in Runtime::ALL {
             assert!(!auth.present(*rt));
         }
-        assert!(!auth.github());
+        assert!(!auth.github("code.example", "public.example"));
         for (rt, path, data) in [
             (
                 Runtime::Claude,

@@ -36,6 +36,7 @@ struct Account<'a> {
     name: &'a str,
     home: PathBuf,
     service: Service,
+    paths: hgl_ai_config::AccountPaths,
 }
 
 impl<'a> Account<'a> {
@@ -60,6 +61,7 @@ impl<'a> Account<'a> {
         }
         path_arg(&home)?;
         Ok(Self {
+            paths: sys.env().install.target_paths.for_home(&home),
             name,
             home,
             service,
@@ -85,7 +87,7 @@ impl<'a> Account<'a> {
         builder: Option<&str>,
     ) -> Result<String> {
         let home = path_arg(&self.home)?;
-        let dir = self.home.join(".config/hgl-ai");
+        let dir = self.paths.config_dir(&self.home);
         let dest = dir.join("hub.token");
         let source = token
             .map(|t| std::path::absolute(sys.env().expand(t)).map_err(crate::io_at(Path::new(t))))
@@ -97,12 +99,19 @@ impl<'a> Account<'a> {
             path_arg(&dest)?
         };
         let path = self.path(exe);
-        let as_role = Cmd::new("sudo")
+        let mut as_role = Cmd::new("sudo")
             .args(["-u", self.name, "/usr/bin/env", "-i"])
             .arg(format!("HOME={home}"))
             .arg(format!("USER={}", self.name))
             .arg(format!("LOGNAME={}", self.name))
             .arg(format!("PATH={path}"));
+        as_role = as_role.arg(format!(
+            "HGL_AI_CONFIG={}",
+            path_arg(&dir.join("config.toml"))?
+        ));
+        for (key, value) in self.paths.overrides() {
+            as_role = as_role.arg(format!("{key}={}", path_arg(value)?));
+        }
         let mut cmd = Cmd::new(exe).args([
             "client",
             "configure-daemon",
@@ -155,7 +164,7 @@ impl<'a> Account<'a> {
     }
 
     fn daemon(&self, script: &mut String, exe: &str, owner: &str, label: &str) {
-        let home = self.home.display();
+        let config = self.paths.config_dir(&self.home).join("config.toml");
         let mut args = vec![
             self.service.short().into(),
             "run".into(),
@@ -171,24 +180,25 @@ impl<'a> Account<'a> {
             args,
             env: vec![
                 ("PATH".into(), self.path(exe)),
-                (
-                    "HGL_AI_CONFIG".into(),
-                    format!("{home}/.config/hgl-ai/config.toml"),
-                ),
+                ("HGL_AI_CONFIG".into(), config.display().to_string()),
                 (OWNER_KEY.into(), owner.into()),
-            ],
+            ]
+            .into_iter()
+            .chain(
+                self.paths
+                    .overrides()
+                    .map(|(key, p)| (key.into(), p.display().to_string())),
+            )
+            .collect(),
             log: None,
         };
+        let data = self.paths.data_dir(&self.home);
         for slot in [Slot::A, Slot::B] {
-            let plist = daemon_pair::render(&spec, label, slot, self.name, &self.home);
+            let plist = daemon_pair::render(&spec, label, slot, self.name, &self.home, &data);
             write_plist_function(script, self.service, slot, &plist);
         }
         let short = self.service.short();
-        script.push_str(&daemon_pair::script_account(
-            self.service,
-            self.name,
-            &self.home,
-        ));
+        script.push_str(&daemon_pair::script_account(self.service, self.name, &data));
         writeln!(script, "pair_busy=${short}_busy\npair_daemon").unwrap();
     }
 }
@@ -391,7 +401,7 @@ pub fn install(
         script.push_str(&daemon_pair::script_account(
             account.service,
             account.name,
-            &account.home,
+            &account.paths.data_dir(&account.home),
         ));
         writeln!(
             script,
@@ -547,14 +557,20 @@ pub fn uninstall(sys: &dyn System, purge: bool, print_only: bool) -> Result<()> 
         .unwrap();
         script.push_str("  role_uid=$(id -u \"$role\"); [ \"$role_uid\" != 0 ] && [ \"$role_uid\" != \"$(id -u)\" ] || fail 'unsafe daemon UID'\n");
         writeln!(script, "  unload system/{label}").unwrap();
-        let ready = daemon_pair::ready_file(service, Path::new("$home"), slot);
+        let legacy = hgl_ai_config::AccountPaths::default().data_dir(Path::new("$home"));
+        writeln!(script, "  xdg=$(plutil -extract EnvironmentVariables.XDG_DATA_HOME raw -o - {dest} 2>/dev/null) || xdg=''").unwrap();
+        writeln!(
+            script,
+            "  if [ -n \"$xdg\" ]; then data=\"$xdg/hgl-ai\"; else data=\"{}\"; fi",
+            legacy.display()
+        )
+        .unwrap();
+        let ready = daemon_pair::ready_file(service, Path::new("$data"), slot);
         writeln!(script, "  sudo -u \"$role\" rm -f \"{}\"", ready.display()).unwrap();
         if service == Service::Bridge {
             for rt in hgl_ai_proto::Runtime::ALL {
-                let dir = crate::skill::skill_dir(sys.env(), *rt);
-                let subdir = dir
-                    .strip_prefix(&sys.env().home)
-                    .expect("skill beneath home");
+                let native = hgl_ai_config::account_paths::runtime(*rt);
+                let subdir = Path::new(&native.home).join(&native.skills).join("hgl-ai");
                 writeln!(
                     script,
                     "  sudo -u \"$role\" rm -rf \"$home/{}\"",
@@ -564,7 +580,12 @@ pub fn uninstall(sys: &dyn System, purge: bool, print_only: bool) -> Result<()> 
             }
         }
         if purge {
-            script.push_str("  sudo -u \"$role\" rm -f \"$home/.config/hgl-ai/config.toml\" \"$home/.config/hgl-ai/hub.token\"\n");
+            writeln!(
+                script,
+                "  config=$(plutil -extract EnvironmentVariables.HGL_AI_CONFIG raw -o - {dest})"
+            )
+            .unwrap();
+            script.push_str("  sudo -u \"$role\" rm -f \"$config\" \"${config%/*}/hub.token\"\n");
         }
         writeln!(script, "  sudo rm -f {dest}\nfi").unwrap();
     }
@@ -621,11 +642,18 @@ pub fn handover(sys: &dyn System, service: Service, print_only: bool) -> Result<
         .map(PathBuf::from)
         .ok_or_else(|| other(format!("cannot read the {short} daemon's HOME")))?;
     path_arg(&home)?;
-    let standby = daemon_pair::retarget(&text, service, &base, slot, &home)?;
+    let paths = hgl_ai_config::AccountPaths::capture(|key| {
+        (key == "XDG_DATA_HOME")
+            .then(|| service::plist_property(sys, &plist, "EnvironmentVariables.XDG_DATA_HOME"))
+            .flatten()
+            .map(Into::into)
+    });
+    let data = paths.data_dir(&home);
+    let standby = daemon_pair::retarget(&text, service, &base, slot, &data)?;
     let mut script = format!(
         "#!/bin/sh\n{LOCK}\n{ACCOUNT_STEPS}\n{STEPS}\n{}{}",
         daemon_pair::script_vars(service, &base),
-        daemon_pair::script_account(service, &role, &home)
+        daemon_pair::script_account(service, &role, &data)
     );
     verify_namespace(&mut script, sys, service, &base);
     for s in [Slot::A, Slot::B] {
@@ -726,6 +754,11 @@ mod tests {
         let next = daemon_pair::label(&base, Slot::B);
         let service_home = Path::new("/Library/fixture-seat-home");
         f.env.install.service_namespace = namespace.into();
+        f.env.install.target_paths.config_home = Some("role-config".into());
+        f.env.install.target_paths.data_home = Some("role-data".into());
+        f.env.account_paths = hgl_ai_config::AccountPaths::capture(|key| {
+            (key == "CODEX_HOME").then(|| "/fixture/installer-codex".into())
+        });
         f.env.install.macos_bridge.user = "_bot".into();
         f.env.install.macos_bridge.home = service_home.into();
         f.env.exe = "/usr/local/bin/hgl-ai".into();
@@ -744,6 +777,9 @@ mod tests {
                     } else {
                         Output::success("/Library/fixture-seat-home")
                     }
+                }
+                ("plutil", ["-extract", "EnvironmentVariables.XDG_DATA_HOME", ..]) => {
+                    Output::success("/Library/fixture-seat-home/role-data")
                 }
                 ("plutil", ["-extract", "UserName", ..]) => Output::success("_bot"),
                 _ => Output::failure(113, "not found"),
@@ -764,9 +800,16 @@ mod tests {
         assert!(f.runs().is_empty());
         assert!(!f.output().contains("private seat fixture"));
         assert!(!job(&base).exists());
+        assert!(!f.output().contains("/fixture/installer-codex"));
         let script = redirect(&f.output(), &fixture);
         let installed = run(&script);
         assert!(installed.status.success(), "{installed:?}");
+        let target = fixture.join("Library/fixture-seat-home");
+        assert_eq!(
+            fs::read_to_string(target.join("role-config/hgl-ai/hub.token")).unwrap(),
+            "private seat fixture"
+        );
+        assert!(target.join("role-data/hgl-ai/bridge-a.ready").is_file());
         assert_eq!(fs::read_to_string(&journal).unwrap(), "a\n");
         assert!(
             fs::read_to_string(plist(&next))
@@ -1237,7 +1280,7 @@ mod tests {
                 Service::Builder,
                 &builder_label,
                 Slot::B,
-                &fixture.join("Library/fixture-build-home")
+                &fixture.join("Library/fixture-build-home/.local/share/hgl-ai")
             )
             .unwrap()
         );

@@ -22,8 +22,9 @@ pub fn runtime_program(runtime: Runtime) -> PathBuf {
     if runtime == Runtime::Kimi
         && let Ok(home) = hgl_ai_seatbelt::service_home()
     {
-        let program = home
-            .join(hgl_ai_config::KIMI_BIN_DIR)
+        let program = hgl_ai_config::AccountPaths::default()
+            .runtime_home(&home, runtime)
+            .join("bin")
             .join(runtime.as_str());
         if proc::executable(&program) {
             return program;

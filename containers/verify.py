@@ -47,8 +47,8 @@ if role == "seats":
     expect("Claude sandbox", claude["sandbox"]["enabled"], False)
     codex = tomllib.loads(Path("/etc/codex/config.toml").read_text())
     expect("Codex defaults", codex, {"check_for_update_on_startup": False})
-    for directory in [".claude/skills", ".codex/skills", ".gemini/config/skills"]:
-        skill = Path.home() / directory / "hgl-ai/SKILL.md"
+    for runtime in ["claude", "codex", "agy"]:
+        skill = Path(output("hgl-ai", "client", "skill-path", runtime))
         expect("skill", hashlib.sha256(skill.read_bytes()).hexdigest(), skill_sha256)
 else:
     for cli in ["claude", "codex", "agy"]:

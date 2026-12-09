@@ -115,26 +115,33 @@ pub(crate) fn slack_enabled(sys: &dyn System, user: &hgl_ai_config::ServerUser) 
 /// Where the server user keeps things, by its home.
 pub struct Layout {
     pub home: PathBuf,
+    paths: hgl_ai_config::AccountPaths,
 }
 
 impl Layout {
-    pub fn config(&self) -> PathBuf {
-        self.home.join(".config/hgl-ai/config.toml")
+    pub fn new(sys: &dyn System, home: PathBuf) -> Self {
+        Self {
+            paths: sys.env().install.target_paths.for_home(&home),
+            home,
+        }
     }
-    pub fn data(&self) -> PathBuf {
-        self.home.join(".local/share/hgl-ai")
+    pub fn config_dir(&self) -> PathBuf {
+        self.paths.config_dir(&self.home)
+    }
+    pub fn config(&self) -> PathBuf {
+        self.config_dir().join("config.toml")
     }
     pub fn creds(&self) -> PathBuf {
-        self.home.join(".config/hgl-ai/hub-users")
+        self.config_dir().join("hub-users")
     }
     pub fn console_cred(&self) -> PathBuf {
         self.creds().join("console.cred")
     }
     pub fn client_cred(&self) -> PathBuf {
-        self.home.join(".config/hgl-ai/hub.token")
+        self.config_dir().join("hub.token")
     }
     pub fn github_token(&self) -> PathBuf {
-        self.home.join(".config/hgl-ai/github.token")
+        self.config_dir().join("github.token")
     }
 }
 
@@ -289,10 +296,9 @@ fn server_exe(sys: &dyn System) -> (PathBuf, bool) {
 /// `nats-server` for the hub unit: on the server user's `PATH`, else the pinned release
 /// the server user's step downloads into its data directory. Chosen here only: the
 /// server user's step is told it (`--nats-server`).
-fn nats_for(sys: &dyn System, layout: &Layout) -> PathBuf {
+fn system_nats(sys: &dyn System) -> Option<PathBuf> {
     sys.which_on(&server_path(sys), "nats-server")
         .filter(|p| !p.starts_with(&sys.env().home))
-        .unwrap_or_else(|| crate::nats::release_path(&layout.data()))
 }
 
 /// The client user's home, from the account database.
@@ -367,10 +373,13 @@ fn sudo_as(
 ) -> Cmd {
     let mut c = Cmd::new("-u")
         .arg(user.to_string())
-        .arg("env")
+        .args(["env", "-i"])
         .arg(format!("HOME={}", layout.home.display()))
         .arg(format!("PATH={path}"))
         .arg(format!("HGL_AI_CONFIG={}", layout.config().display()));
+    for (key, value) in layout.paths.overrides() {
+        c = c.arg(format!("{key}={}", value.display()));
+    }
     for (k, v) in extra_env {
         c = c.arg(format!("{k}={v}"));
     }
@@ -379,24 +388,27 @@ fn sudo_as(
 
 /// The services' specs as the server user runs them.
 fn specs(sys: &dyn System, o: &SystemOpts, console: bool) -> Vec<Spec> {
-    let layout = Layout {
-        home: o.home.clone(),
-    };
-    let data = layout.data();
+    let layout = Layout::new(sys, o.home.clone());
     let (exe, _) = server_exe(sys);
     let path = server_path(sys);
     let os = sys.env().os;
-    let mut out = vec![Spec {
-        log: service::system_log_path(os, Service::Hub),
-        ..Spec::hub(
-            &nats_for(sys, &layout),
-            &exe,
-            &data.join("nats.conf"),
-            &data,
-            &layout.config(),
-        )
-        .with_credential(Some(&layout.creds().join(format!("{}-admin.cred", o.host))))
-    }];
+    let mut hub_args = vec!["server".into(), "run".into()];
+    if let Some(nats) = system_nats(sys) {
+        hub_args.extend(["--nats-server".into(), nats.display().to_string()]);
+    }
+    let mut out = vec![
+        Spec {
+            service: Service::Hub,
+            program: exe.clone(),
+            args: hub_args,
+            env: vec![(
+                "HGL_AI_CONFIG".into(),
+                layout.config().display().to_string(),
+            )],
+            log: service::system_log_path(os, Service::Hub),
+        }
+        .with_credential(Some(&layout.creds().join(format!("{}-admin.cred", o.host)))),
+    ];
     let host = &o.host;
     let svc = |s: Service, args: &[&str], cred: PathBuf| Spec {
         service: s,
@@ -444,6 +456,14 @@ fn specs(sys: &dyn System, o: &SystemOpts, console: bool) -> Vec<Spec> {
                 .creds()
                 .join(format!("{}.cred", crate::server::SLACK_USER)),
         ));
+    }
+    for spec in &mut out {
+        spec.env.extend(
+            layout
+                .paths
+                .overrides()
+                .map(|(key, path)| (key.into(), path.display().to_string())),
+        );
     }
     out
 }
@@ -520,9 +540,7 @@ pub fn install(sys: &dyn System, o: &SystemOpts) -> Result<Option<String>> {
     }
     let env = sys.env();
     let os = env.os;
-    let layout = Layout {
-        home: o.home.clone(),
-    };
+    let layout = Layout::new(sys, o.home.clone());
     let user = o.user.as_str();
     if !hgl_ai_config::install::account_name(user)
         || user == "root"
@@ -622,7 +640,6 @@ pub fn install(sys: &dyn System, o: &SystemOpts) -> Result<Option<String>> {
     }
     let path = server_path(sys);
     let token_file = layout.github_token().display().to_string();
-    let nats = nats_for(sys, &layout).display().to_string();
     let mut inner = sudo_as(user, &layout, &path, &exe, &[]).args([
         "server",
         "install",
@@ -633,11 +650,11 @@ pub fn install(sys: &dyn System, o: &SystemOpts) -> Result<Option<String>> {
         "system",
         "--github-token-file",
         &token_file,
-        "--nats-server",
-        &nats,
-        "--host",
-        &o.host,
     ]);
+    if let Some(nats) = system_nats(sys) {
+        inner = inner.arg("--nats-server").arg(nats.display().to_string());
+    }
+    inner = inner.args(["--host", &o.host]);
     inner = inner.args(o.inner_args.iter().cloned());
     if !o.print_only {
         inner = inner.arg("--report-network");
@@ -699,7 +716,14 @@ pub fn install(sys: &dyn System, o: &SystemOpts) -> Result<Option<String>> {
     let hub_url = crate::server::local_url(&network.listen, network.port);
 
     // Units: staged under the owner's data directory, installed by root.
-    let stage = env.expand("~/.local/share/hgl-ai/system-units");
+    let owner_cfg = load_config(sys, env)?;
+    let stage = owner_cfg
+        .as_ref()
+        .map_or_else(
+            || env.account_paths.data_dir(&env.home),
+            |cfg| env.expand(&cfg.paths.data_dir),
+        )
+        .join("system-units");
     let unit_group = match os {
         Os::Linux => user.to_string(),
         Os::MacOs => "staff".into(),
@@ -742,14 +766,16 @@ pub fn install(sys: &dyn System, o: &SystemOpts) -> Result<Option<String>> {
             Os::Linux => service::system_unit_path(sys, spec.service),
             Os::MacOs => service::daemon_path(&labels[&spec.service]),
         };
+        // The staging directory may be shared. Root publishes the rendered bytes,
+        // including when a printed script runs later, without reopening the staged file.
+        let publish = r#"t=$(mktemp "$1.XXXXXX")
+trap 'rm -f "$t"' EXIT
+printf '%s' "$2" > "$t"
+chmod 0644 "$t"
+mv -f "$t" "$1""#;
         root.step(
             &format!("the {} service", spec.service.short()),
-            Cmd::new("install").args([
-                "-m",
-                "0644",
-                &staged.display().to_string(),
-                &dest.display().to_string(),
-            ]),
+            Cmd::new("sh").args(["-ec", publish, "sh", &dest.display().to_string(), &text]),
         )?;
         names.push(spec.service);
     }
@@ -873,31 +899,52 @@ pub fn install(sys: &dyn System, o: &SystemOpts) -> Result<Option<String>> {
     // or `--client-user`. The server user reads it and that user writes it: root never
     // reads a file the server user controls, nor writes where another user can plant a
     // symlink.
-    let read = Cmd::new("sudo").args([
-        "-u",
-        user,
-        "cat",
-        &layout.client_cred().display().to_string(),
+    let reader = sudo_as(user, &layout, &path, Path::new("sh"), &[]).args([
+        "-ec",
+        r#"p=$("$1" config path client-token); exec cat -- "$p""#,
+        "sh",
+        &exe.display().to_string(),
     ]);
+    let read = Cmd::new("sudo").arg(reader.program).args(reader.args);
     let writer =
         |dir: &Path| Cmd::new("sh").args(["-c", CRED_WRITER, "sh", &dir.display().to_string()]);
+    let owner_token = owner_cfg.as_ref().map_or_else(
+        || env.client_token_path(),
+        |cfg| env.expand(&cfg.hub.token_file),
+    );
     let (to, shown) = match &client {
         Some((name, home)) => {
-            let w = writer(&home.join(".config/hgl-ai"));
+            let target = Layout::new(sys, home.clone());
+            let w = writer(&target.config_dir());
             root.pipe(
                 &format!("this host's client credential, for {name}: read as {user}, written as {name} (mode 0600)"),
                 read,
                 Cmd::new("sudo").args(["-u", name]).arg(w.program).args(w.args),
             )?;
-            (name.to_string(), "~/.config/hgl-ai/hub.token".to_string())
+            (
+                name.to_string(),
+                shell_quote(&target.client_cred().display().to_string()),
+            )
         }
         None => {
+            let write = if owner_token == env.client_token_path() {
+                writer(&env.config_dir())
+            } else {
+                // A configured parent can hold unrelated files. Keep its permissions.
+                let save = format!(r#"umask 077; mkdir -p "$(dirname "$1")"; {SECRET_WRITER}"#);
+                Cmd::new("sh").args(["-ec", &save, "sh", &owner_token.display().to_string()])
+            };
             root.pipe(
                 &format!("this host's client credential, for you: read as {user}, written by you (mode 0600)"),
                 read,
-                writer(&env.config_dir()),
+                write,
             )?;
-            (owner.clone(), env.contract(&env.client_token_path()))
+            let token = env.contract(&owner_token);
+            let shown = match token.strip_prefix("~/") {
+                Some(relative) => format!("~/{}", shell_quote(relative)),
+                None => shell_quote(&token),
+            };
+            (owner.clone(), shown)
         }
     };
     let mut next = format!(
@@ -910,8 +957,8 @@ pub fn install(sys: &dyn System, o: &SystemOpts) -> Result<Option<String>> {
         // The owner manages the system jobs. With --client-user the role
         // already has its private hub.token and opens it in its own step.
         let token = client.as_ref().map_or_else(
-            || env.client_token_path(),
-            |(_, h)| h.join(".config/hgl-ai/hub.token"),
+            || owner_token.clone(),
+            |(_, h)| Layout::new(sys, h.clone()).client_cred(),
         );
         let mut cmd = Cmd::new("hgl-ai")
             .args(["client", "install", "--hub"])
@@ -924,7 +971,15 @@ pub fn install(sys: &dyn System, o: &SystemOpts) -> Result<Option<String>> {
         }
         next = cmd.to_string();
         "as yourself".to_string()
-    } else if client.is_some() {
+    } else if let Some((_, home)) = &client {
+        let paths = env.install.target_paths.for_home(home);
+        let vars = paths
+            .overrides()
+            .map(|(key, path)| format!("{key}={}", shell_quote(&path.display().to_string())))
+            .collect::<Vec<_>>();
+        if !vars.is_empty() {
+            next = format!("{} {next}", vars.join(" "));
+        }
         format!("as {to}")
     } else {
         "as yourself".to_string()
@@ -946,8 +1001,7 @@ pub fn install(sys: &dyn System, o: &SystemOpts) -> Result<Option<String>> {
         return Ok(Some(steps));
     }
     // The client's configuration names the server user, for `server status` and `doctor`.
-    let mut cfg =
-        load_config(sys, env)?.unwrap_or_else(|| hgl_ai_config::Config::new(o.host.clone()));
+    let mut cfg = owner_cfg.unwrap_or_else(|| env.new_config(o.host.clone()));
     cfg.server_user = Some(hgl_ai_config::ServerUser {
         name: user.to_string(),
         home: home.clone(),
@@ -1272,6 +1326,49 @@ mod tests {
     }
 
     #[test]
+    fn installer_stages_units_with_the_target_accounts_xdg_roots() {
+        let d = tempfile::tempdir().unwrap();
+        let mut f = fake(d.path(), Os::Linux, false);
+        let installer_data = f.env.home.join("installer-data");
+        f.env.account_paths = hgl_ai_config::AccountPaths::capture(|k| {
+            (k == "XDG_DATA_HOME").then(|| installer_data.clone().into_os_string())
+        });
+        f.env.install.target_paths.config_home = Some("role-settings".into());
+        f.env.install.target_paths.data_home = Some("role-data".into());
+        let mut o = opts(true);
+        o.home = "/fixture/service".into();
+        o.client_user = Some("agents".into());
+        let script = install(&f, &o).unwrap().unwrap();
+        assert!(script.contains("/fixture/service/role-settings/hgl-ai/github.token"));
+        assert!(script.contains("/home/agents/role-settings/hgl-ai"));
+        let units = installer_data.join("hgl-ai/system-units");
+        let coord = std::fs::read_to_string(units.join(Service::Coord.unit())).unwrap();
+        for value in [
+            "HGL_AI_CONFIG=/fixture/service/role-settings/hgl-ai/config.toml",
+            "HGL_AI_HUB_CREDENTIAL=/fixture/service/role-settings/hgl-ai/hub-users/hub-coord.cred",
+            "XDG_DATA_HOME=/fixture/service/role-data",
+        ] {
+            assert!(coord.contains(value), "{coord}");
+        }
+        assert!(!coord.contains(installer_data.to_str().unwrap()));
+
+        let mut owner_cfg = f.env.new_config("installer");
+        owner_cfg.hub.token_file = "~/private keys/seat.cred".into();
+        save_config(&f, &f.env, &owner_cfg).unwrap();
+        o.client_user = None;
+        let script = install(&f, &o).unwrap().unwrap();
+        assert!(
+            script.contains(&shell_quote(
+                &f.env
+                    .expand(&owner_cfg.hub.token_file)
+                    .display()
+                    .to_string()
+            ))
+        );
+        assert!(script.contains("--token-file ~/'private keys/seat.cred'"));
+    }
+
+    #[test]
     fn slack_root_steps_install_the_service_and_prompt_for_private_tokens() {
         let d = tempfile::tempdir().unwrap();
         let f = fake(d.path(), Os::Linux, true);
@@ -1305,9 +1402,9 @@ mod tests {
             "sudo useradd --system --user-group --home-dir /var/lib/hgl-ai --shell /usr/sbin/nologin hgl-ai",
             "sudo install -d -o hgl-ai -m 0700 /var/lib/hgl-ai",
             "sudo install -m 0755 ", // hgl-ai, out of the owner's home
-            "sudo -u hgl-ai env HOME=/var/lib/hgl-ai",
+            "sudo -u hgl-ai env -i HOME=/var/lib/hgl-ai",
             "server install --same-user --no-services --no-brew --units system --github-token-file /var/lib/hgl-ai/.config/hgl-ai/github.token --nats-server /usr/bin/nats-server --host hub --listen 192.0.2.10",
-            "sudo install -m 0644 ",
+            "chmod 0644",
             "/etc/systemd/system/hgl-ai-hub.service",
             "sudo systemctl daemon-reload",
             "sudo systemctl restart hgl-ai-hub.service",
@@ -1318,7 +1415,7 @@ mod tests {
             "HGL_AI_HUB_CREDENTIAL=/var/lib/hgl-ai/.config/hgl-ai/hub-users/hub-admin.cred",
             " init",
             "sudo systemctl restart hgl-ai-console.service",
-            "sudo -u hgl-ai cat /var/lib/hgl-ai/.config/hgl-ai/hub.token | sh -c ",
+            "config path client-token",
             "sudo -u hgl-ai sh -c ",
             "# next, as yourself: hgl-ai client install --hub nats://192.0.2.10:4222 --token-file ~/.config/hgl-ai/hub.token --host hub",
         ] {
@@ -1355,7 +1452,8 @@ mod tests {
         )
         .unwrap();
         assert!(
-            hub.contains("--nats-conf /var/lib/hgl-ai/.local/share/hgl-ai/nats.conf"),
+            hub.contains("server run --nats-server /usr/bin/nats-server")
+                && !hub.contains("--nats-conf"),
             "{hub}"
         );
         assert!(
@@ -1427,8 +1525,9 @@ mod tests {
         install(&f, &opts(false)).unwrap();
         let runs = f.runs();
         assert!(
-            runs.iter()
-                .all(|r| r.starts_with("sudo ") || r.starts_with("sh -c sudo -u hgl-ai cat ")),
+            runs.iter().all(|r| r.starts_with("sudo ")
+                || r.starts_with("sh -c sudo -u hgl-ai env -i ")
+                    && r.contains("config path client-token")),
             "{runs:?}"
         );
         // Each reads the terminal, for sudo's password; only the token step reads the
@@ -1588,12 +1687,10 @@ mod tests {
         let has = |want: &[&str]| steps.iter().any(|s| s == want);
         // The server user reads the credential; the client user writes it.
         assert!(
-            has(&[
-                "-u",
-                "hgl-ai",
-                "cat",
-                "/srv/hgl ai/.config/hgl-ai/hub.token"
-            ]),
+            steps.iter().any(
+                |s| s.starts_with(&["-u".into(), "hgl-ai".into(), "env".into()])
+                    && s.iter().any(|s| s.contains("config path client-token"))
+            ),
             "{steps:#?}"
         );
         assert!(
@@ -1654,7 +1751,8 @@ mod tests {
         let runs = f.runs();
         assert!(
             runs.iter()
-                .any(|r| r.starts_with("sh -c sudo -u hgl-ai cat ")
+                .any(|r| r.starts_with("sh -c sudo -u hgl-ai env -i ")
+                    && r.contains("config path client-token")
                     && r.contains(" | sudo -u agents sh -c ")),
             "{runs:?}"
         );
@@ -1708,7 +1806,8 @@ mod tests {
             let script = off_tty(d.path(), &script, "\n");
             let shim = format!(
                 "sudo() {{ if [ \"$1\" = -u ]; then u=$2; shift 2; \
-                 case \"$u:$1\" in hgl-ai:cat|agents:sh) \"$@\"; return;; esac; fi; }}\n{script}\n"
+                 case \"$u:$1\":\"$*\" in hgl-ai:env:*client-token*) cat {seat}; return;; agents:sh:*) \"$@\"; return;; esac; fi; }}\n{script}\n",
+                seat = shell_quote(&cred.display().to_string())
             );
             std::process::Command::new("sh")
                 .arg("-c")
@@ -1791,9 +1890,7 @@ mod tests {
         // The installer named as the client user: the plain install.
         o.client_user = Some("owner".into());
         let script = install(&f, &o).unwrap().unwrap();
-        assert!(
-            script.contains("sudo -u hgl-ai cat /var/lib/hgl-ai/.config/hgl-ai/hub.token | sh -c ")
-        );
+        assert!(script.contains("config path client-token"));
     }
 
     /// One `nats-server`, chosen once: the unit and the server user's step agree.
@@ -1816,10 +1913,7 @@ mod tests {
             script.contains("--nats-server /usr/local/bin/nats-server "),
             "{script}"
         );
-        assert!(
-            hub_unit(&f)
-                .contains("server run --nats-server /usr/local/bin/nats-server --nats-conf ")
-        );
+        assert!(hub_unit(&f).contains("server run --nats-server /usr/local/bin/nats-server"));
         // Only under the installer's home, which the server user cannot reach: the
         // pinned release in its data directory, for both.
         let mut f = fake(d.path(), Os::Linux, true);
@@ -1827,12 +1921,8 @@ mod tests {
         f.env.path_var = format!("{}:/usr/local/bin:/usr/bin", mine.display());
         f.tool_at("nats-server", &mine);
         let script = install(&f, &opts(true)).unwrap().unwrap();
-        let ours = "/var/lib/hgl-ai/.local/share/hgl-ai/bin/nats-server";
-        assert!(
-            script.contains(&format!("--nats-server {ours} ")),
-            "{script}"
-        );
-        assert!(hub_unit(&f).contains(&format!("server run --nats-server {ours} --nats-conf ")));
+        assert!(!script.contains("--nats-server"), "{script}");
+        assert!(hub_unit(&f).contains("server run\n"));
     }
 
     /// The coordinator's token: asked here without echo, piped to the server user, who

@@ -1,6 +1,6 @@
 //! `hgl-ai server install` at a terminal (hgl-ai#90): the binary runs on a pseudo-terminal
 //! with a `sudo` on `PATH` that records each step and whether its input is a terminal,
-//! and runs only the server user's token writer. The coordinator's token is typed at
+//! and runs the server user's credential reader and token writer. The coordinator's token is typed at
 //! the prompt; nothing under `sudo` reads the terminal, and every step after it runs.
 //! Nothing here touches a running hub or service: the "hub" is a listener of the test.
 #![cfg(target_os = "linux")]
@@ -18,23 +18,23 @@ const TOKEN_PROMPT: &str = "GitHub token for the coordinator (Enter keeps the cu
 const CONFIRM: &str = "Run it? [y/N] ";
 const SERVER_USER: &str = "hgl-ai-pty-test";
 
-/// Record each call, return the server-account step's network report when requested,
-/// print the fixture credential for `cat`, and run the writers as this user.
+/// Keep one record per call, including arguments containing newlines. Simulate the
+/// server install and execute the credential read and write against the fixture files.
 const SUDO: &str = r#"#!/bin/sh
 if [ -t 0 ]; then t=tty; else t=notty; fi
-printf '%s %s\n' "$t" "$*" >>"$SUDO_LOG"
+printf '%s %s\0' "$t" "$*" >>"$SUDO_LOG"
 if [ "$1" = -u ]; then
   shift 2
-  case "$1" in
-    env)
+  case "$1:$2" in
+    env:-i)
       for arg; do
         if [ "$arg" = --report-network ]; then
           printf '%s\n' "$SUDO_INSTALL_NETWORK"
           exit 0
         fi
-      done ;;
-    cat) printf 'seat-credential\n'; exit 0 ;;
-    sh) exec "$@" ;;
+      done
+      case "$*" in *' sh -ec '*) exec "$@" ;; esac ;;
+    sh:-c) exec "$@" ;;
   esac
 fi
 exit 0
@@ -56,7 +56,14 @@ impl Fixture {
         std::fs::set_permissions(bin.join("sudo"), std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::create_dir_all(root.join("home")).unwrap();
         // What the server user's own step (here only recorded) makes.
-        std::fs::create_dir_all(root.join("srv/.config/hgl-ai")).unwrap();
+        let config_dir = root.join("srv/.config/hgl-ai");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::write(
+            config_dir.join("config.toml"),
+            "host = 'ptyhost'\n[hub]\nurl = 'nats://hub.example:4222'\ntoken_file = '~/private seat.cred'\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("srv/private seat.cred"), "seat-credential\n").unwrap();
         let hub = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         Fixture {
             _dir: dir,
@@ -72,7 +79,7 @@ impl Fixture {
     fn sudo_log(&self) -> Vec<String> {
         std::fs::read_to_string(self.root.join("sudo.log"))
             .unwrap_or_default()
-            .lines()
+            .split_terminator('\0')
             .map(str::to_string)
             .collect()
     }
@@ -232,9 +239,22 @@ fn the_token_is_typed_at_the_terminal_and_the_install_goes_on() {
         .iter()
         .position(|l| l == "tty systemctl restart hgl-ai-coord.service")
         .unwrap_or_else(|| panic!("{log:#?}"));
-    assert!(w < restart, "{log:#?}");
+    let server_env = format!("tty -u {SERVER_USER} env -i ");
+    let config = fx.root.join("srv/.config/hgl-ai/config.toml");
+    let read = log
+        .iter()
+        .position(|l| {
+            l.starts_with(&server_env)
+                && l.contains(&format!(" HGL_AI_CONFIG={} ", config.display()))
+                && l.contains(" sh -ec ")
+                && l.contains("config path client-token")
+        })
+        .unwrap_or_else(|| panic!("no server credential reader: {log:#?}"));
+    assert!(w < restart && restart < read, "{log:#?}");
     let cred = fx.root.join("home/.config/hgl-ai/hub.token");
     assert_eq!(std::fs::read_to_string(&cred).unwrap(), "seat-credential\n");
+    assert_eq!(mode(&cred), 0o600);
+    assert!(!shown.contains("seat-credential"), "{shown}");
     assert!(
         shown.contains("Next, on this host, as yourself:"),
         "{shown}"

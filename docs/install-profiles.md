@@ -55,16 +55,14 @@ The script is quoted for `sh` and names absolute paths (no `~`):
 | `hgl-ai` it can run, when yours is under your home | `install -m 0755 <yours> /usr/local/bin/hgl-ai` | same |
 | its files, as the server user | `sudo -u hgl-ai env HOME=... hgl-ai server install --same-user --no-services --github-token-file /var/lib/hgl-ai/.config/hgl-ai/github.token --nats-server <chosen> ...` | same |
 | their logs | none: the journal | `install -d -o root -g wheel -m 0755 /Library/Logs/hgl-ai` |
-| units | `install -m 0644 ... /etc/systemd/system/hgl-ai-{hub,coord,console}.service`, `systemctl daemon-reload`, `enable`, `restart` | `<namespace>.*.plist`, `launchctl bootout system/...` when loaded, `bootstrap system`, `kickstart` |
+| units | Atomically publish rendered units mode 0644 in the system unit directory, `systemctl daemon-reload`, `enable`, `restart` | `<namespace>.*.plist`, `launchctl bootout system/...` when loaded, `bootstrap system`, `kickstart` |
 | provisioning, as the server user's admin hub user | `sudo -u hgl-ai env ... HGL_AI_HUB_CREDENTIAL=.../<hub>-admin.cred hgl-ai init` | same |
 | the coordinator's GitHub token (not `--no-coord`), before it starts | `hgl-ai` (the script: its shell) reads it from your terminal without echo and pipes it to `sudo -u hgl-ai sh -c '...' sh <its home>/.config/hgl-ai/github.token`, which writes it mode 0600; nothing under `sudo` reads the terminal. Enter keeps the current one and runs nothing; `--keep-token` does not ask | same |
-| this host's client credential, for you (no root) | `sudo -u hgl-ai cat /var/lib/hgl-ai/.config/hgl-ai/hub.token \| sh -c '...' sh <your config dir>`: written by you, mode 0600 | same |
-| or, with `--client-user NAME`, for it (no root) | `sudo -u hgl-ai cat ... \| sudo -u NAME sh -c '...' sh <its home>/.config/hgl-ai`: new directories 0700, `hub.token` 0600; nothing for you | same |
+| this host’s client credential, for you | The server user reads the file named by its own `hub.token_file`. Your account writes it to your configured credential path with mode 0600. | same |
+| with `--client-user NAME` | The named account receives `hub.token` in its own config directory. New directories have mode 0700 and the file has mode 0600. | same |
 
-Root never reads a file the server user controls nor writes where a less-privileged
-user can plant a symlink: the server user reads the credential and its owner writes
-it, as themselves, in a temporary file renamed over `hub.token`. An empty read keeps
-the old one. The server home's parent must be root's (the defaults are).
+The receiving account renames a temporary file over the destination after a
+successful, nonempty read. The server home’s parent must be owned by root.
 
 The same holds for the services' output, which systemd and launchd open as root:
 system units log to the journal (`journalctl -u hgl-ai-hub.service`; as a member of
@@ -964,11 +962,11 @@ gh api user --jq .login
 
 For Kimi seats on Linux or macOS, install [Kimi Code CLI](https://www.kimi.com/code/docs/en/kimi-code-cli/guides/getting-started.html)
 as the fleet user. The bridge, client installer and doctor check
-`~/.kimi-code/bin/kimi` and PATH. As the owner, run the following from the fleet
-user's clean shell and complete the device-code flow in your browser.
+the native Kimi install’s `bin` directory and PATH. As the owner, run the following from the fleet
+user's clean shell with that `bin` directory on PATH and complete the device-code flow in your browser.
 
 ```sh
-"$HOME/.kimi-code/bin/kimi" login
+kimi login
 hgl-ai seat add r1 --role reviewer --runtime kimi --model kimi-code/k3 --effort high
 ```
 
@@ -1059,12 +1057,14 @@ hgl-ai --config "$fleet_config" client install --single-user --host "$label" \
 Supply `--builder-token-file` with a separate builder-role NKey to include the
 builder. The installer creates `~/.hgl-ai-single-user` with mode 0700. Place
 the following files beneath it with mode 0600, then rerun the command.
+The Codex and Kimi homes in this table are their native directories under
+`cli-home`. The directory names come from the [native account paths](../crates/config/examples/account-paths.toml).
 
 | File | Used for |
 | --- | --- |
 | `github.token` | A fleet bot token. Install checks the identity with `gh api user` in a clean environment. |
-| `cli-home/.codex/auth.json` | A Codex file login. The installer initializes `cli-home/.codex/config.toml` with file storage. |
-| `cli-home/.kimi-code/config.toml` and `cli-home/.kimi-code/credentials/<key>.json` | A managed Kimi file login. |
+| `auth.json` in the private Codex home | A Codex file login. The installer selects file storage in the adjacent `config.toml`. |
+| `config.toml` and `credentials/<key>.json` in the private Kimi home | A managed Kimi file login. |
 | `claude.oauth` | A Claude setup token for the CLI process. |
 | `gemini.key` | A Gemini API key for agy. All agy bindings, including fallbacks, must use Gemini. |
 
@@ -1095,10 +1095,26 @@ hgl-ai seat add r1 --role reviewer --runtime claude --tier frontier --effort xhi
 hgl-ai doctor
 ```
 
-`client install`:
+The account's `XDG_CONFIG_HOME` and `XDG_DATA_HOME` select the default
+config and data roots. `--config` or `HGL_AI_CONFIG` selects a specific file.
+The server reads `paths.data_dir`, `hub.token_file` and `server.store_dir` from
+its own config. Clients use `paths.work_root` for their task trees. Dedicated accounts
+use their own homes. To set other XDG roots under each dedicated home, set
+`target_paths.config_home` and `target_paths.data_home` in the administrator’s
+install profile before installation. The private single-user stack uses its own
+clean role environments.
 
-1. Writes or merges `~/.config/hgl-ai/config.toml` and copies the token
-   beside it with mode 0600.
+`CLAUDE_CONFIG_DIR`, `CODEX_HOME` and `KIMI_CODE_HOME` select runtime state.
+`HGL_AI_USAGE_AGY_HOME` selects agy’s usage and preflight directory. Run
+`hgl-ai client skill-path <runtime>` to inspect the skill location.
+
+The client installer performs these steps.
+
+1. Writes or merges the selected configuration. A login client copies the
+   supplied credential to `hub.token_file` with mode 0600. New installs and
+   managed daemon accounts keep their copy beside the config file. A purge
+   removes the installer-managed copy. A separately configured credential
+   remains under the account’s control.
 2. Checks the hub connection. When it fails, the files stay and the command
    exits 10.
 3. Finds the installed agent CLIs (`claude`, `codex`, `agy`, `kimi`) and installs the
@@ -1729,8 +1745,9 @@ whether it applies the turns' permission profile (`codex profile`) and loads its
 Doctor and usage probes run only for configured seat runtimes, including
 fallbacks. Before starting a CLI they check for a credential in the role's
 environment or its credential file. The file locations for subscription
-logins are `~/.claude/.credentials.json`, `~/.codex/auth.json`, and
-`~/.gemini/antigravity-cli/antigravity-oauth-token`. Doctor checks `gh`
+logins are `.credentials.json` in the Claude config directory, `auth.json` in
+the Codex home, and `antigravity-oauth-token` in the agy usage directory.
+Doctor checks `gh`
 for the configured bot token, a GitHub token in the environment, or an inline
 token for the active github.com account in `gh/hosts.yml`. Operator commands such
 as `hgl-ai gh land` let `gh` use its normal login, including the OS keyring.

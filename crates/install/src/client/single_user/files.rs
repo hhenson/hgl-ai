@@ -98,7 +98,11 @@ pub(super) fn read_at(parent: &File, name: &str, limit: u64) -> Result<Vec<u8>> 
 }
 
 pub(super) fn initialize_codex(home: &File) -> Result<()> {
-    let dir = child_dir(home, ".codex", true)?;
+    let dir = child_dir(
+        home,
+        &hgl_ai_config::account_paths::runtime(hgl_ai_proto::Runtime::Codex).home,
+        true,
+    )?;
     put_file(
         &dir,
         "config.toml",
@@ -108,8 +112,9 @@ pub(super) fn initialize_codex(home: &File) -> Result<()> {
 }
 
 pub(super) fn install_skill(home: &File, runtime: hgl_ai_proto::Runtime) -> Result<()> {
-    let parent = crate::skill::skill_base(runtime)
-        .split('/')
+    let native = hgl_ai_config::account_paths::runtime(runtime);
+    let parent = std::iter::once(native.home.as_str())
+        .chain(native.skills.split('/'))
         .chain(["hgl-ai"])
         .try_fold(
             home.try_clone()

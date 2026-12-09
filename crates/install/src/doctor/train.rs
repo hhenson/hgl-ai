@@ -172,7 +172,7 @@ fn identity(sys: &dyn System, cfg: &Config) -> Check {
     if let Some(file) = &id.env_file {
         let unit = sys
             .env()
-            .xdg_config_home
+            .xdg_config_home()
             .join("systemd/user")
             .join(train::SERVICE_TEMPLATE);
         if !sys
@@ -241,7 +241,7 @@ mod tests {
             Some(&env_file),
         )
         .unwrap();
-        let dir = f.env.xdg_config_home.join("systemd/user");
+        let dir = f.env.xdg_config_home().join("systemd/user");
         f.write(&dir.join(train::SERVICE_TEMPLATE), unit.as_bytes(), 0o644)
             .unwrap();
         f.on(move |c| {

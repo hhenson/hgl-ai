@@ -48,7 +48,7 @@ pub fn service_unit(repo: &str) -> String {
 }
 
 fn unit_dir(sys: &dyn System) -> PathBuf {
-    sys.env().xdg_config_home.join("systemd/user")
+    sys.env().xdg_config_home().join("systemd/user")
 }
 
 pub fn env_file(sys: &dyn System) -> PathBuf {

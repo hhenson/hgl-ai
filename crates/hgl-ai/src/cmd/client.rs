@@ -20,6 +20,8 @@ enum Sub {
     /// Write config.toml, copy the token, check the hub, install the skill and the bridge
     /// and builder services.
     Install(InstallArgs),
+    /// Print the skill file used by this account for a runtime.
+    SkillPath { runtime: hgl_ai_proto::Runtime },
     /// Start the bridge and builder services as their selected units; a running unselected
     /// unit is selected instead of a second one started. For restore scripts.
     Start {
@@ -94,13 +96,13 @@ struct InstallArgs {
     /// Hub URL, `nats://<host>:<port>`.
     #[arg(long)]
     hub: String,
-    /// The hub token file copied to this host; it is copied beside config.toml with mode 0600.
+    /// Source credential. A login client copies it to hub.token_file (default beside config.toml) with mode 0600.
     #[arg(long)]
     token_file: String,
     /// This host's label: [a-z0-9-], never a network name.
     #[arg(long)]
     host: String,
-    /// Where task directories live (default ~/hgl-ai/work).
+    /// Where task directories live (overrides paths.work_root).
     #[arg(long)]
     work_root: Option<String>,
     /// macOS login-session client. Supply --builder-token-file to install its builder.
@@ -164,6 +166,13 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     let dry = DryRun::new(&real);
     let pick = |d: bool| -> &dyn System { if d { &dry } else { &real } };
     let (a, daemon, check_credential) = match args.cmd {
+        Sub::SkillPath { runtime } => {
+            println!(
+                "{}",
+                hgl_ai_install::skill::skill_path(real.env(), runtime).display()
+            );
+            return Ok(EXIT_OK);
+        }
         Sub::Relabel(a) => return Box::pin(relabel::run(ctx, a)).await,
         Sub::Train { cmd } => {
             match cmd {

@@ -10,7 +10,7 @@ const STEP: &str = "/usr/local/bin/hgl-builder-step";
 
 pub fn podman_unit(sys: &dyn System) -> std::path::PathBuf {
     sys.env()
-        .xdg_config_home
+        .xdg_config_home()
         .join("containers/systemd")
         .join(UNIT)
 }
