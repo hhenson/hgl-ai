@@ -1,0 +1,268 @@
+//! Deliver fleet-health faults to the controller from `fleet-health` ticks (hgl-ai#1423).
+//!
+//! Each fresh tick runs the shared read-only evaluator (`hgl_ai_build::fleet_health`) and
+//! compares the findings, by incident key, with the faults `HGL_STATE/coord.fleet-health`
+//! holds. A key the ledger lacks is a new fault: one priority note to the controller, sent
+//! under an id fixed when the fault is recorded, so redelivery and restart never repeat it.
+//! A key still present is silent. A key no longer found is cleared and forgotten, so the
+//! same fault returning is a new one. A failed read changes nothing; a failed send leaves
+//! the fault unannounced and the tick is retried.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use hgl_ai_build::fleet_health::{self, Finding};
+use hgl_ai_bus::{Bus, TickClock, TickMessage, TickSource, TickSubscriber, UtcClock};
+use hgl_ai_config::Fleet;
+use hgl_ai_proto::timer::SCHEDULE_FLEET_HEALTH;
+use hgl_ai_proto::{Kind, Note, utc_stamp};
+use serde::{Deserialize, Serialize};
+
+use crate::{Error, Result, Settings, invalid};
+
+/// `HGL_STATE` key of the faults already seen.
+pub const KEY_FLEET_HEALTH: &str = "coord.fleet-health";
+const RETRY: Duration = Duration::from_secs(5);
+const WAIT: Duration = Duration::from_secs(30);
+
+/// The faults the controller has been told of, or is about to be.
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Ledger {
+    /// Makes each fault's note id unique, even after the ledger is lost.
+    next: u64,
+    active: BTreeMap<String, Fault>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Fault {
+    /// The note's id, fixed when the fault is first seen.
+    note_id: String,
+    since: String,
+    /// The controller has the note.
+    notified: bool,
+}
+
+/// What a round needs of the hub, so scripted ticks and fixtures run without one.
+#[allow(async_fn_in_trait)]
+trait Hub {
+    /// The shared evaluator's findings at `now`.
+    async fn findings(&self, now: DateTime<Utc>) -> Result<Vec<Finding>>;
+    /// The ledger and its revision (0: none yet).
+    async fn load(&self) -> Result<(Ledger, u64)>;
+    /// Replace the ledger at `revision`; returns the new revision.
+    async fn save(&self, ledger: &Ledger, revision: u64) -> Result<u64>;
+    /// The controller already holds the note with this id.
+    async fn sent(&self, note_id: &str) -> Result<bool>;
+    async fn send(&self, note_id: &str, finding: &Finding, since: &str) -> Result<()>;
+}
+
+pub(crate) struct BusHub<'a> {
+    pub(crate) bus: &'a Bus,
+    pub(crate) settings: &'a Settings,
+    pub(crate) fleet: &'a Fleet,
+    pub(crate) turn_timeout: Duration,
+}
+
+impl BusHub<'_> {
+    fn note(&self, finding: &Finding, since: &str) -> Note {
+        Note::new(
+            self.settings.coord_seat.clone(),
+            self.settings.controller.clone(),
+            Kind::Note,
+            body(finding, since),
+        )
+    }
+}
+
+impl Hub for BusHub<'_> {
+    async fn findings(&self, now: DateTime<Utc>) -> Result<Vec<Finding>> {
+        let snapshot = fleet_health::read(self.bus, now)
+            .await
+            .map_err(|e| invalid(format!("reading fleet health: {e}")))?;
+        Ok(fleet_health::evaluate(
+            self.fleet,
+            self.turn_timeout,
+            &snapshot,
+            now,
+        ))
+    }
+
+    async fn load(&self) -> Result<(Ledger, u64)> {
+        let (entry, revision) = self.bus.state_last(KEY_FLEET_HEALTH).await?;
+        let ledger = entry
+            .map(|e| {
+                serde_json::from_str(&e.value).map_err(|_| invalid("invalid fleet-health ledger"))
+            })
+            .transpose()?
+            .unwrap_or_default();
+        Ok((ledger, revision))
+    }
+
+    async fn save(&self, ledger: &Ledger, revision: u64) -> Result<u64> {
+        let value = serde_json::to_string(ledger).expect("fleet-health ledger encodes");
+        // Revision 0 creates the key and fails if another instance wrote first.
+        Ok(self
+            .bus
+            .state_replace(KEY_FLEET_HEALTH, &value, revision)
+            .await?)
+    }
+
+    async fn sent(&self, note_id: &str) -> Result<bool> {
+        // The hub's duplicate window runs on its own clock, so a retry looks for the note.
+        Ok(self
+            .bus
+            .retained_note(Some(&self.settings.controller), 1, note_id)
+            .await?
+            .is_some())
+    }
+
+    async fn send(&self, note_id: &str, finding: &Finding, since: &str) -> Result<()> {
+        self.bus
+            .send_with_id(&self.note(finding, since), note_id)
+            .await?;
+        Ok(())
+    }
+}
+
+/// The controller's note: the fault, its evidence and when it was first seen.
+fn body(finding: &Finding, since: &str) -> String {
+    format!(
+        "[coord] Priority: fleet-health fault: {finding}\n\n\
+         First seen {since}. Not repeated while it lasts; a new note follows only if it clears \
+         and returns. `hgl-ai fleet health` shows every current fault."
+    )
+}
+
+/// One tick's comparison of the findings with the ledger.
+async fn round<H: Hub>(hub: &H, now: DateTime<Utc>) -> Result<()> {
+    let findings = hub.findings(now).await?;
+    let mut current = BTreeMap::new();
+    for finding in &findings {
+        current.entry(finding.incident_key()).or_insert(finding);
+    }
+    let (mut ledger, mut revision) = hub.load().await?;
+    let since = utc_stamp(now);
+    let before = ledger.active.len();
+    ledger.active.retain(|key, _| current.contains_key(key));
+    let mut changed = ledger.active.len() != before;
+    for key in current.keys() {
+        if !ledger.active.contains_key(key) {
+            let note_id = format!("fleet-health-{since}-{}", ledger.next);
+            ledger.next += 1;
+            ledger.active.insert(
+                key.clone(),
+                Fault {
+                    note_id,
+                    since: since.clone(),
+                    notified: false,
+                },
+            );
+            changed = true;
+        }
+    }
+    // Record the faults before announcing them: a crash then resends under the same id.
+    if changed {
+        revision = hub.save(&ledger, revision).await?;
+    }
+    let mut failure = None;
+    let mut delivered = false;
+    for (key, fault) in &mut ledger.active {
+        if fault.notified {
+            continue;
+        }
+        let finding = current[key];
+        let result = async {
+            if !hub.sent(&fault.note_id).await? {
+                hub.send(&fault.note_id, finding, &fault.since).await?;
+            }
+            Ok::<_, Error>(())
+        }
+        .await;
+        match result {
+            Ok(()) => {
+                fault.notified = true;
+                delivered = true;
+            }
+            Err(e) => {
+                tracing::warn!("fleet-health note for {key}: {e}");
+                failure.get_or_insert(e);
+            }
+        }
+    }
+    if delivered {
+        hub.save(&ledger, revision).await?;
+    }
+    failure.map_or(Ok(()), Err)
+}
+
+/// Serve `fleet-health` ticks beside the coordinator's other watches.
+pub async fn watch(b: &Bus, s: &Settings, fleet: &Fleet, turn_timeout: Duration) {
+    if fleet.bridge_hosts.is_empty() {
+        tracing::warn!("fleet-health delivery needs the expected hosts in [fleet.bridge_hosts]");
+        std::future::pending::<()>().await;
+    }
+    let hub = BusHub {
+        bus: b,
+        settings: s,
+        fleet,
+        turn_timeout,
+    };
+    loop {
+        if let Err(e) = watch_ticks(b, &hub).await {
+            tracing::warn!("reading fleet-health ticks: {e}");
+            tokio::time::sleep(RETRY).await;
+        }
+    }
+}
+
+async fn watch_ticks(b: &Bus, hub: &BusHub<'_>) -> Result<()> {
+    let mut subscriber =
+        TickSubscriber::durable(b, SCHEDULE_FLEET_HEALTH, [SCHEDULE_FLEET_HEALTH]).await?;
+    serve(&mut subscriber, hub, &UtcClock).await
+}
+
+async fn serve<S: TickSource, C: TickClock>(
+    subscriber: &mut TickSubscriber<S, C>,
+    hub: &impl Hub,
+    clock: &impl TickClock,
+) -> Result<()> {
+    loop {
+        let Some(tick) = subscriber.next(WAIT).await? else {
+            continue;
+        };
+        step(&tick, hub, clock).await?;
+    }
+}
+
+/// Handle one delivered tick: ack when the round finished, retry it when it did not.
+async fn step(
+    tick: &hgl_ai_bus::TickDelivery<impl TickMessage>,
+    hub: &impl Hub,
+    clock: &impl TickClock,
+) -> Result<()> {
+    let now = DateTime::from_timestamp(clock.now_secs(), 0).expect("valid tick clock");
+    match round(hub, now).await {
+        Ok(()) => tick.ack().await?,
+        Err(e) => {
+            tracing::warn!("fleet-health round: {e}");
+            tick.nak(RETRY).await?;
+        }
+    }
+    Ok(())
+}
+
+/// [`step`] on the hub, for the live tests.
+#[cfg(all(test, feature = "integration-tests"))]
+pub(crate) async fn handle_tick(
+    tick: &hgl_ai_bus::TickDelivery<impl TickMessage>,
+    hub: &BusHub<'_>,
+    clock: &impl TickClock,
+) -> Result<()> {
+    step(tick, hub, clock).await
+}
+
+#[cfg(test)]
+mod tests;
