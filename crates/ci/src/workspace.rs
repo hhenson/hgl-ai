@@ -44,7 +44,7 @@ struct Message {
     reason: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Target {
     name: String,
     kind: Vec<String>,
@@ -53,12 +53,12 @@ struct Target {
     doctest: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Profile {
     test: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Artifact {
     package_id: String,
     #[serde(default)]
@@ -71,6 +71,7 @@ struct Artifact {
     features: Vec<String>,
 }
 
+#[derive(Clone)]
 struct Harness {
     executable: PathBuf,
     artifact: Artifact,
@@ -89,6 +90,14 @@ impl Harness {
             ],
             _ => vec!["--lib".to_owned()],
         }
+    }
+
+    fn sample_key(&self) -> (bool, &str, Vec<String>) {
+        (
+            self.artifact.target.name != "hgl_ai_gh",
+            &self.artifact.package_id,
+            self.selector(),
+        )
     }
 
     fn manifest_dir(&self) -> &Path {
@@ -133,6 +142,7 @@ impl Harness {
 struct Discovery {
     harnesses: Vec<Harness>,
     package_bins: Binaries,
+    sample: Option<Harness>,
     doctests: bool,
 }
 
@@ -148,12 +158,12 @@ fn discover(root: &Path, machine: bool, out: &mut impl Write) -> Result<Option<D
     } else {
         "json-render-diagnostics"
     };
+    let canonical = root.canonicalize()?;
     let mut build = cargo_tests()
         .args(["--no-run", &format!("--message-format={format}")])
         .stdout(Stdio::piped())
         .spawn()
         .context("start Cargo workspace test build")?;
-    let canonical = root.canonicalize()?;
     let mut reader = BufReader::new(build.stdout.take().expect("piped Cargo stdout"));
     let result = read_build(&mut reader, &canonical, machine, out);
     drop(reader);
@@ -198,14 +208,27 @@ fn read_build(
                             .or_default()
                             .insert(artifact.target.name, executable);
                     }
-                } else if seen.insert(executable.clone()) {
+                } else {
                     if artifact.target.kind.is_empty() {
                         bail!("Cargo test artifact has no target kind");
                     }
-                    discovery.harnesses.push(Harness {
+                    let harness = Harness {
                         executable,
                         artifact,
-                    });
+                    };
+                    // Sample the reused #664 regression harness first, even if
+                    // Cargo already emitted another artifact for its executable.
+                    if harness.artifact.fresh
+                        && discovery
+                            .sample
+                            .as_ref()
+                            .is_none_or(|sample| harness.sample_key() < sample.sample_key())
+                    {
+                        discovery.sample = Some(harness.clone());
+                    }
+                    if seen.insert(harness.executable.clone()) {
+                        discovery.harnesses.push(harness);
+                    }
                 }
             }
         }
@@ -420,23 +443,7 @@ fn checked_stdout(command: &mut Command) -> Result<String> {
 }
 
 fn verify_test_list(discovery: &Discovery, root: &Path, out: &mut impl Write) -> Result<()> {
-    let Some(sample) = discovery
-        .harnesses
-        .iter()
-        .filter(|h| h.artifact.fresh)
-        .min_by(|a, b| {
-            (
-                a.artifact.target.name != "hgl_ai_gh",
-                &a.artifact.package_id,
-                a.selector(),
-            )
-                .cmp(&(
-                    b.artifact.target.name != "hgl_ai_gh",
-                    &b.artifact.package_id,
-                    b.selector(),
-                ))
-        })
-    else {
+    let Some(sample) = &discovery.sample else {
         return Ok(());
     };
     let args = ["--list", "--format", "terse"];
@@ -513,8 +520,12 @@ fn test_list_diff(actual: &[&str], expected: &[&str]) -> String {
         let old = format_range(rows[0].0, rows.iter().filter(|row| row.2 != '+').count());
         let new = format_range(rows[0].1, rows.iter().filter(|row| row.2 != '-').count());
         let _ = writeln!(result, "@@ -{old} +{new} @@");
-        for &(_, _, prefix, line) in rows {
-            let _ = writeln!(result, "{prefix}{line}");
+        for run in rows.chunk_by(|a, b| (a.2 == ' ') == (b.2 == ' ')) {
+            for prefix in [' ', '-', '+'] {
+                for &(_, _, _, line) in run.iter().filter(|row| row.2 == prefix) {
+                    let _ = writeln!(result, "{prefix}{line}");
+                }
+            }
         }
     }
     result

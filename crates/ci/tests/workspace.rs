@@ -160,7 +160,9 @@ fn reports_compile_harness_and_stale_test_list_failures() {
         "executable":exe, "target":{"kind":["test"],"name":"fixture","src_path":repo.root().join("tests/fixture.rs")},
         "profile":{"test":true}, "fresh":true, "features":["sample"]
     });
-    repo.write("artifact.jsonl", &format!("{artifact}\n"));
+    let mut duplicate = artifact.clone();
+    duplicate["fresh"] = false.into();
+    repo.write("artifact.jsonl", &format!("{duplicate}\n{artifact}\n"));
     executable(
         &repo,
         "harness",
@@ -209,9 +211,7 @@ esac
         run(&["--verify-test-list"], "no"),
         1,
         &[
-            "--- reused\n+++ cold",
-            "-warm: test",
-            "+cold: test",
+            "--- reused\n+++ cold\n@@ -1 +1 @@\n-warm: test\n+cold: test",
             "fixture: reused and cold test lists differ",
         ],
     );
