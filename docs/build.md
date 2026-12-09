@@ -1429,11 +1429,14 @@ the merge queue does the merging.
 
 ## Linux role images
 
-Run `python3 containers/build.py all` from a Linux checkout with rootless
-Podman and Python 3.12 or newer. Use `builder` or `seats` in place of `all`
-to build one role and its toolchain. The command prints the local tag and
+Run `cargo run --locked -p hgl-ai-ci -- image build all` from a Linux
+checkout with rootless Podman. Use `builder` or `seats` in place of `all`
+to build one role and its toolchain, or `check-base-sources` to classify the
+base image's Ubuntu sources only. The command prints the local tag and
 OCI manifest digest for each image. It checks the installed versions offline
-as the role user on a read-only root, including a deliberately wrong NATS pin.
+as the role user on a read-only root, including a deliberately wrong NATS pin,
+and runs the builder image's native and container lanes on the same commits.
+`image context` builds hgl-ai from the files `containers/context.ignore` admits.
 
 `containers/versions.toml` lists supported native platforms, the Ubuntu
 base digest, dated Ubuntu snapshot, package versions, Rust toolchains and CLI pins.
@@ -1441,7 +1444,8 @@ Pass `--artifact-lock FILE` to the build to select another lock. Its
 `artifact_sources` path is relative to the lock and names the NATS URL template,
 Ubuntu source families and mirrors, base repository, agent archive origin and
 local image tag prefix. Copy both files to change a mirror and retain the digests.
-CI selects the same NATS inputs with the `ARTIFACT_LOCK` repository variable.
+CI selects the same NATS inputs with the `ARTIFACT_LOCK` repository variable
+and `image nats PLATFORM`.
 Source URLs are credential-free and appear in build output.
 The Linux deps recipe selects the uv URL and SHA-256 for the host architecture
 from the step environment.

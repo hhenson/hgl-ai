@@ -440,6 +440,11 @@ const ALLOWED_WAITS: &[(&str, &str, &str)] = &[
         "precheck request completion poll",
     ),
     (
+        "crates/ci/src/image/builder_test.rs",
+        "wait_for",
+        "role image builder test fixture startup poll",
+    ),
+    (
         "crates/install/src/forge/backup.rs",
         "snapshot_hub_store",
         "cold snapshot file scan pause",

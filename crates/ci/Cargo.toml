@@ -15,14 +15,20 @@ integration-tests = []
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+hex.workspace = true
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tempfile.workspace = true
 toml.workspace = true
 
 [[test]]
 name = "deployment"
+required-features = ["integration-tests"]
+
+[[test]]
+name = "image"
 required-features = ["integration-tests"]
 
 [[test]]
