@@ -141,7 +141,7 @@ pub(crate) fn source_name_ok(n: &str) -> bool {
 
 // One portable path component. In particular, Windows resolves device names
 // even when they appear below an ordinary directory.
-fn cargo_group_ok(group: &str) -> bool {
+pub(crate) fn cargo_group_ok(group: &str) -> bool {
     source_name_ok(group)
         && !matches!(group, "con" | "prn" | "aux" | "nul")
         && !matches!(
@@ -458,6 +458,9 @@ impl Recipe {
             {
                 return Err(at("paths must be nonempty repository-relative globs"));
             }
+            if s.memcap_gb.is_some_and(|gb| gb > u64::MAX >> 30) {
+                return Err(at("memcap_gb is too large to express in bytes"));
+            }
             if s.memcap_gb == Some(0) {
                 return Err(at("memcap_gb must be at least 1"));
             }
@@ -706,6 +709,14 @@ time = "40m"
             let e = Recipe::parse(&text).unwrap_err().to_string();
             assert!(e.contains(want), "{text}: {e}");
         }
+    }
+
+    #[test]
+    fn memory_cap_must_fit_the_admission_counter() {
+        let text = "repo = 'demo'\n[[step]]\nname = 'one'\nrun = 'true'\n";
+        let max = u64::MAX >> 30;
+        assert!(Recipe::parse(&format!("{text}memcap_gb = {max}")).is_ok());
+        assert!(Recipe::parse(&format!("{text}memcap_gb = {}", max + 1)).is_err());
     }
 
     #[test]

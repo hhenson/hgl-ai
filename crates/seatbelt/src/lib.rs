@@ -1007,6 +1007,16 @@ impl Launch {
     /// `.` or `..`. The sandbox matches resolved paths, so a link put in it later
     /// grants nothing.
     fn grant_resolved(&mut self, path: &Path) -> io::Result<()> {
+        self.resolved_root(path, "file-read*")
+    }
+
+    /// The supervisor resolved this step's scratch parent and created the
+    /// directory before dispatch. Never re-resolve it through a later symlink.
+    pub fn grant_prepared_scratch(&mut self, path: &Path) -> io::Result<()> {
+        self.resolved_root(path, "file-read* file-write*")
+    }
+
+    fn resolved_root(&mut self, path: &Path, ops: &str) -> io::Result<()> {
         use std::path::Component;
         if !path.is_absolute()
             || path
@@ -1015,7 +1025,7 @@ impl Launch {
         {
             return Err(io::Error::other("a resolved grant must be canonical"));
         }
-        self.push_root(path, "file-read*");
+        self.push_root(path, ops);
         Ok(())
     }
 

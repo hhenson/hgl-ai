@@ -103,6 +103,7 @@ struct Opts {
     remote: bool,
     block_remote_owner: bool,
     concurrency: Option<u32>,
+    step_memory_gib: Option<u32>,
     toolchains: Option<Vec<String>>,
     heartbeat: Option<Duration>,
     /// Runs on the hub before the service starts.
@@ -121,6 +122,34 @@ fn fake_ssh() -> PathBuf {
         "CARGO_BIN_EXE_hgl-ai-remote-helper"
     )));
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/fake-ssh")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_lane_applies_its_budget_to_sequential_revisions() {
+    let Some(r) = Rig::start_with(Opts {
+        step_memory_gib: Some(1),
+        ..Opts::default()
+    })
+    .await
+    else {
+        return;
+    };
+    let recipe = "repo='demo'\n[[step]]\nname='large'\nrun='exit 42'\nmemcap_gb=2\n";
+    store::recipe_put(&r.bus, recipe, None).await.unwrap();
+    let job = r.job(&hgl_ai_proto::build::new_build_id(), &r.heads[0]);
+    r.send(&job).await;
+    let summary = r.receipt(&job.id).await;
+    assert_eq!(summary.status, BuildStatus::NotRun, "{summary:?}");
+    assert_eq!(summary.steps.len(), 1);
+    assert!(
+        summary.steps[0]
+            .reason
+            .as_ref()
+            .unwrap()
+            .contains("2147483648 bytes")
+    );
+    assert!(summary.steps[0].log.is_none());
+    r.stop().await;
 }
 
 /// A TCP proxy to the hub at `url`; setting the flag drops everything both ways while the
@@ -230,6 +259,7 @@ impl Rig {
         // Most of the rig's jobs build no Rust: a macOS session lane seeds no toolchain for
         // them (hgl-ai#778).
         cfg.builder.rust = o.rust;
+        cfg.builder.step_memory_gib = o.step_memory_gib;
         if let Some(concurrency) = o.concurrency {
             cfg.builder.concurrency = concurrency;
         }
@@ -822,10 +852,13 @@ async fn a_change_keeps_its_slot_and_two_changes_never_share_one() {
 repo = "demo"
 [[step]]
 name = "compile"
+cargo_group = "app"
 run = 'CARGO_HOME="$TMPDIR/cargo-home" cargo build --offline -v --color never'
 memcap_gb = 4
 [[step]]
 name = "run"
+cargo_group = "app"
+needs = ["step:compile"]
 run = 'test "$("$CARGO_TARGET_DIR/debug/app")" = "$(cat expect.txt)"'
 time = "30s"
 "#;
@@ -868,6 +901,9 @@ time = "30s"
     let [src] = &checkouts()[..] else {
         panic!("one slot: {:?}", checkouts())
     };
+    let group = src.parent().unwrap().join("groups/app");
+    assert!(group.join("target/debug/app").is_file());
+    assert!(group.join("intermediates").is_dir());
     let untouched = mtime(src);
     // A step can write the checkout: a repository planted in place of its `.git` is
     // never used.

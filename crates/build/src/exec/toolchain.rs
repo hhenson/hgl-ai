@@ -1482,6 +1482,8 @@ exit 1
 
         fn step(script: &str) -> StepSpec {
             StepSpec {
+                limit_slice: false,
+                scratch: None,
                 cargo: None,
                 name: "s".into(),
                 script: script.into(),

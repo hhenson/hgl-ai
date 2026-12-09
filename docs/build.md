@@ -150,7 +150,14 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   directory per checkout path and selected toolchain, across commits and dirty edits.
   Cargo fingerprints source changes and locks outputs shared by concurrent runs. Local
   Cargo outputs live under `--build-dir` (by default the task build directory). Values in
-  `env` expand `$VAR` from these variables.
+  `env` expand `$VAR` from these variables. Each selected step gets its own
+  `TMPDIR` on the execution host (also `TMP` and `TEMP` on Windows). Steps
+  that exchange files should use an explicit path under `HGL_AI_BUILD_DIR`.
+- A step's optional `cargo_group` names a portable lowercase path component. The
+  default group retains the existing Cargo paths. Each other group gets its own
+  `target` and `intermediates` under `groups/<name>/`, including in a warm slot.
+  Steps in the same group take turns. A consumer of another step's build outputs
+  also needs a dependency on its producer.
 - The hgl-ai workspace test step logs libtest case names. When Cargo reuses a test
   executable it compares one reused harness's test list with a cold build, and fails
   on a difference.
@@ -292,6 +299,25 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     `<work_root>/builder/jobs/` without one, from its clone in `clones/<repo>`
     (submodules too), runs the recipe, and removes the checkout, or a slot's `build`
     and `tmp` (cleanup is part of done). One build at a time unless `[builder] concurrency = N`.
+    A native builder can set `[builder] step_memory_gib` to the usable GiB after
+    reserving RAM for the OS, other services and any enclosing limit. The pool
+    also leaves at least one eighth of physical RAM free. All builds on the lane
+    reserve each running step's full cap until the executor returns. During
+    handover a new pool waits for outgoing builds to finish.
+    `[builder.parallel_revisions]` maps repository names to audited imported
+    revision numbers. Removing an entry restores sequential execution for that
+    repository. Concurrent steps require a native Linux builder with a recorded
+    cgroup slice. Each reserved cap covers its nested scopes, and the kernel must
+    report the subtree empty before the builder returns the reservation. Native
+    session lanes (including macOS) share reservations across builds and run one
+    step per build. Local CLI, container and SSH builds also run sequentially. Deploy compatible readers before importing recipes
+    with new fields.
+    Each build's ordinary share is the pool divided by build slots. A larger
+    step can run alone in its build when the pool can fund it. Idle builds queue
+    in arrival order. A cap above the pool maximum yields `not-run`. An audited
+    build gets one step per four cores in its CPU share, from one to eight.
+    The lane divides that CPU share among step slots for `CARGO_BUILD_JOBS`
+    and `CMAKE_BUILD_PARALLEL_LEVEL`, preserving smaller recipe settings.
     One process takes a builder's jobs: it holds a `flock` on this host and the lease
     `HGL_LOCKS/builder.<label>` (holder `<host> pid <pid> (builder) id <host-id>`, taken
     over as PROTO-6 says) before it cleans, connects or takes a job; a second `builder

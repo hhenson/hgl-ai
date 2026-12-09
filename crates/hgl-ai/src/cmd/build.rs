@@ -910,6 +910,7 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         None
     };
     let opts = Options {
+        admission: None,
         only: a.steps.clone(),
         keep_going: a.keep_going,
         trigger: if a.recipe_rev.is_some() {

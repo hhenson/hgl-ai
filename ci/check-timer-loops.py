@@ -106,6 +106,7 @@ ALLOWED_WAITS: dict[tuple[str, str], str] = {
     ("crates/bus/src/build.rs", "poll_ordinary_reply"): "build reply wait poll",
     ("crates/bus/src/timers.rs", "acquire_with_poll"): "timer generator lease poll",
     ("crates/bus/src/upgrade.rs", "replaced"): "binary replacement watch poll",
+    ("crates/cap/src/container.rs", "reap"): "wait for the reserved cgroup subtree to empty",
     ("crates/cap/src/container.rs", "kill_carriers"): "cgroup carrier drain poll",
     ("crates/cap/src/container.rs", "empty_session"): "systemd scope session drain poll",
     ("crates/cap/src/lib.rs", "scope_runs"): "cap scope startup poll",
