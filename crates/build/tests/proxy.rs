@@ -282,15 +282,36 @@ fn windows_checkout_imports_proxy_objects_and_checks_each_stage() {
         "ssh",
         format!(
             r#"#!/usr/bin/env python3
-import base64, os, re, shutil, subprocess, sys
+import base64, os, re, shutil, subprocess, sys, threading, time
 state = {state:?}
 command = sys.argv[-1]
 if command == "exit 0":
     sys.exit(0)
 script = base64.b64decode(command.split()[-1]).decode("utf-16le")
 if "FromBase64String((@($input)" in script:
-    wrapper = base64.b64decode(sys.stdin.buffer.read()).decode("utf-8")
+    assert "ControlPath=none" in sys.argv, sys.argv
+    no_ack = os.path.join(state, "no-ack")
+    if os.path.exists(no_ack):
+        os.unlink(no_ack)
+        with open(os.path.join(state, "no-ack-pid"), "w") as f:
+            f.write(str(os.getpid()))
+        threading.Event().wait()
+    data = base64.b64decode(sys.stdin.buffer.read())
+    assert len(data) == int(re.search(r"\$bytes.Length -ne (\d+)", script)[1])
+    wrapper = data.decode("utf-8")
+    print("hgl-ai-powershell-stdin-received", file=sys.stderr, flush=True)
+    if "[IO.File]::WriteAllText(($rec + '.cancel.part')" in wrapper:
+        if os.path.exists(os.path.join(state, "fail-fence")):
+            sys.exit(1)
+        rec = re.search(r"\$rec = '([^']+)'", wrapper)[1]
+        os.makedirs(os.path.dirname(rec), exist_ok=True)
+        open(rec + ".cancel.part", "w").close()
+        print("missing=1 empty=0 killed=0")
+        sys.exit(0)
     script = re.search(r"& \(\[ScriptBlock\]::Create\('((?:''|[^'])*)'\)\)", wrapper)[1].replace("''", "'")
+    if "quiet-startup-test" in script:
+        time.sleep(31)
+        sys.exit(0)
 args = lambda line: [s.replace("''", "'") for s in re.findall(r"'((?:''|[^'])*)'", line)]
 for line in script.splitlines():
     if line.startswith("git -C "):
@@ -342,7 +363,7 @@ shutil.copyfile(sys.argv[-2], dest)
             state = w.state.display().to_string()
         ),
     );
-    let conn = Conn::direct(
+    let conn = Conn::borrowed(
         "win1",
         w.state.to_str().unwrap(),
         ssh,
@@ -350,6 +371,9 @@ shutil.copyfile(sys.argv[-2], dest)
         Dialect::PowerShell,
     )
     .unwrap();
+    if !conn.socket().as_os_str().is_empty() {
+        std::fs::write(conn.socket(), "fixture master").unwrap();
+    }
     conn.connect().unwrap();
     let mut proxy_git = hgl_ai_tree::Git::default();
     proxy_git
@@ -513,6 +537,68 @@ shutil.copyfile(sys.argv[-2], dest)
     assert_checkout();
     git(src, &["submodule", "update", "--recursive"]);
     assert_checkout();
+    ex.cleanup(&ws).unwrap();
+
+    // A stalled bare-clone probe exits on the bootstrap deadline, with its local
+    // child reaped. Further mutations wait until the cancellation is confirmed.
+    std::fs::write(w.state.join("no-ack"), "").unwrap();
+    let fail_fence = w.state.join("fail-fence");
+    std::fs::write(&fail_fence, "").unwrap();
+    let result = ex.prepare(&c);
+    assert!(
+        matches!(&result, Err(Prep::NotRun(why))
+        if why.contains("checking whether the demo clone is bare")
+            && why.contains("did not acknowledge its script before the startup deadline")
+            && why.contains("fencing pending")),
+        "{result:?}"
+    );
+    assert!(!alive(
+        &std::fs::read_to_string(w.state.join("no-ack-pid")).unwrap()
+    ));
+    let blocked = ex.prepare(&c);
+    assert!(
+        matches!(&blocked, Err(Prep::NotRun(why))
+        if why.contains("could not fence Windows PowerShell start")),
+        "{blocked:?}"
+    );
+    std::fs::remove_file(fail_fence).unwrap();
+    let ws = ex.prepare(&c).unwrap();
+    let fences = std::fs::read_dir(w.remote.join("records/100.1")).unwrap();
+    assert!(fences.flatten().any(|entry| {
+        entry
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".cancel.part")
+    }));
+
+    std::fs::write(w.state.join("no-ack"), "").unwrap();
+    let result = ex.run_step(
+        &ws,
+        &step("unacknowledged", "exit 0", Duration::from_secs(3)),
+        &w.root.join("unacknowledged.log"),
+        &Cancel::default(),
+    );
+    assert!(
+        matches!(&result.error, Some(why)
+        if why.contains("starting remote step") && why.contains("startup deadline")),
+        "{result:?}"
+    );
+    assert!(!alive(
+        &std::fs::read_to_string(w.state.join("no-ack-pid")).unwrap()
+    ));
+
+    let log = w.root.join("quiet.log");
+    let result = ex.run_step(
+        &ws,
+        &step("quiet", "# quiet-startup-test", Duration::from_secs(90)),
+        &log,
+        &Cancel::default(),
+    );
+    assert_eq!(
+        (result.exit, result.limit, result.error),
+        (Some(0), None, None)
+    );
+    assert_eq!(std::fs::read(&log).unwrap(), b"");
     ex.cleanup(&ws).unwrap();
     conn.close();
 }
@@ -3018,6 +3104,7 @@ b64 = cmd.rsplit(" ", 1)[-1]
 boot = base64.b64decode(b64).decode("utf-16-le")
 if "FromBase64String((@($input) -join ''))" in boot:
     script = base64.b64decode("".join(sys.stdin.read().splitlines()), validate=True).decode("utf-8")
+    print("hgl-ai-powershell-stdin-received", file=sys.stderr, flush=True)
 else:
     script = boot
 

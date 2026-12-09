@@ -1,6 +1,6 @@
 //! The path of a proxy builder's master connection to a remote (hgl-ai#1159 slice 2,
-//! docs/lan-paths.md): every remote git command, step stream and artifact transfer goes
-//! through that master, so it is the builder's bulk ssh path.
+//! docs/lan-paths.md). The master carries ordinary commands and bulk transfers. Windows
+//! PowerShell stdin sessions use fresh connections to the same selected endpoint.
 //!
 //! Before it starts a master, the supervisor asks [`connect`] for the path. The remote's
 //! Tailscale name is its `HostName` in the user's ssh configuration (`ssh -G ALIAS`). A

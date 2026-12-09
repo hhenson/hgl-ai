@@ -1,6 +1,7 @@
 //! A remote driven over ssh by a proxy builder (docs/build.md §2a): the proxy owns one
 //! OpenSSH master connection per remote ([`Conn`], a control socket under its data
-//! directory), runs git and each step over it, streams the output back into a local log
+//! directory). PowerShell scripts delivered on stdin use a fresh SSH connection. The
+//! proxy streams step output back into a local log
 //! for the same parsers, enforces the time limit itself (on expiry or cancel it kills the
 //! remote process tree, then the session), and removes the remote job directory.
 //!
@@ -37,6 +38,7 @@ pub const MAX_COMMAND: usize = 8000;
 const SSH_FAILED: i32 = 255;
 const GIT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const SHORT: Duration = Duration::from_secs(30);
+const PS_BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(30);
 const KILL_GRACE: Duration = Duration::from_secs(10);
 /// Recursive cache measurements and removals can traverse large Cargo trees.
 const FILE_TREE_TIMEOUT: Duration = Duration::from_secs(600);
@@ -412,14 +414,38 @@ pub fn encode_ps(script: &str) -> String {
     base64::engine::general_purpose::STANDARD.encode(utf16)
 }
 
+struct Captured {
+    status: Option<i32>,
+    out: Vec<u8>,
+    err: Vec<u8>,
+    startup_missing: bool,
+}
+
+fn waiting_for_bootstrap(ack: Option<&AtomicBool>) -> bool {
+    ack.is_some_and(|ack| !ack.load(Ordering::Acquire))
+}
+
+fn bootstrap_failure(status: Option<i32>) -> String {
+    match status {
+        Some(code) => {
+            format!("SSH exited {code} before Windows PowerShell acknowledged its script")
+        }
+        None => {
+            "Windows PowerShell did not acknowledge its script before the startup deadline".into()
+        }
+    }
+}
+
 /// Run a program with a timeout, collecting stdout and stderr; `None` status when it
-/// was killed for the timeout.
+/// was killed for the timeout. A PowerShell stdin envelope also has a startup deadline.
 fn run_with_timeout(
     mut cmd: Command,
     stdin: Option<&[u8]>,
     timeout: Duration,
     output_limit: u64,
-) -> std::io::Result<(Option<i32>, Vec<u8>, Vec<u8>)> {
+    powershell_stdin: bool,
+) -> std::io::Result<Captured> {
+    let started = Instant::now();
     cmd.stdin(if stdin.is_some() {
         Stdio::piped()
     } else {
@@ -434,14 +460,31 @@ fn run_with_timeout(
             let _ = w.write_all(&data);
         });
     }
-    let out = child.stdout.take().map(|pipe| reader(pipe, output_limit));
-    let err = child.stderr.take().map(|pipe| reader(pipe, output_limit));
-    let deadline = Instant::now() + timeout;
+    let ack = powershell_stdin.then(|| Arc::new(AtomicBool::new(false)));
+    let out = child
+        .stdout
+        .take()
+        .map(|pipe| reader(pipe, output_limit, None));
+    let err = child
+        .stderr
+        .take()
+        .map(|pipe| reader(pipe, output_limit, ack.clone()));
+    let deadline = started + timeout;
+    let startup_deadline = started + PS_BOOTSTRAP_TIMEOUT.min(timeout);
+    let mut startup_timed_out = false;
     let status = loop {
-        if let Some(s) = child.try_wait()? {
-            break s.code().or(Some(128 + 9));
+        match child.try_wait() {
+            Ok(Some(s)) => break s.code().or(Some(128 + 9)),
+            Ok(None) => {}
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
+            }
         }
-        if Instant::now() >= deadline {
+        let now = Instant::now();
+        startup_timed_out = now >= startup_deadline && waiting_for_bootstrap(ack.as_deref());
+        if startup_timed_out || now >= deadline {
             let _ = child.kill();
             let _ = child.wait();
             break None;
@@ -456,17 +499,61 @@ fn run_with_timeout(
     if out.len() as u64 > output_limit || err.len() as u64 > output_limit {
         return Err(std::io::Error::other("executor output exceeds limit"));
     }
-    Ok((status, out, err))
+    Ok(Captured {
+        status,
+        out,
+        err,
+        startup_missing: startup_timed_out || waiting_for_bootstrap(ack.as_deref()),
+    })
+}
+
+/// Consume an initial acknowledgement line without mixing it into Git output,
+/// step logs or stderr diagnostics. SSH may emit diagnostics before it; bound the
+/// scan even when a diagnostic has no newline.
+fn pump_output(r: impl Read, ack: Option<&AtomicBool>, mut emit: impl FnMut(&[u8])) {
+    let mut r = BufReader::new(r);
+    if let Some(ack) = ack {
+        let mut line = Vec::new();
+        let mut at_line_start = true;
+        loop {
+            line.clear();
+            if !matches!((&mut r).take(8192).read_until(b'\n', &mut line), Ok(n) if n > 0) {
+                return;
+            }
+            if at_line_start
+                && matches!(line.strip_suffix(b"\n"), Some(text)
+                    if text.strip_suffix(b"\r").unwrap_or(text) == remote_owner::PS_STDIN_ACK.as_bytes())
+            {
+                ack.store(true, Ordering::Release);
+                break;
+            }
+            at_line_start = line.ends_with(b"\n");
+            emit(&line);
+        }
+    }
+    while let Ok(chunk) = r.fill_buf() {
+        if chunk.is_empty() {
+            break;
+        }
+        emit(chunk);
+        let len = chunk.len();
+        r.consume(len);
+    }
 }
 
 /// Read a pipe to its end on a thread of its own; the result arrives on the channel.
-fn reader(mut r: impl Read + Send + 'static, limit: u64) -> std::sync::mpsc::Receiver<Vec<u8>> {
+fn reader(
+    r: impl Read + Send + 'static,
+    limit: u64,
+    ack: Option<Arc<AtomicBool>>,
+) -> std::sync::mpsc::Receiver<Vec<u8>> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut b = Vec::new();
-        let mut input = (&mut r).take(limit.saturating_add(1));
-        let _ = input.read_to_end(&mut b);
-        let _ = std::io::copy(&mut r, &mut std::io::sink());
+        pump_output(r, ack.as_deref(), |chunk| {
+            let left = limit.saturating_add(1).saturating_sub(b.len() as u64);
+            b.extend_from_slice(&chunk[..left.min(chunk.len() as u64) as usize]);
+        });
         let _ = tx.send(b);
     });
     rx
@@ -495,6 +582,7 @@ fn parse_boot(out: &[u8]) -> Option<DateTime<Utc>> {
 
 struct ConnState {
     master: Option<Child>,
+    dial: Dial,
     reachable: bool,
     reason: Option<String>,
     boot: Option<RemoteBoot>,
@@ -595,6 +683,7 @@ impl Conn {
             generation: std::sync::atomic::AtomicU64::new(0),
             state: Mutex::new(ConnState {
                 master: None,
+                dial: Dial::Alias,
                 reachable: false,
                 reason: Some("not connected yet".into()),
                 boot: None,
@@ -660,24 +749,26 @@ impl Conn {
 
     /// Options of every command that uses the master.
     pub fn opts(&self) -> Vec<OsString> {
-        let mut v: Vec<OsString> = Vec::new();
         let path = if self.owned || self.socket.exists() {
             self.socket.display().to_string()
         } else {
             "none".into()
         };
-        for o in [
+        Self::transport_opts(&path)
+    }
+
+    fn transport_opts(path: &str) -> Vec<OsString> {
+        [
             format!("ControlPath={path}"),
             "ControlMaster=no".into(),
             "BatchMode=yes".into(),
             "ConnectTimeout=15".into(),
             "ServerAliveInterval=5".into(),
             "ServerAliveCountMax=3".into(),
-        ] {
-            v.push("-o".into());
-            v.push(o.into());
-        }
-        v
+        ]
+        .into_iter()
+        .flat_map(|o| [OsString::from("-o"), o.into()])
+        .collect()
     }
 
     pub fn command(&self, tty: bool) -> Command {
@@ -692,16 +783,33 @@ impl Conn {
         c
     }
 
+    fn powershell_stdin_command(&self) -> Command {
+        // A shared ControlMaster can lose stdin on overlapping Windows sessions.
+        // Use the master's selected endpoint and host-key options on a fresh connection.
+        let mut cmd = Command::new(&self.program);
+        cmd.args(Self::transport_opts("none"));
+        for option in self.lock().dial.opts() {
+            cmd.arg("-o").arg(option);
+        }
+        cmd.arg("-T").arg(&self.alias);
+        cmd
+    }
+
     /// Run `cmdline` on the remote. `Ok((status, out, err))`; status `None` on a timeout.
-    pub fn run(
+    fn run(
         &self,
         cmdline: &str,
         stdin: Option<&[u8]>,
         timeout: Duration,
-    ) -> std::io::Result<(Option<i32>, Vec<u8>, Vec<u8>)> {
-        let mut c = self.command(false);
+    ) -> std::io::Result<Captured> {
+        let powershell_stdin = self.dialect == Dialect::PowerShell && stdin.is_some();
+        let mut c = if powershell_stdin {
+            self.powershell_stdin_command()
+        } else {
+            self.command(false)
+        };
         c.arg(cmdline);
-        run_with_timeout(c, stdin, timeout, u64::MAX)
+        run_with_timeout(c, stdin, timeout, u64::MAX, powershell_stdin)
     }
 
     fn control(&self, op: &str) -> bool {
@@ -711,8 +819,11 @@ impl Conn {
             .args(["-O", op])
             .arg(&self.alias);
         matches!(
-            run_with_timeout(c, None, Duration::from_secs(10), u64::MAX),
-            Ok((Some(0), _, _))
+            run_with_timeout(c, None, Duration::from_secs(10), u64::MAX, false),
+            Ok(Captured {
+                status: Some(0),
+                ..
+            })
         )
     }
 
@@ -720,7 +831,10 @@ impl Conn {
     pub fn answers(&self) -> bool {
         matches!(
             self.run(self.dialect.noop(), None, Duration::from_secs(20)),
-            Ok((Some(0), _, _))
+            Ok(Captured {
+                status: Some(0),
+                ..
+            })
         )
     }
 
@@ -730,8 +844,12 @@ impl Conn {
         let command = self.dialect.command(self.dialect.boot_probe()).ok()?;
         let mut child = self.command(false);
         child.arg(command);
-        match run_with_timeout(child, None, Duration::from_secs(5), 4096) {
-            Ok((Some(0), out, _)) => Some(parse_boot(&out)),
+        match run_with_timeout(child, None, Duration::from_secs(5), 4096, false) {
+            Ok(Captured {
+                status: Some(0),
+                out,
+                ..
+            }) => Some(parse_boot(&out)),
             _ => self.answers().then_some(None),
         }
     }
@@ -874,7 +992,11 @@ impl Conn {
             .stdout(Stdio::null())
             .stderr(log);
         let child = c.spawn().map_err(|e| format!("starting ssh: {e}"))?;
-        self.lock().master = Some(child);
+        {
+            let mut state = self.lock();
+            state.master = Some(child);
+            state.dial = dial.clone();
+        }
         self.generation
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let deadline = Instant::now() + Duration::from_secs(20);
@@ -1254,6 +1376,8 @@ struct RemoteOwnership {
     helper: Mutex<Option<(u64, String)>>,
     /// `owner/<locks>.<generation>`, bound from the lane's hub lease before takeover.
     owner: Mutex<Option<OwnerMarker>>,
+    /// Late Windows launches must be fenced before another command uses their roots.
+    cancelled_starts: Mutex<Vec<(OwnerMarker, String)>>,
     /// Current generation of replaceable roots (`jobs.<n>`, `clone.<n>`).
     generation: AtomicU64,
 }
@@ -1350,6 +1474,7 @@ impl ShellExecutor {
             instance_id,
             helper: Mutex::new(None),
             owner: Mutex::new(None),
+            cancelled_starts: Mutex::new(Vec::new()),
             generation: AtomicU64::new(1),
         });
         self
@@ -1462,15 +1587,14 @@ impl ShellExecutor {
     }
 
     fn exec_line(&self, cmdline: &str, timeout: Duration) -> Result<Out, HostError> {
-        self.exec_raw(cmdline, None, timeout)
-    }
-
-    fn exec_cmd(&self, cmd: &RemoteCmd, timeout: Duration) -> Result<Out, HostError> {
-        self.exec_raw(&cmd.cmdline, cmd.stdin.as_deref(), timeout)
+        self.exec_raw(cmdline, None, timeout, None)
     }
 
     fn exec_guarded(&self, cmd: &RemoteCmd, timeout: Duration) -> Result<Out, HostError> {
-        let out = self.exec_cmd(cmd, timeout)?;
+        Self::check_guarded(self.exec_raw(&cmd.cmdline, cmd.stdin.as_deref(), timeout, None)?)
+    }
+
+    fn check_guarded(out: Out) -> Result<Out, HostError> {
         if let Some(why) = remote_owner::parse_fenced(out.code, &out.stderr) {
             return Err(HostError::Failed(format!("remote ownership lost: {why}")));
         }
@@ -1523,6 +1647,7 @@ impl ShellExecutor {
         if self.recorded.is_none() {
             return self.exec(script, timeout);
         }
+        self.fence_windows_starts(None)?;
         let (_, owner) = self.require_owner()?;
         let helper = self.helper()?;
         let nonce = super::launch::new_nonce()
@@ -1538,7 +1663,12 @@ impl ShellExecutor {
             script,
         )
         .map_err(HostError::Failed)?;
-        self.exec_guarded(&cmd, timeout)
+        Self::check_guarded(self.exec_raw(
+            &cmd.cmdline,
+            cmd.stdin.as_deref(),
+            timeout,
+            Some((owner, &nonce)),
+        )?)
     }
 
     /// The staged remote helper of a recorded POSIX lane, staged or checked once per
@@ -1619,7 +1749,7 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
             len = bytes.len(),
         );
         let cmdline = d.command(&script).map_err(HostError::Failed)?;
-        let out = self.exec_raw(&cmdline, Some(&bytes), HELPER_STAGE_TIMEOUT)?;
+        let out = self.exec_raw(&cmdline, Some(&bytes), HELPER_STAGE_TIMEOUT, None)?;
         if !out.ok {
             return Err(HostError::Failed(format!(
                 "copying the helper to the remote: {}",
@@ -1675,19 +1805,64 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
         Ok(remote_owner::parse_kv_usize(&out.stdout, "missing") != Some(1))
     }
 
+    fn fence_windows_starts(&self, start: Option<(OwnerMarker, &str)>) -> Result<(), HostError> {
+        if self.dialect != Dialect::PowerShell {
+            return Ok(());
+        }
+        let Some(rec) = &self.recorded else {
+            return Ok(());
+        };
+        let mut pending = rec
+            .cancelled_starts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((owner, nonce)) = start {
+            pending.push((owner, nonce.into()));
+        }
+        while let Some((owner, nonce)) = pending.last() {
+            let cmd = remote_owner::cancel_windows_start(&self.work_dir, *owner, nonce)
+                .map_err(HostError::Failed)?;
+            let out = self.exec_guarded(&cmd, SHORT)?;
+            if !out.ok
+                || (remote_owner::parse_kv_usize(&out.stdout, "missing") != Some(1)
+                    && remote_owner::parse_kv_usize(&out.stdout, "empty") != Some(1))
+            {
+                return Err(HostError::Failed(format!(
+                    "could not fence Windows PowerShell start {nonce}: {}",
+                    failure(&out)
+                )));
+            }
+            pending.pop();
+        }
+        Ok(())
+    }
+
+    fn fence_windows_failure(&self, start: Option<(OwnerMarker, &str)>, why: String) -> String {
+        if let Some(start) = start
+            && let Err(e) = self.fence_windows_starts(Some(start))
+        {
+            let (HostError::Failed(detail) | HostError::Unreachable(detail)) = e;
+            return format!("{why}; fencing pending: {detail}");
+        }
+        why
+    }
+
     fn exec_raw(
         &self,
         cmdline: &str,
         stdin: Option<&[u8]>,
         timeout: Duration,
+        start: Option<(OwnerMarker, &str)>,
     ) -> Result<Out, HostError> {
         let Target::Ssh(conn) = &self.target else {
             let mut cmd = self.command(false);
             cmd.arg(cmdline);
-            let (code, out, err) = run_with_timeout(cmd, stdin, timeout, 4 << 20)
+            let Captured {
+                status, out, err, ..
+            } = run_with_timeout(cmd, stdin, timeout, 4 << 20, false)
                 .map_err(|e| HostError::Failed(format!("starting container command: {e}")))?;
             let code =
-                code.ok_or_else(|| HostError::Failed("container command timed out".into()))?;
+                status.ok_or_else(|| HostError::Failed("container command timed out".into()))?;
             // A workspace's Git config, hooks and helpers can write arbitrary
             // diagnostics. Preserve the stderr indicator used for path filters.
             return Ok(Out {
@@ -1702,9 +1877,26 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
             });
         };
         let g = conn.generation();
-        let (status, out, err) = conn
+        let Captured {
+            status,
+            out,
+            err,
+            startup_missing,
+        } = conn
             .run(cmdline, stdin, timeout)
             .map_err(|e| HostError::Failed(format!("running ssh: {e}")))?;
+        if startup_missing {
+            return Err(HostError::Failed(
+                self.fence_windows_failure(start, bootstrap_failure(status)),
+            ));
+        }
+        if stdin.is_some()
+            && self.dialect == Dialect::PowerShell
+            && matches!(status, None | Some(SSH_FAILED))
+            && let Some(start) = start
+        {
+            self.fence_windows_starts(Some(start))?;
+        }
         match status {
             // A command that never ended: the connection, unless the remote answers.
             None if !conn.answers() => {
@@ -2025,8 +2217,9 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
             .arg("--")
             .arg(local)
             .arg(format!("{}:{remote}", conn.alias()));
-        let (status, _, err) = run_with_timeout(cmd, None, GIT_TIMEOUT, 64 << 10)
-            .map_err(|e| HostError::Failed(format!("transferring Git bundle: {e}")))?;
+        let Captured { status, err, .. } =
+            run_with_timeout(cmd, None, GIT_TIMEOUT, 64 << 10, false)
+                .map_err(|e| HostError::Failed(format!("transferring Git bundle: {e}")))?;
         if status == Some(0) {
             return Ok(());
         }
@@ -2392,7 +2585,13 @@ impl Executor for Ssh {
             env.push(("TMP".into(), ws.tmp.clone()));
             env.push(("TEMP".into(), ws.tmp.clone()));
         }
-        let (recorded_nonce, cmdline, stdin_bytes) = if self.recorded.is_some() {
+        if let Err(HostError::Failed(e) | HostError::Unreachable(e)) =
+            self.fence_windows_starts(None)
+        {
+            r.error = Some(e);
+            return r;
+        }
+        let (recorded, cmdline, stdin_bytes) = if self.recorded.is_some() {
             let owner = match self.require_owner() {
                 Ok((_, owner)) => owner,
                 Err(HostError::Failed(e)) | Err(HostError::Unreachable(e)) => {
@@ -2437,7 +2636,7 @@ impl Executor for Ssh {
                 &roots,
                 &payload,
             ) {
-                Ok(cmd) => (Some(nonce), cmd.cmdline, cmd.stdin),
+                Ok(cmd) => (Some((owner, nonce)), cmd.cmdline, cmd.stdin),
                 Err(e) => {
                     r.error = Some(e);
                     return r;
@@ -2462,7 +2661,14 @@ impl Executor for Ssh {
                 return r;
             }
         };
-        let mut c = self.command(false);
+        let recorded_nonce = recorded.as_ref().map(|(_, nonce)| nonce);
+        let ack = (self.dialect == Dialect::PowerShell && stdin_bytes.is_some())
+            .then(|| Arc::new(AtomicBool::new(false)));
+        let mut c = if ack.is_some() {
+            conn.powershell_stdin_command()
+        } else {
+            self.command(false)
+        };
         c.arg(&cmdline)
             .stdin(if stdin_bytes.is_some() {
                 Stdio::piped()
@@ -2514,8 +2720,9 @@ impl Executor for Ssh {
         }
         if let Some(err) = child.stderr.take() {
             let (file, tail, done) = (file.clone(), stderr_tail.clone(), done_tx.clone());
+            let ack = ack.clone();
             std::thread::spawn(move || {
-                copy_with_tail(err, &file, &tail);
+                copy_with_tail(err, &file, &tail, ack.as_deref());
                 let _ = done.send(());
             });
         }
@@ -2524,6 +2731,8 @@ impl Executor for Ssh {
         let s2 = stop.clone();
         let _hook = cancel.hook(move || s2.store(true, Ordering::SeqCst));
         let deadline = started + step.time;
+        let startup_deadline = started + PS_BOOTSTRAP_TIMEOUT.min(step.time);
+        let mut startup_timed_out = false;
         let mut killing: Option<Instant> = None;
         // The remote tree's kill was sent (or handed to cleanup); its pid (or record) may
         // arrive after the stop, so it is looked for through the grace.
@@ -2534,10 +2743,21 @@ impl Executor for Ssh {
                 Ok(None) => {}
                 Err(e) => {
                     r.error = Some(format!("waiting for ssh: {e}"));
+                    let _ = child.kill();
+                    let _ = child.wait();
                     break None;
                 }
             }
             let now = Instant::now();
+            if killing.is_none()
+                && (now >= startup_deadline || stop.load(Ordering::SeqCst))
+                && waiting_for_bootstrap(ack.as_deref())
+            {
+                startup_timed_out = true;
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
             if killing.is_none() && (stop.load(Ordering::SeqCst) || now >= deadline) {
                 if stop.load(Ordering::SeqCst) {
                     r.stopped = true;
@@ -2545,9 +2765,16 @@ impl Executor for Ssh {
                     r.limit = Some("time");
                 }
                 killing = Some(now);
+                if ack.is_some() {
+                    // A fresh SSH session can fail independently of the master.
+                    // Close it, then fence the nonce and prove any Job Object empty.
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
             }
             if killing.is_some() && !remote_killed {
-                if let Some(nonce) = &recorded_nonce {
+                if let Some(nonce) = recorded_nonce {
                     match self.kill_recorded_nonce(nonce) {
                         Ok(true) => remote_killed = true,
                         // Still starting: wait for the record to appear.
@@ -2586,8 +2813,8 @@ impl Executor for Ssh {
             }
             std::thread::sleep(Duration::from_millis(50));
         };
-        if killing.is_some() && !remote_killed {
-            if let Some(nonce) = &recorded_nonce {
+        if ack.is_none() && killing.is_some() && !remote_killed {
+            if let Some(nonce) = recorded_nonce {
                 if matches!(
                     self.kill_recorded_nonce(nonce),
                     Err(HostError::Unreachable(_))
@@ -2628,15 +2855,33 @@ impl Executor for Ssh {
             .into_owned();
         r.wall = started.elapsed();
         r.exit = Some(status.unwrap_or(128 + 9));
-        if killing.is_some() {
+        let start = recorded
+            .as_ref()
+            .map(|(owner, nonce)| (*owner, nonce.as_str()));
+        let startup_missing = startup_timed_out || waiting_for_bootstrap(ack.as_deref());
+        if startup_missing {
+            r.stopped = stop.load(Ordering::SeqCst);
+            if startup_timed_out {
+                r.exit = Some(if r.stopped { 143 } else { 124 });
+            }
+            let why = if r.stopped {
+                "stopped before Windows PowerShell acknowledged its script".into()
+            } else {
+                bootstrap_failure(status)
+            };
+            r.error = Some(format!(
+                "starting remote step: {}",
+                self.fence_windows_failure(start, why)
+            ));
+        } else if killing.is_some() {
             r.exit = Some(if r.limit.is_some() { 124 } else { 143 });
         } else if dropped {
             r.unreachable = true;
-            if let Some(nonce) = recorded_nonce {
+            if let Some(nonce) = recorded_nonce.filter(|_| ack.is_none()) {
                 self.orphans
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .push(Orphan::Recorded(nonce));
+                    .push(Orphan::Recorded(nonce.clone()));
             } else {
                 let p = pid.load(Ordering::SeqCst);
                 if p > 0 {
@@ -2648,6 +2893,15 @@ impl Executor for Ssh {
             }
         } else if let Some(why) = remote_owner::parse_fenced(status, &tail) {
             r.error = Some(format!("remote ownership lost: {why}"));
+        }
+        if ack.is_some()
+            && matches!(status, None | Some(SSH_FAILED))
+            && !startup_missing
+            && let Some(start) = start
+            && let Err(HostError::Failed(e) | HostError::Unreachable(e)) =
+                self.fence_windows_starts(Some(start))
+        {
+            r.error = Some(format!("fencing the Windows step: {e}"));
         }
         r
     }
@@ -2714,6 +2968,7 @@ impl Executor for Ssh {
     }
 
     fn cleanup(&self, ws: &Workspace) -> Result<(), HostError> {
+        self.fence_windows_starts(None)?;
         self.kill_orphans()?;
         remove_job(self, ws)
     }
@@ -2960,6 +3215,10 @@ impl Executor for Ssh {
             )));
         }
         rec.generation.store(next_gen, Ordering::SeqCst);
+        rec.cancelled_starts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(marker, _)| *marker >= owner);
         for (step, root) in [
             ("creating remote jobs root", self.jobs_dir()),
             ("creating remote clones root", self.clones_dir()),
@@ -3011,6 +3270,7 @@ impl Executor for Ssh {
 
     fn clean_all(&self, keep: &BTreeSet<String>) -> Result<(), HostError> {
         self.reachable()?;
+        self.fence_windows_starts(None)?;
         self.kill_orphans()?;
         let Some(current) = self.generation() else {
             let jobs = format!("{}/jobs", self.work_dir);
@@ -3159,32 +3419,24 @@ fn copy(mut r: impl Read, file: &Mutex<std::fs::File>) {
 
 /// Like [`copy`], also retaining the last 2 KiB in `tail` so `run_step` can inspect
 /// stderr for [`remote_owner::FENCED_MARK`].
-fn copy_with_tail(mut r: impl Read, file: &Mutex<std::fs::File>, tail: &Mutex<Vec<u8>>) {
+fn copy_with_tail(
+    r: impl Read,
+    file: &Mutex<std::fs::File>,
+    tail: &Mutex<Vec<u8>>,
+    ack: Option<&AtomicBool>,
+) {
     const KEEP: usize = 2048;
-    let mut buf = vec![0u8; 64 << 10];
-    loop {
-        match r.read(&mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                if let Ok(mut f) = file.lock() {
-                    let _ = f.write_all(&buf[..n]);
-                }
-                if let Ok(mut t) = tail.lock() {
-                    let chunk = &buf[..n];
-                    if chunk.len() >= KEEP {
-                        t.clear();
-                        t.extend_from_slice(&chunk[chunk.len() - KEEP..]);
-                    } else {
-                        let excess = (t.len() + chunk.len()).saturating_sub(KEEP);
-                        if excess > 0 {
-                            t.drain(..excess);
-                        }
-                        t.extend_from_slice(chunk);
-                    }
-                }
-            }
+    pump_output(r, ack, |chunk| {
+        if let Ok(mut f) = file.lock() {
+            let _ = f.write_all(chunk);
         }
-    }
+        if let Ok(mut t) = tail.lock() {
+            let chunk = &chunk[chunk.len().saturating_sub(KEEP)..];
+            let excess = (t.len() + chunk.len()).saturating_sub(KEEP);
+            t.drain(..excess);
+            t.extend_from_slice(chunk);
+        }
+    });
 }
 
 #[cfg(test)]
@@ -3482,6 +3734,46 @@ mod tests {
             .unwrap();
             assert!(conn.opts().iter().any(|o| o == "ControlPath=none"));
         }
+    }
+
+    #[test]
+    fn powershell_stdin_connects_fresh_using_the_selected_lan_endpoint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let conn =
+            Conn::direct("r", "host", "ssh".into(), tmp.path(), Dialect::PowerShell).unwrap();
+        conn.lock().dial = Dial::Lan {
+            addr: "192.0.2.1:2222".parse().unwrap(),
+            key_alias: "host.example.invalid".into(),
+        };
+        let cmd = conn.powershell_stdin_command();
+        let args: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
+        for option in [
+            "ControlPath=none",
+            "ControlMaster=no",
+            "HostName=192.0.2.1",
+            "Port=2222",
+            "HostKeyAlias=host.example.invalid",
+        ] {
+            assert!(args.contains(&option), "{args:?}");
+        }
+        assert!(args.ends_with(&["-T", "host"]));
+    }
+
+    #[test]
+    fn bootstrap_ack_is_removed_from_stderr_once() {
+        let marker = remote_owner::PS_STDIN_ACK;
+        let long_diagnostic = format!("{}{marker}\n", "x".repeat(8192));
+        let input = format!("{long_diagnostic}warning\r\n{marker}\r\n{marker}\nerror");
+        let ack = AtomicBool::new(false);
+        let mut received = Vec::new();
+        pump_output(input.as_bytes(), Some(&ack), |chunk| {
+            received.extend_from_slice(chunk)
+        });
+        assert!(!waiting_for_bootstrap(Some(&ack)));
+        assert_eq!(
+            received,
+            format!("{long_diagnostic}warning\r\n{marker}\nerror").into_bytes()
+        );
     }
 
     #[test]
