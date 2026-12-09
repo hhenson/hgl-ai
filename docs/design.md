@@ -515,14 +515,9 @@ allows it, so they survive logout.
 ## 7. Skill
 
 `skill/SKILL.md` teaches an agent its role and the `hgl-ai` commands it may
-use. `client install` copies it to each installed CLI:
-
-| CLI | Path |
-| --- | --- |
-| Claude Code | `~/.claude/skills/hgl-ai/SKILL.md` |
-| Codex | `~/.codex/skills/hgl-ai/SKILL.md` |
-| Antigravity | `~/.gemini/config/skills/hgl-ai/SKILL.md` |
-| Kimi Code | `~/.kimi-code/skills/hgl-ai/SKILL.md` |
+use. `client install` copies it to each installed CLI. Run
+`hgl-ai client skill-path <runtime>` as the target account to see the file
+that installation and doctor use.
 
 ## 8. Release
 

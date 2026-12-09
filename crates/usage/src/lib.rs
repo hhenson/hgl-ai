@@ -4,7 +4,7 @@
 //! | Runtime | Limits | Account id (fingerprinted, never published) |
 //! | --- | --- | --- |
 //! | claude | `claude -p "/usage"` | `orgId/email` of `claude auth status` |
-//! | codex | the last `rate_limits` of the newest `~/.codex/sessions/**/rollout-*.jsonl` | `tokens.account_id` of `~/.codex/auth.json` |
+//! | codex | the last `rate_limits` of the newest rollout under the Codex sessions directory | `tokens.account_id` of the Codex login file |
 //! | agy | `agy -p "/usage" --output-format json` | the `applyAuthResult: email=` line of its newest log |
 //! | kimi | Kimi Code's subscription usage endpoint | user id from its profile endpoint |
 //!
@@ -71,23 +71,18 @@ impl Sources {
         self
     }
 
-    /// `claude` and `agy` on `PATH` (or `HGL_AI_USAGE_CLAUDE`, `HGL_AI_USAGE_AGY`),
-    /// `$CODEX_HOME` or `~/.codex`, and `HGL_AI_USAGE_AGY_HOME` or
-    /// `~/.gemini/antigravity-cli`.
+    /// Use the account paths captured by the credential preflight.
     pub fn from_env() -> Sources {
         let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty());
         let home = var("HOME").map(PathBuf::from);
+        let credentials = auth::ProbeCredentials::new(home.as_deref(), var);
         Sources {
-            credentials: auth::ProbeCredentials::new(home.as_deref(), |k| std::env::var_os(k)),
+            codex_home: credentials.codex.clone(),
+            agy_home: credentials.agy.clone(),
+            credentials,
             claude_dir: None,
             claude: var("HGL_AI_USAGE_CLAUDE").map_or_else(|| "claude".into(), PathBuf::from),
             agy: var("HGL_AI_USAGE_AGY").map_or_else(|| "agy".into(), PathBuf::from),
-            codex_home: var("CODEX_HOME")
-                .map(PathBuf::from)
-                .or_else(|| home.as_ref().map(|h| h.join(".codex"))),
-            agy_home: var("HGL_AI_USAGE_AGY_HOME")
-                .map(PathBuf::from)
-                .or_else(|| home.as_ref().map(|h| h.join(".gemini/antigravity-cli"))),
             kimi: None,
             timeout: Duration::from_secs(120),
         }
@@ -312,7 +307,7 @@ fn codex_login(home: &Path) -> Result<String, String> {
 }
 
 /// The account's newest rate limits: the latest `observed_at` over the recently written
-/// rollouts not of another account (several seats may share `~/.codex/sessions`).
+/// rollouts not of another account (several seats may share a Codex sessions directory).
 fn codex_limits(sessions: &Path, id: &str) -> Result<parse::CodexLimits, String> {
     codex_limits_in(sessions, id, ROLLOUT_TAIL_BYTES)
 }

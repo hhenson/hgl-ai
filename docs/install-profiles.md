@@ -954,11 +954,11 @@ gh api user --jq .login
 
 For Kimi seats on Linux or macOS, install [Kimi Code CLI](https://www.kimi.com/code/docs/en/kimi-code-cli/guides/getting-started.html)
 as the fleet user. The bridge, client installer and doctor check
-`~/.kimi-code/bin/kimi` and PATH. As the owner, run the following from the fleet
-user's clean shell and complete the device-code flow in your browser.
+the native Kimi install’s `bin` directory and PATH. As the owner, run the following from the fleet
+user's clean shell with that `bin` directory on PATH and complete the device-code flow in your browser.
 
 ```sh
-"$HOME/.kimi-code/bin/kimi" login
+kimi login
 hgl-ai seat add r1 --role reviewer --runtime kimi --model kimi-code/k3 --effort high
 ```
 
@@ -1049,12 +1049,14 @@ hgl-ai --config "$fleet_config" client install --single-user --host "$label" \
 Supply `--builder-token-file` with a separate builder-role NKey to include the
 builder. The installer creates `~/.hgl-ai-single-user` with mode 0700. Place
 the following files beneath it with mode 0600, then rerun the command.
+The Codex and Kimi homes in this table are their native directories under
+`cli-home`. The directory names come from the [native account paths](../crates/config/examples/account-paths.toml).
 
 | File | Used for |
 | --- | --- |
 | `github.token` | A fleet bot token. Install checks the identity with `gh api user` in a clean environment. |
-| `cli-home/.codex/auth.json` | A Codex file login. The installer initializes `cli-home/.codex/config.toml` with file storage. |
-| `cli-home/.kimi-code/config.toml` and `cli-home/.kimi-code/credentials/<key>.json` | A managed Kimi file login. |
+| `auth.json` in the private Codex home | A Codex file login. The installer selects file storage in the adjacent `config.toml`. |
+| `config.toml` and `credentials/<key>.json` in the private Kimi home | A managed Kimi file login. |
 | `claude.oauth` | A Claude setup token for the CLI process. |
 | `gemini.key` | A Gemini API key for agy. All agy bindings, including fallbacks, must use Gemini. |
 
@@ -1085,9 +1087,22 @@ hgl-ai seat add r1 --role reviewer --runtime claude --tier frontier --effort xhi
 hgl-ai doctor
 ```
 
-`client install`:
+The account's `XDG_CONFIG_HOME` and `XDG_DATA_HOME` select the default
+config and data roots. `--config` or `HGL_AI_CONFIG` selects a specific file.
+The server reads `paths.data_dir`, `hub.token_file` and `server.store_dir` from
+its own config. Clients use `paths.work_root` for their task trees. Dedicated accounts
+use their own homes. To set other XDG roots under each dedicated home, set
+`target_paths.config_home` and `target_paths.data_home` in the administrator’s
+install profile before installation. The private single-user stack uses its own
+clean role environments.
 
-1. Writes or merges `~/.config/hgl-ai/config.toml` and copies the token
+`CLAUDE_CONFIG_DIR`, `CODEX_HOME` and `KIMI_CODE_HOME` select runtime state.
+`HGL_AI_USAGE_AGY_HOME` selects agy’s usage and preflight directory. Run
+`hgl-ai client skill-path <runtime>` to inspect the skill location.
+
+The client installer performs these steps.
+
+1. Writes or merges the selected configuration and copies the token
    beside it with mode 0600.
 2. Checks the hub connection. When it fails, the files stay and the command
    exits 10.
@@ -1719,8 +1734,9 @@ whether it applies the turns' permission profile (`codex profile`) and loads its
 Doctor and usage probes run only for configured seat runtimes, including
 fallbacks. Before starting a CLI they check for a credential in the role's
 environment or its credential file. The file locations for subscription
-logins are `~/.claude/.credentials.json`, `~/.codex/auth.json`, and
-`~/.gemini/antigravity-cli/antigravity-oauth-token`. Doctor checks `gh`
+logins are `.credentials.json` in the Claude config directory, `auth.json` in
+the Codex home, and `antigravity-oauth-token` in the agy usage directory.
+Doctor checks `gh`
 for the configured bot token, a GitHub token in the environment, or an inline
 token for the active github.com account in `gh/hosts.yml`. Operator commands such
 as `hgl-ai gh land` let `gh` use its normal login, including the OS keyring.

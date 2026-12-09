@@ -1,6 +1,6 @@
 use anyhow::{Context as _, ensure};
 use hgl_ai_bus::read_credential;
-use hgl_ai_config::{HubAuth, Units, expand};
+use hgl_ai_config::{HubAuth, Units};
 
 use super::Ctx;
 
@@ -50,7 +50,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 controller,
                 console.origin(),
                 cfg.owner.timezone,
-                &expand("~/.config/hgl-ai")?,
+                &ctx.config_path()?.with_file_name(""),
                 stop,
             ))
             .await?;

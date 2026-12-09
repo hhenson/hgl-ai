@@ -85,10 +85,7 @@ pub fn seat(
         let selected = provider_state.map(Path::canonicalize).transpose()?;
         if selected.is_some() {
             let home = service_home()?;
-            let native = std::env::var_os("CLAUDE_CONFIG_DIR")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-                .unwrap_or_else(|| home.join(".claude"));
+            let native = hgl_ai_config::AccountPaths::current().runtime_home(&home, runtime);
             if native.exists() {
                 run.deny_tree(&native)?;
             }
@@ -124,21 +121,12 @@ fn profile(
         return factory(work, root, writable);
     }
     let home = service_home()?;
-    let (key, default) = match runtime {
-        Runtime::Claude => ("CLAUDE_CONFIG_DIR", ".claude"),
-        Runtime::Codex => ("CODEX_HOME", ".codex"),
-        Runtime::Agy => ("", ".gemini"),
-        Runtime::Kimi => ("KIMI_CODE_HOME", hgl_ai_config::KIMI_HOME),
-    };
-    let state = provider_state.map(Path::to_path_buf).unwrap_or_else(|| {
-        (runtime != Runtime::Agy)
-            .then(|| std::env::var_os(key))
-            .flatten()
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(default))
-    });
+    let paths = hgl_ai_config::AccountPaths::current();
+    let state = provider_state
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| paths.runtime_home(&home, runtime));
     std::fs::create_dir_all(&state)?;
-    let cache = home.join(".cache/hgl-ai/seatbelt-seat");
+    let cache = paths.cache_dir(&home).join("seatbelt-seat");
     std::fs::create_dir_all(&cache)?;
     let mut run = Launch::new(
         Role::Seat,
@@ -149,10 +137,10 @@ fn profile(
         work,
         Some(&state),
     )?;
-    if runtime == Runtime::Agy {
-        run.set_env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
-    } else {
+    if let Some(key) = &hgl_ai_config::account_paths::runtime(runtime).variable {
         run.set_env(key, state.canonicalize()?);
+    } else {
+        run.set_env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
     }
     run.toolchain(&home)?;
     run.set_env("CARGO_HOME", cache.join("cargo"));
@@ -178,14 +166,12 @@ fn profile(
     let token = cfg.token_file().map_err(io::Error::other)?;
     let token = run.grant(&token, false)?;
     run.set_env("HGL_AI_HUB_CREDENTIAL", token);
-    let gh = std::env::var_os("GH_CONFIG_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".config/gh"));
+    let gh = paths.gh_dir(&home);
     if gh.is_dir() {
         let gh = run.grant(&gh, false)?;
         run.set_env("GH_CONFIG_DIR", gh);
     }
-    let git = home.join(".gitconfig");
+    let git = paths.git_config(&home);
     if git.is_file() {
         let git = run.grant(&git, false)?;
         run.set_env("GIT_CONFIG_GLOBAL", git);

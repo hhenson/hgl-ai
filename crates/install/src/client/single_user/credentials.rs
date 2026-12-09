@@ -49,7 +49,11 @@ pub(crate) fn check_credentials(sys: &dyn System, cfg: &Config, root: &Path) -> 
     for rt in runtimes {
         match rt {
             Runtime::Codex => {
-                let dir = child_dir(&cli_home, ".codex", false)?;
+                let dir = child_dir(
+                    &cli_home,
+                    &hgl_ai_config::account_paths::runtime(rt).home,
+                    false,
+                )?;
                 let bytes = read_at(&dir, "auth.json", 256 * 1024)?;
                 let v: serde_json::Value = serde_json::from_slice(&bytes)
                     .map_err(|_| other("invalid Codex file login"))?;
@@ -87,7 +91,11 @@ pub(crate) fn check_credentials(sys: &dyn System, cfg: &Config, root: &Path) -> 
                     .ok_or_else(|| {
                         other("set [usage.kimi] managed for the Kimi CLI profile (examples/hgl-host.toml)")
                     })?;
-                let dir = child_dir(&cli_home, hgl_ai_config::KIMI_HOME, false)?;
+                let dir = child_dir(
+                    &cli_home,
+                    &hgl_ai_config::account_paths::runtime(rt).home,
+                    false,
+                )?;
                 let config = read_at(&dir, "config.toml", 256 * 1024)?;
                 let credentials = child_dir(&dir, "credentials", false)?;
                 if !hgl_ai_usage::auth::kimi_file_login(

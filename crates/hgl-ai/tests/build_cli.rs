@@ -3053,7 +3053,7 @@ fn build_watch_wrapper_omits_a_blank_watermark() {
             std::fs::write(data.join("buildwatch.last"), contents).unwrap();
         }
         let output = Command::new(&wrapper)
-            .env("XDG_DATA_HOME", &scratch.0)
+            .env("HGL_TEST_DATA_DIR", &data)
             .env("PATH", &bin)
             .output()
             .unwrap();

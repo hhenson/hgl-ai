@@ -91,7 +91,8 @@ pub(super) fn separation_checks(
                 "`hgl-ai server install`",
             ),
         });
-        let cred = home.join(".config/hgl-ai/hub-users/console.cred");
+        let layout = crate::system::Layout::new(sys, home);
+        let cred = layout.console_cred();
         if client {
             out.push(if sys.can_read(&cred) {
                 Check::fail(
@@ -110,7 +111,7 @@ pub(super) fn separation_checks(
                 Check::ok("console credential", "not readable by the client user")
             });
             if su.slack {
-                let dir = home.join(".config/hgl-ai");
+                let dir = layout.config_dir();
                 for file in SLACK_FILES {
                     let name = format!("Slack {file}");
                     let path = dir.join(file);
@@ -171,4 +172,45 @@ pub(super) fn separation_checks(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checks_the_server_credentials_under_its_own_config_root() {
+        let d = tempfile::tempdir().unwrap();
+        let mut sys = crate::sys::fake::Fake::new(d.path(), crate::Os::Linux);
+        sys.env.install.target_paths.config_home = Some("server-settings".into());
+        let cfg = Config::new("fixture");
+        let server = ServerUser {
+            name: "fixture-service".into(),
+            home: "/fixture/server".into(),
+            console_url: None,
+            slack: true,
+            client_user: None,
+        };
+        let dir = Path::new(&server.home).join("server-settings/hgl-ai");
+        let checks = || separation_checks(&sys, &cfg, Some(&server), true);
+        let private =
+            |check: &Check| check.name == "console credential" || check.name.starts_with("Slack ");
+        let before: Vec<_> = checks().into_iter().filter(private).collect();
+        assert_eq!(before.len(), 4);
+        assert!(before.iter().all(|c| c.level == Level::Ok));
+        sys.readable
+            .borrow_mut()
+            .extend([dir.join("hub-users/console.cred"), dir.join(BOT_TOKEN_FILE)]);
+        let failed: Vec<_> = checks()
+            .into_iter()
+            .filter(private)
+            .filter(|c| c.level == Level::Fail)
+            .collect();
+        assert_eq!(failed.len(), 2);
+        assert!(
+            failed
+                .iter()
+                .all(|c| c.detail.contains(dir.to_str().unwrap()))
+        );
+    }
 }

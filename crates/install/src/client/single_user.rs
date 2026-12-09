@@ -248,7 +248,14 @@ pub async fn install(
     cfg.github.clone_url = source.github.clone_url;
     cfg.github.web_url = source.github.web_url;
     cfg.github.legacy_presence = source.github.legacy_presence;
-    cfg.forge = source.forge;
+    cfg.forge = source.forge.map(|mut forge| {
+        // Webhook provisioning belongs to the server. Its signing-key paths stay there.
+        forge.webhooks.clear();
+        for repo in forge.repositories.values_mut() {
+            repo.webhooks.clear();
+        }
+        forge
+    });
     cfg.github.repos = source.github.repos;
     cfg.github.note_authors = source.github.note_authors;
     cfg.github.controller = source.github.controller;

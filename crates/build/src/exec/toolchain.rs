@@ -380,8 +380,7 @@ pub(crate) fn ensure(e: &Ensure<'_>, cancel: &Cancel) -> Result<(), String> {
         return Ok(());
     };
     let rustup_home = rustup_home.ok_or_else(|| {
-        "cargo is a rustup proxy, and no rustup home resolves (RUSTUP_HOME, else ~/.rustup)"
-            .to_owned()
+        "cargo is a rustup proxy, and no rustup home resolves for the builder account".to_owned()
     })?;
     let _lock = lock(lock_path, cancel)?;
     let rustup = RustupRun {

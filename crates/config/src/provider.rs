@@ -68,15 +68,8 @@ pub fn canonical_or_missing(path: &Path) -> Result<PathBuf, &'static str> {
 
 #[cfg(unix)]
 fn native_dir() -> Result<PathBuf, &'static str> {
-    let path = std::env::var_os("CLAUDE_CONFIG_DIR")
-        .filter(|p| !p.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .filter(|p| !p.is_empty())
-                .map(|h| PathBuf::from(h).join(".claude"))
-        })
-        .ok_or("native Claude directory is unknown")?;
+    let home = crate::home().unwrap_or_default();
+    let path = crate::AccountPaths::current().runtime_home(&home, hgl_ai_proto::Runtime::Claude);
     canonical_or_missing(&path)
 }
 

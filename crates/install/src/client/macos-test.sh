@@ -170,7 +170,7 @@ fixture_configure() (
     if [ "$file" = - ]; then input=$(cat); else input=$(cat "$file"); fi
     [ "$input" = "$expected" ] || exit 1
     if ! "$check"; then
-        private_dir=$role_home/.config/hgl-ai
+        private_dir=${role_config%/*}
         mkdir -p "$private_dir"
         printf %s "$input" > "$private_dir/hub.token"
         printf %s "$input" > "$fixture/input.$role"
@@ -186,7 +186,10 @@ sudo() {
                 /usr/bin/env)
                     role_home=$(cat "$fixture/home.$role")
                     until [ "$1" = "HOME=$role_home" ]; do shift; done
-                    while [ "$1" != fixture_configure ]; do shift; done
+                    while [ "$1" != fixture_configure ]; do
+                        case "$1" in HGL_AI_CONFIG=*) role_config=${1#*=} ;; esac
+                        shift
+                    done
                     "$@" ;;
                 *) return 1 ;;
             esac ;;

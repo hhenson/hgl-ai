@@ -15,16 +15,10 @@ pub const SKILL: &str = include_str!("../../../skill/SKILL.md");
 
 /// The skill's directory for one CLI.
 pub fn skill_dir(env: &Env, rt: Runtime) -> PathBuf {
-    env.home.join(skill_base(rt)).join("hgl-ai")
-}
-
-pub(crate) fn skill_base(rt: Runtime) -> &'static str {
-    match rt {
-        Runtime::Claude => ".claude/skills",
-        Runtime::Codex => ".codex/skills",
-        Runtime::Agy => ".gemini/config/skills",
-        Runtime::Kimi => ".kimi-code/skills",
-    }
+    env.account_paths
+        .runtime_home(&env.home, rt)
+        .join(&hgl_ai_config::account_paths::runtime(rt).skills)
+        .join("hgl-ai")
 }
 
 pub fn skill_path(env: &Env, rt: Runtime) -> PathBuf {
@@ -74,8 +68,12 @@ pub fn search_path(sys: &dyn System) -> String {
     let env = sys.env();
     let recorded = service::recorded_path(sys, Service::Bridge).unwrap_or_default();
     let native = [
-        env.home.join(".claude/local"),
-        env.home.join(hgl_ai_config::KIMI_BIN_DIR),
+        hgl_ai_config::AccountPaths::default()
+            .runtime_home(&env.home, Runtime::Claude)
+            .join("local"),
+        hgl_ai_config::AccountPaths::default()
+            .runtime_home(&env.home, Runtime::Kimi)
+            .join("bin"),
         env.home.join(".local/bin"),
     ]
     .map(|d| d.display().to_string());
@@ -107,7 +105,9 @@ pub fn installed_clis(sys: &dyn System) -> Vec<(Runtime, PathBuf)> {
 
 pub(crate) fn runtime_bin(sys: &dyn System, path: Option<&str>, rt: Runtime) -> Option<PathBuf> {
     if rt == Runtime::Kimi {
-        let native = sys.env().home.join(hgl_ai_config::KIMI_BIN_DIR);
+        let native = hgl_ai_config::AccountPaths::default()
+            .runtime_home(&sys.env().home, rt)
+            .join("bin");
         if let Some(bin) = native
             .to_str()
             .and_then(|dir| sys.which_on(dir, rt.as_str()))
@@ -162,6 +162,33 @@ mod tests {
             }));
             assert!(reviewer.contains("--body-file \"$HGL_AI_TASK_DIR/receipt.json\""));
         }
+    }
+
+    #[test]
+    fn skill_install_and_saved_login_use_the_same_runtime_root() {
+        let d = tempfile::tempdir().unwrap();
+        let mut f = Fake::new(d.path(), Os::Linux);
+        let state = d.path().join("role-codex");
+        let var = |key: &str| (key == "CODEX_HOME").then(|| state.clone().into_os_string());
+        f.env.account_paths = hgl_ai_config::AccountPaths::capture(var);
+        let probe = hgl_ai_usage::auth::ProbeCredentials::new(Some(&f.env.home), var);
+        install(&f, Runtime::Codex).unwrap();
+        assert!(state.join("skills/hgl-ai/SKILL.md").is_file());
+        assert!(!probe.present(Runtime::Codex));
+        f.write(
+            &state.join("auth.json"),
+            br#"{"tokens":{"access_token":"fixture"}}"#,
+            0o600,
+        )
+        .unwrap();
+        assert!(probe.present(Runtime::Codex));
+        assert_eq!(status(&f, Runtime::Codex), Status::Current);
+        let bridge = crate::service::Spec::hgl_ai(Service::Bridge, &f, d.path());
+        assert!(
+            bridge
+                .env
+                .contains(&("CODEX_HOME".into(), state.display().to_string()))
+        );
     }
 
     #[test]

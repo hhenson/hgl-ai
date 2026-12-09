@@ -28,12 +28,9 @@ pub fn plist(base: &str, slot: Slot) -> PathBuf {
     daemon_path(&label(base, slot))
 }
 
-/// Where the daemon of `slot` writes its PID once ready, in its account's `home`.
-/// (Its data directory, as a configuration has it by default.)
-pub(crate) fn ready_file(service: Service, home: &Path, slot: Slot) -> PathBuf {
-    let data = hgl_ai_config::Paths::default().data_dir;
-    home.join(data.strip_prefix("~/").unwrap_or(&data))
-        .join(format!("{}-{}.ready", service.short(), slot.letter()))
+/// The PID written by the selected slot in the role's data directory.
+pub(crate) fn ready_file(service: Service, data: &Path, slot: Slot) -> PathBuf {
+    data.join(format!("{}-{}.ready", service.short(), slot.letter()))
 }
 
 /// The shell function that selects this pair's labels and journal.
@@ -48,9 +45,9 @@ pub(crate) fn script_vars(service: Service, base: &str) -> String {
 }
 
 /// Select the pair and its account in the installer shell.
-pub(crate) fn script_account(service: Service, user: &str, home: &Path) -> String {
+pub(crate) fn script_account(service: Service, user: &str, data: &Path) -> String {
     let ready =
-        |slot| crate::sys::shell_quote(&ready_file(service, home, slot).display().to_string());
+        |slot| crate::sys::shell_quote(&ready_file(service, data, slot).display().to_string());
     format!(
         "{}_pair\npair_account {user} {} {}\n",
         service.short(),
@@ -81,13 +78,20 @@ pub(crate) fn selected(sys: &dyn System, service: Service) -> Slot {
 }
 
 /// The LaunchDaemon in `slot` for `spec`, run as `user` with `HOME=home`.
-pub(crate) fn render(spec: &Spec, base: &str, slot: Slot, user: &str, home: &Path) -> String {
+pub(crate) fn render(
+    spec: &Spec,
+    base: &str,
+    slot: Slot,
+    user: &str,
+    home: &Path,
+    data: &Path,
+) -> String {
     let mut spec = spec.clone();
     spec.args.extend([
         "--launchd-slot".into(),
         slot.letter().into(),
         "--ready-file".into(),
-        ready_file(spec.service, home, slot).display().to_string(),
+        ready_file(spec.service, data, slot).display().to_string(),
     ]);
     render_launchd_daemon_as(&spec, &label(base, slot), user, home)
 }
@@ -100,7 +104,7 @@ pub(crate) fn retarget(
     service: Service,
     base: &str,
     from: Slot,
-    home: &Path,
+    data: &Path,
 ) -> Result<String> {
     let to = from.other();
     let mut text = text.to_owned();
@@ -122,11 +126,11 @@ pub(crate) fn retarget(
         (
             format!(
                 "<string>{}</string>",
-                xml(&ready_file(service, home, from).display().to_string())
+                xml(&ready_file(service, data, from).display().to_string())
             ),
             format!(
                 "<string>{}</string>",
-                xml(&ready_file(service, home, to).display().to_string())
+                xml(&ready_file(service, data, to).display().to_string())
             ),
         ),
     ] {
@@ -210,8 +214,9 @@ mod tests {
     #[test]
     fn each_slot_names_its_label_slot_and_ready_file() {
         let home = Path::new("/Library/_hgl-build");
-        let a = render(&spec(), &base(), Slot::A, "_hgl-build", home);
-        let b = render(&spec(), &base(), Slot::B, "_hgl-build", home);
+        let data = home.join(".local/share/hgl-ai");
+        let a = render(&spec(), &base(), Slot::A, "_hgl-build", home, &data);
+        let b = render(&spec(), &base(), Slot::B, "_hgl-build", home, &data);
         assert!(
             a.contains("<key>Label</key>\n  <string>io.github.hhenson.hgl-ai.builder</string>")
         );
@@ -228,17 +233,17 @@ mod tests {
         assert!(b.contains("<string>/Library/Logs/hgl-ai/builder.log</string>"));
         // `builder handover` derives the standby's from the selected one's.
         assert_eq!(
-            retarget(&a, Service::Builder, &base(), Slot::A, home).unwrap(),
+            retarget(&a, Service::Builder, &base(), Slot::A, &data).unwrap(),
             b
         );
         assert_eq!(
-            retarget(&b, Service::Builder, &base(), Slot::B, home).unwrap(),
+            retarget(&b, Service::Builder, &base(), Slot::B, &data).unwrap(),
             a
         );
         // Not one of ours: refused.
         let plain = render_launchd_daemon(&spec(), "_hgl-build", home);
-        assert!(retarget(&plain, Service::Builder, &base(), Slot::A, home).is_err());
-        assert!(retarget(&a, Service::Builder, &base(), Slot::B, home).is_err());
+        assert!(retarget(&plain, Service::Builder, &base(), Slot::A, &data).is_err());
+        assert!(retarget(&a, Service::Builder, &base(), Slot::B, &data).is_err());
     }
 
     /// `doctor`: the journal's daemon, and the outgoing one while it drains.

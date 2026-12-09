@@ -155,7 +155,7 @@ pub async fn configure(
     let existing = load_config(sys, env)?;
     let wait = wait_deadline(o, existing.as_ref());
     let created = existing.is_none();
-    let mut cfg = existing.unwrap_or_else(|| Config::new(o.host.clone()));
+    let mut cfg = existing.unwrap_or_else(|| env.new_config(o.host.clone()));
     // The units locks are held from before the configuration the replacement reads,
     // through the handover. A handover still draining is waited out with --wait, or
     // refused, naming the flag, before anything is written (hgl-ai#1194).
