@@ -19,12 +19,15 @@
 //! revision that holds the cell now.
 
 use std::io::Write;
+use std::path::PathBuf;
 
-use anyhow::ensure;
+use anyhow::{Context as _, ensure};
 use hgl_ai_build::fleet_health::{self, Finding};
 use hgl_ai_bus::{Bus, BusError, Credential, read_credential};
+use hgl_ai_config::{Config, pool_migration::PoolMigration};
 use hgl_ai_proto::{
-    CAP_VERSION, Capability, Complexity, Family, Risk, Role, Seat, cap_key, check_reason,
+    CAP_VERSION, CAPS_POOL_MIGRATION_KEY, Capability, Complexity, Family, Risk, Role, Seat,
+    cap_key, check_reason,
 };
 use serde::Serialize;
 
@@ -84,6 +87,23 @@ enum CapCmd {
     },
     /// The whole table, one cell per line.
     List,
+    /// Preview the controller and lander pool conversion as JSON.
+    MigratePools {
+        /// The lander's configuration. Global --config selects the controller's.
+        #[arg(long)]
+        lander_config: PathBuf,
+        /// Stage the generated grid on the hub for inspection.
+        #[arg(long, requires = "reason")]
+        apply: bool,
+        /// Revision read from staged-pools. Omit when publishing for the first time.
+        #[arg(long, requires = "apply")]
+        if_revision: Option<u64>,
+        /// One-line reason recorded in decisions.log.
+        #[arg(long, requires = "apply")]
+        reason: Option<String>,
+    },
+    /// Read the staged pool conversion and its revision as JSON.
+    StagedPools,
 }
 
 /// What a list row prints: the cell and its revision.
@@ -94,8 +114,7 @@ struct Row {
     revision: u64,
 }
 
-async fn writer_bus(ctx: &Ctx) -> anyhow::Result<Bus> {
-    let cfg = ctx.load_config()?;
+async fn writer_bus(cfg: &Config) -> anyhow::Result<Bus> {
     let cred = read_credential(&cfg.token_file()?)?;
     ensure!(
         matches!(&cred, Some(Credential::Nkey { role, .. }) if matches!(role.as_deref(), Some("controller" | "console"))),
@@ -258,6 +277,62 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         }
         Cmd::Capability {
             cmd:
+                CapCmd::MigratePools {
+                    lander_config,
+                    apply,
+                    if_revision,
+                    reason,
+                },
+        } => {
+            let controller = ctx.load_config()?;
+            let lander =
+                Config::load(&lander_config).context("loading the lander configuration")?;
+            let migration = PoolMigration::new(&controller, &lander);
+            if apply {
+                let reason = reason.as_deref().expect("required with --apply");
+                check_reason_arg(reason.trim())?;
+                let bus = writer_bus(&controller).await?;
+                match bus
+                    .caps_stage_pools(&migration, reason, if_revision.unwrap_or(0))
+                    .await
+                    .map_err(|err| conflict_is_not_ready(CAPS_POOL_MIGRATION_KEY, err))?
+                {
+                    hgl_ai_bus::CapsWrite::Changed(_) => println!("staged pool migration"),
+                    hgl_ai_bus::CapsWrite::Unchanged(revision) => {
+                        println!("unchanged: revision {revision}");
+                    }
+                    hgl_ai_bus::CapsWrite::Stale { expected, current } => {
+                        return Err(stale_is_not_ready(
+                            CAPS_POOL_MIGRATION_KEY,
+                            expected,
+                            current,
+                        ));
+                    }
+                }
+            } else {
+                println!("{}", serde_json::to_string_pretty(&migration)?);
+            }
+            Ok(EXIT_OK)
+        }
+        Cmd::Capability {
+            cmd: CapCmd::StagedPools,
+        } => {
+            let bus = Bus::connect(&ctx.load_config()?).await?;
+            if let Some((migration, revision)) = bus.caps_pool_migration().await? {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "revision": revision,
+                        "migration": migration,
+                    }))?
+                );
+            } else {
+                println!("null");
+            }
+            Ok(EXIT_OK)
+        }
+        Cmd::Capability {
+            cmd:
                 CapCmd::Set {
                     seat,
                     role,
@@ -270,7 +345,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         } => {
             check_reason_arg(&reason)?;
             let want = cell(seat, role, complexity, risk, family)?;
-            let bus = writer_bus(ctx).await?;
+            let bus = writer_bus(&ctx.load_config()?).await?;
             set(&bus, &want, &reason, if_revision).await?;
             Ok(EXIT_OK)
         }
@@ -284,7 +359,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 },
         } => {
             check_reason_arg(&reason)?;
-            let bus = writer_bus(ctx).await?;
+            let bus = writer_bus(&ctx.load_config()?).await?;
             unset(&bus, &seat, role, &reason, if_revision).await?;
             Ok(EXIT_OK)
         }

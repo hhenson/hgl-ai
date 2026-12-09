@@ -664,6 +664,74 @@ mod tests {
     }
 
     #[test]
+    fn staged_pool_replays_worker_choices() {
+        use hgl_ai_config::pool_migration::PoolMigration;
+
+        let (mut cfg, mut hosts) = fixtures();
+        cfg.github.implementor_pool.max_active = 1;
+        let lander = cfg.clone();
+        let migration = PoolMigration::new(&cfg, &lander);
+        let policy = &migration.controller;
+        let mut staged_pool = policy.implementor_pool.clone();
+        staged_pool.seats.retain(|seat| {
+            policy
+                .cells
+                .iter()
+                .any(|cell| cell.role == Role::Implementor && &cell.seat == seat)
+        });
+        let trees = [tree(1)];
+        let ready = Waiting::from([("demo", "work/issue-1")]);
+        for (labels, trees, waiting, expected) in [
+            (&[][..], &[][..], Waiting::new(), Some("balanced")),
+            (&["complex"][..], &[][..], Waiting::new(), Some("frontier")),
+            (
+                &["complexity:standard", "risk:sensitive"][..],
+                &[][..],
+                Waiting::new(),
+                Some("balanced"),
+            ),
+            (&[][..], &trees[..], Waiting::new(), Some("frontier")),
+            (&[][..], &trees[..], ready, Some("balanced")),
+        ] {
+            let labels = labels
+                .iter()
+                .map(|label| (*label).to_owned())
+                .collect::<Vec<_>>();
+            let run = |pool, models| {
+                pick(
+                    &labels,
+                    &[],
+                    &inspect(pool, &hosts, trees),
+                    &waiting,
+                    pool,
+                    models,
+                )
+            };
+            let old = run(&cfg.github.implementor_pool, &cfg.models);
+            assert_eq!(old.seat.as_ref().map(Seat::as_str), expected);
+            assert_eq!(run(&staged_pool, &policy.models), old);
+        }
+
+        for record in &mut hosts[0].seats[..2] {
+            record.turn = Some(serde_json::from_value(json!({"started_at":"now"})).unwrap());
+        }
+        for (pool, models) in [
+            (&cfg.github.implementor_pool, &cfg.models),
+            (&staged_pool, &policy.models),
+        ] {
+            let result = pick(
+                &[],
+                &[],
+                &inspect(pool, &hosts, &[]),
+                &Waiting::new(),
+                pool,
+                models,
+            );
+            assert_eq!(result.seat, None);
+        }
+    }
+
+    #[test]
     fn task_class_labels_match_capabilities_with_legacy_fallback() {
         let (cfg, hosts) = fixtures();
         let capability = |seat: &str, complexity, risk| Capability {

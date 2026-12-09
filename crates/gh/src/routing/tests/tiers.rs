@@ -92,6 +92,81 @@ async fn selects_the_computed_tier_and_honors_higher_labels() {
 }
 
 #[tokio::test]
+async fn staged_pool_replays_reviewer_choices() {
+    use hgl_ai_config::{Config, pool_migration::PoolMigration};
+    use hgl_ai_proto::Role;
+
+    let mut legacy = settings();
+    let pool = legacy.review_pools.get_mut("alpha").unwrap();
+    pool.tier1 = None;
+    pool.seats = seats(&["r1"]);
+    pool.tier2 = Some(Vec::new());
+    let mut controller = Config::new("test");
+    controller.github.review_pools = legacy.review_pools.clone();
+    controller.github.gate = legacy.gates.clone();
+    let mut lander = controller.clone();
+    lander.github.review_pools.get_mut("alpha").unwrap().manual = true;
+    let migration = PoolMigration::new(&controller, &lander);
+
+    for (source, policy) in [
+        (&controller, &migration.controller),
+        (&lander, &migration.lander),
+    ] {
+        let mut original = legacy.clone();
+        original.review_pools = source.github.review_pools.clone();
+        let mut staged = legacy.clone();
+        staged.gates = policy.gate.clone();
+        staged.spec_repos = policy.spec_repos.clone();
+        staged.review_pools = policy.review_pools.clone();
+        for pool in staged.review_pools.values_mut() {
+            for list in std::iter::once(&mut pool.seats).chain(
+                [&mut pool.tier1, &mut pool.tier2, &mut pool.tier3]
+                    .into_iter()
+                    .flatten(),
+            ) {
+                list.retain(|seat| {
+                    policy
+                        .cells
+                        .iter()
+                        .any(|cell| cell.role == Role::Reviewer && &cell.seat == seat)
+                });
+            }
+        }
+        for (path, labels, family, expected) in [
+            ("docs/readme.md", &[][..], Family::Claude, Some("r1")),
+            ("docs/readme.md", &[][..], Family::Gpt, None),
+            ("src/lib.rs", &[][..], Family::Claude, None),
+            (
+                "docs/readme.md",
+                &["tier-3"][..],
+                Family::Claude,
+                Some("r2"),
+            ),
+            ("sensitive/gate.rs", &[][..], Family::Claude, Some("r2")),
+        ] {
+            let expected = expected.filter(|_| !source.github.review_pools["alpha"].manual);
+            for mut settings in [original.clone(), staged.clone()] {
+                let gh = script(FakeGh::default(), &settings, FIRST, path, labels);
+                let mut infos = Vec::new();
+                let mut f = facts(
+                    &mut settings,
+                    &mut infos,
+                    &[(7, FIRST, BRANCH)],
+                    &[(980, BRANCH)],
+                );
+                f.hosts[0].seats[0].family = family;
+                let action = f.plan(&gh, &ready(980, FIRST)).await.unwrap();
+                match action {
+                    Action::Review { to, .. } => assert_eq!(Some(to.as_str()), expected),
+                    Action::Forward { .. } => assert_eq!(expected, None, "{path} {labels:?}"),
+                    other => panic!("{other:?}"),
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn sensitive_task_risk_raises_the_review_tier() {
     use hgl_ai_proto::{CAP_VERSION, Capability, Complexity, Risk};
 

@@ -23,7 +23,7 @@ pub fn subscribe_allow(role: Role, nkey: &str) -> Vec<String> {
 
 /// The buckets the viewer reads: the telemetry (docs/owner.md §3). Not `HGL_TREES`: its
 /// records hold the trees' paths; the page reads the trees from `HGL_STATE/tasks`.
-pub const VIEWER_BUCKETS: [&str; 5] = [KV_HOSTS, KV_STATE, KV_METRICS, KV_BUILD, KV_USAGE];
+pub const VIEWER_BUCKETS: [&str; 6] = [KV_HOSTS, KV_STATE, KV_METRICS, KV_BUILD, KV_USAGE, KV_CAPS];
 
 /// Buckets the viewer read in an earlier version (`HGL_TREES` until hgl-ai#173). A viewer
 /// consumer made then may still deliver there: `doctor` audits them and `server install`
