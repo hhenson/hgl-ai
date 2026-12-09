@@ -695,6 +695,13 @@ impl Executor for OfflineFetch {
     ) -> Option<String> {
         matches!(self.fetch, Fetch::CacheMiss).then(|| hgl_ai_build::store::CARGO_CACHE_MISS.into())
     }
+    fn prepare_step_dirs(
+        &self,
+        ws: &hgl_ai_build::exec::Workspace,
+        indices: &[usize],
+    ) -> Result<String, hgl_ai_build::exec::HostError> {
+        self.inner.prepare_step_dirs(ws, indices)
+    }
     fn run_step(
         &self,
         ws: &hgl_ai_build::exec::Workspace,

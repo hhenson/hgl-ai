@@ -323,6 +323,11 @@ const ALLOWED_WAITS: &[(&str, &str, &str)] = &[
     ),
     (
         "crates/cap/src/container.rs",
+        "reap",
+        "wait for the reserved cgroup subtree to empty",
+    ),
+    (
+        "crates/cap/src/container.rs",
         "kill_carriers",
         "cgroup carrier drain poll",
     ),
