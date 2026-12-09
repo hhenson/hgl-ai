@@ -60,9 +60,14 @@ async fn fixture_signers_refresh_both_files_and_refuse_a_broader_fleet_grant() {
     let mut cfg: Config = toml::from_str(CONFIG).unwrap();
     cfg.validate().unwrap();
     crate::Settings::from_config(&cfg).unwrap();
+    let expected: Vec<_> = cfg
+        .resolve_forge_repos()
+        .unwrap()
+        .into_iter()
+        .filter(|(_, fork)| !fork.provider.is_github())
+        .map(|(repo, _)| repo)
+        .collect();
     let release = cfg.release.as_mut().unwrap();
-    let mut expected = cfg.github.repos.clone();
-    expected.sort();
     assert_eq!(release.repos.keys().cloned().collect::<Vec<_>>(), expected);
     assert!(cfg.scheduler.schedules.is_empty());
     let push = dir.path().join("push");

@@ -68,6 +68,9 @@ pub(super) async fn watch(
     verify_credentials: bool,
 ) -> anyhow::Result<i32> {
     let cfg = ctx.load_config()?;
+    if verify_credentials {
+        ReleaseCredentials::verify_rollout(&cfg).map_err(lift)?;
+    }
     let settings = Settings::from_config(&cfg)?;
     let credentials = apps
         .as_ref()

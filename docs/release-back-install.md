@@ -43,15 +43,23 @@ to the **fleet App's** actual bot login including `[bot]`. Enter each App's own
 installation ID for the public owner. Keep credential values in the four private
 files referenced by the units and configuration.
 
-The owner selected all release-back repositories (#923, comment 47122). Match
-the entries to the operator's cut-over inventory. The public profile renders
-the same repository name under its configured owner. FORGE-12 keeps the tap
-on its GitHub provider. For each released repository:
+The owner selected all ten release-back destinations (#923, comment 47122).
+Use the operator's full `[github].repos` inventory. Its eleventh repository,
+the tap, resolves to the GitHub working profile under FORGE-12. The ten
+Forgejo entries keep the same slug under the public owner. The watcher example
+lists each destination and identifies the two builder-only imports.
 
-- Enter its approved `checks = [{ workflow = "...", job = "..." }]` and verify
-  the workflow actually runs on pushes to `release/candidate-*`. A PR-only or
-  main-only workflow cannot pass this check. The example leaves the check lists
-  for the operator. A missing list stops a new attempt for that repository.
+At rollout review, six of the ten fork main trees had relevant Actions workflows
+restricted to main for branch pushes. The other four had no Actions workflow
+directory. The owner supplies the candidate mappings after the public workflows
+cover candidate pushes. For each destination:
+
+- Enter its approved `checks = [{ workflow = "...", job = "..." }]`. Use the
+  public workflow file and exact displayed job name, including matrix suffixes.
+  Before activation, verify each workflow's push trigger covers
+  `release/candidate-*`. During an attempt, only a successful matching job on
+  that candidate branch at the release SHA counts. The example records
+  workflows to inspect and leaves the production gate lists empty for staging.
 - Verify the existing release record and `public` ref. For a legacy import
   needing its first baseline, point that repository's `legacy_archive` at a
   read-only copy of its original bare mirror accessible to the service outside
@@ -69,7 +77,8 @@ sudo systemctl start hgl-fleet-mint.socket
 sudo packaging/release-back/install.sh verify
 ```
 
-Verification checks unit syntax and account separation, then requests both App
+Verification checks unit syntax and account separation. The watcher names each
+missing release entry or incomplete workflow/job pair before requesting both App
 grants. Each signer checks the granted repository names, owner, permissions and
 expiry. Verification exits before subscribing, writing token files or pushing.
 The fleet socket accepts only the release user and always returns its configured

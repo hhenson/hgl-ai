@@ -32,6 +32,40 @@ pub struct ReleaseCredentials {
 }
 
 impl ReleaseCredentials {
+    /// The owner preflight compares the release mappings with the working-forge inventory.
+    /// Keep staged configurations valid while the operator fills in candidate workflow/job pairs.
+    pub fn verify_rollout(cfg: &Config) -> Result<()> {
+        let mut problems = Vec::new();
+        for (repo, fork) in cfg.resolve_forge_repos()? {
+            let mapping = cfg.release.as_ref().and_then(|r| r.repos.get(&repo));
+            if fork.provider.is_github() {
+                if mapping.is_some() {
+                    problems.push(format!("{repo}: GitHub-served repository in release.repos"));
+                }
+                continue;
+            }
+            match mapping {
+                None => problems.push(format!("missing [release.repos.{repo}]")),
+                Some(mapping)
+                    if mapping.checks.is_empty()
+                        || mapping
+                            .checks
+                            .iter()
+                            .any(|c| c.workflow.trim().is_empty() || c.job.trim().is_empty()) =>
+                {
+                    problems.push(format!(
+                        "release.repos.{repo}.checks needs workflow/job pairs"
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+        if !problems.is_empty() {
+            return Err(invalid(problems.join("\n")));
+        }
+        Ok(())
+    }
+
     pub fn load(cfg: &Config, path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path)
             .map_err(|_| invalid("cannot read release App configuration"))?;
@@ -205,3 +239,51 @@ fn write_token(path: &Path, token: &str) -> Result<()> {
 
 #[cfg(all(test, feature = "integration-tests"))]
 mod live_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hgl_ai_config::ReleaseCheck;
+
+    #[test]
+    fn rollout_names_incomplete_fork_mappings_and_excludes_the_tap() {
+        let mut cfg: Config =
+            toml::from_str(include_str!("../../../../../../examples/release-back.toml")).unwrap();
+        let fleet: toml::Value =
+            toml::from_str(include_str!("../../../../../../examples/hgl-github.toml")).unwrap();
+        let mut expected: Vec<String> = fleet["github"]["repos"].clone().try_into().unwrap();
+        expected.sort();
+        let mut actual = cfg.github.repos.clone();
+        actual.sort();
+        assert_eq!(actual, expected);
+        let error = ReleaseCredentials::verify_rollout(&cfg)
+            .unwrap_err()
+            .to_string();
+        for repo in cfg.release.as_ref().unwrap().repos.keys() {
+            assert!(error.contains(&format!("release.repos.{repo}.checks")));
+        }
+        assert!(!error.contains("homebrew-hgraph"));
+
+        for mapping in cfg.release.as_mut().unwrap().repos.values_mut() {
+            mapping.checks.push(ReleaseCheck {
+                workflow: "fixture.yml".into(),
+                job: "fixture".into(),
+            });
+        }
+        ReleaseCredentials::verify_rollout(&cfg).unwrap();
+        let maps = &mut cfg.release.as_mut().unwrap().repos;
+        maps.remove("hgl_std");
+        maps.get_mut("hgl_core").unwrap().checks[0].job = " ".into();
+        maps.insert("homebrew-hgraph".into(), Default::default());
+        let error = ReleaseCredentials::verify_rollout(&cfg)
+            .unwrap_err()
+            .to_string();
+        for expected in [
+            "missing [release.repos.hgl_std]",
+            "release.repos.hgl_core.checks",
+            "homebrew-hgraph: GitHub-served",
+        ] {
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+}

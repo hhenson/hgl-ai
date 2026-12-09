@@ -122,7 +122,7 @@ enum Cmd {
         /// Mint release and fleet tokens before each fresh tick using this service configuration.
         #[arg(long, value_name = "FILE")]
         apps: Option<std::path::PathBuf>,
-        /// Confirm both App grants, then exit before subscribing or writing token files.
+        /// Check all working-fork candidate mappings and both App grants, then exit before subscribing.
         #[arg(long, requires = "apps")]
         verify_credentials: bool,
     },
