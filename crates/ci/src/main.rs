@@ -5,6 +5,7 @@ use clap::{Args, Parser, Subcommand};
 #[macro_use]
 mod common;
 mod deployment;
+mod image;
 mod rust_source;
 mod scripts;
 mod structure;
@@ -13,7 +14,7 @@ mod timer_loops;
 mod workspace;
 
 #[derive(Parser)]
-#[command(about = "Repository CI checkers and workspace test runner")]
+#[command(about = "Repository CI checkers, workspace test runner and role image tooling")]
 struct Cli {
     #[command(subcommand)]
     command: Check,
@@ -36,6 +37,11 @@ enum Check {
     TestTime(ScanArgs),
     TimerLoops(ScanArgs),
     TestWorkspace(workspace::Options),
+    /// Role image tooling (containers/).
+    Image {
+        #[command(subcommand)]
+        command: image::ImageCommand,
+    },
 }
 
 #[derive(Args)]
@@ -72,6 +78,7 @@ fn main() -> ExitCode {
             timer_loops::run(&root(scan.root), scan.print),
         ),
         Check::TestWorkspace(options) => ("", 1, workspace::run(&options)),
+        Check::Image { command } => ("image: ", 1, image::run(&root(None), command)),
     };
     match result {
         Ok(code) => ExitCode::from(code),

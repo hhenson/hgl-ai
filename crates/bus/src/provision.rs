@@ -91,24 +91,27 @@ impl Bus {
             .map_err(|e| nats("provisioning stream HGL_EVENTS", e))?;
         for responder in hgl_ai_proto::EVENT_RESPONDERS {
             let release_back = responder == hgl_ai_proto::timer::SCHEDULE_RELEASE_BACK;
-            let filter = if responder == hgl_ai_proto::FORGE_BACKUP_SCHEDULE || release_back {
-                hgl_ai_proto::EventKind::Tick.subject()
-            } else {
-                format!("{}.>", hgl_ai_proto::EVENTS_PREFIX)
-            };
+            let fleet_health = responder == hgl_ai_proto::timer::SCHEDULE_FLEET_HEALTH;
+            let filter =
+                if responder == hgl_ai_proto::FORGE_BACKUP_SCHEDULE || release_back || fleet_health
+                {
+                    hgl_ai_proto::EventKind::Tick.subject()
+                } else {
+                    format!("{}.>", hgl_ai_proto::EVENTS_PREFIX)
+                };
             events
                 .create_consumer(pull::Config {
                     durable_name: Some(hgl_ai_proto::responder_consumer(responder)),
                     description: Some(format!("events for the {responder} responder")),
                     deliver_policy: DeliverPolicy::All,
                     ack_policy: AckPolicy::Explicit,
-                    ack_wait: if release_back {
+                    ack_wait: if release_back || fleet_health {
                         Duration::from_secs(30)
                     } else {
                         INBOX_ACK_WAIT
                     },
                     // A later tick cannot replace the persisted pass for an unacked one.
-                    max_ack_pending: if release_back { 1 } else { 0 },
+                    max_ack_pending: if release_back || fleet_health { 1 } else { 0 },
                     filter_subjects: vec![filter],
                     ..Default::default()
                 })

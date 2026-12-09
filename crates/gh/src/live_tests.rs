@@ -701,6 +701,8 @@ mod buildwatch;
 mod carried;
 #[path = "tests/live/disk.rs"]
 mod disk;
+#[path = "tests/live/fleet_health.rs"]
+mod fleet_health;
 #[path = "tests/live/forge_findings.rs"]
 mod forge_findings;
 #[path = "tests/live/forge_routing.rs"]

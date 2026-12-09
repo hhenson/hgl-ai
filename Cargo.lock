@@ -1430,9 +1430,11 @@ version = "2026.12.6"
 dependencies = [
  "anyhow",
  "clap",
+ "hex",
  "regex",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "toml 0.8.23",
 ]

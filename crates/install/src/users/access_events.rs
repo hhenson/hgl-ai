@@ -1,4 +1,4 @@
-use hgl_ai_proto::timer::SCHEDULE_RELEASE_BACK;
+use hgl_ai_proto::timer::{SCHEDULE_FLEET_HEALTH, SCHEDULE_RELEASE_BACK};
 use hgl_ai_proto::{EventKind, FORGE_BACKUP_SCHEDULE, STREAM_EVENTS, responder_consumer};
 
 use super::{Access, Row, Target, row, subj};
@@ -105,6 +105,8 @@ pub(super) fn rows() -> Vec<Row> {
         // (design/components/landing.md) and the release-back watcher.
         pull_one(1, "coordinator"),
         pull_one(1, "watcher"),
+        // The coordinator's own fleet-health tick durable (hgl-ai#1423).
+        pull_one(1, SCHEDULE_FLEET_HEALTH),
         pull_one(3, "console"),
         Row {
             controller: R,

@@ -192,6 +192,11 @@ const ALLOWED_WAITS: &[(&str, &str, &str)] = &[
         "watch",
         "harvest subscriber hub reconnect backoff",
     ),
+    (
+        "crates/gh/src/coord/fleet_health.rs",
+        "watch",
+        "fleet-health subscriber hub reconnect backoff",
+    ),
     ("crates/gh/src/store.rs", "put_latest", "CAS retry backoff"),
     (
         "crates/gh/src/store.rs",
@@ -438,6 +443,11 @@ const ALLOWED_WAITS: &[(&str, &str, &str)] = &[
         "crates/hgl-ai/src/cmd/precheck/judgement/remote.rs",
         "run",
         "precheck request completion poll",
+    ),
+    (
+        "crates/ci/src/image/builder_test.rs",
+        "wait_for",
+        "role image builder test fixture startup poll",
     ),
     (
         "crates/install/src/forge/backup.rs",

@@ -101,6 +101,39 @@ pub enum Finding {
     },
 }
 
+impl Finding {
+    /// The incident this finding belongs to. It names the affected host, builder or build,
+    /// never evidence that moves while the fault lasts (heartbeat age, restart count,
+    /// builds added to a requeue list), so a subscriber can suppress repeats of one
+    /// incident and tell a recurrence after clearing from a continuation (hgl-ai#1423).
+    /// Names are single-line and bounded so the key is safe in hub state.
+    pub fn incident_key(&self) -> String {
+        let clean = |s: &str| single_line(s, 100);
+        match self {
+            Self::MissingBridge { host, .. } => format!("missing-bridge:{}", clean(host)),
+            Self::StaleBridge { host, .. } => format!("stale-bridge:{}", clean(host)),
+            Self::StuckBridge { host, instance, .. } => {
+                format!("stuck-bridge:{}:{}", clean(host), clean(instance))
+            }
+            Self::UnreachableBuilder { builder } => {
+                format!("unreachable-builder:{}", clean(builder))
+            }
+            Self::NonActiveBuilder { builder, .. } => {
+                format!("non-active-builder:{}", clean(builder))
+            }
+            Self::BuilderRestarts { builder, .. } => {
+                format!("builder-restarts:{}", clean(builder))
+            }
+            Self::ShutdownRequeues { builder, .. } => {
+                format!("shutdown-requeues:{}", clean(builder))
+            }
+            Self::OverdueBuild {
+                builder, build_id, ..
+            } => format!("overdue-build:{}:{}", clean(builder), clean(build_id)),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct ShutdownRequeue {
     pub builder: String,

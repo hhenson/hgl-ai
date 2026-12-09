@@ -133,7 +133,9 @@ jobs:
             macOS-ARM64) platform=darwin-arm64 ;;
             *) echo "::error::no NATS asset for $RUNNER_OS $RUNNER_ARCH"; exit 1 ;;
           esac
-          sh ci/with-python.sh containers/artifacts.py "$platform" --artifact-lock "$ARTIFACT_LOCK" >> "$GITHUB_OUTPUT"
+          # Its own target directory, so the cargo cache restored below is not mixed in.
+          CARGO_TARGET_DIR="$RUNNER_TEMP/image-tool" cargo run --locked -q -p hgl-ai-ci -- \
+            image nats "$platform" --artifact-lock "$ARTIFACT_LOCK" >> "$GITHUB_OUTPUT"
       # The release tarball, so a run downloads only on a miss. Any ref saves
       # one: it is small and has no restore-keys.
       - id: nats-cache

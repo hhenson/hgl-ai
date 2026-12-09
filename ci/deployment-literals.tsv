@@ -29,8 +29,7 @@ containers/Containerfile.builder	/var/lib/hgl-builder	1	deployment	Artifact/imag
 containers/Containerfile.toolchain	/root/.cargo	1	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
 containers/Containerfile.toolchain	/var/lib/apt/lists/*	2	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
 containers/Containerfile.toolchain	/var/lib/hgl-ai	1	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
-containers/build.py	/var/lib/hgl-builder	1	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
-containers/verify.py	/var/lib/hgl-ai	1	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
+crates/ci/src/image/verify.rs	/var/lib/hgl-ai	1	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
 crates/roles/src/service.rs	triage	1	deployment	Configured triage recipient/seat binding remains hard-coded; replace through role bindings (#855)
 crates/bridge/src/note_send.rs	localhost	1	protocol	Rust's named IPv4 loopback constant for the private per-turn listener; a local protocol endpoint, not a deployment host
 crates/roles/src/prompt.rs	@codex review	1	protocol	Legacy advisory bot command is a provider protocol constant; the owner policy forbids new review requests

@@ -24,6 +24,11 @@ pub const SCHEDULE_BRIDGE_RECLAIM: &str = "bridge-reclaim";
 /// Bridge clean-tree removal (`crates/bridge`, S4e #1399).
 pub const SCHEDULE_BRIDGE_CLEAN: &str = "bridge-clean";
 
+/// Five-minute fleet-health check (`crates/gh` coordinator, hgl-ai#1423). The catalog
+/// entry and the deployed schedule are registered by hgl-ai#1424, not listed in
+/// [`S4_SCHEDULES`] until then.
+pub const SCHEDULE_FLEET_HEALTH: &str = "fleet-health";
+
 /// Every canonical S4 job schedule name, in migration slice order.
 pub const S4_SCHEDULES: [&str; 9] = [
     SCHEDULE_PRECHECK_HARVEST,
