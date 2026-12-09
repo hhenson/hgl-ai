@@ -375,7 +375,11 @@ pub fn permissions(role: Role) -> Option<Permissions> {
             .collect()
     };
     match role {
-        Role::Coord => allow.extend(events_feeds(&["coordinator", "watcher"])),
+        Role::Coord => allow.extend(events_feeds(&[
+            "coordinator",
+            "watcher",
+            hgl_ai_proto::timer::SCHEDULE_FLEET_HEALTH,
+        ])),
         Role::Lander => allow.extend(events_feeds(&[
             "pin-updater",
             "recipe-refresher",

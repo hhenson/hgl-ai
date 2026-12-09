@@ -1757,6 +1757,7 @@ mod tests {
         let feeds = [
             (Role::Coord, "coordinator"),
             (Role::Coord, "watcher"),
+            (Role::Coord, hgl_ai_proto::timer::SCHEDULE_FLEET_HEALTH),
             (Role::Console, "console"),
             (Role::Controller, "controller"),
             (Role::Lander, "pin-updater"),
@@ -1956,7 +1957,15 @@ mod tests {
         );
         // And each role pulls from its own event durables there too.
         for (r, responders) in [
-            (Role::Coord, ["coordinator", "watcher"].as_slice()),
+            (
+                Role::Coord,
+                [
+                    "coordinator",
+                    "watcher",
+                    hgl_ai_proto::timer::SCHEDULE_FLEET_HEALTH,
+                ]
+                .as_slice(),
+            ),
             (Role::Console, ["console"].as_slice()),
             (Role::Controller, ["controller"].as_slice()),
             (

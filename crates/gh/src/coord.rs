@@ -29,11 +29,13 @@ use crate::{Error, Result, Settings, intake, state, store};
 
 mod alerts;
 mod conflicts;
+pub(crate) mod fleet_health;
 mod harvest;
 mod idle;
 mod repo_idle;
 mod tiers;
 
+pub use fleet_health::watch as watch_fleet_health;
 pub use harvest::watch as watch_harvest;
 
 /// The shortest interval between rounds (docs/protocol.md §8).

@@ -105,7 +105,7 @@ pub const FORGE_BACKUP_SCHEDULE: &str = "forge-backup";
 /// responder reads it (hub.md §6). A responder whose service does not exist yet
 /// (the forge adaptor, the usage service, the notifier, the state projector) has its
 /// durable waiting for it.
-pub const EVENT_RESPONDERS: [&str; 12] = [
+pub const EVENT_RESPONDERS: [&str; 13] = [
     "coordinator",
     "console",
     "controller",
@@ -118,6 +118,7 @@ pub const EVENT_RESPONDERS: [&str; 12] = [
     "state-projector",
     FORGE_BACKUP_SCHEDULE,
     crate::timer::SCHEDULE_RELEASE_BACK,
+    crate::timer::SCHEDULE_FLEET_HEALTH,
 ];
 
 /// A responder's durable consumer name on `HGL_EVENTS`: `ev-<responder>`.
