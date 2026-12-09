@@ -1,0 +1,42 @@
+[package]
+name = "hgl-ai-ci"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[features]
+integration-tests = []
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+toml.workspace = true
+
+[[test]]
+name = "deployment"
+required-features = ["integration-tests"]
+
+[[test]]
+name = "structure"
+required-features = ["integration-tests"]
+
+[[test]]
+name = "test_time"
+required-features = ["integration-tests"]
+
+[[test]]
+name = "timer_loops"
+required-features = ["integration-tests"]
+
+[[test]]
+name = "workspace"
+required-features = ["integration-tests"]

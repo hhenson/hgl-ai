@@ -2107,12 +2107,13 @@ fn hgl_recipe_selects_crate_changes_and_skips_docs() {
             .find(|s| s["name"] == "deployment-literals")
             .unwrap();
         assert_eq!(guard["status"], "pass", "{path} deployment-literals");
+        let structure = steps.iter().find(|s| s["name"] == "structure").unwrap();
+        assert_eq!(structure["status"], "pass", "{path} structure");
         if selected.is_empty() {
-            assert!(
-                steps
-                    .iter()
-                    .all(|s| s["name"] == "deployment-literals" || s["status"] == "skipped")
-            );
+            assert!(steps.iter().all(|s| matches!(
+                s["name"].as_str(),
+                Some("deployment-literals" | "structure")
+            ) || s["status"] == "skipped"));
         }
     }
 

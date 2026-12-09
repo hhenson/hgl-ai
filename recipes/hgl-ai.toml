@@ -6,69 +6,67 @@ env = { CARGO_TERM_COLOR = "never" }
 
 [[step]]
 name = "deployment-literals"
+# Imported recipes run on Python-era checkouts too. The CI package name
+# in their own recipe distinguishes a missing manifest from that older layout.
 run = """
-if [ ! -f ci/check-deployment-literals.py ] && [ -f recipes/hgl-ai.toml ] && ! grep -Eq '^[[:space:]]*name[[:space:]]*=[[:space:]]*["'"'"']deployment-literals["'"'"']' recipes/hgl-ai.toml; then
-  echo 'skipped: no deployment-literal guard in this checkout'
+if [ ! -f crates/ci/Cargo.toml ] && [ -f recipes/hgl-ai.toml ] && ! grep -Fq 'hgl-ai-ci' recipes/hgl-ai.toml; then
+  echo 'skipped: no Rust deployment-literal guard in this checkout'
 else
-  python3 -B -m unittest ci/test_deployment_literals.py &&
-  python3 -B ci/check-deployment-literals.py
+  cargo test --locked -p hgl-ai-ci --features integration-tests --test deployment &&
+  cargo run --locked -p hgl-ai-ci -- deployment-literals
 fi
 """
 platforms = ["linux", "macos"]
 memcap_gb = 4
 time = "10m"
 parser = "lines"
-needs = ["tool:python3", "tool:git"]
+needs = ["tool:cargo", "tool:git"]
 
 [[step]]
 name = "structure"
 # The structure ratchet (docs/design.md §13, CRATE-5, CRATE-6): judged against the
 # baseline at the merge base with HGL_AI_STRUCTURE_BASE if set (only that ref), else
-# origin/main, then main; the checkout must hold it. Skipped only for a checkout from
-# before the check: neither it nor that merge base holds the checker.
+# origin/main, then main; the checkout must hold it. Skip the Rust check when both
+# the checkout and merge base predate the CI crate.
 run = """
 if [ -n "${HGL_AI_STRUCTURE_BASE:-}" ]; then
   base=$(git merge-base HEAD "$HGL_AI_STRUCTURE_BASE" 2>/dev/null)
 else
   base=$(git merge-base HEAD origin/main 2>/dev/null || git merge-base HEAD main 2>/dev/null)
 fi
-if [ ! -f ci/check-structure.py ] && [ -f recipes/hgl-ai.toml ] && ! grep -Eq '^[[:space:]]*name[[:space:]]*=[[:space:]]*["'"'"']structure["'"'"']' recipes/hgl-ai.toml &&
-  [ -n "$base" ] && ! git cat-file -e "$base:ci/check-structure.py" 2>/dev/null; then
-  echo 'skipped: no structure check in this checkout or at its merge base'
+if [ ! -f crates/ci/Cargo.toml ] && [ -f recipes/hgl-ai.toml ] && ! grep -Fq 'hgl-ai-ci' recipes/hgl-ai.toml &&
+  [ -n "$base" ] && ! git cat-file -e "$base:crates/ci/Cargo.toml" 2>/dev/null; then
+  echo 'skipped: no Rust structure check in this checkout or at its merge base'
 else
-  # The imported recipe also runs on checkouts predating the Python selector.
-  set -- python3
-  if [ -f ci/with-python.sh ]; then set -- sh ci/with-python.sh; fi
-  "$@" -B -m unittest ci/test_structure.py &&
-  "$@" -B ci/check-structure.py
+  cargo test --locked -p hgl-ai-ci --features integration-tests --test structure &&
+  cargo run --locked -p hgl-ai-ci -- structure
 fi
 """
 platforms = ["linux", "macos"]
-# What the check reads: Rust sources, its baselines (both under these paths) and itself.
-paths = ["crates/**", "ci/**", "recipes/**"]
+# Check every change because script paths and farm inputs can occur anywhere.
 memcap_gb = 4
 time = "10m"
 parser = "lines"
-needs = ["tool:python3", "tool:git"]
+needs = ["tool:cargo", "tool:git"]
 
 [[step]]
 name = "test-time"
 # The test-time ratchet (design/4-non-functional.md Tests 1, hgl-ai#1072): no unit-tier
 # test sleeps, reads the wall clock or starts a real process beyond the counted baseline.
 run = """
-if [ ! -f ci/check-test-time.py ] && [ -f recipes/hgl-ai.toml ] && ! grep -Eq '^[[:space:]]*name[[:space:]]*=[[:space:]]*["'"'"']test-time["'"'"']' recipes/hgl-ai.toml; then
-  echo 'skipped: no test-time ratchet in this checkout'
+if [ ! -f crates/ci/Cargo.toml ] && [ -f recipes/hgl-ai.toml ] && ! grep -Fq 'hgl-ai-ci' recipes/hgl-ai.toml; then
+  echo 'skipped: no Rust test-time ratchet in this checkout'
 else
-  python3 -B -m unittest ci/test_test_time.py &&
-  python3 -B ci/check-test-time.py
+  cargo test --locked -p hgl-ai-ci --features integration-tests --test test_time &&
+  cargo run --locked -p hgl-ai-ci -- test-time
 fi
 """
 platforms = ["linux", "macos"]
-paths = ["crates/**", "ci/**", "recipes/**"]
+paths = ["crates/**", "ci/**", "recipes/**", "Cargo.*", ".cargo/**"]
 memcap_gb = 4
 time = "10m"
 parser = "lines"
-needs = ["tool:python3", "tool:git"]
+needs = ["tool:cargo", "tool:git"]
 
 [[step]]
 name = "timer-loops"
@@ -76,19 +74,19 @@ name = "timer-loops"
 # no production job loop or timer-unit generator outside the Q3-option-a allowlist beyond the
 # counted baseline.
 run = """
-if [ ! -f ci/check-timer-loops.py ] && [ -f recipes/hgl-ai.toml ] && ! grep -Eq '^[[:space:]]*name[[:space:]]*=[[:space:]]*["'"'"']timer-loops["'"'"']' recipes/hgl-ai.toml; then
-  echo 'skipped: no timer-loop ratchet in this checkout'
+if [ ! -f crates/ci/Cargo.toml ] && [ -f recipes/hgl-ai.toml ] && ! grep -Fq 'hgl-ai-ci' recipes/hgl-ai.toml; then
+  echo 'skipped: no Rust timer-loop ratchet in this checkout'
 else
-  python3 -B -m unittest ci/test_timer_loops.py &&
-  python3 -B ci/check-timer-loops.py
+  cargo test --locked -p hgl-ai-ci --features integration-tests --test timer_loops &&
+  cargo run --locked -p hgl-ai-ci -- timer-loops
 fi
 """
 platforms = ["linux", "macos"]
-paths = ["crates/**", "ci/**", "recipes/**"]
+paths = ["crates/**", "ci/**", "recipes/**", "packaging/**", "Cargo.*", ".cargo/**"]
 memcap_gb = 4
 time = "10m"
 parser = "lines"
-needs = ["tool:python3", "tool:git"]
+needs = ["tool:cargo", "tool:git"]
 
 [[step]]
 name = "role-image-context"
@@ -158,32 +156,28 @@ needs = ["tool:cargo"]
 name = "test-workspace"
 # The parallel workspace test runner: unit tests, binary stability, and coloured Cargo output (#1335, #1353).
 run = """
-if [ -f ci/test_test_workspace.py ]; then
-  set -- python3
-  if [ -f ci/with-python.sh ]; then set -- sh ci/with-python.sh; fi
-  CARGO_TERM_COLOR=always "$@" -B -m unittest ci/test_test_workspace.py
+if [ ! -f crates/ci/Cargo.toml ] && [ -f recipes/hgl-ai.toml ] && ! grep -Fq 'hgl-ai-ci' recipes/hgl-ai.toml; then
+  echo 'skipped: no Rust workspace test runner regression in this checkout'
 else
-  echo 'skipped: no workspace test runner regression in this checkout'
+  CARGO_TERM_COLOR=always cargo test --locked -p hgl-ai-ci --features integration-tests --test workspace
 fi
 """
 platforms = ["linux", "macos"]
-paths = ["ci/test-workspace.py", "ci/test_test_workspace.py", "ci/with-python.sh", "recipes/hgl-ai.toml"]
+paths = ["crates/ci/**", "Cargo.*", ".cargo/**", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
 memcap_gb = 32
 time = "10m"
 parser = "lines"
-needs = ["tool:python3", "tool:cargo"]
+needs = ["tool:cargo"]
 
 [[step]]
 name = "test"
 # The live tests use nats-server from PATH and skip without it.
 # Builders also run this imported recipe against checkouts predating the runner.
 run = """
-if [ -f ci/test-workspace.py ]; then
-  set -- python3
-  if [ -f ci/with-python.sh ]; then set -- sh ci/with-python.sh; fi
-  "$@" ci/test-workspace.py --message-format=json --verify-test-list
-else
+if [ ! -f crates/ci/Cargo.toml ] && [ -f recipes/hgl-ai.toml ] && ! grep -Fq 'hgl-ai-ci' recipes/hgl-ai.toml; then
   cargo test --workspace --locked --message-format=json
+else
+  cargo run --locked -p hgl-ai-ci -- test-workspace --message-format=json --verify-test-list
 fi
 """
 platforms = ["linux", "macos"]
@@ -191,7 +185,7 @@ paths = ["release.toml", "containers/versions.toml", "crates/**", "Cargo.*", ".c
 memcap_gb = 64
 time = "40m"
 parser = "cargo"
-needs = ["tool:cargo", "tool:python3"]
+needs = ["tool:cargo"]
 
 [[step]]
 name = "tree-integration"
@@ -245,7 +239,7 @@ needs = ["tool:cargo"]
 name = "build-signal-integration"
 run = "cargo test -p hgl-ai --locked --features integration-tests --test build_cli -- --exact turn_term_stops_a_local_build_without_a_failure_verdict turn_term_preserves_an_earlier_failure turn_term_preserves_an_earlier_failure_under_contention turn_sigint_then_term_stops_a_local_build hgl_recipe_selects_crate_changes_and_skips_docs local_task_builds_seed_and_reuse_an_isolated_cargo_home local_task_builds_use_the_inherited_config_relative_wrapper repeated_local_builds_reuse_one_cargo_output local_checkouts_sharing_a_build_root_run_their_own_tests seat_submits_a_recipe_build_under_its_profile"
 platforms = ["linux", "macos"]
-paths = ["crates/hgl-ai/**", "crates/build/**", "crates/cap/**", "crates/bridge/**", "crates/roles/**", "crates/seats/**", "crates/watchers/**", "crates/config/**", "crates/proto/**", "crates/seatbelt/**", ".cargo/config.toml", "Cargo.toml", "Cargo.lock", "ci/test-workspace.py", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
+paths = ["crates/hgl-ai/**", "crates/build/**", "crates/cap/**", "crates/bridge/**", "crates/roles/**", "crates/seats/**", "crates/watchers/**", "crates/config/**", "crates/proto/**", "crates/seatbelt/**", ".cargo/config.toml", "Cargo.toml", "Cargo.lock", "crates/ci/**", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
 memcap_gb = 64
 time = "10m"
 parser = "lines"
@@ -312,7 +306,7 @@ needs = ["tool:cargo"]
 name = "hub-health-integration"
 run = "cargo test -p hgl-ai-install --locked --features integration-tests --lib hub::live::"
 platforms = ["linux", "macos"]
-paths = ["crates/install/**", "crates/bus/**", "crates/config/**", "crates/proto/**", "crates/test-hub/**", "Cargo.toml", "Cargo.lock", "ci/test-workspace.py", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
+paths = ["crates/install/**", "crates/bus/**", "crates/config/**", "crates/proto/**", "crates/test-hub/**", "Cargo.toml", "Cargo.lock", "crates/ci/**", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
 memcap_gb = 64
 time = "10m"
 parser = "lines"
@@ -328,7 +322,7 @@ cargo test -p hgl-ai-install --locked --features integration-tests --test users_
 cargo test -p hgl-ai-install --locked --features integration-tests --lib -- nats::tests::conf_parses_with_nats_server users::tests::authorization_parses_with_nats_server users::tests::accounts_parse_with_nats_server
 """
 platforms = ["linux", "macos"]
-paths = ["crates/install/**", "crates/bus/**", "crates/config/**", "crates/proto/**", "crates/test-hub/**", "Cargo.toml", "Cargo.lock", "ci/test-workspace.py", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
+paths = ["crates/install/**", "crates/bus/**", "crates/config/**", "crates/proto/**", "crates/test-hub/**", "Cargo.toml", "Cargo.lock", "crates/ci/**", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
 memcap_gb = 64
 time = "10m"
 parser = "lines"
@@ -374,7 +368,7 @@ needs = ["tool:cargo", "tool:nats-server"]
 name = "build-handoff-integration"
 run = "cargo test -p hgl-ai --locked --features integration-tests --test build_cli handoff::"
 platforms = ["linux", "macos"]
-paths = ["crates/hgl-ai/**", "crates/build/**", "crates/forge/**", "crates/release/**", "crates/gh/**", "crates/bus/**", "crates/config/**", "crates/proto/**", "crates/test-hub/**", "Cargo.toml", "Cargo.lock", "ci/test-workspace.py", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
+paths = ["crates/hgl-ai/**", "crates/build/**", "crates/forge/**", "crates/release/**", "crates/gh/**", "crates/bus/**", "crates/config/**", "crates/proto/**", "crates/test-hub/**", "Cargo.toml", "Cargo.lock", "crates/ci/**", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
 memcap_gb = 64
 time = "10m"
 parser = "lines"
@@ -405,7 +399,7 @@ paths = [
     "crates/usage/**",
     "Cargo.toml",
     "Cargo.lock",
-    "ci/test-workspace.py",
+    "crates/ci/**",
     "recipes/hgl-ai.toml",
     ".github/workflows/ci.yml",
 ]
@@ -835,7 +829,7 @@ name = "build_cli"
 # CARGO_TARGET_TMPDIR) back outside the checkout.
 run = "CARGO_TARGET_DIR=target CARGO_BUILD_BUILD_DIR=target cargo test -p hgl-ai --locked --features integration-tests --test build_cli"
 platforms = ["linux", "macos"]
-paths = ["crates/hgl-ai/**", "crates/build/**", "crates/forge/**", "crates/release/**", "crates/gh/**", "crates/bus/**", "crates/config/**", "crates/proto/**", "crates/test-hub/**", "Cargo.toml", "Cargo.lock", "ci/test-workspace.py", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
+paths = ["crates/hgl-ai/**", "crates/build/**", "crates/forge/**", "crates/release/**", "crates/gh/**", "crates/bus/**", "crates/config/**", "crates/proto/**", "crates/test-hub/**", "Cargo.toml", "Cargo.lock", "crates/ci/**", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
 memcap_gb = 64
 time = "40m"
 parser = "lines"
@@ -849,7 +843,7 @@ name = "hgl-ai-cli-integration"
 # nats-server.
 run = "cargo test -p hgl-ai --locked --features integration-tests --test bridge_cli --test build_cli --test bus_cli"
 platforms = ["linux", "macos"]
-paths = ["crates/hgl-ai/**", "crates/bridge/**", "crates/roles/**", "crates/seats/**", "crates/watchers/**", "crates/build/**", "crates/bus/**", "crates/cap/**", "crates/config/**", "crates/forge/**", "crates/release/**", "crates/gh/**", "crates/install/**", "crates/owner/**", "crates/proto/**", "crates/seatbelt/**", "crates/test-hub/**", "crates/tree/**", "crates/usage/**", ".cargo/config.toml", "Cargo.toml", "Cargo.lock", "ci/test-workspace.py", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
+paths = ["crates/hgl-ai/**", "crates/bridge/**", "crates/roles/**", "crates/seats/**", "crates/watchers/**", "crates/build/**", "crates/bus/**", "crates/cap/**", "crates/config/**", "crates/forge/**", "crates/release/**", "crates/gh/**", "crates/install/**", "crates/owner/**", "crates/proto/**", "crates/seatbelt/**", "crates/test-hub/**", "crates/tree/**", "crates/usage/**", ".cargo/config.toml", "Cargo.toml", "Cargo.lock", "crates/ci/**", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
 memcap_gb = 64
 time = "40m"
 parser = "lines"
@@ -921,7 +915,7 @@ paths = [
     ".cargo/config.toml",
     "Cargo.toml",
     "Cargo.lock",
-    "ci/test-workspace.py",
+    "crates/ci/**",
     "recipes/hgl-ai.toml",
     ".github/workflows/ci.yml",
 ]

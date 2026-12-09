@@ -146,7 +146,7 @@ In practice:
   branch the gate brings up to date can keep its parent's receipt if the merge
   only brings in changes from `main` in unrelated files and outside global paths.
   The actual head must pass ROLE-20.
-  Before each hgl-ai landing, the controller runs the full workspace tests (`ci/test-workspace.py`)
+  Before each hgl-ai landing, the controller runs the full workspace tests (the recipe's `test` step)
   on a trial merge of the exact head onto current `main` and requires the macOS gate verdict
   for that pair (BUILD-15). That local run lets GitHub use Linux-only PR CI and skip rebuilding
   the merge result with strict up-to-date checks off (HPH, 2026-11-30, "The full local tests is what
