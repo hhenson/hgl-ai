@@ -1,0 +1,27 @@
+[Unit]
+Description=Scheduled release back
+Requires=hgl-fleet-mint.socket
+After=hgl-fleet-mint.socket network-online.target
+Wants=network-online.target
+
+[Service]
+User=hgl-release
+Group=hgl-release
+Environment=HGL_AI_CONFIG=/etc/hgl-release/watch.toml
+Environment=HGL_AI_HUB_CREDENTIAL=/etc/hgl-release/release/lander.cred
+Environment=HGL_AI_LOG=warn,hgl_ai_release::release_back::schedule=info
+Environment=HOME=/run/hgl-release
+RuntimeDirectory=hgl-release
+RuntimeDirectoryMode=0700
+UMask=0077
+ExecStart=/usr/local/bin/hgl-ai gh release-back-watch --apps /etc/hgl-release/apps.toml
+Restart=on-failure
+RestartSec=15
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+NoNewPrivileges=yes
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

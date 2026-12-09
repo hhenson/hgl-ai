@@ -1603,10 +1603,15 @@ async fn live_daily_release_tick_and_manual_trigger_recover_without_repeating_a_
             return outcome;
         }
         let mut outcome = None;
-        dispatch(tick, clock, async |tick| {
-            outcome = Some(run(tick).await);
-            false
-        })
+        dispatch(
+            tick,
+            clock,
+            async || Ok(()),
+            async |tick| {
+                outcome = Some(run(tick).await);
+                false
+            },
+        )
         .await
         .unwrap();
         outcome.unwrap()

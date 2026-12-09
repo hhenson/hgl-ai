@@ -520,12 +520,9 @@ Review recipe imports (`build recipe import --review`) are written by the `lande
 credential cannot, and no role but the lander and admin writes the active
 `recipe.*` (hgl-ai#866). A review revision never changes the active gate recipe.
 
-For scheduled release back, the operator refreshes the hub configuration and
-provisions the `ev-release-back` consumer on `HGL_EVENTS`. Run
-`hgl-ai gh release-back-watch` with a `lander` hub credential and the configured
-release forge credentials. Register `release-back` under `[scheduler.schedules]`
-on the hub. Set `not_after` longer than the release lease expiry to allow recovery
-after a watcher crash.
+The scheduled release-back watcher uses its own `lander` hub user. Installation,
+App provisioning and schedule activation are the operator's steps.
+[Scheduled release back](release-back-install.md)
 
 The `controller` role is for one controller process, not for a host. Seats on a
 shared host use one `seat` credential (`hub.token`), so installing a `controller`

@@ -1,0 +1,102 @@
+# Scheduled release back on a systemd hub
+
+The operator installs this service after landing #1510. One fresh daily or manual
+`release-back` tick runs a full-history pass for every `[release.repos]` entry.
+The watcher mints both installation tokens again on redelivery. A failed mint
+retries the tick before any repository pass. The scheduler runs under its existing identity.
+
+## Stage the service
+
+1. Install the reviewed binary at `/usr/local/bin/hgl-ai`. From the reviewed
+   checkout run `sudo packaging/release-back/install.sh install`. This creates
+   two locked service accounts and installs the watcher and socket units.
+   Keep the binary, units and parent directories writable only by root.
+2. Install both Apps on the public destinations. The release App needs
+   **Contents write** and is the branch writer ruleset's only bypass. The fleet
+   App needs **Actions read** for candidate runs/jobs and **Issues write** for
+   released items and replies. Give it no ruleset bypass. Verify all four
+   FORGE-10 rulesets with the owner login (#828). The owner retains the tag writer.
+3. As the owner, move each PEM with the commands below. The source is removed
+   only after the destination is installed. Each service group can read its own
+   root-owned key. Keep any original App registration JSON containing secret
+   material in the owner's secret store. Only App and installation IDs belong
+   in the service TOML.
+
+   ```sh
+   sudo packaging/release-back/install.sh move-key release "$RELEASE_PEM"
+   sudo packaging/release-back/install.sh move-key fleet "$FLEET_PEM"
+   ```
+
+4. On the hub, issue a dedicated credential with
+   `hgl-ai server user add release-watch --role lander`. Refresh the existing hub
+   configuration with `hgl-ai server install` preserving its install options.
+   The admin provisioning step (`hgl-ai init`) creates the `ev-release-back`
+   durable on `HGL_EVENTS`. Provide the working forge's **release** role
+   credential for reading fork metadata and writing `public` and release refs.
+
+## Configure the destinations
+
+Start from [the watcher configuration](../examples/release-back.toml) and
+[the App configuration](../examples/release-back-apps.toml). Set the hub URL,
+both forge origins and owners, the release commit identity, and `reply_author`
+to the **fleet App's** actual bot login including `[bot]`. Enter each App's own
+installation ID for the public owner. Keep credential values in the four private
+files referenced by the units and configuration.
+
+The owner selected all release-back repositories (#923, comment 47122). Match
+the entries to the operator's cut-over inventory. The public profile renders
+the same repository name under its configured owner. FORGE-12 keeps the tap
+on its GitHub provider. For each released repository:
+
+- Enter its approved `checks = [{ workflow = "...", job = "..." }]` and verify
+  the workflow actually runs on pushes to `release/candidate-*`. A PR-only or
+  main-only workflow cannot pass this check. The example leaves the check lists
+  for the operator. A missing list stops a new attempt for that repository.
+- Verify the existing release record and `public` ref. For a legacy import
+  needing its first baseline, point that repository's `legacy_archive` at a
+  read-only copy of its original bare mirror accessible to the service outside
+  the owner's home. Confirm the public tip against the archive. Use the
+  cut-over step 3 procedure for a repository with no archive.
+- Preserve fleet pin mappings. Use profile clone templates for authenticated
+  Git. A repository URL override discards the profile's Git credential.
+
+Install the reviewed configuration and staged credentials from owner-controlled
+files. Start only the private signer socket for the grant check.
+
+```sh
+sudo packaging/release-back/install.sh configure "$WATCH_TOML" "$APPS_TOML" "$LANDER_CRED" "$FORGE_RELEASE_TOKEN"
+sudo systemctl start hgl-fleet-mint.socket
+sudo packaging/release-back/install.sh verify
+```
+
+Verification checks unit syntax and account separation, then requests both App
+grants. Each signer checks the granted repository names, owner, permissions and
+expiry. Verification exits before subscribing, writing token files or pushing.
+The fleet socket accepts only the release user and always returns its configured
+scope. At runtime the release user writes the two mode-0600 tokens under its
+private runtime directory.
+
+## Activate and observe
+
+After verifying all mappings and candidate gates, enable and start the watcher
+with `sudo systemctl enable --now hgl-release.service`. Confirm it reports
+`watching release-back ticks` in `journalctl -u hgl-release.service`. Add the
+following entry to the **scheduler's** configuration and restart the scheduler
+service. The 30-minute freshness window exceeds the five-minute release lease.
+
+```toml
+[[scheduler.schedules]]
+name = "release-back"
+every = "1d"
+not_after = "30m"
+```
+
+With the controller or owner credential, run `hgl-ai schedule list` to check the
+next due time. To request a real pass now, run `hgl-ai schedule trigger release-back`.
+Check the per-repository outcomes in the watcher journal and the release records.
+A tick's `last_ran` records scheduler delivery. Promotion is confirmed by the
+repository's release record and public ref.
+
+To pause, stop the watcher, remove the configured entry and restart the scheduler.
+Stop the signer socket and disable the watcher for an extended suspension.
+Restart the watcher after editing its configuration so both signers use the new mappings.

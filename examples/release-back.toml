@@ -1,0 +1,60 @@
+# Dedicated watcher config. Replace example host, origins, owners and both bot identities.
+host = "release-hub"
+
+[hub]
+url = "nats://hub.example.test:4222"
+token_file = "/etc/hgl-release/release/lander.cred"
+
+[forge]
+default_profile = "internal"
+
+[forge.profiles.internal]
+provider = "forgejo"
+owner = "fork-owner"
+web_base = "https://forge.example.test"
+api_base = "https://forge.example.test/api/v1"
+clone_url = "https://forge.example.test/{owner}/{repo}.git"
+
+[forge.profiles.github]
+provider = "github"
+owner = "public-owner"
+web_base = "https://github.com"
+api_base = "https://api.github.com"
+clone_url = "https://github.com/{owner}/{repo}.git"
+
+[github]
+repos = ["hgl-ai", "hgl-compiler", "hgl-project", "hgl-runtime", "hgl_core", "hgl_jetbrains_plugin", "hgl_spec", "hgl_std", "hgraph", "hgraph_spec"]
+branch_prefix = "codex/"
+wrapper = "hgl-project"
+
+[github.profile_tokens]
+internal = "/etc/hgl-release/release/forge.token"
+
+[release]
+profile = "github"
+identity = { name = "Release App", email = "release@example.test" }
+reply_author = "fleet-app[bot]"
+api_token_file = "/run/hgl-release/fleet.token"
+
+[release.credentials]
+internal = "/etc/hgl-release/release/forge.token"
+github = "/run/hgl-release/release.token"
+
+# For each destination enter its approved candidate workflow/job pairs before activation.
+# Example: checks = [{ workflow = "ci.yml", job = "lint" }]
+# For an imported repository without a stored baseline or public ref, also set
+# legacy_archive to its own read-only slice-0 bare mirror (never the moving working fork).
+[release.repos.hgl-ai]
+[release.repos.hgl-compiler]
+pins = { "spec/hgl_spec" = "hgl_spec", "spec/hgl_core" = "hgl_core" }
+[release.repos.hgl-project]
+[release.repos.hgl-runtime]
+[release.repos.hgl_core]
+pins = { "spec/hgl_spec" = "hgl_spec" }
+[release.repos.hgl_jetbrains_plugin]
+pins = { "spec/hgl_spec" = "hgl_spec", "spec/hgl_core" = "hgl_core" }
+[release.repos.hgl_spec]
+[release.repos.hgl_std]
+[release.repos.hgraph]
+pins = { "external/hgraph_spec" = "hgraph_spec" }
+[release.repos.hgraph_spec]
