@@ -215,6 +215,10 @@ pub struct Auth {
 }
 
 impl Auth {
+    pub(crate) fn http(&self) -> &reqwest::Client {
+        &self.http
+    }
+
     /// `dir` holds the passkeys and the cookie key (`<data_dir>/console`).
     pub fn new(console: &Console, dir: &Path) -> Result<Auth, AuthError> {
         let origin = console.origin().to_string();
