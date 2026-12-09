@@ -13,6 +13,10 @@ pub const KV_CAPS: &str = "HGL_CAPS";
 /// The capability keys' one prefix.
 pub const CAPS_PREFIX: &str = "cap.";
 
+/// The staged C1 pool conversion. It is outside `cap.*` so existing routing
+/// readers ignore it, including binaries deployed before the migration.
+pub const CAPS_POOL_MIGRATION_KEY: &str = "migration.pools";
+
 /// Current capability cell version.
 pub const CAP_VERSION: u32 = 1;
 

@@ -19,6 +19,7 @@ pub mod github;
 pub mod install;
 pub mod lan;
 pub mod network;
+pub mod pool_migration;
 pub mod release;
 pub mod scheduler;
 pub mod turns;

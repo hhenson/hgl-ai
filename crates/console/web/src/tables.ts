@@ -5,10 +5,11 @@
 import type { BuildersSnapshot, RunningBuildInfo, Session } from "./api";
 import type { Row } from "./diff";
 import { forgeLinks, type ForgeLinks } from "./forge";
+import { capabilityRows } from "./capabilities";
 import { age, parseBacklog, parseLanded, parsePipeline, parsePrs, parseTrain, parseTrees, relative, type PipelineBuild, type Scheduled, span, stage, stampMs, type Tree } from "./parse";
 
 /** Not `HGL_TREES`: its records hold paths; the trees come in `HGL_STATE/tasks`. */
-export const BUCKETS = ["HGL_HOSTS", "HGL_STATE", "HGL_METRICS", "HGL_BUILD", "HGL_USAGE"] as const;
+export const BUCKETS = ["HGL_HOSTS", "HGL_STATE", "HGL_METRICS", "HGL_BUILD", "HGL_USAGE", "HGL_CAPS"] as const;
 export type Bucket = (typeof BUCKETS)[number];
 /** The `HGL_STATE` keys the page reads, each watched on its own: the hub's `viewer` user
  *  may read no other (`VIEWER_STATE_KEYS` in crates/proto). `train.*` is one token: a
@@ -261,8 +262,35 @@ export const USAGE: TableDef = {
   ],
 };
 
+const CAPABILITIES: TableDef = {
+  id: "capabilities",
+  caption: "Seat capabilities",
+  empty: "No capability rows.",
+  sort: ["seat", "asc"],
+  sortNext: ["role", "asc"],
+  columns: [
+    c("seat", "Seat"), c("role", "Role"), c("source", "Source"),
+    c("complexity", "Complexity"), c("risk", "Risk"), c("family", "Family"),
+    c("pools", "Configured pools", "long"),
+  ],
+};
+
+const POOL_PREFERENCES: TableDef = {
+  id: "pool-preferences",
+  caption: "Staged work preferences",
+  empty: "No staged work preferences.",
+  sort: ["source", "asc"],
+  sortNext: ["rank", "asc"],
+  columns: [
+    c("source", "Source"), c("rank", "Order", "num"), c("class", "Class"),
+    c("work", "Work"), c("seats", "Seats", "long"), c("models", "Models", "long"),
+    c("hours", "Hours"), c("note", "Note", "long"),
+  ],
+};
+
 export const TABS: Tab[] = [
   { id: "hosts", label: "Hosts and seats", group: "Fleet", tables: [HOSTS] },
+  { id: "capabilities", label: "Capabilities", group: "Fleet", tables: [CAPABILITIES, POOL_PREFERENCES] },
   { id: "tasks", label: "Tasks", group: "Fleet", tables: [TASKS], count: true },
   { id: "prs", label: "Pull requests", group: "Fleet", tables: [PRS, TRAIN], count: true },
   { id: "queue", label: "Queue", group: "Fleet", tables: [QUEUE, UNASSIGNED, IDLE_IMPLEMENTORS], count: true },
@@ -566,7 +594,7 @@ function formatBuildWait(b: { id: string; host: string; status: string }): strin
 
 /** Every table's rows, in display order. */
 export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
-  const out: Record<string, Row[]> = {};
+  const out = capabilityRows(raw.HGL_CAPS);
   const state = (k: string) => raw.HGL_STATE.get(k) ?? "";
 
   const gh = forgeLinks(ctx.forgeLinks);

@@ -354,6 +354,28 @@ implementor tree or active implementor turn (naming the holding seat; `hgl-ai no
 --kind assign` applies the same check), and reserves nothing: recheck availability before
 sending the assignment. An empty pool chooses none.
 
+For C1c, `hgl-ai --config CONTROLLER fleet capability migrate-pools --lander-config LANDER`
+previews the controller and lander grids as JSON. The operator can add
+`--apply --reason REASON` with a controller or console hub credential to publish
+one staged revision. The owner can inspect it under **Telemetry → Capabilities**.
+`fleet capability staged-pools` reads the revision for a subsequent
+`migrate-pools --apply --if-revision N --reason REASON`.
+
+Each source has one staged cell per configured seat and role. The same revision
+preserves pool order, exclusions, reviewer tier overrides, manual routing and
+preference order, including model-only preferences and their time zone. The lander's
+copy keeps its own rules. Existing routing reads `cap.*` and the deployed policy
+during C1c. The staged grid is stored at `migration.pools` until the C1d cutover.
+
+The deterministic fixtures compare the legacy and staged worker and reviewer
+choices using the existing pickers. They exercise both sources, worker ordering
+and model ties, busy and ineligible seats, review load and ties, all three
+review tiers, manual routing, and absent and explicitly empty tier lists. The
+preference fixture compares the rendered controller policy for every example
+preference and an ordered seat list with an overnight window. The recorded-week
+replay lacks decision-time inputs. The owner's ruling on the replacement check
+is pending in hgl-ai#1070. C1d pool removal also requires the owner's grid confirmation.
+
 When ROLE-11 requires a receipt, its reviewer is never of the author's family.
 A change a GPT model wrote needs a Neon or Carbon receipt in that case.
 The controller routes specification and Core reviews by hand, following the
