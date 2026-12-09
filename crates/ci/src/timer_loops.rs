@@ -192,6 +192,11 @@ const ALLOWED_WAITS: &[(&str, &str, &str)] = &[
         "watch",
         "harvest subscriber hub reconnect backoff",
     ),
+    (
+        "crates/gh/src/coord/fleet_health.rs",
+        "watch",
+        "fleet-health subscriber hub reconnect backoff",
+    ),
     ("crates/gh/src/store.rs", "put_latest", "CAS retry backoff"),
     (
         "crates/gh/src/store.rs",

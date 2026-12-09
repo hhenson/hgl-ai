@@ -262,7 +262,13 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                         let release_back = hgl_ai_proto::responder_consumer(
                             hgl_ai_proto::timer::SCHEDULE_RELEASE_BACK,
                         );
-                        let want = if role == Role::ForgeBackup || *consumer == release_back {
+                        let fleet_health = hgl_ai_proto::responder_consumer(
+                            hgl_ai_proto::timer::SCHEDULE_FLEET_HEALTH,
+                        );
+                        let want = if role == Role::ForgeBackup
+                            || *consumer == release_back
+                            || *consumer == fleet_health
+                        {
                             hgl_ai_proto::EventKind::Tick.subject()
                         } else if stream == hgl_ai_proto::STREAM_EVENTS {
                             "hgl.events.seed".to_string()

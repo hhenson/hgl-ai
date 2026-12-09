@@ -866,6 +866,7 @@ standing Ready while it is retained.
 | `gate.build.<digest>` | gate requester, builder for expiry | Shared dispatch intent for repo, head, main, active recipe revision and platform. Revision-checked creation selects the build ID and originating PR verdict key. A stable message ID makes dispatch recoverable. |
 | `train.build.<repo>.<pr>.<name>` | older train clients, builder for cleanup | Legacy request slot. Gate clients can resume a matching dispatch. |
 | `coord.disk` | coordinator service | JSON `{"hosts": {host: {level, last_alert}}, "pending": [...]}`: each low host's level and the disk reports (PROTO-26) not yet published, each anchored to the status subject's last sequence. |
+| `coord.fleet-health` | coordinator service | JSON `{"next": N, "active": {incident key: {note_id, since, notified}}}`: the fleet-health faults seen on the last tick, each with the id of its one controller note. A fault absent from a tick is removed, so its return is a new fault (hgl-ai#1423). |
 | `coord.alerts` | coordinator service | JSON array of pending alert notes and delivery metadata, saved before `prs` advances. Retries run during holds and GitHub read failures. The queue retains at most 100 entries within the state byte limit and reports oldest-entry drops. Five failed sends replace an alert with a dead-letter note for the controller. |
 | `coord.intake` | coordinator service | JSON scan time, recent opening event IDs, and any pending triage note. The cursor and pending note are written together before delivery. |
 | `verdict.<repo>.<pr>.<name>.<pair>` (also in `HGL_VERDICTS` during migration) | builder service (`builder` hub user only) | `<head> <main> pass\|fail\|not-run\|running <build id> <builder> r<recipe rev>[@<delivery>] [until=<UTC>\|tree=<40 hex>] [scope=full] [reason]`: a gate build of `head` merged onto the `main` commit, on the platform `name` names, under recipe revision `rev`; `<pair>` is 24 hex digits of SHA-256 over `<head> <main> r<rev>` (docs/build.md BUILD-15). `pass` and `fail` are final in their key; `until` bounds `running`. On `pass` and `fail`, optional `tree` identifies the prepared checkout’s root tree, and `scope=full` marks a full verdict: every step ran, none left out by path, in the key whose `<pair>` is over `<head> <main> r<rev> full` (hgl-ai#1073). A cold comparison verdict uses `<head> <main> r<rev> cold`, or `cold full` for a cold full build, so it sits beside and never displaces the warm verdict (hgl-ai#1066). The gate reads only the key of the pull request's head, the current `main` and the current recipe. Purged by a builder once GitHub reports the pull request merged or closed; swept 15 days after the hub wrote it. |
@@ -1381,7 +1382,8 @@ An event names no receiver (design/components/hub.md §2, §6): a part that deci
 notices something publishes one on `HGL_EVENTS` and knows nothing of who listens. Each
 responder reads through its own provisioned durable, `ev-<responder>` — one each for
 `coordinator`, `console`, `controller`, `notifier`, `pin-updater`, `recipe-refresher`,
-`watcher`, `forge-adaptor`, `usage-service` and `state-projector` — so an event
+`watcher`, `forge-adaptor`, `usage-service`, `state-projector` and, for schedule ticks
+only, `forge-backup`, `release-back` and `fleet-health` — so an event
 published while a responder is away waits there and is delivered once when the
 responder pulls; the role that will run a responder pulls from and acknowledges its
 durables only. `hgl-ai event tail [--kind K]` reads the newest events.

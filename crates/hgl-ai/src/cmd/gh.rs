@@ -1045,6 +1045,7 @@ async fn run_coordinator(
         tokio::select! {
             r = github => r,
             () = coord::watch_harvest(&bus, &settings) => Ok(EXIT_OK),
+            () = coord::watch_fleet_health(&bus, &settings, &cfg.fleet, cfg.turn_timeout()) => Ok(EXIT_OK),
             () = hgl_ai_gh::power::run(&bus, &settings, hub) => Ok(EXIT_OK),
             () = inbox_watch::run(&bus, &controller, &sender, threshold) => Ok(EXIT_OK),
             () = disk_watch::run(&bus, &sender, &disk_limits) => Ok(EXIT_OK),

@@ -379,12 +379,17 @@ async fn provision_makes_the_responders_durables(layout: Layout) {
             jetstream::consumer::AckPolicy::Explicit,
             "{responder}"
         );
-        let filter =
-            if [hgl_ai_proto::FORGE_BACKUP_SCHEDULE, SCHEDULE_RELEASE_BACK].contains(&responder) {
-                EventKind::Tick.subject()
-            } else {
-                format!("{EVENTS_PREFIX}.>")
-            };
+        let filter = if [
+            hgl_ai_proto::FORGE_BACKUP_SCHEDULE,
+            SCHEDULE_RELEASE_BACK,
+            hgl_ai_proto::timer::SCHEDULE_FLEET_HEALTH,
+        ]
+        .contains(&responder)
+        {
+            EventKind::Tick.subject()
+        } else {
+            format!("{EVENTS_PREFIX}.>")
+        };
         assert_eq!(info.config.filter_subjects, vec![filter], "{responder}");
     }
 }
