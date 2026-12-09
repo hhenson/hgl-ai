@@ -63,10 +63,16 @@ impl Collect {
 
     /// Write the errors, tests and warnings into `s`.
     pub fn fill(&self, s: &mut Summary) {
-        let errors = fold(&self.errors);
+        Self::fill_ordered(std::slice::from_ref(self), s);
+    }
+
+    /// Project all completed findings in recipe order, independently of when
+    /// workers reported them. Each step has already discarded passed case names.
+    pub(crate) fn fill_ordered(steps: &[Self], s: &mut Summary) {
+        let errors = fold(steps.iter().flat_map(|step| &step.errors));
         s.errors_total = errors.len() as u64;
         s.errors = errors.into_iter().take(KEEP).collect();
-        let warnings = fold(&self.warnings);
+        let warnings = fold(steps.iter().flat_map(|step| &step.warnings));
         s.warnings_total = warnings.len() as u64;
         let mut by_kind = BTreeMap::new();
         for w in &warnings {
@@ -74,16 +80,21 @@ impl Collect {
             *by_kind.entry(kind).or_insert(0) += 1;
         }
         s.warnings = by_kind;
-        s.tests.passed = self.passed;
-        s.tests.failed = self.failed;
-        s.tests.skipped = self.skipped;
-        s.tests.failures = self.failures.clone();
+        s.tests.passed = steps.iter().map(|step| step.passed).sum();
+        s.tests.failed = steps.iter().map(|step| step.failed).sum();
+        s.tests.skipped = steps.iter().map(|step| step.skipped).sum();
+        s.tests.failures = steps
+            .iter()
+            .flat_map(|step| &step.failures)
+            .take(KEEP)
+            .cloned()
+            .collect();
     }
 }
 
 /// Deduplicate across steps on file, line, column, code and message; the first step's
 /// occurrence stands and counts the rest.
-fn fold(items: &[(String, Found)]) -> Vec<Diag> {
+fn fold<'a>(items: impl Iterator<Item = &'a (String, Found)>) -> Vec<Diag> {
     let mut out: Vec<Diag> = Vec::new();
     let mut at: HashMap<crate::parse::DiagKey, usize> = HashMap::new();
     for (step, f) in items {

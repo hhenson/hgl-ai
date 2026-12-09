@@ -1,25 +1,7 @@
-use super::*;
 use crate::inbox_record::PendingRelease;
+use crate::seats::usage::FallbackAccounts;
 use crate::turn::{Ending, Failure};
-
-/// A builder's receipt or coordinator build-recovery expiry reaches a task as the same
-/// bounded summary the CLI prints. Completion references are resolved into `resolved_receipts`
-/// before prompt construction and rendered there.
-pub(super) fn render_receipt(note: &hgl_ai_proto::Note) -> Option<String> {
-    if note.kind != Kind::Receipt {
-        return None;
-    }
-    if note.sender.as_str().starts_with("builder-") {
-        let summary: hgl_ai_proto::build::Summary = serde_json::from_str(note.body.trim()).ok()?;
-        return Some(hgl_ai_proto::render::render(&summary));
-    }
-    if let Ok(hgl_ai_proto::build::BuildRecovery::Expired { summary, .. }) =
-        serde_json::from_str::<hgl_ai_proto::build::BuildRecovery>(note.body.trim())
-    {
-        return Some(hgl_ai_proto::render::render(&summary));
-    }
-    None
-}
+use crate::*;
 
 impl<B: BusApi> Bridge<B> {
     /// Start the next turn from `pending`: the first group of notes sharing a target that
@@ -29,11 +11,11 @@ impl<B: BusApi> Bridge<B> {
     /// `drain` or low disk, any new tree (a review, a moved task's tree) under low disk.
     /// Nothing starts during a quota hold, or while the dispatch hold covers the seat
     /// (hgl-ai#1154), read again right before a turn starts.
-    pub(super) async fn start_next(
+    pub(crate) async fn start_next(
         self: &Arc<Self>,
         seat: &Arc<SeatRt>,
         st: &mut SeatState<B::Delivery>,
-        control: &watch::Receiver<RunState>,
+        control: &SeatControl,
     ) -> Option<Running<B::Delivery>> {
         if st.pending.is_empty() {
             return None;
@@ -72,7 +54,7 @@ impl<B: BusApi> Bridge<B> {
             let new_tree = match &p.target {
                 Target::Tree { task, review } => {
                     p.create.is_some()
-                        && (*review || self.trees.existing(seat.name(), task, *review).is_none())
+                        && (*review || self.roles.existing(seat.name(), task, *review).is_none())
                 }
                 Target::Inbox => false,
             };
@@ -110,22 +92,7 @@ impl<B: BusApi> Bridge<B> {
         let triage_seats: HashSet<Seat> = if st.pending.iter().any(|d| {
             d.note().priority == hgl_ai_proto::NotePriority::High && d.note().kind == Kind::Assign
         }) {
-            self.bus
-                .hosts()
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .flat_map(|h| h.seats)
-                .filter(|s| s.role == Role::Triage)
-                .map(|s| s.seat)
-                .chain(
-                    self.cfg
-                        .seats
-                        .iter()
-                        .filter(|s| s.role == Role::Triage)
-                        .map(|s| s.name.clone()),
-                )
-                .collect()
+            self.roles.priority_senders(self).await
         } else {
             HashSet::new()
         };
@@ -151,14 +118,11 @@ impl<B: BusApi> Bridge<B> {
                             review_trees
                                 .iter()
                                 .any(|r| r.seat == *seat.name() && r.task == task && r.review)
-                                || self.trees.existing(seat.name(), &task, true).is_some()
+                                || self.roles.existing(seat.name(), &task, true).is_some()
                         }));
-                high |= note.priority == hgl_ai_proto::NotePriority::High
-                    && note.may_prioritize(
-                        &controller,
-                        note.sender.as_str() == "triage" || triage_seats.contains(&note.sender),
-                        seat.name(),
-                    );
+                high |=
+                    self.roles
+                        .accepts_high_priority(note, &controller, &triage_seats, seat.name());
             }
             if best.is_none_or(|(_, f, h, seq)| {
                 (followup, high) > (f, h) || ((followup, high) == (f, h) && first < seq)
@@ -207,15 +171,15 @@ impl<B: BusApi> Bridge<B> {
             // removal still owed (older notes of the task are moot, so these are later).
             lock(&seat.cleanup).settle(task, *review);
         }
-        let create = turn::choose_create(creates);
+        let create = self.roles.choose_create(creates);
         // The tree the turn runs in: one kept from before (a review always gets a new one),
         // or the one its creating note makes.
         let start = match &target {
             Target::Inbox => None,
             Target::Tree { task, review } => {
                 let fresh = matches!(create, Some((_, Create::Review { .. })));
-                match self.trees.existing(seat.name(), task, *review) {
-                    Some(dir) if !fresh => hgl_ai_tree::read_task(&dir).ok().and_then(|f| f.seq),
+                match self.roles.existing(seat.name(), task, *review) {
+                    Some(dir) if !fresh => self.roles.read_task(&dir).and_then(|f| f.seq),
                     _ => create.as_ref().map(|(seq, _)| *seq),
                 }
             }
@@ -265,7 +229,8 @@ impl<B: BusApi> Bridge<B> {
             stop: stop_rx,
             slot: slot.clone(),
         };
-        let handle = tokio::spawn(self.clone().turn(job));
+        let host = self.clone();
+        let handle = tokio::spawn(async move { host.roles.turn(&host, job).await });
         drop(lost);
         drop(state);
         Some(Running {
@@ -283,14 +248,14 @@ impl<B: BusApi> Bridge<B> {
     /// the ending note that stopped it, if one did. A real failure is counted and naked (or
     /// dead-lettered); an administrative hold keeps the notes in `pending`, alive, and spends
     /// no delivery (PROTO-8).
-    pub(super) async fn finish(
+    pub(crate) async fn finish(
         &self,
         seat: &Arc<SeatRt>,
         r: Running<B::Delivery>,
         out: std::result::Result<TurnOut, JoinError>,
         st: &mut SeatState<B::Delivery>,
         end: Option<u64>,
-        control: &watch::Receiver<RunState>,
+        control: &SeatControl,
     ) {
         let ds: Vec<Arc<B::Delivery>> = lock(&r.deliveries).clone();
         let out = match out {
@@ -378,7 +343,9 @@ impl<B: BusApi> Bridge<B> {
                         .map(|d| d.seq())
                         .max()
                 {
-                    self.mark_assign_done(seat.name(), task, assign_seq).await;
+                    self.roles
+                        .mark_assign_done(self, seat.name(), task, assign_seq)
+                        .await;
                 }
                 // Complete the batch before acknowledging the tick. A crash or a
                 // lost ack leaves the remaining originals and their tick replayable.
@@ -451,9 +418,10 @@ impl<B: BusApi> Bridge<B> {
                 // again on the next preparation (hgl-ai#89).
                 if !lock(told).contains(&r.target) {
                     let (kind, what) = match out.outcome {
-                        Outcome::Blocked(_) => {
-                            (Kind::Blocked, "blocked: a turn would run on a stale tree")
-                        }
+                        Outcome::Blocked(_) => (
+                            Kind::Blocked,
+                            "fleet-health fault: a turn would run on a stale tree",
+                        ),
                         _ => (Kind::Note, "could not prepare"),
                     };
                     let body = format!(
@@ -513,35 +481,6 @@ impl<B: BusApi> Bridge<B> {
                         .await;
                 }
             }
-        }
-    }
-
-    /// Record on disk and in `HGL_TREES` that the `assign` at `seq` completed cleanly so a
-    /// redelivery after a lost ack or restart starts no second turn (hgl-ai#467).
-    async fn mark_assign_done(&self, seat: &Seat, task: &TaskKey, seq: u64) {
-        let Ok(dir) = self.trees.layout().task_dir(seat, task, false) else {
-            return;
-        };
-        let key = hgl_ai_proto::tree_key(self.trees.host(), seat, task, false);
-        let _reg = self.registry_lock(&key).await;
-        let Ok(mut f) = hgl_ai_tree::read_task(&dir) else {
-            return;
-        };
-        if f.assign_done_seq.is_some_and(|done| done >= seq) {
-            return;
-        }
-        f.assign_done_seq = Some(seq);
-        if let Err(e) = hgl_ai_tree::write_task(&dir, &f) {
-            tracing::warn!(target: "hgl_ai_bridge", %seat, %task, seq, "recording completed assign: {e}");
-            return;
-        }
-        let size_dir = dir.clone();
-        let size = tokio::task::spawn_blocking(move || hgl_ai_tree::dir_size(&size_dir))
-            .await
-            .unwrap_or(0);
-        let rec = self.trees.record(&dir, &f, size);
-        if let Err(e) = self.bus.tree_put(&rec).await {
-            tracing::warn!(target: "hgl_ai_bridge", %seat, %task, seq, "registering completed assign: {e}");
         }
     }
 
@@ -621,7 +560,7 @@ impl<B: BusApi> Bridge<B> {
     /// Retry the failed events whose hub publish did not confirm. On confirmation, the
     /// holdings' notes are released; on failure the publish is tried again after
     /// `hub_retry`. The same event id is reused, so a duplicate is dropped by the hub.
-    pub(super) async fn flush_failed_reports(
+    pub(crate) async fn flush_failed_reports(
         &self,
         seat: &Arc<SeatRt>,
         st: &mut SeatState<B::Delivery>,
@@ -691,23 +630,13 @@ impl<B: BusApi> Bridge<B> {
     /// PROTO-17: move the seat to its next binding after a quota refusal on `used`, skipping
     /// one whose family would break ROLE-11 for the refused turn's task. Whether it moved
     /// (or another refusal moved it already).
-    fn login_source(&self, binding: &hgl_ai_config::Binding) -> Option<hgl_ai_usage::Sources> {
-        let source = &self.opts.usage_sources;
-        match binding.profile.as_ref() {
-            None => Some(source.clone()),
-            Some(name) => crate::seatbelt::checked_login_dir(&self.cfg, name)
-                .ok()
-                .map(|dir| source.claude_login(&dir)),
-        }
-    }
-
     async fn failover(
         &self,
         seat: &Arc<SeatRt>,
         used: usize,
         msg: &str,
         target: &Target,
-        control: &watch::Receiver<RunState>,
+        control: &SeatControl,
     ) -> bool {
         let cur = self
             .cfg
@@ -715,23 +644,13 @@ impl<B: BusApi> Bridge<B> {
             .ok()
             .map(|r| r.family);
         let current_binding = seat.binding_at(used);
-        let current_source = self.login_source(&current_binding);
-        let compare_accounts = current_binding.runtime == Runtime::Claude
-            && (current_binding.profile.is_some()
-                || seat
-                    .cfg
-                    .fallback
-                    .iter()
-                    .skip(used)
-                    .any(|b| b.runtime == Runtime::Claude && b.profile.is_some()));
-        let current_account =
-            if let Some(source) = current_source.as_ref().filter(|_| compare_accounts) {
-                hgl_ai_usage::fingerprint(source, current_binding.runtime)
-                    .await
-                    .ok()
-            } else {
-                None
-            };
+        let accounts = FallbackAccounts::new(
+            &self.cfg,
+            &self.opts.usage_sources,
+            &current_binding,
+            seat.cfg.fallback.iter().skip(used),
+        )
+        .await;
         let mut skipped = Vec::new();
         let mut to = None;
         for i in used + 1..=seat.cfg.fallback.len() {
@@ -743,46 +662,15 @@ impl<B: BusApi> Bridge<B> {
                     continue;
                 }
             };
-            if b.runtime == Runtime::Claude
-                && current_binding.runtime == Runtime::Claude
-                && current_binding.profile.as_ref().is_some_and(|name| {
-                    self.cfg
-                        .profile
-                        .get(name)
-                        .is_some_and(|p| p.config_dir.is_some())
-                })
-                && current_source.is_none()
-                && self.login_source(&b).is_some()
-            {
-                skipped.push(format!("{} (refused login unavailable)", self.describe(&b)));
+            if let Some(why) = accounts.rejection(&b).await {
+                skipped.push(format!("{} ({why})", self.describe(&b)));
                 continue;
             }
-            if b.profile.as_ref().is_some_and(|name| {
-                self.cfg
-                    .profile
-                    .get(name)
-                    .is_some_and(|p| p.config_dir.is_some())
-            }) && self.login_source(&b).is_none()
+            match self
+                .roles
+                .role9_block(&self.bus, seat.name(), target, cur, family)
+                .await
             {
-                skipped.push(format!("{} (invalid login directory)", self.describe(&b)));
-                continue;
-            }
-            if b.runtime == Runtime::Claude
-                && b.runtime == current_binding.runtime
-                && (b.profile.is_some() || current_binding.profile.is_some())
-                && current_source.is_some()
-                && let Some(source) = self.login_source(&b)
-            {
-                let other = hgl_ai_usage::fingerprint(&source, b.runtime).await.ok();
-                if current_account.is_none() || other.is_none() || other == current_account {
-                    skipped.push(format!(
-                        "{} (same or unresolved account)",
-                        self.describe(&b)
-                    ));
-                    continue;
-                }
-            }
-            match self.role9_block(seat, target, cur, family).await {
                 None => {
                     to = Some(i);
                     break;
@@ -840,66 +728,6 @@ impl<B: BusApi> Bridge<B> {
                 false
             }
         }
-    }
-
-    /// Why moving the turn of `target` from family `cur` to `to` would break ROLE-11, if it
-    /// would. A review keeps the family the controller gave it (it was chosen to differ from
-    /// the author's). An implementor's task must leave a live reviewer family that is none of
-    /// its authors'. Unknown (the hub unreadable, no reviewer live): allowed.
-    async fn role9_block(
-        &self,
-        seat: &SeatRt,
-        target: &Target,
-        cur: Option<Family>,
-        to: Family,
-    ) -> Option<String> {
-        let Target::Tree { task, review } = target else {
-            return None;
-        };
-        if *review {
-            if Some(to) == cur {
-                return None;
-            }
-            return Some(format!(
-                "a review keeps its family ({}), which differs from the author's",
-                cur.map(|f| f.to_string())
-                    .unwrap_or_else(|| "unknown".into())
-            ));
-        }
-        let mut authors: HashSet<Family> = HashSet::new();
-        if let Some(dir) = self.trees.existing(seat.name(), task, false)
-            && let Ok(f) = hgl_ai_tree::read_task(&dir)
-        {
-            authors.extend(f.families);
-        }
-        if Some(to) == cur && authors.contains(&to) {
-            return None;
-        }
-        authors.insert(to);
-        let reviewers: HashSet<Family> = match self.bus.hosts().await {
-            Ok(hosts) => hosts
-                .iter()
-                .flat_map(|h| h.seats.iter())
-                .filter(|s| s.role == Role::Reviewer)
-                .map(|s| s.family)
-                .collect(),
-            Err(e) => {
-                tracing::warn!(
-                    target: "hgl_ai_bridge",
-                    "reading the hosts for ROLE-11: {e}; not checked"
-                );
-                return None;
-            }
-        };
-        if reviewers.is_empty() || reviewers.iter().any(|f| !authors.contains(f)) {
-            return None;
-        }
-        let mut names: Vec<String> = reviewers.iter().map(|f| f.to_string()).collect();
-        names.sort();
-        Some(format!(
-            "every live reviewer family ({}) would then be among the task's authors",
-            names.join(", ")
-        ))
     }
 }
 

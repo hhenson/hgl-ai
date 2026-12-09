@@ -35,7 +35,7 @@ class HglAi < Formula
       On the one host that runs the hub (it installs nats-server when it is missing):
         hgl-ai server install
       On every host, the hub's too:
-        hgl-ai client install --hub nats://<hub>:4222 --token-file <token> --host <label>
+        hgl-ai client install --hub <hub-url-from-server-install> --token-file <token> --host <label>
     EOS
   end
 

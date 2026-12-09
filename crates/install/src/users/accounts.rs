@@ -32,6 +32,7 @@ impl Role {
             Role::Precheck => "PRECHECK",
             Role::ControllerBridge => "CONTROLLER_BRIDGE",
             Role::Scheduler => "SCHEDULER",
+            Role::ForgeBackup => "FORGE_BACKUP",
             // Not rendered yet: the viewer's account and imports are hgl-ai#148.
             Role::Viewer => "VIEWER",
             Role::Admin => HUB_ACCOUNT,
@@ -157,11 +158,14 @@ pub fn role_services(role: Role) -> Vec<Service> {
 /// (hgl-ai#833).
 pub const WRITE_NARROWED: &[&str] = &[
     "authors.>",
+    "idle-intake.>",
+    "idle-intake-ack.>",
     "controller.runbook",
     "controller.runbook.>",
     "forge.findings.>",
     hgl_ai_proto::INBOX_RELEASE_KEYS,
     hgl_ai_proto::SCHEDULE_STATE_KEYS,
+    hgl_ai_proto::SEQUENCE_STATE_KEYS,
 ];
 
 /// The local subjects `role`'s users may not publish although an import allows them:

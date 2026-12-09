@@ -1,4 +1,4 @@
-//! The build driver (BUILD-4): a recipe's steps for one platform, in order, each with its
+//! The build driver (BUILD-4): a recipe's steps for one platform, each with its
 //! needs checked, run by an executor into `<log_dir>/<step>.log`, parsed, and gathered
 //! into a [`Summary`]. It stops at the first failing step unless told to keep going.
 
@@ -6,17 +6,16 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use hgl_ai_proto::build::{
-    BUILD_VERSION, BuildStatus, NotRunCause, Platform, StepStatus, StepSummary, Summary, Tests,
-};
+use hgl_ai_proto::build::{BUILD_VERSION, BuildStatus, NotRunCause, Platform, Summary, Tests};
 use hgl_ai_proto::utc_now_stamp;
 use sha2::{Digest, Sha256};
 
-use crate::exec::{Cancel, CargoPaths, Executor, StepSpec, Workspace, expand_vars};
-use crate::parse::{self, Reports};
-use crate::recipe::{Need, Recipe, sdk_var};
+use crate::exec::{Cancel, CargoPaths, Executor, HostError, Workspace};
+use crate::recipe::{Need, Recipe};
 use crate::selection;
-use crate::summary::{Collect, overall};
+mod schedule;
+mod step;
+use step::StepContext;
 
 pub use crate::selection::Trigger;
 
@@ -61,8 +60,19 @@ pub struct Options {
     pub env: Vec<(String, String)>,
     /// Cargo paths selected by the caller, independently of the recipe environment.
     pub cargo: Option<CargoPaths>,
+    /// Clone URLs resolved by the caller using the same configuration as checkout.
+    pub git_urls: BTreeMap<String, String>,
     /// Where the step logs and artifacts go (a local directory).
     pub log_dir: PathBuf,
+}
+
+/// Resolve each declared repository through the builder's checkout configuration.
+pub fn git_urls(recipe: &Recipe, resolve: impl Fn(&str) -> String) -> BTreeMap<String, String> {
+    recipe
+        .git_dependencies
+        .iter()
+        .map(|d| (d.repo.clone(), resolve(&d.repo)))
+        .collect()
 }
 
 /// A summary with no steps yet.
@@ -271,7 +281,36 @@ fn repository_mismatch(meta_repo: &str, recipe_repo: &str, checkout: &str) -> Op
     })
 }
 
+/// Read exactly two full object IDs, allowing a leading UTF-8 BOM and CRLF.
+fn checkout_ids(stdout: &str) -> Option<(&str, &str)> {
+    let mut fields = stdout
+        .strip_prefix('\u{feff}')
+        .unwrap_or(stdout)
+        .split_ascii_whitespace();
+    let (sha, tree) = (fields.next()?, fields.next()?);
+    if fields.next().is_some() {
+        return None;
+    }
+    hgl_ai_proto::check_head(sha).ok()?;
+    hgl_ai_proto::check_head(tree).ok()?;
+    Some((sha, tree))
+}
+
 pub fn drive(
+    exec: &dyn Executor,
+    ws: &Workspace,
+    recipe: &Recipe,
+    meta: &Meta,
+    opts: &Options,
+    cancel: &Cancel,
+    progress: &mut dyn FnMut(&Summary),
+) -> Driven {
+    // Production stays sequential until the execution host enforces admission
+    // and the recipe revision has been audited for concurrent writes.
+    drive_at_width::<1>(exec, ws, recipe, meta, opts, cancel, progress)
+}
+
+fn drive_at_width<const WIDTH: usize>(
     exec: &dyn Executor,
     ws: &Workspace,
     recipe: &Recipe,
@@ -300,14 +339,29 @@ pub fn drive(
             .as_ref()
             .ok()
             .filter(|out| out.ok)
-            .and_then(|out| out.stdout.trim().split_once(' '))
-            .filter(|(sha, tree)| {
-                hgl_ai_proto::check_head(sha).is_ok() && hgl_ai_proto::check_head(tree).is_ok()
-            });
+            .and_then(|out| checkout_ids(&out.stdout));
         let Some((sha, tree)) = ids else {
+            let unreachable = matches!(&result, Err(HostError::Unreachable(_)));
+            let detail = match result {
+                Ok(out) if out.ok => "git show returned invalid commit and tree IDs".into(),
+                Ok(out) => {
+                    let status = out.code.map_or_else(
+                        || "without an exit code".into(),
+                        |code| format!("with exit {code}"),
+                    );
+                    format!("git show failed {status}: {}", out.stderr)
+                }
+                Err(HostError::Failed(why) | HostError::Unreachable(why)) => {
+                    format!("git show: {why}")
+                }
+            };
+            let detail = hgl_ai_proto::redact::single_line(&detail, 240);
             return Driven {
-                summary: not_run(s, "could not identify the prepared checkout"),
-                unreachable: matches!(result, Err(crate::exec::HostError::Unreachable(_))),
+                summary: not_run(
+                    s,
+                    format!("could not identify the prepared checkout: {detail}"),
+                ),
+                unreachable,
             };
         };
         s.checkout_sha = Some(sha.to_owned());
@@ -359,8 +413,6 @@ pub fn drive(
             unreachable: false,
         };
     }
-    let mut collect = Collect::default();
-    let mut stop_rest: Option<String> = None;
     let mut build_env = opts.env.clone();
     let outputs = cargo_outputs(ws, opts.cargo.as_ref());
     build_env.retain(|(k, _)| !outputs.iter().any(|(name, _)| k == name));
@@ -388,12 +440,65 @@ pub fn drive(
         })
         .cloned()
         .collect();
+    let mut mirrors = BTreeMap::new();
+    for dep in &recipe.git_dependencies {
+        if cancel.is_cancelled()
+            || !planned.iter().any(|(step, p)| {
+                !p.is_skipped()
+                    && step
+                        .needs()
+                        .iter()
+                        .any(|n| matches!(n, Need::Git(name) if *name == dep.name))
+            })
+        {
+            continue;
+        }
+        let staged = opts
+            .git_urls
+            .get(&dep.repo)
+            .ok_or_else(|| HostError::Failed("no configured clone URL".into()))
+            .and_then(|url| exec.stage_git(ws, dep, url));
+        match staged {
+            Ok(mirror) => {
+                mirrors.insert(dep.var(), mirror);
+            }
+            Err(HostError::Unreachable(_)) => {
+                return Driven {
+                    summary: s,
+                    unreachable: true,
+                };
+            }
+            Err(HostError::Failed(why)) => {
+                return Driven {
+                    summary: not_run(s, format!("Git dependency {}: {why}", dep.name)),
+                    unreachable: false,
+                };
+            }
+        }
+    }
     if runs_a_step && !cancel.is_cancelled() {
         match exec.fetch_dependencies(ws, opts.cargo.as_ref(), &sources, log_dir, cancel) {
             Ok(staged) => build_env.extend(staged),
             Err(why) => {
                 return Driven {
                     summary: not_run(s, format!("dependency fetch: {why}")),
+                    unreachable: false,
+                };
+            }
+        }
+        for dep in recipe.git_dependencies.iter().filter(|dep| dep.cargo) {
+            if let Some(mirror) = mirrors.get(&dep.var())
+                && !cancel.is_cancelled()
+                && let Err(why) = exec.fetch_git_cargo(
+                    ws,
+                    mirror,
+                    opts.cargo.as_ref(),
+                    &log_dir.join(format!("fetch-git-{}", dep.name)),
+                    cancel,
+                )
+            {
+                return Driven {
+                    summary: not_run(s, format!("Git dependency {}: {why}", dep.name)),
                     unreachable: false,
                 };
             }
@@ -410,217 +515,41 @@ pub fn drive(
             unreachable: false,
         };
     }
-    for (step, step_plan) in planned {
-        let mut st = StepSummary::new(&step.name, StepStatus::Running);
-        if cancel.is_cancelled() {
-            st.status = StepStatus::Stopped;
-            st.reason = Some("stopped before it started".into());
-            s.steps.push(st);
-            continue;
-        }
-        st.selection = step_plan.selection;
-        st.trigger_skip = step_plan.trigger_skip;
-        if step_plan.is_skipped() {
-            st.status = StepStatus::Skipped;
-            s.steps.push(st);
-            continue;
-        }
-        if let Some(why) = &stop_rest {
-            st.status = StepStatus::Skipped;
-            st.reason = Some(why.clone());
-            s.steps.push(st);
-            continue;
-        }
-        // Needs.
-        let mut env = build_env.clone();
-        for n in exec.sdk_names() {
-            if let Some(p) = exec.sdk(&n) {
-                env.push((sdk_var(&n), p));
-            }
-        }
-        let mut missing = None;
-        for need in step.needs() {
-            match &need {
-                Need::Step(dep) => {
-                    if let Some(d) = s.steps.iter().find(|x| &x.name == dep)
-                        && d.status != StepStatus::Pass
-                    {
-                        st.status = StepStatus::Skipped;
-                        st.reason = Some(format!("needs step {dep}, which did not pass"));
-                    }
-                }
-                Need::Sdk(n) => match exec.sdk(n) {
-                    Some(p) => env.push((sdk_var(n), p)),
-                    None => {
-                        missing = Some(format!(
-                            "needs {need}: set its prefix in [builder.sdk] of this host"
-                        ))
-                    }
-                },
-                Need::Source(n) => {
-                    let var = crate::recipe::source_var(n);
-                    if !env.iter().any(|(k, _)| *k == var) {
-                        missing =
-                            Some(format!("needs {need}: this builder does not stage sources"));
-                    }
-                }
-                Need::Tool(t) => match exec.has_tool(t) {
-                    Ok(true) => {}
-                    Ok(false) => missing = Some(format!("needs {need}: not on PATH")),
-                    Err(crate::exec::HostError::Unreachable(_)) => {
-                        s.steps.push(st);
-                        return Driven {
-                            summary: s,
-                            unreachable: true,
-                        };
-                    }
-                    Err(crate::exec::HostError::Failed(e)) => {
-                        missing = Some(format!("needs {need}: {e}"))
-                    }
-                },
-            }
-            if missing.is_some() {
-                break;
-            }
-        }
-        if let Some(why) = missing {
-            st.status = StepStatus::NotRun;
-            st.reason = Some(why);
-            s.steps.push(st);
-            if !opts.keep_going {
-                stop_rest = Some(format!("{} did not run", step.name));
-            }
-            continue;
-        }
-        if st.status == StepStatus::Skipped {
-            s.steps.push(st);
-            continue;
-        }
-        for (k, v) in recipe.env.iter().chain(&step.env) {
-            if outputs.iter().any(|(name, _)| k.eq_ignore_ascii_case(name)) {
-                continue;
-            }
-            let v = expand_vars(v, &env);
-            env.push((k.clone(), v));
-        }
-        let log = log_dir.join(format!("{}.log", step.name));
-        st.log = Some(log.display().to_string());
-        s.steps.push(st.clone());
-        progress(&s);
-        s.steps.pop();
-        if cancel.is_cancelled() {
-            st.status = StepStatus::Stopped;
-            st.reason = Some("stopped before it started".into());
-            s.steps.push(st);
-            continue;
-        }
-        let spec = StepSpec {
-            cargo: opts.cargo.clone(),
-            name: step.name.clone(),
-            script: step
-                .run_for(platform)
-                .expect("planned steps run here")
-                .to_string(),
-            cwd: step.cwd.clone(),
-            env: env.clone(),
-            mem_bytes: step.memcap_bytes(),
-            time: step.time_limit(),
-            address_limit: step.address_limit.unwrap_or(true),
-        };
-        let r = exec.run_step(ws, &spec, &log, cancel);
-        if r.unreachable {
-            st.status = StepStatus::Stopped;
-            st.reason = Some("the remote dropped".into());
-            s.steps.push(st);
-            return Driven {
-                summary: s,
-                unreachable: true,
-            };
-        }
-        st.exit = r.exit;
-        st.wall_ms = r.wall.as_millis() as u64;
-        st.cpu_ms = r.cpu.map(|d| d.as_millis() as u64);
-        st.peak_bytes = r.peak;
-        st.cap_bytes = r.cap;
-        st.limit = r.limit.map(String::from);
-        st.log_bytes = std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0);
-        st.status = if r.stopped {
-            StepStatus::Stopped
-        } else if r.error.as_deref() == Some(crate::store::CARGO_CACHE_MISS) {
-            StepStatus::NotRun
-        } else if r.error.is_none() && r.exit == Some(0) && r.limit.is_none() {
-            StepStatus::Pass
-        } else {
-            StepStatus::Fail
-        };
-        st.reason = match (&r.error, r.limit) {
-            (Some(e), _) => Some(e.clone()),
-            (None, Some("memory")) => Some(format!(
-                "reached its {} memory cap",
-                hgl_ai_cap::format_size(spec.mem_bytes)
-            )),
-            (None, Some(_)) => Some(format!(
-                "reached its {} time limit",
-                hgl_ai_cap::format_duration(spec.time)
-            )),
-            _ => None,
-        };
-        // Artifacts, then the parse (which may read XML reports among them).
-        let mut reports: Vec<(String, Vec<u8>)> = Vec::new();
-        if !step.artifacts.is_empty() {
-            let dest = log_dir.join("artifacts").join(&step.name);
-            for p in exec.collect(ws, &step.cwd, &step.artifacts, &env, &dest, cancel) {
-                let rel = p
-                    .strip_prefix(log_dir)
-                    .map(|r| r.display().to_string())
-                    .unwrap_or_else(|_| p.display().to_string());
-                if rel.ends_with(".xml") {
-                    reports.push((rel.clone(), read_log(&p)));
-                }
-                st.artifacts.push(rel);
-            }
-        }
-        let bytes = read_log(&log);
-        let parsed = parse::parse(
-            step.parser,
-            &bytes,
-            step.patterns.as_ref(),
-            &Reports {
-                files: reports
-                    .iter()
-                    .map(|(n, b)| (n.clone(), b.as_slice()))
-                    .collect(),
-            },
-        );
-        st.cache = parsed.cache.map(String::from);
-        let (e, w) = collect.add(&step.name, parsed);
-        st.errors = e;
-        st.warnings = w;
-        let failed = st.status != StepStatus::Pass;
-        let name = st.name.clone();
-        s.steps.push(st);
-        collect.fill(&mut s);
-        s.wall_ms = started.elapsed().as_millis() as u64;
-        if failed && !opts.keep_going {
-            stop_rest = Some(format!("{name} did not pass"));
-        }
-        progress(&s);
-    }
-    collect.fill(&mut s);
-    s.status = overall(&s.steps);
-    s.ended_at = Some(utc_now_stamp());
-    s.wall_ms = started.elapsed().as_millis() as u64;
-    Driven {
-        summary: s,
-        unreachable: false,
-    }
+    let context = StepContext {
+        exec,
+        ws,
+        recipe,
+        opts,
+        build_env,
+        mirrors,
+        outputs,
+    };
+    schedule::run(&context, planned, s, started, cancel, progress, WIDTH)
 }
 
 #[cfg(test)]
+mod scripted;
+
+#[cfg(test)]
 mod tests {
-    use super::{repo_from_url, repository_mismatch, step_rejection_reason};
+    use super::{checkout_ids, repo_from_url, repository_mismatch, step_rejection_reason};
     use crate::recipe::Recipe;
     use hgl_ai_proto::build::Platform;
+
+    #[test]
+    fn checkout_ids_parse_recorded_powershell_output() {
+        // Captured from the same recorded PowerShell Git payload on Windows (#1408).
+        let stdout =
+            "78d88433f52868ac9d2a383dee1c3fb673194ddc 4b825dc642cb6eb9a060e54bf8d69288fbee4904\n";
+        let sha = "78d88433f52868ac9d2a383dee1c3fb673194ddc";
+        let tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+        assert_eq!(checkout_ids(stdout), Some((sha, tree)));
+        assert_eq!(
+            checkout_ids(&format!("\u{feff}{sha} {tree}\r\n")),
+            Some((sha, tree))
+        );
+        assert_eq!(checkout_ids(&format!("{sha} {tree} {sha}\n")), None);
+    }
 
     /// hgl-ai#887: the checkout's repository is read from the last segment of its
     /// origin URL, in each form Git accepts.
@@ -743,103 +672,14 @@ platforms = ["linux", "macos"]
 
     #[test]
     fn driver_skips_main_release_only_step_on_pr_and_reports_reason() {
-        use std::collections::BTreeSet;
-        use std::path::{Path, PathBuf};
+        use std::path::Path;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         use hgl_ai_proto::build::{BuildStatus, StepStatus, TriggerSkip, VerdictValue};
 
+        use super::scripted::Script;
         use super::{Meta, Options, Trigger};
-        use crate::exec::{
-            Cancel, CargoPaths, Checkout, Executor, HostError, Out, Prep, Probe, StepRun, StepSpec,
-            Workspace,
-        };
-
-        struct Exec(AtomicUsize);
-        impl Executor for Exec {
-            fn platform(&self) -> Platform {
-                Platform::Linux
-            }
-            fn kind(&self) -> &'static str {
-                "fake"
-            }
-            fn sdk_names(&self) -> Vec<String> {
-                Vec::new()
-            }
-            fn sdk(&self, _: &str) -> Option<String> {
-                None
-            }
-            fn has_tool(&self, _: &str) -> Result<bool, HostError> {
-                Ok(true)
-            }
-            fn prepare(&self, _: &Checkout) -> Result<Workspace, Prep> {
-                unreachable!()
-            }
-            fn fetch_dependencies(
-                &self,
-                _: &Workspace,
-                _: Option<&CargoPaths>,
-                _: &[crate::recipe::Source],
-                _: &Path,
-                _: &Cancel,
-            ) -> Result<Vec<(String, String)>, String> {
-                Ok(Vec::new())
-            }
-            fn run_step(&self, _: &Workspace, _: &StepSpec, log: &Path, _: &Cancel) -> StepRun {
-                self.0.fetch_add(1, Ordering::SeqCst);
-                std::fs::write(log, b"ok\n").unwrap();
-                StepRun {
-                    exit: Some(0),
-                    ..Default::default()
-                }
-            }
-            fn collect(
-                &self,
-                _: &Workspace,
-                _: &str,
-                _: &[String],
-                _: &[(String, String)],
-                _: &Path,
-                _: &Cancel,
-            ) -> Vec<PathBuf> {
-                Vec::new()
-            }
-            fn git(&self, _: &str, args: &[&str]) -> Result<Out, HostError> {
-                if args.first() == Some(&"show") {
-                    return Ok(Out {
-                        ok: true,
-                        code: Some(0),
-                        stdout: format!("{} {}\n", "a".repeat(40), "c".repeat(40)),
-                        stderr: String::new(),
-                    });
-                }
-                Ok(Out::default())
-            }
-            fn cleanup(&self, _: &Workspace) -> Result<(), HostError> {
-                Ok(())
-            }
-            fn clean_all(&self, _: &BTreeSet<String>) -> Result<(), HostError> {
-                Ok(())
-            }
-            fn cargo_cache_slots(&self) -> Result<Vec<String>, HostError> {
-                Ok(Vec::new())
-            }
-            fn cargo_cache_path(&self, slot: &str) -> String {
-                slot.to_string()
-            }
-            fn cargo_cache_size(&self, _: &str) -> Result<u64, HostError> {
-                Ok(0)
-            }
-            fn remove_cargo_cache(&self, _: &str) -> Result<(), HostError> {
-                Ok(())
-            }
-            fn probe(&self, _: &[String]) -> Result<Probe, HostError> {
-                unreachable!()
-            }
-            fn shell(&self, _: &Workspace, _: &[(String, String)]) -> std::io::Result<i32> {
-                unreachable!()
-            }
-        }
+        use crate::exec::{Cancel, StepRun, StepSpec, Workspace};
 
         let tmp = tempfile::tempdir().unwrap();
         let recipe = Recipe::parse(
@@ -873,7 +713,15 @@ needs = ["tool:musl-gcc"]
         };
 
         // PR build skips package-musl and reports "(main/release only)".
-        let exec = Exec(AtomicUsize::new(0));
+        let count = AtomicUsize::new(0);
+        let exec = Script(|_: &StepSpec, log: &Path, _: &Cancel| {
+            count.fetch_add(1, Ordering::SeqCst);
+            std::fs::write(log, b"ok\n").unwrap();
+            StepRun {
+                exit: Some(0),
+                ..StepRun::default()
+            }
+        });
         let pr_opts = Options {
             trigger: Trigger::PullRequest {
                 base: None,
@@ -891,7 +739,7 @@ needs = ["tool:musl-gcc"]
             &Cancel::default(),
             &mut |_| {},
         );
-        assert_eq!(exec.0.load(Ordering::SeqCst), 1);
+        assert_eq!(count.load(Ordering::SeqCst), 1);
         assert_eq!(pr.summary.status, BuildStatus::Pass);
         assert_eq!(pr.summary.steps[0].status, StepStatus::Pass);
         assert_eq!(pr.summary.steps[1].status, StepStatus::Skipped);
@@ -925,7 +773,7 @@ needs = ["tool:musl-gcc"]
             &Cancel::default(),
             &mut |_| {},
         );
-        assert_eq!(exec.0.load(Ordering::SeqCst), 3);
+        assert_eq!(count.load(Ordering::SeqCst), 3);
         assert_eq!(main.summary.status, BuildStatus::Pass);
         assert_eq!(main.summary.steps[1].status, StepStatus::Pass);
 

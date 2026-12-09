@@ -39,19 +39,19 @@ fn unattended_cli_spawn_sites_use_the_launcher() {
             "Cmd::new(",
         ),
         ("install/src/doctor.rs", "Cmd::unattended(gh", "Cmd::new(gh"),
-        ("bridge/src/turn.rs", "proc::run_agent(", "proc::run("),
+        ("seats/src/lib.rs", "proc::run_agent(", "proc::run("),
         (
-            "bridge/src/screen/runtime.rs",
+            "roles/src/screen/runtime.rs",
             "proc::run_agent(",
             "proc::run(",
         ),
         (
-            "bridge/src/precheck/model.rs",
+            "roles/src/precheck/model.rs",
             "proc::run_agent(",
             "proc::run(",
         ),
         (
-            "bridge/src/proc.rs",
+            "seats/src/proc.rs",
             "unattended::auth_probe(",
             "Command::new(&spec.program)",
         ),

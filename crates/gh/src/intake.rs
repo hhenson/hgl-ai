@@ -154,7 +154,10 @@ impl Round {
 }
 
 /// Cover assignments already sent to a seat whose bridge has yet to register its tree.
-async fn assignments(bus: &Bus, since: DateTime<Utc>) -> Result<BTreeMap<TaskKey, DateTime<Utc>>> {
+pub(crate) async fn assignments(
+    bus: &Bus,
+    since: DateTime<Utc>,
+) -> Result<BTreeMap<TaskKey, DateTime<Utc>>> {
     let messages = bus
         .history(STREAM_NOTES, "hgl.notes.>", since, ASSIGNMENT_HISTORY_MAX)
         .await?;

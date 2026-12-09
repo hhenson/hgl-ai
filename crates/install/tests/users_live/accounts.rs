@@ -8,9 +8,10 @@ use super::*;
 async fn accounts_every_role_reads_and_writes_its_rows() {
     let Some(hub) = Hub::accounts() else { return };
     let admin = seeded(&hub).await;
+    let rows = access_table();
     for (role, who) in ROLE_USERS {
         let (conn, js) = hub.js_of(who).await;
-        for row in access_table() {
+        for row in &rows {
             if matches!(&row.target, Target::Keys { bucket, .. } if bucket == hgl_ai_proto::KV_PRECHECK_RUNS || bucket == hgl_ai_proto::KV_PRECHECK_REQUESTS)
             {
                 continue; // The dedicated mailbox test uses immutable, typed records.
@@ -24,6 +25,18 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                     }
                     Target::StreamInfo(stream) => {
                         js.get_stream(stream).await.expect(&what);
+                    }
+                    Target::Keys { bucket, keys }
+                        if matches!(keys.as_str(), "idle-intake.>" | "idle-intake-ack.>") =>
+                    {
+                        let store = js.get_key_value(bucket).await.expect(&what);
+                        for key in [sample(keys, "seed"), "seed.a".into()] {
+                            assert_eq!(
+                                store.get(&key).await.expect(&what).as_deref(),
+                                Some(&b"seed"[..]),
+                                "{what}: {key}"
+                            );
+                        }
                     }
                     Target::Keys { bucket, keys } if keys != ">" => {
                         // Some keys: a direct get by subject, and no more: no other key,
@@ -57,6 +70,7 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                             "forge.findings.>" => ("forge.findings.seed", "seed.a"),
                             "inbox.release.>" => ("inbox.release.seed", "seed.a"),
                             "schedule.>" => ("schedule.seed", "seed.a"),
+                            hgl_ai_proto::SEQUENCE_STATE_KEYS => ("sequence.seed", "seed.a"),
                             "st.>" => ("st.seed", "seed.a"),
                             "hb" => ("hb", "seed.a"),
                             "timer.generator" => ("timer.generator", "seed.a"),
@@ -83,12 +97,12 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                         } else {
                             assert_eq!(got.as_deref(), Some(value), "{what}");
                         }
-                        // Rows that narrow a bucket the role reads whole: no private key.
-                        if keys == "authors.>"
-                            || keys.starts_with("controller.runbook")
-                            || keys == "forge.findings.>"
-                            || keys == "schedule.>"
-                        {
+                        // A narrower row can restrict writes while the broader read grant
+                        // still permits other keys and stream reads.
+                        if rows.iter().any(|r| {
+                            r.of(role).reads()
+                                && matches!(&r.target, Target::Keys { bucket: whole, keys } if whole == bucket && keys == ">")
+                        }) {
                             continue;
                         }
                         if bucket != hgl_ai_proto::KV_PRECHECK || role == Role::PrecheckRules {
@@ -242,16 +256,21 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                             .get_consumer_from_stream(consumer, stream)
                             .await
                             .expect(&what);
-                        let got = pull(&c, 2).await;
-                        assert_eq!(got.len(), 2, "{what}");
                         // The screen's inbox delivers the screen's notes; the event
                         // responders' durables the seeded events.
-                        let want = if stream == hgl_ai_proto::STREAM_EVENTS {
+                        let release_back = hgl_ai_proto::responder_consumer(
+                            hgl_ai_proto::timer::SCHEDULE_RELEASE_BACK,
+                        );
+                        let want = if role == Role::ForgeBackup || *consumer == release_back {
+                            hgl_ai_proto::EventKind::Tick.subject()
+                        } else if stream == hgl_ai_proto::STREAM_EVENTS {
                             "hgl.events.seed".to_string()
                         } else {
                             Seat::screen().subject()
                         };
-                        for m in got {
+                        // Some durables wait for the current ACK before delivering the next item.
+                        for _ in 0..2 {
+                            let m = pull(&c, 1).await.pop().expect(&what);
                             assert_eq!(m.subject.as_str(), want, "{what}");
                             m.double_ack().await.expect(&what);
                         }
@@ -318,6 +337,7 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                 | Role::Precheck
                 | Role::ControllerBridge
                 | Role::Scheduler
+                | Role::ForgeBackup
         ) {
             hgl_ai_install::hub::lasting_consumers(&js)
                 .await
@@ -340,6 +360,7 @@ async fn accounts_refuse_every_write_outside_a_row() {
 async fn check_write_rows(roles: &[(Role, &str)]) {
     let Some(hub) = Hub::accounts() else { return };
     let admin = seeded(&hub).await;
+    let tick_subject = hgl_ai_proto::EventKind::Tick.subject();
     // Every kind's subject is probed, including the forge's own kinds, which have no
     // publisher yet, so a role without the row is refused for each kind.
     let patterns: Vec<String> = access_table()
@@ -352,6 +373,8 @@ async fn check_write_rows(roles: &[(Role, &str)]) {
         ])
         .collect();
     for &(role, who) in roles {
+        // The backup durable needs seeded ticks to exercise the pull reply route.
+        let tick_before = last_stored_sequence(&admin, &tick_subject).await;
         let decisions_before = admin
             .get_key_value(hgl_ai_proto::KV_STATE)
             .await
@@ -404,21 +427,26 @@ async fn check_write_rows(roles: &[(Role, &str)]) {
         assert!(!denied.is_empty(), "{who}");
 
         // Directly, under the prefix and by the hub's own name.
-        let mut tried = std::collections::BTreeSet::new();
-        for s in &denied {
-            for subject in [local_subject(s), s.clone()] {
-                if tried.insert(subject.clone()) {
-                    c.publish(subject, "forged".into()).await.unwrap();
-                }
+        let mut seen = std::collections::BTreeSet::new();
+        let subjects: Vec<_> = denied
+            .iter()
+            .flat_map(|s| [local_subject(s), s.clone()])
+            .filter(|subject| seen.insert(subject.clone()))
+            .collect();
+        // async-nats drops server errors when its 128-event callback queue fills.
+        // Verify every refusal in this batch before sending the next.
+        for batch in subjects.chunks(64) {
+            for subject in batch {
+                c.publish(subject.clone(), "forged".into()).await.unwrap();
             }
-        }
-        c.flush().await.unwrap();
-        let got = refusals(&mut rx, tried.len()).await;
-        for subject in &tried {
-            assert!(
-                got.iter().any(|e| e.contains(&format!("\"{subject}\""))),
-                "{who} published {subject}: {got:?}"
-            );
+            c.flush().await.unwrap();
+            let got = refusals(&mut rx, batch.len()).await;
+            for subject in batch {
+                assert!(
+                    got.iter().any(|e| e.contains(&format!("\"{subject}\""))),
+                    "{who} published {subject}: {got:?}"
+                );
+            }
         }
 
         // By the reply route: requests the role may make, replying onto each subject.
@@ -553,6 +581,9 @@ async fn check_write_rows(roles: &[(Role, &str)]) {
                     .unwrap()
                     .map(|entry| entry.revision);
                 assert_eq!(after, timer_lease_before, "{who} ({role}) wrote {s}");
+            } else if s == &tick_subject {
+                let after = last_stored_sequence(&admin, s).await;
+                assert_eq!(after, tick_before, "{who} ({role}) wrote {s}");
             } else {
                 assert!(!stored(&admin, s).await, "{who} ({role}) wrote {s}");
             }

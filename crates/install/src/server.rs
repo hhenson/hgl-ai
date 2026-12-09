@@ -36,6 +36,8 @@ pub struct ServerOpts {
     /// Write `[console]` with this origin (`https://<stable name>`).
     pub console_url: Option<String>,
     pub console_listen: Option<String>,
+    pub websocket_path: Option<String>,
+    pub websocket_port: Option<u16>,
     /// GitHub logins and Apple emails added to `[console] users`.
     pub console_users: Vec<String>,
     /// Run `loginctl enable-linger` (Linux).
@@ -53,7 +55,7 @@ pub struct ServerOpts {
     /// step uses it (downloading the pinned release when it names `<data_dir>/bin`).
     pub nats_server: Option<PathBuf>,
     /// Where the pinned `nats-server` release is downloaded from.
-    pub release_base: String,
+    pub artifact_lock: Option<String>,
     /// How long to wait for the fresh hub to answer.
     pub wait: Duration,
 }
@@ -72,6 +74,8 @@ impl Default for ServerOpts {
             slack: false,
             console_url: None,
             console_listen: None,
+            websocket_path: None,
+            websocket_port: None,
             console_users: Vec::new(),
             linger: false,
             services: true,
@@ -79,14 +83,18 @@ impl Default for ServerOpts {
             units: hgl_ai_config::Units::User,
             github_token_file: None,
             nats_server: None,
-            release_base: nats::RELEASE_BASE.into(),
+            artifact_lock: None,
             wait: Duration::from_secs(HUB_WAIT_SECS),
         }
     }
 }
 
 fn unspecified(addr: &str) -> bool {
-    matches!(addr, "" | "0.0.0.0" | "::" | "[::]")
+    addr.is_empty()
+        || addr
+            .trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_unspecified())
 }
 
 fn url_host(addr: &str) -> String {
@@ -101,7 +109,11 @@ fn url_host(addr: &str) -> String {
 /// The address a client on this host dials.
 pub fn connect_host(listen: &str) -> String {
     if unspecified(listen) {
-        "127.0.0.1".into()
+        if listen.contains(':') {
+            std::net::Ipv6Addr::LOCALHOST.to_string()
+        } else {
+            std::net::Ipv4Addr::LOCALHOST.to_string()
+        }
     } else {
         listen.trim_start_matches('[').trim_end_matches(']').into()
     }
@@ -212,7 +224,19 @@ pub async fn install(sys: &dyn System, hub: &impl Hub, o: &ServerOpts) -> Result
     if let Some(h) = &o.host {
         cfg.host = h.clone();
     }
+    let fresh_server = cfg.server.is_none();
     let mut srv = cfg.server.clone().unwrap_or_default();
+    if let Some(path) = &o.artifact_lock {
+        srv.artifact_lock = Some(env.contract(&absolute(env.expand(path))));
+    }
+    let path = srv
+        .artifact_lock
+        .as_deref()
+        .map(|p| env.config_dir().join(env.expand(p)));
+    let artifacts = nats::Artifacts::load(sys, path.as_deref())?;
+    if fresh_server || o.artifact_lock.is_some() {
+        srv.nats_version = artifacts.version().to_owned();
+    }
     if let Some(l) = &o.listen {
         srv.listen = l.clone();
     }
@@ -230,10 +254,16 @@ pub async fn install(sys: &dyn System, hub: &impl Hub, o: &ServerOpts) -> Result
         cfg.github.token_file = Some(t.clone());
     }
     cfg.hub.url = local_url(&srv.listen, srv.port);
-    cfg.server = Some(srv.clone());
-    if let Some(url) = &o.console_url {
+    if o.console_url.is_some() || o.console_listen.is_some() || o.websocket_path.is_some() {
         let mut c = cfg.console.clone().unwrap_or_default();
-        c.url = url.clone();
+        if let Some(url) = &o.console_url {
+            c.url = url.clone();
+        } else if cfg.console.is_none() {
+            return Err(other("a new console needs --console-url"));
+        }
+        if let Some(path) = &o.websocket_path {
+            c.websocket_path = path.clone();
+        }
         if let Some(l) = &o.console_listen {
             c.listen = l.clone();
         }
@@ -257,10 +287,14 @@ pub async fn install(sys: &dyn System, hub: &impl Hub, o: &ServerOpts) -> Result
         cfg.console = Some(c);
     }
     // The console's page reads the telemetry through the hub's WebSocket listener.
-    if cfg.console.is_some() && srv.auth == HubAuth::Users && srv.websocket_port.is_none() {
-        srv.websocket_port = Some(hgl_ai_config::DEFAULT_WEBSOCKET_PORT);
-        cfg.server = Some(srv.clone());
+    if let Some(port) = o.websocket_port {
+        srv.websocket_port = Some(port);
     }
+    if cfg.console.is_some() && srv.auth == HubAuth::Users {
+        srv.websocket_port
+            .get_or_insert(hgl_ai_config::network::DEFAULTS.server.websocket_port);
+    }
+    cfg.server = Some(srv.clone());
     if o.slack {
         if srv.units != hgl_ai_config::Units::System || o.services || srv.auth != HubAuth::Users {
             return Err(other(
@@ -280,15 +314,15 @@ pub async fn install(sys: &dyn System, hub: &impl Hub, o: &ServerOpts) -> Result
     let token_path = env.expand(&cfg.hub.token_file);
 
     let (nats_bin, src) = match &o.nats_server {
-        Some(p) => nats::ensure_chosen(sys, &data_dir, &srv.nats_version, &o.release_base, p)?,
-        None => {
-            nats::ensure_server_with(sys, &data_dir, &srv.nats_version, &o.release_base, o.brew)?
-        }
+        Some(p) => nats::ensure_chosen(sys, &data_dir, &srv.nats_version, &artifacts, p)?,
+        None => nats::ensure_server_with(sys, &data_dir, &srv.nats_version, &artifacts, o.brew)?,
     };
     let how = match src {
         NatsSource::Path => "on PATH".to_string(),
         NatsSource::Brew => "Homebrew".to_string(),
-        NatsSource::Release => format!("release {}, checksum verified", srv.nats_version),
+        NatsSource::Release(url, sha256) => {
+            format!("release {} from {url}, SHA-256 {sha256}", srv.nats_version)
+        }
     };
     sys.say(&format!("nats-server: {} ({how})", nats_bin.display()));
 
@@ -399,6 +433,12 @@ pub async fn install(sys: &dyn System, hub: &impl Hub, o: &ServerOpts) -> Result
     save_config(sys, env, &cfg)?;
     let verb = if created { "created" } else { "updated" };
     sys.say(&format!("config: {} ({verb})", env.config_path.display()));
+    if o.console
+        && let Some(console) = &cfg.console
+        && let Some(ws) = nats::websocket_of(&cfg)
+    {
+        sys.say(&proxy_steps(console, ws.port)?);
+    }
     if !o.services {
         // The server user's step of a system install: its services are system units,
         // logging to the journal or a directory root owns (hgl-ai#63), never here.
@@ -472,9 +512,6 @@ pub async fn install(sys: &dyn System, hub: &impl Hub, o: &ServerOpts) -> Result
                 sys,
                 &format!("service: {} started", service_name(sys, Service::Console)),
             );
-            if let Some(ws) = nats::websocket_of(&cfg) {
-                sys.say(&crate::system::console_page_step(ws.port));
-            }
         } else {
             sys.say(
                 "console: not installed: no [console] in the configuration; rerun with \
@@ -482,7 +519,7 @@ pub async fn install(sys: &dyn System, hub: &impl Hub, o: &ServerOpts) -> Result
             );
         }
     }
-    if creds.client_changed && sys.exists(&service::unit_path(env, Service::Bridge)) {
+    if creds.client_changed && sys.exists(&service::unit_path(sys, Service::Bridge)) {
         service::restart(sys, Service::Bridge)?;
         done(sys, "service: bridge restarted with the new credential");
     }
@@ -494,7 +531,7 @@ pub async fn install(sys: &dyn System, hub: &impl Hub, o: &ServerOpts) -> Result
     sys.say("Next, on this host:");
     sys.say(&format!(
         "  hgl-ai client install --hub {} --token-file {shown} --host {}{}",
-        cfg.hub.url,
+        crate::sys::shell_quote(&cfg.hub.url),
         cfg.host,
         if env.os == crate::Os::MacOs {
             " --no-builder --print-root-steps"
@@ -507,14 +544,14 @@ pub async fn install(sys: &dyn System, hub: &impl Hub, o: &ServerOpts) -> Result
     } else {
         url_host(&srv.listen)
     };
+    let remote_url = crate::sys::shell_quote(&format!("nats://{remote}:{}", srv.port));
     match srv.auth {
         HubAuth::Token => {
             sys.say(&format!(
                 "On each other host, after copying {shown} there (same path, mode 600) by hand or a secret manager:"
             ));
             sys.say(&format!(
-                "  hgl-ai client install --hub nats://{remote}:{} --token-file {shown} --host <label>",
-                srv.port
+                "  hgl-ai client install --hub {remote_url} --token-file {shown} --host <label>"
             ));
         }
         HubAuth::Users => {
@@ -523,17 +560,44 @@ pub async fn install(sys: &dyn System, hub: &impl Hub, o: &ServerOpts) -> Result
             );
             sys.say("credential it names to that host (mode 600) by hand or a secret manager, then there:");
             sys.say(&format!(
-                "  hgl-ai client install --hub nats://{remote}:{} --token-file <credential> --host <label>",
-                srv.port
+                "  hgl-ai client install --hub {remote_url} --token-file <credential> --host <label>"
             ));
         }
     }
     if unspecified(&srv.listen) {
         sys.say("  (the hub listens on every address; use the one other hosts reach, such as a tailnet address)");
-    } else if host == "127.0.0.1" || host == "::1" || host == "localhost" {
+    } else if host
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+        || host.eq_ignore_ascii_case("localhost")
+    {
         sys.say("  (the hub listens on loopback only: other hosts need an SSH forward, or reinstall with --listen <tailnet address>)");
     }
     Ok(cfg)
+}
+
+/// Print the routes after resolving the server account's actual configuration.
+pub(crate) fn proxy_steps(console: &hgl_ai_config::Console, websocket_port: u16) -> Result<String> {
+    let origin = console.public_origin().map_err(other)?;
+    let https = origin
+        .port_or_known_default()
+        .expect("validated HTTPS origin");
+    let route = &console.websocket_path;
+    let mut steps = format!(
+        "console: its page reads the hub at {}{route}; run once (not run here):",
+        origin.origin().ascii_serialization()
+    );
+    if console.tls_cert.is_none() {
+        steps.push_str(&format!(
+            "\n  tailscale serve --bg --https={https} {}",
+            crate::sys::shell_quote(&format!("http://{}", console.listen_addr().map_err(other)?))
+        ));
+    }
+    steps.push_str(&format!(
+        "\n  tailscale serve --bg --https={https} --set-path {route} http://{}",
+        nats::websocket_listen(websocket_port)
+    ));
+    Ok(steps)
 }
 
 /// The hub user name of the console.
@@ -829,7 +893,7 @@ pub fn user_list(sys: &dyn System) -> Result<Vec<users::User>> {
 fn service_name(sys: &dyn System, s: Service) -> String {
     match sys.env().os {
         crate::Os::Linux => s.unit(),
-        crate::Os::MacOs => s.label(),
+        crate::Os::MacOs => service::launchd_label(sys, s, false),
     }
 }
 
@@ -842,7 +906,7 @@ fn installed(sys: &dyn System) -> Vec<Service> {
         Service::Console,
     ]
     .into_iter()
-    .filter(|&s| sys.exists(&service::unit_path(sys.env(), s)))
+    .filter(|&s| sys.exists(&service::unit_path(sys, s)))
     .collect()
 }
 
@@ -918,7 +982,7 @@ pub fn uninstall(sys: &dyn System, purge: bool) -> Result<()> {
         Service::Scheduler,
         Service::Hub,
     ] {
-        if sys.exists(&service::unit_path(env, s)) {
+        if sys.exists(&service::unit_path(sys, s)) {
             service::uninstall(sys, s)?;
             sys.say(&format!("{}: removed", s.short()));
         }
@@ -942,6 +1006,8 @@ pub fn uninstall(sys: &dyn System, purge: bool) -> Result<()> {
         remove_tree(sys, &store)?;
         let ours = data_dir.join("bin/nats-server");
         sys.remove_file(&ours).map_err(io_at(&ours))?;
+        let receipt = ours.with_extension("sha256");
+        sys.remove_file(&receipt).map_err(io_at(&receipt))?;
         let reg = users::registry_path(&data_dir);
         sys.remove_file(&reg).map_err(io_at(&reg))?;
         let creds = env.config_dir().join("hub-users");
@@ -975,7 +1041,7 @@ mod tests {
         assert_eq!(local_url("192.0.2.10", 4222), "nats://192.0.2.10:4222");
         assert_eq!(local_url("0.0.0.0", 4222), "nats://127.0.0.1:4222");
         assert_eq!(local_url("2001:db8::1", 4222), "nats://[2001:db8::1]:4222");
-        assert_eq!(connect_host("::"), "127.0.0.1");
+        assert_eq!(connect_host("::"), "::1");
     }
 
     fn fake(d: &Path, os: Os) -> Fake {
@@ -1333,7 +1399,7 @@ mod tests {
 
             // The root step of the install wrote the system unit; the hub runs.
             f.system_files.borrow_mut().insert(
-                service::system_unit_path(os, Service::Hub),
+                service::system_unit_path(&f, Service::Hub),
                 "written by the root step".into(),
             );
             std::fs::write(crate::nats::pid_path(&store), "4242\n").unwrap();
@@ -1444,7 +1510,7 @@ mod tests {
         let data = f.env.home.join(".local/share/hgl-ai");
         let conf = data.join("nats.conf");
         f.system_files.borrow_mut().insert(
-            service::system_unit_path(Os::Linux, Service::Hub),
+            service::system_unit_path(&f, Service::Hub),
             "written by the root step".into(),
         );
         // A directory where the pid file should be: it exists and cannot be read.
@@ -1656,6 +1722,47 @@ mod tests {
                 .is_err(),
             "not a hub host"
         );
+    }
+
+    #[tokio::test]
+    async fn server_account_renders_its_effective_network_on_reinstall() {
+        let d = tempfile::tempdir().unwrap();
+        let f = fake(d.path(), Os::Linux);
+        let initial = ServerOpts {
+            listen: Some("::1".into()),
+            port: Some(5129),
+            websocket_port: Some(5130),
+            console_url: Some("https://console.example.test:9143/".into()),
+            console_listen: Some("[::1]:9100".into()),
+            websocket_path: Some("/telemetry/view".into()),
+            ..Default::default()
+        };
+        install(&f, &FakeHub::up(), &initial).await.unwrap();
+        assert!(f.output().contains("hub: answering on ::1:5129"));
+        assert!(
+            f.output()
+                .contains("client install --hub 'nats://[::1]:5129'")
+        );
+        // The system installer invokes the server account with --no-services.
+        let inner = ServerOpts {
+            services: false,
+            ..Default::default()
+        };
+        let cfg = install(&f, &FakeHub::up(), &inner).await.unwrap();
+        assert_eq!(cfg.hub.url, "nats://[::1]:5129");
+        assert_eq!(cfg.console.unwrap().websocket_path, "/telemetry/view");
+        let conf =
+            std::fs::read_to_string(f.env.home.join(".local/share/hgl-ai/nats.conf")).unwrap();
+        assert!(conf.contains("host: \"::1\"\nport: 5129"));
+        assert!(conf.contains("websocket {\n  host: \"127.0.0.1\"\n  port: 5130\n  no_tls: true"));
+        assert!(conf.contains("allowed_origins: [\"https://console.example.test:9143\"]"));
+        for step in [
+            "https://console.example.test:9143/telemetry/view",
+            "tailscale serve --bg --https=9143 'http://[::1]:9100'",
+            "tailscale serve --bg --https=9143 --set-path /telemetry/view http://127.0.0.1:5130",
+        ] {
+            assert_eq!(f.output().matches(step).count(), 2, "{step}");
+        }
     }
 
     #[tokio::test]

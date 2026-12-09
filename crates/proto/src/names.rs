@@ -16,6 +16,10 @@ pub const SCHEDULE_STATE_KEYS: &str = "schedule.>";
 pub const SCHEDULE_DEF_PREFIX: &str = "schedule.def.";
 pub const SCHEDULE_TRIGGER_PREFIX: &str = "schedule.trigger.";
 
+/// Ordered plans attached to parent tasks. The controller and owner write them.
+pub const SEQUENCE_PREFIX: &str = "sequence.";
+pub const SEQUENCE_STATE_KEYS: &str = "sequence.>";
+
 pub const KV_STATE: &str = "HGL_STATE";
 
 /// The controller's decision log in `HGL_STATE` (OWN-8).

@@ -16,6 +16,8 @@ use crate::hub::{ActiveRecipe, Hub};
 pub struct MainBlob {
     pub head: String,
     pub content: Option<Vec<u8>>,
+    /// Display label of the profile that served this file.
+    pub forge: Option<String>,
 }
 
 /// A file's content on `main` at its resolved commit head: `content: None` when absent there.
@@ -56,7 +58,22 @@ pub struct RecipeSourceCheck {
     pub source: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub forge: Option<String>,
     pub outcome: RecipeSourceOutcome,
+}
+
+impl RecipeSourceCheck {
+    fn main_label(&self) -> String {
+        let mut label = format!("{} main", self.source);
+        if let Some(head) = self.head.as_deref().filter(|h| !h.is_empty()) {
+            label.push_str(&format!(" ({})", short_sha(head)));
+        }
+        if let Some(forge) = &self.forge {
+            label.push_str(&format!(" via {forge}"));
+        }
+        label
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -100,10 +117,7 @@ fn short_sha(sha: &str) -> &str {
 
 fn format_source_heads<'a>(sources: impl Iterator<Item = &'a RecipeSourceCheck>) -> String {
     sources
-        .map(|s| match s.head.as_deref().filter(|h| !h.is_empty()) {
-            Some(h) => format!("{} main ({})", s.source, short_sha(h)),
-            None => format!("{} main", s.source),
-        })
+        .map(RecipeSourceCheck::main_label)
         .collect::<Vec<_>>()
         .join(" or ")
 }
@@ -127,12 +141,14 @@ async fn read_source(
             RecipeSourceCheck {
                 source: source.into(),
                 head: Some(blob.head),
+                forge: blob.forge,
                 outcome,
             }
         }
         Err(_) => RecipeSourceCheck {
             source: source.into(),
             head: None,
+            forge: None,
             outcome: RecipeSourceOutcome::Unreadable,
         },
     }
@@ -172,18 +188,14 @@ pub async fn check_active_recipe(
             checked.push(RecipeSourceCheck {
                 source: source.into(),
                 head: None,
+                forge: None,
                 outcome: RecipeSourceOutcome::Unconfigured,
             });
             continue;
         }
         let read = read_source(files, cfg, source, &path, &recipe.content).await;
         if read.outcome == RecipeSourceOutcome::Match {
-            let head_label = read
-                .head
-                .as_deref()
-                .filter(|h| !h.is_empty())
-                .map(|h| format!(" ({})", short_sha(h)))
-                .unwrap_or_default();
+            let main = read.main_label();
             checked.push(read);
             return RecipeCheck {
                 repo: recipe.repo.clone(),
@@ -191,7 +203,7 @@ pub async fn check_active_recipe(
                 path,
                 status: RecipeStatus::Match,
                 detail: format!(
-                    "recipe.{} revision {} matches {source} main{head_label}",
+                    "recipe.{} revision {} matches {main}",
                     recipe.repo, recipe.revision
                 ),
                 fix: None,
@@ -358,6 +370,7 @@ mod tests {
         Ok(MainBlob {
             head: head_for(repo).into(),
             content: Some(text.as_bytes().to_vec()),
+            forge: None,
         })
     }
 
@@ -365,6 +378,7 @@ mod tests {
         Ok(MainBlob {
             head: head_for(repo).into(),
             content: None,
+            forge: None,
         })
     }
 
@@ -521,6 +535,7 @@ clone_url = "https://forge.example.test/forge/{owner}/{repo}.git"
             Ok(MainBlob {
                 head: head_for(repo).into(),
                 content: Some(vec![b'x'; MAX_VALUE_BYTES + 1]),
+                forge: None,
             })
         });
         let checks = checks(&hub, &config(FLEET), &files).await;

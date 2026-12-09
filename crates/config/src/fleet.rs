@@ -2,7 +2,7 @@
 //! Reviewer pools, family rules and the worker pool stay under `[github]`; the tick cadence
 //! is `[console] status_every`. This section holds only what has no other home.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use std::fmt::Write as _;
 
@@ -23,6 +23,11 @@ pub struct Fleet {
     /// Most open pull requests per repository; a repository not listed has no cap.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub open_prs: BTreeMap<String, u32>,
+    /// Minutes of continuous spare intake capacity before each alert.
+    pub idle_intake_minutes: std::num::NonZeroU32,
+    /// Optional repository-specific subset of the implementor pool for intake alerts.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub intake_seats: BTreeMap<String, BTreeSet<Seat>>,
     /// Seat and model preferences per work class, in order; the first matching row wins.
     #[serde(rename = "prefer", skip_serializing_if = "Vec::is_empty")]
     pub prefer: Vec<Preference>,
@@ -35,16 +40,26 @@ pub struct Fleet {
     /// How often a tick turn posts a status report; absent: every tick.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status_post_every: Option<String>,
+    /// Expected bridge hosts and their seats for the fleet health check.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub bridge_hosts: BTreeMap<String, BTreeSet<Seat>>,
+    /// Documented operational reasons for currently planned builder drains.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub builder_drains: BTreeMap<String, String>,
 }
 
 impl Default for Fleet {
     fn default() -> Self {
         Self {
             open_prs: BTreeMap::new(),
+            idle_intake_minutes: std::num::NonZeroU32::new(30).unwrap(),
+            intake_seats: BTreeMap::new(),
             prefer: Vec::new(),
             track: Vec::new(),
             owner_only: default_owner_only(),
             status_post_every: None,
+            bridge_hosts: BTreeMap::new(),
+            builder_drains: BTreeMap::new(),
         }
     }
 }
@@ -143,12 +158,39 @@ impl Fleet {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        for (host, seats) in &self.bridge_hosts {
+            hgl_ai_proto::dispatch_hold::check_host(host)
+                .map_err(|e| format!("fleet.bridge_hosts: {e}"))?;
+            if seats.is_empty() {
+                return Err(format!(
+                    "fleet.bridge_hosts: {host} needs at least one seat"
+                ));
+            }
+        }
+        for (builder, reason) in &self.builder_drains {
+            hgl_ai_proto::build::builder_inbox(builder)
+                .map_err(|e| format!("fleet.builder_drains: {e}"))?;
+            if !text_ok(reason) {
+                return Err(format!(
+                    "fleet.builder_drains: {builder} needs a one-line reason of at most {MAX_TEXT} bytes"
+                ));
+            }
+        }
         for repo in self.open_prs.keys() {
             if repo.is_empty() || repo.chars().any(|c| c.is_uppercase() || c == '/') {
                 return Err(format!(
                     "fleet.open_prs: {repo:?}: use the bare, lower-case repository name"
                 ));
             }
+        }
+        if let Some(repo) = self
+            .intake_seats
+            .keys()
+            .find(|repo| !self.open_prs.contains_key(*repo))
+        {
+            return Err(format!(
+                "fleet.intake_seats.{repo}: configure an open_prs cap for this repository"
+            ));
         }
         if self.open_prs.len() > MAX_CAPS || self.track.len() > MAX_TRACK {
             return Err(format!(

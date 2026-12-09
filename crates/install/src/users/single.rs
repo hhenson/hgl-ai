@@ -76,7 +76,8 @@ pub fn permissions(role: Role) -> Option<Permissions> {
         | Role::PrecheckRules
         | Role::Precheck
         | Role::ControllerBridge
-        | Role::Scheduler => {
+        | Role::Scheduler
+        | Role::ForgeBackup => {
             return Some(Permissions {
                 publish_allow: role_services(role).into_iter().map(|s| s.subject).collect(),
                 publish_deny: Vec::new(),
@@ -195,6 +196,8 @@ pub fn permissions(role: Role) -> Option<Permissions> {
                     format!("$KV.{KV_BUILD}.recipe.>"),
                     format!("$KV.{KV_BUILD}.review-recipe.>"),
                     format!("$KV.{KV_BUILD}.release.>"),
+                    format!("$KV.{KV_BUILD}.release-back.>"),
+                    format!("$KV.{KV_BUILD}.release-back-epoch.>"),
                 ]);
             }
             if role == Role::Controller {
@@ -225,6 +228,7 @@ pub fn permissions(role: Role) -> Option<Permissions> {
             }
             if role != Role::Coord {
                 deny.push(format!("$KV.{KV_STATE}.authors.>"));
+                deny.push(format!("$KV.{KV_STATE}.idle-intake.>"));
             }
             // FORGE-5's finding records: only the controller, the lander and the coordinator
             // write them; a seat or a builder reads them (hgl-ai#833).
@@ -247,13 +251,16 @@ pub fn permissions(role: Role) -> Option<Permissions> {
                 "$KV.{KV_STATE}.{}",
                 hgl_ai_proto::INBOX_RELEASE_KEYS
             ));
-            // Only the controller and console (owner) write dynamic schedules and manual
-            // trigger requests (hgl-ai#1018).
+            // The controller and console write dynamic schedules, triggers and task sequences.
             if role != Role::Controller {
-                deny.push(format!(
-                    "$KV.{KV_STATE}.{}",
-                    hgl_ai_proto::SCHEDULE_STATE_KEYS
-                ));
+                deny.extend(
+                    [
+                        "idle-intake-ack.>",
+                        hgl_ai_proto::SCHEDULE_STATE_KEYS,
+                        hgl_ai_proto::SEQUENCE_STATE_KEYS,
+                    ]
+                    .map(|keys| format!("$KV.{KV_STATE}.{keys}")),
+                );
             }
             deny.extend(
                 [
@@ -302,11 +309,14 @@ pub fn permissions(role: Role) -> Option<Permissions> {
             // The capability table the owner (the console) writes with the controller
             // (hgl-ai#1069).
             allow.push(format!("$KV.{KV_CAPS}.>"));
-            // Dynamic schedules and manual trigger requests (hgl-ai#1018).
-            allow.push(format!(
-                "$KV.{KV_STATE}.{}",
-                hgl_ai_proto::SCHEDULE_STATE_KEYS
-            ));
+            // Dynamic schedules, manual trigger requests and ordered task plans.
+            allow.extend(
+                [
+                    hgl_ai_proto::SCHEDULE_STATE_KEYS,
+                    hgl_ai_proto::SEQUENCE_STATE_KEYS,
+                ]
+                .map(|keys| format!("$KV.{KV_STATE}.{keys}")),
+            );
         }
         Role::Viewer
         | Role::Slack
@@ -316,6 +326,7 @@ pub fn permissions(role: Role) -> Option<Permissions> {
         | Role::Precheck
         | Role::ControllerBridge
         | Role::Scheduler
+        | Role::ForgeBackup
         | Role::Admin => {
             unreachable!()
         }
@@ -349,7 +360,11 @@ pub fn permissions(role: Role) -> Option<Permissions> {
     };
     match role {
         Role::Coord => allow.extend(events_feeds(&["coordinator", "watcher"])),
-        Role::Lander => allow.extend(events_feeds(&["pin-updater", "recipe-refresher"])),
+        Role::Lander => allow.extend(events_feeds(&[
+            "pin-updater",
+            "recipe-refresher",
+            hgl_ai_proto::timer::SCHEDULE_RELEASE_BACK,
+        ])),
         Role::Controller => allow.extend(events_feeds(&["controller"])),
         Role::Console => allow.extend(events_feeds(&["console"])),
         _ => {}

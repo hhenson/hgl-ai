@@ -1,19 +1,47 @@
 #!/bin/sh
 # Try each Ubuntu source with the exact package versions from the image lock.
 set -eu
+sources=${APT_SOURCES:-/etc/apt/sources.list.d/ubuntu.sources}
+
+# Every URI in the base image must belong to the same configured family.
+# A deb822 field may contain several entries or continue on the next line.
+classify_sources() {
+    awk -v archive="$APT_ARCHIVE_ORIGINS" -v ports="$APT_PORTS_ORIGINS" '
+        BEGIN {
+            archive = " " archive " "; gsub(/\/ /, " ", archive)
+            ports = " " ports " "; gsub(/\/ /, " ", ports)
+        }
+        function reject() { invalid = 1; exit 1 }
+        function classify(uri,    f) {
+            if (!sub(/^https?:\/\//, "", uri)) reject()
+            sub(/\/$/, "", uri)
+            if (index(archive, " " uri " ")) f = "archive"
+            else if (index(ports, " " uri " ")) f = "ports"
+            else reject()
+            if (family && family != f) reject()
+            family = f
+        }
+        /^#/ {next}
+        tolower($0) ~ /^uris:/ {uris=1; sub(/^[^:]+:[[:space:]]*/, ""); for (i=1;i<=NF;i++) classify($i); next}
+        /^[[:space:]]/ && uris {for (i=1;i<=NF;i++) classify($i); next}
+        {uris=0}
+        END {if (invalid || !family) exit 1; print family}
+    ' "$sources" || { echo 'Could not configure Ubuntu package sources.' >&2; return 1; }
+}
+
+if [ "${1:-}" = --classify-sources ]; then
+    classify_sources
+    exit
+fi
 snapshot=${1:-}
 shift
 case "$snapshot" in
     [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]Z) ;;
     *) echo 'Invalid Ubuntu snapshot timestamp.' >&2; exit 1 ;;
 esac
-sources=${APT_SOURCES:-/etc/apt/sources.list.d/ubuntu.sources}
+family=$(classify_sources)
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
-# Refuse unknown sources rather than accidentally mixing repositories.
-if ! grep -Eq 'https?://(archive|security)\.ubuntu\.com/ubuntu|https?://ports\.ubuntu\.com/ubuntu-ports' "$sources"; then
-    echo 'Could not configure Ubuntu package sources.' >&2; exit 1
-fi
 suite=$(sed -n 's/^Suites: *\([^ ]*\).*/\1/p' "$sources" | head -n 1)
 log="$dir/apt.log"
 pin_failure=no
@@ -22,45 +50,37 @@ if [ -z "${APT_PLAN:-}" ]; then
 fi
 printf '%s\n' $APT_PLAN | LC_ALL=C sort > "$dir/expected.plan"
 
-# Stay in the mirror family the image's own URIs name. ports has no amd64, so
-# an archive image must never fall back to it.
-if grep -Eq '^URIs:.*ports\.ubuntu\.com/ubuntu-ports' "$sources"; then
-    order='snapshot ports'
-else
-    order='snapshot azure archive'
-fi
-
-for source in $order; do
-    # Only the snapshot keeps superseded pins and it can be slow, so it gets
-    # longer. The Acquire timeouts below still bound a stalled connection.
+case "$family" in
+    archive) mirrors=$APT_ARCHIVE_MIRRORS ;;
+    ports) mirrors=$APT_PORTS_MIRRORS ;;
+esac
+set -f
+for source in snapshot $mirrors; do
     update_limit=45
     install_limit=600
-    case "$source" in
-        snapshot)
-            uri="https://snapshot.ubuntu.com/ubuntu/$snapshot"
-            update_limit=180
-            install_limit=1800
-            ;;
-        azure) uri='http://azure.archive.ubuntu.com/ubuntu' ;;
-        archive) uri='http://archive.ubuntu.com/ubuntu' ;;
-        ports) uri='http://ports.ubuntu.com/ubuntu-ports' ;;
-    esac
-    # Keep suites, components, architectures and Signed-By without modifying the image.
-    sed -E -e "s|https?://archive.ubuntu.com/ubuntu|$uri|g" \
-        -e "s|https?://security.ubuntu.com/ubuntu|$uri|g" \
-        -e "s|https?://ports.ubuntu.com/ubuntu-ports|$uri|g" \
-        "$sources" > "$dir/current.sources"
-    if grep -E '^URIs:' "$dir/current.sources" | grep -Eo 'https?://[^[:space:]]+' | grep -vF "$uri" >/dev/null; then
-        echo 'Could not configure Ubuntu package sources.' >&2; exit 1
+    uri=$source
+    if [ "$source" = snapshot ]; then
+        uri="${APT_SNAPSHOT_BASE%/}/$snapshot"
+        update_limit=180
+        install_limit=1800
     fi
+    # Replace only the checked URIs. Keep suites, components and Signed-By.
+    awk -v uri="$uri" '
+        /^#/ {print; next}
+        tolower($0) ~ /^uris:/ {print "URIs: " uri; uris=1; next}
+        /^[[:space:]]/ && uris {next}
+        {uris=0; print}
+    ' "$sources" > "$dir/current.sources"
     echo "Ubuntu package source: $source ($uri)"
     # The minimal image may not have a CA bundle. APT still verifies the signed
     # Release files and package hashes using the Ubuntu archive keyring.
-    tls_option='Acquire::https::snapshot.ubuntu.com::Verify-Peer=true'
-    if [ ! -s /etc/ssl/certs/ca-certificates.crt ]; then
-        tls_option='Acquire::https::snapshot.ubuntu.com::Verify-Peer=false'
-    fi
+    tls_option='Acquire::https::Verify-Peer=true'
     if [ "$source" = snapshot ]; then
+        if [ ! -s /etc/ssl/certs/ca-certificates.crt ]; then
+            host=${uri#https://}
+            host=${host%%/*}
+            tls_option="Acquire::https::${host%%:*}::Verify-Peer=false"
+        fi
         probe=failed
         if [ -n "$suite" ]; then
             # Do not let one transient failure discard the only source of superseded pins.

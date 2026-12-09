@@ -13,6 +13,24 @@ command:
 cargo install --locked --git https://github.com/hhenson/hgl-ai hgl-ai
 ```
 
+## Service identities
+
+Copy [the install profile](../crates/config/examples/install.toml) to
+`/etc/hgl-ai/install.toml` to set this host's launchd namespace, service
+accounts, and local Git authors. Keep it root-owned and readable by the
+service accounts, with the file and its parent directories writable only
+by root. Without the file, the example's values preserve existing installs.
+
+Fresh launchd jobs use `service_namespace`. The installer keeps a label
+already registered or present on disk. When changing a custom namespace,
+list the old one in `previous_service_namespaces`. The original bundled
+namespace is always checked. If two candidate namespaces already have the
+same job, stop and remove the redundant registration before reinstalling.
+
+`bridge_git` and `builder_git` name the authors of local review and build
+merges. Public release commits use `release.identity` in the fleet
+configuration. Forge-generated users have their own install settings.
+
 ## Guarded server (one host)
 
 ```sh
@@ -20,10 +38,10 @@ brew install hhenson/hgraph/hgl-ai
 hgl-ai server install --listen <tailnet-address>     # as yourself; root steps via sudo
 ```
 
-The server side (hub, coordinator, console) runs as its own OS user, `hgl-ai`
-(`_hgl-ai` on macOS; `--server-user`), from system units (`User=`) or launch daemons
-(`UserName`), with its configuration, credentials and data in that user's home,
-`/var/lib/hgl-ai` (`/Library/hgl-ai`; `--server-home`), mode 0700. The client side
+The server side (hub, coordinator, console) runs as the profile's
+`linux_server` or `macos_server` account. Its configuration, credentials
+and data go in the registered mode-0700 home. You can override the account
+or home with `--server-user` and `--server-home`. The client side
 (bridge, agent CLIs, their sign-ins) stays yours, or another OS user's
 (`--client-user NAME`, kept for a reinstall). Each step that needs root is shown and
 runs through `sudo` only when you confirm it, on your terminal (`sudo` may ask for
@@ -32,12 +50,12 @@ The script is quoted for `sh` and names absolute paths (no `~`):
 
 | Step (root) | Linux | macOS |
 | --- | --- | --- |
-| the server user | `useradd --system --user-group --home-dir /var/lib/hgl-ai --shell /usr/sbin/nologin hgl-ai` | `sysadminctl -addUser _hgl-ai -roleAccount -home /Library/hgl-ai -shell /usr/bin/false` |
-| its home | `install -d -o hgl-ai -m 0700 /var/lib/hgl-ai`, `chown hgl-ai:hgl-ai` | `install -d -o _hgl-ai -m 0700 /Library/hgl-ai` |
+| the server user | `useradd --system --user-group --home-dir /var/lib/hgl-ai --shell /usr/sbin/nologin hgl-ai` | Create a hidden role account and register its home with `dscl` |
+| its home | `install -d -o hgl-ai -m 0700 /var/lib/hgl-ai`, `chown hgl-ai:hgl-ai` | `install -d -o SERVER_USER -m 0700 SERVER_HOME` |
 | `hgl-ai` it can run, when yours is under your home | `install -m 0755 <yours> /usr/local/bin/hgl-ai` | same |
 | its files, as the server user | `sudo -u hgl-ai env HOME=... hgl-ai server install --same-user --no-services --github-token-file /var/lib/hgl-ai/.config/hgl-ai/github.token --nats-server <chosen> ...` | same |
 | their logs | none: the journal | `install -d -o root -g wheel -m 0755 /Library/Logs/hgl-ai` |
-| units | `install -m 0644 ... /etc/systemd/system/hgl-ai-{hub,coord,console}.service`, `systemctl daemon-reload`, `enable`, `restart` | `/Library/LaunchDaemons/io.github.hhenson.hgl-ai.*.plist`, `launchctl bootout system/...` when loaded, `bootstrap system`, `kickstart` |
+| units | `install -m 0644 ... /etc/systemd/system/hgl-ai-{hub,coord,console}.service`, `systemctl daemon-reload`, `enable`, `restart` | `<namespace>.*.plist`, `launchctl bootout system/...` when loaded, `bootstrap system`, `kickstart` |
 | provisioning, as the server user's admin hub user | `sudo -u hgl-ai env ... HGL_AI_HUB_CREDENTIAL=.../<hub>-admin.cred hgl-ai init` | same |
 | the coordinator's GitHub token (not `--no-coord`), before it starts | `hgl-ai` (the script: its shell) reads it from your terminal without echo and pipes it to `sudo -u hgl-ai sh -c '...' sh <its home>/.config/hgl-ai/github.token`, which writes it mode 0600; nothing under `sudo` reads the terminal. Enter keeps the current one and runs nothing; `--keep-token` does not ask | same |
 | this host's client credential, for you (no root) | `sudo -u hgl-ai cat /var/lib/hgl-ai/.config/hgl-ai/hub.token \| sh -c '...' sh <your config dir>`: written by you, mode 0600 | same |
@@ -67,6 +85,9 @@ The server user's step of `server install`:
    nats-server` where Homebrew exists and the install is `--same-user`, else the
    pinned release, checksum verified, into `<data_dir>/bin`). In a system install it
    uses the one chosen for the unit, downloading only the pinned release.
+   `--artifact-lock FILE` selects the NATS version, platform SHA-256 and source
+   profile for a download. Both files must be readable by the server user.
+   Reinstalls reuse `server.artifact_lock`. The default is bundled with the binary.
 2. Makes the hub users (below): `<host>-admin`, `<host>` (this host's client,
    in `hub.token_file`), `<host>-coord`, `console` and `viewer`, keeping existing
    keys, and writes `<data_dir>/nats.conf` (mode 0600: listen address, JetStream
@@ -99,9 +120,9 @@ the Ready head, timestamp and failure reason. The coordinator retries on later r
 
 ### Auto-land: owner setup
 
-1. Create a dedicated service account `hgl-lander` with a private mode-0700
-   home (`/var/lib/hgl-lander` on Linux). Run agent seats and builders under
-   other accounts. Install the reviewed `hgl-ai` binary at
+1. Create the dedicated service account named by `lander_user` in the install
+   profile. Register its private mode-0700 home in the OS account database.
+   Run agent seats and builders under other accounts. Install the reviewed `hgl-ai` binary at
    `/usr/local/bin/hgl-ai` and `packaging/hgl-approve-and-merge` at
    `/usr/local/libexec/hgl-approve-and-merge`, root-owned, mode 0755.
    Keep both installation paths and the helper's PATH writable only by root.
@@ -130,18 +151,18 @@ the Ready head, timestamp and failure reason. The coordinator retries on later r
    each component without following symlinks.
 4. In the controller agent's configuration, set `[github] landing_via_sudo = true`
    and keep its ordinary bot credential. Use `visudo` to grant its OS login
-   only the installed helper, running as the lander. Replace `controller-login`
-   with that login.
+   only the installed helper, running as the lander. Substitute the controller
+   login and the profile's `lander_user` for the placeholders.
 
 ```sudoers
 Cmnd_Alias HGL_LAND = /usr/local/libexec/hgl-approve-and-merge
 Defaults!HGL_LAND env_reset, !setenv
-controller-login ALL=(hgl-lander) NOPASSWD: NOSETENV: HGL_LAND
+controller-login ALL=(LANDER_USER) NOPASSWD: NOSETENV: HGL_LAND
 ```
 
 `gh land` and `gh merge-if-clean` invoke the helper with the repository, PR
-number, head and current main SHA. The helper resets the environment and working
-directory and authorizes the target against `[github] repos` in the root-owned
+number, head and current main SHA. The helper takes its home from the OS account database and resets the
+environment and working directory and authorizes the target against `[github] repos` in the root-owned
 landing config. It checks the registered task and applies the repository's gate
 under its landing lock. Any `[github.gate.<repo>]` table replaces the entire
 built-in gate map. In the lander's `landing.toml`, the coordinator config and
@@ -476,11 +497,11 @@ hgl-ai server user ...`).
 | Role | May publish |
 | --- | --- |
 | `seat` | `hgl.notes.<seat>`, `hgl.console.>`, `hgl.turns.record.>`, `HGL_STATE`, `HGL_HOSTS`, `HGL_TREES`, `HGL_LOCKS`, `HGL_ENDED`, `HGL_SCREEN/intake.>`, `HGL_BUILD/run.*`, `HGL_USAGE`, `hgl.usage.>`; never `hgl.owner.>`, `hgl.notes.owner.>`, `HGL_THREADS`, recipes (`HGL_BUILD/recipe.*`), verdicts (`HGL_STATE/verdict.*`, `HGL_VERDICTS`), stream changes |
-| `lander` | a seat's, and the active `HGL_BUILD/recipe.*` and `release.*`, the review imports `HGL_BUILD/review-recipe.*`, and the controller's runbook |
-| `controller` | a seat's, the review imports `HGL_BUILD/review-recipe.*` and the capability table `HGL_CAPS`; never the active `recipe.*`, release decisions or the runbook |
+| `lander` | a seat's, the active `HGL_BUILD/recipe.*` and `release.*`, review imports `HGL_BUILD/review-recipe.*`, release records `HGL_BUILD/release-back.*` and `release-back-epoch.*`, and the controller's runbook |
+| `controller` | a seat's, the review imports `HGL_BUILD/review-recipe.*`, the capability table `HGL_CAPS` and ordered task plans; never the active `recipe.*`, release decisions or the runbook |
 | `coord` | a seat's, `HGL_METRICS`, `HGL_PRECHECK/counter.>`, judgement requests in `HGL_PRECHECK_REQUESTS`, and `hgl.notes.build-recovery.*` |
 | `builder` | a seat's, the local build verdicts `HGL_STATE/verdict.*` and `HGL_VERDICTS` (BUILD-15), `hgl.notes.builder.*`, and `HGL_BUILD/completion.>`; a builder starts only as this role (BUILD-16) |
-| `console` | `hgl.owner.thread.<id>`, `hgl.owner.digest.<team>.<channel>`, `hgl.notes.owner.<seat>`, `tick` notes, `HGL_THREADS`, `decisions.log`, the capability table `HGL_CAPS`; reads `HGL_TURNS` |
+| `console` | `hgl.owner.thread.<id>`, `hgl.owner.digest.<team>.<channel>`, `hgl.notes.owner.<seat>`, `tick` notes, `HGL_THREADS`, `decisions.log`, the capability table `HGL_CAPS` and ordered task plans. Reads `HGL_TURNS`. |
 | `slack` | `hgl.owner.thread.<id>.slack.<team>.<channel>.<source>`, `HGL_SLACK`, and `HGL_STATE/slack.startup` |
 | `screen` | publishes `hgl.notes.screen.<seat>`; reads and writes `HGL_SCREEN/log.>`; pulls and acknowledges `inbox-screen`; reads `HGL_STATE`, `HGL_TREES`, `HGL_SCREEN/rule.>` and `HGL_PRECHECK` rules and counters |
 | `screen-rules` | reads and writes `HGL_SCREEN/rule.>` and `HGL_STATE/decisions.log`; lists and reads `HGL_SCREEN/log.>` and `intake.>` |
@@ -490,10 +511,21 @@ hgl-ai server user ...`).
 | `viewer` | nothing by subject (replies are not enforced until hgl-ai#141): reads and watches `HGL_HOSTS`, `HGL_METRICS`, `HGL_BUILD`, `HGL_USAGE`, and of `HGL_STATE` only `prs`, `backlog`, `landed.log`, `tasks`, `mode`, `hold`, `power`, `dispatch.idle` and the one-token `train.*` (each repository's train state; the console's page, docs/owner.md §3); consumers only in the filtered create form; subscribes to `_INBOX_VIEWER.>` only; no other stream or bucket, no consumer delete (docs/design.md §9) |
 | `admin` | everything (`hgl-ai init`, `server install`, `build recipe import`) |
 
+Refresh the hub's role grants with `hgl-ai server install` before registering
+ordered tasks on an existing hub. The controller and console write `HGL_STATE/sequence.>`.
+Whole-bucket `HGL_STATE` readers can read the sequence keys in either NKey layout.
+
 Review recipe imports (`build recipe import --review`) are written by the `lander`,
 `controller` and `admin` roles only. A `seat`, `controller-bridge` or any other
 credential cannot, and no role but the lander and admin writes the active
 `recipe.*` (hgl-ai#866). A review revision never changes the active gate recipe.
+
+For scheduled release back, the operator refreshes the hub configuration and
+provisions the `ev-release-back` consumer on `HGL_EVENTS`. Run
+`hgl-ai gh release-back-watch` with a `lander` hub credential and the configured
+release forge credentials. Register `release-back` under `[scheduler.schedules]`
+on the hub. Set `not_after` longer than the release lease expiry to allow recovery
+after a watcher crash.
 
 The `controller` role is for one controller process, not for a host. Seats on a
 shared host use one `seat` credential (`hub.token`), so installing a `controller`
@@ -736,9 +768,8 @@ and coordinator can keep their own config and service label.
 ### macOS seat host and builder
 
 Run `client install` from the owner's login. On macOS it creates or verifies
-two non-admin accounts. The bridge and its seat processes run as `_hgl-bot`.
-The builder runs as `_hgl-build`, with its own home, configuration and hub
-credential. Both jobs run at boot from `/Library/LaunchDaemons`.
+two non-admin accounts from `macos_bridge` and `macos_builder`. The builder
+has its own home, configuration and hub credential. Both jobs run at boot from `/Library/LaunchDaemons`.
 
 The bridge wraps seat turns in the built-in Seatbelt seat profile. The native
 builder wraps each recipe step in the loopback-only builder-step profile.
@@ -879,8 +910,8 @@ still grant access. From that login, review the script:
 
 ```sh
 hgl-ai client install --hub nats://<hub>:4222 --host <label> \
-  --token-file ~/seat.cred --client-user _hgl-bot \
-  --builder-user _hgl-build --builder-token-file ~/builder.cred --print-root-steps
+  --token-file ~/seat.cred --client-user SEAT_USER \
+  --builder-user BUILDER_USER --builder-token-file ~/builder.cred --print-root-steps
 ```
 
 Run the reviewed script as the same owner, or repeat the command without
@@ -890,9 +921,9 @@ creates each role's configured work directory as that user, and prepares each
 job's log file (owned by its role, mode 0600) in a root-owned directory.
 It then loads root-owned plists with explicit `UserName` and private `HOME`.
 For existing accounts, the installer uses the registered home directory.
-New role homes are `/Library/NAME`, mode 0700. A new account takes the first
+New role homes use the configured path, mode 0700, under a root-owned parent. A new account takes the first
 free UID in 450-499 (`sysadminctl -roleAccount` requires one), and the script
-registers its `/Library/NAME` home itself: `-roleAccount` would leave the
+registers its configured home: `-roleAccount` would leave the
 account at `/var/empty`. A reinstall can reuse the
 builder's installed credential. For a seats-only host use `--no-builder` in
 place of both builder flags. This also retires an installed builder daemon.
@@ -902,8 +933,8 @@ using an existing account. The explicit shell works for role accounts with a
 disabled login shell.
 
 ```sh
-sudo -u _hgl-bot /usr/bin/env -i HOME=/Library/_hgl-bot USER=_hgl-bot LOGNAME=_hgl-bot \
-  PATH=/Library/_hgl-bot/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin \
+sudo -u "$seat_user" /usr/bin/env -i HOME="$seat_home" USER="$seat_user" LOGNAME="$seat_user" \
+  PATH="$seat_home/.local/bin":/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin \
   /bin/sh
 cd "$HOME"
 ```
@@ -943,17 +974,35 @@ Keychain, SSH keys and GitHub credentials in the owner's account. Configure
 the desired seats (including seats from the former login) with `hgl-ai seat add`
 in the bridge shell. Configure builder SDKs and private-repository access
 separately in the builder account. After installing a new CLI, rerun the
-client install as the owner to install its hgl-ai skill and restart the jobs.
-Run `hgl-ai doctor` in each role's shell. For seat changes alone, restart the
-bridge as the owner:
+client install as the owner to install its hgl-ai skill and hand over the jobs.
+Run `hgl-ai doctor` in each role's shell. `hgl-ai seat add` and `hgl-ai seat remove`
+apply to a running bridge automatically. A removed seat stops taking work and
+releases its lease after its last turn finishes. A change to hub credentials,
+headless controller service or other host settings can require a handover:
 
 ```sh
-sudo launchctl kickstart -k system/io.github.hhenson.hgl-ai.bridge
+hgl-ai bridge handover --dry-run
+hgl-ai bridge handover
 ```
+
+On a host that still runs an older singleton bridge, leave it serving until the
+owner can apply `hgl-ai client install`. If the seat change must take effect
+before then, use `launchctl kickstart -k` only with the owner's explicit OK.
+That command stops running turns.
 
 Run doctor in the bridge account to see the sign-in state recorded at bridge
 startup. Doctor checks the recorded PID against the running LaunchDaemon.
-Restart the bridge after changing its credentials to refresh the observation.
+Hand over the bridge after changing its credentials to refresh the observation.
+
+The bridge has two LaunchDaemons with the resolved bridge label and its `-next`
+suffix. The root-owned `bridge.slot` journal selects the active daemon.
+`client install` can migrate a running singleton when both daemons use the same
+account. `bridge handover` starts the other daemon with the selected daemon's
+plist. The incoming bridge connects to the hub and writes its PID to a ready file.
+Only then does the installer select it and signal the outgoing bridge. Each seat
+moves once idle. `hgl-ai bridge status` shows the outgoing instance while its
+turns finish. Failed readiness leaves the incumbent serving. Rerun `client
+install` to recover an interrupted handover.
 
 Doctor checks each live daemon's UID against the console login and the hub,
 coordinator, console and Slack service accounts. It also checks admin group
@@ -1426,10 +1475,14 @@ off_host_dir = "<backup-user>@<backup-host>:<dumps-dir>"
    executable; the error says whether that worked (`ROLLBACK FAILED` when it did not). A new LTS line is the owner's
    decision.
 5. **Backup and reconcile (FORGE-15).** When `[forge_install.backup]` is configured:
-   - `hgl-ai forge backup` takes a consistent database snapshot (and archives the hub's
-     JetStream store when on the same host), copies both to `off_host_dir`, and records
-     `latest.json`. `hgl-ai forge backup --install-timer` installs an hourly systemd timer
-     (`<product>-backup.timer`).
+   - `hgl-ai forge backup` and the `forge-backup` watcher take a database snapshot and,
+     on a shared host, archive JetStream. Set `hub_store_dir` to the absolute path of the
+     live store if Forge runs under a different user. The backup service user needs read
+     access to the store and permission to signal NATS. The live file copy briefly pauses
+     NATS and logs its pause and resume. Both backups verify the expected JetStream files
+     and compare the archived file sizes with the source before publishing to
+     `off_host_dir` and updating `latest.json`. `hgl-ai forge backup --install-timer`
+     installs an hourly systemd timer (`<product>-backup.timer`).
    - `doctor` checks `latest.json` and fails when the newest dump is missing, corrupt,
      or older than `max_dump_age_secs` (default two hours).
    - Landing (the Forgejo provider, hgl-ai#834) makes the merge commit itself. It stages the
@@ -1562,35 +1615,35 @@ real Git (its credential helper is written, not run).
 
 ## Console (hub host)
 
+The [installation network profile](../crates/config/examples/install-network.toml)
+lists the defaults. On macOS the seat profile uses the port in `hub.url`.
+Builder steps deny the local `egress.proxy_port`. Doctor uses
+`egress.registry_probe_host` for the fetch reachability check on TCP 443.
+The registry name selects the probe destination and grants no access.
+
 The console (docs/owner.md) serves the owner over HTTPS at a stable name, as its
 own hub user `console`.
 
-1. **Name and TLS.** Pick the name, for example the hub's tailnet name
-   `hub.example.ts.net`. Either a local TLS proxy in front of plain HTTP on loopback:
+1. **Name and TLS.** Set `console.url` to the public HTTPS origin, including its
+   port if needed. `console.listen` selects the backend. Plain HTTP requires a
+   loopback address. For direct TLS, set `tls_cert` and `tls_key` on the console.
+
+   The telemetry page connects to `console.websocket_path` on that same origin.
+   With hub-user authentication, the installer renders a loopback-only WebSocket
+   listener on `server.websocket_port` and allows the console's origin. The native
+   NATS listener uses `server.listen` and `server.port`. For example:
 
    ```sh
-   hgl-ai server install --console-url https://hub.example.ts.net \
-       --console-user "owner@example.com=This Dude"
-   tailscale serve --bg --https=443 http://127.0.0.1:8443
+   hgl-ai server install --console-url https://console.example.test:9443 \\
+       --console-listen '[::1]:9080' --websocket-port 5123 \\
+       --websocket-path /telemetry/view --console-user "owner@example.test=Owner"
    ```
 
-   or the console's own certificate (`tailscale cert hub.example.ts.net`, or any CA),
-   with `listen` on the tailnet address and `tls_cert`, `tls_key` in `[console]`.
-   Never listen on `0.0.0.0` or a public interface.
-
-   The telemetry page reads the hub through its WebSocket listener, which `server
-   install` turns on with the console (hub users only): `[server] websocket_port`
-   (4223), on loopback, plain, taking only pages of the console's URL
-   (`allowed_origins`). The proxy serves it on the console's origin, so the page
-   stays same-origin; `server install` prints the step and does not run it:
-
-   ```sh
-   tailscale serve --bg --https=443 --set-path /nats http://127.0.0.1:4223
-   ```
-
-   The page reads as hub user `viewer`, whose credential `server install` writes and
-   names in `[console] viewer_credential`. A system install (`--server-user`) prints
-   the same step, with `--print-root-steps` as a comment.
+   Run the proxy commands printed by the installer. A fresh root install shows
+   them in the printed plan. On reinstall the server-account step prints them
+   after reading its private configuration.
+   The page reads as hub user `viewer`, whose credential the installer records
+   in `console.viewer_credential`.
 2. **Users.** `[console] users`, one entry per person, keyed by email:
 
    ```toml

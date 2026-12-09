@@ -135,7 +135,14 @@ set -eu
 TOOLS=tools-r1
 cache="${XDG_CACHE_HOME:-${HOME:?HOME is not set}/.cache}/hgl-ai/hgraph"
 case "$cache" in *"'"*) echo "deps: cache path has a quote: $cache" >&2; exit 1;; esac
-t="$cache/$TOOLS"
+case "$(uname -m)" in
+  x86_64) uv_url=$UV_X86_64_URL; sum=$UV_X86_64_SHA256;;
+  aarch64) uv_url=$UV_AARCH64_URL; sum=$UV_AARCH64_SHA256;;
+  *) echo "deps: no pinned uv for $(uname -m)" >&2; exit 1;;
+esac
+case "$sum" in *[!0-9a-f]*|'') echo "deps: invalid uv SHA-256" >&2; exit 1;; esac
+[ "${#sum}" -eq 64 ] || { echo "deps: invalid uv SHA-256" >&2; exit 1; }
+t="$cache/$TOOLS-$sum"
 mkdir -p "$cache"
 export UV_CACHE_DIR="$cache/uv-cache" UV_PYTHON_INSTALL_DIR="$cache/python"
 export UV_PYTHON_PREFERENCE=only-managed UV_NO_PROGRESS=1
@@ -147,13 +154,7 @@ flock -w 1800 9
 if [ ! -f "$t/.complete" ]; then
   rm -rf "$t"
   mkdir -p "$t/bin"
-  case "$(uname -m)" in
-    x86_64) arch=x86_64; sum=600cf9a742aca00d292673b16b5acffaa7b8c269a364ad0c2e79498dcb1fe101;;
-    aarch64) arch=aarch64; sum=bb66cb52e7b1823aed1183630d8d8e5c958840d584a4c55ec10a4cfc168dcca2;;
-    *) echo "deps: no pinned uv for $(uname -m)" >&2; exit 1;;
-  esac
-  curl -fsSL --proto '=https' --tlsv1.2 -o "$t/uv.tar.gz" \
-    "https://github.com/astral-sh/uv/releases/download/0.12.3/uv-$arch-unknown-linux-gnu.tar.gz"
+  curl -fsSL --proto '=https' --tlsv1.2 -o "$t/uv.tar.gz" -- "$uv_url"
   echo "$sum  $t/uv.tar.gz" | sha256sum -c -
   tar -xzf "$t/uv.tar.gz" -C "$t/bin" --strip-components=1
   rm "$t/uv.tar.gz"
@@ -185,6 +186,14 @@ time = "40m"
 parser = "lines"
 patterns = { error = ['^deps: (?P<message>.+)', '^(?P<message>error: .+)', '^(?P<message>.+: FAILED)$'] }
 needs = ["tool:curl", "tool:flock", "tool:sha256sum", "tool:tar", "tool:git"]
+
+# The Linux deps step selects only the host's archive. The URLs are the
+# upstream release provenance; a recipe mirror must serve the pinned bytes.
+[step.env]
+UV_X86_64_URL = "https://github.com/astral-sh/uv/releases/download/0.12.3/uv-x86_64-unknown-linux-gnu.tar.gz"
+UV_X86_64_SHA256 = "600cf9a742aca00d292673b16b5acffaa7b8c269a364ad0c2e79498dcb1fe101"
+UV_AARCH64_URL = "https://github.com/astral-sh/uv/releases/download/0.12.3/uv-aarch64-unknown-linux-gnu.tar.gz"
+UV_AARCH64_SHA256 = "bb66cb52e7b1823aed1183630d8d8e5c958840d584a4c55ec10a4cfc168dcca2"
 
 # --- Linux: the native C++ targets in Debug with AddressSanitizer ---
 

@@ -1161,16 +1161,41 @@ fn hgl_core_recipe_pins_compiler_and_filters_doc_changes() {
 
     let compiler = step_of(&r, "compiler");
     let compiler_run = compiler.run_for(Platform::Linux).unwrap();
-    assert!(
-        compiler_run.contains("PIN=\"d92d91d159c84a02343112bb92c667efd7983e41\""),
-        "{compiler_run}"
+    let pins = r
+        .git_dependencies
+        .iter()
+        .map(|dep| {
+            (
+                dep.name.as_str(),
+                dep.repo.as_str(),
+                dep.rev.as_str(),
+                dep.cargo,
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        pins,
+        [
+            (
+                "compiler",
+                "hgl-compiler",
+                "14796d95fbed8aa3fdcb0908dac1078a26df6205",
+                true
+            ),
+            (
+                "core",
+                "hgl_core",
+                "8817cc670aba4a7930d8765315ffa8b512088792",
+                false
+            ),
+        ]
     );
+    assert!(compiler.needs().contains(&Need::Git("compiler".into())));
+    assert!(compiler.needs().contains(&Need::Git("core".into())));
     assert!(
-        compiler_run.contains("git remote get-url origin")
-            && compiler_run.contains("git clone --quiet --filter=blob:none \"$compiler_url\"")
-            && compiler_run.contains("config submodule.spec/hgl_core.url \"$origin_url\"")
-            && !compiler_run.contains("github.com"),
-        "the compiler and pinned core submodule follow the configured forge: {compiler_run}"
+        compiler_run.contains("clone --quiet --no-local --template= -- \"$HGL_AI_GIT_COMPILER\"")
+            && compiler_run.contains("config submodule.spec/hgl_core.url \"$HGL_AI_GIT_CORE\""),
+        "{compiler_run}"
     );
     assert!(
         compiler.needs().contains(&Need::Tool("flock".into())),
@@ -1418,8 +1443,8 @@ fn hgl_ai_recipe_builds_the_x86_64_linux_release_package() {
     let linux_plan = r.plan(Platform::Linux, None).unwrap();
     assert_eq!(
         linux_plan.len(),
-        59,
-        "59 Linux steps in recipes/hgl-ai.toml"
+        63,
+        "63 Linux steps in recipes/hgl-ai.toml"
     );
     let pr_applicable: Vec<_> = linux_plan
         .iter()
@@ -1431,8 +1456,8 @@ fn hgl_ai_recipe_builds_the_x86_64_linux_release_package() {
         .collect();
     assert_eq!(
         pr_applicable.len(),
-        58,
-        "58 applicable Linux steps for PR builds (excluding main/release-only musl)"
+        62,
+        "62 applicable Linux steps for PR builds (excluding main/release-only musl)"
     );
     let s = step_of(&r, "package-x86_64-unknown-linux-musl");
     assert_eq!(s.platforms.as_deref(), Some(&[Platform::Linux][..]));

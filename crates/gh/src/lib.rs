@@ -180,6 +180,7 @@ pub use intent::progress;
 pub mod repo_config;
 pub mod review_record;
 pub mod routing;
+pub mod sequence;
 pub mod state;
 pub mod store;
 pub mod table;

@@ -1,17 +1,22 @@
 //! `hgl-ai bridge run [--seat NAME ...]`: the bridge daemon (docs/design.md §2, §4).
 
 use std::ffi::OsString;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use hgl_ai_bridge::{Bridge, Deps, IssueTitle, Options, RunState, Statvfs};
+use hgl_ai_bridge::{Bridge, Options, RunState, Statvfs};
 use hgl_ai_bus::Bus;
-use hgl_ai_config::Config;
+use hgl_ai_config::{Config, SeatConfig};
 use hgl_ai_gh::Settings;
 use hgl_ai_gh::exec::{GhCli, GhLaunch};
 use hgl_ai_gh::forge::{self, BranchPulls, Forge};
+use hgl_ai_install::service::{Service, Slot, daemon_pair};
+use hgl_ai_install::{DryRun, Os, RealSystem, System};
 use hgl_ai_proto::Seat;
+use hgl_ai_roles::{Deps, IssueTitle, Service as Roles};
 use hgl_ai_tree::{Git, Trees};
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -32,6 +37,12 @@ enum Cmd {
     Run(RunArgs),
     /// Show the fleet's bridges, their seats and any handover in progress.
     Status,
+    /// Start the standby bridge and hand over each seat as it becomes idle.
+    Handover {
+        /// Print the service steps without applying them.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(clap::Args)]
@@ -44,8 +55,8 @@ struct RunArgs {
     #[arg(long, value_name = "DURATION", value_parser = handover_timeout)]
     handover_timeout: Option<Duration>,
     /// Stay idle when no seats are configured instead of exiting 1, and reload when
-    /// seats are added. Implied by `--systemd-notify`, `--require-seatbelt`, and
-    /// `--record-sign-in`.
+    /// seats are added. Implied by the service manager flags, `--require-seatbelt`,
+    /// and `--record-sign-in`.
     #[arg(long, hide = true)]
     daemon: bool,
     /// Record the installed macOS bridge's sign-in checks for doctor.
@@ -55,8 +66,17 @@ struct RunArgs {
     #[arg(long, hide = true)]
     require_seatbelt: bool,
     /// Wait for systemd's readiness handshake when started as its managed unit.
-    #[arg(long, hide = true)]
+    #[arg(long, hide = true, conflicts_with = "launchd_slot")]
     systemd_notify: bool,
+    /// The macOS LaunchDaemon's position in the A/B pair.
+    #[arg(long, hide = true, requires = "ready_file", value_parser = launchd_slot)]
+    launchd_slot: Option<Slot>,
+    #[arg(long, hide = true, requires = "launchd_slot")]
+    ready_file: Option<PathBuf>,
+}
+
+fn launchd_slot(s: &str) -> Result<Slot, String> {
+    Slot::parse(s).ok_or_else(|| "expected `a` or `b`".into())
 }
 
 pub(super) fn handover_timeout(s: &str) -> Result<Duration, String> {
@@ -68,15 +88,46 @@ pub(super) fn handover_timeout(s: &str) -> Result<Duration, String> {
 pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyhow::Result<i32> {
     match args.cmd {
         Cmd::Run(a) => Box::pin(serve(ctx, a, notify_socket)).await,
-        Cmd::Status => super::state::hosts(ctx).await,
+        Cmd::Status => super::state::bridge_status(ctx).await,
+        Cmd::Handover { dry_run } => handover(ctx, dry_run),
     }
 }
 
+fn handover(ctx: &Ctx, dry_run: bool) -> anyhow::Result<i32> {
+    let real = super::server::real_system(ctx)?;
+    let result = if real.env().os == Os::MacOs {
+        hgl_ai_install::client::macos::handover(&real, Service::Bridge, dry_run)
+    } else {
+        let dry = DryRun::new(&real);
+        let sys: &dyn System = if dry_run { &dry } else { &real };
+        hgl_ai_install::service::handover(sys, Service::Bridge)
+    };
+    result.map_err(super::server::lift)?;
+    Ok(EXIT_OK)
+}
+
 async fn serve(ctx: &Ctx, a: RunArgs, notify_socket: Option<OsString>) -> anyhow::Result<i32> {
+    if let Some(slot) = a.launchd_slot {
+        anyhow::ensure!(cfg!(target_os = "macos"), "--launchd-slot requires macOS");
+        anyhow::ensure!(
+            !a.seats.iter().any(|s| s.is_screen() || s.is_precheck()),
+            "the screen and precheck run as separate services"
+        );
+        if retired_launchd_slot(slot, &launchd_journal()) {
+            tracing::info!(?slot, "the other bridge daemon serves");
+            return Ok(EXIT_OK);
+        }
+    }
     super::raise_nofile("bridge");
     let _config = super::client::relabel::guard_client(ctx)?;
     if a.require_seatbelt {
-        hgl_ai_seatbelt::probe::require(hgl_ai_seatbelt::Role::Seat)?;
+        hgl_ai_seatbelt::probe::require_with(
+            hgl_ai_seatbelt::Role::Seat,
+            &hgl_ai_seatbelt::probe::FetchProbe {
+                config: Some(&ctx.load_config()?),
+                ..Default::default()
+            },
+        )?;
     }
     if a.seats.iter().any(Seat::is_precheck) {
         anyhow::ensure!(
@@ -102,7 +153,7 @@ async fn serve(ctx: &Ctx, a: RunArgs, notify_socket: Option<OsString>) -> anyhow
         let mailbox = Bus::connect_with(&cfg.hub.url, credential).await?;
         let host = Bus::connect(&cfg).await?;
         let (rx, replaced) = stop_on_signal_or_upgrade();
-        hgl_ai_bridge::precheck::serve(cfg, host, mailbox, rx).await?;
+        hgl_ai_roles::precheck::serve(cfg, host, mailbox, rx).await?;
         return Ok(exit_code(&replaced));
     }
     let notify_socket = if a.systemd_notify {
@@ -152,7 +203,7 @@ async fn serve_screen(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     let bus = Bus::connect(&cfg).await?;
     let bridge = build_bridge(ctx, &cfg, bus, a.require_seatbelt)?;
     let (rx, replaced) = stop_on_signal_or_upgrade();
-    bridge.run_screen(screen, controller, rx).await?;
+    hgl_ai_roles::screen::run_screen(bridge, screen, controller, rx).await?;
     Ok(exit_code(&replaced))
 }
 
@@ -212,26 +263,60 @@ fn build_bridge(
         closed: Arc::new(super::tree::GhClosed::new(cfg, GhLaunch::Unattended)),
         pr: Arc::new(super::tree::GhClosed::new(cfg, GhLaunch::Unattended)),
         title: Arc::new(GhTitle::new(cfg)),
-        disk: Arc::new(Statvfs),
     };
     let mut opts = Options::from_config(cfg);
     opts.require_seatbelt = require_seatbelt;
     opts.config_path = Some(ctx.config_path()?);
-    Ok(Bridge::new(cfg.clone(), bus, trees, deps, opts))
+    Ok(Bridge::new(
+        cfg.clone(),
+        bus,
+        Roles::new(trees, deps),
+        Arc::new(Statvfs),
+        opts,
+    ))
 }
 
 const CONFIG_POLL: Duration = Duration::from_millis(500);
+
+fn launchd_journal() -> PathBuf {
+    daemon_pair::journal_path(Service::Bridge)
+}
+
+fn retired_launchd_slot(slot: Slot, journal: &Path) -> bool {
+    let selection = std::fs::read_to_string(journal).ok();
+    daemon_pair::retired(slot, selection.as_deref())
+}
+
+/// The installer compares this PID with the job launchd started.
+fn write_launchd_ready(path: &Path) -> anyhow::Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("--ready-file has no parent directory"))?;
+    std::fs::create_dir_all(parent)?;
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    writeln!(file, "{}", std::process::id())?;
+    file.persist(path)?;
+    Ok(())
+}
 
 async fn serve_seats(
     ctx: &Ctx,
     a: RunArgs,
     mut notify_socket: Option<OsString>,
 ) -> anyhow::Result<i32> {
-    let is_daemon = a.daemon || a.systemd_notify || a.require_seatbelt || a.record_sign_in;
+    let is_daemon = a.daemon
+        || a.systemd_notify
+        || a.launchd_slot.is_some()
+        || a.require_seatbelt
+        || a.record_sign_in;
+    let legacy_launchd = cfg!(target_os = "macos") && a.record_sign_in && a.launchd_slot.is_none();
+    let legacy_retired = || legacy_launchd && retired_launchd_slot(Slot::A, &launchd_journal());
     let config_path = ctx.config_path()?;
-    // Install signal handlers before any readiness notification so an immediate
-    // SIGHUP or SIGTERM cannot hit the OS default disposition.
-    let mut hup = open_hup()?;
+    // Catch SIGHUP before readiness so the installer can immediately ask us to drain.
+    let mut hup = BridgeHup {
+        signal: open_hup()?,
+        launchd: a.launchd_slot.map(|slot| (slot, launchd_journal())),
+    };
     let mut replaced = hgl_ai_bus::upgrade::watch_binary();
     // A systemd slot hands over to the other slot when the binary is replaced
     // (hgl-ai#176, hgl-ai#1136); any other bridge drains and restarts in place.
@@ -245,6 +330,7 @@ async fn serve_seats(
     } else {
         None
     };
+    let mut ready_file = a.ready_file;
     let mut logged_idle = false;
     loop {
         let config_id = hgl_ai_bus::upgrade::BinaryId::of(&config_path).ok();
@@ -253,16 +339,25 @@ async fn serve_seats(
         let bus = connect_seat_bus(&cfg, &a.seats).await?;
         let bridge = build_bridge(ctx, &cfg, bus, a.require_seatbelt)?;
         let seats = bridge.select(&a.seats)?;
-        if a.record_sign_in {
+        let sign_in_system = if a.record_sign_in {
             let sys = super::server::real_system(ctx)?;
-            if let Err(e) = hgl_ai_install::doctor::record_bridge_sign_in(&sys, &seats, &cfg) {
+            if let Err(e) =
+                hgl_ai_install::doctor::record_bridge_sign_in(&sys, &seats, &cfg, a.launchd_slot)
+            {
                 tracing::warn!(error = %e, "cannot record bridge sign-in for doctor");
             }
-        }
+            Some(sys)
+        } else {
+            None
+        };
         if let Some(socket) = notify_socket.take() {
             // The manager can hand over only after the replacement has a hub
             // connection and has installed its signal handlers.
             notify_ready(&socket)?;
+        }
+        if let Some(path) = ready_file.take() {
+            cfg.data_dir()?;
+            write_launchd_ready(&path)?;
         }
         let empty = seats.is_empty() && !cfg.node_policy().main_node;
         if is_daemon && empty {
@@ -271,27 +366,69 @@ async fn serve_seats(
                 logged_idle = true;
             }
             let only = a.seats.clone();
-            match wait_for_seats(
-                &config_path,
-                config_id,
-                CONFIG_POLL,
-                !a.systemd_notify,
-                |path| config_has_work(path, &only),
-                &mut hup,
-                &mut replaced,
-                shutdown_signal(),
-                &mut successor,
-            )
-            .await
+            match bridge
+                .idle_until(wait_for_seats(
+                    &config_path,
+                    config_id,
+                    CONFIG_POLL,
+                    || !a.systemd_notify && a.launchd_slot.is_none() && !legacy_retired(),
+                    |path| config_has_work(path, &only),
+                    &mut hup,
+                    &mut replaced,
+                    shutdown_signal(),
+                    &mut successor,
+                ))
+                .await?
             {
                 IdleOutcome::Reload => continue,
                 IdleOutcome::Exit(code) => return Ok(code),
             }
         }
         let timeout = a.handover_timeout.unwrap_or_else(|| cfg.turn_timeout());
-        let (control, restart) = spawn_control(timeout, hup, replaced, successor);
-        bridge.run(&a.seats, control).await?;
-        return Ok(exit_code(&restart));
+        // A pre-A/B LaunchDaemon is still restarted by launchd after a drain.
+        let (control, restart) = spawn_control(timeout, hup, replaced, successor, legacy_launchd);
+        if let Some(sys) = sign_in_system {
+            let (updates, reloaded) = watch::channel(Vec::new());
+            let (result, ()) = tokio::join!(
+                bridge.run_reloading(&a.seats, control, config_id, Some(updates)),
+                observe_reloaded_sign_in(sys, cfg, a.launchd_slot, reloaded),
+            );
+            result?;
+        } else {
+            bridge
+                .run_reloading(&a.seats, control, config_id, None)
+                .await?;
+        }
+        return Ok(if legacy_retired() {
+            EXIT_OK
+        } else {
+            exit_code(&restart)
+        });
+    }
+}
+
+async fn observe_reloaded_sign_in(
+    sys: RealSystem,
+    cfg: Config,
+    slot: Option<Slot>,
+    mut reloaded: watch::Receiver<Vec<SeatConfig>>,
+) {
+    let sys = Arc::new(sys);
+    let cfg = Arc::new(cfg);
+    while reloaded.changed().await.is_ok() {
+        let seats = reloaded.borrow_and_update().clone();
+        let sys = Arc::clone(&sys);
+        let cfg = Arc::clone(&cfg);
+        match tokio::task::spawn_blocking(move || {
+            hgl_ai_install::doctor::refresh_bridge_sign_in(&*sys, &seats, &cfg, slot)
+                .map_err(Box::new)
+        })
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(%error, "cannot refresh bridge sign-in for doctor"),
+            Err(error) => tracing::warn!(%error, "bridge sign-in observation task failed"),
+        }
     }
 }
 
@@ -396,6 +533,27 @@ impl HupSource for HupSignal {
     }
 }
 
+struct BridgeHup<S> {
+    signal: S,
+    launchd: Option<(Slot, PathBuf)>,
+}
+
+impl<S: HupSource> HupSource for BridgeHup<S> {
+    async fn recv(&mut self) {
+        loop {
+            HupSource::recv(&mut self.signal).await;
+            if self
+                .launchd
+                .as_ref()
+                .is_none_or(|(slot, journal)| retired_launchd_slot(*slot, journal))
+            {
+                return;
+            }
+            tracing::info!("ignoring SIGHUP without a selected replacement bridge");
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum IdleOutcome {
     Reload,
@@ -409,7 +567,7 @@ async fn wait_for_seats(
     config_path: &std::path::Path,
     mut last_id: Option<hgl_ai_bus::upgrade::BinaryId>,
     poll_every: Duration,
-    hup_reloads: bool,
+    hup_reloads: impl Fn() -> bool,
     mut load_has_work: impl FnMut(&std::path::Path) -> std::result::Result<bool, String>,
     hup: &mut impl HupSource,
     replaced: &mut watch::Receiver<bool>,
@@ -465,7 +623,7 @@ async fn wait_for_seats(
                 return IdleOutcome::Exit(EXIT_OK);
             }
             Event::Hup => {
-                if !hup_reloads {
+                if !hup_reloads() {
                     return IdleOutcome::Exit(EXIT_OK);
                 }
                 last_id = hgl_ai_bus::upgrade::BinaryId::of(config_path).ok();
@@ -505,9 +663,10 @@ async fn hand_over_successor(successor: Option<Successor>) -> bool {
 /// bridge should exit for the service manager to start the new binary.
 fn spawn_control(
     timeout: Duration,
-    mut hup: HupSignal,
+    mut hup: impl HupSource + 'static,
     mut replaced: watch::Receiver<bool>,
     successor: Option<Successor>,
+    restart_on_hup: bool,
 ) -> (watch::Receiver<RunState>, Arc<AtomicBool>) {
     let (tx, rx) = watch::channel(RunState::Serving);
     let restart = Arc::new(AtomicBool::new(false));
@@ -516,9 +675,10 @@ fn spawn_control(
         restart.clone(),
         timeout,
         shutdown_signal(),
-        async move { recv_hup(&mut hup).await },
+        async move { hup.recv().await },
         async move { hgl_ai_bus::upgrade::fired(&mut replaced).await },
         successor,
+        restart_on_hup,
     ));
     (rx, restart)
 }
@@ -527,6 +687,7 @@ fn spawn_control(
 /// binary first asks `successor` to start the new one beside this bridge. Without one,
 /// or when it fails, `restart` is set: the service manager starts the new binary once
 /// this bridge exits. SIGTERM or SIGINT then stops the running turns within the grace.
+#[allow(clippy::too_many_arguments)]
 async fn control(
     tx: watch::Sender<RunState>,
     restart: Arc<AtomicBool>,
@@ -535,6 +696,7 @@ async fn control(
     hup: impl Future<Output = ()>,
     replaced: impl Future<Output = ()>,
     successor: Option<Successor>,
+    restart_on_hup: bool,
 ) {
     let drain = |why: &str| {
         let now = Instant::now();
@@ -546,6 +708,7 @@ async fn control(
     tokio::select! {
         () = &mut shutdown => {}
         () = hup => {
+            restart.store(restart_on_hup, Ordering::SeqCst);
             drain("handover requested");
             shutdown.as_mut().await;
         }
@@ -554,10 +717,10 @@ async fn control(
             restart.store(!handed, Ordering::SeqCst);
             drain("the binary was replaced");
             shutdown.as_mut().await;
-            // Stopped by the service manager: not a restart.
-            restart.store(false, Ordering::SeqCst);
         }
     }
+    // Stopped by the service manager: cancel any restart request.
+    restart.store(false, Ordering::SeqCst);
     tracing::info!("stopping: finishing running turns within the grace");
     tx.send_replace(RunState::Shutdown);
 }
@@ -831,19 +994,73 @@ pub async fn issue_title(
 mod tests {
     use super::*;
 
+    #[test]
+    fn launchd_readiness_replaces_the_pid_file_and_checks_retirement() {
+        let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("data/bridge-b.ready");
+        write_launchd_ready(&ready).unwrap();
+        std::fs::write(&ready, "stale\n").unwrap();
+        write_launchd_ready(&ready).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(ready).unwrap(),
+            format!("{}\n", std::process::id())
+        );
+
+        let journal = dir.path().join("bridge.slot");
+        assert!(!retired_launchd_slot(Slot::A, &journal));
+        std::fs::write(&journal, "start b\n").unwrap();
+        assert!(!retired_launchd_slot(Slot::A, &journal));
+        assert!(!retired_launchd_slot(Slot::B, &journal));
+        std::fs::write(&journal, "switch b\n").unwrap();
+        assert!(retired_launchd_slot(Slot::A, &journal));
+        assert!(!retired_launchd_slot(Slot::B, &journal));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn launchd_hup_waits_for_the_replacement_to_be_selected() {
+        use std::{future::poll_fn, task::Poll};
+
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("bridge.slot");
+        let (send, signal) = tokio::sync::mpsc::unbounded_channel();
+        let mut hup = BridgeHup {
+            signal,
+            launchd: Some((Slot::A, journal.clone())),
+        };
+        let next = hup.recv();
+        tokio::pin!(next);
+        std::fs::write(&journal, "start b\n").unwrap();
+        send.send(()).unwrap();
+        assert!(
+            poll_fn(|cx| Poll::Ready(next.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+
+        std::fs::write(&journal, "switch b\n").unwrap();
+        send.send(()).unwrap();
+        assert!(
+            poll_fn(|cx| Poll::Ready(next.as_mut().poll(cx)))
+                .await
+                .is_ready()
+        );
+    }
+
     /// One run of [`control`]: its triggers, the run states it sends and the restart flag.
     struct Control {
         state: watch::Receiver<RunState>,
         restart: Arc<AtomicBool>,
         replace: tokio::sync::oneshot::Sender<()>,
+        hup: tokio::sync::oneshot::Sender<()>,
         term: tokio::sync::oneshot::Sender<()>,
         task: tokio::task::JoinHandle<()>,
     }
 
-    fn control_with(successor: Option<Successor>) -> Control {
+    fn control_with(successor: Option<Successor>, restart_on_hup: bool) -> Control {
         let (tx, state) = watch::channel(RunState::Serving);
         let restart = Arc::new(AtomicBool::new(false));
         let (replace, replaced) = tokio::sync::oneshot::channel::<()>();
+        let (hup, signaled) = tokio::sync::oneshot::channel::<()>();
         let (term, termed) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(control(
             tx,
@@ -852,16 +1069,20 @@ mod tests {
             async move {
                 let _ = termed.await;
             },
-            std::future::pending(),
+            async move {
+                let _ = signaled.await;
+            },
             async move {
                 let _ = replaced.await;
             },
             successor,
+            restart_on_hup,
         ));
         Control {
             state,
             restart,
             replace,
+            hup,
             term,
             task,
         }
@@ -887,7 +1108,7 @@ mod tests {
                 })
             });
             let tried = start.is_some();
-            let mut c = control_with(start);
+            let mut c = control_with(start, false);
             assert_eq!(*c.state.borrow(), RunState::Serving);
             c.replace.send(()).unwrap();
             c.state
@@ -907,12 +1128,28 @@ mod tests {
     /// A SIGTERM before any replacement stops the turns and is no restart.
     #[tokio::test(start_paused = true)]
     async fn a_stop_is_no_restart() {
-        let c = control_with(None);
+        let c = control_with(None, false);
         c.term.send(()).unwrap();
         c.task.await.unwrap();
         assert_eq!(*c.state.borrow(), RunState::Shutdown);
         assert_eq!(exit_code(&c.restart), EXIT_OK);
         drop(c.replace);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hup_restarts_a_legacy_launchd_bridge_but_retires_a_handover_slot() {
+        for (legacy, expected) in [(true, hgl_ai_bus::upgrade::EXIT_RESTART), (false, EXIT_OK)] {
+            let mut c = control_with(None, legacy);
+            c.hup.send(()).unwrap();
+            c.state
+                .wait_for(|s| matches!(s, RunState::Handover(_)))
+                .await
+                .unwrap();
+            assert_eq!(exit_code(&c.restart), expected);
+            c.term.send(()).unwrap();
+            c.task.await.unwrap();
+            assert_eq!(exit_code(&c.restart), EXIT_OK);
+        }
     }
 
     /// The GitHub provider for `owner/repo` on `gh`.
@@ -1597,7 +1834,7 @@ mod tests {
                 &path_for_task,
                 initial_id,
                 Duration::from_millis(500),
-                true,
+                || true,
                 |p| config_has_work(p, &[]),
                 &mut hup_rx,
                 &mut rep_rx,
@@ -1650,7 +1887,7 @@ mod tests {
                 &path_for_task,
                 initial_id,
                 Duration::from_secs(3600),
-                true,
+                || true,
                 |p| config_has_work(p, &[]),
                 &mut hup_rx,
                 &mut rep_rx,
@@ -1681,7 +1918,7 @@ mod tests {
                 &cfg_path,
                 hgl_ai_bus::upgrade::BinaryId::of(&cfg_path).ok(),
                 Duration::from_secs(3600),
-                false,
+                || false,
                 |p| config_has_work(p, &[]),
                 &mut hup_rx,
                 &mut rep_rx,
@@ -1726,7 +1963,7 @@ mod tests {
                     &path,
                     id,
                     Duration::from_secs(3600),
-                    false,
+                    || false,
                     |p| config_has_work(p, &[]),
                     &mut hup_rx,
                     &mut rep_rx,
@@ -1756,7 +1993,7 @@ mod tests {
                 &cfg_path,
                 id,
                 Duration::from_secs(3600),
-                true,
+                || true,
                 |p| config_has_work(p, &[]),
                 &mut hup_rx,
                 &mut rep_rx,

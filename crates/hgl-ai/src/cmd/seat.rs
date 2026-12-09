@@ -8,6 +8,8 @@ use hgl_ai_proto::{Family, Role, Runtime, Seat, Tier};
 
 use super::{Ctx, EXIT_OK};
 
+const APPLY_SEAT_CHANGE: &str = "Running bridges reload seat edits automatically. Changes to the bridge role or other configuration may require `hgl-ai bridge handover`.";
+
 #[derive(clap::Args)]
 pub struct Args {
     #[command(subcommand)]
@@ -16,7 +18,7 @@ pub struct Args {
 
 #[derive(clap::Subcommand)]
 enum Cmd {
-    /// Add a seat. The running bridge serves it after a restart.
+    /// Add a seat to this host's configuration.
     Add(AddArgs),
     /// List the seats with their resolved models.
     List,
@@ -111,10 +113,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             cfg.save(&path)
                 .with_context(|| format!("seat {}", a.name))?;
             let s = cfg.seat(a.name.as_str()).expect("added");
-            println!(
-                "added {}; restart the bridge service to serve it",
-                describe(&cfg, s)
-            );
+            println!("added {}. {APPLY_SEAT_CHANGE}", describe(&cfg, s));
         }
         Cmd::List => {
             if ctx.json {
@@ -136,7 +135,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 bail!("no seat {name}");
             }
             cfg.save(&path)?;
-            println!("removed seat {name}; restart the bridge service to stop serving it");
+            println!("removed seat {name}. {APPLY_SEAT_CHANGE}");
         }
     }
     Ok(EXIT_OK)

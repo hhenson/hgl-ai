@@ -1,5 +1,11 @@
 use super::*;
 
+const BRIDGE_SEEN_PREFIX: &str = "bridge-seen.";
+
+pub(crate) fn bridge_seen_key(host: &str) -> String {
+    format!("{BRIDGE_SEEN_PREFIX}{host}")
+}
+
 /// One exact `HGL_TREES` record and the KV revision observed for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TreeEntry {
@@ -8,6 +14,47 @@ pub struct TreeEntry {
 }
 
 impl Bus {
+    /// Remember the latest successful heartbeat for display after live presence expires.
+    /// A delayed write from the outgoing slot cannot move this time backward.
+    pub async fn remember_bridge_seen(&self, host: &str, stamp: &str) -> Result<()> {
+        Seat::new(host)?;
+        if hgl_ai_proto::parse_stamp(stamp).is_none() {
+            return Err(BusError::Nats("invalid bridge heartbeat time".into()));
+        }
+        let key = bridge_seen_key(host);
+        for _ in 0..APPEND_ATTEMPTS {
+            let (seen, revision) = self.state_last(&key).await?;
+            if seen.as_ref().is_some_and(|entry| {
+                hgl_ai_proto::parse_stamp(&entry.value).is_some() && entry.value.as_str() >= stamp
+            }) {
+                return Ok(());
+            }
+            match self.state_replace(&key, stamp, revision).await {
+                Ok(_) => return Ok(()),
+                Err(BusError::Conflict { .. }) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(BusError::Conflict { key, expected: 0 })
+    }
+
+    /// Last sightings for bridge status. Routing continues to use only `hosts()`.
+    pub async fn bridge_sightings(&self) -> Result<std::collections::BTreeMap<String, String>> {
+        let mut sightings = std::collections::BTreeMap::new();
+        let store = self.store(&self.state, KV_STATE).await?;
+        let filter = format!("{BRIDGE_SEEN_PREFIX}*");
+        for key in kv_read::filtered_keys(self, store, &filter, |_| true).await? {
+            let host = &key[BRIDGE_SEEN_PREFIX.len()..];
+            if Seat::new(host).is_ok()
+                && let Some(entry) = self.state_get(&key).await?
+                && hgl_ai_proto::parse_stamp(&entry.value).is_some()
+            {
+                sightings.insert(host.to_owned(), entry.value);
+            }
+        }
+        Ok(sightings)
+    }
+
     /// Write this bridge's heartbeat; it expires [`HOSTS_TTL`] after the last write.
     pub async fn host_put(&self, rec: &HostRecord) -> Result<()> {
         if rec.policy.main_node && (rec.policy.can_sleep || !rec.power.awake()) {
@@ -240,5 +287,37 @@ impl Bus {
     pub async fn trees_strict(&self) -> Result<Vec<TreeRecord>> {
         let store = self.store(&self.trees, KV_TREES).await?;
         list_json_strict(self, store).await
+    }
+}
+
+/// `HGL_TREES` access (PROTO-13); implemented for the hub connection.
+pub trait Registry: Send + Sync {
+    fn tree_put(&self, rec: &TreeRecord) -> impl Future<Output = crate::Result<()>> + Send;
+    /// Put `rec` merged with the record held, never losing a fresher one (hgl-ai#51).
+    fn tree_merge(
+        &self,
+        rec: &TreeRecord,
+    ) -> impl Future<Output = crate::Result<TreeRecord>> + Send;
+    fn tree_del(&self, key: &str) -> impl Future<Output = crate::Result<()>> + Send;
+    /// Delete `rec`'s record only while the one held is that tree's (hgl-ai#538).
+    fn tree_del_of(&self, rec: &TreeRecord) -> impl Future<Output = crate::Result<()>> + Send;
+    fn trees(&self) -> impl Future<Output = crate::Result<Vec<TreeRecord>>> + Send;
+}
+
+impl Registry for crate::Bus {
+    async fn tree_put(&self, rec: &TreeRecord) -> crate::Result<()> {
+        crate::Bus::tree_put(self, rec).await
+    }
+    async fn tree_merge(&self, rec: &TreeRecord) -> crate::Result<TreeRecord> {
+        crate::Bus::tree_merge(self, rec).await
+    }
+    async fn tree_del(&self, key: &str) -> crate::Result<()> {
+        crate::Bus::tree_del(self, key).await
+    }
+    async fn tree_del_of(&self, rec: &TreeRecord) -> crate::Result<()> {
+        crate::Bus::tree_del_of(self, rec).await
+    }
+    async fn trees(&self) -> crate::Result<Vec<TreeRecord>> {
+        crate::Bus::trees(self).await
     }
 }

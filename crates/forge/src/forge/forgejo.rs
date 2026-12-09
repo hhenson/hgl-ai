@@ -875,6 +875,51 @@ impl<'a> ForgejoForge<'a> {
             .ok_or_else(|| not_found(what))
     }
 
+    pub(super) async fn intake_issues(&self, repo: &str) -> Result<Vec<Value>> {
+        let api = self.repo_api(repo)?;
+        self.list(
+            "idle intake issues",
+            &format!("{api}/issues?state=open&type=issues"),
+        )
+        .await
+    }
+
+    pub(super) async fn intake_dependencies(&self, repo: &str, number: u64) -> Result<Vec<Value>> {
+        // Forgejo serves IssueListWithoutPagination here: no total or Link header.
+        let api = self.repo_api(repo)?;
+        let mut rows = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut bytes = 0;
+        for page in 1..=http::MAX_PAGES {
+            let path = format!("{api}/issues/{number}/dependencies?limit={PAGE_LIMIT}&page={page}");
+            let Some(reply) = self
+                .fetch(&self.url(&path), http::JSON, MAX_JSON, "issue dependencies")
+                .await?
+            else {
+                return Err(not_found("issue dependencies"));
+            };
+            bytes += reply.body.len();
+            if bytes > MAX_LIST {
+                return Err(resp("issue dependencies", "list exceeds size limit"));
+            }
+            let batch: Vec<Value> = serde_json::from_str(&reply.body)
+                .map_err(|_| resp("issue dependencies", "invalid list"))?;
+            if batch.is_empty() {
+                return Ok(rows);
+            }
+            for row in batch {
+                let id = row["id"]
+                    .as_u64()
+                    .ok_or_else(|| resp("issue dependencies", "missing id"))?;
+                if !seen.insert(id) {
+                    return Err(resp("issue dependencies", "repeated id"));
+                }
+                rows.push(row);
+            }
+        }
+        Err(resp("issue dependencies", "too many pages"))
+    }
+
     /// A complete paged list: every page read, `X-Total-Count` present and consistent, the
     /// item count equal to it, no item ID repeated, and every continuation inside the API base.
     async fn list(&self, what: &str, relative: &str) -> Result<Vec<Value>> {
@@ -2563,7 +2608,7 @@ impl Forge for ForgejoForge<'_> {
         let commit = self
             .commit_within(repo, sha, crate::forge::CONFIG_COMMIT_MAX)
             .await?
-            .ok_or_else(|| not_found("commit"))?;
+            .ok_or_else(|| invalid("commit not found (HTTP 404)"))?;
         parse_parents("git/commits", &commit)
     }
 

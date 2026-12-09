@@ -7,13 +7,16 @@ use std::time::Duration;
 use hgl_ai_proto::{Family, Role, Runtime, Seat, Tier};
 use serde::{Deserialize, Serialize};
 
+pub mod artifact;
 pub mod builder;
 pub mod console;
 pub mod fleet;
 pub mod forge;
 pub mod forge_install;
 pub mod github;
+pub mod install;
 pub mod lan;
+pub mod network;
 pub mod release;
 pub mod scheduler;
 pub mod turns;
@@ -118,6 +121,8 @@ pub struct Config {
     pub single_user: Option<SingleUser>,
     #[serde(default)]
     pub hub: Hub,
+    #[serde(default, skip_serializing_if = "network::Egress::is_default")]
+    pub egress: network::Egress,
     #[serde(default)]
     pub paths: Paths,
     #[serde(default)]
@@ -399,7 +404,11 @@ pub struct Hub {
 impl Default for Hub {
     fn default() -> Self {
         Hub {
-            url: "nats://127.0.0.1:4222".into(),
+            url: format!(
+                "nats://{}:{}",
+                network::DEFAULTS.server.listen,
+                network::DEFAULTS.server.port
+            ),
             token_file: "~/.config/hgl-ai/hub.token".into(),
         }
     }
@@ -954,6 +963,9 @@ pub struct Server {
     pub port: u16,
     pub store_dir: String,
     pub nats_version: String,
+    /// Version lock used for pinned installer downloads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_lock: Option<String>,
     /// How clients authenticate. A configuration from before hub users is `token`.
     #[serde(default = "HubAuth::legacy")]
     pub auth: HubAuth,
@@ -961,13 +973,10 @@ pub struct Server {
     #[serde(default, skip_serializing_if = "Units::is_user")]
     pub units: Units,
     /// The loopback WebSocket port the console's page reads the hub through (docs/owner.md
-    /// §3), served at `<console url>/nats`; `server install` sets it with the console.
+    /// §3), served at `console.websocket_path`; `server install` sets it with the console.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub websocket_port: Option<u16>,
 }
-
-/// The WebSocket port `server install` picks when the console is installed.
-pub const DEFAULT_WEBSOCKET_PORT: u16 = 4223;
 
 /// `users`: a hub user per client with its role's permissions (OWN-5); `token`: one
 /// shared token, every client alike (older installs; `doctor` warns).
@@ -987,10 +996,11 @@ impl HubAuth {
 impl Default for Server {
     fn default() -> Self {
         Server {
-            listen: "127.0.0.1".into(),
-            port: 4222,
+            listen: network::DEFAULTS.server.listen.clone(),
+            port: network::DEFAULTS.server.port,
             store_dir: "~/.local/share/hgl-ai/nats".into(),
-            nats_version: "2.15.3".into(),
+            nats_version: artifact::BUNDLED_LOCK.nats.clone(),
+            artifact_lock: None,
             auth: HubAuth::Users,
             units: Units::User,
             websocket_port: None,
@@ -1202,6 +1212,7 @@ impl Config {
             host: host.into(),
             single_user: None,
             hub: Hub::default(),
+            egress: Default::default(),
             paths: Paths::default(),
             limits: Limits::default(),
             power: Power::default(),
@@ -1610,6 +1621,14 @@ impl Config {
         }
         self.usage.validate().map_err(ConfigError::Invalid)?;
         builder::validate(&self.builder, &self.host).map_err(ConfigError::Invalid)?;
+        if self
+            .server
+            .as_ref()
+            .is_some_and(|s| s.port == 0 || s.websocket_port == Some(0))
+        {
+            return Err(ConfigError::Invalid("server ports must be nonzero".into()));
+        }
+        self.egress.validate().map_err(ConfigError::Invalid)?;
         self.lan.validate().map_err(ConfigError::Invalid)?;
         for d in [
             &self.limits.stale_after,

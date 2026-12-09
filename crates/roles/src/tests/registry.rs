@@ -1,0 +1,375 @@
+use super::*;
+
+/// hgl-ai#51: the report lists the trees, then a handoff turn registers a fresher record
+/// before the report writes its listing. The report keeps the turn's `handoff_seq`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_report_listed_before_a_handoff_turn_keeps_the_turns_record() {
+    let h = harness();
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let (tx, j) = h.start(&["w1"]);
+    let a = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 41, "[claude] Assign: demo#41 Rename it"),
+    );
+    eventually("assign acked", || h.bus.events(a) == [Ev::Ack]).await;
+    stop(tx, j).await;
+    let key = "build-1.w1.demo-41";
+    assert_eq!(h.bus.trees()[key].handoff_seq, Some(a));
+
+    // The startup report has listed the tree (handoff `a`) and waits to write it.
+    h.bus.hold_tree_merges();
+    let reports = h.bus.sent_containing("work_root uses").len();
+    let (tx, j) = h.start(&["w1"]);
+    eventually("the report holds its listing", || {
+        h.bus.tree_merges_held() == 1
+    })
+    .await;
+    let back = h.bus.push(
+        "w1",
+        note(
+            Kind::Sendback,
+            "w1",
+            41,
+            "[claude] Sent back: demo#41 at 1f461fa7",
+        ),
+    );
+    eventually("sendback acked", || h.bus.events(back) == [Ev::Ack]).await;
+    assert_eq!(
+        h.bus.trees()[key].handoff_seq,
+        Some(back),
+        "the turn's record"
+    );
+
+    h.bus.release_tree_merges();
+    eventually("the report", || {
+        h.bus.sent_containing("work_root uses").len() > reports
+    })
+    .await;
+    let rec = &h.bus.trees()[key];
+    assert_eq!(
+        (rec.seq, rec.handoff_seq),
+        (Some(a), Some(back)),
+        "the report did not take the handoff back"
+    );
+    stop(tx, j).await;
+}
+
+/// r3 on #57: the report lists a tree, then `closed` removes it and an `assign` makes the
+/// task's tree anew at that key. The report keeps the newer tree's record. (Its write of
+/// demo#40, listed first, is held: a held write of demo#41 holds that key's removal, #58.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_report_listed_before_a_tree_was_made_anew_keeps_the_new_record() {
+    let h = harness();
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let (tx, j) = h.start(&["w1"]);
+    for (i, t) in [(40, "Move it"), (41, "Rename it")] {
+        let a = h.bus.push(
+            "w1",
+            note(
+                Kind::Assign,
+                "w1",
+                i,
+                &format!("[claude] Assign: demo#{i} {t}"),
+            ),
+        );
+        eventually("assign acked", || h.bus.events(a) == [Ev::Ack]).await;
+    }
+    stop(tx, j).await;
+    let key = "build-1.w1.demo-41";
+
+    h.bus.hold_tree_merges();
+    let reports = h.bus.sent_containing("work_root uses").len();
+    let (tx, j) = h.start(&["w1"]);
+    eventually("the report holds its write of demo#40", || {
+        h.bus.tree_merges_held() == 1
+    })
+    .await;
+    let c = h.bus.push(
+        "w1",
+        note(Kind::Closed, "w1", 41, "[claude] Closed: demo#41"),
+    );
+    eventually("closed acked", || h.bus.events(c) == [Ev::Ack]).await;
+    let again = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 41, "[claude] Assign: demo#41 Again"),
+    );
+    eventually("assign acked", || h.bus.events(again) == [Ev::Ack]).await;
+    assert_eq!(h.bus.trees()[key].seq, Some(again), "the new tree's record");
+
+    h.bus.release_tree_merges();
+    eventually("the report", || {
+        h.bus.sent_containing("work_root uses").len() > reports
+    })
+    .await;
+    let rec = &h.bus.trees()[key];
+    assert_eq!(
+        (rec.seq, rec.handoff_seq),
+        (Some(again), Some(again)),
+        "the report did not bring the removed tree back"
+    );
+    stop(tx, j).await;
+}
+
+/// hgl-ai#58: the report has listed the tree and is writing it when `closed` removes the
+/// tree. The removal's deregistering waits for that write, so no record is left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_report_writing_a_tree_as_cleanup_removes_it_leaves_no_record() {
+    let h = harness();
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let (tx, j) = h.start(&["w1"]);
+    let a = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 41, "[claude] Assign: demo#41 Rename it"),
+    );
+    eventually("assign acked", || h.bus.events(a) == [Ev::Ack]).await;
+    stop(tx, j).await;
+    let key = "build-1.w1.demo-41";
+    let dir = h.work().join("w1/demo-41");
+    assert!(h.bus.trees().contains_key(key) && dir.exists());
+
+    // The report is past its check that the tree is there, inside the write.
+    h.bus.hold_tree_merges();
+    let reports = h.bus.sent_containing("work_root uses").len();
+    let (tx, j) = h.start(&["w1"]);
+    eventually("the report holds its write", || {
+        h.bus.tree_merges_held() == 1
+    })
+    .await;
+    let c = h.bus.push(
+        "w1",
+        note(Kind::Closed, "w1", 41, "[claude] Closed: demo#41"),
+    );
+    eventually("the tree removed", || !dir.exists()).await;
+
+    h.bus.release_tree_merges();
+    eventually("closed acked", || h.bus.events(c) == [Ev::Ack]).await;
+    eventually("the report", || {
+        h.bus.sent_containing("work_root uses").len() > reports
+    })
+    .await;
+    assert!(
+        !h.bus.trees().contains_key(key),
+        "the report did not register the removed tree"
+    );
+    stop(tx, j).await;
+}
+
+/// A separate CLI removal waits for a report already inside its registry write.
+#[tokio::test(start_paused = true)]
+async fn cli_removal_waits_for_report_before_deregistering() {
+    use hgl_ai_tree::Registry;
+
+    let h = harness();
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let (tx, j) = h.start(&["w1"]);
+    let a = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 41, "[claude] Assign: demo#41 Rename it"),
+    );
+    paused_until("assign acked", || h.bus.events(a) == [Ev::Ack]).await;
+    stop_paused(tx, j).await;
+
+    let key = "build-1.w1.demo-41";
+    h.bus.hold_tree_merges();
+    let (tx, j) = h.start(&["w1"]);
+    paused_until("report holds its write", || h.bus.tree_merges_held() == 1).await;
+    let mut cli_cfg = h.cfg.clone();
+    cli_cfg.paths.data_dir = h.root.join("other-data").display().to_string();
+    assert_ne!(cli_cfg.data_dir().unwrap(), h.cfg.data_dir().unwrap());
+    let cli_trees = Trees::new(&cli_cfg, h.git.clone()).unwrap();
+    let root = cli_trees.layout().root().to_path_buf();
+    let cli = tokio::spawn(async move { FileLock::registry(&root, key).await.unwrap() });
+    // The report holds the real registry lock, so the CLI's patient retries cannot take
+    // it however far the virtual clock runs.
+    settle(Duration::from_millis(200)).await;
+    assert!(
+        !cli.is_finished(),
+        "the CLI removal waits while the report holds the registry write"
+    );
+    h.bus.release_tree_merges();
+    paused_until("the CLI took the registry lock", || cli.is_finished()).await;
+    let held = cli.await.unwrap();
+    let task = TaskKey {
+        repo: "demo".into(),
+        issue: 41,
+    };
+    cli_trees
+        .remove(&seat("w1"), &task, false)
+        .unwrap()
+        .unwrap();
+    h.bus.tree_del(key).await.unwrap();
+    drop(held);
+    assert!(!h.bus.trees().contains_key(key));
+    stop_paused(tx, j).await;
+}
+
+/// A CLI holding the second tree's file lock removes it after the report lists it.
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn report_checks_tree_after_taking_registry_file_lock() {
+    use hgl_ai_tree::Registry;
+
+    let h = harness();
+    let trees = Trees::new(&h.cfg, h.git.clone()).unwrap();
+    for issue in [41, 42] {
+        let task = TaskKey {
+            repo: "demo".into(),
+            issue,
+        };
+        trees
+            .create(
+                &seat("w1"),
+                &task,
+                &hgl_ai_tree::Create::Implement {
+                    title: format!("Task {issue}"),
+                    base: None,
+                },
+            )
+            .unwrap();
+    }
+    let key = "build-1.w1.demo-42";
+    let listed = trees.list().unwrap();
+    let second = listed.iter().find(|t| t.record.key() == key).unwrap();
+    h.bus.tree_merge(&second.record).await.unwrap();
+    assert!(h.bus.trees().contains_key(key));
+    let held = FileLock::registry(trees.layout().root(), key)
+        .await
+        .unwrap();
+    let deps = Deps {
+        closed: Arc::new(|_: &str, _: u64, _: bool| None),
+        pr: Arc::new(hgl_ai_tree::stale::Unknown),
+        title: h.title.clone(),
+    };
+    let bridge = Arc::new(Bridge::new(
+        h.cfg.clone(),
+        h.bus.clone(),
+        Service::new(trees, deps),
+        h.disk.clone(),
+        h.opts.clone(),
+    ));
+    let reporting = {
+        let bridge = bridge.clone();
+        tokio::spawn(async move { hgl_ai_bridge::testing::report(&bridge).await })
+    };
+    paused_until("report waits on the second tree's file lock", || {
+        hgl_ai_bridge::testing::holds_registry_lock(&bridge, key)
+    })
+    .await;
+    let task = TaskKey {
+        repo: "demo".into(),
+        issue: 42,
+    };
+    let trees = Trees::new(&h.cfg, h.git.clone()).unwrap();
+    trees.remove(&seat("w1"), &task, false).unwrap().unwrap();
+    h.bus.tree_del(key).await.unwrap();
+    drop(held);
+    paused_until("the report finishes once the lock is released", || {
+        reporting.is_finished()
+    })
+    .await;
+    reporting.await.unwrap();
+    assert!(h.bus.trees().contains_key("build-1.w1.demo-41"));
+    assert!(
+        !h.bus.trees().contains_key(key),
+        "report recreated the removed tree's record"
+    );
+}
+
+/// hgl-ai#58: the report lists two trees; while it writes the first, `closed` removes the
+/// second. The report, checking before each write, does not register the second again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_report_does_not_register_a_tree_removed_after_its_listing() {
+    let h = harness();
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let (tx, j) = h.start(&["w1"]);
+    for (i, t) in [(41, "Rename it"), (42, "Move it")] {
+        let a = h.bus.push(
+            "w1",
+            note(
+                Kind::Assign,
+                "w1",
+                i,
+                &format!("[claude] Assign: demo#{i} {t}"),
+            ),
+        );
+        eventually("assign acked", || h.bus.events(a) == [Ev::Ack]).await;
+    }
+    stop(tx, j).await;
+    let (first, second) = ("build-1.w1.demo-41", "build-1.w1.demo-42");
+    let dir = h.work().join("w1/demo-42");
+    assert!(h.bus.trees().contains_key(second) && dir.exists());
+
+    // The report holds its write of the first tree (they are listed in key order).
+    h.bus.hold_tree_merges();
+    let reports = h.bus.sent_containing("work_root uses").len();
+    let (tx, j) = h.start(&["w1"]);
+    eventually("the report holds its first write", || {
+        h.bus.tree_merges_held() == 1
+    })
+    .await;
+    let c = h.bus.push(
+        "w1",
+        note(Kind::Closed, "w1", 42, "[claude] Closed: demo#42"),
+    );
+    eventually("the second tree removed", || !dir.exists()).await;
+
+    h.bus.release_tree_merges();
+    eventually("closed acked", || h.bus.events(c) == [Ev::Ack]).await;
+    eventually("the report", || {
+        h.bus.sent_containing("work_root uses").len() > reports
+    })
+    .await;
+    let trees = h.bus.trees();
+    assert!(
+        trees.contains_key(first),
+        "the first tree is still registered"
+    );
+    assert!(
+        !trees.contains_key(second),
+        "the report did not register the removed tree"
+    );
+    stop(tx, j).await;
+}
+
+/// The bot's P2: a removal on `landed` that fails (here the salvage patch cannot be written)
+/// is not forgotten once the end is recorded: it is tried again until it works, and
+/// reported then.
+#[tokio::test(start_paused = true)]
+async fn a_failed_removal_is_tried_again_until_it_works() {
+    let mut h = harness();
+    h.opts.cleanup_retry = Duration::from_millis(200);
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let (tx, j) = h.start(&["w1"]);
+    let a = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 61, "[claude] Assign: demo#61 Sixty-one"),
+    );
+    paused_until("assign acked", || h.bus.events(a) == [Ev::Ack]).await;
+    let dir = h.work().join("w1/demo-61");
+    std::fs::write(dir.join("src/wip.txt"), "unsaved\n").unwrap();
+    // No salvage directory can be made: the patch cannot be written, so nothing is removed.
+    let salvage = h.work().join("salvage");
+    std::fs::write(&salvage, "not a directory").unwrap();
+    let l = h.bus.push("w1", landed_for(&h, "w1", 61, false));
+    paused_until("landed acked", || h.bus.events(l) == [Ev::Ack]).await;
+    assert_eq!(h.bus.ended("w1", "demo", 61), Some(l), "the end stands");
+    let told = h.bus.sent_containing("Cleanup: demo#61");
+    assert_eq!(told.len(), 1);
+    assert!(told[0].body.contains("tried again"), "{}", told[0].body);
+    settle(Duration::from_millis(500)).await;
+    assert!(dir.exists(), "still owed");
+    assert!(h.bus.trees().contains_key("build-1.w1.demo-61"));
+    // It can be written again: the next try removes the tree, salvages the work, says so.
+    std::fs::remove_file(&salvage).unwrap();
+    paused_until("removed on a later try", || !dir.exists()).await;
+    paused_until("reported", || {
+        !h.bus.sent_containing("removed demo-61 at try").is_empty()
+    })
+    .await;
+    assert!(!h.bus.trees().contains_key("build-1.w1.demo-61"));
+    let patches: Vec<_> = std::fs::read_dir(&salvage).unwrap().flatten().collect();
+    assert_eq!(patches.len(), 1);
+    stop_paused(tx, j).await;
+    let owed = h.root.join("data/bridge/cleanup/w1.json");
+    assert_eq!(std::fs::read_to_string(owed).unwrap().trim(), "[]");
+}

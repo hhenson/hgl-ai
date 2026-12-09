@@ -521,6 +521,9 @@ impl GateRig {
             let lanes = service::lanes(&cfg, std::path::PathBuf::from("ssh")).unwrap();
             let origin = bare.display().to_string();
             let settings = Settings {
+                author: hgl_ai_config::install::InstallProfile::legacy()
+                    .builder_git
+                    .clone(),
                 clone_url: Arc::new(move |_| origin.clone()),
                 toolchains: vec!["git".into()],
                 heartbeat: service::HEARTBEAT,

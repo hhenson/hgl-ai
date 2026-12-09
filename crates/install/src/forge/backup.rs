@@ -1,10 +1,12 @@
 //! Hourly off-host database dump, hub store copy, restore, and `doctor` age check (FORGE-15).
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use hgl_ai_bus::{Bus, TickClock, TickSource, TickSubscriber, UtcClock};
 use hgl_ai_config::{ForgeBackup, ForgeDatabase, ForgeInstall, ForgeServer};
-use hgl_ai_proto::repo_key;
+use hgl_ai_proto::{FORGE_BACKUP_SCHEDULE, repo_key};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
@@ -13,8 +15,11 @@ use crate::forge::product_cmd;
 use crate::forge::render::ini_path;
 use crate::forge::scopes::database_file;
 use crate::service::{systemd_env, systemd_word};
-use crate::sys::{Cmd, System};
-use crate::{Result, io_at, other, run_ok};
+use crate::sys::{Cmd, RealSystem, System};
+use crate::{Env, Result, io_at, other, run_ok};
+
+mod store;
+use store::Inventory;
 
 pub const LATEST_FILE: &str = "latest.json";
 
@@ -121,9 +126,10 @@ struct ResumePid<'a> {
 
 impl<'a> ResumePid<'a> {
     fn resume(mut self) -> Result<()> {
-        if let Some(pid) = self.pid.take() {
-            run_ok(self.sys, &Cmd::new("kill").args(["-CONT", &pid]))?;
+        if let Some(pid) = &self.pid {
+            run_ok(self.sys, &Cmd::new("kill").args(["-CONT", pid]))?;
         }
+        self.pid = None;
         Ok(())
     }
 }
@@ -145,8 +151,14 @@ pub struct WatchdogGuard {
 impl Drop for WatchdogGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.active_file);
-        if let Some(mut c) = self.child.take() {
-            let _ = c.wait();
+        self.wait();
+    }
+}
+
+impl WatchdogGuard {
+    fn wait(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.wait();
         }
     }
 }
@@ -175,11 +187,21 @@ pub fn spawn_quiesce_watchdog_for(
     std::fs::write(&state_file, format!("{nats_pid}\n")).map_err(io_at(&state_file))?;
     std::fs::write(&active_file, format!("{backup_pid}\n")).map_err(io_at(&active_file))?;
 
+    // A replacement backup or systemd stop hook may win recovery after the owner
+    // dies. Serialize with them before touching markers or signaling NATS.
+    let dead_lock = if cfg!(target_os = "linux") {
+        let lock = sh_quote(&quiesce_dir.join("backup.lock").display().to_string());
+        format!("exec 9>>{lock}; flock -x 9 || exit 1; ")
+    } else {
+        String::new()
+    };
     let script = format!(
-        "i=0; while [ -e {act} ] && [ \"$i\" -lt 300 ]; do \
-         if ! kill -0 {bpid} 2>/dev/null; then : > {tri}; kill -CONT {npid} 2>/dev/null || true; rm -f {act}; exit 0; fi; \
+        "owns_marker() {{ [ \"$(cat {act} 2>/dev/null)\" = {bpid} ]; }}; \
+         resume() {{ if owns_marker; then : > {tri}; kill -CONT {npid} 2>/dev/null || true; rm -f {act}; fi; }}; \
+         i=0; while [ -e {act} ] && [ \"$i\" -lt 300 ]; do \
+         if ! kill -0 {bpid} 2>/dev/null; then {dead_lock}resume; exit 0; fi; \
          i=$((i+1)); sleep 0.1; done; \
-         if [ -e {act} ]; then : > {tri}; kill -CONT {npid} 2>/dev/null || true; rm -f {act}; fi",
+         resume",
         act = sh_quote(&active_file.display().to_string()),
         tri = sh_quote(&tripped_file.display().to_string()),
         bpid = backup_pid,
@@ -660,11 +682,11 @@ fn snapshot_hub_store(
     staging: &Path,
     archive: &Path,
     store: &Path,
-    proc_root: &Path,
-) -> Result<()> {
-    recover_stale_quiesce_state_with(sys, quiesce_dir, proc_root)?;
+    _proc_root: &Path,
+) -> Result<u64> {
     let pid_file = crate::nats::pid_path(store);
-    if sys.exists(&pid_file) {
+    let snap_dir = staging.join("hub-snapshot");
+    let (source, archive_root) = if sys.exists(&pid_file) {
         let pid_text = sys.read_to_string(&pid_file).map_err(io_at(&pid_file))?;
         let pid: u32 = pid_text
             .trim()
@@ -674,105 +696,108 @@ fn snapshot_hub_store(
         run_ok(sys, &Cmd::new("kill").args(["-0", &pid_str]))?;
         #[cfg(target_os = "linux")]
         {
-            verify_pid_is_store_nats_server(proc_root, pid, store)?;
-            verify_cold_store_settled(proc_root, store, Some(pid), COLD_SCAN_ATTEMPTS, &|| {
+            verify_pid_is_store_nats_server(_proc_root, pid, store)?;
+            verify_cold_store_settled(_proc_root, store, Some(pid), COLD_SCAN_ATTEMPTS, &|| {
                 std::thread::sleep(COLD_SCAN_PAUSE)
             })?;
         }
-        let snap_dir = staging.join("hub-snapshot");
-        sys.remove_dir_all(&snap_dir).map_err(io_at(&snap_dir))?;
         sys.mkdir(&snap_dir).map_err(io_at(&snap_dir))?;
         sys.chmod(&snap_dir, 0o700).map_err(io_at(&snap_dir))?;
 
         // Arm independent recovery watchdog outside staging before SIGSTOP so unit or process
         // termination never loses recovery state or leaves NATS suspended.
         let watchdog = spawn_quiesce_watchdog(quiesce_dir, pid)?;
+        sys.say("hub store backup: briefly pausing NATS to capture JetStream files");
         run_ok(sys, &Cmd::new("kill").args(["-STOP", &pid_str]))?;
         let guard = ResumePid {
             sys,
             pid: Some(pid_str),
         };
-        let copy_res = run_ok(
-            sys,
-            &Cmd::new("cp").args([
-                "-a",
-                &format!("{}/.", store.display()),
-                &snap_dir.display().to_string(),
-            ]),
-        );
+        let copy_res = (|| {
+            let source = Inventory::read(store)?;
+            source.verify_hub(store)?;
+            run_ok(
+                sys,
+                &Cmd::new("cp").args([
+                    "-a",
+                    &format!("{}/.", store.display()),
+                    &snap_dir.display().to_string(),
+                ]),
+            )?;
+            Ok::<_, crate::Error>(source)
+        })();
         let resume_res = guard.resume();
-        let tripped = watchdog.as_ref().is_some_and(|(_, tri)| tri.exists());
-        drop(watchdog);
+        let tripped = watchdog.is_some_and(|(mut guard, tripped)| {
+            if resume_res.is_err() {
+                guard.wait();
+            }
+            drop(guard);
+            tripped.exists()
+        });
         if resume_res.is_ok() {
             let _ = sys.remove_file(&quiesce_dir.join("hub-quiesce.state"));
+            sys.say("hub store backup: NATS resumed");
         }
         let _ = sys.remove_file(&quiesce_dir.join("hub-quiesce.tripped"));
-        copy_res?;
         resume_res?;
         if tripped {
-            let _ = sys.remove_dir_all(&snap_dir);
             return Err(other(
-                "hub store quiescence watchdog resumed NATS before snapshot finished; refusing unconsistent archive",
+                "hub store quiescence watchdog resumed NATS before the capture finished",
             ));
         }
-        let _ = sys.remove_file(&snap_dir.join("nats.pid"));
-        run_ok(
-            sys,
-            &Cmd::new("tar").args([
-                "-czf",
-                &archive.display().to_string(),
-                "-C",
-                &snap_dir.display().to_string(),
-                ".",
-            ]),
-        )?;
-        let _ = sys.remove_dir_all(&snap_dir);
-        return Ok(());
-    }
-    #[cfg(target_os = "linux")]
-    verify_cold_store_settled(proc_root, store, None, COLD_SCAN_ATTEMPTS, &|| {
-        std::thread::sleep(COLD_SCAN_PAUSE)
-    })?;
-    #[cfg(not(target_os = "linux"))]
-    {
-        let out = sys
-            .query(&Cmd::new("lsof").args(["+D", &store.display().to_string()]))
-            .map_err(|e| {
-                other(format!(
-                    "cannot run lsof to verify cold hub store: {}",
-                    e.kind()
-                ))
-            })?;
-        if !out.stdout.trim().is_empty() {
-            return Err(other(format!(
-                "refusing unquiesced tar of active hub store {} without {}",
-                store.display(),
-                pid_file.display()
-            )));
+        let source = copy_res?;
+        let snap_pid = crate::nats::pid_path(&snap_dir);
+        sys.remove_file(&snap_pid).map_err(io_at(&snap_pid))?;
+        source.verify_capture("copy", &Inventory::read(&snap_dir)?)?;
+        (source, snap_dir.as_path())
+    } else {
+        #[cfg(target_os = "linux")]
+        verify_cold_store_settled(_proc_root, store, None, COLD_SCAN_ATTEMPTS, &|| {
+            std::thread::sleep(COLD_SCAN_PAUSE)
+        })?;
+        #[cfg(not(target_os = "linux"))]
+        {
+            let out = sys
+                .query(&Cmd::new("lsof").args(["+D", &store.display().to_string()]))
+                .map_err(|e| other(format!("cannot run lsof to verify cold hub store: {e}")))?;
+            if !out.stdout.trim().is_empty() {
+                return Err(other(format!(
+                    "refusing unquiesced tar of active hub store {} without {}",
+                    store.display(),
+                    pid_file.display()
+                )));
+            }
         }
-    }
-    strict_tar_cold_store(sys, archive, store)
-}
-
-fn strict_tar_cold_store(sys: &dyn System, archive: &Path, store: &Path) -> Result<()> {
-    let out = sys
-        .query(&Cmd::new("tar").args([
+        let source = Inventory::read(store)?;
+        source.verify_hub(store)?;
+        (source, store)
+    };
+    run_ok(
+        sys,
+        &Cmd::new("tar").args([
             "-czf",
             &archive.display().to_string(),
             "-C",
-            &store.display().to_string(),
+            &archive_root.display().to_string(),
             ".",
-        ]))
-        .map_err(|e| other(format!("cannot run tar: {}", e.kind())))?;
-    if !out.ok() {
-        return Err(other(format!(
-            "tar -czf {} from {} failed: {}",
-            archive.display(),
-            store.display(),
-            out.detail()
-        )));
+        ]),
+    )?;
+    if archive_root == snap_dir {
+        sys.remove_dir_all(&snap_dir).map_err(io_at(&snap_dir))?;
     }
-    Ok(())
+    let unpacked = staging.join("hub-archive-check");
+    sys.mkdir(&unpacked).map_err(io_at(&unpacked))?;
+    run_ok(
+        sys,
+        &Cmd::new("tar").args([
+            "-xzf",
+            &archive.display().to_string(),
+            "-C",
+            &unpacked.display().to_string(),
+        ]),
+    )?;
+    source.verify_capture("archive", &Inventory::read(&unpacked)?)?;
+    Ok(source.bytes())
 }
 
 /// Resolve the hub JetStream store path required for both `forge backup` and `doctor`:
@@ -792,6 +817,91 @@ pub fn backup(
     hub_store_override: Option<&Path>,
 ) -> Result<Vec<String>> {
     backup_at(sys, f, hub_store_override, Utc::now())
+}
+
+fn backup_settings(f: &ForgeInstall) -> Result<(&ForgeServer, &ForgeBackup)> {
+    let s = f
+        .server
+        .as_ref()
+        .ok_or_else(|| other("no [forge_install.server] in the configuration"))?;
+    let b = f
+        .backup
+        .as_ref()
+        .ok_or_else(|| other("no [forge_install.backup] in the configuration"))?;
+    Ok((s, b))
+}
+
+/// Consume scheduler ticks using the same backup path as the manual command.
+pub async fn watch(
+    bus: &Bus,
+    env: Env,
+    f: ForgeInstall,
+    hub_store: Option<PathBuf>,
+    shutdown: impl Future<Output = ()>,
+) -> Result<()> {
+    let _ = backup_settings(&f)?;
+    let mut subscriber =
+        TickSubscriber::durable(bus, FORGE_BACKUP_SCHEDULE, [FORGE_BACKUP_SCHEDULE])
+            .await
+            .map_err(|e| other(e.to_string()))?;
+    println!("watching {FORGE_BACKUP_SCHEDULE} ticks");
+    run_ticks(&mut subscriber, &UtcClock, shutdown, async || {
+        let env = env.clone();
+        let f = f.clone();
+        let hub_store = hub_store.clone();
+        let pass = tokio::task::spawn_blocking(move || {
+            backup(&RealSystem::new(env), &f, hub_store.as_deref())
+        })
+        .await
+        .map_err(|e| other(format!("backup worker: {e}")))?;
+        match pass {
+            Ok(lines) => {
+                for line in lines {
+                    println!("{line}");
+                }
+            }
+            Err(e) => eprintln!("{FORGE_BACKUP_SCHEDULE} tick: {e}"),
+        }
+        Ok(())
+    })
+    .await
+}
+
+async fn run_ticks<S: TickSource, C: TickClock>(
+    subscriber: &mut TickSubscriber<S, C>,
+    clock: &C,
+    shutdown: impl Future<Output = ()>,
+    mut backup_pass: impl AsyncFnMut() -> Result<()>,
+) -> Result<()> {
+    tokio::pin!(shutdown);
+    loop {
+        let delivery = tokio::select! {
+            biased;
+            _ = &mut shutdown => return Ok(()),
+            tick = subscriber.next(Duration::from_secs(30)) => tick,
+        }
+        .map_err(|e| other(e.to_string()))?;
+        let Some(tick) = delivery else { continue };
+        // The pull may have waited after the subscriber sampled its clock.
+        if clock.now_secs() <= tick.not_after_secs() {
+            backup_pass().await?;
+        }
+        // A completed attempt (including a busy lock or an ordinary backup error) consumes
+        // the tick. An interrupted pass remains pending, subject to the freshness window.
+        tick.ack().await.map_err(|e| other(e.to_string()))?;
+    }
+}
+
+/// Use a fresh pair of names under backup.lock, even for two passes in the same second.
+fn archive_names(sys: &dyn System, dump_dir: &Path, stamp: &str) -> (String, String) {
+    for name in std::iter::once(stamp.to_string()).chain((2..).map(|n| format!("{stamp}-{n}"))) {
+        let forge = format!("forge-dump-{name}.tar.gz");
+        let hub = format!("hub-store-{name}.tar.gz");
+        if !sys.exists(&dump_dir.join(&forge)) && !sys.exists(&dump_dir.join(&hub)) {
+            return (forge, hub);
+        }
+    }
+    unreachable!()
 }
 
 /// [`backup`] at an explicit UTC timestamp (for deterministic scripted-time tests).
@@ -814,14 +924,7 @@ fn backup_at_with_proc(
     now: DateTime<Utc>,
     proc_root: &Path,
 ) -> Result<Vec<String>> {
-    let s = f
-        .server
-        .as_ref()
-        .ok_or_else(|| other("no [forge_install.server] in the configuration"))?;
-    let b = f
-        .backup
-        .as_ref()
-        .ok_or_else(|| other("no [forge_install.backup] in the configuration"))?;
+    let (s, b) = backup_settings(f)?;
     let dump_dir = b.dump_dir_for(s);
     let staging = dump_dir.join(".staging");
     sys.mkdir(&dump_dir).map_err(io_at(&dump_dir))?;
@@ -835,8 +938,7 @@ fn backup_at_with_proc(
         }
     })?;
     let stamp = now.format("%Y%m%dT%H%M%SZ").to_string();
-    let forge_name = format!("forge-dump-{stamp}.tar.gz");
-    let hub_name = format!("hub-store-{stamp}.tar.gz");
+    let (forge_name, hub_name) = archive_names(sys, &dump_dir, &stamp);
     let hub_store = required_hub_store(b, hub_store_override);
 
     if sys.dry_run() {
@@ -940,6 +1042,16 @@ fn backup_at_with_proc(
         }
     }
 
+    // Verify both captures before publishing either archive or advancing latest.json.
+    let staged_hub = hub_store
+        .as_deref()
+        .map(|store| {
+            let archive = staging.join(&hub_name);
+            let bytes = snapshot_hub_store(sys, &dump_dir, &staging, &archive, store, proc_root)?;
+            Ok::<_, crate::Error>((archive, bytes))
+        })
+        .transpose()?;
+
     sys.chmod(&staged_forge, 0o600)
         .map_err(io_at(&staged_forge))?;
     let forge_sha = sha256_file(sys, &staged_forge)?;
@@ -956,9 +1068,7 @@ fn backup_at_with_proc(
         b.off_host_dir
     )];
 
-    let (hub_dump_name, hub_sha) = if let Some(store) = hub_store.as_deref() {
-        let staged_hub = staging.join(&hub_name);
-        snapshot_hub_store(sys, &dump_dir, &staging, &staged_hub, store, proc_root)?;
+    let (hub_dump_name, hub_sha) = if let Some((staged_hub, bytes)) = staged_hub {
         sys.chmod(&staged_hub, 0o600).map_err(io_at(&staged_hub))?;
         let sha = sha256_file(sys, &staged_hub)?;
         let local_hub = dump_dir.join(&hub_name);
@@ -967,7 +1077,7 @@ fn backup_at_with_proc(
         sys.chmod(&local_hub, 0o600).map_err(io_at(&local_hub))?;
         copy_to_off_host(sys, &local_hub, &b.off_host_dir, &hub_name)?;
         out.push(format!(
-            "hub store: {hub_name} ({}) -> {}",
+            "hub store: {hub_name} ({bytes} source bytes, sha256 {}) -> {}",
             &sha[..12],
             b.off_host_dir
         ));
@@ -1426,7 +1536,7 @@ pub fn doctor_check_for(
         return Check::ok("forge backup", "not configured");
     };
     let require_hub = required_hub_store(b, configured_hub_store).is_some();
-    let fix = "`hgl-ai forge backup` and verify the hourly backup timer";
+    let fix = "run `hgl-ai forge backup` or `hgl-ai schedule trigger forge-backup`, then verify the hourly backup trigger";
     if !b.off_host_dir.starts_with('/') {
         let Some((host, remote_dir)) = parse_remote_target(&b.off_host_dir) else {
             return Check::fail(
@@ -1510,14 +1620,13 @@ pub fn backup_unit_names(f: &ForgeInstall) -> (String, String) {
 
 /// Systemd oneshot service unit for hourly forge backups.
 pub fn backup_service(exe: &Path, config: &Path, f: &ForgeInstall, s: &ForgeServer) -> String {
-    let data = s.data_dir.trim_end_matches('/');
-    let dump_dir = f
-        .backup
-        .as_ref()
-        .map_or_else(|| PathBuf::from(data).join("backup"), |b| b.dump_dir_for(s));
+    render_backup_service(exe, config, f, s, None)
+}
+
+fn recovery_shell(dump_dir: &Path) -> String {
     let state_file = dump_dir.join("hub-quiesce.state");
     let active_file = dump_dir.join("hub-quiesce.active");
-    let recover_sh = format!(
+    format!(
         "f={st}; if [ -s \"$f\" ]; then read -r pid _ < \"$f\"; \
          case \"$pid\" in ''|*[!0-9]*) rm -f \"$f\" {act};; *) \
          if ! kill -0 \"$pid\" 2>/dev/null; then rm -f \"$f\" {act}; \
@@ -1529,28 +1638,107 @@ pub fn backup_service(exe: &Path, config: &Path, f: &ForgeInstall, s: &ForgeServ
          else exit 1; fi;; esac; fi",
         st = sh_quote(&state_file.display().to_string()),
         act = sh_quote(&active_file.display().to_string()),
-    );
+    )
+}
+
+fn locked_recovery_shell(dump_dir: &Path) -> String {
+    let lock = sh_quote(&dump_dir.join("backup.lock").display().to_string());
+    let state = sh_quote(&dump_dir.join("hub-quiesce.state").display().to_string());
+    let recover = sh_quote(&recovery_shell(dump_dir));
+    format!("if [ -s {state} ]; then exec flock -n -E 0 {lock} /bin/sh -c {recover}; fi")
+}
+
+fn render_backup_service(
+    exe: &Path,
+    config: &Path,
+    f: &ForgeInstall,
+    s: &ForgeServer,
+    credential: Option<&Path>,
+) -> String {
+    let data = s.data_dir.trim_end_matches('/');
+    let dump_dir = f
+        .backup
+        .as_ref()
+        .map_or_else(|| PathBuf::from(data).join("backup"), |b| b.dump_dir_for(s));
+    let (description, service, watch_arg, env_cred, install) = match credential {
+        Some(path) => (
+            "scheduled",
+            "Type=simple\nRestart=on-failure\nRestartSec=10s\n",
+            " --watch",
+            systemd_env(hgl_ai_config::CREDENTIAL_ENV, &path.display().to_string()),
+            "\n[Install]\nWantedBy=multi-user.target\n",
+        ),
+        None => ("hourly", "Type=oneshot\n", "", String::new(), ""),
+    };
     format!(
         "[Unit]\n\
-         Description={product} hourly off-host backup\n\
+         Description={product} {description} off-host backup\n\
          After=network-online.target\n\
          \n\
          [Service]\n\
-         Type=oneshot\n\
+         {service}\
          KillMode=process\n\
          User={user}\n\
          Group={user}\n\
          WorkingDirectory={data}\n\
-         {env_cfg}\
-         ExecStart={exe} --config {cfg} forge backup\n\
-         ExecStopPost=-/bin/sh -c {rec}\n",
+         {env_cfg}{env_cred}\
+         ExecStart={exe} --config {cfg} forge backup{watch_arg}\n\
+         ExecStopPost=-/bin/sh -c {rec}\n{install}",
         product = f.product,
         user = s.run_user,
         env_cfg = systemd_env("HGL_AI_CONFIG", &config.display().to_string()),
         exe = systemd_word(&exe.display().to_string()),
         cfg = systemd_word(&config.display().to_string()),
-        rec = systemd_word(&recover_sh),
+        rec = systemd_word(&locked_recovery_shell(&dump_dir)),
     )
+}
+
+/// Install and start the tick-driven service under a name distinct from the timer's oneshot.
+pub fn install_watch(sys: &dyn System, f: &ForgeInstall, credential: &Path) -> Result<Vec<String>> {
+    let (s, b) = backup_settings(f)?;
+    watch_credential(sys, credential)?;
+    let name = format!("{}-backup-watch.service", f.product);
+    let unit_dir = Path::new(&s.unit_dir);
+    let path = unit_dir.join(&name);
+    let env = sys.env();
+    let body = render_backup_service(&env.exe, &env.config_path, f, s, Some(credential));
+    sys.write(&path, body.as_bytes(), 0o644)
+        .map_err(io_at(&path))?;
+
+    // A legacy unit already installed beside the watcher must use the same lock in
+    // its stop hook. Replace only the previous generated hook in that unit.
+    let legacy_path = unit_dir.join(backup_unit_names(f).0);
+    if sys.exists(&legacy_path) {
+        let legacy = sys
+            .read_to_string(&legacy_path)
+            .map_err(io_at(&legacy_path))?;
+        let dump_dir = b.dump_dir_for(s);
+        let old = format!(
+            "ExecStopPost=-/bin/sh -c {}\n",
+            systemd_word(&recovery_shell(&dump_dir))
+        );
+        let new = format!(
+            "ExecStopPost=-/bin/sh -c {}\n",
+            systemd_word(&locked_recovery_shell(&dump_dir))
+        );
+        if legacy.contains(&old) {
+            sys.write(&legacy_path, legacy.replace(&old, &new).as_bytes(), 0o644)
+                .map_err(io_at(&legacy_path))?;
+        }
+    }
+    run_ok(sys, &Cmd::new(s.manager()).arg("daemon-reload"))?;
+    run_ok(sys, &Cmd::new(s.manager()).args(["enable", "--now", &name]))?;
+    Ok(vec![format!(
+        "backup watcher: {name} enabled ({})",
+        path.display()
+    )])
+}
+
+pub fn watch_credential(sys: &dyn System, path: &Path) -> Result<hgl_ai_bus::Credential> {
+    let credential = crate::token::read_credential(sys, path)?;
+    credential
+        .filter(|c| c.role() == Some(crate::users::Role::ForgeBackup.as_str()))
+        .ok_or_else(|| other("forge backup watcher requires a hub NKey with role forge-backup"))
 }
 
 /// Systemd hourly timer unit for forge backups.
@@ -1607,6 +1795,119 @@ mod tests {
     use crate::doctor::Level;
     use crate::sys::Output;
     use crate::sys::fake::Fake;
+    use hgl_ai_bus::{ScriptedClock, TickMessage};
+    use hgl_ai_proto::timer::secs_to_stamp;
+    use hgl_ai_proto::{Event, EventKind, TickEvent};
+
+    #[tokio::test(start_paused = true)]
+    async fn watcher_runs_matching_scheduled_and_manual_ticks_once_while_fresh() {
+        struct Msg {
+            seq: u64,
+            subject: String,
+            payload: Vec<u8>,
+        }
+
+        impl TickMessage for Msg {
+            fn seq(&self) -> u64 {
+                self.seq
+            }
+            fn subject(&self) -> &str {
+                &self.subject
+            }
+            fn published_at(&self) -> DateTime<Utc> {
+                DateTime::UNIX_EPOCH
+            }
+            fn payload(&self) -> &[u8] {
+                &self.payload
+            }
+            async fn ack(&self) -> hgl_ai_bus::Result<()> {
+                Ok(())
+            }
+            async fn nak(&self, _: Duration) -> hgl_ai_bus::Result<()> {
+                unreachable!()
+            }
+        }
+
+        struct Source {
+            ticks: std::collections::VecDeque<Msg>,
+            clock: ScriptedClock,
+        }
+
+        impl TickSource for Source {
+            type Msg = Msg;
+
+            fn is_durable(&self) -> bool {
+                true
+            }
+
+            fn cursor(&self) -> Option<u64> {
+                None
+            }
+
+            async fn next_raw(&mut self, _: Duration) -> hgl_ai_bus::Result<Option<Msg>> {
+                let msg = self
+                    .ticks
+                    .pop_front()
+                    .ok_or_else(|| hgl_ai_bus::BusError::Nats("end of scripted ticks".into()))?;
+                if msg.seq == 6 {
+                    self.clock.advance(2);
+                }
+                Ok(Some(msg))
+            }
+        }
+
+        let clock = ScriptedClock::new(100);
+        let ticks = [
+            (1, "other", 1, 110, false),
+            (2, FORGE_BACKUP_SCHEDULE, 1, 99, false),
+            (3, FORGE_BACKUP_SCHEDULE, 2, 110, false),
+            (4, FORGE_BACKUP_SCHEDULE, 2, 110, false),
+            (5, FORGE_BACKUP_SCHEDULE, 3, 110, true),
+            (6, FORGE_BACKUP_SCHEDULE, 4, 101, true),
+        ]
+        .into_iter()
+        .map(|(stream_seq, schedule, seq, expiry, manual)| {
+            let due = secs_to_stamp(90);
+            let mut ev = Event::new(
+                format!("tick-{schedule}-{seq}"),
+                due.clone(),
+                "scheduler".into(),
+                EventKind::Tick,
+            );
+            ev.tick = Some(TickEvent {
+                schedule: schedule.into(),
+                seq,
+                due,
+                not_after: secs_to_stamp(expiry),
+                manual,
+            });
+            Msg {
+                seq: stream_seq,
+                subject: EventKind::Tick.subject(),
+                payload: serde_json::to_vec(&ev).unwrap(),
+            }
+        })
+        .collect();
+        let source = Source {
+            ticks,
+            clock: clock.clone(),
+        };
+        let mut sub =
+            TickSubscriber::with_parts(source, clock.clone(), [FORGE_BACKUP_SCHEDULE]).unwrap();
+        let mut passes = 0;
+        let result = run_ticks(&mut sub, &clock, std::future::pending(), async || {
+            passes += 1;
+            Ok(())
+        })
+        .await;
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("end of scripted ticks")
+        );
+        assert_eq!(passes, 2);
+    }
 
     fn forge_with_backup(dir: &Path, remote_off_host: Option<&str>) -> ForgeInstall {
         let off = remote_off_host
@@ -1640,6 +1941,19 @@ hub_store_dir = "{d}/hub-store"
         .unwrap()
     }
 
+    fn write_hub_fixture(path: &Path) {
+        let streams = path.join("jetstream/$G/streams");
+        for name in store::required_streams() {
+            let stream = streams.join(name);
+            std::fs::create_dir_all(&stream).unwrap();
+            std::fs::write(stream.join("meta.inf"), b"stream metadata").unwrap();
+            std::fs::write(stream.join("meta.sum"), b"checksum").unwrap();
+        }
+        let messages = streams.join("KV_HGL_STATE/msgs");
+        std::fs::create_dir_all(&messages).unwrap();
+        std::fs::write(messages.join("1.blk"), b"persisted state").unwrap();
+    }
+
     #[test]
     fn backup_copies_forge_dump_and_hub_store_off_host_and_doctor_checks_age() {
         let dir = tempfile::tempdir().unwrap();
@@ -1654,8 +1968,7 @@ hub_store_dir = "{d}/hub-store"
         .unwrap();
         sys.write(&dir.path().join("forge/data/forge.db"), b"db", 0o640)
             .unwrap();
-        sys.write(&dir.path().join("hub-store/marker"), b"hub", 0o600)
-            .unwrap();
+        write_hub_fixture(&dir.path().join("hub-store"));
         sys.on(|c| {
             if c.program == "sqlite3" {
                 // Create the staged forge.db expected by tar.
@@ -1668,6 +1981,9 @@ hub_store_dir = "{d}/hub-store"
                 Output::success("")
             } else if c.program == "tar" && c.args.first().map(String::as_str) == Some("-czf") {
                 std::fs::write(&c.args[1], b"tar-gz-bytes").unwrap();
+                Output::success("")
+            } else if c.program == "tar" && c.args.first().map(String::as_str) == Some("-xzf") {
+                write_hub_fixture(Path::new(&c.args[3]));
                 Output::success("")
             } else {
                 Output::success("")
@@ -1730,6 +2046,32 @@ hub_store_dir = "{d}/hub-store"
         let stale = doctor_check(&sys, &f, s, t0 + chrono::Duration::seconds(7201));
         assert_eq!(stale.level, Level::Fail, "{stale:?}");
         assert!(stale.detail.contains("limit 120m"), "{stale:?}");
+
+        let dump_dir = f.backup.as_ref().unwrap().dump_dir_for(s);
+        let latest = dump_dir.join(LATEST_FILE);
+        let manifest = sys.read(&latest).unwrap();
+        let quiesce = dump_dir.join("hub-quiesce.state");
+        sys.write(&quiesce, b"simulated in-flight backup\n", 0o600)
+            .unwrap();
+        let lock = sys.lock_exclusive(&dump_dir.join("backup.lock")).unwrap();
+        let err = backup_at_with_proc(&sys, &f, None, t0, &proc_root).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("another `forge backup` is running")
+        );
+        assert_eq!(sys.read(&latest).unwrap(), manifest);
+        assert_eq!(sys.read(&quiesce).unwrap(), b"simulated in-flight backup\n");
+        drop(lock);
+
+        backup_at_with_proc(&sys, &f, None, t0, &proc_root).unwrap();
+        assert!(!sys.exists(&quiesce));
+        let refreshed: LatestDump = serde_json::from_slice(&sys.read(&latest).unwrap()).unwrap();
+        assert_eq!(refreshed.forge_dump, "forge-dump-20261203T100000Z-2.tar.gz");
+        assert_eq!(
+            refreshed.hub_store.as_deref(),
+            Some("hub-store-20261203T100000Z-2.tar.gz")
+        );
+        assert!(sys.exists(&dump_dir.join("forge-dump-20261203T100000Z.tar.gz")));
     }
 
     #[test]
@@ -1746,8 +2088,7 @@ hub_store_dir = "{d}/hub-store"
         .unwrap();
         sys.write(&dir.path().join("forge/data/forge.db"), b"db", 0o640)
             .unwrap();
-        sys.write(&dir.path().join("hub-store/marker"), b"hub", 0o600)
-            .unwrap();
+        write_hub_fixture(&dir.path().join("hub-store"));
         sys.on(|c| {
             if c.program == "sqlite3" {
                 let arg = c.args.last().map(String::as_str).unwrap_or("");
@@ -1759,6 +2100,9 @@ hub_store_dir = "{d}/hub-store"
                 Output::success("")
             } else if c.program == "tar" && c.args.first().map(String::as_str) == Some("-czf") {
                 std::fs::write(&c.args[1], b"tar-gz-bytes").unwrap();
+                Output::success("")
+            } else if c.program == "tar" && c.args.first().map(String::as_str) == Some("-xzf") {
+                write_hub_fixture(Path::new(&c.args[3]));
                 Output::success("")
             } else if c.program == "scp"
                 && c.args.last().is_some_and(|a| a.ends_with("/latest.json"))
@@ -1888,7 +2232,44 @@ hub_store_dir = "{d}/hub-store"
         let tmr = std::fs::read_to_string(dir.path().join("units/forgejo-backup.timer")).unwrap();
         assert!(tmr.contains("OnCalendar=hourly"));
         assert!(tmr.contains("Persistent=true"));
-        let _ = s;
+        // Simulate the previously installed oneshot, alongside the new watcher.
+        let legacy_path = dir.path().join("units/forgejo-backup.service");
+        let dump_dir = f.backup.as_ref().unwrap().dump_dir_for(s);
+        let locked = systemd_word(&locked_recovery_shell(&dump_dir));
+        let old = systemd_word(&recovery_shell(&dump_dir));
+        sys.write(&legacy_path, svc.replace(&locked, &old).as_bytes(), 0o644)
+            .unwrap();
+        let mut users = crate::users::Registry::default();
+        let credential = users
+            .issue("backup", crate::users::Role::ForgeBackup, false)
+            .unwrap();
+        let credential_path = dir.path().join("backup.cred");
+        sys.write(&credential_path, credential.as_bytes(), 0o600)
+            .unwrap();
+        install_watch(&sys, &f, &credential_path).unwrap();
+        let watch = sys
+            .read_to_string(&dir.path().join("units/forgejo-backup-watch.service"))
+            .unwrap();
+        for line in [
+            "Type=simple",
+            "Restart=on-failure",
+            "KillMode=process",
+            "User=forgejo",
+            "forge backup --watch",
+            "HGL_AI_HUB_CREDENTIAL=",
+            "ExecStopPost=-/bin/sh -c",
+            "hub-quiesce.state",
+            "backup.lock",
+        ] {
+            assert!(watch.contains(line), "{line}\n{watch}");
+        }
+        assert!(!watch.contains("[Timer]"));
+        assert_eq!(sys.read_to_string(&legacy_path).unwrap(), svc);
+        assert_eq!(
+            sys.read_to_string(&dir.path().join("units/forgejo-backup.timer"))
+                .unwrap(),
+            tmr
+        );
     }
 
     #[cfg(target_os = "linux")]

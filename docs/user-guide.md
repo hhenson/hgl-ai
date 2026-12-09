@@ -65,7 +65,7 @@ hgl-ai server install --listen <tailnet-address>
 
 - This installs the hub and the coordinator, and the console once it is
   [set up](#console).
-- They run as their own OS user (`hgl-ai`; `_hgl-ai` on a Mac).
+- They run as their own [configured OS user](install-profiles.md#service-identities).
 - Run it as yourself. It shows each root step and asks before running it.
   `--print-root-steps` prints them instead.
 - It asks for the coordinator's GitHub token. See [credentials](install.md#credentials).
@@ -83,7 +83,7 @@ The hub host already has one. For each other host, on the hub:
 sudo -u hgl-ai env HOME=/var/lib/hgl-ai hgl-ai server user add build-1 --role seat
 ```
 
-On a Mac hub, use `_hgl-ai` and `/Library/hgl-ai`. Copy the credential file it
+Use the server account and home for the host OS. Copy the credential file it
 names to that host by a secret manager or by hand. Keep it mode 0600.
 A builder gets its own `--role builder` credential.
 
@@ -146,9 +146,9 @@ hgl-ai seat add r1 --role reviewer --runtime claude --tier frontier --effort xhi
 - Roles: `controller`, `triage`, `architect`, `implementor`, `reviewer`. A
   documentation role is planned (#420).
 - Give reviewers a different model family from implementors. Review needs it.
-- The bridge serves a new seat after a restart. On Linux, rerun `client install`;
-  it replaces the bridge without cutting running turns. On a Mac, see
-  [the restart command](install-profiles.md#macos-seat-host-and-builder).
+- On a paired client, run `hgl-ai bridge handover` to apply seat changes while
+  running turns finish.
+  On a multi-user Mac, run it as the installing owner.
 - Without `--headless` the controller is interactive:
   `hgl-ai agent start controller`, then `hgl-ai agent attach controller`.
   A headless controller wakes on notes, your answers and a timer.
@@ -164,11 +164,10 @@ Services read the file when they start, so restart them after editing it:
 | Where | Restart |
 | --- | --- |
 | Hub, Linux | `sudo systemctl restart hgl-ai-coord.service`, and `hgl-ai-console` and `hgl-ai-slack` if installed |
-| Hub, Mac | `sudo launchctl kickstart -k system/io.github.hhenson.hgl-ai.coord`, and `.console` and `.slack` if installed |
-| Client, Linux | Rerun `hgl-ai client install` |
-| Client, Mac | `sudo launchctl kickstart -k system/io.github.hhenson.hgl-ai.bridge`, and `.builder` if installed |
+| Hub, Mac | `sudo launchctl kickstart -k system/<namespace>.coord`, and `.console` and `.slack` if installed |
+| Client, Linux | `hgl-ai bridge handover`, and `hgl-ai builder handover` if installed |
+| Multi-user client, Mac | `hgl-ai bridge handover`, and `hgl-ai builder handover` if installed |
 
-On a Mac, `kickstart -k` stops running turns and builds, so pick a quiet moment.
 A `--same-user` hub uses user services instead
 ([solo](install.md#solo)).
 
@@ -422,7 +421,7 @@ Never run `gh release create` by hand. If a run fails, see
 | Mac client install refuses the program's location | It is under your home directory | Install it in a shared directory, then rerun. |
 | Mac client reinstall fails at `launchctl bootstrap` | Reported in #372 (open) | Preview with `--print-root-steps`; see the issue. |
 | Command exits 10 | Hub unreachable | Check the network and hub service (`hgl-ai server status`). Retry. |
-| New seat does nothing | Bridge not restarted | Restart the bridge, see [Seats](#4-seats). |
+| New seat does nothing | Running bridge still uses the earlier configuration | Apply the seat change. See [Seats](#4-seats). |
 | `FAIL cli ...` | CLI missing or not signed in | `claude auth login`, `codex login`, or run `agy` once (`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy` on macOS), as the seat user. |
 | A Mac CLI shows "not signed in" but works for you | Sign-in is only in a keychain | Give that account a file or environment sign-in, or do not use that runtime there. |
 | `warn skill ... outdated` | Program upgraded | Rerun `hgl-ai client install`. |

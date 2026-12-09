@@ -2,7 +2,7 @@
 //! returns in a `receipt` and keeps in `HGL_BUILD/run.<id>`, and the builder record in
 //! `HGL_HOSTS/builder.<label>`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -185,6 +185,9 @@ impl TriggerSkip {
 pub struct StepSummary {
     pub name: String,
     pub status: StepStatus,
+    /// One-based position in the selected recipe plan, including skipped steps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit: Option<i32>,
     #[serde(default)]
@@ -231,6 +234,7 @@ impl StepSummary {
         StepSummary {
             name: name.into(),
             status,
+            index: None,
             exit: None,
             wall_ms: 0,
             cpu_ms: None,
@@ -560,10 +564,17 @@ pub struct BuilderRecord {
     /// Free space where its builds run, in GB (10^9 bytes), where known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub free_gb: Option<u64>,
-    /// Tool name to the first line of its `--version`.
+    /// Tools found on the lane, with their version or a PATH presence report.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub toolchains: BTreeMap<String, String>,
+    /// Tools whose lookup confirmed they were absent. A tool in neither collection is
+    /// unprobed, including on older builders that supplied only `toolchains`.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub missing_toolchains: BTreeSet<String>,
     pub updated_at: String,
+    /// Service-manager counters for the process serving this lane, where available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restarts: Option<BuilderRestarts>,
     /// A handover in progress (hgl-ai#1122): the outgoing process of this builder still
     /// finishing its jobs. They count in `busy`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -576,6 +587,23 @@ pub struct OutgoingBuilder {
     pub pid: u32,
     /// Its jobs not finished yet.
     pub jobs: u32,
+}
+
+/// Counters scoped to one installed service slot. Launchd counts the initial launch too.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "manager", rename_all = "snake_case")]
+pub enum BuilderRestarts {
+    Systemd { unit: String, nrestarts: u64 },
+    Launchd { label: String, runs: u64 },
+}
+
+impl BuilderRestarts {
+    pub fn count(&self) -> u64 {
+        match self {
+            Self::Systemd { nrestarts, .. } => *nrestarts,
+            Self::Launchd { runs, .. } => runs.saturating_sub(1),
+        }
+    }
 }
 
 /// How many recent jobs [`QueueTime`] covers.

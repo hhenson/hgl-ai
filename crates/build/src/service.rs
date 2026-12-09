@@ -11,31 +11,32 @@
 //! runs, job directories and cache slots alone ([`crate::live`]), and takes at most
 //! `concurrency` minus the outgoing one's running builds.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use hgl_ai_bus::Bus;
 use hgl_ai_bus::power::{ActiveBuild, PowerEvent, Presence, ServiceRecord};
 use hgl_ai_bus::upgrade::fired;
+use hgl_ai_bus::{Bus, BusTickSource, TickClock, TickSubscriber, UtcClock};
 use hgl_ai_proto::build::{
     BuildJob, BuildStatus, BuilderRecord, QUEUE_WINDOW, QueueTime, SlotUse, StepStatus, Summary,
     verdict_platform,
 };
+use hgl_ai_proto::timer::{SCHEDULE_BUILDER_PROBE, SCHEDULE_BUILDER_SWEEP};
 use hgl_ai_proto::{Kind, Seat, utc_now_stamp};
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, mpsc, watch};
 
 use crate::cache::{Cache, Lease};
 use crate::driver::{self, Meta, Options};
 use crate::exec::{Cancel, CargoPaths, Checkout, Executor, HostError, Prep, Probe, Workspace, ssh};
 use crate::live::{self, Live};
+use crate::preflight;
 use crate::store;
 
 /// Added to a gate build's step time limits to bound its `running` verdict.
 const RUNNING_MARGIN: Duration = Duration::from_secs(15 * 60);
-/// Heartbeats between sweeps of verdicts and train requests (about an hour).
-const VERDICT_SWEEP_EVERY: u32 = 120;
 /// Verdict keys the hub wrote longer ago than this are swept (the notes' history and a
 /// day).
 const VERDICT_KEEP_DAYS: i64 = 15;
@@ -44,7 +45,33 @@ pub const HEARTBEAT: Duration = Duration::from_secs(30);
 const KEEPALIVE: Duration = Duration::from_secs(60);
 /// Builds' log directories kept per lane.
 pub const LOGS_KEPT: usize = 100;
-const PROBE_EVERY: u32 = 20;
+const TAKEOVER_BACKOFF_MAX: Duration = Duration::from_secs(300);
+const MAINTENANCE_SCHEDULES: [&str; 2] = [SCHEDULE_BUILDER_SWEEP, SCHEDULE_BUILDER_PROBE];
+
+struct TakeoverRetry {
+    next: Option<tokio::time::Instant>,
+    delay: Duration,
+}
+
+impl TakeoverRetry {
+    fn new(heartbeat: Duration) -> Self {
+        Self {
+            next: None,
+            delay: heartbeat.min(TAKEOVER_BACKOFF_MAX),
+        }
+    }
+
+    fn ready(&self, now: tokio::time::Instant) -> bool {
+        self.next.is_none_or(|next| now >= next)
+    }
+
+    fn failed(&mut self, now: tokio::time::Instant) -> Duration {
+        let delay = self.delay;
+        self.next = Some(now + delay);
+        self.delay = (delay * 2).min(TAKEOVER_BACKOFF_MAX);
+        delay
+    }
+}
 
 /// Whether a lane takes jobs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,6 +122,8 @@ pub struct Lane {
     cleaned: AtomicBool,
     /// Why the last cleanup pass failed, for the record.
     leftovers: Mutex<Option<String>>,
+    /// A remote waiting to establish ownership cannot serve builds even if SSH answers.
+    takeover_failure: Mutex<Option<String>>,
     gate: Mutex<Gate>,
     probe: Mutex<Probe>,
     /// Workspaces whose cleanup waits for the remote to come back.
@@ -106,6 +135,7 @@ pub struct Lane {
     cargo_cache: Option<Arc<Cache>>,
     /// This host's id (`<data_dir>/host-id`), in the lease's holder.
     pub host_id: String,
+    restarts: std::sync::OnceLock<hgl_ai_proto::build::BuilderRestarts>,
     sleep_grace: Option<i64>,
     main_node: Option<(String, bool)>,
     power_claim: std::sync::OnceLock<hgl_ai_bus::power::Claim>,
@@ -152,6 +182,7 @@ impl Lane {
             swept: AtomicBool::new(false),
             cleaned: AtomicBool::new(false),
             leftovers: Mutex::new(None),
+            takeover_failure: Mutex::new(None),
             gate: Mutex::new(Gate::Active),
             probe: Mutex::new(Probe::default()),
             stale: Mutex::new(Vec::new()),
@@ -164,6 +195,7 @@ impl Lane {
             power_claim: Default::default(),
             power_id: hgl_ai_bridge::holder::random_id(),
             power_writer: Default::default(),
+            restarts: Default::default(),
             power_awake: AtomicBool::new(true),
             active_jobs: Default::default(),
             runs: Live::new(&logs),
@@ -214,7 +246,7 @@ impl Lane {
                 name: lease_key(&self.label),
             })?;
         let next = Presence {
-            member: ServiceRecord::Builder(self.record()),
+            member: ServiceRecord::Builder(Box::new(self.record())),
             claims: vec![claim.clone()],
             grace_secs,
             power: Default::default(),
@@ -337,8 +369,20 @@ impl Lane {
         QueueTime::of(&q.iter().copied().collect::<Vec<_>>())
     }
 
+    pub fn set_service_restarts(&self, restarts: hgl_ai_proto::build::BuilderRestarts) {
+        let _ = self.restarts.set(restarts);
+    }
+
     pub fn record(&self) -> BuilderRecord {
         let probe = self.probe.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let pending = self
+            .takeover_failure
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let connected = self.reachable();
+        let ready = self.conn.is_none()
+            || (self.swept.load(Ordering::SeqCst) && !self.promoting.load(Ordering::SeqCst));
         BuilderRecord {
             projected_bases: true,
             power: Default::default(),
@@ -353,14 +397,18 @@ impl Lane {
             image_digest: self.exec.image_digest().map(str::to_owned),
             executor: self.exec.kind().to_string(),
             proxy: self.proxy.clone(),
-            reachable: self.reachable(),
-            reason: if self.reachable() {
+            reachable: connected && ready && pending.is_none(),
+            reason: if let Some(why) = pending {
+                Some(why)
+            } else if !connected {
+                self.conn.as_ref().and_then(|c| c.reason())
+            } else if !ready {
+                Some("remote takeover pending".into())
+            } else {
                 self.leftovers
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .clone()
-            } else {
-                self.conn.as_ref().and_then(|c| c.reason())
             },
             // Older clients also select only active lanes for unlabelled builds.
             state: match self.gate() {
@@ -378,7 +426,9 @@ impl Lane {
                 .unwrap_or_default(),
             free_gb: probe.free_gb,
             toolchains: probe.toolchains,
+            missing_toolchains: probe.missing_toolchains,
             updated_at: utc_now_stamp(),
+            restarts: self.restarts.get().cloned(),
             outgoing: self
                 .outgoing()
                 .map(|(pid, jobs)| hgl_ai_proto::build::OutgoingBuilder { pid, jobs }),
@@ -386,9 +436,36 @@ impl Lane {
     }
 }
 
+/// Configured tools keep their versions. Recipe tools only need a PATH lookup, so
+/// activating a recipe does not run its tool names as commands in the builder service.
+fn probe_tools(
+    exec: &dyn Executor,
+    configured: &[String],
+    required: BTreeSet<String>,
+) -> Result<Probe, HostError> {
+    let mut probe = exec.probe(configured)?;
+    let tools: BTreeSet<_> = configured.iter().chain(&required).collect();
+    for tool in tools {
+        if probe.toolchains.contains_key(tool) {
+            continue;
+        }
+        match exec.has_tool(tool) {
+            Ok(true) => {
+                probe.toolchains.insert(tool.clone(), "on PATH".into());
+            }
+            Ok(false) => {
+                probe.missing_toolchains.insert(tool.clone());
+            }
+            Err(_) => {}
+        }
+    }
+    Ok(probe)
+}
+
 /// What the service needs besides its lanes.
 #[derive(Clone)]
 pub struct Settings {
+    pub author: hgl_ai_config::CommitIdentity,
     /// Clone URL of a repository.
     pub clone_url: Arc<dyn Fn(&str) -> String + Send + Sync>,
     pub toolchains: Vec<String>,
@@ -462,6 +539,16 @@ pub async fn serve_with(
 ) -> Result<(), ServiceError> {
     // Before any lease, executor or write (BUILD-16).
     require_builder_role(settings.verdict_write_denial.as_deref())?;
+    if lanes.is_empty() {
+        return Ok(());
+    }
+    let cursor = match bus.events_tail_seq().await {
+        Ok(seq) => Some(seq),
+        Err(e) => {
+            tracing::warn!("opening builder tick stream: {e}");
+            None
+        }
+    };
     let (deadline_tx, deadline) = watch::channel(Handing::No);
     let announce = {
         let (bus, timeout) = (bus.clone(), settings.handover_timeout);
@@ -497,11 +584,27 @@ pub async fn serve_with(
         })
     };
     let mut tasks = tokio::task::JoinSet::new();
+    let tick_poll = Arc::new(Notify::new());
+    let mut probe_requests = Vec::new();
     for lane in lanes {
         let (bus, settings, rx) = (bus.clone(), settings.clone(), all_rx.clone());
         let (deadline, drain) = (deadline.clone(), drain.clone());
-        tasks.spawn(async move { lane_loop(bus, lane, settings, rx, deadline, drain).await });
+        let (tx, probes) = mpsc::unbounded_channel();
+        probe_requests.push(tx);
+        let ticks = LaneTicks {
+            poll: tick_poll.clone(),
+            probes,
+        };
+        tasks
+            .spawn(async move { lane_loop(bus, lane, settings, rx, deadline, drain, ticks).await });
     }
+    let maintenance = tokio::spawn(builder_ticks(
+        bus,
+        cursor,
+        tick_poll,
+        probe_requests,
+        settings.pr_ended,
+    ));
     let mut first_err = None;
     while let Some(t) = tasks.join_next().await {
         let err = match t {
@@ -515,11 +618,90 @@ pub async fn serve_with(
             first_err = Some(err);
         }
     }
+    maintenance.abort();
+    let _ = maintenance.await;
     forward.abort();
     announce.abort();
     match first_err {
         Some(e) => Err(e),
         None => Ok(()),
+    }
+}
+
+struct LaneTicks {
+    poll: Arc<Notify>,
+    probes: mpsc::UnboundedReceiver<i64>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Maintenance {
+    Sweep,
+    Probe { not_after: i64 },
+}
+
+impl Maintenance {
+    fn for_tick(schedule: &str, not_after: i64, clock: &impl TickClock) -> Option<Self> {
+        if clock.now_secs() > not_after {
+            return None;
+        }
+        match schedule {
+            SCHEDULE_BUILDER_SWEEP => Some(Self::Sweep),
+            SCHEDULE_BUILDER_PROBE => Some(Self::Probe { not_after }),
+            _ => None,
+        }
+    }
+}
+
+async fn dispatch_ticks(
+    sub: &mut TickSubscriber<BusTickSource<'_>>,
+    bus: &Bus,
+    probes: &mut Vec<mpsc::UnboundedSender<i64>>,
+    ended: Option<&store::PrEnded>,
+) -> hgl_ai_bus::Result<()> {
+    while let Some(tick) = sub.next(Duration::ZERO).await? {
+        match Maintenance::for_tick(tick.schedule(), tick.not_after_secs(), &UtcClock) {
+            Some(Maintenance::Sweep) => {
+                let age = VERDICT_KEEP_DAYS * 86_400;
+                match store::verdicts_sweep(bus, UtcClock.now_secs(), age, ended).await {
+                    Ok(0) => {}
+                    Ok(n) => tracing::info!("{n} gate build keys swept"),
+                    Err(e) => tracing::warn!("sweeping gate build keys: {e}"),
+                }
+            }
+            Some(Maintenance::Probe { not_after }) => {
+                probes.retain(|tx| tx.send(not_after).is_ok());
+            }
+            None => {}
+        }
+    }
+    Ok(())
+}
+
+async fn builder_ticks(
+    bus: Arc<Bus>,
+    cursor: Option<u64>,
+    poll: Arc<Notify>,
+    mut probes: Vec<mpsc::UnboundedSender<i64>>,
+    ended: Option<store::PrEnded>,
+) {
+    let mut subscriber = None;
+    loop {
+        // The sequence grant is a nonblocking read. A lane heartbeat wakes the reader
+        // to drain available ticks, and the scheduler alone determines when jobs run.
+        poll.notified().await;
+        if subscriber.is_none() {
+            match TickSubscriber::sequence(&bus, MAINTENANCE_SCHEDULES, cursor).await {
+                Ok(sub) => subscriber = Some(sub),
+                Err(e) => {
+                    tracing::warn!("opening builder tick stream: {e}");
+                    continue;
+                }
+            }
+        }
+        let sub = subscriber.as_mut().expect("builder tick subscriber opened");
+        if let Err(e) = dispatch_ticks(sub, &bus, &mut probes, ended.as_ref()).await {
+            tracing::warn!("reading builder ticks: {e}");
+        }
     }
 }
 
@@ -592,6 +774,7 @@ async fn lane_loop(
     outer: watch::Receiver<bool>,
     mut handing: watch::Receiver<Handing>,
     mut drain: watch::Receiver<bool>,
+    mut ticks: LaneTicks,
 ) -> Result<(), ServiceError> {
     // One builder takes a label's jobs, before anything is cleaned, connected or fetched:
     // a `flock` on this host and the hub lease `HGL_LOCKS/builder.<label>` across hosts.
@@ -673,9 +856,10 @@ async fn lane_loop(
     };
     tracing::info!(builder = %lane.label, "serving the label");
     let (own_locks, own_gen) = (lease.identity(), lease.generation());
-    // Bind the hub lease's `(locks, generation)` to a remote executor for its
-    // `owner/<locks>.<generation>` marker before takeover (BUILD-19).
-    if let Err(e) = lane.exec.set_owner(own_locks, own_gen) {
+    // Remote executors bind the marker within their retryable takeover.
+    if lane.conn.is_none()
+        && let Err(e) = lane.exec.set_owner(own_locks, own_gen)
+    {
         let _ = tokio::time::timeout(Duration::from_secs(10), lease.release()).await;
         drop(flock);
         return Err(ServiceError::Other(format!(
@@ -838,166 +1022,107 @@ async fn lane_loop(
         ))),
         _ => None,
     };
-    let takeover_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     // Heartbeat: gate, takeover (remote), probe, record.
     let hb = {
-        let lease = lease.clone();
-        let (bus, lane, settings, mut stop, lost, stop_tx, takeover_error) = (
+        let (bus, lane, settings, mut stop, lost, lease) = (
             bus.clone(),
             lane.clone(),
             settings.clone(),
             shutdown.clone(),
             lost.clone(),
-            stop_tx.clone(),
-            takeover_error.clone(),
+            lease.clone(),
         );
         tokio::spawn(async move {
-            let mut beat = 0u32;
-            let mut was_reachable = false;
+            let mut was_ready = false;
             let mut probed = false;
+            let mut probe_tick = None;
+            let mut recipes = None;
             let mut recovered = false;
             let mut taken_over = lane.conn.is_none();
             let mut adopted = false;
-            loop {
+            let mut retry = TakeoverRetry::new(settings.heartbeat);
+            while !*stop.borrow() {
                 let gate = read_gate(&bus, &lane.label).await;
                 *lane.gate.lock().unwrap_or_else(|e| e.into_inner()) = gate;
                 lane.refresh_outgoing(false);
                 let reachable = lane.reachable();
-                if !taken_over && reachable {
-                    if lane.outgoing().is_some() {
-                        // Cooperative same-host handover (hgl-ai#1122): share the live
-                        // outgoing builder's active remote marker while it finishes its
-                        // in-flight builds, verifying it is still the highest on the remote.
-                        if let Some((out_locks, out_gen, out_root_gen)) =
-                            read_remote_owner(&lane.logs)
-                        {
+                let outgoing = lane.outgoing().is_some();
+                let promoting = adopted && !outgoing;
+                if reachable
+                    && (!taken_over || promoting)
+                    && retry.ready(tokio::time::Instant::now())
+                {
+                    let attempt = if !taken_over && outgoing {
+                        // Share the outgoing builder's active marker while it finishes.
+                        if let Some((locks, generation, roots)) = read_remote_owner(&lane.logs) {
                             let l = lane.clone();
-                            let res = blocking(move || {
-                                l.exec.adopt_owner(out_locks, out_gen, out_root_gen)
-                            })
-                            .await;
-                            match res {
-                                Ok(()) => {
-                                    if let Some(cache) = &lane.cargo_cache {
-                                        cache.set_generation(out_root_gen);
-                                    }
-                                    taken_over = true;
-                                    adopted = true;
+                            let result =
+                                blocking(move || l.exec.adopt_owner(locks, generation, roots))
+                                    .await;
+                            if result.is_ok() {
+                                if let Some(cache) = &lane.cargo_cache {
+                                    cache.set_generation(roots);
                                 }
-                                Err(HostError::Unreachable(why)) => {
-                                    tracing::warn!(builder = %lane.label, "remote handover adopt deferred (unreachable): {why}");
-                                }
-                                Err(HostError::Failed(why)) => {
-                                    let why = hgl_ai_proto::redact::single_line(&why, 300);
-                                    tracing::error!(builder = %lane.label, "remote handover adopt failed: {why}; stopping this builder");
-                                    *takeover_error.lock().unwrap_or_else(|e| e.into_inner()) =
-                                        Some(why);
-                                    let _ = stop_tx.send(true);
-                                    break;
-                                }
+                                adopted = true;
                             }
+                            Some(("remote handover adopt", result))
+                        } else {
+                            None
                         }
                     } else {
-                        let cancel = Cancel::default();
-                        let stopping = {
-                            let (c, mut s) = (cancel.clone(), stop.clone());
-                            tokio::spawn(async move {
-                                if s.wait_for(|v| *v).await.is_ok() {
-                                    c.cancel();
-                                }
+                        // Drain builds under the adopted marker before switching owners.
+                        // Jobs that fetched concurrently recheck promoting under this lock.
+                        let _owner = if promoting {
+                            lane.promoting.store(true, Ordering::SeqCst);
+                            Some(tokio::select! {
+                                g = lane.owner_gate.write() => g,
+                                _ = stop.changed() => break,
                             })
+                        } else {
+                            None
                         };
-                        let l = lane.clone();
-                        let c = cancel.clone();
-                        let res = blocking(move || {
-                            l.exec.set_owner(own_locks, own_gen)?;
-                            take_over(&l, &c)
-                        })
-                        .await;
-                        stopping.abort();
-                        match res {
-                            Ok(root_gen) => {
-                                if let Some(rg) = root_gen {
-                                    write_remote_owner(&lane.logs, own_locks, own_gen, rg);
-                                }
-                                taken_over = true;
-                                adopted = false;
-                            }
-                            Err(HostError::Unreachable(why)) => {
-                                tracing::warn!(builder = %lane.label, "remote takeover deferred (unreachable): {why}");
-                            }
-                            Err(HostError::Failed(_))
-                                if cancel.is_cancelled() || *stop.borrow() =>
-                            {
-                                break;
-                            }
-                            Err(HostError::Failed(why)) => {
-                                let why = hgl_ai_proto::redact::single_line(&why, 300);
-                                tracing::error!(builder = %lane.label, "remote takeover failed: {why}; stopping this builder");
-                                *takeover_error.lock().unwrap_or_else(|e| e.into_inner()) =
-                                    Some(why);
-                                let _ = stop_tx.send(true);
-                                break;
-                            }
-                        }
-                    }
-                } else if adopted && reachable && lane.outgoing().is_none() {
-                    // The same-host outgoing builder has exited: drain any local build
-                    // running under the adopted marker, then promote to our own lease
-                    // marker (`owner/<own_locks>.<own_gen>`). Holding `owner_gate`'s write
-                    // lock ensures no build that already returned from `inbox.fetch` runs
-                    // concurrently with `set_owner` / `take_over` / old-generation cleanup.
-                    lane.promoting.store(true, Ordering::SeqCst);
-                    let gate = tokio::select! {
-                        g = lane.owner_gate.clone().write_owned() => g,
-                        _ = stop.changed() => break,
-                    };
-                    let cancel = Cancel::default();
-                    let stopping = {
-                        let (c, mut s) = (cancel.clone(), stop.clone());
-                        tokio::spawn(async move {
-                            if s.wait_for(|v| *v).await.is_ok() {
-                                c.cancel();
-                            }
-                        })
-                    };
-                    let l = lane.clone();
-                    let c = cancel.clone();
-                    let res = blocking(move || {
-                        l.exec.set_owner(own_locks, own_gen)?;
-                        take_over(&l, &c)
-                    })
-                    .await;
-                    stopping.abort();
-                    match res {
-                        Ok(root_gen) => {
-                            if let Some(rg) = root_gen {
-                                write_remote_owner(&lane.logs, own_locks, own_gen, rg);
-                            }
+                        let result = take_remote_owner(&lane, &stop, own_locks, own_gen).await;
+                        if result.is_ok() {
                             adopted = false;
-                            let l = lane.clone();
-                            let cleaned = blocking(move || clean_leftovers(&l)).await.is_ok();
-                            lane.cleaned.store(cleaned, Ordering::SeqCst);
-                            lane.promoting.store(false, Ordering::SeqCst);
+                            if promoting {
+                                let l = lane.clone();
+                                let cleaned = blocking(move || clean_leftovers(&l)).await.is_ok();
+                                lane.cleaned.store(cleaned, Ordering::SeqCst);
+                                lane.promoting.store(false, Ordering::SeqCst);
+                            }
                         }
-                        Err(HostError::Unreachable(why)) => {
-                            tracing::warn!(builder = %lane.label, "remote marker promotion deferred (unreachable): {why}");
-                        }
-                        Err(HostError::Failed(_)) if cancel.is_cancelled() || *stop.borrow() => {
-                            drop(gate);
-                            break;
-                        }
-                        Err(HostError::Failed(why)) => {
-                            let why = hgl_ai_proto::redact::single_line(&why, 300);
-                            tracing::error!(builder = %lane.label, "remote marker promotion failed: {why}; stopping this builder");
-                            *takeover_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(why);
-                            let _ = stop_tx.send(true);
-                            drop(gate);
-                            break;
-                        }
+                        let step = if promoting {
+                            "remote marker promotion"
+                        } else {
+                            "remote takeover"
+                        };
+                        Some((step, result))
+                    };
+                    if *stop.borrow() {
+                        break;
                     }
-                    drop(gate);
+                    if let Some((step, result)) = attempt {
+                        let pending = match result {
+                            Ok(()) => {
+                                taken_over = true;
+                                retry = TakeoverRetry::new(settings.heartbeat);
+                                None
+                            }
+                            Err(HostError::Failed(why) | HostError::Unreachable(why)) => {
+                                let why = hgl_ai_proto::redact::single_line(&why, 250);
+                                let delay = retry.failed(tokio::time::Instant::now());
+                                tracing::warn!(builder = %lane.label, "{step} failed: {why}; retrying in {delay:?}");
+                                Some(format!("{step} failed: {why}"))
+                            }
+                        };
+                        *lane
+                            .takeover_failure
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = pending;
+                    }
                 }
+                let ready =
+                    taken_over && lane.reachable() && !lane.promoting.load(Ordering::SeqCst);
                 if !recovered {
                     match abandon_runs(&bus, &lane, &lease).await {
                         Ok(()) => recovered = true,
@@ -1006,7 +1131,7 @@ async fn lane_loop(
                         }
                     }
                 }
-                if taken_over && recovered && reachable && !lane.cleaned.load(Ordering::SeqCst) {
+                if ready && recovered && !lane.cleaned.load(Ordering::SeqCst) {
                     // Leftovers of an earlier run of this builder. Jobs wait for the first
                     // pass only: a leftover that cannot be removed (a file a stray process
                     // holds open on Windows) must not hold the lane's queue (hgl-ai#1250).
@@ -1035,8 +1160,7 @@ async fn lane_loop(
                         Some(_) => {}
                     }
                     lane.swept.store(true, Ordering::SeqCst);
-                } else if taken_over
-                    && reachable
+                } else if ready
                     && let Some(cache) = lane.cargo_cache.as_ref().filter(|c| c.needs_retry())
                 {
                     let (cache, ex) = (cache.clone(), lane.exec.clone());
@@ -1044,32 +1168,36 @@ async fn lane_loop(
                         tracing::warn!(builder = %lane.label, "retrying Cargo cache cleanup: {e:?}");
                     }
                 }
-                if taken_over && reachable {
+                let scheduled_probe = probe_tick.take();
+                if ready {
                     retry_stale(&lane).await;
-                }
-                if taken_over
-                    && reachable
-                    && (!probed || !was_reachable || beat.is_multiple_of(PROBE_EVERY))
-                {
-                    let (ex, tools) = (lane.exec.clone(), settings.toolchains.clone());
-                    if let Ok(p) = blocking(move || ex.probe(&tools)).await {
-                        *lane.probe.lock().unwrap_or_else(|e| e.into_inner()) = p;
-                        probed = true;
-                    }
-                }
-                if beat.is_multiple_of(VERDICT_SWEEP_EVERY) {
-                    let now = chrono::Utc::now().timestamp();
-                    let age = VERDICT_KEEP_DAYS * 86_400;
-                    match store::verdicts_sweep(&bus, now, age, settings.pr_ended.as_ref()).await {
-                        Ok(0) => {}
-                        Ok(n) => tracing::info!(builder = %lane.label, "{n} gate build keys swept"),
-                        Err(e) => {
-                            tracing::warn!(builder = %lane.label, "sweeping gate build keys: {e}")
+                    let changed =
+                        match preflight::active_recipe_tools(&bus, lane.exec.platform()).await {
+                            Ok(snapshot) if recipes.as_ref() != Some(&snapshot) => {
+                                recipes = Some(snapshot);
+                                true
+                            }
+                            _ => false,
+                        };
+                    if changed
+                        || !probed
+                        || !was_ready
+                        || scheduled_probe.is_some_and(|not_after| UtcClock.now_secs() <= not_after)
+                    {
+                        let (ex, configured) = (lane.exec.clone(), settings.toolchains.clone());
+                        let required = recipes
+                            .as_ref()
+                            .map(|snapshot| snapshot.tools.clone())
+                            .unwrap_or_default();
+                        let result =
+                            blocking(move || probe_tools(ex.as_ref(), &configured, required)).await;
+                        probed = result.is_ok();
+                        if let Ok(p) = result {
+                            *lane.probe.lock().unwrap_or_else(|e| e.into_inner()) = p;
                         }
                     }
                 }
-                was_reachable = reachable;
-                beat = beat.wrapping_add(1);
+                was_ready = ready;
                 lane.refresh_outgoing(false);
                 if lost.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
                     // The record is the new holder's now.
@@ -1087,10 +1215,12 @@ async fn lane_loop(
                 if let Err(e) = res {
                     tracing::warn!(builder = %lane.label, "writing the builder record: {e}");
                 }
+                ticks.poll.notify_one();
                 let mut rx = lane.conn.as_ref().map(|c| c.watch());
                 tokio::select! {
                     _ = tokio::time::sleep(settings.heartbeat) => {}
                     _ = stop.changed() => break,
+                    Some(not_after) = ticks.probes.recv() => probe_tick = Some(not_after),
                     _ = async { match rx.as_mut() { Some(r) => { let _ = r.changed().await; } None => std::future::pending().await } } => {}
                 }
             }
@@ -1292,8 +1422,12 @@ async fn lane_loop(
                     Claim::Saved(s) => JobOutcome::Publish(s),
                     Claim::Run => {
                         let _owner_guard = lane.owner_gate.clone().read_owned().await;
-                        let at = d.note.created_at.clone();
-                        run_job(&bus, &lane, &settings, &job, &cancel, d.seq, &run, &at).await
+                        if lane.promoting.load(Ordering::SeqCst) {
+                            JobOutcome::Retry
+                        } else {
+                            let at = d.note.created_at.clone();
+                            run_job(&bus, &lane, &settings, &job, &cancel, d.seq, &run, &at).await
+                        }
                     }
                 };
                 // Acknowledged only once the result is published; until then the job
@@ -1417,16 +1551,6 @@ async fn lane_loop(
     if let Some(why) = lost.lock().unwrap_or_else(|e| e.into_inner()).take() {
         return Err(ServiceError::Other(format!(
             "builder {}: the lease {why}",
-            lane.label
-        )));
-    }
-    if let Some(why) = takeover_error
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take()
-    {
-        return Err(ServiceError::Other(format!(
-            "builder {}: {why}",
             lane.label
         )));
     }
@@ -1639,9 +1763,17 @@ fn take_over(lane: &Lane, cancel: &Cancel) -> Result<Option<u64>, HostError> {
     if t.replaced
         && let Some(cache) = &lane.cargo_cache
     {
-        slots = cache
-            .discard_unheld()
-            .map_err(|e| HostError::Failed(format!("replacing the build slots: {e}")))?;
+        let started = std::time::Instant::now();
+        let result = cache.discard_unheld();
+        if lane.conn.is_some() {
+            ssh::log_startup_step(
+                &lane.label,
+                "replacing the build slots",
+                started.elapsed(),
+                result.is_ok(),
+            );
+        }
+        slots = result.map_err(|e| HostError::Failed(format!("replacing the build slots: {e}")))?;
     }
     if t.records > 0 || t.replaced {
         tracing::info!(
@@ -1656,6 +1788,35 @@ fn take_over(lane: &Lane, cancel: &Cancel) -> Result<Option<u64>, HostError> {
         );
     }
     Ok(t.generation)
+}
+
+/// Bind and establish the remote marker, publishing it for same-host handover on success.
+async fn take_remote_owner(
+    lane: &Arc<Lane>,
+    stop: &watch::Receiver<bool>,
+    locks: i128,
+    generation: u64,
+) -> Result<(), HostError> {
+    let cancel = Cancel::default();
+    let stopping = {
+        let (c, mut stop) = (cancel.clone(), stop.clone());
+        tokio::spawn(async move {
+            if stop.wait_for(|v| *v).await.is_ok() {
+                c.cancel();
+            }
+        })
+    };
+    let l = lane.clone();
+    let result = blocking(move || {
+        l.exec.set_owner(locks, generation)?;
+        take_over(&l, &cancel)
+    })
+    .await;
+    stopping.abort();
+    if let Some(roots) = result? {
+        write_remote_owner(&lane.logs, locks, generation, roots);
+    }
+    Ok(())
 }
 
 fn remote_owner_path(logs: &Path) -> PathBuf {
@@ -1690,12 +1851,33 @@ fn read_remote_owner(logs: &Path) -> Option<(i128, u64, u64)> {
 /// registry's gate so none is added meanwhile (an outgoing builder's too, hgl-ai#1122).
 fn clean_leftovers(lane: &Lane) -> Result<(), HostError> {
     let io = |e: std::io::Error| HostError::Failed(format!("this host's running builds: {e}"));
+    let started = std::time::Instant::now();
     let jobs = lane.runs.gate().map_err(io).and_then(|_gate| {
         let keep = lane.runs.in_use().map_err(io)?;
         lane.exec.clean_all(&keep)
     });
+    if lane.conn.is_some() {
+        ssh::log_startup_step(
+            &lane.label,
+            "cleaning remote job directories",
+            started.elapsed(),
+            jobs.is_ok(),
+        );
+    }
     let cache = match &lane.cargo_cache {
-        Some(cache) => cache.clean(lane.exec.as_ref()),
+        Some(cache) => {
+            let started = std::time::Instant::now();
+            let result = cache.clean(lane.exec.as_ref());
+            if lane.conn.is_some() {
+                ssh::log_startup_step(
+                    &lane.label,
+                    "cleaning remote Cargo cache slots",
+                    started.elapsed(),
+                    result.is_ok(),
+                );
+            }
+            result
+        }
         None => Ok(()),
     };
     jobs.and(cache)
@@ -1879,6 +2061,7 @@ async fn execute_job(
         ..meta
     };
     let checkout = Checkout {
+        author: settings.author.clone(),
         train_base: job.train_base.clone(),
         id: job.id.clone(),
         repo: job.repo.clone(),
@@ -2011,6 +2194,11 @@ async fn execute_job(
             }
         }
         let is_pr = job.verdict.is_some() || job.issue > 0 || job.base.is_some();
+        let mut env = driver::build_env(&job.id, &ws);
+        env.push((
+            "HGL_AI_BUILD_COLD".into(),
+            if job.cold { "1" } else { "0" }.into(),
+        ));
         let opts = Options {
             only: job.steps.clone(),
             keep_going: job.keep_going,
@@ -2027,7 +2215,8 @@ async fn execute_job(
                 driver::Trigger::Full
             },
             gate: job.verdict.is_some(),
-            env: driver::build_env(&job.id, &ws),
+            env,
+            git_urls: driver::git_urls(&stored.recipe, |repo| (settings.clone_url)(repo)),
             cargo: lease
                 .as_ref()
                 .map(|lease| CargoPaths::BuilderLease((&lease.path).into())),
@@ -2104,7 +2293,7 @@ async fn execute_job(
             let mut s = driven.summary;
             s.status = BuildStatus::Queued;
             s.ended_at = None;
-            s.reason = Some("stopped by the builder's shutdown; the job is queued again".into());
+            s.reason = Some(store::SHUTDOWN_REQUEUE.into());
             if lane.awake(bus).await {
                 let _ = store::run_put_claimed(bus, &s, job, seq).await;
             }
@@ -2417,6 +2606,7 @@ where
                     cfg.builder.sdk.clone(),
                     hgl_ai_tree::Git::default(),
                 )
+                .proxy_port(cfg.egress.proxy_port)
                 .require_seatbelt(require_seatbelt)
                 .rust_default(cfg.builder.rust_default.clone())
                 .rust(cfg.builder.rust)
@@ -2547,6 +2737,40 @@ mod tests {
     use hgl_ai_proto::build::StepSummary;
 
     use super::*;
+
+    #[test]
+    fn builder_maintenance_requires_a_matching_fresh_tick() {
+        let clock = hgl_ai_bus::ScriptedClock::new(100);
+        assert_eq!(
+            Maintenance::for_tick(SCHEDULE_BUILDER_SWEEP, 101, &clock),
+            Some(Maintenance::Sweep)
+        );
+        assert_eq!(
+            Maintenance::for_tick(SCHEDULE_BUILDER_PROBE, 100, &clock),
+            Some(Maintenance::Probe { not_after: 100 })
+        );
+        assert_eq!(Maintenance::for_tick("unrelated", 101, &clock), None);
+        clock.advance(2);
+        for schedule in MAINTENANCE_SCHEDULES {
+            assert_eq!(Maintenance::for_tick(schedule, 101, &clock), None);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn remote_takeover_retry_backs_off_up_to_five_minutes() {
+        use tokio::time::{Instant, advance};
+
+        let mut retry = TakeoverRetry::new(HEARTBEAT);
+        assert!(retry.ready(Instant::now()));
+        for seconds in [30, 60, 120, 240, 300, 300] {
+            let delay = Duration::from_secs(seconds);
+            assert_eq!(retry.failed(Instant::now()), delay);
+            advance(delay - Duration::from_secs(1)).await;
+            assert!(!retry.ready(Instant::now()));
+            advance(Duration::from_secs(1)).await;
+            assert!(retry.ready(Instant::now()));
+        }
+    }
 
     fn summary(steps: Vec<hgl_ai_proto::build::StepSummary>) -> Summary {
         serde_json::from_value(serde_json::json!({

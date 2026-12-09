@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::env::{Env, Os};
+use crate::env::Os;
 use crate::sys::{Cmd, System};
 use crate::{Result, io_at, other, run_ok};
 
@@ -49,9 +49,17 @@ impl Service {
     pub fn unit(self) -> String {
         format!("hgl-ai-{}.service", self.short())
     }
-    /// `io.github.hhenson.hgl-ai.<short>`
+    pub fn label_in(self, namespace: &str) -> String {
+        format!("{namespace}.{}", self.short())
+    }
+
+    #[cfg(test)]
     pub fn label(self) -> String {
-        format!("io.github.hhenson.hgl-ai.{}", self.short())
+        self.label_in(
+            hgl_ai_config::install::InstallProfile::legacy()
+                .service_namespace
+                .as_str(),
+        )
     }
     fn description(self) -> &'static str {
         match self {
@@ -145,15 +153,87 @@ impl Spec {
     }
 }
 
-/// A system unit (`/etc/systemd/system`) or launch daemon (`/Library/LaunchDaemons`):
-/// the server side run as its own OS user (docs/install.md).
-pub fn system_unit_path(os: Os, s: Service) -> PathBuf {
-    match os {
-        Os::Linux => PathBuf::from("/etc/systemd/system").join(s.unit()),
-        Os::MacOs => PathBuf::from("/Library/LaunchDaemons").join(format!("{}.plist", s.label())),
+/// On macOS keep the namespace of an existing job, including an unloaded
+/// plist or a loaded job whose plist is missing. Both slots share a namespace.
+pub(crate) fn launchd_label(sys: &dyn System, service: Service, system: bool) -> String {
+    let labels = launchd_labels(sys, service, system);
+    labels.active.into_iter().next().unwrap_or(labels.preferred)
+}
+
+struct LaunchdLabels {
+    pub preferred: String,
+    pub active: Vec<String>,
+}
+
+fn launchd_labels(sys: &dyn System, service: Service, system: bool) -> LaunchdLabels {
+    let profile = &sys.env().install;
+    let preferred = service.label_in(&profile.service_namespace);
+    let mut candidates = profile.namespaces();
+    // If the profile allows just one spelling, there is no adoption decision.
+    if candidates.nth(1).is_none() {
+        return LaunchdLabels {
+            preferred,
+            active: Vec::new(),
+        };
+    }
+    let (directory, domain) = if system {
+        (
+            PathBuf::from("/Library/LaunchDaemons"),
+            Some("system".to_string()),
+        )
+    } else {
+        (
+            sys.env().home.join("Library/LaunchAgents"),
+            uid(sys).ok().map(|id| format!("gui/{id}")),
+        )
+    };
+    let installed = |label: &str| {
+        sys.exists(&directory.join(format!("{label}.plist")))
+            || domain
+                .as_ref()
+                .is_some_and(|domain| loaded(sys, &format!("{domain}/{label}")))
+    };
+    let active = profile
+        .namespaces()
+        .map(|ns| service.label_in(ns))
+        .filter(|label| {
+            installed(label)
+                || (system
+                    && daemon_pair::paired(service)
+                    && installed(&daemon_pair::label(label, Slot::B)))
+        })
+        .collect();
+    LaunchdLabels { preferred, active }
+}
+
+pub(crate) fn checked_launchd_label(
+    sys: &dyn System,
+    service: Service,
+    system: bool,
+) -> Result<String> {
+    let labels = launchd_labels(sys, service, system);
+    match labels.active.as_slice() {
+        [] => Ok(labels.preferred),
+        [label] => Ok(label.clone()),
+        _ => Err(other(format!(
+            "multiple launchd labels for {}: {}",
+            service.short(),
+            labels.active.join(", ")
+        ))),
     }
 }
 
+pub(crate) fn daemon_path(label: &str) -> PathBuf {
+    Path::new("/Library/LaunchDaemons").join(format!("{label}.plist"))
+}
+
+/// A system unit or LaunchDaemon installed for this service.
+pub fn system_unit_path(sys: &dyn System, s: Service) -> PathBuf {
+    match sys.env().os {
+        Os::Linux => PathBuf::from("/etc/systemd/system").join(s.unit()),
+        Os::MacOs => daemon_path(&launchd_label(sys, s, true)),
+    }
+}
 /// Where a launch daemon's output goes: a directory root owns, so the server user
 /// cannot plant a symlink that root (which opens `StandardOutPath`) would follow
 /// (hgl-ai#63). Linux system units log to the journal.
@@ -251,12 +331,18 @@ pub fn render_systemd_system(spec: &Spec, user: &str, group: &str, home: &Path) 
 /// A launch daemon that runs `spec` as `user` with `HOME=home`. Its output goes to
 /// [`DAEMON_LOG_DIR`], whatever `spec.log` says: launchd opens `StandardOutPath` as
 /// root (hgl-ai#63).
+#[cfg(test)]
 pub fn render_launchd_daemon(spec: &Spec, user: &str, home: &Path) -> String {
     render_launchd_daemon_as(spec, &spec.service.label(), user, home)
 }
 
-/// [`render_launchd_daemon`] with the launchd label `label` (the builder's second daemon).
-fn render_launchd_daemon_as(spec: &Spec, label: &str, user: &str, home: &Path) -> String {
+/// Render a system daemon at its resolved launchd label.
+pub(crate) fn render_launchd_daemon_as(
+    spec: &Spec,
+    label: &str,
+    user: &str,
+    home: &Path,
+) -> String {
     let mut sp = spec.clone();
     sp.log = system_log_path(Os::MacOs, spec.service);
     sp.env
@@ -277,24 +363,73 @@ fn render_launchd_daemon_as(spec: &Spec, label: &str, user: &str, home: &Path) -
     )
 }
 
-/// A macOS client daemon's launchd label: the builder's selected daemon (hgl-ai#1122).
+/// A macOS system daemon's launchd label, following the selection journal for a pair.
 pub(crate) fn daemon_label(sys: &dyn System, s: Service) -> String {
-    match s {
-        Service::Builder => daemon_pair::label(daemon_pair::selected(sys)),
-        _ => s.label(),
+    let base = launchd_label(sys, s, true);
+    if daemon_pair::paired(s) {
+        daemon_pair::label(&base, daemon_pair::selected(sys, s))
+    } else {
+        base
     }
 }
 
-/// A macOS daemon's plist: the builder's selected daemon's (hgl-ai#1122).
-pub(crate) fn daemon_plist(sys: &dyn System, s: Service) -> PathBuf {
-    match s {
-        Service::Builder => daemon_pair::plist(daemon_pair::selected(sys)),
-        _ => system_unit_path(Os::MacOs, s),
+/// Read the counter for the slot serving this process. In a handover the other
+/// slot can be running too, so the selected slot alone cannot identify it.
+pub fn builder_restarts(
+    sys: &dyn System,
+    pid: u32,
+    launchd_slot: Option<Slot>,
+) -> Option<hgl_ai_proto::build::BuilderRestarts> {
+    use hgl_ai_proto::build::BuilderRestarts;
+
+    let query = |cmd: Cmd| {
+        sys.query(&cmd.timeout(std::time::Duration::from_secs(3)))
+            .ok()
+            .filter(|out| out.ok())
+            .map(|out| out.stdout)
+    };
+    let service = Service::Builder;
+    match sys.env().os {
+        Os::Linux => [Slot::A, Slot::B].into_iter().find_map(|slot| {
+            let unit = slot.name(service);
+            let out = query(user_systemctl(
+                sys,
+                &["show", "-p", "MainPID,NRestarts", &unit],
+            ))?;
+            let nrestarts = service_counter(&out, "MainPID=", pid, "NRestarts=")?;
+            Some(BuilderRestarts::Systemd { unit, nrestarts })
+        }),
+        Os::MacOs => {
+            let label = daemon_pair::label(&launchd_label(sys, service, true), launchd_slot?);
+            let out = query(Cmd::new("launchctl").args(["print", &format!("system/{label}")]))?;
+            let runs = service_counter(&out, "pid = ", pid, "runs = ")?;
+            Some(BuilderRestarts::Launchd { label, runs })
+        }
     }
+}
+
+fn service_counter(output: &str, pid_field: &str, pid: u32, count_field: &str) -> Option<u64> {
+    let field = |prefix| {
+        output
+            .lines()
+            .find_map(|line| line.trim().strip_prefix(prefix))
+    };
+    if field(pid_field)?.parse::<u32>().ok()? != pid || pid == 0 {
+        return None;
+    }
+    field(count_field)?.parse().ok()
+}
+
+/// The selected macOS daemon's plist.
+pub(crate) fn daemon_plist(sys: &dyn System, s: Service) -> PathBuf {
+    daemon_path(&daemon_label(sys, s))
 }
 
 pub(crate) fn daemon_property(sys: &dyn System, s: Service, key: &str) -> Option<String> {
-    let plist = daemon_plist(sys, s);
+    plist_property(sys, &daemon_plist(sys, s), key)
+}
+
+pub(crate) fn plist_property(sys: &dyn System, plist: &Path, key: &str) -> Option<String> {
     sys.query(
         &Cmd::new("plutil")
             .args(["-extract", key, "raw", "-o", "-"])
@@ -354,7 +489,7 @@ pub fn system_account(sys: &dyn System, s: Service) -> Option<(String, Option<Pa
 /// or records none.
 pub fn recorded_path(sys: &dyn System, s: Service) -> Option<String> {
     let env = sys.env();
-    let mut path = unit_path(env, s);
+    let mut path = unit_path(sys, s);
     if env.os == Os::Linux && ab_units::paired(s) {
         path.set_file_name(ab_units::selected(sys, s).ok()?.name(s));
     }
@@ -526,13 +661,14 @@ pub fn log_path(data_dir: &Path, s: Service) -> PathBuf {
 }
 
 /// Where the unit or agent file lives.
-pub fn unit_path(env: &Env, s: Service) -> PathBuf {
+pub fn unit_path(sys: &dyn System, s: Service) -> PathBuf {
+    let env = sys.env();
     match env.os {
         Os::Linux => env.xdg_config_home.join("systemd/user").join(s.unit()),
         Os::MacOs => env
             .home
             .join("Library/LaunchAgents")
-            .join(format!("{}.plist", s.label())),
+            .join(format!("{}.plist", launchd_label(sys, s, false))),
     }
 }
 
@@ -610,11 +746,12 @@ fn xml(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
+#[cfg(test)]
 pub fn render_launchd(spec: &Spec) -> String {
     render_launchd_as(spec, &spec.service.label())
 }
 
-fn render_launchd_as(spec: &Spec, label: &str) -> String {
+pub(crate) fn render_launchd_as(spec: &Spec, label: &str) -> String {
     let mut s = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
@@ -698,20 +835,20 @@ fn uid(sys: &dyn System) -> Result<String> {
 
 fn launchd_target(sys: &dyn System, s: Service) -> Result<(String, String)> {
     let domain = format!("gui/{}", uid(sys)?);
-    let target = format!("{domain}/{}", s.label());
+    let target = format!("{domain}/{}", checked_launchd_label(sys, s, false)?);
     Ok((domain, target))
 }
 
 /// Write the unit, then enable and (re)start it.
 pub fn install(sys: &dyn System, spec: &Spec) -> Result<()> {
     let env = sys.env();
-    let path = unit_path(env, spec.service);
     if let Some(logs) = spec.log.as_deref().and_then(Path::parent) {
         sys.mkdir(logs).map_err(io_at(logs))?;
     }
     match env.os {
         Os::Linux if ab_units::paired(spec.service) => ab_units::install(sys, spec)?,
         Os::Linux => {
+            let path = unit_path(sys, spec.service);
             sys.write(&path, render_systemd(spec).as_bytes(), 0o644)
                 .map_err(io_at(&path))?;
             let unit = spec.service.unit();
@@ -720,9 +857,23 @@ pub fn install(sys: &dyn System, spec: &Spec) -> Result<()> {
             run_ok(sys, &systemctl(&["restart", &unit]))?;
         }
         Os::MacOs => {
-            sys.write(&path, render_launchd(spec).as_bytes(), 0o644)
+            let _lock =
+                if sys.dry_run() {
+                    None
+                } else {
+                    Some(sys.macos_client_install_lock().map_err(|e| {
+                        other(format!("cannot lock macOS service installation: {e}"))
+                    })?)
+                };
+            let label = checked_launchd_label(sys, spec.service, false)?;
+            let path = env
+                .home
+                .join("Library/LaunchAgents")
+                .join(format!("{label}.plist"));
+            let domain = format!("gui/{}", uid(sys)?);
+            let target = format!("{domain}/{label}");
+            sys.write(&path, render_launchd_as(spec, &label).as_bytes(), 0o644)
                 .map_err(io_at(&path))?;
-            let (domain, target) = launchd_target(sys, spec.service)?;
             // Unload a previous copy; failure means it was not loaded.
             let _ = sys.run(&Cmd::new("launchctl").args(["bootout", &target]));
             run_ok(
@@ -929,7 +1080,7 @@ pub fn start(sys: &dyn System, s: Service) -> Result<()> {
         Os::MacOs => {
             let (domain, target) = launchd_target(sys, s)?;
             if !loaded(sys, &target) {
-                let path = unit_path(sys.env(), s).display().to_string();
+                let path = unit_path(sys, s).display().to_string();
                 run_ok(
                     sys,
                     &Cmd::new("launchctl").args(["bootstrap", &domain, &path]),
@@ -990,7 +1141,7 @@ fn hub_restart(sys: &dyn System, units: hgl_ai_config::Units) -> Option<(Cmd, bo
     let os = sys.env().os;
     match units {
         hgl_ai_config::Units::User => {
-            if !sys.exists(&unit_path(sys.env(), Service::Hub)) {
+            if !sys.exists(&unit_path(sys, Service::Hub)) {
                 return None;
             }
             let cmd = match os {
@@ -1003,7 +1154,7 @@ fn hub_restart(sys: &dyn System, units: hgl_ai_config::Units) -> Option<(Cmd, bo
             Some((cmd, true))
         }
         hgl_ai_config::Units::System => {
-            if !sys.exists(&system_unit_path(os, Service::Hub)) {
+            if !sys.exists(&system_unit_path(sys, Service::Hub)) {
                 return None;
             }
             let cmd = match os {
@@ -1011,7 +1162,7 @@ fn hub_restart(sys: &dyn System, units: hgl_ai_config::Units) -> Option<(Cmd, bo
                 Os::MacOs => Cmd::new("launchctl").args([
                     "kickstart",
                     "-k",
-                    &format!("system/{}", Service::Hub.label()),
+                    &format!("system/{}", daemon_label(sys, Service::Hub)),
                 ]),
             };
             Some((cmd, uid(sys).is_ok_and(|u| u == "0")))
@@ -1084,7 +1235,7 @@ pub fn stop(sys: &dyn System, s: Service) -> Result<()> {
 
 /// Stop, disable and delete the unit. Absent is fine.
 pub fn uninstall(sys: &dyn System, s: Service) -> Result<()> {
-    let path = unit_path(sys.env(), s);
+    let path = unit_path(sys, s);
     match sys.env().os {
         Os::Linux if ab_units::paired(s) => ab_units::uninstall(sys, s)?,
         Os::Linux => {
@@ -1126,7 +1277,7 @@ pub fn state(sys: &dyn System, s: Service) -> State {
     let Ok(unit) = selected_unit(sys, s) else {
         return State::Stopped;
     };
-    let mut path = unit_path(sys.env(), s);
+    let mut path = unit_path(sys, s);
     if sys.env().os == Os::Linux {
         path.set_file_name(&unit);
     }
@@ -1158,7 +1309,10 @@ pub fn start_hint(sys: &dyn System, s: Service) -> String {
             |_| "hgl-ai client install".into(),
             |unit| format!("systemctl --user start {unit}"),
         ),
-        Os::MacOs => format!("launchctl kickstart gui/$(id -u)/{}", s.label()),
+        Os::MacOs => format!(
+            "launchctl kickstart gui/$(id -u)/{}",
+            launchd_label(sys, s, false)
+        ),
     }
 }
 
@@ -1199,6 +1353,22 @@ mod tests {
     use super::*;
     use crate::Output;
     use crate::sys::fake::Fake;
+
+    #[test]
+    fn service_restart_count_belongs_to_the_current_process() {
+        let systemd = "MainPID=42\nNRestarts=2\n";
+        assert_eq!(
+            service_counter(systemd, "MainPID=", 42, "NRestarts="),
+            Some(2)
+        );
+        assert_eq!(service_counter(systemd, "MainPID=", 43, "NRestarts="), None);
+        let launchd = "\truns = 3\n\tpid = 24\n";
+        assert_eq!(service_counter(launchd, "pid = ", 24, "runs = "), Some(3));
+        assert_eq!(
+            service_counter("\tpid = 24\n", "pid = ", 24, "runs = "),
+            None
+        );
+    }
 
     fn bridge_spec() -> Spec {
         Spec {
@@ -1242,6 +1412,34 @@ mod tests {
     fn names() {
         assert_eq!(Service::Hub.unit(), "hgl-ai-hub.service");
         assert_eq!(Service::Coord.label(), "io.github.hhenson.hgl-ai.coord");
+    }
+
+    #[test]
+    fn system_launchd_adopts_loaded_only_labels_and_keeps_builder_slots_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut f = Fake::new(dir.path(), Os::MacOs);
+        f.env.install.service_namespace = "org.fixture.new".into();
+        f.env.install.previous_service_namespaces = vec!["org.fixture.old".into()];
+        f.on(|cmd| match cmd.line().as_str() {
+            "launchctl print system/org.fixture.old.hub" => Output::success("state = running"),
+            _ => Output::failure(113, ""),
+        });
+        assert_eq!(
+            checked_launchd_label(&f, Service::Hub, true).unwrap(),
+            "org.fixture.old.hub"
+        );
+        f.present
+            .borrow_mut()
+            .insert(daemon_path("org.fixture.old.builder-next"));
+        assert_eq!(
+            checked_launchd_label(&f, Service::Builder, true).unwrap(),
+            "org.fixture.old.builder"
+        );
+        f.present
+            .borrow_mut()
+            .insert(daemon_path("org.fixture.new.hub"));
+        let error = checked_launchd_label(&f, Service::Hub, true).unwrap_err();
+        assert!(error.to_string().contains("multiple launchd labels"));
     }
 
     #[test]
@@ -1561,7 +1759,7 @@ WantedBy=default.target
                 Os::Linux => render_systemd(&spec),
                 Os::MacOs => render_launchd(&spec),
             };
-            let p = unit_path(&f.env, Service::Bridge);
+            let p = unit_path(&f, Service::Bridge);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(&p, text).unwrap();
             assert_eq!(
@@ -1580,7 +1778,7 @@ WantedBy=default.target
         let f = Fake::new(d.path(), Os::Linux);
         let mut spec = Spec::hgl_ai(Service::Bridge, &f, &f.env.home.join("data"));
         spec.env[0].1 = "/a%b:/usr/bin".into();
-        let unit = unit_path(&f.env, Service::Bridge);
+        let unit = unit_path(&f, Service::Bridge);
         f.write(&unit, render_systemd(&spec).as_bytes(), 0o644)
             .unwrap();
         let env = |only| systemd_environment(&f, &unit, only).unwrap();
@@ -1632,7 +1830,7 @@ WantedBy=default.target
     fn user_state_without_a_session() {
         let d = tempfile::tempdir().unwrap();
         let mut f = Fake::new(d.path(), Os::Linux);
-        let unit = unit_path(&f.env, Service::Bridge);
+        let unit = unit_path(&f, Service::Bridge);
         std::fs::create_dir_all(unit.parent().unwrap()).unwrap();
         std::fs::write(&unit, "").unwrap();
         let run = d.path().join("run/user");

@@ -13,6 +13,7 @@ pub mod port;
 pub mod promote;
 pub mod public;
 pub mod replies;
+pub mod schedule;
 pub mod store;
 pub mod version;
 
@@ -277,6 +278,9 @@ pub struct ReleaseBackRecord {
     /// Alerts stored before they are sent; a later pass sends any a stop left behind.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub alerts_owed: Vec<promote::OwedAlert>,
+    /// The latest scheduler pass, recorded with its attempt under the release lease.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scheduled_pass: Option<schedule::ScheduledPass>,
 }
 
 impl ReleaseBackRecord {
@@ -549,6 +553,27 @@ pub async fn prepare_release(
     store: &dyn ReleaseStore,
     opts: &PrepareOpts<'_>,
 ) -> Result<PreparedRelease> {
+    match prepare_release_for_pass(fork_port, public_port, store, opts, false).await? {
+        Preparation::Ready(prepared) => Ok(*prepared),
+        Preparation::Unchanged(reason) | Preparation::RepairRequired(reason) => {
+            Err(invalid(reason))
+        }
+    }
+}
+
+enum Preparation {
+    Ready(Box<PreparedRelease>),
+    Unchanged(String),
+    RepairRequired(String),
+}
+
+async fn prepare_release_for_pass(
+    fork_port: &dyn ReleaseForgePort,
+    public_port: &dyn ReleaseForgePort,
+    store: &dyn ReleaseStore,
+    opts: &PrepareOpts<'_>,
+    scheduled: bool,
+) -> Result<Preparation> {
     crate::bump::check_repo(opts.repo)?;
     opts.identity
         .validate("forge.release.identity")
@@ -617,8 +642,17 @@ pub async fn prepare_release(
         let repairs_reachability =
             opts.history == History::Full && !ws.is_ancestor(&fork_commit, &base_release).await?;
         if !repairs_reachability {
-            return Err(invalid(format!(
+            return Ok(Preparation::Unchanged(format!(
                 "nothing to release for {repo}: fork commit {} is already released",
+                short(&fork_commit)
+            )));
+        }
+        // A same-tip full release changes the public history selected by an earlier squash.
+        // Daily passes require a fork change, so leave this history repair to an explicit command.
+        if scheduled {
+            return Ok(Preparation::RepairRequired(format!(
+                "fork commit {} is released but unreachable from public main; \
+                 run `hgl-ai gh release-back {repo} --history full` to restore reachability",
                 short(&fork_commit)
             )));
         }
@@ -725,10 +759,10 @@ pub async fn prepare_release(
         message,
         next_record,
     };
-    Ok(PreparedRelease {
+    Ok(Preparation::Ready(Box::new(PreparedRelease {
         plan,
         workspace: ws,
-    })
+    })))
 }
 
 /// Atomically execute an epoch-fenced fork `refs/heads/public` push under `lease`.

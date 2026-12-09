@@ -208,6 +208,7 @@ tier3_paths = [
   "crates/install/src/token.rs", "crates/install/src/users.rs", "crates/install/src/users/",
   "crates/install/src/nats.rs", "crates/install/src/hub.rs", "crates/bus/src/cred.rs",
   "crates/bridge/src/lock.rs", "crates/bridge/src/holder.rs", "crates/bridge/src/cleanup.rs",
+  "crates/roles/src/cleanup.rs",
   "crates/config/src/github.rs", "crates/proto/", ".github/CODEOWNERS",
   ".github/workflows/release.yml", "packaging/",
 ]

@@ -10,7 +10,7 @@ SNAPSHOT = "20261129T000000Z"
 
 
 class AptInstallTest(unittest.TestCase):
-    def run_install(self, scenario, uri="http://archive.ubuntu.com/ubuntu", timestamp=SNAPSHOT):
+    def run_install(self, scenario, uri="http://archive.ubuntu.com/ubuntu", timestamp=SNAPSHOT, mirrors=None):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             sources = root / "ubuntu.sources"
@@ -57,16 +57,40 @@ esac
                                 "SEEN": str(root / "seen"), "PROBES": str(root / "probes"),
                                 "LIMITS": str(root / "limits"), "SCENARIO": scenario,
                                 "APT_PLAN": "example=0 transitive=1"}
+            env.update(mirrors or {
+                "APT_SNAPSHOT_BASE": "https://snapshot.ubuntu.com/ubuntu",
+                "APT_ARCHIVE_ORIGINS": "archive.ubuntu.com/ubuntu security.ubuntu.com/ubuntu",
+                "APT_PORTS_ORIGINS": "ports.ubuntu.com/ubuntu-ports",
+                "APT_ARCHIVE_MIRRORS": "http://azure.archive.ubuntu.com/ubuntu http://archive.ubuntu.com/ubuntu",
+                "APT_PORTS_MIRRORS": "http://ports.ubuntu.com/ubuntu-ports",
+            })
             result = subprocess.run(["sh", str(SCRIPT), timestamp, "example=0"], env=env, text=True, capture_output=True)
             read = lambda name: (root / name).read_text() if (root / name).exists() else ""
             return result, read("calls"), read("seen"), read("probes") + "\nLIMITS:" + read("limits"), sources.read_text(), original
+
+    def test_custom_origins_and_no_mixed_families(self):
+        profile = {"APT_SNAPSHOT_BASE": "https://snapshot.example/ubuntu",
+                   "APT_ARCHIVE_ORIGINS": "base.example/archive",
+                   "APT_PORTS_ORIGINS": "base.example/ports",
+                   "APT_ARCHIVE_MIRRORS": "https://mirror.example/archives",
+                   "APT_PORTS_MIRRORS": "https://mirror.example/ports"}
+        result, calls, _, _, _, _ = self.run_install("down", "https://base.example/archive", mirrors=profile)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual([line.split()[0] for line in calls.splitlines()],
+                         [f"https://snapshot.example/ubuntu/{SNAPSHOT}", "https://mirror.example/archives"])
+        for extra in (" https://base.example/ports", "\n https://unknown.example/archive"):
+            result, calls, _, _, _, _ = self.run_install("ok", "https://base.example/archive" + extra, mirrors=profile)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(calls, "")
 
     def test_snapshot_keeps_pin_and_sources_on_both_architectures(self):
         snapshot_uri = f"https://snapshot.ubuntu.com/ubuntu/{SNAPSHOT}"
         for uri in (
             "http://archive.ubuntu.com/ubuntu",
+            "http://archive.ubuntu.com/ubuntu/",
             "https://archive.ubuntu.com/ubuntu",
             "http://security.ubuntu.com/ubuntu",
+            "http://security.ubuntu.com/ubuntu/",
             "https://security.ubuntu.com/ubuntu",
             "http://ports.ubuntu.com/ubuntu-ports",
             "https://ports.ubuntu.com/ubuntu-ports",

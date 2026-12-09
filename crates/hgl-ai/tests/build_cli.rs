@@ -185,6 +185,7 @@ impl Hub {
             .env_remove("HGL_AI_TURN")
             .env_remove("HGL_AI_CONFIG")
             .env_remove("HGL_AI_HUB_CREDENTIAL")
+            .env_remove("HGL_AI_RECIPE_SOURCE_CONFIG")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .stdin(Stdio::null());
@@ -391,6 +392,255 @@ time = "2m"
 name = "test"
 run = "echo never"
 "#;
+
+#[cfg(feature = "integration-tests")]
+#[test]
+fn recipe_import_checks_fixture_builders_and_reports_active_gaps() {
+    let Some(hub) = Hub::start("recipe-tool-preflight") else {
+        return;
+    };
+    let o = hub.run(&["init"]);
+    assert!(o.status.success(), "{}", text(&o));
+    let cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let bus = runtime.block_on(hgl_ai_bus::Bus::connect(&cfg)).unwrap();
+    let builder = |label: &str, platform: Platform, tools: &[&str]| {
+        serde_json::from_value::<BuilderRecord>(serde_json::json!({
+            "label": label,
+            "inbox": format!("builder-{label}"),
+            "platform": platform,
+            "executor": "local",
+            "reachable": true,
+            "state": "active",
+            "slots": 1,
+            "busy": 0,
+            "toolchains": tools.iter().map(|tool| (tool, "fixture version")).collect::<std::collections::BTreeMap<_, _>>(),
+            "updated_at": hgl_ai_proto::utc_now_stamp()
+        }))
+        .unwrap()
+    };
+    let missing = |label, platform, tool: &str| {
+        let mut record = builder(label, platform, &["git"]);
+        record.missing_toolchains.insert(tool.into());
+        record
+    };
+    for record in [
+        missing("linux-a", Platform::Linux, "nats-server"),
+        missing("mac-a", Platform::Macos, "node"),
+        missing("win-a", Platform::Windows, "node"),
+        builder("linux-legacy", Platform::Linux, &["git"]),
+    ] {
+        runtime.block_on(bus.builder_put(&record)).unwrap();
+    }
+    let mut stale = missing("linux-stale", Platform::Linux, "nats-server");
+    stale.updated_at = "20261207T000000Z".into();
+    let mut retired = missing("linux-retired", Platform::Linux, "nats-server");
+    retired.state = "retired".into();
+    let mut expired = missing("linux-expired", Platform::Linux, "nats-server");
+    expired.power = hgl_ai_proto::Power::PresumedAsleep {
+        since: 1,
+        grace_until: 1,
+    };
+    let mut sleeping = missing("linux-sleeping", Platform::Linux, "nats-server");
+    sleeping.power = hgl_ai_proto::Power::Sleeping {
+        since: 1,
+        grace_until: chrono::Utc::now().timestamp() + 3600,
+    };
+    for record in [stale, retired, expired, sleeping] {
+        runtime.block_on(bus.builder_put(&record)).unwrap();
+    }
+
+    let recipe = hub.dir.0.join("tool-preflight.toml");
+    std::fs::write(
+        &recipe,
+        r#"
+repo = "demo"
+[[step]]
+name = "linux-test"
+run = "true"
+platforms = ["linux"]
+needs = ["tool:git", "tool:nats-server"]
+[[step]]
+name = "linux-package"
+run = "true"
+platforms = ["linux"]
+needs = ["tool:nats-server"]
+[[step]]
+name = "mac-test"
+run = "true"
+platforms = ["macos"]
+needs = ["tool:node"]
+[[step]]
+name = "windows-test"
+run = "echo ok"
+platforms = ["windows"]
+needs = ["tool:node"]
+"#,
+    )
+    .unwrap();
+    let path = recipe.to_str().unwrap();
+    let refused = hub.run(&["build", "recipe", "import", path]);
+    assert!(!refused.status.success(), "{}", text(&refused));
+    let error = String::from_utf8_lossy(&refused.stderr);
+    for expected in [
+        "recipe demo was not activated",
+        "builder linux-a (linux)",
+        "tool:nats-server",
+        "steps linux-test, linux-package",
+        "sudo apt install nats-server",
+        "brew install node",
+        "choco install node",
+        "--allow-missing",
+    ] {
+        assert!(error.contains(expected), "missing {expected:?}: {error}");
+    }
+    for excluded in [
+        "linux-stale",
+        "linux-retired",
+        "linux-expired",
+        "linux-legacy",
+    ] {
+        assert!(!error.contains(excluded), "excluded {excluded:?}: {error}");
+    }
+    assert!(error.contains("linux-sleeping"), "{error}");
+    assert!(
+        runtime
+            .block_on(bus.build_get("recipe.demo"))
+            .unwrap()
+            .is_none(),
+        "a refused import must not activate the recipe"
+    );
+
+    let reviewed = hub
+        .cmd(&["build", "recipe", "import", "--review", path])
+        .env("HGL_AI_SEAT", "reviewer")
+        .output()
+        .unwrap();
+    assert!(reviewed.status.success(), "{}", text(&reviewed));
+    assert_eq!(
+        String::from_utf8_lossy(&reviewed.stdout),
+        "review-recipe.demo revision 1\n"
+    );
+    assert!(
+        runtime
+            .block_on(bus.build_get("recipe.demo"))
+            .unwrap()
+            .is_none(),
+        "a review import must leave the active recipe untouched"
+    );
+
+    let allowed = hub.run(&["build", "recipe", "import", "--allow-missing", path]);
+    assert!(allowed.status.success(), "{}", text(&allowed));
+    assert_eq!(
+        String::from_utf8_lossy(&allowed.stdout),
+        "recipe.demo revision 2\n"
+    );
+    let warning = String::from_utf8_lossy(&allowed.stderr);
+    assert!(
+        warning.contains("activated with --allow-missing"),
+        "{warning}"
+    );
+    assert!(warning.contains("builder mac-a (macos)"), "{warning}");
+
+    let listed = hub.run(&["--json", "builder", "list"]);
+    assert!(listed.status.success(), "{}", text(&listed));
+    let records: Vec<serde_json::Value> = String::from_utf8_lossy(&listed.stdout)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    for (label, tool, install) in [
+        ("linux-a", "nats-server", "sudo apt install nats-server"),
+        (
+            "linux-sleeping",
+            "nats-server",
+            "sudo apt install nats-server",
+        ),
+        ("mac-a", "node", "brew install node"),
+        ("win-a", "node", "choco install node"),
+    ] {
+        let record = records.iter().find(|r| r["label"] == label).unwrap();
+        let gap = &record["missing_tools"][0];
+        assert_eq!(gap["repo"], "demo");
+        assert_eq!(gap["builder"], label);
+        assert_eq!(gap["missing"][0]["name"], tool);
+        assert_eq!(gap["missing"][0]["install"], install);
+    }
+    for excluded in [
+        "linux-stale",
+        "linux-retired",
+        "linux-expired",
+        "linux-legacy",
+    ] {
+        let record = records.iter().find(|r| r["label"] == excluded).unwrap();
+        assert!(record.get("missing_tools").is_none(), "{record}");
+    }
+    let human = hub.run(&["builder", "list"]);
+    assert!(human.status.success(), "{}", text(&human));
+    let human = String::from_utf8_lossy(&human.stdout);
+    assert!(
+        human.contains("missing tools for active recipes: demo: tool:nats-server"),
+        "{human}"
+    );
+
+    // A builder-only installation has its own role credential, not a seat hub token.
+    let mut builder_only = hgl_ai_config::Config::load(&hub.config).unwrap();
+    builder_only.builder.credential = Some(builder_only.hub.token_file.clone());
+    builder_only.hub.token_file = hub.dir.0.join("no-seat-token").display().to_string();
+    builder_only.save(&hub.config).unwrap();
+    let doctor = hub.run(&["--json", "doctor"]);
+    cfg.save(&hub.config).unwrap();
+    let checks: Vec<serde_json::Value> = serde_json::from_slice(&doctor.stdout)
+        .unwrap_or_else(|e| panic!("doctor JSON: {e}\n{}", text(&doctor)));
+    for (label, install) in [
+        ("linux-a", "sudo apt install nats-server"),
+        ("linux-sleeping", "sudo apt install nats-server"),
+        ("mac-a", "brew install node"),
+        ("win-a", "choco install node"),
+    ] {
+        let check = checks
+            .iter()
+            .find(|check| check["name"] == format!("builder {label} recipe demo tools"))
+            .unwrap_or_else(|| panic!("no doctor check for {label}: {checks:?}"));
+        assert_eq!(check["level"], "fail");
+        assert!(
+            check["detail"]
+                .as_str()
+                .unwrap()
+                .contains("active recipe demo")
+        );
+        assert_eq!(check["fix"], install);
+    }
+    for excluded in [
+        "linux-stale",
+        "linux-retired",
+        "linux-expired",
+        "linux-legacy",
+    ] {
+        assert!(
+            !checks.iter().any(|check| {
+                check["name"]
+                    .as_str()
+                    .is_some_and(|name| name.starts_with(&format!("builder {excluded} ")))
+            }),
+            "excluded builder {excluded} has a doctor finding"
+        );
+    }
+
+    for record in [
+        builder("linux-a", Platform::Linux, &["git", "nats-server"]),
+        builder("linux-sleeping", Platform::Linux, &["git", "nats-server"]),
+        builder("mac-a", Platform::Macos, &["git", "node"]),
+        builder("win-a", Platform::Windows, &["git", "node"]),
+    ] {
+        runtime.block_on(bus.builder_put(&record)).unwrap();
+    }
+    let provisioned = hub.run(&["build", "recipe", "import", path]);
+    assert!(provisioned.status.success(), "{}", text(&provisioned));
+    assert_eq!(
+        String::from_utf8_lossy(&provisioned.stdout),
+        "recipe.demo revision 3\n"
+    );
+}
 
 #[cfg(feature = "integration-tests")]
 #[test]
@@ -2634,7 +2884,10 @@ fn seat_submits_a_recipe_build_under_its_profile() {
         return;
     }
     use hgl_ai_seatbelt::{Launch, Mode, Network, Role};
-    let mode = match hgl_ai_seatbelt::is_console_developer() {
+    let mode = match hgl_ai_config::install::InstallProfile::load()
+        .map_err(std::io::Error::other)
+        .and_then(|profile| hgl_ai_seatbelt::is_console_developer(profile.namespaces()))
+    {
         Ok(true) => Mode::SingleUser,
         Ok(false) => Mode::MultiUser,
         Err(e) => {
@@ -2672,7 +2925,7 @@ fn seat_submits_a_recipe_build_under_its_profile() {
         ),
     )
     .unwrap();
-    // The seat launch, as the bridge composes it (crates/bridge/src/seatbelt.rs): the
+    // The seat launch, as the bridge composes it (crates/seats/src/seatbelt.rs): the
     // configuration and its directory handle, the hub credential, the toolchain, and
     // the task directory as the work grant.
     let cache = dir.join("seat-cache");
@@ -2932,6 +3185,7 @@ mod recipe_activation_and_drift {
 
     struct LoopbackForge {
         routes: Arc<Mutex<RouteMap>>,
+        reads: Arc<Mutex<Vec<String>>>,
         port: u16,
         stop: Arc<std::sync::atomic::AtomicBool>,
         handle: Option<std::thread::JoinHandle<()>>,
@@ -2952,8 +3206,10 @@ mod recipe_activation_and_drift {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let port = listener.local_addr().unwrap().port();
             let routes = Arc::new(Mutex::new(RouteMap::new()));
+            let reads = Arc::new(Mutex::new(Vec::new()));
             let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let routes_bg = Arc::clone(&routes);
+            let reads_bg = Arc::clone(&reads);
             let stop_bg = Arc::clone(&stop);
             let handle = std::thread::spawn(move || {
                 while !stop_bg.load(std::sync::atomic::Ordering::SeqCst) {
@@ -2971,14 +3227,26 @@ mod recipe_activation_and_drift {
                         .next()
                         .and_then(|l| l.split_whitespace().nth(1))
                         .unwrap_or("/");
-                    let (status, body, headers) = routes_bg
-                        .lock()
-                        .unwrap()
-                        .get(path)
-                        .cloned()
-                        .unwrap_or_else(|| (404, "{}".into(), Vec::new()));
+                    reads_bg.lock().unwrap().push(path.to_string());
+                    let authorized = req.lines().any(|line| {
+                        line.split_once(':').is_some_and(|(key, value)| {
+                            key.eq_ignore_ascii_case("authorization")
+                                && value.trim() == "token fixture-token"
+                        })
+                    });
+                    let (status, body, headers) = if authorized {
+                        routes_bg
+                            .lock()
+                            .unwrap()
+                            .get(path)
+                            .cloned()
+                            .unwrap_or_else(|| (404, "{}".into(), Vec::new()))
+                    } else {
+                        (403, "{}".into(), Vec::new())
+                    };
                     let reason = match status {
                         200 => "OK",
+                        403 => "Forbidden",
                         404 => "Not Found",
                         _ => "Internal Server Error",
                     };
@@ -2996,6 +3264,7 @@ mod recipe_activation_and_drift {
             });
             Self {
                 routes,
+                reads,
                 port,
                 stop,
                 handle: Some(handle),
@@ -3011,6 +3280,10 @@ mod recipe_activation_and_drift {
 
         fn clear(&self) {
             self.routes.lock().unwrap().clear();
+        }
+
+        fn take_reads(&self) -> Vec<String> {
+            std::mem::take(&mut *self.reads.lock().unwrap())
         }
     }
 
@@ -3048,27 +3321,44 @@ mod recipe_activation_and_drift {
         .to_string()
     }
 
-    fn configure_forge(hub: &Hub, port: u16) {
+    fn configure_forge(hub: &Hub, port: u16) -> PathBuf {
         use std::os::unix::fs::PermissionsExt as _;
         let token = hub.dir.0.join("forge.token");
         std::fs::write(&token, "fixture-token\n").unwrap();
         std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
         let mut cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
         let base = format!("http://127.0.0.1:{port}/forge");
+        let legacy_token = hub.dir.0.join("legacy.token");
+        std::fs::write(&legacy_token, "legacy-fixture-token\n").unwrap();
+        std::fs::set_permissions(&legacy_token, std::fs::Permissions::from_mode(0o600)).unwrap();
         cfg.github.repos = vec!["hgl-ai".into(), "alpha".into(), "beta".into()];
-        cfg.github.owner = "owner".into();
+        cfg.github.owner = "legacy-owner".into();
+        cfg.github.token_file = Some(legacy_token.display().to_string());
+        cfg.server = Some(hgl_ai_config::Server {
+            listen: "127.0.0.1".into(),
+            port: cfg.hub.url.rsplit_once(':').unwrap().1.parse().unwrap(),
+            store_dir: hub.dir.0.join("store").display().to_string(),
+            nats_version: "2.11.0".into(),
+            artifact_lock: None,
+            auth: hgl_ai_config::HubAuth::Token,
+            units: hgl_ai_config::Units::User,
+            websocket_port: None,
+        });
+        cfg.save(&hub.config).unwrap();
+
+        cfg.github.owner = "working-owner".into();
         cfg.github.clone_url = format!("{base}/{{owner}}/{{repo}}.git");
         cfg.github.legacy_presence = Default::default();
         cfg.github
             .profile_tokens
-            .insert("local".into(), token.display().to_string());
+            .insert("working".into(), token.display().to_string());
         cfg.forge = Some(hgl_ai_config::Forge {
-            default_profile: Some("local".into()),
+            default_profile: Some("working".into()),
             profiles: BTreeMap::from([(
-                "local".into(),
+                "working".into(),
                 hgl_ai_config::ForgeProfile {
                     provider: hgl_ai_config::ForgeProvider::Forgejo,
-                    owner: "owner".into(),
+                    owner: "working-owner".into(),
                     web_base: base.clone(),
                     api_base: format!("{base}/api/v1"),
                     clone_url: format!("{base}/{{owner}}/{{repo}}.git"),
@@ -3076,7 +3366,69 @@ mod recipe_activation_and_drift {
             )]),
             ..Default::default()
         });
-        cfg.save(&hub.config).unwrap();
+        let source = hub.dir.0.join("recipe-source.toml");
+        cfg.save(&source).unwrap();
+        source
+    }
+
+    fn recipe_command(hub: &Hub, source: Option<&Path>, args: &[&str]) -> Output {
+        let mut cmd = hub.cmd(args);
+        if let Some(source) = source {
+            cmd.env("HGL_AI_RECIPE_SOURCE_CONFIG", source);
+        }
+        let path = std::env::join_paths(
+            std::iter::once(hub.dir.0.clone())
+                .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+        )
+        .unwrap();
+        cmd.env("PATH", path).output().unwrap()
+    }
+
+    const LEGACY_HEAD: &str = "7777777788888888999999990000000011111111";
+
+    fn configure_legacy_gh(hub: &Hub, recipe: &str) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = &hub.dir.0;
+        let gh = dir.join("gh");
+        std::fs::write(
+            dir.join("legacy-head"),
+            format!(r#"{{"object":{{"sha":"{LEGACY_HEAD}"}}}}"#),
+        )
+        .unwrap();
+        std::fs::write(dir.join("legacy-file"), file_json(&"b".repeat(40), recipe)).unwrap();
+        std::fs::write(
+            &gh,
+            r#"#!/bin/sh
+dir=$(dirname "$0")
+case "$*" in
+  *repos/legacy-owner/hgl-ai/git/ref/heads/main*) reply=legacy-head ;;
+  *repos/legacy-owner/hgl-ai/contents/recipes/beta.toml*) reply=legacy-file ;;
+  auth*) exit 0 ;;
+  *) exit 1 ;;
+esac
+printf '%s\n' "$reply" >> "$dir/legacy-reads"
+case " $* " in *" --include "*) printf 'HTTP/1.1 200 OK\r\n\r\n' ;; esac
+cat "$dir/$reply"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    fn assert_doctor_recipe(
+        run: &impl Fn(&[&str]) -> Output,
+        level: &str,
+        detail: &serde_json::Value,
+    ) {
+        let o = run(&["--json", "doctor"]);
+        let checks: Vec<serde_json::Value> =
+            serde_json::from_slice(&o.stdout).unwrap_or_else(|e| panic!("{e}: {}", text(&o)));
+        let recipe = checks
+            .iter()
+            .find(|row| row["name"] == "recipe beta")
+            .unwrap_or_else(|| panic!("no beta recipe row: {}", text(&o)));
+        assert_eq!(recipe["level"], level);
+        assert_eq!(&recipe["detail"], detail);
     }
 
     #[test]
@@ -3087,11 +3439,12 @@ mod recipe_activation_and_drift {
         let o = hub.run(&["init"]);
         assert!(o.status.success(), "{}", text(&o));
         let forge = LoopbackForge::start();
-        configure_forge(&hub, forge.port);
+        let source = configure_forge(&hub, forge.port);
+        let run = |args: &[&str]| recipe_command(&hub, Some(&source), args);
 
         let alpha_v1 = "repo = \"alpha\"\n[[step]]\nname = \"test\"\nrun = \"true\"\n";
         let beta_v1 = "repo = \"beta\"\n[[step]]\nname = \"test\"\nrun = \"true\"\n";
-        let beta_v2 = "repo = \"beta\"\n[[step]]\nname = \"test\"\nrun = \"echo v2\"\n";
+        let beta_v2 = "repo = \"beta\"\n[[step]]\nname = \"test\"\nrun = \"echo v2\"\nneeds = [\"tool:nats-server\"]\n";
         let alpha_override = "repo = \"alpha\"\n[[step]]\nname = \"override\"\nrun = \"true\"\n";
 
         let alpha_file = hub.dir.0.join("alpha.toml");
@@ -3102,6 +3455,13 @@ mod recipe_activation_and_drift {
         assert!(o.status.success(), "{}", text(&o));
         let o = hub.run(&["build", "recipe", "import", beta_file.to_str().unwrap()]);
         assert!(o.status.success(), "{}", text(&o));
+        configure_legacy_gh(&hub, beta_v1);
+        let o = recipe_command(&hub, None, &["--json", "build", "recipe", "check", "beta"]);
+        assert!(o.status.success(), "{}", text(&o));
+        let parsed: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        assert_eq!(parsed["recipes"][0]["sources"][0]["head"], LEGACY_HEAD);
+        let legacy_reads = hub.dir.0.join("legacy-reads");
+        std::fs::remove_file(&legacy_reads).unwrap();
 
         let parent_sha = "1".repeat(40);
         let merge_sha = "2222222233333333444444445555555566666666";
@@ -3112,132 +3472,223 @@ mod recipe_activation_and_drift {
 
         // Initial main matches active recipes (alpha matches override on main too for clean check).
         forge.set(
-            "/forge/api/v1/repos/owner/hgl-ai/branches/main",
+            "/forge/api/v1/repos/working-owner/hgl-ai/branches/main",
             200,
             format!(r#"{{"name":"main","commit":{{"id":"{parent_sha}"}}}}"#),
         );
         forge.set(
             &format!(
-                "/forge/api/v1/repos/owner/hgl-ai/contents/recipes/alpha.toml?ref={parent_sha}"
+                "/forge/api/v1/repos/working-owner/hgl-ai/contents/recipes/alpha.toml?ref={parent_sha}"
             ),
             200,
             file_json(&blob_a, alpha_override),
         );
         forge.set(
             &format!(
-                "/forge/api/v1/repos/owner/hgl-ai/contents/recipes/beta.toml?ref={parent_sha}"
+                "/forge/api/v1/repos/working-owner/hgl-ai/contents/recipes/beta.toml?ref={parent_sha}"
             ),
             200,
             file_json(&blob_b1, beta_v1),
         );
 
-        let o = hub.run(&["--json", "build", "recipe", "check"]);
+        let o = run(&["--json", "build", "recipe", "check"]);
         assert!(o.status.success(), "{}", text(&o));
         let parsed: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
         assert_eq!(parsed["ok"], true);
         assert_eq!(parsed["recipes"][0]["sources"][0]["head"], parent_sha);
+        let beta = &parsed["recipes"][1];
+        assert_eq!(beta["repo"], "beta");
+        assert_eq!(beta["status"], "match");
+        assert_eq!(beta["sources"][0]["head"], parent_sha);
+        assert!(
+            beta["detail"]
+                .as_str()
+                .unwrap()
+                .contains("Forgejo profile \"working\"")
+        );
+        assert_doctor_recipe(&run, "ok", &beta["detail"]);
 
         // Now hgl-ai main moves to merge_sha where beta changed to beta_v2, alpha unchanged.
         forge.set(
-            "/forge/api/v1/repos/owner/hgl-ai/branches/main",
+            "/forge/api/v1/repos/working-owner/hgl-ai/branches/main",
             200,
             format!(r#"{{"name":"main","commit":{{"id":"{merge_sha}"}}}}"#),
         );
         let beta_main_sha = "9".repeat(40);
         forge.set(
-            "/forge/api/v1/repos/owner/beta/branches/main",
+            "/forge/api/v1/repos/working-owner/beta/branches/main",
             200,
             format!(r#"{{"name":"main","commit":{{"id":"{beta_main_sha}"}}}}"#),
         );
         forge.set(
-            &format!("/forge/api/v1/repos/owner/hgl-ai/git/commits/{merge_sha}?stat=false&verification=false&files=false"),
+            &format!("/forge/api/v1/repos/working-owner/hgl-ai/git/commits/{merge_sha}?stat=false&verification=false&files=false"),
             200,
             format!(r#"{{"sha":"{merge_sha}","parents":[{{"sha":"{parent_sha}"}}]}}"#),
         );
         forge.set(
             &format!(
-                "/forge/api/v1/repos/owner/hgl-ai/contents/recipes/alpha.toml?ref={merge_sha}"
+                "/forge/api/v1/repos/working-owner/hgl-ai/contents/recipes/alpha.toml?ref={merge_sha}"
             ),
             200,
             file_json(&blob_a, alpha_v1),
         );
         forge.set(
             &format!(
-                "/forge/api/v1/repos/owner/hgl-ai/contents/recipes/alpha.toml?ref={parent_sha}"
+                "/forge/api/v1/repos/working-owner/hgl-ai/contents/recipes/alpha.toml?ref={parent_sha}"
             ),
             200,
             file_json(&blob_a, alpha_v1),
         );
         forge.set(
-            &format!("/forge/api/v1/repos/owner/hgl-ai/contents/recipes/beta.toml?ref={merge_sha}"),
+            &format!("/forge/api/v1/repos/working-owner/hgl-ai/contents/recipes/beta.toml?ref={merge_sha}"),
             200,
             file_json(&blob_b2, beta_v2),
         );
 
-        let o = hub.run(&["build", "recipe", "check", "beta"]);
+        let o = run(&["build", "recipe", "check", "beta"]);
         assert_eq!(o.status.code(), Some(1), "{}", text(&o));
         let out = String::from_utf8_lossy(&o.stdout);
         assert!(out.contains("recipe.beta"), "{out}");
         assert!(out.contains("hgl-ai main (22222222)"), "{out}");
 
-        let o = hub.run(&["--json", "build", "recipe", "check", "beta"]);
+        let o = run(&["--json", "build", "recipe", "check", "beta"]);
         assert_eq!(o.status.code(), Some(1), "{}", text(&o));
         let parsed: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
         assert_eq!(parsed["ok"], false);
         assert_eq!(parsed["recipes"][0]["status"], "different");
         assert_eq!(parsed["recipes"][0]["sources"][0]["head"], merge_sha);
+        assert_doctor_recipe(&run, "fail", &parsed["recipes"][0]["detail"]);
 
-        // Activate changed recipes from merge_sha: imports only beta, leaves alpha override untouched.
-        let o = hub.run(&["build", "recipe", "activate", "hgl-ai", merge_sha]);
+        // The CLI refuses before activation, then its explicit override imports only beta
+        // and leaves the alpha override untouched.
+        let cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
+        let token = std::fs::read_to_string(cfg.hub.token_file).unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let bus = runtime
+            .block_on(hgl_ai_bus::Bus::connect_url(
+                &cfg.hub.url,
+                Some(token.trim().to_string()),
+            ))
+            .unwrap();
+        let record: BuilderRecord = serde_json::from_value(serde_json::json!({
+            "label": "linux-a",
+            "inbox": "builder-linux-a",
+            "platform": "linux",
+            "executor": "local",
+            "reachable": true,
+            "state": "active",
+            "slots": 1,
+            "busy": 0,
+            "toolchains": {"git": "fixture version"},
+            "missing_toolchains": ["nats-server"],
+            "updated_at": hgl_ai_proto::utc_now_stamp()
+        }))
+        .unwrap();
+        runtime.block_on(bus.builder_put(&record)).unwrap();
+        let refused = run(&["build", "recipe", "activate", "hgl-ai", merge_sha]);
+        assert!(!refused.status.success(), "{}", text(&refused));
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("tool:nats-server"));
+        assert_eq!(
+            runtime
+                .block_on(bus.build_get("recipe.beta"))
+                .unwrap()
+                .unwrap()
+                .value,
+            beta_v1.as_bytes()
+        );
+
+        let o = run(&[
+            "build",
+            "recipe",
+            "activate",
+            "hgl-ai",
+            merge_sha,
+            "--allow-missing",
+        ]);
         assert!(o.status.success(), "{}", text(&o));
         let act_out = String::from_utf8_lossy(&o.stdout);
         assert!(act_out.contains("recipe.beta revision "), "{act_out}");
         assert!(act_out.contains("22222222"), "{act_out}");
         assert!(!act_out.contains("recipe.alpha"), "{act_out}");
+        assert!(String::from_utf8_lossy(&o.stderr).contains("activated with --allow-missing"));
 
         // Beta now matches on main; alpha still holds its override.
-        let o = hub.run(&["build", "recipe", "check", "beta"]);
+        let o = run(&["build", "recipe", "check", "beta"]);
         assert!(o.status.success(), "{}", text(&o));
         let o = hub.run(&["build", "recipe", "show", "alpha"]);
         assert!(o.status.success(), "{}", text(&o));
         assert_eq!(String::from_utf8_lossy(&o.stdout), alpha_override);
+        let o = hub.run(&["build", "recipe", "show", "beta"]);
+        assert!(o.status.success(), "{}", text(&o));
+        assert_eq!(String::from_utf8_lossy(&o.stdout), beta_v2);
+        let history = |repo| {
+            let o = hub.run(&["build", "recipe", "history", repo]);
+            assert!(o.status.success(), "{}", text(&o));
+            String::from_utf8(o.stdout).unwrap()
+        };
+        let repos = ["hgl-ai", "alpha", "beta"];
+        let after_import = repos.map(history);
+        assert!(after_import[0].is_empty());
+        assert_eq!(after_import[1].lines().count(), 1);
+        assert_eq!(after_import[2].lines().count(), 2);
 
         // Unchanged merge reports unchanged.
         forge.set(
-            &format!("/forge/api/v1/repos/owner/hgl-ai/git/commits/{unchanged_sha}?stat=false&verification=false&files=false"),
+            &format!("/forge/api/v1/repos/working-owner/hgl-ai/git/commits/{unchanged_sha}?stat=false&verification=false&files=false"),
             200,
             format!(r#"{{"sha":"{unchanged_sha}","parents":[{{"sha":"{merge_sha}"}}]}}"#),
         );
         forge.set(
             &format!(
-                "/forge/api/v1/repos/owner/hgl-ai/contents/recipes/alpha.toml?ref={unchanged_sha}"
+                "/forge/api/v1/repos/working-owner/hgl-ai/contents/recipes/alpha.toml?ref={unchanged_sha}"
             ),
             200,
             file_json(&blob_a, alpha_v1),
         );
         forge.set(
             &format!(
-                "/forge/api/v1/repos/owner/hgl-ai/contents/recipes/beta.toml?ref={unchanged_sha}"
+                "/forge/api/v1/repos/working-owner/hgl-ai/contents/recipes/beta.toml?ref={unchanged_sha}"
             ),
             200,
             file_json(&blob_b2, beta_v2),
         );
-        let o = hub.run(&["build", "recipe", "activate", "hgl-ai", unchanged_sha]);
+        let o = run(&["build", "recipe", "activate", "hgl-ai", unchanged_sha]);
         assert!(o.status.success(), "{}", text(&o));
         assert!(
             String::from_utf8_lossy(&o.stdout).starts_with("unchanged"),
             "{}",
             text(&o)
         );
+        assert_eq!(repos.map(history), after_import);
+
+        // An unknown commit returns the same contents 404s as a missing file.
+        // Activation must stop on the unknown commit before reading any recipes.
+        forge.take_reads();
+        let unknown = "8".repeat(40);
+        let o = run(&["build", "recipe", "activate", "hgl-ai", &unknown]);
+        assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+        assert!(o.stdout.is_empty(), "{}", text(&o));
+        let err = String::from_utf8_lossy(&o.stderr);
+        for part in [unknown.as_str(), "working-owner/hgl-ai", "commit not found"] {
+            assert!(err.contains(part), "{err}");
+        }
+        assert_eq!(
+            forge.take_reads(),
+            [format!(
+                "/forge/api/v1/repos/working-owner/hgl-ai/git/commits/{unknown}?stat=false&verification=false&files=false"
+            )]
+        );
+        assert_eq!(repos.map(history), after_import);
+        assert!(!legacy_reads.exists(), "recipe commands read legacy GitHub");
 
         // Unreadable forge never leaks reply body.
         forge.clear();
         forge.set(
-            "/forge/api/v1/repos/owner/hgl-ai/branches/main",
+            "/forge/api/v1/repos/working-owner/hgl-ai/branches/main",
             500,
             "secret-in-forge-body",
         );
-        let o = hub.run(&["build", "recipe", "check", "beta"]);
+        let o = run(&["build", "recipe", "check", "beta"]);
         assert_eq!(o.status.code(), Some(1), "{}", text(&o));
         assert!(!text(&o).contains("secret-in-forge-body"), "{}", text(&o));
     }
@@ -3265,26 +3716,29 @@ mod recipe_activation_and_drift {
         assert!(o.status.success(), "{}", text(&o));
 
         let forge = LoopbackForge::start();
-        configure_forge(&hub, forge.port);
+        let source = configure_forge(&hub, forge.port);
+        let run = |args: &[&str]| recipe_command(&hub, Some(&source), args);
         let main_sha = "4444444455555555666666667777777788888888";
         forge.set(
-            "/forge/api/v1/repos/owner/hgl-ai/branches/main",
+            "/forge/api/v1/repos/working-owner/hgl-ai/branches/main",
             200,
             format!(r#"{{"name":"main","commit":{{"id":"{main_sha}"}}}}"#),
         );
         let beta_main_sha = "9".repeat(40);
         forge.set(
-            "/forge/api/v1/repos/owner/beta/branches/main",
+            "/forge/api/v1/repos/working-owner/beta/branches/main",
             200,
             format!(r#"{{"name":"main","commit":{{"id":"{beta_main_sha}"}}}}"#),
         );
         forge.set(
-            &format!("/forge/api/v1/repos/owner/hgl-ai/contents/recipes/beta.toml?ref={main_sha}"),
+            &format!(
+                "/forge/api/v1/repos/working-owner/hgl-ai/contents/recipes/beta.toml?ref={main_sha}"
+            ),
             200,
             file_json(&"d".repeat(40), main_recipe),
         );
 
-        let o = hub.run(&[
+        let o = run(&[
             "--json",
             "build",
             "run",
@@ -3307,7 +3761,7 @@ mod recipe_activation_and_drift {
 
         // Fail-open when forge is unreachable: build still passes cleanly.
         drop(forge);
-        let o = hub.run(&[
+        let o = run(&[
             "--json",
             "build",
             "run",
@@ -3324,4 +3778,28 @@ mod recipe_activation_and_drift {
             text(&o)
         );
     }
+}
+
+/// hgl-ai#1445: the binary's internal entry points answer before its command line is
+/// parsed: the remote helper a proxy stages on a POSIX remote, and doctor's Podman probe,
+/// which prints nothing and refuses unknown arguments.
+#[cfg(feature = "integration-tests")]
+#[test]
+fn internal_entry_points_answer_before_the_command_line() {
+    let bin = env!("CARGO_BIN_EXE_hgl-ai");
+    let out = Command::new(bin)
+        .args(["__remote-helper", "probe"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        hgl_ai_build::exec::remote_helper::probe_line(std::env::consts::OS, std::env::consts::ARCH)
+    );
+    let out = Command::new(bin)
+        .args(["__podman-probe", "bogus"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(out.stdout.is_empty() && out.stderr.is_empty(), "{out:?}");
 }

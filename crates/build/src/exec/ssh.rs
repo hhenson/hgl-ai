@@ -1,6 +1,7 @@
 //! A remote driven over ssh by a proxy builder (docs/build.md §2a): the proxy owns one
 //! OpenSSH master connection per remote ([`Conn`], a control socket under its data
-//! directory), runs git and each step over it, streams the output back into a local log
+//! directory). PowerShell scripts delivered on stdin use a fresh SSH connection. The
+//! proxy streams step output back into a local log
 //! for the same parsers, enforces the time limit itself (on expiry or cancel it kills the
 //! remote process tree, then the session), and removes the remote job directory.
 //!
@@ -21,12 +22,13 @@ use base64::Engine as _;
 use hgl_ai_proto::build::Platform;
 use sha2::{Digest, Sha256};
 
+use super::remote_helper::{self, ARG as HELPER_ARG};
 use super::remote_owner::{self, RemoteCmd};
 pub use super::remote_owner::{OwnerMarker, RemoteContainer, RemoteRecord};
 pub use super::route::Dial;
 use super::{
-    ARTIFACT_FILES, ARTIFACT_LIMIT, Cancel, Checkout, Executor, HostError, HostOps, Out, Prep,
-    Probe, StepRun, StepSpec, Takeover, Workspace, checkout, expand_vars, remove_job,
+    ARTIFACT_FILES, ARTIFACT_LIMIT, Cancel, Checkout, CheckoutSource, Executor, HostError, HostOps,
+    Out, Prep, Probe, StepRun, StepSpec, Takeover, Workspace, checkout, expand_vars, remove_job,
 };
 
 /// Longest command line sent; `cmd.exe`, Windows OpenSSH's default shell, takes 8191.
@@ -35,6 +37,7 @@ pub const MAX_COMMAND: usize = 8000;
 const SSH_FAILED: i32 = 255;
 const GIT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const SHORT: Duration = Duration::from_secs(30);
+const PS_BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(30);
 const KILL_GRACE: Duration = Duration::from_secs(10);
 /// Recursive cache measurements and removals can traverse large Cargo trees.
 const FILE_TREE_TIMEOUT: Duration = Duration::from_secs(600);
@@ -120,10 +123,12 @@ impl Dialect {
             s.push(' ');
             s.push_str(&self.quote(a));
         }
-        if self == Dialect::PowerShell {
-            s.push_str("\nexit $LASTEXITCODE");
+        match self {
+            Dialect::PowerShell => {
+                format!("$env:GIT_TERMINAL_PROMPT = '0'\n{s}\nexit $LASTEXITCODE")
+            }
+            Dialect::Posix => s,
         }
-        s
     }
 
     /// A step: print the shell's process id first (the tree to kill), set the
@@ -250,10 +255,13 @@ exit 0"
     pub fn has_tool(self, t: &str) -> String {
         match self {
             Dialect::PowerShell => format!(
-                "{PS_REFRESH_PATH}\nif (Get-Command {} -ErrorAction SilentlyContinue) {{ exit 0 }} else {{ exit 1 }}",
+                "{PS_REFRESH_PATH}\nif (Get-Command -Name {} -ErrorAction SilentlyContinue) {{ exit 0 }} else {{ exit 3 }}",
                 self.quote(t)
             ),
-            Dialect::Posix => format!("command -v {} >/dev/null 2>&1", self.quote(t)),
+            Dialect::Posix => format!(
+                "if command -v -- {} >/dev/null 2>&1; then exit 0; else exit 3; fi",
+                self.quote(t)
+            ),
         }
     }
 
@@ -380,14 +388,38 @@ pub fn encode_ps(script: &str) -> String {
     base64::engine::general_purpose::STANDARD.encode(utf16)
 }
 
+struct Captured {
+    status: Option<i32>,
+    out: Vec<u8>,
+    err: Vec<u8>,
+    startup_missing: bool,
+}
+
+fn waiting_for_bootstrap(ack: Option<&AtomicBool>) -> bool {
+    ack.is_some_and(|ack| !ack.load(Ordering::Acquire))
+}
+
+fn bootstrap_failure(status: Option<i32>) -> String {
+    match status {
+        Some(code) => {
+            format!("SSH exited {code} before Windows PowerShell acknowledged its script")
+        }
+        None => {
+            "Windows PowerShell did not acknowledge its script before the startup deadline".into()
+        }
+    }
+}
+
 /// Run a program with a timeout, collecting stdout and stderr; `None` status when it
-/// was killed for the timeout.
+/// was killed for the timeout. A PowerShell stdin envelope also has a startup deadline.
 fn run_with_timeout(
     mut cmd: Command,
     stdin: Option<&[u8]>,
     timeout: Duration,
     output_limit: u64,
-) -> std::io::Result<(Option<i32>, Vec<u8>, Vec<u8>)> {
+    powershell_stdin: bool,
+) -> std::io::Result<Captured> {
+    let started = Instant::now();
     cmd.stdin(if stdin.is_some() {
         Stdio::piped()
     } else {
@@ -402,14 +434,31 @@ fn run_with_timeout(
             let _ = w.write_all(&data);
         });
     }
-    let out = child.stdout.take().map(|pipe| reader(pipe, output_limit));
-    let err = child.stderr.take().map(|pipe| reader(pipe, output_limit));
-    let deadline = Instant::now() + timeout;
+    let ack = powershell_stdin.then(|| Arc::new(AtomicBool::new(false)));
+    let out = child
+        .stdout
+        .take()
+        .map(|pipe| reader(pipe, output_limit, None));
+    let err = child
+        .stderr
+        .take()
+        .map(|pipe| reader(pipe, output_limit, ack.clone()));
+    let deadline = started + timeout;
+    let startup_deadline = started + PS_BOOTSTRAP_TIMEOUT.min(timeout);
+    let mut startup_timed_out = false;
     let status = loop {
-        if let Some(s) = child.try_wait()? {
-            break s.code().or(Some(128 + 9));
+        match child.try_wait() {
+            Ok(Some(s)) => break s.code().or(Some(128 + 9)),
+            Ok(None) => {}
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
+            }
         }
-        if Instant::now() >= deadline {
+        let now = Instant::now();
+        startup_timed_out = now >= startup_deadline && waiting_for_bootstrap(ack.as_deref());
+        if startup_timed_out || now >= deadline {
             let _ = child.kill();
             let _ = child.wait();
             break None;
@@ -424,17 +473,61 @@ fn run_with_timeout(
     if out.len() as u64 > output_limit || err.len() as u64 > output_limit {
         return Err(std::io::Error::other("executor output exceeds limit"));
     }
-    Ok((status, out, err))
+    Ok(Captured {
+        status,
+        out,
+        err,
+        startup_missing: startup_timed_out || waiting_for_bootstrap(ack.as_deref()),
+    })
+}
+
+/// Consume an initial acknowledgement line without mixing it into Git output,
+/// step logs or stderr diagnostics. SSH may emit diagnostics before it; bound the
+/// scan even when a diagnostic has no newline.
+fn pump_output(r: impl Read, ack: Option<&AtomicBool>, mut emit: impl FnMut(&[u8])) {
+    let mut r = BufReader::new(r);
+    if let Some(ack) = ack {
+        let mut line = Vec::new();
+        let mut at_line_start = true;
+        loop {
+            line.clear();
+            if !matches!((&mut r).take(8192).read_until(b'\n', &mut line), Ok(n) if n > 0) {
+                return;
+            }
+            if at_line_start
+                && matches!(line.strip_suffix(b"\n"), Some(text)
+                    if text.strip_suffix(b"\r").unwrap_or(text) == remote_owner::PS_STDIN_ACK.as_bytes())
+            {
+                ack.store(true, Ordering::Release);
+                break;
+            }
+            at_line_start = line.ends_with(b"\n");
+            emit(&line);
+        }
+    }
+    while let Ok(chunk) = r.fill_buf() {
+        if chunk.is_empty() {
+            break;
+        }
+        emit(chunk);
+        let len = chunk.len();
+        r.consume(len);
+    }
 }
 
 /// Read a pipe to its end on a thread of its own; the result arrives on the channel.
-fn reader(mut r: impl Read + Send + 'static, limit: u64) -> std::sync::mpsc::Receiver<Vec<u8>> {
+fn reader(
+    r: impl Read + Send + 'static,
+    limit: u64,
+    ack: Option<Arc<AtomicBool>>,
+) -> std::sync::mpsc::Receiver<Vec<u8>> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut b = Vec::new();
-        let mut input = (&mut r).take(limit.saturating_add(1));
-        let _ = input.read_to_end(&mut b);
-        let _ = std::io::copy(&mut r, &mut std::io::sink());
+        pump_output(r, ack.as_deref(), |chunk| {
+            let left = limit.saturating_add(1).saturating_sub(b.len() as u64);
+            b.extend_from_slice(&chunk[..left.min(chunk.len() as u64) as usize]);
+        });
         let _ = tx.send(b);
     });
     rx
@@ -451,6 +544,7 @@ fn last_line(b: &[u8]) -> String {
 
 struct ConnState {
     master: Option<Child>,
+    dial: Dial,
     reachable: bool,
     reason: Option<String>,
 }
@@ -550,6 +644,7 @@ impl Conn {
             generation: std::sync::atomic::AtomicU64::new(0),
             state: Mutex::new(ConnState {
                 master: None,
+                dial: Dial::Alias,
                 reachable: false,
                 reason: Some("not connected yet".into()),
             }),
@@ -614,24 +709,26 @@ impl Conn {
 
     /// Options of every command that uses the master.
     pub fn opts(&self) -> Vec<OsString> {
-        let mut v: Vec<OsString> = Vec::new();
         let path = if self.owned || self.socket.exists() {
             self.socket.display().to_string()
         } else {
             "none".into()
         };
-        for o in [
+        Self::transport_opts(&path)
+    }
+
+    fn transport_opts(path: &str) -> Vec<OsString> {
+        [
             format!("ControlPath={path}"),
             "ControlMaster=no".into(),
             "BatchMode=yes".into(),
             "ConnectTimeout=15".into(),
             "ServerAliveInterval=5".into(),
             "ServerAliveCountMax=3".into(),
-        ] {
-            v.push("-o".into());
-            v.push(o.into());
-        }
-        v
+        ]
+        .into_iter()
+        .flat_map(|o| [OsString::from("-o"), o.into()])
+        .collect()
     }
 
     pub fn command(&self, tty: bool) -> Command {
@@ -646,16 +743,33 @@ impl Conn {
         c
     }
 
+    fn powershell_stdin_command(&self) -> Command {
+        // A shared ControlMaster can lose stdin on overlapping Windows sessions.
+        // Use the master's selected endpoint and host-key options on a fresh connection.
+        let mut cmd = Command::new(&self.program);
+        cmd.args(Self::transport_opts("none"));
+        for option in self.lock().dial.opts() {
+            cmd.arg("-o").arg(option);
+        }
+        cmd.arg("-T").arg(&self.alias);
+        cmd
+    }
+
     /// Run `cmdline` on the remote. `Ok((status, out, err))`; status `None` on a timeout.
-    pub fn run(
+    fn run(
         &self,
         cmdline: &str,
         stdin: Option<&[u8]>,
         timeout: Duration,
-    ) -> std::io::Result<(Option<i32>, Vec<u8>, Vec<u8>)> {
-        let mut c = self.command(false);
+    ) -> std::io::Result<Captured> {
+        let powershell_stdin = self.dialect == Dialect::PowerShell && stdin.is_some();
+        let mut c = if powershell_stdin {
+            self.powershell_stdin_command()
+        } else {
+            self.command(false)
+        };
         c.arg(cmdline);
-        run_with_timeout(c, stdin, timeout, u64::MAX)
+        run_with_timeout(c, stdin, timeout, u64::MAX, powershell_stdin)
     }
 
     fn control(&self, op: &str) -> bool {
@@ -665,8 +779,11 @@ impl Conn {
             .args(["-O", op])
             .arg(&self.alias);
         matches!(
-            run_with_timeout(c, None, Duration::from_secs(10), u64::MAX),
-            Ok((Some(0), _, _))
+            run_with_timeout(c, None, Duration::from_secs(10), u64::MAX, false),
+            Ok(Captured {
+                status: Some(0),
+                ..
+            })
         )
     }
 
@@ -674,7 +791,10 @@ impl Conn {
     pub fn answers(&self) -> bool {
         matches!(
             self.run(self.dialect.noop(), None, Duration::from_secs(20)),
-            Ok((Some(0), _, _))
+            Ok(Captured {
+                status: Some(0),
+                ..
+            })
         )
     }
 
@@ -787,7 +907,11 @@ impl Conn {
             .stdout(Stdio::null())
             .stderr(log);
         let child = c.spawn().map_err(|e| format!("starting ssh: {e}"))?;
-        self.lock().master = Some(child);
+        {
+            let mut state = self.lock();
+            state.master = Some(child);
+            state.dial = dial.clone();
+        }
         self.generation
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let deadline = Instant::now() + Duration::from_secs(20);
@@ -1107,14 +1231,64 @@ enum Orphan {
     Recorded(String),
 }
 
+/// The binary a POSIX remote runs as its helper ([`remote_helper`], hgl-ai#1445): this
+/// process's own executable unless [`set_helper_source`] named another.
+static HELPER_SOURCE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+/// How long staging the helper may take.
+const HELPER_STAGE_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Stage `path` as the remote helper of every POSIX lane in this process instead of its
+/// own executable: tests, whose executable is a test harness. The first call holds.
+#[doc(hidden)]
+pub fn set_helper_source(path: PathBuf) {
+    let _ = HELPER_SOURCE.set(path);
+}
+
+/// The helper's bytes and the name it is staged under (`hgl-ai-helper-<sha256 prefix>`).
+fn helper_image() -> Result<(Vec<u8>, String), String> {
+    let path = match HELPER_SOURCE.get() {
+        Some(p) => p.clone(),
+        // The running image, also once an upgrade replaced its file.
+        None if cfg!(target_os = "linux") => PathBuf::from("/proc/self/exe"),
+        None => std::env::current_exe().map_err(|e| format!("locating this executable: {e}"))?,
+    };
+    let bytes = std::fs::read(&path)
+        .map_err(|e| format!("reading the remote helper {}: {e}", path.display()))?;
+    let digest = Sha256::digest(&bytes);
+    Ok((
+        bytes,
+        format!("hgl-ai-helper-{}", hex::encode(&digest[..12])),
+    ))
+}
+
+/// The Rust names (`std::env::consts`) of a remote's `uname -s` and `uname -m`.
+fn remote_target(system: &str, machine: &str) -> (String, String) {
+    let os = match system.trim() {
+        "Linux" => "linux".to_string(),
+        "Darwin" => "macos".to_string(),
+        s => s.to_ascii_lowercase(),
+    };
+    let arch = match machine.trim() {
+        "x86_64" | "amd64" => "x86_64".to_string(),
+        "aarch64" | "arm64" => "aarch64".to_string(),
+        m => m.to_string(),
+    };
+    (os, arch)
+}
+
 /// Ownership and replaceable-root state of a recorded remote lane (docs/build.md §2b,
 /// BUILD-19).
 struct RemoteOwnership {
     /// Unique identifier of this proxy instance (makes retrying exclusive marker creation
     /// idempotent after an SSH drop mid-takeover).
     instance_id: String,
+    /// The staged remote helper of a POSIX remote and the connection generation it was
+    /// checked under: checked again after a reconnect.
+    helper: Mutex<Option<(u64, String)>>,
     /// `owner/<locks>.<generation>`, bound from the lane's hub lease before takeover.
     owner: Mutex<Option<OwnerMarker>>,
+    /// Late Windows launches must be fenced before another command uses their roots.
+    cancelled_starts: Mutex<Vec<(OwnerMarker, String)>>,
     /// Current generation of replaceable roots (`jobs.<n>`, `clone.<n>`).
     generation: AtomicU64,
 }
@@ -1134,6 +1308,23 @@ pub struct ShellExecutor {
     /// `Some` for a builder service lane (BUILD-19); `None` for `build shell` (BUILD-14)
     /// and unrecorded callers.
     recorded: Option<RemoteOwnership>,
+    proxy_git: hgl_ai_tree::Git,
+}
+
+/// Authenticated materialization on the proxy. The scratch tree stays on
+/// the proxy until the receiver has installed its submodule bundles.
+pub(crate) struct ProxySubmodules {
+    scratch: tempfile::TempDir,
+    tree: String,
+    modules: Vec<SubmoduleBundle>,
+}
+
+struct SubmoduleBundle {
+    parent: String,
+    path: String,
+    name: String,
+    head: String,
+    bundle: PathBuf,
 }
 
 pub fn supported(platform: Platform) -> std::io::Result<()> {
@@ -1172,6 +1363,7 @@ impl ShellExecutor {
             orphans: Mutex::new(Vec::new()),
             artifact_limit: ARTIFACT_LIMIT,
             recorded: None,
+            proxy_git: Default::default(),
         }
     }
 
@@ -1191,7 +1383,9 @@ impl ShellExecutor {
         });
         self.recorded = Some(RemoteOwnership {
             instance_id,
+            helper: Mutex::new(None),
             owner: Mutex::new(None),
+            cancelled_starts: Mutex::new(Vec::new()),
             generation: AtomicU64::new(1),
         });
         self
@@ -1242,6 +1436,12 @@ impl ShellExecutor {
         self
     }
 
+    #[cfg(feature = "integration-tests")]
+    pub fn with_proxy_git(mut self, git: hgl_ai_tree::Git) -> Self {
+        self.proxy_git = git;
+        self
+    }
+
     /// The SSH connection supplied to the public constructor.
     pub fn conn(&self) -> &Arc<Conn> {
         match &self.target {
@@ -1265,6 +1465,7 @@ impl ShellExecutor {
             orphans: Mutex::new(Vec::new()),
             artifact_limit: ARTIFACT_LIMIT,
             recorded: None,
+            proxy_git: Default::default(),
         }
     }
 
@@ -1297,15 +1498,14 @@ impl ShellExecutor {
     }
 
     fn exec_line(&self, cmdline: &str, timeout: Duration) -> Result<Out, HostError> {
-        self.exec_raw(cmdline, None, timeout)
-    }
-
-    fn exec_cmd(&self, cmd: &RemoteCmd, timeout: Duration) -> Result<Out, HostError> {
-        self.exec_raw(&cmd.cmdline, cmd.stdin.as_deref(), timeout)
+        self.exec_raw(cmdline, None, timeout, None)
     }
 
     fn exec_guarded(&self, cmd: &RemoteCmd, timeout: Duration) -> Result<Out, HostError> {
-        let out = self.exec_cmd(cmd, timeout)?;
+        Self::check_guarded(self.exec_raw(&cmd.cmdline, cmd.stdin.as_deref(), timeout, None)?)
+    }
+
+    fn check_guarded(out: Out) -> Result<Out, HostError> {
         if let Some(why) = remote_owner::parse_fenced(out.code, &out.stderr) {
             return Err(HostError::Failed(format!("remote ownership lost: {why}")));
         }
@@ -1315,6 +1515,25 @@ impl ShellExecutor {
             )));
         }
         Ok(out)
+    }
+
+    fn exec_owner_step(
+        &self,
+        step: &str,
+        cmd: Result<RemoteCmd, String>,
+        timeout: Duration,
+    ) -> Result<Out, HostError> {
+        let started = Instant::now();
+        let result = cmd
+            .map_err(HostError::Failed)
+            .and_then(|cmd| self.exec_guarded(&cmd, timeout));
+        log_startup_step(
+            &self.conn().label,
+            step,
+            started.elapsed(),
+            result.as_ref().is_ok_and(|out| out.ok),
+        );
+        result.map_err(|e| owner_step_error(step, e))
     }
 
     fn require_owner(&self) -> Result<(&RemoteOwnership, OwnerMarker), HostError> {
@@ -1339,20 +1558,121 @@ impl ShellExecutor {
         if self.recorded.is_none() {
             return self.exec(script, timeout);
         }
+        self.fence_windows_starts(None)?;
         let (_, owner) = self.require_owner()?;
+        let helper = self.helper()?;
         let nonce = super::launch::new_nonce()
             .map_err(|e| HostError::Failed(format!("generating remote record nonce: {e}")))?;
         let cmd = remote_owner::recorded_command(
             self.dialect,
             &self.work_dir,
             owner,
+            helper.as_deref(),
             &nonce,
             what,
             roots,
             script,
         )
         .map_err(HostError::Failed)?;
-        self.exec_guarded(&cmd, timeout)
+        Self::check_guarded(self.exec_raw(
+            &cmd.cmdline,
+            cmd.stdin.as_deref(),
+            timeout,
+            Some((owner, &nonce)),
+        )?)
+    }
+
+    /// The staged remote helper of a recorded POSIX lane, staged or checked once per
+    /// connection (a reconnect checks it again); `None` for PowerShell and unrecorded
+    /// executors, which need none.
+    fn helper(&self) -> Result<Option<String>, HostError> {
+        let (Some(rec), Dialect::Posix, Target::Ssh(conn)) =
+            (&self.recorded, self.dialect, &self.target)
+        else {
+            return Ok(None);
+        };
+        let g = conn.generation();
+        if let Some((at, path)) = &*rec.helper.lock().unwrap_or_else(|e| e.into_inner())
+            && *at == g
+        {
+            return Ok(Some(path.clone()));
+        }
+        let path = self.stage_helper()?;
+        *rec.helper.lock().unwrap_or_else(|e| e.into_inner()) = Some((g, path.clone()));
+        Ok(Some(path))
+    }
+
+    /// [`Self::helper`] as a startup step, logged with its time.
+    fn startup_helper(&self) -> Result<Option<String>, HostError> {
+        let step = "staging the remote helper";
+        let started = Instant::now();
+        let result = self.helper();
+        if self.dialect == Dialect::Posix && self.recorded.is_some() {
+            log_startup_step(&self.conn().label, step, started.elapsed(), result.is_ok());
+        }
+        result.map_err(|e| owner_step_error(step, e))
+    }
+
+    /// Stage this proxy's own binary as the remote helper, `work_dir/bin/<name>`, unless
+    /// the remote already holds it: the remote's system and machine must be the proxy's,
+    /// and the staged file must answer `probe` as a helper of this protocol does. The file
+    /// is written whole to a private name and moved into place, so a dropped connection
+    /// leaves no partial helper under its name. Not recorded: a record needs the helper,
+    /// and two writers of one name write the same bytes.
+    fn stage_helper(&self) -> Result<String, HostError> {
+        let d = self.dialect;
+        let out = self.exec_line("uname -s; uname -m", SHORT)?;
+        let mut lines = out.stdout.lines();
+        let (os, arch) = remote_target(lines.next().unwrap_or(""), lines.next().unwrap_or(""));
+        let (here_os, here_arch) = (std::env::consts::OS, std::env::consts::ARCH);
+        if !out.ok || os != here_os || arch != here_arch {
+            return Err(HostError::Failed(format!(
+                "the remote is {}/{} and this proxy {here_os}/{here_arch}: a POSIX remote \
+                 runs the proxy's own hgl-ai as its helper, so its proxy must be of the \
+                 same system and machine",
+                hgl_ai_proto::redact::single_line(&os, 40),
+                hgl_ai_proto::redact::single_line(&arch, 40),
+            )));
+        }
+        let (bytes, name) = helper_image().map_err(HostError::Failed)?;
+        let dir = format!("{}/bin", self.work_dir);
+        let path = format!("{dir}/{name}");
+        let want = remote_helper::probe_line(here_os, here_arch);
+        let answers = |what: &str| -> Result<bool, HostError> {
+            let out = self.exec_line(&format!("{} {HELPER_ARG} probe", d.quote(&path)), SHORT)?;
+            if out.ok && out.stdout.trim() == want {
+                return Ok(true);
+            }
+            tracing::debug!(builder = %self.conn().label, what, "the remote helper does not answer");
+            Ok(false)
+        };
+        if answers("staged")? {
+            return Ok(path);
+        }
+        let script = format!(
+            "umask 077\n\
+d={dir_q}\n\
+p=\"$d/{name}.part.$$\"\n\
+mkdir -p \"$d\" && cat > \"$p\" && [ \"$(wc -c < \"$p\" | tr -d ' ')\" = {len} ] && \
+chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
+            dir_q = d.quote(&dir),
+            path_q = d.quote(&path),
+            len = bytes.len(),
+        );
+        let cmdline = d.command(&script).map_err(HostError::Failed)?;
+        let out = self.exec_raw(&cmdline, Some(&bytes), HELPER_STAGE_TIMEOUT, None)?;
+        if !out.ok {
+            return Err(HostError::Failed(format!(
+                "copying the helper to the remote: {}",
+                failure(&out)
+            )));
+        }
+        if !answers("copied")? {
+            return Err(HostError::Failed(format!(
+                "the remote helper {name} does not run on the remote"
+            )));
+        }
+        Ok(path)
     }
 
     fn verify_owner(&self) -> Result<(), HostError> {
@@ -1376,10 +1696,12 @@ impl ShellExecutor {
     /// yet (still starting), or `Err` on unreachable / fenced.
     fn kill_recorded_nonce(&self, nonce: &str) -> Result<bool, HostError> {
         let (_, owner) = self.require_owner()?;
+        let helper = self.helper()?;
         let cmd = remote_owner::guarded_kill_own_record(
             self.dialect,
             &self.work_dir,
             owner,
+            helper.as_deref(),
             nonce,
             remote_owner::GRACE_SECS,
         )
@@ -1394,19 +1716,64 @@ impl ShellExecutor {
         Ok(remote_owner::parse_kv_usize(&out.stdout, "missing") != Some(1))
     }
 
+    fn fence_windows_starts(&self, start: Option<(OwnerMarker, &str)>) -> Result<(), HostError> {
+        if self.dialect != Dialect::PowerShell {
+            return Ok(());
+        }
+        let Some(rec) = &self.recorded else {
+            return Ok(());
+        };
+        let mut pending = rec
+            .cancelled_starts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((owner, nonce)) = start {
+            pending.push((owner, nonce.into()));
+        }
+        while let Some((owner, nonce)) = pending.last() {
+            let cmd = remote_owner::cancel_windows_start(&self.work_dir, *owner, nonce)
+                .map_err(HostError::Failed)?;
+            let out = self.exec_guarded(&cmd, SHORT)?;
+            if !out.ok
+                || (remote_owner::parse_kv_usize(&out.stdout, "missing") != Some(1)
+                    && remote_owner::parse_kv_usize(&out.stdout, "empty") != Some(1))
+            {
+                return Err(HostError::Failed(format!(
+                    "could not fence Windows PowerShell start {nonce}: {}",
+                    failure(&out)
+                )));
+            }
+            pending.pop();
+        }
+        Ok(())
+    }
+
+    fn fence_windows_failure(&self, start: Option<(OwnerMarker, &str)>, why: String) -> String {
+        if let Some(start) = start
+            && let Err(e) = self.fence_windows_starts(Some(start))
+        {
+            let (HostError::Failed(detail) | HostError::Unreachable(detail)) = e;
+            return format!("{why}; fencing pending: {detail}");
+        }
+        why
+    }
+
     fn exec_raw(
         &self,
         cmdline: &str,
         stdin: Option<&[u8]>,
         timeout: Duration,
+        start: Option<(OwnerMarker, &str)>,
     ) -> Result<Out, HostError> {
         let Target::Ssh(conn) = &self.target else {
             let mut cmd = self.command(false);
             cmd.arg(cmdline);
-            let (code, out, err) = run_with_timeout(cmd, stdin, timeout, 4 << 20)
+            let Captured {
+                status, out, err, ..
+            } = run_with_timeout(cmd, stdin, timeout, 4 << 20, false)
                 .map_err(|e| HostError::Failed(format!("starting container command: {e}")))?;
             let code =
-                code.ok_or_else(|| HostError::Failed("container command timed out".into()))?;
+                status.ok_or_else(|| HostError::Failed("container command timed out".into()))?;
             // A workspace's Git config, hooks and helpers can write arbitrary
             // diagnostics. Preserve the stderr indicator used for path filters.
             return Ok(Out {
@@ -1421,9 +1788,26 @@ impl ShellExecutor {
             });
         };
         let g = conn.generation();
-        let (status, out, err) = conn
+        let Captured {
+            status,
+            out,
+            err,
+            startup_missing,
+        } = conn
             .run(cmdline, stdin, timeout)
             .map_err(|e| HostError::Failed(format!("running ssh: {e}")))?;
+        if startup_missing {
+            return Err(HostError::Failed(
+                self.fence_windows_failure(start, bootstrap_failure(status)),
+            ));
+        }
+        if stdin.is_some()
+            && self.dialect == Dialect::PowerShell
+            && matches!(status, None | Some(SSH_FAILED))
+            && let Some(start) = start
+        {
+            self.fence_windows_starts(Some(start))?;
+        }
         match status {
             // A command that never ended: the connection, unless the remote answers.
             None if !conn.answers() => {
@@ -1456,6 +1840,313 @@ impl ShellExecutor {
                 c.reason().unwrap_or_else(|| "unreachable".into()),
             )),
             _ => Ok(()),
+        }
+    }
+
+    /// Use the proxy's Git configuration to fetch. Only a bundle of the pinned
+    /// objects crosses the SSH connection.
+    fn fetch_proxy_bundle(
+        &self,
+        conn: &Conn,
+        clone: &str,
+        job: &str,
+        c: &Checkout,
+    ) -> Result<CheckoutSource, Prep> {
+        if c.worktree.is_some() {
+            return Err(Prep::NotRun(
+                "a Windows checkout needs a head on origin".into(),
+            ));
+        }
+        let scratch = tempfile::Builder::new()
+            .prefix("source-")
+            .tempdir_in(&conn.dir)
+            .map_err(|e| Prep::NotRun(format!("creating proxy Git scratch: {e}")))?;
+        let git = super::local::Local::new(
+            scratch.path().to_path_buf(),
+            BTreeMap::new(),
+            self.proxy_git.clone(),
+        );
+        // Use the normal checkout on the authenticated side, including Git's
+        // relative URL resolution and recursive pinned submodule initialization.
+        // Its diagnostic and origin configuration stay on the proxy.
+        let mut proxy = c.clone();
+        proxy.slot = None;
+        let staged = git.prepare(&proxy).map_err(|_| {
+            Prep::NotRun(format!(
+                "preparing {} and its submodules on the builder proxy failed",
+                c.repo
+            ))
+        })?;
+        let bare = staged
+            .clone
+            .as_deref()
+            .expect("a prepared local checkout has a bare clone");
+        let base = staged.base_sha.filter(|_| c.train_base.is_empty());
+        let bundle = scratch.path().join("source.bundle");
+        let bundle_path = bundle
+            .to_str()
+            .ok_or_else(|| Prep::NotRun("the proxy Git bundle path is not UTF-8".into()))?;
+        let pins = std::iter::once(&c.head).chain(&c.train_base).chain(&base);
+        let mut refs = Vec::new();
+        for (n, sha) in pins.enumerate() {
+            let name = format!("refs/hgl-source/{n}");
+            if !git.git(bare, &["update-ref", &name, sha])?.ok {
+                return Err(Prep::NotRun(
+                    "a requested commit is missing on the builder proxy".into(),
+                ));
+            }
+            refs.push(name);
+        }
+        let mut create = vec!["bundle", "create", "--quiet", bundle_path];
+        create.extend(refs.iter().map(String::as_str));
+        if !git.git(bare, &create)?.ok {
+            return Err(Prep::NotRun("creating the proxy Git bundle failed".into()));
+        }
+
+        let tree = Self::checkout_tree(&git, &staged.src)?;
+        let modules = Self::bundle_submodules(&git, &staged.src, scratch.path())?;
+        self.mkdirs(job)?;
+        let nonce = super::launch::new_nonce()
+            .map_err(|e| Prep::NotRun(format!("naming the remote Git bundle: {e}")))?;
+        let path = format!("{job}/.hgl-source-{nonce}.bundle");
+        let imported = self
+            .copy_bundle(conn, &bundle, &path)
+            .map_err(Prep::from)
+            .and_then(|()| {
+                let mut args = vec![
+                    "-c",
+                    "protocol.allow=never",
+                    "-c",
+                    "protocol.file.allow=always",
+                    "fetch",
+                    "--quiet",
+                    "--no-tags",
+                    "--no-write-fetch-head",
+                    "--no-recurse-submodules",
+                    "--",
+                    &path,
+                ];
+                args.extend(refs.iter().map(String::as_str));
+                super::fetch_checkout(self, clone, &format!("{} bundle", c.repo), &args)
+            });
+        imported.and(self.remove(&path).map_err(Prep::from))?;
+        Ok(CheckoutSource {
+            base,
+            submodules: Some(ProxySubmodules {
+                scratch,
+                tree,
+                modules,
+            }),
+        })
+    }
+
+    fn checkout_tree(exec: &dyn Executor, src: &str) -> Result<String, Prep> {
+        let tree = exec.git(src, &["rev-parse", "--verify", "HEAD^{tree}"])?;
+        let sha = tree.stdout.trim_start_matches('\u{feff}').trim();
+        if !tree.ok || hgl_ai_proto::check_head(sha).is_err() {
+            return Err(Prep::NotRun(
+                "could not verify the checkout tree before applying submodules".into(),
+            ));
+        }
+        Ok(sha.to_owned())
+    }
+
+    fn bundle_submodules(
+        git: &dyn Executor,
+        src: &str,
+        scratch: &Path,
+    ) -> Result<Vec<SubmoduleBundle>, Prep> {
+        let list = git.git(
+            src,
+            &[
+                "submodule",
+                "foreach",
+                "--quiet",
+                "--recursive",
+                r#"printf '%s\0%s\0%s\0%s\0' "$displaypath" "$sm_path" "$name" "$sha1""#,
+            ],
+        )?;
+        if !list.ok {
+            return Err(Prep::NotRun(
+                "reading pinned submodules on the builder proxy failed".into(),
+            ));
+        }
+        let fields: Vec<_> = list.stdout.split_terminator('\0').collect();
+        let mut modules = Vec::new();
+        for fields in fields.chunks(4) {
+            let [display, path, name, head] = fields else {
+                return Err(Prep::NotRun("invalid proxy submodule listing".into()));
+            };
+            if !portable_submodule_path(display)
+                || !portable_submodule_path(path)
+                || name.is_empty()
+                || name.contains(['=', '\n', '\r'])
+                || hgl_ai_proto::check_head(head).is_err()
+            {
+                return Err(Prep::NotRun("invalid proxy submodule metadata".into()));
+            }
+            let parent = if display == path {
+                ""
+            } else {
+                display
+                    .strip_suffix(path)
+                    .and_then(|rest| rest.strip_suffix('/'))
+                    .ok_or_else(|| Prep::NotRun("invalid nested submodule path".into()))?
+            };
+            let repo = format!("{src}/{display}");
+            if super::resolve_commit(git, &repo, "HEAD")?.as_deref() != Some(*head) {
+                return Err(Prep::NotRun(
+                    "the proxy submodule did not resolve to its pinned commit".into(),
+                ));
+            }
+            let bundle = scratch.join(format!("submodule-{}.bundle", modules.len()));
+            let out = git.git(
+                &repo,
+                &[
+                    "bundle",
+                    "create",
+                    "--quiet",
+                    bundle.to_str().ok_or_else(|| {
+                        Prep::NotRun("the proxy submodule bundle path is not UTF-8".into())
+                    })?,
+                    "HEAD",
+                ],
+            )?;
+            if !out.ok {
+                return Err(Prep::NotRun(
+                    "creating a proxy submodule bundle failed".into(),
+                ));
+            }
+            modules.push(SubmoduleBundle {
+                parent: parent.to_owned(),
+                path: (*path).to_owned(),
+                name: (*name).to_owned(),
+                head: (*head).to_owned(),
+                bundle,
+            });
+        }
+        Ok(modules)
+    }
+
+    fn install_proxy_submodules(
+        &self,
+        ws: &Workspace,
+        source: ProxySubmodules,
+    ) -> Result<(), Prep> {
+        let ProxySubmodules {
+            scratch: _scratch,
+            tree,
+            modules,
+        } = source;
+        if Self::checkout_tree(self, &ws.src)? != tree {
+            return Err(Prep::NotRun(
+                "the Windows checkout tree differs from the proxy checkout".into(),
+            ));
+        }
+        for module in modules {
+            let parent = if module.parent.is_empty() {
+                ws.src.clone()
+            } else {
+                format!("{}/{}", ws.src, module.parent)
+            };
+            let nonce = super::launch::new_nonce()
+                .map_err(|e| Prep::NotRun(format!("naming the remote submodule bundle: {e}")))?;
+            let path = format!("{}/.hgl-submodule-{nonce}.bundle", ws.tmp);
+            let imported = self
+                .copy_bundle(self.conn(), &module.bundle, &path)
+                .map_err(Prep::from)
+                .and_then(|()| {
+                    let url = format!("submodule.{}.url={path}", module.name);
+                    let out = self.git(
+                        &parent,
+                        &[
+                            "-c",
+                            "protocol.allow=never",
+                            "-c",
+                            "protocol.file.allow=always",
+                            "-c",
+                            "clone.defaultRemoteName=origin",
+                            "-c",
+                            &url,
+                            "submodule",
+                            "update",
+                            "--init",
+                            "--checkout",
+                            "--quiet",
+                            "--",
+                            &module.path,
+                        ],
+                    )?;
+                    if !out.ok {
+                        return Err(Prep::NotRun(format!(
+                            "importing a Windows submodule bundle: {}",
+                            failure(&out)
+                        )));
+                    }
+                    let checkout = format!("{parent}/{}", module.path);
+                    if super::resolve_commit(self, &checkout, "HEAD")?.as_deref()
+                        != Some(module.head.as_str())
+                    {
+                        return Err(Prep::NotRun(
+                            "the Windows submodule did not resolve to its pinned commit".into(),
+                        ));
+                    }
+                    // Git's clone records the bundle as its origin even though the
+                    // superproject URL override only lasts for the update command.
+                    let out = self.git(&checkout, &["remote", "remove", "origin"])?;
+                    if !out.ok {
+                        return Err(Prep::NotRun(format!(
+                            "removing the Windows submodule bundle origin: {}",
+                            failure(&out)
+                        )));
+                    }
+                    Ok(())
+                });
+            imported.and(self.remove(&path).map_err(Prep::from))?;
+
+            // Explicit activation makes Git recognize the checkout without a URL.
+            let active = format!("submodule.{}.active", module.name);
+            let out = self.git(&parent, &["config", "--local", &active, "true"])?;
+            if !out.ok {
+                return Err(Prep::NotRun(format!(
+                    "registering a Windows submodule checkout: {}",
+                    failure(&out)
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn copy_bundle(&self, conn: &Conn, local: &Path, remote: &str) -> Result<(), HostError> {
+        let generation = conn.generation();
+        let mut cmd = Command::new(conn.program.with_file_name("scp"));
+        cmd.arg("-s")
+            .arg("-B")
+            .args(conn.opts())
+            .arg("-S")
+            .arg(&conn.program)
+            .arg("--")
+            .arg(local)
+            .arg(format!("{}:{remote}", conn.alias()));
+        let Captured { status, err, .. } =
+            run_with_timeout(cmd, None, GIT_TIMEOUT, 64 << 10, false)
+                .map_err(|e| HostError::Failed(format!("transferring Git bundle: {e}")))?;
+        if status == Some(0) {
+            return Ok(());
+        }
+        let why = match status {
+            Some(code) => {
+                let detail = hgl_ai_proto::redact::single_line(&last_line(&err), 220);
+                format!("transferring Git bundle (exit {code}): {detail}")
+            }
+            None => format!("transferring Git bundle took longer than {GIT_TIMEOUT:?}"),
+        };
+        if conn.lost_since(generation) || !conn.answers() {
+            conn.mark_down(why.clone());
+            self.kick.notify_one();
+            Err(HostError::Unreachable(why))
+        } else {
+            Err(HostError::Failed(why))
         }
     }
 
@@ -1595,7 +2286,37 @@ impl ShellExecutor {
     }
 }
 
+fn portable_submodule_path(path: &str) -> bool {
+    !path.contains(['\\', ':'])
+        && path.split('/').all(|part| {
+            !part.is_empty() && !part.ends_with(['.', ' ']) && !part.eq_ignore_ascii_case(".git")
+        })
+}
+
 impl HostOps for Ssh {
+    fn fetch_source(&self, clone: &str, job: &str, c: &Checkout) -> Result<CheckoutSource, Prep> {
+        if let Target::Ssh(conn) = &self.target
+            && self.platform == Platform::Windows
+            && self.dialect == Dialect::PowerShell
+        {
+            return self.fetch_proxy_bundle(conn, clone, job, c);
+        }
+        super::fetch_origin(self, clone, c)?;
+        Ok(CheckoutSource::default())
+    }
+
+    fn prepare_submodules(
+        &self,
+        ws: &Workspace,
+        source: Option<ProxySubmodules>,
+    ) -> Result<(), Prep> {
+        if let Some(source) = source {
+            self.install_proxy_submodules(ws, source)
+        } else {
+            super::prepare_submodules(self, ws)
+        }
+    }
+
     fn clones_dir(&self, _root: &str) -> String {
         ShellExecutor::clones_dir(self)
     }
@@ -1657,6 +2378,22 @@ impl HostOps for Ssh {
     }
 }
 
+/// Trace each remote startup operation even when it returns an expected nonzero exit.
+pub(crate) fn log_startup_step(builder: &str, step: &str, elapsed: Duration, ok: bool) {
+    if ok {
+        tracing::info!(target: "hgl_ai_build::takeover", builder, step, ?elapsed, "remote builder startup step finished");
+    } else {
+        tracing::warn!(target: "hgl_ai_build::takeover", builder, step, ?elapsed, "remote builder startup step failed");
+    }
+}
+
+fn owner_step_error(step: &str, error: HostError) -> HostError {
+    match error {
+        HostError::Unreachable(why) => HostError::Unreachable(format!("{step}: {why}")),
+        HostError::Failed(why) => HostError::Failed(format!("{step}: {why}")),
+    }
+}
+
 /// A failed remote command's last line of stderr and its exit code (hgl-ai#1250). A
 /// container command's stderr already ends with its exit code: not repeated.
 fn failure(o: &Out) -> String {
@@ -1698,7 +2435,12 @@ impl Executor for Ssh {
     }
 
     fn has_tool(&self, tool: &str) -> Result<bool, HostError> {
-        Ok(self.exec(&self.dialect.has_tool(tool), SHORT)?.ok)
+        let out = self.exec(&self.dialect.has_tool(tool), SHORT)?;
+        match out.code {
+            Some(0) => Ok(true),
+            Some(3) => Ok(false),
+            _ => Err(HostError::Failed("remote PATH lookup failed".into())),
+        }
     }
 
     fn git(&self, cwd: &str, args: &[&str]) -> Result<Out, HostError> {
@@ -1710,6 +2452,15 @@ impl Executor for Ssh {
         supported(self.platform).map_err(|e| Prep::NotRun(e.to_string()))?;
         self.reachable()?;
         checkout(self, &self.work_dir, c)
+    }
+
+    fn stage_git(
+        &self,
+        ws: &Workspace,
+        dep: &crate::recipe::GitDependency,
+        url: &str,
+    ) -> Result<String, HostError> {
+        super::stage_git(self, ws, dep, url)
     }
 
     fn run_step(&self, ws: &Workspace, step: &StepSpec, log: &Path, cancel: &Cancel) -> StepRun {
@@ -1745,10 +2496,27 @@ impl Executor for Ssh {
             env.push(("TMP".into(), ws.tmp.clone()));
             env.push(("TEMP".into(), ws.tmp.clone()));
         }
-        let (recorded_nonce, cmdline, stdin_bytes) = if self.recorded.is_some() {
+        if let Err(HostError::Failed(e) | HostError::Unreachable(e)) =
+            self.fence_windows_starts(None)
+        {
+            r.error = Some(e);
+            return r;
+        }
+        let (recorded, cmdline, stdin_bytes) = if self.recorded.is_some() {
             let owner = match self.require_owner() {
                 Ok((_, owner)) => owner,
                 Err(HostError::Failed(e)) | Err(HostError::Unreachable(e)) => {
+                    r.error = Some(e);
+                    return r;
+                }
+            };
+            let helper = match self.helper() {
+                Ok(h) => h,
+                Err(HostError::Unreachable(_)) => {
+                    r.unreachable = true;
+                    return r;
+                }
+                Err(HostError::Failed(e)) => {
                     r.error = Some(e);
                     return r;
                 }
@@ -1773,12 +2541,13 @@ impl Executor for Ssh {
                 self.dialect,
                 &self.work_dir,
                 owner,
+                helper.as_deref(),
                 &nonce,
                 "step",
                 &roots,
                 &payload,
             ) {
-                Ok(cmd) => (Some(nonce), cmd.cmdline, cmd.stdin),
+                Ok(cmd) => (Some((owner, nonce)), cmd.cmdline, cmd.stdin),
                 Err(e) => {
                     r.error = Some(e);
                     return r;
@@ -1803,7 +2572,14 @@ impl Executor for Ssh {
                 return r;
             }
         };
-        let mut c = self.command(false);
+        let recorded_nonce = recorded.as_ref().map(|(_, nonce)| nonce);
+        let ack = (self.dialect == Dialect::PowerShell && stdin_bytes.is_some())
+            .then(|| Arc::new(AtomicBool::new(false)));
+        let mut c = if ack.is_some() {
+            conn.powershell_stdin_command()
+        } else {
+            self.command(false)
+        };
         c.arg(&cmdline)
             .stdin(if stdin_bytes.is_some() {
                 Stdio::piped()
@@ -1855,8 +2631,9 @@ impl Executor for Ssh {
         }
         if let Some(err) = child.stderr.take() {
             let (file, tail, done) = (file.clone(), stderr_tail.clone(), done_tx.clone());
+            let ack = ack.clone();
             std::thread::spawn(move || {
-                copy_with_tail(err, &file, &tail);
+                copy_with_tail(err, &file, &tail, ack.as_deref());
                 let _ = done.send(());
             });
         }
@@ -1865,6 +2642,8 @@ impl Executor for Ssh {
         let s2 = stop.clone();
         let _hook = cancel.hook(move || s2.store(true, Ordering::SeqCst));
         let deadline = started + step.time;
+        let startup_deadline = started + PS_BOOTSTRAP_TIMEOUT.min(step.time);
+        let mut startup_timed_out = false;
         let mut killing: Option<Instant> = None;
         // The remote tree's kill was sent (or handed to cleanup); its pid (or record) may
         // arrive after the stop, so it is looked for through the grace.
@@ -1875,10 +2654,21 @@ impl Executor for Ssh {
                 Ok(None) => {}
                 Err(e) => {
                     r.error = Some(format!("waiting for ssh: {e}"));
+                    let _ = child.kill();
+                    let _ = child.wait();
                     break None;
                 }
             }
             let now = Instant::now();
+            if killing.is_none()
+                && (now >= startup_deadline || stop.load(Ordering::SeqCst))
+                && waiting_for_bootstrap(ack.as_deref())
+            {
+                startup_timed_out = true;
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
             if killing.is_none() && (stop.load(Ordering::SeqCst) || now >= deadline) {
                 if stop.load(Ordering::SeqCst) {
                     r.stopped = true;
@@ -1886,9 +2676,16 @@ impl Executor for Ssh {
                     r.limit = Some("time");
                 }
                 killing = Some(now);
+                if ack.is_some() {
+                    // A fresh SSH session can fail independently of the master.
+                    // Close it, then fence the nonce and prove any Job Object empty.
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
             }
             if killing.is_some() && !remote_killed {
-                if let Some(nonce) = &recorded_nonce {
+                if let Some(nonce) = recorded_nonce {
                     match self.kill_recorded_nonce(nonce) {
                         Ok(true) => remote_killed = true,
                         // Still starting: wait for the record to appear.
@@ -1927,8 +2724,8 @@ impl Executor for Ssh {
             }
             std::thread::sleep(Duration::from_millis(50));
         };
-        if killing.is_some() && !remote_killed {
-            if let Some(nonce) = &recorded_nonce {
+        if ack.is_none() && killing.is_some() && !remote_killed {
+            if let Some(nonce) = recorded_nonce {
                 if matches!(
                     self.kill_recorded_nonce(nonce),
                     Err(HostError::Unreachable(_))
@@ -1969,15 +2766,33 @@ impl Executor for Ssh {
             .into_owned();
         r.wall = started.elapsed();
         r.exit = Some(status.unwrap_or(128 + 9));
-        if killing.is_some() {
+        let start = recorded
+            .as_ref()
+            .map(|(owner, nonce)| (*owner, nonce.as_str()));
+        let startup_missing = startup_timed_out || waiting_for_bootstrap(ack.as_deref());
+        if startup_missing {
+            r.stopped = stop.load(Ordering::SeqCst);
+            if startup_timed_out {
+                r.exit = Some(if r.stopped { 143 } else { 124 });
+            }
+            let why = if r.stopped {
+                "stopped before Windows PowerShell acknowledged its script".into()
+            } else {
+                bootstrap_failure(status)
+            };
+            r.error = Some(format!(
+                "starting remote step: {}",
+                self.fence_windows_failure(start, why)
+            ));
+        } else if killing.is_some() {
             r.exit = Some(if r.limit.is_some() { 124 } else { 143 });
         } else if dropped {
             r.unreachable = true;
-            if let Some(nonce) = recorded_nonce {
+            if let Some(nonce) = recorded_nonce.filter(|_| ack.is_none()) {
                 self.orphans
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .push(Orphan::Recorded(nonce));
+                    .push(Orphan::Recorded(nonce.clone()));
             } else {
                 let p = pid.load(Ordering::SeqCst);
                 if p > 0 {
@@ -1989,6 +2804,15 @@ impl Executor for Ssh {
             }
         } else if let Some(why) = remote_owner::parse_fenced(status, &tail) {
             r.error = Some(format!("remote ownership lost: {why}"));
+        }
+        if ack.is_some()
+            && matches!(status, None | Some(SSH_FAILED))
+            && !startup_missing
+            && let Some(start) = start
+            && let Err(HostError::Failed(e) | HostError::Unreachable(e)) =
+                self.fence_windows_starts(Some(start))
+        {
+            r.error = Some(format!("fencing the Windows step: {e}"));
         }
         r
     }
@@ -2055,6 +2879,7 @@ impl Executor for Ssh {
     }
 
     fn cleanup(&self, ws: &Workspace) -> Result<(), HostError> {
+        self.fence_windows_starts(None)?;
         self.kill_orphans()?;
         remove_job(self, ws)
     }
@@ -2082,7 +2907,12 @@ impl Executor for Ssh {
         *rec.owner.lock().unwrap_or_else(|e| e.into_inner()) = Some(marker);
         rec.generation
             .store(root_generation.max(1), Ordering::SeqCst);
-        self.verify_owner()
+        self.startup_helper()?;
+        let step = "verifying adopted remote owner";
+        let started = Instant::now();
+        let result = self.verify_owner();
+        log_startup_step(&self.conn().label, step, started.elapsed(), result.is_ok());
+        result.map_err(|e| owner_step_error(step, e))
     }
 
     fn take_over(&self, cancel: &Cancel) -> Result<Takeover, HostError> {
@@ -2091,9 +2921,14 @@ impl Executor for Ssh {
         };
         self.reachable()?;
         let (_, owner) = self.require_owner()?;
-        if cancel.is_cancelled() {
-            return Err(HostError::Failed("remote takeover cancelled".into()));
-        }
+        // 0. A POSIX remote's helper, which the records and kills below need.
+        let helper = self.startup_helper()?;
+        let run = |step, cmd, timeout| {
+            if cancel.is_cancelled() {
+                return Err(HostError::Failed("remote takeover cancelled".into()));
+            }
+            self.exec_owner_step(step, cmd, timeout)
+        };
         // 1. Exclusively create `owner/<locks>.<generation>` and verify it is highest.
         // A late former holder creates a lower marker, sees a higher one, and stops here.
         let mk = remote_owner::create_owner_marker(
@@ -2101,9 +2936,8 @@ impl Executor for Ssh {
             &self.work_dir,
             owner,
             &rec.instance_id,
-        )
-        .map_err(HostError::Failed)?;
-        let out = self.exec_guarded(&mk, SHORT)?;
+        );
+        let out = run("creating remote owner marker", mk, SHORT)?;
         if !out.ok {
             return Err(HostError::Failed(format!(
                 "creating remote owner marker {}: {}",
@@ -2113,9 +2947,8 @@ impl Executor for Ssh {
         }
 
         // 2. Read the current root generation on the remote (before draining records).
-        let gen_cmd = remote_owner::read_generation_state(self.dialect, &self.work_dir, owner)
-            .map_err(HostError::Failed)?;
-        let gen_out = self.exec_guarded(&gen_cmd, SHORT)?;
+        let gen_cmd = remote_owner::read_generation_state(self.dialect, &self.work_dir, owner);
+        let gen_out = run("reading remote generation", gen_cmd, SHORT)?;
         if !gen_out.ok {
             return Err(HostError::Failed(format!(
                 "reading remote generation: {}",
@@ -2123,23 +2956,20 @@ impl Executor for Ssh {
             )));
         }
         let current_gen = remote_owner::parse_generation_state(&gen_out.stdout, &self.work_dir)
-            .map_err(HostError::Failed)?;
+            .map_err(|why| HostError::Failed(format!("parsing remote generation: {why}")))?;
 
-        // 3. Apply BUILD-19's rules to every record of every lower marker until none is
-        // left (excluding containers that failed to empty on a proving executor).
+        // 3. Apply BUILD-19's rules to every record of every lower marker.
         let mut total_records = 0usize;
         let mut total_killed = 0usize;
-        let mut any_unproven = false;
         let mut stuck: BTreeSet<(String, String)> = BTreeSet::new();
+        // Keep the evidence for replacement if this attempt fails before publishing
+        // a new generation. Stuck Job Object records stay even after publication.
+        let mut unproven_records = BTreeSet::new();
         let mut lower_dirs: BTreeSet<String> = BTreeSet::new();
         let mut drained = false;
         for _ in 0..64 {
-            if cancel.is_cancelled() {
-                return Err(HostError::Failed("remote takeover cancelled".into()));
-            }
-            let list_cmd = remote_owner::list_records(self.dialect, &self.work_dir, owner)
-                .map_err(HostError::Failed)?;
-            let list_out = self.exec_guarded(&list_cmd, SHORT)?;
+            let list_cmd = remote_owner::list_records(self.dialect, &self.work_dir, owner);
+            let list_out = run("listing remote records", list_cmd, SHORT)?;
             if !list_out.ok {
                 return Err(HostError::Failed(format!(
                     "listing remote records: {}",
@@ -2159,7 +2989,7 @@ impl Executor for Ssh {
                 {
                     lower_dirs.insert(m.to_string());
                     let key = (m.to_string(), file.to_string());
-                    if !stuck.contains(&key) {
+                    if !stuck.contains(&key) && !unproven_records.contains(&key) {
                         work.push(key);
                     }
                 }
@@ -2176,9 +3006,8 @@ impl Executor for Ssh {
                         &self.work_dir,
                         owner,
                         &rec_path,
-                    )
-                    .map_err(HostError::Failed)?;
-                    let _ = self.exec_guarded(&rm, SHORT)?;
+                    );
+                    let _ = run("removing partial remote record", rm, SHORT)?;
                     continue;
                 }
                 let Some(stem) = file.strip_suffix(".json") else {
@@ -2191,9 +3020,8 @@ impl Executor for Ssh {
                     owner,
                     &marker,
                     &file,
-                )
-                .map_err(HostError::Failed)?;
-                let read_out = self.exec_guarded(&read_cmd, SHORT)?;
+                );
+                let read_out = run("reading remote record", read_cmd, SHORT)?;
                 if !read_out.ok {
                     // The record may have just been removed by a finishing command; re-list.
                     continue;
@@ -2205,15 +3033,7 @@ impl Executor for Ssh {
                 .filter(|r| r.nonce == stem && hgl_ai_cap::container::valid_nonce(&r.nonce));
                 let Some(record) = parsed else {
                     // Torn or malformed record: roots are unknown -> replace roots.
-                    any_unproven = true;
-                    let rm = remote_owner::remove_file_guarded(
-                        self.dialect,
-                        &self.work_dir,
-                        owner,
-                        &rec_path,
-                    )
-                    .map_err(HostError::Failed)?;
-                    let _ = self.exec_guarded(&rm, SHORT)?;
+                    unproven_records.insert((marker, file));
                     continue;
                 };
                 match record.container {
@@ -2223,9 +3043,8 @@ impl Executor for Ssh {
                             owner,
                             &name,
                             remote_owner::GRACE_SECS,
-                        )
-                        .map_err(HostError::Failed)?;
-                        let kill_out = self.exec_guarded(&kill_cmd, SHORT)?;
+                        );
+                        let kill_out = run("draining remote Windows Job Object", kill_cmd, SHORT)?;
                         let killed =
                             remote_owner::parse_kv_usize(&kill_out.stdout, "killed").unwrap_or(0);
                         let empty = kill_out.ok
@@ -2237,16 +3056,14 @@ impl Executor for Ssh {
                                 &self.work_dir,
                                 owner,
                                 &rec_path,
-                            )
-                            .map_err(HostError::Failed)?;
-                            let _ = self.exec_guarded(&rm, SHORT)?;
+                            );
+                            let _ = run("removing drained remote record", rm, SHORT)?;
                         } else {
                             tracing::warn!(
                                 what = %record.what,
                                 job = %name,
                                 "a former holder's remote Job Object did not empty; its roots are replaced"
                             );
-                            any_unproven = true;
                             stuck.insert((marker, file));
                         }
                     }
@@ -2254,36 +3071,32 @@ impl Executor for Ssh {
                         let kill_cmd = remote_owner::guarded_kill_session(
                             &self.work_dir,
                             owner,
+                            helper.as_deref().unwrap_or(""),
                             sid,
                             leader.as_deref(),
                             &record.nonce,
                             remote_owner::GRACE_SECS,
-                        )
-                        .map_err(HostError::Failed)?;
-                        let kill_out = self.exec_guarded(&kill_cmd, SHORT)?;
+                        );
+                        let kill_out = run("draining remote POSIX session", kill_cmd, SHORT)?;
+                        if !kill_out.ok {
+                            return Err(HostError::Failed(format!(
+                                "draining a former holder's remote session: {}",
+                                failure(&kill_out)
+                            )));
+                        }
                         total_killed +=
                             remote_owner::parse_kv_usize(&kill_out.stdout, "killed").unwrap_or(0);
-                        any_unproven = true;
                         let rm = remote_owner::remove_file_guarded(
                             self.dialect,
                             &self.work_dir,
                             owner,
                             &rec_path,
-                        )
-                        .map_err(HostError::Failed)?;
-                        let _ = self.exec_guarded(&rm, SHORT)?;
+                        );
+                        let _ = run("removing remote session record", rm, SHORT)?;
                     }
                     _ => {
                         // Container kind does not match this executor's dialect: unproven.
-                        any_unproven = true;
-                        let rm = remote_owner::remove_file_guarded(
-                            self.dialect,
-                            &self.work_dir,
-                            owner,
-                            &rec_path,
-                        )
-                        .map_err(HostError::Failed)?;
-                        let _ = self.exec_guarded(&rm, SHORT)?;
+                        unproven_records.insert((marker, file));
                     }
                 }
             }
@@ -2294,34 +3107,18 @@ impl Executor for Ssh {
             ));
         }
 
-        // Remove drained lower record directories and their lower owner markers.
-        for m in &lower_dirs {
-            if stuck.iter().any(|(sm, _)| sm == m) {
-                continue;
-            }
-            let rdir = format!("{}/records/{m}", self.work_dir);
-            let rd = remote_owner::rmdir_empty_guarded(self.dialect, &self.work_dir, owner, &rdir)
-                .map_err(HostError::Failed)?;
-            let _ = self.exec_guarded(&rd, SHORT)?;
-            let mfile = format!("{}/owner/{m}", self.work_dir);
-            let rm = remote_owner::remove_file_guarded(self.dialect, &self.work_dir, owner, &mfile)
-                .map_err(HostError::Failed)?;
-            let _ = self.exec_guarded(&rm, SHORT)?;
-        }
-
         // 4. Proving container (PowerShell named Job Object): keep roots when all lower
         // containers proved empty. Session container (`sh`): replace every root.
         let proves = self.dialect == Dialect::PowerShell;
-        let replaced = !proves || any_unproven;
+        let replaced = !proves || !stuck.is_empty() || !unproven_records.is_empty();
         let next_gen = if replaced {
             current_gen + 1
         } else {
             current_gen
         };
         let wg =
-            remote_owner::write_generation_guarded(self.dialect, &self.work_dir, owner, next_gen)
-                .map_err(HostError::Failed)?;
-        let wg_out = self.exec_guarded(&wg, SHORT)?;
+            remote_owner::write_generation_guarded(self.dialect, &self.work_dir, owner, next_gen);
+        let wg_out = run("writing remote generation", wg, SHORT)?;
         if !wg_out.ok {
             return Err(HostError::Failed(format!(
                 "writing remote generation {next_gen}: {}",
@@ -2329,8 +3126,49 @@ impl Executor for Ssh {
             )));
         }
         rec.generation.store(next_gen, Ordering::SeqCst);
-        for root in [self.jobs_dir(), self.clones_dir(), self.cargo_cache_dir()] {
-            self.mkdirs(&root)?;
+        rec.cancelled_starts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(marker, _)| *marker >= owner);
+        for (step, root) in [
+            ("creating remote jobs root", self.jobs_dir()),
+            ("creating remote clones root", self.clones_dir()),
+            ("creating remote Cargo cache root", self.cargo_cache_dir()),
+        ] {
+            if cancel.is_cancelled() {
+                return Err(HostError::Failed("remote takeover cancelled".into()));
+            }
+            let started = Instant::now();
+            let result = self.mkdirs(&root);
+            log_startup_step(&self.conn().label, step, started.elapsed(), result.is_ok());
+            result.map_err(|e| owner_step_error(step, e))?;
+        }
+        // Other builds' helpers. A former holder's command that would still run one
+        // fails before it records, or after its marker check, as a fenced one does.
+        if let Some(path) = &helper {
+            let body = format!(
+                "for f in {bin}/hgl-ai-helper-*; do [ \"$f\" = {path_q} ] || rm -f \"$f\"; done\nexit 0",
+                bin = self.dialect.quote(&format!("{}/bin", self.work_dir)),
+                path_q = self.dialect.quote(path),
+            );
+            let rm = remote_owner::guarded_script(self.dialect, &self.work_dir, owner, &body);
+            let _ = run("removing former remote helpers", rm, SHORT)?;
+        }
+        for (marker, file) in unproven_records {
+            let path = format!("{}/records/{marker}/{file}", self.work_dir);
+            let rm = remote_owner::remove_file_guarded(self.dialect, &self.work_dir, owner, &path);
+            let _ = run("removing unproven remote record", rm, SHORT)?;
+        }
+        for m in &lower_dirs {
+            if stuck.iter().any(|(sm, _)| sm == m) {
+                continue;
+            }
+            let rdir = format!("{}/records/{m}", self.work_dir);
+            let rd = remote_owner::rmdir_empty_guarded(self.dialect, &self.work_dir, owner, &rdir);
+            let _ = run("removing remote record directory", rd, SHORT)?;
+            let mfile = format!("{}/owner/{m}", self.work_dir);
+            let rm = remote_owner::remove_file_guarded(self.dialect, &self.work_dir, owner, &mfile);
+            let _ = run("removing former remote owner marker", rm, SHORT)?;
         }
         Ok(Takeover {
             replaced,
@@ -2343,6 +3181,7 @@ impl Executor for Ssh {
 
     fn clean_all(&self, keep: &BTreeSet<String>) -> Result<(), HostError> {
         self.reachable()?;
+        self.fence_windows_starts(None)?;
         self.kill_orphans()?;
         let Some(current) = self.generation() else {
             let jobs = format!("{}/jobs", self.work_dir);
@@ -2491,32 +3330,24 @@ fn copy(mut r: impl Read, file: &Mutex<std::fs::File>) {
 
 /// Like [`copy`], also retaining the last 2 KiB in `tail` so `run_step` can inspect
 /// stderr for [`remote_owner::FENCED_MARK`].
-fn copy_with_tail(mut r: impl Read, file: &Mutex<std::fs::File>, tail: &Mutex<Vec<u8>>) {
+fn copy_with_tail(
+    r: impl Read,
+    file: &Mutex<std::fs::File>,
+    tail: &Mutex<Vec<u8>>,
+    ack: Option<&AtomicBool>,
+) {
     const KEEP: usize = 2048;
-    let mut buf = vec![0u8; 64 << 10];
-    loop {
-        match r.read(&mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                if let Ok(mut f) = file.lock() {
-                    let _ = f.write_all(&buf[..n]);
-                }
-                if let Ok(mut t) = tail.lock() {
-                    let chunk = &buf[..n];
-                    if chunk.len() >= KEEP {
-                        t.clear();
-                        t.extend_from_slice(&chunk[chunk.len() - KEEP..]);
-                    } else {
-                        let excess = (t.len() + chunk.len()).saturating_sub(KEEP);
-                        if excess > 0 {
-                            t.drain(..excess);
-                        }
-                        t.extend_from_slice(chunk);
-                    }
-                }
-            }
+    pump_output(r, ack, |chunk| {
+        if let Ok(mut f) = file.lock() {
+            let _ = f.write_all(chunk);
         }
-    }
+        if let Ok(mut t) = tail.lock() {
+            let chunk = &chunk[chunk.len().saturating_sub(KEEP)..];
+            let excess = (t.len() + chunk.len()).saturating_sub(KEEP);
+            t.drain(..excess);
+            t.extend_from_slice(chunk);
+        }
+    });
 }
 
 #[cfg(test)]
@@ -2589,6 +3420,18 @@ mod tests {
             "rm -rf 'C:/w/jobs/1/build'",
             "POSIX removes the link itself"
         );
+    }
+
+    #[test]
+    fn powershell_cleanup_clears_readonly_git_objects_before_deletion() {
+        let ps = Dialect::PowerShell.remove("C:/w/clone.1/demo");
+        let clear = "if ($i.Attributes -band [IO.FileAttributes]::ReadOnly) { $i.Attributes = $i.Attributes -band (-bnot [IO.FileAttributes]::ReadOnly) }";
+        for delete in [
+            "[IO.File]::Delete($i.FullName)",
+            "[IO.Directory]::Delete($i.FullName, $false)",
+        ] {
+            assert!(ps.contains(&format!("{clear}\n{delete}")), "{ps}");
+        }
     }
 
     /// hgl-ai#1250: a silenced `Get-Item` of an absent path left PowerShell's status
@@ -2805,6 +3648,46 @@ mod tests {
     }
 
     #[test]
+    fn powershell_stdin_connects_fresh_using_the_selected_lan_endpoint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let conn =
+            Conn::direct("r", "host", "ssh".into(), tmp.path(), Dialect::PowerShell).unwrap();
+        conn.lock().dial = Dial::Lan {
+            addr: "192.0.2.1:2222".parse().unwrap(),
+            key_alias: "host.example.invalid".into(),
+        };
+        let cmd = conn.powershell_stdin_command();
+        let args: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
+        for option in [
+            "ControlPath=none",
+            "ControlMaster=no",
+            "HostName=192.0.2.1",
+            "Port=2222",
+            "HostKeyAlias=host.example.invalid",
+        ] {
+            assert!(args.contains(&option), "{args:?}");
+        }
+        assert!(args.ends_with(&["-T", "host"]));
+    }
+
+    #[test]
+    fn bootstrap_ack_is_removed_from_stderr_once() {
+        let marker = remote_owner::PS_STDIN_ACK;
+        let long_diagnostic = format!("{}{marker}\n", "x".repeat(8192));
+        let input = format!("{long_diagnostic}warning\r\n{marker}\r\n{marker}\nerror");
+        let ack = AtomicBool::new(false);
+        let mut received = Vec::new();
+        pump_output(input.as_bytes(), Some(&ack), |chunk| {
+            received.extend_from_slice(chunk)
+        });
+        assert!(!waiting_for_bootstrap(Some(&ack)));
+        assert_eq!(
+            received,
+            format!("{long_diagnostic}warning\r\n{marker}\nerror").into_bytes()
+        );
+    }
+
+    #[test]
     fn clone_locks_stay_in_each_configured_directory() {
         let tmp = tempfile::tempdir().unwrap();
         let runtime = tmp.path().join("runtime");
@@ -2865,7 +3748,7 @@ mod tests {
         assert_eq!(d.kill_tree(42), "taskkill /T /F /PID 42");
         assert_eq!(
             d.git("C:/w/clones/x", &["fetch", "origin"]),
-            "git -C 'C:/w/clones/x' 'fetch' 'origin'\nexit $LASTEXITCODE"
+            "$env:GIT_TERMINAL_PROMPT = '0'\ngit -C 'C:/w/clones/x' 'fetch' 'origin'\nexit $LASTEXITCODE"
         );
         assert!(d.command(&"x".repeat(MAX_COMMAND)).is_err());
     }
@@ -2889,7 +3772,7 @@ mod tests {
 
         let has_cargo = d.has_tool("cargo");
         assert!(has_cargo.starts_with(PS_REFRESH_PATH));
-        assert!(has_cargo.contains("Get-Command 'cargo'"));
+        assert!(has_cargo.contains("Get-Command -Name 'cargo'"));
         assert!(d.command(&has_cargo).is_ok());
 
         let ver = d.version("cargo");

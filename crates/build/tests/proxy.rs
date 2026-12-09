@@ -27,7 +27,11 @@ use hgl_ai_bus::Bus;
 use hgl_ai_proto::build::{BUILD_VERSION, BuildJob, BuildStatus, Platform, reply_seat};
 use hgl_ai_proto::{Kind, Note, Seat};
 
+/// The fake `ssh`; its POSIX remotes run the test build of the remote helper.
 fn fake_ssh() -> PathBuf {
+    hgl_ai_build::exec::ssh::set_helper_source(PathBuf::from(env!(
+        "CARGO_BIN_EXE_hgl-ai-remote-helper"
+    )));
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/fake-ssh")
 }
 
@@ -127,6 +131,9 @@ impl World {
 
     fn checkout(&self, id: &str) -> Checkout {
         Checkout {
+            author: hgl_ai_config::install::InstallProfile::legacy()
+                .builder_git
+                .clone(),
             train_base: Vec::new(),
             id: id.into(),
             repo: "demo".into(),
@@ -174,6 +181,426 @@ fn alive(pid: &str) -> bool {
         .status()
         .unwrap()
         .success()
+}
+
+/// A proxy must fail in prepare when fetch fails, or when Git claims success
+/// without resolving the requested commit.
+#[test]
+fn remote_checkout_refuses_failed_or_empty_fetches() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let w = World::new();
+    let marker = w.root.join("fetch-failure");
+    let empty = w.root.join("empty-fetch");
+    let ssh = w.root.join("ssh-fetch");
+    let posix = Dialect::Posix;
+    std::fs::write(
+        &ssh,
+        format!(
+            r#"#!/bin/sh
+case "$*" in
+  *git*fetch*origin*)
+    if [ -f {} ]; then
+      echo "SSH warning" >&2
+      echo "fatal: authentication required" >&2
+      exit 128
+    fi
+    if [ -f {empty} ]; then exit 0; fi ;;
+  *git*rev-parse*--verify*|*git*cat-file*-e*)
+    if [ -f {empty} ]; then exit 0; fi ;;
+esac
+exec {} "$@"
+"#,
+            posix.quote(marker.to_str().unwrap()),
+            posix.quote(fake_ssh().to_str().unwrap()),
+            empty = posix.quote(empty.to_str().unwrap())
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let conn = Conn::direct(
+        "win1",
+        w.state.to_str().unwrap(),
+        ssh,
+        &w.socket_path,
+        posix,
+    )
+    .unwrap();
+    conn.connect().unwrap();
+    let ex = Ssh::new(
+        Platform::Windows,
+        posix,
+        w.remote.to_str().unwrap(),
+        BTreeMap::new(),
+        conn.clone(),
+    );
+    let checkout = w.checkout("20261208-120000-aaaaaa");
+    std::fs::write(&marker, "").unwrap();
+    assert_eq!(
+        ex.prepare(&checkout),
+        Err(Prep::NotRun(
+            "fetching demo (exit 128): fatal: authentication required".into()
+        ))
+    );
+    std::fs::remove_file(marker).unwrap();
+    std::fs::write(&empty, "").unwrap();
+    assert_eq!(
+        ex.prepare(&checkout),
+        Err(Prep::NotRun(format!(
+            "head {} is missing from the demo clone after fetch",
+            &w.head[..12]
+        )))
+    );
+    std::fs::remove_file(empty).unwrap();
+    let absent = Checkout {
+        head: "0123456789abcdef0123456789abcdef01234567".into(),
+        ..checkout
+    };
+    let result = ex.prepare(&absent);
+    assert!(
+        matches!(&result, Err(Prep::NotRun(why)) if why.contains("fetching demo (exit ")),
+        "{result:?}"
+    );
+    assert!(w.jobs().is_empty());
+    conn.close();
+}
+
+#[test]
+fn windows_checkout_imports_proxy_objects_and_checks_each_stage() {
+    use hgl_ai_build::exec::ssh::OwnerMarker;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let w = World::new();
+    let write_program = |name: &str, script: String| {
+        let path = w.root.join(name);
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    };
+    // Model the PowerShell transport, using real Git on both sides of the bundle.
+    let ssh = write_program(
+        "ssh",
+        format!(
+            r#"#!/usr/bin/env python3
+import base64, os, re, shutil, subprocess, sys, threading, time
+state = {state:?}
+command = sys.argv[-1]
+if command == "exit 0":
+    sys.exit(0)
+script = base64.b64decode(command.split()[-1]).decode("utf-16le")
+if "FromBase64String((@($input)" in script:
+    assert "ControlPath=none" in sys.argv, sys.argv
+    no_ack = os.path.join(state, "no-ack")
+    if os.path.exists(no_ack):
+        os.unlink(no_ack)
+        with open(os.path.join(state, "no-ack-pid"), "w") as f:
+            f.write(str(os.getpid()))
+        threading.Event().wait()
+    data = base64.b64decode(sys.stdin.buffer.read())
+    assert len(data) == int(re.search(r"\$bytes.Length -ne (\d+)", script)[1])
+    wrapper = data.decode("utf-8")
+    print("hgl-ai-powershell-stdin-received", file=sys.stderr, flush=True)
+    if "[IO.File]::WriteAllText(($rec + '.cancel.part')" in wrapper:
+        if os.path.exists(os.path.join(state, "fail-fence")):
+            sys.exit(1)
+        rec = re.search(r"\$rec = '([^']+)'", wrapper)[1]
+        os.makedirs(os.path.dirname(rec), exist_ok=True)
+        open(rec + ".cancel.part", "w").close()
+        print("missing=1 empty=0 killed=0")
+        sys.exit(0)
+    script = re.search(r"& \(\[ScriptBlock\]::Create\('((?:''|[^'])*)'\)\)", wrapper)[1].replace("''", "'")
+    if "quiet-startup-test" in script:
+        time.sleep(31)
+        sys.exit(0)
+args = lambda line: [s.replace("''", "'") for s in re.findall(r"'((?:''|[^'])*)'", line)]
+for line in script.splitlines():
+    if line.startswith("git -C "):
+        argv = args(line)
+        if "fetch" in argv:
+            assert "--no-write-fetch-head" in argv and "protocol.file.allow=always" in argv, argv
+            assert any(a.endswith(".bundle") for a in argv), argv
+            if os.path.exists(os.path.join(state, "empty-import")):
+                sys.exit(0)
+        if "submodule" in argv and "update" in argv:
+            assert "protocol.allow=never" in argv and "protocol.file.allow=always" in argv, argv
+            assert any(a.startswith("submodule.") and a.endswith(".bundle") for a in argv), argv
+        if "HEAD^{{commit}}" in argv and os.path.exists(os.path.join(state, "wrong-head")):
+            print("f" * 40)
+            sys.exit(0)
+        sys.exit(subprocess.call(["git", "-C", *argv]))
+    if line.startswith("if (Test-Path -LiteralPath "):
+        sys.exit(0 if os.path.exists(args(line)[0]) else 1)
+    if line.startswith("New-Item -ItemType Directory "):
+        os.makedirs(args(line)[0], exist_ok=True)
+        sys.exit(0)
+    if line.startswith("try {{ $root = Get-Item -LiteralPath "):
+        path = args(line)[0]
+        if os.path.isdir(path):
+            shutil.rmtree(path)
+        elif os.path.exists(path):
+            os.unlink(path)
+        sys.exit(0)
+raise AssertionError(script)
+"#,
+            state = w.state.display().to_string()
+        ),
+    );
+    write_program(
+        "scp",
+        format!(
+            r#"#!/usr/bin/env python3
+import os, shutil, sys
+dest = sys.argv[-1].split(":", 1)[1]
+if os.path.exists(os.path.join({state:?}, "failed-copy")) or (
+    ".hgl-submodule-" in dest and os.path.exists(os.path.join({state:?}, "failed-submodule-copy"))
+):
+    with open(dest, "wb") as partial:
+        partial.write(b"partial")
+    print("copy failed", file=sys.stderr)
+    sys.exit(1)
+shutil.copyfile(sys.argv[-2], dest)
+"#,
+            state = w.state.display().to_string()
+        ),
+    );
+    let conn = Conn::borrowed(
+        "win1",
+        w.state.to_str().unwrap(),
+        ssh,
+        &w.socket_path,
+        Dialect::PowerShell,
+    )
+    .unwrap();
+    if !conn.socket().as_os_str().is_empty() {
+        std::fs::write(conn.socket(), "fixture master").unwrap();
+    }
+    conn.connect().unwrap();
+    let mut proxy_git = hgl_ai_tree::Git::default();
+    proxy_git
+        .env
+        .push(("GIT_ALLOW_PROTOCOL".into(), "file".into()));
+    let ex = Ssh::new(
+        Platform::Windows,
+        Dialect::PowerShell,
+        w.remote.to_str().unwrap(),
+        BTreeMap::new(),
+        conn.clone(),
+    )
+    .with_proxy_git(proxy_git)
+    .with_owner(OwnerMarker {
+        locks: 100,
+        generation: 1,
+    });
+    let seed = w.root.join("seed");
+    let make_module = |name: &str| {
+        let repo = w.root.join(format!("{name}.git"));
+        std::fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "--quiet", "-b", "main"]);
+        std::fs::write(repo.join("pin.txt"), name).unwrap();
+        git(&repo, &["add", "pin.txt"]);
+        git(&repo, &["commit", "--quiet", "-m", "pin"]);
+        repo
+    };
+    let add_module = |parent: &Path, repo: &Path, path: &str| {
+        git(
+            parent,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "--quiet",
+                repo.to_str().unwrap(),
+                path,
+            ],
+        );
+    };
+    // Mirror hgraph's topology: the root and its audit submodule both use
+    // hgraph_spec, at independent commits from the same origin.
+    let spec = make_module("hgraph_spec");
+    let direct_pin = git(&spec, &["rev-parse", "HEAD"]);
+    add_module(&seed, &spec, "external/hgraph_spec");
+    std::fs::write(spec.join("pin.txt"), "audit spec version").unwrap();
+    git(&spec, &["commit", "--quiet", "-am", "audit pin"]);
+    let audit_pin = git(&spec, &["rev-parse", "HEAD"]);
+    assert_ne!(direct_pin, audit_pin);
+
+    let stdlib = make_module("stdlib");
+    let audit = make_module("hgraph_spec_audit");
+    add_module(&audit, &spec, "spec");
+    add_module(&audit, &stdlib, "stdlib");
+    git(
+        &audit,
+        &["commit", "--quiet", "-m", "pin audit dependencies"],
+    );
+    add_module(&seed, &audit, "external/hgraph_spec_audit");
+    let modules = [
+        ("external/hgraph_spec", direct_pin, "hgraph_spec"),
+        (
+            "external/hgraph_spec_audit",
+            git(&audit, &["rev-parse", "HEAD"]),
+            "hgraph_spec_audit",
+        ),
+        (
+            "external/hgraph_spec_audit/spec",
+            audit_pin,
+            "audit spec version",
+        ),
+        (
+            "external/hgraph_spec_audit/stdlib",
+            git(&stdlib, &["rev-parse", "HEAD"]),
+            "stdlib",
+        ),
+    ];
+    git(&seed, &["commit", "--quiet", "-m", "head"]);
+    let head = git(&seed, &["rev-parse", "HEAD"]);
+    git(&seed, &["push", "origin", "main"]);
+    git(&seed, &["checkout", "--quiet", "-b", "target", &w.head]);
+    git(&seed, &["commit", "--allow-empty", "-m", "base"]);
+    let base = git(&seed, &["rev-parse", "HEAD"]);
+    git(&seed, &["push", "origin", "target"]);
+    let mut c = w.checkout("20261208-120010-aaaaaa");
+    c.head = head.clone();
+    c.base = Some(base.clone());
+    c.train_base = vec![base.clone()];
+    let job_dir = w.jobs_dir().join(&c.id);
+    let bundle_left = || {
+        [&job_dir, &job_dir.join("tmp")].into_iter().any(|dir| {
+            std::fs::read_dir(dir).is_ok_and(|entries| {
+                entries
+                    .flatten()
+                    .any(|f| f.file_name().to_string_lossy().ends_with(".bundle"))
+            })
+        })
+    };
+
+    for (flag, expected) in [
+        ("failed-copy", "transferring Git bundle (exit 1)"),
+        ("empty-import", "clone after fetch"),
+        ("wrong-head", "worktree did not resolve"),
+        ("failed-submodule-copy", "transferring Git bundle (exit 1)"),
+    ] {
+        let flag = w.state.join(flag);
+        std::fs::write(&flag, "").unwrap();
+        let result = ex.prepare(&c);
+        assert!(
+            matches!(&result, Err(Prep::NotRun(why)) if why.contains(expected)),
+            "{result:?}"
+        );
+        assert!(!bundle_left(), "checkout left a bundle after {flag:?}");
+        if flag.ends_with("failed-submodule-copy") {
+            assert!(
+                !job_dir.exists(),
+                "failed submodule transfer left a checkout"
+            );
+        }
+        std::fs::remove_file(flag).unwrap();
+    }
+    let ws = ex.prepare(&c).unwrap();
+    let src = Path::new(&ws.src);
+    assert_eq!(git(src, &["rev-parse", "HEAD^1"]), base);
+    assert_eq!(git(src, &["rev-parse", "HEAD^2"]), head);
+    assert!(!bundle_left(), "successful checkout left a bundle");
+    let assert_checkout = || {
+        let status = git(src, &["submodule", "status", "--recursive"]);
+        assert_eq!(status.lines().count(), modules.len(), "{status}");
+        let pins: BTreeMap<_, _> = status
+            .lines()
+            .map(|line| {
+                let mut fields = line.split_whitespace();
+                let pin = fields.next().unwrap();
+                let path = fields.next().unwrap();
+                (path, pin)
+            })
+            .collect();
+        for (path, pin, contents) in &modules {
+            let module = src.join(path);
+            assert_eq!(pins[path], pin, "{status}");
+            assert_eq!(&git(&module, &["rev-parse", "HEAD"]), pin);
+            assert_eq!(
+                std::fs::read_to_string(module.join("pin.txt")).unwrap(),
+                *contents
+            );
+        }
+        for dir in std::iter::once(src.to_path_buf())
+            .chain(modules.iter().map(|(path, _, _)| src.join(path)))
+        {
+            assert!(git(&dir, &["remote"]).is_empty(), "{}", dir.display());
+            let config = git(&dir, &["config", "--local", "--list"]);
+            assert!(config.lines().all(|entry| {
+                entry.split_once('=').is_none_or(|(key, value)| {
+                    !key.ends_with(".url") && !value.ends_with(".bundle")
+                })
+            }));
+        }
+    };
+    assert_checkout();
+    git(src, &["submodule", "update", "--recursive"]);
+    assert_checkout();
+    ex.cleanup(&ws).unwrap();
+
+    // A stalled bare-clone probe exits on the bootstrap deadline, with its local
+    // child reaped. Further mutations wait until the cancellation is confirmed.
+    std::fs::write(w.state.join("no-ack"), "").unwrap();
+    let fail_fence = w.state.join("fail-fence");
+    std::fs::write(&fail_fence, "").unwrap();
+    let result = ex.prepare(&c);
+    assert!(
+        matches!(&result, Err(Prep::NotRun(why))
+        if why.contains("checking whether the demo clone is bare")
+            && why.contains("did not acknowledge its script before the startup deadline")
+            && why.contains("fencing pending")),
+        "{result:?}"
+    );
+    assert!(!alive(
+        &std::fs::read_to_string(w.state.join("no-ack-pid")).unwrap()
+    ));
+    let blocked = ex.prepare(&c);
+    assert!(
+        matches!(&blocked, Err(Prep::NotRun(why))
+        if why.contains("could not fence Windows PowerShell start")),
+        "{blocked:?}"
+    );
+    std::fs::remove_file(fail_fence).unwrap();
+    let ws = ex.prepare(&c).unwrap();
+    let fences = std::fs::read_dir(w.remote.join("records/100.1")).unwrap();
+    assert!(fences.flatten().any(|entry| {
+        entry
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".cancel.part")
+    }));
+
+    std::fs::write(w.state.join("no-ack"), "").unwrap();
+    let result = ex.run_step(
+        &ws,
+        &step("unacknowledged", "exit 0", Duration::from_secs(3)),
+        &w.root.join("unacknowledged.log"),
+        &Cancel::default(),
+    );
+    assert!(
+        matches!(&result.error, Some(why)
+        if why.contains("starting remote step") && why.contains("startup deadline")),
+        "{result:?}"
+    );
+    assert!(!alive(
+        &std::fs::read_to_string(w.state.join("no-ack-pid")).unwrap()
+    ));
+
+    let log = w.root.join("quiet.log");
+    let result = ex.run_step(
+        &ws,
+        &step("quiet", "# quiet-startup-test", Duration::from_secs(90)),
+        &log,
+        &Cancel::default(),
+    );
+    assert_eq!(
+        (result.exit, result.limit, result.error),
+        (Some(0), None, None)
+    );
+    assert_eq!(std::fs::read(&log).unwrap(), b"");
+    ex.cleanup(&ws).unwrap();
+    conn.close();
 }
 
 fn step(name: &str, script: &str, time: Duration) -> StepSpec {
@@ -377,7 +804,12 @@ fn ssh_executor_checks_out_runs_streams_kills_and_cleans_up() {
     // A head the origin lacks is not run.
     let mut c = w.checkout("20261127-083000-bbbbbb");
     c.head = "0123456789abcdef0123456789abcdef01234567".into();
-    assert!(matches!(ex.prepare(&c), Err(Prep::NotRun(r)) if r.contains("not on origin")));
+    let absent = ex.prepare(&c);
+    assert!(
+        matches!(&absent, Err(Prep::NotRun(why)) if why.contains("fetching demo (exit ")),
+        "{absent:?}"
+    );
+    assert!(w.jobs().is_empty(), "absent head left a job directory");
 
     // The whole driver, parsing on the proxy's side.
     let ws = ex.prepare(&w.checkout("20261127-083000-cccccc")).unwrap();
@@ -651,6 +1083,9 @@ time = "2m"
     .unwrap();
     let origin = w.origin.clone();
     let settings = Settings {
+        author: hgl_ai_config::install::InstallProfile::legacy()
+            .builder_git
+            .clone(),
         clone_url: Arc::new(move |_| origin.clone()),
         toolchains: vec!["git".into()],
         heartbeat: Duration::from_secs(2),
@@ -1011,6 +1446,9 @@ async fn leftovers_that_cannot_be_removed_hold_no_job() {
     .unwrap();
     let origin = w.origin.clone();
     let settings = Settings {
+        author: hgl_ai_config::install::InstallProfile::legacy()
+            .builder_git
+            .clone(),
         clone_url: Arc::new(move |_| origin.clone()),
         toolchains: vec!["git".into()],
         heartbeat: Duration::from_secs(1),
@@ -1389,6 +1827,9 @@ mod remote_takeover {
         ex.take_over(&Cancel::default()).unwrap();
         let ws = ex
             .prepare(&Checkout {
+                author: hgl_ai_config::install::InstallProfile::legacy()
+                    .builder_git
+                    .clone(),
                 train_base: Vec::new(),
                 id: "20261207-100000-000001".into(),
                 repo: "demo".into(),
@@ -2041,13 +2482,14 @@ fi
         let worker_go = w.root.join("hidden.go");
         let worker_done = w.root.join("hidden.done");
         let escaped = format!(
-            "perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' /usr/bin/env -i /bin/sh -c \
+            "'{helper}' __remote-helper session /usr/bin/env -i /bin/sh -c \
              'echo $$ > \"$1\"; while [ ! -e \"$2\" ]; do sleep 0.05; done; mkdir -p \"$3\"; echo late > \"$3/poison\"; touch \"$4\"' \
              sh '{}' '{}' '{}' '{}' >/dev/null 2>&1 & exit 0",
             worker_pidfile.display(),
             worker_go.display(),
             ws1.src,
             worker_done.display(),
+            helper = env!("CARGO_BIN_EXE_hgl-ai-remote-helper"),
         );
         let r1 = p1.run_step(
             &ws1,
@@ -2124,11 +2566,10 @@ fi
 
         // Start an unrelated process in its own session (no `HGL_AI_RECORD` env).
         let pidfile = w.root.join("unrelated.pid");
-        let mut unrelated = Command::new("perl")
+        let mut unrelated = Command::new(env!("CARGO_BIN_EXE_hgl-ai-remote-helper"))
             .args([
-                "-MPOSIX",
-                "-e",
-                "if (POSIX::setsid() < 0) { die $!; } exec @ARGV",
+                "__remote-helper",
+                "session",
                 "/bin/sh",
                 "-c",
                 &format!("echo $$ > '{}'; exec sleep 600", pidfile.display()),
@@ -2186,6 +2627,231 @@ fi
         let _ = unrelated.wait();
     }
 
+    fn write_exec(path: &Path, text: &str) {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::write(path, text).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn staged_helpers(w: &World) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(w.remote.join("bin"))
+            .map(|d| {
+                d.flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        names
+    }
+
+    /// hgl-ai#1445: a POSIX remote needs neither Perl nor Python. Its startup stages the
+    /// proxy's helper, refused for another system or machine; a recorded step reports its
+    /// exit and its left worker is drained; a cancelled step is killed through its record;
+    /// a successor's takeover kills the former holder's live session and fences it; a
+    /// reconnect stages a helper the remote lost. Shims ahead of the remote's PATH record
+    /// any interpreter call and fail it.
+    #[test]
+    fn a_posix_remote_runs_without_perl_or_python() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let w = World::new();
+        let mut guards = KillOnDrop::new();
+        let shims = w.root.join("shims");
+        std::fs::create_dir_all(&shims).unwrap();
+        let used = w.root.join("interpreters");
+        for name in ["perl", "python3", "python"] {
+            write_exec(
+                &shims.join(name),
+                &format!("#!/bin/sh\necho \"$0\" >> '{}'\nexit 127\n", used.display()),
+            );
+        }
+        std::fs::write(w.state.join("path"), shims.display().to_string()).unwrap();
+
+        // Another system and machine: nothing is staged and the lane does not start.
+        write_exec(
+            &shims.join("uname"),
+            "#!/bin/sh\ncase $1 in -s) echo Plan9 ;; *) echo mips ;; esac\n",
+        );
+        let owner1 = OwnerMarker {
+            locks: 100,
+            generation: 1,
+        };
+        let (_, p1) = direct_ssh(&w, "win1-np1", fake_ssh(), Dialect::Posix, owner1);
+        let err = format!("{:?}", p1.take_over(&Cancel::default()).unwrap_err());
+        assert!(err.contains("the remote is plan9/mips"), "{err}");
+        assert_eq!(staged_helpers(&w), Vec::<String>::new());
+        std::fs::remove_file(shims.join("uname")).unwrap();
+
+        p1.take_over(&Cancel::default()).unwrap();
+        let staged = staged_helpers(&w);
+        assert_eq!(staged.len(), 1, "{staged:?}");
+        assert!(staged[0].starts_with("hgl-ai-helper-"), "{staged:?}");
+        let mode = std::fs::metadata(w.remote.join("bin").join(&staged[0]))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
+
+        // Exit reporting, and the drain of a worker left in the step's session.
+        let ws1 = p1.prepare(&w.checkout("20261208-120000-000001")).unwrap();
+        let worker = w.root.join("np-worker.pid");
+        let script = format!("sleep 600 & echo $! > '{}'; exit 7", worker.display());
+        let r = p1.run_step(
+            &ws1,
+            &step("leave", &script, Duration::from_secs(60)),
+            &w.root.join("np-leave.log"),
+            &Cancel::default(),
+        );
+        assert_eq!(r.exit, Some(7), "{r:?}");
+        let wp = read_pid(&worker);
+        guards.push(wp);
+        wait_until("the left worker drained", || !pid_alive(wp));
+        let records = w.remote.join("records/100.1");
+        let left = std::fs::read_dir(&records).map_or(0, |d| d.count());
+        assert_eq!(left, 0, "the step's record is removed");
+
+        // A cancelled step is killed through its record.
+        let held = w.root.join("np-held.pid");
+        let cancel = Cancel::default();
+        let r = std::thread::scope(|s| {
+            let (c, f) = (cancel.clone(), held.clone());
+            let watcher = s.spawn(move || {
+                let pid = read_pid(&f);
+                c.cancel();
+                pid
+            });
+            let r = p1.run_step(
+                &ws1,
+                &step(
+                    "hold",
+                    &format!("echo $$ > '{}'; exec sleep 600", held.display()),
+                    Duration::from_secs(600),
+                ),
+                &w.root.join("np-held.log"),
+                &cancel,
+            );
+            let pid = watcher.join().unwrap();
+            guards.push(pid);
+            wait_until("the cancelled step killed", || !pid_alive(pid));
+            r
+        });
+        assert!(r.stopped, "{r:?}");
+
+        // A successor takes the remote while the former holder's step runs: its session is
+        // killed and the former holder is refused from then on.
+        let live = w.root.join("np-live.pid");
+        let owner2 = OwnerMarker {
+            locks: 100,
+            generation: 2,
+        };
+        let (conn2, p2) = direct_ssh(&w, "win1-np2", fake_ssh(), Dialect::Posix, owner2);
+        std::thread::scope(|s| {
+            let running = s.spawn(|| {
+                p1.run_step(
+                    &ws1,
+                    &step(
+                        "live",
+                        &format!("echo $$ > '{}'; exec sleep 600", live.display()),
+                        Duration::from_secs(600),
+                    ),
+                    &w.root.join("np-live.log"),
+                    &Cancel::default(),
+                )
+            });
+            let lp = read_pid(&live);
+            guards.push(lp);
+            let t2 = p2.take_over(&Cancel::default()).unwrap();
+            assert!(t2.killed >= 1 && t2.replaced, "{t2:?}");
+            wait_until("the former holder's step killed", || !pid_alive(lp));
+            let r = running.join().unwrap();
+            assert_ne!(r.exit, Some(0), "{r:?}");
+        });
+        let late = p1.run_step(
+            &ws1,
+            &step("late", "touch SHOULD_NOT_RUN", Duration::from_secs(30)),
+            &w.root.join("np-late.log"),
+            &Cancel::default(),
+        );
+        let why = late.error.unwrap_or_default();
+        assert!(why.starts_with("remote ownership lost:"), "{why}");
+        assert!(!Path::new(&ws1.src).join("SHOULD_NOT_RUN").exists());
+
+        // The remote loses its helper while the connection is down: the reconnected lane
+        // stages it again before its next recorded command.
+        std::fs::remove_dir_all(w.remote.join("bin")).unwrap();
+        conn2.mark_down("the remote was reinstalled");
+        conn2.connect().unwrap();
+        let ws2 = p2.prepare(&w.checkout("20261208-120000-000002")).unwrap();
+        assert_eq!(staged_helpers(&w), staged);
+        let r = p2.run_step(
+            &ws2,
+            &step("ok", "exit 0", Duration::from_secs(60)),
+            &w.root.join("np-ok.log"),
+            &Cancel::default(),
+        );
+        assert_eq!(r.exit, Some(0), "{r:?}");
+
+        assert!(
+            !used.exists(),
+            "an interpreter ran on the remote: {}",
+            std::fs::read_to_string(&used).unwrap_or_default()
+        );
+    }
+
+    /// hgl-ai#1445: `session` leads a new session, also when started as a session leader
+    /// (sshd's child is one): then it waits for its child and reports the child's status.
+    #[test]
+    fn the_helper_session_leads_a_new_session_from_either_start() {
+        use std::os::unix::process::CommandExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let mut guards = KillOnDrop::new();
+        let helper = env!("CARGO_BIN_EXE_hgl-ai-remote-helper");
+        for leader in [false, true] {
+            let pidfile = dir.path().join(format!("child-{leader}.pid"));
+            let mut cmd = Command::new(helper);
+            cmd.args(["__remote-helper", "session", "/bin/sh", "-c"])
+                .arg(format!("echo $$ > '{}'; exec sleep 600", pidfile.display()))
+                .stdin(Stdio::null());
+            if leader {
+                // SAFETY: setsid is async-signal-safe and runs only in the child.
+                unsafe {
+                    cmd.pre_exec(|| {
+                        if libc::setsid() < 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
+            }
+            let mut started = cmd.spawn().unwrap();
+            guards.push(started.id());
+            let child = read_pid(&pidfile);
+            guards.push(child);
+            let sid = procs::Process::open(child).unwrap().session().unwrap();
+            assert_eq!(sid, child, "the child leads its session");
+            // Exec'd in place, or a parent waiting in its own session.
+            assert_eq!(child == started.id(), !leader);
+            signal_pid(child, libc::SIGKILL);
+            let status = started.wait().unwrap();
+            if leader {
+                assert_eq!(status.code(), Some(128 + libc::SIGKILL), "{status:?}");
+            }
+        }
+        let token = Command::new(helper)
+            .args(["__remote-helper", "token", &std::process::id().to_string()])
+            .output()
+            .unwrap();
+        let own = procs::Process::open(std::process::id())
+            .unwrap()
+            .start_token()
+            .unwrap();
+        let prefix = if cfg!(target_os = "macos") { "u" } else { "p" };
+        assert_eq!(
+            String::from_utf8_lossy(&token.stdout).trim(),
+            format!("{prefix}:{own}")
+        );
+    }
+
     /// BUILD-19 & #999: PowerShell (proving container: named Job Object) keeps roots and
     /// B1 build slots when all lower records' Job Objects prove empty, and replaces roots
     /// (leaving the stuck record on disk) when a Job Object fails to empty. Verified via
@@ -2195,8 +2861,17 @@ fi
         use std::os::unix::fs::PermissionsExt as _;
 
         let w = World::new();
+        let log_path = w.root.join("takeover.log");
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_env_filter("warn,hgl_ai_build::takeover=info")
+            .with_writer(std::fs::File::create(&log_path).unwrap())
+            .finish();
+        // Use the builder's process-wide logging setup while proxy tests run in parallel.
+        tracing::subscriber::set_global_default(subscriber).unwrap();
         // A tiny Python stand-in for `ssh` -> PowerShell that decodes our `-EncodedCommand`
-        // bootstrap, reads the UTF-8 PowerShell script from stdin, and executes the exact
+        // bootstrap, decodes the UTF-8 PowerShell script from stdin, and executes the exact
         // owner-marker / record / generation / Job-Object protocol against `w.remote`.
         let fake_ps = w.root.join("fake-ps-ssh");
         let py_script = format!(
@@ -2210,8 +2885,9 @@ if "-EncodedCommand" not in cmd:
     sys.exit(0)
 b64 = cmd.rsplit(" ", 1)[-1]
 boot = base64.b64decode(b64).decode("utf-16-le")
-if "OpenStandardInput" in boot:
-    script = sys.stdin.read()
+if "FromBase64String((@($input) -join ''))" in boot:
+    script = base64.b64decode("".join(sys.stdin.read().splitlines()), validate=True).decode("utf-8")
+    print("hgl-ai-powershell-stdin-received", file=sys.stderr, flush=True)
 else:
     script = boot
 
@@ -2327,6 +3003,8 @@ if "[IO.File]::Delete($p)" in script:
 
 if "generation." in script and "[IO.File]::Move(" in script:
     check_owner(script)
+    if os.path.isfile(os.path.join(work, "fail-generation-write")):
+        sys.exit(1)
     g = re.search(r'WriteAllText\([^,]+,\s*"(\d+)`n"', script).group(1)
     os.makedirs(work, exist_ok=True)
     with open(os.path.join(work, "generation"), "w") as f:
@@ -2428,7 +3106,7 @@ sys.exit(0)
         let (_, late) = direct_ssh(
             &w,
             "win-ps-late",
-            fake_ps,
+            fake_ps.clone(),
             Dialect::PowerShell,
             OwnerMarker {
                 locks: 100,
@@ -2446,6 +3124,54 @@ sys.exit(0)
                 .trim(),
             "2"
         );
+
+        // A failed generation write leaves the evidence needed to replace roots on retry.
+        std::fs::remove_file(w.root.join("stuck-jobs.txt")).unwrap();
+        let rdir3 = w.remote.join("records/100.3");
+        std::fs::create_dir_all(&rdir3).unwrap();
+        let malformed = rdir3.join("33333333333333333333333333333333.json");
+        std::fs::write(&malformed, "{").unwrap();
+        let fail = w.remote.join("fail-generation-write");
+        std::fs::write(&fail, "").unwrap();
+        let (_, p4) = direct_ssh(
+            &w,
+            "win-ps4",
+            fake_ps,
+            Dialect::PowerShell,
+            OwnerMarker {
+                locks: 100,
+                generation: 4,
+            },
+        );
+        let err = p4.take_over(&Cancel::default()).unwrap_err();
+        assert!(
+            matches!(err, HostError::Failed(ref why) if why.contains("writing remote generation")),
+            "{err:?}"
+        );
+        assert!(malformed.exists());
+        std::fs::remove_file(fail).unwrap();
+        let t4 = p4.take_over(&Cancel::default()).unwrap();
+        assert!(t4.replaced, "{t4:?}");
+        assert_eq!(t4.generation, Some(3));
+        assert!(!malformed.exists());
+
+        let log = std::fs::read_to_string(log_path).unwrap();
+        for (event, step) in [
+            ("step finished", "creating remote owner marker"),
+            ("step failed", "writing remote generation"),
+            ("step finished", "writing remote generation"),
+            ("step finished", "creating remote jobs root"),
+        ] {
+            assert!(
+                log.lines().any(|line| {
+                    line.contains("win-ps4")
+                        && line.contains(event)
+                        && line.contains(step)
+                        && line.contains("elapsed=")
+                }),
+                "missing {event} for {step} with elapsed time: {log}"
+            );
+        }
     }
 
     /// End-to-end live NATS JetStream + `service::serve`: proxy 1 on host A starts a
@@ -2471,11 +3197,10 @@ sys.exit(0)
         // (with a lower lease generation than the real NATS lease proxy 2 will acquire).
         let pidfile = w.root.join("former-svc.pid");
         let nonce = "33333333333333333333333333333333";
-        let mut former = Command::new("perl")
+        let mut former = Command::new(env!("CARGO_BIN_EXE_hgl-ai-remote-helper"))
             .args([
-                "-MPOSIX",
-                "-e",
-                "if (POSIX::setsid() < 0) { die $!; } exec @ARGV",
+                "__remote-helper",
+                "session",
                 "/bin/sh",
                 "-c",
                 &format!("echo $$ > '{}'; exec sleep 600", pidfile.display()),
@@ -2549,6 +3274,9 @@ time = "2m"
         .unwrap();
         let origin = w.origin.clone();
         let settings = Settings {
+            author: hgl_ai_config::install::InstallProfile::legacy()
+                .builder_git
+                .clone(),
             clone_url: Arc::new(move |_| origin.clone()),
             toolchains: vec!["git".into()],
             heartbeat: Duration::from_secs(1),
@@ -2625,6 +3353,9 @@ time = "2m"
         .unwrap();
         let origin2 = w.origin.clone();
         let settings2 = Settings {
+            author: hgl_ai_config::install::InstallProfile::legacy()
+                .builder_git
+                .clone(),
             clone_url: Arc::new(move |_| origin2.clone()),
             toolchains: vec!["git".into()],
             heartbeat: Duration::from_secs(1),

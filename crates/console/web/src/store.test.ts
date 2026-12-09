@@ -375,7 +375,7 @@ describe("Store", () => {
     expect(s.rows("hosts").find((r) => r.seat === "w1")?.runtime).toBe("claude@example");
     expect(s.rows("hosts").map((r) => [r.seat, r.doing, r.doing_url, r.since])).toEqual([
       ["w1", "alpha #7", "https://forge.example/o/alpha/issues/7", "20261128T094000Z"],
-      ["w2", "idle", null, null],
+      ["w2", "waiting: turn", "https://forge.example/o/alpha/issues/9", null],
       ["r1", "inbox: notes outside a task", null, "20261128T095900Z"],
     ]);
     expect(s.rows("hosts").map((r) => [r.doing_pr, r.doing_pr_url])).toEqual([
@@ -524,7 +524,7 @@ describe("host records", () => {
       host: "lab1", bridge: { pid: 34 }, seats: [{ seat: "w1" }],
     }), NOW, false, 11);
     s.flush();
-    expect(s.rows("hosts").map((r) => [r.id, r.bridge, r.doing])).toEqual([["lab1/w1", 34, "idle"]]);
+    expect(s.rows("hosts").map((r) => [r.id, r.bridge, r.doing])).toEqual([["lab1/w1", 34, "waiting: turn"]]);
     expect(s.rows("tasks")[0].turn).not.toBe("running");
   });
 
@@ -639,7 +639,7 @@ describe("builders and seat waiting telemetry", () => {
         queued: [],
       },
     });
-    // Live HGL_BUILD watch advances the running build from step 1 to step 9 without waiting on the snapshot poll.
+    // Live progress supersedes the snapshot; a later step has already finished.
     s.put("HGL_BUILD", "run.20261128-171823-a2aad9", JSON.stringify({
       v: 1,
       id: "20261128-171823-a2aad9",
@@ -653,7 +653,9 @@ describe("builders and seat waiting telemetry", () => {
       started_at: "20261128T095500Z",
       steps: [
         ...Array.from({ length: 8 }, (_, i) => ({ name: `s${i + 1}`, status: "pass" })),
-        { name: "test", status: "running" },
+        { name: "test", status: "running", index: 12 },
+        { name: "lint", status: "running" },
+        { name: "docs", status: "pass" },
       ],
     }));
     // Legacy running build without issue or total_steps, matched via # car job id.
@@ -692,7 +694,7 @@ describe("builders and seat waiting telemetry", () => {
         url: "https://forge.example/o/alpha/issues/1389",
         head_short: "abcdef12",
         head_url: "https://forge.example/o/alpha/commit/abcdef1234567890",
-        step_text: "test 9/59",
+        step_text: "test +1 12/59",
         started_at: "20261128T095500Z",
         requester: "w20",
         status: "running",
@@ -729,6 +731,8 @@ describe("builders and seat waiting telemetry", () => {
         { seat: "w2", role: "implementor", runtime: "agy", family: "gemini", model: "m" },
         { seat: "w3", role: "implementor", runtime: "agy", family: "gemini", model: "m" },
         { seat: "w4", role: "implementor", runtime: "agy", family: "gemini", model: "m" },
+        { seat: "w5", role: "implementor", runtime: "agy", family: "gemini", model: "m" },
+        { seat: "w6", role: "implementor", runtime: "agy", family: "gemini", model: "m" },
         { seat: "r13", role: "reviewer", runtime: "kimi", family: "kimi", model: "k" },
       ],
     }));
@@ -737,8 +741,10 @@ describe("builders and seat waiting telemetry", () => {
       tree("w2", 23, false, "assign\tcontroller\tw2\t20261128T095000Z") +
       tree("w3", 30, false, "ready\tw3\tcontroller\t20261128T095100Z") +
       tree("r13", 300, true, "review\tcontroller\tr13\t20261128T095200Z") +
+      tree("w5", 50, false, "-\t-\t-\t-") +
+      tree("w6", 60, false, "review\tcontroller\tr13\t20261128T095200Z") +
       tree("w4", 40, false, "landed\tcontroller\tall\t20261128T090000Z"));
-    s.put("HGL_STATE", "prs", "# taskpr\talpha\t23\t230\n# taskpr\talpha\t30\t300\n");
+    s.put("HGL_STATE", "prs", "# taskpr\talpha\t23\t230\n# taskpr\talpha\t30\t300\n# taskpr\talpha\t60\t600\n");
     s.put("HGL_BUILD", "run.20261128-171823-a2aad9", JSON.stringify({
       v: 1,
       id: "20261128-171823-a2aad9",
@@ -753,6 +759,10 @@ describe("builders and seat waiting telemetry", () => {
       started_at: "20261128T095500Z",
       steps: [{ name: "test", status: "running" }],
       total_steps: 59,
+    }));
+    s.put("HGL_BUILD", "run.20261128-171900-bbbbbb", JSON.stringify({
+      id: "20261128-171900-bbbbbb", repo: "alpha", issue: 600, base: "main",
+      host: "mac", status: "queued", requester: "controller", steps: [],
     }));
     s.flush();
 
@@ -772,5 +782,7 @@ describe("builders and seat waiting telemetry", () => {
     });
     expect(bySeat.r13).toMatchObject({ state: "waiting", doing: "waiting: turn" });
     expect(bySeat.w4).toMatchObject({ state: "idle", doing: "idle" });
+    expect(bySeat.w5).toMatchObject({ state: "waiting", doing: "waiting: turn" });
+    expect(bySeat.w6).toMatchObject({ state: "waiting", doing: "waiting: build 171900-bbbbbb (mac, queued)" });
   });
 });

@@ -1,7 +1,7 @@
 use hgl_ai_proto::build::KV_VERDICTS;
 use hgl_ai_proto::{
     INBOX_RELEASE_KEYS, KEY_DECISIONS, KEY_FORGE_FINDINGS, KV_ENDED, KV_HOSTS, KV_LOCKS, KV_STATE,
-    KV_THREADS, KV_TREES, SLACK_STATUS_FEED, STREAM_OWNER,
+    KV_THREADS, KV_TREES, SEQUENCE_STATE_KEYS, SLACK_STATUS_FEED, STREAM_OWNER,
 };
 
 use hgl_ai_proto::runbook::KEY as RUNBOOK_KEY;
@@ -17,6 +17,24 @@ pub(super) fn rows() -> Vec<Row> {
     vec![
         row(all(KV_THREADS), [R, R, R, RW, No, No, No, No, No]),
         row(all(KV_STATE), [RW, RW, RW, R, No, R, No, No, No]),
+        Row {
+            controller: RW,
+            ..row(
+                keys(KV_STATE, SEQUENCE_STATE_KEYS),
+                [R, R, R, RW, No, R, No, No, No],
+            )
+        },
+        row(
+            keys(KV_STATE, "idle-intake.>"),
+            [R, RW, R, R, No, R, No, No, No],
+        ),
+        Row {
+            controller: RW,
+            ..row(
+                keys(KV_STATE, "idle-intake-ack.>"),
+                [R, R, R, R, No, R, No, No, No],
+            )
+        },
         row(
             keys(KV_STATE, "authors.>"),
             [R, RW, R, R, No, R, No, No, No],

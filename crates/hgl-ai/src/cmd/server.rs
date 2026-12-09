@@ -85,10 +85,10 @@ enum UserCmd {
 
 #[derive(clap::Args)]
 struct InstallArgs {
-    /// Address to listen on, such as this host's tailnet address (default 127.0.0.1).
+    /// Address to listen on, such as this host's tailnet address (defaults to the install profile).
     #[arg(long)]
     listen: Option<String>,
-    /// Client port (default 4222).
+    /// Client port from the server profile.
     #[arg(long)]
     port: Option<u16>,
     /// JetStream store directory (default ~/.local/share/hgl-ai/nats).
@@ -115,9 +115,15 @@ struct InstallArgs {
     /// Configure the console: its origin, https://<stable name>[:port].
     #[arg(long, value_name = "URL")]
     console_url: Option<String>,
-    /// The console's listen address (default 127.0.0.1:8443, behind a TLS proxy).
+    /// The console's listen address (plain HTTP requires loopback).
     #[arg(long, value_name = "ADDR:PORT")]
     console_listen: Option<String>,
+    /// Loopback port of the NATS WebSocket backend.
+    #[arg(long)]
+    websocket_port: Option<std::num::NonZeroU16>,
+    /// Same-origin proxy route for the console viewer.
+    #[arg(long)]
+    websocket_path: Option<String>,
     /// A console user: EMAIL=HANDLE, or a bare EMAIL with no handle yet (repeatable;
     /// needs --console-url).
     #[arg(
@@ -136,10 +142,10 @@ struct InstallArgs {
     /// Without it, the hub, coordinator and console run as their own OS user.
     #[arg(long)]
     same_user: bool,
-    /// The server side's OS user (default hgl-ai; _hgl-ai on macOS).
+    /// The server side's OS user (default from the install profile).
     #[arg(long, value_name = "NAME")]
     server_user: Option<String>,
-    /// That user's home (default /var/lib/hgl-ai; /Library/hgl-ai on macOS).
+    /// That user's home (default from the install profile).
     #[arg(long, value_name = "DIR")]
     server_home: Option<std::path::PathBuf>,
     /// The OS user this host's client (bridge, agents) runs as, when not you: this
@@ -156,12 +162,18 @@ struct InstallArgs {
     /// server-user step).
     #[arg(long, hide = true)]
     no_services: bool,
+    /// Return the public listener settings to the calling system installer.
+    #[arg(long, hide = true, requires = "no_services")]
+    report_network: bool,
     #[arg(long, hide = true)]
     no_brew: bool,
     #[arg(long, hide = true, value_name = "user|system")]
     units: Option<String>,
     #[arg(long, hide = true, value_name = "FILE")]
     github_token_file: Option<String>,
+    /// Version lock for pinned downloads, readable by the server user.
+    #[arg(long, value_name = "FILE")]
+    artifact_lock: Option<String>,
     /// The `nats-server` the system install chose for the hub unit.
     #[arg(long, hide = true, value_name = "FILE")]
     nats_server: Option<std::path::PathBuf>,
@@ -179,8 +191,8 @@ impl InstallArgs {
         };
         opt("--listen", &self.listen);
         opt("--store", &self.store);
+        opt("--artifact-lock", &self.artifact_lock);
         opt("--console-url", &self.console_url);
-        opt("--console-listen", &self.console_listen);
         if let Some(p) = self.port {
             v.push("--port".into());
             v.push(p.to_string());
@@ -209,12 +221,7 @@ impl InstallArgs {
 fn server_user(sys: &dyn System) -> Option<(hgl_ai_config::ServerUser, Option<(String, u16)>)> {
     let cfg = install::load_config(sys, sys.env()).ok()??;
     let su = cfg.server_user?;
-    let addr = cfg
-        .hub
-        .url
-        .strip_prefix("nats://")
-        .and_then(|r| r.rsplit_once(':'))
-        .and_then(|(h, p)| Some((h.trim_matches(['[', ']']).to_string(), p.parse().ok()?)));
+    let addr = install::system::hub_endpoint(&cfg.hub);
     Some((su, addr))
 }
 
@@ -238,8 +245,18 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     match args.cmd {
         Sub::Install(mut a) if !a.same_user => {
             let os = real.env().os;
+            if let Some(path) = &mut a.artifact_lock {
+                *path = std::path::absolute(real.env().expand(path))?
+                    .display()
+                    .to_string();
+            }
             // A reinstall keeps what an earlier one set unless told otherwise.
             let prev = install::system::previous(&real);
+            let profile = &real.env().install;
+            let account = match os {
+                install::Os::Linux => &profile.linux_server,
+                install::Os::MacOs => &profile.macos_server,
+            };
             let host = a
                 .host
                 .clone()
@@ -252,12 +269,12 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                     .server_user
                     .clone()
                     .or(prev.user)
-                    .unwrap_or_else(|| install::system::default_user(os).to_string()),
+                    .unwrap_or_else(|| account.user.clone()),
                 home: a
                     .server_home
                     .clone()
                     .or(prev.home.map(std::path::PathBuf::from))
-                    .unwrap_or_else(|| install::system::default_home(os)),
+                    .unwrap_or_else(|| account.home.clone()),
                 print_only: a.print_root_steps || a.dry_run,
                 host,
                 inner_args: a.forwarded(),
@@ -265,12 +282,18 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                     .listen
                     .clone()
                     .or(prev.listen)
-                    .unwrap_or_else(|| "127.0.0.1".into()),
-                port: a.port.or(prev.port).unwrap_or(4222),
+                    .unwrap_or_else(|| hgl_ai_config::network::DEFAULTS.server.listen.clone()),
+                port: a
+                    .port
+                    .or(prev.port)
+                    .unwrap_or(hgl_ai_config::network::DEFAULTS.server.port),
                 coord: !a.no_coord,
                 console: !a.no_console && console_url.is_some(),
                 slack: a.slack,
                 console_url,
+                console_listen: a.console_listen.clone(),
+                websocket_path: a.websocket_path.clone(),
+                websocket_port: a.websocket_port.map(|p| p.get()),
                 client_user: a.client_user.clone().or(prev.client_user),
                 keep_token: a.keep_token,
                 wait: std::time::Duration::from_secs(install::HUB_WAIT_SECS),
@@ -296,6 +319,8 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 slack: a.slack,
                 console_url: a.console_url,
                 console_listen: a.console_listen,
+                websocket_path: a.websocket_path,
+                websocket_port: a.websocket_port.map(|p| p.get()),
                 console_users: a.console_users,
                 linger: a.linger,
                 services: !a.no_services,
@@ -303,11 +328,21 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 units,
                 github_token_file: a.github_token_file,
                 nats_server: a.nats_server,
+                artifact_lock: a.artifact_lock,
                 ..server::ServerOpts::default()
             };
-            server::install(pick(a.dry_run), &BusHub, &o)
+            let cfg = server::install(pick(a.dry_run), &BusHub, &o)
                 .await
                 .map_err(lift)?;
+            if a.report_network {
+                let srv = cfg.server.expect("installed server configuration");
+                let settings = install::system::InstalledNetwork {
+                    listen: srv.listen,
+                    port: srv.port,
+                    console_url: cfg.console.filter(|_| o.console).map(|c| c.url),
+                };
+                println!("{}", serde_json::to_string(&settings)?);
+            }
         }
         Sub::Run {
             nats_server,

@@ -107,7 +107,7 @@ AUDITED = re.compile(
     re.I,
 )
 GUIDANCE_GITHUB = re.compile(r"(?<![a-z0-9_-])(GitHub)(?![a-z0-9_-])", re.I)
-GUIDANCE_FILES = {"crates/bridge/src/prompt.rs", "skill/SKILL.md", "skill/controller-runbook.md"}
+GUIDANCE_FILES = {"crates/roles/src/prompt.rs", "skill/SKILL.md", "skill/controller-runbook.md"}
 HGL_AI_CONFIG = re.compile(r"([\"'`])(hgl-ai)\1", re.I)
 PLACEHOLDER_ROOTS = {"example", "examples", "fixture", "fixtures", "name", "user", "username", "service"}
 

@@ -98,8 +98,16 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   selected step reports `not-run` with the prerequisite and blocks the gate.
 - `needs`: `sdk:NAME` is met by `[builder.sdk] NAME = PREFIX` on the builder's host (steps
   see `HGL_SDK_NAME`); `tool:NAME` by a command on `PATH`; `step:NAME` by that earlier step
-  passing; `source:NAME` by a staged `[[source]]`. A missing SDK, tool or source is
+  passing; `source:NAME` by a staged `[[source]]`; `git:NAME` by a staged `[[git]]`.
+  A missing prerequisite is
   *not run*, not a failure.
+- `[[git]]` names a fleet repository (`repo`) and a full commit SHA (`rev`). The
+  builder fetches each selected pin through its checkout transport into a job-local
+  bare repository. Steps that need it receive `HGL_AI_GIT_NAME` with the mirror path
+  (`-` becomes `_`). The mirror contains the pin and its tree, with no upstream remote
+  or credentials. Set `cargo = true` to prefetch the pin's Cargo downloads for
+  profiled macOS builders. Read those logs with `hgl-ai build log ID
+  fetch-git-NAME/fetch-cargo.log`.
 - `[[source]]` (hgl-ai#636) pins an archive that a step reads offline. It has a
   `name`, an `https:` `url` and the archive's `sha256`. Before the first step, the
   dependency fetch stages each source a selected step needs, in fresh run
@@ -158,12 +166,32 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   with the lander or admin hub credential can invoke the same commit-scoped activation
   directly with `hgl-ai build recipe activate <SOURCE_REPO> <MERGE_SHA> [--json]` (printing
   each `recipe.<target> revision <rev>` and commit SHA, or `unchanged`). Admins can import
-  explicitly with `hgl-ai build recipe import FILE`. `hgl-ai build recipe check [REPO] [--json]`
+  explicitly with `hgl-ai build recipe import FILE`. Before activation, both paths check every
+  applicable step's `tool:` needs against every live builder's probe and name each
+  confirmed missing tool, builder, step and platform install command (`apt`, `brew` or
+  `choco`). Builders probe configured toolchains and tools required by active recipes
+  for their platform. The heartbeat refreshes the probe after an activation. Tools absent
+  from both advertised results are unprobed, including omissions on older builders, and
+  allow activation.
+  Retired, stale awake and power-expired records do not block; sleeping lanes within grace
+  still count.
+  Every changed pending recipe is checked before the first write. They refuse on a gap;
+  the explicit `--allow-missing` override activates with a warning. Confirming identical active
+  bytes does not re-gate a landing retry after that override. Review imports do not activate and
+  need no override. `builder list` and `doctor`
+  report tools missing for active recipes per builder. `hgl-ai build recipe check [REPO] [--json]`
   compares active hub recipes against `recipes/<repo>.toml` pinned at `main` via the forge
   port (exiting `0` when all match and `1` on drift or missing files, naming the `main`
   commit SHA); active-hub `hgl-ai build run` invocations also run a best-effort fail-open
   drift check and warn on stderr if the active recipe differs from `main`. Seats read recipes
   and runs; builders keep `run.*`, with queued records still written by the coordinator/lander paths.
+
+  Recipe reads use each source repository's working `[forge]` profile and its
+  `[github.profile_tokens]` entry. During migration, set `HGL_AI_RECIPE_SOURCE_CONFIG`
+  to the same config file for the drift check and landing hook, with the fleet repo
+  list, working profiles and their read token files. `doctor` recipe rows and build
+  advisories also use this override. Hub access uses the command's normal config.
+  Activation fails if it cannot verify the merge and its first parent on the selected source.
 
 - **BUILD-3 — Who writes them.** The build agent (`docs/roles.md` ROLE-8, proposed)
   proposes recipe changes as pull requests, provisions toolchains and SDKs on hosts, and
@@ -446,6 +474,14 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   it kills the remote tree (`taskkill /T /F`), then the session. No memory cap on Windows.
   The job directory is always removed, and of a slot its `build` and `tmp`; a shutdown
   kills the running tree, removes job directories and closes the connection.
+  An `sh` remote needs no Perl or Python (hgl-ai#1445). A builder lane stages the
+  proxy's own hgl-ai as `<work_dir>/bin/hgl-ai-helper-<hash>` (the hash of its bytes)
+  before its takeover and after each reconnect: copied whole over the connection to
+  a private name, then moved into place, and checked with `__remote-helper probe`. It
+  starts each recorded command's session and reads and signals the remote's
+  processes (`/proc` on Linux, libproc on macOS). The remote's `uname -s` and
+  `uname -m` must name the proxy's own system and machine; otherwise the lane does
+  not start and says which. The takeover removes other builds' helpers.
 - **BUILD-14 — Debugging.** `hgl-ai build shell --platform P [REPO] [--head SHA]` opens an
   interactive shell in a fresh checkout on this host's builder of P (over ssh for a
   remote), removed when the shell ends. It checks out under `shells/`, which a builder's
@@ -1333,14 +1369,23 @@ the merge queue does the merging.
 ## Linux role images
 
 Run `python3 containers/build.py all` from a Linux checkout with rootless
-Podman and Python 3.11 or newer. Use `builder` or `seats` in place of `all`
+Podman and Python 3.12 or newer. Use `builder` or `seats` in place of `all`
 to build one role and its toolchain. The command prints the local tag and
 OCI manifest digest for each image. It checks the installed versions offline
 as the role user on a read-only root, including a deliberately wrong NATS pin.
 
 `containers/versions.toml` lists supported native platforms, the Ubuntu
 base digest, dated Ubuntu snapshot, package versions, Rust toolchains and CLI pins.
-Its per-architecture apt plans lock every package and version selected for each
+Pass `--artifact-lock FILE` to the build to select another lock. Its
+`artifact_sources` path is relative to the lock and names the NATS URL template,
+Ubuntu source families and mirrors, base repository, agent archive origin and
+local image tag prefix. Copy both files to change a mirror and retain the digests.
+CI selects the same NATS inputs with the `ARTIFACT_LOCK` repository variable.
+Source URLs are credential-free and appear in build output.
+The Linux deps recipe selects the uv URL and SHA-256 for the host architecture
+from the step environment.
+
+The per-architecture apt plans lock every package and version selected for each
 install stage, including transitive dependencies. APT verifies package sources
 with Ubuntu archive keys. A snapshot probe retries with backoff before bounded
 attempts against Azure, archive and ports mirrors. Mirrors may have different
@@ -1376,7 +1421,11 @@ artifact reads run as UID 1000. The separate log volume holds the daemon's
 flock, host ID and results. JetStream still grants the lease for the label.
 
 Run `hgl-ai doctor --builder-runtime podman` as `hgl_build` with its user
-manager environment. From a client, compare the same pushed commit and imported
+manager environment. Its isolation probes run the image's own
+`/usr/local/bin/hgl-ai __podman-probe` inside the container, as the container
+user and through `hgl-builder-step` as the step user; they report by exit
+status only. An image older than this probe fails both probe checks until it is
+rebuilt from this revision. From a client, compare the same pushed commit and imported
 recipe revision on each explicit label:
 
 ```sh

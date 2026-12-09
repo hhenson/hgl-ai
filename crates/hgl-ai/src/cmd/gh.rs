@@ -117,6 +117,8 @@ enum Cmd {
     },
     /// Build a release-back commit and record preview from the working fork (`--dry-run`).
     ReleaseBack(release_back::Args),
+    /// Run one full-history release pass per [release.repos] entry on each release-back tick.
+    ReleaseBackWatch,
     /// Run an owner-authorised release from the imported release.toml, or preview it.
     Bump(bump::Args),
     /// The Homebrew tap.
@@ -963,6 +965,7 @@ pub fn run(
                 result
             })
         }
+        Cmd::ReleaseBackWatch => Box::pin(release_back::watch(ctx)),
         _ => Box::pin(run_github(ctx, args)),
     }
 }
@@ -985,12 +988,12 @@ async fn run_coordinator(
         default_min: cfg.limits.min_free_gb,
         every: cfg.disk_alert_every(),
     };
-    let power = Settings::from_config(&cfg)?;
+    let settings = Settings::from_config(&cfg)?;
     if once {
         if let Err(e) = disk_watch::check(&bus, &sender, &disk_limits).await {
             tracing::warn!("disk watch: {e}");
         }
-        hgl_ai_gh::power::reconcile(&bus, &power, chrono::Utc::now().timestamp())
+        hgl_ai_gh::power::reconcile(&bus, &settings, chrono::Utc::now().timestamp())
             .await
             .map_err(lift)?;
         let checked = inbox_watch::check(&bus, &controller, &sender, threshold).await;
@@ -1022,7 +1025,8 @@ async fn run_coordinator(
     let serving = async {
         tokio::select! {
             r = github => r,
-            () = hgl_ai_gh::power::run(&bus, &power, hub) => Ok(EXIT_OK),
+            () = coord::watch_harvest(&bus, &settings) => Ok(EXIT_OK),
+            () = hgl_ai_gh::power::run(&bus, &settings, hub) => Ok(EXIT_OK),
             () = inbox_watch::run(&bus, &controller, &sender, threshold) => Ok(EXIT_OK),
             () = disk_watch::run(&bus, &sender, &disk_limits) => Ok(EXIT_OK),
         }
@@ -1625,6 +1629,7 @@ async fn run_github_inner(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         }
         Cmd::Bump(_)
         | Cmd::ReleaseBack(_)
+        | Cmd::ReleaseBackWatch
         | Cmd::Release {
             cmd: ReleaseCmd::Import(_) | ReleaseCmd::Publish(_) | ReleaseCmd::Supersede(_),
         } => {
@@ -2299,6 +2304,12 @@ wrapper = "beta"
     fn release_back_cli_parses_default_full_and_squash() {
         use clap::Parser;
         use hgl_ai_gh::release_back::History;
+        let parsed = crate::Cli::try_parse_from(["hgl-ai", "gh", "release-back-watch"]).unwrap();
+        let crate::Command::Gh(args) = parsed.command else {
+            panic!("expected gh command");
+        };
+        assert!(matches!(*args.cmd, Cmd::ReleaseBackWatch));
+
         for (argv, expected_history, expected_dry_run) in [
             (
                 vec!["hgl-ai", "gh", "release-back", "alpha", "--dry-run"],

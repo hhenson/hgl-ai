@@ -10,10 +10,10 @@ use std::sync::Arc;
 use axum::Json;
 use axum::extract::State;
 use axum::http::HeaderMap;
-use futures::stream::{self, StreamExt};
+use futures::stream::{self, StreamExt, TryStreamExt};
 use hgl_ai_bus::Bus;
 use hgl_ai_proto::build::{
-    BuildStatus, BuilderRecord, Platform, StepStatus, Summary, recipe_key, run_key,
+    BuildJob, BuildStatus, BuilderRecord, Platform, StepStatus, Summary, recipe_key,
 };
 use hgl_ai_proto::redact::single_line;
 use serde::{Deserialize, Serialize};
@@ -26,9 +26,8 @@ use crate::threads::{reader, unavailable};
 type AppState = State<Arc<App>>;
 type ApiResult = Result<Json<Value>, ApiError>;
 
-/// Most recent `run.*` keys scanned per request; active runs sit at the tail of the
-/// timestamp-sorted key space.
-const RUN_SCAN_LIMIT: usize = 200;
+mod titles;
+
 const FETCH_CONCURRENCY: usize = 16;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -93,7 +92,7 @@ struct MinStep {
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum MinRun {
-    One(serde::de::IgnoredAny),
+    One(String),
     PerPlatform(BTreeMap<String, serde::de::IgnoredAny>),
 }
 
@@ -101,7 +100,7 @@ impl MinStep {
     fn applies(&self, p: Platform) -> bool {
         let on_platform = self.platforms.as_ref().is_none_or(|ps| ps.contains(&p));
         let has_run = match &self.run {
-            MinRun::One(_) => true,
+            MinRun::One(command) => !command.is_empty(),
             MinRun::PerPlatform(m) => m.contains_key(p.as_str()) || m.contains_key("default"),
         };
         on_platform && has_run
@@ -232,32 +231,29 @@ fn parse_active_seat_trees(tasks_text: &str) -> HashMap<(String, String), TreeRe
 }
 
 fn resolve_issue_and_pr(
-    s: &Summary,
+    s: &RunningBuildOut,
     lookups: &PrLookups,
     trees: &HashMap<(String, String), TreeRef>,
 ) -> (Option<u64>, Option<u64>) {
     if let Some(&pr) = lookups.car_by_job.get(&s.id) {
         return (s.issue, Some(pr));
     }
-    if let Some(n) = s.issue.filter(|&n| n > 0) {
-        if let Some(&pr) = lookups.task_pr.get(&(s.repo.clone(), n)) {
-            return (Some(n), Some(pr));
-        }
-        if s.base.is_some() || lookups.open_prs.contains(&(s.repo.clone(), n)) {
-            return (Some(n), Some(n));
-        }
-        return (Some(n), None);
-    }
     if let Some(head) = &s.head {
         if let Some(&pr) = lookups
             .car_by_head
             .get(&(s.repo.clone(), head.clone(), s.base.clone()))
         {
-            return (None, Some(pr));
+            return (s.issue, Some(pr));
         }
         if let Some(&pr) = lookups.pr_by_head.get(&(s.repo.clone(), head.clone())) {
-            return (None, Some(pr));
+            return (s.issue, Some(pr));
         }
+    }
+    if let Some(n) = s.issue {
+        if s.base.is_some() || lookups.open_prs.contains(&(s.repo.clone(), n)) {
+            return (Some(n), Some(n));
+        }
+        return (Some(n), lookups.task_pr.get(&(s.repo.clone(), n)).copied());
     }
     if let Some(req) = &s.requester
         && let Some(tree) = trees.get(&(req.clone(), s.repo.clone()))
@@ -272,19 +268,25 @@ fn resolve_issue_and_pr(
 }
 
 fn running_step_info(s: &Summary) -> (Option<String>, Option<u32>) {
-    if let Some((idx, step)) = s
+    let mut running = s
         .steps
         .iter()
         .enumerate()
-        .rev()
-        .find(|(_, st)| st.status == StepStatus::Running)
-    {
-        return (
-            Some(single_line(&step.name, 80)),
-            u32::try_from(idx + 1).ok(),
-        );
-    }
-    (None, None)
+        .filter(|(_, st)| st.status == StepStatus::Running);
+    let Some((position, first)) = running.next() else {
+        return (None, u32::try_from(s.steps.len()).ok());
+    };
+    let others = running.count();
+    let name = single_line(&first.name, 80);
+    let name = if others == 0 {
+        name
+    } else {
+        format!("{name} +{others}")
+    };
+    (
+        Some(name),
+        first.index.or_else(|| u32::try_from(position + 1).ok()),
+    )
 }
 
 fn project_run(
@@ -294,19 +296,17 @@ fn project_run(
     total_steps: Option<u32>,
     builder_sleeping: bool,
 ) -> RunningBuildOut {
-    let (issue, pr) = resolve_issue_and_pr(s, lookups, trees);
     let (current_step, step_index) = running_step_info(s);
-    let status =
-        if builder_sleeping && matches!(s.status, BuildStatus::Running | BuildStatus::Queued) {
-            "paused"
-        } else {
-            s.status.as_str()
-        };
-    RunningBuildOut {
+    let status = if builder_sleeping && s.status == BuildStatus::Running {
+        "paused"
+    } else {
+        s.status.as_str()
+    };
+    let mut out = RunningBuildOut {
         id: single_line(&s.id, 80),
         repo: single_line(&s.repo, 120),
-        issue,
-        pr,
+        issue: s.issue.filter(|&n| n > 0),
+        pr: None,
         title: None,
         head: s.head.as_deref().map(|h| single_line(h, 64)),
         base: s.base.as_deref().map(|b| single_line(b, 120)),
@@ -318,7 +318,37 @@ fn project_run(
         current_step,
         step_index,
         total_steps,
-    }
+    };
+    (out.issue, out.pr) = resolve_issue_and_pr(&out, lookups, trees);
+    out
+}
+
+fn project_pending(
+    job: &BuildJob,
+    builder: &BuilderRecord,
+    enqueued: &str,
+    lookups: &PrLookups,
+    trees: &HashMap<(String, String), TreeRef>,
+) -> RunningBuildOut {
+    let mut out = RunningBuildOut {
+        id: single_line(&job.id, 80),
+        repo: single_line(&job.repo, 120),
+        issue: (job.issue > 0).then_some(job.issue),
+        pr: None,
+        title: None,
+        head: Some(single_line(&job.head, 64)),
+        base: job.base.as_deref().map(|b| single_line(b, 120)),
+        host: single_line(&builder.label, 80),
+        platform: builder.platform.as_str().to_string(),
+        status: BuildStatus::Queued.as_str().to_string(),
+        started_at: single_line(enqueued, 40),
+        requester: Some(single_line(&job.requester, 80)),
+        current_step: None,
+        step_index: None,
+        total_steps: None,
+    };
+    (out.issue, out.pr) = resolve_issue_and_pr(&out, lookups, trees);
+    out
 }
 
 fn power_label(p: &hgl_ai_proto::Power) -> &'static str {
@@ -329,27 +359,33 @@ fn power_label(p: &hgl_ai_proto::Power) -> &'static str {
     }
 }
 
-pub(crate) async fn snapshot(bus: &Bus) -> Result<BuildersResponse, hgl_ai_bus::BusError> {
+async fn snapshot(bus: &Bus, app: &App) -> Result<BuildersResponse, hgl_ai_bus::BusError> {
     let builders: Vec<BuilderRecord> = bus.builders().await?;
-    let mut run_keys = bus.build_keys("run.").await?;
-    run_keys.sort();
-    let recent: Vec<String> = run_keys.into_iter().rev().take(RUN_SCAN_LIMIT).collect();
+    let inboxes: Vec<_> = builders
+        .iter()
+        .map(|b| (b.label.clone(), b.inbox.clone()))
+        .collect();
+    let pending: HashMap<_, _> =
+        stream::iter(inboxes.into_iter().map(|(label, inbox)| async move {
+            bus.builder_pending_jobs(&inbox)
+                .await
+                .map(|jobs| (label, jobs))
+        }))
+        .buffer_unordered(FETCH_CONCURRENCY)
+        .try_collect()
+        .await?;
 
-    let summaries: Vec<Summary> = stream::iter(recent.into_iter().map(|key| async move {
-        let entry = bus.build_get(&key).await.ok().flatten()?;
-        serde_json::from_slice::<Summary>(&entry.value).ok()
+    // Old active runs survive the history trim. Read the retained records regardless of
+    // when a job was created. Read after the inboxes so a newly claimed run takes precedence.
+    let keys = bus.build_keys("run.").await?;
+    let summaries: Vec<Option<Summary>> = stream::iter(keys.into_iter().map(|key| async move {
+        bus.build_get(&key)
+            .await
+            .map(|entry| entry.and_then(|entry| serde_json::from_slice(&entry.value).ok()))
     }))
     .buffer_unordered(FETCH_CONCURRENCY)
-    .filter_map(|x| async move { x })
-    .filter(|s| {
-        let keep = matches!(
-            s.status,
-            BuildStatus::Running | BuildStatus::Paused | BuildStatus::Queued
-        );
-        async move { keep }
-    })
-    .collect()
-    .await;
+    .try_collect()
+    .await?;
 
     let prs_text = bus
         .state_get("prs")
@@ -379,8 +415,13 @@ pub(crate) async fn snapshot(bus: &Bus) -> Result<BuildersResponse, hgl_ai_bus::
     let mut running_by_builder: HashMap<String, Vec<RunningBuildOut>> = HashMap::new();
     let mut queued = Vec::new();
     let mut queued_counts: HashMap<String, u64> = HashMap::new();
+    let mut seen = BTreeSet::new();
 
-    for s in &summaries {
+    for s in summaries.iter().flatten() {
+        seen.insert(s.id.as_str());
+        if s.status.is_final() {
+            continue;
+        }
         let total_steps = match s.total_steps {
             Some(n) => Some(n),
             None if matches!(s.status, BuildStatus::Running | BuildStatus::Paused) => {
@@ -401,28 +442,23 @@ pub(crate) async fn snapshot(bus: &Bus) -> Result<BuildersResponse, hgl_ai_bus::
         }
     }
 
-    let inboxes: Vec<_> = builders.iter().map(|b| b.inbox.clone()).collect();
-    let pending_counts: Vec<u64> = stream::iter(inboxes.into_iter().map(|inbox| async move {
-        bus.builder_pending(&inbox)
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or(0)
-    }))
-    .buffered(FETCH_CONCURRENCY)
-    .collect()
-    .await;
-
     let mut out_builders = Vec::with_capacity(builders.len());
-    for (b, inbox_pending) in builders.into_iter().zip(pending_counts) {
+    for b in builders {
         let mut running = running_by_builder.remove(&b.label).unwrap_or_default();
         running.sort_by(|a, c| {
             a.started_at
                 .cmp(&c.started_at)
                 .then_with(|| a.id.cmp(&c.id))
         });
-        let queued_runs = queued_counts.get(&b.label).copied().unwrap_or(0);
-        let queue_depth = queued_runs.max(inbox_pending);
+        let mut queue_depth = queued_counts.get(&b.label).copied().unwrap_or(0);
+        if let Some(jobs) = pending.get(&b.label) {
+            for (job, enqueued) in jobs {
+                if seen.insert(job.id.as_str()) {
+                    queue_depth += 1;
+                    queued.push(project_pending(job, &b, enqueued, &lookups, &trees));
+                }
+            }
+        }
         let state = if !b.reachable {
             "unreachable".to_string()
         } else {
@@ -460,8 +496,11 @@ pub(crate) async fn snapshot(bus: &Bus) -> Result<BuildersResponse, hgl_ai_bus::
             .then_with(|| a.id.cmp(&b.id))
     });
 
-    // Verify `run_key` usage stays consistent with proto helpers.
-    let _ = run_key;
+    let running = out_builders
+        .iter_mut()
+        .flat_map(|b| &mut b.running)
+        .collect();
+    titles::fill(app, running).await;
 
     Ok(BuildersResponse {
         builders: out_builders,
@@ -472,7 +511,7 @@ pub(crate) async fn snapshot(bus: &Bus) -> Result<BuildersResponse, hgl_ai_bus::
 /// `GET /api/telemetry/builders`: live builder records, queue depths and running builds.
 pub async fn list(State(app): AppState, h: HeaderMap) -> ApiResult {
     let bus = reader(&app, &h)?;
-    match snapshot(bus).await {
+    match snapshot(bus, &app).await {
         Ok(resp) => Ok(Json(json!(resp))),
         Err(_) => Err(unavailable()),
     }
@@ -526,6 +565,19 @@ mod tests {
     }
 
     #[test]
+    fn parallel_progress_uses_the_recipe_position() {
+        let mut s = base_summary("example");
+        s.steps[1].index = Some(9);
+        s.steps.push(StepSummary::new("lint", StepStatus::Running));
+        s.steps.push(StepSummary::new("docs", StepStatus::Pass));
+        assert_eq!(running_step_info(&s), (Some("test +1".into()), Some(9)));
+        s.steps[2].status = StepStatus::Pass;
+        assert_eq!(running_step_info(&s), (Some("test".into()), Some(9)));
+        s.steps[1].status = StepStatus::Pass;
+        assert_eq!(running_step_info(&s), (None, Some(4)));
+    }
+
+    #[test]
     fn resolves_pr_and_step_index_for_new_and_legacy_summaries() {
         let prs = "# taskpr\thgl-ai\t23\t1389\n\
                    # car\t{\"repo\":\"hgl-ai\",\"pr\":1390,\"position\":1,\"car\":true,\"head\":\"1111\",\"base\":\"main\",\"state\":\"waiting for build\",\"since\":\"20261207T170000Z\",\"builds\":[{\"platform\":\"linux\",\"state\":\"building\",\"builder\":\"linux192\",\"job\":\"20261207-171823-legacy\"}]}\n";
@@ -560,6 +612,9 @@ run = "cargo test"
 name = "mac-only"
 platforms = ["macos"]
 run = "cargo test"
+[[step]]
+name = "windows-command"
+run = { windows = "cargo test" }
 "#;
         let count = count_recipe_steps(recipe_toml, Platform::Linux);
         assert_eq!(count, Some(2));

@@ -1,13 +1,13 @@
-; Part 3 of 4, seats: the vendor APIs and GitHub on 443, the hub on HUB_PORT,
-; and DNS. Parameters: HUB_PORT.
-; Open point: this allows any host on those two ports. Narrowing it to named
+; Part 3 of 4, seats: HTTPS, DNS and the configured HUB_REMOTE endpoint.
+; A remote hub requires a wildcard host on its port; a loopback hub stays local.
+; Open point: HTTPS allows any host. Narrowing it to named
 ; hosts needs the proxy or a packet-filter rule per service user.
 (allow network-bind (local ip "localhost:*"))
 (allow network-inbound (local ip "localhost:*"))
 (allow network-outbound
   (remote ip "localhost:*")
   (remote tcp "*:443")
-  (remote tcp (string-append "*:" (param "HUB_PORT")))
+  (remote tcp (param "HUB_REMOTE"))
   (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))
 (allow mach-lookup (global-name "com.apple.dnssd.service"))
 (deny network-outbound (remote tcp "localhost:22"))

@@ -5,10 +5,12 @@
 mod cache;
 pub mod driver;
 pub mod exec;
+pub mod fleet_health;
 pub mod live;
 pub mod lock;
 pub mod log;
 pub mod parse;
+pub mod preflight;
 pub mod recipe;
 pub mod request;
 mod selection;

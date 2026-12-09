@@ -55,6 +55,15 @@ enum Sub {
         /// Install and enable the hourly systemd backup timer instead of running a dump now.
         #[arg(long)]
         install_timer: bool,
+        /// Wait for fresh scheduler ticks for forge-backup using the forge-backup hub credential.
+        #[arg(long, conflicts_with_all = ["install_timer", "install_watch", "dry_run"])]
+        watch: bool,
+        /// Install and enable the systemd service that watches forge-backup ticks.
+        #[arg(long, conflicts_with = "install_timer", requires = "credential")]
+        install_watch: bool,
+        /// Path to a forge-backup hub credential readable by the Forge service user.
+        #[arg(long, requires = "install_watch", value_name = "FILE")]
+        credential: Option<std::path::PathBuf>,
         /// Print what would change; change nothing.
         #[arg(long)]
         dry_run: bool,
@@ -184,21 +193,53 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         }
         Sub::Backup {
             install_timer,
+            watch,
+            install_watch: _,
+            credential,
             dry_run,
         } => {
             let sys: &dyn System = if dry_run { &dry } else { &real };
-            let cfg = install::load_config(sys, sys.env())
-                .map_err(super::server::lift)?
-                .ok_or_else(|| {
-                    anyhow::anyhow!("no configuration at {}", sys.env().config_path.display())
-                })?;
+            let cfg = config(sys)?;
             let f = cfg.resolve_forge_install()?.ok_or_else(|| {
                 anyhow::anyhow!("no [forge_install] in {}", sys.env().config_path.display())
             })?;
+            // The backup service may have a different home from the hub's service user.
+            let hub_store = if f.backup.as_ref().is_some_and(|b| b.hub_store_dir.is_some()) {
+                None
+            } else {
+                cfg.server.as_ref().map(|s| sys.env().expand(&s.store_dir))
+            };
             let lines = if install_timer {
                 forge::backup::install_timer(sys, &f).map_err(super::server::lift)?
+            } else if let Some(credential) = credential {
+                let credential = std::path::absolute(credential)?;
+                forge::backup::install_watch(sys, &f, &credential).map_err(super::server::lift)?
+            } else if watch {
+                let credential = forge::backup::watch_credential(sys, &cfg.token_file()?)
+                    .map_err(super::server::lift)?;
+                let bus = hgl_ai_bus::Bus::connect_with(&cfg.hub.url, Some(credential)).await?;
+                #[cfg(unix)]
+                let mut term =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+                let shutdown = async move {
+                    let sigterm = async {
+                        #[cfg(unix)]
+                        {
+                            term.recv().await;
+                        }
+                        #[cfg(not(unix))]
+                        std::future::pending::<()>().await;
+                    };
+                    tokio::select! {
+                        _ = sigterm => {}
+                        _ = tokio::signal::ctrl_c() => {}
+                    }
+                };
+                forge::backup::watch(&bus, sys.env().clone(), f, hub_store, shutdown)
+                    .await
+                    .map_err(super::server::lift)?;
+                return Ok(EXIT_OK);
             } else {
-                let hub_store = cfg.server.as_ref().map(|s| sys.env().expand(&s.store_dir));
                 forge::backup::backup(sys, &f, hub_store.as_deref()).map_err(super::server::lift)?
             };
             for line in lines {

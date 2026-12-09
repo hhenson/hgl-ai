@@ -15,6 +15,9 @@
 use std::fs::{File, OpenOptions};
 use std::io::{Read as _, Seek as _, Write as _};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use crate::proc::{self, TreeId};
 
 pub const TURN_LOCK: &str = "turn.lock";
 
@@ -200,6 +203,21 @@ impl FileLock {
     }
 }
 
+#[cfg(unix)]
+impl crate::seats::proc::TurnLock for FileLock {
+    fn input(&self, input: &[u8]) -> std::io::Result<File> {
+        FileLock::input(self, input)
+    }
+
+    fn id(&self) -> Option<(u64, u64)> {
+        FileLock::id(self)
+    }
+
+    fn path(&self) -> &Path {
+        FileLock::path(self)
+    }
+}
+
 /// The pid last written into a lock file, if any.
 pub fn holder(path: &Path) -> Option<u32> {
     let mut s = String::new();
@@ -226,6 +244,51 @@ fn try_flock(f: &File) -> std::io::Result<bool> {
 #[cfg(not(unix))]
 fn try_flock(_: &File) -> std::io::Result<bool> {
     Ok(true)
+}
+
+/// The live holders of the turn lock, or the PID written into the lock file.
+pub fn holders(p: &Path) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(m) = std::fs::metadata(p) {
+            let pids = proc::members(&TreeId {
+                lock: Some((m.dev(), m.ino())),
+                lock_path: Some(p.to_path_buf()),
+                ..TreeId::default()
+            });
+            if !pids.is_empty() {
+                return format!("pids {pids:?}");
+            }
+        }
+    }
+    match holder(p) {
+        Some(pid) => format!("the lock file names pid {pid}"),
+        None => "unknown".into(),
+    }
+}
+
+/// Kill whatever still holds a turn lock (a stray of an earlier turn). `true` when none is left.
+pub async fn reap_lock_holders(path: &Path, grace: Duration) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(m) = std::fs::metadata(path) else {
+            return true;
+        };
+        let t = TreeId {
+            lock: Some((m.dev(), m.ino())),
+            lock_path: Some(path.to_path_buf()),
+            ..TreeId::default()
+        };
+        tracing::warn!(lock = %path.display(), holders = ?proc::members(&t), "killing the holders of a turn lock");
+        proc::reap(&t, grace, Duration::from_secs(10)).await
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, grace);
+        true
+    }
 }
 
 #[cfg(test)]

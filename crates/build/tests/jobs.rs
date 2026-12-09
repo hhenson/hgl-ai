@@ -18,7 +18,9 @@ use std::time::{Duration, Instant};
 use hgl_ai_build::service::{self, Settings};
 use hgl_ai_build::store;
 use hgl_ai_bus::Bus;
-use hgl_ai_proto::build::{BUILD_VERSION, BuildJob, BuildStatus, NotRunCause, SlotUse, reply_seat};
+use hgl_ai_proto::build::{
+    BUILD_VERSION, BuildJob, BuildStatus, BuilderRecord, NotRunCause, SlotUse, reply_seat,
+};
 use hgl_ai_proto::{Kind, Note, Seat};
 
 /// A live JetStream hub and the token it accepts (hgl-ai-test-hub, hgl-ai#935).
@@ -99,7 +101,10 @@ struct Opts {
     locks_max_age: Option<Duration>,
     proxy: bool,
     remote: bool,
+    block_remote_owner: bool,
     concurrency: Option<u32>,
+    toolchains: Option<Vec<String>>,
+    heartbeat: Option<Duration>,
     /// Runs on the hub before the service starts.
     before: Option<Before>,
     /// A scripted denial from the startup probe.
@@ -110,7 +115,11 @@ struct Opts {
     rust: bool,
 }
 
+/// The fake `ssh`; its POSIX remotes run the test build of the remote helper.
 fn fake_ssh() -> PathBuf {
+    hgl_ai_build::exec::ssh::set_helper_source(PathBuf::from(env!(
+        "CARGO_BIN_EXE_hgl-ai-remote-helper"
+    )));
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/fake-ssh")
 }
 
@@ -217,7 +226,7 @@ impl Rig {
         cfg.power.can_sleep = o.can_sleep;
         cfg.paths.work_root = root.join("work").display().to_string();
         cfg.paths.data_dir = root.join("data").display().to_string();
-        cfg.builder.toolchains = vec!["git".into()];
+        cfg.builder.toolchains = o.toolchains.unwrap_or_else(|| vec!["git".into()]);
         // Most of the rig's jobs build no Rust: a macOS session lane seeds no toolchain for
         // them (hgl-ai#778).
         cfg.builder.rust = o.rust;
@@ -227,6 +236,11 @@ impl Rig {
         if o.remote {
             let state = root.join("winbox");
             std::fs::create_dir_all(&state).unwrap();
+            if o.block_remote_owner {
+                std::fs::write(state.join("down"), "").unwrap();
+                std::fs::create_dir_all(root.join("remote")).unwrap();
+                std::fs::write(root.join("remote/owner"), "").unwrap();
+            }
             cfg.builder.remote.push(
                 toml::from_str(&format!(
                     "platform = \"windows\"\nssh = \"{}\"\nwork_dir = \"{}\"\nshell = \"sh\"\nlabel = \"win1\"\n",
@@ -252,9 +266,12 @@ impl Rig {
         .unwrap();
         let origin = bare.display().to_string();
         let settings = Settings {
+            author: hgl_ai_config::install::InstallProfile::legacy()
+                .builder_git
+                .clone(),
             clone_url: Arc::new(move |_| origin.clone()),
-            toolchains: vec!["git".into()],
-            heartbeat: Duration::from_millis(300),
+            toolchains: cfg.builder.toolchains.clone(),
+            heartbeat: o.heartbeat.unwrap_or(Duration::from_millis(300)),
             verdict_write_denial: o.verdict_write_denial,
             pr_ended: o.ended.clone().map(|ended| {
                 let f: store::PrEnded = Arc::new(move |_repo: String, pr: u64| {
@@ -440,6 +457,89 @@ impl Drop for Rig {
             root: self.root.clone(),
         });
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn default_builder_refreshes_tools_when_an_active_recipe_changes() {
+    const INITIAL: &str = "
+repo = 'demo'
+[[step]]
+name = 'test'
+run = 'true'
+needs = ['tool:sh']
+[[step]]
+name = 'windows-only'
+run.windows = 'echo ok'
+needs = ['tool:hgl-windows-only-fixture']
+";
+    const UPDATED: &str = "
+repo = 'demo'
+[[step]]
+name = 'test'
+run = 'true'
+needs = ['tool:dirname', 'tool:hgl-missing-fixture']
+";
+    let Some(rig) = Rig::start_with(Opts {
+        can_sleep: true,
+        toolchains: Some(hgl_ai_config::Builder::default().toolchains),
+        // The refresh must happen on activation, before the ordinary reprobe several
+        // minutes later. The condition wait below allows many heartbeats.
+        heartbeat: Some(Duration::from_secs(5)),
+        before: Some(Box::new(|bus, _, _| {
+            let bus = bus.clone();
+            Box::pin(async move {
+                store::recipe_put(&bus, INITIAL, None).await.unwrap();
+                store::recipe_import(
+                    &bus,
+                    &UPDATED.replace("hgl-missing-fixture", "hgl-review-only-fixture"),
+                    None,
+                    Some(&Seat::new("w1").unwrap()),
+                )
+                .await
+                .unwrap();
+            })
+        })),
+        ..Opts::default()
+    })
+    .await
+    else {
+        return;
+    };
+    async fn advertised(bus: &Bus, tool: &str) -> BuilderRecord {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                if let Some(record) = bus
+                    .builders()
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .find(|b| b.label == "lab1" && b.toolchains.contains_key(tool))
+                {
+                    break record;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("builder never advertised {tool}"))
+    }
+
+    let initial = advertised(&rig.bus, "sh").await;
+    assert!(initial.toolchains["git"].starts_with("git version"));
+    for tool in [
+        "hgl-windows-only-fixture",
+        "hgl-review-only-fixture",
+        "dirname",
+    ] {
+        assert!(!initial.toolchains.contains_key(tool), "{initial:?}");
+        assert!(!initial.missing_toolchains.contains(tool), "{initial:?}");
+    }
+
+    store::recipe_put(&rig.bus, UPDATED, None).await.unwrap();
+    let refreshed = advertised(&rig.bus, "dirname").await;
+    assert!(!refreshed.toolchains.contains_key("sh"), "{refreshed:?}");
+    assert!(refreshed.missing_toolchains.contains("hgl-missing-fixture"));
+    rig.stop().await;
 }
 
 /// What a rig's fake remote leaves running, and the check that nothing is (hgl-ai#1156).
@@ -924,6 +1024,9 @@ impl SlotWorld {
     ) -> Result<hgl_ai_build::exec::Workspace, hgl_ai_build::exec::Prep> {
         use hgl_ai_build::exec::Executor;
         let ws = self.ex.prepare(&hgl_ai_build::exec::Checkout {
+            author: hgl_ai_config::install::InstallProfile::legacy()
+                .builder_git
+                .clone(),
             train_base: Vec::new(),
             id: hgl_ai_proto::build::new_build_id(),
             repo: "demo".into(),
@@ -3016,6 +3119,74 @@ async fn the_handover_deadline_stops_the_outgoing_builds() {
         ["active"],
         "the label stays active for the incoming builder"
     );
+}
+
+/// hgl-ai#1408: the remote answers SSH but fails to establish its owner marker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_remote_takeover_keeps_the_local_lane_running() {
+    let Some(r) = Rig::start_with(Opts {
+        remote: true,
+        block_remote_owner: true,
+        ..Opts::default()
+    })
+    .await
+    else {
+        return;
+    };
+    let started = r.root.join("started");
+    let finish = r.root.join("finish");
+    let recipe = format!(
+        "repo = \"demo\"\n\
+         [[step]]\nname = \"long\"\nmemcap_gb = 1\ntime = \"2m\"\n\
+         run = \"touch '{started}' && while [ ! -e '{finish}' ]; do sleep 0.1; done\"\n\
+         [[step]]\nname = \"quick\"\nmemcap_gb = 1\ntime = \"2m\"\nrun = \"test -f f.txt\"\n",
+        started = started.display(),
+        finish = finish.display()
+    );
+    store::recipe_put(&r.bus, &recipe, None).await.unwrap();
+    let mut local = r.job("20261208-120000-aaaaaa", &r.heads[0]);
+    local.steps = Some(vec!["long".into()]);
+    r.send(&local).await;
+    until("the local build to start", || async { started.exists() }).await;
+
+    std::fs::remove_file(r.root.join("winbox/down")).unwrap();
+    until("the remote takeover failure to be published", || async {
+        r.bus.builders().await.unwrap().iter().any(|b| {
+            b.label == "win1"
+                && !b.reachable
+                && b.reason.as_deref().is_some_and(|why| {
+                    why.contains("remote takeover failed: creating remote owner marker")
+                })
+        })
+    })
+    .await;
+    std::fs::write(&finish, "").unwrap();
+    let s = r.receipt(&local.id).await;
+    assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+
+    let mut next = r.job("20261208-120001-bbbbbb", &r.heads[1]);
+    next.steps = Some(vec!["quick".into()]);
+    r.send(&next).await;
+    let s = r.receipt(&next.id).await;
+    assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+
+    // With the same service still up, the next successful retry takes the queued job.
+    let mut remote = r.job("20261208-120002-cccccc", &r.heads[1]);
+    remote.steps = Some(vec!["quick".into()]);
+    r.send_to(&remote, "builder-win1").await;
+    std::fs::remove_file(r.root.join("remote/owner")).unwrap();
+    let s = r.receipt(&remote.id).await;
+    assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+    until("the remote lane to report recovery", || async {
+        r.bus
+            .builders()
+            .await
+            .unwrap()
+            .iter()
+            .any(|b| b.label == "win1" && b.reachable && b.reason.is_none())
+    })
+    .await;
+    r.stop().await;
 }
 
 /// hgl-ai#1122 review r6: a remote lane hands over too. Each process runs its own SSH

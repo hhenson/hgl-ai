@@ -1,12 +1,12 @@
-# hgl_core (draft): rule-head check, core body audit, conformance rejections,
+# Core: rule-head check, core body audit, conformance rejections,
 # and C++ conformance/core_conformance runs on Linux; the compiler also builds on macOS.
 # Import: hgl-ai build recipe import recipes/hgl_core.toml
 #
-# Compiler pin: hgl-compiler main at d92d91d159c84a02343112bb92c667efd7983e41
-# (2026.12.1, HGRAPH_TAG 0.9.35). The newest release (0.2.13, HGRAPH_TAG 0.9.32)
-# predates native and compiler support that hgl_core main already relies on
-# (including cmp_outcome_number, OPS-13 duration remainder, and FMT-5 text
-# conversions).
+# Compiler pin: hgl-compiler main at 14796d95fbed8aa3fdcb0908dac1078a26df6205
+# (2026.12.2, HGRAPH_TAG 0.9.35). The newest release (0.2.13, HGRAPH_TAG 0.9.32)
+# predates native and compiler support that Core main already relies on
+# (including cmp_outcome_number, OPS-13 duration remainder, FMT-5 text
+# conversions, and EXPR-3/EXPR-7 negative list indices).
 #
 # The compiler step caches the built hgl binary, HGRAPH_TAG, and
 # unsupported_cases.toml by pinned SHA under $XDG_CACHE_HOME/hgl-ai/hgl_core
@@ -15,6 +15,18 @@
 # explanations/ skip all steps.
 repo = "hgl_core"
 env = { CARGO_TERM_COLOR = "never", HGL_NATIVE_CACHE = "$HGL_AI_BUILD_DIR/native-cache" }
+
+[[git]]
+name = "compiler"
+repo = "hgl-compiler"
+rev = "14796d95fbed8aa3fdcb0908dac1078a26df6205"
+cargo = true
+
+[[git]]
+name = "core"
+repo = "hgl_core"
+# The spec/hgl_core gitlink at the compiler pin above.
+rev = "8817cc670aba4a7930d8765315ffa8b512088792"
 
 [[step]]
 name = "rule-heads"
@@ -58,8 +70,15 @@ needs = ["tool:python3", "tool:git"]
 name = "compiler"
 run = '''
 set -eu
-PIN="d92d91d159c84a02343112bb92c667efd7983e41"
-cache="${XDG_CACHE_HOME:-${HOME:?HOME is not set}/.cache}/hgl-ai/hgl_core"
+git_local() {
+  GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -c protocol.allow=never -c protocol.file.allow=always "$@"
+}
+PIN=$(git_local --git-dir="$HGL_AI_GIT_COMPILER" rev-parse HEAD)
+if [ "${HGL_AI_BUILD_COLD:-0}" = 1 ]; then
+  cache="$HGL_AI_BUILD_DIR/compiler-cache"
+else
+  cache="${XDG_CACHE_HOME:-${HOME:?HOME is not set}/.cache}/hgl-ai/hgl_core"
+fi
 t="$cache/compiler-$PIN"
 mkdir -p "$cache"
 exec 9>"$t.lock"
@@ -68,13 +87,11 @@ if [ ! -f "$t/.complete" ]; then
   rm -rf "$t"
   src="$HGL_AI_BUILD_DIR/hgl-compiler-src"
   rm -rf "$src"
-  origin_url=$(git remote get-url origin)
-  compiler_url="${origin_url%/*}/hgl-compiler.git"
-  git clone --quiet --filter=blob:none "$compiler_url" "$src"
-  git -C "$src" fetch --quiet origin "$PIN"
-  git -C "$src" checkout --quiet --detach "$PIN"
-  git -C "$src" config submodule.spec/hgl_core.url "$origin_url"
-  git -C "$src" submodule update --init --depth 1 --quiet spec/hgl_core
+  printf 'Cloning pinned compiler %s from the builder mirror\n' "$PIN"
+  git_local clone --quiet --no-local --template= -- "$HGL_AI_GIT_COMPILER" "$src"
+  git_local -C "$src" checkout --quiet --detach "$PIN"
+  git_local -C "$src" config submodule.spec/hgl_core.url "$HGL_AI_GIT_CORE"
+  git_local -C "$src" submodule update --init --quiet spec/hgl_core
   mkdir -p "$t/bin"
   (
     cd "$src"
@@ -101,7 +118,7 @@ memcap_gb = 64
 time = "30m"
 parser = "lines"
 patterns = { error = ['^error(\[[A-Za-z0-9]+\])?: .+$', '^cargo: error: .+$'], warning = ['^warning: .+$'] }
-needs = ["tool:cargo", "tool:git", "tool:flock", "sdk:hgraph-sdks", "sdk:hgraph-deps"]
+needs = ["tool:cargo", "tool:git", "tool:flock", "sdk:hgraph-sdks", "sdk:hgraph-deps", "git:compiler", "git:core"]
 
 [[step]]
 name = "core-bodies"

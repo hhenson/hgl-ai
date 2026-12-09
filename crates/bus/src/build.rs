@@ -7,11 +7,11 @@ use async_nats::jetstream::consumer::DeliverPolicy;
 use async_nats::jetstream::stream::RawMessageErrorKind;
 use async_nats::jetstream::{kv, stream};
 use hgl_ai_proto::build::{
-    BUILDER_PREFIX, BuildCompletion, BuildMove, BuildRecovery, BuildStatus, BuilderRecord,
-    CompletionDedupKey, KV_BUILD, ReceiptCheck, ReceiptGeneration, ReceiptTrust, ResolvedReceipt,
-    RunRecord, Summary, builder_inbox, builder_key, check_build_id, completion_delivery_key,
-    completion_digest, is_build_address, is_builder_inbox, move_key, reply_seat, run_key,
-    validate_protected_builder_receipt,
+    BUILDER_PREFIX, BuildCompletion, BuildJob, BuildMove, BuildRecovery, BuildStatus,
+    BuilderRecord, CompletionDedupKey, KV_BUILD, ReceiptCheck, ReceiptGeneration, ReceiptTrust,
+    ResolvedReceipt, RunRecord, Summary, builder_inbox, builder_key, check_build_id,
+    completion_delivery_key, completion_digest, is_build_address, is_builder_inbox, move_key,
+    reply_seat, run_key, validate_protected_builder_receipt,
 };
 use hgl_ai_proto::{KV_HOSTS, Kind, Note, STREAM_NOTES, Seat};
 
@@ -208,6 +208,11 @@ impl Bus {
     /// The live keys of `HGL_BUILD` that start with `prefix`, sorted.
     pub async fn build_keys(&self, prefix: &str) -> Result<Vec<String>> {
         let store = self.build_store().await?;
+        if let Some(parent) = prefix.strip_suffix('.')
+            && check_kv_key(parent).is_ok()
+        {
+            return kv_read::filtered_keys(self, store, &format!("{parent}.>"), |_| true).await;
+        }
         keys(self, store, |key| key.starts_with(prefix)).await
     }
 
@@ -238,7 +243,7 @@ impl Bus {
                 continue;
             }
             if let super::power::ServiceRecord::Builder(b) = entry.advertised(now) {
-                records.push(b);
+                records.push(*b);
             }
         }
         let mode = Box::pin(self.state_get("mode")).await?;
@@ -260,10 +265,52 @@ impl Bus {
         Ok(records)
     }
 
-    /// Pending (undelivered) notes waiting in `inbox`'s durable consumer, if provisioned.
-    pub async fn builder_pending(&self, inbox: &Seat) -> Result<Option<u64>> {
-        let (_, info) = self.inbox_consumer(inbox).await?;
-        Ok(info.map(|i| i.num_pending))
+    /// Undelivered build requests on this inbox's own subject. A durable's pending
+    /// count also includes broadcasts and administrative notes.
+    pub async fn builder_pending_jobs(&self, inbox: &Seat) -> Result<Vec<(BuildJob, String)>> {
+        let (stream, info) = self.inbox_consumer(inbox).await?;
+        if info.as_ref().is_some_and(|i| i.num_pending == 0) {
+            return Ok(Vec::new());
+        }
+        let subject = inbox.subject();
+        let last = self
+            .guarded(
+                &self.api_subject(&format!("STREAM.MSG.GET.{STREAM_NOTES}")),
+                async {
+                    match stream.get_last_raw_message_by_subject(&subject).await {
+                        Ok(msg) => Ok(msg.sequence),
+                        Err(e) if e.kind() == RawMessageErrorKind::NoMessageFound => Ok(0),
+                        Err(e) => Err(nats("reading builder inbox tail", e)),
+                    }
+                },
+            )
+            .await?;
+        let mut seq = info.map_or(1, |i| i.delivered.stream_sequence + 1);
+        let mut jobs = Vec::new();
+        while seq <= last {
+            let Some(msg) = self
+                .stream_raw(STREAM_NOTES, &stream, seq, Some(&subject))
+                .await?
+            else {
+                break;
+            };
+            if msg.sequence > last {
+                break;
+            }
+            seq = msg.sequence + 1;
+            if let Ok(note) = self.intake.parse(
+                &subject,
+                &msg.payload,
+                Some(&msg.headers),
+                msg.time.unix_timestamp(),
+            ) && note.kind == Kind::Build
+                && let Ok(job) = serde_json::from_str::<BuildJob>(&note.body)
+                && job.check(&note).is_ok()
+            {
+                jobs.push((job, note.created_at));
+            }
+        }
+        Ok(jobs)
     }
 
     /// The last note sent on the ordinary subject `hgl.notes.<address>` (used by log

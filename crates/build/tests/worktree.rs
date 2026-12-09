@@ -222,6 +222,9 @@ impl Rig {
 
     fn checkout(&self, head: &str, source: Option<&Path>) -> Checkout {
         Checkout {
+            author: hgl_ai_config::install::InstallProfile::legacy()
+                .builder_git
+                .clone(),
             train_base: Vec::new(),
             id: "20261207-120000-000001".into(),
             repo: "demo".into(),
@@ -474,10 +477,9 @@ fn a_worktree_source_that_cannot_be_trusted_is_not_run() {
     assert!(m.contains("is not in its source"), "{m}");
     let m = not_run(rig.checkout(&"0".repeat(40), Some(&rig.seat.join(".git"))));
     assert!(m.contains("is not in its source"), "{m}");
-    // A worktree job names its source: without one, a commit that is not on origin is as
-    // missing as it always was.
+    // Without a worktree source, Git's fetch of the missing commit must fail in prepare.
     let m = not_run(rig.checkout(&snap, None));
-    assert!(m.contains("not on origin"), "{m}");
+    assert!(m.contains("fetching demo (exit "), "{m}");
     assert!(!pwned.exists());
 }
 
@@ -580,6 +582,9 @@ fn separate_builder_user_fetches_seat_snapshot_read_only() {
         let source = root.join("work/snapshots/20261207-120000-abcdef.bundle");
         let ex = Local::new(root.join("builder-user"), BTreeMap::new(), Git::default());
         let checkout = Checkout {
+            author: hgl_ai_config::install::InstallProfile::legacy()
+                .builder_git
+                .clone(),
             train_base: Vec::new(),
             id: "20261207-120000-abcdef".into(),
             repo: "demo".into(),

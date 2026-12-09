@@ -1312,6 +1312,7 @@ dependencies = [
  "hgl-ai-lan",
  "hgl-ai-owner",
  "hgl-ai-proto",
+ "hgl-ai-roles",
  "hgl-ai-seatbelt",
  "hgl-ai-slack",
  "hgl-ai-test-hub",
@@ -1335,7 +1336,6 @@ dependencies = [
 name = "hgl-ai-bridge"
 version = "2026.12.6"
 dependencies = [
- "async-nats",
  "chrono",
  "futures",
  "hex",
@@ -1343,9 +1343,8 @@ dependencies = [
  "hgl-ai-cap",
  "hgl-ai-config",
  "hgl-ai-proto",
- "hgl-ai-seatbelt",
+ "hgl-ai-seats",
  "hgl-ai-test-hub",
- "hgl-ai-tree",
  "hgl-ai-usage",
  "libc",
  "serde",
@@ -1366,6 +1365,7 @@ dependencies = [
  "async-nats",
  "base64 0.22.1",
  "chrono",
+ "futures",
  "hex",
  "hgl-ai-bridge",
  "hgl-ai-bus",
@@ -1387,6 +1387,7 @@ dependencies = [
  "tokio",
  "toml 0.8.23",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -1418,6 +1419,7 @@ name = "hgl-ai-cap"
 version = "2026.12.6"
 dependencies = [
  "libc",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.21",
 ]
@@ -1660,10 +1662,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "hgl-ai-roles"
+version = "2026.12.6"
+dependencies = [
+ "async-nats",
+ "chrono",
+ "futures",
+ "hex",
+ "hgl-ai-bridge",
+ "hgl-ai-bus",
+ "hgl-ai-config",
+ "hgl-ai-proto",
+ "hgl-ai-seatbelt",
+ "hgl-ai-seats",
+ "hgl-ai-test-hub",
+ "hgl-ai-tree",
+ "hgl-ai-usage",
+ "hgl-ai-watchers",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "toml 0.8.23",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "hgl-ai-seatbelt"
 version = "2026.12.6"
 dependencies = [
+ "async-nats",
  "hex",
+ "hgl-ai-config",
  "libc",
  "rustc-stable-hash",
  "rustix",
@@ -1671,6 +1704,22 @@ dependencies = [
  "tempfile",
  "toml 0.8.23",
  "url",
+]
+
+[[package]]
+name = "hgl-ai-seats"
+version = "2026.12.6"
+dependencies = [
+ "hgl-ai-cap",
+ "hgl-ai-config",
+ "hgl-ai-proto",
+ "hgl-ai-seatbelt",
+ "hgl-ai-usage",
+ "libc",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -1752,6 +1801,20 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml 0.8.23",
+ "tracing",
+]
+
+[[package]]
+name = "hgl-ai-watchers"
+version = "2026.12.6"
+dependencies = [
+ "chrono",
+ "hgl-ai-proto",
+ "hgl-ai-tree",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
  "tracing",
 ]
 

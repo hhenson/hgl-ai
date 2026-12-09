@@ -18,14 +18,17 @@
 //! `unchanged`; any other stale command changes nothing and exits 3 naming the
 //! revision that holds the cell now.
 
+use std::io::Write;
+
 use anyhow::ensure;
+use hgl_ai_build::fleet_health::{self, Finding};
 use hgl_ai_bus::{Bus, BusError, Credential, read_credential};
 use hgl_ai_proto::{
     CAP_VERSION, Capability, Complexity, Family, Risk, Role, Seat, cap_key, check_reason,
 };
 use serde::Serialize;
 
-use super::{Ctx, EXIT_OK, NotReady};
+use super::{Ctx, EXIT_FAIL, EXIT_OK, NotReady};
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -35,6 +38,8 @@ pub struct Args {
 
 #[derive(clap::Subcommand)]
 enum Cmd {
+    /// Check bridge coverage, builder health and overdue builds.
+    Health,
     /// Capability rows: which seat holds which role.
     Capability {
         #[command(subcommand)]
@@ -212,6 +217,18 @@ async fn unset(
 
 pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     match args.cmd {
+        Cmd::Health => {
+            let cfg = ctx.load_config()?;
+            ensure!(
+                !cfg.fleet.bridge_hosts.is_empty(),
+                "fleet health needs the expected hosts and seats in [fleet.bridge_hosts]"
+            );
+            let bus = Bus::connect(&cfg).await?;
+            let now = chrono::Utc::now();
+            let snapshot = fleet_health::read(&bus, now).await?;
+            let findings = fleet_health::evaluate(&cfg.fleet, cfg.turn_timeout(), &snapshot, now);
+            report_health(&findings, ctx.json, std::io::stdout().lock())
+        }
         Cmd::Capability { cmd: CapCmd::List } => {
             let bus = Bus::connect(&ctx.load_config()?).await?;
             let rows = bus.caps_list().await?;
@@ -272,6 +289,24 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             Ok(EXIT_OK)
         }
     }
+}
+
+fn report_health(findings: &[Finding], json: bool, mut out: impl Write) -> anyhow::Result<i32> {
+    if json {
+        serde_json::to_writer(&mut out, findings)?;
+        writeln!(out)?;
+    } else if findings.is_empty() {
+        writeln!(out, "fleet healthy")?;
+    } else {
+        for finding in findings {
+            writeln!(out, "{finding}")?;
+        }
+    }
+    Ok(if findings.is_empty() {
+        EXIT_OK
+    } else {
+        EXIT_FAIL
+    })
 }
 
 #[cfg(test)]

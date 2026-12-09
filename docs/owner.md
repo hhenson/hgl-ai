@@ -288,6 +288,22 @@ repository per day.
   owner status report at 60 minutes. Seats in `[github.implementor_pool] exclude`
   raise no idle alert. Alerts wait during `hold` or `drain`.
   The console viewer needs read access to `HGL_STATE/dispatch.idle`.
+- On each complete PR observation the coordinator checks each repository in
+  `[fleet.open_prs]`. Below cap, a free implementor in the configured pool starts
+  a repository incident. Optional `[fleet.intake_seats]` entries narrow the pool
+  for this alert by repository. Holds, family bindings, active work and draining
+  bridges exclude seats. A cap reached, loss of eligibility, fleet drain or an
+  incomplete observation clears the incident.
+- After `[fleet] idle_intake_minutes` (default 30) the controller receives the
+  open unassigned issues, including unlabelled work, their open Forge dependencies,
+  work labels and linked owner questions, and seat eligibility. Resolve free-text
+  prerequisites during triage. Acknowledge with the incident-specific
+  `hgl-ai state put idle-intake-ack.<repo> <id>` command in the note, using the
+  controller credential. Another full interval after controller delivery without
+  acknowledgement sends one note to the operator seat. Incident state survives
+  coordinator restart. Deployment updates the coordinator configuration and hub
+  role grants. The coordinator uses its existing scan cadence through the #742
+  scheduler migration. #1463 tracks inactivity on already assigned priority work.
 - `HGL_METRICS/<repo>.<YYYYMMDD>`: `{repo, date, open, opened, closed, labels,
   taken_at}`, rewritten each backlog round; the day's last write is its sample.
 - A tree's stage is the kind of its seat's last note about the task (sent, got, or to
@@ -477,7 +493,30 @@ hgl-ai status post --body-file F
 hgl-ai status list [--days N]
 hgl-ai decision add LINE           a controller judgement (OWN-8)
 hgl-ai decision tail [N]
+hgl-ai fleet health                report fleet faults and exit 1 when found
 ```
+
+`hgl-ai fleet health` reads bridge, builder and retained build records from the hub.
+It exits 0 when healthy. With `--json` it returns an array of structured findings.
+Set the expected inventory in the configuration used to run the command so a
+bridge that stops reporting still counts. Document planned builder drains while
+they are in effect.
+
+```toml
+[fleet.bridge_hosts]
+worker-host = ["worker-a", "worker-b"]
+review-host = ["reviewer-a"]
+
+[fleet.builder_drains]
+build-host = "operator maintenance"
+```
+
+A builder reports repeated restarts when its managed slot reports at least two
+systemd automatic restarts or at least three launchd launches. The latter count
+includes manually started launches. Bridge drain duration and builder counters
+become available when their services publish the new heartbeat fields. Overdue
+builds use `[limits] turn_timeout` from the command's configuration. A bridge
+whose heartbeat has expired appears as missing.
 
 Set the owner’s display zone in the server and CLI configurations that need it.
 `hgl-ai doctor` reports the configured zone.

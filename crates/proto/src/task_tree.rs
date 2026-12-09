@@ -1,0 +1,116 @@
+//! The task directory record and worktree requests and results shared by bridge and roles.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::{Seat, TaskKey};
+
+/// `task.json`: what the bridge knows about one task directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskFile {
+    pub seat: Seat,
+    pub repo: String,
+    pub issue: u64,
+    #[serde(default)]
+    pub review: bool,
+    /// The reviewed head (review trees).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+    /// The implementor's branch; `None` for a detached review tree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// The ref the tree started from (`origin/main` unless the note named a base).
+    pub base: String,
+    /// The commit `base` named at creation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main: Option<String>,
+    /// `HEAD` right after creation; commits from here on are the task's own.
+    pub start: String,
+    pub created_at: String,
+    /// Review trees: files that did not merge; empty when `head` merged onto `main`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflicts: Vec<String>,
+    /// Agent session ids by runtime, from the task's previous turns.
+    #[serde(default)]
+    pub sessions: BTreeMap<String, String>,
+    /// The stream sequence of the note whose turn made the tree (PROTO-14): an ending
+    /// note with a lower one is older than the tree and leaves it alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
+    /// Model families whose turns ran in this tree (implementor trees): the task's authors,
+    /// which a review's family must differ from (ROLE-11).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub families: Vec<crate::Family>,
+    /// The task's class (docs/roles.md §3): from its `assign`, moved up by a `sendback`
+    /// that carries a higher one (ROLE-15).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class: Option<crate::TaskClass>,
+    /// The stream sequence of the note that last set `class`: a class note with a lower one
+    /// (an older note delivered again) changes nothing (PROTO-21).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class_seq: Option<u64>,
+    /// The stream sequence of the newest `assign` or `sendback` a turn in this tree ran
+    /// (PROTO-21): verdicts go to the task's tree with the newest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_seq: Option<u64>,
+    /// The stream sequence of the newest `assign` whose turn completed cleanly in this tree
+    /// (hgl-ai#467): a redelivery of that assignment after a lost ack starts no second turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assign_done_seq: Option<u64>,
+    /// Implementor trees: the local branch when it differs from the remote branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_branch: Option<String>,
+}
+
+impl TaskFile {
+    /// The local branch checked out in an implementor tree.
+    pub fn local(&self) -> Option<&str> {
+        self.local_branch.as_deref().or(self.branch.as_deref())
+    }
+}
+
+impl TaskFile {
+    pub fn task(&self) -> TaskKey {
+        TaskKey {
+            repo: self.repo.clone(),
+            issue: self.issue,
+        }
+    }
+}
+
+/// What to create.
+#[derive(Debug, Clone)]
+pub enum Create {
+    /// An implementor tree at the task head fetched from origin, else at `base` (default
+    /// `main`): nothing local chooses the commit (TREE-START, hgl-ai#89). A pushed or local
+    /// `<prefix>q<issue>-*` branch names it whatever its slug; a new one is
+    /// `<prefix>q<issue>-<slug>` of the issue's title (`Trees::create_for`), else of
+    /// `title`, the note's first line (`slug::note_slug`).
+    Implement { title: String, base: Option<String> },
+    /// An implementor tree bound to the PR branch on origin. Each verdict must name
+    /// the pushed head or one of its ancestors.
+    PullRequest {
+        branch: String,
+        verdict_heads: Vec<String>,
+        base: Option<String>,
+    },
+    /// A reviewer tree: `head` merged onto `base` (default `main`), detached.
+    Review { head: String, base: Option<String> },
+}
+
+/// What `Trees::remove` did, for the cleanup receipt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Removed {
+    pub key: String,
+    pub dir: PathBuf,
+    /// The task's branch (its name on the remote).
+    pub branch: Option<String>,
+    /// The local branch deleted with it: the task's branch, or the tree's own
+    /// `<branch>@<seat>` when it had one.
+    pub local_branch: Option<String>,
+    pub freed_bytes: u64,
+    /// Patch of uncommitted changes and unpushed commits, when there were any.
+    pub salvage: Option<PathBuf>,
+}

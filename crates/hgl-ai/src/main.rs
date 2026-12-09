@@ -101,7 +101,9 @@ enum Command {
     Note(cmd::note::Args),
     /// Read and write shared state.
     State(cmd::state::Args),
-    /// Capability rows on the hub: set, unset and list them.
+    /// Register ordered task items, bind their PRs, or read their landing status.
+    Sequence(cmd::sequence::Args),
+    /// Check fleet health and manage capability rows.
     Fleet(cmd::fleet::Args),
     /// List live hosts.
     Hosts,
@@ -150,6 +152,19 @@ enum Command {
 }
 
 fn main() {
+    // Internal entry points, before the command line is parsed and before any runtime
+    // starts (hgl-ai#1445): the helper a proxy stages on a POSIX remote, and the probe
+    // doctor runs inside the Podman builder.
+    let mut args = std::env::args_os();
+    match args.nth(1).as_deref().and_then(std::ffi::OsStr::to_str) {
+        Some(hgl_ai_build::exec::remote_helper::ARG) => {
+            std::process::exit(hgl_ai_build::exec::remote_helper::main(args))
+        }
+        Some(hgl_ai_install::doctor::PODMAN_PROBE_ARG) => {
+            std::process::exit(hgl_ai_install::doctor::podman_probe(args))
+        }
+        _ => {}
+    }
     let cli = Cli::parse();
     let notify_socket = if matches!(&cli.command, Command::Bridge(_) | Command::Builder(_)) {
         let socket = std::env::var_os("NOTIFY_SOCKET");
@@ -175,15 +190,16 @@ fn main() {
 
 #[tokio::main]
 async fn run(cli: Cli, notify_socket: Option<std::ffi::OsString>) {
-    // Logs go to stderr; `HGL_AI_LOG` sets the filter (default: warnings, GraphQL usage and
-    // the path a builder's remote connection takes).
+    // Logs go to stderr; `HGL_AI_LOG` sets the filter. The defaults include GraphQL
+    // usage, remote builder connections and takeover timings.
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_env("HGL_AI_LOG").unwrap_or_else(|_| {
-                tracing_subscriber::EnvFilter::new(
-                    "warn,hgl_ai_gh::budget=info,hgl_ai_gh::meter=info,hgl_ai_build::exec::route=info",
-                )
+                tracing_subscriber::EnvFilter::new(concat!(
+                    "warn,hgl_ai_gh::budget=info,hgl_ai_gh::meter=info,",
+                    "hgl_ai_build::exec::route=info,hgl_ai_build::takeover=info"
+                ))
             }),
         )
         .init();
@@ -280,11 +296,13 @@ fn dispatch(
             };
             // The doctor's probe also requires a permitted connection (fetch only), on the
             // builder lane's current roots where it has them (BUILD-19).
-            let (roots, no_rust) = cmd::builder::fetch_probe_lane(ctx.load_config().ok().as_ref());
+            let cfg = ctx.load_config()?;
+            let (roots, no_rust) = cmd::builder::fetch_probe_lane(Some(&cfg));
             let probe = hgl_ai_seatbelt::probe::FetchProbe {
                 roots: roots.as_ref(),
                 observer: None,
                 no_rust,
+                config: Some(&cfg),
             };
             let probed = hgl_ai_seatbelt::probe::run_on(
                 role,
@@ -374,6 +392,7 @@ fn dispatch(
         Command::Bridge(a) => Box::pin(cmd::bridge::run(ctx, a, notify_socket)),
         Command::Note(a) => Box::pin(cmd::note::run(ctx, a)),
         Command::State(a) => Box::pin(cmd::state::run(ctx, a)),
+        Command::Sequence(a) => Box::pin(cmd::sequence::run(ctx, a)),
         Command::Fleet(a) => Box::pin(cmd::fleet::run(ctx, a)),
         Command::Hosts => Box::pin(cmd::state::hosts(ctx)),
         Command::Hold(a) => Box::pin(cmd::hold::run(ctx, a)),
