@@ -543,9 +543,15 @@ pub struct BuilderRecord {
     /// Why it is not reachable; for a reachable one, what it could not clean up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Boot time reported by the remote's OS, including the preceding boot when observed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_boot: Option<RemoteBoot>,
+    /// This lane has stopped taking jobs for the configured restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart_window: Option<RestartWindow>,
     /// The last advertised `active`, `comparison` (explicit label only), `draining` or
     /// `retired` state. `Bus::builders` projects the current `HGL_STATE` gate or its deletion
-    /// over it; a builder key that never existed leaves this advertised state unchanged.
+    /// over it, preserving a scheduled restart drain.
     pub state: String,
     pub slots: u32,
     pub busy: u32,
@@ -575,6 +581,25 @@ pub struct BuilderRecord {
     /// finishing its jobs. They count in `busy`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outgoing: Option<OutgoingBuilder>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteBoot {
+    pub at: chrono::DateTime<chrono::Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestartWindow {
+    pub starts_at: chrono::DateTime<chrono::Utc>,
+    pub ends_at: chrono::DateTime<chrono::Utc>,
+}
+
+impl RestartWindow {
+    pub fn expects_outage(&self, now: chrono::DateTime<chrono::Utc>) -> bool {
+        self.starts_at <= now && now < self.ends_at
+    }
 }
 
 /// The outgoing process of a builder handing over to its replacement.

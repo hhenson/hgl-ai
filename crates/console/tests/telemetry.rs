@@ -340,6 +340,8 @@ async fn telemetry_builders_reads_bus_builders_and_build_records() {
             updated_at: "20261207T180000Z".into(),
             restarts: None,
             outgoing: None,
+            remote_boot: None,
+            restart_window: None,
         };
     admin
         .builder_put(&builder("linux192", Platform::Linux, 1, 7, true))

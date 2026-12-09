@@ -402,6 +402,8 @@ pub(super) async fn parked_builder(r: &GateRig) -> BuilderRecord {
         updated_at: hgl_ai_proto::utc_now_stamp(),
         restarts: None,
         outgoing: None,
+        remote_boot: None,
+        restart_window: None,
     };
     r.b.builder_put(&builder).await.unwrap();
     builder

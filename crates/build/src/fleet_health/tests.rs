@@ -211,6 +211,38 @@ fn a_known_drain_suppresses_only_the_state_fault() {
 }
 
 #[test]
+fn only_the_restart_window_suppresses_the_transport_fault() {
+    let mut remote = builder("remote");
+    remote.state = "draining".into();
+    remote.reachable = false;
+    remote.restart_window = Some(hgl_ai_proto::build::RestartWindow {
+        starts_at: now(),
+        ends_at: now() + TimeDelta::minutes(30),
+    });
+    let fault = [Finding::UnreachableBuilder {
+        builder: "remote".into(),
+    }];
+    let mut findings = Vec::new();
+    check_builder(
+        &Fleet::default(),
+        &remote,
+        now() - TimeDelta::seconds(1),
+        &mut findings,
+    );
+    assert_eq!(findings, fault);
+    findings.clear();
+    check_builder(&Fleet::default(), &remote, now(), &mut findings);
+    assert!(findings.is_empty());
+    check_builder(
+        &Fleet::default(),
+        &remote,
+        now() + TimeDelta::minutes(30),
+        &mut findings,
+    );
+    assert_eq!(findings, fault);
+}
+
+#[test]
 fn a_rising_service_restart_count_faults_an_idle_builder() {
     let policy = Fleet::default();
     let evidence = |nrestarts| BuilderRestarts::Systemd {

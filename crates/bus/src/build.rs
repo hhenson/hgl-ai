@@ -256,6 +256,7 @@ impl Bus {
                 _ if mode.as_ref().is_some_and(|m| m.value.trim() == "drain") => {
                     "draining".to_string()
                 }
+                _ if record.restart_window.is_some() => "draining".to_string(),
                 None if revision == 0 => record.state.clone(),
                 _ if record.image_digest.is_some() => "comparison".to_string(),
                 _ => "active".to_string(),

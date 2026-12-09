@@ -467,6 +467,31 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   backoff. Each master takes a direct LAN path when one proves the remote's identity,
   else Tailscale (docs/lan-paths.md, Builder remotes). A job in flight when it drops is *remote unreachable*, not a failure, and is
   retried once on reconnect; jobs wait while it is down.
+
+  To match a host's restart schedule, add a table under its remote entry in the
+  proxy's `config.toml` and use `hgl-ai builder handover` to load it on a managed
+  builder. The example starts the Sunday restart window at 02:00 UTC.
+
+  ```toml
+  [builder.remote.restart_window]
+  cron = "0 2 * * 0"          # five-field scheduler cron
+  tz = "UTC"                  # optional IANA time zone, defaults to UTC
+  drain_before = "15m"
+  duration = "30m"
+  ```
+
+  The lane stops taking new jobs at 01:45. Running jobs keep their ownership and
+  can finish. The lane stays drained until SSH reports a boot from 02:00 onward,
+  or until 02:30. The usual reachability checks still apply when the window ends.
+  Manual drains, retirement and fleet drain still apply after the restart.
+
+  `hgl-ai builder list` and the console show an expected restart if SSH drops
+  between the scheduled start and end. A drop during the lead time or after the
+  window keeps the usual unreachable diagnosis. SSH health checks read the remote OS boot time
+  when available. The current record includes the previous boot time if the
+  proxy observed a change during this builder service run. Keep the proxy and
+  remote clocks synchronized. Configure actual restart policy on the remote host.
+
 - **BUILD-13 — How it runs.** Git checks out the head in a build slot (or under
   `<work_dir>/jobs/`) on the remote; each step runs as `powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass
   -EncodedCommand <step>` (no machine-wide policy change), its output streamed back into

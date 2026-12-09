@@ -334,6 +334,8 @@ export interface BuilderTelemetry {
   advertised_state: string;
   reachable: boolean;
   reason: string | null;
+  remote_boot?: { at: string; previous_at?: string };
+  restart_window?: { starts_at: string; ends_at: string };
   power: string;
   busy: number;
   slots: number;

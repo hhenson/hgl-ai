@@ -800,8 +800,12 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
     const power = preferLive ? (live.power?.state ?? "awake") : (snap ? snap.power : (live?.power?.state ?? "awake"));
     const busy = preferLive ? Number(live.busy ?? 0) : (snap ? snap.busy : Number(live?.busy ?? 0));
     const slots = preferLive ? Number(live.slots ?? 0) : (snap ? snap.slots : Number(live?.slots ?? 0));
-    const baseState = snap ? (snap.advertised_state || snap.state) : String(live?.state ?? "active");
-    const effectiveState = !reachable ? "unreachable" : (snap?.state && snap.state !== "unreachable" ? snap.state : baseState);
+    const restart = preferLive ? live.restart_window : snap?.restart_window;
+    const boot = preferLive ? live.remote_boot : snap?.remote_boot;
+    const advertised = snap?.advertised_state || String(live?.state ?? snap?.state ?? "active");
+    const baseState = restart && advertised !== "retired" ? "draining" : advertised;
+    const expectedOutage = restart && Date.parse(restart.starts_at) <= ctx.now && ctx.now < Date.parse(restart.ends_at);
+    const effectiveState = reachable ? baseState : expectedOutage ? "expected restart" : "unreachable";
     const executorRaw = preferLive ? (live.proxy ? `${live.executor} via ${live.proxy}` : live.executor) : (snap ? (snap.proxy ? `${snap.executor} via ${snap.proxy}` : snap.executor) : "");
     const toolObj = ((preferLive ? live.toolchains : snap?.toolchains ?? live?.toolchains) ?? {}) as Record<string, string>;
     const tools = Object.entries(toolObj).map(([k, t]) => `${k} ${t}`);
@@ -814,7 +818,10 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
       executor: executorRaw,
       power,
       state: effectiveState,
-      reachable: reachable ? "yes" : reason ? `no: ${reason}` : "no",
+      reachable: reachable ? "yes" : reason && !expectedOutage ? `no: ${reason}` : "no",
+      remote_boot: boot?.at,
+      remote_reboot: Boolean(boot?.previous_at),
+      restart_starts_at: restart?.starts_at,
       busy,
       slots,
       busy_slots: `${busy}/${slots}`,
