@@ -24,6 +24,7 @@ use hgl_ai_build::recipe::Recipe;
 use hgl_ai_build::service::{self, Settings};
 use hgl_ai_build::store;
 use hgl_ai_bus::{Bus, ScriptedClock};
+use hgl_ai_cap::procs;
 use hgl_ai_proto::build::{BUILD_VERSION, BuildJob, BuildStatus, Platform, reply_seat};
 use hgl_ai_proto::{Kind, Note, Seat};
 
@@ -156,6 +157,16 @@ impl World {
         }
     }
 
+    /// Supply the simulated remote's process tree from its own PID records. The
+    /// builder's Seatbelt profile bars the host pgrep's sysmond lookup (#1501).
+    fn track_step_children(&self) -> PathBuf {
+        let dir = self.state.join("step-children");
+        std::fs::create_dir(&dir).unwrap();
+        std::os::unix::fs::symlink(fake_ssh().with_file_name("pgrep"), dir.join("pgrep")).unwrap();
+        std::fs::write(self.state.join("path"), dir.as_os_str().as_encoded_bytes()).unwrap();
+        dir
+    }
+
     fn jobs_dir(&self) -> PathBuf {
         match std::fs::read_to_string(self.remote.join("generation")) {
             Ok(g) if !g.trim().is_empty() => self.remote.join(format!("jobs.{}", g.trim())),
@@ -172,6 +183,59 @@ impl World {
             })
             .unwrap_or_default()
     }
+}
+
+/// A child of the step shell, with a PID record shared by pgrep and the test.
+struct StepChild(PathBuf);
+
+impl StepChild {
+    fn new(dir: &Path, name: &str) -> Self {
+        Self(dir.join(format!("{name}.pid")))
+    }
+
+    fn start(&self) -> String {
+        format!(
+            "sleep 60 </dev/null >/dev/null 2>&1 &\nprintf '%s %s\\n' \"$$\" \"$!\" > {}\n",
+            Dialect::Posix.quote(self.0.to_str().unwrap())
+        )
+    }
+
+    fn pids(&self) -> Option<(u32, u32)> {
+        let record = std::fs::read_to_string(&self.0).ok()?;
+        let (parent, child) = record.trim_end().split_once(' ')?;
+        Some((parent.parse().ok()?, child.parse().ok()?))
+    }
+}
+
+impl Drop for StepChild {
+    fn drop(&mut self) {
+        // Kill survivors on unwind after the assertion has checked their liveness.
+        if let Some((parent, child)) = self.pids() {
+            for pid in [child, parent] {
+                if pid_alive(pid)
+                    && let Ok(process) = procs::Process::open(pid)
+                {
+                    let _ = process.signal(libc::SIGKILL);
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn pid_alive(pid: u32) -> bool {
+    procs::get(pid).is_some_and(|p| !p.zombie)
+}
+
+fn wait_for_step_child_to_exit(pid: u32) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while pid_alive(pid) {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    true
 }
 
 fn alive(pid: &str) -> bool {
@@ -673,8 +737,9 @@ fn ssh_executor_checks_out_runs_streams_kills_and_cleans_up() {
     assert_eq!(r.cap, None, "no memory cap on a remote");
 
     // The time limit kills the remote tree.
-    let pidfile = w.root.join("sleep.pid");
-    let script = format!("sleep 30 & echo $! > {}; wait", pidfile.display());
+    let children = w.track_step_children();
+    let child = StepChild::new(&children, "slow");
+    let script = format!("{}wait", child.start());
     let t0 = Instant::now();
     let r = ex.run_step(
         &ws,
@@ -684,22 +749,17 @@ fn ssh_executor_checks_out_runs_streams_kills_and_cleans_up() {
     );
     assert_eq!(r.limit, Some("time"), "{r:?}");
     assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
-    let pid = std::fs::read_to_string(&pidfile).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while alive(&pid) && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    assert!(!alive(&pid), "the remote child is gone");
+    let (_, pid) = child.pids().expect("the slow step started its child");
+    assert!(wait_for_step_child_to_exit(pid), "the remote child is gone");
+    drop(child);
 
     // A stop before the remote's pid has arrived still kills the remote tree.
-    let (shell_pid, sleep_pid) = (
-        w.root.join("early-shell.pid"),
-        w.root.join("early-sleep.pid"),
-    );
+    let shell_pid = w.root.join("early-shell.pid");
+    let child = StepChild::new(&children, "early");
     let script = format!(
-        "echo $$ > {}; sleep 30 & echo $! > {}; wait",
-        shell_pid.display(),
-        sleep_pid.display()
+        "echo $$ > {}\n{}wait",
+        Dialect::Posix.quote(shell_pid.to_str().unwrap()),
+        child.start()
     );
     let t0 = Instant::now();
     let r = ex.run_step(
@@ -715,11 +775,13 @@ fn ssh_executor_checks_out_runs_streams_kills_and_cleans_up() {
         t0.elapsed()
     );
     std::thread::sleep(Duration::from_millis(500));
-    for f in [&shell_pid, &sleep_pid] {
-        if let Ok(pid) = std::fs::read_to_string(f) {
-            assert!(!alive(&pid), "{} is still running", f.display());
-        }
+    if let Ok(pid) = std::fs::read_to_string(&shell_pid) {
+        assert!(!alive(&pid), "the early step shell is still running");
     }
+    if let Some((_, pid)) = child.pids() {
+        assert!(!pid_alive(pid), "the early step child is still running");
+    }
+    drop(child);
 
     // Cancel does the same.
     let cancel = Cancel::default();
@@ -730,7 +792,7 @@ fn ssh_executor_checks_out_runs_streams_kills_and_cleans_up() {
     });
     let r = ex.run_step(
         &ws,
-        &step("stop", "sleep 30", Duration::from_secs(60)),
+        &step("stop", "exec sleep 30", Duration::from_secs(60)),
         &logs.join("stop.log"),
         &cancel,
     );
@@ -866,13 +928,13 @@ fn a_drop_during_a_step_is_not_a_build_failure() {
         conn.clone(),
     );
     let ws = ex.prepare(&w.checkout("20261127-083000-dddddd")).unwrap();
-    let pidfile = w.root.join("orphan.pid");
-    let state = w.state.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(700));
-        std::fs::write(state.join("down"), "").unwrap();
-    });
-    let script = format!("sleep 30 & echo $! > {}; wait", pidfile.display());
+    let child = StepChild::new(&w.track_step_children(), "orphan");
+    // Drop the link only after the sleeper has registered for the reconnect kill.
+    let script = format!(
+        "{}: > {}\nwait",
+        child.start(),
+        Dialect::Posix.quote(w.state.join("down").to_str().unwrap())
+    );
     let r = ex.run_step(
         &ws,
         &step("long", &script, Duration::from_secs(60)),
@@ -882,12 +944,17 @@ fn a_drop_during_a_step_is_not_a_build_failure() {
     assert!(r.unreachable, "{r:?}");
     assert!(!conn.is_reachable());
     assert!(ex.cleanup(&ws).is_err(), "cleanup waits for the remote");
-    let orphan = std::fs::read_to_string(&pidfile).unwrap();
-    assert!(alive(&orphan), "the remote went on without us");
+    let (_, orphan) = child
+        .pids()
+        .expect("the disconnected step started its child");
+    assert!(pid_alive(orphan), "the remote went on without us");
     w.down(false);
     conn.connect().unwrap();
     ex.cleanup(&ws).unwrap();
-    assert!(!alive(&orphan), "the orphaned tree is killed on reconnect");
+    assert!(
+        wait_for_step_child_to_exit(orphan),
+        "the orphaned tree is killed on reconnect"
+    );
     assert!(w.jobs().is_empty());
     conn.close();
 }
@@ -1925,7 +1992,6 @@ mod remote_takeover {
 
     use hgl_ai_build::exec::HostError;
     use hgl_ai_build::exec::ssh::{OwnerMarker, RemoteContainer, RemoteRecord};
-    use hgl_ai_cap::procs;
 
     const HELPER_ENV: &str = "HGL_AI_PROXY_TAKEOVER_HELPER";
     const WATCHDOG: Duration = Duration::from_secs(120);
@@ -1936,10 +2002,6 @@ mod remote_takeover {
             assert!(Instant::now() < end, "waited too long for {what}");
             std::thread::sleep(Duration::from_millis(50));
         }
-    }
-
-    fn pid_alive(pid: u32) -> bool {
-        procs::get(pid).is_some_and(|p| !p.zombie)
     }
 
     fn read_pid(file: &Path) -> u32 {

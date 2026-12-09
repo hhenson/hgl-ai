@@ -158,6 +158,8 @@ pub fn role_services(role: Role) -> Vec<Service> {
 /// (hgl-ai#833).
 pub const WRITE_NARROWED: &[&str] = &[
     "authors.>",
+    "idle-intake.>",
+    "idle-intake-ack.>",
     "controller.runbook",
     "controller.runbook.>",
     "forge.findings.>",

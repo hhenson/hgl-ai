@@ -1261,6 +1261,8 @@ async fn seeded(hub: &Hub) -> jetstream::Context {
                 "links.a.b",
                 "d.a.b.c",
                 "authors.seed",
+                "idle-intake.seed",
+                "idle-intake-ack.seed",
                 "controller.runbook",
                 "controller.runbook.r1",
                 "forge.findings.seed",

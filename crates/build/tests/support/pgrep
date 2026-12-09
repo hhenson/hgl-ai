@@ -1,0 +1,14 @@
+#!/bin/sh
+# Look up direct children recorded by the simulated remote's step shells.
+[ "$#" -eq 2 ] && [ "$1" = -P ] || exit 2
+found=1
+for record in "${0%/*}"/*.pid; do
+  [ -f "$record" ] || continue
+  read -r parent child < "$record" || continue
+  case $child in ''|*[!0-9]*|0|1) continue ;; esac
+  if [ "$parent" = "$2" ] && kill -0 "$child" 2>/dev/null; then
+    printf '%s\n' "$child"
+    found=0
+  fi
+done
+exit "$found"

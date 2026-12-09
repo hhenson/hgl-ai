@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use hgl_ai_bus::Bus;
-use hgl_ai_owner::{Thread, ThreadKind, ThreadState};
+use hgl_ai_owner::Thread;
 
 use super::Pr;
 use crate::forge::{Forge, IssueRef};
@@ -92,7 +92,8 @@ pub(super) async fn check<F: Forge>(
     let threads = bus.threads_strict::<Thread>().await?;
     Ok(threads
         .iter()
-        .any(|t| is_open_question(t, s, &scope))
+        .filter_map(|t| t.open_question_issue(|repo| s.full(repo)))
+        .any(|issue| scope.contains(&issue))
         .then_some(OwnerQuestion::Thread))
 }
 
@@ -101,28 +102,6 @@ fn valid_issue_repo(full: &str) -> bool {
         hgl_ai_proto::build::check_repo(owner).is_ok()
             && hgl_ai_proto::build::check_repo(repo).is_ok()
     })
-}
-
-fn is_open_question(thread: &Thread, s: &Settings, scope: &BTreeSet<(String, u64)>) -> bool {
-    if thread.kind != ThreadKind::Question || thread.state != ThreadState::Open {
-        return false;
-    }
-    let Some((repo, number)) = thread
-        .issue
-        .as_deref()
-        .and_then(|issue| issue.rsplit_once('#'))
-    else {
-        return false;
-    };
-    let Ok(number) = number.parse() else {
-        return false;
-    };
-    let full = if repo.contains('/') {
-        repo.to_owned()
-    } else {
-        s.full(repo)
-    };
-    scope.contains(&(full.to_ascii_lowercase(), number))
 }
 
 #[cfg(all(test, feature = "integration-tests"))]
