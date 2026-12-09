@@ -3,7 +3,8 @@
 
 use std::collections::BTreeMap;
 
-use hgl_ai_proto::build::{Platform, builder_inbox};
+use hgl_ai_proto::build::{Platform, RestartWindow, builder_inbox};
+use hgl_ai_proto::timer::Cron;
 use serde::{Deserialize, Serialize};
 
 /// Tools whose `--version` a builder reports in its record.
@@ -111,6 +112,71 @@ pub struct Remote {
     /// SDK prefixes on the remote, as `[builder.sdk]` for this host.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sdk: BTreeMap<String, String>,
+    /// When this lane stops taking work for a scheduled host restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart_window: Option<RemoteRestartWindow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteRestartWindow {
+    pub cron: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tz: Option<String>,
+    pub drain_before: String,
+    pub duration: String,
+}
+
+impl RemoteRestartWindow {
+    pub fn schedule(&self) -> Result<RestartSchedule, String> {
+        let cron = Cron::new(&self.cron, self.tz.as_deref().unwrap_or("UTC"))
+            .map_err(|e| e.to_string())?;
+        let seconds = |field, value| {
+            crate::parse_duration(value)
+                .and_then(|d| i64::try_from(d.as_secs()).ok())
+                .and_then(chrono::TimeDelta::try_seconds)
+                .ok_or_else(|| format!("{field} must be a duration in s, m, h or d"))
+        };
+        let drain_before = seconds("drain_before", &self.drain_before)?;
+        let duration = seconds("duration", &self.duration)?;
+        if duration.is_zero() {
+            return Err("duration must be positive".into());
+        }
+        Ok(RestartSchedule {
+            cron,
+            drain_before,
+            duration,
+        })
+    }
+}
+
+pub struct RestartSchedule {
+    cron: Cron,
+    drain_before: chrono::TimeDelta,
+    duration: chrono::TimeDelta,
+}
+
+impl RestartSchedule {
+    /// A recent remote boot at or after the scheduled start ends this occurrence.
+    pub fn window(
+        &self,
+        now: chrono::DateTime<chrono::Utc>,
+        boot: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Option<RestartWindow> {
+        let active = |start| {
+            let starts_at = chrono::DateTime::from_timestamp(start, 0)?;
+            let ends_at = starts_at.checked_add_signed(self.duration)?;
+            let drain_at = starts_at.checked_sub_signed(self.drain_before)?;
+            (drain_at <= now
+                && now < ends_at
+                && !boot.is_some_and(|at| starts_at <= at && at <= now))
+            .then_some(RestartWindow { starts_at, ends_at })
+        };
+        self.cron
+            .at_or_before(now.timestamp())
+            .and_then(active)
+            .or_else(|| self.cron.next_after(now.timestamp()).and_then(active))
+    }
 }
 
 impl Remote {
@@ -219,6 +285,11 @@ pub fn validate(b: &Builder, host: &str) -> Result<(), String> {
                 "builder.remote {label}: concurrency must be at least 1"
             ));
         }
+        if let Some(window) = &r.restart_window {
+            window
+                .schedule()
+                .map_err(|e| format!("builder.remote {label} restart_window: {e}"))?;
+        }
     }
     for name in b
         .sdk
@@ -239,6 +310,45 @@ pub fn validate(b: &Builder, host: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restart_schedule_drains_ahead_and_ends_on_boot_or_expiry() {
+        use chrono::TimeDelta;
+        let mut config: RemoteRestartWindow = toml::from_str(
+            r#"cron = "0 5 * * 0"
+tz = "Asia/Tokyo"
+drain_before = "10m"
+duration = "30m"
+"#,
+        )
+        .unwrap();
+        let schedule = config.schedule().unwrap();
+        let start = hgl_ai_proto::parse_stamp("20261205T200000Z").unwrap();
+        let lead = start - TimeDelta::minutes(10);
+        let end = start + TimeDelta::minutes(30);
+        let tick = TimeDelta::seconds(1);
+        assert_eq!(schedule.window(lead - tick, None), None);
+        let window = schedule.window(lead, None).unwrap();
+        assert_eq!(
+            window,
+            RestartWindow {
+                starts_at: start,
+                ends_at: end
+            }
+        );
+        assert!(!window.expects_outage(lead));
+        assert!(window.expects_outage(start));
+        assert_eq!(schedule.window(start, Some(start - tick)), Some(window));
+        assert_eq!(schedule.window(start, Some(start + tick)), Some(window));
+        assert_eq!(schedule.window(start + tick, Some(start + tick)), None);
+        assert_eq!(schedule.window(end, None), None);
+
+        config.duration = "0s".into();
+        assert!(config.schedule().is_err());
+        config.duration = "1h".into();
+        config.tz = Some("invalid zone".into());
+        assert!(config.schedule().is_err());
+    }
 
     #[test]
     fn builder_user_allows_dotted_shortnames() {

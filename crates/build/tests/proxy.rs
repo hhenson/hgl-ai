@@ -23,7 +23,7 @@ use hgl_ai_build::exec::{Cancel, Checkout, Executor, Prep, StepSpec};
 use hgl_ai_build::recipe::Recipe;
 use hgl_ai_build::service::{self, Settings};
 use hgl_ai_build::store;
-use hgl_ai_bus::Bus;
+use hgl_ai_bus::{Bus, ScriptedClock};
 use hgl_ai_cap::procs;
 use hgl_ai_proto::build::{BUILD_VERSION, BuildJob, BuildStatus, Platform, reply_seat};
 use hgl_ai_proto::{Kind, Note, Seat};
@@ -1107,6 +1107,223 @@ fn job(id: &str, head: &str) -> (Note, Seat) {
     n.repo = Some("demo".into());
     n.head = Some(head.into());
     (n, reply)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scheduled_restart_drains_the_lane_until_a_healthy_new_boot() {
+    let w = World::new();
+    let (_socket_dir, socket_path) = match std::env::var_os("HGL_AI_TASK_DIR") {
+        Some(task) => {
+            let dir = tempfile::Builder::new()
+                .prefix("restart")
+                .tempdir_in(task)
+                .unwrap();
+            let path = dir.path().canonicalize().unwrap();
+            (dir, path)
+        }
+        None => short::socket_tempdir("win1"),
+    };
+    let n = nats();
+    let bus = Arc::new(
+        Bus::connect_url(n.url(), Some(n.token().to_string()))
+            .await
+            .unwrap(),
+    );
+    bus.provision().await.unwrap();
+    let release = w.remote.join("release");
+    let started = w.remote.join("started");
+    let recipe = format!(
+        r#"repo = "demo"
+[[step]]
+name = "build"
+run = """touch {}
+while [ ! -f {} ]; do sleep 0.1; done"""
+time = "5m"
+"#,
+        Dialect::Posix.quote(started.to_str().unwrap()),
+        Dialect::Posix.quote(release.to_str().unwrap()),
+    );
+    store::recipe_put(&bus, &recipe, None).await.unwrap();
+
+    let mut cfg = hgl_ai_config::Config::new("lab1");
+    cfg.paths.work_root = w.root.join("work").display().to_string();
+    cfg.paths.data_dir = w.root.join("data").display().to_string();
+    cfg.builder.local = false;
+    cfg.builder.remote.push(
+        toml::from_str(&format!(
+            r#"platform = "windows"
+ssh = "{}"
+work_dir = "{}"
+shell = "sh"
+label = "win1"
+concurrency = 2
+[restart_window]
+cron = "0 2 * * 0"
+drain_before = "10m"
+duration = "30m"
+"#,
+            w.state.display(),
+            w.remote.display(),
+        ))
+        .unwrap(),
+    );
+    cfg.validate().unwrap();
+    let mut lanes = service::lanes_with(&cfg, fake_ssh(), |label, alias, program, _, dialect| {
+        Conn::new(label, alias, program, &socket_path, dialect)
+    })
+    .unwrap();
+    let starts_at = hgl_ai_proto::parse_stamp("20261206T020000Z").unwrap();
+    let start = starts_at.timestamp();
+    let clock = ScriptedClock::new(start - 601);
+    Arc::get_mut(&mut lanes[0])
+        .unwrap()
+        .set_restart_clock(clock.clone());
+    let origin = w.origin.clone();
+    let settings = Settings {
+        author: hgl_ai_config::install::InstallProfile::legacy()
+            .builder_git
+            .clone(),
+        clone_url: Arc::new(move |_| origin.clone()),
+        toolchains: vec!["git".into()],
+        heartbeat: Duration::from_secs(1),
+        verdict_write_denial: None,
+        pr_ended: None,
+        wait_for_outgoing: false,
+        handover_timeout: None,
+    };
+    let old_boot = start - 86_400;
+    let boot_path = w.state.join("boot");
+    std::fs::write(&boot_path, format!("hgl-ai-boot {old_boot}\n")).unwrap();
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let mut svc = tokio::spawn(service::serve(bus.clone(), lanes, settings, stop_rx));
+    let ready = |b: &hgl_ai_proto::build::BuilderRecord| {
+        b.ready()
+            && b.remote_boot
+                .is_some_and(|boot| boot.at.timestamp() == old_boot && boot.previous_at.is_none())
+    };
+    wait_for_lane(&bus, "the active lane and its initial boot", ready).await;
+
+    let first = "20261206-010000-aaaaaa";
+    let (note, reply) = job(first, &w.head);
+    bus.send(&note).await.unwrap();
+    until("the running build", 45, || async { started.is_file() }).await;
+
+    clock.set(start - 600);
+    // A resume tombstone must not mask the advertised restart drain.
+    bus.state_put("builder.win1", "drain").await.unwrap();
+    bus.state_del("builder.win1").await.unwrap();
+    wait_for_lane(&bus, "the scheduled drain with a free slot", |b| {
+        b.reachable
+            && b.state == "draining"
+            && b.busy == 1
+            && b.slots == 2
+            && b.restart_window.is_some_and(|w| w.starts_at == starts_at)
+    })
+    .await;
+    let second = "20261206-010000-bbbbbb";
+    let (note, queued_reply) = job(second, &w.head);
+    bus.send(&note).await.unwrap();
+    std::fs::write(&release, "").unwrap();
+    let done = receipt(&bus, &reply, first, &w, Duration::from_secs(45), &mut svc).await;
+    assert_eq!(
+        store::parse_receipt(&done, first).unwrap().status,
+        BuildStatus::Pass
+    );
+
+    clock.set(start + 60);
+    w.down(true);
+    wait_for_lane(&bus, "an outage during the restart window", |b| {
+        !b.reachable
+            && b.restart_window
+                .is_some_and(|w| w.expects_outage(starts_at))
+            && b.remote_boot
+                .is_some_and(|boot| boot.at.timestamp() == old_boot)
+    })
+    .await;
+    assert!(store::run_get(&bus, second).await.unwrap().is_none());
+
+    // SSH coming back without boot evidence is insufficient to end the window.
+    std::fs::write(&boot_path, "hgl-ai-boot invalid\n").unwrap();
+    w.down(false);
+    wait_for_lane(&bus, "SSH back while still drained", |b| {
+        b.reachable
+            && b.state == "draining"
+            && b.restart_window.is_some()
+            && b.remote_boot
+                .is_some_and(|boot| boot.at.timestamp() == old_boot)
+    })
+    .await;
+    assert!(store::run_get(&bus, second).await.unwrap().is_none());
+
+    let new_boot = start + 30;
+    std::fs::write(&boot_path, format!("hgl-ai-boot {new_boot}\n")).unwrap();
+    wait_for_lane(&bus, "the resumed lane with a changed boot", |b| {
+        b.reachable
+            && b.state == "active"
+            && b.restart_window.is_none()
+            && b.remote_boot.is_some_and(|boot| {
+                boot.at.timestamp() == new_boot
+                    && boot
+                        .previous_at
+                        .is_some_and(|at| at.timestamp() == old_boot)
+            })
+    })
+    .await;
+    let done = receipt(
+        &bus,
+        &queued_reply,
+        second,
+        &w,
+        Duration::from_secs(45),
+        &mut svc,
+    )
+    .await;
+    assert_eq!(
+        store::parse_receipt(&done, second).unwrap().status,
+        BuildStatus::Pass
+    );
+
+    clock.set(start + 180);
+    w.down(true);
+    wait_for_lane(&bus, "another outage in the same restart window", |b| {
+        !b.reachable
+            && b.restart_window
+                .is_some_and(|w| w.expects_outage(starts_at))
+            && b.remote_boot
+                .is_some_and(|boot| boot.at.timestamp() == new_boot)
+    })
+    .await;
+    let next_boot = start + 120;
+    std::fs::write(&boot_path, format!("hgl-ai-boot {next_boot}\n")).unwrap();
+    w.down(false);
+    wait_for_lane(&bus, "the next boot after the second outage", |b| {
+        b.ready()
+            && b.remote_boot.is_some_and(|boot| {
+                boot.at.timestamp() == next_boot
+                    && boot
+                        .previous_at
+                        .is_some_and(|at| at.timestamp() == new_boot)
+            })
+    })
+    .await;
+
+    stop_tx.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(60), svc)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+async fn wait_for_lane(
+    bus: &Bus,
+    what: &str,
+    check: impl Fn(&hgl_ai_proto::build::BuilderRecord) -> bool,
+) {
+    until(what, 45, || async {
+        bus.builders().await.unwrap().iter().any(&check)
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

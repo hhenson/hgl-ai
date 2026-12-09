@@ -13,7 +13,8 @@ use axum::http::HeaderMap;
 use futures::stream::{self, StreamExt, TryStreamExt};
 use hgl_ai_bus::Bus;
 use hgl_ai_proto::build::{
-    BuildJob, BuildStatus, BuilderRecord, Platform, StepStatus, Summary, recipe_key,
+    BuildJob, BuildStatus, BuilderRecord, Platform, RemoteBoot, RestartWindow, StepStatus, Summary,
+    recipe_key,
 };
 use hgl_ai_proto::redact::single_line;
 use serde::{Deserialize, Serialize};
@@ -60,6 +61,10 @@ pub struct BuilderOut {
     pub advertised_state: String,
     pub reachable: bool,
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_boot: Option<RemoteBoot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart_window: Option<RestartWindow>,
     pub power: String,
     pub busy: u32,
     pub slots: u32,
@@ -459,10 +464,15 @@ async fn snapshot(bus: &Bus, app: &App) -> Result<BuildersResponse, hgl_ai_bus::
                 }
             }
         }
-        let state = if !b.reachable {
-            "unreachable".to_string()
-        } else {
+        let state = if b.reachable {
             single_line(&b.state, 40)
+        } else if b
+            .restart_window
+            .is_some_and(|w| w.expects_outage(chrono::Utc::now()))
+        {
+            "expected restart".to_string()
+        } else {
+            "unreachable".to_string()
         };
         let toolchains = b
             .toolchains
@@ -479,6 +489,8 @@ async fn snapshot(bus: &Bus, app: &App) -> Result<BuildersResponse, hgl_ai_bus::
             advertised_state: single_line(&b.state, 40),
             reachable: b.reachable,
             reason: b.reason.as_deref().map(|r| single_line(r, 200)),
+            remote_boot: b.remote_boot,
+            restart_window: b.restart_window,
             power: power_label(&b.power).to_string(),
             busy: b.busy,
             slots: b.slots,

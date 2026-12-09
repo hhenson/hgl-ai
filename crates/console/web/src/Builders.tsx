@@ -23,7 +23,7 @@ function elapsedText(startedAt: string, now: number): string {
 function stateTone(state: string, power: string): "ok" | "p1" | "p2" | "accent" | "neutral" | "closed" {
   if (state === "unreachable") return "p1";
   if (power !== "awake") return "neutral";
-  if (state === "draining") return "p2";
+  if (state === "draining" || state === "expected restart") return "p2";
   if (state === "active") return "ok";
   if (state === "comparison") return "accent";
   if (state === "retired") return "closed";
@@ -101,6 +101,12 @@ export function BuildersTable({ store, timezone, caption = "Builders and running
                         <td>
                           <Badge tone={stateTone(state, power)}>{displayState(state, power)}</Badge>
                           {reason ? <span className="meta ml-2">{reason}</span> : null}
+                          {typeof r.restart_starts_at === "string" && state === "draining" ? (
+                            <span className="meta ml-2">Restart {r.restart_starts_at}</span>
+                          ) : null}
+                          {typeof r.remote_boot === "string" ? (
+                            <span className="meta ml-2">{r.remote_reboot ? "Reboot" : "Boot"} {r.remote_boot}</span>
+                          ) : null}
                         </td>
                         <td className="tabular-nums">{String(r.busy_slots ?? `${r.busy ?? 0}/${r.slots ?? 0}`)}</td>
                         <td className="tabular-nums">{String(r.queue_depth ?? 0)}</td>
