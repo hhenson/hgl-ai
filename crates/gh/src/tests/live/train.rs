@@ -1595,6 +1595,8 @@ async fn queued_cars_build_the_entire_prefix_up_to_free_slots() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn train_requests_gate_builds_for_candidates_and_cars() {
     use crate::builds::{VerdictState, verdict_state};
+    use hgl_ai_build::store;
+    use hgl_ai_proto::build::verdict_key;
     use serde_json::json;
 
     let Some(r) = GateRig::start_with_slots(3).await else {
@@ -1711,6 +1713,16 @@ async fn train_requests_gate_builds_for_candidates_and_cars() {
             .is_empty()
     );
 
+    let advertised_builder = async || {
+        r.b.builders()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|builder| builder.label == "lab1")
+    };
+    let capacity = |builder: &BuilderRecord| (builder.busy, builder.slots);
+    let initial_capacity = advertised_builder().await.as_ref().map(capacity);
+    let initial_recipe = r.rev().await;
     let lines = train::step(&gh, &s, &r.b, "demo", url, false, Some(&builds))
         .await
         .unwrap()
@@ -1723,48 +1735,69 @@ async fn train_requests_gate_builds_for_candidates_and_cars() {
             "#11: entered train"
         ]
     );
-    assert_eq!(
-        hgl_ai_build::store::runs(&r.b, None, false, 3)
-            .await
-            .unwrap()
-            .len(),
-        3
-    );
-    let third_base = hgl_ai_build::store::runs(&r.b, None, false, 3)
-        .await
-        .unwrap()
-        .into_iter()
+    let initial_runs = store::runs(&r.b, None, false, 3).await.unwrap();
+    assert_eq!(initial_runs.len(), 3);
+    let third_base = initial_runs
+        .iter()
         .find(|run| run.head.as_deref() == Some(&third))
         .unwrap()
         .base
+        .as_deref()
         .unwrap();
-    assert_ne!(third_base, follower);
-    let wait_for_passes = async || {
+    assert_ne!(third_base, &follower);
+    let wait_for_passes = async |round: &str, recipe, advertised| {
         for (pr, head, base) in [
             (7, r.head.as_str(), r.m1.as_str()),
             (8, &follower, &r.head),
-            (11, &third, &third_base),
+            (11, &third, third_base),
         ] {
-            tokio::time::timeout(Duration::from_secs(60), async {
+            let result = tokio::time::timeout(Duration::from_secs(60), async {
                 loop {
                     match read_verdict(pr, head, base).await.unwrap() {
-                        VerdictState::Pass(_) => break,
-                        VerdictState::Fail(v) => panic!("unexpected verdict: {v}"),
+                        VerdictState::Pass(_) => return Ok(()),
+                        VerdictState::Fail(v) => return Err(v),
                         _ => tokio::time::sleep(Duration::from_millis(100)).await,
                     }
                 }
             })
-            .await
-            .unwrap_or_else(|_| panic!("no passing verdict for #{pr} at {head} on {base}"));
+            .await;
+            if !matches!(result, Ok(Ok(()))) {
+                let key = verdict_key("demo", pr, r.name, head, base, recipe);
+                let evidence = train_verdict_evidence(&r.b, pr, &key).await;
+                panic!(
+                    "{round} r{recipe}: no passing verdict for #{pr} at {head} on {base}: {result:?}\n\
+                     lab1 busy/slots before scheduling: {advertised:?}\n{evidence}"
+                );
+            }
         }
     };
-    wait_for_passes().await;
+    wait_for_passes("initial", initial_recipe, initial_capacity).await;
     assert_eq!(
         read_verdict(8, &follower, &r.m1).await.unwrap(),
         VerdictState::Missing(None)
     );
 
-    hgl_ai_build::store::recipe_put(&r.b, &format!("{GATE_RECIPE}# updated\n"), None)
+    // A verdict can arrive before the builder releases its slot, and the last
+    // heartbeat may still advertise a full lane. The one rebuild pass needs
+    // capacity for the front and both followers. Ignore the startup heartbeat
+    // by waiting for an idle record that accounts for all three initial jobs.
+    let rebuild_capacity = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            if let Some(builder) = advertised_builder().await
+                && builder.ready()
+                && builder.busy == 0
+                && builder
+                    .queue
+                    .is_some_and(|queue| queue.jobs as usize == initial_runs.len())
+            {
+                break Some(capacity(&builder));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("lab1 did not advertise idle capacity after the initial builds");
+    let (_, updated_recipe) = store::recipe_put(&r.b, &format!("{GATE_RECIPE}# updated\n"), None)
         .await
         .unwrap();
     let lines = train::step(
@@ -1793,8 +1826,54 @@ async fn train_requests_gate_builds_for_candidates_and_cars() {
             .iter()
             .any(|c| c.contains("-X POST") || c.contains("pulls/9"))
     );
-    wait_for_passes().await;
+    wait_for_passes("recipe update", updated_recipe, rebuild_capacity).await;
     r.stop().await;
+}
+
+async fn train_verdict_evidence(bus: &Bus, pr: u64, key: &str) -> String {
+    // Include retained deliveries and runs from both recipe revisions. The job
+    // ID ties a delivery to its run, including when no verdict was written.
+    let requests = bus
+        .read_page(&[builder_inbox("lab1").unwrap()], 1, 32)
+        .await
+        .map(|(notes, _)| {
+            notes
+                .into_iter()
+                .filter(|item| item.note.kind == Kind::Build)
+                .filter_map(|item| {
+                    let job: BuildJob = serde_json::from_str(&item.note.body).ok()?;
+                    (job.issue == pr).then_some((item.seq, job.id, job.head, job.base))
+                })
+                .collect::<Vec<_>>()
+        });
+    let runs = hgl_ai_build::store::runs(bus, Some("demo"), false, 16)
+        .await
+        .map(|runs| {
+            runs.into_iter()
+                .filter(|run| run.issue == Some(pr))
+                .map(|run| {
+                    (
+                        run.id,
+                        run.recipe_rev,
+                        run.status,
+                        run.head,
+                        run.base,
+                        run.base_sha,
+                        run.tree,
+                        run.reason,
+                    )
+                })
+                .collect::<Vec<_>>()
+        });
+    let verdict = bus.verdict_get(key).await.map(|v| v.map(|v| v.value));
+    let keys = bus
+        .verdict_keys(&hgl_ai_proto::build::verdict_prefix("demo", pr))
+        .await;
+    format!(
+        "requests (seq, id, head, base): {requests:?}\n\
+         runs (id, recipe, status, head, base, resolved base, tree, reason): {runs:?}\n\
+         expected {key}: {verdict:?}; retained verdict keys: {keys:?}"
+    )
 }
 
 struct AllowMerge;
