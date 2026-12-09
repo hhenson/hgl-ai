@@ -1,0 +1,9 @@
+[Unit]
+Description=Fleet installation token for scheduled release back
+
+[Socket]
+ListenStream=/run/hgl-fleet-mint.sock
+Accept=yes
+SocketUser=hgl-release
+SocketMode=0600
+RemoveOnStop=yes

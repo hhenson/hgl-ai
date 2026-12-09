@@ -1,0 +1,18 @@
+[Unit]
+Description=Mint a fleet installation token for the release service
+
+[Service]
+User=hgl-fleet-mint
+Group=hgl-fleet-mint
+Environment=HGL_AI_CONFIG=/etc/hgl-release/watch.toml
+ExecStart=/usr/local/bin/hgl-ai gh release-back-fleet-token --apps /etc/hgl-release/apps.toml
+StandardInput=socket
+StandardOutput=null
+StandardError=journal
+UMask=0077
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+NoNewPrivileges=yes
+LimitCORE=0
+RuntimeMaxSec=45
