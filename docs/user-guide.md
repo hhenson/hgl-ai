@@ -186,11 +186,10 @@ Run it as the server user with the admin hub credential
   <SOURCE_REPO> <MERGE_SHA>` with the lander/admin hub credential, and `hgl-ai build
   recipe check [REPO]` verifies active hub recipes against `main` (reporting the `main`
   commit SHA on drift).
-- `build recipe import --review` publishes a proposed recipe as a revision
-  without running it; `hgl-ai build run REPO --recipe-rev REV --steps STEP`
-  then tests it. The import also needs the admin credential, so a seat asks the
-  controller. Letting the controller and seats do it for their own pull request
-  is proposed (#686).
+- On an enabled macOS bridge, use `hgl-ai build recipe import --review recipes/<repo>.toml`
+  in your task turn after pushing the recipe to your open Forge PR. Run the step with
+  `hgl-ai build run REPO --recipe-rev REV --steps STEP`. The controller, lander and
+  admin credentials also support direct review imports.
 
 ### 6. Check
 

@@ -32,6 +32,10 @@ mod precheck;
 #[path = "bridge_cli/relabel.rs"]
 mod relabel;
 
+#[cfg(feature = "integration-tests")]
+#[path = "bridge_cli/review_recipe.rs"]
+mod review_recipe;
+
 #[path = "bridge_cli/work.rs"]
 mod work;
 

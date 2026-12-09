@@ -71,6 +71,13 @@ pub fn permissions(role: Role) -> Option<Permissions> {
     match role {
         Role::Admin => return None,
         Role::Viewer => return Some(viewer()),
+        // Delegated recipe writes require isolated JetStream replies.
+        Role::ReviewRecipe => {
+            return Some(Permissions {
+                publish_allow: Vec::new(),
+                publish_deny: vec![">".into()],
+            });
+        }
         Role::Screen
         | Role::ScreenRules
         | Role::PrecheckRules
@@ -327,6 +334,7 @@ pub fn permissions(role: Role) -> Option<Permissions> {
         | Role::ControllerBridge
         | Role::Scheduler
         | Role::ForgeBackup
+        | Role::ReviewRecipe
         | Role::Admin => {
             unreachable!()
         }

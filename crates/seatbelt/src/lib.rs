@@ -969,6 +969,15 @@ impl Launch {
 
     /// Deny access to a provider's credential file even if a broader root is granted.
     pub fn deny_file(&mut self, path: &Path) -> io::Result<()> {
+        self.deny_file_operations(path, "file-read* file-write*")
+    }
+
+    /// Let a turn read its task record while reserving mutations for the bridge.
+    pub fn deny_file_write(&mut self, path: &Path) -> io::Result<()> {
+        self.deny_file_operations(path, "file-write*")
+    }
+
+    fn deny_file_operations(&mut self, path: &Path, operations: &str) -> io::Result<()> {
         let real = path.canonicalize()?;
         for path in [Some(path), (real != path).then_some(real.as_path())]
             .into_iter()
@@ -977,7 +986,7 @@ impl Launch {
             let key = format!("DENY{}", self.params.len());
             self.params.push((key.clone(), path.as_os_str().to_owned()));
             self.final_rules.push_str(&format!(
-                "(deny file-read* file-write* (literal (param \"{key}\")))\n"
+                "(deny {operations} (literal (param \"{key}\")))\n"
             ));
         }
         Ok(())

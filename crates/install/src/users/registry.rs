@@ -46,12 +46,15 @@ pub enum Role {
     /// Pulls and acknowledges the provisioned Forge backup tick feed.
     #[serde(rename = "forge-backup")]
     ForgeBackup,
+    /// Publishes verified review imports from supervised turns only.
+    #[serde(rename = "review-recipe")]
+    ReviewRecipe,
     /// Everything: provisioning the stream and buckets (`hgl-ai init`, `server install`).
     Admin,
 }
 
 impl Role {
-    pub const ALL: [Role; 16] = [
+    pub const ALL: [Role; 17] = [
         Role::Seat,
         Role::Lander,
         Role::Controller,
@@ -67,6 +70,7 @@ impl Role {
         Role::ControllerBridge,
         Role::Scheduler,
         Role::ForgeBackup,
+        Role::ReviewRecipe,
         Role::Admin,
     ];
 
@@ -87,6 +91,7 @@ impl Role {
             Role::ControllerBridge => "controller-bridge",
             Role::Scheduler => "scheduler",
             Role::ForgeBackup => "forge-backup",
+            Role::ReviewRecipe => "review-recipe",
             Role::Admin => "admin",
         }
     }
@@ -106,7 +111,7 @@ impl FromStr for Role {
             .find(|r| r.as_str() == s)
             .ok_or_else(|| {
                 format!(
-                    "unknown hub role {s:?}: seat, lander, coord, builder, console, viewer, slack, screen, screen-rules, precheck-rules, precheck, controller, controller-bridge, scheduler, forge-backup or admin"
+                    "unknown hub role {s:?}: seat, lander, coord, builder, console, viewer, slack, screen, screen-rules, precheck-rules, precheck, controller, controller-bridge, scheduler, forge-backup, review-recipe or admin"
                 )
             })
     }

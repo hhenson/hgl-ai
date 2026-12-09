@@ -55,7 +55,7 @@ fn review_recipe_key(repo: &str) -> String {
 }
 
 /// Without a revision, only the active recipe is eligible. Explicit revisions
-/// identify one admin import in the bucket, including a review-only import.
+/// identify one import in the bucket, including a review-only import.
 pub async fn recipe_get(
     bus: &Bus,
     repo: &str,

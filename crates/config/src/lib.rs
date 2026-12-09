@@ -215,6 +215,12 @@ pub struct Bridge {
     /// Passing causes a failed run is retried for (hgl-ai#1023, seats.md 6). Nothing
     /// outside this table is retried.
     pub retry: Vec<RetryRule>,
+    /// Review-only NKey for the supervised macOS bridge.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_recipe_credential: Option<String>,
+    /// Public user NKeys trusted to assign tasks for review imports.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub review_recipe_assigners: Vec<String>,
 }
 
 impl Default for Bridge {
@@ -223,6 +229,8 @@ impl Default for Bridge {
             work: WorkMode::default(),
             max_file_bytes: 5_000_000,
             retry: Vec::new(),
+            review_recipe_credential: None,
+            review_recipe_assigners: Vec::new(),
         }
     }
 }
@@ -1565,6 +1573,19 @@ impl Config {
             ));
         }
         self.controller()?;
+        if let Some(path) = &self.bridge.review_recipe_credential
+            && (path.trim().is_empty()
+                || self.bridge.review_recipe_assigners.is_empty()
+                || self.bridge.review_recipe_assigners.iter().any(|public| {
+                    nkeys::KeyPair::from_public_key(public)
+                        .map_or(true, |key| key.key_pair_type() != nkeys::KeyPairType::User)
+                }))
+        {
+            return Err(ConfigError::Invalid(
+                "bridge review imports need a credential file and trusted assigner public NKeys"
+                    .into(),
+            ));
+        }
         if self
             .github
             .screen_intake

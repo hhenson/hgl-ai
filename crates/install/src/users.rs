@@ -142,7 +142,7 @@ fn conf_list(items: &[String]) -> String {
 /// inherits the seat column except for its dedicated configuration writes, and the
 /// controller the seat column except for review recipe imports; the controller bridge
 /// owns only `HGL_STATE/inbox.release.>`.
-pub const ACCOUNT_ROLES: [Role; 14] = [
+pub const ACCOUNT_ROLES: [Role; 15] = [
     Role::Seat,
     Role::Coord,
     Role::Builder,
@@ -157,6 +157,7 @@ pub const ACCOUNT_ROLES: [Role; 14] = [
     Role::ControllerBridge,
     Role::Scheduler,
     Role::ForgeBackup,
+    Role::ReviewRecipe,
 ];
 
 /// What a role may do with a [`Target`].
@@ -211,12 +212,13 @@ pub enum Target {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Row {
     pub target: Target,
-    pub access: [Access; ACCOUNT_ROLES.len() - 5],
+    pub access: [Access; ACCOUNT_ROLES.len() - 6],
     lander: Access,
     controller: Access,
     controller_bridge: Access,
     scheduler: Access,
     forge_backup: Access,
+    review_recipe: Access,
 }
 
 impl Row {
@@ -235,6 +237,9 @@ impl Row {
         }
         if role == Role::ForgeBackup {
             return self.forge_backup;
+        }
+        if role == Role::ReviewRecipe {
+            return self.review_recipe;
         }
         ACCOUNT_ROLES
             .iter()
@@ -271,7 +276,7 @@ fn subj(s: String) -> Target {
     Target::Subjects(s)
 }
 
-fn row(target: Target, access: [Access; ACCOUNT_ROLES.len() - 5]) -> Row {
+fn row(target: Target, access: [Access; ACCOUNT_ROLES.len() - 6]) -> Row {
     Row {
         target,
         lander: access[0],
@@ -279,6 +284,7 @@ fn row(target: Target, access: [Access; ACCOUNT_ROLES.len() - 5]) -> Row {
         controller_bridge: Access::No,
         scheduler: Access::No,
         forge_backup: Access::No,
+        review_recipe: Access::No,
         access,
     }
 }
@@ -535,12 +541,13 @@ mod tests {
                 assert!(row.of(Role::Lander).writes() && row.of(Role::Seat).reads());
             }
         }
-        // Review recipes (hgl-ai#866): the lander and the controller may write them, no
-        // other role may, and the active gate recipe stays the lander's alone. Every role
-        // keeps its read of the whole bucket.
+        // The delegated review writer has no grant for the active gate recipe.
         for (want, writers) in [
             ("recipe.>", vec![Role::Lander]),
-            ("review-recipe.>", vec![Role::Lander, Role::Controller]),
+            (
+                "review-recipe.>",
+                vec![Role::Lander, Role::Controller, Role::ReviewRecipe],
+            ),
         ] {
             let row = access_table()
                 .into_iter()
@@ -807,6 +814,7 @@ mod tests {
             ("controller-bridge", Role::ControllerBridge),
             ("scheduler", Role::Scheduler),
             ("forge-backup", Role::ForgeBackup),
+            ("review-recipe", Role::ReviewRecipe),
             ("hub-admin", Role::Admin),
         ] {
             reg.issue(n, r, false).unwrap();
@@ -1174,6 +1182,10 @@ mod tests {
         );
         assert!(writes(Role::ForgeBackup).is_empty());
         assert_eq!(
+            writes(Role::ReviewRecipe),
+            ["$KV.HGL_BUILD.review-recipe.>"]
+        );
+        assert_eq!(
             writes(Role::Slack),
             [
                 "$KV.HGL_SLACK.>",
@@ -1323,6 +1335,7 @@ mod tests {
                     | Role::ControllerBridge
                     | Role::Scheduler
                     | Role::ForgeBackup
+                    | Role::ReviewRecipe
             ) {
                 for b in VIEWER_BUCKETS {
                     assert!(has(r, &format!("$JS.API.CONSUMER.LIST.KV_{b}")), "{r}: {b}");

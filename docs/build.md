@@ -239,8 +239,11 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   `not-run` before any step, naming both, so a missing manifest is not recorded as
   the recipe repository's failure (hgl-ai#887).
   Exit status 0 pass, 1 fail, 3 not run. Build ids are `YYYYMMDD-HHMMSS-xxxxxx` (UTC).
-  To review a proposed step before changing the gate, an admin, the lander or the controller inspects
-  its commands and runs `hgl-ai build recipe import --review FILE`. This returns a
+  To test a proposed step, run `hgl-ai build recipe import --review FILE`.
+  An implementor on an enabled macOS bridge runs this in the assigned task turn,
+  after pushing and opening the Forge PR. Pass `recipes/<repo>.toml` from its current
+  head. The bridge checks the signed handoff, open PR head and exact file bytes.
+  An admin, the lander or the controller can also stage a file directly. The command returns a
   revision in `review-recipe.<repo>`, whose first line records the importing seat
   (`# imported-by: SEAT`). From the review checkout, run
   `hgl-ai build run REPO --recipe-rev REV --steps STEP`. Add `--platform P --head SHA
