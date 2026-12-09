@@ -19,7 +19,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use hgl_ai_proto::build::Platform;
+use chrono::{DateTime, Utc};
+use hgl_ai_proto::build::{Platform, RemoteBoot};
 use sha2::{Digest, Sha256};
 
 use super::remote_helper::{self, ARG as HELPER_ARG};
@@ -192,6 +193,31 @@ impl Dialect {
         match self {
             Dialect::PowerShell => "exit 0",
             Dialect::Posix => "true",
+        }
+    }
+
+    fn boot_probe(self) -> &'static str {
+        match self {
+            Dialect::PowerShell => {
+                r#"
+try {
+    $os = Get-CimInstance -ClassName Win32_OperatingSystem -Property LastBootUpTime -OperationTimeoutSec 4 -ErrorAction Stop
+    $boot = ([DateTimeOffset]$os.LastBootUpTime).ToUnixTimeSeconds()
+    "hgl-ai-boot $boot"
+} catch {}
+exit 0
+"#
+            }
+            Dialect::Posix => {
+                r#"
+if [ -r /proc/stat ]; then
+    boot=$(awk '$1 == "btime" { print $2; exit }' /proc/stat)
+else
+    boot=$(sysctl -n kern.boottime 2>/dev/null | sed -n 's/^{ sec = \([0-9][0-9]*\),.*/\1/p')
+fi
+printf 'hgl-ai-boot %s\n' "$boot"
+"#
+            }
         }
     }
 
@@ -542,11 +568,24 @@ fn last_line(b: &[u8]) -> String {
         .to_string()
 }
 
+fn parse_boot(out: &[u8]) -> Option<DateTime<Utc>> {
+    let stamp = std::str::from_utf8(out)
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("hgl-ai-boot "))?
+        .trim()
+        .parse::<i64>()
+        .ok()
+        .filter(|&at| at > 0)?;
+    DateTime::from_timestamp(stamp, 0)
+}
+
 struct ConnState {
     master: Option<Child>,
     dial: Dial,
     reachable: bool,
     reason: Option<String>,
+    boot: Option<RemoteBoot>,
 }
 
 /// The proxy's connection to one remote: an OpenSSH master (`ControlMaster`) that this
@@ -647,6 +686,7 @@ impl Conn {
                 dial: Dial::Alias,
                 reachable: false,
                 reason: Some("not connected yet".into()),
+                boot: None,
             }),
             reachable: tx,
             router: std::sync::OnceLock::new(),
@@ -798,6 +838,54 @@ impl Conn {
         )
     }
 
+    /// A boot query also checks SSH. If the query cannot run, use the ordinary
+    /// reachability check and keep the last known boot time.
+    fn health(&self) -> Option<Option<DateTime<Utc>>> {
+        let command = self.dialect.command(self.dialect.boot_probe()).ok()?;
+        let mut child = self.command(false);
+        child.arg(command);
+        match run_with_timeout(child, None, Duration::from_secs(5), 4096, false) {
+            Ok(Captured {
+                status: Some(0),
+                out,
+                ..
+            }) => Some(parse_boot(&out)),
+            _ => self.answers().then_some(None),
+        }
+    }
+
+    fn observe_health(&self, generation: u64, boot: Option<DateTime<Utc>>) -> bool {
+        let mut state = self.lock();
+        if self.generation() != generation {
+            return false;
+        }
+        if let Some(at) = boot
+            && state.boot.is_none_or(|last| at > last.at)
+        {
+            let previous_at = state.boot.map(|last| last.at);
+            if let Some(previous_at) = previous_at {
+                tracing::info!(remote = %self.label, %at, %previous_at, "observed a new remote boot");
+            }
+            state.boot = Some(RemoteBoot { at, previous_at });
+        }
+        if !state.reachable {
+            state.reachable = true;
+            state.reason = None;
+            self.reachable.send_replace(true);
+        }
+        true
+    }
+
+    pub(crate) fn health_snapshot(&self) -> (bool, Option<String>, Option<RemoteBoot>) {
+        let state = self.lock();
+        (state.reachable, state.reason.clone(), state.boot)
+    }
+
+    pub(crate) fn reachable_boot(&self) -> Option<RemoteBoot> {
+        let state = self.lock();
+        state.boot.filter(|_| state.reachable)
+    }
+
     pub fn is_reachable(&self) -> bool {
         self.lock().reachable
     }
@@ -808,14 +896,6 @@ impl Conn {
 
     pub fn watch(&self) -> tokio::sync::watch::Receiver<bool> {
         self.reachable.subscribe()
-    }
-
-    fn set(&self, reachable: bool, reason: Option<String>) {
-        let mut s = self.lock();
-        s.reachable = reachable;
-        s.reason = reason;
-        drop(s);
-        self.reachable.send_replace(reachable);
     }
 
     /// The master generation now; see [`Conn::lost_since`].
@@ -840,9 +920,12 @@ impl Conn {
 
     /// Mark the remote unreachable (a command saw the connection drop).
     pub fn mark_down(&self, reason: impl Into<String>) {
+        let mut state = self.lock();
         self.generation
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        self.set(false, Some(reason.into()));
+        state.reachable = false;
+        state.reason = Some(reason.into());
+        self.reachable.send_replace(false);
     }
 
     /// The master runs and the remote answers.
@@ -854,11 +937,14 @@ impl Conn {
                 None => false,
             }
         };
-        let ok = alive && self.control("check") && self.answers();
+        let generation = self.generation();
+        let ok = alive
+            && self.control("check")
+            && self
+                .health()
+                .is_some_and(|boot| self.observe_health(generation, boot));
         if !ok && self.is_reachable() {
             self.mark_down("the connection dropped");
-        } else if ok && !self.is_reachable() {
-            self.set(true, None);
         }
         ok
     }
@@ -872,8 +958,8 @@ impl Conn {
     /// master, so it ignores `dial`.
     pub fn connect_via(&self, dial: &Dial) -> Result<(), String> {
         if !self.owned {
-            return if self.answers() {
-                self.set(true, None);
+            let generation = self.generation();
+            return if self.answers() && self.observe_health(generation, None) {
                 Ok(())
             } else {
                 self.mark_down("the remote does not answer");
@@ -881,7 +967,6 @@ impl Conn {
             };
         }
         if self.check() {
-            self.set(true, None);
             return Ok(());
         }
         self.stop_master();
@@ -931,10 +1016,14 @@ impl Conn {
                 self.mark_down(why.clone());
                 return Err(why);
             }
-            if self.control("check") && self.answers() {
+            let generation = self.generation();
+            if self.control("check")
+                && let Some(boot) = self.health()
+            {
                 self.publish_link();
-                self.set(true, None);
-                return Ok(());
+                if self.observe_health(generation, boot) {
+                    return Ok(());
+                }
             }
             if Instant::now() >= deadline {
                 self.stop_master();
@@ -1005,7 +1094,7 @@ impl Conn {
             return;
         }
         self.stop_master();
-        self.set(false, Some("closed".into()));
+        self.mark_down("closed");
     }
 }
 

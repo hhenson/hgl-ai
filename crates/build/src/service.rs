@@ -17,12 +17,13 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use chrono::DateTime;
 use hgl_ai_bus::power::{ActiveBuild, PowerEvent, Presence, ServiceRecord};
 use hgl_ai_bus::upgrade::fired;
 use hgl_ai_bus::{Bus, BusTickSource, TickClock, TickSubscriber, UtcClock};
 use hgl_ai_proto::build::{
-    BuildJob, BuildStatus, BuilderRecord, QUEUE_WINDOW, QueueTime, SlotUse, StepStatus, Summary,
-    verdict_platform,
+    BuildJob, BuildStatus, BuilderRecord, QUEUE_WINDOW, QueueTime, RemoteBoot, RestartWindow,
+    SlotUse, StepStatus, Summary, verdict_platform,
 };
 use hgl_ai_proto::timer::{SCHEDULE_BUILDER_PROBE, SCHEDULE_BUILDER_SWEEP};
 use hgl_ai_proto::{Kind, Seat, utc_now_stamp};
@@ -125,6 +126,8 @@ pub struct Lane {
     /// A remote waiting to establish ownership cannot serve builds even if SSH answers.
     takeover_failure: Mutex<Option<String>>,
     gate: Mutex<Gate>,
+    restart_schedule: Option<hgl_ai_config::builder::RestartSchedule>,
+    restart_clock: Arc<dyn TickClock>,
     probe: Mutex<Probe>,
     /// Workspaces whose cleanup waits for the remote to come back.
     stale: Mutex<Vec<Stale>>,
@@ -184,6 +187,8 @@ impl Lane {
             leftovers: Mutex::new(None),
             takeover_failure: Mutex::new(None),
             gate: Mutex::new(Gate::Active),
+            restart_schedule: None,
+            restart_clock: Arc::new(UtcClock),
             probe: Mutex::new(Probe::default()),
             stale: Mutex::new(Vec::new()),
             stale_pass: tokio::sync::Mutex::new(()),
@@ -317,8 +322,28 @@ impl Lane {
         self.conn.as_ref().is_none_or(|c| c.is_reachable())
     }
 
+    /// Supply the wall clock used for this remote's scheduled drain.
+    pub fn set_restart_clock(&mut self, clock: impl TickClock + 'static) {
+        self.restart_clock = Arc::new(clock);
+    }
+
     fn gate(&self) -> Gate {
-        *self.gate.lock().unwrap_or_else(|e| e.into_inner())
+        let boot = self.conn.as_ref().and_then(|conn| conn.reachable_boot());
+        let window = self.restart_window(boot);
+        self.effective_gate(window)
+    }
+
+    fn effective_gate(&self, window: Option<RestartWindow>) -> Gate {
+        match *self.gate.lock().unwrap_or_else(|e| e.into_inner()) {
+            Gate::Active if window.is_some() => Gate::Draining,
+            gate => gate,
+        }
+    }
+
+    fn restart_window(&self, boot: Option<RemoteBoot>) -> Option<RestartWindow> {
+        let schedule = self.restart_schedule.as_ref()?;
+        let now = DateTime::from_timestamp(self.restart_clock.now_secs(), 0)?;
+        schedule.window(now, boot.map(|boot| boot.at))
     }
 
     fn busy(&self) -> u32 {
@@ -380,7 +405,12 @@ impl Lane {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let connected = self.reachable();
+        let (connected, transport_reason, remote_boot) = self
+            .conn
+            .as_ref()
+            .map_or((true, None, None), |conn| conn.health_snapshot());
+        // Another outage within the same window can be a second restart.
+        let restart_window = self.restart_window(remote_boot.filter(|_| connected));
         let ready = self.conn.is_none()
             || (self.swept.load(Ordering::SeqCst) && !self.promoting.load(Ordering::SeqCst));
         BuilderRecord {
@@ -401,7 +431,7 @@ impl Lane {
             reason: if let Some(why) = pending {
                 Some(why)
             } else if !connected {
-                self.conn.as_ref().and_then(|c| c.reason())
+                transport_reason
             } else if !ready {
                 Some("remote takeover pending".into())
             } else {
@@ -410,8 +440,10 @@ impl Lane {
                     .unwrap_or_else(|e| e.into_inner())
                     .clone()
             },
+            remote_boot,
+            restart_window,
             // Older clients also select only active lanes for unlabelled builds.
-            state: match self.gate() {
+            state: match self.effective_gate(restart_window) {
                 Gate::Active if self.exec.image_digest().is_some() => "comparison",
                 gate => gate.as_str(),
             }
@@ -1326,6 +1358,11 @@ async fn lane_loop(
                 let _ = d.term().await;
                 continue;
             }
+            // A delivery already in the pull can arrive after the lane starts draining.
+            if lane.gate() != Gate::Active {
+                let _ = d.nak(Duration::from_secs(5)).await;
+                continue;
+            }
             let required_delivery = match crate::request::movement(&bus, &job.id).await {
                 Ok(Some(m)) if !m.owns_delivery(&job, &lane.label, d.seq) => {
                     let _ = d.ack().await;
@@ -1422,7 +1459,7 @@ async fn lane_loop(
                     Claim::Saved(s) => JobOutcome::Publish(s),
                     Claim::Run => {
                         let _owner_guard = lane.owner_gate.clone().read_owned().await;
-                        if lane.promoting.load(Ordering::SeqCst) {
+                        if lane.promoting.load(Ordering::SeqCst) || lane.gate() != Gate::Active {
                             JobOutcome::Retry
                         } else {
                             let at = d.note.created_at.clone();
@@ -2661,19 +2698,26 @@ where
         )
         .recorded();
         let kick = exec.kick();
-        out.push(Arc::new(
-            Lane::new(
-                label.clone(),
-                builder_inbox(&label).map_err(|e| err(&e))?,
-                Arc::new(exec),
-                r.concurrency,
-                logs.join(&label),
-            )
-            .remote(&cfg.host, conn, kick)
-            .with_power(sleep_grace, cfg)
-            .with_host_id(host_id.clone())
-            .with_cargo_cache(&cache_index, r.cargo_cache_gib),
-        ));
+        let mut lane = Lane::new(
+            label.clone(),
+            builder_inbox(&label).map_err(|e| err(&e))?,
+            Arc::new(exec),
+            r.concurrency,
+            logs.join(&label),
+        )
+        .remote(&cfg.host, conn, kick)
+        .with_power(sleep_grace, cfg)
+        .with_host_id(host_id.clone())
+        .with_cargo_cache(&cache_index, r.cargo_cache_gib);
+        lane.restart_schedule = r
+            .restart_window
+            .as_ref()
+            .map(|window| window.schedule())
+            .transpose()
+            .map_err(|e| {
+                ServiceError::Other(format!("builder.remote {label} restart_window: {e}"))
+            })?;
+        out.push(Arc::new(lane));
     }
     if out.is_empty() {
         return Err(ServiceError::Other(if !refused {

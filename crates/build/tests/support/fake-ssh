@@ -7,6 +7,7 @@
 #   lan-down  present: a master dialled at an address (-o HostName=) does not come up
 #   dials   one line per master: the address it dialled, or `alias`
 #   path    present: directories put ahead of PATH for remote commands (shims)
+#   boot    optional stdout for the boot probe
 # Each master belongs to its control socket (the file holds its pid), as with OpenSSH:
 # two processes' masters to one remote are independent.
 ctl=
@@ -67,6 +68,11 @@ if [ -n "$master" ]; then
   exit 255
 fi
 printf '%s\n' "$*" >> "$state/log"
+case $* in
+  *'hgl-ai-boot '*)
+    if [ -f "$state/boot" ]; then cat "$state/boot"; fi
+    exit 0 ;;
+esac
 # A session runs over the master of its control socket: when that master has ended or
 # another has replaced it, the session is gone, as with ssh's control master.
 m0=
