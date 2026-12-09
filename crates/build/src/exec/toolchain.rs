@@ -381,7 +381,8 @@ pub(crate) fn ensure(e: &Ensure<'_>, cancel: &Cancel) -> Result<(), String> {
     };
     let rustup_home = rustup_home.ok_or_else(|| {
         "cargo is a rustup proxy with no usable rustup home for the builder account. \
-         Set RUSTUP_HOME to the builder account's rustup directory (else ~/.rustup)"
+         Set RUSTUP_HOME to the builder account's rustup directory (the default is .rustup \
+         under the account's home)"
             .to_owned()
     })?;
     let _lock = lock(lock_path, cancel)?;
@@ -1127,8 +1128,9 @@ mod tests {
     }
 
     /// hgl-ai#1525: a rustup proxy and no rustup home for the builder account names
-    /// `RUSTUP_HOME`, its `~/.rustup` fallback, and the account to set it for, as the
-    /// fetch diagnostic does. No process starts: the error is decided at planning.
+    /// `RUSTUP_HOME`, its `.rustup` fallback under the account's home, and the account to
+    /// set it for, as the fetch diagnostic does. No process starts: the error is decided
+    /// at planning.
     #[test]
     fn a_rustup_proxy_without_a_home_names_rustup_home() {
         let d = tempfile::tempdir().unwrap();
@@ -1161,7 +1163,8 @@ mod tests {
         assert_eq!(
             err,
             "cargo is a rustup proxy with no usable rustup home for the builder account. \
-             Set RUSTUP_HOME to the builder account's rustup directory (else ~/.rustup)"
+             Set RUSTUP_HOME to the builder account's rustup directory (the default is .rustup \
+             under the account's home)"
         );
     }
 }
