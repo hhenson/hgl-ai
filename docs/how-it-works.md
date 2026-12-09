@@ -177,10 +177,10 @@ for one review by an independent reviewer. More: [gates](roles.md#2-gates).
 
 Building and testing are done by a tool, not judged by a model.
 
-- A **recipe** lists a repository's build and test steps. It is stored on the
-  hub. Only the hub's admin imports it, since every builder runs it. A
-  review-only import also needs the admin (#686); it only publishes a revision,
-  which a build then runs with `--recipe-rev` ([recipes](build.md#1-recipes)).
+- A **recipe** lists a repository's build and test steps. The admin or lander
+  activates it on the hub. An implementor on an enabled macOS bridge can stage
+  the recipe from the current head of their assigned Forge PR, then use
+  `--recipe-rev` to run a proposed step ([recipes](build.md#1-recipes)).
   On landing, the lander activates only the
   landing repository's own recipe; an admin imports any other (#702).
 - `hgl-ai build run` runs the steps under limits and returns a short summary.

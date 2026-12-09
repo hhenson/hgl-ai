@@ -13,6 +13,7 @@ use hgl_ai_config::{Config, SeatConfig};
 use hgl_ai_gh::Settings;
 use hgl_ai_gh::exec::{GhCli, GhLaunch};
 use hgl_ai_gh::forge::{self, BranchPulls, Forge};
+use hgl_ai_gh::task_pr::{branch_pr_head, merged_branch, task_branch_head};
 use hgl_ai_install::service::{Service, Slot, daemon_pair};
 use hgl_ai_install::{DryRun, Os, RealSystem, System};
 use hgl_ai_proto::Seat;
@@ -22,6 +23,8 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 use super::{Ctx, EXIT_OK};
+
+mod review_recipe;
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -201,7 +204,7 @@ async fn serve_screen(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     );
     let screen = Bus::connect_configured(&cfg, cred).await?;
     let bus = Bus::connect(&cfg).await?;
-    let bridge = build_bridge(ctx, &cfg, bus, a.require_seatbelt)?;
+    let bridge = build_bridge(ctx, &cfg, bus, a.require_seatbelt, None)?;
     let (rx, replaced) = stop_on_signal_or_upgrade();
     hgl_ai_roles::screen::run_screen(bridge, screen, controller, rx).await?;
     Ok(exit_code(&replaced))
@@ -257,6 +260,7 @@ fn build_bridge(
     cfg: &Config,
     bus: Bus,
     require_seatbelt: bool,
+    importer: Option<Arc<dyn hgl_ai_roles::ReviewImporter>>,
 ) -> anyhow::Result<Arc<Bridge<Bus>>> {
     let trees = Trees::new(cfg, Git::default())?;
     let deps = Deps {
@@ -265,12 +269,12 @@ fn build_bridge(
         title: Arc::new(GhTitle::new(cfg)),
     };
     let mut opts = Options::from_config(cfg);
-    opts.require_seatbelt = require_seatbelt;
+    opts.require_seatbelt = require_seatbelt || importer.is_some();
     opts.config_path = Some(ctx.config_path()?);
     Ok(Bridge::new(
         cfg.clone(),
         bus,
-        Roles::new(trees, deps),
+        Roles::with_review_importer(trees, deps, importer),
         Arc::new(Statvfs),
         opts,
     ))
@@ -337,7 +341,8 @@ async fn serve_seats(
         let cfg = ctx.load_config()?;
         super::client::require_legacy_mode(&cfg)?;
         let bus = connect_seat_bus(&cfg, &a.seats).await?;
-        let bridge = build_bridge(ctx, &cfg, bus, a.require_seatbelt)?;
+        let importer = review_recipe::Publisher::connect(&cfg, &bus).await?;
+        let bridge = build_bridge(ctx, &cfg, bus, a.require_seatbelt, importer)?;
         let seats = bridge.select(&a.seats)?;
         let sign_in_system = if a.record_sign_in {
             let sys = super::server::real_system(ctx)?;
@@ -885,96 +890,6 @@ async fn task_pr(
     Ok(Some((pr.branch, pr.head)))
 }
 
-async fn task_branch_head(
-    forge: &impl Forge,
-    owner: &str,
-    repo: &str,
-    issue: u64,
-    branch: &str,
-) -> std::result::Result<Option<String>, String> {
-    branch_pr_head(forge, owner, repo, branch, BranchPulls::Open, Some(issue)).await
-}
-
-fn body_names_task(body: &str, owner: &str, repo: &str, issue: u64) -> bool {
-    let short = format!("#{issue}");
-    let full = format!("{owner}/{repo}#{issue}");
-    body.lines().any(|line| {
-        let lower = line.trim().to_ascii_lowercase();
-        let Some(rest) = lower.strip_prefix("part of ") else {
-            return false;
-        };
-        let reference = rest
-            .split_whitespace()
-            .next()
-            .unwrap_or("")
-            .trim_end_matches(['.', ',', ';', ')']);
-        reference == short || reference.eq_ignore_ascii_case(&full)
-    })
-}
-
-async fn pr_closes_issue(
-    forge: &impl Forge,
-    owner: &str,
-    repo: &str,
-    number: u64,
-    issue: u64,
-) -> std::result::Result<bool, String> {
-    let closes = forge
-        .verified_closing_issues(repo, number)
-        .await
-        .map_err(|_| "PR issue lookup failed".to_string())?;
-    let full = format!("{owner}/{repo}");
-    Ok(closes
-        .iter()
-        .any(|closed| closed.number == issue && closed.full_repo.eq_ignore_ascii_case(&full)))
-}
-
-/// Check the exact head branch against merged PRs, failing closed on malformed output.
-pub async fn merged_branch(
-    forge: &impl Forge,
-    owner: &str,
-    repo: &str,
-    branch: &str,
-) -> std::result::Result<bool, String> {
-    Ok(
-        branch_pr_head(forge, owner, repo, branch, BranchPulls::Merged, None)
-            .await?
-            .is_some(),
-    )
-}
-
-async fn branch_pr_head(
-    forge: &impl Forge,
-    owner: &str,
-    repo: &str,
-    branch: &str,
-    which: BranchPulls,
-    issue: Option<u64>,
-) -> std::result::Result<Option<String>, String> {
-    let pulls = forge
-        .branch_pulls(repo, branch, which)
-        .await
-        .map_err(|e| match e {
-            hgl_ai_gh::Error::Invalid(why) => why,
-            _ => "PR lookup failed".to_string(),
-        })?;
-    let mut found = None;
-    for pull in pulls {
-        if let Some(issue) = issue
-            && pull.number != issue
-            && !body_names_task(&pull.body, owner, repo, issue)
-            && !pr_closes_issue(forge, owner, repo, pull.number, issue).await?
-        {
-            continue;
-        }
-        if found.is_some() && which == BranchPulls::Open {
-            return Err("multiple matching PRs".into());
-        }
-        found = Some(pull.head);
-    }
-    Ok(found)
-}
-
 /// Read the issue title from the forge during task startup.
 pub async fn issue_title(
     forge: &impl Forge,
@@ -1288,15 +1203,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn part_of_requires_the_exact_issue_and_repository() {
-        assert!(body_names_task("Part of #283.", "o", "r", 283));
-        assert!(body_names_task("Part of o/r#283", "o", "r", 283));
-        assert!(!body_names_task("Part of other/r#283", "o", "r", 283));
-        assert!(!body_names_task("Part of #2831", "o", "r", 283));
-        assert!(!body_names_task("not part of #283", "o", "r", 283));
-    }
-
     #[cfg(feature = "integration-tests")]
     #[tokio::test]
     async fn task_branch_requires_the_named_open_pr_or_linked_issue() {
@@ -1344,17 +1250,23 @@ mod tests {
             r#"echo '{"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"nodes":[{"number":283,"repository":{"nameWithOwner":"o/r"}}],"pageInfo":{"hasNextPage":false}}}}}}'"#,
         );
         assert!(
-            pr_closes_issue(&forge_of(&gh, "o", "r"), "o", "r", 41, 283)
+            hgl_ai_gh::task_pr::pr_closes_issue(&forge_of(&gh, "o", "r"), "o", "r", 41, 283)
                 .await
                 .unwrap()
         );
         assert!(
-            !pr_closes_issue(&forge_of(&gh, "o", "other"), "o", "other", 41, 283)
-                .await
-                .unwrap()
+            !hgl_ai_gh::task_pr::pr_closes_issue(
+                &forge_of(&gh, "o", "other"),
+                "o",
+                "other",
+                41,
+                283
+            )
+            .await
+            .unwrap()
         );
         assert!(
-            !pr_closes_issue(&forge_of(&gh, "o", "r"), "o", "r", 41, 284)
+            !hgl_ai_gh::task_pr::pr_closes_issue(&forge_of(&gh, "o", "r"), "o", "r", 41, 284)
                 .await
                 .unwrap()
         );

@@ -81,6 +81,14 @@ pub fn seat(
     }
     let mut run = profile(cfg, opts, runtime, work, writable, screen, provider_state)?;
     run.grant_program(opts.program)?;
+    if let Some(path) = &cfg.bridge.review_recipe_credential {
+        let path = hgl_ai_config::expand(path).map_err(io::Error::other)?;
+        run.deny_file(&path)?;
+        let task = work.join("task.json");
+        if task.is_file() {
+            run.deny_file_write(&task)?;
+        }
+    }
     if runtime == Runtime::Claude {
         let selected = provider_state.map(Path::canonicalize).transpose()?;
         if selected.is_some() {

@@ -53,6 +53,11 @@ impl Bus {
         &self.url
     }
 
+    /// Whether this user reached JetStream through a separate role account.
+    pub fn uses_role_account(&self) -> bool {
+        self.api_prefix == HUB_API_PREFIX
+    }
+
     /// Wait until everything published on this connection reached the hub.
     pub async fn flush(&self) -> Result<()> {
         self.client

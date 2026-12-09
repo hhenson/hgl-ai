@@ -134,7 +134,7 @@ struct RunArgs {
     /// A recipe file in place of the hub's (a local run).
     #[arg(long, value_name = "FILE", conflicts_with = "platform")]
     recipe: Option<PathBuf>,
-    /// Run these steps at an exact admin-imported revision (including review imports).
+    /// Run these steps at an exact imported recipe revision.
     #[arg(
         long,
         value_name = "REV",
@@ -236,7 +236,7 @@ enum RecipeCmd {
     /// Store FILE as the recipe of the repository it names.
     Import {
         file: PathBuf,
-        /// Store for review by revision, leaving the active gate recipe in place.
+        /// Stage an explicit review revision. In a seat turn, FILE must match the current PR head.
         #[arg(long)]
         review: bool,
         /// Activate even when a live builder does not report a tool a step needs.
@@ -476,6 +476,35 @@ fn review_importer() -> anyhow::Result<Seat> {
         bail!("a review import records its seat: set HGL_AI_SEAT to the importing seat");
     }
     Seat::new(s).map_err(|_| anyhow::anyhow!("HGL_AI_SEAT is not a valid seat name"))
+}
+
+async fn import_turn_review(text: &str, repo: Option<String>) -> anyhow::Result<(String, u64)> {
+    use hgl_ai_bridge::note_send::{self, ReviewRecipe};
+    use sha2::{Digest, Sha256};
+
+    let endpoint = std::env::var(note_send::ENDPOINT_ENV)
+        .context("review recipe imports need the bridge's turn endpoint")?;
+    let token = std::env::var(note_send::TOKEN_ENV)
+        .context("review recipe imports need the bridge's turn token")?;
+    let checkout = task_dir()
+        .context("review recipe imports need a task checkout")?
+        .join("src");
+    let head = Git::default()
+        .run(&checkout, ["rev-parse", "--verify", "HEAD"])?
+        .trim()
+        .to_owned();
+    let imported = note_send::submit_review(
+        &endpoint,
+        &token,
+        ReviewRecipe {
+            head,
+            digest: hex::encode(Sha256::digest(text.as_bytes())),
+            repo,
+        },
+    )
+    .await
+    .map_err(anyhow::Error::msg)?;
+    Ok((imported.repo, imported.revision))
 }
 
 async fn connect(ctx: &Ctx) -> anyhow::Result<(Config, Bus)> {
@@ -1956,6 +1985,14 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
                 "the recipe",
                 hgl_ai_bus::MAX_VALUE_BYTES,
             )?;
+            if review
+                && bus.credential_role() == Some("seat")
+                && std::env::var_os("HGL_AI_TURN").is_some()
+            {
+                let (repo, rev) = import_turn_review(&text, repo).await?;
+                println!("review-recipe.{repo} revision {rev}");
+                return Ok(EXIT_OK);
+            }
             let missing = if review {
                 Vec::new()
             } else {

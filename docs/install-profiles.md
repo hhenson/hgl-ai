@@ -499,6 +499,7 @@ hgl-ai server user ...`).
 | `seat` | `hgl.notes.<seat>`, `hgl.console.>`, `hgl.turns.record.>`, `HGL_STATE`, `HGL_HOSTS`, `HGL_TREES`, `HGL_LOCKS`, `HGL_ENDED`, `HGL_SCREEN/intake.>`, `HGL_BUILD/run.*`, `HGL_USAGE`, `hgl.usage.>`; never `hgl.owner.>`, `hgl.notes.owner.>`, `HGL_THREADS`, recipes (`HGL_BUILD/recipe.*`), verdicts (`HGL_STATE/verdict.*`, `HGL_VERDICTS`), stream changes |
 | `lander` | a seat's, the active `HGL_BUILD/recipe.*` and `release.*`, review imports `HGL_BUILD/review-recipe.*`, release records `HGL_BUILD/release-back.*` and `release-back-epoch.*`, and the controller's runbook |
 | `controller` | a seat's, the review imports `HGL_BUILD/review-recipe.*`, the capability table `HGL_CAPS` and ordered task plans; never the active `recipe.*`, release decisions or the runbook |
+| `review-recipe` | `HGL_BUILD/review-recipe.*` on the role-account layout, for supervised macOS bridges |
 | `coord` | a seat's, `HGL_METRICS`, `HGL_PRECHECK/counter.>`, judgement requests in `HGL_PRECHECK_REQUESTS`, and `hgl.notes.build-recovery.*` |
 | `builder` | a seat's, the local build verdicts `HGL_STATE/verdict.*` and `HGL_VERDICTS` (BUILD-15), `hgl.notes.builder.*`, and `HGL_BUILD/completion.>`; a builder starts only as this role (BUILD-16) |
 | `console` | `hgl.owner.thread.<id>`, `hgl.owner.digest.<team>.<channel>`, `hgl.notes.owner.<seat>`, `tick` notes, `HGL_THREADS`, `decisions.log`, the capability table `HGL_CAPS` and ordered task plans. Reads `HGL_TURNS`. |
@@ -515,10 +516,10 @@ Refresh the hub's role grants with `hgl-ai server install` before registering
 ordered tasks on an existing hub. The controller and console write `HGL_STATE/sequence.>`.
 Whole-bucket `HGL_STATE` readers can read the sequence keys in either NKey layout.
 
-Review recipe imports (`build recipe import --review`) are written by the `lander`,
-`controller` and `admin` roles only. A `seat`, `controller-bridge` or any other
-credential cannot, and no role but the lander and admin writes the active
-`recipe.*` (hgl-ai#866). A review revision never changes the active gate recipe.
+The `lander`, `controller` and `admin` roles can write review recipes directly.
+A supervised macOS bridge can publish a seat's verified review import with a
+dedicated `review-recipe` credential on a role-account hub. Active recipes
+(`recipe.*`) require the lander or admin credential.
 
 For scheduled release back, the operator refreshes the hub configuration and
 provisions the `ev-release-back` consumer on `HGL_EVENTS`. Run
@@ -543,14 +544,23 @@ Re-provisioning after upgrading to the release with this grant (operator, on the
    `HGL_AI_HUB_CREDENTIAL` to it for that user. Without it the controller's import
    is refused as before.
 
+To enable seat imports (hgl-ai#686), provision a `review-recipe` hub user per bridge
+with `hgl-ai server user add <label> --role review-recipe`. Drain the old bridge
+turns before installing its credential outside the work root. Set
+`[bridge] review_recipe_credential` to the credential file and
+`review_recipe_assigners` to an array of public user NKeys used by trusted
+dispatchers to sign `assign` and `sendback` notes. Keep those signing credentials
+private to the dispatchers. Restart the bridge to apply the profile. The task's
+signed handoff must still be retained on the hub. A dispatcher can send a fresh
+handoff for an older task.
+
 A review import validates the exact text it stores. That text is the recipe, without a
 leading byte-order mark, under `# imported-by: <seat>` on its first line, so each
 revision names the importing seat (`build recipe show --rev REV` prints it; `--json`
-gives `imported_by` for review revisions only). The import requires `HGL_AI_SEAT` to
-hold a valid seat name and refuses without it; there is no fallback to the host name,
-because seats share a host. An operator running the import by hand sets it
-(`HGL_AI_SEAT=operator hgl-ai build recipe import --review FILE`). The seat is the
-caller's own claim, not the hub's authentication of the credential.
+gives `imported_by` for review revisions only). For a seat import, the bridge
+supplies the seat from the authenticated turn. A direct import takes its seat
+label from `HGL_AI_SEAT`, for example `HGL_AI_SEAT=operator hgl-ai build recipe
+import --review FILE`.
 
 The console keeps session state in `HGL_CONSOLE`. The Slack adapter reads its own
 delivery state, its durable `HGL_OWNER` feeds and opening events by sequence.

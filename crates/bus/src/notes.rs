@@ -1,6 +1,27 @@
 use super::*;
 
 impl Bus {
+    /// A retained note at one exact sequence, signed by a configured user key.
+    pub async fn signed_note(&self, seq: u64, trusted: &[String]) -> Result<Option<Note>> {
+        let stream = self
+            .js
+            .get_stream_no_info(STREAM_NOTES)
+            .await
+            .map_err(|e| nats("opening the notes stream", e))?;
+        let Some(stored) = self.stream_raw(STREAM_NOTES, &stream, seq, None).await? else {
+            return Ok(None);
+        };
+        let signer = note_auth::original_signer(
+            &stored.headers,
+            &stored.payload,
+            stored.time.unix_timestamp(),
+        );
+        if !signer.is_some_and(|key| trusted.contains(&key)) {
+            return Ok(None);
+        }
+        Ok(parse_note(stored.subject.as_str(), &stored.payload, self.coord_seat()).ok())
+    }
+
     /// Validate and publish a note to its subject ([`Note::subject`]) with its message id,
     /// and wait for the hub's acknowledgement.
     pub async fn send(&self, note: &Note) -> Result<SendReceipt> {

@@ -339,6 +339,7 @@ pub(crate) struct Execution<'a, B: BusApi> {
     pub bus: &'a B,
     pub trees: &'a Arc<hgl_ai_tree::Trees>,
     pub deps: &'a Deps,
+    pub review_importer: Option<&'a dyn crate::ReviewImporter>,
 }
 
 impl<B: BusApi> Execution<'_, B> {
@@ -978,6 +979,13 @@ impl<B: BusApi> Execution<'_, B> {
             let handler = crate::note_send::TurnHandler {
                 context: &turn_send,
                 bus: self.bus,
+                review: self.review_importer.zip(file.as_ref().filter(|file| {
+                    sandbox.is_some()
+                        && seat.config().role == Role::Implementor
+                        && !file.review
+                        && file.seat == name
+                        && matches!(&job.target, Target::Tree { task, review: false } if *task == file.task())
+                })),
             };
             let serve = endpoint.serve(send_stopped, &handler);
             tokio::pin!(serve);

@@ -93,6 +93,7 @@ impl Hub {
             ("controller-bridge", Role::ControllerBridge),
             ("scheduler", Role::Scheduler),
             ("forge-backup", Role::ForgeBackup),
+            ("review-recipe", Role::ReviewRecipe),
         ] {
             let text = reg.issue(name, role, false).unwrap();
             creds.insert(name, hgl_ai_bus::parse_credential(&text).unwrap().unwrap());
@@ -317,6 +318,29 @@ async fn active_configuration_writes_require_the_lander_or_admin() {
                 .value,
             b"updated"
         );
+        let delegated = hub.bus("review-recipe").await;
+        assert!(
+            delegated
+                .build_put("recipe.alpha", b"active")
+                .await
+                .is_err()
+        );
+        assert!(delegated.build_put("run.alpha", b"run").await.is_err());
+        let review = delegated
+            .build_put("review-recipe.alpha", b"verified")
+            .await;
+        if accounts {
+            assert_eq!(
+                seat.build_get_revision("review-recipe.alpha", review.unwrap())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .value,
+                b"verified"
+            );
+        } else {
+            assert!(review.is_err());
+        }
         admin
             .build_put("review-recipe.alpha", b"review")
             .await
