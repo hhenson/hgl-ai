@@ -744,7 +744,7 @@ name = "console-integration"
 # service fold and digest cases (hgl-ai#939, hgl-ai#305). Fails without nats-server.
 run = """
 cargo test -p hgl-ai-console --locked --features integration-tests --test owner_live &&
-cargo test -p hgl-ai-console --locked --features integration-tests --test telemetry the_hub_takes_the_consoles_pages_and_the_viewer_credential_works -- --exact &&
+cargo test -p hgl-ai-console --locked --features integration-tests --test telemetry &&
 cargo test -p hgl-ai-console --locked --features integration-tests --lib -- service::tests::a_long_thread_does_not_block_the_feed service::tests::a_failed_fold_holds_the_threads_later_events service::tests::an_owner_note_too_large_is_refused_and_never_stops_the_feed service::tests::an_answer_quotes_what_the_record_shortened service::tests::slack_digest_batches_reports_decisions_and_open_p2_once service::tests::slack_digest_redacts_console_answer_sign_in service::tests::slack_digest_catches_up_to_open_p2_across_downtime
 """
 platforms = ["linux", "macos"]

@@ -290,11 +290,13 @@ async fn the_hub_takes_the_consoles_pages_and_the_viewer_credential_works() {
 #[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn telemetry_builders_reads_bus_builders_and_build_records() {
-    use hgl_ai_proto::Seat;
+    use axum::{Json, Router, extract::Path, http::HeaderMap, routing::get};
+    use hgl_ai_config::forge::{Forge, ForgeProfile, ForgeProvider};
     use hgl_ai_proto::build::{
-        BUILD_VERSION, BuildStatus, BuilderRecord, Platform, StepStatus, StepSummary, Summary,
-        Tests, run_key,
+        BUILD_VERSION, BuildJob, BuildStatus, BuilderRecord, Platform, StepStatus, StepSummary,
+        Summary, Tests, reply_seat, run_key,
     };
+    use hgl_ai_proto::{Kind, Note, Seat};
     use std::collections::BTreeMap;
 
     let Some(hub) = start_hub_with(Some(ORIGIN)) else {
@@ -310,7 +312,39 @@ async fn telemetry_builders_reads_bus_builders_and_build_records() {
         .unwrap();
     let (pem, public) = apple_key();
     let providers = Providers::start(public).await;
-    let h = Harness::new(&providers, &pem);
+    let mut h = Harness::new(&providers, &pem);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_base = format!("http://{}/api/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let forge = Router::new().route(
+            "/api/v1/repos/example/hgl-ai/pulls/{number}",
+            get(|Path(number): Path<u64>, headers: HeaderMap| async move {
+                assert!(headers.get("authorization").is_none());
+                assert!(headers.get("cookie").is_none());
+                Json(serde_json::json!({
+                    "number": number,
+                    "title": "Builder telemetry",
+                    "base": {"repo": {"private": number != 1389}}
+                }))
+            }),
+        );
+        axum::serve(listener, forge).await.unwrap();
+    });
+    h.cfg.github.repos = vec!["hgl-ai".into()];
+    h.cfg.forge = Some(Forge {
+        default_profile: Some("fixture".into()),
+        profiles: BTreeMap::from([(
+            "fixture".into(),
+            ForgeProfile {
+                provider: ForgeProvider::Forgejo,
+                owner: "example".into(),
+                api_base,
+                web_base: "https://forge.example".into(),
+                clone_url: "https://forge.example/{owner}/{repo}.git".into(),
+            },
+        )]),
+        ..Forge::default()
+    });
     let app = Arc::new(App::new(h.cfg.clone()).unwrap());
     app.set_hub(Arc::new(console_bus));
     let base = serve(app).await;
@@ -452,8 +486,71 @@ async fn telemetry_builders_reads_bus_builders_and_build_records() {
         )
         .await
         .unwrap();
+    let inbox = Seat::new("builder-mac192").unwrap();
+    let _consumer = admin.inbox(&inbox).await.unwrap();
+    let requester = Seat::new("w20").unwrap();
     admin
-        .state_put("prs", "# taskpr\thgl-ai\t23\t1389\n")
+        .send(&Note::new(
+            requester.clone(),
+            Seat::broadcast(),
+            Kind::Note,
+            "broadcast",
+        ))
+        .await
+        .unwrap();
+    for (id, head) in [
+        (
+            "20261207-180003-cccccc",
+            "3333333333333333333333333333333333333333",
+        ),
+        (
+            "20261207-180004-dddddd",
+            "4444444444444444444444444444444444444444",
+        ),
+    ] {
+        let job = BuildJob {
+            v: BUILD_VERSION,
+            id: id.into(),
+            repo: "hgl-ai".into(),
+            head: head.into(),
+            base: None,
+            issue: 23,
+            steps: None,
+            recipe_rev: None,
+            keep_going: false,
+            cold: false,
+            worktree: false,
+            source: None,
+            verdict: None,
+            full: false,
+            reply_to: reply_seat(id).unwrap(),
+            notify: None,
+            requester: requester.to_string(),
+            train_base: vec![],
+        };
+        let mut note = Note::new(
+            requester.clone(),
+            inbox.clone(),
+            Kind::Build,
+            serde_json::to_string(&job).unwrap(),
+        );
+        note.repo = Some(job.repo);
+        note.head = Some(job.head);
+        note.issue = job.issue;
+        admin.send(&note).await.unwrap();
+    }
+    // A long build can outlive more than 200 other runs.
+    for number in 0..201 {
+        let mut ended = s_new.clone();
+        ended.id = format!("20261207-181000-{number:06x}");
+        ended.status = BuildStatus::Pass;
+        admin
+            .build_put(&run_key(&ended.id), &serde_json::to_vec(&ended).unwrap())
+            .await
+            .unwrap();
+    }
+    admin
+        .state_put("prs", "# taskpr\thgl-ai\t23\t1389\nhgl-ai\t1390\t2222222222222222222222222222222222222222\topen\t-\t0\t-\t20261207T180002Z\n")
         .await
         .unwrap();
 
@@ -468,17 +565,23 @@ async fn telemetry_builders_reads_bus_builders_and_build_records() {
     assert_eq!(builders[0]["slots"], 7);
     assert_eq!(builders[0]["running"].as_array().unwrap().len(), 2);
     assert_eq!(builders[0]["running"][0]["pr"], 1389);
+    assert_eq!(builders[0]["running"][0]["title"], "Builder telemetry");
     assert_eq!(builders[0]["running"][0]["current_step"], "test");
     assert_eq!(builders[0]["running"][0]["step_index"], 2);
     assert_eq!(builders[0]["running"][0]["total_steps"], 59);
     // Legacy build derives total_steps from stored recipe.hgl-ai.
     assert_eq!(builders[0]["running"][1]["current_step"], "test");
+    assert_eq!(builders[0]["running"][1]["pr"], 1390);
+    assert!(builders[0]["running"][1]["title"].is_null());
     assert_eq!(builders[0]["running"][1]["step_index"], 1);
     assert_eq!(builders[0]["running"][1]["total_steps"], 2);
 
     assert_eq!(builders[1]["label"], "mac192");
     assert_eq!(builders[1]["state"], "draining");
-    assert_eq!(builders[1]["queue_depth"], 1);
+    assert_eq!(builders[1]["queue_depth"], 2);
+    assert_eq!(builders[1]["running"].as_array().unwrap().len(), 0);
+    assert_eq!(v["queued"][1]["id"], "20261207-180004-dddddd");
+    assert_eq!(v["queued"][1]["requester"], "w20");
 
     assert_eq!(builders[2]["label"], "win1");
     assert_eq!(builders[2]["state"], "unreachable");
