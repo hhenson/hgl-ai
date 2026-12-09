@@ -471,18 +471,19 @@ async fn controller_runbook_writes_require_the_lander() {
 }
 
 /// Sequence plans use the existing whole-bucket readers and narrow writes to the
-/// controller and console. Check the broker's permissions in both NKey layouts.
+/// controller, the console and the coordinator's responder (hgl-ai#1466). Check the
+/// broker's permissions in both NKey layouts.
 #[tokio::test]
-async fn sequence_state_uses_existing_reads_and_controller_console_writes() {
-    assert_controller_console_state_writes("sequence.plan").await;
+async fn sequence_state_uses_existing_reads_and_controller_console_coord_writes() {
+    assert_controller_console_state_writes("sequence.plan", &[Role::Coord]).await;
 }
 
 #[tokio::test]
 async fn usage_dispatch_uses_existing_reads_and_controller_console_writes() {
-    assert_controller_console_state_writes(hgl_ai_proto::usage_dispatch::KEY).await;
+    assert_controller_console_state_writes(hgl_ai_proto::usage_dispatch::KEY, &[]).await;
 }
 
-async fn assert_controller_console_state_writes(key: &str) {
+async fn assert_controller_console_state_writes(key: &str, others: &[Role]) {
     let subject = format!("$KV.HGL_STATE.{key}");
     for accounts in [false, true] {
         let hub = Hub::start_layout(accounts, &[], |_, conf| conf).unwrap();
@@ -494,7 +495,7 @@ async fn assert_controller_console_state_writes(key: &str) {
             .state_replace(key, "controller value", 0)
             .await
             .unwrap();
-        let current = console
+        let mut current = console
             .state_replace(key, "console value", initial)
             .await
             .unwrap();
@@ -530,7 +531,14 @@ async fn assert_controller_console_state_writes(key: &str) {
                 "{message}"
             );
 
-            if !matches!(role, Role::Controller | Role::Console) {
+            if others.contains(&role) {
+                let bus = hub.bus(who).await;
+                let (_, rev) = bus.state_last(key).await.unwrap();
+                current = bus
+                    .state_replace(key, "console value", rev)
+                    .await
+                    .unwrap_or_else(|e| panic!("{message}: {e}"));
+            } else if !matches!(role, Role::Controller | Role::Console) {
                 let (conn, mut events) = spy(&hub, who).await;
                 conn.publish(write.clone(), "forged".into()).await.unwrap();
                 conn.flush().await.unwrap();

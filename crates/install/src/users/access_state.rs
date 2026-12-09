@@ -20,8 +20,9 @@ pub(super) fn rows() -> Vec<Row> {
         Row {
             controller: RW,
             ..row(
+                // The coordinator's responder claims and records starts (hgl-ai#1466).
                 keys(KV_STATE, SEQUENCE_STATE_KEYS),
-                [R, R, R, RW, No, R, No, No, No],
+                [R, RW, R, RW, No, R, No, No, No],
             )
         },
         Row {

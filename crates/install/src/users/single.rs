@@ -264,11 +264,17 @@ pub fn permissions(role: Role) -> Option<Permissions> {
                     [
                         "idle-intake-ack.>",
                         hgl_ai_proto::SCHEDULE_STATE_KEYS,
-                        hgl_ai_proto::SEQUENCE_STATE_KEYS,
                         hgl_ai_proto::usage_dispatch::KEY,
                     ]
                     .map(|keys| format!("$KV.{KV_STATE}.{keys}")),
                 );
+            }
+            // The coordinator's responder claims and records sequence starts (hgl-ai#1466).
+            if !matches!(role, Role::Controller | Role::Coord) {
+                deny.push(format!(
+                    "$KV.{KV_STATE}.{}",
+                    hgl_ai_proto::SEQUENCE_STATE_KEYS
+                ));
             }
             deny.extend(
                 [

@@ -194,6 +194,20 @@ impl Bus {
         .await
     }
 
+    /// Each later write, delete or purge of an `HGL_STATE` key matching one of `keys`
+    /// (a trailing `.>` matches a prefix), from now on.
+    pub async fn state_watch(&self, keys: &[&str]) -> Result<StateWatch> {
+        for key in keys {
+            check_state_key(key.trim_end_matches(".>"))?;
+        }
+        let store = self.store(&self.state, KV_STATE).await?;
+        let watch = store
+            .watch_many(keys.iter().copied())
+            .await
+            .map_err(|e| nats("watching state", e))?;
+        Ok(StateWatch(watch))
+    }
+
     /// The live keys of `HGL_STATE` that start with `prefix`, sorted.
     pub async fn state_keys(&self, prefix: &str) -> Result<Vec<String>> {
         let store = self.store(&self.state, KV_STATE).await?;
@@ -213,4 +227,18 @@ fn state_entry(key: &str, e: kv::Entry) -> Result<StateEntry> {
         created: e.created.unix_timestamp(),
         created_nanos: e.created.unix_timestamp_nanos(),
     })
+}
+
+/// Changes to watched `HGL_STATE` keys ([`Bus::state_watch`]).
+pub struct StateWatch(kv::Watch);
+
+impl StateWatch {
+    /// The next changed key; `None` when the watch ended.
+    pub async fn next(&mut self) -> Option<Result<String>> {
+        self.0.next().await.map(|change| {
+            change
+                .map(|entry| entry.key)
+                .map_err(|e| nats("watching state", e))
+        })
+    }
 }

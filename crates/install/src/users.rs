@@ -1137,6 +1137,8 @@ mod tests {
             "hgl.events.stall".into(),
             "hgl.events.usage".into(),
             "hgl.notes.build-recovery.*".into(),
+            // The sequence responder's claims and recorded blocks (hgl-ai#1466).
+            "$KV.HGL_STATE.sequence.>".into(),
         ]);
         coord.sort();
         assert_eq!(writes(Role::Coord), coord);
