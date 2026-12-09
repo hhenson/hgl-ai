@@ -118,7 +118,7 @@ crates/gh/src/tests/live/table.rs
 crates/gh/src/verdict.rs
 crates/gh/tests/fixtures/backlog-batch.backlog
 crates/gh/tests/fixtures/backlog-batch.json
-crates/gh/tests/fixtures/bottle.rb
+crates/gh/tests/fixtures/bottle.rb.txt
 crates/gh/tests/fixtures/check-runs.json
 crates/gh/tests/fixtures/comments-clean.json
 crates/gh/tests/fixtures/comments-findings.json
@@ -129,8 +129,8 @@ crates/gh/tests/fixtures/compare.json
 crates/gh/tests/fixtures/coord-batch.json
 crates/gh/tests/fixtures/coord-batch.prs
 crates/gh/tests/fixtures/coord-prev.prs
-crates/gh/tests/fixtures/formula-no-bottle.rb
-crates/gh/tests/fixtures/formula-with-bottle.rb
+crates/gh/tests/fixtures/formula-no-bottle.rb.txt
+crates/gh/tests/fixtures/formula-with-bottle.rb.txt
 crates/gh/tests/fixtures/pr-files.json
 crates/gh/tests/fixtures/pr-merged.json
 crates/gh/tests/fixtures/pr-open.json
@@ -141,7 +141,7 @@ crates/gh/tests/fixtures/reviews-none.json
 crates/gh/tests/fixtures/runs-green.json
 crates/gh/tests/fixtures/threads-page1.json
 crates/gh/tests/fixtures/threads-page2.json
-crates/gh/tests/golden/hgl-ai.rb
+crates/gh/tests/golden/hgl-ai.rb.txt
 crates/install/Cargo.toml
 crates/install/src/agent.rs
 crates/install/src/client.rs

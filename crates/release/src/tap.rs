@@ -585,7 +585,7 @@ mod tests {
     #[test]
     fn formula_golden() {
         let golden = std::fs::read_to_string(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../gh/tests/golden/hgl-ai.rb"),
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../gh/tests/golden/hgl-ai.rb.txt"),
         )
         .unwrap();
         let got = render_formula(TEMPLATE, "hhenson/hgl-ai", "2026.11.1", &sums()).unwrap();
@@ -645,7 +645,7 @@ mod tests {
 
     #[test]
     fn bottle_stanza() {
-        let stanza = fixture("bottle.rb");
+        let stanza = fixture("bottle.rb.txt");
         assert_eq!(
             bottle_sha(&stanza, "arm64_tahoe").as_deref(),
             Some("e14fa4f10c6286176dd6fe221515e15cb5668ca10a2ab0359338f15d1035e2f3")
@@ -653,9 +653,9 @@ mod tests {
         assert_eq!(bottle_sha(&stanza, "x86_64_linux"), None);
         assert!(root_url_ok(&stanza, "0.2.12"));
         assert!(!root_url_ok(&stanza, "0.2.1"));
-        let formula = fixture("formula-no-bottle.rb");
+        let formula = fixture("formula-no-bottle.rb.txt");
         let placed = place_stanza(&formula, &stanza, "  license \"MIT\"\n\n").unwrap();
-        assert_eq!(placed, fixture("formula-with-bottle.rb"));
+        assert_eq!(placed, fixture("formula-with-bottle.rb.txt"));
         assert!(
             place_stanza(&placed, &stanza, "  license \"MIT\"\n\n").is_err(),
             "already has one"
@@ -671,8 +671,8 @@ mod tests {
     #[test]
     fn tap_pull_request_formula_states() {
         let anchor = "  license \"MIT\"\n\n";
-        let rendered = fixture("formula-no-bottle.rb");
-        let with = fixture("formula-with-bottle.rb");
+        let rendered = fixture("formula-no-bottle.rb.txt");
+        let with = fixture("formula-with-bottle.rb.txt");
         let good = "e14fa4f10c6286176dd6fe221515e15cb5668ca10a2ab0359338f15d1035e2f3";
         let check = |found: &str, sha: Option<&str>| {
             check_formula(&rendered, found, anchor, "arm64_tahoe", sha)

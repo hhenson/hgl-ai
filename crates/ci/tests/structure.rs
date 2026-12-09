@@ -351,13 +351,11 @@ fn structure_refuses_loss_of_both_migration_markers_after_a_rust_base() {
 }
 
 #[test]
-fn recipe_accepts_marked_prototypes_and_rejects_farm_references_and_new_exceptions() {
+fn recipe_accepts_marked_prototypes_and_rejects_farm_references_and_other_scripts() {
     let repo = Fixture::new();
     repo.init();
     repo.write(BASE, HEADER);
     repo.write("crates/ci/Cargo.toml", "");
-    repo.write("legacy.py", "print('legacy')\n");
-    repo.write("ci/legacy-scripts.txt", "legacy.py\n");
     branch(&repo);
     repo.write("scratch-prototypes/README.md", "# Standalone prototypes\n");
     for ext in ["py", "rb", "pl"] {
@@ -407,20 +405,19 @@ fn recipe_accepts_marked_prototypes_and_rejects_farm_references_and_new_exceptio
     for ext in ["py", "rb", "pl"] {
         repo.write(&format!("tools/demo.{ext}"), "# fixture\n");
     }
-    repo.write("ci/legacy-scripts.txt", "legacy.py\ntools/demo.py\n");
+    // No list grants an exception (hgl-ai#1449).
+    repo.write("ci/legacy-scripts.txt", "tools/demo.py\n");
     repo.stage();
     assert_output(
         recipe_step(&repo, COMMAND, None),
         1,
         &[
-            "new exception for tools/demo.py",
+            "tools/demo.py: new Python",
             "tools/demo.rb: new Python",
             "tools/demo.pl: new Python",
             "prototype-alias: symlink to scratch-prototypes/ is forbidden",
         ],
     );
-    fs::remove_file(repo.root().join("legacy.py")).unwrap();
-    check(&repo, 1, &["stale exception for legacy.py"]);
 }
 
 #[test]

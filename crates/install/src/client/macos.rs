@@ -1,6 +1,7 @@
 //! Owner-run installation of the macOS bridge and builder LaunchDaemons.
 
 use std::fmt::Write as _;
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 
 use super::ClientOpts;
@@ -16,13 +17,42 @@ const STEPS: &str = concat!(
 pub(crate) const OWNER_KEY: &str = "HGL_AI_CLIENT_OWNER";
 const SYSTEM_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 
+/// The internal first argument of the hgl-ai binary that runs [`install_lock`].
+pub const INSTALL_LOCK_ARG: &str = "__install-lock";
+
+/// `__install-lock DIR`: take DIR's exclusive lock without waiting and become
+/// `/bin/sh -eu`, which keeps it until its processes exit. Returns only on failure.
+pub fn install_lock(args: impl IntoIterator<Item = std::ffi::OsString>) -> i32 {
+    let fail = |why: String| {
+        eprintln!("hgl-ai: {why}");
+        1
+    };
+    let Some(dir) = args.into_iter().next() else {
+        return fail("no directory to lock".into());
+    };
+    let dir = match std::fs::File::open(&dir) {
+        Ok(file) => file,
+        Err(e) => return fail(format!("open {}: {e}", Path::new(&dir).display())),
+    };
+    if let Err(e) = dir.try_lock() {
+        return fail(format!("another service install is active: {e}"));
+    }
+    // The shell inherits the descriptor, and so the lock.
+    if let Err(e) = rustix::io::fcntl_setfd(&dir, rustix::io::FdFlags::empty()) {
+        return fail(format!("cannot retain lock: {e}"));
+    }
+    let e = std::process::Command::new("/bin/sh").arg("-eu").exec();
+    fail(format!("cannot run install: {e}"))
+}
+
 // Hold the same kernel lock through account lookup, migration and bootstrap, even
 // when the owner applies a previously printed script. Process exit releases it.
-pub(crate) const LOCK: &str = r#"/usr/bin/perl -MFcntl=:flock,F_SETFD -e '
-open(my $dir, "<", "/Library/LaunchDaemons") or die "open LaunchDaemons: $!";
-flock($dir, LOCK_EX | LOCK_NB) or die "another service install is active: $!";
-fcntl($dir, F_SETFD, 0) or die "cannot retain lock: $!";
-exec("/bin/sh", "-eu") or die "cannot run install: $!";' <<'HGL_CLIENT_INSTALL'"#;
+pub(crate) fn locked(exe: &str) -> String {
+    format!(
+        "{} {INSTALL_LOCK_ARG} /Library/LaunchDaemons <<'HGL_CLIENT_INSTALL'",
+        shell_quote(exe)
+    )
+}
 
 pub(crate) use hgl_ai_config::install::account_name;
 
@@ -292,7 +322,8 @@ pub fn install(
     }
     let exe = path_arg(&exe)?;
     let mut script = format!(
-        "#!/bin/sh\n{LOCK}\n{ACCOUNT_STEPS}\n{STEPS}\n{}{}owner_home={}\n",
+        "#!/bin/sh\n{}\n{ACCOUNT_STEPS}\n{STEPS}\n{}{}owner_home={}\n",
+        locked(exe),
         daemon_pair::script_vars(Service::Bridge, &bridge_label),
         daemon_pair::script_vars(Service::Builder, &builder_label),
         shell_quote(path_arg(&owner_home)?)
@@ -526,7 +557,9 @@ pub fn present(sys: &dyn System) -> bool {
 pub fn uninstall(sys: &dyn System, purge: bool, print_only: bool) -> Result<()> {
     let builder_label = service::checked_launchd_label(sys, Service::Builder, true)?;
     let bridge_label = service::checked_launchd_label(sys, Service::Bridge, true)?;
-    let mut script = format!("#!/bin/sh\n{LOCK}\n{ACCOUNT_STEPS}\n{STEPS}\n");
+    let exe = sys.env().service_exe(sys);
+    let lock = locked(path_arg(&exe)?);
+    let mut script = format!("#!/bin/sh\n{lock}\n{ACCOUNT_STEPS}\n{STEPS}\n");
     verify_namespace(&mut script, sys, Service::Builder, &builder_label);
     verify_namespace(&mut script, sys, Service::Bridge, &bridge_label);
     for (service, base, slot) in [
@@ -651,7 +684,8 @@ pub fn handover(sys: &dyn System, service: Service, print_only: bool) -> Result<
     let data = paths.data_dir(&home);
     let standby = daemon_pair::retarget(&text, service, &base, slot, &data)?;
     let mut script = format!(
-        "#!/bin/sh\n{LOCK}\n{ACCOUNT_STEPS}\n{STEPS}\n{}{}",
+        "#!/bin/sh\n{}\n{ACCOUNT_STEPS}\n{STEPS}\n{}{}",
+        locked(path_arg(&sys.env().service_exe(sys))?),
         daemon_pair::script_vars(service, &base),
         daemon_pair::script_account(service, &role, &data)
     );
@@ -712,6 +746,16 @@ mod tests {
         assert!(!error.contains("private subprocess output"));
     }
 
+    /// What a redirected script runs for its lock, with the directory after `--`;
+    /// nothing in an ordinary run.
+    #[test]
+    fn lock_helper() {
+        let mut args = std::env::args_os().skip_while(|a| a != "--");
+        if args.next().is_some() {
+            std::process::exit(install_lock(args));
+        }
+    }
+
     /// Redirect system paths of a printed script into the fixture. The fixture path itself
     /// is held aside: a builder whose scratch lives under /Library (mac256 runs steps in
     /// /Library/_hgl-build/...) would otherwise have its own path rewritten a second time.
@@ -721,6 +765,11 @@ mod tests {
         const HELD: &str = "@fixture@";
         let fixture_text = fixture.to_str().unwrap();
         script
+            // This test binary runs `install_lock`, as the hgl-ai binary does.
+            .replace(
+                "/usr/local/bin/hgl-ai __install-lock /Library/LaunchDaemons",
+                "@lock@ /Library/LaunchDaemons",
+            )
             .replace(
                 "/usr/local/bin/hgl-ai client configure-daemon",
                 "fixture_configure",
@@ -732,6 +781,13 @@ mod tests {
                 "$owner_home/Library/",
             )
             .replace(HELD, fixture_text)
+            .replace(
+                "@lock@ ",
+                &format!(
+                    "{} --exact client::macos::tests::lock_helper --nocapture -- ",
+                    shell_quote(std::env::current_exe().unwrap().to_str().unwrap())
+                ),
+            )
             .replace(
                 "export PATH",
                 &format!(

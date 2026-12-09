@@ -20,6 +20,14 @@ required-features = ["integration-tests"]
 test = false
 doc = false
 
+# A Windows remote's `ssh` and `scp` for the proxy tests.
+[[bin]]
+name = "hgl-ai-fake-windows"
+path = "tests/support/fake-windows.rs"
+required-features = ["integration-tests"]
+test = false
+doc = false
+
 [dependencies]
 hgl-ai-seatbelt.workspace = true
 hgl-ai-proto.workspace = true

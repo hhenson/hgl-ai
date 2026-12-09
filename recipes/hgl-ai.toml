@@ -263,6 +263,24 @@ parser = "lines"
 needs = ["tool:cargo", "tool:nats-server", "tool:git"]
 
 [[step]]
+name = "two-uid-fixture-integration"
+# The two-UID acceptance's fixture against a scripted podman: its storage goes on every
+# exit path and signal (hgl-ai#1361, hgl-ai#1449). The live container case is `--ignored`.
+run = """
+if [ ! -f crates/build/tests/two_uid_namespace.rs ] && [ -f recipes/hgl-ai.toml ] && ! grep -Fq 'two_uid_namespace' recipes/hgl-ai.toml; then
+  echo 'skipped: no Rust two-UID fixture in this checkout'
+else
+  cargo test -p hgl-ai-build --locked --features integration-tests --test two_uid_namespace
+fi
+"""
+platforms = ["linux", "macos"]
+paths = ["crates/build/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
+memcap_gb = 64
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo", "tool:git"]
+
+[[step]]
 name = "build-takeover-integration"
 # Real processes and, on Linux, the user's systemd: the local executor's recorded
 # children, their containers and a successor's takeover (BUILD-19, BUILD-20, hgl-ai#778).
@@ -285,8 +303,9 @@ name = "fetch-integration"
 # macOS: the profiled lane's takeover (exec::toolchain::live::mac, hgl-ai#778) runs its
 # refusal and provisioning checks here; the rest is native (ignored here): as the builder
 # account outside any Seatbelt profile, with rustup's cargo on PATH and a default
-# toolchain (rustup's settings or RUSTUP_TOOLCHAIN), /usr/bin/perl, the network, and
-# HGL_AI_TEST_HGL_AI_BIN naming a built hgl-ai (the fetch probe's observer):
+# toolchain (rustup's settings or RUSTUP_TOOLCHAIN), the network, and
+# HGL_AI_TEST_HGL_AI_BIN naming a built hgl-ai (the fetch probe's observer and
+# the session starter):
 # `cargo build -p hgl-ai --locked && HGL_AI_TEST_HGL_AI_BIN=<target>/debug/hgl-ai cargo test
 # -p hgl-ai-build --locked --features integration-tests --lib exec::toolchain::live::mac --
 # --include-ignored`.
@@ -332,7 +351,24 @@ paths = ["crates/install/**", "crates/config/**", "Cargo.toml", "Cargo.lock", "r
 memcap_gb = 32
 time = "10m"
 parser = "lines"
-needs = ["tool:cargo", "tool:perl"]
+needs = ["tool:cargo"]
+
+[[step]]
+name = "install-lock-integration"
+# The lock a macOS install script runs under, as the binary (hgl-ai#1449).
+run = """
+if [ ! -f crates/hgl-ai/tests/install_lock.rs ] && [ -f recipes/hgl-ai.toml ] && ! grep -Fq 'install_lock' recipes/hgl-ai.toml; then
+  echo 'skipped: no hgl-ai install lock in this checkout'
+else
+  cargo test -p hgl-ai --locked --features integration-tests --test install_lock
+fi
+"""
+platforms = ["linux", "macos"]
+paths = ["crates/hgl-ai/**", "crates/install/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
+memcap_gb = 64
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo"]
 
 [[step]]
 name = "author-ledger-integration"
