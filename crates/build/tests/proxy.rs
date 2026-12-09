@@ -1514,7 +1514,9 @@ run = 'test -f main.c'
         "warm\n"
     );
 
-    // A drop during the step: retried once on reconnect, not a failure.
+    // A drop during the step: retried once on reconnect, not a failure. Only a slot's
+    // build directory holds the marker (the retry has no slot); the pattern names the
+    // remote's cache, not any `cargo-cache` the scratch root may sit under (hgl-ai#1540).
     let hold = r#"
 repo = "demo"
 [[step]]
@@ -1522,7 +1524,7 @@ name = "build"
 run = '''
 test -f main.c || exit 1
 case "$CARGO_BUILD_BUILD_DIR" in
-*/cargo-cache/*)
+*/remote/cargo-cache/windows/*)
     test -f "$CARGO_BUILD_BUILD_DIR/marker" || exit 1 ;;
 esac
 sleep 3
