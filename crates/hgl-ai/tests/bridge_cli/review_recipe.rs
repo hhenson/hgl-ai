@@ -93,10 +93,12 @@ fn seat_imports_only_its_current_forge_recipe_and_runs_the_review_step() {
     let (assigner, _) = cred(&mut registry, "assigner", users::Role::Controller);
     let (seat_credential, seat_cred) = cred(&mut registry, "seat", users::Role::Seat);
     let (writer, _) = cred(&mut registry, "review-writer", users::Role::ReviewRecipe);
+    let store = d.0.join("jetstream");
+    std::fs::create_dir(&store).unwrap();
     let hub = hgl_ai_test_hub::HubOptions::conf(nats::render_conf(
         "127.0.0.1",
         0,
-        &d.0.join("jetstream"),
+        &store,
         &nats::Auth::Accounts(&registry),
     ))
     .dir(&d.0)
@@ -184,6 +186,9 @@ fn seat_imports_only_its_current_forge_recipe_and_runs_the_review_step() {
     note.repo = Some("demo".into());
     note.issue = 1;
     let assignment = rt.block_on(assigner.send(&note)).unwrap().seq;
+    let mut forged = note.clone();
+    forged.body = "Forged assignment".into();
+    let forged = rt.block_on(notes.send(&forged)).unwrap().seq;
     let task: TaskFile = serde_json::from_value(json!({
         "seat": "w1", "repo": "demo", "issue": 1, "branch": "codex/q1-recipe",
         "base": "origin/main", "start": head, "created_at": "20261209T000000Z",
@@ -251,11 +256,13 @@ fn seat_imports_only_its_current_forge_recipe_and_runs_the_review_step() {
 
     note.recipient = Seat::new("w2").unwrap();
     let foreign_assignment = rt.block_on(assigner.send(&note)).unwrap().seq;
-    task.lock().unwrap().seq = Some(foreign_assignment);
-    refusal(
-        review("recipes/demo.toml"),
-        "not signed by a trusted assigner for this seat",
-    );
+    for rejected in [foreign_assignment, forged] {
+        task.lock().unwrap().seq = Some(rejected);
+        refusal(
+            review("recipes/demo.toml"),
+            "not signed by a trusted assigner for this seat",
+        );
+    }
     task.lock().unwrap().seq = Some(assignment);
     forge_head.store(1, Ordering::Relaxed);
     refusal(

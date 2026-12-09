@@ -11,12 +11,14 @@ impl Bus {
         let Some(stored) = self.stream_raw(STREAM_NOTES, &stream, seq, None).await? else {
             return Ok(None);
         };
-        let signer = note_auth::original_signer(
-            &stored.headers,
-            &stored.payload,
-            stored.time.unix_timestamp(),
-        );
-        if !signer.is_some_and(|key| trusted.contains(&key)) {
+        if !trusted.iter().any(|key| {
+            note_auth::signed_by(
+                key,
+                &stored.headers,
+                &stored.payload,
+                stored.time.unix_timestamp(),
+            )
+        }) {
             return Ok(None);
         }
         Ok(parse_note(stored.subject.as_str(), &stored.payload, self.coord_seat()).ok())

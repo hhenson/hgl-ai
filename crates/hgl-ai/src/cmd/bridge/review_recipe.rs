@@ -34,8 +34,10 @@ impl Publisher {
         let path = hgl_ai_config::expand(path)?
             .canonicalize()
             .context("opening the bridge's review recipe credential")?;
+        let work_root = hgl_ai_config::provider::canonical_or_missing(&cfg.work_root()?)
+            .map_err(anyhow::Error::msg)?;
         ensure!(
-            !path.starts_with(cfg.work_root()?.canonicalize()?),
+            !path.starts_with(work_root),
             "the bridge's review recipe credential must be outside the work root"
         );
         ensure!(
