@@ -7,8 +7,7 @@ use super::{Access, Row, Target, row, subj};
 /// row per kind per hub role. The rows bind once the hub's per-role accounts are cut
 /// over (#147); E2's producers publish beside their notes (#1007). `tick` is
 /// published by the scheduler (S1, hgl-ai#1018). The lander publishes `merged` until the
-/// forge adaptor (A1) takes over. The forge's own kinds (`issue`, `comment`, `review`,
-/// `push`) have no row yet, so for now every role is refused for them.
+/// forge adaptor (A1) takes over. Both can publish the same merge fact during cutover.
 pub(super) fn rows() -> Vec<Row> {
     use Access::{No, R, W};
     // Columns: seat, coord, builder, console, slack, screen, screen-rules, precheck-rules, precheck.
@@ -31,6 +30,10 @@ pub(super) fn rows() -> Vec<Row> {
         let mut access = [No; 9];
         access[index] = R;
         row(pull(responder), access)
+    };
+    let forge_event = |kind: EventKind| Row {
+        forge_adaptor: W,
+        ..row(subj(kind.subject()), [No; 9])
     };
     vec![
         Row {
@@ -86,9 +89,13 @@ pub(super) fn rows() -> Vec<Row> {
             lander: W,
             ..row(subj(EventKind::Gate.subject()), [No; 9])
         },
+        forge_event(EventKind::Issue),
+        forge_event(EventKind::Comment),
+        forge_event(EventKind::Review),
+        forge_event(EventKind::Push),
         Row {
             lander: W,
-            ..row(subj(EventKind::Merged.subject()), [No; 9])
+            ..forge_event(EventKind::Merged)
         },
         Row {
             controller: W,
