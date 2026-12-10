@@ -83,7 +83,7 @@ dscl() {
     esac
 }
 stat() {
-    if [ "$2" = %l ]; then perl -e 'print((lstat($ARGV[0]))[3])' "$3"
+    if [ "$2" = %l ]; then ls -ld "$3" | awk '{ print $2 }'
     elif [ "${3%.log}" != "$3" ]; then id -u "$(cat "$fixture/log-owner.${3##*/}")"
     elif [ "$3" = /dev/console ]; then echo 501
     elif [ "$2" = %Lp ]; then echo 755
@@ -133,7 +133,7 @@ launchctl() {
             # open its output and the job exits EX_CONFIG.
             if ! { [ -f "$log" ] && [ ! -L "$log" ] &&
                 [ "$(cat "$fixture/log-owner.$svc.log")" = "$role" ] &&
-                perl -e 'exit(((stat($ARGV[0]))[2] & 0777) != 0600)' "$log"; }; then
+                [ -n "$(find "$log" -prune -perm 600)" ]; }; then
                 echo 'last exit code = 78' > "$fixture/system.$key"
                 return 0
             fi
@@ -170,7 +170,7 @@ fixture_configure() (
     if [ "$file" = - ]; then input=$(cat); else input=$(cat "$file"); fi
     [ "$input" = "$expected" ] || exit 1
     if ! "$check"; then
-        private_dir=$role_home/.config/hgl-ai
+        private_dir=${role_config%/*}
         mkdir -p "$private_dir"
         printf %s "$input" > "$private_dir/hub.token"
         printf %s "$input" > "$fixture/input.$role"
@@ -186,7 +186,10 @@ sudo() {
                 /usr/bin/env)
                     role_home=$(cat "$fixture/home.$role")
                     until [ "$1" = "HOME=$role_home" ]; do shift; done
-                    while [ "$1" != fixture_configure ]; do shift; done
+                    while [ "$1" != fixture_configure ]; do
+                        case "$1" in HGL_AI_CONFIG=*) role_config=${1#*=} ;; esac
+                        shift
+                    done
                     "$@" ;;
                 *) return 1 ;;
             esac ;;

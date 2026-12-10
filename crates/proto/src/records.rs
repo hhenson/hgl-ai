@@ -135,6 +135,22 @@ pub struct SeatRecord {
     /// The dispatch hold on the seat (hgl-ai#1154); absent when none, and from older bridges.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held: Option<SeatHeld>,
+    /// The seat's turn activity as this host observed it (hgl-ai#1467); absent from older
+    /// bridges.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity: Option<SeatActivity>,
+}
+
+/// Role-neutral turn evidence at the heartbeat boundary (hgl-ai#1467). The host keeps it
+/// across bridge restarts; a gap in its observation starts `observed_since` again and
+/// forgets the last turn, so no turn can have ended unseen since `observed_since`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeatActivity {
+    /// Since when this host has observed every turn of the seat without a gap.
+    pub observed_since: String,
+    /// When the seat's last turn ended; absent when none has ended since `observed_since`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_turn_ended_at: Option<String>,
 }
 
 /// A held seat as its host advertises it: why, and how many notes wait for the clear.

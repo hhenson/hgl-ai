@@ -89,6 +89,15 @@ pub(super) fn original_signer(
     Some(key.public_key())
 }
 
+/// Assignments already carry a signature, but only Ready and Receipt notes carry a
+/// signer hint. Verify a handoff against the configured keys without requiring a hint.
+pub(super) fn signed_by(public: &str, headers: &HeaderMap, payload: &[u8], published: i64) -> bool {
+    KeyPair::from_public_key(public).is_ok_and(|key| {
+        key.key_pair_type() == nkeys::KeyPairType::User
+            && verified(&key, headers, payload, published, None).is_some()
+    })
+}
+
 #[derive(Clone)]
 pub(super) struct Intake {
     coord: Seat,

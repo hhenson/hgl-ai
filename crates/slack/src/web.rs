@@ -317,11 +317,17 @@ impl Web {
                     .bearer_auth(&self.app),
             )
             .await?;
-        ensure!(
-            open.url.starts_with("wss://")
-                || (cfg!(test) && open.url.starts_with("ws://127.0.0.1:")),
-            "Slack returned an insecure Socket Mode URL"
-        );
+        let secure = open.url.starts_with("wss://");
+        #[cfg(test)]
+        let secure = secure
+            || reqwest::Url::parse(&open.url).is_ok_and(|url| {
+                url.scheme() == "ws"
+                    && url
+                        .host_str()
+                        .and_then(|h| h.parse::<std::net::Ipv4Addr>().ok())
+                        == Some(std::net::Ipv4Addr::LOCALHOST)
+            });
+        ensure!(secure, "Slack returned an insecure Socket Mode URL");
         let builder = ClientBuilder::new()
             .uri(&open.url)
             .map_err(|_| anyhow::anyhow!("Slack returned an invalid Socket Mode URL"))?

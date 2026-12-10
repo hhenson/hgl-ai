@@ -7,6 +7,8 @@ use std::time::Duration;
 use hgl_ai_proto::{Family, Role, Runtime, Seat, Tier};
 use serde::{Deserialize, Serialize};
 
+pub mod account_paths;
+pub use account_paths::AccountPaths;
 pub mod artifact;
 pub mod builder;
 pub mod console;
@@ -17,6 +19,7 @@ pub mod github;
 pub mod install;
 pub mod lan;
 pub mod network;
+pub mod pool_migration;
 pub mod release;
 pub mod scheduler;
 pub mod turns;
@@ -215,6 +218,12 @@ pub struct Bridge {
     /// Passing causes a failed run is retried for (hgl-ai#1023, seats.md 6). Nothing
     /// outside this table is retried.
     pub retry: Vec<RetryRule>,
+    /// Review-only NKey for the supervised macOS bridge.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_recipe_credential: Option<String>,
+    /// Public user NKeys trusted to assign tasks for review imports.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub review_recipe_assigners: Vec<String>,
 }
 
 impl Default for Bridge {
@@ -223,6 +232,8 @@ impl Default for Bridge {
             work: WorkMode::default(),
             max_file_bytes: 5_000_000,
             retry: Vec::new(),
+            review_recipe_credential: None,
+            review_recipe_assigners: Vec::new(),
         }
     }
 }
@@ -409,7 +420,11 @@ impl Default for Hub {
                 network::DEFAULTS.server.listen,
                 network::DEFAULTS.server.port
             ),
-            token_file: "~/.config/hgl-ai/hub.token".into(),
+            token_file: AccountPaths::default()
+                .config_dir(Path::new("~"))
+                .join("hub.token")
+                .display()
+                .to_string(),
         }
     }
 }
@@ -424,8 +439,13 @@ pub struct Paths {
 impl Default for Paths {
     fn default() -> Self {
         Paths {
-            work_root: "~/hgl-ai/work".into(),
-            data_dir: "~/.local/share/hgl-ai".into(),
+            work_root: account_paths::work_root(Path::new("~"))
+                .display()
+                .to_string(),
+            data_dir: AccountPaths::default()
+                .data_dir(Path::new("~"))
+                .display()
+                .to_string(),
         }
     }
 }
@@ -998,7 +1018,11 @@ impl Default for Server {
         Server {
             listen: network::DEFAULTS.server.listen.clone(),
             port: network::DEFAULTS.server.port,
-            store_dir: "~/.local/share/hgl-ai/nats".into(),
+            store_dir: AccountPaths::default()
+                .data_dir(Path::new("~"))
+                .join("nats")
+                .display()
+                .to_string(),
             nats_version: artifact::BUNDLED_LOCK.nats.clone(),
             artifact_lock: None,
             auth: HubAuth::Users,
@@ -1080,9 +1104,6 @@ pub fn model_args(r: &Resolved) -> Vec<String> {
     }
     a
 }
-
-pub const KIMI_HOME: &str = ".kimi-code";
-pub const KIMI_BIN_DIR: &str = ".kimi-code/bin";
 
 /// Model overrides passed through environment variables instead of command-line flags.
 pub fn model_env(r: &Resolved) -> Option<(&'static str, &str)> {
@@ -1241,17 +1262,16 @@ impl Config {
         }
     }
 
-    /// Default location: `$XDG_CONFIG_HOME/hgl-ai/config.toml`, else `~/.config/hgl-ai/config.toml`.
-    /// `HGL_AI_CONFIG` overrides it.
+    /// The explicit config file, otherwise the account's XDG configuration directory.
     pub fn default_path() -> Result<PathBuf> {
         if let Some(p) = std::env::var_os("HGL_AI_CONFIG") {
             return Ok(PathBuf::from(p));
         }
-        let base = match std::env::var_os("XDG_CONFIG_HOME") {
-            Some(x) if !x.is_empty() => PathBuf::from(x),
-            _ => home()?.join(".config"),
-        };
-        Ok(base.join("hgl-ai").join("config.toml"))
+        let path = AccountPaths::current().config_dir(&home().unwrap_or_default());
+        if !path.is_absolute() {
+            return Err(ConfigError::NoHome);
+        }
+        Ok(path.join("config.toml"))
     }
 
     pub fn load(path: &Path) -> Result<Self> {
@@ -1259,10 +1279,26 @@ impl Config {
             path: path.into(),
             source,
         })?;
-        let cfg: Config = toml::from_str(&text).map_err(|source| ConfigError::Parse {
+        Self::parse_at(&text, path, &AccountPaths::current())
+    }
+
+    /// Resolve omitted sections for the account reading this file. An explicitly stored
+    /// path, including an older installation's home-relative path, remains authoritative.
+    pub fn parse_at(text: &str, path: &Path, account: &AccountPaths) -> Result<Self> {
+        let invalid = |source| ConfigError::Parse {
             path: path.into(),
             source,
-        })?;
+        };
+        let table: toml::Table = toml::from_str(text).map_err(invalid)?;
+        let default_hub = !table.contains_key("hub");
+        let default_paths = !table.contains_key("paths");
+        let mut cfg: Self = table.try_into().map_err(invalid)?;
+        if default_hub {
+            cfg.hub.token_file = path.with_file_name("hub.token").display().to_string();
+        }
+        if default_paths {
+            cfg.paths.data_dir = account.data_dir(Path::new("~")).display().to_string();
+        }
         cfg.validate()?;
         Ok(cfg)
     }
@@ -1565,6 +1601,19 @@ impl Config {
             ));
         }
         self.controller()?;
+        if let Some(path) = &self.bridge.review_recipe_credential
+            && (path.trim().is_empty()
+                || self.bridge.review_recipe_assigners.is_empty()
+                || self.bridge.review_recipe_assigners.iter().any(|public| {
+                    nkeys::KeyPair::from_public_key(public)
+                        .map_or(true, |key| key.key_pair_type() != nkeys::KeyPairType::User)
+                }))
+        {
+            return Err(ConfigError::Invalid(
+                "bridge review imports need a credential file and trusted assigner public NKeys"
+                    .into(),
+            ));
+        }
         if self
             .github
             .screen_intake

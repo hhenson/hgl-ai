@@ -928,21 +928,30 @@ impl Conn {
         self.reachable.send_replace(false);
     }
 
-    /// The master runs and the remote answers.
+    /// The connection is up: this process's master runs and the remote answers, or, for a
+    /// connection without a master of this process (a borrowed or direct one), the remote
+    /// answers through the master it borrows or on a session of its own.
     pub fn check(&self) -> bool {
-        let alive = {
-            let mut s = self.lock();
-            match s.master.as_mut() {
-                Some(c) => matches!(c.try_wait(), Ok(None)),
-                None => false,
-            }
-        };
         let generation = self.generation();
-        let ok = alive
-            && self.control("check")
-            && self
-                .health()
-                .is_some_and(|boot| self.observe_health(generation, boot));
+        let ok = if self.owned {
+            let alive = {
+                let mut s = self.lock();
+                match s.master.as_mut() {
+                    Some(c) => matches!(c.try_wait(), Ok(None)),
+                    None => false,
+                }
+            };
+            alive
+                && self.control("check")
+                && self
+                    .health()
+                    .is_some_and(|boot| self.observe_health(generation, boot))
+        } else {
+            // No master child to check: answering is the whole test, as in
+            // `connect_via`'s borrower branch. The missing master is not a drop, and
+            // treating it as one would mark a healthy connection down every check.
+            self.answers() && self.observe_health(generation, None)
+        };
         if !ok && self.is_reachable() {
             self.mark_down("the connection dropped");
         }
@@ -2552,6 +2561,34 @@ impl Executor for Ssh {
         super::stage_git(self, ws, dep, url)
     }
 
+    fn prepare_step_dirs(&self, ws: &Workspace, indices: &[usize]) -> Result<String, HostError> {
+        let indices: Vec<_> = indices.iter().map(usize::to_string).collect();
+        if indices.is_empty() {
+            return Ok(ws.tmp.clone());
+        }
+        let prefix = self.dialect.quote(&format!("{}/s", ws.tmp));
+        let script = match self.dialect {
+            Dialect::Posix => format!(
+                r#"for i in {}; do d={prefix}"$i"; mkdir -p "$d" && test ! -L "$d" || exit 1; done"#,
+                indices.join(" ")
+            ),
+            Dialect::PowerShell => format!(
+                "$ErrorActionPreference = 'Stop'; foreach ($i in @({})) {{ \
+                 $d = [IO.Directory]::CreateDirectory({prefix} + $i); \
+                 if ($d.Attributes -band [IO.FileAttributes]::ReparsePoint) {{ exit 1 }} }}",
+                indices.join(",")
+            ),
+        };
+        let out = self.exec_recorded("mkdirs", std::slice::from_ref(&ws.tmp), &script, SHORT)?;
+        if !out.ok {
+            return Err(HostError::Failed(format!(
+                "creating step directories: {}",
+                last_line(out.stderr.as_bytes())
+            )));
+        }
+        Ok(ws.tmp.clone())
+    }
+
     fn run_step(&self, ws: &Workspace, step: &StepSpec, log: &Path, cancel: &Cancel) -> StepRun {
         if let Err(e) = supported(self.platform) {
             return StepRun {
@@ -2581,7 +2618,7 @@ impl Executor for Ssh {
         }
         let dir = format!("{}/{}", ws.src, step.cwd);
         let mut env = step.env.clone();
-        if self.platform == Platform::Windows {
+        if self.platform == Platform::Windows && step.scratch.is_none() {
             env.push(("TMP".into(), ws.tmp.clone()));
             env.push(("TEMP".into(), ws.tmp.clone()));
         }
@@ -3733,6 +3770,35 @@ mod tests {
             )
             .unwrap();
             assert!(conn.opts().iter().any(|o| o == "ControlPath=none"));
+        }
+    }
+
+    /// hgl-ai#1532: a direct connection has no master of this process. A check must not
+    /// read that as a drop: it left a healthy remote down every heartbeat, and a job
+    /// preparation landing in the gap was refused as unreachable.
+    #[test]
+    fn a_direct_connection_stays_reachable_across_checks() {
+        let tmp = tempfile::Builder::new().prefix("hbd").tempdir().unwrap();
+        let state = tmp.path().join("remote");
+        std::fs::create_dir_all(&state).unwrap();
+        let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/fake-ssh");
+        let conn = Conn::direct(
+            "r1",
+            state.to_str().unwrap(),
+            fake,
+            tmp.path(),
+            Dialect::Posix,
+        )
+        .unwrap();
+        assert!(conn.check(), "the remote answers");
+        let generation = conn.generation();
+        for _ in 0..5 {
+            assert!(conn.check(), "the remote answers again");
+            assert!(
+                conn.is_reachable(),
+                "a check marked a healthy connection down"
+            );
+            assert_eq!(conn.generation(), generation, "a check counted a drop");
         }
     }
 

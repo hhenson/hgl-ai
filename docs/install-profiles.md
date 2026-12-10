@@ -55,16 +55,14 @@ The script is quoted for `sh` and names absolute paths (no `~`):
 | `hgl-ai` it can run, when yours is under your home | `install -m 0755 <yours> /usr/local/bin/hgl-ai` | same |
 | its files, as the server user | `sudo -u hgl-ai env HOME=... hgl-ai server install --same-user --no-services --github-token-file /var/lib/hgl-ai/.config/hgl-ai/github.token --nats-server <chosen> ...` | same |
 | their logs | none: the journal | `install -d -o root -g wheel -m 0755 /Library/Logs/hgl-ai` |
-| units | `install -m 0644 ... /etc/systemd/system/hgl-ai-{hub,coord,console}.service`, `systemctl daemon-reload`, `enable`, `restart` | `<namespace>.*.plist`, `launchctl bootout system/...` when loaded, `bootstrap system`, `kickstart` |
+| units | Atomically publish rendered units mode 0644 in the system unit directory, `systemctl daemon-reload`, `enable`, `restart` | `<namespace>.*.plist`, `launchctl bootout system/...` when loaded, `bootstrap system`, `kickstart` |
 | provisioning, as the server user's admin hub user | `sudo -u hgl-ai env ... HGL_AI_HUB_CREDENTIAL=.../<hub>-admin.cred hgl-ai init` | same |
 | the coordinator's GitHub token (not `--no-coord`), before it starts | `hgl-ai` (the script: its shell) reads it from your terminal without echo and pipes it to `sudo -u hgl-ai sh -c '...' sh <its home>/.config/hgl-ai/github.token`, which writes it mode 0600; nothing under `sudo` reads the terminal. Enter keeps the current one and runs nothing; `--keep-token` does not ask | same |
-| this host's client credential, for you (no root) | `sudo -u hgl-ai cat /var/lib/hgl-ai/.config/hgl-ai/hub.token \| sh -c '...' sh <your config dir>`: written by you, mode 0600 | same |
-| or, with `--client-user NAME`, for it (no root) | `sudo -u hgl-ai cat ... \| sudo -u NAME sh -c '...' sh <its home>/.config/hgl-ai`: new directories 0700, `hub.token` 0600; nothing for you | same |
+| this host’s client credential, for you | The server user reads the file named by its own `hub.token_file`. Your account writes it to your configured credential path with mode 0600. | same |
+| with `--client-user NAME` | The named account receives `hub.token` in its own config directory. New directories have mode 0700 and the file has mode 0600. | same |
 
-Root never reads a file the server user controls nor writes where a less-privileged
-user can plant a symlink: the server user reads the credential and its owner writes
-it, as themselves, in a temporary file renamed over `hub.token`. An empty read keeps
-the old one. The server home's parent must be root's (the defaults are).
+The receiving account renames a temporary file over the destination after a
+successful, nonempty read. The server home’s parent must be owned by root.
 
 The same holds for the services' output, which systemd and launchd open as root:
 system units log to the journal (`journalctl -u hgl-ai-hub.service`; as a member of
@@ -161,7 +159,11 @@ controller-login ALL=(LANDER_USER) NOPASSWD: NOSETENV: HGL_LAND
 ```
 
 `gh land` and `gh merge-if-clean` invoke the helper with the repository, PR
-number, head and current main SHA. The helper takes its home from the OS account database and resets the
+number, head and current main SHA. `build recipe import --review --repo R --pr N
+--head SHA` from a seat credential invokes it as `--review-recipe R N SHA SEAT`
+(hgl-ai#1550). The helper then reads the recipe from the forge at SHA. It checks SHA
+against open PR N and stages a review revision as the lander. This needs
+`[forge]` profiles and tokens for those repositories in `landing.toml`. The helper takes its home from the OS account database and resets the
 environment and working directory and authorizes the target against `[github] repos` in the root-owned
 landing config. It checks the registered task and applies the repository's gate
 under its landing lock. Any `[github.gate.<repo>]` table replaces the entire
@@ -499,6 +501,7 @@ hgl-ai server user ...`).
 | `seat` | `hgl.notes.<seat>`, `hgl.console.>`, `hgl.turns.record.>`, `HGL_STATE`, `HGL_HOSTS`, `HGL_TREES`, `HGL_LOCKS`, `HGL_ENDED`, `HGL_SCREEN/intake.>`, `HGL_BUILD/run.*`, `HGL_USAGE`, `hgl.usage.>`; never `hgl.owner.>`, `hgl.notes.owner.>`, `HGL_THREADS`, recipes (`HGL_BUILD/recipe.*`), verdicts (`HGL_STATE/verdict.*`, `HGL_VERDICTS`), stream changes |
 | `lander` | a seat's, the active `HGL_BUILD/recipe.*` and `release.*`, review imports `HGL_BUILD/review-recipe.*`, release records `HGL_BUILD/release-back.*` and `release-back-epoch.*`, and the controller's runbook |
 | `controller` | a seat's, the review imports `HGL_BUILD/review-recipe.*`, the capability table `HGL_CAPS` and ordered task plans; never the active `recipe.*`, release decisions or the runbook |
+| `review-recipe` | `HGL_BUILD/review-recipe.*` on the role-account layout, for supervised macOS bridges |
 | `coord` | a seat's, `HGL_METRICS`, `HGL_PRECHECK/counter.>`, judgement requests in `HGL_PRECHECK_REQUESTS`, and `hgl.notes.build-recovery.*` |
 | `builder` | a seat's, the local build verdicts `HGL_STATE/verdict.*` and `HGL_VERDICTS` (BUILD-15), `hgl.notes.builder.*`, and `HGL_BUILD/completion.>`; a builder starts only as this role (BUILD-16) |
 | `console` | `hgl.owner.thread.<id>`, `hgl.owner.digest.<team>.<channel>`, `hgl.notes.owner.<seat>`, `tick` notes, `HGL_THREADS`, `decisions.log`, the capability table `HGL_CAPS` and ordered task plans. Reads `HGL_TURNS`. |
@@ -512,13 +515,14 @@ hgl-ai server user ...`).
 | `admin` | everything (`hgl-ai init`, `server install`, `build recipe import`) |
 
 Refresh the hub's role grants with `hgl-ai server install` before registering
-ordered tasks on an existing hub. The controller and console write `HGL_STATE/sequence.>`.
+ordered tasks or switching on their responder on an existing hub. The controller, the
+console and the coordinator (its responder, hgl-ai#1466) write `HGL_STATE/sequence.>`.
 Whole-bucket `HGL_STATE` readers can read the sequence keys in either NKey layout.
 
-Review recipe imports (`build recipe import --review`) are written by the `lander`,
-`controller` and `admin` roles only. A `seat`, `controller-bridge` or any other
-credential cannot, and no role but the lander and admin writes the active
-`recipe.*` (hgl-ai#866). A review revision never changes the active gate recipe.
+The `lander`, `controller` and `admin` roles can write review recipes directly.
+A supervised macOS bridge can publish a seat's verified review import with a
+dedicated `review-recipe` credential on a role-account hub. Active recipes
+(`recipe.*`) require the lander or admin credential.
 
 The scheduled release-back watcher uses its own `lander` hub user. Installation,
 App provisioning and schedule activation are the operator's steps.
@@ -540,14 +544,24 @@ Re-provisioning after upgrading to the release with this grant (operator, on the
    `HGL_AI_HUB_CREDENTIAL` to it for that user. Without it the controller's import
    is refused as before.
 
+To enable seat imports (hgl-ai#686), provision a `review-recipe` hub user per bridge
+with `hgl-ai server user add <label> --role review-recipe`. Drain the old bridge
+turns before installing its credential outside the work root. Set
+`[bridge] review_recipe_credential` to the credential file and
+`review_recipe_assigners` to an array of public user NKeys used by trusted
+dispatchers to sign `assign` and `sendback` notes. Keep those signing credentials
+private to the dispatchers. Restart the bridge to apply the profile. The task's
+signed handoff must still be retained on the hub. A dispatcher can send a fresh
+handoff for an older task.
+
 A review import validates the exact text it stores. That text is the recipe, without a
 leading byte-order mark, under `# imported-by: <seat>` on its first line, so each
 revision names the importing seat (`build recipe show --rev REV` prints it; `--json`
-gives `imported_by` for review revisions only). The import requires `HGL_AI_SEAT` to
-hold a valid seat name and refuses without it; there is no fallback to the host name,
-because seats share a host. An operator running the import by hand sets it
-(`HGL_AI_SEAT=operator hgl-ai build recipe import --review FILE`). The seat is the
-caller's own claim, not the hub's authentication of the credential.
+gives `imported_by` for review revisions only). For a seat import, the bridge
+supplies the seat from the authenticated turn. A direct import takes its seat
+label from `--imported-by` or `HGL_AI_SEAT`, for example `HGL_AI_SEAT=operator
+hgl-ai build recipe import --review FILE`. A revision read from a commit records its
+full head as `# head: SHA` on the second line, then `# pr: N` when a PR was named.
 
 The console keeps session state in `HGL_CONSOLE`. The Slack adapter reads its own
 delivery state, its durable `HGL_OWNER` feeds and opening events by sequence.
@@ -954,11 +968,11 @@ gh api user --jq .login
 
 For Kimi seats on Linux or macOS, install [Kimi Code CLI](https://www.kimi.com/code/docs/en/kimi-code-cli/guides/getting-started.html)
 as the fleet user. The bridge, client installer and doctor check
-`~/.kimi-code/bin/kimi` and PATH. As the owner, run the following from the fleet
-user's clean shell and complete the device-code flow in your browser.
+the native Kimi install’s `bin` directory and PATH. As the owner, run the following from the fleet
+user's clean shell with that `bin` directory on PATH and complete the device-code flow in your browser.
 
 ```sh
-"$HOME/.kimi-code/bin/kimi" login
+kimi login
 hgl-ai seat add r1 --role reviewer --runtime kimi --model kimi-code/k3 --effort high
 ```
 
@@ -1049,12 +1063,14 @@ hgl-ai --config "$fleet_config" client install --single-user --host "$label" \
 Supply `--builder-token-file` with a separate builder-role NKey to include the
 builder. The installer creates `~/.hgl-ai-single-user` with mode 0700. Place
 the following files beneath it with mode 0600, then rerun the command.
+The Codex and Kimi homes in this table are their native directories under
+`cli-home`. The directory names come from the [native account paths](../crates/config/examples/account-paths.toml).
 
 | File | Used for |
 | --- | --- |
 | `github.token` | A fleet bot token. Install checks the identity with `gh api user` in a clean environment. |
-| `cli-home/.codex/auth.json` | A Codex file login. The installer initializes `cli-home/.codex/config.toml` with file storage. |
-| `cli-home/.kimi-code/config.toml` and `cli-home/.kimi-code/credentials/<key>.json` | A managed Kimi file login. |
+| `auth.json` in the private Codex home | A Codex file login. The installer selects file storage in the adjacent `config.toml`. |
+| `config.toml` and `credentials/<key>.json` in the private Kimi home | A managed Kimi file login. |
 | `claude.oauth` | A Claude setup token for the CLI process. |
 | `gemini.key` | A Gemini API key for agy. All agy bindings, including fallbacks, must use Gemini. |
 
@@ -1085,10 +1101,26 @@ hgl-ai seat add r1 --role reviewer --runtime claude --tier frontier --effort xhi
 hgl-ai doctor
 ```
 
-`client install`:
+The account's `XDG_CONFIG_HOME` and `XDG_DATA_HOME` select the default
+config and data roots. `--config` or `HGL_AI_CONFIG` selects a specific file.
+The server reads `paths.data_dir`, `hub.token_file` and `server.store_dir` from
+its own config. Clients use `paths.work_root` for their task trees. Dedicated accounts
+use their own homes. To set other XDG roots under each dedicated home, set
+`target_paths.config_home` and `target_paths.data_home` in the administrator’s
+install profile before installation. The private single-user stack uses its own
+clean role environments.
 
-1. Writes or merges `~/.config/hgl-ai/config.toml` and copies the token
-   beside it with mode 0600.
+`CLAUDE_CONFIG_DIR`, `CODEX_HOME` and `KIMI_CODE_HOME` select runtime state.
+`HGL_AI_USAGE_AGY_HOME` selects agy’s usage and preflight directory. Run
+`hgl-ai client skill-path <runtime>` to inspect the skill location.
+
+The client installer performs these steps.
+
+1. Writes or merges the selected configuration. A login client copies the
+   supplied credential to `hub.token_file` with mode 0600. New installs and
+   managed daemon accounts keep their copy beside the config file. A purge
+   removes the installer-managed copy. A separately configured credential
+   remains under the account’s control.
 2. Checks the hub connection. When it fails, the files stay and the command
    exits 10.
 3. Finds the installed agent CLIs (`claude`, `codex`, `agy`, `kimi`) and installs the
@@ -1582,19 +1614,18 @@ them as unprobed. The owner's token is never used for a probe.
 **API limits.** Nothing limits a fleet user's requests: `[quota]` (storage) is off, and
 the 15.0.12 binary has no setting for a request limit.
 
-**Database: SQLite, WAL.** `ci/forge-sqlite-bench.py DIR` measures write transactions
-(one issue, comment and action row each, `synchronous=FULL`, a full fsync per commit) in
-one and in several processes. On the development Mac, SQLite 3.54.1, one writer took
-235 per second (median 4.2 ms, p99 6.0 ms), four 229, sixteen 215. The fleet's load is
-tens of pull requests and hundreds of comments a day, under one write a minute. At
-one write a second (86,400 a day, about a hundred times that) SQLite would be at under
-half a percent of what it took. With sixteen writers saturating it, one waited up to 5.5 s:
-contention shows only at the saturation point, which the fleet is far from. This measures the
-engine on that Mac's disk, not the forge on the hub's: rerun the script on the hub's data
-filesystem before relying on the figure, and the integration tier measures the forge
-itself. Choose another database (`database = "postgres"`, whose connection settings
-are the owner's to add to `app.ini`) when the measured rate of the hub's own load
-approaches a tenth of the saturation figure.
+**Database: SQLite, WAL.** A one-off benchmark (`ci/forge-sqlite-bench.py`, removed in
+hgl-ai#1448) measured write transactions (one issue, comment and action row each,
+`synchronous=FULL`, a full fsync per commit) in one and in several processes. On the
+development Mac, SQLite 3.54.1, one writer took 235 per second (median 4.2 ms, p99 6.0 ms),
+four 229, sixteen 215. The fleet's load is tens of pull requests and hundreds of comments a
+day, under one write a minute. At one write a second (86,400 a day, about a hundred times
+that) SQLite would be at under half a percent of what it took. With sixteen writers saturating
+it, one waited up to 5.5 s: contention shows only at the saturation point, which the fleet is
+far from. This measures the engine on that Mac's disk, not the forge on the hub's; the
+integration tier measures the forge itself. Choose another database (`database =
+"postgres"`, whose connection settings are the owner's to add to `app.ini`) when the
+measured rate of the hub's own load approaches a tenth of the saturation figure.
 
 The forge's own commands were checked on Linux against Forgejo 15.0.12 in the review of
 hgl-ai#858: the four secret generators, migration, admin user create and list, raw token
@@ -1719,8 +1750,9 @@ whether it applies the turns' permission profile (`codex profile`) and loads its
 Doctor and usage probes run only for configured seat runtimes, including
 fallbacks. Before starting a CLI they check for a credential in the role's
 environment or its credential file. The file locations for subscription
-logins are `~/.claude/.credentials.json`, `~/.codex/auth.json`, and
-`~/.gemini/antigravity-cli/antigravity-oauth-token`. Doctor checks `gh`
+logins are `.credentials.json` in the Claude config directory, `auth.json` in
+the Codex home, and `antigravity-oauth-token` in the agy usage directory.
+Doctor checks `gh`
 for the configured bot token, a GitHub token in the environment, or an inline
 token for the active github.com account in `gh/hosts.yml`. Operator commands such
 as `hgl-ai gh land` let `gh` use its normal login, including the OS keyring.

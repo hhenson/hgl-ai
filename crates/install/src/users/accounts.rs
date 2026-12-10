@@ -33,6 +33,7 @@ impl Role {
             Role::ControllerBridge => "CONTROLLER_BRIDGE",
             Role::Scheduler => "SCHEDULER",
             Role::ForgeBackup => "FORGE_BACKUP",
+            Role::ReviewRecipe => "REVIEW_RECIPE",
             // Not rendered yet: the viewer's account and imports are hgl-ai#148.
             Role::Viewer => "VIEWER",
             Role::Admin => HUB_ACCOUNT,
@@ -166,6 +167,7 @@ pub const WRITE_NARROWED: &[&str] = &[
     hgl_ai_proto::INBOX_RELEASE_KEYS,
     hgl_ai_proto::SCHEDULE_STATE_KEYS,
     hgl_ai_proto::SEQUENCE_STATE_KEYS,
+    hgl_ai_proto::usage_dispatch::KEY,
 ];
 
 /// The local subjects `role`'s users may not publish although an import allows them:

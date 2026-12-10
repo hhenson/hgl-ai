@@ -131,6 +131,10 @@ pub async fn init(ctx: &Ctx) -> anyhow::Result<i32> {
     let cfg = ctx.load_config()?;
     let bus = connect(ctx).await?;
     let who = bus.who().to_string();
+    let admin_cred = ctx
+        .config_path()?
+        .with_file_name("hub-users")
+        .join(format!("{}-admin.cred", cfg.host));
     let screen = cfg.screen_controller()?;
     let mut created = Vec::new();
     let provision = bus.provision_reporting(Default::default(), screen.as_ref(), |bucket| {
@@ -146,7 +150,8 @@ pub async fn init(ctx: &Ctx) -> anyhow::Result<i32> {
         } else {
             format!(
                 "provisioning the hub as {who}: it takes an admin hub user, \
-                 `HGL_AI_HUB_CREDENTIAL=~/.config/hgl-ai/hub-users/<hub>-admin.cred hgl-ai init`"
+                 `HGL_AI_HUB_CREDENTIAL={} hgl-ai init`",
+                hgl_ai_install::sys::shell_quote(&admin_cred.display().to_string())
             )
         }
     })?;
@@ -333,6 +338,7 @@ mod tests {
                 effort: None,
                 turn: None,
                 held: None,
+                activity: None,
             }],
             memcap_gb: 64,
             work_root_free_gb: 812,

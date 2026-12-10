@@ -100,7 +100,14 @@ pub(super) fn bridge_service_checks(sys: &dyn System, used: &[Runtime]) -> Vec<C
         return out;
     }
     // A turn's runtime is looked up there, with Cargo's `bin` added by the bridge.
-    let path = format!("{path}:{}", sys.env().home.join(".cargo/bin").display());
+    let path = format!(
+        "{path}:{}",
+        sys.env()
+            .account_paths
+            .cargo_home(&sys.env().home)
+            .join("bin")
+            .display()
+    );
     let missing: Vec<&str> = used
         .iter()
         .filter(|&&rt| crate::skill::runtime_bin(sys, Some(&path), rt).is_none())

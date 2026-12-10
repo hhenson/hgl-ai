@@ -1,7 +1,8 @@
 #!/bin/sh
 # Replacement for the interim timer's sender. Import its watermark on first use.
 set -eu
-last=${XDG_DATA_HOME:-"$HOME/.local/share"}/hgl-ai/buildwatch.last
+data=$(hgl-ai config path data-dir)
+last=$data/buildwatch.last
 if [ -s "$last" ]; then
     after=$(cat "$last")
     case $after in

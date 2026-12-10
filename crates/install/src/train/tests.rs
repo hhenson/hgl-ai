@@ -49,7 +49,7 @@ fn with_token() -> Opts {
 }
 
 fn units(f: &Fake) -> (String, String) {
-    let dir = f.env.xdg_config_home.join("systemd/user");
+    let dir = f.env.xdg_config_home().join("systemd/user");
     (
         std::fs::read_to_string(dir.join(SERVICE_TEMPLATE)).unwrap(),
         std::fs::read_to_string(dir.join(TIMER_TEMPLATE)).unwrap(),

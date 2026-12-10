@@ -39,6 +39,22 @@ pub const BUILD_COMPLETION_VERSION: u32 = 1;
 pub const BUILD_RECOVERY_VERSION: u32 = 1;
 pub const TRAIN_BUILD_PREFIX: &str = "train.build.";
 
+/// The checkout commit and digest of the file the turn wants to import. The bridge
+/// supplies the task and seat, and reads the bytes independently from the forge.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewRecipe {
+    pub head: String,
+    pub digest: String,
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ImportedRecipe {
+    pub repo: String,
+    pub revision: u64,
+}
+
 string_enum!(
     /// Build platforms, named as `std::env::consts::OS` names them.
     Platform, "platform", { Linux => "linux", Macos => "macos", Windows => "windows" });

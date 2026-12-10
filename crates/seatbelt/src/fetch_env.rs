@@ -136,9 +136,7 @@ pub fn find_on_path(path: &OsStr, name: &str) -> Option<PathBuf> {
 /// The rustup home: `RUSTUP_HOME`, else `home/.rustup`, canonical. The fetch and step
 /// profiles grant it, and the fetch passes it, as this one path.
 pub fn rustup_home(home: &Path) -> Option<PathBuf> {
-    let rustup = std::env::var_os("RUSTUP_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".rustup"));
+    let rustup = hgl_ai_config::AccountPaths::current().rustup_home(home);
     rustup.canonicalize().ok().filter(|p| p.is_dir())
 }
 
@@ -280,8 +278,7 @@ pub fn resolve_rust(
     };
     let Some(rh) = &rustup_home else {
         return Err(ResolveError::Other(
-            "cargo is a rustup proxy, and no rustup home resolves (RUSTUP_HOME, else ~/.rustup)"
-                .into(),
+            "cargo is a rustup proxy with no usable rustup home. Set RUSTUP_HOME to the builder account's rustup directory".into(),
         ));
     };
     if limit.is_zero() {

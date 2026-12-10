@@ -23,7 +23,7 @@ pub fn subscribe_allow(role: Role, nkey: &str) -> Vec<String> {
 
 /// The buckets the viewer reads: the telemetry (docs/owner.md §3). Not `HGL_TREES`: its
 /// records hold the trees' paths; the page reads the trees from `HGL_STATE/tasks`.
-pub const VIEWER_BUCKETS: [&str; 5] = [KV_HOSTS, KV_STATE, KV_METRICS, KV_BUILD, KV_USAGE];
+pub const VIEWER_BUCKETS: [&str; 6] = [KV_HOSTS, KV_STATE, KV_METRICS, KV_BUILD, KV_USAGE, KV_CAPS];
 
 /// Buckets the viewer read in an earlier version (`HGL_TREES` until hgl-ai#173). A viewer
 /// consumer made then may still deliver there: `doctor` audits them and `server install`
@@ -71,6 +71,13 @@ pub fn permissions(role: Role) -> Option<Permissions> {
     match role {
         Role::Admin => return None,
         Role::Viewer => return Some(viewer()),
+        // Delegated recipe writes require isolated JetStream replies.
+        Role::ReviewRecipe => {
+            return Some(Permissions {
+                publish_allow: Vec::new(),
+                publish_deny: vec![">".into()],
+            });
+        }
         Role::Screen
         | Role::ScreenRules
         | Role::PrecheckRules
@@ -257,10 +264,17 @@ pub fn permissions(role: Role) -> Option<Permissions> {
                     [
                         "idle-intake-ack.>",
                         hgl_ai_proto::SCHEDULE_STATE_KEYS,
-                        hgl_ai_proto::SEQUENCE_STATE_KEYS,
+                        hgl_ai_proto::usage_dispatch::KEY,
                     ]
                     .map(|keys| format!("$KV.{KV_STATE}.{keys}")),
                 );
+            }
+            // The coordinator's responder claims and records sequence starts (hgl-ai#1466).
+            if !matches!(role, Role::Controller | Role::Coord) {
+                deny.push(format!(
+                    "$KV.{KV_STATE}.{}",
+                    hgl_ai_proto::SEQUENCE_STATE_KEYS
+                ));
             }
             deny.extend(
                 [
@@ -314,6 +328,7 @@ pub fn permissions(role: Role) -> Option<Permissions> {
                 [
                     hgl_ai_proto::SCHEDULE_STATE_KEYS,
                     hgl_ai_proto::SEQUENCE_STATE_KEYS,
+                    hgl_ai_proto::usage_dispatch::KEY,
                 ]
                 .map(|keys| format!("$KV.{KV_STATE}.{keys}")),
             );
@@ -327,6 +342,7 @@ pub fn permissions(role: Role) -> Option<Permissions> {
         | Role::ControllerBridge
         | Role::Scheduler
         | Role::ForgeBackup
+        | Role::ReviewRecipe
         | Role::Admin => {
             unreachable!()
         }
@@ -359,7 +375,11 @@ pub fn permissions(role: Role) -> Option<Permissions> {
             .collect()
     };
     match role {
-        Role::Coord => allow.extend(events_feeds(&["coordinator", "watcher"])),
+        Role::Coord => allow.extend(events_feeds(&[
+            "coordinator",
+            "watcher",
+            hgl_ai_proto::timer::SCHEDULE_FLEET_HEALTH,
+        ])),
         Role::Lander => allow.extend(events_feeds(&[
             "pin-updater",
             "recipe-refresher",

@@ -1,6 +1,7 @@
 //! Owner-run installation of the macOS bridge and builder LaunchDaemons.
 
 use std::fmt::Write as _;
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 
 use super::ClientOpts;
@@ -16,13 +17,42 @@ const STEPS: &str = concat!(
 pub(crate) const OWNER_KEY: &str = "HGL_AI_CLIENT_OWNER";
 const SYSTEM_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 
+/// The internal first argument of the hgl-ai binary that runs [`install_lock`].
+pub const INSTALL_LOCK_ARG: &str = "__install-lock";
+
+/// `__install-lock DIR`: take DIR's exclusive lock without waiting and become
+/// `/bin/sh -eu`, which keeps it until its processes exit. Returns only on failure.
+pub fn install_lock(args: impl IntoIterator<Item = std::ffi::OsString>) -> i32 {
+    let fail = |why: String| {
+        eprintln!("hgl-ai: {why}");
+        1
+    };
+    let Some(dir) = args.into_iter().next() else {
+        return fail("no directory to lock".into());
+    };
+    let dir = match std::fs::File::open(&dir) {
+        Ok(file) => file,
+        Err(e) => return fail(format!("open {}: {e}", Path::new(&dir).display())),
+    };
+    if let Err(e) = dir.try_lock() {
+        return fail(format!("another service install is active: {e}"));
+    }
+    // The shell inherits the descriptor, and so the lock.
+    if let Err(e) = rustix::io::fcntl_setfd(&dir, rustix::io::FdFlags::empty()) {
+        return fail(format!("cannot retain lock: {e}"));
+    }
+    let e = std::process::Command::new("/bin/sh").arg("-eu").exec();
+    fail(format!("cannot run install: {e}"))
+}
+
 // Hold the same kernel lock through account lookup, migration and bootstrap, even
 // when the owner applies a previously printed script. Process exit releases it.
-pub(crate) const LOCK: &str = r#"/usr/bin/perl -MFcntl=:flock,F_SETFD -e '
-open(my $dir, "<", "/Library/LaunchDaemons") or die "open LaunchDaemons: $!";
-flock($dir, LOCK_EX | LOCK_NB) or die "another service install is active: $!";
-fcntl($dir, F_SETFD, 0) or die "cannot retain lock: $!";
-exec("/bin/sh", "-eu") or die "cannot run install: $!";' <<'HGL_CLIENT_INSTALL'"#;
+pub(crate) fn locked(exe: &str) -> String {
+    format!(
+        "{} {INSTALL_LOCK_ARG} /Library/LaunchDaemons <<'HGL_CLIENT_INSTALL'",
+        shell_quote(exe)
+    )
+}
 
 pub(crate) use hgl_ai_config::install::account_name;
 
@@ -36,6 +66,7 @@ struct Account<'a> {
     name: &'a str,
     home: PathBuf,
     service: Service,
+    paths: hgl_ai_config::AccountPaths,
 }
 
 impl<'a> Account<'a> {
@@ -60,6 +91,7 @@ impl<'a> Account<'a> {
         }
         path_arg(&home)?;
         Ok(Self {
+            paths: sys.env().install.target_paths.for_home(&home),
             name,
             home,
             service,
@@ -85,7 +117,7 @@ impl<'a> Account<'a> {
         builder: Option<&str>,
     ) -> Result<String> {
         let home = path_arg(&self.home)?;
-        let dir = self.home.join(".config/hgl-ai");
+        let dir = self.paths.config_dir(&self.home);
         let dest = dir.join("hub.token");
         let source = token
             .map(|t| std::path::absolute(sys.env().expand(t)).map_err(crate::io_at(Path::new(t))))
@@ -97,12 +129,19 @@ impl<'a> Account<'a> {
             path_arg(&dest)?
         };
         let path = self.path(exe);
-        let as_role = Cmd::new("sudo")
+        let mut as_role = Cmd::new("sudo")
             .args(["-u", self.name, "/usr/bin/env", "-i"])
             .arg(format!("HOME={home}"))
             .arg(format!("USER={}", self.name))
             .arg(format!("LOGNAME={}", self.name))
             .arg(format!("PATH={path}"));
+        as_role = as_role.arg(format!(
+            "HGL_AI_CONFIG={}",
+            path_arg(&dir.join("config.toml"))?
+        ));
+        for (key, value) in self.paths.overrides() {
+            as_role = as_role.arg(format!("{key}={}", path_arg(value)?));
+        }
         let mut cmd = Cmd::new(exe).args([
             "client",
             "configure-daemon",
@@ -155,7 +194,7 @@ impl<'a> Account<'a> {
     }
 
     fn daemon(&self, script: &mut String, exe: &str, owner: &str, label: &str) {
-        let home = self.home.display();
+        let config = self.paths.config_dir(&self.home).join("config.toml");
         let mut args = vec![
             self.service.short().into(),
             "run".into(),
@@ -171,24 +210,25 @@ impl<'a> Account<'a> {
             args,
             env: vec![
                 ("PATH".into(), self.path(exe)),
-                (
-                    "HGL_AI_CONFIG".into(),
-                    format!("{home}/.config/hgl-ai/config.toml"),
-                ),
+                ("HGL_AI_CONFIG".into(), config.display().to_string()),
                 (OWNER_KEY.into(), owner.into()),
-            ],
+            ]
+            .into_iter()
+            .chain(
+                self.paths
+                    .overrides()
+                    .map(|(key, p)| (key.into(), p.display().to_string())),
+            )
+            .collect(),
             log: None,
         };
+        let data = self.paths.data_dir(&self.home);
         for slot in [Slot::A, Slot::B] {
-            let plist = daemon_pair::render(&spec, label, slot, self.name, &self.home);
+            let plist = daemon_pair::render(&spec, label, slot, self.name, &self.home, &data);
             write_plist_function(script, self.service, slot, &plist);
         }
         let short = self.service.short();
-        script.push_str(&daemon_pair::script_account(
-            self.service,
-            self.name,
-            &self.home,
-        ));
+        script.push_str(&daemon_pair::script_account(self.service, self.name, &data));
         writeln!(script, "pair_busy=${short}_busy\npair_daemon").unwrap();
     }
 }
@@ -282,7 +322,8 @@ pub fn install(
     }
     let exe = path_arg(&exe)?;
     let mut script = format!(
-        "#!/bin/sh\n{LOCK}\n{ACCOUNT_STEPS}\n{STEPS}\n{}{}owner_home={}\n",
+        "#!/bin/sh\n{}\n{ACCOUNT_STEPS}\n{STEPS}\n{}{}owner_home={}\n",
+        locked(exe),
         daemon_pair::script_vars(Service::Bridge, &bridge_label),
         daemon_pair::script_vars(Service::Builder, &builder_label),
         shell_quote(path_arg(&owner_home)?)
@@ -391,7 +432,7 @@ pub fn install(
         script.push_str(&daemon_pair::script_account(
             account.service,
             account.name,
-            &account.home,
+            &account.paths.data_dir(&account.home),
         ));
         writeln!(
             script,
@@ -516,7 +557,9 @@ pub fn present(sys: &dyn System) -> bool {
 pub fn uninstall(sys: &dyn System, purge: bool, print_only: bool) -> Result<()> {
     let builder_label = service::checked_launchd_label(sys, Service::Builder, true)?;
     let bridge_label = service::checked_launchd_label(sys, Service::Bridge, true)?;
-    let mut script = format!("#!/bin/sh\n{LOCK}\n{ACCOUNT_STEPS}\n{STEPS}\n");
+    let exe = sys.env().service_exe(sys);
+    let lock = locked(path_arg(&exe)?);
+    let mut script = format!("#!/bin/sh\n{lock}\n{ACCOUNT_STEPS}\n{STEPS}\n");
     verify_namespace(&mut script, sys, Service::Builder, &builder_label);
     verify_namespace(&mut script, sys, Service::Bridge, &bridge_label);
     for (service, base, slot) in [
@@ -547,14 +590,20 @@ pub fn uninstall(sys: &dyn System, purge: bool, print_only: bool) -> Result<()> 
         .unwrap();
         script.push_str("  role_uid=$(id -u \"$role\"); [ \"$role_uid\" != 0 ] && [ \"$role_uid\" != \"$(id -u)\" ] || fail 'unsafe daemon UID'\n");
         writeln!(script, "  unload system/{label}").unwrap();
-        let ready = daemon_pair::ready_file(service, Path::new("$home"), slot);
+        let legacy = hgl_ai_config::AccountPaths::default().data_dir(Path::new("$home"));
+        writeln!(script, "  xdg=$(plutil -extract EnvironmentVariables.XDG_DATA_HOME raw -o - {dest} 2>/dev/null) || xdg=''").unwrap();
+        writeln!(
+            script,
+            "  if [ -n \"$xdg\" ]; then data=\"$xdg/hgl-ai\"; else data=\"{}\"; fi",
+            legacy.display()
+        )
+        .unwrap();
+        let ready = daemon_pair::ready_file(service, Path::new("$data"), slot);
         writeln!(script, "  sudo -u \"$role\" rm -f \"{}\"", ready.display()).unwrap();
         if service == Service::Bridge {
             for rt in hgl_ai_proto::Runtime::ALL {
-                let dir = crate::skill::skill_dir(sys.env(), *rt);
-                let subdir = dir
-                    .strip_prefix(&sys.env().home)
-                    .expect("skill beneath home");
+                let native = hgl_ai_config::account_paths::runtime(*rt);
+                let subdir = Path::new(&native.home).join(&native.skills).join("hgl-ai");
                 writeln!(
                     script,
                     "  sudo -u \"$role\" rm -rf \"$home/{}\"",
@@ -564,7 +613,12 @@ pub fn uninstall(sys: &dyn System, purge: bool, print_only: bool) -> Result<()> 
             }
         }
         if purge {
-            script.push_str("  sudo -u \"$role\" rm -f \"$home/.config/hgl-ai/config.toml\" \"$home/.config/hgl-ai/hub.token\"\n");
+            writeln!(
+                script,
+                "  config=$(plutil -extract EnvironmentVariables.HGL_AI_CONFIG raw -o - {dest})"
+            )
+            .unwrap();
+            script.push_str("  sudo -u \"$role\" rm -f \"$config\" \"${config%/*}/hub.token\"\n");
         }
         writeln!(script, "  sudo rm -f {dest}\nfi").unwrap();
     }
@@ -621,11 +675,19 @@ pub fn handover(sys: &dyn System, service: Service, print_only: bool) -> Result<
         .map(PathBuf::from)
         .ok_or_else(|| other(format!("cannot read the {short} daemon's HOME")))?;
     path_arg(&home)?;
-    let standby = daemon_pair::retarget(&text, service, &base, slot, &home)?;
+    let paths = hgl_ai_config::AccountPaths::capture(|key| {
+        (key == "XDG_DATA_HOME")
+            .then(|| service::plist_property(sys, &plist, "EnvironmentVariables.XDG_DATA_HOME"))
+            .flatten()
+            .map(Into::into)
+    });
+    let data = paths.data_dir(&home);
+    let standby = daemon_pair::retarget(&text, service, &base, slot, &data)?;
     let mut script = format!(
-        "#!/bin/sh\n{LOCK}\n{ACCOUNT_STEPS}\n{STEPS}\n{}{}",
+        "#!/bin/sh\n{}\n{ACCOUNT_STEPS}\n{STEPS}\n{}{}",
+        locked(path_arg(&sys.env().service_exe(sys))?),
         daemon_pair::script_vars(service, &base),
-        daemon_pair::script_account(service, &role, &home)
+        daemon_pair::script_account(service, &role, &data)
     );
     verify_namespace(&mut script, sys, service, &base);
     for s in [Slot::A, Slot::B] {
@@ -684,6 +746,16 @@ mod tests {
         assert!(!error.contains("private subprocess output"));
     }
 
+    /// What a redirected script runs for its lock, with the directory after `--`;
+    /// nothing in an ordinary run.
+    #[test]
+    fn lock_helper() {
+        let mut args = std::env::args_os().skip_while(|a| a != "--");
+        if args.next().is_some() {
+            std::process::exit(install_lock(args));
+        }
+    }
+
     /// Redirect system paths of a printed script into the fixture. The fixture path itself
     /// is held aside: a builder whose scratch lives under /Library (mac256 runs steps in
     /// /Library/_hgl-build/...) would otherwise have its own path rewritten a second time.
@@ -693,6 +765,11 @@ mod tests {
         const HELD: &str = "@fixture@";
         let fixture_text = fixture.to_str().unwrap();
         script
+            // This test binary runs `install_lock`, as the hgl-ai binary does.
+            .replace(
+                "/usr/local/bin/hgl-ai __install-lock /Library/LaunchDaemons",
+                "@lock@ /Library/LaunchDaemons",
+            )
             .replace(
                 "/usr/local/bin/hgl-ai client configure-daemon",
                 "fixture_configure",
@@ -704,6 +781,13 @@ mod tests {
                 "$owner_home/Library/",
             )
             .replace(HELD, fixture_text)
+            .replace(
+                "@lock@ ",
+                &format!(
+                    "{} --exact client::macos::tests::lock_helper --nocapture -- ",
+                    shell_quote(std::env::current_exe().unwrap().to_str().unwrap())
+                ),
+            )
             .replace(
                 "export PATH",
                 &format!(
@@ -726,6 +810,11 @@ mod tests {
         let next = daemon_pair::label(&base, Slot::B);
         let service_home = Path::new("/Library/fixture-seat-home");
         f.env.install.service_namespace = namespace.into();
+        f.env.install.target_paths.config_home = Some("role-config".into());
+        f.env.install.target_paths.data_home = Some("role-data".into());
+        f.env.account_paths = hgl_ai_config::AccountPaths::capture(|key| {
+            (key == "CODEX_HOME").then(|| "/fixture/installer-codex".into())
+        });
         f.env.install.macos_bridge.user = "_bot".into();
         f.env.install.macos_bridge.home = service_home.into();
         f.env.exe = "/usr/local/bin/hgl-ai".into();
@@ -744,6 +833,9 @@ mod tests {
                     } else {
                         Output::success("/Library/fixture-seat-home")
                     }
+                }
+                ("plutil", ["-extract", "EnvironmentVariables.XDG_DATA_HOME", ..]) => {
+                    Output::success("/Library/fixture-seat-home/role-data")
                 }
                 ("plutil", ["-extract", "UserName", ..]) => Output::success("_bot"),
                 _ => Output::failure(113, "not found"),
@@ -764,9 +856,16 @@ mod tests {
         assert!(f.runs().is_empty());
         assert!(!f.output().contains("private seat fixture"));
         assert!(!job(&base).exists());
+        assert!(!f.output().contains("/fixture/installer-codex"));
         let script = redirect(&f.output(), &fixture);
         let installed = run(&script);
         assert!(installed.status.success(), "{installed:?}");
+        let target = fixture.join("Library/fixture-seat-home");
+        assert_eq!(
+            fs::read_to_string(target.join("role-config/hgl-ai/hub.token")).unwrap(),
+            "private seat fixture"
+        );
+        assert!(target.join("role-data/hgl-ai/bridge-a.ready").is_file());
         assert_eq!(fs::read_to_string(&journal).unwrap(), "a\n");
         assert!(
             fs::read_to_string(plist(&next))
@@ -1237,7 +1336,7 @@ mod tests {
                 Service::Builder,
                 &builder_label,
                 Slot::B,
-                &fixture.join("Library/fixture-build-home")
+                &fixture.join("Library/fixture-build-home/.local/share/hgl-ai")
             )
             .unwrap()
         );

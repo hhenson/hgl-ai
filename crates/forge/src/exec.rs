@@ -229,7 +229,7 @@ pub const GITHUB_WEB_BASE: &str = "https://github.com";
 /// Default public GitHub REST API base URL for legacy `[github]` profiles.
 pub const GITHUB_API_BASE: &str = "https://api.github.com";
 /// Default public GitHub CLI hostname.
-pub(crate) const GITHUB_HOST: &str = "github.com";
+pub const GITHUB_HOST: &str = "github.com";
 
 pub(crate) fn is_github_api_host(host: &str) -> bool {
     host.eq_ignore_ascii_case(&GITHUB_API_BASE["https://".len()..])
@@ -443,7 +443,8 @@ impl GhCli {
             )));
         }
         let mut cmd = tokio::process::Command::from(self.launch.command(&self.program, || {
-            self.token.is_some() || hgl_ai_usage::auth::ProbeCredentials::from_env().github()
+            self.token.is_some()
+                || hgl_ai_usage::auth::ProbeCredentials::from_env().github(host, GITHUB_HOST)
         })?);
         for key in &self.scrub_env {
             cmd.env_remove(key);
@@ -1983,7 +1984,8 @@ mod tests {
         let probe = hgl_ai_usage::auth::ProbeCredentials::new(None, |key| {
             (key == "GH_CONFIG_DIR").then(|| dir.path().as_os_str().to_owned())
         });
-        let launch = || GhLaunch::Unattended.command("gh", || probe.github());
+        let launch =
+            || GhLaunch::Unattended.command("gh", || probe.github(GITHUB_HOST, GITHUB_HOST));
         std::fs::write(
             &path,
             "github.com:\n  user: operator\n  users:\n    operator: {}\n",

@@ -1,0 +1,11 @@
+{
+  "v": 1,
+  "id": "merged-5bd2d98148f97c5a4ad2db72",
+  "at": "20261205T041100Z",
+  "by": "controller",
+  "kind": "merged",
+  "repo": "hgl-ai",
+  "commit": "f53393f1a64070639cdb34a8ad9ef0a752ce3101",
+  "pr": 365,
+  "task": {"repo": "hgl-ai", "issue": 1007}
+}

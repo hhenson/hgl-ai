@@ -13,6 +13,8 @@ use sha2::{Digest, Sha256};
 use crate::exec::{Cancel, CargoPaths, Executor, HostError, Workspace};
 use crate::recipe::{Need, Recipe};
 use crate::selection;
+pub(crate) mod admission;
+pub use admission::BuildAdmission;
 mod schedule;
 mod step;
 use step::StepContext;
@@ -49,6 +51,8 @@ pub struct Meta {
 
 #[derive(Debug, Clone, Default)]
 pub struct Options {
+    /// Resource policy supplied by a native builder lane.
+    pub admission: Option<BuildAdmission>,
     /// Only these steps.
     pub only: Option<Vec<String>>,
     pub keep_going: bool,
@@ -170,11 +174,22 @@ fn local_cargo_key(ws: &Workspace) -> String {
 /// A builder's Cargo outputs are keyed by its build slot (hgl-ai#1064), which holds one
 /// change's checkout, updated in place: Cargo fingerprints what changed since the
 /// change's last build. A job without a slot recreates its directory on each checkout.
-fn cargo_outputs(ws: &Workspace, cargo: Option<&CargoPaths>) -> [(String, String); 2] {
-    let root = match cargo {
+fn cargo_root(ws: &Workspace, cargo: Option<&CargoPaths>) -> String {
+    match cargo {
         Some(CargoPaths::BuilderLease(slot)) => slot.display().to_string(),
         _ if ws.job.is_some() => ws.build.clone(),
         _ => format!("{}/cargo/{}", ws.build, local_cargo_key(ws)),
+    }
+}
+
+fn cargo_outputs(root: &str, group: Option<&str>) -> [(String, String); 2] {
+    let grouped;
+    let root = match group {
+        Some(name) if name != "default" => {
+            grouped = format!("{root}/groups/{name}");
+            &grouped
+        }
+        _ => root,
     };
     [
         ("CARGO_TARGET_DIR".into(), format!("{root}/target")),
@@ -305,8 +320,7 @@ pub fn drive(
     cancel: &Cancel,
     progress: &mut dyn FnMut(&Summary),
 ) -> Driven {
-    // Production stays sequential until the execution host enforces admission
-    // and the recipe revision has been audited for concurrent writes.
+    // An ordinary runner has no admission policy and uses one step.
     drive_at_width::<1>(exec, ws, recipe, meta, opts, cancel, progress)
 }
 
@@ -414,9 +428,7 @@ fn drive_at_width<const WIDTH: usize>(
         };
     }
     let mut build_env = opts.env.clone();
-    let outputs = cargo_outputs(ws, opts.cargo.as_ref());
-    build_env.retain(|(k, _)| !outputs.iter().any(|(name, _)| k == name));
-    build_env.extend_from_slice(&outputs);
+    let cargo_root = cargo_root(ws, opts.cargo.as_ref());
     if let Some(CargoPaths::Task { home }) = &opts.cargo {
         build_env.push(("CARGO_HOME".into(), home.display().to_string()));
     }
@@ -515,6 +527,33 @@ fn drive_at_width<const WIDTH: usize>(
             unreachable: false,
         };
     }
+    // Establish the scratch roots on the execution host, before recipe code can
+    // change the checkout or its directories. Selection-omitted steps need none.
+    let indices: Vec<_> = planned
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, p))| !p.is_skipped())
+        .map(|(i, _)| i)
+        .collect();
+    let scratch_root = if indices.is_empty() || cancel.is_cancelled() {
+        ws.tmp.clone()
+    } else {
+        match exec.prepare_step_dirs(ws, &indices) {
+            Ok(root) => root,
+            Err(HostError::Failed(why)) => {
+                return Driven {
+                    summary: not_run(s, format!("step scratch: {why}")),
+                    unreachable: false,
+                };
+            }
+            Err(HostError::Unreachable(_)) => {
+                return Driven {
+                    summary: s,
+                    unreachable: true,
+                };
+            }
+        }
+    };
     let context = StepContext {
         exec,
         ws,
@@ -522,9 +561,11 @@ fn drive_at_width<const WIDTH: usize>(
         opts,
         build_env,
         mirrors,
-        outputs,
+        cargo_root,
+        scratch_root,
     };
-    schedule::run(&context, planned, s, started, cancel, progress, WIDTH)
+    let width = opts.admission.as_ref().map_or(WIDTH, |a| a.width);
+    schedule::run(&context, planned, s, started, cancel, progress, width)
 }
 
 #[cfg(test)]

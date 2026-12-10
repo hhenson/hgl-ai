@@ -103,6 +103,7 @@ struct Opts {
     remote: bool,
     block_remote_owner: bool,
     concurrency: Option<u32>,
+    step_memory_gib: Option<u32>,
     toolchains: Option<Vec<String>>,
     heartbeat: Option<Duration>,
     /// Runs on the hub before the service starts.
@@ -121,6 +122,34 @@ fn fake_ssh() -> PathBuf {
         "CARGO_BIN_EXE_hgl-ai-remote-helper"
     )));
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/fake-ssh")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_lane_applies_its_budget_to_sequential_revisions() {
+    let Some(r) = Rig::start_with(Opts {
+        step_memory_gib: Some(1),
+        ..Opts::default()
+    })
+    .await
+    else {
+        return;
+    };
+    let recipe = "repo='demo'\n[[step]]\nname='large'\nrun='exit 42'\nmemcap_gb=2\n";
+    store::recipe_put(&r.bus, recipe, None).await.unwrap();
+    let job = r.job(&hgl_ai_proto::build::new_build_id(), &r.heads[0]);
+    r.send(&job).await;
+    let summary = r.receipt(&job.id).await;
+    assert_eq!(summary.status, BuildStatus::NotRun, "{summary:?}");
+    assert_eq!(summary.steps.len(), 1);
+    assert!(
+        summary.steps[0]
+            .reason
+            .as_ref()
+            .unwrap()
+            .contains("2147483648 bytes")
+    );
+    assert!(summary.steps[0].log.is_none());
+    r.stop().await;
 }
 
 /// A TCP proxy to the hub at `url`; setting the flag drops everything both ways while the
@@ -230,6 +259,7 @@ impl Rig {
         // Most of the rig's jobs build no Rust: a macOS session lane seeds no toolchain for
         // them (hgl-ai#778).
         cfg.builder.rust = o.rust;
+        cfg.builder.step_memory_gib = o.step_memory_gib;
         if let Some(concurrency) = o.concurrency {
             cfg.builder.concurrency = concurrency;
         }
@@ -822,10 +852,13 @@ async fn a_change_keeps_its_slot_and_two_changes_never_share_one() {
 repo = "demo"
 [[step]]
 name = "compile"
+cargo_group = "app"
 run = 'CARGO_HOME="$TMPDIR/cargo-home" cargo build --offline -v --color never'
 memcap_gb = 4
 [[step]]
 name = "run"
+cargo_group = "app"
+needs = ["step:compile"]
 run = 'test "$("$CARGO_TARGET_DIR/debug/app")" = "$(cat expect.txt)"'
 time = "30s"
 "#;
@@ -868,6 +901,9 @@ time = "30s"
     let [src] = &checkouts()[..] else {
         panic!("one slot: {:?}", checkouts())
     };
+    let group = src.parent().unwrap().join("groups/app");
+    assert!(group.join("target/debug/app").is_file());
+    assert!(group.join("intermediates").is_dir());
     let untouched = mtime(src);
     // A step can write the checkout: a repository planted in place of its `.git` is
     // never used.
@@ -2746,6 +2782,14 @@ async fn restart_abandons_owned_runs_and_skips_cancelled_deliveries() {
     foreground.id = "20261127-150000-cacaca".into();
     foreground.builder_job = false;
     store::run_put(&r.bus, &foreground).await.unwrap();
+    let mut stopped_foreground = foreground.clone();
+    stopped_foreground.id = "20261127-150000-eeeeee".into();
+    stopped_foreground.status = BuildStatus::Paused;
+    let owner =
+        hgl_ai_build::orphan::ForegroundRun::register(&r.cfg, &stopped_foreground.id).unwrap();
+    owner.record_start(&stopped_foreground).unwrap();
+    store::run_put(&r.bus, &stopped_foreground).await.unwrap();
+    drop(owner);
     let mut foreign = running.clone();
     foreign.id = "20261127-150000-dadada".into();
     foreign.host = "other".into();
@@ -2760,7 +2804,7 @@ async fn restart_abandons_owned_runs_and_skips_cancelled_deliveries() {
     r.stop = stop;
     r.svc = Some(svc);
     for (id, reason) in [
-        (&job.id, store::ABANDONED),
+        (&job.id, "owner restarted"),
         (&cancelled.id, store::CANCELLED),
     ] {
         let refusal = r.receipt(id).await;
@@ -2768,12 +2812,84 @@ async fn restart_abandons_owned_runs_and_skips_cancelled_deliveries() {
         assert_eq!(refusal.reason.as_deref(), Some(reason));
         assert!(refusal.steps.is_empty());
     }
+    for id in [&job.id, &stopped_foreground.id] {
+        let stopped = store::run_get(&r.bus, id).await.unwrap().unwrap();
+        assert_eq!(stopped.status, BuildStatus::Stopped);
+        assert_eq!(stopped.reason.as_deref(), Some("owner restarted"));
+        assert!(stopped.ended_at.is_some());
+    }
     for expected in [foreground, foreign] {
         assert_eq!(
             store::run_get(&r.bus, &expected.id).await.unwrap(),
             Some(expected)
         );
     }
+    r.stop().await;
+}
+
+#[tokio::test]
+async fn a_sweep_stops_old_unheld_runs_and_preserves_recent_and_live_runs() {
+    use hgl_ai_proto::timer::{PendingTick, SCHEDULE_BUILDER_SWEEP, TimerName, tick_event_id};
+
+    let Some(r) = Rig::start().await else {
+        return;
+    };
+    until("builder startup", || async {
+        r.bus
+            .builders()
+            .await
+            .unwrap()
+            .iter()
+            .any(|b| b.label == r.lane.label)
+    })
+    .await;
+    let now = chrono::Utc::now().timestamp();
+    let builder = r.lane.record();
+    let build = |id, started| {
+        let mut run = hgl_ai_build::request::queued(&r.job(id, &r.heads[0]), &builder);
+        run.started_at = hgl_ai_proto::timer::secs_to_stamp(started);
+        run.status = BuildStatus::Paused;
+        run
+    };
+    let old = now - r.cfg.turn_timeout().as_secs() as i64 - 600;
+    let gone = build("20261127-150000-000001", old);
+    let live = build("20261127-150000-000002", old);
+    let recent = build("20261127-150000-000003", now);
+    // This also represents an outgoing process whose jobs outlive the new lane's lease.
+    let path = r.lane.logs.with_extension("live").join(&live.id);
+    let _held = hgl_ai_build::lock::FileLock::try_lock(&path)
+        .unwrap()
+        .unwrap();
+    for run in [&gone, &live, &recent] {
+        store::run_put(&r.bus, run).await.unwrap();
+    }
+    let schedule = TimerName::new(SCHEDULE_BUILDER_SWEEP).unwrap();
+    let tick = PendingTick {
+        id: tick_event_id(&schedule, i128::from(now), 1, 1),
+        seq: 1,
+        due: now,
+        fired_at: now,
+        not_after: now + 120,
+        manual: true,
+    };
+    r.bus
+        .publish_hub_event(&tick.to_event(&schedule, "scheduler"))
+        .await
+        .unwrap();
+    until("orphan sweep", || async {
+        store::run_get(&r.bus, &gone.id)
+            .await
+            .unwrap()
+            .is_some_and(|s| s.status == BuildStatus::Stopped)
+    })
+    .await;
+    for expected in [live, recent] {
+        assert_eq!(
+            store::run_get(&r.bus, &expected.id).await.unwrap(),
+            Some(expected)
+        );
+    }
+    r.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3133,6 +3249,14 @@ async fn a_failed_remote_takeover_keeps_the_local_lane_running() {
     else {
         return;
     };
+    let previous = r.job("20261208-115900-dddddd", &r.heads[0]);
+    let mut orphan = hgl_ai_build::request::queued(&previous, &r.lane.record());
+    orphan.host = "win1".into();
+    orphan.proxy = Some("lab1".into());
+    orphan.platform = hgl_ai_proto::build::Platform::Windows;
+    orphan.executor = "ssh".into();
+    orphan.status = BuildStatus::Running;
+    store::run_put(&r.bus, &orphan).await.unwrap();
     let started = r.root.join("started");
     let finish = r.root.join("finish");
     let recipe = format!(
@@ -3160,6 +3284,10 @@ async fn a_failed_remote_takeover_keeps_the_local_lane_running() {
         })
     })
     .await;
+    assert_eq!(
+        store::run_get(&r.bus, &orphan.id).await.unwrap(),
+        Some(orphan.clone())
+    );
     std::fs::write(&finish, "").unwrap();
     let s = r.receipt(&local.id).await;
     assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
@@ -3177,6 +3305,9 @@ async fn a_failed_remote_takeover_keeps_the_local_lane_running() {
     std::fs::remove_file(r.root.join("remote/owner")).unwrap();
     let s = r.receipt(&remote.id).await;
     assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+    let stopped = store::run_get(&r.bus, &orphan.id).await.unwrap().unwrap();
+    assert_eq!(stopped.status, BuildStatus::Stopped);
+    assert_eq!(stopped.reason.as_deref(), Some("owner restarted"));
     until("the remote lane to report recovery", || async {
         r.bus
             .builders()

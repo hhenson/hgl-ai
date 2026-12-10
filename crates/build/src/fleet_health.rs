@@ -10,10 +10,13 @@ use hgl_ai_bus::Bus;
 use hgl_ai_config::Fleet;
 use hgl_ai_proto::build::{BuildStatus, BuilderRecord, BuilderRestarts, Summary, check_build_id};
 use hgl_ai_proto::redact::single_line;
-use hgl_ai_proto::{HostRecord, Seat, parse_stamp, utc_stamp};
+use hgl_ai_proto::{HostRecord, Seat, TaskKey, parse_stamp, utc_stamp};
 use serde::Serialize;
 
 use crate::store::{SHUTDOWN_REQUEUE, StoreError};
+
+mod priority;
+pub use priority::{EvidenceGap, PriorityAssignment, assigned_idle_incident};
 
 const HEARTBEAT_LIMIT: TimeDelta = TimeDelta::minutes(5);
 const DRAIN_LIMIT: TimeDelta = TimeDelta::minutes(30);
@@ -60,6 +63,82 @@ pub enum Finding {
         elapsed_secs: u64,
         timeout_secs: u64,
     },
+    /// An assigned seat holding an open owner-priority task has had no turn for the
+    /// configured threshold (hgl-ai#1467).
+    IdlePrioritySeat {
+        incident: String,
+        task: TaskKey,
+        seat: Seat,
+        host: String,
+        priority: String,
+        assigned_at: DateTime<Utc>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        last_turn_ended_at: Option<DateTime<Utc>>,
+        idle_since: DateTime<Utc>,
+        elapsed_secs: u64,
+        threshold_secs: u64,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        waits: Vec<String>,
+    },
+    /// The same seat without reliable turn evidence covering its assignment.
+    PriorityActivityUnknown {
+        incident: String,
+        task: TaskKey,
+        seat: Seat,
+        host: String,
+        priority: String,
+        assigned_at: DateTime<Utc>,
+        elapsed_secs: u64,
+        threshold_secs: u64,
+        reason: String,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        waits: Vec<String>,
+    },
+    /// A record the owner-priority join needed could not be read.
+    PriorityEvidenceUnavailable {
+        reference: String,
+        detail: String,
+    },
+}
+
+impl Finding {
+    /// The incident this finding belongs to. It names the affected host, builder or build,
+    /// never evidence that moves while the fault lasts (heartbeat age, restart count,
+    /// builds added to a requeue list), so a subscriber can suppress repeats of one
+    /// incident and tell a recurrence after clearing from a continuation (hgl-ai#1423).
+    /// Names are single-line and bounded so the key is safe in hub state.
+    pub fn incident_key(&self) -> String {
+        let clean = |s: &str| single_line(s, 100);
+        match self {
+            Self::MissingBridge { host, .. } => format!("missing-bridge:{}", clean(host)),
+            Self::StaleBridge { host, .. } => format!("stale-bridge:{}", clean(host)),
+            Self::StuckBridge { host, instance, .. } => {
+                format!("stuck-bridge:{}:{}", clean(host), clean(instance))
+            }
+            Self::UnreachableBuilder { builder } => {
+                format!("unreachable-builder:{}", clean(builder))
+            }
+            Self::NonActiveBuilder { builder, .. } => {
+                format!("non-active-builder:{}", clean(builder))
+            }
+            Self::BuilderRestarts { builder, .. } => {
+                format!("builder-restarts:{}", clean(builder))
+            }
+            Self::ShutdownRequeues { builder, .. } => {
+                format!("shutdown-requeues:{}", clean(builder))
+            }
+            Self::OverdueBuild {
+                builder, build_id, ..
+            } => format!("overdue-build:{}:{}", clean(builder), clean(build_id)),
+            // One seat's assignment of one task, whether the clock or only its evidence
+            // is missing: the same incident (hgl-ai#1467).
+            Self::IdlePrioritySeat { incident, .. }
+            | Self::PriorityActivityUnknown { incident, .. } => single_line(incident, 300),
+            Self::PriorityEvidenceUnavailable { reference, .. } => {
+                format!("priority-evidence:{}", clean(reference))
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -75,6 +154,10 @@ pub struct Snapshot {
     pub builders: Vec<BuilderRecord>,
     pub runs: Vec<Summary>,
     pub shutdown_requeues: Vec<ShutdownRequeue>,
+    /// Current owner-priority assignments, joined by a reader with Forge access.
+    pub priority: Vec<PriorityAssignment>,
+    /// Records that join could not read.
+    pub priority_gaps: Vec<EvidenceGap>,
 }
 
 /// Read the hub without changing fleet state. Read retained revisions so a build
@@ -112,6 +195,7 @@ pub async fn read(bus: &Bus, now: DateTime<Utc>) -> Result<Snapshot, StoreError>
         builders,
         runs,
         shutdown_requeues,
+        ..Snapshot::default()
     })
 }
 
@@ -197,7 +281,19 @@ pub fn evaluate(
             });
         }
     }
+    priority::check(policy, snapshot, now, &mut findings);
     findings
+}
+
+/// A fresh, awake heartbeat of a bridge that is not draining: its seats are served.
+fn serves(record: &HostRecord, now: DateTime<Utc>) -> bool {
+    let draining = record
+        .bridge
+        .as_ref()
+        .is_some_and(|b| b.upgrading || b.draining_since.is_some());
+    parse_stamp(&record.updated_at).is_some_and(|at| now - at < HEARTBEAT_LIMIT)
+        && !draining
+        && record.power.awake()
 }
 
 fn check_bridges(
@@ -221,11 +317,7 @@ fn check_bridges(
             .entry(record.host.as_str())
             .or_default()
             .push((record, at));
-        let draining = record
-            .bridge
-            .as_ref()
-            .is_some_and(|b| b.upgrading || b.draining_since.is_some());
-        if now - at < HEARTBEAT_LIMIT && !draining && record.power.awake() {
+        if serves(record, now) {
             serving.extend(record.seats.iter().map(|seat| &seat.seat));
         }
     }
@@ -322,6 +414,18 @@ fn seats_text(seats: &[Seat]) -> String {
     }
 }
 
+fn waits_text(waits: &[String]) -> String {
+    if waits.is_empty() {
+        "none known".into()
+    } else {
+        waits
+            .iter()
+            .map(|w| single_line(w, 100))
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+}
+
 impl fmt::Display for Finding {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let clean = |s| single_line(s, 100);
@@ -410,6 +514,60 @@ impl fmt::Display for Finding {
                 "orphan build {} on {} has been running for {elapsed_secs}s (turn timeout {timeout_secs}s)",
                 clean(build_id),
                 clean(builder)
+            ),
+            Self::IdlePrioritySeat {
+                task,
+                seat,
+                host,
+                priority,
+                assigned_at,
+                last_turn_ended_at,
+                idle_since,
+                elapsed_secs,
+                threshold_secs,
+                waits,
+                ..
+            } => write!(
+                f,
+                "seat {seat} on {} holds owner-priority {}#{} ({}) with no turn for {elapsed_secs}s \
+                 since {} (assigned {}, last turn ended {}; threshold {threshold_secs}s; waits: {})",
+                clean(host),
+                clean(&task.repo),
+                task.issue,
+                clean(priority),
+                utc_stamp(*idle_since),
+                utc_stamp(*assigned_at),
+                last_turn_ended_at.map_or_else(|| "never observed".into(), utc_stamp),
+                waits_text(waits),
+            ),
+            Self::PriorityActivityUnknown {
+                task,
+                seat,
+                host,
+                priority,
+                assigned_at,
+                elapsed_secs,
+                threshold_secs,
+                reason,
+                waits,
+                ..
+            } => write!(
+                f,
+                "seat {seat} on {} holds owner-priority {}#{} ({}) assigned {} ({elapsed_secs}s ago) \
+                 without turn evidence: {} (threshold {threshold_secs}s; waits: {})",
+                clean(host),
+                clean(&task.repo),
+                task.issue,
+                clean(priority),
+                utc_stamp(*assigned_at),
+                clean(reason),
+                waits_text(waits),
+            ),
+            Self::PriorityEvidenceUnavailable { reference, detail } => write!(
+                f,
+                "owner-priority evidence unavailable at {}: {}",
+                clean(reference),
+                clean(detail)
             ),
         }
     }

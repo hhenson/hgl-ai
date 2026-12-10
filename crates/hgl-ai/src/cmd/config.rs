@@ -14,6 +14,8 @@ pub struct Args {
 
 #[derive(clap::Subcommand)]
 enum Cmd {
+    /// Print an account-local path from the active configuration.
+    Path { key: PathKey },
     /// Check one configuration file: parse and validate it with this binary's
     /// schema, and report the deployment values its checks need but it lacks.
     /// Exits non-zero on any problem.
@@ -23,8 +25,24 @@ enum Cmd {
     },
 }
 
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum PathKey {
+    DataDir,
+    /// Seat credential stored by the installer, independent of a process role override.
+    ClientToken,
+}
+
 pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     match args.cmd {
+        Cmd::Path { key } => {
+            let cfg = ctx.load_config()?;
+            let path = match key {
+                PathKey::DataDir => cfg.data_dir()?,
+                PathKey::ClientToken => hgl_ai_config::expand(&cfg.hub.token_file)?,
+            };
+            println!("{}", path.display());
+            Ok(EXIT_OK)
+        }
         Cmd::Check { file } => check(ctx, &file),
     }
 }

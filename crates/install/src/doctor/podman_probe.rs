@@ -41,16 +41,6 @@ const TOKEN_VARIABLES: [&str; 12] = [
     "GOOGLE_APPLICATION_CREDENTIALS",
     "SSH_AUTH_SOCK",
 ];
-const TOKEN_FILES: [&str; 8] = [
-    ".config/gh/hosts.yml",
-    ".git-credentials",
-    ".netrc",
-    ".codex/auth.json",
-    ".claude/.credentials.json",
-    ".gemini/oauth_creds.json",
-    ".config/agy",
-    ".config/gcloud/application_default_credentials.json",
-];
 const SOCKETS: [&str; 3] = [
     "/var/run/docker.sock",
     "/run/podman/podman.sock",
@@ -73,6 +63,7 @@ struct Probe {
     /// Prefix of every absolute path: `/` in the container, a directory in tests.
     root: PathBuf,
     home: PathBuf,
+    paths: hgl_ai_config::AccountPaths,
     euid: u32,
     egid: u32,
     groups: usize,
@@ -100,6 +91,7 @@ impl Probe {
         Probe {
             root: PathBuf::from("/"),
             home: home(),
+            paths: hgl_ai_config::AccountPaths::current(),
             euid,
             egid,
             // An error is a group the probe does not know.
@@ -148,13 +140,35 @@ impl Probe {
 
     /// A denied home or token path is passed over: the step cannot read it either.
     fn no_token_files(&self) -> bool {
-        [self.home.clone(), self.path(SERVICE_HOME)]
+        use hgl_ai_proto::Runtime;
+        let native = hgl_ai_config::AccountPaths::default();
+        let active = &self.paths;
+        [
+            (&self.home, active),
+            (&self.home, &native),
+            (&self.path(SERVICE_HOME), &native),
+        ]
+        .into_iter()
+        .all(|(home, paths)| {
+            [
+                paths.gh_dir(home).join("hosts.yml"),
+                home.join(".git-credentials"),
+                home.join(".netrc"),
+                paths.runtime_home(home, Runtime::Codex).join("auth.json"),
+                paths
+                    .runtime_home(home, Runtime::Claude)
+                    .join(".credentials.json"),
+                paths
+                    .runtime_home(home, Runtime::Agy)
+                    .join("oauth_creds.json"),
+                paths.config_home(home).join("agy"),
+                paths
+                    .config_home(home)
+                    .join("gcloud/application_default_credentials.json"),
+            ]
             .iter()
-            .all(|dir| {
-                TOKEN_FILES
-                    .iter()
-                    .all(|t| matches!(seen(&dir.join(t)), Seen::Absent | Seen::Denied))
-            })
+            .all(|path| matches!(seen(path), Seen::Absent | Seen::Denied))
+        })
     }
 
     fn no_engine_socket(&self) -> bool {
@@ -240,6 +254,7 @@ mod tests {
         let probe = Probe {
             root: d.path().to_path_buf(),
             home: d.path().join("work/home"),
+            paths: Default::default(),
             euid,
             egid: euid,
             groups: 0,

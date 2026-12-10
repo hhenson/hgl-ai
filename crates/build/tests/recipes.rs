@@ -1179,7 +1179,7 @@ fn hgl_core_recipe_pins_compiler_and_filters_doc_changes() {
             (
                 "compiler",
                 "hgl-compiler",
-                "14796d95fbed8aa3fdcb0908dac1078a26df6205",
+                "272b26838db76e7602dba8117adf488c49656084",
                 true
             ),
             (
@@ -1428,6 +1428,34 @@ fn hgl_core_conformance_execution_selection() {
     );
 }
 
+/// hgl-ai#1449 (owner ruling on hgl-ai#1444): hgl-ai's own farm code is Rust, so no
+/// step of its recipe declares or runs Python or Perl.
+#[test]
+fn hgl_ai_recipe_needs_neither_python_nor_perl() {
+    use hgl_ai_build::recipe::Need;
+    use hgl_ai_proto::build::Platform;
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../recipes/hgl-ai.toml");
+    let r = Recipe::parse(&std::fs::read_to_string(p).unwrap()).unwrap();
+    for platform in [Platform::Linux, Platform::Macos] {
+        for step in r.plan(platform, None).unwrap() {
+            let interpreter = |word: &str| word.starts_with("python") || word == "perl";
+            assert!(
+                !step
+                    .needs()
+                    .iter()
+                    .any(|n| matches!(n, Need::Tool(t) if interpreter(t))),
+                "{}: {:?}",
+                step.name,
+                step.needs()
+            );
+            let run = step.run_for(platform).unwrap();
+            // Words as commands are named; `Python-era` in a message is another word.
+            let words = run.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'));
+            assert!(!words.into_iter().any(interpreter), "{}: {run}", step.name);
+        }
+    }
+}
+
 /// hgl-ai#1109: the recipe builds the x86_64 Linux package the release publishes,
 /// through the script `release.yml`'s `build` job calls, with the release's target,
 /// C toolchain and pinned Rust toolchain, and keeps the archive and its sidecar.
@@ -1443,8 +1471,8 @@ fn hgl_ai_recipe_builds_the_x86_64_linux_release_package() {
     let linux_plan = r.plan(Platform::Linux, None).unwrap();
     assert_eq!(
         linux_plan.len(),
-        64,
-        "64 Linux steps in recipes/hgl-ai.toml"
+        63,
+        "63 Linux steps in recipes/hgl-ai.toml"
     );
     let pr_applicable: Vec<_> = linux_plan
         .iter()
@@ -1456,8 +1484,8 @@ fn hgl_ai_recipe_builds_the_x86_64_linux_release_package() {
         .collect();
     assert_eq!(
         pr_applicable.len(),
-        63,
-        "63 applicable Linux steps for PR builds (excluding main/release-only musl)"
+        62,
+        "62 applicable Linux steps for PR builds (excluding main/release-only musl)"
     );
     assert!(
         pr_applicable

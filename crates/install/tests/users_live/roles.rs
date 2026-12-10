@@ -100,6 +100,7 @@ async fn roles_hold_and_seats_cannot_speak_as_the_owner() {
         collected_at: "20261127T000000Z".into(),
         source_age_s: 0,
         buckets: vec![],
+        exhaustion: vec![],
         limit_reached: None,
         unparsed: vec![],
         replaced_by: None,

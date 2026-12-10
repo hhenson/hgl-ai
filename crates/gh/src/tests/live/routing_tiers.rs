@@ -72,6 +72,7 @@ async fn setup(b: &Bus) -> (crate::Settings, Seat, Seat, Seat) {
                 effort: None,
                 turn: None,
                 held: None,
+                activity: None,
             })
             .collect(),
         memcap_gb: 64,

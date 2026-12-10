@@ -91,13 +91,17 @@ pub fn service_home() -> io::Result<PathBuf> {
 /// `CACHE`): the steps' `CARGO_HOME` (`cargo`), whose downloaded dependency data are
 /// links into [`fetch_cache`].
 pub fn builder_cache(home: &Path) -> PathBuf {
-    home.join(".cache/hgl-ai/seatbelt-builder")
+    hgl_ai_config::AccountPaths::current()
+        .cache_dir(home)
+        .join("seatbelt-builder")
 }
 
 /// The builder account's dependency fetch cache (hgl-ai#555, #559 invariants A1): the
 /// root is the supervisor's; see [`FetchLayout`]. Never inside [`builder_cache`].
 pub fn fetch_cache(home: &Path) -> PathBuf {
-    home.join(".cache/hgl-ai/seatbelt-fetch")
+    hgl_ai_config::AccountPaths::current()
+        .cache_dir(home)
+        .join("seatbelt-fetch")
 }
 
 /// The roots a builder step's profile is composed on: the step cache (the profile's
@@ -969,6 +973,15 @@ impl Launch {
 
     /// Deny access to a provider's credential file even if a broader root is granted.
     pub fn deny_file(&mut self, path: &Path) -> io::Result<()> {
+        self.deny_file_operations(path, "file-read* file-write*")
+    }
+
+    /// Let a turn read its task record while reserving mutations for the bridge.
+    pub fn deny_file_write(&mut self, path: &Path) -> io::Result<()> {
+        self.deny_file_operations(path, "file-write*")
+    }
+
+    fn deny_file_operations(&mut self, path: &Path, operations: &str) -> io::Result<()> {
         let real = path.canonicalize()?;
         for path in [Some(path), (real != path).then_some(real.as_path())]
             .into_iter()
@@ -977,7 +990,7 @@ impl Launch {
             let key = format!("DENY{}", self.params.len());
             self.params.push((key.clone(), path.as_os_str().to_owned()));
             self.final_rules.push_str(&format!(
-                "(deny file-read* file-write* (literal (param \"{key}\")))\n"
+                "(deny {operations} (literal (param \"{key}\")))\n"
             ));
         }
         Ok(())
@@ -1007,6 +1020,16 @@ impl Launch {
     /// `.` or `..`. The sandbox matches resolved paths, so a link put in it later
     /// grants nothing.
     fn grant_resolved(&mut self, path: &Path) -> io::Result<()> {
+        self.resolved_root(path, "file-read*")
+    }
+
+    /// The supervisor resolved this step's scratch parent and created the
+    /// directory before dispatch. Never re-resolve it through a later symlink.
+    pub fn grant_prepared_scratch(&mut self, path: &Path) -> io::Result<()> {
+        self.resolved_root(path, "file-read* file-write*")
+    }
+
+    fn resolved_root(&mut self, path: &Path, ops: &str) -> io::Result<()> {
         use std::path::Component;
         if !path.is_absolute()
             || path
@@ -1015,7 +1038,7 @@ impl Launch {
         {
             return Err(io::Error::other("a resolved grant must be canonical"));
         }
-        self.push_root(path, "file-read*");
+        self.push_root(path, ops);
         Ok(())
     }
 
@@ -1152,9 +1175,7 @@ impl Launch {
             self.grant_resolved(rustup)?;
             self.set_env("RUSTUP_HOME", rustup);
         }
-        let cargo = std::env::var_os("CARGO_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".cargo"));
+        let cargo = hgl_ai_config::AccountPaths::current().cargo_home(home);
         for path in [
             cargo.join("bin"),
             home.join(".local/bin"),

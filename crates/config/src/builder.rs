@@ -26,6 +26,12 @@ pub struct Builder {
     /// Builds at a time on this host.
     #[serde(default = "one", skip_serializing_if = "is_one")]
     pub concurrency: u32,
+    /// Native lane step budget in GiB after host headroom. Unset until configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_memory_gib: Option<u32>,
+    /// Audited imported revision per repository. All other builds run at width one.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub parallel_revisions: BTreeMap<String, u64>,
     /// Route seat worktree builds through this host's own builder (one-host-first rollout).
     #[serde(default, skip_serializing_if = "is_no")]
     pub worktree: bool,
@@ -70,6 +76,8 @@ impl Default for Builder {
             local: true,
             image_digest: None,
             concurrency: 1,
+            step_memory_gib: None,
+            parallel_revisions: BTreeMap::new(),
             worktree: false,
             cargo_cache_gib: cache_gib(),
             sdk: BTreeMap::new(),
@@ -250,6 +258,21 @@ pub fn validate(b: &Builder, host: &str) -> Result<(), String> {
     if b.concurrency == 0 {
         return Err("builder.concurrency must be at least 1".into());
     }
+    if b.step_memory_gib.is_some()
+        && (!b.local || b.image_digest.is_some() || b.step_memory_gib == Some(0))
+    {
+        return Err(
+            "builder.step_memory_gib requires a positive budget on a native local lane".into(),
+        );
+    }
+    if !b.parallel_revisions.is_empty() && b.step_memory_gib.is_none() {
+        return Err("builder.parallel_revisions requires builder.step_memory_gib".into());
+    }
+    for (repo, rev) in &b.parallel_revisions {
+        if hgl_ai_proto::build::check_repo(repo).is_err() || *rev == 0 {
+            return Err("builder.parallel_revisions requires repository names and positive imported revisions".into());
+        }
+    }
     let mut labels = std::collections::BTreeSet::from([host.to_string()]);
     for r in &b.remote {
         let label = r.label(host);
@@ -365,6 +388,22 @@ duration = "30m"
             };
             assert_eq!(validate(&b, "host").is_ok(), valid, "{user}");
         }
+    }
+
+    #[test]
+    fn parallel_revision_requires_a_native_budget() {
+        let mut b = Builder::default();
+        b.parallel_revisions.insert("demo".into(), 3);
+        assert!(validate(&b, "host").is_err());
+        b.step_memory_gib = Some(0);
+        assert!(validate(&b, "host").is_err());
+        b.step_memory_gib = Some(48);
+        assert!(validate(&b, "host").is_ok());
+        b.local = false;
+        assert!(validate(&b, "host").is_err());
+        b.local = true;
+        b.parallel_revisions.insert("demo".into(), 0);
+        assert!(validate(&b, "host").is_err());
     }
 
     #[test]

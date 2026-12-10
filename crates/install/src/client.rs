@@ -155,7 +155,7 @@ pub async fn configure(
     let existing = load_config(sys, env)?;
     let wait = wait_deadline(o, existing.as_ref());
     let created = existing.is_none();
-    let mut cfg = existing.unwrap_or_else(|| Config::new(o.host.clone()));
+    let mut cfg = existing.unwrap_or_else(|| env.new_config(o.host.clone()));
     // The units locks are held from before the configuration the replacement reads,
     // through the handover. A handover still draining is waited out with --wait, or
     // refused, naming the flag, before anything is written (hgl-ai#1194).
@@ -189,8 +189,12 @@ pub async fn configure(
         cfg.builder.user = Some(user.clone());
     }
     cfg.hub.url = o.hub.clone();
-    let token_dst = env.client_token_path();
-    cfg.hub.token_file = env.contract(&token_dst);
+    // Dedicated daemons keep an installer-managed copy that preflight can reopen as
+    // the role. A login client can already have its own configured credential file.
+    if daemon.is_some() {
+        cfg.hub.token_file = env.contract(&env.client_token_path());
+    }
+    let token_dst = env.expand(&cfg.hub.token_file);
     if let Some(w) = &o.work_root {
         cfg.paths.work_root = env.contract(&absolute(env.expand(w)));
     }
@@ -646,6 +650,7 @@ mod tests {
         let f = fake(d.path());
         let mut cfg = Config::new("old");
         cfg.limits.memcap_gb = 128;
+        cfg.hub.token_file = "~/private/seat.cred".into();
         cfg.builder.user = Some("builder".into());
         cfg.server = Some(hgl_ai_config::Server::default());
         crate::save_config(&f, &f.env, &cfg).unwrap();
@@ -663,6 +668,11 @@ mod tests {
             ),
             ("build-1", 128, "~/w")
         );
+        assert_eq!(c.hub.token_file, "~/private/seat.cred");
+        let seat = f.env.expand(&c.hub.token_file);
+        assert_eq!(f.mode(&seat).unwrap(), 0o600);
+        assert_eq!(f.read_to_string(&seat).unwrap(), "c0ffee\n");
+        assert!(!f.env.client_token_path().exists());
         assert!(c.server.is_some(), "the hub's section survives");
         assert_eq!(c.builder.user.as_deref(), Some("builder"));
         assert!(

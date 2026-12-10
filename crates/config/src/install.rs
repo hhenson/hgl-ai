@@ -20,6 +20,9 @@ pub struct Account {
 #[serde(deny_unknown_fields)]
 pub struct InstallProfile {
     pub service_namespace: String,
+    /// XDG roots relative to each dedicated account's registered home.
+    #[serde(default)]
+    pub target_paths: TargetPaths,
     #[serde(default)]
     pub previous_service_namespaces: Vec<String>,
     pub linux_server: Account,
@@ -29,6 +32,26 @@ pub struct InstallProfile {
     pub lander_user: String,
     pub bridge_git: CommitIdentity,
     pub builder_git: CommitIdentity,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TargetPaths {
+    pub config_home: Option<PathBuf>,
+    pub data_home: Option<PathBuf>,
+}
+
+impl TargetPaths {
+    pub fn for_home(&self, home: &Path) -> crate::AccountPaths {
+        crate::AccountPaths::capture(|key| {
+            let path = match key {
+                "XDG_CONFIG_HOME" => self.config_home.as_ref()?,
+                "XDG_DATA_HOME" => self.data_home.as_ref()?,
+                _ => return None,
+            };
+            Some(home.join(path).into_os_string())
+        })
+    }
 }
 
 pub fn account_name(name: &str) -> bool {
@@ -110,6 +133,21 @@ impl InstallProfile {
             return Err(ConfigError::Invalid(
                 "invalid launchd service namespace in install.toml".into(),
             ));
+        }
+        for dir in self
+            .target_paths
+            .config_home
+            .iter()
+            .chain(&self.target_paths.data_home)
+        {
+            if dir.as_os_str().is_empty()
+                || !dir.components().all(|c| matches!(c, Component::Normal(_)))
+                || !dir.to_str().is_some_and(|s| !s.contains(char::is_control))
+            {
+                return Err(ConfigError::Invalid(
+                    "target_paths must be directories relative to the role home".into(),
+                ));
+            }
         }
         for (role, account) in [
             ("linux_server", &self.linux_server),

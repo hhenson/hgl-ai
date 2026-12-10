@@ -240,6 +240,24 @@ async fn install_stages_named_forge_profiles_through_both_config_writers() {
             repos: std::collections::BTreeMap::new(),
             ..Default::default()
         });
+        let forge = source.forge.as_mut().unwrap();
+        forge.webhooks.insert(
+            "events".into(),
+            hgl_ai_config::ForgeWebhook {
+                url: "https://events.example/changes".into(),
+                events: vec!["push".into()],
+                secret_file: "/private-fixture/signing.key".into(),
+            },
+        );
+        forge.repositories.insert(
+            "hgl-compiler".into(),
+            hgl_ai_config::ForgeRepository {
+                adopt: true,
+                webhooks: vec!["events".into()],
+                ..Default::default()
+            },
+        );
+        source.github.merge_token_file = Some("/private-fixture/lander.token".into());
         if explicit_legacy {
             source.github.owner = "acme".into();
             source.github.clone_url = clone_url.into();
@@ -263,6 +281,12 @@ async fn install_stages_named_forge_profiles_through_both_config_writers() {
             "https://forge.example.test/root/acme/hgl-compiler.git"
         );
         let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("/private-fixture/"));
+        assert_eq!(
+            staged.github.token_file,
+            Some(state(&f.sys).join("github.token").display().to_string())
+        );
+        assert!(staged.forge.as_ref().unwrap().webhooks.is_empty());
         if explicit_legacy {
             assert!(text.contains("owner = \"acme\""));
             assert!(

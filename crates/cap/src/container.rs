@@ -134,8 +134,62 @@ pub fn empty(slice: &str, unit: Option<&str>, grace: Duration) -> (bool, bool) {
     (!dir.is_dir() || crate::cgroup_procs(&dir).is_empty(), held)
 }
 
-/// Stop slice `name`, which `systemd-run` made for a step: it has no runtime settings
-/// to drop. `--no-block`: what is left in it is the caller's to drain.
+/// Whether this service can account for every descendant in a recorded step slice.
+pub fn step_slices_supported() -> bool {
+    crate::Method::detect() == crate::Method::Scope && slice_cgroup("app.slice").is_some()
+}
+
+/// A memory reservation covers the entire slice, including nested scopes. Its
+/// limit stays installed until the kernel reports that the subtree is empty.
+pub struct StepSlice {
+    name: String,
+    dir: PathBuf,
+}
+
+impl StepSlice {
+    pub fn limit(name: &str, spec: &crate::CapSpec) -> std::io::Result<Self> {
+        let dir = container_cgroup(name, None)
+            .ok_or_else(|| std::io::Error::other("cannot locate recorded step slice"))?;
+        if !crate::make_slice(name, spec) {
+            return Err(std::io::Error::other(format!(
+                "cannot set {name} memory limit"
+            )));
+        }
+        Ok(Self {
+            name: name.into(),
+            dir,
+        })
+    }
+
+    pub fn reap(self, grace: Duration) {
+        empty(&self.name, None, grace);
+        stop_slice(&self.name);
+        loop {
+            // 'populated' includes nested scopes. A removed cgroup is empty.
+            match std::fs::read_to_string(self.dir.join("cgroup.events")) {
+                Ok(s) if s.lines().any(|l| l == "populated 0") => break,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                _ => {
+                    // A member survived the bounded drain, or its membership
+                    // could not yet be read. Keep the permit and its run record.
+                    std::thread::sleep(grace);
+                    empty(&self.name, None, grace);
+                }
+            }
+        }
+        clear_step_limit(&self.name);
+    }
+}
+
+/// Remove the transient limit of a finished or recovered step.
+pub fn clear_step_limit(name: &str) {
+    if is_record_slice(name) {
+        crate::systemctl(&["revert", name]);
+    }
+}
+
+/// Stop a recorded step's slice. Any runtime limit is cleared separately once
+/// it is empty. `--no-block` leaves the caller responsible for its members.
 pub fn stop_slice(name: &str) {
     if is_record_slice(name) {
         crate::systemctl(&["stop", "--no-block", name]);

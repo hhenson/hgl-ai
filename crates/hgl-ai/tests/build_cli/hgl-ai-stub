@@ -1,2 +1,6 @@
 #!/bin/sh
+if [ "$*" = "config path data-dir" ]; then
+    printf '%s\n' "$HGL_TEST_DATA_DIR"
+    exit
+fi
 printf '%s\n' "$@"

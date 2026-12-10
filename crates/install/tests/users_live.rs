@@ -93,6 +93,7 @@ impl Hub {
             ("controller-bridge", Role::ControllerBridge),
             ("scheduler", Role::Scheduler),
             ("forge-backup", Role::ForgeBackup),
+            ("review-recipe", Role::ReviewRecipe),
         ] {
             let text = reg.issue(name, role, false).unwrap();
             creds.insert(name, hgl_ai_bus::parse_credential(&text).unwrap().unwrap());
@@ -317,6 +318,29 @@ async fn active_configuration_writes_require_the_lander_or_admin() {
                 .value,
             b"updated"
         );
+        let delegated = hub.bus("review-recipe").await;
+        assert!(
+            delegated
+                .build_put("recipe.alpha", b"active")
+                .await
+                .is_err()
+        );
+        assert!(delegated.build_put("run.alpha", b"run").await.is_err());
+        let review = delegated
+            .build_put("review-recipe.alpha", b"verified")
+            .await;
+        if accounts {
+            assert_eq!(
+                seat.build_get_revision("review-recipe.alpha", review.unwrap())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .value,
+                b"verified"
+            );
+        } else {
+            assert!(review.is_err());
+        }
         admin
             .build_put("review-recipe.alpha", b"review")
             .await
@@ -447,11 +471,20 @@ async fn controller_runbook_writes_require_the_lander() {
 }
 
 /// Sequence plans use the existing whole-bucket readers and narrow writes to the
-/// controller and console. Check the broker's permissions in both NKey layouts.
+/// controller, the console and the coordinator's responder (hgl-ai#1466). Check the
+/// broker's permissions in both NKey layouts.
 #[tokio::test]
-async fn sequence_state_uses_existing_reads_and_controller_console_writes() {
-    const KEY: &str = "sequence.plan";
-    let subject = format!("$KV.HGL_STATE.{KEY}");
+async fn sequence_state_uses_existing_reads_and_controller_console_coord_writes() {
+    assert_controller_console_state_writes("sequence.plan", &[Role::Coord]).await;
+}
+
+#[tokio::test]
+async fn usage_dispatch_uses_existing_reads_and_controller_console_writes() {
+    assert_controller_console_state_writes(hgl_ai_proto::usage_dispatch::KEY, &[]).await;
+}
+
+async fn assert_controller_console_state_writes(key: &str, others: &[Role]) {
+    let subject = format!("$KV.HGL_STATE.{key}");
     for accounts in [false, true] {
         let hub = Hub::start_layout(accounts, &[], |_, conf| conf).unwrap();
         let admin = hub.bus("hub-admin").await;
@@ -459,11 +492,11 @@ async fn sequence_state_uses_existing_reads_and_controller_console_writes() {
         let controller = hub.bus("hub-controller").await;
         let console = hub.bus("console").await;
         let initial = controller
-            .state_replace(KEY, "controller plan", 0)
+            .state_replace(key, "controller value", 0)
             .await
             .unwrap();
-        let current = console
-            .state_replace(KEY, "console plan", initial)
+        let mut current = console
+            .state_replace(key, "console value", initial)
             .await
             .unwrap();
         let write = if accounts {
@@ -479,7 +512,7 @@ async fn sequence_state_uses_existing_reads_and_controller_console_writes() {
         };
 
         for (role, who) in ROLE_USERS {
-            let message = format!("accounts={accounts}, {who} ({role}) on {KEY}");
+            let message = format!("accounts={accounts}, {who} ({role}) on {key}");
             let readable = matches!(
                 role,
                 Role::Seat
@@ -494,11 +527,18 @@ async fn sequence_state_uses_existing_reads_and_controller_console_writes() {
             let got = ask(&conn, &read, serde_json::Value::Null).await;
             assert_eq!(
                 got.as_deref(),
-                readable.then_some("console plan"),
+                readable.then_some("console value"),
                 "{message}"
             );
 
-            if !matches!(role, Role::Controller | Role::Console) {
+            if others.contains(&role) {
+                let bus = hub.bus(who).await;
+                let (_, rev) = bus.state_last(key).await.unwrap();
+                current = bus
+                    .state_replace(key, "console value", rev)
+                    .await
+                    .unwrap_or_else(|e| panic!("{message}: {e}"));
+            } else if !matches!(role, Role::Controller | Role::Console) {
                 let (conn, mut events) = spy(&hub, who).await;
                 conn.publish(write.clone(), "forged".into()).await.unwrap();
                 conn.flush().await.unwrap();
@@ -511,10 +551,10 @@ async fn sequence_state_uses_existing_reads_and_controller_console_writes() {
                 );
             }
         }
-        let held = admin.state_get(KEY).await.unwrap().unwrap();
+        let held = admin.state_get(key).await.unwrap().unwrap();
         assert_eq!(
             (held.revision, held.value.as_str()),
-            (current, "console plan")
+            (current, "console value")
         );
     }
 }
@@ -1269,6 +1309,7 @@ async fn seeded(hub: &Hub) -> jetstream::Context {
                 "inbox.release.seed",
                 "schedule.seed",
                 "sequence.seed",
+                hgl_ai_proto::usage_dispatch::KEY,
                 "st.seed",
                 "hb",
                 hgl_ai_bus::timers::TIMER_GENERATOR_LEASE,

@@ -16,6 +16,7 @@ use super::{Ctx, EXIT_OK, NotReady};
 
 mod bump;
 mod crossing;
+pub(crate) use crossing::review_recipe_helper;
 mod release_back;
 
 fn duration(s: &str) -> Result<Duration, String> {
@@ -1013,6 +1014,9 @@ async fn run_coordinator(
             .await
             .map_err(lift)?;
         let checked = inbox_watch::check(&bus, &controller, &sender, threshold).await;
+        if let Err(e) = super::sequence::round(&cfg, &bus, &settings, &sender).await {
+            tracing::warn!("sequence responder: {e}");
+        }
         let args = Args {
             cmd: Box::new(Cmd::Coord { cmd: mode }),
         };
@@ -1042,9 +1046,12 @@ async fn run_coordinator(
         tokio::select! {
             r = github => r,
             () = coord::watch_harvest(&bus, &settings) => Ok(EXIT_OK),
+            () = coord::watch_fleet_health(&bus, &settings, &cfg.fleet, cfg.turn_timeout()) => Ok(EXIT_OK),
             () = hgl_ai_gh::power::run(&bus, &settings, hub) => Ok(EXIT_OK),
             () = inbox_watch::run(&bus, &controller, &sender, threshold) => Ok(EXIT_OK),
             () = disk_watch::run(&bus, &sender, &disk_limits) => Ok(EXIT_OK),
+            // A failed watch restarts the coordinator instead of serving without wakeups.
+            r = super::sequence::serve(&cfg, &bus, &settings, &sender) => r,
         }
     };
     // A replaced binary: the round and checks in progress finish, then a restart

@@ -49,6 +49,7 @@ struct Recorder {
 /// One command about to start, recorded or not.
 pub struct Launch {
     recorded: Option<(Held, Method)>,
+    slice: Option<container::StepSlice>,
 }
 
 /// What a takeover found in the records of former holders.
@@ -96,7 +97,10 @@ impl Launcher {
     /// Record a command that is about to start: `what` it is and everything it may write.
     pub fn start(&self, what: &str, roots: &[&Path]) -> io::Result<Launch> {
         let Some(r) = &self.recorder else {
-            return Ok(Launch { recorded: None });
+            return Ok(Launch {
+                recorded: None,
+                slice: None,
+            });
         };
         let nonce = new_nonce()?;
         let container = match r.method {
@@ -123,6 +127,7 @@ impl Launcher {
         })?;
         Ok(Launch {
             recorded: Some((held, r.method)),
+            slice: None,
         })
     }
 
@@ -155,6 +160,9 @@ impl Launcher {
                     }
                     s.killed += members;
                     if empty {
+                        if unit.is_none() {
+                            container::clear_step_limit(slice);
+                        }
                         s.proven += 1;
                         dead.remove()?;
                     } else {
@@ -216,6 +224,18 @@ fn copy(cmd: &Command) -> Command {
 }
 
 impl Launch {
+    pub fn limit_slice(&mut self, spec: &CapSpec) -> io::Result<()> {
+        let Some(Container::Slice { name }) =
+            self.recorded.as_ref().map(|(h, _)| &h.record().container)
+        else {
+            return Err(io::Error::other(
+                "step admission requires a recorded cgroup slice",
+            ));
+        };
+        self.slice = Some(container::StepSlice::limit(name, spec)?);
+        Ok(())
+    }
+
     /// The nonce in the command's environment, when recorded.
     pub fn nonce(&self) -> Option<&str> {
         self.recorded
@@ -557,8 +577,12 @@ impl Launch {
             return;
         };
         let record = held.record().clone();
-        let removed = match &record.container {
-            Container::Slice { .. } | Container::Scope { .. } => {
+        let removed = match (&record.container, self.slice.take()) {
+            (_, Some(slice)) => {
+                slice.reap(GRACE);
+                held.remove()
+            }
+            (Container::Slice { .. } | Container::Scope { .. }, None) => {
                 let (slice, unit) = cgroup_of(&record.container);
                 let (empty, _) = container::empty(slice, unit, GRACE);
                 if unit.is_none() {
@@ -572,7 +596,7 @@ impl Launch {
                     Ok(())
                 }
             }
-            Container::Session { sid, leader } => {
+            (Container::Session { sid, leader }, None) => {
                 if let Some(sid) = sid {
                     let session = container::Session {
                         sid: *sid,
@@ -592,6 +616,9 @@ impl Launch {
 
 impl Drop for Launch {
     fn drop(&mut self) {
+        if let Some(slice) = self.slice.take() {
+            slice.reap(GRACE);
+        }
         // A launch that never started (an error before its spawn) leaves no record.
         if let Some((held, _)) = self.recorded.take()
             && let Err(e) = held.remove()

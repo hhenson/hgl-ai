@@ -150,7 +150,14 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   directory per checkout path and selected toolchain, across commits and dirty edits.
   Cargo fingerprints source changes and locks outputs shared by concurrent runs. Local
   Cargo outputs live under `--build-dir` (by default the task build directory). Values in
-  `env` expand `$VAR` from these variables.
+  `env` expand `$VAR` from these variables. Each selected step gets its own
+  `TMPDIR` on the execution host (also `TMP` and `TEMP` on Windows). Steps
+  that exchange files should use an explicit path under `HGL_AI_BUILD_DIR`.
+- A step's optional `cargo_group` names a portable lowercase path component. The
+  default group retains the existing Cargo paths. Each other group gets its own
+  `target` and `intermediates` under `groups/<name>/`, including in a warm slot.
+  Steps in the same group take turns. A consumer of another step's build outputs
+  also needs a dependency on its producer.
 - The hgl-ai workspace test step logs libtest case names. When Cargo reuses a test
   executable it compares one reused harness's test list with a cold build, and fails
   on a difference.
@@ -232,13 +239,26 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   `not-run` before any step, naming both, so a missing manifest is not recorded as
   the recipe repository's failure (hgl-ai#887).
   Exit status 0 pass, 1 fail, 3 not run. Build ids are `YYYYMMDD-HHMMSS-xxxxxx` (UTC).
-  To review a proposed step before changing the gate, an admin, the lander or the controller inspects
-  its commands and runs `hgl-ai build recipe import --review FILE`. This returns a
-  revision in `review-recipe.<repo>`, whose first line records the importing seat
-  (`# imported-by: SEAT`). From the review checkout, run
+  To test a proposed step, run `hgl-ai build recipe import --review FILE`.
+  An implementor on an enabled macOS bridge runs this in the assigned task turn,
+  after pushing and opening the Forge PR. Pass `recipes/<repo>.toml` from its current
+  head. The bridge checks the signed handoff, open PR head and exact file bytes.
+  An admin, the lander or the controller can also stage a file directly. With no
+  checkout, `hgl-ai build recipe import --review --repo REPO --pr N --head SHA` reads
+  `recipes/<repo>.toml` from the forge at SHA (hgl-ai#1550). SHA is the full head of open
+  PR N, or an earlier commit of its branch that `main` lacks. A controller, lander or
+  admin credential stores it directly. A seat credential, such as the controller's
+  tree-less turn, hands it to the landing helper (`landing_via_sudo`). Only review
+  revisions: activation stays with `build recipe activate` after the merge. The command
+  returns a revision in `review-recipe.<repo>`, whose first line records the importing
+  seat (`# imported-by: SEAT`). A revision read from a commit records its full head on
+  the next line (`# head: SHA`), and the PR after it when one was named (`# pr: N`).
+  `build recipe show --json` gives them as `head` and `pr`. From the review checkout, run
   `hgl-ai build run REPO --recipe-rev REV --steps STEP`. Add `--platform P --head SHA
-  --base BASE_SHA` to have a builder prepare the merge. Explicit revision selection
-  runs the named steps even if their path filters would skip them. The summary records
+  --base BASE_SHA` to have a builder prepare the merge; no checkout is needed then.
+  Explicit revision selection runs the named steps even if their path filters would
+  skip them. Without `--steps` it names every step the revision has for the platform
+  (hgl-ai#1550). The summary records
   the checkout SHA, imported revision and step results. Use `build recipe show REPO
   --rev REV` to inspect the import. An absent step reports `not-run` with
   `not_run_cause: "invalid-request"`: the requester's error, which build watch leaves
@@ -292,6 +312,25 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     `<work_root>/builder/jobs/` without one, from its clone in `clones/<repo>`
     (submodules too), runs the recipe, and removes the checkout, or a slot's `build`
     and `tmp` (cleanup is part of done). One build at a time unless `[builder] concurrency = N`.
+    A native builder can set `[builder] step_memory_gib` to the usable GiB after
+    reserving RAM for the OS, other services and any enclosing limit. The pool
+    also leaves at least one eighth of physical RAM free. All builds on the lane
+    reserve each running step's full cap until the executor returns. During
+    handover a new pool waits for outgoing builds to finish.
+    `[builder.parallel_revisions]` maps repository names to audited imported
+    revision numbers. Removing an entry restores sequential execution for that
+    repository. Concurrent steps require a native Linux builder with a recorded
+    cgroup slice. Each reserved cap covers its nested scopes, and the kernel must
+    report the subtree empty before the builder returns the reservation. Native
+    session lanes (including macOS) share reservations across builds and run one
+    step per build. Local CLI, container and SSH builds also run sequentially. Deploy compatible readers before importing recipes
+    with new fields.
+    Each build's ordinary share is the pool divided by build slots. A larger
+    step can run alone in its build when the pool can fund it. Idle builds queue
+    in arrival order. A cap above the pool maximum yields `not-run`. An audited
+    build gets one step per four cores in its CPU share, from one to eight.
+    The lane divides that CPU share among step slots for `CARGO_BUILD_JOBS`
+    and `CMAKE_BUILD_PARALLEL_LEVEL`, preserving smaller recipe settings.
     One process takes a builder's jobs: it holds a `flock` on this host and the lease
     `HGL_LOCKS/builder.<label>` (holder `<host> pid <pid> (builder) id <host-id>`, taken
     over as PROTO-6 says) before it cleans, connects or takes a job; a second `builder
@@ -312,14 +351,21 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     their jobs to the inbox. A replaced binary does not: the builder takes no new job,
     lets the running ones finish and publish, then exits 75 and the service manager
     starts the new binary (hgl-ai#1136); a Linux builder with two units hands over to
-    the other one instead (hgl-ai#1122). On restart a builder marks its abandoned running jobs
-    `not-run` before accepting deliveries. It also makes one pass over the leftover job
+    the other one instead (hgl-ai#1122). At startup and on the `builder-sweep` tick,
+    the owner closes orphaned running or paused records as `stopped`. A sweep
+    checks runs older than `[limits].turn_timeout`. Live jobs, saved builder results,
+    and runs with inconclusive evidence stay on the hub. Builders telemetry
+    omits the closed records. The builder also makes one pass over the leftover job
     directories and cache slots before taking jobs. A leftover it cannot remove does not
     hold the queue (hgl-ai#1250): the builder takes jobs, retries the pass each heartbeat
     beside them, keeping every job directory in use, and lends no slot until the cache
     is reconciled. Until the pass succeeds the record's `reason` (shown by `builder list`)
     says what is left. `hgl-ai build cancel ID` cancels a queued
     build atomically. A builder reports the cancellation when it receives that job.
+    On the host that ran a foreground or native builder job, use
+    `hgl-ai build stop --stale ID` to close a confirmed orphan without waiting for
+    a sweep. Pass `--log-dir DIR` for a legacy foreground run with retained custom
+    logs. Proxy lanes reconcile once they can establish ownership on the remote.
   - A build slot (hgl-ai#1064) belongs to one change of one repository: `pr/<n>`, or
     `head/<sha>` for a job without a pull request. It is a directory in
     `cargo-cache/<platform>/` under the executor's work directory, with the change's
@@ -1393,11 +1439,14 @@ the merge queue does the merging.
 
 ## Linux role images
 
-Run `python3 containers/build.py all` from a Linux checkout with rootless
-Podman and Python 3.12 or newer. Use `builder` or `seats` in place of `all`
-to build one role and its toolchain. The command prints the local tag and
+Run `cargo run --locked -p hgl-ai-ci -- image build all` from a Linux
+checkout with rootless Podman. Use `builder` or `seats` in place of `all`
+to build one role and its toolchain, or `check-base-sources` to classify the
+base image's Ubuntu sources only. The command prints the local tag and
 OCI manifest digest for each image. It checks the installed versions offline
-as the role user on a read-only root, including a deliberately wrong NATS pin.
+as the role user on a read-only root, including a deliberately wrong NATS pin,
+and runs the builder image's native and container lanes on the same commits.
+`image context` builds hgl-ai from the files `containers/context.ignore` admits.
 
 `containers/versions.toml` lists supported native platforms, the Ubuntu
 base digest, dated Ubuntu snapshot, package versions, Rust toolchains and CLI pins.
@@ -1405,7 +1454,8 @@ Pass `--artifact-lock FILE` to the build to select another lock. Its
 `artifact_sources` path is relative to the lock and names the NATS URL template,
 Ubuntu source families and mirrors, base repository, agent archive origin and
 local image tag prefix. Copy both files to change a mirror and retain the digests.
-CI selects the same NATS inputs with the `ARTIFACT_LOCK` repository variable.
+CI selects the same NATS inputs with the `ARTIFACT_LOCK` repository variable
+and `image nats PLATFORM`.
 Source URLs are credential-free and appear in build output.
 The Linux deps recipe selects the uv URL and SHA-256 for the host architecture
 from the step environment.

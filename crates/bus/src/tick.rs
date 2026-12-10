@@ -777,6 +777,7 @@ mod tests {
             repo: None,
             commit: None,
             pr: None,
+            merge: None,
             task: None,
             note: None,
             ending: None,

@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use hgl_ai_bus::Bus;
-use hgl_ai_owner::Thread;
+use hgl_ai_owner::{Thread, matching_question_label};
 
 use super::Pr;
 use crate::forge::{Forge, IssueRef};
@@ -73,10 +73,7 @@ pub(super) async fn check<F: Forge>(
             let issue_ref = IssueRef::new(full, *number);
             match forge.issue_labels(&issue_ref).await {
                 Ok(Some(found)) => {
-                    if found
-                        .iter()
-                        .any(|found| labels.iter().any(|name| found.eq_ignore_ascii_case(name)))
-                    {
+                    if matching_question_label(&found, labels).is_some() {
                         return Ok(Some(OwnerQuestion::Label));
                     }
                 }

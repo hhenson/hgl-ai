@@ -46,6 +46,9 @@ pub struct Fleet {
     /// Documented operational reasons for currently planned builder drains.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub builder_drains: BTreeMap<String, String>,
+    /// Minutes an assigned seat holding an open owner-priority task may stay without a turn
+    /// before fleet health reports it (hgl-ai#1467).
+    pub priority_idle_minutes: std::num::NonZeroU32,
 }
 
 impl Default for Fleet {
@@ -60,6 +63,7 @@ impl Default for Fleet {
             status_post_every: None,
             bridge_hosts: BTreeMap::new(),
             builder_drains: BTreeMap::new(),
+            priority_idle_minutes: std::num::NonZeroU32::new(30).unwrap(),
         }
     }
 }

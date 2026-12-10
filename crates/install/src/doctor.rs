@@ -1473,18 +1473,21 @@ pub async fn run_with(
     }
     // A fleet whose every repository another forge serves asks GitHub nothing, so `gh`
     // needs no credential (hgl-ai#1262).
-    let gh = if github_served(cfg.as_ref()) {
+    let gh = github_host(cfg.as_ref()).and_then(|host| {
+        // The legacy token file is issued by the public host. A named destination
+        // without that file uses the login saved for its own CLI hostname.
+        let public = hgl_ai_forge::exec::GITHUB_HOST;
+        let host = if token_file.is_some() { public } else { &host };
         authenticated_gh(
             sys,
             tool("gh"),
             token_file.is_some(),
             gh_token.as_deref(),
-            env.probe_credentials.github(),
+            env.probe_credentials.github(host, public),
+            host,
             &mut out,
         )
-    } else {
-        None
-    };
+    });
     // Each recipe source is read through the forge port, wherever it resolves (#839).
     if let (Some(cfg), Some(files)) = (&cfg, files) {
         out.extend(recipe_checks(hub, cfg, files).await);
@@ -1508,14 +1511,20 @@ pub async fn run_with(
     out
 }
 
-/// Whether GitHub serves a repository of this configuration, or it names none to say.
-fn github_served(cfg: Option<&hgl_ai_config::Config>) -> bool {
-    cfg.is_none_or(|c| {
-        c.github.repos.is_empty()
-            || c.github.repos.iter().any(|r| {
-                c.resolve_forge_repo(r)
-                    .is_ok_and(|r| r.provider.is_github())
-            })
+/// One configured GitHub CLI host to probe, or the legacy host for an empty inventory.
+fn github_host(cfg: Option<&Config>) -> Option<String> {
+    let Some(cfg) = cfg.filter(|cfg| !cfg.github.repos.is_empty()) else {
+        return Some(hgl_ai_forge::exec::GITHUB_HOST.into());
+    };
+    cfg.github.repos.iter().find_map(|repo| {
+        let resolved =
+            hgl_ai_forge::forge::ResolvedRepo::from_config(cfg.resolve_forge_repo(repo).ok()?);
+        if !resolved.provider.is_github() {
+            return None;
+        }
+        hgl_ai_forge::exec::host_for_resolved(&resolved)
+            .ok()
+            .map(str::to_owned)
     })
 }
 
@@ -1526,6 +1535,7 @@ fn authenticated_gh(
     token_file: bool,
     gh_token: Option<&str>,
     keyring_allowed: bool,
+    host: &str,
     out: &mut Vec<Check>,
 ) -> Option<PathBuf> {
     let Some(gh) = gh else {
@@ -1542,7 +1552,7 @@ fn authenticated_gh(
     }
     let auth = Cmd::unattended(gh.display().to_string())
         .env("GH_PROMPT_DISABLED", "1")
-        .args(["auth", "status"])
+        .args(["auth", "status", "--hostname", host])
         .timeout(PROBE);
     let auth = match gh_token {
         Some(t) => auth.env("GH_TOKEN", t),
@@ -1640,7 +1650,7 @@ fn worktree_builder_checks(sys: &dyn System, cfg: &Config, me: Option<&str>) -> 
         Some(path) => Some(sys.env().expand(path)),
         None => user.and_then(|user| {
             crate::system::home_of(sys, user)
-                .map(|home| crate::system::Layout { home }.client_cred())
+                .map(|home| crate::system::Layout::new(sys, home).client_cred())
         }),
     };
     let credential_check = match credential_path {
@@ -4473,7 +4483,13 @@ base = "https://api.kimi.example.test/coding/v1"
         crate::sys::write_atomic(&tok, b"github_pat_example\n", 0o600).unwrap();
         run(&f, &FakeHub::up()).await;
         let with_token = f.cmds.borrow().iter().any(|(_, c)| {
-            c.args == ["auth", "status"]
+            c.args
+                == [
+                    "auth",
+                    "status",
+                    "--hostname",
+                    hgl_ai_forge::exec::GITHUB_HOST,
+                ]
                 && c.env
                     .iter()
                     .any(|(k, v)| k == "GH_TOKEN" && v == "github_pat_example")
@@ -4640,10 +4656,16 @@ base = "https://api.kimi.example.test/coding/v1"
             clone_url: format!("https://{host}/{{owner}}/{{repo}}.git"),
         };
         let mut cfg = Config::new("h");
-        assert!(github_served(None), "no configuration says nothing");
-        assert!(github_served(Some(&cfg)), "no repository says nothing");
+        assert!(github_host(None).is_some(), "no configuration says nothing");
+        assert!(
+            github_host(Some(&cfg)).is_some(),
+            "no repository says nothing"
+        );
         cfg.github.repos = vec!["hgl-ai".into(), "tap".into()];
-        assert!(github_served(Some(&cfg)), "no `[forge]` table is GitHub");
+        assert!(
+            github_host(Some(&cfg)).is_some(),
+            "no `[forge]` table is GitHub"
+        );
         cfg.forge = Some(hgl_ai_config::Forge {
             default_profile: Some("forge".into()),
             profiles: std::collections::BTreeMap::from([
@@ -4655,7 +4677,10 @@ base = "https://api.kimi.example.test/coding/v1"
             ]),
             ..Default::default()
         });
-        assert!(!github_served(Some(&cfg)), "every repository on the forge");
+        assert!(
+            github_host(Some(&cfg)).is_none(),
+            "every repository on the forge"
+        );
         cfg.forge.as_mut().unwrap().repos.insert(
             "tap".into(),
             ForgeRepoOverride {
@@ -4663,7 +4688,10 @@ base = "https://api.kimi.example.test/coding/v1"
                 owner: None,
             },
         );
-        assert!(github_served(Some(&cfg)), "one repository on GitHub");
+        assert!(
+            github_host(Some(&cfg)).is_some(),
+            "one repository on GitHub"
+        );
     }
 
     /// A hub whose `nats.conf` still lets every user subscribe to `_INBOX.>` (hgl-ai#111).
@@ -4831,6 +4859,7 @@ base = "https://api.kimi.example.test/coding/v1"
                 runbook: None,
             }),
             held: None,
+            activity: None,
         });
         let detail = bridge_running_detail(&f, &[old], "example");
         assert!(

@@ -8,9 +8,10 @@
 //! caller read: a command from an older view then changes nothing (hgl-ai#1191).
 
 use async_nats::jetstream::{context::Publish, message::StreamMessage};
+use hgl_ai_config::pool_migration::PoolMigration;
 use hgl_ai_proto::{
-    CAPS_PREFIX, Capability, CapsDecision, KV_CAPS, Role, Seat, cap_key, cap_key_parts,
-    check_reason, decision_line, reason_decode, reason_encode, utc_now_stamp,
+    CAPS_POOL_MIGRATION_KEY, CAPS_PREFIX, Capability, CapsDecision, KV_CAPS, Role, Seat, cap_key,
+    cap_key_parts, check_reason, decision_line, reason_decode, reason_encode, utc_now_stamp,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -58,6 +59,84 @@ impl Bus {
         // The probe key is one well-formed capability key (never a bare prefix: its
         // trailing dot makes an invalid subject the hub refuses).
         self.scoped_kv(KV_CAPS, "cap.probe").await
+    }
+
+    /// The staged grid and its revision. Live routing only enumerates `cap.*`.
+    pub async fn caps_pool_migration(&self) -> Result<Option<(PoolMigration, u64)>> {
+        let key = CAPS_POOL_MIGRATION_KEY;
+        self.caps_kv()
+            .await?
+            .get(key)
+            .await?
+            .filter(is_put)
+            .map(|msg| Ok((decode_migration(&msg)?, msg.sequence)))
+            .transpose()
+    }
+
+    /// Publish both sources in one revision, finishing an interrupted audit on retry.
+    /// The expected revision is zero on first publication.
+    pub async fn caps_stage_pools(
+        &self,
+        migration: &PoolMigration,
+        reason: &str,
+        expected: u64,
+    ) -> Result<CapsWrite> {
+        let key = CAPS_POOL_MIGRATION_KEY;
+        migration.check().map_err(|err| nats(key, err))?;
+        let reason = reason.trim();
+        check_reason(reason)?;
+        let payload = encode(key, migration)?;
+        let kv = self.caps_kv().await?;
+        let previous = self.finish_pool_migration(&kv).await?;
+        let revision = previous.as_ref().map_or(0, |msg| msg.sequence);
+        if let Some(msg) = previous.filter(is_put)
+            && decode_migration(&msg)? == *migration
+        {
+            return Ok(CapsWrite::Unchanged(revision));
+        }
+        if revision != expected {
+            return Ok(CapsWrite::Stale {
+                expected,
+                current: revision,
+            });
+        }
+        let revision = kv
+            .update(
+                key,
+                Publish::build()
+                    .payload(payload.into())
+                    .header(DECISION_AT, utc_now_stamp())
+                    .header(REASON, reason_encode(reason)),
+                revision,
+            )
+            .await?;
+        self.finish_pool_migration(&kv).await?;
+        Ok(CapsWrite::Changed(revision))
+    }
+
+    async fn finish_pool_migration(&self, kv: &ScopedKv<'_>) -> Result<Option<StreamMessage>> {
+        let key = CAPS_POOL_MIGRATION_KEY;
+        for _ in 0..8 {
+            let Some(msg) = kv.get(key).await? else {
+                return Ok(None);
+            };
+            let Some(decision) = read_decision(key, &msg)? else {
+                return Ok(Some(msg));
+            };
+            self.decision_once(&format!(
+                "{} capability stage pools (revision {}): {}",
+                decision.stamp, msg.sequence, decision.reason
+            ))
+            .await?;
+            match kv
+                .update(key, Publish::build().payload(msg.payload), msg.sequence)
+                .await
+            {
+                Ok(_) | Err(BusError::Conflict { .. }) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Err(nats(key, "the marked message kept changing"))
     }
 
     /// One capability cell, live.
@@ -345,4 +424,11 @@ fn encode(key: &str, value: &impl Serialize) -> Result<Vec<u8>> {
 
 fn decode<T: DeserializeOwned>(key: &str, m: &StreamMessage) -> Result<T> {
     serde_json::from_slice(&m.payload).map_err(|e| nats(key, e))
+}
+
+fn decode_migration(msg: &StreamMessage) -> Result<PoolMigration> {
+    let key = CAPS_POOL_MIGRATION_KEY;
+    let migration: PoolMigration = decode(key, msg)?;
+    migration.check().map_err(|err| nats(key, err))?;
+    Ok(migration)
 }
