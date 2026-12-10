@@ -169,6 +169,9 @@ pub struct Lane {
     queue: Mutex<std::collections::VecDeque<u64>>,
     /// The jobs it accepted and has not started, and why (hgl-ai#1530).
     waiting: Mutex<Option<hgl_ai_proto::build::WaitingJobs>>,
+    /// The most jobs it holds accepted and not started ([`HELD_MAX`]); past it, it pulls
+    /// only to recover an older job outstanding elsewhere.
+    held_max: std::sync::atomic::AtomicUsize,
 }
 
 impl Lane {
@@ -220,6 +223,7 @@ impl Lane {
             expired: AtomicBool::new(false),
             queue: Mutex::new(std::collections::VecDeque::new()),
             waiting: Mutex::new(None),
+            held_max: std::sync::atomic::AtomicUsize::new(HELD_MAX),
             logs,
             snapshot_root: None,
         }
@@ -424,6 +428,11 @@ impl Lane {
             return None;
         };
         Some(why)
+    }
+
+    /// Hold at most `n` jobs accepted and not started (at least one).
+    pub fn set_held_max(&self, n: usize) {
+        self.held_max.store(n.max(1), Ordering::SeqCst);
     }
 
     /// What the record says of the jobs accepted and not started.
@@ -1381,10 +1390,15 @@ async fn lane_loop(
             release(&mut held).await;
         }
         let mut waiting = lane.waiting_for(pool_ready);
+        // An older job outstanding elsewhere comes back only through a pull: the lane pulls
+        // for it even with its queue full (hgl-ai#1530 r23).
+        let mut older_elsewhere = false;
         if waiting.is_none() && !held.is_empty() {
             let running = running.lock().unwrap_or_else(|e| e.into_inner()).len();
             waiting = held_elsewhere(inbox, &lane, held.len() + running).await;
+            older_elsewhere = waiting.is_some();
         }
+        let held_max = lane.held_max.load(Ordering::SeqCst);
         lane.set_waiting(held.len(), waiting.as_deref());
         let next = if waiting.is_none() {
             held.pop_first().map(|(_, h)| h)
@@ -1402,7 +1416,7 @@ async fn lane_loop(
                 }
                 kept_at = tokio::time::Instant::now();
             }
-            if !accepting || held.len() >= HELD_MAX {
+            if !accepting || (held.len() >= held_max && !older_elsewhere) {
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_millis(500)) => {}
                     _ = idle.notified() => {}
@@ -1420,7 +1434,9 @@ async fn lane_loop(
             // Never cancelled here, by a shutdown, a drain or a timeout: a pull dropped after
             // the hub sent its job would hide that job from every builder until `ack_wait`
             // ends. The read bounds itself and hands back what it took (hgl-ai#1530).
-            let got = inbox.fetch(HELD_MAX - held.len(), wait).await;
+            let got = inbox
+                .fetch(held_max.saturating_sub(held.len()).max(1), wait)
+                .await;
             let deliveries = match got {
                 Ok(d) => d,
                 Err(e) => {
@@ -1558,22 +1574,32 @@ async fn lane_loop(
             keep.abort();
             // Bounded: a lane stopping for a partition must not wait on the hub.
             let bounded = Duration::from_secs(10);
-            if published {
-                let _ = tokio::time::timeout(bounded, d.ack()).await;
-            } else {
+            let forget = || {
+                running
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&job.id);
+                drop(run);
+            };
+            settle(
+                published,
+                forget,
+                || async {
+                    let _ = tokio::time::timeout(bounded, d.ack()).await;
+                },
                 // Stopped by a shutdown: back to the inbox.
-                let _ = tokio::time::timeout(bounded, d.nak(Duration::from_secs(15))).await;
+                || async {
+                    let _ = tokio::time::timeout(bounded, d.nak(Duration::from_secs(15))).await;
+                },
+            )
+            .await;
+            if !published {
                 snapshot.retain();
             }
-            running
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&job.id);
             lane.active_jobs
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .retain(|j| j.seq != d.seq);
-            drop(run);
             lane.busy.fetch_sub(1, Ordering::SeqCst);
             idle.notify_one();
         });
@@ -2645,6 +2671,33 @@ async fn held_elsewhere(inbox: &mut hgl_ai_bus::Inbox, lane: &Lane, ours: usize)
     })
 }
 
+/// End a started job's delivery: `ack` it once its result is published, else `nak` it
+/// back to the inbox. `forget` stops counting it as this process's (its entry among the
+/// running jobs, and the run marker the incoming builder of a handover counts). What a
+/// lane counts as accounted for must never include a delivery the hub no longer counts as
+/// handed out, or an older job outstanding elsewhere goes unseen ([`held_elsewhere`],
+/// hgl-ai#1530 r23). An acknowledged delivery leaves the hub's count at once, so it is
+/// forgotten first. A returned one stays in that count until it is delivered again, so it
+/// is forgotten after, and its run marker keeps its unfinished record from looking
+/// orphaned until then.
+async fn settle<A, N>(
+    published: bool,
+    forget: impl FnOnce(),
+    ack: impl FnOnce() -> A,
+    nak: impl FnOnce() -> N,
+) where
+    A: std::future::Future<Output = ()>,
+    N: std::future::Future<Output = ()>,
+{
+    if published {
+        forget();
+        ack().await;
+    } else {
+        nak().await;
+        forget();
+    }
+}
+
 /// Return every held job to the inbox, at once and in order.
 async fn release(held: &mut std::collections::BTreeMap<u64, Held>) {
     // Bounded: a lane stopping for a partition must not wait on the hub. A job not
@@ -3066,6 +3119,24 @@ mod tests {
     use hgl_ai_proto::build::StepSummary;
 
     use super::*;
+
+    /// hgl-ai#1530 r23: a published job stops counting as this process's before its ack
+    /// (the ack lowers the hub's count at once); a returned one only after its nak (it
+    /// stays counted on the hub until delivered again).
+    #[tokio::test]
+    async fn a_job_is_counted_as_ours_only_while_the_hub_counts_it() {
+        for (published, want) in [(true, ["forget", "ack"]), (false, ["nak", "forget"])] {
+            let seen = std::cell::RefCell::new(Vec::new());
+            settle(
+                published,
+                || seen.borrow_mut().push("forget"),
+                || async { seen.borrow_mut().push("ack") },
+                || async { seen.borrow_mut().push("nak") },
+            )
+            .await;
+            assert_eq!(seen.into_inner(), want, "published {published}");
+        }
+    }
 
     #[test]
     fn builder_maintenance_requires_a_matching_fresh_tick() {

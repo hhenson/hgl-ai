@@ -1424,18 +1424,20 @@ async fn recorded_within<F: std::future::Future<Output = anyhow::Result<bool>>>(
             "build {id} was sent to {builder}, but {why}. It stays in {builder}'s inbox and may still start; check `hgl-ai builder list` and `hgl-ai build status {id}` before sending it again"
         )
     };
+    // The deadline is checked before each lookup and before an answer counts: a lookup
+    // that answers at the deadline, or a poll that wakes at it, does not (r23).
     let deadline = tokio::time::Instant::now() + RECORD_WAIT;
-    loop {
+    let open = || tokio::time::Instant::now() < deadline;
+    while open() {
         match tokio::time::timeout_at(deadline, recorded()).await {
-            Ok(Ok(true)) => return Ok(()),
-            Ok(Ok(false)) => {}
+            Ok(Ok(true)) if open() => return Ok(()),
+            Ok(Ok(_)) => {}
             Ok(Err(e)) => return Err(sent(format!("looking up its record failed: {e:#}"))),
             Err(_) => break,
         }
-        if tokio::time::Instant::now() >= deadline {
-            break;
+        if open() {
+            tokio::time::sleep_until(deadline.min(tokio::time::Instant::now() + RECORD_POLL)).await;
         }
-        tokio::time::sleep_until(deadline.min(tokio::time::Instant::now() + RECORD_POLL)).await;
     }
     Err(sent(format!(
         "no builder recorded it within {}s: it is neither queued nor running on the hub",
@@ -2941,6 +2943,36 @@ mod tests {
         assert_eq!(looks.get(), 2, "the second lookup crossed the deadline");
         assert!(e.contains("no builder recorded it within 60s"), "{e}");
         assert!(e.contains("may still start"), "{e}");
+
+        // A record found exactly at the deadline, the timer and the answer ready at once,
+        // does not count (r23 7715).
+        let start = tokio::time::Instant::now();
+        let e = recorded_within(id, "lab1", || async {
+            tokio::time::sleep(RECORD_WAIT).await;
+            Ok(true)
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+        assert_eq!(start.elapsed(), RECORD_WAIT);
+        assert!(e.contains("no builder recorded it within 60s"), "{e}");
+
+        // No lookup starts at or after the deadline: the last poll wakes at it and stops.
+        let start = tokio::time::Instant::now();
+        let at = std::cell::RefCell::new(Vec::new());
+        recorded_within(id, "lab1", || {
+            at.borrow_mut().push(start.elapsed());
+            async { Ok(false) }
+        })
+        .await
+        .unwrap_err();
+        let at = at.into_inner();
+        assert_eq!(
+            at.len(),
+            120,
+            "one each {RECORD_POLL:?} before the deadline"
+        );
+        assert!(at.iter().all(|t| *t < RECORD_WAIT), "{:?}", at.last());
     }
 
     #[tokio::test(start_paused = true)]

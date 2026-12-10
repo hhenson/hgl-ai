@@ -3796,9 +3796,10 @@ async fn a_job_sent_during_a_pooled_handover_shows_why_it_waits() {
 }
 
 /// hgl-ai#1530 r23: a former builder process took job A and stopped before it returned
-/// it (here the test holds A, unacknowledged, as that process). A job B sent later to the
-/// replacement, with its one slot free, waits for A: it shows why and does not start.
-/// Once A comes back (its delay over), A runs first, then B.
+/// it (here the test holds A, unacknowledged, as that process). Jobs sent later to the
+/// replacement, with its one slot free, wait for A: they show why and none starts, even
+/// once they fill its held queue (3 here) and more wait behind them. When A comes back
+/// (its delay over) the full lane still pulls it: A runs first, then the rest in order.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_job_a_former_process_took_runs_before_a_later_one() {
     let Some(mut r) = Rig::start().await else {
@@ -3820,26 +3821,42 @@ async fn a_job_a_former_process_took_runs_before_a_later_one() {
     assert_eq!(took.len(), 1);
     assert!(took[0].note.body.contains(&a.id), "{:?}", took[0].note);
 
-    let (tx, next) = r.second();
-    let b = step_job(&r, "20261210-110001-bbbbbb", "quick");
-    r.send(&b).await;
+    let lanes = service::lanes(&r.cfg, PathBuf::from("ssh")).unwrap();
+    lanes[0].set_held_max(3);
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let next = tokio::spawn(service::serve(r.bus.clone(), lanes, r.settings.clone(), rx));
+    let later: Vec<BuildJob> = ["bbbbbb", "cccccc", "dddddd", "eeeeee"]
+        .iter()
+        .map(|s| step_job(&r, &format!("20261210-110001-{s}"), "quick"))
+        .collect();
+    for j in &later {
+        r.send(j).await;
+    }
     let why = "waiting for 1 earlier jobs a former builder process took to come back";
-    until("B does not wait for A", || async {
-        queued(&r, &b.id).await == Some((1, why.to_string()))
+    until("the held queue does not wait for A", || async {
+        let mut places = Vec::new();
+        for j in &later[..3] {
+            places.push(queued(&r, &j.id).await);
+        }
+        places == [1, 2, 3].map(|n| Some((n, why.to_string())))
     })
     .await;
     assert!(marks(&r).is_empty(), "{:?}", marks(&r));
 
-    // A comes back: it starts first.
+    // A comes back: the full lane pulls it, and it starts first.
     took[0].nak(Duration::ZERO).await.unwrap();
-    for id in [&a.id, &b.id] {
-        let s = r.receipt(id).await;
+    let order: Vec<&BuildJob> = std::iter::once(&a).chain(&later).collect();
+    for j in &order {
+        let s = r.receipt(&j.id).await;
         assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
     }
     assert_eq!(
         marks(&r),
-        [format!("quick {}", a.id), format!("quick {}", b.id)],
-        "first sent, first run"
+        order
+            .iter()
+            .map(|j| format!("quick {}", j.id))
+            .collect::<Vec<_>>(),
+        "first sent, first run, and the queue drains"
     );
     let _ = tx.send(true);
     tokio::time::timeout(Duration::from_secs(60), next)
@@ -3847,4 +3864,137 @@ async fn a_job_a_former_process_took_runs_before_a_later_one() {
         .unwrap()
         .unwrap()
         .unwrap();
+}
+
+/// hgl-ai#1530 r23, on a handover (two slots, no pool). The outgoing builder runs X1 and
+/// X2 and holds A, sent after them; drained, it returns A, which a former process then
+/// takes. The incoming builder holds B, sent later. B waits for A when X1 ends and is
+/// acknowledged (its run marker goes before its ack) and frees a slot, and after X2 ends
+/// and the outgoing builder exits. When A comes back, A runs before B.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_handover_keeps_a_later_job_behind_an_older_one_held_elsewhere() {
+    let Some(mut r) = Rig::start_with(Opts {
+        concurrency: Some(2),
+        ..Opts::default()
+    })
+    .await
+    else {
+        return;
+    };
+    r.halt().await;
+    let cfg = r.cfg.clone();
+    let (stop, hup, outgoing) = r.incoming(&cfg, None);
+    r.stop = stop;
+    r.hup = hup;
+    r.svc = Some(outgoing);
+    let recipe = format!(
+        "repo = \"demo\"\n\
+         [[step]]\nname = \"long\"\nmemcap_gb = 1\ntime = \"2m\"\n\
+         run = \"echo \\\"long $HGL_AI_BUILD_ID\\\" >> {m} && while [ ! -e {g} ]; do sleep 0.1; done\"\n\
+         [[step]]\nname = \"long2\"\nmemcap_gb = 1\ntime = \"2m\"\n\
+         run = \"echo \\\"long2 $HGL_AI_BUILD_ID\\\" >> {m} && while [ ! -e {g}2 ]; do sleep 0.1; done\"\n\
+         [[step]]\nname = \"quick\"\nmemcap_gb = 1\ntime = \"2m\"\n\
+         run = \"echo \\\"quick $HGL_AI_BUILD_ID\\\" >> {m} && test -f f.txt\"\n",
+        m = r.root.join("marks").display(),
+        g = r.root.join("go").display(),
+    );
+    store::recipe_put(&r.bus, &recipe, None).await.unwrap();
+    let mut x1 = r.job("20261210-120000-aaaaaa", &r.heads[0]);
+    x1.steps = Some(vec!["long".into()]);
+    let mut x2 = r.job("20261210-120000-bbbbbb", &r.heads[1]);
+    x2.steps = Some(vec!["long2".into()]);
+    r.send(&x1).await;
+    r.send(&x2).await;
+    until("X1 and X2 did not start", || async {
+        let m = marks(&r);
+        m.iter().any(|l| l.starts_with("long ")) && m.iter().any(|l| l.starts_with("long2 "))
+    })
+    .await;
+    let a = step_job(&r, "20261210-120001-cccccc", "quick");
+    r.send(&a).await;
+    until("the outgoing builder does not hold A", || async {
+        waiting(&r).await.is_some_and(|(jobs, _)| jobs == 1)
+    })
+    .await;
+
+    // Drained, the outgoing builder returns A (its own record stops counting it), and a
+    // former process takes it.
+    let gate = service::gate_key("lab1");
+    r.bus.state_put(&gate, "drain").await.unwrap();
+    until("the outgoing builder did not return A", || async {
+        waiting(&r).await.is_none()
+    })
+    .await;
+    let mut former = r
+        .bus
+        .inbox(&Seat::new("builder-lab1").unwrap())
+        .await
+        .unwrap();
+    let took = former.fetch(1, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(took.len(), 1);
+    assert!(took[0].note.body.contains(&a.id), "{:?}", took[0].note);
+    r.bus.state_del(&gate).await.unwrap();
+
+    let (in_stop, _in_hup, incoming) = r.incoming(&cfg, None);
+    let _ = r.hup.send(true);
+    until("the incoming builder did not take the label", || async {
+        r.bus
+            .builders()
+            .await
+            .unwrap()
+            .iter()
+            .any(|b| b.outgoing.as_ref().is_some_and(|o| o.jobs == 2))
+    })
+    .await;
+    let b = step_job(&r, "20261210-120002-dddddd", "quick");
+    r.send(&b).await;
+    until("B does not wait for the slots", || async {
+        queued(&r, &b.id)
+            .await
+            .is_some_and(|(n, why)| n == 1 && why.starts_with("2/2 slots busy"))
+    })
+    .await;
+
+    // X1 ends and is acknowledged: a slot frees, and B waits for A instead.
+    std::fs::write(r.root.join("go"), "").unwrap();
+    let s = r.receipt(&x1.id).await;
+    assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+    let why = "waiting for 1 earlier jobs a former builder process took to come back";
+    until("B does not wait for A", || async {
+        queued(&r, &b.id).await == Some((1, why.to_string()))
+    })
+    .await;
+    // X2 ends; the outgoing builder exits. B still waits.
+    std::fs::write(r.root.join("go2"), "").unwrap();
+    let s = r.receipt(&x2.id).await;
+    assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+    let ended = tokio::time::timeout(Duration::from_secs(60), r.svc.take().unwrap())
+        .await
+        .unwrap();
+    assert!(matches!(ended, Ok(Ok(()))), "{ended:?}");
+    assert_eq!(queued(&r, &b.id).await, Some((1, why.to_string())));
+    assert!(
+        !marks(&r).iter().any(|m| m.starts_with("quick ")),
+        "{:?}",
+        marks(&r)
+    );
+
+    took[0].nak(Duration::ZERO).await.unwrap();
+    for id in [&a.id, &b.id] {
+        let s = r.receipt(id).await;
+        assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+    }
+    let quick: Vec<String> = marks(&r)
+        .into_iter()
+        .filter(|m| m.starts_with("quick "))
+        .collect();
+    assert_eq!(
+        quick,
+        [format!("quick {}", a.id), format!("quick {}", b.id)]
+    );
+    let _ = in_stop.send(true);
+    let stopped = tokio::time::timeout(Duration::from_secs(60), incoming)
+        .await
+        .unwrap();
+    assert!(matches!(stopped, Ok(Ok(()))), "{stopped:?}");
 }
