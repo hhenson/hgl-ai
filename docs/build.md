@@ -1449,7 +1449,7 @@ and runs the builder image's native and container lanes on the same commits.
 `image context` builds hgl-ai from the files `containers/context.ignore` admits.
 
 `containers/versions.toml` lists supported native platforms, the Ubuntu
-base digest, dated Ubuntu snapshot, package versions, Rust toolchains and CLI pins.
+base digest, Ubuntu package names (with any minimum versions), Rust toolchains and CLI pins.
 Pass `--artifact-lock FILE` to the build to select another lock. Its
 `artifact_sources` path is relative to the lock and names the NATS URL template,
 Ubuntu source families and mirrors, base repository, agent archive origin and
@@ -1460,11 +1460,15 @@ Source URLs are credential-free and appear in build output.
 The Linux deps recipe selects the uv URL and SHA-256 for the host architecture
 from the step environment.
 
-The per-architecture apt plans lock every package and version selected for each
-install stage, including transitive dependencies. APT verifies package sources
-with Ubuntu archive keys. A snapshot probe retries with backoff before bounded
-attempts against Azure, archive and ports mirrors. Mirrors may have different
-contents, but a dry run must match the locked plan exactly before installation.
+Ubuntu packages carry no exact versions (hgl-ai#1554): Ubuntu removes superseded
+`-updates` and `-security` versions, so an exact pin stops resolving after each
+security update. Each install stage takes the archive's current versions from the
+Azure, archive or ports mirrors in turn; APT verifies them with Ubuntu archive keys.
+`[apt_minimum]` sets a floor (dpkg `>=`) only where one is needed, each with its
+reason; the install and the image check fail below it. For traceability the build
+output lists every package each stage installs with its version, the image check
+prints the requested packages' versions, and the image keeps its full list in
+`/usr/share/hgl-ai/ubuntu-packages.txt`.
 The static
 `hgl-ai` binary is built from this checkout with Cargo.lock. Update its
 version in the image lock when the workspace version changes.

@@ -1,15 +1,12 @@
 ARG BASE
 FROM ${BASE} AS tools
 COPY containers/apt-install.sh /usr/local/bin/apt-install
-ARG UBUNTU_SNAPSHOT
-ARG APT_SNAPSHOT_BASE
 ARG APT_ARCHIVE_ORIGINS
 ARG APT_PORTS_ORIGINS
 ARG APT_ARCHIVE_MIRRORS
 ARG APT_PORTS_MIRRORS
 ARG APT_PACKAGES
-ARG APT_PLAN
-RUN APT_PLAN="$APT_PLAN" sh /usr/local/bin/apt-install "$UBUNTU_SNAPSHOT" $APT_PACKAGES && rm -rf /var/lib/apt/lists/*
+RUN sh /usr/local/bin/apt-install $APT_PACKAGES && rm -rf /var/lib/apt/lists/*
 
 # Keep the toolchains readable by any role uid. Cargo's registry and
 # build cache still belong to the calling user.
@@ -29,10 +26,8 @@ RUN set -eu; curl --retry 6 --retry-all-errors -fsSLo nats.tgz --proto '=https' 
     tar -xzf nats.tgz --strip-components=1 -C /usr/local/bin "$NATS_NAME/nats-server"; rm nats.tgz
 
 FROM tools AS compile
-ARG UBUNTU_SNAPSHOT
 ARG BUILD_PACKAGES
-ARG BUILD_APT_PLAN
-RUN APT_PLAN="$BUILD_APT_PLAN" sh /usr/local/bin/apt-install "$UBUNTU_SNAPSHOT" $BUILD_PACKAGES && rm -rf /var/lib/apt/lists/*
+RUN APT_MANIFEST=/usr/share/hgl-ai/ubuntu-build-packages.txt sh /usr/local/bin/apt-install $BUILD_PACKAGES && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY . .
 RUN set -eu; target="$(uname -m)-unknown-linux-musl"; \
