@@ -48,7 +48,7 @@ esac
 } > "$env_file"
 '''
 platforms = ["linux"]
-memcap_gb = 48
+memcap_gb = 56
 time = "60m"
 parser = "lines"
 patterns = { error = ['^error(\[[A-Za-z0-9]+\])?: .+$', '^CMake Error.*$', '^cargo: error: .+$'], warning = ['^warning: .+$', '^CMake Warning.*$'] }
