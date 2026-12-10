@@ -1,11 +1,10 @@
-# Upstream origins for containers/versions.toml. Mirrors serve the same pinned bytes.
+# Upstream origins for containers/versions.toml. Mirrors serve the same signed archive.
 nats_url = "https://github.com/nats-io/nats-server/releases/download/v{version}/{asset}"
 base_repository = "docker.io/library/ubuntu"
 agy_base = "https://storage.googleapis.com/antigravity-public/antigravity-cli"
 local_image_prefix = "localhost/hgl-ai"
 
 [ubuntu]
-snapshot = "https://snapshot.ubuntu.com/ubuntu"
 # The base image's deb822 URIs identify its archive family (either http or https).
 archive_origins = ["archive.ubuntu.com/ubuntu", "security.ubuntu.com/ubuntu"]
 ports_origins = ["ports.ubuntu.com/ubuntu-ports"]

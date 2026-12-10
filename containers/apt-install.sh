@@ -1,5 +1,7 @@
 #!/bin/sh
-# Try each Ubuntu source with the exact package versions from the image lock.
+# Install current Ubuntu packages from the live archive (hgl-ai#1554), trying each
+# configured mirror of the base image's source family in turn. No exact versions:
+# Ubuntu removes superseded -updates and -security versions from the archive.
 set -eu
 sources=${APT_SOURCES:-/etc/apt/sources.list.d/ubuntu.sources}
 
@@ -33,133 +35,130 @@ if [ "${1:-}" = --classify-sources ]; then
     classify_sources
     exit
 fi
-snapshot=${1:-}
-shift
-case "$snapshot" in
-    [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]Z) ;;
-    *) echo 'Invalid Ubuntu snapshot timestamp.' >&2; exit 1 ;;
-esac
+if [ "$#" = 0 ]; then
+    echo 'No Ubuntu packages to install.' >&2; exit 1
+fi
+# Each argument is a package name, or name>=version where the lock sets a floor.
+# Exact and upper-bound versions are refused: the archive removes superseded versions.
+names=
+floors=
+for word in "$@"; do
+    case "$word" in
+        *'>='*) name=${word%%>=*}; floors="$floors $word" ;;
+        *[=\<\>]*) echo "Refusing an exact or upper-bound Ubuntu package version: $word" >&2; exit 1 ;;
+        *) name=$word ;;
+    esac
+    case "$name" in
+        [a-z0-9]*) ;;
+        *) echo "Invalid Ubuntu package name: $name" >&2; exit 1 ;;
+    esac
+    case "$name" in
+        *[!a-z0-9+.-]*) echo "Invalid Ubuntu package name: $name" >&2; exit 1 ;;
+    esac
+    names="$names $name"
+done
+manifest=${APT_MANIFEST:-/usr/share/hgl-ai/ubuntu-packages.txt}
 family=$(classify_sources)
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
-suite=$(sed -n 's/^Suites: *\([^ ]*\).*/\1/p' "$sources" | head -n 1)
 log="$dir/apt.log"
-pin_failure=no
-if [ -z "${APT_PLAN:-}" ]; then
-    echo 'Missing locked Ubuntu apt plan.' >&2; exit 1
-fi
-printf '%s\n' $APT_PLAN | LC_ALL=C sort > "$dir/expected.plan"
+tab=$(printf '\t')
+# Installed packages only: dpkg-query also lists removed ones that kept their
+# configuration files ("deinstall ok config-files").
+packages() {
+    dpkg-query -W -f '${Status}\t${Package}=${Version}\n' |
+        awk -F '\t' '$1 ~ / ok installed$/ {print $2}' | LC_ALL=C sort
+}
+# apt also reports a local fault as "Failed to fetch" (a lists or archives file it
+# cannot write, a full disk, a held lock): a diagnostic line (E:, W:, Err: or its
+# indented detail) naming one stops the install, whichever mirror is in use.
+local_fault() {
+    grep -Eq '^(E: |W: |Err:|[[:space:]]).*(Permission denied|Could not open file|No space left on device|Read-only file system|Disk quota exceeded|Too many open files|Write error|Could not get lock|Unable to lock|Problem renaming|Could not create)' "$1"
+}
+# A source was unreachable only when every apt error line (E:) says a fetch failed.
+# A dpkg, resolver or other apt error stops the install; so does text such as a
+# "[500 kB]" download size, which is not an error line.
+unreachable() {
+    awk '
+        /^E: / {
+            seen = 1
+            if ($0 !~ /^E: (Failed to fetch |Some index files failed to download|Unable to fetch some archives|The repository .* does not have a Release file)/) hard = 1
+        }
+        END { exit !(seen && !hard) }
+    ' "$1"
+}
+packages > "$dir/before"
 
 case "$family" in
     archive) mirrors=$APT_ARCHIVE_MIRRORS ;;
     ports) mirrors=$APT_PORTS_MIRRORS ;;
 esac
 set -f
-for source in snapshot $mirrors; do
-    update_limit=45
-    install_limit=600
-    uri=$source
-    if [ "$source" = snapshot ]; then
-        uri="${APT_SNAPSHOT_BASE%/}/$snapshot"
-        update_limit=180
-        install_limit=1800
-    fi
+installed=no
+for source in $mirrors; do
     # Replace only the checked URIs. Keep suites, components and Signed-By.
-    awk -v uri="$uri" '
+    awk -v uri="$source" '
         /^#/ {print; next}
         tolower($0) ~ /^uris:/ {print "URIs: " uri; uris=1; next}
         /^[[:space:]]/ && uris {next}
         {uris=0; print}
     ' "$sources" > "$dir/current.sources"
-    echo "Ubuntu package source: $source ($uri)"
-    # The minimal image may not have a CA bundle. APT still verifies the signed
-    # Release files and package hashes using the Ubuntu archive keyring.
-    tls_option='Acquire::https::Verify-Peer=true'
-    if [ "$source" = snapshot ]; then
-        if [ ! -s /etc/ssl/certs/ca-certificates.crt ]; then
-            host=${uri#https://}
-            host=${host%%/*}
-            tls_option="Acquire::https::${host%%:*}::Verify-Peer=false"
-        fi
-        probe=failed
-        if [ -n "$suite" ]; then
-            # Do not let one transient failure discard the only source of superseded pins.
-            for attempt in 1 2 3; do
-                if timeout 15 "${APT_HELPER:-/usr/lib/apt/apt-helper}" -o Acquire::Retries=0 \
-                    -o Acquire::https::Timeout=10 -o "$tls_option" download-file \
-                    "$uri/dists/$suite/InRelease" "$dir/probe" >"$log" 2>&1; then
-                    probe=ok
-                    break
-                fi
-                if [ "$attempt" != 3 ]; then
-                    echo "Snapshot probe failed (attempt $attempt/3); retrying." >&2
-                    sleep "$((attempt * 5))"
-                fi
-            done
-        fi
-        if [ "$probe" != ok ]; then
-            echo "Snapshot probe failed; trying the next source." >&2
-            continue
-        fi
-    fi
+    echo "Ubuntu package source: $source"
     apt_source() {
         limit=$1
         shift
-        if [ "$source" = snapshot ]; then
-            set -- -o Acquire::Check-Valid-Until=false "$@"
-        fi
         timeout "$limit" apt-get -o "Dir::Etc::sourcelist=$dir/current.sources" -o Dir::Etc::sourceparts=- \
-            -o Acquire::Retries=1 \
-            -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 -o "$tls_option" "$@"
+            -o Acquire::Retries=3 -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 "$@"
     }
     status=0
-    if apt_source "$update_limit" -o APT::Update::Error-Mode=any update >"$log" 2>&1; then
+    if apt_source 120 -o APT::Update::Error-Mode=any update >"$log" 2>&1; then
         cat "$log"
-        if LC_ALL=C DEBIAN_FRONTEND=noninteractive apt_source "$install_limit" \
-            --simulate install --no-install-recommends "$@" >"$dir/selected.plan" 2>&1; then
-            if ! awk '/^Inst / {
-                for (i = 3; i <= NF; i++) {
-                    if ($i ~ /^\(/) {
-                        print $2 "=" substr($i, 2)
-                        next
-                    }
-                }
-                print "Could not parse apt plan line: " $0 > "/dev/stderr"
-                exit 1
-            }' "$dir/selected.plan" > "$dir/actual.unsorted"; then
-                cat "$dir/selected.plan" >&2
-                exit 1
-            fi
-            LC_ALL=C sort "$dir/actual.unsorted" > "$dir/actual.plan"
-            if grep -q '^Remv ' "$dir/selected.plan" || [ "$(cat "$dir/expected.plan")" != "$(cat "$dir/actual.plan")" ]; then
-                echo "Ubuntu apt plan from $source differs from containers/versions.toml; nothing installed." >&2
-                grep '^Remv ' "$dir/selected.plan" >&2 || true
-                comm -3 "$dir/expected.plan" "$dir/actual.plan" >&2
-                exit 1
-            fi
-            if DEBIAN_FRONTEND=noninteractive apt_source "$install_limit" install -y --no-install-recommends "$@" >"$log" 2>&1; then
-                cat "$log"
-                exit 0
-            else status=$?; fi
-        else
-            status=$?
-            cat "$dir/selected.plan" > "$log"
-        fi
+        # shellcheck disable=SC2086 # one word per package
+        if DEBIAN_FRONTEND=noninteractive apt_source 1200 install -y --no-install-recommends $names >"$log" 2>&1; then
+            cat "$log"
+            installed=yes
+            break
+        else status=$?; fi
     else status=$?; fi
     cat "$log" >&2
-    if grep -Eq "Version .* (for .* )?was not found|Unable to locate package|has no installation candidate" "$log"; then
-        pin_failure=yes
-        echo "Pinned package missing from $source; trying the next source." >&2
-    elif [ "$status" = 124 ] || grep -Eqi 'failed to fetch|unable to connect|connection failed|connection timed out|temporary failure resolving|could not resolve|network is unreachable|connection refused|could not connect|timed out|503|502|504|429|404 Not Found|does not have a Release file|TLS connection was non-properly terminated' "$log"; then
+    if grep -Eq "^E: (Unable to locate package |Package '.*' has no installation candidate)" "$log"; then
+        echo "An Ubuntu package in containers/versions.toml is not in the archive; nothing installed." >&2
+        exit 1
+    elif ! local_fault "$log" && { [ "$status" = 124 ] || unreachable "$log"; }; then
         echo "Source $source unavailable; trying the next source." >&2
     else
         echo "Ubuntu apt failed using $source (exit $status); see the error above." >&2
         exit 1
     fi
 done
-if [ "$pin_failure" = yes ]; then
-    echo 'Pinned Ubuntu package unavailable from the reachable sources; check containers/versions.toml.' >&2
-else
+if [ "$installed" != yes ]; then
     echo 'All Ubuntu sources unreachable (infrastructure); re-run the image build.' >&2
+    exit 1
 fi
-exit 1
+
+# Record what this install resolved, for traceability: each package it added or
+# upgraded, then the image's full list.
+packages > "$dir/after"
+LC_ALL=C comm -13 "$dir/before" "$dir/after" | sed 's/^/Ubuntu package installed: /'
+mkdir -p "$(dirname "$manifest")"
+cp "$dir/after" "$manifest"
+echo "Ubuntu package list: $manifest ($(wc -l < "$manifest" | tr -d ' ') packages)"
+
+for name in $names; do
+    state=$(dpkg-query -W -f '${Status}\t${Version}' "$name" 2>/dev/null) || state=
+    case "${state%%"$tab"*}" in
+        *' ok installed') ;;
+        *) echo "Ubuntu package $name is not installed (${state%%"$tab"*})." >&2; exit 1 ;;
+    esac
+done
+for floor in $floors; do
+    name=${floor%%>=*}
+    minimum=${floor#*>=}
+    state=$(dpkg-query -W -f '${Status}\t${Version}' "$name")
+    version=${state#*"$tab"}
+    if ! dpkg --compare-versions "$version" ge "$minimum"; then
+        echo "Ubuntu package $name $version is below the lock's minimum $minimum." >&2
+        exit 1
+    fi
+    echo "Ubuntu package $name $version meets the minimum $minimum."
+done

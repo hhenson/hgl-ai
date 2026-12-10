@@ -15,6 +15,7 @@ use hgl_ai_tree::{Create, Refresh, TASK_FILE};
 use crate::record::{self, Draft};
 use hgl_ai_bridge::BusApi;
 use hgl_ai_bridge::adapter::TurnInput;
+use hgl_ai_bridge::adapter::capture::LiveCapture;
 #[cfg(test)]
 use hgl_ai_bridge::adapter::{self, Parser};
 use hgl_ai_bridge::lock::{self, FileLock};
@@ -25,7 +26,7 @@ use hgl_ai_config::{Config, SeatConfig};
 use hgl_ai_seats::{self as seats, Turn, TurnAuth, TurnOutput, TurnRun};
 use tokio::sync::watch;
 
-use crate::{Deps, IssueTitle, Service, prompt};
+use crate::{Deps, IssueTitle, Service, prompt, soft_limit};
 
 /// PR numbers explicitly named in this task's notes, bounded before GitHub lookups.
 fn named_prs(notes: &[(u64, u64, Note)], repo: &str) -> Vec<u64> {
@@ -954,6 +955,16 @@ impl<B: BusApi> Execution<'_, B> {
                 };
             }
         };
+        // The note that started the turn and its task, as its events name them.
+        let note = job
+            .notes
+            .iter()
+            .min_by_key(|(seq, _, _)| *seq)
+            .map(|(seq, _, n)| (*seq, n.kind, n.sender.clone()));
+        let task = match &job.target {
+            Target::Tree { task, .. } => Some(task.clone()),
+            Target::Inbox => None,
+        };
         // The agent and its note send endpoint run together. Both finish before
         // the bridge records the result and releases the checkout lock.
         let TurnOutput {
@@ -961,6 +972,7 @@ impl<B: BusApi> Execution<'_, B> {
             parsed,
             captured,
         } = {
+            let live = LiveCapture::default();
             let run = turn.run(
                 &self.opts.usage_sources.credentials,
                 sandbox.as_ref(),
@@ -972,8 +984,22 @@ impl<B: BusApi> Execution<'_, B> {
                     slot: &job.slot,
                     out_log,
                     err_log,
+                    live: &live,
                 },
             );
+            // The soft limit counts from the same start as the hard one (hgl-ai#1572).
+            let soft = self.opts.turn_soft_timeout;
+            let run = soft_limit::beside(run, self.bus, soft, self.opts.hub_retry, || {
+                let progress = soft_limit::progress(
+                    soft.unwrap_or_default(),
+                    self.opts.turn_timeout,
+                    file.as_ref(),
+                    &live.so_far(),
+                    &record::read_audit(&dir),
+                    Some(&dir.to_string_lossy()),
+                );
+                soft_limit::event(&name, turn_id, task.as_ref(), note.as_ref(), progress)
+            });
             tokio::pin!(run);
             let (send_stop, send_stopped) = watch::channel(false);
             let handler = crate::note_send::TurnHandler {
@@ -1190,15 +1216,6 @@ impl<B: BusApi> Execution<'_, B> {
         }
         let err = parsed.error.clone().unwrap_or_default();
         let progress = failure_progress(draft, file.as_ref(), &run);
-        let note = job
-            .notes
-            .iter()
-            .min_by_key(|(seq, _, _)| *seq)
-            .map(|(seq, _, n)| (*seq, n.kind, n.sender.clone()));
-        let task = match &job.target {
-            Target::Tree { task, .. } => Some(task.clone()),
-            Target::Inbox => None,
-        };
         let network = (!parsed.success(exited_ok) && parsed.network).then_some(RetryCause::Network);
         let fail = |why: String, ending: Ending, cause: Option<RetryCause>| {
             Outcome::Failed(Box::new(Failure {
@@ -1285,6 +1302,16 @@ impl<B: BusApi> Execution<'_, B> {
     }
 }
 
+/// The task tree's branch and recorded head, for a run's progress.
+pub(crate) fn tree_progress(file: &hgl_ai_tree::TaskFile) -> String {
+    let branch = file
+        .branch
+        .as_deref()
+        .map_or_else(|| "detached".to_string(), |b| format!("branch {b}"));
+    let head = file.head.as_deref().unwrap_or(&file.start);
+    format!("{branch} at {}", head.get(..8).unwrap_or(head))
+}
+
 /// What the role knows of a failed run's progress (roles.md 8): the runtime's closing
 /// summary and actions where the seat is captured, the tree's branch, and how long the
 /// turn ran. Redacted and bounded like every event text; never model secrets.
@@ -1303,17 +1330,7 @@ fn failure_progress(
         parts.push(format!("{} actions", draft.record.actions.len()));
     }
     if let Some(file) = file {
-        let branch = file
-            .branch
-            .as_deref()
-            .map_or_else(|| "detached".to_string(), |b| format!("branch {b}"));
-        let head = file
-            .head
-            .as_deref()
-            .or(Some(file.start.as_str()))
-            .map(|h| format!(" at {}", h.get(..8).unwrap_or(h)))
-            .unwrap_or_default();
-        parts.push(format!("{branch}{head}"));
+        parts.push(tree_progress(file));
     }
     let tail = run
         .stderr_tail

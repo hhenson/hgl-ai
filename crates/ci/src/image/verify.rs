@@ -3,7 +3,10 @@
 //! One offline container runs a shell probe that prints each command's exit status
 //! and output; the comparison with the lock runs here.
 
-use std::{collections::BTreeMap, fmt::Debug};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Debug,
+};
 
 use anyhow::{Context, Result, bail};
 
@@ -22,9 +25,29 @@ pub(crate) fn probes(lock: &Lock, role: &str) -> Vec<(String, Vec<String>)> {
         ("nats-server".to_owned(), strings(["nats-server", "-v"])),
         ("hgl-ai".to_owned(), strings(["hgl-ai", "--version"])),
     ];
-    let mut dpkg = strings(["dpkg-query", "-W", "-f", r"${Package}\t${Version}\n"]);
-    dpkg.extend(lock.apt.names().cloned());
+    let mut dpkg = strings([
+        "dpkg-query",
+        "-W",
+        "-f",
+        r"${Package}\t${Status}\t${Version}\n",
+    ]);
+    dpkg.extend(lock.apt.iter().cloned());
     probes.push(("Ubuntu packages".to_owned(), dpkg));
+    for (name, floor) in &lock.apt_minimum {
+        if lock.apt.contains(name) {
+            probes.push((
+                format!("minimum {name}"),
+                strings([
+                    "sh",
+                    "-c",
+                    r#"case "$(dpkg-query -W -f '${Status}' "$1")" in *' ok installed') ;; *) exit 1 ;; esac; dpkg --compare-versions "$(dpkg-query -W -f '${Version}' "$1")" ge "$2""#,
+                    "sh",
+                    name,
+                    floor,
+                ]),
+            ));
+        }
+    }
     probes.push(("default rustc".to_owned(), strings(["rustc", "--version"])));
     for pin in &lock.rust {
         let plus = format!("+{pin}");
@@ -162,14 +185,38 @@ pub(crate) fn check(
         &format!("nats-server: v{}", lock.nats),
     )?;
     expect("hgl-ai", out("hgl-ai")?, &format!("hgl-ai {}", lock.hgl_ai))?;
+    // No exact versions (hgl-ai#1554): each requested package is installed, at or
+    // above its floor, and the versions found go to the build output.
+    // dpkg-query also lists a removed package that kept its configuration files
+    // ("deinstall ok config-files"): only an installed one counts.
     let installed: BTreeMap<String, String> = out("Ubuntu packages")?
         .lines()
-        .map(|line| {
-            let (name, version) = line.split_once('\t').unwrap_or((line, ""));
-            (name.to_owned(), version.to_owned())
+        .filter_map(|line| {
+            let mut fields = line.splitn(3, '\t');
+            Some((fields.next()?, fields.next()?, fields.next()?))
         })
+        .filter(|(_, status, version)| status.ends_with(" ok installed") && !version.is_empty())
+        .map(|(name, _, version)| (name.to_owned(), version.to_owned()))
         .collect();
-    expect("Ubuntu packages", installed, lock.apt.to_map())?;
+    expect(
+        "Ubuntu packages",
+        installed.keys().collect::<BTreeSet<_>>(),
+        lock.apt.iter().collect::<BTreeSet<_>>(),
+    )?;
+    for name in lock.apt_minimum.keys().filter(|n| lock.apt.contains(n)) {
+        let probe = records
+            .get(&format!("minimum {name}"))
+            .with_context(|| format!("minimum {name}: no probe result"))?;
+        if probe.status != 0 {
+            bail!(
+                "Ubuntu package {name} {} is below the lock's minimum {}",
+                installed[name],
+                lock.apt_minimum[name]
+            );
+        }
+    }
+    let found: Vec<_> = installed.iter().map(|(n, v)| format!("{n}={v}")).collect();
+    println!("{role} Ubuntu packages: {}", found.join(" "));
     let version = |text: &str| text.split_whitespace().nth(1).unwrap_or("").to_owned();
     expect(
         "default rustc",
@@ -264,11 +311,11 @@ pub(crate) mod tests {
                 "Ubuntu packages" => (
                     0,
                     lock.apt
-                        .0
                         .iter()
-                        .map(|(k, v)| format!("{k}\t{v}\n"))
+                        .map(|name| format!("{name}\tinstall ok installed\t1.0-1ubuntu1\n"))
                         .collect(),
                 ),
+                n if n.starts_with("minimum ") => (0, String::new()),
                 "default rustc" => (0, format!("rustc {} (hash date)", lock.rust[0])),
                 "claude" => (0, format!("{} (Claude Code)", lock.claude)),
                 "codex" => (0, format!("codex-cli {}", lock.codex)),
@@ -367,11 +414,45 @@ pub(crate) mod tests {
                 .to_string();
             assert!(error.contains(message), "{name}: {error}");
         }
-        let mut drift = matching(&lock, "toolchain", "ab");
-        let package = lock.apt.names().next().unwrap();
-        drift = drift.replacen(&format!("{package}\t"), &format!("{package}\tx"), 1);
-        let error = checked(&lock, "toolchain", &drift).unwrap_err().to_string();
-        assert!(error.starts_with("Ubuntu packages: expected"), "{error}");
+        // hgl-ai#1554: any current version passes; a missing package or one below
+        // its floor fails.
+        let package = &lock.apt[0];
+        let newer = matching(&lock, "toolchain", "ab").replacen(
+            &format!("{package}\tinstall ok installed\t1.0-1ubuntu1"),
+            &format!("{package}\tinstall ok installed\t9:99.1-0ubuntu0.1"),
+            1,
+        );
+        assert!(newer.contains("9:99.1-0ubuntu0.1"));
+        checked(&lock, "toolchain", &newer).unwrap();
+        let line = format!("{package}\tinstall ok installed\t1.0-1ubuntu1\n");
+        let held = matching(&lock, "toolchain", "ab").replacen(
+            &line,
+            &format!("{package}\thold ok installed\t1.0-1ubuntu1\n"),
+            1,
+        );
+        assert!(held.contains("hold ok installed"));
+        checked(&lock, "toolchain", &held).unwrap();
+        // Absent, or removed with its configuration files kept: dpkg-query still
+        // prints a version for the second.
+        for gone in [
+            String::new(),
+            format!("{package}\tdeinstall ok config-files\t1.0-1ubuntu1\n"),
+        ] {
+            let out = matching(&lock, "toolchain", "ab").replacen(&line, &gone, 1);
+            let error = checked(&lock, "toolchain", &out).unwrap_err().to_string();
+            assert!(error.starts_with("Ubuntu packages: expected"), "{error}");
+        }
+        let (name, floor) = lock.apt_minimum.iter().next().unwrap();
+        let low = replace(
+            "toolchain",
+            &format!("minimum {name}"),
+            &format!("minimum {name}{FIELD}1{FIELD}"),
+        );
+        let error = checked(&lock, "toolchain", &low).unwrap_err().to_string();
+        assert_eq!(
+            error,
+            format!("Ubuntu package {name} 1.0-1ubuntu1 is below the lock's minimum {floor}")
+        );
     }
 
     #[test]

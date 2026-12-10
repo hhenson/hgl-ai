@@ -113,6 +113,7 @@ pub fn stage(src: &Path, work_root: &Path, id: &str) -> Result<Snapshot, String>
 
 /// A published job removes only the exact bundle this submission path staged for its id.
 /// An unpublished retry retains it; arbitrary sources supplied by other callers are never removed.
+/// Removal follows publication and is no part of build completion: a result may be read first.
 pub struct ConsumedSnapshot(Option<PathBuf>);
 
 impl ConsumedSnapshot {

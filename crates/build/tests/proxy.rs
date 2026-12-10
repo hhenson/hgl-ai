@@ -1349,17 +1349,23 @@ time = "2m"
     })
     .await;
 
-    // A job waits rather than fails.
+    // A job waits rather than fails, shown queued with why (hgl-ai#1530).
     let (note, reply) = job("20261127-090000-aaaaaa", &w.head);
     bus.send(&note).await.unwrap();
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    assert!(
-        store::run_get(&bus, "20261127-090000-aaaaaa")
-            .await
-            .unwrap()
-            .is_none(),
-        "not taken while unreachable"
-    );
+    until("the job shown queued while unreachable", 60, || {
+        let bus = bus.clone();
+        async move {
+            store::run_get(&bus, "20261127-090000-aaaaaa")
+                .await
+                .unwrap()
+                .is_some_and(|s| {
+                    s.status == BuildStatus::Queued
+                        && s.queue_position == Some(1)
+                        && s.reason.as_deref() == Some("the builder is unreachable")
+                })
+        }
+    })
+    .await;
     assert!(
         bus.reply_wait(&reply, Duration::ZERO)
             .await

@@ -254,6 +254,9 @@ enum RecipeCmd {
         /// review revision only, no checkout needed (hgl-ai#1550).
         #[arg(long, value_name = "N", conflicts_with = "file", requires_all = ["review", "repo", "head"])]
         pr: Option<u64>,
+        /// The repository containing PR N (defaults to --repo).
+        #[arg(long, value_parser = crate::cmd::repo_arg, requires = "pr")]
+        source_repo: Option<String>,
         /// The full commit of pull request N to read the recipe at.
         #[arg(long, value_name = "SHA", requires = "pr")]
         head: Option<String>,
@@ -545,16 +548,10 @@ fn review_importer(named: Option<&str>, turn: bool) -> anyhow::Result<Seat> {
 async fn import_pr_review(
     cfg: &Config,
     bus: &Bus,
-    repo: &str,
-    pr: u64,
-    head: &str,
+    request: &hgl_ai_gh::review_recipe::PrRecipe,
     imported_by: Option<&str>,
 ) -> anyhow::Result<i32> {
-    let request = hgl_ai_gh::review_recipe::PrRecipe {
-        repo: repo.to_owned(),
-        pr,
-        head: head.to_owned(),
-    };
+    let hgl_ai_gh::review_recipe::PrRecipe { repo, pr, head, .. } = request;
     anyhow::ensure!(
         hgl_ai_proto::check_head(head).is_ok(),
         "--head must be the full 40-character commit ID"
@@ -567,7 +564,7 @@ async fn import_pr_review(
              the lander helper stages it, or use a controller, lander or admin hub credential"
         );
         let lander = hgl_ai_config::install::InstallProfile::load()?.lander_user;
-        let mut cmd = super::gh::review_recipe_helper(&lander, &request, &seat);
+        let mut cmd = super::gh::review_recipe_helper(&lander, request, &seat);
         let status = cmd.status().await.context("running the landing helper")?;
         return Ok(status.code().unwrap_or(1));
     }
@@ -577,12 +574,18 @@ async fn import_pr_review(
         source_cfg.github.repos.iter().any(|r| r == repo),
         "expected a configured repository: {repo}"
     );
-    let (settings, gh) = super::doctor::recipe_source_client(source_cfg, repo)?;
-    let forge = hgl_ai_gh::forge::for_repo(&gh, &settings, repo).map_err(super::gh::lift)?;
-    let imported =
-        hgl_ai_gh::review_recipe::stage_pr(&forge, settings.owner_for(repo), bus, &seat, &request)
-            .await
-            .map_err(anyhow::Error::msg)?;
+    let source_repo = request.source_repo();
+    let (settings, gh) = super::doctor::recipe_source_client(source_cfg, source_repo)?;
+    let forge = hgl_ai_gh::forge::for_repo(&gh, &settings, source_repo).map_err(super::gh::lift)?;
+    let imported = hgl_ai_gh::review_recipe::stage_pr(
+        &forge,
+        settings.owner_for(source_repo),
+        bus,
+        &seat,
+        request,
+    )
+    .await
+    .map_err(anyhow::Error::msg)?;
     println!(
         "review-recipe.{} revision {} (#{pr} at {head})",
         imported.repo, imported.revision
@@ -1250,6 +1253,8 @@ async fn run_worktree(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         let _ = std::fs::remove_file(&snapshot.source);
         return Err(e.into());
     }
+    // The snapshot stays: the job is in the builder's inbox and may still run.
+    await_record(&bus, &id, &b.label).await?;
     if ctx.json {
         println!(
             "{}",
@@ -1363,6 +1368,7 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     };
     hgl_ai_build::request::send(&bus, sender(&cfg)?, &b, &job).await?;
     if a.detach || turn {
+        await_record(&bus, &id, &b.label).await?;
         if ctx.json {
             println!("{}", serde_json::json!({ "id": id, "builder": b.label }));
         } else {
@@ -1391,6 +1397,55 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
             Ok(EXIT_FAIL)
         }
     }
+}
+
+/// How long a job sent and not waited for may go without a hub record (hgl-ai#1530). A
+/// builder records each job it accepts, queued or started, within seconds.
+const RECORD_WAIT: Duration = Duration::from_secs(60);
+/// How often [`await_record`] looks.
+const RECORD_POLL: Duration = Duration::from_millis(500);
+
+/// Return once the hub records build `id`, queued or started; fail when no builder has
+/// recorded it within [`RECORD_WAIT`], rather than report it sent.
+async fn await_record(bus: &Bus, id: &str, builder: &str) -> anyhow::Result<()> {
+    recorded_within(id, builder, || async {
+        Ok(store::run_get(bus, id).await?.is_some())
+    })
+    .await
+}
+
+/// [`await_record`] with the hub lookup given, on the runtime's clock.
+async fn recorded_within<F: std::future::Future<Output = anyhow::Result<bool>>>(
+    id: &str,
+    builder: &str,
+    mut recorded: impl FnMut() -> F,
+) -> anyhow::Result<()> {
+    // Every lookup ends by the deadline too, and a failed one says what was sent: the job
+    // is published either way and may still start (hgl-ai#1530).
+    let sent = |why: String| {
+        anyhow::anyhow!(
+            "build {id} was sent to {builder}, but {why}. It stays in {builder}'s inbox and may still start; check `hgl-ai builder list` and `hgl-ai build status {id}` before sending it again"
+        )
+    };
+    // The deadline is checked before each lookup and before an answer counts: a lookup
+    // that answers at the deadline, or a poll that wakes at it, does not (r23).
+    let deadline = tokio::time::Instant::now() + RECORD_WAIT;
+    let open = || tokio::time::Instant::now() < deadline;
+    while open() {
+        match tokio::time::timeout_at(deadline, recorded()).await {
+            Ok(Ok(true)) if open() => return Ok(()),
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => return Err(sent(format!("looking up its record failed: {e:#}"))),
+            Err(_) => break,
+        }
+        if open() {
+            tokio::time::sleep_until(deadline.min(tokio::time::Instant::now() + RECORD_POLL)).await;
+        }
+    }
+    Err(sent(format!(
+        "no builder recorded it within {}s: it is neither queued nor running on the hub",
+        RECORD_WAIT.as_secs()
+    )))
 }
 
 /// Wait for the receipt of `id`, or the hub's final summary of it. With `builder`, give up
@@ -1936,8 +1991,13 @@ async fn list(ctx: &Ctx, repo: Option<String>, failed: bool, limit: usize) -> an
             .as_deref()
             .map(|h| &h[..h.len().min(8)])
             .unwrap_or("-");
+        let place = s
+            .queue_position
+            .filter(|_| s.status == BuildStatus::Queued)
+            .map(|n| format!(" #{n}"))
+            .unwrap_or_default();
         println!(
-            "{} {} {head} {}/{} {} {} errors {} failed {}",
+            "{} {} {head} {}/{} {}{place} {} errors {} failed {}",
             s.id,
             s.repo,
             s.host,
@@ -2111,7 +2171,16 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
             if ctx.json {
                 println!(
                     "{}",
-                    serde_json::json!({ "repo": repo, "key": s.key, "revision": s.revision, "imported_by": s.imported_by(), "head": s.head(), "pr": s.pr(), "text": s.text })
+                    serde_json::json!({
+                        "repo": repo,
+                        "key": s.key,
+                        "revision": s.revision,
+                        "imported_by": s.imported_by(),
+                        "head": s.head(),
+                        "pr": s.pr(),
+                        "source_repo": s.source_repo(),
+                        "text": s.text,
+                    })
                 );
             } else {
                 eprintln!("# {} revision {}", s.key, s.revision);
@@ -2137,11 +2206,18 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
             review,
             allow_missing,
             pr,
+            source_repo,
             head,
             imported_by,
         } => {
-            if let (Some(pr), Some(head), Some(repo)) = (pr, &head, &repo) {
-                return import_pr_review(&cfg, &bus, repo, pr, head, imported_by.as_deref()).await;
+            if let (Some(pr), Some(head), Some(repo)) = (pr, head, &repo) {
+                let request = hgl_ai_gh::review_recipe::PrRecipe {
+                    repo: repo.clone(),
+                    source_repo,
+                    pr,
+                    head,
+                };
+                return import_pr_review(&cfg, &bus, &request, imported_by.as_deref()).await;
             }
             let file = file.context("expected a recipe FILE or --pr")?;
             let text = read_bounded(
@@ -2669,6 +2745,7 @@ mod tests {
             updated_at: String::new(),
             restarts: None,
             outgoing: None,
+            waiting: None,
             remote_boot: None,
             restart_window: None,
         }
@@ -2827,6 +2904,94 @@ mod tests {
         assert_eq!(s.status, BuildStatus::Stopped);
         assert_eq!(s.steps[1].status, StepStatus::Stopped);
         assert_eq!(s.reason.as_deref(), Some("the build's process is gone"));
+    }
+
+    /// hgl-ai#1530: a job sent and not waited for counts as sent only once the hub records
+    /// it; with no record by [`RECORD_WAIT`] the send fails, naming the job and builder.
+    #[tokio::test(start_paused = true)]
+    async fn a_sent_job_counts_only_once_the_hub_records_it() {
+        let id = "20261210-080000-aaaaaa";
+        let looks = std::cell::Cell::new(0);
+        let start = tokio::time::Instant::now();
+        recorded_within(id, "lab1", || {
+            looks.set(looks.get() + 1);
+            let seen = looks.get() >= 3;
+            async move { Ok(seen) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(looks.get(), 3);
+        assert!(start.elapsed() < RECORD_WAIT);
+
+        let start = tokio::time::Instant::now();
+        let e = recorded_within(id, "lab1", || async { Ok(false) })
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(start.elapsed(), RECORD_WAIT);
+        assert!(e.contains(&format!("build {id} was sent to lab1")), "{e}");
+        assert!(e.contains("no builder recorded it"), "{e}");
+
+        // A failed lookup after the publish keeps what was sent (r23).
+        let e = recorded_within(id, "lab1", || async { anyhow::bail!("hub unreachable") })
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains(&format!("build {id} was sent to lab1")), "{e}");
+        assert!(
+            e.contains("looking up its record failed: hub unreachable"),
+            "{e}"
+        );
+        assert!(e.contains("may still start"), "{e}");
+
+        // A lookup still in flight at the deadline ends there; its late answer is not
+        // waited for (r23).
+        let start = tokio::time::Instant::now();
+        let looks = std::cell::Cell::new(0);
+        let e = recorded_within(id, "lab1", || {
+            looks.set(looks.get() + 1);
+            async {
+                tokio::time::sleep(Duration::from_secs(45)).await;
+                Ok(false)
+            }
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+        assert_eq!(start.elapsed(), RECORD_WAIT, "not past the deadline");
+        assert_eq!(looks.get(), 2, "the second lookup crossed the deadline");
+        assert!(e.contains("no builder recorded it within 60s"), "{e}");
+        assert!(e.contains("may still start"), "{e}");
+
+        // A record found exactly at the deadline, the timer and the answer ready at once,
+        // does not count (r23 7715).
+        let start = tokio::time::Instant::now();
+        let e = recorded_within(id, "lab1", || async {
+            tokio::time::sleep(RECORD_WAIT).await;
+            Ok(true)
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+        assert_eq!(start.elapsed(), RECORD_WAIT);
+        assert!(e.contains("no builder recorded it within 60s"), "{e}");
+
+        // No lookup starts at or after the deadline: the last poll wakes at it and stops.
+        let start = tokio::time::Instant::now();
+        let at = std::cell::RefCell::new(Vec::new());
+        recorded_within(id, "lab1", || {
+            at.borrow_mut().push(start.elapsed());
+            async { Ok(false) }
+        })
+        .await
+        .unwrap_err();
+        let at = at.into_inner();
+        assert_eq!(
+            at.len(),
+            120,
+            "one each {RECORD_POLL:?} before the deadline"
+        );
+        assert!(at.iter().all(|t| *t < RECORD_WAIT), "{:?}", at.last());
     }
 
     #[tokio::test(start_paused = true)]
