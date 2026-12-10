@@ -3,7 +3,10 @@
 //! One offline container runs a shell probe that prints each command's exit status
 //! and output; the comparison with the lock runs here.
 
-use std::{collections::BTreeMap, fmt::Debug};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Debug,
+};
 
 use anyhow::{Context, Result, bail};
 
@@ -23,8 +26,23 @@ pub(crate) fn probes(lock: &Lock, role: &str) -> Vec<(String, Vec<String>)> {
         ("hgl-ai".to_owned(), strings(["hgl-ai", "--version"])),
     ];
     let mut dpkg = strings(["dpkg-query", "-W", "-f", r"${Package}\t${Version}\n"]);
-    dpkg.extend(lock.apt.names().cloned());
+    dpkg.extend(lock.apt.iter().cloned());
     probes.push(("Ubuntu packages".to_owned(), dpkg));
+    for (name, floor) in &lock.apt_minimum {
+        if lock.apt.contains(name) {
+            probes.push((
+                format!("minimum {name}"),
+                strings([
+                    "sh",
+                    "-c",
+                    r#"dpkg --compare-versions "$(dpkg-query -W -f '${Version}' "$1")" ge "$2""#,
+                    "sh",
+                    name,
+                    floor,
+                ]),
+            ));
+        }
+    }
     probes.push(("default rustc".to_owned(), strings(["rustc", "--version"])));
     for pin in &lock.rust {
         let plus = format!("+{pin}");
@@ -162,14 +180,33 @@ pub(crate) fn check(
         &format!("nats-server: v{}", lock.nats),
     )?;
     expect("hgl-ai", out("hgl-ai")?, &format!("hgl-ai {}", lock.hgl_ai))?;
+    // No exact versions (hgl-ai#1554): each requested package is installed, at or
+    // above its floor, and the versions found go to the build output.
     let installed: BTreeMap<String, String> = out("Ubuntu packages")?
         .lines()
-        .map(|line| {
-            let (name, version) = line.split_once('\t').unwrap_or((line, ""));
-            (name.to_owned(), version.to_owned())
-        })
+        .filter_map(|line| line.split_once('\t'))
+        .filter(|(_, version)| !version.is_empty())
+        .map(|(name, version)| (name.to_owned(), version.to_owned()))
         .collect();
-    expect("Ubuntu packages", installed, lock.apt.to_map())?;
+    expect(
+        "Ubuntu packages",
+        installed.keys().collect::<BTreeSet<_>>(),
+        lock.apt.iter().collect::<BTreeSet<_>>(),
+    )?;
+    for name in lock.apt_minimum.keys().filter(|n| lock.apt.contains(n)) {
+        let probe = records
+            .get(&format!("minimum {name}"))
+            .with_context(|| format!("minimum {name}: no probe result"))?;
+        if probe.status != 0 {
+            bail!(
+                "Ubuntu package {name} {} is below the lock's minimum {}",
+                installed[name],
+                lock.apt_minimum[name]
+            );
+        }
+    }
+    let found: Vec<_> = installed.iter().map(|(n, v)| format!("{n}={v}")).collect();
+    println!("{role} Ubuntu packages: {}", found.join(" "));
     let version = |text: &str| text.split_whitespace().nth(1).unwrap_or("").to_owned();
     expect(
         "default rustc",
@@ -264,11 +301,11 @@ pub(crate) mod tests {
                 "Ubuntu packages" => (
                     0,
                     lock.apt
-                        .0
                         .iter()
-                        .map(|(k, v)| format!("{k}\t{v}\n"))
+                        .map(|name| format!("{name}\t1.0-1ubuntu1\n"))
                         .collect(),
                 ),
+                n if n.starts_with("minimum ") => (0, String::new()),
                 "default rustc" => (0, format!("rustc {} (hash date)", lock.rust[0])),
                 "claude" => (0, format!("{} (Claude Code)", lock.claude)),
                 "codex" => (0, format!("codex-cli {}", lock.codex)),
@@ -367,11 +404,35 @@ pub(crate) mod tests {
                 .to_string();
             assert!(error.contains(message), "{name}: {error}");
         }
-        let mut drift = matching(&lock, "toolchain", "ab");
-        let package = lock.apt.names().next().unwrap();
-        drift = drift.replacen(&format!("{package}\t"), &format!("{package}\tx"), 1);
-        let error = checked(&lock, "toolchain", &drift).unwrap_err().to_string();
+        // hgl-ai#1554: any current version passes; a missing package or one below
+        // its floor fails.
+        let package = &lock.apt[0];
+        let newer = matching(&lock, "toolchain", "ab").replacen(
+            &format!("{package}\t1.0-1ubuntu1"),
+            &format!("{package}\t9:99.1-0ubuntu0.1"),
+            1,
+        );
+        checked(&lock, "toolchain", &newer).unwrap();
+        let missing = matching(&lock, "toolchain", "ab").replacen(
+            &format!("{package}\t1.0-1ubuntu1\n"),
+            "",
+            1,
+        );
+        let error = checked(&lock, "toolchain", &missing)
+            .unwrap_err()
+            .to_string();
         assert!(error.starts_with("Ubuntu packages: expected"), "{error}");
+        let (name, floor) = lock.apt_minimum.iter().next().unwrap();
+        let low = replace(
+            "toolchain",
+            &format!("minimum {name}"),
+            &format!("minimum {name}{FIELD}1{FIELD}"),
+        );
+        let error = checked(&lock, "toolchain", &low).unwrap_err().to_string();
+        assert_eq!(
+            error,
+            format!("Ubuntu package {name} 1.0-1ubuntu1 is below the lock's minimum {floor}")
+        );
     }
 
     #[test]

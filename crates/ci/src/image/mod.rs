@@ -14,7 +14,6 @@ mod artifacts;
 mod build;
 mod builder_test;
 mod context;
-mod snapshot;
 mod verify;
 
 #[derive(Subcommand)]
@@ -40,15 +39,6 @@ pub(crate) enum ImageCommand {
     Context {
         #[arg(long)]
         root: Option<PathBuf>,
-    },
-    /// Check that the Ubuntu snapshot serves every apt pin of the lock's platforms.
-    /// Exit 1: a pin is missing; 2: the snapshot is unreachable (infrastructure).
-    CheckSnapshot {
-        #[arg(long)]
-        artifact_lock: Option<PathBuf>,
-        /// Check this snapshot (YYYYMMDDTHHMMSSZ) in place of the lock's.
-        #[arg(long)]
-        snapshot: Option<String>,
     },
 }
 
@@ -102,16 +92,6 @@ pub(crate) fn run(root: &Path, command: ImageCommand) -> Result<u8> {
         }
         ImageCommand::Context { root: path } => {
             context::run(&path.unwrap_or_else(|| root.to_owned()))?;
-        }
-        ImageCommand::CheckSnapshot {
-            artifact_lock,
-            snapshot,
-        } => {
-            return snapshot::run(
-                &lock(artifact_lock),
-                snapshot.as_deref(),
-                &mut snapshot::curl,
-            );
         }
     }
     Ok(0)

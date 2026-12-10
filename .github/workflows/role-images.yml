@@ -64,7 +64,4 @@ jobs:
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
           rustup default "$RUST_TOOLCHAIN"
       - run: cargo test --locked -p hgl-ai-ci --features integration-tests --test image
-      # A pin missing from the snapshot fails here, before the build. Exit 2 is an
-      # unreachable snapshot (infrastructure); the build retries it and the mirrors.
-      - run: cargo run --locked -q -p hgl-ai-ci -- image check-snapshot --artifact-lock "$ARTIFACT_LOCK" || test $? -eq 2
       - run: cargo run --locked -p hgl-ai-ci -- image build all --artifact-lock "$ARTIFACT_LOCK"

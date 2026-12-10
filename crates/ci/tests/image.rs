@@ -16,8 +16,6 @@ mod support;
 
 use support::{Fixture, assert_output};
 
-const SNAPSHOT: &str = "20261129T000000Z";
-
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
@@ -34,16 +32,9 @@ fn text(output: &Output) -> (String, String) {
     )
 }
 
-// apt-install.sh
+// apt-install.sh (hgl-ai#1554: current versions from the live archive, no snapshot)
 
-const APT_HELPER: &str = r#"#!/bin/sh
-printf '%s\n' "$*" >> "$PROBES"
-case "$SCENARIO" in
-  skip|outage|outage-pin) exit 1;;
-  recover) [ "$(wc -l < "$PROBES")" -ge 2 ] || exit 1;;
-esac
-"#;
-
+/// Records each call and its source; `$STATE` holds the installed `name=version` lines.
 const APT_GET: &str = r#"#!/bin/sh
 for arg in "$@"; do
     case "$arg" in Dir::Etc::sourcelist=*) sourcefile=${arg#*=};; esac
@@ -52,42 +43,51 @@ uri=$(sed -n 's/^URIs: //p' "$sourcefile")
 printf '%s %s\n' "$uri" "$*" >> "$CALLS"
 cat "$sourcefile" >> "$SEEN"
 case "$SCENARIO:$uri:$*" in
-  outage:*) echo '503 Service Unavailable'; exit 100;;
-  outage-pin:*:*install*) echo "E: Version '0' for 'example' was not found"; exit 100;;
   down:*) echo 'Unable to connect'; exit 100;;
-  skip:http://azure.archive.ubuntu.com/*:*update*) echo 'Unable to connect'; exit 100;;
-  pin:*) case "$*" in *install*) echo "E: Version '0' for 'example' was not found"; exit 100;; esac;;
-  stale:https://snapshot.ubuntu.com/*:*install*) echo "E: Version '0' for 'example' was not found"; exit 100;;
-  flaky:https://snapshot.ubuntu.com/*:*update*)
-    [ "$(grep -c ' update$' "$CALLS")" -ge 3 ] || { echo 'E: Failed to fetch https://snapshot.ubuntu.com/  503  Service Unavailable'; exit 100; };;
-  superseded:https://snapshot.ubuntu.com/*) echo 'E: Failed to fetch https://snapshot.ubuntu.com/  503  Service Unavailable'; exit 100;;
-  superseded:*:*install*) echo "E: Version '0' for 'example' was not found"; exit 100;;
+  skip:http://azure.archive.ubuntu.com/*:*update*) echo 'E: Failed to fetch  503  Service Unavailable'; exit 100;;
+  missing:*:*install*) echo 'E: Unable to locate package example'; exit 100;;
+  hard:*:*install*) echo 'E: dpkg was interrupted'; exit 100;;
 esac
 case "$*" in
-  *--simulate*)
+  *' install '*)
     case "$SCENARIO" in
-      transitive-version) printf '%s\n' 'Inst example (0 archive [amd64])' 'Inst transitive (2 archive [amd64])';;
-      transitive-package) printf '%s\n' 'Inst example (0 archive [amd64])' 'Inst replacement (1 archive [amd64])';;
-      *) printf '%s\n' 'Inst example (0 archive [amd64])' 'Inst transitive [0] (1 archive [amd64])' 'Conf example (0 archive [amd64])';;
+      low) printf '%s\n' 'example=2.0' 'other=0.5' >> "$STATE";;
+      *) printf '%s\n' 'example=2.0' 'other=3' 'transitive=1.5' >> "$STATE";;
     esac
-    exit 0;;
+    echo 'Setting up example';;
 esac
+"#;
+
+/// `dpkg-query -W -f FORMAT [NAME]` over `$STATE`.
+const DPKG_QUERY: &str = r#"#!/bin/sh
+if [ -n "${4:-}" ]; then
+    sed -n "s/^$4=//p" "$STATE" | tail -n 1
+else
+    cat "$STATE"
+fi
+"#;
+
+/// `dpkg --compare-versions A ge B`: recorded, and false only for the `low` scenario.
+const DPKG: &str = r#"#!/bin/sh
+printf '%s\n' "$*" >> "$COMPARED"
+[ "$SCENARIO" != low ]
 "#;
 
 struct Install {
     status: Option<i32>,
+    stdout: String,
     stderr: String,
     calls: String,
     seen: String,
-    /// The probe log, then `\nLIMITS:` and the timeout log.
-    probes: String,
+    limits: String,
+    compared: String,
+    manifest: String,
     sources: String,
     original: String,
 }
 
 fn ubuntu_mirrors() -> BTreeMap<&'static str, &'static str> {
     BTreeMap::from([
-        ("APT_SNAPSHOT_BASE", "https://snapshot.ubuntu.com/ubuntu"),
         (
             "APT_ARCHIVE_ORIGINS",
             "archive.ubuntu.com/ubuntu security.ubuntu.com/ubuntu",
@@ -104,7 +104,7 @@ fn ubuntu_mirrors() -> BTreeMap<&'static str, &'static str> {
 fn install_with(
     scenario: &str,
     uri: &str,
-    timestamp: &str,
+    packages: &[&str],
     mirrors: &BTreeMap<&str, &str>,
 ) -> Install {
     let tmp = tempfile::tempdir().unwrap();
@@ -114,54 +114,52 @@ fn install_with(
         "URIs: {uri}\nSuites: resolute resolute-updates\nSigned-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n"
     );
     fs::write(&sources, &original).unwrap();
-    executable(&root.join("apt-helper"), APT_HELPER);
+    fs::write(root.join("state"), "base=1\n").unwrap();
     executable(&root.join("apt-get"), APT_GET);
+    executable(&root.join("dpkg-query"), DPKG_QUERY);
+    executable(&root.join("dpkg"), DPKG);
     executable(
         &root.join("timeout"),
         "#!/bin/sh\nprintf '%s\\n' \"$1\" >> \"$LIMITS\"\nshift\nexec \"$@\"\n",
     );
-    executable(
-        &root.join("sleep"),
-        "#!/bin/sh\nprintf 'sleep %s\\n' \"$*\" >> \"$PROBES\"\n",
-    );
     let path = format!("{}:{}", root.display(), std::env::var("PATH").unwrap());
+    let manifest = root.join("image/usr/share/hgl-ai/ubuntu-packages.txt");
     let output = Command::new("sh")
         .arg(repo().join("containers/apt-install.sh"))
-        .args([timestamp, "example=0"])
+        .args(packages)
         .env("PATH", path)
         .env("APT_SOURCES", &sources)
-        .env("APT_HELPER", root.join("apt-helper"))
+        .env("APT_MANIFEST", &manifest)
         .env("CALLS", root.join("calls"))
         .env("SEEN", root.join("seen"))
-        .env("PROBES", root.join("probes"))
         .env("LIMITS", root.join("limits"))
+        .env("STATE", root.join("state"))
+        .env("COMPARED", root.join("compared"))
         .env("SCENARIO", scenario)
-        .env("APT_PLAN", "example=0 transitive=1")
         .envs(mirrors)
         .output()
         .unwrap();
-    let read = |name: &str| fs::read_to_string(root.join(name)).unwrap_or_default();
+    let read = |name: &Path| fs::read_to_string(name).unwrap_or_default();
+    let (stdout, stderr) = text(&output);
     Install {
         status: output.status.code(),
-        stderr: text(&output).1,
-        calls: read("calls"),
-        seen: read("seen"),
-        probes: format!("{}\nLIMITS:{}", read("probes"), read("limits")),
+        stdout,
+        stderr,
+        calls: read(&root.join("calls")),
+        seen: read(&root.join("seen")),
+        limits: read(&root.join("limits")),
+        compared: read(&root.join("compared")),
+        manifest: read(&manifest),
         sources: fs::read_to_string(&sources).unwrap(),
         original,
     }
 }
 
 fn install(scenario: &str, uri: &str) -> Install {
-    install_with(scenario, uri, SNAPSHOT, &ubuntu_mirrors())
+    install_with(scenario, uri, &["example", "other>=1"], &ubuntu_mirrors())
 }
 
 const ARCHIVE: &str = "http://archive.ubuntu.com/ubuntu";
-
-/// apt-install.sh tries the snapshot this many times before the mirrors (hgl-ai#1554).
-const SNAPSHOT_ATTEMPTS: usize = 4;
-/// ...after probing its InRelease this many times.
-const PROBE_ATTEMPTS: usize = 5;
 
 fn first_words(calls: &str) -> Vec<&str> {
     calls
@@ -171,95 +169,120 @@ fn first_words(calls: &str) -> Vec<&str> {
 }
 
 #[test]
+fn apt_installs_current_versions_and_records_what_it_resolved() {
+    let run = install("ok", ARCHIVE);
+    assert_eq!(run.status, Some(0), "{}", run.stderr);
+    // No version on the command line: the archive's current version installs.
+    let installs: Vec<_> = run
+        .calls
+        .lines()
+        .filter(|l| l.contains(" install "))
+        .collect();
+    assert_eq!(installs.len(), 1, "{}", run.calls);
+    assert!(
+        installs[0].ends_with(" install -y --no-install-recommends example other"),
+        "{}",
+        installs[0]
+    );
+    assert!(!run.seen.contains("snapshot"), "{}", run.seen);
+    assert_eq!(
+        first_words(&run.calls),
+        ["http://azure.archive.ubuntu.com/ubuntu"; 2]
+    );
+    // Each package added, with its version, in the build output; the base's are not.
+    for line in [
+        "Ubuntu package installed: example=2.0\n",
+        "Ubuntu package installed: other=3\n",
+        "Ubuntu package installed: transitive=1.5\n",
+        "Ubuntu package other 3 meets the minimum 1.\n",
+    ] {
+        assert!(run.stdout.contains(line), "{line}: {}", run.stdout);
+    }
+    assert!(!run.stdout.contains("installed: base=1"), "{}", run.stdout);
+    assert!(run.stdout.contains("(4 packages)"), "{}", run.stdout);
+    assert_eq!(
+        run.manifest,
+        "base=1\nexample=2.0\nother=3\ntransitive=1.5\n"
+    );
+    assert_eq!(run.compared, "--compare-versions 3 ge 1\n");
+    assert_eq!(run.sources, run.original);
+}
+
+#[test]
+fn apt_refuses_exact_and_upper_versions_and_bad_names() {
+    for word in [
+        "example=1.0",
+        "example<<2",
+        "example<=2",
+        "example>>1",
+        "Example",
+        "-oDebug::pkgProblemResolver=1",
+        "ex/ample",
+    ] {
+        let run = install_with("ok", ARCHIVE, &["git", word], &ubuntu_mirrors());
+        assert_ne!(run.status, Some(0), "{word}");
+        assert_eq!(run.calls, "", "{word}");
+        assert_eq!(run.manifest, "", "{word}");
+    }
+    let run = install_with("ok", ARCHIVE, &[], &ubuntu_mirrors());
+    assert_ne!(run.status, Some(0));
+    assert!(run.stderr.contains("No Ubuntu packages to install."));
+}
+
+#[test]
+fn apt_a_version_below_the_floor_fails_after_recording_it() {
+    let run = install("low", ARCHIVE);
+    assert_ne!(run.status, Some(0));
+    assert!(
+        run.stderr
+            .contains("Ubuntu package other 0.5 is below the lock's minimum 1."),
+        "{}",
+        run.stderr
+    );
+    assert!(run.stdout.contains("Ubuntu package installed: other=0.5"));
+    assert!(run.manifest.contains("other=0.5"));
+}
+
+#[test]
 fn apt_custom_origins_and_no_mixed_families() {
     let profile = BTreeMap::from([
-        ("APT_SNAPSHOT_BASE", "https://snapshot.example/ubuntu"),
         ("APT_ARCHIVE_ORIGINS", "base.example/archive"),
         ("APT_PORTS_ORIGINS", "base.example/ports"),
         ("APT_ARCHIVE_MIRRORS", "https://mirror.example/archives"),
         ("APT_PORTS_MIRRORS", "https://mirror.example/ports"),
     ]);
-    let run = install_with("down", "https://base.example/archive", SNAPSHOT, &profile);
-    assert_ne!(run.status, Some(0));
-    assert_eq!(
-        first_words(&run.calls),
-        [
-            [format!("https://snapshot.example/ubuntu/{SNAPSHOT}").as_str(); SNAPSHOT_ATTEMPTS]
-                .as_slice(),
-            &["https://mirror.example/archives"],
-        ]
-        .concat()
+    let run = install_with(
+        "down",
+        "https://base.example/archive",
+        &["example"],
+        &profile,
     );
+    assert_ne!(run.status, Some(0));
+    assert_eq!(first_words(&run.calls), ["https://mirror.example/archives"]);
     for extra in [
         " https://base.example/ports",
         "\n https://unknown.example/archive",
     ] {
         let uri = format!("https://base.example/archive{extra}");
-        let run = install_with("ok", &uri, SNAPSHOT, &profile);
+        let run = install_with("ok", &uri, &["example"], &profile);
         assert_ne!(run.status, Some(0));
         assert_eq!(run.calls, "");
     }
 }
 
 #[test]
-fn apt_snapshot_keeps_pin_and_sources_on_both_architectures() {
-    let snapshot = format!("https://snapshot.ubuntu.com/ubuntu/{SNAPSHOT}");
-    for uri in [
-        "http://archive.ubuntu.com/ubuntu",
-        "http://archive.ubuntu.com/ubuntu/",
-        "https://archive.ubuntu.com/ubuntu",
-        "http://security.ubuntu.com/ubuntu",
-        "http://security.ubuntu.com/ubuntu/",
-        "https://security.ubuntu.com/ubuntu",
-        "http://ports.ubuntu.com/ubuntu-ports",
-        "https://ports.ubuntu.com/ubuntu-ports",
-    ] {
-        let run = install("ok", uri);
-        assert_eq!(run.status, Some(0), "{uri}: {}", run.stderr);
-        assert!(
-            run.calls
-                .contains("install -y --no-install-recommends example=0"),
-            "{uri}"
-        );
-        assert!(run.seen.contains(&format!("URIs: {snapshot}\n")), "{uri}");
-        assert!(!run.seen.contains(uri), "{uri}");
-        assert!(
-            run.seen
-                .contains("Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg"),
-            "{uri}"
-        );
-        assert!(run.probes.contains("Acquire::https::Timeout=10"), "{uri}");
-        assert!(run.probes.contains("LIMITS:15\n180\n1800\n1800\n"), "{uri}");
-        assert_eq!(run.sources, run.original);
-    }
-}
-
-#[test]
 fn apt_mirrors_follow_the_image_sources_with_bounded_apt() {
-    let snapshot = format!("https://snapshot.ubuntu.com/ubuntu/{SNAPSHOT}");
     let archive = (
         vec![
-            snapshot.as_str(),
-            snapshot.as_str(),
-            snapshot.as_str(),
-            snapshot.as_str(),
             "http://azure.archive.ubuntu.com/ubuntu",
             "http://archive.ubuntu.com/ubuntu",
         ],
-        "15\n180\n180\n180\n180\n45\n45\n",
+        "120\n120\n",
     );
-    let ports = (
-        vec![
-            snapshot.as_str(),
-            snapshot.as_str(),
-            snapshot.as_str(),
-            snapshot.as_str(),
-            "http://ports.ubuntu.com/ubuntu-ports",
-        ],
-        "15\n180\n180\n180\n180\n45\n",
-    );
+    let ports = (vec!["http://ports.ubuntu.com/ubuntu-ports"], "120\n");
     for (uri, (expected, limits)) in [
         ("http://archive.ubuntu.com/ubuntu", &archive),
+        ("http://archive.ubuntu.com/ubuntu/", &archive),
         ("https://archive.ubuntu.com/ubuntu", &archive),
         ("http://security.ubuntu.com/ubuntu", &archive),
         ("https://security.ubuntu.com/ubuntu", &archive),
@@ -272,217 +295,75 @@ fn apt_mirrors_follow_the_image_sources_with_bounded_apt() {
         for selected in expected {
             assert!(run.seen.contains(&format!("URIs: {selected}\n")), "{uri}");
         }
-        if !expected.contains(&uri) {
-            assert!(!run.seen.contains(uri), "{uri}");
-        }
         assert!(
-            run.probes.ends_with(&format!("LIMITS:{limits}")),
-            "{uri}: {}",
-            run.probes
+            run.seen
+                .contains("Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg"),
+            "{uri}"
         );
+        assert_eq!(run.limits, *limits, "{uri}");
         for line in run.calls.lines() {
-            // The snapshot lets apt retry each file; a mirror fails over quickly.
-            let retries = if line.starts_with(snapshot.as_str()) {
-                "Acquire::Retries=10"
-            } else {
-                "Acquire::Retries=1 "
-            };
             for option in [
                 "Acquire::http::Timeout=10",
                 "Acquire::https::Timeout=10",
-                retries,
+                "Acquire::Retries=3",
             ] {
                 assert!(line.contains(option), "{uri}: {line}");
             }
         }
+        assert!(
+            run.stderr
+                .contains("All Ubuntu sources unreachable (infrastructure)")
+        );
+        assert_eq!(run.manifest, "");
         assert_eq!(run.sources, run.original);
     }
 }
 
 #[test]
-fn apt_transient_probe_failure_recovers_with_the_exact_pin() {
-    let run = install("recover", ARCHIVE);
-    assert_eq!(run.status, Some(0), "{}", run.stderr);
-    assert_eq!(
-        run.probes.matches("download-file").count(),
-        2,
-        "{}",
-        run.probes
-    );
-    assert!(run.probes.contains("sleep 5"));
-    assert!(!run.calls.contains("azure.archive.ubuntu.com"));
-    assert!(
-        run.calls
-            .contains("install -y --no-install-recommends example=0")
-    );
-    assert!(
-        run.seen
-            .contains(&format!("https://snapshot.ubuntu.com/ubuntu/{SNAPSHOT}"))
-    );
-    assert_eq!(run.sources, run.original);
-}
-
-#[test]
-fn apt_snapshot_5xx_retries_with_backoff_before_the_mirrors() {
-    let run = install("flaky", ARCHIVE);
-    assert_eq!(run.status, Some(0), "{}", run.stderr);
-    let snapshot = format!("https://snapshot.ubuntu.com/ubuntu/{SNAPSHOT}");
-    assert!(
-        first_words(&run.calls).iter().all(|uri| *uri == snapshot),
-        "{}",
-        run.calls
-    );
-    assert_eq!(run.calls.matches(" update\n").count(), 3, "{}", run.calls);
-    assert!(
-        run.probes.contains("sleep 20\nsleep 40\n"),
-        "{}",
-        run.probes
-    );
-    assert!(!run.probes.contains("sleep 80"), "{}", run.probes);
-    assert!(
-        run.stderr
-            .contains("Source snapshot unavailable (attempt 2/4); retrying in 40s.")
-    );
-    assert!(
-        run.calls
-            .contains("install -y --no-install-recommends example=0")
-    );
-}
-
-#[test]
-fn apt_snapshot_outage_with_superseded_pins_is_infrastructure() {
-    // hgl-ai#1554: the snapshot answers 503 and the mirrors no longer carry the pins.
-    let run = install("superseded", ARCHIVE);
-    assert_ne!(run.status, Some(0));
-    let snapshot = format!("https://snapshot.ubuntu.com/ubuntu/{SNAPSHOT}");
-    let words = first_words(&run.calls);
-    assert_eq!(
-        words.iter().filter(|uri| **uri == snapshot).count(),
-        SNAPSHOT_ATTEMPTS,
-        "{}",
-        run.calls
-    );
-    assert!(run.probes.contains("sleep 20\nsleep 40\nsleep 80\n"));
-    assert!(words.contains(&"http://azure.archive.ubuntu.com/ubuntu"));
-    assert!(!run.calls.contains("install -y"));
-    assert!(run.stderr.contains(&format!(
-        "Pinned Ubuntu package unavailable from the reachable sources, and snapshot {SNAPSHOT} was unreachable (infrastructure)"
-    )));
-    assert!(!run.stderr.contains("check containers/versions.toml"));
-}
-
-#[test]
-fn apt_failed_probe_skips_snapshot_after_bounded_retries() {
+fn apt_an_unavailable_mirror_falls_back_to_the_next() {
     let run = install("skip", ARCHIVE);
     assert_eq!(run.status, Some(0), "{}", run.stderr);
     assert_eq!(
-        run.probes.matches("download-file").count(),
-        PROBE_ATTEMPTS,
-        "{}",
-        run.probes
+        first_words(&run.calls),
+        [
+            "http://azure.archive.ubuntu.com/ubuntu",
+            "http://archive.ubuntu.com/ubuntu",
+            "http://archive.ubuntu.com/ubuntu",
+        ]
     );
-    for delay in ["sleep 5\n", "sleep 10\n", "sleep 15\n", "sleep 20\n"] {
-        assert!(run.probes.contains(delay), "{}", run.probes);
-    }
-    assert!(!run.probes.contains("sleep 25"));
-    assert!(!run.calls.contains("snapshot.ubuntu.com/ubuntu/"));
-    assert!(run.calls.contains("http://azure.archive.ubuntu.com/ubuntu"));
-    assert!(run.calls.contains("http://archive.ubuntu.com/ubuntu"));
-}
-
-#[test]
-fn apt_sustained_probe_outage_does_not_relax_missing_pins() {
-    let run = install("outage-pin", ARCHIVE);
-    assert_ne!(run.status, Some(0));
-    assert_eq!(
-        run.probes.matches("download-file").count(),
-        PROBE_ATTEMPTS,
-        "{}",
-        run.probes
-    );
-    assert_eq!(
-        run.calls
-            .matches("--simulate install --no-install-recommends example=0")
-            .count(),
-        2,
-        "{}",
-        run.calls
-    );
-    assert!(!run.calls.contains("install -y"));
-    assert!(!run.calls.contains("snapshot.ubuntu.com/ubuntu/"));
-    assert!(run.stderr.contains("Pinned Ubuntu package unavailable"));
-}
-
-#[test]
-fn apt_stale_pin_falls_back() {
-    let run = install("stale", ARCHIVE);
-    assert_eq!(run.status, Some(0), "{}", run.stderr);
-    assert!(run.stderr.contains("Pinned package missing from snapshot"));
-    assert!(run.calls.contains("http://azure.archive.ubuntu.com/ubuntu"));
-    assert_eq!(
-        run.calls
-            .matches("--simulate install --no-install-recommends example=0")
-            .count(),
-        2
-    );
-    assert_eq!(
-        run.calls
-            .matches("install -y --no-install-recommends example=0")
-            .count(),
-        1
-    );
-}
-
-#[test]
-fn apt_transitive_drift_fails_before_install_and_exact_plan_passes() {
-    for scenario in ["transitive-version", "transitive-package"] {
-        let run = install(scenario, ARCHIVE);
-        assert_ne!(run.status, Some(0), "{scenario}");
-        assert!(
-            run.stderr.contains("apt plan from snapshot differs"),
-            "{scenario}"
-        );
-        assert!(run.stderr.contains("nothing installed"), "{scenario}");
-        assert!(!run.calls.contains("install -y"), "{scenario}");
-        assert!(
-            !run.calls.contains("azure.archive.ubuntu.com"),
-            "{scenario}"
-        );
-    }
-    let run = install("ok", ARCHIVE);
-    assert_eq!(run.status, Some(0), "{}", run.stderr);
-    assert!(
-        run.calls
-            .contains("install -y --no-install-recommends example=0")
-    );
-}
-
-#[test]
-fn apt_outage_and_missing_pin_are_distinct() {
-    let run = install("outage", ARCHIVE);
-    assert_ne!(run.status, Some(0));
-    assert_eq!(run.calls.lines().count(), 2);
     assert!(
         run.stderr
-            .contains("All Ubuntu sources unreachable (infrastructure)")
+            .contains("Source http://azure.archive.ubuntu.com/ubuntu unavailable")
     );
-    let run = install("pin", ARCHIVE);
-    assert_ne!(run.status, Some(0));
-    assert!(run.stderr.contains("Pinned Ubuntu package unavailable"));
-    assert!(!run.stderr.contains("(infrastructure)"));
-    assert_eq!(run.calls.matches("example=0").count(), 3);
+    assert_eq!(run.limits, "120\n120\n1200\n");
 }
 
 #[test]
-fn apt_invalid_timestamp_and_unknown_source_are_rejected() {
-    for timestamp in ["abcdefghTabcdefZ", "20261129T000000Zx", "20261129T00000/Z"] {
-        let run = install_with("ok", ARCHIVE, timestamp, &ubuntu_mirrors());
-        assert_ne!(run.status, Some(0), "{timestamp}");
-        assert_eq!(run.calls.clone() + &run.probes, "\nLIMITS:", "{timestamp}");
+fn apt_a_missing_package_or_hard_failure_stops_without_other_mirrors() {
+    for (scenario, message) in [
+        ("missing", "is not in the archive; nothing installed"),
+        (
+            "hard",
+            "Ubuntu apt failed using http://azure.archive.ubuntu.com/ubuntu",
+        ),
+    ] {
+        let run = install(scenario, ARCHIVE);
+        assert_ne!(run.status, Some(0), "{scenario}");
+        assert!(run.stderr.contains(message), "{scenario}: {}", run.stderr);
+        assert!(!run.stderr.contains("(infrastructure)"), "{scenario}");
+        assert!(
+            !run.calls.contains("http://archive.ubuntu.com"),
+            "{scenario}"
+        );
+        assert_eq!(run.manifest, "", "{scenario}");
     }
+}
+
+#[test]
+fn apt_unknown_source_is_rejected() {
     let run = install("ok", "http://unrecognized.invalid/ubuntu");
     assert_ne!(run.status, Some(0));
-    assert_eq!(run.calls.clone() + &run.probes, "\nLIMITS:");
+    assert_eq!(run.calls.clone() + &run.limits, "");
     assert_eq!(run.sources, run.original);
 }
 
@@ -562,67 +443,6 @@ fn role_image_steps_run_the_rust_tooling_or_skip_an_older_checkout() {
                 "{name} module={module} declared={declared}"
             );
         }
-    }
-}
-
-/// The snapshot step fails on a missing pin, passes an unreachable snapshot
-/// (infrastructure) and skips a checkout without the check (hgl-ai#1554).
-#[test]
-fn role_image_snapshot_step_fails_only_on_a_missing_pin() {
-    let step = recipe_step("hgl-ai.toml", "role-image-snapshot");
-    let paths: Vec<_> = step["paths"].as_array().unwrap().iter().collect();
-    assert!(
-        paths
-            .iter()
-            .any(|p| p.as_str() == Some("containers/versions.toml"))
-    );
-    for (present, code, expected_code, expected) in [
-        (false, 1, 0, "skipped: no snapshot check in this checkout\n"),
-        (
-            true,
-            0,
-            0,
-            "run --locked -q -p hgl-ai-ci -- image check-snapshot\n",
-        ),
-        (
-            true,
-            1,
-            1,
-            "run --locked -q -p hgl-ai-ci -- image check-snapshot\n",
-        ),
-        (
-            true,
-            2,
-            0,
-            "run --locked -q -p hgl-ai-ci -- image check-snapshot\n",
-        ),
-    ] {
-        let repo = Fixture::new();
-        if present {
-            repo.write("crates/ci/src/image/snapshot.rs", "");
-        }
-        let bin = repo.root().join("bin");
-        fs::create_dir(&bin).unwrap();
-        executable(
-            &bin.join("cargo"),
-            &format!("#!/bin/sh\necho \"$*\"\nexit {code}\n"),
-        );
-        let output = Command::new("sh")
-            .args(["-c", step["run"].as_str().unwrap()])
-            .current_dir(repo.root())
-            .env(
-                "PATH",
-                format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
-            )
-            .output()
-            .unwrap();
-        let (stdout, stderr) = text(&output);
-        assert_eq!(
-            output.status.code(),
-            Some(expected_code),
-            "present={present} code={code}: {stderr}"
-        );
-        assert_eq!(stdout, expected, "present={present} code={code}");
     }
 }
 
