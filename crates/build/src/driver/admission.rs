@@ -283,6 +283,9 @@ impl Drop for Permit {
                 .gate()
                 .and_then(|_gate| ledger.publish(state.reserved));
             if let Err(e) = written {
+                ledger
+                    .stale
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
                 tracing::warn!("step pool ledger {}: {e}", ledger.dir.display());
             }
         }
@@ -313,6 +316,9 @@ pub(crate) struct Ledger {
     dir: std::path::PathBuf,
     path: std::path::PathBuf,
     own: crate::lock::FileLock,
+    /// The last write of this pool's count failed: its record may be torn or say more than
+    /// it holds. The next reservation rewrites it first (hgl-ai#1530 r23).
+    stale: std::sync::atomic::AtomicBool,
     /// Scripted write failures: each rewrite writes only the first byte of the record
     /// and then fails, as a full disk can part way.
     #[cfg(test)]
@@ -351,6 +357,7 @@ impl Ledger {
             dir: dir.to_path_buf(),
             path,
             own,
+            stale: Default::default(),
             #[cfg(test)]
             fail_writes: Default::default(),
         })
@@ -372,6 +379,11 @@ impl Ledger {
         free: impl FnOnce() -> std::io::Result<u64>,
     ) -> std::io::Result<bool> {
         let _gate = self.gate()?;
+        // Its own record first: a torn one would stop every peer, and a peer's torn one
+        // stops this check, so without this two torn pools would wait on each other.
+        if self.stale.load(std::sync::atomic::Ordering::SeqCst) {
+            self.publish(state.reserved)?;
+        }
         if bytes > free()? {
             return Ok(false);
         }
@@ -384,6 +396,13 @@ impl Ledger {
 
     /// Write this pool's reserved bytes. Call it under the gate.
     fn publish(&self, reserved: u64) -> std::io::Result<()> {
+        let written = self.write(reserved);
+        self.stale
+            .store(written.is_err(), std::sync::atomic::Ordering::SeqCst);
+        written
+    }
+
+    fn write(&self, reserved: u64) -> std::io::Result<()> {
         #[cfg(test)]
         if self.fail_writes.load(std::sync::atomic::Ordering::SeqCst) {
             self.own.rewrite(&record(reserved)[..1])?;
@@ -679,5 +698,52 @@ mod tests {
         assert!(new.take(40, false).is_none(), "61 held there");
         assert!(new.take(39, false).is_some());
         drop((one, held));
+    }
+
+    /// hgl-ai#1530 r23 (Forge 7719): both pools' last releases are written part way, so
+    /// each pool's record is torn and each check stops on the other's. Once writes work
+    /// again, a pool's next reservation rewrites its own record before it reads its
+    /// peer's, so the two recover instead of waiting on each other for ever.
+    #[test]
+    fn two_torn_pools_recover_once_writes_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let (outgoing, incoming) = (shared_pool(dir.path()), shared_pool(dir.path()));
+        let old = outgoing.build("demo", 1).client(|| {});
+        let new = incoming.build("demo", 1).client(|| {});
+        let fail = |pool: &Host, on: bool| {
+            pool.ledger
+                .as_ref()
+                .unwrap()
+                .fail_writes
+                .store(on, std::sync::atomic::Ordering::SeqCst)
+        };
+        let on_disk =
+            |pool: &Host| std::fs::read_to_string(&pool.ledger.as_ref().unwrap().path).unwrap();
+
+        let (a, b) = (old.take(30, false).unwrap(), new.take(20, false).unwrap());
+        fail(&outgoing, true);
+        fail(&incoming, true);
+        drop(a);
+        drop(b);
+        assert_eq!(
+            (on_disk(&outgoing), on_disk(&incoming)),
+            ("0".into(), "0".into())
+        );
+        fail(&outgoing, false);
+        fail(&incoming, false);
+
+        // The first pool to try rewrites its own record, then stops on its peer's.
+        assert!(
+            old.take(1, false).is_none(),
+            "its peer's record is still torn"
+        );
+        assert_eq!(on_disk(&outgoing), "0\n");
+        // The peer rewrites its own, finds the first whole, and admits.
+        let p = new.take(60, false).expect("the peer recovers");
+        assert_eq!(on_disk(&incoming), "60\n");
+        // And the first admits against it.
+        assert!(old.take(41, false).is_none(), "60 held by the peer");
+        let q = old.take(40, false).expect("the first recovers");
+        drop((p, q));
     }
 }

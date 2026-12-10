@@ -342,7 +342,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     `.gate`, a reservation counts only once written, and a gate, directory, read or
     parse error, or a held file with no byte count, admits no step until it clears. A
     record is the count and a newline, written last, so a write that stops part way is
-    never read as a smaller count.
+    never read as a smaller count. A pool whose last write failed rewrites its own
+    record first, under the gate, before it reads the others', so two torn pools recover.
     A pool smaller than the sum of the caps of the steps its builds run at once
     serialises the lane: with production caps of 32-64 GiB, `step_memory_gib = 128`
     runs about two steps at a time however many slots are free. Set it to at least
