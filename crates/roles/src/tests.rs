@@ -699,6 +699,7 @@ async fn hanging_refreshes_stop_every_seat_before_its_lease_can_expire(n: usize)
 }
 
 mod reuse;
+mod soft_limit;
 
 mod class;
 mod clean;

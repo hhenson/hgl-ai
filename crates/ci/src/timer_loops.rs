@@ -105,6 +105,11 @@ const ALLOWED_WAITS: &[(&str, &str, &str)] = &[
         "bridge dispatcher hub retry backoff",
     ),
     (
+        "crates/roles/src/soft_limit.rs",
+        "beside",
+        "running turn's soft deadline and its event's hub retry backoff",
+    ),
+    (
         "crates/bridge/src/inbox_record.rs",
         "sync_release_tries",
         "durable release nak retry backoff",
