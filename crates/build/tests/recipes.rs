@@ -1600,3 +1600,93 @@ fn release_toolchain() -> String {
         .map(|v| v.trim().to_owned())
         .expect("release.yml names RUST_TOOLCHAIN")
 }
+
+/// hgl-ai#1555: hgl-compiler and hgl_core steps can overlap on a lane that
+/// runs them concurrently (#1522's treatment). Each Linux step but
+/// hgl-compiler's `test` leaves the default Cargo group, every cap fits a
+/// build's share of the 3-wide, 128 GiB lane, a step that names another's
+/// build-directory path needs it, a step that runs another's Cargo output
+/// needs a step of its own group, and the plain and sanitized SDK runs keep
+/// separate native caches.
+#[test]
+fn hgl_compiler_and_core_steps_can_overlap() {
+    use hgl_ai_build::recipe::Need;
+    use hgl_ai_proto::build::Platform;
+    let share = (128u64 << 30) / 3;
+    for (file, default_group) in [
+        ("hgl-compiler.toml", &["test"][..]),
+        ("hgl_core.toml", &[][..]),
+    ] {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../recipes")
+            .join(file);
+        let r = Recipe::parse(&std::fs::read_to_string(p).unwrap()).unwrap();
+        let linux = r.plan(Platform::Linux, None).unwrap();
+        let paths = |s: &hgl_ai_build::Step| {
+            let run = s.run_for(Platform::Linux).unwrap();
+            run.match_indices("$HGL_AI_BUILD_DIR/")
+                .map(|(i, m)| {
+                    run[i + m.len()..]
+                        .split(|c: char| !(c.is_ascii_alphanumeric() || "-_.".contains(c)))
+                        .next()
+                        .unwrap()
+                        .to_string()
+                })
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        for (i, s) in linux.iter().enumerate() {
+            assert!(
+                s.memcap_bytes() <= share,
+                "{file} {}: cap above the share",
+                s.name
+            );
+            assert_eq!(
+                s.cargo_group.is_none(),
+                default_group.contains(&s.name.as_str()),
+                "{file} {}: cargo_group",
+                s.name
+            );
+            let needs: Vec<&str> = s
+                .needs()
+                .into_iter()
+                .filter_map(|n| match n {
+                    Need::Step(n) => {
+                        Some(linux.iter().find(|t| t.name == n).unwrap().name.as_str())
+                    }
+                    _ => None,
+                })
+                .collect();
+            for path in paths(s) {
+                if let Some(first) = linux[..i].iter().find(|t| paths(t).contains(&path)) {
+                    assert!(
+                        needs.contains(&first.name.as_str()),
+                        "{file} {} reads {}'s $HGL_AI_BUILD_DIR/{path} without needing it",
+                        s.name,
+                        first.name
+                    );
+                }
+            }
+            let run = s.run_for(Platform::Linux).unwrap();
+            if run.contains("${CARGO_TARGET_DIR") && !run.contains("cargo ") {
+                assert!(
+                    needs.iter().any(|n| {
+                        linux.iter().find(|t| t.name == *n).unwrap().cargo_group == s.cargo_group
+                    }),
+                    "{file} {}: runs a Cargo output of another group",
+                    s.name
+                );
+            }
+        }
+    }
+    let p =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../recipes/hgl-compiler.toml");
+    let r = Recipe::parse(&std::fs::read_to_string(p).unwrap()).unwrap();
+    let cache = |name: &str| {
+        step_of(&r, name)
+            .env
+            .get("HGL_NATIVE_CACHE")
+            .or(r.env.get("HGL_NATIVE_CACHE"))
+            .cloned()
+    };
+    assert_ne!(cache("sdk-plain"), cache("sdk-sanitize"));
+}
