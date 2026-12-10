@@ -1740,7 +1740,10 @@ async fn train_requests_gate_builds_for_candidates_and_cars() {
             "#11: entered train"
         ]
     );
-    let wait_for_passes = async |round: &str, recipe, advertised| {
+    let wait_for_passes = async |round: &str,
+                                 recipe,
+                                 advertised,
+                                 expected_third_base: Option<&str>| {
         let expected = [(7, r.head.as_str()), (8, &follower), (11, &third)];
         let runs = wait_for_train_gate_runs(
             round,
@@ -1768,6 +1771,9 @@ async fn train_requests_gate_builds_for_candidates_and_cars() {
         });
         let third_base = runs[2].base.clone().unwrap();
         assert_ne!(third_base, follower);
+        if let Some(expected) = expected_third_base {
+            assert_eq!(third_base, expected, "{round}: PR #11 changed base");
+        }
         for (pr, head, base) in [
             (7, r.head.as_str(), r.m1.as_str()),
             (8, &follower, &r.head),
@@ -1794,7 +1800,8 @@ async fn train_requests_gate_builds_for_candidates_and_cars() {
         }
         runs
     };
-    let initial_runs = wait_for_passes("initial", initial_recipe, initial_capacity).await;
+    let initial_runs = wait_for_passes("initial", initial_recipe, initial_capacity, None).await;
+    let initial_third_base = initial_runs[2].base.clone().unwrap();
     assert_eq!(
         read_verdict(8, &follower, &r.m1).await.unwrap(),
         VerdictState::Missing(None)
@@ -1849,7 +1856,13 @@ async fn train_requests_gate_builds_for_candidates_and_cars() {
             .iter()
             .any(|c| c.contains("-X POST") || c.contains("pulls/9"))
     );
-    wait_for_passes("recipe update", updated_recipe, rebuild_capacity).await;
+    wait_for_passes(
+        "recipe update",
+        updated_recipe,
+        rebuild_capacity,
+        Some(initial_third_base.as_str()),
+    )
+    .await;
     r.stop().await;
 }
 
@@ -1952,12 +1965,19 @@ async fn train_gate_run_wait_accepts_delayed_and_rejects_missing_or_duplicate_re
         .await;
     assert!(missing.unwrap_err().contains("missing"));
 
+    let duplicate_reads = std::cell::Cell::new(0);
     let duplicate =
-        wait_for_train_gate_runs("duplicate", 1, &expected, Duration::from_secs(60), || {
+        wait_for_train_gate_runs("check", 1, &expected, Duration::from_secs(60), || {
+            duplicate_reads.set(duplicate_reads.get() + 1);
             std::future::ready(vec![first.clone(), second.clone(), second.clone()])
         })
-        .await;
-    assert!(duplicate.unwrap_err().contains("duplicate"));
+        .await
+        .unwrap_err();
+    assert_eq!(duplicate_reads.get(), 1);
+    assert!(
+        duplicate.contains("duplicate gate run for #8"),
+        "{duplicate}"
+    );
 }
 
 async fn train_verdict_evidence(bus: &Bus, pr: u64, key: &str) -> String {
