@@ -32,6 +32,7 @@ impl Role {
             Role::Precheck => "PRECHECK",
             Role::ControllerBridge => "CONTROLLER_BRIDGE",
             Role::Scheduler => "SCHEDULER",
+            Role::ForgeAdaptor => "FORGE_ADAPTOR",
             Role::ForgeBackup => "FORGE_BACKUP",
             Role::ReviewRecipe => "REVIEW_RECIPE",
             // Not rendered yet: the viewer's account and imports are hgl-ai#148.
