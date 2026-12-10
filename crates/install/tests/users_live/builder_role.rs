@@ -813,16 +813,34 @@ async fn b2c2_compatible_readers_preserve_order_floors_and_shadow_on_both_layout
             "before upgrade",
         );
         let ctrl_seq = seat_bus.send(&ctrl_msg).await.unwrap().seq;
+        let screen_consumer = Seat::screen().consumer();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let info = stream.consumer_info(&screen_consumer).await.unwrap();
+            if info.num_pending == 1 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "accounts {accounts}: screen consumer did not count the controller note: {info:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
         let mut sbatch = old_screen_consumer
             .fetch()
             .max_messages(1)
             .messages()
             .await
             .unwrap();
-        let sfirst = futures::StreamExt::next(&mut sbatch)
-            .await
-            .unwrap()
-            .unwrap();
+        let sfirst = match futures::StreamExt::next(&mut sbatch).await {
+            Some(message) => message.unwrap(),
+            None => {
+                let info = stream.consumer_info(&screen_consumer).await.unwrap();
+                panic!(
+                    "accounts {accounts}: screen pull ended without the controller note: {info:?}"
+                );
+            }
+        };
         assert_eq!(sfirst.info().unwrap().stream_sequence, ctrl_seq);
         sfirst.double_ack().await.unwrap();
 
