@@ -1067,6 +1067,20 @@ async fn run_coordinator(
     .unwrap_or(Ok(hgl_ai_bus::upgrade::EXIT_RESTART))
 }
 
+fn landing_gh(
+    cfg: &hgl_ai_config::Config,
+    s: &Settings,
+    cmd: &Cmd,
+    launch: GhLaunch,
+) -> anyhow::Result<GhCli> {
+    match cmd {
+        Cmd::MergeIfClean(g) => repo_gh(cfg, s, &g.repo, launch),
+        Cmd::Land(a) => repo_gh(cfg, s, &a.gate.repo, launch),
+        Cmd::ApproveAndMerge { repo, .. } => repo_gh(cfg, s, repo, launch),
+        _ => unreachable!("landing command"),
+    }
+}
+
 async fn run_landing(ctx: &Ctx, cmd: Cmd) -> anyhow::Result<i32> {
     let cfg = ctx.load_config()?;
     let mut s = Settings::from_config(&cfg)?;
@@ -1085,11 +1099,7 @@ async fn run_landing(ctx: &Ctx, cmd: Cmd) -> anyhow::Result<i32> {
     } else {
         GhLaunch::Operator
     };
-    let gh = match &cmd {
-        Cmd::MergeIfClean(g) => repo_gh(&cfg, &s, &g.repo, launch)?,
-        Cmd::Land(a) => repo_gh(&cfg, &s, &a.gate.repo, launch)?,
-        _ => configured_gh(&cfg, launch)?,
-    };
+    let gh = landing_gh(&cfg, &s, &cmd, launch)?;
     let audit = audit_gh(&cmd);
     let result = match cmd {
         Cmd::MergeIfClean(a) => {
