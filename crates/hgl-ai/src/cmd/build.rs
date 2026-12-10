@@ -254,6 +254,9 @@ enum RecipeCmd {
         /// review revision only, no checkout needed (hgl-ai#1550).
         #[arg(long, value_name = "N", conflicts_with = "file", requires_all = ["review", "repo", "head"])]
         pr: Option<u64>,
+        /// The repository containing PR N (defaults to --repo).
+        #[arg(long, value_parser = crate::cmd::repo_arg, requires = "pr")]
+        source_repo: Option<String>,
         /// The full commit of pull request N to read the recipe at.
         #[arg(long, value_name = "SHA", requires = "pr")]
         head: Option<String>,
@@ -545,16 +548,10 @@ fn review_importer(named: Option<&str>, turn: bool) -> anyhow::Result<Seat> {
 async fn import_pr_review(
     cfg: &Config,
     bus: &Bus,
-    repo: &str,
-    pr: u64,
-    head: &str,
+    request: &hgl_ai_gh::review_recipe::PrRecipe,
     imported_by: Option<&str>,
 ) -> anyhow::Result<i32> {
-    let request = hgl_ai_gh::review_recipe::PrRecipe {
-        repo: repo.to_owned(),
-        pr,
-        head: head.to_owned(),
-    };
+    let hgl_ai_gh::review_recipe::PrRecipe { repo, pr, head, .. } = request;
     anyhow::ensure!(
         hgl_ai_proto::check_head(head).is_ok(),
         "--head must be the full 40-character commit ID"
@@ -567,7 +564,7 @@ async fn import_pr_review(
              the lander helper stages it, or use a controller, lander or admin hub credential"
         );
         let lander = hgl_ai_config::install::InstallProfile::load()?.lander_user;
-        let mut cmd = super::gh::review_recipe_helper(&lander, &request, &seat);
+        let mut cmd = super::gh::review_recipe_helper(&lander, request, &seat);
         let status = cmd.status().await.context("running the landing helper")?;
         return Ok(status.code().unwrap_or(1));
     }
@@ -577,12 +574,18 @@ async fn import_pr_review(
         source_cfg.github.repos.iter().any(|r| r == repo),
         "expected a configured repository: {repo}"
     );
-    let (settings, gh) = super::doctor::recipe_source_client(source_cfg, repo)?;
-    let forge = hgl_ai_gh::forge::for_repo(&gh, &settings, repo).map_err(super::gh::lift)?;
-    let imported =
-        hgl_ai_gh::review_recipe::stage_pr(&forge, settings.owner_for(repo), bus, &seat, &request)
-            .await
-            .map_err(anyhow::Error::msg)?;
+    let source_repo = request.source_repo();
+    let (settings, gh) = super::doctor::recipe_source_client(source_cfg, source_repo)?;
+    let forge = hgl_ai_gh::forge::for_repo(&gh, &settings, source_repo).map_err(super::gh::lift)?;
+    let imported = hgl_ai_gh::review_recipe::stage_pr(
+        &forge,
+        settings.owner_for(source_repo),
+        bus,
+        &seat,
+        request,
+    )
+    .await
+    .map_err(anyhow::Error::msg)?;
     println!(
         "review-recipe.{} revision {} (#{pr} at {head})",
         imported.repo, imported.revision
@@ -2137,11 +2140,18 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
             review,
             allow_missing,
             pr,
+            source_repo,
             head,
             imported_by,
         } => {
-            if let (Some(pr), Some(head), Some(repo)) = (pr, &head, &repo) {
-                return import_pr_review(&cfg, &bus, repo, pr, head, imported_by.as_deref()).await;
+            if let (Some(pr), Some(head), Some(repo)) = (pr, head, &repo) {
+                let request = hgl_ai_gh::review_recipe::PrRecipe {
+                    repo: repo.clone(),
+                    source_repo,
+                    pr,
+                    head,
+                };
+                return import_pr_review(&cfg, &bus, &request, imported_by.as_deref()).await;
             }
             let file = file.context("expected a recipe FILE or --pr")?;
             let text = read_bounded(

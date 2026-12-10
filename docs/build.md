@@ -245,8 +245,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   head. The bridge checks the signed handoff, open PR head and exact file bytes.
   An admin, the lander or the controller can also stage a file directly. With no
   checkout, `hgl-ai build recipe import --review --repo REPO --pr N --head SHA` reads
-  `recipes/<repo>.toml` from the forge at SHA (hgl-ai#1550). SHA is the full head of open
-  PR N, or an earlier commit of its branch that `main` lacks. A controller, lander or
+  `recipes/<repo>.toml` from the forge at SHA (hgl-ai#1550). When PR N is in another
+  repository, pass `--source-repo SOURCE` (hgl-ai#1659). Both names must be configured.
+  SHA is the full head of open PR N in the source repository, or an earlier commit of
+  its branch that the source's `main` lacks. A controller, lander or
   admin credential stores it directly. A seat credential, such as the controller's
   tree-less turn, hands it to the landing helper (`landing_via_sudo`). Only review
   revisions: activation stays with `build recipe activate` after the merge. The command
