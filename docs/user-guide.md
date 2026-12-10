@@ -190,6 +190,11 @@ Run it as the server user with the admin hub credential
   in your task turn after pushing the recipe to your open Forge PR. Run the step with
   `hgl-ai build run REPO --recipe-rev REV --steps STEP`. The controller, lander and
   admin credentials also support direct review imports.
+- Without a checkout, stage a pull request's recipe from the forge:
+  `hgl-ai build recipe import --review --repo REPO --pr N --head SHA` (hgl-ai#1550).
+  SHA must be the full head of open PR N or an earlier commit of its branch.
+  A seat credential, such as the controller's tree-less turn, needs
+  `[github] landing_via_sudo`; the lander helper stages it.
 
 ### 6. Check
 

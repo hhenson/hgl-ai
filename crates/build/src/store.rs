@@ -1,6 +1,7 @@
 //! Recipes and run summaries on the hub (`HGL_BUILD`), the files a run leaves in its log
 //! directory, and build receipts.
 
+use std::fmt::Write as _;
 use std::{collections::BTreeMap, path::Path};
 
 use hgl_ai_bus::{Bus, BusError};
@@ -98,6 +99,10 @@ pub async fn recipe_put(
 /// First line of a stored review recipe: the seat that imported it (hgl-ai#866). The
 /// revision and its recorded importer are one hub write, so they cannot disagree.
 const IMPORTED_BY: &str = "# imported-by: ";
+/// Second line of a review recipe read from a commit: its full head (hgl-ai#1550).
+const HEAD: &str = "# head: ";
+/// The line after the head when the import named its pull request.
+const PR: &str = "# pr: ";
 
 /// The seat recorded in a stored review recipe, if its first line names one.
 pub fn imported_by(text: &str) -> Option<&str> {
@@ -105,27 +110,71 @@ pub fn imported_by(text: &str) -> Option<&str> {
     Seat::new(seat).is_ok().then_some(seat)
 }
 
+/// The full head a stored review recipe was read from, if its record names one.
+pub fn review_head(text: &str) -> Option<&str> {
+    imported_by(text)?;
+    let head = text.lines().nth(1)?.strip_prefix(HEAD)?;
+    hgl_ai_proto::check_head(head).is_ok().then_some(head)
+}
+
+/// The pull request a stored review recipe was staged from, if its record names one.
+pub fn review_pr(text: &str) -> Option<u64> {
+    review_head(text)?;
+    let pr = text.lines().nth(2)?.strip_prefix(PR)?;
+    (!pr.starts_with('0')).then(|| pr.parse().ok()).flatten()
+}
+
 impl Stored {
     /// The importing seat of a review revision. An active recipe records none, so a file
     /// that starts with the marker never claims one.
     pub fn imported_by(&self) -> Option<&str> {
-        self.key
-            .starts_with(REVIEW_PREFIX)
-            .then(|| imported_by(&self.text))
-            .flatten()
+        self.is_review().then(|| imported_by(&self.text)).flatten()
+    }
+
+    /// The full head a review revision was read from.
+    pub fn head(&self) -> Option<&str> {
+        self.is_review().then(|| review_head(&self.text)).flatten()
+    }
+
+    /// The pull request a review revision was staged from.
+    pub fn pr(&self) -> Option<u64> {
+        self.is_review().then(|| review_pr(&self.text)).flatten()
+    }
+
+    fn is_review(&self) -> bool {
+        self.key.starts_with(REVIEW_PREFIX)
     }
 }
 
-/// The text a review import stores: the importing seat, then the recipe without a leading
-/// byte-order mark or an earlier record (an exported review recipe imported again).
-fn review_blob(text: &str, seat: &Seat) -> String {
+/// Where a review recipe was read: the full commit ID, and its pull request when named.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReviewSource<'a> {
+    pub head: &'a str,
+    pub pr: Option<u64>,
+}
+
+/// The text a review import stores: the importing seat and its source, then the recipe
+/// without a leading byte-order mark or an earlier record (an exported review recipe
+/// imported again).
+fn review_blob(text: &str, seat: &Seat, source: Option<ReviewSource<'_>>) -> String {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let body = if imported_by(text).is_some() {
-        text.split_once('\n').map_or("", |(_, rest)| rest)
-    } else {
-        text
-    };
-    format!("{IMPORTED_BY}{}\n{body}", seat.as_str())
+    let mut body = text;
+    if imported_by(text).is_some() {
+        body = body.split_once('\n').map_or("", |(_, rest)| rest);
+        for marker in [HEAD, PR] {
+            if body.starts_with(marker) {
+                body = body.split_once('\n').map_or("", |(_, rest)| rest);
+            }
+        }
+    }
+    let mut record = format!("{IMPORTED_BY}{}\n", seat.as_str());
+    if let Some(source) = source {
+        let _ = writeln!(record, "{HEAD}{}", source.head);
+        if let Some(pr) = source.pr {
+            let _ = writeln!(record, "{PR}{pr}");
+        }
+    }
+    record + body
 }
 
 /// A review import (`review` names the importing seat) is addressable by revision
@@ -137,7 +186,31 @@ pub async fn recipe_import(
     repo: Option<&str>,
     review: Option<&Seat>,
 ) -> Result<(String, u64), StoreError> {
-    let blob = review.map(|seat| review_blob(text, seat));
+    import(bus, text, repo, review.map(|seat| (seat, None))).await
+}
+
+/// Stage `text` as a review revision that records `seat` and the commit (and pull
+/// request) it was read from (hgl-ai#1550).
+pub async fn review_import(
+    bus: &Bus,
+    text: &str,
+    repo: &str,
+    seat: &Seat,
+    source: ReviewSource<'_>,
+) -> Result<(String, u64), StoreError> {
+    if hgl_ai_proto::check_head(source.head).is_err() || source.pr == Some(0) {
+        return Err(StoreError::Other("invalid review recipe source".into()));
+    }
+    import(bus, text, Some(repo), Some((seat, Some(source)))).await
+}
+
+async fn import(
+    bus: &Bus,
+    text: &str,
+    repo: Option<&str>,
+    review: Option<(&Seat, Option<ReviewSource<'_>>)>,
+) -> Result<(String, u64), StoreError> {
+    let blob = review.map(|(seat, source)| review_blob(text, seat, source));
     let r = Recipe::parse(blob.as_deref().unwrap_or(text)).map_err(|e| {
         if review.is_some() {
             // TOML errors can contain entire lines from the proposed recipe.
@@ -963,16 +1036,69 @@ mod tests {
             format!("# imported-by: other\n{recipe}"),
             format!("\u{feff}# imported-by: other\n{recipe}"),
         ] {
-            let blob = review_blob(&input, &seat);
+            let blob = review_blob(&input, &seat, None);
             assert_eq!(blob, format!("# imported-by: w11\n{recipe}"));
             assert!(Recipe::parse(&blob).is_ok());
             assert_eq!(imported_by(&blob), Some("w11"));
+            assert_eq!(review_head(&blob), None);
         }
     }
 
     #[test]
+    fn a_review_blob_records_its_full_head_and_pr_and_drops_an_earlier_source() {
+        let seat = Seat::new("controller").unwrap();
+        let recipe = "repo = 'x'\n[[step]]\nname = 't'\nrun = 'true'\n";
+        let head = "a".repeat(40);
+        let source = ReviewSource {
+            head: &head,
+            pr: Some(1522),
+        };
+        let earlier = format!(
+            "# imported-by: w1\n# head: {}\n# pr: 7\n{recipe}",
+            "b".repeat(40)
+        );
+        for input in [recipe.to_string(), earlier] {
+            let blob = review_blob(&input, &seat, Some(source));
+            assert_eq!(
+                blob,
+                format!("# imported-by: controller\n# head: {head}\n# pr: 1522\n{recipe}")
+            );
+            assert!(Recipe::parse(&blob).is_ok());
+            assert_eq!(review_head(&blob), Some(head.as_str()));
+            assert_eq!(review_pr(&blob), Some(1522));
+        }
+        // An earlier source without a pull request is dropped as well.
+        let earlier = format!("# imported-by: w1\n# head: {}\n{recipe}", "b".repeat(40));
+        assert_eq!(
+            review_blob(&earlier, &seat, None),
+            format!("# imported-by: controller\n{recipe}")
+        );
+        let unnamed = review_blob(
+            recipe,
+            &seat,
+            Some(ReviewSource {
+                head: &head,
+                pr: None,
+            }),
+        );
+        assert_eq!(review_head(&unnamed), Some(head.as_str()));
+        assert_eq!(review_pr(&unnamed), None);
+        // A short or misplaced head, or a pull request without a head, is no record.
+        let short = format!("# imported-by: w1\n# head: {}\n", &head[..12]);
+        assert_eq!(review_head(&short), None);
+        assert_eq!(review_head(&format!("# head: {head}\n")), None);
+        assert_eq!(review_pr("# imported-by: w1\n# pr: 3\n"), None);
+        let zero = format!("# imported-by: w1\n# head: {head}\n# pr: 0\n");
+        assert_eq!(review_pr(&zero), None);
+    }
+
+    #[test]
     fn only_a_review_revision_claims_an_importer() {
-        let recipe = "# imported-by: prior\nrepo = 'x'\n[[step]]\nname = 't'\nrun = 'true'\n";
+        let recipe = format!(
+            "# imported-by: prior\n# head: {}\n# pr: 9\nrepo = 'x'\n[[step]]\nname = 't'\nrun = 'true'\n",
+            "c".repeat(40)
+        );
+        let recipe = recipe.as_str();
         let stored = |key: &str| Stored {
             key: key.into(),
             text: recipe.into(),
@@ -981,7 +1107,14 @@ mod tests {
             created: 0,
         };
         assert_eq!(stored("review-recipe.x").imported_by(), Some("prior"));
+        assert_eq!(
+            stored("review-recipe.x").head(),
+            Some("c".repeat(40).as_str())
+        );
+        assert_eq!(stored("review-recipe.x").pr(), Some(9));
         assert_eq!(stored("recipe.x").imported_by(), None);
+        assert_eq!(stored("recipe.x").head(), None);
+        assert_eq!(stored("recipe.x").pr(), None);
     }
 
     #[test]

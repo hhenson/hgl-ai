@@ -143,13 +143,9 @@ struct RunArgs {
     /// A recipe file in place of the hub's (a local run).
     #[arg(long, value_name = "FILE", conflicts_with = "platform")]
     recipe: Option<PathBuf>,
-    /// Run these steps at an exact imported recipe revision.
-    #[arg(
-        long,
-        value_name = "REV",
-        conflicts_with = "recipe",
-        requires = "steps"
-    )]
+    /// Run at an exact imported recipe revision: the --steps named, or every step it has
+    /// for the platform.
+    #[arg(long, value_name = "REV", conflicts_with = "recipe")]
     recipe_rev: Option<u64>,
     /// With --platform: check out and build from scratch, preserving the warm slot.
     #[arg(long, requires = "platform")]
@@ -244,7 +240,8 @@ enum RecipeCmd {
     },
     /// Store FILE as the recipe of the repository it names.
     Import {
-        file: PathBuf,
+        #[arg(required_unless_present = "pr")]
+        file: Option<PathBuf>,
         /// Stage an explicit review revision. In a seat turn, FILE must match the current PR head.
         #[arg(long)]
         review: bool,
@@ -253,6 +250,16 @@ enum RecipeCmd {
         allow_missing: bool,
         #[arg(long, value_parser = crate::cmd::repo_arg)]
         repo: Option<String>,
+        /// Stage pull request N's `recipes/<repo>.toml` from the forge instead of FILE: a
+        /// review revision only, no checkout needed (hgl-ai#1550).
+        #[arg(long, value_name = "N", conflicts_with = "file", requires_all = ["review", "repo", "head"])]
+        pr: Option<u64>,
+        /// The full commit of pull request N to read the recipe at.
+        #[arg(long, value_name = "SHA", requires = "pr")]
+        head: Option<String>,
+        /// The seat recorded on a direct review import (default `HGL_AI_SEAT`).
+        #[arg(long, value_name = "SEAT", requires = "review")]
+        imported_by: Option<String>,
     },
     /// Write the recipe to standard output or FILE.
     Export {
@@ -484,13 +491,103 @@ fn sender(cfg: &Config) -> anyhow::Result<Seat> {
     Ok(Seat::new(if s.is_empty() { cfg.host.clone() } else { s })?)
 }
 
-/// The seat recorded on a review import: `HGL_AI_SEAT`, which an operator sets by hand.
-fn review_importer() -> anyhow::Result<Seat> {
+/// The steps a run selects: those named, or for a pinned revision with none named, every
+/// step the revision has for `platform`, in recipe order (hgl-ai#1550). A tree-less run of
+/// a staged review revision so needs no step list from its caller.
+fn revision_steps(
+    steps: Option<Vec<String>>,
+    rev: Option<u64>,
+    recipe: &Recipe,
+    platform: Option<Platform>,
+) -> anyhow::Result<Option<Vec<String>>> {
+    let Some(rev) = rev.filter(|_| steps.is_none()) else {
+        return Ok(steps);
+    };
+    let platform = platform.context("this host has no build platform; name the --steps")?;
+    let names: Vec<String> = recipe
+        .steps
+        .iter()
+        .filter(|step| step.applies(platform))
+        .map(|step| step.name.clone())
+        .collect();
+    anyhow::ensure!(
+        !names.is_empty(),
+        "recipe revision {rev} has no step for {platform}"
+    );
+    Ok(Some(names))
+}
+
+/// The seat recorded on a review import: `--imported-by`, else `HGL_AI_SEAT`, which an
+/// operator sets by hand and the bridge sets to a turn's seat. Inside a bridge turn
+/// (`turn`) a named seat is refused on every path: the turn's seat is recorded
+/// (hgl-ai#1550, r13). The landing helper's own run has no turn and takes it.
+fn review_importer(named: Option<&str>, turn: bool) -> anyhow::Result<Seat> {
+    anyhow::ensure!(
+        named.is_none() || !turn,
+        "the bridge records the turn's seat; drop --imported-by"
+    );
+    if let Some(name) = named {
+        return Seat::new(name)
+            .map_err(|_| anyhow::anyhow!("--imported-by is not a valid seat name"));
+    }
     let s = std::env::var("HGL_AI_SEAT").unwrap_or_default();
     if s.is_empty() {
         bail!("a review import records its seat: set HGL_AI_SEAT to the importing seat");
     }
     Seat::new(s).map_err(|_| anyhow::anyhow!("HGL_AI_SEAT is not a valid seat name"))
+}
+
+/// Stage pull request `pr`'s recipe at `head` as a review revision (hgl-ai#1550). A seat
+/// credential cannot write review revisions, so a seat (the controller's tree-less turn
+/// included) hands the request to the lander helper when `landing_via_sudo` is set; the
+/// helper's own run, or a controller, lander or admin credential, reads the forge and
+/// stores it directly.
+async fn import_pr_review(
+    cfg: &Config,
+    bus: &Bus,
+    repo: &str,
+    pr: u64,
+    head: &str,
+    imported_by: Option<&str>,
+) -> anyhow::Result<i32> {
+    let request = hgl_ai_gh::review_recipe::PrRecipe {
+        repo: repo.to_owned(),
+        pr,
+        head: head.to_owned(),
+    };
+    anyhow::ensure!(
+        hgl_ai_proto::check_head(head).is_ok(),
+        "--head must be the full 40-character commit ID"
+    );
+    let seat = review_importer(imported_by, in_turn())?;
+    if bus.credential_role() == Some("seat") {
+        anyhow::ensure!(
+            cfg.github.landing_via_sudo,
+            "a seat credential cannot stage a review recipe: set [github] landing_via_sudo so \
+             the lander helper stages it, or use a controller, lander or admin hub credential"
+        );
+        let lander = hgl_ai_config::install::InstallProfile::load()?.lander_user;
+        let mut cmd = super::gh::review_recipe_helper(&lander, &request, &seat);
+        let status = cmd.status().await.context("running the landing helper")?;
+        return Ok(status.code().unwrap_or(1));
+    }
+    let source_cfg = super::doctor::recipe_source_config()?;
+    let source_cfg = source_cfg.as_ref().unwrap_or(cfg);
+    anyhow::ensure!(
+        source_cfg.github.repos.iter().any(|r| r == repo),
+        "expected a configured repository: {repo}"
+    );
+    let (settings, gh) = super::doctor::recipe_source_client(source_cfg, repo)?;
+    let forge = hgl_ai_gh::forge::for_repo(&gh, &settings, repo).map_err(super::gh::lift)?;
+    let imported =
+        hgl_ai_gh::review_recipe::stage_pr(&forge, settings.owner_for(repo), bus, &seat, &request)
+            .await
+            .map_err(anyhow::Error::msg)?;
+    println!(
+        "review-recipe.{} revision {} (#{pr} at {head})",
+        imported.repo, imported.revision
+    );
+    Ok(EXIT_OK)
 }
 
 async fn import_turn_review(text: &str, repo: Option<String>) -> anyhow::Result<(String, u64)> {
@@ -967,7 +1064,7 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     };
     let opts = Options {
         admission: None,
-        only: a.steps.clone(),
+        only: revision_steps(a.steps.clone(), a.recipe_rev, &recipe, Platform::current())?,
         keep_going: a.keep_going,
         trigger: if a.recipe_rev.is_some() {
             Trigger::Full
@@ -1132,7 +1229,12 @@ async fn run_worktree(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         head: snapshot.head.clone(),
         base: None,
         issue,
-        steps: a.steps.clone(),
+        steps: revision_steps(
+            a.steps.clone(),
+            a.recipe_rev,
+            &stored.recipe,
+            Some(platform),
+        )?,
         recipe_rev: a.recipe_rev,
         keep_going: a.keep_going,
         cold: false,
@@ -1238,7 +1340,12 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         head: head.clone(),
         base: a.base.clone(),
         issue,
-        steps: a.steps.clone(),
+        steps: revision_steps(
+            a.steps.clone(),
+            a.recipe_rev,
+            &stored.recipe,
+            Some(platform),
+        )?,
         recipe_rev: a.recipe_rev,
         keep_going: a.keep_going,
         cold: a.cold,
@@ -2004,7 +2111,7 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
             if ctx.json {
                 println!(
                     "{}",
-                    serde_json::json!({ "repo": repo, "key": s.key, "revision": s.revision, "imported_by": s.imported_by(), "text": s.text })
+                    serde_json::json!({ "repo": repo, "key": s.key, "revision": s.revision, "imported_by": s.imported_by(), "head": s.head(), "pr": s.pr(), "text": s.text })
                 );
             } else {
                 eprintln!("# {} revision {}", s.key, s.revision);
@@ -2029,7 +2136,14 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
             repo,
             review,
             allow_missing,
+            pr,
+            head,
+            imported_by,
         } => {
+            if let (Some(pr), Some(head), Some(repo)) = (pr, &head, &repo) {
+                return import_pr_review(&cfg, &bus, repo, pr, head, imported_by.as_deref()).await;
+            }
+            let file = file.context("expected a recipe FILE or --pr")?;
             let text = read_bounded(
                 std::fs::File::open(&file).with_context(|| format!("{}", file.display()))?,
                 "the recipe",
@@ -2039,6 +2153,10 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
                 && bus.credential_role() == Some("seat")
                 && std::env::var_os("HGL_AI_TURN").is_some()
             {
+                anyhow::ensure!(
+                    imported_by.is_none(),
+                    "the bridge records the turn's seat; drop --imported-by"
+                );
                 let (repo, rev) = import_turn_review(&text, repo).await?;
                 println!("review-recipe.{repo} revision {rev}");
                 return Ok(EXIT_OK);
@@ -2063,7 +2181,7 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
             };
             // The host name is no substitute: seats share a host (hgl-ai#866).
             let importer = if review {
-                Some(review_importer()?)
+                Some(review_importer(imported_by.as_deref(), in_turn())?)
             } else {
                 None
             };
@@ -2280,6 +2398,74 @@ mod tests {
     use super::*;
 
     use hgl_ai_proto::build::BuilderRecord;
+
+    #[test]
+    fn a_turn_cannot_name_the_seat_its_review_import_records() {
+        let refused = review_importer(Some("controller"), true).unwrap_err();
+        assert!(
+            refused.to_string().contains("drop --imported-by"),
+            "{refused}"
+        );
+        // The landing helper's own run is no turn: it records the seat it was given.
+        assert_eq!(
+            review_importer(Some("controller"), false).unwrap().as_str(),
+            "controller"
+        );
+        assert!(review_importer(Some("Not A Seat"), false).is_err());
+    }
+
+    #[test]
+    fn a_pinned_revision_without_steps_runs_every_step_for_the_platform() {
+        let recipe = Recipe::parse(
+            "repo = 'demo'\n\
+             [[step]]\nname = 'both'\nrun = 'true'\n\
+             [[step]]\nname = 'linux-only'\nrun = 'true'\nplatforms = ['linux']\n\
+             [[step]]\nname = 'mac-command'\nrun.macos = 'true'\n\
+             [[step]]\nname = 'last'\nrun = 'true'\n",
+        )
+        .unwrap();
+        let named = Some(vec!["last".to_string()]);
+        let select = |steps: Option<Vec<String>>, rev, platform| {
+            revision_steps(steps, rev, &recipe, platform).map_err(|e| e.to_string())
+        };
+        assert_eq!(
+            select(None, Some(7), Some(Platform::Linux))
+                .unwrap()
+                .unwrap(),
+            ["both", "linux-only", "last"]
+        );
+        assert_eq!(
+            select(None, Some(7), Some(Platform::Macos))
+                .unwrap()
+                .unwrap(),
+            ["both", "mac-command", "last"]
+        );
+        // Named steps stand, and an unpinned run keeps its trigger's selection.
+        assert_eq!(
+            select(named.clone(), Some(7), Some(Platform::Linux)).unwrap(),
+            named
+        );
+        assert_eq!(select(None, None, Some(Platform::Linux)).unwrap(), None);
+        assert_eq!(select(named.clone(), None, None).unwrap(), named);
+        assert!(select(None, Some(7), None).unwrap_err().contains("--steps"));
+        assert_eq!(
+            select(None, Some(7), Some(Platform::Windows))
+                .unwrap()
+                .unwrap(),
+            ["both", "last"]
+        );
+        let linux_only = Recipe::parse(
+            "repo = 'demo'\n[[step]]\nname = 'l'\nrun = 'true'\nplatforms = ['linux']\n",
+        )
+        .unwrap();
+        let windows = revision_steps(None, Some(7), &linux_only, Some(Platform::Windows))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            windows.contains("revision 7 has no step for windows"),
+            "{windows}"
+        );
+    }
 
     fn signal_summary() -> Summary {
         serde_json::from_value(serde_json::json!({

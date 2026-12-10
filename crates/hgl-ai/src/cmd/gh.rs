@@ -16,6 +16,7 @@ use super::{Ctx, EXIT_OK, NotReady};
 
 mod bump;
 mod crossing;
+pub(crate) use crossing::review_recipe_helper;
 mod release_back;
 
 fn duration(s: &str) -> Result<Duration, String> {
