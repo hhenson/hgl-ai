@@ -76,12 +76,12 @@ impl Live {
         s.into_bytes()
     }
 
-    /// Hold run `id` for this process.
     /// The registry's directory, `<logs>.live`, where the step pools keep their ledger too.
     pub fn dir(&self) -> &Path {
         &self.dir
     }
 
+    /// Hold run `id` for this process.
     pub fn register(self: &Arc<Self>, id: &str) -> io::Result<Run> {
         hgl_ai_proto::build::check_build_id(id)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
