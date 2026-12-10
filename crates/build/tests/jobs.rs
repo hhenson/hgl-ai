@@ -3018,6 +3018,26 @@ fn handover_recipe(root: &Path) -> String {
     )
 }
 
+struct GoOnDrop(PathBuf);
+
+impl Drop for GoOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::write(&self.0, "");
+    }
+}
+
+#[test]
+fn handover_go_is_written_on_panic() {
+    let tmp = tempfile::tempdir().unwrap();
+    let go = tmp.path().join("go");
+    let panicked = std::panic::catch_unwind(|| {
+        let _go = GoOnDrop(go.clone());
+        panic!("release the fake remote");
+    });
+    assert!(panicked.is_err());
+    assert!(go.is_file(), "the fake remote was not released");
+}
+
 fn marks(r: &Rig) -> Vec<String> {
     std::fs::read_to_string(r.root.join("marks"))
         .unwrap_or_default()
@@ -3433,6 +3453,7 @@ async fn the_deadline_stops_a_remote_build_waiting_to_reconnect() {
         return;
     };
     let (go, marks) = (r.root.join("go"), r.root.join("marks"));
+    let release = GoOnDrop(go.clone());
     let recipe = format!(
         "repo = \"demo\"\n[[step]]\nname = \"long\"\nmemcap_gb = 1\ntime = \"2m\"\n\
          run = \"echo \\\"long $HGL_AI_BUILD_ID\\\" >> {m} && while [ ! -e {g} ]; do sleep 0.1; done\"\n",
@@ -3484,6 +3505,11 @@ async fn the_deadline_stops_a_remote_build_waiting_to_reconnect() {
             .count(),
         1
     );
+    drop(release);
+    until("the fake remote step did not end", || async {
+        live(&r.root).is_empty()
+    })
+    .await;
 }
 
 /// hgl-ai#1122 review r6: `build shell` borrows the master `<label>.sock` links to. After
