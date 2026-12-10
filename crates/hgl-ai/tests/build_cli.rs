@@ -1548,20 +1548,25 @@ fn worktree_submission_and_turn_platform_run_return_for_a_session_receipt() {
         .0
         .join("work/snapshots")
         .join(format!("{id}.bundle"));
-    assert!(
-        !staged.exists(),
-        "snapshot {} remains; request:\n{}\nbuilder log:\n{}",
-        staged.display(),
-        std::fs::read_to_string(
-            hub.dir
-                .0
-                .join("work/builder/logs/lab1")
-                .join(id)
-                .join("request.json")
-        )
-        .unwrap_or_default(),
-        std::fs::read_to_string(hub.dir.0.join("builder.log")).unwrap_or_default()
-    );
+    // The builder removes it after publishing the result `build wait` returns.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while staged.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "snapshot {} remains; request:\n{}\nbuilder log:\n{}",
+            staged.display(),
+            std::fs::read_to_string(
+                hub.dir
+                    .0
+                    .join("work/builder/logs/lab1")
+                    .join(id)
+                    .join("request.json")
+            )
+            .unwrap_or_default(),
+            std::fs::read_to_string(hub.dir.0.join("builder.log")).unwrap_or_default()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
 
     // A pushed --platform request in a turn uses the same non-waiting session receipt flow.
     let o = hub
