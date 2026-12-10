@@ -36,7 +36,6 @@ pub struct Run {
     id: String,
     lock: FileLock,
     dirs: Vec<String>,
-    pooled: bool,
     /// The stream sequence of the job's delivery.
     seq: u64,
 }
@@ -48,7 +47,6 @@ pub struct Others {
     pub runs: BTreeMap<String, u32>,
     /// The job directories they use (names under `jobs/`).
     pub dirs: BTreeSet<String>,
-    pooled: bool,
     /// The delivery stream sequences of the `runs` of processes that release a run before
     /// they acknowledge its job ([`RELEASED_FIRST`]): only those prove the job is still
     /// handed out, while the stream keeps it.
@@ -79,12 +77,8 @@ impl Live {
         })
     }
 
-    fn content(&self, dirs: &[String], pooled: bool, seq: u64) -> Vec<u8> {
+    fn content(&self, dirs: &[String], seq: u64) -> Vec<u8> {
         let mut s = format!("pid {}\n{RELEASED_FIRST} {seq}\n", std::process::id());
-        if pooled {
-            // Older readers treat an unknown line as an unused job directory.
-            s.push_str("# step admission\n");
-        }
         for d in dirs {
             s.push_str(d);
             s.push('\n');
@@ -92,8 +86,13 @@ impl Live {
         s.into_bytes()
     }
 
+    /// The registry's directory, `<logs>.live`, where the step pools keep their ledger too.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     /// Hold run `id` for this process, the job delivered at stream sequence `seq`.
-    pub fn register(self: &Arc<Self>, id: &str, pooled: bool, seq: u64) -> io::Result<Run> {
+    pub fn register(self: &Arc<Self>, id: &str, seq: u64) -> io::Result<Run> {
         hgl_ai_proto::build::check_build_id(id)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
         let path = self.dir.join(id);
@@ -110,7 +109,7 @@ impl Live {
                 }
             }
         };
-        lock.rewrite(&self.content(&[], pooled, seq))?;
+        lock.rewrite(&self.content(&[], seq))?;
         self.own
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -120,7 +119,6 @@ impl Live {
             id: id.to_string(),
             lock,
             dirs: Vec::new(),
-            pooled,
             seq,
         })
     }
@@ -141,8 +139,7 @@ impl Live {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(run.id.clone(), run.dirs.clone());
-        run.lock
-            .rewrite(&self.content(&run.dirs, run.pooled, run.seq))
+        run.lock.rewrite(&self.content(&run.dirs, run.seq))
     }
 
     /// The job directories every process of the lane uses now, this one's included: what
@@ -153,20 +150,6 @@ impl Live {
         let own = self.own.lock().unwrap_or_else(|e| e.into_inner());
         dirs.extend(own.values().flatten().cloned());
         Ok(dirs)
-    }
-
-    /// A new pool waits for all outgoing builds. Disabling it also waits for
-    /// outgoing pooled builds. Hold the directory gate against marker rewrites.
-    pub fn admission_clear(&self, pooled: bool) -> io::Result<bool> {
-        let Some(_gate) = FileLock::try_lock(&self.dir.join(GATE))? else {
-            return Ok(false);
-        };
-        let others = self.others()?;
-        Ok(if pooled {
-            others.runs.is_empty()
-        } else {
-            !others.pooled
-        })
     }
 
     /// The runs other processes hold. Files no process holds are removed.
@@ -216,15 +199,15 @@ impl Live {
                         .and_then(|l| l.strip_prefix("pid "))
                         .and_then(|p| p.trim().parse().ok())
                         .unwrap_or(0);
+                    // Other `#` lines (an older builder's step admission marker) name no
+                    // directory.
                     for line in lines.filter(|l| !l.is_empty()) {
-                        if line == "# step admission" {
-                            out.pooled = true;
-                        } else if let Some(seq) = line.strip_prefix(RELEASED_FIRST) {
+                        if let Some(seq) = line.strip_prefix(RELEASED_FIRST) {
                             // Without a sequence it proves nothing: a legacy run.
                             if let Ok(seq) = seq.trim().parse() {
                                 out.released_first.push(seq);
                             }
-                        } else {
+                        } else if !line.starts_with('#') {
                             out.dirs.insert(line.to_owned());
                         }
                     }
@@ -284,10 +267,10 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let logs = d.path().join("lab1");
         let (outgoing, incoming) = (Live::new(&logs), Live::new(&logs));
-        let mut a = outgoing.register(A, false, 1).unwrap();
+        let mut a = outgoing.register(A, 1).unwrap();
         outgoing.add_dir(&mut a, "cache-lab1.linux-x").unwrap();
         outgoing.add_dir(&mut a, &format!("{A}-r1")).unwrap();
-        let b = incoming.register(B, false, 1).unwrap();
+        let b = incoming.register(B, 1).unwrap();
         let seen = incoming.others().unwrap();
         assert_eq!(
             seen.runs,
@@ -302,10 +285,7 @@ mod tests {
             outgoing.others().unwrap().runs.keys().collect::<Vec<_>>(),
             [B]
         );
-        assert!(
-            incoming.register(A, false, 1).is_err(),
-            "one process per run"
-        );
+        assert!(incoming.register(A, 1).is_err(), "one process per run");
         drop(a);
         assert_eq!(incoming.others().unwrap(), Others::default());
         assert_eq!(incoming.others().unwrap().outgoing(), None);
@@ -325,9 +305,9 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let logs = d.path().join("lab1");
         let (outgoing, incoming) = (Live::new(&logs), Live::new(&logs));
-        let mut a = outgoing.register(A, false, 1).unwrap();
+        let mut a = outgoing.register(A, 1).unwrap();
         outgoing.add_dir(&mut a, A).unwrap();
-        let mut b = incoming.register(B, false, 1).unwrap();
+        let mut b = incoming.register(B, 1).unwrap();
         incoming.add_dir(&mut b, B).unwrap();
         incoming.add_dir(&mut b, &format!("{B}-r1")).unwrap();
         let both = BTreeSet::from([A.to_string(), B.to_string(), format!("{B}-r1")]);
@@ -337,22 +317,6 @@ mod tests {
         assert_eq!(incoming.in_use().unwrap(), BTreeSet::from([A.to_string()]));
         drop(a);
         assert!(incoming.in_use().unwrap().is_empty());
-    }
-
-    #[test]
-    fn admission_waits_for_the_outgoing_budget_in_either_direction() {
-        let d = tempfile::tempdir().unwrap();
-        let logs = d.path().join("lane");
-        let (old, new) = (Live::new(&logs), Live::new(&logs));
-        for pooled in [false, true] {
-            let mut run = old.register(A, pooled, 1).unwrap();
-            old.add_dir(&mut run, A).unwrap();
-            assert!(!new.admission_clear(true).unwrap());
-            assert_eq!(new.admission_clear(false).unwrap(), !pooled);
-            drop(run);
-            assert!(new.admission_clear(true).unwrap());
-            assert!(new.admission_clear(false).unwrap());
-        }
     }
 
     /// hgl-ai#1530 r23 (Forge 7770): a held run file that cannot be read is an error, not a
@@ -381,6 +345,6 @@ mod tests {
         let live = Live::new(&logs);
         assert_eq!(live.others().unwrap(), Others::default());
         assert!(!dir.join(A).exists());
-        live.register(A, false, 1).unwrap();
+        live.register(A, 1).unwrap();
     }
 }

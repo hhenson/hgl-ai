@@ -403,17 +403,8 @@ impl Lane {
     }
 
     /// Why this lane starts no job now (hgl-ai#1530); `None`: it can start one.
-    /// `pool_ready`: the outgoing builder's builds no longer hold up step admission.
-    fn waiting_for(&self, pool_ready: bool) -> Option<String> {
+    fn waiting_for(&self) -> Option<String> {
         let outgoing = self.outgoing();
-        if !pool_ready {
-            return Some(match outgoing {
-                Some((pid, jobs)) => {
-                    format!("waiting for outgoing PID {pid} to drain, {jobs} jobs left")
-                }
-                None => "waiting for the outgoing builder's builds to drain".into(),
-            });
-        }
         let gate = self.gate();
         let why = if !self.power_awake.load(Ordering::SeqCst) {
             "the builder is asleep".to_string()
@@ -1163,6 +1154,16 @@ async fn lane_loop(
                 let gate = read_gate(&bus, &lane.label).await;
                 *lane.gate.lock().unwrap_or_else(|e| e.into_inner()) = gate;
                 lane.refresh_outgoing(false);
+                // A step pool whose last ledger write failed rewrites its record even
+                // while idle, so a peer is not stopped on it (hgl-ai#1530 r23).
+                if let Some(pool) = lane.step_pool.clone() {
+                    match blocking(move || pool.repair()).await {
+                        Ok(()) => {}
+                        Err(e) => {
+                            tracing::warn!(builder = %lane.label, "repairing the step pool ledger: {e}")
+                        }
+                    }
+                }
                 let reachable = lane.reachable();
                 let outgoing = lane.outgoing().is_some();
                 let promoting = adopted && !outgoing;
@@ -1388,9 +1389,6 @@ async fn lane_loop(
     >::new()));
     let mut jobs = tokio::task::JoinSet::new();
     let idle = Arc::new(Notify::new());
-    // A new in-memory pool must account for a predecessor even when that
-    // predecessor predates admission. No new work until its run locks drain.
-    let mut pool_ready = lane.proxy.is_some();
     // The jobs accepted and not started, by stream sequence: the lane starts the oldest
     // first, and each shows on the hub as queued with its place (hgl-ai#1530).
     let mut held = std::collections::BTreeMap::<u64, Held>::new();
@@ -1412,22 +1410,15 @@ async fn lane_loop(
         }
         while jobs.try_join_next().is_some() {}
         lane.refresh_outgoing(false);
-        // With the outgoing builder's running builds: `concurrency` for both processes.
-        if !pool_ready {
-            pool_ready = lane
-                .runs
-                .admission_clear(lane.step_pool.is_some())
-                .unwrap_or_else(|e| {
-                    tracing::warn!(builder = %lane.label, "checking outgoing step admission: {e}");
-                    false
-                });
-        }
+        // With the outgoing builder's running builds: `concurrency` for both processes. The
+        // incoming one never waits for them to end: their steps count in its step pool
+        // through the pools' ledger (hgl-ai#1530).
         // A lane that takes no job now (drained, retired or asleep) holds none either.
         let accepting = lane.gate() == Gate::Active && lane.power_awake.load(Ordering::SeqCst);
         if !accepting {
             release(&mut held).await;
         }
-        let mut waiting = lane.waiting_for(pool_ready);
+        let mut waiting = lane.waiting_for();
         // An older job outstanding elsewhere comes back only through a pull: the lane pulls
         // for it even with its queue full (hgl-ai#1530 r23).
         let mut older_elsewhere = false;
@@ -1564,7 +1555,7 @@ async fn lane_loop(
             continue;
         }
         // Held on this host's disk while it runs: an incoming builder leaves it alone.
-        let run = match lane.runs.register(&job.id, lane.step_pool.is_some(), d.seq) {
+        let run = match lane.runs.register(&job.id, d.seq) {
             Ok(r) => Arc::new(Mutex::new(r)),
             Err(e) => {
                 tracing::warn!(builder = %lane.label, "registering build {}: {e}", job.id);
@@ -3175,6 +3166,7 @@ where
                 gib,
                 cfg.builder.concurrency,
                 cfg.builder.parallel_revisions.clone(),
+                lane.runs.dir(),
             )
             .map_err(|e| err(&e))?;
             lane.step_pool = Some(pool);
@@ -3362,9 +3354,7 @@ mod tests {
         let logs = dir.path().join("lab1");
         let (outgoing, incoming) = (Live::new(&logs), Live::new(&logs));
         let x = std::cell::Cell::new(Some(
-            outgoing
-                .register("20261210-150000-aaaaaa", false, 1)
-                .unwrap(),
+            outgoing.register("20261210-150000-aaaaaa", 1).unwrap(),
         ));
         let cache = std::cell::Cell::new(None::<(u32, u32)>);
         assert_eq!(
@@ -3467,7 +3457,7 @@ mod tests {
         let why = admit(&mut hub(Some(1), Some(1)), &incoming, 7, 1, &mut none()).await;
         assert_eq!(why, Ok(None), "once its run ends");
         let current = Live::new(&logs)
-            .register("20261210-150002-cccccc", false, 1)
+            .register("20261210-150002-cccccc", 1)
             .unwrap();
         assert_eq!(accounted(&incoming, 1, 1).unwrap(), Ours::Counted(2));
         drop(current);
@@ -3507,7 +3497,7 @@ mod tests {
         let wait = Ok(Some(ELSEWHERE_1.to_string()));
         for here in [true, false] {
             let outgoing = Live::new(&logs);
-            let marker = (!here).then(|| outgoing.register("20261210-150000-aaaaaa", false, x));
+            let marker = (!here).then(|| outgoing.register("20261210-150000-aaaaaa", x));
             for (pending, first_kept) in [(4, x), (3, x + 1)] {
                 let mut returned = std::collections::BTreeSet::from([c]);
                 let own = Own {

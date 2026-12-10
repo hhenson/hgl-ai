@@ -311,8 +311,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   does (hgl-ai#1530). It takes the jobs in its inbox as they arrive, up to 64 beyond its
   running builds, and starts them in the order they were sent (stream sequence), whether or
   not a slot is free. Each waiting job shows as `queued` with `queue_position` (1 next) and
-  why it waits in `reason`, e.g. `3/3 slots busy` or `waiting for outgoing PID N to
-  drain`; `build status` and `build list` show it, and the builder record's `waiting`
+  why it waits in `reason`, e.g. `3/3 slots busy` or, during a handover, `3/3 slots
+  busy, 2 by outgoing PID N`; `build status` and `build list` show it, and the builder record's `waiting`
   (`builder list`: `queued N (why)`) counts them. A builder that stops, drains, hands over
   or sleeps returns the jobs it has not started to its inbox. A job the hub still counts as
   handed out that no process of the lane holds (one a former process took and did not
@@ -356,8 +356,21 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     A native builder can set `[builder] step_memory_gib` to the usable GiB after
     reserving RAM for the OS, other services and any enclosing limit. The pool
     also leaves at least one eighth of physical RAM free. All builds on the lane
-    reserve each running step's full cap until the executor returns. During
-    handover a new pool waits for outgoing builds to finish.
+    reserve each running step's full cap until the executor returns. During a
+    handover the incoming builder takes jobs at once, up to `concurrency` less the
+    outgoing builder's running builds (hgl-ai#1530). Each pool publishes what it
+    holds in `logs/<label>.live/.pool.<pid>.<n>` (held with `flock`) and counts what
+    the other process's pool holds there, so a step waits for the bytes the outgoing
+    builds hold, not for them to end. A process with no pool, or a builder older than
+    this, publishes nothing: then the incoming pool counts only its own steps.
+    The ledger fails closed: each check and write is made under the registry's
+    `.gate`, a reservation counts only once written, and a gate, directory, read or
+    parse error, or a held file with no byte count, admits no step until it clears. A
+    record is the count and a newline, written last, so a write that stops part way is
+    never read as a smaller count. A pool whose last write failed rewrites its own
+    record first, under the gate, before it reads the others', so two torn pools recover. An
+    idle pool does the same each heartbeat, so a peer is not stopped on a record its owner
+    tore and left.
     A pool smaller than the sum of the caps of the steps its builds run at once
     serialises the lane: with production caps of 32-64 GiB, `step_memory_gib = 128`
     runs about two steps at a time however many slots are free. Set it to at least
