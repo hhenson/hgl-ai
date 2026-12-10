@@ -292,6 +292,7 @@ fi
 """
 platforms = ["linux", "macos"]
 paths = ["crates/build/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
+cargo_group = "hub"
 memcap_gb = 64
 time = "10m"
 parser = "lines"
