@@ -7,6 +7,7 @@
 //! person at the terminal confirms it, or is printed for them to run
 //! (`--print-root-steps`); nothing runs as root silently.
 
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -471,22 +472,52 @@ fn specs(sys: &dyn System, o: &SystemOpts, console: bool) -> Vec<Spec> {
 /// How long the printed steps wait for the restarted hub before provisioning.
 const PRINTED_HUB_WAIT_SECS: u64 = 60;
 
-/// The printed step that waits for the hub: bounded, and it stops the script when the
-/// hub never answers (hgl-ai#1507).
-pub fn hub_wait_step(exe: &Path, host: &str, port: u16) -> String {
-    let wait = Cmd::new(exe.display().to_string()).args([
-        "server",
-        "wait",
-        host,
-        &port.to_string(),
-        "--timeout",
-        &PRINTED_HUB_WAIT_SECS.to_string(),
-    ]);
-    format!("{wait} || exit 1")
+/// The printed step that waits for the hub: `server` is the binary as the server user, so
+/// the wait dials what `init` dials, also where a reinstall kept another endpoint than the
+/// caller's record. Bounded, and it stops the script when the hub never answers
+/// (hgl-ai#1507).
+pub fn hub_wait_step(server: Cmd) -> String {
+    let wait = server.args(["server", "wait", "--timeout"]);
+    let wait = wait.arg(PRINTED_HUB_WAIT_SECS.to_string());
+    format!("sudo {wait} || exit 1")
 }
 
-/// Poll `host:port` until it answers or `wait` ends; `true` when it answered.
-pub fn wait_port(sys: &dyn System, host: &str, port: u16, wait: Duration) -> bool {
+/// Whether `host:port` answers within `wait`, one deadline over name resolution, every
+/// connection attempt and the pauses between them.
+pub async fn hub_answers(host: &str, port: u16, wait: Duration) -> bool {
+    answers_within(
+        wait,
+        || async move { Ok(tokio::net::lookup_host((host, port)).await?.collect()) },
+        |addr| async move { tokio::net::TcpStream::connect(addr).await.map(drop) },
+    )
+    .await
+}
+
+async fn answers_within<R, C>(
+    wait: Duration,
+    resolve: impl Fn() -> R,
+    connect: impl Fn(SocketAddr) -> C,
+) -> bool
+where
+    R: Future<Output = std::io::Result<Vec<SocketAddr>>>,
+    C: Future<Output = std::io::Result<()>>,
+{
+    let attempts = async {
+        loop {
+            for addr in resolve().await.unwrap_or_default() {
+                // One silent address must not use up the others' time.
+                let attempt = tokio::time::timeout(Duration::from_secs(1), connect(addr));
+                if matches!(attempt.await, Ok(Ok(()))) {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    };
+    tokio::time::timeout(wait, attempts).await.is_ok()
+}
+
+fn wait_port(sys: &dyn System, host: &str, port: u16, wait: Duration) -> bool {
     let start = Instant::now();
     loop {
         if sys.port_open(host, port) {
@@ -851,11 +882,9 @@ mv -f "$t" "$1""#;
     start(&mut root, Service::Hub)?;
     let host = crate::server::connect_host(&network.listen);
     if o.print_only {
-        root.note(&format!(
-            "wait until the hub answers on {host}:{}",
-            network.port
-        ));
-        root.script.push(hub_wait_step(&exe, &host, network.port));
+        root.note("wait until the hub answers at the server side's configured address");
+        let server = sudo_as(user, &layout, &path, &exe, &[]);
+        root.script.push(hub_wait_step(server));
     } else if !wait_port(sys, &host, network.port, o.wait) {
         return Err(other(format!(
             "the hub did not answer on {host}:{} within {} s; see {}",
@@ -1431,7 +1460,8 @@ mod tests {
             "--console-listen '[::1]:9100' --websocket-path /telemetry/view --websocket-port 5130",
             "#   tailscale serve --bg --https=9443 'http://[::1]:9100'",
             "#   tailscale serve --bg --https=9443 --set-path /telemetry/view http://127.0.0.1:5130",
-            "# wait until the hub answers on 192.0.2.10:4222\n/usr/local/bin/hgl-ai server wait 192.0.2.10 4222 --timeout 60 || exit 1\n# provision",
+            "# wait until the hub answers at the server side's configured address\nsudo -u hgl-ai env -i HOME=/var/lib/hgl-ai",
+            "/usr/local/bin/hgl-ai server wait --timeout 60 || exit 1\n# provision",
             "HGL_AI_HUB_CREDENTIAL=/var/lib/hgl-ai/.config/hgl-ai/hub-users/hub-admin.cred",
             " init",
             "sudo systemctl restart hgl-ai-console.service",
@@ -1489,6 +1519,64 @@ mod tests {
             !script.contains("Logs"),
             "no log directory on Linux: {script}"
         );
+    }
+
+    /// A reinstall can keep an endpoint only the server account reads, so the printed
+    /// wait names none and reads that account's configuration (hgl-ai#1507).
+    #[test]
+    fn the_printed_wait_reads_the_server_accounts_endpoint() {
+        let d = tempfile::tempdir().unwrap();
+        let f = fake(d.path(), Os::Linux, true);
+        let wait = |listen: &str, port| {
+            let mut o = opts(true);
+            o.listen = listen.into();
+            o.port = port;
+            let script = install(&f, &o).unwrap().unwrap();
+            let line = script.lines().find(|l| l.contains(" server wait "));
+            line.unwrap().to_string()
+        };
+        let line = wait("192.0.2.10", 4222);
+        assert_eq!(line, wait("::1", 5129));
+        assert!(
+            line.contains("HGL_AI_CONFIG=/var/lib/hgl-ai/.config/hgl-ai/config.toml"),
+            "{line}"
+        );
+    }
+
+    fn addrs() -> std::io::Result<Vec<SocketAddr>> {
+        Ok(vec![
+            "192.0.2.1:1".parse().unwrap(),
+            "192.0.2.2:1".parse().unwrap(),
+        ])
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_hub_wait_deadline_covers_resolution_and_every_attempt() {
+        let wait = Duration::from_millis(1500);
+        let silent = |_| std::future::pending::<std::io::Result<()>>();
+        for resolves in [false, true] {
+            let began = tokio::time::Instant::now();
+            let resolve = || async move {
+                if !resolves {
+                    std::future::pending::<()>().await;
+                }
+                addrs()
+            };
+            assert!(!answers_within(wait, resolve, silent).await);
+            assert_eq!(began.elapsed(), wait);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_hub_wait_reaches_an_address_after_a_silent_one() {
+        let connect = |addr: SocketAddr| async move {
+            if addr.ip().to_string() == "192.0.2.1" {
+                std::future::pending::<()>().await;
+            }
+            Ok(())
+        };
+        let resolve = || async { addrs() };
+        assert!(answers_within(Duration::from_secs(5), resolve, connect).await);
     }
 
     /// `server status` names where the logs are, and a unit from before hgl-ai#63.
@@ -1631,17 +1719,11 @@ mod tests {
     }
 
     /// `script` with the terminal replaced by files under `d`, `answer` its input, and
-    /// `stty` and the wait for the hub by nothing: a test never reads the real terminal,
-    /// and has no hub.
+    /// `stty` by nothing: a test never reads the real terminal.
     fn off_tty(d: &Path, script: &str, answer: &str) -> String {
         let (tin, tout) = (d.join("tty.in"), d.join("tty.out"));
         std::fs::write(&tin, answer).unwrap();
         let q = |p: &Path| shell_quote(&p.display().to_string());
-        let script = script
-            .lines()
-            .map(|l| if l.contains(" server wait ") { ":" } else { l })
-            .collect::<Vec<_>>()
-            .join("\n");
         format!(
             "stty() {{ :; }}\n{}",
             script

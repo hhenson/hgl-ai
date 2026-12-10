@@ -22,11 +22,9 @@ enum Sub {
         #[arg(long, value_name = "FILE")]
         nats_conf: Option<std::path::PathBuf>,
     },
-    /// Wait until the hub port answers; fail after --timeout.
+    /// Wait until the configured hub's port answers; fail after --timeout.
     #[command(hide = true)]
     Wait {
-        host: String,
-        port: u16,
         #[arg(long, value_name = "SECONDS")]
         timeout: u64,
     },
@@ -371,13 +369,13 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             .await
             .map_err(lift)?;
         }
-        Sub::Wait {
-            host,
-            port,
-            timeout,
-        } => {
+        Sub::Wait { timeout } => {
+            let cfg = ctx.load_config()?;
+            let Some((host, port)) = install::system::hub_endpoint(&cfg.hub) else {
+                anyhow::bail!("no host and port in the configured hub URL");
+            };
             let wait = std::time::Duration::from_secs(timeout);
-            if !install::system::wait_port(&real, &host, port, wait) {
+            if !install::system::hub_answers(&host, port, wait).await {
                 eprintln!("hgl-ai: the hub did not answer on {host}:{port} within {timeout} s");
                 return Ok(EXIT_FAIL);
             }
