@@ -1380,7 +1380,11 @@ async fn lane_loop(
         if !accepting {
             release(&mut held).await;
         }
-        let waiting = lane.waiting_for(pool_ready);
+        let mut waiting = lane.waiting_for(pool_ready);
+        if waiting.is_none() && !held.is_empty() {
+            let running = running.lock().unwrap_or_else(|e| e.into_inner()).len();
+            waiting = held_elsewhere(inbox, &lane, held.len() + running).await;
+        }
         lane.set_waiting(held.len(), waiting.as_deref());
         let next = if waiting.is_none() {
             held.pop_first().map(|(_, h)| h)
@@ -1413,14 +1417,10 @@ async fn lane_loop(
             } else {
                 Duration::from_millis(500)
             };
-            // Never cancelled by a shutdown or a drain: a pull dropped after the hub sent its
-            // job would hide that job from every builder until `ack_wait` ends. Bounded for a
-            // hub that does not answer; the loop stops once the fetch returns.
-            let fetch = inbox.fetch(HELD_MAX - held.len(), wait);
-            let Ok(got) = tokio::time::timeout(wait + FETCH_MARGIN, fetch).await else {
-                tracing::warn!(builder = %lane.label, "reading the inbox: no answer");
-                continue;
-            };
+            // Never cancelled here, by a shutdown, a drain or a timeout: a pull dropped after
+            // the hub sent its job would hide that job from every builder until `ack_wait`
+            // ends. The read bounds itself and hands back what it took (hgl-ai#1530).
+            let got = inbox.fetch(HELD_MAX - held.len(), wait).await;
             let deliveries = match got {
                 Ok(d) => d,
                 Err(e) => {
@@ -2555,14 +2555,8 @@ enum Claim {
     Saved(Box<Summary>),
 }
 
-/// Bind the job's id to this request: a new id gets a log directory holding the request;
-/// a known id is this request again only if the request is the same (a redelivery or a
-/// retry), and is refused when it is another, so no result answers a request it was not
-/// built for.
 /// The most jobs a lane holds accepted and not started; more wait in its inbox, unseen.
 const HELD_MAX: usize = 64;
-/// How long past its own wait an inbox read may take before the lane gives up on it.
-const FETCH_MARGIN: Duration = Duration::from_secs(2);
 /// The longest a lane spends signalling the hub about all the jobs it holds at once.
 const HUB_SIGNALS: Duration = Duration::from_secs(5);
 
@@ -2627,6 +2621,30 @@ async fn accept(
     Some(job)
 }
 
+/// Why the oldest held job must not start yet: the hub counts deliveries of this inbox
+/// that neither this process (`ours`: held and running) nor the outgoing builder's runs
+/// account for (hgl-ai#1530). They are jobs a former process took and never returned (it
+/// stopped first) or returned with a delay; each was delivered before this process's
+/// jobs, so it is older, and comes back here when its `ack_wait` or delay ends. Until
+/// then nothing newer starts. A count that cannot be read starts nothing either.
+async fn held_elsewhere(inbox: &mut hgl_ai_bus::Inbox, lane: &Lane, ours: usize) -> Option<String> {
+    let pending = match inbox.ack_pending().await {
+        Ok(n) => n,
+        Err(e) => {
+            tracing::warn!(builder = %lane.label, "reading the inbox's outstanding jobs: {e}");
+            return Some("cannot read the jobs outstanding in its inbox".into());
+        }
+    };
+    let outgoing = lane.outgoing().map_or(0, |(_, jobs)| u64::from(jobs));
+    let ours = u64::try_from(ours)
+        .unwrap_or(u64::MAX)
+        .saturating_add(outgoing);
+    let elsewhere = pending.saturating_sub(ours);
+    (elsewhere > 0).then(|| {
+        format!("waiting for {elsewhere} earlier jobs a former builder process took to come back")
+    })
+}
+
 /// Return every held job to the inbox, at once and in order.
 async fn release(held: &mut std::collections::BTreeMap<u64, Held>) {
     // Bounded: a lane stopping for a partition must not wait on the hub. A job not
@@ -2671,6 +2689,10 @@ async fn record_queued(
     }
 }
 
+/// Bind the job's id to this request: a new id gets a log directory holding the request;
+/// a known id is this request again only if the request is the same (a redelivery or a
+/// retry), and is refused when it is another, so no result answers a request it was not
+/// built for.
 fn claim(lane: &Lane, job: &BuildJob, required_delivery: Option<u64>) -> Result<Claim, String> {
     let dir = lane.logs.join(&job.id);
     let req = dir.join(REQUEST_FILE);
