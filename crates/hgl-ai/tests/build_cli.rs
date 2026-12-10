@@ -3016,6 +3016,18 @@ needs = ["tool:cargo"]
     assert_eq!(cold["checkout_sha"], warm["checkout_sha"]);
     assert_eq!(cold["tree"], warm["tree"]);
 
+    let (old_warm_target, old_warm) = run(&old, &shared, true);
+    assert_eq!(old_warm_target, old_target);
+    assert_eq!(old_warm["steps"][0]["cache"], "hit");
+    let (old_cold_target, old_cold) = run(&old, &dir.0.join("cold-old"), true);
+    assert_ne!(old_cold_target, old_target);
+    assert_eq!(old_cold["steps"][0]["cache"], "miss");
+    assert_eq!(old_cold["status"], old_warm["status"]);
+    assert_eq!(old_cold["checkout_sha"], old_warm["checkout_sha"]);
+    assert_eq!(old_cold["tree"], old_warm["tree"]);
+    assert_eq!(old_warm["checkout_sha"], old_summary["checkout_sha"]);
+    assert_eq!(old_warm["tree"], old_summary["tree"]);
+
     std::fs::write(
         new.join("caller/src/lib.rs"),
         "pub fn record() -> cache_probe_api::Record {\n    cache_probe_api::Record { old: 1 }\n}\n",
