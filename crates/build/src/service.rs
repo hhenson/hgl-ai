@@ -406,14 +406,14 @@ impl Lane {
         let gate = self.gate();
         let why = if !self.power_awake.load(Ordering::SeqCst) {
             "the builder is asleep".to_string()
-        } else if !self.swept.load(Ordering::SeqCst) {
-            "cleaning up leftover job directories first".to_string()
-        } else if self.promoting.load(Ordering::SeqCst) {
-            "remote takeover pending".to_string()
         } else if gate != Gate::Active {
             format!("the builder is {}", gate.as_str())
         } else if !self.reachable() {
             "the builder is unreachable".to_string()
+        } else if self.promoting.load(Ordering::SeqCst) {
+            "remote takeover pending".to_string()
+        } else if !self.swept.load(Ordering::SeqCst) {
+            "cleaning up leftover job directories first".to_string()
         } else if self.load() >= self.slots {
             let busy = format!("{}/{} slots busy", self.load(), self.slots);
             match outgoing {
