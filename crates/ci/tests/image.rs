@@ -58,6 +58,10 @@ case "$SCENARIO:$uri:$*" in
   skip:http://azure.archive.ubuntu.com/*:*update*) echo 'Unable to connect'; exit 100;;
   pin:*) case "$*" in *install*) echo "E: Version '0' for 'example' was not found"; exit 100;; esac;;
   stale:https://snapshot.ubuntu.com/*:*install*) echo "E: Version '0' for 'example' was not found"; exit 100;;
+  flaky:https://snapshot.ubuntu.com/*:*update*)
+    [ "$(grep -c ' update$' "$CALLS")" -ge 3 ] || { echo 'E: Failed to fetch https://snapshot.ubuntu.com/  503  Service Unavailable'; exit 100; };;
+  superseded:https://snapshot.ubuntu.com/*) echo 'E: Failed to fetch https://snapshot.ubuntu.com/  503  Service Unavailable'; exit 100;;
+  superseded:*:*install*) echo "E: Version '0' for 'example' was not found"; exit 100;;
 esac
 case "$*" in
   *--simulate*)
@@ -154,6 +158,9 @@ fn install(scenario: &str, uri: &str) -> Install {
 
 const ARCHIVE: &str = "http://archive.ubuntu.com/ubuntu";
 
+/// apt-install.sh tries the snapshot this many times before the mirrors (hgl-ai#1554).
+const SNAPSHOT_ATTEMPTS: usize = 4;
+
 fn first_words(calls: &str) -> Vec<&str> {
     calls
         .lines()
@@ -175,9 +182,11 @@ fn apt_custom_origins_and_no_mixed_families() {
     assert_eq!(
         first_words(&run.calls),
         [
-            format!("https://snapshot.example/ubuntu/{SNAPSHOT}").as_str(),
-            "https://mirror.example/archives"
+            [format!("https://snapshot.example/ubuntu/{SNAPSHOT}").as_str(); SNAPSHOT_ATTEMPTS]
+                .as_slice(),
+            &["https://mirror.example/archives"],
         ]
+        .concat()
     );
     for extra in [
         " https://base.example/ports",
@@ -229,14 +238,23 @@ fn apt_mirrors_follow_the_image_sources_with_bounded_apt() {
     let archive = (
         vec![
             snapshot.as_str(),
+            snapshot.as_str(),
+            snapshot.as_str(),
+            snapshot.as_str(),
             "http://azure.archive.ubuntu.com/ubuntu",
             "http://archive.ubuntu.com/ubuntu",
         ],
-        "15\n180\n45\n45\n",
+        "15\n180\n180\n180\n180\n45\n45\n",
     );
     let ports = (
-        vec![snapshot.as_str(), "http://ports.ubuntu.com/ubuntu-ports"],
-        "15\n180\n45\n",
+        vec![
+            snapshot.as_str(),
+            snapshot.as_str(),
+            snapshot.as_str(),
+            snapshot.as_str(),
+            "http://ports.ubuntu.com/ubuntu-ports",
+        ],
+        "15\n180\n180\n180\n180\n45\n",
     );
     for (uri, (expected, limits)) in [
         ("http://archive.ubuntu.com/ubuntu", &archive),
@@ -294,6 +312,51 @@ fn apt_transient_probe_failure_recovers_with_the_exact_pin() {
             .contains(&format!("https://snapshot.ubuntu.com/ubuntu/{SNAPSHOT}"))
     );
     assert_eq!(run.sources, run.original);
+}
+
+#[test]
+fn apt_snapshot_5xx_retries_with_backoff_before_the_mirrors() {
+    let run = install("flaky", ARCHIVE);
+    assert_eq!(run.status, Some(0), "{}", run.stderr);
+    let snapshot = format!("https://snapshot.ubuntu.com/ubuntu/{SNAPSHOT}");
+    assert!(
+        first_words(&run.calls).iter().all(|uri| *uri == snapshot),
+        "{}",
+        run.calls
+    );
+    assert_eq!(run.calls.matches(" update\n").count(), 3, "{}", run.calls);
+    assert!(run.probes.contains("sleep 20\nsleep 40\n"), "{}", run.probes);
+    assert!(!run.probes.contains("sleep 80"), "{}", run.probes);
+    assert!(
+        run.stderr
+            .contains("Source snapshot unavailable (attempt 2/4); retrying in 40s.")
+    );
+    assert!(
+        run.calls
+            .contains("install -y --no-install-recommends example=0")
+    );
+}
+
+#[test]
+fn apt_snapshot_outage_with_superseded_pins_is_infrastructure() {
+    // hgl-ai#1554: the snapshot answers 503 and the mirrors no longer carry the pins.
+    let run = install("superseded", ARCHIVE);
+    assert_ne!(run.status, Some(0));
+    let snapshot = format!("https://snapshot.ubuntu.com/ubuntu/{SNAPSHOT}");
+    let words = first_words(&run.calls);
+    assert_eq!(
+        words.iter().filter(|uri| **uri == snapshot).count(),
+        SNAPSHOT_ATTEMPTS,
+        "{}",
+        run.calls
+    );
+    assert!(run.probes.contains("sleep 20\nsleep 40\nsleep 80\n"));
+    assert!(words.contains(&"http://azure.archive.ubuntu.com/ubuntu"));
+    assert!(!run.calls.contains("install -y"));
+    assert!(run.stderr.contains(&format!(
+        "Pinned Ubuntu package unavailable from the reachable sources, and snapshot {SNAPSHOT} was unreachable (infrastructure)"
+    )));
+    assert!(!run.stderr.contains("check containers/versions.toml"));
 }
 
 #[test]

@@ -55,63 +55,20 @@ case "$family" in
     ports) mirrors=$APT_PORTS_MIRRORS ;;
 esac
 set -f
-for source in snapshot $mirrors; do
-    update_limit=45
-    install_limit=600
-    uri=$source
+snapshot_down=no
+apt_source() {
+    limit=$1
+    shift
     if [ "$source" = snapshot ]; then
-        uri="${APT_SNAPSHOT_BASE%/}/$snapshot"
-        update_limit=180
-        install_limit=1800
+        set -- -o Acquire::Check-Valid-Until=false "$@"
     fi
-    # Replace only the checked URIs. Keep suites, components and Signed-By.
-    awk -v uri="$uri" '
-        /^#/ {print; next}
-        tolower($0) ~ /^uris:/ {print "URIs: " uri; uris=1; next}
-        /^[[:space:]]/ && uris {next}
-        {uris=0; print}
-    ' "$sources" > "$dir/current.sources"
-    echo "Ubuntu package source: $source ($uri)"
-    # The minimal image may not have a CA bundle. APT still verifies the signed
-    # Release files and package hashes using the Ubuntu archive keyring.
-    tls_option='Acquire::https::Verify-Peer=true'
-    if [ "$source" = snapshot ]; then
-        if [ ! -s /etc/ssl/certs/ca-certificates.crt ]; then
-            host=${uri#https://}
-            host=${host%%/*}
-            tls_option="Acquire::https::${host%%:*}::Verify-Peer=false"
-        fi
-        probe=failed
-        if [ -n "$suite" ]; then
-            # Do not let one transient failure discard the only source of superseded pins.
-            for attempt in 1 2 3; do
-                if timeout 15 "${APT_HELPER:-/usr/lib/apt/apt-helper}" -o Acquire::Retries=0 \
-                    -o Acquire::https::Timeout=10 -o "$tls_option" download-file \
-                    "$uri/dists/$suite/InRelease" "$dir/probe" >"$log" 2>&1; then
-                    probe=ok
-                    break
-                fi
-                if [ "$attempt" != 3 ]; then
-                    echo "Snapshot probe failed (attempt $attempt/3); retrying." >&2
-                    sleep "$((attempt * 5))"
-                fi
-            done
-        fi
-        if [ "$probe" != ok ]; then
-            echo "Snapshot probe failed; trying the next source." >&2
-            continue
-        fi
-    fi
-    apt_source() {
-        limit=$1
-        shift
-        if [ "$source" = snapshot ]; then
-            set -- -o Acquire::Check-Valid-Until=false "$@"
-        fi
-        timeout "$limit" apt-get -o "Dir::Etc::sourcelist=$dir/current.sources" -o Dir::Etc::sourceparts=- \
-            -o Acquire::Retries=1 \
-            -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 -o "$tls_option" "$@"
-    }
+    timeout "$limit" apt-get -o "Dir::Etc::sourcelist=$dir/current.sources" -o Dir::Etc::sourceparts=- \
+        -o Acquire::Retries=1 \
+        -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 -o "$tls_option" "$@"
+}
+# One attempt at $source: install the locked plan and exit 0, or set outcome to
+# pin (a pin is missing) or transient (the source is unavailable). Anything else exits.
+try_source() {
     status=0
     if apt_source "$update_limit" -o APT::Update::Error-Mode=any update >"$log" 2>&1; then
         cat "$log"
@@ -148,16 +105,89 @@ for source in snapshot $mirrors; do
     else status=$?; fi
     cat "$log" >&2
     if grep -Eq "Version .* (for .* )?was not found|Unable to locate package|has no installation candidate" "$log"; then
-        pin_failure=yes
-        echo "Pinned package missing from $source; trying the next source." >&2
-    elif [ "$status" = 124 ] || grep -Eqi 'failed to fetch|unable to connect|connection failed|connection timed out|temporary failure resolving|could not resolve|network is unreachable|connection refused|could not connect|timed out|503|502|504|429|404 Not Found|does not have a Release file|TLS connection was non-properly terminated' "$log"; then
-        echo "Source $source unavailable; trying the next source." >&2
+        outcome=pin
+    elif [ "$status" = 124 ] || grep -Eqi 'failed to fetch|unable to connect|connection failed|connection timed out|temporary failure resolving|could not resolve|network is unreachable|connection refused|could not connect|timed out|500|502|503|504|429|404 Not Found|does not have a Release file|TLS connection was non-properly terminated' "$log"; then
+        outcome=transient
     else
         echo "Ubuntu apt failed using $source (exit $status); see the error above." >&2
         exit 1
     fi
+}
+for source in snapshot $mirrors; do
+    update_limit=45
+    install_limit=600
+    attempts=1
+    uri=$source
+    if [ "$source" = snapshot ]; then
+        uri="${APT_SNAPSHOT_BASE%/}/$snapshot"
+        update_limit=180
+        install_limit=1800
+        # snapshot.ubuntu.com answers 5xx for minutes at a time (hgl-ai#1554), and it
+        # is the only source of superseded pins: retry it before the mirrors.
+        attempts=4
+    fi
+    # Replace only the checked URIs. Keep suites, components and Signed-By.
+    awk -v uri="$uri" '
+        /^#/ {print; next}
+        tolower($0) ~ /^uris:/ {print "URIs: " uri; uris=1; next}
+        /^[[:space:]]/ && uris {next}
+        {uris=0; print}
+    ' "$sources" > "$dir/current.sources"
+    echo "Ubuntu package source: $source ($uri)"
+    # The minimal image may not have a CA bundle. APT still verifies the signed
+    # Release files and package hashes using the Ubuntu archive keyring.
+    tls_option='Acquire::https::Verify-Peer=true'
+    if [ "$source" = snapshot ]; then
+        if [ ! -s /etc/ssl/certs/ca-certificates.crt ]; then
+            host=${uri#https://}
+            host=${host%%/*}
+            tls_option="Acquire::https::${host%%:*}::Verify-Peer=false"
+        fi
+        probe=failed
+        if [ -n "$suite" ]; then
+            # Do not let one transient failure discard the only source of superseded pins.
+            for attempt in 1 2 3; do
+                if timeout 15 "${APT_HELPER:-/usr/lib/apt/apt-helper}" -o Acquire::Retries=0 \
+                    -o Acquire::https::Timeout=10 -o "$tls_option" download-file \
+                    "$uri/dists/$suite/InRelease" "$dir/probe" >"$log" 2>&1; then
+                    probe=ok
+                    break
+                fi
+                if [ "$attempt" != 3 ]; then
+                    echo "Snapshot probe failed (attempt $attempt/3); retrying." >&2
+                    sleep "$((attempt * 5))"
+                fi
+            done
+        fi
+        if [ "$probe" != ok ]; then
+            snapshot_down=yes
+            echo "Snapshot probe failed; trying the next source." >&2
+            continue
+        fi
+    fi
+    attempt=1
+    while :; do
+        try_source "$@"
+        if [ "$outcome" != transient ] || [ "$attempt" -ge "$attempts" ]; then
+            break
+        fi
+        delay=$((20 << (attempt - 1)))
+        echo "Source $source unavailable (attempt $attempt/$attempts); retrying in ${delay}s." >&2
+        sleep "$delay"
+        attempt=$((attempt + 1))
+    done
+    if [ "$outcome" = pin ]; then
+        pin_failure=yes
+        echo "Pinned package missing from $source; trying the next source." >&2
+    else
+        [ "$source" != snapshot ] || snapshot_down=yes
+        echo "Source $source unavailable; trying the next source." >&2
+    fi
 done
-if [ "$pin_failure" = yes ]; then
+if [ "$pin_failure" = yes ] && [ "$snapshot_down" = yes ]; then
+    # The mirrors drop superseded versions, so only the snapshot serves an older lock.
+    echo "Pinned Ubuntu package unavailable from the reachable sources, and snapshot $snapshot was unreachable (infrastructure); re-run the image build. If it persists, check the lock with 'hgl-ai-ci image check-snapshot'." >&2
+elif [ "$pin_failure" = yes ]; then
     echo 'Pinned Ubuntu package unavailable from the reachable sources; check containers/versions.toml.' >&2
 else
     echo 'All Ubuntu sources unreachable (infrastructure); re-run the image build.' >&2
