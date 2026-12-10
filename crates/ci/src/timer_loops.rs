@@ -425,6 +425,11 @@ const ALLOWED_WAITS: &[(&str, &str, &str)] = &[
         "CLI build wait poll",
     ),
     (
+        "crates/hgl-ai/src/cmd/build.rs",
+        "recorded_within",
+        "CLI poll for a sent job's hub record (hgl-ai#1530)",
+    ),
+    (
         "crates/hgl-ai/src/cmd/gh/crossing.rs",
         "stop",
         "CLI landing helper stop deadline",

@@ -374,6 +374,7 @@ async fn telemetry_builders_reads_bus_builders_and_build_records() {
             updated_at: "20261207T180000Z".into(),
             restarts: None,
             outgoing: None,
+            waiting: None,
             remote_boot: None,
             restart_window: None,
         };
@@ -404,6 +405,7 @@ async fn telemetry_builders_reads_bus_builders_and_build_records() {
         slot: None,
         worktree: false,
         queued_ms: None,
+        queue_position: None,
         checkout_sha: None,
         tree: None,
         v: BUILD_VERSION,

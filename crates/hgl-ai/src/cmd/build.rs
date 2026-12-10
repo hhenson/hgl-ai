@@ -1253,6 +1253,8 @@ async fn run_worktree(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         let _ = std::fs::remove_file(&snapshot.source);
         return Err(e.into());
     }
+    // The snapshot stays: the job is in the builder's inbox and may still run.
+    await_record(&bus, &id, &b.label).await?;
     if ctx.json {
         println!(
             "{}",
@@ -1366,6 +1368,7 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     };
     hgl_ai_build::request::send(&bus, sender(&cfg)?, &b, &job).await?;
     if a.detach || turn {
+        await_record(&bus, &id, &b.label).await?;
         if ctx.json {
             println!("{}", serde_json::json!({ "id": id, "builder": b.label }));
         } else {
@@ -1394,6 +1397,55 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
             Ok(EXIT_FAIL)
         }
     }
+}
+
+/// How long a job sent and not waited for may go without a hub record (hgl-ai#1530). A
+/// builder records each job it accepts, queued or started, within seconds.
+const RECORD_WAIT: Duration = Duration::from_secs(60);
+/// How often [`await_record`] looks.
+const RECORD_POLL: Duration = Duration::from_millis(500);
+
+/// Return once the hub records build `id`, queued or started; fail when no builder has
+/// recorded it within [`RECORD_WAIT`], rather than report it sent.
+async fn await_record(bus: &Bus, id: &str, builder: &str) -> anyhow::Result<()> {
+    recorded_within(id, builder, || async {
+        Ok(store::run_get(bus, id).await?.is_some())
+    })
+    .await
+}
+
+/// [`await_record`] with the hub lookup given, on the runtime's clock.
+async fn recorded_within<F: std::future::Future<Output = anyhow::Result<bool>>>(
+    id: &str,
+    builder: &str,
+    mut recorded: impl FnMut() -> F,
+) -> anyhow::Result<()> {
+    // Every lookup ends by the deadline too, and a failed one says what was sent: the job
+    // is published either way and may still start (hgl-ai#1530).
+    let sent = |why: String| {
+        anyhow::anyhow!(
+            "build {id} was sent to {builder}, but {why}. It stays in {builder}'s inbox and may still start; check `hgl-ai builder list` and `hgl-ai build status {id}` before sending it again"
+        )
+    };
+    // The deadline is checked before each lookup and before an answer counts: a lookup
+    // that answers at the deadline, or a poll that wakes at it, does not (r23).
+    let deadline = tokio::time::Instant::now() + RECORD_WAIT;
+    let open = || tokio::time::Instant::now() < deadline;
+    while open() {
+        match tokio::time::timeout_at(deadline, recorded()).await {
+            Ok(Ok(true)) if open() => return Ok(()),
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => return Err(sent(format!("looking up its record failed: {e:#}"))),
+            Err(_) => break,
+        }
+        if open() {
+            tokio::time::sleep_until(deadline.min(tokio::time::Instant::now() + RECORD_POLL)).await;
+        }
+    }
+    Err(sent(format!(
+        "no builder recorded it within {}s: it is neither queued nor running on the hub",
+        RECORD_WAIT.as_secs()
+    )))
 }
 
 /// Wait for the receipt of `id`, or the hub's final summary of it. With `builder`, give up
@@ -1939,8 +1991,13 @@ async fn list(ctx: &Ctx, repo: Option<String>, failed: bool, limit: usize) -> an
             .as_deref()
             .map(|h| &h[..h.len().min(8)])
             .unwrap_or("-");
+        let place = s
+            .queue_position
+            .filter(|_| s.status == BuildStatus::Queued)
+            .map(|n| format!(" #{n}"))
+            .unwrap_or_default();
         println!(
-            "{} {} {head} {}/{} {} {} errors {} failed {}",
+            "{} {} {head} {}/{} {}{place} {} errors {} failed {}",
             s.id,
             s.repo,
             s.host,
@@ -2688,6 +2745,7 @@ mod tests {
             updated_at: String::new(),
             restarts: None,
             outgoing: None,
+            waiting: None,
             remote_boot: None,
             restart_window: None,
         }
@@ -2846,6 +2904,94 @@ mod tests {
         assert_eq!(s.status, BuildStatus::Stopped);
         assert_eq!(s.steps[1].status, StepStatus::Stopped);
         assert_eq!(s.reason.as_deref(), Some("the build's process is gone"));
+    }
+
+    /// hgl-ai#1530: a job sent and not waited for counts as sent only once the hub records
+    /// it; with no record by [`RECORD_WAIT`] the send fails, naming the job and builder.
+    #[tokio::test(start_paused = true)]
+    async fn a_sent_job_counts_only_once_the_hub_records_it() {
+        let id = "20261210-080000-aaaaaa";
+        let looks = std::cell::Cell::new(0);
+        let start = tokio::time::Instant::now();
+        recorded_within(id, "lab1", || {
+            looks.set(looks.get() + 1);
+            let seen = looks.get() >= 3;
+            async move { Ok(seen) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(looks.get(), 3);
+        assert!(start.elapsed() < RECORD_WAIT);
+
+        let start = tokio::time::Instant::now();
+        let e = recorded_within(id, "lab1", || async { Ok(false) })
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(start.elapsed(), RECORD_WAIT);
+        assert!(e.contains(&format!("build {id} was sent to lab1")), "{e}");
+        assert!(e.contains("no builder recorded it"), "{e}");
+
+        // A failed lookup after the publish keeps what was sent (r23).
+        let e = recorded_within(id, "lab1", || async { anyhow::bail!("hub unreachable") })
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains(&format!("build {id} was sent to lab1")), "{e}");
+        assert!(
+            e.contains("looking up its record failed: hub unreachable"),
+            "{e}"
+        );
+        assert!(e.contains("may still start"), "{e}");
+
+        // A lookup still in flight at the deadline ends there; its late answer is not
+        // waited for (r23).
+        let start = tokio::time::Instant::now();
+        let looks = std::cell::Cell::new(0);
+        let e = recorded_within(id, "lab1", || {
+            looks.set(looks.get() + 1);
+            async {
+                tokio::time::sleep(Duration::from_secs(45)).await;
+                Ok(false)
+            }
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+        assert_eq!(start.elapsed(), RECORD_WAIT, "not past the deadline");
+        assert_eq!(looks.get(), 2, "the second lookup crossed the deadline");
+        assert!(e.contains("no builder recorded it within 60s"), "{e}");
+        assert!(e.contains("may still start"), "{e}");
+
+        // A record found exactly at the deadline, the timer and the answer ready at once,
+        // does not count (r23 7715).
+        let start = tokio::time::Instant::now();
+        let e = recorded_within(id, "lab1", || async {
+            tokio::time::sleep(RECORD_WAIT).await;
+            Ok(true)
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+        assert_eq!(start.elapsed(), RECORD_WAIT);
+        assert!(e.contains("no builder recorded it within 60s"), "{e}");
+
+        // No lookup starts at or after the deadline: the last poll wakes at it and stops.
+        let start = tokio::time::Instant::now();
+        let at = std::cell::RefCell::new(Vec::new());
+        recorded_within(id, "lab1", || {
+            at.borrow_mut().push(start.elapsed());
+            async { Ok(false) }
+        })
+        .await
+        .unwrap_err();
+        let at = at.into_inner();
+        assert_eq!(
+            at.len(),
+            120,
+            "one each {RECORD_POLL:?} before the deadline"
+        );
+        assert!(at.iter().all(|t| *t < RECORD_WAIT), "{:?}", at.last());
     }
 
     #[tokio::test(start_paused = true)]

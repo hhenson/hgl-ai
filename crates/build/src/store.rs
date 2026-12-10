@@ -391,6 +391,39 @@ pub async fn run_put_claimed(
     }
 }
 
+/// Show a builder job that waits in its builder's queue (hgl-ai#1530): `s` is its queued
+/// summary with its place and why it waits. Written only where the run has no record or
+/// a queued one of the same builder, at the revision read, and while this delivery owns
+/// the build; never over a started, ended or cancelled run. `false`: not written.
+pub async fn run_put_queued(
+    bus: &Bus,
+    s: &Summary,
+    job: &BuildJob,
+    seq: u64,
+) -> Result<bool, StoreError> {
+    let revision = bus.build_revision(&run_key(&s.id)).await?;
+    let value = match run_revision(bus, &s.id).await? {
+        None => s.clone(),
+        Some((prev, seen)) => {
+            if seen != revision || prev.status != BuildStatus::Queued || prev.host != s.host {
+                return Ok(false);
+            }
+            let mut next = prev;
+            next.queue_position = s.queue_position;
+            // A job a shutdown requeued keeps saying so (fleet health counts it).
+            if next.reason.as_deref() != Some(SHUTDOWN_REQUEUE) {
+                next.reason = s.reason.clone();
+            }
+            next
+        }
+    };
+    if !crate::request::owns_delivery(bus, job, &s.host, seq).await? {
+        return Ok(false);
+    }
+    run_update_revision(bus, &value, revision).await?;
+    Ok(true)
+}
+
 /// A displaced builder may have had a verdict CAS outstanding at handoff.
 /// Its old verdict still identifies the pending build, but cannot judge it.
 pub async fn effective_verdict(bus: &Bus, text: &str) -> Result<Option<VerdictValue>, StoreError> {
