@@ -3016,11 +3016,34 @@ needs = ["tool:cargo"]
     assert_eq!(cold["checkout_sha"], warm["checkout_sha"]);
     assert_eq!(cold["tree"], warm["tree"]);
 
-    write_revision(&new, "new", "old");
-    git(&new, &["add", "."]);
+    std::fs::write(
+        new.join("caller/src/lib.rs"),
+        "pub fn record() -> cache_probe_api::Record {\n    cache_probe_api::Record { old: 1 }\n}\n",
+    )
+    .unwrap();
+    git(&new, &["add", "caller/src/lib.rs"]);
     git(&new, &["commit", "-qm", "stale caller control"]);
     let (stale_warm_target, stale_warm) = run(&new, &shared, false);
     assert_eq!(stale_warm_target, new_target);
+    let stale_warm_log = std::fs::read_to_string(
+        task.join("build-logs")
+            .join(stale_warm["id"].as_str().unwrap())
+            .join("clippy.log"),
+    )
+    .unwrap();
+    assert!(
+        stale_warm_log
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .any(|message| {
+                message["reason"] == "compiler-artifact"
+                    && message["package_id"]
+                        .as_str()
+                        .is_some_and(|id| id.contains("cache-probe-api"))
+                    && message["fresh"] == true
+            }),
+        "the warm control rebuilt the API: {stale_warm_log}"
+    );
     let (stale_cold_target, stale_cold) = run(&new, &dir.0.join("cold-fail"), false);
     assert_ne!(stale_cold_target, new_target);
     assert_eq!(stale_cold["steps"][0]["cache"], "miss");
