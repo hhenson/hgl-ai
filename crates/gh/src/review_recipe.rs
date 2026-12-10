@@ -116,6 +116,7 @@ async fn publish(
     let source = ReviewSource {
         head: &draft.head,
         pr: None,
+        source_repo: None,
     };
     let (repo, revision) = store::review_import(writer, text, repo, &task.seat, source)
         .await
@@ -127,9 +128,18 @@ async fn publish(
 /// checkout is needed, the recipe is read from the forge.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrRecipe {
+    /// Repository whose recipe will be staged.
     pub repo: String,
+    /// Repository containing the pull request, when different from `repo`.
+    pub source_repo: Option<String>,
     pub pr: u64,
     pub head: String,
+}
+
+impl PrRecipe {
+    pub fn source_repo(&self) -> &str {
+        self.source_repo.as_deref().unwrap_or(&self.repo)
+    }
 }
 
 /// The forge reads [`read_pr_recipe`] makes.
@@ -143,9 +153,10 @@ pub trait PrReads: Sync {
         ancestor: &str,
         descendant: &str,
     ) -> impl Future<Output = Result<bool, String>> + Send;
-    /// `recipes/<repo>.toml` at `head`, or `None` when the commit has none.
+    /// `recipes/<repo>.toml` at `head` in `source_repo`, or `None` when absent.
     fn recipe_at(
         &self,
+        source_repo: &str,
         repo: &str,
         head: &str,
     ) -> impl Future<Output = Result<Option<Vec<u8>>, String>> + Send;
@@ -175,25 +186,33 @@ impl<F: Forge> PrReads for F {
             .map_err(|_| format!("could not find {ancestor} on the forge"))
     }
 
-    async fn recipe_at(&self, repo: &str, head: &str) -> Result<Option<Vec<u8>>, String> {
-        self.file_at(repo, &format!("recipes/{repo}.toml"), head)
+    async fn recipe_at(
+        &self,
+        source_repo: &str,
+        repo: &str,
+        head: &str,
+    ) -> Result<Option<Vec<u8>>, String> {
+        self.file_at(source_repo, &format!("recipes/{repo}.toml"), head)
             .await
             .map(|file| file.map(|file| file.content))
             .map_err(|_| "could not read the recipe from the forge".into())
     }
 }
 
-/// Read `recipes/<repo>.toml` at `request.head` once the head is shown to be a commit of
-/// open pull request `request.pr` in `owner/repo`: its current head, or an earlier commit
-/// of its branch that `main` does not have.
+/// Read `recipes/<repo>.toml` at `request.head` in the recipe-source repository owned by
+/// `owner`. The head must be open pull request `request.pr`'s current head or an earlier
+/// commit of its branch that `main` does not have.
 pub async fn read_pr_recipe(
     forge: &impl PrReads,
     owner: &str,
     request: &PrRecipe,
 ) -> Result<String, String> {
-    let PrRecipe { repo, pr, head } = request;
+    let PrRecipe { repo, pr, head, .. } = request;
+    let source_repo = request.source_repo();
     let pr = *pr;
-    if hgl_ai_proto::build::check_repo(repo).is_err() {
+    if hgl_ai_proto::build::check_repo(repo).is_err()
+        || hgl_ai_proto::build::check_repo(source_repo).is_err()
+    {
         return Err("invalid repository name".into());
     }
     if pr == 0 {
@@ -202,9 +221,9 @@ pub async fn read_pr_recipe(
     if hgl_ai_proto::check_head(head).is_err() {
         return Err("a pull request's review recipe needs its full 40-character head".into());
     }
-    require_on_pull(forge, owner, repo, pr, head).await?;
+    require_on_pull(forge, owner, source_repo, pr, head).await?;
     let content = forge
-        .recipe_at(repo, head)
+        .recipe_at(source_repo, repo, head)
         .await?
         .ok_or_else(|| format!("{head} has no recipes/{repo}.toml"))?;
     if content.len() > hgl_ai_bus::MAX_VALUE_BYTES {
@@ -213,7 +232,7 @@ pub async fn read_pr_recipe(
     let text = String::from_utf8(content).map_err(|_| "the recipe is not UTF-8".to_string())?;
     // The file at a commit cannot change, but the pull request can close or drop the
     // commit meanwhile: check again immediately before the caller stores it.
-    require_on_pull(forge, owner, repo, pr, head).await?;
+    require_on_pull(forge, owner, source_repo, pr, head).await?;
     Ok(text)
 }
 
@@ -267,9 +286,11 @@ pub async fn stage_pr(
     request: &PrRecipe,
 ) -> Result<ImportedRecipe, String> {
     let text = read_pr_recipe(forge, owner, request).await?;
+    let source_repo = request.source_repo();
     let source = ReviewSource {
         head: &request.head,
         pr: Some(request.pr),
+        source_repo: (source_repo != request.repo).then_some(source_repo),
     };
     let (repo, revision) = store::review_import(writer, &text, &request.repo, seat, source)
         .await
@@ -348,7 +369,12 @@ mod tests {
             Ok(history(descendant).iter().any(|commit| commit == ancestor))
         }
 
-        async fn recipe_at(&self, _repo: &str, _head: &str) -> Result<Option<Vec<u8>>, String> {
+        async fn recipe_at(
+            &self,
+            _source_repo: &str,
+            _repo: &str,
+            _head: &str,
+        ) -> Result<Option<Vec<u8>>, String> {
             self.read.store(true, std::sync::atomic::Ordering::SeqCst);
             Ok(self.recipe.clone())
         }
@@ -388,6 +414,7 @@ mod tests {
     fn request(pr: u64, head: &str) -> PrRecipe {
         PrRecipe {
             repo: "demo".into(),
+            source_repo: None,
             pr,
             head: head.into(),
         }
@@ -432,6 +459,9 @@ mod tests {
         }
         let mut bad = request(41, &sha('c'));
         bad.repo = "../demo".into();
+        assert!(read_pr_recipe(&forge, "fixture", &bad).await.is_err());
+        let mut bad = request(41, &sha('c'));
+        bad.source_repo = Some("../demo".into());
         assert!(read_pr_recipe(&forge, "fixture", &bad).await.is_err());
         let full = read(&forge, 41, &sha('c')[..39]).await.unwrap_err();
         assert!(full.contains("full 40-character head"), "{full}");

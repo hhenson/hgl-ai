@@ -156,7 +156,7 @@ pub(super) async fn run(
 
 /// The landing helper staging pull request `request.pr`'s review recipe as the lander
 /// (hgl-ai#1550). The helper reads the recipe from the forge itself; the caller names only
-/// the repository, pull request, head and the seat it records.
+/// the recipe target, pull request, head, seat and optional source repository.
 pub(crate) fn review_recipe_helper(
     lander: &str,
     request: &hgl_ai_gh::review_recipe::PrRecipe,
@@ -170,6 +170,9 @@ pub(crate) fn review_recipe_helper(
         &request.head,
         seat.as_str(),
     ]);
+    if let Some(source_repo) = &request.source_repo {
+        cmd.arg(source_repo);
+    }
     cmd
 }
 
@@ -706,9 +709,10 @@ mod tests {
     }
 
     #[test]
-    fn a_review_recipe_request_names_only_the_pull_request_head_and_seat() {
-        let request = hgl_ai_gh::review_recipe::PrRecipe {
+    fn a_review_recipe_request_can_name_a_separate_recipe_source() {
+        let mut request = hgl_ai_gh::review_recipe::PrRecipe {
             repo: "hgl-ai".into(),
+            source_repo: None,
             pr: 1550,
             head: HEAD.into(),
         };
@@ -727,6 +731,20 @@ mod tests {
                 "1550",
                 HEAD,
                 "controller"
+            ]
+        );
+        request.repo = "hgl_jetbrains_plugin".into();
+        request.source_repo = Some("hgl-ai".into());
+        let cmd = review_recipe_helper("landing_fixture", &request, &seat);
+        assert_eq!(
+            cmd.as_std().get_args().skip(5).collect::<Vec<_>>(),
+            [
+                "--review-recipe",
+                "hgl_jetbrains_plugin",
+                "1550",
+                HEAD,
+                "controller",
+                "hgl-ai"
             ]
         );
     }
@@ -824,7 +842,7 @@ mod tests {
         let script = include_str!("../../../../../packaging/hgl-approve-and-merge");
         // Give the helper a fixture account database and observe the installed binary's inputs.
         let probe = r#"/bin/sh -c 'test "$PWD" = / && test "$HOME" = /fixture/landing-home &&
-            test -z "${HGL_AI_SEAT-}${GH_CONFIG_DIR-}${HTTPS_PROXY-}${HGL_AI_CONFIG-}${SSL_CERT_FILE-}" &&
+            test -z "${HGL_AI_SEAT-}${GH_CONFIG_DIR-}${HTTPS_PROXY-}${HGL_AI_CONFIG-}${SSL_CERT_FILE-}${HGL_AI_RECIPE_SOURCE_CONFIG-}" &&
             printf "%s\n" "$@"' capture"#;
         let script = script
             .replace(
@@ -851,6 +869,7 @@ mod tests {
                 .env("HTTPS_PROXY", "caller")
                 .env("HGL_AI_CONFIG", "caller")
                 .env("SSL_CERT_FILE", "caller")
+                .env("HGL_AI_RECIPE_SOURCE_CONFIG", "caller")
                 .output()
                 .unwrap()
         };
@@ -927,12 +946,70 @@ mod tests {
                 "controller"
             ]
         );
+        let out = run(&[
+            "--review-recipe",
+            "hgl_jetbrains_plugin",
+            "1550",
+            HEAD,
+            "controller",
+            "hgl-ai",
+        ]);
+        assert!(out.status.success());
+        assert_eq!(
+            String::from_utf8(out.stdout)
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>(),
+            [
+                "--config",
+                "/etc/hgl-ai/landing.toml",
+                "build",
+                "recipe",
+                "import",
+                "--review",
+                "--repo",
+                "hgl_jetbrains_plugin",
+                "--pr",
+                "1550",
+                "--head",
+                HEAD,
+                "--imported-by",
+                "controller",
+                "--source-repo",
+                "hgl-ai"
+            ]
+        );
         let short = &HEAD[..12];
         let upper = "A".repeat(40);
         let long_seat = "w".repeat(33);
         for args in [
             vec!["--review-recipe", "hgl-ai", "1550", HEAD],
-            vec!["--review-recipe", "hgl-ai", "1550", HEAD, "controller", "x"],
+            vec![
+                "--review-recipe",
+                "hgl-ai",
+                "1550",
+                HEAD,
+                "controller",
+                "--config",
+            ],
+            vec![
+                "--review-recipe",
+                "hgl-ai",
+                "1550",
+                HEAD,
+                "controller",
+                "owner/repo",
+            ],
+            vec!["--review-recipe", "hgl-ai", "1550", HEAD, "controller", ""],
+            vec![
+                "--review-recipe",
+                "hgl-ai",
+                "1550",
+                HEAD,
+                "controller",
+                "other",
+                "extra",
+            ],
             vec!["--review-recipe", "--config", "1550", HEAD, "controller"],
             vec!["--review-recipe", "hgl-ai", "0", HEAD, "controller"],
             vec!["--review-recipe", "hgl-ai", "01", HEAD, "controller"],
