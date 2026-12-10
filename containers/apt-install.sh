@@ -62,8 +62,24 @@ family=$(classify_sources)
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 log="$dir/apt.log"
+tab=$(printf '\t')
+# Installed packages only: dpkg-query also lists removed ones that kept their
+# configuration files ("deinstall ok config-files").
 packages() {
-    dpkg-query -W -f '${Package}=${Version}\n' | LC_ALL=C sort
+    dpkg-query -W -f '${Status}\t${Package}=${Version}\n' |
+        awk -F '\t' '$1 ~ / ok installed$/ {print $2}' | LC_ALL=C sort
+}
+# A source was unreachable only when every apt error line (E:) says a fetch failed.
+# A dpkg, resolver or other apt error stops the install; so does text such as a
+# "[500 kB]" download size, which is not an error line.
+unreachable() {
+    awk '
+        /^E: / {
+            seen = 1
+            if ($0 !~ /^E: (Failed to fetch |Some index files failed to download|Unable to fetch some archives|The repository .* does not have a Release file)/) hard = 1
+        }
+        END { exit !(seen && !hard) }
+    ' "$1"
 }
 packages > "$dir/before"
 
@@ -99,10 +115,10 @@ for source in $mirrors; do
         else status=$?; fi
     else status=$?; fi
     cat "$log" >&2
-    if grep -Eq "Unable to locate package|has no installation candidate" "$log"; then
+    if grep -Eq "^E: (Unable to locate package |Package '.*' has no installation candidate)" "$log"; then
         echo "An Ubuntu package in containers/versions.toml is not in the archive; nothing installed." >&2
         exit 1
-    elif [ "$status" = 124 ] || grep -Eqi 'failed to fetch|unable to connect|connection failed|connection timed out|temporary failure resolving|could not resolve|network is unreachable|connection refused|could not connect|timed out|500|502|503|504|429|404 Not Found|does not have a Release file|TLS connection was non-properly terminated' "$log"; then
+    elif [ "$status" = 124 ] || unreachable "$log"; then
         echo "Source $source unavailable; trying the next source." >&2
     else
         echo "Ubuntu apt failed using $source (exit $status); see the error above." >&2
@@ -122,10 +138,18 @@ mkdir -p "$(dirname "$manifest")"
 cp "$dir/after" "$manifest"
 echo "Ubuntu package list: $manifest ($(wc -l < "$manifest" | tr -d ' ') packages)"
 
+for name in $names; do
+    state=$(dpkg-query -W -f '${Status}\t${Version}' "$name" 2>/dev/null) || state=
+    case "${state%%"$tab"*}" in
+        *' ok installed') ;;
+        *) echo "Ubuntu package $name is not installed (${state%%"$tab"*})." >&2; exit 1 ;;
+    esac
+done
 for floor in $floors; do
     name=${floor%%>=*}
     minimum=${floor#*>=}
-    version=$(dpkg-query -W -f '${Version}' "$name")
+    state=$(dpkg-query -W -f '${Status}\t${Version}' "$name")
+    version=${state#*"$tab"}
     if ! dpkg --compare-versions "$version" ge "$minimum"; then
         echo "Ubuntu package $name $version is below the lock's minimum $minimum." >&2
         exit 1

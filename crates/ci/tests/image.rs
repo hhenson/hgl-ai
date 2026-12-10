@@ -43,15 +43,19 @@ uri=$(sed -n 's/^URIs: //p' "$sourcefile")
 printf '%s %s\n' "$uri" "$*" >> "$CALLS"
 cat "$sourcefile" >> "$SEEN"
 case "$SCENARIO:$uri:$*" in
-  down:*) echo 'Unable to connect'; exit 100;;
-  skip:http://azure.archive.ubuntu.com/*:*update*) echo 'E: Failed to fetch  503  Service Unavailable'; exit 100;;
+  down:*) printf '%s\n' "Err:1 $uri resolute InRelease" '  Could not connect to mirror:80, connection timed out' "E: Failed to fetch $uri/dists/resolute/InRelease  Could not connect" 'E: Some index files failed to download. They have been ignored, or old ones used instead.'; exit 100;;
+  skip:http://azure.archive.ubuntu.com/*:*update*) echo 'E: Failed to fetch http://azure.archive.ubuntu.com/ubuntu/dists/resolute/InRelease  503  Service Unavailable'; exit 100;;
+  slow:http://azure.archive.ubuntu.com/*:*update*) echo 'Get:1 http://azure.archive.ubuntu.com/ubuntu resolute InRelease'; exit 124;;
   missing:*:*install*) echo 'E: Unable to locate package example'; exit 100;;
-  hard:*:*install*) echo 'E: dpkg was interrupted'; exit 100;;
+  candidate:*:*install*) echo "E: Package 'example' has no installation candidate"; exit 100;;
+  hard-500:*:*install*) printf '%s\n' 'Get:1 http://mirror/pool/e/example_2.0.deb [500 kB]' 'E: Sub-process /usr/bin/dpkg returned an error code (1)'; exit 100;;
+  hard-429:*:*install*) printf '%s\n' 'Fetched 429 kB in 1s (503 kB/s)' 'E: Failed to fetch http://mirror/pool/e/example_2.0.deb  503  Service Unavailable' 'E: dpkg was interrupted, you must manually run dpkg --configure -a'; exit 100;;
 esac
 case "$*" in
   *' install '*)
     case "$SCENARIO" in
       low) printf '%s\n' 'example=2.0' 'other=0.5' >> "$STATE";;
+      removed) printf '%s\n' 'example=2.0' 'rc:other=3' >> "$STATE";;
       *) printf '%s\n' 'example=2.0' 'other=3' 'transitive=1.5' >> "$STATE";;
     esac
     echo 'Setting up example';;
@@ -59,12 +63,24 @@ esac
 "#;
 
 /// `dpkg-query -W -f FORMAT [NAME]` over `$STATE`.
+/// An `rc:` line is a removed package that kept its configuration files. With no
+/// name: `STATUS TAB name=version` lines; with one: `STATUS TAB version`.
 const DPKG_QUERY: &str = r#"#!/bin/sh
-if [ -n "${4:-}" ]; then
-    sed -n "s/^$4=//p" "$STATE" | tail -n 1
-else
-    cat "$STATE"
-fi
+name=${4:-}
+while IFS= read -r line; do
+    case "$line" in
+        rc:*) status='deinstall ok config-files'; line=${line#rc:};;
+        *) status='install ok installed';;
+    esac
+    if [ -z "$name" ]; then
+        printf '%s\t%s\n' "$status" "$line"
+    elif [ "${line%%=*}" = "$name" ]; then
+        found="$status$(printf '\t')${line#*=}"
+    fi
+done < "$STATE"
+[ -z "$name" ] && exit 0
+[ -n "${found:-}" ] || { echo "dpkg-query: no packages found matching $name" >&2; exit 1; }
+printf '%s' "$found"
 "#;
 
 /// `dpkg --compare-versions A ge B`: recorded, and false only for the `low` scenario.
@@ -114,7 +130,7 @@ fn install_with(
         "URIs: {uri}\nSuites: resolute resolute-updates\nSigned-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n"
     );
     fs::write(&sources, &original).unwrap();
-    fs::write(root.join("state"), "base=1\n").unwrap();
+    fs::write(root.join("state"), "base=1\nrc:old=0.1\n").unwrap();
     executable(&root.join("apt-get"), APT_GET);
     executable(&root.join("dpkg-query"), DPKG_QUERY);
     executable(&root.join("dpkg"), DPKG);
@@ -200,10 +216,12 @@ fn apt_installs_current_versions_and_records_what_it_resolved() {
     }
     assert!(!run.stdout.contains("installed: base=1"), "{}", run.stdout);
     assert!(run.stdout.contains("(4 packages)"), "{}", run.stdout);
+    // rc:old is removed (config files only), so neither list names it.
     assert_eq!(
         run.manifest,
         "base=1\nexample=2.0\nother=3\ntransitive=1.5\n"
     );
+    assert!(!run.stdout.contains("old="), "{}", run.stdout);
     assert_eq!(run.compared, "--compare-versions 3 ge 1\n");
     assert_eq!(run.sources, run.original);
 }
@@ -321,31 +339,54 @@ fn apt_mirrors_follow_the_image_sources_with_bounded_apt() {
 
 #[test]
 fn apt_an_unavailable_mirror_falls_back_to_the_next() {
-    let run = install("skip", ARCHIVE);
-    assert_eq!(run.status, Some(0), "{}", run.stderr);
-    assert_eq!(
-        first_words(&run.calls),
-        [
-            "http://azure.archive.ubuntu.com/ubuntu",
-            "http://archive.ubuntu.com/ubuntu",
-            "http://archive.ubuntu.com/ubuntu",
-        ]
-    );
-    assert!(
-        run.stderr
-            .contains("Source http://azure.archive.ubuntu.com/ubuntu unavailable")
-    );
-    assert_eq!(run.limits, "120\n120\n1200\n");
+    // A 503 error line, and a timeout with no error line at all.
+    for scenario in ["skip", "slow"] {
+        let run = install(scenario, ARCHIVE);
+        assert_eq!(run.status, Some(0), "{scenario}: {}", run.stderr);
+        assert_eq!(
+            first_words(&run.calls),
+            [
+                "http://azure.archive.ubuntu.com/ubuntu",
+                "http://archive.ubuntu.com/ubuntu",
+                "http://archive.ubuntu.com/ubuntu",
+            ],
+            "{scenario}"
+        );
+        assert!(
+            run.stderr
+                .contains("Source http://azure.archive.ubuntu.com/ubuntu unavailable"),
+            "{scenario}"
+        );
+        assert_eq!(run.limits, "120\n120\n1200\n", "{scenario}");
+    }
 }
 
+/// A requested package that ends up removed with its configuration files kept is
+/// not installed, although dpkg-query still prints its version (r5 review).
+#[test]
+fn apt_a_config_files_package_is_not_installed() {
+    let run = install("removed", ARCHIVE);
+    assert_ne!(run.status, Some(0));
+    assert!(
+        run.stderr
+            .contains("Ubuntu package other is not installed (deinstall ok config-files)."),
+        "{}",
+        run.stderr
+    );
+    assert_eq!(run.manifest, "base=1\nexample=2.0\n");
+    assert!(!run.stdout.contains("other=3"), "{}", run.stdout);
+}
+
+/// Only apt's error lines decide: a "[500 kB]" or "429 kB" in download output does
+/// not turn a dpkg failure into an outage (r5, r21 review).
 #[test]
 fn apt_a_missing_package_or_hard_failure_stops_without_other_mirrors() {
+    let hard = "Ubuntu apt failed using http://azure.archive.ubuntu.com/ubuntu";
     for (scenario, message) in [
         ("missing", "is not in the archive; nothing installed"),
-        (
-            "hard",
-            "Ubuntu apt failed using http://azure.archive.ubuntu.com/ubuntu",
-        ),
+        ("candidate", "is not in the archive; nothing installed"),
+        ("hard-500", hard),
+        ("hard-429", hard),
     ] {
         let run = install(scenario, ARCHIVE);
         assert_ne!(run.status, Some(0), "{scenario}");
