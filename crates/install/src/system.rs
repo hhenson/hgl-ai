@@ -988,7 +988,8 @@ mv -f "$t" "$1""#;
         root.note(&format!("next, {who}: {next}"));
         let steps = root.script.join("\n");
         if os == Os::MacOs {
-            let lock = crate::client::macos::LOCK;
+            // This binary: the shared copy may not exist before these steps make it.
+            let lock = crate::client::macos::locked(&env.service_exe(sys).display().to_string());
             let launchd = include_str!("macos-launchd.sh");
             let mut check = String::new();
             for (service, label) in labels {

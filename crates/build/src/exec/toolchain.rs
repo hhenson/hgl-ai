@@ -1403,7 +1403,7 @@ exit 1
 
     /// BUILD-20 on a profiled macOS builder (docs/build.md §2b, hgl-ai#778): real
     /// Seatbelt profiles and the real rustup. Needs rustup's `cargo` on `PATH` with a
-    /// default toolchain in this account's rustup home, `/usr/bin/perl`, and the network
+    /// default toolchain in this account's rustup home, and the network
     /// for the interrupted install. A former holder is this binary again, killed.
     ///
     /// Native only, as the builder account outside any Seatbelt profile (as the builder
@@ -1650,11 +1650,14 @@ exit 1
                     let layout = local.fetch_layout().unwrap();
                     let run = hgl_ai_seatbelt::new_run_dir(&layout).unwrap();
                     fs::write(root.join("run.path"), run.display().to_string()).unwrap();
+                    // macOS has no `setsid` command: the built hgl-ai's remote helper starts
+                    // the session, from a copy the profile can read.
+                    fs::copy(hgl_ai().unwrap(), run.join("hgl-ai")).unwrap();
                     let mut cmd = Command::new("/bin/sh");
                     cmd.arg("-c")
                         .arg(concat!(
                             "echo $$ > leader; ",
-                            "/usr/bin/perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' /bin/sh -c ",
+                            "./hgl-ai __remote-helper session /bin/sh -c ",
                             "'echo $$ > worker; while [ ! -e go ]; do sleep 0.1; done; echo late > out' ",
                             ">/dev/null 2>&1 & exec /bin/sleep 600"
                         ))

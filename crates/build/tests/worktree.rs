@@ -564,7 +564,7 @@ fn production_snapshot_stages_the_worktree_without_changing_it() {
 }
 
 /// The required two-effective-UID acceptance (hgl-ai#1322), in the user namespace made by
-/// `two_uid_namespace.py`: seat 1000 stages under umask 077, builder 1001 fetches read-only,
+/// `two_uid_namespace.rs`: seat 1000 stages under umask 077, builder 1001 fetches read-only,
 /// and the still-running seat then proves its HEAD, refs, index and files are unchanged.
 #[test]
 fn separate_builder_user_fetches_seat_snapshot_read_only() {
@@ -660,9 +660,7 @@ fn separate_builder_user_fetches_seat_snapshot_read_only() {
         return;
     }
     if std::env::var_os("HGL_TEST_TWO_UID").is_none() {
-        eprintln!(
-            "skipped: run `python3 crates/build/tests/two_uid_namespace.py` for the isolated two-UID case"
-        );
+        eprintln!("skipped: the isolated two-UID case is `--test two_uid_namespace -- --ignored`");
         return;
     }
     assert_eq!(unsafe { libc::geteuid() }, 0, "the namespace maps root");

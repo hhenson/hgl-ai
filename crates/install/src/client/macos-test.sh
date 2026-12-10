@@ -83,7 +83,7 @@ dscl() {
     esac
 }
 stat() {
-    if [ "$2" = %l ]; then perl -e 'print((lstat($ARGV[0]))[3])' "$3"
+    if [ "$2" = %l ]; then ls -ld "$3" | awk '{ print $2 }'
     elif [ "${3%.log}" != "$3" ]; then id -u "$(cat "$fixture/log-owner.${3##*/}")"
     elif [ "$3" = /dev/console ]; then echo 501
     elif [ "$2" = %Lp ]; then echo 755
@@ -133,7 +133,7 @@ launchctl() {
             # open its output and the job exits EX_CONFIG.
             if ! { [ -f "$log" ] && [ ! -L "$log" ] &&
                 [ "$(cat "$fixture/log-owner.$svc.log")" = "$role" ] &&
-                perl -e 'exit(((stat($ARGV[0]))[2] & 0777) != 0600)' "$log"; }; then
+                [ -n "$(find "$log" -prune -perm 600)" ]; }; then
                 echo 'last exit code = 78' > "$fixture/system.$key"
                 return 0
             fi

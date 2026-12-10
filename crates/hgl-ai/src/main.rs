@@ -154,11 +154,15 @@ enum Command {
 fn main() {
     // Internal entry points, before the command line is parsed and before any runtime
     // starts (hgl-ai#1445): the helper a proxy stages on a POSIX remote, and the probe
-    // doctor runs inside the Podman builder.
+    // doctor runs inside the Podman builder; and (hgl-ai#1449) the lock a macOS install
+    // script runs under.
     let mut args = std::env::args_os();
     match args.nth(1).as_deref().and_then(std::ffi::OsStr::to_str) {
         Some(hgl_ai_build::exec::remote_helper::ARG) => {
             std::process::exit(hgl_ai_build::exec::remote_helper::main(args))
+        }
+        Some(hgl_ai_install::client::macos::INSTALL_LOCK_ARG) => {
+            std::process::exit(hgl_ai_install::client::macos::install_lock(args))
         }
         Some(hgl_ai_install::doctor::PODMAN_PROBE_ARG) => {
             std::process::exit(hgl_ai_install::doctor::podman_probe(args))

@@ -1,9 +1,0 @@
-# Exact pre-existing scripts and Ruby test data. Delete each row with its file.
-# Release tooling and test data (#1449).
-ci/next-release-version.py
-crates/build/tests/two_uid_namespace.py
-crates/build/tests/two_uid_namespace_test.py
-crates/gh/tests/fixtures/bottle.rb
-crates/gh/tests/fixtures/formula-no-bottle.rb
-crates/gh/tests/fixtures/formula-with-bottle.rb
-crates/gh/tests/golden/hgl-ai.rb
