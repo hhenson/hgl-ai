@@ -152,6 +152,7 @@ fi
 """
 platforms = ["linux"]
 paths = ["containers/versions.toml", "examples/artifact-sources.toml", "crates/ci/src/image/snapshot.rs", "recipes/hgl-ai.toml"]
+cargo_group = "checks"
 memcap_gb = 4
 time = "15m"
 parser = "lines"
