@@ -314,7 +314,7 @@ fn seat_imports_only_its_current_forge_recipe_and_runs_the_review_step() {
             .unwrap();
         assert_eq!(
             review.value,
-            format!("# imported-by: w1\n{REVIEW}").as_bytes()
+            format!("# imported-by: w1\n# head: {head}\n{REVIEW}").as_bytes()
         );
         assert_eq!(summary["recipe_rev"], review.revision);
         assert_eq!(
@@ -329,6 +329,280 @@ fn seat_imports_only_its_current_forge_recipe_and_runs_the_review_step() {
     });
     stop.send(true).unwrap();
     rt.block_on(serving).unwrap();
+}
+
+/// A Forgejo that knows open pull request 41 of `fixture/demo` at `head`, and the recipe at
+/// `head` only. Everything else is not found.
+async fn pull_forge(head: &str) -> String {
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", socket.local_addr().unwrap());
+    let pull = json!({
+        "number": 41, "state": "open", "merged": false, "draft": false, "mergeable": true,
+        "merge_commit_sha": null, "title": "Recipe", "body": "Part of #1",
+        "head": {"ref": "codex/q1-recipe", "sha": head, "repo": {"full_name": "fixture/demo"}},
+        "base": {"ref": "main"}
+    });
+    let recipe = json!({
+        "type": "file", "encoding": "base64", "sha": "a".repeat(40),
+        "content": "cmVwbz0nZGVtbycKW1tzdGVwXV0KbmFtZT0ncmV2aWV3LXN0ZXAnCnJ1bj0nZWNobyB2ZXJpZmllZC1yZXZpZXctc3RlcCcK"
+    });
+    let recipe_path = format!("/api/v1/repos/fixture/demo/contents/recipes/demo.toml?ref={head}");
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = socket.accept().await {
+            let mut request = Vec::new();
+            let mut buffer = [0; 4096];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut buffer).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => request.extend_from_slice(&buffer[..n]),
+                }
+            }
+            let request = String::from_utf8_lossy(&request);
+            let body = match request.split_whitespace().nth(1).unwrap_or_default() {
+                "/api/v1/repos/fixture/demo/pulls/41" => Some(pull.to_string()),
+                path if path == recipe_path => Some(recipe.to_string()),
+                _ => None,
+            };
+            let status = if body.is_some() {
+                "200 OK"
+            } else {
+                "404 Not Found"
+            };
+            let body = body.unwrap_or_else(|| "{}".into());
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+        }
+    });
+    address
+}
+
+/// hgl-ai#1550: a controller credential stages a pull request's recipe at its head with no
+/// checkout; the revision records the full head and runs with `--recipe-rev`. A seat
+/// credential is refused both this and a non-review import.
+#[test]
+fn controller_stages_a_pull_requests_recipe_without_a_checkout() {
+    let d = Scratch::new("pr-review-recipe");
+    let mut registry = users::Registry::default();
+    let cred = |registry: &mut users::Registry, name, role| {
+        let text = registry.issue(name, role, false).unwrap();
+        let path = d.0.join(format!("{name}.cred"));
+        std::fs::write(&path, &text).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        (parse_credential(&text).unwrap(), path)
+    };
+    let (admin, _) = cred(&mut registry, "admin", users::Role::Admin);
+    let (_, controller_cred) = cred(&mut registry, "controller", users::Role::Controller);
+    let (_, seat_cred) = cred(&mut registry, "seat", users::Role::Seat);
+    let store = d.0.join("jetstream");
+    std::fs::create_dir(&store).unwrap();
+    let hub = hgl_ai_test_hub::HubOptions::conf(nats::render_conf(
+        "127.0.0.1",
+        0,
+        &store,
+        &nats::Auth::Accounts(&registry),
+    ))
+    .dir(&d.0)
+    .require(true)
+    .try_start()
+    .unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (admin, active) = rt.block_on(async {
+        let admin = Bus::connect_with(hub.url(), admin).await.unwrap();
+        admin.provision().await.unwrap();
+        let active = admin
+            .build_put(
+                "recipe.demo",
+                b"repo='demo'\n[[step]]\nname='gate'\nrun='true'\n",
+            )
+            .await
+            .unwrap();
+        (admin, active)
+    });
+    let g = git(&d.0);
+    let (bare, seed) = remote(&g, &d.0, "demo");
+    g.run(&seed, ["switch", "-c", "codex/q1-recipe"]).unwrap();
+    std::fs::create_dir(seed.join("recipes")).unwrap();
+    hgl_ai_tree::testing::commit(&g, &seed, "recipes/demo.toml", REVIEW, "recipe");
+    let head = hgl_ai_tree::testing::commit(&g, &seed, "change", "1", "own head");
+    g.run(&seed, ["push", "origin", "codex/q1-recipe"]).unwrap();
+    let address = rt.block_on(pull_forge(&head));
+
+    // One configuration per credential; the forge settings are the same.
+    let configure = |name: &str, credential: &Path| {
+        let dir = d.0.join(name);
+        std::fs::create_dir(&dir).unwrap();
+        let (mut cfg, path) = config(&dir, hub.url(), credential);
+        cfg.github.repos = vec!["demo".into()];
+        cfg.github.owner = "fixture".into();
+        let token = dir.join("forge.token");
+        std::fs::write(&token, "fixture-token\n").unwrap();
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+        cfg.github
+            .profile_tokens
+            .insert("fixture".into(), token.display().to_string());
+        cfg.forge = Some(Forge {
+            default_profile: Some("fixture".into()),
+            profiles: [(
+                "fixture".into(),
+                ForgeProfile {
+                    provider: ForgeProvider::Forgejo,
+                    owner: "fixture".into(),
+                    web_base: address.clone(),
+                    api_base: format!("{address}/api/v1"),
+                    clone_url: cfg.github.clone_url.clone(),
+                },
+            )]
+            .into(),
+            ..Forge::default()
+        });
+        cfg.save(&path).unwrap();
+        path
+    };
+    let controller = configure("controller", &controller_cred);
+    let seat = configure("seat", &seat_cred);
+    // The controller's turn has no tree: run from an empty directory.
+    let treeless = d.0.join("treeless");
+    std::fs::create_dir(&treeless).unwrap();
+    let stage = |config: &Path, pr: &str, head: &str, extra: &[&str]| {
+        let mut args = vec!["build", "recipe", "import"];
+        args.extend_from_slice(extra);
+        args.extend(["--repo", "demo", "--pr", pr, "--head", head]);
+        hgl(config, &args)
+            .current_dir(&treeless)
+            .env("HGL_AI_SEAT", "controller")
+            .output()
+            .unwrap()
+    };
+    let refusal = |o: Output, why: &str| {
+        assert!(
+            !o.status.success() && err(&o).contains(why),
+            "{}\n{}",
+            out(&o),
+            err(&o)
+        );
+    };
+
+    // Review only: without --review the command does not parse.
+    refusal(stage(&controller, "41", &head, &[]), "--review");
+    // A short head, a head not on the pull request and an unknown pull request.
+    refusal(
+        stage(&controller, "41", &head[..12], &["--review"]),
+        "full 40-character commit ID",
+    );
+    refusal(
+        stage(&controller, "41", &bare_sha(&g, &bare), &["--review"]),
+        "is not a commit of pull request #41",
+    );
+    refusal(
+        stage(&controller, "42", &head, &["--review"]),
+        "could not read pull request #42",
+    );
+    // A seat credential cannot stage it, nor import an active recipe.
+    refusal(
+        stage(&seat, "41", &head, &["--review"]),
+        "a seat credential cannot stage a review recipe",
+    );
+    let file = d.0.join("active.toml");
+    std::fs::write(&file, REVIEW).unwrap();
+    refusal(
+        hgl(
+            &seat,
+            &["build", "recipe", "import", file.to_str().unwrap()],
+        )
+        .current_dir(&treeless)
+        .output()
+        .unwrap(),
+        "may not publish",
+    );
+    assert!(
+        rt.block_on(admin.build_get("review-recipe.demo"))
+            .unwrap()
+            .is_none()
+    );
+
+    let staged = stage(&controller, "41", &head, &["--review"]);
+    assert!(staged.status.success(), "{}", err(&staged));
+    let output = out(&staged);
+    let revision = output
+        .trim()
+        .strip_prefix("review-recipe.demo revision ")
+        .and_then(|rest| rest.strip_suffix(&format!(" (#41 at {head})")))
+        .unwrap_or_else(|| panic!("{output}"))
+        .to_owned();
+    let shown = hgl(
+        &seat,
+        &[
+            "--json", "build", "recipe", "show", "demo", "--rev", &revision,
+        ],
+    )
+    .current_dir(&treeless)
+    .output()
+    .unwrap();
+    assert!(shown.status.success(), "{}", err(&shown));
+    let shown: serde_json::Value = serde_json::from_slice(&shown.stdout).unwrap();
+    assert_eq!(shown["imported_by"], "controller", "{shown}");
+    assert_eq!(shown["head"], head, "{shown}");
+    assert_eq!(shown["pr"], 41, "{shown}");
+    assert_eq!(
+        shown["text"],
+        format!("# imported-by: controller\n# head: {head}\n# pr: 41\n{REVIEW}"),
+    );
+
+    // Any checkout of the head runs the staged revision.
+    let checkout = d.0.join("checkout");
+    g.run(
+        &seed,
+        ["clone", bare.to_str().unwrap(), checkout.to_str().unwrap()],
+    )
+    .unwrap();
+    g.run(&checkout, ["switch", "codex/q1-recipe"]).unwrap();
+    let result = hgl(
+        &seat,
+        &[
+            "--json",
+            "build",
+            "run",
+            "demo",
+            "--recipe-rev",
+            &revision,
+            "--steps",
+            "review-step",
+        ],
+    )
+    .current_dir(&checkout)
+    .output()
+    .unwrap();
+    assert!(
+        result.status.success(),
+        "{}\n{}",
+        out(&result),
+        err(&result)
+    );
+    let summary: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(summary["status"], "pass", "{summary}");
+    assert_eq!(summary["head"], head, "{summary}");
+    assert_eq!(summary["recipe_rev"].to_string(), revision, "{summary}");
+    assert_eq!(summary["steps"][0]["name"], "review-step", "{summary}");
+    // The gate recipe is untouched.
+    let gate = rt
+        .block_on(admin.build_get("recipe.demo"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(gate.revision, active);
+}
+
+/// The bare remote's `main`: a commit the fixture forge does not know on pull request 41.
+fn bare_sha(g: &hgl_ai_tree::Git, bare: &std::path::Path) -> String {
+    g.run(bare, ["rev-parse", "main"])
+        .unwrap()
+        .trim()
+        .to_owned()
 }
 
 struct Turn {

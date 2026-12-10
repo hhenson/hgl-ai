@@ -159,7 +159,11 @@ controller-login ALL=(LANDER_USER) NOPASSWD: NOSETENV: HGL_LAND
 ```
 
 `gh land` and `gh merge-if-clean` invoke the helper with the repository, PR
-number, head and current main SHA. The helper takes its home from the OS account database and resets the
+number, head and current main SHA. `build recipe import --review --repo R --pr N
+--head SHA` from a seat credential invokes it as `--review-recipe R N SHA SEAT`
+(hgl-ai#1550). The helper then reads the recipe from the forge at SHA. It checks SHA
+against open PR N and stages a review revision as the lander. This needs
+`[forge]` profiles and tokens for those repositories in `landing.toml`. The helper takes its home from the OS account database and resets the
 environment and working directory and authorizes the target against `[github] repos` in the root-owned
 landing config. It checks the registered task and applies the repository's gate
 under its landing lock. Any `[github.gate.<repo>]` table replaces the entire
@@ -555,8 +559,9 @@ leading byte-order mark, under `# imported-by: <seat>` on its first line, so eac
 revision names the importing seat (`build recipe show --rev REV` prints it; `--json`
 gives `imported_by` for review revisions only). For a seat import, the bridge
 supplies the seat from the authenticated turn. A direct import takes its seat
-label from `HGL_AI_SEAT`, for example `HGL_AI_SEAT=operator hgl-ai build recipe
-import --review FILE`.
+label from `--imported-by` or `HGL_AI_SEAT`, for example `HGL_AI_SEAT=operator
+hgl-ai build recipe import --review FILE`. A revision read from a commit records its
+full head as `# head: SHA` on the second line, then `# pr: N` when a PR was named.
 
 The console keeps session state in `HGL_CONSOLE`. The Slack adapter reads its own
 delivery state, its durable `HGL_OWNER` feeds and opening events by sequence.

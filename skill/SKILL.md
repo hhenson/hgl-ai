@@ -37,6 +37,8 @@ hgl-ai build run [REPO] [--steps A,B]   build and test by the repo's recipe; pri
 hgl-ai build run --platform macos|windows [--detach]   the same on a builder of that platform
 hgl-ai build status|wait ID             a detached build
 hgl-ai build log ID STEP --bytes A-B    the part of a step's log the summary points to
+hgl-ai build recipe import --review --repo R --pr N --head SHA   stage PR N's recipe at SHA
+                                        from the forge, no checkout; then build run --recipe-rev
 ```
 
 The controller also uses:

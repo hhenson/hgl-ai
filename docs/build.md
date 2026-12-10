@@ -243,9 +243,17 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   An implementor on an enabled macOS bridge runs this in the assigned task turn,
   after pushing and opening the Forge PR. Pass `recipes/<repo>.toml` from its current
   head. The bridge checks the signed handoff, open PR head and exact file bytes.
-  An admin, the lander or the controller can also stage a file directly. The command returns a
-  revision in `review-recipe.<repo>`, whose first line records the importing seat
-  (`# imported-by: SEAT`). From the review checkout, run
+  An admin, the lander or the controller can also stage a file directly. With no
+  checkout, `hgl-ai build recipe import --review --repo REPO --pr N --head SHA` reads
+  `recipes/<repo>.toml` from the forge at SHA (hgl-ai#1550). SHA is the full head of open
+  PR N, or an earlier commit of its branch that `main` lacks. A controller, lander or
+  admin credential stores it directly. A seat credential, such as the controller's
+  tree-less turn, hands it to the landing helper (`landing_via_sudo`). Only review
+  revisions: activation stays with `build recipe activate` after the merge. The command
+  returns a revision in `review-recipe.<repo>`, whose first line records the importing
+  seat (`# imported-by: SEAT`). A revision read from a commit records its full head on
+  the next line (`# head: SHA`), and the PR after it when one was named (`# pr: N`).
+  `build recipe show --json` gives them as `head` and `pr`. From the review checkout, run
   `hgl-ai build run REPO --recipe-rev REV --steps STEP`. Add `--platform P --head SHA
   --base BASE_SHA` to have a builder prepare the merge. Explicit revision selection
   runs the named steps even if their path filters would skip them. The summary records

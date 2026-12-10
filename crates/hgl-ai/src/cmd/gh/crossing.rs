@@ -154,6 +154,25 @@ pub(super) async fn run(
     Box::pin(execute(ctx, cfg, s, gh, &bus, op, None)).await
 }
 
+/// The landing helper staging pull request `request.pr`'s review recipe as the lander
+/// (hgl-ai#1550). The helper reads the recipe from the forge itself; the caller names only
+/// the repository, pull request, head and the seat it records.
+pub(crate) fn review_recipe_helper(
+    lander: &str,
+    request: &hgl_ai_gh::review_recipe::PrRecipe,
+    seat: &hgl_ai_proto::Seat,
+) -> tokio::process::Command {
+    let mut cmd = sudo_helper(lander);
+    cmd.stdin(Stdio::null()).args([
+        "--review-recipe",
+        &request.repo,
+        &request.pr.to_string(),
+        &request.head,
+        seat.as_str(),
+    ]);
+    cmd
+}
+
 fn sudo_helper(lander: &str) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new("/usr/bin/sudo");
     cmd.args(["-n", "-u", lander, "--", HELPER])
@@ -687,6 +706,32 @@ mod tests {
     }
 
     #[test]
+    fn a_review_recipe_request_names_only_the_pull_request_head_and_seat() {
+        let request = hgl_ai_gh::review_recipe::PrRecipe {
+            repo: "hgl-ai".into(),
+            pr: 1550,
+            head: HEAD.into(),
+        };
+        let seat = hgl_ai_proto::Seat::new("controller").unwrap();
+        let cmd = review_recipe_helper("landing_fixture", &request, &seat);
+        assert_eq!(
+            cmd.as_std().get_args().collect::<Vec<_>>(),
+            [
+                "-n",
+                "-u",
+                "landing_fixture",
+                "--",
+                HELPER,
+                "--review-recipe",
+                "hgl-ai",
+                "1550",
+                HEAD,
+                "controller"
+            ]
+        );
+    }
+
+    #[test]
     fn stale_recovery_requires_a_dead_positive_local_pid() {
         let mut child = std::process::Command::new("true").spawn().unwrap();
         let pid = child.id();
@@ -857,6 +902,59 @@ mod tests {
             String::from_utf8(out.stdout).unwrap(),
             "--config\n/etc/hgl-ai/landing.toml\ngh\ncheck-train-local\ndemo\n"
         );
+        // hgl-ai#1550: only a review import, from the forge, with the recorded seat.
+        let out = run(&["--review-recipe", "hgl-ai", "1550", HEAD, "controller"]);
+        assert!(out.status.success());
+        assert_eq!(
+            String::from_utf8(out.stdout)
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>(),
+            [
+                "--config",
+                "/etc/hgl-ai/landing.toml",
+                "build",
+                "recipe",
+                "import",
+                "--review",
+                "--repo",
+                "hgl-ai",
+                "--pr",
+                "1550",
+                "--head",
+                HEAD,
+                "--imported-by",
+                "controller"
+            ]
+        );
+        let short = &HEAD[..12];
+        let upper = HEAD.to_ascii_uppercase();
+        let long_seat = "w".repeat(33);
+        for args in [
+            vec!["--review-recipe", "hgl-ai", "1550", HEAD],
+            vec!["--review-recipe", "hgl-ai", "1550", HEAD, "controller", "x"],
+            vec!["--review-recipe", "--config", "1550", HEAD, "controller"],
+            vec!["--review-recipe", "hgl-ai", "0", HEAD, "controller"],
+            vec!["--review-recipe", "hgl-ai", "01", HEAD, "controller"],
+            vec!["--review-recipe", "hgl-ai", "--pr", HEAD, "controller"],
+            vec![
+                "--review-recipe",
+                "hgl-ai",
+                "1234567890123",
+                HEAD,
+                "controller",
+            ],
+            vec!["--review-recipe", "hgl-ai", "1550", short, "controller"],
+            vec!["--review-recipe", "hgl-ai", "1550", &upper, "controller"],
+            vec!["--review-recipe", "hgl-ai", "1550", HEAD, "--config"],
+            vec!["--review-recipe", "hgl-ai", "1550", HEAD, "Controller"],
+            vec!["--review-recipe", "hgl-ai", "1550", HEAD, "_w1"],
+            vec!["--review-recipe", "hgl-ai", "1550", HEAD, &long_seat],
+        ] {
+            let out = run(&args);
+            assert_eq!(out.status.code(), Some(2), "{args:?}");
+            assert!(out.stdout.is_empty() && out.stderr.is_empty());
+        }
         for args in [
             vec!["--check-train", "--config"],
             vec!["--check-train", "demo", "other"],

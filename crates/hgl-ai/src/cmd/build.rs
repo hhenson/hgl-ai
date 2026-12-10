@@ -244,7 +244,8 @@ enum RecipeCmd {
     },
     /// Store FILE as the recipe of the repository it names.
     Import {
-        file: PathBuf,
+        #[arg(required_unless_present = "pr")]
+        file: Option<PathBuf>,
         /// Stage an explicit review revision. In a seat turn, FILE must match the current PR head.
         #[arg(long)]
         review: bool,
@@ -253,6 +254,16 @@ enum RecipeCmd {
         allow_missing: bool,
         #[arg(long, value_parser = crate::cmd::repo_arg)]
         repo: Option<String>,
+        /// Stage pull request N's `recipes/<repo>.toml` from the forge instead of FILE: a
+        /// review revision only, no checkout needed (hgl-ai#1550).
+        #[arg(long, value_name = "N", conflicts_with = "file", requires_all = ["review", "repo", "head"])]
+        pr: Option<u64>,
+        /// The full commit of pull request N to read the recipe at.
+        #[arg(long, value_name = "SHA", requires = "pr")]
+        head: Option<String>,
+        /// The seat recorded on a direct review import (default `HGL_AI_SEAT`).
+        #[arg(long, value_name = "SEAT", requires = "review")]
+        imported_by: Option<String>,
     },
     /// Write the recipe to standard output or FILE.
     Export {
@@ -484,13 +495,71 @@ fn sender(cfg: &Config) -> anyhow::Result<Seat> {
     Ok(Seat::new(if s.is_empty() { cfg.host.clone() } else { s })?)
 }
 
-/// The seat recorded on a review import: `HGL_AI_SEAT`, which an operator sets by hand.
-fn review_importer() -> anyhow::Result<Seat> {
+/// The seat recorded on a review import: `--imported-by`, else `HGL_AI_SEAT`, which an
+/// operator sets by hand.
+fn review_importer(named: Option<&str>) -> anyhow::Result<Seat> {
+    if let Some(name) = named {
+        return Seat::new(name)
+            .map_err(|_| anyhow::anyhow!("--imported-by is not a valid seat name"));
+    }
     let s = std::env::var("HGL_AI_SEAT").unwrap_or_default();
     if s.is_empty() {
         bail!("a review import records its seat: set HGL_AI_SEAT to the importing seat");
     }
     Seat::new(s).map_err(|_| anyhow::anyhow!("HGL_AI_SEAT is not a valid seat name"))
+}
+
+/// Stage pull request `pr`'s recipe at `head` as a review revision (hgl-ai#1550). A seat
+/// credential cannot write review revisions, so a seat (the controller's tree-less turn
+/// included) hands the request to the lander helper when `landing_via_sudo` is set; the
+/// helper's own run, or a controller, lander or admin credential, reads the forge and
+/// stores it directly.
+async fn import_pr_review(
+    cfg: &Config,
+    bus: &Bus,
+    repo: &str,
+    pr: u64,
+    head: &str,
+    imported_by: Option<&str>,
+) -> anyhow::Result<i32> {
+    let request = hgl_ai_gh::review_recipe::PrRecipe {
+        repo: repo.to_owned(),
+        pr,
+        head: head.to_owned(),
+    };
+    anyhow::ensure!(
+        hgl_ai_proto::check_head(head).is_ok(),
+        "--head must be the full 40-character commit ID"
+    );
+    let seat = review_importer(imported_by)?;
+    if bus.credential_role() == Some("seat") {
+        anyhow::ensure!(
+            cfg.github.landing_via_sudo,
+            "a seat credential cannot stage a review recipe: set [github] landing_via_sudo so \
+             the lander helper stages it, or use a controller, lander or admin hub credential"
+        );
+        let lander = hgl_ai_config::install::InstallProfile::load()?.lander_user;
+        let mut cmd = super::gh::review_recipe_helper(&lander, &request, &seat);
+        let status = cmd.status().await.context("running the landing helper")?;
+        return Ok(status.code().unwrap_or(1));
+    }
+    let source_cfg = super::doctor::recipe_source_config()?;
+    let source_cfg = source_cfg.as_ref().unwrap_or(cfg);
+    anyhow::ensure!(
+        source_cfg.github.repos.iter().any(|r| r == repo),
+        "expected a configured repository: {repo}"
+    );
+    let (settings, gh) = super::doctor::recipe_source_client(source_cfg, repo)?;
+    let forge = hgl_ai_gh::forge::for_repo(&gh, &settings, repo).map_err(super::gh::lift)?;
+    let imported =
+        hgl_ai_gh::review_recipe::stage_pr(&forge, settings.owner_for(repo), bus, &seat, &request)
+            .await
+            .map_err(anyhow::Error::msg)?;
+    println!(
+        "review-recipe.{} revision {} (#{pr} at {head})",
+        imported.repo, imported.revision
+    );
+    Ok(EXIT_OK)
 }
 
 async fn import_turn_review(text: &str, repo: Option<String>) -> anyhow::Result<(String, u64)> {
@@ -2004,7 +2073,7 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
             if ctx.json {
                 println!(
                     "{}",
-                    serde_json::json!({ "repo": repo, "key": s.key, "revision": s.revision, "imported_by": s.imported_by(), "text": s.text })
+                    serde_json::json!({ "repo": repo, "key": s.key, "revision": s.revision, "imported_by": s.imported_by(), "head": s.head(), "pr": s.pr(), "text": s.text })
                 );
             } else {
                 eprintln!("# {} revision {}", s.key, s.revision);
@@ -2029,7 +2098,14 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
             repo,
             review,
             allow_missing,
+            pr,
+            head,
+            imported_by,
         } => {
+            if let (Some(pr), Some(head), Some(repo)) = (pr, &head, &repo) {
+                return import_pr_review(&cfg, &bus, repo, pr, head, imported_by.as_deref()).await;
+            }
+            let file = file.context("expected a recipe FILE or --pr")?;
             let text = read_bounded(
                 std::fs::File::open(&file).with_context(|| format!("{}", file.display()))?,
                 "the recipe",
@@ -2039,6 +2115,10 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
                 && bus.credential_role() == Some("seat")
                 && std::env::var_os("HGL_AI_TURN").is_some()
             {
+                anyhow::ensure!(
+                    imported_by.is_none(),
+                    "the bridge records the turn's seat; drop --imported-by"
+                );
                 let (repo, rev) = import_turn_review(&text, repo).await?;
                 println!("review-recipe.{repo} revision {rev}");
                 return Ok(EXIT_OK);
@@ -2063,7 +2143,7 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
             };
             // The host name is no substitute: seats share a host (hgl-ai#866).
             let importer = if review {
-                Some(review_importer()?)
+                Some(review_importer(imported_by.as_deref())?)
             } else {
                 None
             };
