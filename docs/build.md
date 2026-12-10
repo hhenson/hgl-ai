@@ -317,8 +317,18 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   to come back`). It pulls for it even with its queue full, handing the newest held job
   back for a second each time so the queue stays at its limit, and a process stops
   counting a finished job as its own before acknowledging it. The hub is read before the
-  lane counts its own, so a job that ends meanwhile can only make it wait. An inbox read never drops what it took: it bounds itself and returns
-  those jobs on a stall or an error. `build run --platform P
+  lane counts its own, from a fresh scan of its run registry (never the heartbeat's
+  cached count); a read or scan that fails makes it wait. Only run files marked
+  `# released before ack` count: an older builder acknowledges a job before it releases
+  the run, so during the handover that upgrades to this version the incoming builder
+  waits for the old builder's running jobs to end. A job it handed back that is older
+  than every job it holds starts first, once pulled again. The bound: the builder inbox
+  hands out at most H + slots + 4 jobs unacknowledged (H = its held limit, 64; held,
+  running, handed back and held elsewhere alike), set on the durable as
+  `max_ack_pending`, so the lane holds at most H and remembers at most that many handed
+  back, whatever the backlog; the rest wait in the inbox, and a job handed back still
+  comes back at the cap. An inbox read never drops what it took: it bounds itself and
+  returns those jobs on a stall or an error. `build run --platform P
   --detach`, and a remote or worktree build inside a turn, return once the hub records the
   job and fail when nothing records it within 60 s; the job may still start later. The
   coordinator/lander comparison path still records its queued run before sending.
