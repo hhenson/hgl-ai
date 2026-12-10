@@ -2114,7 +2114,16 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
             if ctx.json {
                 println!(
                     "{}",
-                    serde_json::json!({ "repo": repo, "key": s.key, "revision": s.revision, "imported_by": s.imported_by(), "head": s.head(), "pr": s.pr(), "text": s.text })
+                    serde_json::json!({
+                        "repo": repo,
+                        "key": s.key,
+                        "revision": s.revision,
+                        "imported_by": s.imported_by(),
+                        "head": s.head(),
+                        "pr": s.pr(),
+                        "source_repo": s.source_repo(),
+                        "text": s.text,
+                    })
                 );
             } else {
                 eprintln!("# {} revision {}", s.key, s.revision);

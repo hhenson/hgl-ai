@@ -255,7 +255,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   returns a revision in `review-recipe.<repo>`, whose first line records the importing
   seat (`# imported-by: SEAT`). A revision read from a commit records its full head on
   the next line (`# head: SHA`), and the PR after it when one was named (`# pr: N`).
-  `build recipe show --json` gives them as `head` and `pr`. From the review checkout, run
+  A cross-repository import adds `source-repo: SOURCE` to the first line.
+  `build recipe show --json` gives `head`, `pr`, and `source_repo`. When `source_repo` is
+  null and `pr` is present, the PR belongs to `repo`. From the review checkout, run
   `hgl-ai build run REPO --recipe-rev REV --steps STEP`. Add `--platform P --head SHA
   --base BASE_SHA` to have a builder prepare the merge; no checkout is needed then.
   Explicit revision selection runs the named steps even if their path filters would

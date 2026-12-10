@@ -610,20 +610,23 @@ fn stages_same_and_cross_repository_pull_request_recipes_without_a_checkout() {
         .and_then(|rest| rest.strip_suffix(&format!(" (#41 at {head})")))
         .unwrap_or_else(|| panic!("{output}"))
         .to_owned();
-    let shown = hgl(
-        &seat,
-        &[
-            "--json", "build", "recipe", "show", "demo", "--rev", &revision,
-        ],
-    )
-    .current_dir(&treeless)
-    .output()
-    .unwrap();
-    assert!(shown.status.success(), "{}", err(&shown));
-    let shown: serde_json::Value = serde_json::from_slice(&shown.stdout).unwrap();
+    let show = |repo: &str, revision: &str| {
+        let shown = hgl(
+            &seat,
+            &["--json", "build", "recipe", "show", repo, "--rev", revision],
+        )
+        .current_dir(&treeless)
+        .output()
+        .unwrap();
+        assert!(shown.status.success(), "{}", err(&shown));
+        serde_json::from_slice::<serde_json::Value>(&shown.stdout).unwrap()
+    };
+    let shown = show("demo", &revision);
+    assert_eq!(shown["repo"], "demo", "{shown}");
     assert_eq!(shown["imported_by"], "controller", "{shown}");
     assert_eq!(shown["head"], head, "{shown}");
     assert_eq!(shown["pr"], 41, "{shown}");
+    assert_eq!(shown.get("source_repo"), Some(&serde_json::Value::Null));
     assert_eq!(
         shown["text"],
         format!("# imported-by: controller\n# head: {head}\n# pr: 41\n{REVIEW}"),
@@ -712,10 +715,17 @@ fn stages_same_and_cross_repository_pull_request_recipes_without_a_checkout() {
         )
     );
     let recipe = REVIEW.replacen("demo", PLUGIN, 1);
+    let shown = show(PLUGIN, &plugin.revision.to_string());
+    assert_eq!(shown["repo"], PLUGIN, "{shown}");
+    assert_eq!(shown["key"], format!("review-recipe.{PLUGIN}"), "{shown}");
+    assert_eq!(shown["head"], PLUGIN_RECIPE_HEAD, "{shown}");
+    assert_eq!(shown["pr"], 41, "{shown}");
+    assert_eq!(shown["source_repo"], "hgl-ai", "{shown}");
     assert_eq!(
-        plugin.value.as_slice(),
-        format!("# imported-by: controller\n# head: {PLUGIN_RECIPE_HEAD}\n# pr: 41\n{recipe}")
-            .as_bytes(),
+        shown["text"],
+        format!(
+            "# imported-by: controller source-repo: hgl-ai\n# head: {PLUGIN_RECIPE_HEAD}\n# pr: 41\n{recipe}"
+        ),
     );
     for key in [format!("recipe.{PLUGIN}"), "review-recipe.hgl-ai".into()] {
         assert!(

@@ -116,6 +116,7 @@ async fn publish(
     let source = ReviewSource {
         head: &draft.head,
         pr: None,
+        source_repo: None,
     };
     let (repo, revision) = store::review_import(writer, text, repo, &task.seat, source)
         .await
@@ -285,9 +286,11 @@ pub async fn stage_pr(
     request: &PrRecipe,
 ) -> Result<ImportedRecipe, String> {
     let text = read_pr_recipe(forge, owner, request).await?;
+    let source_repo = request.source_repo();
     let source = ReviewSource {
         head: &request.head,
         pr: Some(request.pr),
+        source_repo: (source_repo != request.repo).then_some(source_repo),
     };
     let (repo, revision) = store::review_import(writer, &text, &request.repo, seat, source)
         .await
