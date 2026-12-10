@@ -7,6 +7,7 @@
 //! know contributes nothing, never an error. Thinking text is model output and is
 //! redacted and bounded by the turn record like every other free-text field.
 
+use std::collections::VecDeque;
 use std::sync::{Mutex, PoisonError};
 
 use hgl_ai_proto::Runtime;
@@ -33,13 +34,26 @@ pub struct Captured {
     pub thinking: Option<CapturedThinking>,
 }
 
-/// The summary and actions of a turn still running, shared with a reader beside it.
+/// The newest commands a running turn keeps for its reader.
+pub const LIVE_TAIL: usize = 8;
+
+/// What a turn still running has done: unlike the record, which keeps the first
+/// [`ACTION_MAX`] commands, this keeps the newest [`LIVE_TAIL`] and counts them all.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LiveProgress {
+    pub summary: Option<String>,
+    /// The newest commands, oldest first.
+    pub latest: VecDeque<TurnAction>,
+    /// Commands so far, those no longer in `latest` too.
+    pub commands: u64,
+}
+
+/// A running turn's [`LiveProgress`], shared with a reader beside it.
 #[derive(Debug, Default)]
-pub struct LiveCapture(Mutex<Captured>);
+pub struct LiveCapture(Mutex<LiveProgress>);
 
 impl LiveCapture {
-    /// The summary and actions so far; the other fields stay empty until the turn ends.
-    pub fn so_far(&self) -> Captured {
+    pub fn so_far(&self) -> LiveProgress {
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -51,6 +65,8 @@ pub struct Capture {
     runtime: Runtime,
     enabled: bool,
     captured: Captured,
+    latest: VecDeque<TurnAction>,
+    commands: u64,
 }
 
 impl Capture {
@@ -59,6 +75,8 @@ impl Capture {
             runtime,
             enabled,
             captured: Captured::default(),
+            latest: VecDeque::new(),
+            commands: 0,
         }
     }
 
@@ -80,8 +98,9 @@ impl Capture {
     /// Copy what is new since the last call.
     pub fn share(&self, live: &LiveCapture) {
         let mut live = live.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(new) = self.captured.actions.get(live.actions.len()..) {
-            live.actions.extend_from_slice(new);
+        if live.commands != self.commands {
+            live.latest.clone_from(&self.latest);
+            live.commands = self.commands;
         }
         if live.summary != self.captured.summary {
             live.summary.clone_from(&self.captured.summary);
@@ -93,18 +112,23 @@ impl Capture {
     }
 
     fn command(&mut self, argv: &str, exit: Option<i32>) {
-        if self.captured.actions.len() >= ACTION_MAX {
-            return;
-        }
         let argv = argv.trim();
         if argv.is_empty() {
             return;
         }
-        self.captured.actions.push(TurnAction::Command {
+        let action = TurnAction::Command {
             at: hgl_ai_proto::utc_now_stamp(),
             argv: argv.to_string(),
             exit,
-        });
+        };
+        self.commands = self.commands.saturating_add(1);
+        if self.latest.len() == LIVE_TAIL {
+            self.latest.pop_front();
+        }
+        self.latest.push_back(action.clone());
+        if self.captured.actions.len() < ACTION_MAX {
+            self.captured.actions.push(action);
+        }
     }
 
     fn files(&mut self, n: u64) {
@@ -632,6 +656,34 @@ mod tests {
             assert!(!served.contains("/srv/data"), "{runtime}: {served}");
             assert!(served.contains("[path]"), "{runtime}: {served}");
         }
+    }
+
+    #[test]
+    fn the_live_tail_rolls_on_past_the_record_cap() {
+        let mut c = Capture::new(Runtime::Codex, true);
+        let live = LiveCapture::default();
+        let run = ACTION_MAX + 20;
+        for i in 1..=run {
+            c.line(&format!(
+                r#"{{"type":"item.completed","item":{{"type":"command_execution","command":"step {i}"}}}}"#
+            ));
+            c.share(&live);
+        }
+        let argv = |a: &TurnAction| match a {
+            TurnAction::Command { argv, .. } => argv.clone(),
+            other => panic!("{other:?}"),
+        };
+        let so_far = live.so_far();
+        assert_eq!(so_far.commands, run as u64);
+        assert_eq!(
+            so_far.latest.iter().map(argv).collect::<Vec<_>>(),
+            (run - LIVE_TAIL + 1..=run)
+                .map(|i| format!("step {i}"))
+                .collect::<Vec<_>>()
+        );
+        let record = c.finish().actions;
+        assert_eq!(record.len(), ACTION_MAX);
+        assert_eq!(argv(&record[ACTION_MAX - 1]), format!("step {ACTION_MAX}"));
     }
 
     #[test]

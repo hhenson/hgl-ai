@@ -1456,8 +1456,9 @@ one build event.
   turn runs on, and `turn_timeout` stops it with or without this event. It carries
   `task`, `note` (the oldest of the turn's notes) and `progress` (redacted, at most
   2 KiB: the limits, the tree's branch, the latest known actions and any summary). Its
-  `id` is `soft-limit-<hash of the turn id>`. An unconfirmed publish is repeated while
-  the turn runs and dropped when it ends. A responder cannot yet answer it (hgl-ai#1024).
+  `id` is `soft-limit-<hash of the turn id>`. An unconfirmed publish, one with no
+  acknowledgement within 30 s included, is repeated while the turn runs and dropped when
+  it ends. A responder cannot yet answer it (hgl-ai#1024).
 - A `tick` event (`kind: "tick"`, `hgl.events.tick`, published only by hub role
   `scheduler`; hgl-ai#1018, `design/components/scheduler.md`) carries
   `tick: { schedule, seq, due, not_after, manual }`. Its deterministic `id`

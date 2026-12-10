@@ -151,8 +151,8 @@ struct Inner {
     event_publish_failures: AtomicU64,
     /// The next event publishes that commit and then lose their reply.
     event_publish_lost_replies: AtomicU64,
-    /// Event publishes never answer, as when the hub stalls silently.
-    event_publish_hangs: AtomicBool,
+    /// The next event publishes that never answer, as when the hub stalls silently.
+    event_publish_hangs: AtomicU64,
     /// The ids already published: the hub drops a republication by message id.
     published_ids: Mutex<std::collections::HashSet<String>>,
     precheck_rules: Mutex<Option<(String, u64)>>,
@@ -235,9 +235,9 @@ impl FakeBus {
             .store(n as u64, Ordering::SeqCst);
     }
 
-    /// Later event publishes never return.
-    pub fn hang_event_publishes(&self) {
-        self.0.event_publish_hangs.store(true, Ordering::SeqCst);
+    /// The next `n` event publishes never return.
+    pub fn hang_event_publishes(&self, n: usize) {
+        self.0.event_publish_hangs.store(n as u64, Ordering::SeqCst);
     }
 
     /// Every hub event published, oldest first.
@@ -1370,7 +1370,7 @@ impl BusApi for FakeBus {
     }
     async fn publish_event(&self, event: &hgl_ai_proto::Event) -> Result<()> {
         event.check().map_err(|e| BusError::Nats(e.to_string()))?;
-        if self.0.event_publish_hangs.load(Ordering::SeqCst) {
+        if take_one(&self.0.event_publish_hangs) {
             std::future::pending::<()>().await;
         }
         if take_one(&self.0.event_publish_failures) {

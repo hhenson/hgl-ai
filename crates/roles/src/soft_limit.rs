@@ -6,7 +6,7 @@ use std::future::Future;
 use std::time::Duration;
 
 use hgl_ai_bridge::BusApi;
-use hgl_ai_bridge::adapter::capture::Captured;
+use hgl_ai_bridge::adapter::capture::LiveProgress;
 use hgl_ai_proto::turns::{TurnAction, sanitize_text};
 use hgl_ai_proto::{Event, EventNoteRef, EventTask, Kind, Seat, TaskKey, utc_now_stamp};
 
@@ -15,9 +15,12 @@ const LAST_ACTIONS: usize = 3;
 const ACTION_BYTES: usize = 160;
 const SUMMARY_BYTES: usize = 600;
 const PROGRESS_BYTES: usize = 2048;
+/// The longest one publication waits for the hub's acknowledgement.
+const PUBLISH_ATTEMPT: Duration = Duration::from_secs(30);
 
 /// Run `turn` to its end. Once it has run for `after`, publish `event()` beside it, and
-/// again every `retry` until the hub confirms it. A turn that ends first drops all of
+/// again `retry` after an attempt that fails or is not acknowledged within
+/// [`PUBLISH_ATTEMPT`], until the hub confirms it. A turn that ends first drops all of
 /// that, an unconfirmed publication too.
 pub(crate) async fn beside<B: BusApi, T>(
     turn: impl Future<Output = T>,
@@ -30,8 +33,13 @@ pub(crate) async fn beside<B: BusApi, T>(
         let Some(after) = after else { return };
         tokio::time::sleep(after).await;
         let event = event();
-        while let Err(e) = bus.publish_event(&event).await {
-            tracing::warn!(seat = %event.by, event = %event.id, "publishing the soft-limit event: {e}");
+        loop {
+            let why = match tokio::time::timeout(PUBLISH_ATTEMPT, bus.publish_event(&event)).await {
+                Ok(Ok(())) => break,
+                Ok(Err(e)) => e.to_string(),
+                Err(_) => format!("no acknowledgement in {PUBLISH_ATTEMPT:?}"),
+            };
+            tracing::warn!(seat = %event.by, event = %event.id, "publishing the soft-limit event: {why}");
             tokio::time::sleep(retry).await;
         }
     };
@@ -78,7 +86,7 @@ pub(crate) fn progress(
     soft: Duration,
     hard: Duration,
     file: Option<&hgl_ai_tree::TaskFile>,
-    captured: &Captured,
+    live: &LiveProgress,
     audit: &[TurnAction],
     task_dir: Option<&str>,
 ) -> String {
@@ -88,7 +96,7 @@ pub(crate) fn progress(
     if let Some(file) = file {
         parts.push(crate::turn::tree_progress(file));
     }
-    let mut actions: Vec<&TurnAction> = captured.actions.iter().chain(audit).collect();
+    let mut actions: Vec<&TurnAction> = live.latest.iter().chain(audit).collect();
     actions.sort_by(|a, b| a.at().cmp(b.at()));
     if !actions.is_empty() {
         let last: Vec<String> = actions[actions.len().saturating_sub(LAST_ACTIONS)..]
@@ -97,11 +105,11 @@ pub(crate) fn progress(
             .collect();
         parts.push(format!(
             "{} actions, latest: {}",
-            actions.len(),
+            live.commands.saturating_add(audit.len() as u64),
             last.join(" | ")
         ));
     }
-    if let Some(summary) = captured.summary.as_deref()
+    if let Some(summary) = live.summary.as_deref()
         && !summary.trim().is_empty()
     {
         parts.push(format!(
@@ -189,12 +197,28 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_publication_never_answered_is_repeated_while_the_turn_runs() {
+        let bus = FakeBus::default();
+        bus.hang_event_publishes(1);
+        let seen = async {
+            sleep(SOFT + PUBLISH_ATTEMPT + RETRY - MARGIN).await;
+            let before = bus.events_published().len();
+            sleep(MARGIN * 2).await;
+            (before, bus.events_published())
+        };
+        let (ran, (before, after)) = tokio::join!(turn(&bus, Some(SOFT), HARD), seen);
+        assert_eq!((before, after.len()), (0, 1));
+        assert_eq!(after[0].id, sample().id);
+        assert_eq!(ran, HARD);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_delayed_or_unavailable_hub_does_not_hold_the_turn() {
         let down = FakeBus::default();
         down.fail_event_publishes(usize::MAX);
         assert_eq!(turn(&down, Some(SOFT), HARD).await, HARD);
         let stalled = FakeBus::default();
-        stalled.hang_event_publishes();
+        stalled.hang_event_publishes(usize::MAX);
         assert_eq!(turn(&stalled, Some(SOFT), HARD).await, HARD);
         assert!(down.events_published().is_empty());
         assert!(stalled.events_published().is_empty());
@@ -240,21 +264,22 @@ mod tests {
             argv,
             exit: None,
         };
-        let captured = Captured {
+        let live = LiveProgress {
             summary: Some("long ".repeat(1000)),
-            actions: vec![
+            latest: [
                 command("20261210T120000Z", "first".into()),
                 command("20261210T120002Z", format!("push {secret} /work/task/src")),
                 command("20261210T120003Z", "z".repeat(4000)),
-            ],
-            ..Captured::default()
+            ]
+            .into(),
+            commands: 200,
         };
         let audit = [TurnAction::Status {
             at: "20261210T120001Z".into(),
         }];
-        let text = progress(SOFT, HARD, None, &captured, &audit, Some("/work/task"));
+        let text = progress(SOFT, HARD, None, &live, &audit, Some("/work/task"));
         assert!(text.len() <= PROGRESS_BYTES, "{}", text.len());
-        assert!(text.contains("4 actions, latest: posted a status report | ran push"));
+        assert!(text.contains("201 actions, latest: posted a status report | ran push"));
         assert!(text.contains("$TASK/src"), "{text}");
         assert!(
             !text.contains(&secret) && !text.contains("ran first"),
