@@ -394,6 +394,17 @@ parser = "lines"
 needs = ["tool:cargo"]
 
 [[step]]
+name = "closed-stdout-integration"
+# A real pipe with no reader: the CLI takes SIGPIPE instead of panicking (hgl-ai#1318).
+run = "cargo test -p hgl-ai --locked --features integration-tests --test closed_stdout"
+platforms = ["linux", "macos"]
+paths = ["crates/hgl-ai/src/main.rs", "crates/hgl-ai/tests/closed_stdout.rs", "Cargo.lock", "recipes/hgl-ai.toml"]
+memcap_gb = 16
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo"]
+
+[[step]]
 name = "author-ledger-integration"
 # Live nats-server, both layouts: only the coordinator writes `authors.>` (hgl-ai#736).
 run = "cargo test -p hgl-ai-install --locked --features integration-tests --test users_live author_ledger_writes_require_the_coord -- --exact"

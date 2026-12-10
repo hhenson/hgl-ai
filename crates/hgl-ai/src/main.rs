@@ -152,6 +152,11 @@ enum Command {
 }
 
 fn main() {
+    #[cfg(unix)]
+    // SAFETY: main has not started Tokio or any other threads.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
     // Internal entry points, before the command line is parsed and before any runtime
     // starts (hgl-ai#1445): the helper a proxy stages on a POSIX remote, and the probe
     // doctor runs inside the Podman builder; and (hgl-ai#1449) the lock a macOS install
