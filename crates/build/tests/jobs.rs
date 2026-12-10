@@ -3609,3 +3609,188 @@ async fn the_borrowers_link_follows_the_lane_owner() {
         "the owner removed its link at its end"
     );
 }
+
+/// The queue tests' recipe: `long` waits for `go`, `quick` does not; each logs its build
+/// id, one line per run, in the order they ran.
+fn queue_recipe(root: &Path) -> String {
+    format!(
+        "repo = \"demo\"\n\
+         [[step]]\nname = \"long\"\nmemcap_gb = 1\ntime = \"2m\"\n\
+         run = \"echo \\\"long $HGL_AI_BUILD_ID\\\" >> {m} && while [ ! -e {g} ]; do sleep 0.1; done && test -f f.txt\"\n\
+         [[step]]\nname = \"quick\"\nmemcap_gb = 1\ntime = \"2m\"\n\
+         run = \"echo \\\"quick $HGL_AI_BUILD_ID\\\" >> {m} && test -f f.txt\"\n",
+        m = root.join("marks").display(),
+        g = root.join("go").display(),
+    )
+}
+
+fn step_job(r: &Rig, id: &str, step: &str) -> BuildJob {
+    let mut j = r.job(id, &r.heads[1]);
+    j.steps = Some(vec![step.into()]);
+    j
+}
+
+/// The hub's queued record of `id`: its place and why it waits.
+async fn queued(r: &Rig, id: &str) -> Option<(u32, String)> {
+    let s = store::run_get(&r.bus, id).await.unwrap()?;
+    (s.status == BuildStatus::Queued).then_some((s.queue_position?, s.reason?))
+}
+
+/// The builder record's count of jobs waiting, and why.
+async fn waiting(r: &Rig) -> Option<(u32, String)> {
+    r.bus
+        .builders()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|b| b.label == "lab1")
+        .and_then(|b| b.waiting)
+        .map(|w| (w.jobs, w.reason))
+}
+
+/// hgl-ai#1530: jobs sent to a full lane show on the hub as queued, each with its place
+/// and why it waits, and the builder record counts them; they start in the order sent,
+/// and a started job's record no longer shows a place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_lane_shows_its_queue_and_starts_it_in_order() {
+    let Some(r) = Rig::start().await else {
+        return;
+    };
+    store::recipe_put(&r.bus, &queue_recipe(&r.root), None)
+        .await
+        .unwrap();
+    let long = step_job(&r, "20261210-080000-aaaaaa", "long");
+    r.send(&long).await;
+    until("the long build did not start", || async {
+        marks(&r).iter().any(|m| m.starts_with("long "))
+    })
+    .await;
+    let ids = [
+        "20261210-080001-bbbbbb",
+        "20261210-080002-cccccc",
+        "20261210-080003-dddddd",
+    ];
+    for id in ids {
+        r.send(&step_job(&r, id, "quick")).await;
+    }
+    let busy = "1/1 slots busy".to_string();
+    until("the waiting jobs are not shown in order", || async {
+        let mut places = Vec::new();
+        for id in ids {
+            places.push(queued(&r, id).await);
+        }
+        places == [1, 2, 3].map(|n| Some((n, busy.clone())))
+    })
+    .await;
+    until("the builder record does not count them", || async {
+        waiting(&r).await == Some((3, busy.clone()))
+    })
+    .await;
+    // What `build status` prints of it.
+    let first = store::run_get(&r.bus, ids[0]).await.unwrap().unwrap();
+    let text = hgl_ai_build::summary::render(&first);
+    assert!(
+        text.contains("QUEUED")
+            && text.contains("  position 1 in the queue of lab1\n  1/1 slots busy\n"),
+        "{text}"
+    );
+    assert!(
+        !marks(&r).iter().any(|m| m.starts_with("quick ")),
+        "{:?}",
+        marks(&r)
+    );
+
+    std::fs::write(r.root.join("go"), "").unwrap();
+    for id in std::iter::once(long.id.as_str()).chain(ids) {
+        let s = r.receipt(id).await;
+        assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+        assert_eq!(s.queue_position, None, "{s:?}");
+    }
+    let quick: Vec<String> = marks(&r)
+        .into_iter()
+        .filter(|m| m.starts_with("quick "))
+        .collect();
+    assert_eq!(
+        quick,
+        ids.map(|id| format!("quick {id}")),
+        "first sent, first run"
+    );
+    until("the builder record still counts waiting jobs", || async {
+        waiting(&r).await.is_none()
+    })
+    .await;
+    r.stop().await;
+}
+
+/// hgl-ai#1530, as seen on linux192: during a handover from a builder with a step pool,
+/// a job sent meanwhile shows on the hub as queued on the incoming builder, waiting for
+/// the outgoing PID to drain, instead of having no record; it runs once that build ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_job_sent_during_a_pooled_handover_shows_why_it_waits() {
+    let Some(mut r) = Rig::start_with(Opts {
+        concurrency: Some(2),
+        step_memory_gib: Some(1),
+        ..Opts::default()
+    })
+    .await
+    else {
+        return;
+    };
+    // The outgoing builder, managed: restart the rig's service as one.
+    r.halt().await;
+    let cfg = r.cfg.clone();
+    let (stop, hup, outgoing) = r.incoming(&cfg, None);
+    r.stop = stop;
+    r.hup = hup;
+    r.svc = Some(outgoing);
+    store::recipe_put(&r.bus, &queue_recipe(&r.root), None)
+        .await
+        .unwrap();
+    let long = step_job(&r, "20261210-090000-aaaaaa", "long");
+    r.send(&long).await;
+    until("the long build did not start", || async {
+        marks(&r).iter().any(|m| m.starts_with("long "))
+    })
+    .await;
+
+    let (in_stop, _in_hup, incoming) = r.incoming(&cfg, None);
+    let _ = r.hup.send(true);
+    until("the incoming builder did not take the label", || async {
+        r.bus
+            .builders()
+            .await
+            .unwrap()
+            .iter()
+            .any(|b| b.outgoing.as_ref().is_some_and(|o| o.jobs == 1))
+    })
+    .await;
+    let quick = step_job(&r, "20261210-090001-bbbbbb", "quick");
+    r.send(&quick).await;
+    let why = format!(
+        "waiting for outgoing PID {} to drain, 1 jobs left",
+        std::process::id()
+    );
+    until("the job sent during the handover has no record", || async {
+        queued(&r, &quick.id).await == Some((1, why.clone()))
+    })
+    .await;
+    until("the builder record does not say why it waits", || async {
+        waiting(&r).await == Some((1, why.clone()))
+    })
+    .await;
+
+    std::fs::write(r.root.join("go"), "").unwrap();
+    let s = r.receipt(&long.id).await;
+    assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+    let s = r.receipt(&quick.id).await;
+    assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+    let ended = tokio::time::timeout(Duration::from_secs(60), r.svc.take().unwrap())
+        .await
+        .unwrap();
+    assert!(matches!(ended, Ok(Ok(()))), "{ended:?}");
+    let _ = in_stop.send(true);
+    let stopped = tokio::time::timeout(Duration::from_secs(60), incoming)
+        .await
+        .unwrap();
+    assert!(matches!(stopped, Ok(Ok(()))), "{stopped:?}");
+}

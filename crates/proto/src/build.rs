@@ -397,6 +397,9 @@ pub struct Summary {
     /// execution on the builder, in milliseconds (hgl-ai#1321). `None` for a local run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queued_ms: Option<u64>,
+    /// A queued builder job's place in its builder's queue, 1 first (hgl-ai#1530).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_position: Option<u32>,
     pub status: BuildStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -601,6 +604,9 @@ pub struct BuilderRecord {
     /// finishing its jobs. They count in `busy`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outgoing: Option<OutgoingBuilder>,
+    /// Jobs it accepted and has not started (hgl-ai#1530), and why they wait.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<WaitingJobs>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -628,6 +634,14 @@ pub struct OutgoingBuilder {
     pub pid: u32,
     /// Its jobs not finished yet.
     pub jobs: u32,
+}
+
+/// The jobs a builder accepted and has not started yet (hgl-ai#1530).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitingJobs {
+    pub jobs: u32,
+    /// Why the first of them has not started, e.g. every slot busy.
+    pub reason: String,
 }
 
 /// Counters scoped to one installed service slot. Launchd counts the initial launch too.
@@ -2240,6 +2254,7 @@ mod tests {
             slot: None,
             worktree: false,
             queued_ms: None,
+            queue_position: None,
             checkout_sha: None,
             tree: None,
             v: BUILD_VERSION,
@@ -2335,6 +2350,7 @@ mod tests {
             slot: None,
             worktree: false,
             queued_ms: None,
+            queue_position: None,
             checkout_sha: None,
             tree: None,
             v: BUILD_VERSION,
@@ -2430,6 +2446,7 @@ mod tests {
             slot: None,
             worktree: job.worktree,
             queued_ms: None,
+            queue_position: None,
             checkout_sha: None,
             tree: None,
             v: BUILD_VERSION,

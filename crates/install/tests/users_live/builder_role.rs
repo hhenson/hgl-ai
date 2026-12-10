@@ -527,6 +527,7 @@ fn b2c2_summary(job: &BuildJob, host: &str, status: BuildStatus) -> hgl_ai_proto
         slot: None,
         worktree: job.worktree,
         queued_ms: None,
+        queue_position: None,
         checkout_sha: None,
         tree: None,
         v: BUILD_VERSION,

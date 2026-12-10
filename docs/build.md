@@ -269,7 +269,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   and `hgl-ai build wait ID` report progress and the summary. A long build costs an agent no
   tokens while it runs. Inside an agent turn a local `--detach` is refused (the bridge
   ends the turn's processes with it): `--platform P --detach` hands it to a builder.
-  Every `--platform P` request inside a turn returns after submission and notifies that seat;
+  Every `--platform P` request inside a turn returns once the builder records the job
+  (queued or started; an error when none does, hgl-ai#1530) and notifies that seat;
   its receipt resumes the existing task session with a rendered summary. Outside a turn the
   existing waiting behavior is unchanged.
 - **BUILD-6 — Elsewhere.** `--platform macos` (or `windows`) sends the build to a host of
@@ -302,8 +303,17 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   the staging directory is traversable and the published bundle mode 0444 regardless of the
   seat's umask. The builder fetches it read-only and removes that exact bundle on a terminal
   outcome, retaining it across retries. Submission returns immediately and notifies the
-  current seat. Ordinary `request::send` does not write `HGL_BUILD/run.<id>`; the builder's
-  claim CAS creates it. The coordinator/lander comparison path still records its queued run.
+  current seat. Ordinary `request::send` does not write `HGL_BUILD/run.<id>`; the builder
+  does (hgl-ai#1530). It takes the jobs in its inbox as they arrive, up to 64 beyond its
+  running builds, and starts them in the order they were sent (stream sequence), whether or
+  not a slot is free. Each waiting job shows as `queued` with `queue_position` (1 next) and
+  why it waits in `reason`, e.g. `3/3 slots busy` or `waiting for outgoing PID N to
+  drain`; `build status` and `build list` show it, and the builder record's `waiting`
+  (`builder list`: `queued N (why)`) counts them. A builder that stops, drains, hands over
+  or sleeps returns the jobs it has not started to its inbox. `build run --platform P
+  --detach`, and a remote or worktree build inside a turn, return once the hub records the
+  job and fail when nothing records it within 60 s; the job may still start later. The
+  coordinator/lander comparison path still records its queued run before sending.
   Every builder job's summary has `queued_ms`, from its note's stamp (whole seconds) to the
   start of execution; the builder record's `queue` and `hgl-ai builder list` show the last,
   mean and longest wait of its last 32 jobs.
@@ -317,6 +327,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     also leaves at least one eighth of physical RAM free. All builds on the lane
     reserve each running step's full cap until the executor returns. During
     handover a new pool waits for outgoing builds to finish.
+    A pool smaller than the sum of the caps of the steps its builds run at once
+    serialises the lane: with production caps of 32-64 GiB, `step_memory_gib = 128`
+    runs about two steps at a time however many slots are free. Set it to at least
+    `concurrency` times the largest step cap the lane runs, or leave it unset.
     `[builder.parallel_revisions]` maps repository names to audited imported
     revision numbers. Removing an entry restores sequential execution for that
     repository. Concurrent steps require a native Linux builder with a recorded

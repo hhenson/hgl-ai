@@ -20,7 +20,7 @@ use std::time::Duration;
 use chrono::DateTime;
 use hgl_ai_bus::power::{ActiveBuild, PowerEvent, Presence, ServiceRecord};
 use hgl_ai_bus::upgrade::fired;
-use hgl_ai_bus::{Bus, BusTickSource, TickClock, TickSubscriber, UtcClock};
+use hgl_ai_bus::{Bus, BusTickSource, Delivery, TickClock, TickSubscriber, UtcClock};
 use hgl_ai_proto::build::{
     BuildJob, BuildStatus, BuilderRecord, QUEUE_WINDOW, QueueTime, RemoteBoot, RestartWindow,
     SlotUse, StepStatus, Summary, verdict_platform,
@@ -167,6 +167,8 @@ pub struct Lane {
     expired: AtomicBool,
     /// How long the last [`QUEUE_WINDOW`] jobs waited to start, in milliseconds, oldest first.
     queue: Mutex<std::collections::VecDeque<u64>>,
+    /// The jobs it accepted and has not started, and why (hgl-ai#1530).
+    waiting: Mutex<Option<hgl_ai_proto::build::WaitingJobs>>,
 }
 
 impl Lane {
@@ -217,6 +219,7 @@ impl Lane {
             owner_gate: Arc::new(tokio::sync::RwLock::new(())),
             expired: AtomicBool::new(false),
             queue: Mutex::new(std::collections::VecDeque::new()),
+            waiting: Mutex::new(None),
             logs,
             snapshot_root: None,
         }
@@ -388,6 +391,50 @@ impl Lane {
         self.busy() + self.outgoing().map_or(0, |(_, jobs)| jobs)
     }
 
+    /// Why this lane starts no job now (hgl-ai#1530); `None`: it can start one.
+    /// `pool_ready`: the outgoing builder's builds no longer hold up step admission.
+    fn waiting_for(&self, pool_ready: bool) -> Option<String> {
+        let outgoing = self.outgoing();
+        if !pool_ready {
+            return Some(match outgoing {
+                Some((pid, jobs)) => {
+                    format!("waiting for outgoing PID {pid} to drain, {jobs} jobs left")
+                }
+                None => "waiting for the outgoing builder's builds to drain".into(),
+            });
+        }
+        let gate = self.gate();
+        let why = if !self.power_awake.load(Ordering::SeqCst) {
+            "the builder is asleep".to_string()
+        } else if !self.swept.load(Ordering::SeqCst) {
+            "cleaning up leftover job directories first".to_string()
+        } else if self.promoting.load(Ordering::SeqCst) {
+            "remote takeover pending".to_string()
+        } else if gate != Gate::Active {
+            format!("the builder is {}", gate.as_str())
+        } else if !self.reachable() {
+            "the builder is unreachable".to_string()
+        } else if self.load() >= self.slots {
+            let busy = format!("{}/{} slots busy", self.load(), self.slots);
+            match outgoing {
+                Some((pid, jobs)) => format!("{busy}, {jobs} by outgoing PID {pid}"),
+                None => busy,
+            }
+        } else {
+            return None;
+        };
+        Some(why)
+    }
+
+    /// What the record says of the jobs accepted and not started.
+    fn set_waiting(&self, jobs: usize, why: Option<&str>) {
+        let w = (jobs > 0).then(|| hgl_ai_proto::build::WaitingJobs {
+            jobs: u32::try_from(jobs).unwrap_or(u32::MAX),
+            reason: why.unwrap_or("starting").to_owned(),
+        });
+        *self.waiting.lock().unwrap_or_else(|e| e.into_inner()) = w;
+    }
+
     /// Count a job that waited `ms` to start in the queue time its record shows.
     fn note_queue(&self, ms: u64) {
         let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -472,6 +519,11 @@ impl Lane {
             outgoing: self
                 .outgoing()
                 .map(|(pid, jobs)| hgl_ai_proto::build::OutgoingBuilder { pid, jobs }),
+            waiting: self
+                .waiting
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
         }
     }
 }
@@ -1303,6 +1355,10 @@ async fn lane_loop(
     // A new in-memory pool must account for a predecessor even when that
     // predecessor predates admission. No new work until its run locks drain.
     let mut pool_ready = lane.proxy.is_some();
+    // The jobs accepted and not started, by stream sequence: the lane starts the oldest
+    // first, and each shows on the hub as queued with its place (hgl-ai#1530).
+    let mut held = std::collections::BTreeMap::<u64, Held>::new();
+    let mut kept_at = tokio::time::Instant::now();
     while let Some(inbox) = inbox.as_mut() {
         if *shutdown.borrow() || *drain.borrow() {
             break;
@@ -1319,213 +1375,208 @@ async fn lane_loop(
                     false
                 });
         }
-        let open = pool_ready
-            && lane.power_awake.load(Ordering::SeqCst)
-            && lane.swept.load(Ordering::SeqCst)
-            && !lane.promoting.load(Ordering::SeqCst)
-            && lane.gate() == Gate::Active
-            && lane.reachable()
-            && lane.load() < lane.slots;
-        if !open {
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
-                _ = idle.notified() => {}
-                _ = shutdown.changed() => {}
-                () = fired(&mut drain) => {}
-            }
-            continue;
+        // A lane that takes no job now (drained, retired or asleep) holds none either.
+        let accepting = lane.gate() == Gate::Active && lane.power_awake.load(Ordering::SeqCst);
+        if !accepting {
+            release(&mut held).await;
         }
-        let got = tokio::select! {
-            r = inbox.fetch(1, Duration::from_secs(2)) => r,
-            _ = shutdown.changed() => continue,
-            () = fired(&mut drain) => continue,
+        let waiting = lane.waiting_for(pool_ready);
+        lane.set_waiting(held.len(), waiting.as_deref());
+        let next = if waiting.is_none() {
+            held.pop_first().map(|(_, h)| h)
+        } else {
+            None
         };
-        let deliveries = match got {
-            Ok(d) => d,
-            Err(e) => {
-                tracing::warn!(builder = %lane.label, "reading the inbox: {e}");
-                tokio::time::sleep(Duration::from_secs(2)).await;
+        let Some(Held { d, job, .. }) = next else {
+            if let Some(why) = &waiting {
+                record_queued(&bus, &lane, &mut held, why).await;
+            }
+            if !held.is_empty() && kept_at.elapsed() >= KEEPALIVE {
+                for h in held.values() {
+                    let _ = tokio::time::timeout(Duration::from_secs(5), h.d.in_progress()).await;
+                }
+                kept_at = tokio::time::Instant::now();
+            }
+            if !accepting || held.len() >= HELD_MAX {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                    _ = idle.notified() => {}
+                    _ = shutdown.changed() => {}
+                    () = fired(&mut drain) => {}
+                }
                 continue;
             }
-        };
-        for d in deliveries {
-            if d.note.kind != Kind::Build {
-                // `landed` or `closed`: a hint, never proof (notes are not authenticated,
-                // hgl-ai#16). Cleanup requires GitHub to confirm the pull request ended.
-                if d.note.kind.ends_task()
-                    && let (Some(ended), Some(repo)) = (&settings.pr_ended, d.note.repo.as_deref())
-                    && d.note.issue > 0
-                {
-                    match store::verdicts_purge(&bus, ended, repo, d.note.issue).await {
-                        Ok(None | Some(0)) => {}
-                        Ok(Some(n)) => {
-                            tracing::info!(builder = %lane.label, "{repo} #{}: ended on GitHub; {n} gate build keys purged", d.note.issue)
-                        }
-                        Err(e) => {
-                            tracing::warn!(builder = %lane.label, "purging gate build keys of {repo} #{}: {e}", d.note.issue)
-                        }
-                    }
+            // Wait long only with nothing to start or show; otherwise look again soon.
+            let wait = if held.is_empty() && waiting.is_none() {
+                Duration::from_secs(2)
+            } else {
+                Duration::from_millis(500)
+            };
+            let got = tokio::select! {
+                r = inbox.fetch(HELD_MAX - held.len(), wait) => r,
+                _ = shutdown.changed() => continue,
+                () = fired(&mut drain) => continue,
+            };
+            let deliveries = match got {
+                Ok(d) => d,
+                Err(e) => {
+                    tracing::warn!(builder = %lane.label, "reading the inbox: {e}");
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    continue;
                 }
+            };
+            for d in deliveries {
+                if let Some(job) = accept(&bus, &lane, &settings, &d).await {
+                    // A redelivery of a held job replaces it: the newer delivery is live.
+                    held.insert(
+                        d.seq,
+                        Held {
+                            d,
+                            job,
+                            shown: None,
+                        },
+                    );
+                }
+            }
+            continue;
+        };
+        let required_delivery = match crate::request::movement(&bus, &job.id).await {
+            Ok(Some(m)) if !m.owns_delivery(&job, &lane.label, d.seq) => {
                 let _ = d.ack().await;
                 continue;
             }
-            let job: BuildJob = match serde_json::from_str(d.note.body.trim()) {
-                Ok(j) => j,
-                Err(e) => {
-                    tracing::warn!(builder = %lane.label, seq = d.seq, "terminating a build note that is no job: {e}");
-                    let _ = d.term().await;
-                    continue;
-                }
-            };
-            if job
-                .check(&d.note)
-                .and_then(|()| check_verdict(&lane, &job))
-                .is_err()
-            {
-                tracing::warn!(builder = %lane.label, seq = d.seq, "invalid build job");
-                let _ = d.term().await;
-                continue;
-            }
-            // A delivery already in the pull can arrive after the lane starts draining.
-            if lane.gate() != Gate::Active {
+            Err(_) => {
                 let _ = d.nak(Duration::from_secs(5)).await;
                 continue;
             }
-            let required_delivery = match crate::request::movement(&bus, &job.id).await {
-                Ok(Some(m)) if !m.owns_delivery(&job, &lane.label, d.seq) => {
-                    let _ = d.ack().await;
-                    continue;
-                }
-                Err(_) => {
-                    let _ = d.nak(Duration::from_secs(5)).await;
-                    continue;
-                }
-                Ok(m) => m.map(|_| d.seq),
-            };
-            let claim = match claim(&lane, &job, required_delivery) {
-                Ok(c) => c,
-                Err(e) => {
-                    tracing::warn!(builder = %lane.label, seq = d.seq, from = %d.note.sender, "terminating a build job: {e}");
-                    let _ = d.term().await;
-                    continue;
-                }
-            };
-            let cancel = Cancel::default();
-            let occupied = {
-                let mut jobs = running.lock().unwrap_or_else(|e| e.into_inner());
-                match jobs.entry(job.id.clone()) {
-                    std::collections::btree_map::Entry::Vacant(slot) => {
-                        slot.insert(cancel.clone());
-                        false
-                    }
-                    std::collections::btree_map::Entry::Occupied(_) => true,
-                }
-            };
-            if occupied {
-                let _ = d.nak(Duration::from_secs(15)).await;
+            Ok(m) => m.map(|_| d.seq),
+        };
+        let claim = match claim(&lane, &job, required_delivery) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!(builder = %lane.label, seq = d.seq, from = %d.note.sender, "terminating a build job: {e}");
+                let _ = d.term().await;
                 continue;
             }
-            // Held on this host's disk while it runs: an incoming builder leaves it alone.
-            let run = match lane.runs.register(&job.id, lane.step_pool.is_some()) {
-                Ok(r) => Arc::new(Mutex::new(r)),
-                Err(e) => {
-                    tracing::warn!(builder = %lane.label, "registering build {}: {e}", job.id);
-                    running
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&job.id);
-                    let _ = d.nak(Duration::from_secs(15)).await;
-                    continue;
+        };
+        let cancel = Cancel::default();
+        let occupied = {
+            let mut jobs = running.lock().unwrap_or_else(|e| e.into_inner());
+            match jobs.entry(job.id.clone()) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert(cancel.clone());
+                    false
                 }
-            };
-            if lane.sleep_grace.is_some() {
-                lane.active_jobs
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push(ActiveBuild {
-                        seq: d.seq,
-                        job: job.clone(),
-                    });
-                if !lane.awake(&bus).await {
-                    lane.active_jobs
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .retain(|j| j.seq != d.seq);
-                    running
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&job.id);
-                    drop(run);
-                    let _ = d.nak(Duration::from_secs(5)).await;
-                    continue;
-                }
+                std::collections::btree_map::Entry::Occupied(_) => true,
             }
-            lane.busy.fetch_add(1, Ordering::SeqCst);
-            let (bus, lane, settings, running, idle) = (
-                bus.clone(),
-                lane.clone(),
-                settings.clone(),
-                running.clone(),
-                idle.clone(),
-            );
-            jobs.spawn(async move {
-                let snapshot =
-                    crate::worktree::ConsumedSnapshot::of(lane.snapshot_root.as_deref(), &job);
-                let d = Arc::new(d);
-                let keep = {
-                    let d = d.clone();
-                    tokio::spawn(async move {
-                        loop {
-                            tokio::time::sleep(KEEPALIVE).await;
-                            let _ = d.in_progress().await;
-                        }
-                    })
-                };
-                // A redelivered job that ended before (its receipt not yet published):
-                // publish that result, build nothing again.
-                let out = match claim {
-                    Claim::Saved(s) => JobOutcome::Publish(s),
-                    Claim::Run => {
-                        let _owner_guard = lane.owner_gate.clone().read_owned().await;
-                        if lane.promoting.load(Ordering::SeqCst) || lane.gate() != Gate::Active {
-                            JobOutcome::Retry
-                        } else {
-                            let at = d.note.created_at.clone();
-                            run_job(&bus, &lane, &settings, &job, &cancel, d.seq, &run, &at).await
-                        }
-                    }
-                };
-                // Acknowledged only once the result is published; until then the job
-                // stays ours (kept alive), and a crash redelivers it.
-                let published = match &out {
-                    JobOutcome::Publish(s) => finish(&bus, &lane, &job, s, &cancel, d.seq).await,
-                    JobOutcome::Done => true,
-                    JobOutcome::Retry => false,
-                };
-                keep.abort();
-                // Bounded: a lane stopping for a partition must not wait on the hub.
-                let bounded = Duration::from_secs(10);
-                if published {
-                    let _ = tokio::time::timeout(bounded, d.ack()).await;
-                } else {
-                    // Stopped by a shutdown: back to the inbox.
-                    let _ = tokio::time::timeout(bounded, d.nak(Duration::from_secs(15))).await;
-                    snapshot.retain();
-                }
+        };
+        if occupied {
+            let _ = d.nak(Duration::from_secs(15)).await;
+            continue;
+        }
+        // Held on this host's disk while it runs: an incoming builder leaves it alone.
+        let run = match lane.runs.register(&job.id, lane.step_pool.is_some()) {
+            Ok(r) => Arc::new(Mutex::new(r)),
+            Err(e) => {
+                tracing::warn!(builder = %lane.label, "registering build {}: {e}", job.id);
                 running
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(&job.id);
+                let _ = d.nak(Duration::from_secs(15)).await;
+                continue;
+            }
+        };
+        if lane.sleep_grace.is_some() {
+            lane.active_jobs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(ActiveBuild {
+                    seq: d.seq,
+                    job: job.clone(),
+                });
+            if !lane.awake(&bus).await {
                 lane.active_jobs
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .retain(|j| j.seq != d.seq);
+                running
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&job.id);
                 drop(run);
-                lane.busy.fetch_sub(1, Ordering::SeqCst);
-                idle.notify_one();
-            });
+                let _ = d.nak(Duration::from_secs(5)).await;
+                continue;
+            }
         }
+        lane.busy.fetch_add(1, Ordering::SeqCst);
+        let (bus, lane, settings, running, idle) = (
+            bus.clone(),
+            lane.clone(),
+            settings.clone(),
+            running.clone(),
+            idle.clone(),
+        );
+        jobs.spawn(async move {
+            let snapshot =
+                crate::worktree::ConsumedSnapshot::of(lane.snapshot_root.as_deref(), &job);
+            let d = Arc::new(d);
+            let keep = {
+                let d = d.clone();
+                tokio::spawn(async move {
+                    loop {
+                        tokio::time::sleep(KEEPALIVE).await;
+                        let _ = d.in_progress().await;
+                    }
+                })
+            };
+            // A redelivered job that ended before (its receipt not yet published):
+            // publish that result, build nothing again.
+            let out = match claim {
+                Claim::Saved(s) => JobOutcome::Publish(s),
+                Claim::Run => {
+                    let _owner_guard = lane.owner_gate.clone().read_owned().await;
+                    if lane.promoting.load(Ordering::SeqCst) || lane.gate() != Gate::Active {
+                        JobOutcome::Retry
+                    } else {
+                        let at = d.note.created_at.clone();
+                        run_job(&bus, &lane, &settings, &job, &cancel, d.seq, &run, &at).await
+                    }
+                }
+            };
+            // Acknowledged only once the result is published; until then the job
+            // stays ours (kept alive), and a crash redelivers it.
+            let published = match &out {
+                JobOutcome::Publish(s) => finish(&bus, &lane, &job, s, &cancel, d.seq).await,
+                JobOutcome::Done => true,
+                JobOutcome::Retry => false,
+            };
+            keep.abort();
+            // Bounded: a lane stopping for a partition must not wait on the hub.
+            let bounded = Duration::from_secs(10);
+            if published {
+                let _ = tokio::time::timeout(bounded, d.ack()).await;
+            } else {
+                // Stopped by a shutdown: back to the inbox.
+                let _ = tokio::time::timeout(bounded, d.nak(Duration::from_secs(15))).await;
+                snapshot.retain();
+            }
+            running
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&job.id);
+            lane.active_jobs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|j| j.seq != d.seq);
+            drop(run);
+            lane.busy.fetch_sub(1, Ordering::SeqCst);
+            idle.notify_one();
+        });
     }
+    // Jobs accepted and not started go back to the inbox, for the incoming builder of a
+    // handover or this one when it runs again.
+    release(&mut held).await;
     // Draining (hgl-ai#1136): the running builds finish and publish first, unless a
     // shutdown (or a lost lease) comes before they do; a handover keeps them running.
     if !handover.load(Ordering::SeqCst) && !*shutdown.borrow() && !jobs.is_empty() {
@@ -2504,6 +2555,112 @@ enum Claim {
 /// a known id is this request again only if the request is the same (a redelivery or a
 /// retry), and is refused when it is another, so no result answers a request it was not
 /// built for.
+/// The most jobs a lane holds accepted and not started; more wait in its inbox, unseen.
+const HELD_MAX: usize = 64;
+
+/// A job a lane accepted from its inbox and has not started (hgl-ai#1530).
+struct Held {
+    d: Delivery,
+    job: BuildJob,
+    /// The place and reason its hub record shows; `None` until written.
+    shown: Option<(u32, String)>,
+}
+
+/// Check one delivery from the inbox: the build job to hold, or `None` once it is dealt
+/// with (acknowledged, terminated or returned).
+async fn accept(
+    bus: &Arc<Bus>,
+    lane: &Lane,
+    settings: &Settings,
+    d: &Delivery,
+) -> Option<BuildJob> {
+    if d.note.kind != Kind::Build {
+        // `landed` or `closed`: a hint, never proof (notes are not authenticated,
+        // hgl-ai#16). Cleanup requires GitHub to confirm the pull request ended.
+        if d.note.kind.ends_task()
+            && let (Some(ended), Some(repo)) = (&settings.pr_ended, d.note.repo.as_deref())
+            && d.note.issue > 0
+        {
+            match store::verdicts_purge(bus, ended, repo, d.note.issue).await {
+                Ok(None | Some(0)) => {}
+                Ok(Some(n)) => {
+                    tracing::info!(builder = %lane.label, "{repo} #{}: ended on GitHub; {n} gate build keys purged", d.note.issue)
+                }
+                Err(e) => {
+                    tracing::warn!(builder = %lane.label, "purging gate build keys of {repo} #{}: {e}", d.note.issue)
+                }
+            }
+        }
+        let _ = d.ack().await;
+        return None;
+    }
+    let job: BuildJob = match serde_json::from_str(d.note.body.trim()) {
+        Ok(j) => j,
+        Err(e) => {
+            tracing::warn!(builder = %lane.label, seq = d.seq, "terminating a build note that is no job: {e}");
+            let _ = d.term().await;
+            return None;
+        }
+    };
+    if job
+        .check(&d.note)
+        .and_then(|()| check_verdict(lane, &job))
+        .is_err()
+    {
+        tracing::warn!(builder = %lane.label, seq = d.seq, "invalid build job");
+        let _ = d.term().await;
+        return None;
+    }
+    // A delivery already in the pull can arrive after the lane starts draining.
+    if lane.gate() != Gate::Active {
+        let _ = d.nak(Duration::from_secs(5)).await;
+        return None;
+    }
+    Some(job)
+}
+
+/// Return every held job to the inbox, at once and in order.
+async fn release(held: &mut std::collections::BTreeMap<u64, Held>) {
+    for h in std::mem::take(held).into_values() {
+        // Bounded: a lane stopping for a partition must not wait on the hub.
+        let _ = tokio::time::timeout(Duration::from_secs(5), h.d.nak(Duration::ZERO)).await;
+    }
+}
+
+/// Show each held job on the hub as queued, with its place and `why`, where that changed.
+/// A failed write is tried again on the next pass.
+async fn record_queued(
+    bus: &Bus,
+    lane: &Lane,
+    held: &mut std::collections::BTreeMap<u64, Held>,
+    why: &str,
+) {
+    let mut builder = None;
+    for (n, (seq, h)) in held.iter_mut().enumerate() {
+        let place = (u32::try_from(n + 1).unwrap_or(u32::MAX), why.to_owned());
+        if h.shown.as_ref() == Some(&place) {
+            continue;
+        }
+        let b = builder.get_or_insert_with(|| lane.record());
+        let mut s = crate::request::queued(&h.job, b);
+        s.queue_position = Some(place.0);
+        s.reason = Some(place.1.clone());
+        let put = store::run_put_queued(bus, &s, &h.job, *seq);
+        match tokio::time::timeout(Duration::from_secs(5), put).await {
+            // `false`: the run started, ended or moved; its record is not this lane's.
+            Ok(Ok(_)) => h.shown = Some(place),
+            Ok(Err(e)) => {
+                tracing::warn!(builder = %lane.label, "recording queued build {}: {e}", h.job.id);
+                return;
+            }
+            Err(_) => {
+                tracing::warn!(builder = %lane.label, "recording queued build {}: no answer", h.job.id);
+                return;
+            }
+        }
+    }
+}
+
 fn claim(lane: &Lane, job: &BuildJob, required_delivery: Option<u64>) -> Result<Claim, String> {
     let dir = lane.logs.join(&job.id);
     let req = dir.join(REQUEST_FILE);
