@@ -3841,6 +3841,13 @@ async fn a_job_a_former_process_took_runs_before_a_later_one() {
         places == [1, 2, 3].map(|n| Some((n, why.to_string())))
     })
     .await;
+    // While A stays away, the pulls for it (one each half second) take E and hand it
+    // back: the queue holds 3, never more, and E is not counted as an older job
+    // elsewhere (r23 7724). The window only gives an unbounded queue time to show.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(waiting(&r).await, Some((3, why.to_string())));
+    assert_eq!(store::run_get(&r.bus, &later[3].id).await.unwrap(), None);
+    assert_eq!(queued(&r, &later[0].id).await, Some((1, why.to_string())));
     assert!(marks(&r).is_empty(), "{:?}", marks(&r));
 
     // A comes back: the full lane pulls it, and it starts first.

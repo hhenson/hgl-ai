@@ -1367,6 +1367,9 @@ async fn lane_loop(
     // The jobs accepted and not started, by stream sequence: the lane starts the oldest
     // first, and each shows on the hub as queued with its place (hgl-ai#1530).
     let mut held = std::collections::BTreeMap::<u64, Held>::new();
+    // Jobs handed back at the held limit, by stream sequence, until pulled again: still
+    // this lane's to account for, not older jobs elsewhere (hgl-ai#1530 r23).
+    let mut returned = std::collections::BTreeSet::<u64>::new();
     let mut kept_at = tokio::time::Instant::now();
     while let Some(inbox) = inbox.as_mut() {
         if *shutdown.borrow() || *drain.borrow() {
@@ -1394,8 +1397,7 @@ async fn lane_loop(
         // for it even with its queue full (hgl-ai#1530 r23).
         let mut older_elsewhere = false;
         if waiting.is_none() && !held.is_empty() {
-            let running = running.lock().unwrap_or_else(|e| e.into_inner()).len();
-            waiting = held_elsewhere(inbox, &lane, held.len() + running).await;
+            waiting = held_elsewhere(inbox, &lane, held.len(), returned.len(), &running).await;
             older_elsewhere = waiting.is_some();
         }
         let held_max = lane.held_max.load(Ordering::SeqCst);
@@ -1446,6 +1448,7 @@ async fn lane_loop(
                 }
             };
             for d in deliveries {
+                returned.remove(&d.seq);
                 if let Some(job) = accept(&bus, &lane, &settings, &d).await {
                     // A redelivery of a held job replaces it: the newer delivery is live.
                     held.insert(
@@ -1456,6 +1459,15 @@ async fn lane_loop(
                             shown: None,
                         },
                     );
+                }
+                // Past the limit (a pull for an older job at capacity), the newest goes
+                // back: the queue stays bounded and an older job takes its place.
+                if held.len() > held_max
+                    && let Some((seq, newest)) = held.pop_last()
+                {
+                    let back = newest.d.nak(RETURN_DELAY);
+                    let _ = tokio::time::timeout(HUB_SIGNALS, back).await;
+                    returned.insert(seq);
                 }
             }
             continue;
@@ -2585,6 +2597,9 @@ enum Claim {
 const HELD_MAX: usize = 64;
 /// The longest a lane spends signalling the hub about all the jobs it holds at once.
 const HUB_SIGNALS: Duration = Duration::from_secs(5);
+/// How long a job handed back at the held limit stays away: pulls in between can bring
+/// the older job the lane waits for.
+const RETURN_DELAY: Duration = Duration::from_secs(1);
 
 /// A job a lane accepted from its inbox and has not started (hgl-ai#1530).
 struct Held {
@@ -2648,27 +2663,48 @@ async fn accept(
 }
 
 /// Why the oldest held job must not start yet: the hub counts deliveries of this inbox
-/// that neither this process (`ours`: held and running) nor the outgoing builder's runs
-/// account for (hgl-ai#1530). They are jobs a former process took and never returned (it
-/// stopped first) or returned with a delay; each was delivered before this process's
-/// jobs, so it is older, and comes back here when its `ack_wait` or delay ends. Until
-/// then nothing newer starts. A count that cannot be read starts nothing either.
-async fn held_elsewhere(inbox: &mut hgl_ai_bus::Inbox, lane: &Lane, ours: usize) -> Option<String> {
-    let pending = match inbox.ack_pending().await {
-        Ok(n) => n,
+/// that neither this process (held, handed back for now, running) nor the outgoing
+/// builder's runs account for (hgl-ai#1530). They are jobs a former process took and never
+/// returned (it stopped first) or returned with a delay; each was delivered before this
+/// process's jobs, so it is older, and comes back here when its `ack_wait` or delay ends.
+/// Until then nothing newer starts. A count that cannot be read starts nothing either.
+async fn held_elsewhere(
+    inbox: &mut hgl_ai_bus::Inbox,
+    lane: &Lane,
+    held: usize,
+    returned: usize,
+    running: &Mutex<std::collections::BTreeMap<String, Cancel>>,
+) -> Option<String> {
+    let ours = || {
+        lane.refresh_outgoing(false);
+        let running = running.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let outgoing = lane.outgoing().map_or(0, |(_, jobs)| jobs as usize);
+        u64::try_from(held + returned + running + outgoing).unwrap_or(u64::MAX)
+    };
+    match elsewhere(inbox.ack_pending(), ours).await {
+        Ok(0) => None,
+        Ok(n) => Some(format!(
+            "waiting for {n} earlier jobs a former builder process took to come back"
+        )),
         Err(e) => {
             tracing::warn!(builder = %lane.label, "reading the inbox's outstanding jobs: {e}");
-            return Some("cannot read the jobs outstanding in its inbox".into());
+            Some("cannot read the jobs outstanding in its inbox".into())
         }
-    };
-    let outgoing = lane.outgoing().map_or(0, |(_, jobs)| u64::from(jobs));
-    let ours = u64::try_from(ours)
-        .unwrap_or(u64::MAX)
-        .saturating_add(outgoing);
-    let elsewhere = pending.saturating_sub(ours);
-    (elsewhere > 0).then(|| {
-        format!("waiting for {elsewhere} earlier jobs a former builder process took to come back")
-    })
+    }
+}
+
+/// How many deliveries the hub counts (`pending`) that `ours` does not account for. The
+/// hub is read first and `ours` sampled after (hgl-ai#1530 r23): a delivery stops being
+/// counted as ours before it stops being pending ([`settle`]), and a lane adds to its own
+/// only between these reads, so every delivery sampled as ours was pending when the hub
+/// answered. A job that ends in between leaves the result too high (the lane waits a
+/// pass), never too low (a newer job starting before an older one).
+async fn elsewhere<P>(pending: P, ours: impl FnOnce() -> u64) -> hgl_ai_bus::Result<u64>
+where
+    P: std::future::Future<Output = hgl_ai_bus::Result<u64>>,
+{
+    let pending = pending.await?;
+    Ok(pending.saturating_sub(ours()))
 }
 
 /// End a started job's delivery: `ack` it once its result is published, else `nak` it
@@ -3119,6 +3155,32 @@ mod tests {
     use hgl_ai_proto::build::StepSummary;
 
     use super::*;
+
+    /// hgl-ai#1530 r23 (Forge 7724): the incoming lane holds B, a former process A, and
+    /// the outgoing builder runs X. X's marker goes and its ack lands while the hub is
+    /// answering (A and B pending). The lane samples its own after the answer, so A still
+    /// counts as elsewhere; sampled before, X would hide it and B would start.
+    #[tokio::test]
+    async fn the_hub_is_read_before_the_lane_counts_its_own() {
+        let outgoing = std::cell::Cell::new(1u64);
+        let hub = async {
+            outgoing.set(0);
+            Ok(2)
+        };
+        let held = 1;
+        assert_eq!(elsewhere(hub, || held + outgoing.get()).await.unwrap(), 1);
+        let failed = elsewhere(
+            async {
+                Err(hgl_ai_bus::BusError::Unreachable {
+                    url: "nats://hub".into(),
+                    reason: "no answer".into(),
+                })
+            },
+            || 0,
+        )
+        .await;
+        assert!(failed.is_err(), "an unread count is not zero");
+    }
 
     /// hgl-ai#1530 r23: a published job stops counting as this process's before its ack
     /// (the ack lowers the hub's count at once); a returned one only after its nak (it
