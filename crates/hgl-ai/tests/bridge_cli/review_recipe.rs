@@ -454,7 +454,6 @@ fn stages_same_and_cross_repository_pull_request_recipes_without_a_checkout() {
         std::fs::create_dir(&dir).unwrap();
         let (mut cfg, path) = config(&dir, hub.url(), credential);
         cfg.github.repos = vec!["demo".into(), "hgl-ai".into(), PLUGIN.into()];
-        cfg.github.owner = "fixture".into();
         let token = dir.join("forge.token");
         std::fs::write(&token, "fixture-token\n").unwrap();
         std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
