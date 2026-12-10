@@ -1,5 +1,9 @@
 //! Assemble the #404 Seatbelt fragments in memory. Profile text never comes
 //! from the checkout. All variable paths are sandbox-exec parameters.
+#[allow(unused_imports)]
+#[macro_use]
+extern crate hgl_ai_output;
+
 pub mod at;
 pub mod deps;
 pub mod fetch_env;

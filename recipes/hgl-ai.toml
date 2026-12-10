@@ -395,10 +395,10 @@ needs = ["tool:cargo"]
 
 [[step]]
 name = "closed-stdout-integration"
-# A real pipe with no reader: the CLI takes SIGPIPE instead of panicking (hgl-ai#1318).
+# Real pipes with no reader: stdout exits cleanly; other writers get BrokenPipe (hgl-ai#1318).
 run = "cargo test -p hgl-ai --locked --features integration-tests --test closed_stdout"
 platforms = ["linux", "macos"]
-paths = ["crates/hgl-ai/src/main.rs", "crates/hgl-ai/tests/closed_stdout.rs", "Cargo.lock", "recipes/hgl-ai.toml"]
+paths = ["crates/hgl-ai/src/main.rs", "crates/hgl-ai/tests/closed_stdout.rs", "crates/hgl-ai/Cargo.toml", "crates/output/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
 memcap_gb = 16
 time = "10m"
 parser = "lines"

@@ -74,8 +74,13 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             Ok(EXIT_OK)
         }
         Cmd::SshProxy { peer, port } => {
-            hgl_ai_lan::proxy::ssh(&resolver, &peer, port).await?;
-            Ok(EXIT_OK)
+            match hgl_ai_lan::proxy::ssh(&resolver, &peer, port).await {
+                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(EXIT_OK),
+                result => {
+                    result?;
+                    Ok(EXIT_OK)
+                }
+            }
         }
     }
 }

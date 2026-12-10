@@ -672,7 +672,7 @@ async fn receive_held(
         if got.is_empty() {
             return Err(NotReady(format!("no note for {seat}")).into());
         }
-        let mut out = std::io::stdout().lock();
+        let mut out = hgl_ai_output::stdout().lock();
         for n in &got {
             print_peeked(&mut out, n, ctx.json, seat).context("printing a note")?;
         }
@@ -697,7 +697,7 @@ async fn receive_held(
         };
         return Err(NotReady(format!("no note for {seat}{within}")).into());
     }
-    let mut out = std::io::stdout().lock();
+    let mut out = hgl_ai_output::stdout().lock();
     for (i, d) in got.iter().enumerate() {
         if let Err(e) = print_delivery(&mut out, d, ctx.json, seat) {
             // Not shown, so hand back this note and the rest at once.

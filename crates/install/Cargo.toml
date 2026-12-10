@@ -16,6 +16,7 @@ integration-tests = []
 rustix = { version = "1", features = ["fs"] }
 hgl-ai-usage.workspace = true
 hgl-ai-proto.workspace = true
+hgl-ai-output.workspace = true
 hgl-ai-config.workspace = true
 hgl-ai-bus.workspace = true
 hgl-ai-cap.workspace = true

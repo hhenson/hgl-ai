@@ -1,9 +1,40 @@
 //! The `hgl-ai` command line (docs/design.md §2). Each command group lives in
 //! `cmd/<group>.rs` with its own arguments; this file only dispatches.
 
+#[macro_use]
+extern crate hgl_ai_output;
+
 mod cmd;
 
+use std::io::{self, Write as _};
+
 use clap::{Parser, Subcommand};
+
+fn print_result(result: io::Result<()>) {
+    result.unwrap_or_else(|e| panic!("failed printing to stdout: {e}"));
+}
+
+#[cfg(feature = "integration-tests")]
+const CLOSED_WRITER_PROBE_ARG: &str = "__test-closed-writer";
+
+#[cfg(feature = "integration-tests")]
+fn closed_writer_probe(mut args: std::env::ArgsOs) -> i32 {
+    use std::os::fd::FromRawFd as _;
+
+    let fd = args
+        .next()
+        .and_then(|fd| fd.to_str().map(str::to_owned))
+        .and_then(|fd| fd.parse::<std::os::fd::RawFd>().ok());
+    let Some(fd) = fd else {
+        return 2;
+    };
+    // SAFETY: the integration test passes ownership of this open write descriptor.
+    let mut writer = unsafe { std::fs::File::from_raw_fd(fd) };
+    match writer.write_all(b"probe") {
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => 0,
+        _ => 1,
+    }
+}
 
 #[derive(Parser)]
 #[command(
@@ -152,11 +183,6 @@ enum Command {
 }
 
 fn main() {
-    #[cfg(unix)]
-    // SAFETY: main has not started Tokio or any other threads.
-    unsafe {
-        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
-    }
     // Internal entry points, before the command line is parsed and before any runtime
     // starts (hgl-ai#1445): the helper a proxy stages on a POSIX remote, and the probe
     // doctor runs inside the Podman builder; and (hgl-ai#1449) the lock a macOS install
@@ -172,9 +198,22 @@ fn main() {
         Some(hgl_ai_install::doctor::PODMAN_PROBE_ARG) => {
             std::process::exit(hgl_ai_install::doctor::podman_probe(args))
         }
+        #[cfg(feature = "integration-tests")]
+        Some(CLOSED_WRITER_PROBE_ARG) => std::process::exit(closed_writer_probe(args)),
         _ => {}
     }
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(e) => {
+            let code = e.exit_code();
+            let stdout = !e.use_stderr();
+            match e.print() {
+                Err(e) if stdout && e.kind() == io::ErrorKind::BrokenPipe => std::process::exit(0),
+                result => print_result(result),
+            }
+            std::process::exit(code);
+        }
+    };
     let notify_socket = if matches!(&cli.command, Command::Bridge(_) | Command::Builder(_)) {
         let socket = std::env::var_os("NOTIFY_SOCKET");
         for name in [

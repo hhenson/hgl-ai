@@ -1417,7 +1417,7 @@ async fn run_github_inner(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 dry_run,
                 interval,
             };
-            let mut out = std::io::stdout();
+            let mut out = hgl_ai_output::stdout();
             if dry_run {
                 coord::run(&ReadOnly(gh), &s, None, &o, &mut out)
                     .await
