@@ -142,7 +142,7 @@ fn conf_list(items: &[String]) -> String {
 /// inherits the seat column except for its dedicated configuration writes, and the
 /// controller the seat column except for review recipe imports; the controller bridge
 /// owns only `HGL_STATE/inbox.release.>`.
-pub const ACCOUNT_ROLES: [Role; 15] = [
+pub const ACCOUNT_ROLES: [Role; 16] = [
     Role::Seat,
     Role::Coord,
     Role::Builder,
@@ -157,6 +157,7 @@ pub const ACCOUNT_ROLES: [Role; 15] = [
     Role::ControllerBridge,
     Role::Scheduler,
     Role::ForgeBackup,
+    Role::ForgeAdaptor,
     Role::ReviewRecipe,
 ];
 
@@ -212,12 +213,13 @@ pub enum Target {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Row {
     pub target: Target,
-    pub access: [Access; ACCOUNT_ROLES.len() - 6],
+    pub access: [Access; ACCOUNT_ROLES.len() - 7],
     lander: Access,
     controller: Access,
     controller_bridge: Access,
     scheduler: Access,
     forge_backup: Access,
+    forge_adaptor: Access,
     review_recipe: Access,
 }
 
@@ -234,6 +236,9 @@ impl Row {
         }
         if role == Role::Scheduler {
             return self.scheduler;
+        }
+        if role == Role::ForgeAdaptor {
+            return self.forge_adaptor;
         }
         if role == Role::ForgeBackup {
             return self.forge_backup;
@@ -276,7 +281,7 @@ fn subj(s: String) -> Target {
     Target::Subjects(s)
 }
 
-fn row(target: Target, access: [Access; ACCOUNT_ROLES.len() - 6]) -> Row {
+fn row(target: Target, access: [Access; ACCOUNT_ROLES.len() - 7]) -> Row {
     Row {
         target,
         lander: access[0],
@@ -284,6 +289,7 @@ fn row(target: Target, access: [Access; ACCOUNT_ROLES.len() - 6]) -> Row {
         controller_bridge: Access::No,
         scheduler: Access::No,
         forge_backup: Access::No,
+        forge_adaptor: Access::No,
         review_recipe: Access::No,
         access,
     }
@@ -813,6 +819,7 @@ mod tests {
             ("precheck", Role::Precheck),
             ("controller-bridge", Role::ControllerBridge),
             ("scheduler", Role::Scheduler),
+            ("forge-adaptor", Role::ForgeAdaptor),
             ("forge-backup", Role::ForgeBackup),
             ("review-recipe", Role::ReviewRecipe),
             ("hub-admin", Role::Admin),
@@ -1338,6 +1345,7 @@ mod tests {
                     | Role::Precheck
                     | Role::ControllerBridge
                     | Role::Scheduler
+                    | Role::ForgeAdaptor
                     | Role::ForgeBackup
                     | Role::ReviewRecipe
             ) {
@@ -1739,8 +1747,7 @@ mod tests {
     }
 
     /// hgl-ai#1006 E1: `HGL_EVENTS` is read by sequence only (`hgl-ai event tail`), and
-    /// each kind has exactly its publisher's row (hub.md's events table). `merged`,
-    /// `tick` and the forge's own kinds have no publisher yet: every role is refused.
+    /// each kind has exactly its designated publishers (hub.md's events table).
     /// The rows bind once the per-role accounts are cut over (#147).
     #[test]
     fn events_read_by_sequence_and_each_kind_has_its_publishers_row() {
@@ -1838,6 +1845,10 @@ mod tests {
                 (EventKind::DecisionRouting, Role::Coord),
                 (EventKind::Gate, Role::Lander),
                 (EventKind::Merged, Role::Lander),
+                (EventKind::Issue, Role::ForgeAdaptor),
+                (EventKind::Comment, Role::ForgeAdaptor),
+                (EventKind::Review, Role::ForgeAdaptor),
+                (EventKind::Push, Role::ForgeAdaptor),
                 (EventKind::DecisionController, Role::Controller),
                 (EventKind::DecisionOwner, Role::Console),
                 (EventKind::Tick, Role::Scheduler),
@@ -1853,28 +1864,25 @@ mod tests {
                             && matches!(role, Role::Lander | Role::Controller))
                         || (matches!(kind, EventKind::Question | EventKind::Usage)
                             && matches!(role, Role::Coord | Role::Builder))
+                        || (*kind == EventKind::Merged && role == Role::ForgeAdaptor)
                         || (*kind == EventKind::NotRun && role == Role::Coord),
                     "{role} on {subject}",
                 );
             }
         }
-        // Kinds whose publisher's service does not exist yet are refused for every role.
-        for kind in [
-            EventKind::Issue,
-            EventKind::Comment,
-            EventKind::Review,
-            EventKind::Push,
-        ] {
-            for role in ACCOUNT_ROLES {
-                assert!(
-                    !role_services(role)
-                        .iter()
-                        .any(|s| s.subject == kind.subject()),
-                    "{role} publishes {}",
-                    kind.subject()
-                );
-            }
-        }
+        let adaptor_subjects = ["comment", "issue", "merged", "push", "review"]
+            .map(|kind| format!("hgl.events.{kind}"));
+        assert_eq!(
+            permissions(Role::ForgeAdaptor).unwrap().publish_allow,
+            adaptor_subjects
+        );
+        assert_eq!(
+            role_services(Role::ForgeAdaptor)
+                .into_iter()
+                .map(|s| s.subject)
+                .collect::<Vec<_>>(),
+            adaptor_subjects,
+        );
         for r in [Role::Slack, Role::Screen, Role::Viewer] {
             assert!(!stream_reads(r).contains("HGL_EVENTS"), "{r}");
         }

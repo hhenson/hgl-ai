@@ -16,6 +16,12 @@
 repo = "hgl_core"
 env = { CARGO_TERM_COLOR = "never", HGL_NATIVE_CACHE = "$HGL_AI_BUILD_DIR/native-cache" }
 
+# Concurrent steps (hgl-ai#1555, as #1522): each cap is at least 1.75 times
+# the worst linux192 or macOS peak in about 20 recent builds, and at least
+# 4 GiB. Each step has its own cargo_group, so that none waits on the
+# default group; only `compiler` uses Cargo, in a target of its own. The
+# steps after it read its env file and need it.
+
 [[git]]
 name = "compiler"
 repo = "hgl-compiler"
@@ -36,6 +42,7 @@ python3 -B scripts/check_rule_heads.py
 """
 platforms = ["linux"]
 paths = ["spec/**", "scripts/check_rule_heads.py", "scripts/test_check_rule_heads.py"]
+cargo_group = "rule-heads"
 memcap_gb = 4
 time = "10m"
 parser = "lines"
@@ -61,6 +68,7 @@ paths = [
   ".gitmodules",
   "recipes/**",
 ]
+cargo_group = "conformance-map"
 memcap_gb = 4
 time = "10m"
 parser = "lines"
@@ -114,7 +122,8 @@ sdk="$HGL_SDK_HGRAPH_SDKS/hgraph-sdk-$tag"
 '''
 platforms = ["linux", "macos"]
 paths = ["hgl/**", "native/**", "tests/**/*.hgl", "scripts/check_core_bodies.py", "scripts/known_redirectable_calls.json", "recipes/**"]
-memcap_gb = 64
+cargo_group = "compiler"
+memcap_gb = 8
 time = "30m"
 parser = "lines"
 patterns = { error = ['^error(\[[A-Za-z0-9]+\])?: .+$', '^cargo: error: .+$'], warning = ['^warning: .+$'] }
@@ -133,7 +142,8 @@ python3 -B scripts/check_core_bodies.py --hgl "$hgl"
 '''
 platforms = ["linux"]
 paths = ["hgl/**", "scripts/check_core_bodies.py", "scripts/known_redirectable_calls.json", "recipes/**"]
-memcap_gb = 32
+cargo_group = "core-bodies"
+memcap_gb = 4
 time = "10m"
 parser = "lines"
 needs = ["tool:python3", "step:compiler"]
@@ -154,7 +164,8 @@ paths = [
   "tests/conformance/language/rejected/**/*.hgl",
   "recipes/**",
 ]
-memcap_gb = 32
+cargo_group = "conformance-rejections"
+memcap_gb = 4
 time = "20m"
 parser = "hgl-test"
 needs = ["step:compiler"]
@@ -171,7 +182,8 @@ hgl=$(sed -n 's/^HGL_BIN=//p' "$env_file" | head -n 1)
 '''
 platforms = ["linux"]
 paths = ["hgl/**", "tests/core_conformance/**/*.hgl", "recipes/**"]
-memcap_gb = 32
+cargo_group = "core-conformance-rejections"
+memcap_gb = 4
 time = "20m"
 parser = "hgl-test"
 needs = ["step:compiler"]
@@ -200,7 +212,8 @@ paths = [
   "recipes/**",
 ]
 env = { CXX = "g++-15", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", LD_LIBRARY_PATH = "$HGL_SDK_HGRAPH_DEPS/lib" }
-memcap_gb = 64
+cargo_group = "conformance-cpp"
+memcap_gb = 16
 time = "40m"
 parser = "hgl-test"
 needs = ["step:compiler", "sdk:hgraph-deps", "tool:g++-15"]
@@ -272,7 +285,8 @@ PY
 platforms = ["linux"]
 paths = ["hgl/**", "native/**", "tests/core_conformance/**/*.hgl", "recipes/**"]
 env = { CXX = "g++-15", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", LD_LIBRARY_PATH = "$HGL_SDK_HGRAPH_DEPS/lib" }
-memcap_gb = 64
+cargo_group = "core-conformance-cpp"
+memcap_gb = 16
 time = "40m"
 parser = "hgl-test"
 needs = ["tool:python3", "step:compiler", "sdk:hgraph-deps", "tool:g++-15"]

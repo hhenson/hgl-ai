@@ -344,6 +344,7 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                 | Role::Precheck
                 | Role::ControllerBridge
                 | Role::Scheduler
+                | Role::ForgeAdaptor
                 | Role::ForgeBackup
         ) {
             hgl_ai_install::hub::lasting_consumers(&js)
@@ -373,8 +374,7 @@ async fn check_write_rows(roles: &[(Role, &str)]) {
         hgl_ai_proto::KV_STATE,
         hgl_ai_proto::usage_dispatch::KEY
     );
-    // Every kind's subject is probed, including the forge's own kinds, which have no
-    // publisher yet, so a role without the row is refused for each kind.
+    // Probe every event kind, including kinds with no write row.
     let patterns: Vec<String> = access_table()
         .iter()
         .filter_map(|r| write_pattern(&r.target))

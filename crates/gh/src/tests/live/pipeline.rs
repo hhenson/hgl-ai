@@ -697,6 +697,7 @@ async fn a_build_reads_as_the_gate_would_take_it() {
         updated_at: hgl_ai_proto::utc_now_stamp(),
         restarts: None,
         outgoing: None,
+        waiting: None,
         remote_boot: None,
         restart_window: None,
     };

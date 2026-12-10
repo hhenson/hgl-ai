@@ -1,58 +1,19 @@
 //! Resolve pinned image and CI downloads from the selected version lock.
 
-use std::{collections::BTreeMap, fmt, fs, path::Path};
-
-use anyhow::{Context, Result, bail};
-use serde::{
-    Deserialize, Deserializer,
-    de::{MapAccess, Visitor},
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
 };
 
-/// Package pins in the lock's order, which the build arguments keep.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Packages(pub Vec<(String, String)>);
-
-impl Packages {
-    pub(crate) fn names(&self) -> impl Iterator<Item = &String> {
-        self.0.iter().map(|(name, _)| name)
-    }
-
-    pub(crate) fn to_map(&self) -> BTreeMap<String, String> {
-        self.0.iter().cloned().collect()
-    }
-
-    /// `name=version` words for apt-install.sh.
-    pub(crate) fn args(&self) -> String {
-        let pins: Vec<_> = self.0.iter().map(|(n, v)| format!("{n}={v}")).collect();
-        pins.join(" ")
-    }
-}
-
-impl<'de> Deserialize<'de> for Packages {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Ordered;
-        impl<'de> Visitor<'de> for Ordered {
-            type Value = Packages;
-            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str("a table of package versions")
-            }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Packages, A::Error> {
-                let mut pins = Vec::new();
-                while let Some(pin) = map.next_entry()? {
-                    pins.push(pin);
-                }
-                Ok(Packages(pins))
-            }
-        }
-        deserializer.deserialize_map(Ordered)
-    }
-}
+use anyhow::{Context, Result, bail};
+use serde::Deserialize;
 
 #[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Lock {
     pub artifact_sources: String,
     pub platforms: Vec<String>,
-    pub ubuntu_snapshot: String,
     pub base: String,
     /// The default toolchain first, then those selected by downstream repositories.
     pub rust: Vec<String>,
@@ -61,17 +22,15 @@ pub(crate) struct Lock {
     pub claude: String,
     pub codex: String,
     pub agy: String,
-    pub apt: Packages,
-    pub build_apt: Packages,
-    pub apt_plan: BTreeMap<String, AptPlan>,
+    /// Ubuntu packages at the live archive's current versions (hgl-ai#1554).
+    pub apt: Vec<String>,
+    /// Ubuntu packages for the stage that compiles hgl-ai only.
+    pub build_apt: Vec<String>,
+    /// A minimum version (dpkg `>=`) for a package that needs a real floor.
+    #[serde(default)]
+    pub apt_minimum: BTreeMap<String, String>,
     pub nats_sha256: BTreeMap<String, String>,
     pub assets: BTreeMap<String, Assets>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-pub(crate) struct AptPlan {
-    pub tools: Packages,
-    pub build: Packages,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -91,7 +50,6 @@ pub(crate) struct Sources {
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct Ubuntu {
-    pub snapshot: String,
     pub archive_origins: Vec<String>,
     pub ports_origins: Vec<String>,
     pub archive_mirrors: Vec<String>,
@@ -109,6 +67,7 @@ pub(crate) struct Release {
 pub(crate) fn load(path: &Path) -> Result<(Lock, Sources)> {
     let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
     let lock: Lock = toml::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
+    check_packages(&lock).with_context(|| format!("check {}", path.display()))?;
     let sources_path = path
         .parent()
         .unwrap_or(Path::new(""))
@@ -118,6 +77,41 @@ pub(crate) fn load(path: &Path) -> Result<(Lock, Sources)> {
     let sources =
         toml::from_str(&sources).with_context(|| format!("parse {}", sources_path.display()))?;
     Ok((lock, sources))
+}
+
+/// Package names are Debian names, each listed once; every floor names a listed
+/// package and is a plain Debian version.
+fn check_packages(lock: &Lock) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    for name in lock.apt.iter().chain(&lock.build_apt) {
+        if !re!(r"^[a-z0-9][a-z0-9+.-]+$").is_match(name) {
+            bail!("invalid Ubuntu package name {name:?}");
+        }
+        if !seen.insert(name) {
+            bail!("Ubuntu package {name} is listed twice");
+        }
+    }
+    for (name, floor) in &lock.apt_minimum {
+        if !seen.contains(name) {
+            bail!("apt_minimum names {name:?}, which no apt list installs");
+        }
+        if !re!(r"^([0-9]+:)?[0-9][A-Za-z0-9.+~-]*$").is_match(floor) {
+            bail!("invalid minimum version {floor:?} for {name}");
+        }
+    }
+    Ok(())
+}
+
+/// apt-install.sh's words for `names`: `name`, or `name>=floor` where the lock sets one.
+pub(crate) fn apt_words(lock: &Lock, names: &[String]) -> String {
+    let words: Vec<_> = names
+        .iter()
+        .map(|name| match lock.apt_minimum.get(name) {
+            Some(floor) => format!("{name}>={floor}"),
+            None => name.clone(),
+        })
+        .collect();
+    words.join(" ")
 }
 
 /// A credential-free, printable URL with one of `schemes` and a host.
@@ -167,13 +161,10 @@ pub(crate) fn nats(lock: &Lock, sources: &Sources, platform: &str) -> Result<Rel
     })
 }
 
-/// The apt-install.sh environment: the snapshot base and each source family.
+/// The apt-install.sh environment: each source family's origins and mirrors.
 pub(crate) fn ubuntu_args(sources: &Sources) -> Result<Vec<(String, String)>> {
     let ubuntu = &sources.ubuntu;
-    let mut args = vec![(
-        "APT_SNAPSHOT_BASE".to_owned(),
-        url(&ubuntu.snapshot, &["https"])?.to_owned(),
-    )];
+    let mut args = Vec::new();
     for (family, origins, mirrors) in [
         ("archive", &ubuntu.archive_origins, &ubuntu.archive_mirrors),
         ("ports", &ubuntu.ports_origins, &ubuntu.ports_mirrors),
@@ -202,21 +193,62 @@ pub(crate) fn is_hex(value: &str, len: usize) -> bool {
 mod tests {
     use super::*;
 
+    fn repo_lock() -> String {
+        fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../containers/versions.toml"),
+        )
+        .unwrap()
+    }
+
     #[test]
-    fn package_pins_keep_the_lock_order() {
-        let lock: Lock = toml::from_str(
-            &fs::read_to_string(
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../containers/versions.toml"),
-            )
-            .unwrap(),
+    fn packages_keep_the_lock_order_and_carry_only_their_floor() {
+        let lock: Lock = toml::from_str(&repo_lock()).unwrap();
+        check_packages(&lock).unwrap();
+        let dev = lock.apt.iter().position(|n| n == "libarrow-dev").unwrap();
+        assert_eq!(lock.apt[dev + 1], "libarrow-acero-dev");
+        // hgl-ai#1554: no exact version anywhere; a floor only where the lock sets one.
+        let words = apt_words(&lock, &lock.apt);
+        for word in words.split(' ') {
+            match word.split_once(">=") {
+                Some((name, floor)) => assert_eq!(lock.apt_minimum[name], floor),
+                None => assert!(!word.contains('='), "{word}"),
+            }
+        }
+        let small: Lock = toml::from_str(
+            &repo_lock().replace("[apt_minimum]", "[apt_minimum]\ngit = \"1:2.53\""),
         )
         .unwrap();
-        let names: Vec<_> = lock.apt.names().map(String::as_str).collect();
-        let dev = names.iter().position(|&n| n == "libarrow-dev").unwrap();
-        assert_eq!(names[dev + 1], "libarrow-acero-dev");
-        let pins: Packages = toml::from_str("b = \"1\"\na = \"2\"\n").unwrap();
-        assert_eq!(pins.args(), "b=1 a=2");
-        assert_eq!(pins.to_map().into_iter().next().unwrap().0, "a");
+        assert_eq!(
+            apt_words(&small, &["b".into(), "git".into(), "a".into()]),
+            "b git>=1:2.53 a"
+        );
+    }
+
+    #[test]
+    fn package_lists_reject_bad_names_repeats_and_stray_floors() {
+        let text = repo_lock();
+        for (from, to, error) in [
+            ("\"git\",", "\"Git\",", "invalid Ubuntu package name"),
+            ("\"git\",", "\"git\", \"git\",", "listed twice"),
+            ("\"file\"", "\"file\", \"git\"", "listed twice"),
+            (
+                "[apt_minimum]",
+                "[apt_minimum]\nzsh = \"5\"",
+                "no apt list installs",
+            ),
+            (
+                "[apt_minimum]",
+                "[apt_minimum]\ngit = \"2; rm\"",
+                "invalid minimum version",
+            ),
+        ] {
+            assert!(text.contains(from), "{from}");
+            let lock: Lock = toml::from_str(&text.replacen(from, to, 1)).unwrap();
+            let err = check_packages(&lock).unwrap_err().to_string();
+            assert!(err.contains(error), "{to}: {err}");
+        }
+        let old = format!("ubuntu_snapshot = \"20261201T000000Z\"\n{text}");
+        assert!(toml::from_str::<Lock>(&old).is_err());
     }
 
     #[test]

@@ -479,6 +479,19 @@ impl Event {
         event
     }
 
+    /// A running turn that passed its soft time limit (seats.md 5). The id is the turn's,
+    /// so a repeated publication is one event. The publisher adds the role's task, the
+    /// triggering note and the progress so far; there is no ending, as the run goes on.
+    pub fn for_soft_limit(turn_id: &str, at: String, by: String) -> Event {
+        let digest = hex::encode(Sha256::digest(turn_id.as_bytes()));
+        Event::new(
+            format!("soft-limit-{}", &digest[..24]),
+            at,
+            by,
+            EventKind::SoftLimit,
+        )
+    }
+
     /// Validate the envelope before it is published or after it is read.
     pub fn check(&self) -> Result<(), ProtoError> {
         if self.v != EVENT_VERSION {

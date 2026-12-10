@@ -105,6 +105,11 @@ const ALLOWED_WAITS: &[(&str, &str, &str)] = &[
         "bridge dispatcher hub retry backoff",
     ),
     (
+        "crates/roles/src/soft_limit.rs",
+        "beside",
+        "running turn's soft deadline and its event's hub retry backoff",
+    ),
+    (
         "crates/bridge/src/inbox_record.rs",
         "sync_release_tries",
         "durable release nak retry backoff",
@@ -425,6 +430,11 @@ const ALLOWED_WAITS: &[(&str, &str, &str)] = &[
         "CLI build wait poll",
     ),
     (
+        "crates/hgl-ai/src/cmd/build.rs",
+        "recorded_within",
+        "CLI poll for a sent job's hub record (hgl-ai#1530)",
+    ),
+    (
         "crates/hgl-ai/src/cmd/gh/crossing.rs",
         "stop",
         "CLI landing helper stop deadline",
@@ -498,6 +508,12 @@ const ALLOWED_WAITS: &[(&str, &str, &str)] = &[
         "crates/install/src/system.rs",
         "wait_port",
         "install port readiness poll",
+    ),
+    // One deadline bounds it; a listening port sends no event.
+    (
+        "crates/install/src/system.rs",
+        "answers_within",
+        "printed install steps' hub readiness poll",
     ),
     (
         "crates/owner/src/lib.rs",

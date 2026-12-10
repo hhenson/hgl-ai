@@ -22,6 +22,12 @@ enum Sub {
         #[arg(long, value_name = "FILE")]
         nats_conf: Option<std::path::PathBuf>,
     },
+    /// Wait until the configured hub's port answers; fail after --timeout.
+    #[command(hide = true)]
+    Wait {
+        #[arg(long, value_name = "SECONDS")]
+        timeout: u64,
+    },
     /// Start the hub services.
     Start {
         /// Print the root steps of a system install; run none.
@@ -60,7 +66,7 @@ enum UserCmd {
     Add {
         /// The user: a host label for a seat user.
         name: String,
-        /// seat, lander, coord, builder, console, viewer, slack, screen, screen-rules, precheck-rules, precheck, controller, controller-bridge or admin.
+        /// seat, lander, coord, builder, console, viewer, slack, screen, screen-rules, precheck-rules, precheck, controller, controller-bridge, scheduler, forge-adaptor, forge-backup, review-recipe or admin.
         #[arg(long, value_parser = |s: &str| s.parse::<install::users::Role>())]
         role: install::users::Role,
         /// Register this public NKey (U...) instead of making a credential: the
@@ -362,6 +368,17 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             )
             .await
             .map_err(lift)?;
+        }
+        Sub::Wait { timeout } => {
+            let cfg = ctx.load_config()?;
+            let Some((host, port)) = install::system::hub_endpoint(&cfg.hub) else {
+                anyhow::bail!("no host and port in the configured hub URL");
+            };
+            let wait = std::time::Duration::from_secs(timeout);
+            if !install::system::hub_answers(&host, port, wait).await {
+                eprintln!("hgl-ai: the hub did not answer on {host}:{port} within {timeout} s");
+                return Ok(EXIT_FAIL);
+            }
         }
         Sub::Start { print_root_steps } if server_user(&real).is_some() => {
             if let Some(s) =

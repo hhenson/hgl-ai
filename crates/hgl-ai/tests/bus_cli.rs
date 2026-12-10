@@ -786,6 +786,7 @@ async fn hub_startup_provisioning_restores_bridge_and_builder_registration() {
             updated_at: "20261204T090000Z".into(),
             restarts: None,
             outgoing: None,
+            waiting: None,
             remote_boot: None,
             restart_window: None,
         };

@@ -1451,6 +1451,14 @@ one build event.
     "retry": {"cause": "network", "attempt": 1, "count": 2, "wait_secs": 30}
   }
   ```
+- A `soft-limit` event is published once for a turn still running after
+  `[limits] turn_soft_timeout` (hgl-ai#1572; no key, no event). It has no `ending`: the
+  turn runs on, and `turn_timeout` stops it with or without this event. It carries
+  `task`, `note` (the oldest of the turn's notes) and `progress` (redacted, at most
+  2 KiB: the limits, the tree's branch, the latest known actions and any summary). Its
+  `id` is `soft-limit-<hash of the turn id>`. An unconfirmed publish, one with no
+  acknowledgement within 30 s included, is repeated while the turn runs and dropped when
+  it ends. A responder cannot yet answer it (hgl-ai#1024).
 - A `tick` event (`kind: "tick"`, `hgl.events.tick`, published only by hub role
   `scheduler`; hgl-ai#1018, `design/components/scheduler.md`) carries
   `tick: { schedule, seq, due, not_after, manual }`. Its deterministic `id`
@@ -1477,7 +1485,6 @@ one build event.
   builders also publish `question` and `usage`; a builder publishes `verdict` and
   `not-run`, and a coordinator may publish expiry `not-run`; the coordinator `stall`
   and `decision-routing`; the controller `decision-controller`; the lander `gate`
-  and, until A1, `merged`; only the
-  scheduler `tick`; only the console or the operator an owner's `decision-owner`. The
-  forge's own kinds have no publisher yet (the forge adaptor, A1). The rows bind once
-  the hub's per-role accounts are cut over.
+  and `merged`. The Forgejo adaptor role may publish `issue`, `comment`, `review`,
+  `push` and `merged`. The scheduler publishes `tick`, and the console or operator
+  publishes the owner's `decision-owner`. The per-role accounts enforce the boundary.

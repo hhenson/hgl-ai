@@ -149,9 +149,6 @@ pub(crate) fn run(
     if !re!(r"^[^@]+@sha256:[0-9a-f]{64}$").is_match(&lock.base) {
         bail!("base must be pinned by digest");
     }
-    if !re!(r"^[0-9]{8}T[0-9]{6}Z$").is_match(&lock.ubuntu_snapshot) {
-        bail!("ubuntu_snapshot must be a UTC snapshot timestamp");
-    }
     let arch = match machine {
         "x86_64" => "amd64",
         "aarch64" => "arm64",
@@ -171,19 +168,15 @@ pub(crate) fn run(
         .assets
         .get(arch)
         .with_context(|| format!("no assets for {arch}"))?;
-    let apt_plan = lock
-        .apt_plan
-        .get(arch)
-        .with_context(|| format!("no apt plan for {arch}"))?;
     let release = artifacts::nats(&lock, &sources, &format!("linux-{arch}"))?;
     let mut toolchain_args = apt_args;
     for (name, value) in [
         ("BASE", base.clone()),
-        ("UBUNTU_SNAPSHOT", lock.ubuntu_snapshot.clone()),
-        ("APT_PACKAGES", lock.apt.args()),
-        ("APT_PLAN", apt_plan.tools.args()),
-        ("BUILD_PACKAGES", lock.build_apt.args()),
-        ("BUILD_APT_PLAN", apt_plan.build.args()),
+        ("APT_PACKAGES", artifacts::apt_words(&lock, &lock.apt)),
+        (
+            "BUILD_PACKAGES",
+            artifacts::apt_words(&lock, &lock.build_apt),
+        ),
         ("RUST_TOOLCHAINS", lock.rust.join(" ")),
         ("NATS_NAME", release.name.clone()),
         ("NATS_URL", release.url.clone()),
@@ -316,7 +309,6 @@ base_repository = "base.example/project/os"
 agy_base = "https://clis.example/vendor"
 local_image_prefix = "images.example/staging/role"
 [ubuntu]
-snapshot = "https://snap.example/dates"
 archive_origins = ["original.example/archive"]
 ports_origins = ["original.example/ports"]
 archive_mirrors = ["https://apt.example/archive"]
@@ -407,6 +399,20 @@ ports_mirrors = ["https://apt.example/ports"]
             tools,
             "APT_ARCHIVE_MIRRORS=https://apt.example/archive"
         ));
+        // hgl-ai#1554: package names, a floor where the lock sets one, no snapshot.
+        let packages = tools
+            .iter()
+            .find_map(|a| a.strip_prefix("APT_PACKAGES="))
+            .unwrap();
+        assert!(packages.split(' ').any(|w| w == "git"), "{packages}");
+        assert!(packages.split(' ').any(|w| w == "nodejs>=18"), "{packages}");
+        assert!(!packages.replace(">=", "").contains('='), "{packages}");
+        assert!(has(tools, "BUILD_PACKAGES=file musl-tools"));
+        assert!(
+            !tools
+                .iter()
+                .any(|a| a.contains("SNAPSHOT") || a.contains("APT_PLAN"))
+        );
         assert!(has(
             tools,
             &format!("NATS_SHA256={}", pins.nats_sha256["linux-amd64"])

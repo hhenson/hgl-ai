@@ -245,15 +245,19 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   head. The bridge checks the signed handoff, open PR head and exact file bytes.
   An admin, the lander or the controller can also stage a file directly. With no
   checkout, `hgl-ai build recipe import --review --repo REPO --pr N --head SHA` reads
-  `recipes/<repo>.toml` from the forge at SHA (hgl-ai#1550). SHA is the full head of open
-  PR N, or an earlier commit of its branch that `main` lacks. A controller, lander or
+  `recipes/<repo>.toml` from the forge at SHA (hgl-ai#1550). When PR N is in another
+  repository, pass `--source-repo SOURCE` (hgl-ai#1659). Both names must be configured.
+  SHA is the full head of open PR N in the source repository, or an earlier commit of
+  its branch that the source's `main` lacks. A controller, lander or
   admin credential stores it directly. A seat credential, such as the controller's
   tree-less turn, hands it to the landing helper (`landing_via_sudo`). Only review
   revisions: activation stays with `build recipe activate` after the merge. The command
   returns a revision in `review-recipe.<repo>`, whose first line records the importing
   seat (`# imported-by: SEAT`). A revision read from a commit records its full head on
   the next line (`# head: SHA`), and the PR after it when one was named (`# pr: N`).
-  `build recipe show --json` gives them as `head` and `pr`. From the review checkout, run
+  A cross-repository import adds `source-repo: SOURCE` to the first line.
+  `build recipe show --json` gives `head`, `pr`, and `source_repo`. When `source_repo` is
+  null and `pr` is present, the PR belongs to `repo`. From the review checkout, run
   `hgl-ai build run REPO --recipe-rev REV --steps STEP`. Add `--platform P --head SHA
   --base BASE_SHA` to have a builder prepare the merge; no checkout is needed then.
   Explicit revision selection runs the named steps even if their path filters would
@@ -269,7 +273,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   and `hgl-ai build wait ID` report progress and the summary. A long build costs an agent no
   tokens while it runs. Inside an agent turn a local `--detach` is refused (the bridge
   ends the turn's processes with it): `--platform P --detach` hands it to a builder.
-  Every `--platform P` request inside a turn returns after submission and notifies that seat;
+  Every `--platform P` request inside a turn returns once the builder records the job
+  (queued or started; an error when none does, hgl-ai#1530) and notifies that seat;
   its receipt resumes the existing task session with a rendered summary. Outside a turn the
   existing waiting behavior is unchanged.
 - **BUILD-6 — Elsewhere.** `--platform macos` (or `windows`) sends the build to a host of
@@ -302,8 +307,44 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   the staging directory is traversable and the published bundle mode 0444 regardless of the
   seat's umask. The builder fetches it read-only and removes that exact bundle on a terminal
   outcome, retaining it across retries. Submission returns immediately and notifies the
-  current seat. Ordinary `request::send` does not write `HGL_BUILD/run.<id>`; the builder's
-  claim CAS creates it. The coordinator/lander comparison path still records its queued run.
+  current seat. Ordinary `request::send` does not write `HGL_BUILD/run.<id>`; the builder
+  does (hgl-ai#1530). It takes the jobs in its inbox as they arrive, up to 64 beyond its
+  running builds, and starts them in the order they were sent (stream sequence), whether or
+  not a slot is free. Each waiting job shows as `queued` with `queue_position` (1 next) and
+  why it waits in `reason`, e.g. `3/3 slots busy` or, during a handover, `3/3 slots
+  busy, 2 by outgoing PID N`; `build status` and `build list` show it, and the builder record's `waiting`
+  (`builder list`: `queued N (why)`) counts them. A builder that stops, drains, hands over
+  or sleeps returns the jobs it has not started to its inbox. A job the hub still counts as
+  handed out that no process of the lane holds (one a former process took and did not
+  return) is older than any job taken since: nothing newer starts until it comes back,
+  at most its `ack_wait` later (`waiting for N earlier jobs a former builder process took
+  to come back`). It pulls for it even with its queue full, handing the newest held job
+  back for a second each time so the queue stays at its limit, and a process stops
+  counting a finished job as its own before acknowledging it. The hub is read before the
+  lane counts its own, from a fresh scan of its run registry (never the heartbeat's
+  cached count); a read or scan that fails makes it wait. Only run files marked
+  `# released before ack` count. An older builder acknowledges a job before it releases
+  the run, so while any of its runs is live nothing starts (`waiting for N jobs of an
+  older builder process to end`): during the handover that upgrades to this version the
+  incoming builder waits for the old builder's running jobs to end. A run file that
+  cannot be read makes it wait too. A job it handed back that is older than every job it
+  holds starts first, once pulled again; one that ages out of the notes stream (14 days)
+  meanwhile is never handed out again, and is forgotten, not waited for. Nothing whose
+  delivery has aged out counts as the lane's own: a run outlives its delivery, and its
+  credit would hide an older job (run files name their delivery's stream sequence).
+  The bound: the builder inbox hands out at most H + slots + 4 jobs unacknowledged (H = its held limit,
+  64; held, running, handed back and held elsewhere alike), set on the durable as
+  `max_ack_pending`, so the lane holds at most H and remembers at most that many handed
+  back, whatever the backlog; the rest wait in the inbox, and a job handed back still
+  comes back at the cap. A durable that had more handed out when the lane opened (a
+  former, higher cap) hands out nothing new until it is below the cap; the lane remembers
+  at most that inherited count, which only shrinks. It cannot remember fewer: a job the
+  hub counts and the lane cannot account for keeps the oldest waiting. An inbox read
+  never drops what it took: it bounds itself and
+  returns those jobs on a stall or an error. `build run --platform P
+  --detach`, and a remote or worktree build inside a turn, return once the hub records the
+  job and fail when nothing records it within 60 s; the job may still start later. The
+  coordinator/lander comparison path still records its queued run before sending.
   Every builder job's summary has `queued_ms`, from its note's stamp (whole seconds) to the
   start of execution; the builder record's `queue` and `hgl-ai builder list` show the last,
   mean and longest wait of its last 32 jobs.
@@ -315,8 +356,25 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     A native builder can set `[builder] step_memory_gib` to the usable GiB after
     reserving RAM for the OS, other services and any enclosing limit. The pool
     also leaves at least one eighth of physical RAM free. All builds on the lane
-    reserve each running step's full cap until the executor returns. During
-    handover a new pool waits for outgoing builds to finish.
+    reserve each running step's full cap until the executor returns. During a
+    handover the incoming builder takes jobs at once, up to `concurrency` less the
+    outgoing builder's running builds (hgl-ai#1530). Each pool publishes what it
+    holds in `logs/<label>.live/.pool.<pid>.<n>` (held with `flock`) and counts what
+    the other process's pool holds there, so a step waits for the bytes the outgoing
+    builds hold, not for them to end. A process with no pool, or a builder older than
+    this, publishes nothing: then the incoming pool counts only its own steps.
+    The ledger fails closed: each check and write is made under the registry's
+    `.gate`, a reservation counts only once written, and a gate, directory, read or
+    parse error, or a held file with no byte count, admits no step until it clears. A
+    record is the count and a newline, written last, so a write that stops part way is
+    never read as a smaller count. A pool whose last write failed rewrites its own
+    record first, under the gate, before it reads the others', so two torn pools recover. An
+    idle pool does the same each heartbeat, so a peer is not stopped on a record its owner
+    tore and left.
+    A pool smaller than the sum of the caps of the steps its builds run at once
+    serialises the lane: with production caps of 32-64 GiB, `step_memory_gib = 128`
+    runs about two steps at a time however many slots are free. Set it to at least
+    `concurrency` times the largest step cap the lane runs, or leave it unset.
     `[builder.parallel_revisions]` maps repository names to audited imported
     revision numbers. Removing an entry restores sequential execution for that
     repository. Concurrent steps require a native Linux builder with a recorded
@@ -1449,7 +1507,7 @@ and runs the builder image's native and container lanes on the same commits.
 `image context` builds hgl-ai from the files `containers/context.ignore` admits.
 
 `containers/versions.toml` lists supported native platforms, the Ubuntu
-base digest, dated Ubuntu snapshot, package versions, Rust toolchains and CLI pins.
+base digest, Ubuntu package names (with any minimum versions), Rust toolchains and CLI pins.
 Pass `--artifact-lock FILE` to the build to select another lock. Its
 `artifact_sources` path is relative to the lock and names the NATS URL template,
 Ubuntu source families and mirrors, base repository, agent archive origin and
@@ -1460,11 +1518,15 @@ Source URLs are credential-free and appear in build output.
 The Linux deps recipe selects the uv URL and SHA-256 for the host architecture
 from the step environment.
 
-The per-architecture apt plans lock every package and version selected for each
-install stage, including transitive dependencies. APT verifies package sources
-with Ubuntu archive keys. A snapshot probe retries with backoff before bounded
-attempts against Azure, archive and ports mirrors. Mirrors may have different
-contents, but a dry run must match the locked plan exactly before installation.
+Ubuntu packages carry no exact versions (hgl-ai#1554): Ubuntu removes superseded
+`-updates` and `-security` versions, so an exact pin stops resolving after each
+security update. Each install stage takes the archive's current versions from the
+Azure, archive or ports mirrors in turn; APT verifies them with Ubuntu archive keys.
+`[apt_minimum]` sets a floor (dpkg `>=`) only where one is needed, each with its
+reason; the install and the image check fail below it. For traceability the build
+output lists every package each stage installs with its version, the image check
+prints the requested packages' versions, and the image keeps its full list in
+`/usr/share/hgl-ai/ubuntu-packages.txt`.
 The static
 `hgl-ai` binary is built from this checkout with Cargo.lock. Update its
 version in the image lock when the workspace version changes.
