@@ -20,7 +20,7 @@ use std::time::Duration;
 use chrono::DateTime;
 use hgl_ai_bus::power::{ActiveBuild, PowerEvent, Presence, ServiceRecord};
 use hgl_ai_bus::upgrade::fired;
-use hgl_ai_bus::{Bus, BusTickSource, TickClock, TickSubscriber, UtcClock};
+use hgl_ai_bus::{Bus, BusTickSource, Delivery, TickClock, TickSubscriber, UtcClock};
 use hgl_ai_proto::build::{
     BuildJob, BuildStatus, BuilderRecord, QUEUE_WINDOW, QueueTime, RemoteBoot, RestartWindow,
     SlotUse, StepStatus, Summary, verdict_platform,
@@ -167,6 +167,16 @@ pub struct Lane {
     expired: AtomicBool,
     /// How long the last [`QUEUE_WINDOW`] jobs waited to start, in milliseconds, oldest first.
     queue: Mutex<std::collections::VecDeque<u64>>,
+    /// The jobs it accepted and has not started, and why (hgl-ai#1530).
+    waiting: Mutex<Option<hgl_ai_proto::build::WaitingJobs>>,
+    /// The most jobs it holds accepted and not started ([`HELD_MAX`]); past it, it pulls
+    /// only to recover an older job outstanding elsewhere.
+    held_max: std::sync::atomic::AtomicUsize,
+    /// How long a job handed back at the held limit stays away ([`RETURN_DELAY`]).
+    return_delay: Mutex<Duration>,
+    /// The most jobs it has held and handed back at once (hgl-ai#1530): what its bound
+    /// is checked against.
+    high_water: Mutex<(usize, usize)>,
 }
 
 impl Lane {
@@ -217,6 +227,10 @@ impl Lane {
             owner_gate: Arc::new(tokio::sync::RwLock::new(())),
             expired: AtomicBool::new(false),
             queue: Mutex::new(std::collections::VecDeque::new()),
+            waiting: Mutex::new(None),
+            held_max: std::sync::atomic::AtomicUsize::new(HELD_MAX),
+            return_delay: Mutex::new(RETURN_DELAY),
+            high_water: Mutex::new((0, 0)),
             logs,
             snapshot_root: None,
         }
@@ -388,6 +402,56 @@ impl Lane {
         self.busy() + self.outgoing().map_or(0, |(_, jobs)| jobs)
     }
 
+    /// Why this lane starts no job now (hgl-ai#1530); `None`: it can start one.
+    fn waiting_for(&self) -> Option<String> {
+        let outgoing = self.outgoing();
+        let gate = self.gate();
+        let why = if !self.power_awake.load(Ordering::SeqCst) {
+            "the builder is asleep".to_string()
+        } else if gate != Gate::Active {
+            format!("the builder is {}", gate.as_str())
+        } else if !self.reachable() {
+            "the builder is unreachable".to_string()
+        } else if self.promoting.load(Ordering::SeqCst) {
+            "remote takeover pending".to_string()
+        } else if !self.swept.load(Ordering::SeqCst) {
+            "cleaning up leftover job directories first".to_string()
+        } else if self.load() >= self.slots {
+            let busy = format!("{}/{} slots busy", self.load(), self.slots);
+            match outgoing {
+                Some((pid, jobs)) => format!("{busy}, {jobs} by outgoing PID {pid}"),
+                None => busy,
+            }
+        } else {
+            return None;
+        };
+        Some(why)
+    }
+
+    /// The most jobs it has held, and handed back, at once since it started.
+    pub fn queue_high_water(&self) -> (usize, usize) {
+        *self.high_water.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Hold at most `n` jobs accepted and not started (at least one).
+    pub fn set_held_max(&self, n: usize) {
+        self.held_max.store(n.max(1), Ordering::SeqCst);
+    }
+
+    /// Keep a job handed back at the held limit away for `d` (tests: one that stays away).
+    pub fn set_return_delay(&self, d: Duration) {
+        *self.return_delay.lock().unwrap_or_else(|e| e.into_inner()) = d;
+    }
+
+    /// What the record says of the jobs accepted and not started.
+    fn set_waiting(&self, jobs: usize, why: Option<&str>) {
+        let w = (jobs > 0).then(|| hgl_ai_proto::build::WaitingJobs {
+            jobs: u32::try_from(jobs).unwrap_or(u32::MAX),
+            reason: why.unwrap_or("starting").to_owned(),
+        });
+        *self.waiting.lock().unwrap_or_else(|e| e.into_inner()) = w;
+    }
+
     /// Count a job that waited `ms` to start in the queue time its record shows.
     fn note_queue(&self, ms: u64) {
         let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -472,6 +536,11 @@ impl Lane {
             outgoing: self
                 .outgoing()
                 .map(|(pid, jobs)| hgl_ai_proto::build::OutgoingBuilder { pid, jobs }),
+            waiting: self
+                .waiting
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
         }
     }
 }
@@ -1085,6 +1154,16 @@ async fn lane_loop(
                 let gate = read_gate(&bus, &lane.label).await;
                 *lane.gate.lock().unwrap_or_else(|e| e.into_inner()) = gate;
                 lane.refresh_outgoing(false);
+                // A step pool whose last ledger write failed rewrites its record even
+                // while idle, so a peer is not stopped on it (hgl-ai#1530 r23).
+                if let Some(pool) = lane.step_pool.clone() {
+                    match blocking(move || pool.repair()).await {
+                        Ok(()) => {}
+                        Err(e) => {
+                            tracing::warn!(builder = %lane.label, "repairing the step pool ledger: {e}")
+                        }
+                    }
+                }
                 let reachable = lane.reachable();
                 let outgoing = lane.outgoing().is_some();
                 let promoting = adopted && !outgoing;
@@ -1275,7 +1354,15 @@ async fn lane_loop(
     };
     // From here every way out goes through the cleanup below: the tasks above stop and
     // the lease is given back.
-    let (mut inbox, mut fatal) = match bus.inbox(&lane.inbox).await {
+    // The most jobs this inbox hands out unacknowledged: what the lane holds, what its
+    // slots run and a fixed allowance for jobs handed back or held elsewhere (hgl-ai#1530).
+    // Set on the durable in place; pending jobs and the ack floor are kept.
+    let cap = lane.held_max.load(Ordering::SeqCst) + lane.slots as usize + RECOVERY_ALLOWANCE;
+    let options = hgl_ai_bus::InboxOptions {
+        max_ack_pending: Some(i64::try_from(cap).unwrap_or(i64::MAX)),
+        ..Default::default()
+    };
+    let (mut inbox, mut fatal) = match bus.inbox_with(&lane.inbox, options).await {
         Ok(i) => (Some(i), None),
         Err(e) => (None, Some(ServiceError::from(e))),
     };
@@ -1295,237 +1382,291 @@ async fn lane_loop(
             }
         })
     });
-    let running = Arc::new(Mutex::new(
-        std::collections::BTreeMap::<String, Cancel>::new(),
-    ));
+    // Each running job's cancel and its delivery's stream sequence.
+    let running = Arc::new(Mutex::new(std::collections::BTreeMap::<
+        String,
+        (Cancel, u64),
+    >::new()));
     let mut jobs = tokio::task::JoinSet::new();
     let idle = Arc::new(Notify::new());
-    // A new in-memory pool must account for a predecessor even when that
-    // predecessor predates admission. No new work until its run locks drain.
-    let mut pool_ready = lane.proxy.is_some();
+    // The jobs accepted and not started, by stream sequence: the lane starts the oldest
+    // first, and each shows on the hub as queued with its place (hgl-ai#1530).
+    let mut held = std::collections::BTreeMap::<u64, Held>::new();
+    // Jobs handed back at the held limit, by stream sequence, until pulled again or aged
+    // out of the stream: still this lane's to account for, not older jobs elsewhere
+    // (hgl-ai#1530 r23). Each is one the hub counts as handed out, so there are never more
+    // than the cap, or than the durable had handed out when it opened where a former
+    // setting allowed more: above the cap the hub hands out nothing new, so that excess
+    // only shrinks. Remembering fewer would leave an inherited excess unaccounted for, and
+    // the oldest job could never be shown to be the oldest (hgl-ai#1530 r23, Forge 7770).
+    let returned_max = cap.max(inbox.as_ref().map_or(0, |i| {
+        usize::try_from(i.opened_pending()).unwrap_or(usize::MAX)
+    }));
+    let mut returned = std::collections::BTreeSet::<u64>::new();
+    let mut kept_at = tokio::time::Instant::now();
     while let Some(inbox) = inbox.as_mut() {
         if *shutdown.borrow() || *drain.borrow() {
             break;
         }
         while jobs.try_join_next().is_some() {}
         lane.refresh_outgoing(false);
-        // With the outgoing builder's running builds: `concurrency` for both processes.
-        if !pool_ready {
-            pool_ready = lane
-                .runs
-                .admission_clear(lane.step_pool.is_some())
-                .unwrap_or_else(|e| {
-                    tracing::warn!(builder = %lane.label, "checking outgoing step admission: {e}");
-                    false
-                });
+        // With the outgoing builder's running builds: `concurrency` for both processes. The
+        // incoming one never waits for them to end: their steps count in its step pool
+        // through the pools' ledger (hgl-ai#1530).
+        // A lane that takes no job now (drained, retired or asleep) holds none either.
+        let accepting = lane.gate() == Gate::Active && lane.power_awake.load(Ordering::SeqCst);
+        if !accepting {
+            release(&mut held).await;
         }
-        let open = pool_ready
-            && lane.power_awake.load(Ordering::SeqCst)
-            && lane.swept.load(Ordering::SeqCst)
-            && !lane.promoting.load(Ordering::SeqCst)
-            && lane.gate() == Gate::Active
-            && lane.reachable()
-            && lane.load() < lane.slots;
-        if !open {
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
-                _ = idle.notified() => {}
-                _ = shutdown.changed() => {}
-                () = fired(&mut drain) => {}
-            }
-            continue;
+        let mut waiting = lane.waiting_for();
+        // An older job outstanding elsewhere comes back only through a pull: the lane pulls
+        // for it even with its queue full (hgl-ai#1530 r23).
+        let mut older_elsewhere = false;
+        if waiting.is_none() && !held.is_empty() {
+            let running = || {
+                let running = running.lock().unwrap_or_else(|e| e.into_inner());
+                running.values().map(|(_, seq)| *seq).collect()
+            };
+            let own = Own {
+                held: held.keys().copied().collect(),
+                running,
+            };
+            waiting = match held_back(inbox, &lane.runs, own, &mut returned).await {
+                Ok(why) => why,
+                Err(why) => {
+                    tracing::warn!(builder = %lane.label, "{why}");
+                    Some("cannot account for the jobs outstanding in its inbox".into())
+                }
+            };
+            older_elsewhere = waiting.is_some();
         }
-        let got = tokio::select! {
-            r = inbox.fetch(1, Duration::from_secs(2)) => r,
-            _ = shutdown.changed() => continue,
-            () = fired(&mut drain) => continue,
+        let held_max = lane.held_max.load(Ordering::SeqCst);
+        lane.set_waiting(held.len(), waiting.as_deref());
+        let next = if waiting.is_none() {
+            held.pop_first().map(|(_, h)| h)
+        } else {
+            None
         };
-        let deliveries = match got {
-            Ok(d) => d,
-            Err(e) => {
-                tracing::warn!(builder = %lane.label, "reading the inbox: {e}");
-                tokio::time::sleep(Duration::from_secs(2)).await;
+        let Some(Held { d, job, .. }) = next else {
+            if let Some(why) = &waiting {
+                record_queued(&bus, &lane, &mut held, why).await;
+            }
+            if !held.is_empty() && kept_at.elapsed() >= KEEPALIVE {
+                let by = tokio::time::Instant::now() + HUB_SIGNALS;
+                for h in held.values() {
+                    let _ = tokio::time::timeout_at(by, h.d.in_progress()).await;
+                }
+                kept_at = tokio::time::Instant::now();
+            }
+            if !accepting || (held.len() >= held_max && !older_elsewhere) {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                    _ = idle.notified() => {}
+                    _ = shutdown.changed() => {}
+                    () = fired(&mut drain) => {}
+                }
                 continue;
             }
-        };
-        for d in deliveries {
-            if d.note.kind != Kind::Build {
-                // `landed` or `closed`: a hint, never proof (notes are not authenticated,
-                // hgl-ai#16). Cleanup requires GitHub to confirm the pull request ended.
-                if d.note.kind.ends_task()
-                    && let (Some(ended), Some(repo)) = (&settings.pr_ended, d.note.repo.as_deref())
-                    && d.note.issue > 0
+            // Wait long only with nothing to start or show; otherwise look again soon.
+            let wait = if held.is_empty() && waiting.is_none() {
+                Duration::from_secs(2)
+            } else {
+                Duration::from_millis(500)
+            };
+            // Never cancelled here, by a shutdown, a drain or a timeout: a pull dropped after
+            // the hub sent its job would hide that job from every builder until `ack_wait`
+            // ends. The read bounds itself and hands back what it took (hgl-ai#1530).
+            let got = inbox
+                .fetch(held_max.saturating_sub(held.len()).max(1), wait)
+                .await;
+            let deliveries = match got {
+                Ok(d) => d,
+                Err(e) => {
+                    tracing::warn!(builder = %lane.label, "reading the inbox: {e}");
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    continue;
+                }
+            };
+            for d in deliveries {
+                returned.remove(&d.seq);
+                if let Some(job) = accept(&bus, &lane, &settings, &d).await {
+                    // A redelivery of a held job replaces it: the newer delivery is live.
+                    held.insert(
+                        d.seq,
+                        Held {
+                            d,
+                            job,
+                            shown: None,
+                        },
+                    );
+                }
+                // Past the limit (a pull for an older job at capacity), the newest goes
+                // back: the queue stays bounded and an older job takes its place.
+                if held.len() > held_max
+                    && let Some((seq, newest)) = held.pop_last()
                 {
-                    match store::verdicts_purge(&bus, ended, repo, d.note.issue).await {
-                        Ok(None | Some(0)) => {}
-                        Ok(Some(n)) => {
-                            tracing::info!(builder = %lane.label, "{repo} #{}: ended on GitHub; {n} gate build keys purged", d.note.issue)
-                        }
-                        Err(e) => {
-                            tracing::warn!(builder = %lane.label, "purging gate build keys of {repo} #{}: {e}", d.note.issue)
-                        }
+                    let delay = *lane.return_delay.lock().unwrap_or_else(|e| e.into_inner());
+                    let back = newest.d.nak(delay);
+                    let _ = tokio::time::timeout(HUB_SIGNALS, back).await;
+                    returned.insert(seq);
+                    // Never more than the hub can have handed out: one forgotten counts as
+                    // an older job elsewhere (the lane waits) until it is pulled again.
+                    while returned.len() > returned_max {
+                        returned.pop_last();
                     }
                 }
+                let mut high = lane.high_water.lock().unwrap_or_else(|e| e.into_inner());
+                *high = (high.0.max(held.len()), high.1.max(returned.len()));
+            }
+            continue;
+        };
+        let required_delivery = match crate::request::movement(&bus, &job.id).await {
+            Ok(Some(m)) if !m.owns_delivery(&job, &lane.label, d.seq) => {
                 let _ = d.ack().await;
                 continue;
             }
-            let job: BuildJob = match serde_json::from_str(d.note.body.trim()) {
-                Ok(j) => j,
-                Err(e) => {
-                    tracing::warn!(builder = %lane.label, seq = d.seq, "terminating a build note that is no job: {e}");
-                    let _ = d.term().await;
-                    continue;
-                }
-            };
-            if job
-                .check(&d.note)
-                .and_then(|()| check_verdict(&lane, &job))
-                .is_err()
-            {
-                tracing::warn!(builder = %lane.label, seq = d.seq, "invalid build job");
-                let _ = d.term().await;
-                continue;
-            }
-            // A delivery already in the pull can arrive after the lane starts draining.
-            if lane.gate() != Gate::Active {
+            Err(_) => {
                 let _ = d.nak(Duration::from_secs(5)).await;
                 continue;
             }
-            let required_delivery = match crate::request::movement(&bus, &job.id).await {
-                Ok(Some(m)) if !m.owns_delivery(&job, &lane.label, d.seq) => {
-                    let _ = d.ack().await;
-                    continue;
-                }
-                Err(_) => {
-                    let _ = d.nak(Duration::from_secs(5)).await;
-                    continue;
-                }
-                Ok(m) => m.map(|_| d.seq),
-            };
-            let claim = match claim(&lane, &job, required_delivery) {
-                Ok(c) => c,
-                Err(e) => {
-                    tracing::warn!(builder = %lane.label, seq = d.seq, from = %d.note.sender, "terminating a build job: {e}");
-                    let _ = d.term().await;
-                    continue;
-                }
-            };
-            let cancel = Cancel::default();
-            let occupied = {
-                let mut jobs = running.lock().unwrap_or_else(|e| e.into_inner());
-                match jobs.entry(job.id.clone()) {
-                    std::collections::btree_map::Entry::Vacant(slot) => {
-                        slot.insert(cancel.clone());
-                        false
-                    }
-                    std::collections::btree_map::Entry::Occupied(_) => true,
-                }
-            };
-            if occupied {
-                let _ = d.nak(Duration::from_secs(15)).await;
+            Ok(m) => m.map(|_| d.seq),
+        };
+        let claim = match claim(&lane, &job, required_delivery) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!(builder = %lane.label, seq = d.seq, from = %d.note.sender, "terminating a build job: {e}");
+                let _ = d.term().await;
                 continue;
             }
-            // Held on this host's disk while it runs: an incoming builder leaves it alone.
-            let run = match lane.runs.register(&job.id, lane.step_pool.is_some()) {
-                Ok(r) => Arc::new(Mutex::new(r)),
-                Err(e) => {
-                    tracing::warn!(builder = %lane.label, "registering build {}: {e}", job.id);
-                    running
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&job.id);
-                    let _ = d.nak(Duration::from_secs(15)).await;
-                    continue;
+        };
+        let cancel = Cancel::default();
+        let occupied = {
+            let mut jobs = running.lock().unwrap_or_else(|e| e.into_inner());
+            match jobs.entry(job.id.clone()) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert((cancel.clone(), d.seq));
+                    false
                 }
-            };
-            if lane.sleep_grace.is_some() {
-                lane.active_jobs
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push(ActiveBuild {
-                        seq: d.seq,
-                        job: job.clone(),
-                    });
-                if !lane.awake(&bus).await {
-                    lane.active_jobs
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .retain(|j| j.seq != d.seq);
-                    running
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&job.id);
-                    drop(run);
-                    let _ = d.nak(Duration::from_secs(5)).await;
-                    continue;
-                }
+                std::collections::btree_map::Entry::Occupied(_) => true,
             }
-            lane.busy.fetch_add(1, Ordering::SeqCst);
-            let (bus, lane, settings, running, idle) = (
-                bus.clone(),
-                lane.clone(),
-                settings.clone(),
-                running.clone(),
-                idle.clone(),
-            );
-            jobs.spawn(async move {
-                let snapshot =
-                    crate::worktree::ConsumedSnapshot::of(lane.snapshot_root.as_deref(), &job);
-                let d = Arc::new(d);
-                let keep = {
-                    let d = d.clone();
-                    tokio::spawn(async move {
-                        loop {
-                            tokio::time::sleep(KEEPALIVE).await;
-                            let _ = d.in_progress().await;
-                        }
-                    })
-                };
-                // A redelivered job that ended before (its receipt not yet published):
-                // publish that result, build nothing again.
-                let out = match claim {
-                    Claim::Saved(s) => JobOutcome::Publish(s),
-                    Claim::Run => {
-                        let _owner_guard = lane.owner_gate.clone().read_owned().await;
-                        if lane.promoting.load(Ordering::SeqCst) || lane.gate() != Gate::Active {
-                            JobOutcome::Retry
-                        } else {
-                            let at = d.note.created_at.clone();
-                            run_job(&bus, &lane, &settings, &job, &cancel, d.seq, &run, &at).await
-                        }
-                    }
-                };
-                // Acknowledged only once the result is published; until then the job
-                // stays ours (kept alive), and a crash redelivers it.
-                let published = match &out {
-                    JobOutcome::Publish(s) => finish(&bus, &lane, &job, s, &cancel, d.seq).await,
-                    JobOutcome::Done => true,
-                    JobOutcome::Retry => false,
-                };
-                keep.abort();
-                // Bounded: a lane stopping for a partition must not wait on the hub.
-                let bounded = Duration::from_secs(10);
-                if published {
-                    let _ = tokio::time::timeout(bounded, d.ack()).await;
-                } else {
-                    // Stopped by a shutdown: back to the inbox.
-                    let _ = tokio::time::timeout(bounded, d.nak(Duration::from_secs(15))).await;
-                    snapshot.retain();
-                }
+        };
+        if occupied {
+            let _ = d.nak(Duration::from_secs(15)).await;
+            continue;
+        }
+        // Held on this host's disk while it runs: an incoming builder leaves it alone.
+        let run = match lane.runs.register(&job.id, d.seq) {
+            Ok(r) => Arc::new(Mutex::new(r)),
+            Err(e) => {
+                tracing::warn!(builder = %lane.label, "registering build {}: {e}", job.id);
                 running
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(&job.id);
+                let _ = d.nak(Duration::from_secs(15)).await;
+                continue;
+            }
+        };
+        if lane.sleep_grace.is_some() {
+            lane.active_jobs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(ActiveBuild {
+                    seq: d.seq,
+                    job: job.clone(),
+                });
+            if !lane.awake(&bus).await {
                 lane.active_jobs
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .retain(|j| j.seq != d.seq);
+                running
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&job.id);
                 drop(run);
-                lane.busy.fetch_sub(1, Ordering::SeqCst);
-                idle.notify_one();
-            });
+                let _ = d.nak(Duration::from_secs(5)).await;
+                continue;
+            }
         }
+        lane.busy.fetch_add(1, Ordering::SeqCst);
+        let (bus, lane, settings, running, idle) = (
+            bus.clone(),
+            lane.clone(),
+            settings.clone(),
+            running.clone(),
+            idle.clone(),
+        );
+        jobs.spawn(async move {
+            let snapshot =
+                crate::worktree::ConsumedSnapshot::of(lane.snapshot_root.as_deref(), &job);
+            let d = Arc::new(d);
+            let keep = {
+                let d = d.clone();
+                tokio::spawn(async move {
+                    loop {
+                        tokio::time::sleep(KEEPALIVE).await;
+                        let _ = d.in_progress().await;
+                    }
+                })
+            };
+            // A redelivered job that ended before (its receipt not yet published):
+            // publish that result, build nothing again.
+            let out = match claim {
+                Claim::Saved(s) => JobOutcome::Publish(s),
+                Claim::Run => {
+                    let _owner_guard = lane.owner_gate.clone().read_owned().await;
+                    if lane.promoting.load(Ordering::SeqCst) || lane.gate() != Gate::Active {
+                        JobOutcome::Retry
+                    } else {
+                        let at = d.note.created_at.clone();
+                        run_job(&bus, &lane, &settings, &job, &cancel, d.seq, &run, &at).await
+                    }
+                }
+            };
+            // Acknowledged only once the result is published; until then the job
+            // stays ours (kept alive), and a crash redelivers it.
+            let published = match &out {
+                JobOutcome::Publish(s) => finish(&bus, &lane, &job, s, &cancel, d.seq).await,
+                JobOutcome::Done => true,
+                JobOutcome::Retry => false,
+            };
+            keep.abort();
+            // Bounded: a lane stopping for a partition must not wait on the hub.
+            let bounded = Duration::from_secs(10);
+            let forget = || {
+                running
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&job.id);
+                drop(run);
+            };
+            settle(
+                published,
+                forget,
+                || async {
+                    let _ = tokio::time::timeout(bounded, d.ack()).await;
+                },
+                // Stopped by a shutdown: back to the inbox.
+                || async {
+                    let _ = tokio::time::timeout(bounded, d.nak(Duration::from_secs(15))).await;
+                },
+            )
+            .await;
+            if !published {
+                snapshot.retain();
+            }
+            lane.active_jobs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|j| j.seq != d.seq);
+            lane.busy.fetch_sub(1, Ordering::SeqCst);
+            idle.notify_one();
+        });
     }
+    // Jobs accepted and not started go back to the inbox, for the incoming builder of a
+    // handover or this one when it runs again.
+    release(&mut held).await;
     // Draining (hgl-ai#1136): the running builds finish and publish first, unless a
     // shutdown (or a lost lease) comes before they do; a handover keeps them running.
     if !handover.load(Ordering::SeqCst) && !*shutdown.borrow() && !jobs.is_empty() {
@@ -1553,7 +1694,7 @@ async fn lane_loop(
         }
     } else {
         // Shutdown: stop running builds; they clean up and return their jobs.
-        for c in running.lock().unwrap_or_else(|e| e.into_inner()).values() {
+        for (c, _) in running.lock().unwrap_or_else(|e| e.into_inner()).values() {
             c.cancel();
         }
         while jobs.join_next().await.is_some() {}
@@ -1651,13 +1792,13 @@ pub(crate) fn same_host(holder: &str, host: &str, id: &str) -> bool {
 async fn finish_handed_over(
     lane: &Lane,
     jobs: &mut tokio::task::JoinSet<()>,
-    running: &Mutex<std::collections::BTreeMap<String, Cancel>>,
+    running: &Mutex<std::collections::BTreeMap<String, (Cancel, u64)>>,
     mut outer: watch::Receiver<bool>,
     mut handing: watch::Receiver<Handing>,
 ) {
     let stop_all = || {
         let running = running.lock().unwrap_or_else(|e| e.into_inner());
-        for c in running.values() {
+        for (c, _) in running.values() {
             c.cancel();
         }
         running.len()
@@ -2500,6 +2641,273 @@ enum Claim {
     Saved(Box<Summary>),
 }
 
+/// The most jobs a lane holds accepted and not started; more wait in its inbox, unseen.
+const HELD_MAX: usize = 64;
+/// The longest a lane spends signalling the hub about all the jobs it holds at once.
+const HUB_SIGNALS: Duration = Duration::from_secs(5);
+/// How long a job handed back at the held limit stays away: pulls in between can bring
+/// the older job the lane waits for.
+const RETURN_DELAY: Duration = Duration::from_secs(1);
+/// Beyond its held limit and slots, how many more jobs a lane's inbox hands out
+/// unacknowledged: those handed back at the limit, and older ones held elsewhere.
+pub const RECOVERY_ALLOWANCE: usize = 4;
+
+/// A job a lane accepted from its inbox and has not started (hgl-ai#1530).
+struct Held {
+    d: Delivery,
+    job: BuildJob,
+    /// The place and reason its hub record shows; `None` until written.
+    shown: Option<(u32, String)>,
+}
+
+/// Check one delivery from the inbox: the build job to hold, or `None` once it is dealt
+/// with (acknowledged, terminated or returned).
+async fn accept(
+    bus: &Arc<Bus>,
+    lane: &Lane,
+    settings: &Settings,
+    d: &Delivery,
+) -> Option<BuildJob> {
+    if d.note.kind != Kind::Build {
+        // `landed` or `closed`: a hint, never proof (notes are not authenticated,
+        // hgl-ai#16). Cleanup requires GitHub to confirm the pull request ended.
+        if d.note.kind.ends_task()
+            && let (Some(ended), Some(repo)) = (&settings.pr_ended, d.note.repo.as_deref())
+            && d.note.issue > 0
+        {
+            match store::verdicts_purge(bus, ended, repo, d.note.issue).await {
+                Ok(None | Some(0)) => {}
+                Ok(Some(n)) => {
+                    tracing::info!(builder = %lane.label, "{repo} #{}: ended on GitHub; {n} gate build keys purged", d.note.issue)
+                }
+                Err(e) => {
+                    tracing::warn!(builder = %lane.label, "purging gate build keys of {repo} #{}: {e}", d.note.issue)
+                }
+            }
+        }
+        let _ = d.ack().await;
+        return None;
+    }
+    let job: BuildJob = match serde_json::from_str(d.note.body.trim()) {
+        Ok(j) => j,
+        Err(e) => {
+            tracing::warn!(builder = %lane.label, seq = d.seq, "terminating a build note that is no job: {e}");
+            let _ = d.term().await;
+            return None;
+        }
+    };
+    if job
+        .check(&d.note)
+        .and_then(|()| check_verdict(lane, &job))
+        .is_err()
+    {
+        tracing::warn!(builder = %lane.label, seq = d.seq, "invalid build job");
+        let _ = d.term().await;
+        return None;
+    }
+    // A delivery already in the pull can arrive after the lane starts draining.
+    if lane.gate() != Gate::Active {
+        let _ = d.nak(Duration::from_secs(5)).await;
+        return None;
+    }
+    Some(job)
+}
+
+/// The hub's side of a lane's inbox that admission reads (hgl-ai#1530).
+trait Outstanding {
+    /// Deliveries handed out and not acknowledged, by any reader.
+    async fn ack_pending(&mut self) -> hgl_ai_bus::Result<u64>;
+    /// The lowest stream sequence the stream still keeps.
+    async fn first_kept(&mut self) -> hgl_ai_bus::Result<u64>;
+}
+
+impl Outstanding for hgl_ai_bus::Inbox {
+    async fn ack_pending(&mut self) -> hgl_ai_bus::Result<u64> {
+        hgl_ai_bus::Inbox::ack_pending(self).await
+    }
+    async fn first_kept(&mut self) -> hgl_ai_bus::Result<u64> {
+        hgl_ai_bus::Inbox::first_kept(self).await
+    }
+}
+
+/// This process's share of its inbox's outstanding deliveries, as admission samples it.
+struct Own<R: FnOnce() -> Vec<u64>> {
+    /// The stream sequences of the jobs held, oldest first.
+    held: Vec<u64>,
+    /// The stream sequences of the jobs running now, sampled only after the hub answers.
+    running: R,
+}
+
+/// Why the oldest held job must not start yet (hgl-ai#1530), or `None`; an error when the
+/// hub or the run registry cannot be read (the lane waits on that too).
+///
+/// The hub's count of deliveries handed out is read first, then the lowest sequence the
+/// stream keeps. A delivery below it has aged out: the hub counts it no more and never
+/// hands it out again. A job handed back that aged out is forgotten, not waited for (r23,
+/// Forge 7770), and no aged-out delivery is credited, held, running here or elsewhere
+/// (Forge 7789): a run outlives its delivery, and its credit would hide an older job.
+/// Then:
+/// - a job handed back that is older than all held starts first, once pulled again;
+/// - a live run of an older builder process proves nothing about its delivery (it
+///   acknowledges before it releases the run): nothing starts until it ends;
+/// - any delivery the hub counts that neither this process (held, handed back, running)
+///   nor the lane's other processes provably account for is older: a job a former process
+///   took and never returned (it stopped first) or returned with a delay. It comes back
+///   here when its `ack_wait` or delay ends; until then nothing newer starts.
+async fn held_back<R: FnOnce() -> Vec<u64>>(
+    inbox: &mut impl Outstanding,
+    live: &Live,
+    own: Own<R>,
+    returned: &mut std::collections::BTreeSet<u64>,
+) -> Result<Option<String>, String> {
+    let pending = inbox
+        .ack_pending()
+        .await
+        .map_err(|e| format!("reading the inbox's outstanding jobs: {e}"))?;
+    // After the count: a delivery aging out in between is not credited while still counted,
+    // and the lane waits a pass; never the other way round (r23).
+    let first = inbox
+        .first_kept()
+        .await
+        .map_err(|e| format!("reading what the notes stream keeps: {e}"))?;
+    *returned = returned.split_off(&first);
+    let Some(&first_held) = own.held.first() else {
+        return Ok(None);
+    };
+    if returned.first().is_some_and(|&back| back < first_held) {
+        return Ok(Some(
+            "waiting for an earlier job it handed back to come back".into(),
+        ));
+    }
+    let kept = |seqs: &[u64]| seqs.iter().filter(|&&s| s >= first).count();
+    let ours = || {
+        let running = kept(&(own.running)());
+        accounted(live, kept(&own.held) + returned.len() + running, first)
+    };
+    unaccounted(pending, ours)
+}
+
+/// What the lane provably accounts for of its inbox's outstanding deliveries.
+#[derive(Debug, PartialEq, Eq)]
+enum Ours {
+    /// This many, each still handed out.
+    Counted(u64),
+    /// This many runs of an older builder process are live: unknown (hgl-ai#1530 r23).
+    Legacy(usize),
+}
+
+/// The deliveries this lane provably accounts for: `own` (this process's), and the runs
+/// the lane's other processes hold now, from a fresh scan of the run registry; never the
+/// heartbeat's cached count, which may be older (hgl-ai#1530 r23). Only runs of processes
+/// that release a run before acknowledging its job ([`crate::live::RELEASED_FIRST`])
+/// count, and only while the stream keeps their delivery (sequence `first` on). An older
+/// builder acknowledges first, so while one of its runs is live the count proves nothing
+/// ([`Ours::Legacy`]). A run file that cannot be read is an error.
+fn accounted(live: &Live, own: usize, first: u64) -> std::io::Result<Ours> {
+    let others = live.others()?;
+    Ok(match others.legacy() {
+        0 => {
+            let kept = others.released_first.iter().filter(|&&s| s >= first);
+            Ours::Counted(u64::try_from(own.saturating_add(kept.count())).unwrap_or(u64::MAX))
+        }
+        n => Ours::Legacy(n),
+    })
+}
+
+/// Why the hub's count of deliveries handed out (`pending`, read first) keeps the oldest
+/// held job waiting, given what `ours` accounts for (sampled after, hgl-ai#1530 r23). A
+/// delivery stops being counted as ours before it stops being pending ([`settle`]), and a
+/// lane adds to its own only between these reads, so every delivery sampled as ours was
+/// pending when the hub answered. A job that ends in between leaves too many unaccounted
+/// (the lane waits a pass), never too few (a newer job starting before an older one).
+fn unaccounted(
+    pending: u64,
+    ours: impl FnOnce() -> std::io::Result<Ours>,
+) -> Result<Option<String>, String> {
+    match ours().map_err(|e| format!("reading the lane's runs: {e}"))? {
+        Ours::Legacy(n) => Ok(Some(format!(
+            "waiting for {n} jobs of an older builder process to end"
+        ))),
+        Ours::Counted(ours) => Ok(match pending.saturating_sub(ours) {
+            0 => None,
+            n => Some(format!(
+                "waiting for {n} earlier jobs a former builder process took to come back"
+            )),
+        }),
+    }
+}
+
+/// End a started job's delivery: `ack` it once its result is published, else `nak` it
+/// back to the inbox. `forget` stops counting it as this process's (its entry among the
+/// running jobs, and the run marker the incoming builder of a handover counts). What a
+/// lane counts as accounted for must never include a delivery the hub no longer counts as
+/// handed out, or an older job outstanding elsewhere goes unseen ([`held_back`],
+/// hgl-ai#1530 r23). An acknowledged delivery leaves the hub's count at once, so it is
+/// forgotten first. A returned one stays in that count until it is delivered again, so it
+/// is forgotten after, and its run marker keeps its unfinished record from looking
+/// orphaned until then.
+async fn settle<A, N>(
+    published: bool,
+    forget: impl FnOnce(),
+    ack: impl FnOnce() -> A,
+    nak: impl FnOnce() -> N,
+) where
+    A: std::future::Future<Output = ()>,
+    N: std::future::Future<Output = ()>,
+{
+    if published {
+        forget();
+        ack().await;
+    } else {
+        nak().await;
+        forget();
+    }
+}
+
+/// Return every held job to the inbox, at once and in order.
+async fn release(held: &mut std::collections::BTreeMap<u64, Held>) {
+    // Bounded: a lane stopping for a partition must not wait on the hub. A job not
+    // returned comes back when its `ack_wait` ends.
+    let by = tokio::time::Instant::now() + HUB_SIGNALS;
+    for h in std::mem::take(held).into_values() {
+        let _ = tokio::time::timeout_at(by, h.d.nak(Duration::ZERO)).await;
+    }
+}
+
+/// Show each held job on the hub as queued, with its place and `why`, where that changed.
+/// A failed write is tried again on the next pass.
+async fn record_queued(
+    bus: &Bus,
+    lane: &Lane,
+    held: &mut std::collections::BTreeMap<u64, Held>,
+    why: &str,
+) {
+    let mut builder = None;
+    for (n, (seq, h)) in held.iter_mut().enumerate() {
+        let place = (u32::try_from(n + 1).unwrap_or(u32::MAX), why.to_owned());
+        if h.shown.as_ref() == Some(&place) {
+            continue;
+        }
+        let b = builder.get_or_insert_with(|| lane.record());
+        let mut s = crate::request::queued(&h.job, b);
+        s.queue_position = Some(place.0);
+        s.reason = Some(place.1.clone());
+        let put = store::run_put_queued(bus, &s, &h.job, *seq);
+        match tokio::time::timeout(Duration::from_secs(5), put).await {
+            // `false`: the run started, ended or moved; its record is not this lane's.
+            Ok(Ok(_)) => h.shown = Some(place),
+            Ok(Err(e)) => {
+                tracing::warn!(builder = %lane.label, "recording queued build {}: {e}", h.job.id);
+                return;
+            }
+            Err(_) => {
+                tracing::warn!(builder = %lane.label, "recording queued build {}: no answer", h.job.id);
+                return;
+            }
+        }
+    }
+}
+
 /// Bind the job's id to this request: a new id gets a log directory holding the request;
 /// a known id is this request again only if the request is the same (a redelivery or a
 /// retry), and is refused when it is another, so no result answers a request it was not
@@ -2758,6 +3166,7 @@ where
                 gib,
                 cfg.builder.concurrency,
                 cfg.builder.parallel_revisions.clone(),
+                lane.runs.dir(),
             )
             .map_err(|e| err(&e))?;
             lane.step_pool = Some(pool);
@@ -2877,6 +3286,250 @@ mod tests {
     use hgl_ai_proto::build::StepSummary;
 
     use super::*;
+
+    /// A scripted hub for admission: its answers (`None`: no answer), a hook run while it
+    /// counts, and the reads in the order made.
+    struct Hub<F: FnMut()> {
+        pending: Option<u64>,
+        first_kept: Option<u64>,
+        while_counting: F,
+        reads: Vec<&'static str>,
+    }
+
+    fn hub(pending: Option<u64>, first_kept: Option<u64>) -> Hub<impl FnMut()> {
+        Hub {
+            pending,
+            first_kept,
+            while_counting: || {},
+            reads: Vec::new(),
+        }
+    }
+
+    fn unanswered() -> hgl_ai_bus::BusError {
+        hgl_ai_bus::BusError::Unreachable {
+            url: "nats://hub".into(),
+            reason: "no answer".into(),
+        }
+    }
+
+    impl<F: FnMut()> Outstanding for Hub<F> {
+        async fn ack_pending(&mut self) -> hgl_ai_bus::Result<u64> {
+            self.reads.push("ack_pending");
+            (self.while_counting)();
+            self.pending.ok_or_else(unanswered)
+        }
+        async fn first_kept(&mut self) -> hgl_ai_bus::Result<u64> {
+            self.reads.push("first_kept");
+            self.first_kept.ok_or_else(unanswered)
+        }
+    }
+
+    /// Admission of a held job at stream sequence `first_held` with `held` held and
+    /// nothing running.
+    async fn admit(
+        hub: &mut impl Outstanding,
+        live: &Live,
+        first_held: u64,
+        held: usize,
+        returned: &mut std::collections::BTreeSet<u64>,
+    ) -> Result<Option<String>, String> {
+        let own = Own {
+            held: (first_held..).take(held).collect(),
+            running: Vec::new,
+        };
+        held_back(hub, live, own, returned).await
+    }
+
+    const ELSEWHERE_1: &str =
+        "waiting for 1 earlier jobs a former builder process took to come back";
+
+    /// hgl-ai#1530 r23 (Forge 7724, 7742): the incoming lane holds B, a former process
+    /// holds A, and the outgoing builder runs X. While the hub answers (A and B pending),
+    /// X releases its run and is acknowledged, and a paused heartbeat publishes its old
+    /// count of one outgoing job. Admission scans the run registry afresh after the hub
+    /// answers and never reads that cache: X is gone, so A counts as elsewhere and B waits.
+    #[tokio::test]
+    async fn admission_counts_a_fresh_scan_taken_after_the_hub_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let logs = dir.path().join("lab1");
+        let (outgoing, incoming) = (Live::new(&logs), Live::new(&logs));
+        let x = std::cell::Cell::new(Some(
+            outgoing.register("20261210-150000-aaaaaa", 1).unwrap(),
+        ));
+        let cache = std::cell::Cell::new(None::<(u32, u32)>);
+        assert_eq!(
+            accounted(&incoming, 1, 1).unwrap(),
+            Ours::Counted(2),
+            "X counts while it is held"
+        );
+        let mut hub = Hub {
+            while_counting: || {
+                drop(x.take());
+                cache.set(Some((std::process::id(), 1)));
+            },
+            pending: Some(2),
+            first_kept: Some(1),
+            reads: Vec::new(),
+        };
+        let mut returned = Default::default();
+        let why = admit(&mut hub, &incoming, 7, 1, &mut returned).await;
+        assert_eq!(why, Ok(Some(ELSEWHERE_1.into())));
+        assert!(
+            cache.get().is_some(),
+            "the stale cache was there, and ignored"
+        );
+    }
+
+    /// hgl-ai#1530 r23: a scan of the run registry that fails, or a hub count or stream
+    /// state that cannot be read, is an error, never zero: the lane waits.
+    #[tokio::test]
+    async fn an_unread_count_or_scan_makes_the_lane_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let logs = dir.path().join("lab1");
+        std::fs::write(logs.with_extension("live"), "not a directory").unwrap();
+        let broken = Live::new(&logs);
+        let none = Default::default;
+        let scan = admit(&mut hub(Some(2), Some(1)), &broken, 7, 1, &mut none()).await;
+        assert!(scan.unwrap_err().contains("reading the lane's runs"));
+        let fine = Live::new(&dir.path().join("lab2"));
+        let count = admit(&mut hub(None, Some(1)), &fine, 7, 1, &mut none()).await;
+        assert!(count.unwrap_err().contains("outstanding jobs"));
+        let mut returned = std::collections::BTreeSet::from([9]);
+        let kept = admit(&mut hub(Some(2), None), &fine, 7, 1, &mut returned).await;
+        assert!(kept.unwrap_err().contains("what the notes stream keeps"));
+    }
+
+    /// hgl-ai#1530 r23 (Forge 7770): B was handed back at the held limit and aged out of
+    /// the notes stream while away; JetStream never hands it out again. Admission reads
+    /// what the stream keeps after the hub's count and forgets B, so C, newer, starts
+    /// instead of waiting for B for ever. While the stream still keeps B, C waits for it;
+    /// and B aging out between the two reads makes C wait one pass more, never start early.
+    #[tokio::test]
+    async fn a_handed_back_job_the_stream_no_longer_keeps_is_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = Live::new(&dir.path().join("lab1"));
+        let (b, c) = (5, 7);
+        let mut returned = std::collections::BTreeSet::from([b]);
+        let mut kept = hub(Some(2), Some(b));
+        let why = admit(&mut kept, &live, c, 1, &mut returned).await;
+        assert_eq!(
+            why,
+            Ok(Some(
+                "waiting for an earlier job it handed back to come back".into()
+            ))
+        );
+        assert_eq!(returned, [b].into());
+
+        let mut aged = hub(Some(1), Some(b + 1));
+        assert_eq!(admit(&mut aged, &live, c, 1, &mut returned).await, Ok(None));
+        assert!(returned.is_empty());
+        assert_eq!(aged.reads, ["ack_pending", "first_kept"], "count first");
+
+        let mut returned = std::collections::BTreeSet::from([b]);
+        let mut between = hub(Some(2), Some(b + 1));
+        let why = admit(&mut between, &live, c, 1, &mut returned).await;
+        assert_eq!(why, Ok(Some(ELSEWHERE_1.into())));
+    }
+
+    /// hgl-ai#1530 r23 (architect 58119, Forge 7770): a builder older than this
+    /// acknowledges a job before it releases the run. B is held with a slot free while
+    /// such a run X is live; X's ACK has reached the hub, which counts only B. The count
+    /// alone would start B with X's run still held: admission waits for the run to end
+    /// instead. A run of this builder (it releases first) is credited.
+    #[tokio::test]
+    async fn a_live_run_of_an_older_builder_holds_admission_until_it_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let logs = dir.path().join("lab1");
+        let incoming = Live::new(&logs);
+        let legacy = logs.with_extension("live").join("20261210-150001-bbbbbb");
+        let lock = crate::lock::FileLock::try_lock(&legacy).unwrap().unwrap();
+        lock.rewrite(b"pid 1\njob-dir\n").unwrap();
+        assert_eq!(accounted(&incoming, 1, 1).unwrap(), Ours::Legacy(1));
+        let none = Default::default;
+        let why = admit(&mut hub(Some(1), Some(1)), &incoming, 7, 1, &mut none()).await;
+        assert_eq!(
+            why,
+            Ok(Some(
+                "waiting for 1 jobs of an older builder process to end".into()
+            ))
+        );
+        drop(lock);
+        let why = admit(&mut hub(Some(1), Some(1)), &incoming, 7, 1, &mut none()).await;
+        assert_eq!(why, Ok(None), "once its run ends");
+        let current = Live::new(&logs)
+            .register("20261210-150002-cccccc", 1)
+            .unwrap();
+        assert_eq!(accounted(&incoming, 1, 1).unwrap(), Ours::Counted(2));
+        drop(current);
+    }
+
+    /// hgl-ai#1530 r23 (Forge 7770): a held run file that cannot be read fails admission
+    /// (the lane waits), never reads as a run with nothing in it.
+    #[tokio::test]
+    async fn a_run_file_that_cannot_be_read_holds_admission() {
+        let dir = tempfile::tempdir().unwrap();
+        let logs = dir.path().join("lab1");
+        let incoming = Live::new(&logs);
+        let path = logs.with_extension("live").join("20261210-150001-bbbbbb");
+        let lock = crate::lock::FileLock::try_lock(&path).unwrap().unwrap();
+        lock.rewrite(b"pid 1\n\xff\xfe\n").unwrap();
+        let none = Default::default;
+        let why = admit(&mut hub(Some(1), Some(1)), &incoming, 7, 1, &mut none()).await;
+        let why = why.unwrap_err();
+        assert!(
+            why.contains("reading the lane's runs: reading run"),
+            "{why}"
+        );
+        drop(lock);
+    }
+
+    /// hgl-ai#1530 r23 (Forge 7789): two slots, a held limit of one. In stream order, X
+    /// runs (here, or in the outgoing process), a former reader holds A, B is held and C
+    /// is handed back. The hub counts four and the lane accounts for three, so B waits for
+    /// A. X's delivery then ages out while X still runs: the hub counts three (A, B, C).
+    /// X is no longer credited, so B still waits for A, with a slot free.
+    #[tokio::test]
+    async fn a_running_job_whose_delivery_aged_out_is_not_credited() {
+        let (x, b, c) = (1, 3, 4);
+        let dir = tempfile::tempdir().unwrap();
+        let logs = dir.path().join("lab1");
+        let incoming = Live::new(&logs);
+        let wait = Ok(Some(ELSEWHERE_1.to_string()));
+        for here in [true, false] {
+            let outgoing = Live::new(&logs);
+            let marker = (!here).then(|| outgoing.register("20261210-150000-aaaaaa", x));
+            for (pending, first_kept) in [(4, x), (3, x + 1)] {
+                let mut returned = std::collections::BTreeSet::from([c]);
+                let own = Own {
+                    held: vec![b],
+                    running: || if here { vec![x] } else { Vec::new() },
+                };
+                let mut hub = hub(Some(pending), Some(first_kept));
+                let why = held_back(&mut hub, &incoming, own, &mut returned).await;
+                assert_eq!(why, wait, "X here {here}, X kept {}", first_kept == x);
+                assert_eq!(returned, [c].into());
+            }
+            drop(marker);
+        }
+    }
+
+    /// hgl-ai#1530 r23: a published job stops counting as this process's before its ack
+    /// (the ack lowers the hub's count at once); a returned one only after its nak (it
+    /// stays counted on the hub until delivered again).
+    #[tokio::test]
+    async fn a_job_is_counted_as_ours_only_while_the_hub_counts_it() {
+        for (published, want) in [(true, ["forget", "ack"]), (false, ["nak", "forget"])] {
+            let seen = std::cell::RefCell::new(Vec::new());
+            settle(
+                published,
+                || seen.borrow_mut().push("forget"),
+                || async { seen.borrow_mut().push("ack") },
+                || async { seen.borrow_mut().push("nak") },
+            )
+            .await;
+            assert_eq!(seen.into_inner(), want, "published {published}");
+        }
+    }
 
     #[test]
     fn builder_maintenance_requires_a_matching_fresh_tick() {

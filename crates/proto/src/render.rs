@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use crate::build::{SlotUse, StepStatus, Summary};
+use crate::build::{BuildStatus, SlotUse, StepStatus, Summary};
 
 /// Errors and failing tests shown in the text and kept on the hub.
 pub const SHOWN: usize = 20;
@@ -144,6 +144,9 @@ fn render_at(s: &Summary, width: usize, shown: usize) -> String {
     }
     if let Some(q) = s.queued_ms {
         let _ = writeln!(o, "  queued {} before it started", ms(q));
+    }
+    if let Some(n) = s.queue_position.filter(|_| s.status == BuildStatus::Queued) {
+        let _ = writeln!(o, "  position {n} in the queue of {}", s.host);
     }
     if let Some(r) = &s.reason {
         let _ = writeln!(o, "  {}", cut(r, width));

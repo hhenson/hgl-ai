@@ -1111,6 +1111,7 @@ mod tests {
             slot: None,
             worktree: job.worktree,
             queued_ms: None,
+            queue_position: None,
             checkout_sha: None,
             tree: None,
             v: BUILD_VERSION,
