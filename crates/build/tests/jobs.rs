@@ -3616,7 +3616,7 @@ fn queue_recipe(root: &Path) -> String {
     format!(
         "repo = \"demo\"\n\
          [[step]]\nname = \"long\"\nmemcap_gb = 1\ntime = \"2m\"\n\
-         run = \"echo \\\"long $HGL_AI_BUILD_ID\\\" >> {m} && while [ ! -e {g} ]; do sleep 0.1; done && test -f f.txt\"\n\
+         run = \"echo \\\"long $HGL_AI_BUILD_ID\\\" >> {m} && while [ ! -e {g} ]; do sleep 0.1; done && echo \\\"long-end $HGL_AI_BUILD_ID\\\" >> {m} && test -f f.txt\"\n\
          [[step]]\nname = \"quick\"\nmemcap_gb = 1\ntime = \"2m\"\n\
          run = \"echo \\\"quick $HGL_AI_BUILD_ID\\\" >> {m} && test -f f.txt\"\n",
         m = root.join("marks").display(),
@@ -3722,11 +3722,13 @@ async fn a_full_lane_shows_its_queue_and_starts_it_in_order() {
     r.stop().await;
 }
 
-/// hgl-ai#1530, as seen on linux192: during a handover from a builder with a step pool,
-/// a job sent meanwhile shows on the hub as queued on the incoming builder, waiting for
-/// the outgoing PID to drain, instead of having no record; it runs once that build ends.
+/// hgl-ai#1530, as seen on linux192: during a handover between builders with a step pool,
+/// the incoming builder takes a job at once, beside the outgoing builder's build, instead
+/// of waiting for that build to end. Its step waits only for the bytes the outgoing build
+/// holds (a 1 GiB pool, one 1 GiB step each): it runs after the outgoing step ends. A job
+/// sent while every slot is busy shows why it waits, naming the outgoing PID.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_job_sent_during_a_pooled_handover_shows_why_it_waits() {
+async fn a_pooled_handover_admits_against_the_outgoing_reservations() {
     let Some(mut r) = Rig::start_with(Opts {
         concurrency: Some(2),
         step_memory_gib: Some(1),
@@ -3746,7 +3748,9 @@ async fn a_job_sent_during_a_pooled_handover_shows_why_it_waits() {
     store::recipe_put(&r.bus, &queue_recipe(&r.root), None)
         .await
         .unwrap();
-    let long = step_job(&r, "20261210-090000-aaaaaa", "long");
+    // At the first head: only the incoming job checks out the second.
+    let mut long = r.job("20261210-090000-aaaaaa", &r.heads[0]);
+    long.steps = Some(vec!["long".into()]);
     r.send(&long).await;
     until("the long build did not start", || async {
         marks(&r).iter().any(|m| m.starts_with("long "))
@@ -3764,26 +3768,58 @@ async fn a_job_sent_during_a_pooled_handover_shows_why_it_waits() {
             .any(|b| b.outgoing.as_ref().is_some_and(|o| o.jobs == 1))
     })
     .await;
+    // Taken at once; its step waits for the pool.
     let quick = step_job(&r, "20261210-090001-bbbbbb", "quick");
     r.send(&quick).await;
-    let why = format!(
-        "waiting for outgoing PID {} to drain, 1 jobs left",
-        std::process::id()
-    );
-    until("the job sent during the handover has no record", || async {
-        queued(&r, &quick.id).await == Some((1, why.clone()))
+    until("the incoming builder did not take the job", || async {
+        store::run_get(&r.bus, &quick.id)
+            .await
+            .unwrap()
+            .is_some_and(|s| s.status == BuildStatus::Running)
     })
     .await;
-    until("the builder record does not say why it waits", || async {
-        waiting(&r).await == Some((1, why.clone()))
+    // Checked out, its step ready: it still does not run while the outgoing step holds
+    // the pool. Correct code never runs it here; the window only lets a pool that does
+    // not count the outgoing bytes show itself.
+    let slots = r.root.join("work/builder/cargo-cache").join(mine());
+    until("the job was not checked out", || async {
+        std::fs::read_dir(&slots).is_ok_and(|d| {
+            d.flatten().any(|e| {
+                std::fs::read_to_string(e.path().join("src/f.txt")).is_ok_and(|t| t == "two\n")
+            })
+        })
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        !marks(&r).contains(&format!("quick {}", quick.id)),
+        "{:?}",
+        marks(&r)
+    );
+    // Both slots busy, one by the outgoing builder: a third job says so.
+    let third = step_job(&r, "20261210-090002-cccccc", "quick");
+    r.send(&third).await;
+    let why = format!("2/2 slots busy, 1 by outgoing PID {}", std::process::id());
+    until("the job behind them does not say why it waits", || async {
+        queued(&r, &third.id).await == Some((1, why.clone()))
     })
     .await;
 
     std::fs::write(r.root.join("go"), "").unwrap();
-    let s = r.receipt(&long.id).await;
-    assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
-    let s = r.receipt(&quick.id).await;
-    assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+    for id in [&long.id, &quick.id, &third.id] {
+        let s = r.receipt(id).await;
+        assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+    }
+    let m = marks(&r);
+    let at = |line: String| {
+        m.iter()
+            .position(|l| *l == line)
+            .unwrap_or_else(|| panic!("no {line}: {m:?}"))
+    };
+    assert!(
+        at(format!("long-end {}", long.id)) < at(format!("quick {}", quick.id)),
+        "the incoming step waited for the outgoing one's bytes: {m:?}"
+    );
     let ended = tokio::time::timeout(Duration::from_secs(60), r.svc.take().unwrap())
         .await
         .unwrap();

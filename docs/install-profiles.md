@@ -1200,7 +1200,11 @@ The Linux builder service alternates between `hgl-ai-builder.service` and
 (run as a separate builder account, with its builder-role credential as
 `--token-file`) start the other unit. `hgl-ai builder handover`, as the builder's
 account, does the same with the running unit's own file and drop-ins: a configuration
-change with no upgrade. The first install over a builder without handover support
+change with no upgrade. A handover recorded as unfinished whose outgoing unit has
+exited (a builder that handed itself over can exit on its own SIGHUP before it records
+the switch) is recorded as finished, with a line saying so, and the new handover goes on;
+one whose outgoing unit still runs is refused, naming both units and the outgoing
+one's state (hgl-ai#1530). The first install over a builder without handover support
 restarts it.
 
 The incoming builder signals readiness after it has connected to the hub, read its

@@ -392,17 +392,8 @@ impl Lane {
     }
 
     /// Why this lane starts no job now (hgl-ai#1530); `None`: it can start one.
-    /// `pool_ready`: the outgoing builder's builds no longer hold up step admission.
-    fn waiting_for(&self, pool_ready: bool) -> Option<String> {
+    fn waiting_for(&self) -> Option<String> {
         let outgoing = self.outgoing();
-        if !pool_ready {
-            return Some(match outgoing {
-                Some((pid, jobs)) => {
-                    format!("waiting for outgoing PID {pid} to drain, {jobs} jobs left")
-                }
-                None => "waiting for the outgoing builder's builds to drain".into(),
-            });
-        }
         let gate = self.gate();
         let why = if !self.power_awake.load(Ordering::SeqCst) {
             "the builder is asleep".to_string()
@@ -1352,9 +1343,6 @@ async fn lane_loop(
     ));
     let mut jobs = tokio::task::JoinSet::new();
     let idle = Arc::new(Notify::new());
-    // A new in-memory pool must account for a predecessor even when that
-    // predecessor predates admission. No new work until its run locks drain.
-    let mut pool_ready = lane.proxy.is_some();
     // The jobs accepted and not started, by stream sequence: the lane starts the oldest
     // first, and each shows on the hub as queued with its place (hgl-ai#1530).
     let mut held = std::collections::BTreeMap::<u64, Held>::new();
@@ -1365,22 +1353,15 @@ async fn lane_loop(
         }
         while jobs.try_join_next().is_some() {}
         lane.refresh_outgoing(false);
-        // With the outgoing builder's running builds: `concurrency` for both processes.
-        if !pool_ready {
-            pool_ready = lane
-                .runs
-                .admission_clear(lane.step_pool.is_some())
-                .unwrap_or_else(|e| {
-                    tracing::warn!(builder = %lane.label, "checking outgoing step admission: {e}");
-                    false
-                });
-        }
+        // With the outgoing builder's running builds: `concurrency` for both processes. The
+        // incoming one never waits for them to end: their steps count in its step pool
+        // through the pools' ledger (hgl-ai#1530).
         // A lane that takes no job now (drained, retired or asleep) holds none either.
         let accepting = lane.gate() == Gate::Active && lane.power_awake.load(Ordering::SeqCst);
         if !accepting {
             release(&mut held).await;
         }
-        let waiting = lane.waiting_for(pool_ready);
+        let waiting = lane.waiting_for();
         lane.set_waiting(held.len(), waiting.as_deref());
         let next = if waiting.is_none() {
             held.pop_first().map(|(_, h)| h)
@@ -1479,7 +1460,7 @@ async fn lane_loop(
             continue;
         }
         // Held on this host's disk while it runs: an incoming builder leaves it alone.
-        let run = match lane.runs.register(&job.id, lane.step_pool.is_some()) {
+        let run = match lane.runs.register(&job.id) {
             Ok(r) => Arc::new(Mutex::new(r)),
             Err(e) => {
                 tracing::warn!(builder = %lane.label, "registering build {}: {e}", job.id);
@@ -2925,6 +2906,7 @@ where
                 gib,
                 cfg.builder.concurrency,
                 cfg.builder.parallel_revisions.clone(),
+                lane.runs.dir(),
             )
             .map_err(|e| err(&e))?;
             lane.step_pool = Some(pool);
