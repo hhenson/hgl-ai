@@ -814,32 +814,34 @@ async fn b2c2_compatible_readers_preserve_order_floors_and_shadow_on_both_layout
         );
         let ctrl_seq = seat_bus.send(&ctrl_msg).await.unwrap().seq;
         let screen_consumer = Seat::screen().consumer();
-        let deadline = Instant::now() + Duration::from_secs(20);
-        loop {
-            let info = stream.consumer_info(&screen_consumer).await.unwrap();
-            if info.num_pending == 1 {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "accounts {accounts}: screen consumer did not count the controller note: {info:?}"
-            );
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        let mut sbatch = old_screen_consumer
-            .fetch()
-            .max_messages(1)
-            .messages()
-            .await
-            .unwrap();
-        let sfirst = match futures::StreamExt::next(&mut sbatch).await {
-            Some(message) => message.unwrap(),
-            None => {
+        let mut last_info = None;
+        let first = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
                 let info = stream.consumer_info(&screen_consumer).await.unwrap();
-                panic!(
-                    "accounts {accounts}: screen pull ended without the controller note: {info:?}"
-                );
+                let ready = info.num_pending == 1;
+                last_info = Some(info);
+                if ready {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
             }
+            let mut sbatch = old_screen_consumer
+                .fetch()
+                .max_messages(1)
+                .messages()
+                .await
+                .unwrap();
+            futures::StreamExt::next(&mut sbatch).await
+        })
+        .await;
+        let sfirst = match first {
+            Ok(Some(message)) => message.unwrap(),
+            Ok(None) => panic!(
+                "accounts {accounts}: screen pull ended without the controller note: {last_info:?}"
+            ),
+            Err(_) => panic!(
+                "accounts {accounts}: timed out waiting for the screen consumer or pull: {last_info:?}"
+            ),
         };
         assert_eq!(sfirst.info().unwrap().stream_sequence, ctrl_seq);
         sfirst.double_ack().await.unwrap();
