@@ -409,6 +409,28 @@ impl Rig {
             .map(|m| m.sequence)
     }
 
+    /// Age every note out of the notes stream, as its 14-day `max_age` does (here made a
+    /// second for the moment): what the stream no longer keeps is never handed out again.
+    async fn age_out_notes(&self) {
+        let client = async_nats::ConnectOptions::with_token(self._nats.token().to_string())
+            .connect(self._nats.url())
+            .await
+            .unwrap();
+        let js = async_nats::jetstream::new(client);
+        let stream = js.get_stream("HGL_NOTES").await.unwrap();
+        let kept = stream.cached_info().config.clone();
+        let mut short = kept.clone();
+        short.max_age = Duration::from_secs(1);
+        short.duplicate_window = Duration::from_millis(500);
+        js.update_stream(&short).await.unwrap();
+        until("the notes did not age out", || async {
+            let s = js.get_stream("HGL_NOTES").await.unwrap();
+            s.cached_info().state.messages == 0
+        })
+        .await;
+        js.update_stream(&kept).await.unwrap();
+    }
+
     /// The builder inbox's consumer as the hub counts it: handed out and not acknowledged,
     /// not handed out yet, and its cap.
     async fn inbox_counts(&self) -> (u64, u64, i64) {
@@ -4219,6 +4241,164 @@ async fn recovery_stays_within_the_bound_and_the_backlog_drains_in_order() {
     let (held, returned) = lane.queue_high_water();
     assert!(
         held <= 3 && returned <= cap,
+        "high water {held} held, {returned} handed back"
+    );
+    let _ = tx.send(true);
+    tokio::time::timeout(Duration::from_secs(60), svc)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+/// hgl-ai#1530 r23 (Forge 7770): a job handed back at the held limit that ages out of the
+/// notes stream while away holds nothing up. One slot, a held limit of one: a former
+/// process withholds A; B is held; A comes back and displaces B, handed back (here for
+/// longer than the test). While A runs, B ages out (the stream's `max_age`, made short for
+/// the moment); JetStream never hands it out again. C, sent then, starts once A ends, with
+/// the lane up all along.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_handed_back_job_that_ages_out_holds_nothing_up() {
+    let Some(mut r) = Rig::start().await else {
+        return;
+    };
+    r.halt().await;
+    store::recipe_put(&r.bus, &queue_recipe(&r.root), None)
+        .await
+        .unwrap();
+    let mut a = r.job("20261210-180000-aaaaaa", &r.heads[0]);
+    a.steps = Some(vec!["long".into()]);
+    r.send(&a).await;
+    let took = take_as_former(&r, &a.id).await;
+    let (lane, tx, svc) = lane_holding(&r, 1);
+    lane.set_return_delay(Duration::from_secs(3600));
+    let b = step_job(&r, "20261210-180001-bbbbbb", "quick");
+    r.send(&b).await;
+    let why = "waiting for 1 earlier jobs a former builder process took to come back";
+    until("B does not wait for A", || async {
+        queued(&r, &b.id).await == Some((1, why.to_string()))
+    })
+    .await;
+    took.nak(Duration::ZERO).await.unwrap();
+    until("A did not start", || async {
+        store::run_get(&r.bus, &a.id)
+            .await
+            .unwrap()
+            .is_some_and(|s| s.status == BuildStatus::Running)
+    })
+    .await;
+    assert_eq!(lane.queue_high_water(), (1, 1), "B was handed back");
+
+    r.age_out_notes().await;
+    let c = step_job(&r, "20261210-180002-cccccc", "quick");
+    r.send(&c).await;
+    std::fs::write(r.root.join("go"), "").unwrap();
+    for id in [&a.id, &c.id] {
+        let s = r.receipt(id).await;
+        assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+    }
+    assert_eq!(
+        marks(&r)
+            .into_iter()
+            .filter(|m| !m.starts_with("long-end "))
+            .collect::<Vec<_>>(),
+        [format!("long {}", a.id), format!("quick {}", c.id)],
+        "B aged out and never ran; C did not wait for it"
+    );
+    let _ = tx.send(true);
+    tokio::time::timeout(Duration::from_secs(60), svc)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+/// hgl-ai#1530 r23 (Forge 7770): a lane opening on a durable already past its new cap.
+/// One slot and a held limit of one make the cap 6. A former process took A and eight
+/// later jobs under the former cap; it withholds A and returns the eight at once, so nine
+/// are handed out. While A stays away the hub hands out nothing new (a tenth job stays in
+/// the inbox), the lane holds one and remembers fewer than the nine it inherited, and
+/// nothing starts. When A comes back it starts first and all ten drain in the order sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lane_opening_above_its_cap_recovers_the_oldest_and_drains_in_order() {
+    let Some(mut r) = Rig::start().await else {
+        return;
+    };
+    r.halt().await;
+    store::recipe_put(&r.bus, &queue_recipe(&r.root), None)
+        .await
+        .unwrap();
+    let a = step_job(&r, "20261210-190000-aaaaaa", "quick");
+    let later: Vec<BuildJob> = (1..=8)
+        .map(|n| step_job(&r, &format!("20261210-190000-{n:06x}"), "quick"))
+        .collect();
+    for j in std::iter::once(&a).chain(&later) {
+        r.send(j).await;
+    }
+    let mut former = r
+        .bus
+        .inbox(&Seat::new("builder-lab1").unwrap())
+        .await
+        .unwrap();
+    let mut took = Vec::new();
+    while took.len() < 9 {
+        let more = former
+            .fetch(9 - took.len(), Duration::from_secs(30))
+            .await
+            .unwrap();
+        took.extend(more);
+    }
+    assert!(took[0].note.body.contains(&a.id), "{:?}", took[0].note);
+    let withheld = took.remove(0);
+    for d in took {
+        d.nak(Duration::ZERO).await.unwrap();
+    }
+    assert_eq!(r.inbox_counts().await.0, 9);
+
+    let (lane, tx, svc) = lane_holding(&r, 1);
+    let cap = 1 + 1 + service::RECOVERY_ALLOWANCE;
+    let tenth = step_job(&r, "20261210-190000-00000a", "quick");
+    r.send(&tenth).await;
+    let why = "waiting for 1 earlier jobs a former builder process took to come back";
+    until("the lane does not wait for A", || async {
+        let (handed_out, _, max) = r.inbox_counts().await;
+        handed_out == 9 && max == cap as i64 && waiting(&r).await == Some((1, why.to_string()))
+    })
+    .await;
+    // Recovery passes above the cap, each half second.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(
+        r.inbox_counts().await,
+        (9, 1, cap as i64),
+        "nothing new is handed out above the cap"
+    );
+    let (held, returned) = lane.queue_high_water();
+    assert!(
+        held <= 1 && returned < 9,
+        "high water {held} held, {returned} handed back"
+    );
+    assert!(marks(&r).is_empty(), "{:?}", marks(&r));
+
+    withheld.nak(Duration::ZERO).await.unwrap();
+    let order: Vec<&BuildJob> = std::iter::once(&a)
+        .chain(&later)
+        .chain(std::iter::once(&tenth))
+        .collect();
+    for j in &order {
+        let s = r.receipt(&j.id).await;
+        assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+    }
+    assert_eq!(
+        marks(&r),
+        order
+            .iter()
+            .map(|j| format!("quick {}", j.id))
+            .collect::<Vec<_>>(),
+        "the oldest first, then the order sent"
+    );
+    let (held, returned) = lane.queue_high_water();
+    assert!(
+        held <= 1 && returned < 9,
         "high water {held} held, {returned} handed back"
     );
     let _ = tx.send(true);

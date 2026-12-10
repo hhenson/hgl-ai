@@ -54,6 +54,13 @@ impl Others {
         let pid = self.runs.values().copied().max()?;
         Some((pid, self.runs.len() as u32))
     }
+
+    /// Runs of a process that acknowledges a job before it releases the run (an older
+    /// builder, or a file not yet written): whether their jobs are still handed out is
+    /// unknown until they end (hgl-ai#1530 r23).
+    pub fn legacy(&self) -> usize {
+        self.runs.len().saturating_sub(self.released_first)
+    }
 }
 
 impl Live {
@@ -172,7 +179,16 @@ impl Live {
                     }
                 }
                 None => {
-                    let text = std::fs::read_to_string(&path).unwrap_or_default();
+                    // A held run whose file cannot be read is an error, never a run that
+                    // proves nothing (hgl-ai#1530 r23): admission waits on it. A file gone
+                    // meanwhile is a run that ended.
+                    let text = match std::fs::read_to_string(&path) {
+                        Ok(t) => t,
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                        Err(e) => {
+                            return Err(io::Error::new(e.kind(), format!("reading run {id}: {e}")));
+                        }
+                    };
                     let mut lines = text.lines();
                     let pid = lines
                         .next()
@@ -294,6 +310,21 @@ mod tests {
         assert_eq!(incoming.in_use().unwrap(), BTreeSet::from([A.to_string()]));
         drop(a);
         assert!(incoming.in_use().unwrap().is_empty());
+    }
+
+    /// hgl-ai#1530 r23 (Forge 7770): a held run file that cannot be read is an error, not a
+    /// run with nothing in it.
+    #[test]
+    fn a_held_run_that_cannot_be_read_is_an_error() {
+        let d = tempfile::tempdir().unwrap();
+        let logs = d.path().join("lab1");
+        let lock = FileLock::try_lock(&logs.with_extension("live").join(A))
+            .unwrap()
+            .unwrap();
+        lock.rewrite(b"pid 1\n\xff\n").unwrap();
+        let e = Live::new(&logs).others().unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
+        assert!(e.to_string().contains(A), "{e}");
     }
 
     /// A file left by a process that is gone (no lock on it) is not a live run.
