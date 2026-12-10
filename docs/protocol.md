@@ -1432,7 +1432,8 @@ one build event.
 - A `failed` event says how the run ended and carries its role's task and progress
   (hgl-ai#1023, `design/components/roles.md` 8):
   `task` (`repo`, `issue`), `note` (`seq`, `kind`, `from`), `ending` (`crashed` with
-  its `exit`, or `limit` = `time`|`memory`; `start-failed` with its `why`), `progress`
+  its `exit`, `limit` = `time`|`memory`, `start-failed` with its `why`, or
+  `controller-ended` with its redacted `reason`), `progress`
   (redacted, at most 4 KiB) and, when a written rule retries it, `retry` (`cause`,
   `attempt`, `count`, `wait_secs`). An `allowance-spent` event carries
   `ending: {"kind":"allowance-spent"}` and the same task, note and progress fields.
@@ -1451,14 +1452,50 @@ one build event.
     "retry": {"cause": "network", "attempt": 1, "count": 2, "wait_secs": 30}
   }
   ```
-- A `soft-limit` event is published once for a turn still running after
+- A `soft-limit` event is published for a turn still running after
   `[limits] turn_soft_timeout` (hgl-ai#1572; no key, no event). It has no `ending`: the
   turn runs on, and `turn_timeout` stops it with or without this event. It carries
-  `task`, `note` (the oldest of the turn's notes) and `progress` (redacted, at most
-  2 KiB: the limits, the tree's branch, the latest known actions and any summary). Its
-  `id` is `soft-limit-<hash of the turn id>`. An unconfirmed publish, one with no
-  acknowledgement within 30 s included, is repeated while the turn runs and dropped when
-  it ends. A responder cannot yet answer it (hgl-ai#1024).
+  `turn` (the exact turn id), `task`, `note` (the oldest of the turn's notes) and `progress`
+  (redacted, at most 2 KiB: the limits, the tree's branch, the latest known actions and any
+  summary). R3a events without `turn` remain readable but cannot be answered. The first
+  warning keeps R3a's stable `id`, `soft-limit-<hash of the turn id>`; warning N after a
+  go-on answer uses `soft-limit-<hash of the turn id, NUL, N>`. An unconfirmed publish, one
+  with no acknowledgement within 30 s included, is repeated with the same id while that
+  warning is current and dropped when the turn ends.
+
+  The configured controller reads warnings through its cursor-based exception batch
+  (`HGL_STATE/soft-limit.seen.<controller>`), alongside the failed-event batch. It records
+  its decision and reason, then sends an authenticated `answer` note to the event's seat.
+  The note body is this versioned JSON, with the exact `turn` and `warning` event id:
+
+  ```json
+  {
+    "v": 1,
+    "turn": "20261211T000000Z-host-w1-123-1",
+    "warning": "soft-limit-0123456789abcdef01234567",
+    "decision": {"action": "go-on", "after_secs": 1200},
+    "reason": "the current build is still making progress"
+  }
+  ```
+
+  `end` instead carries `decision: {"action":"end"}`. The reason is nonempty and at most
+  512 bytes. Go-on sets the next soft deadline `after_secs` after the live turn applies it;
+  zero, overflow, an already passed deadline, or one reaching or exceeding the original
+  hard deadline is rejected. That renewal changes neither the process nor the hard limit.
+  The next warning has refreshed progress and a new logical id. End drives the normal
+  TERM/KILL and process-reap cleanup and publishes one final `failed` event with
+  `ending: {"kind":"controller-ended","reason":"..."}`; it neither retries nor starts
+  another turn. A turn that finishes first keeps its own outcome, and the hard limit wins
+  a race with an answer.
+
+  The receiving bridge authenticates the configured controller from the note sender and
+  applies the answer only to the matching live turn and current warning. Wrong-sender,
+  wrong-turn, duplicate, stale and late answers have no effect and are acknowledged as
+  control traffic rather than queued as another turn. With no answer or a hub outage, the
+  original R2 time-limit outcome remains unchanged. For rollout, deploy compatible
+  work-host bridge readers before enabling controller replies; older bridges would treat
+  these answer bodies as ordinary work. Deploy the compatible controller reader before the
+  runbook enables decisions, and leave turn-less R3a warnings observe-only.
 - A `tick` event (`kind: "tick"`, `hgl.events.tick`, published only by hub role
   `scheduler`; hgl-ai#1018, `design/components/scheduler.md`) carries
   `tick: { schedule, seq, due, not_after, manual }`. Its deterministic `id`

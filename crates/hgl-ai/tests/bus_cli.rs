@@ -3523,6 +3523,7 @@ async fn event_tail_lists_newest_events_and_filters_by_kind() {
         merge: None,
         task: None,
         note: None,
+        turn: None,
         ending: None,
         progress: None,
         retry: None,

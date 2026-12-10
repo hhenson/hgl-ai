@@ -11,8 +11,9 @@ use crate::Bridge;
 use crate::bus::BusApi;
 use crate::turn::Failure;
 
-/// The `HGL_STATE` prefix of the controller's cursor over failed events.
+/// The `HGL_STATE` prefixes of the controller's exception cursors.
 const CURSOR_PREFIX: &str = "failed.seen";
+const SOFT_CURSOR_PREFIX: &str = "soft-limit.seen";
 /// Failed events one controller batch carries at most. More than this between two
 /// controller turns is a hub-sized outage; the prompt stays bounded either way.
 pub const CONTROLLER_BATCH_MAX: usize = 100;
@@ -28,8 +29,8 @@ pub(crate) struct Cursor {
 }
 
 /// Where the controller's cursor is kept in `HGL_STATE`.
-pub(crate) fn cursor_key(seat: &Seat) -> String {
-    format!("{CURSOR_PREFIX}.{seat}")
+fn event_cursor_key(prefix: &str, seat: &Seat) -> String {
+    format!("{prefix}.{seat}")
 }
 
 /// The state value that records `seq`/`at` as read.
@@ -44,11 +45,31 @@ impl<B: BusApi> Bridge<B> {
     /// controller skip a duplicate. With no cursor, the oldest of a bounded bootstrap
     /// window is carried, so nothing inside that window is skipped.
     pub async fn controller_failed_events(&self, seat: &Seat) -> Vec<(u64, DateTime<Utc>, Event)> {
-        let key = cursor_key(seat);
+        self.controller_events(seat, EventKind::Failed, CURSOR_PREFIX)
+            .await
+    }
+
+    /// Soft-limit warnings enter the same kind of cursor-based exception batch. Their own
+    /// cursor and stable event ids make redelivery one logical decision opportunity.
+    pub async fn controller_soft_limit_events(
+        &self,
+        seat: &Seat,
+    ) -> Vec<(u64, DateTime<Utc>, Event)> {
+        self.controller_events(seat, EventKind::SoftLimit, SOFT_CURSOR_PREFIX)
+            .await
+    }
+
+    async fn controller_events(
+        &self,
+        seat: &Seat,
+        kind: EventKind,
+        prefix: &str,
+    ) -> Vec<(u64, DateTime<Utc>, Event)> {
+        let key = event_cursor_key(prefix, seat);
         let stored = match self.bus.state_get(&key).await {
             Ok(value) => value,
             Err(e) => {
-                tracing::warn!(%seat, "reading the controller's failed-event cursor: {e}; reading the bootstrap window from its start");
+                tracing::warn!(%seat, %kind, "reading the controller's event cursor: {e}; reading the bootstrap window from its start");
                 None
             }
         };
@@ -56,14 +77,14 @@ impl<B: BusApi> Bridge<B> {
             .as_deref()
             .and_then(|v| serde_json::from_str::<Cursor>(v).ok());
         match cursor {
-            Some(cursor) => self.failed_events_after(cursor.seq).await,
+            Some(cursor) => self.events_after(kind, cursor.seq).await,
             None => {
                 // The oldest of the window, not the newest: a batch is paged forward by
                 // its cursor, so every event in the window is carried exactly once.
                 let since = Utc::now() - BOOTSTRAP;
                 match self
                     .bus
-                    .history_events(&EventKind::Failed.subject(), since, usize::MAX)
+                    .history_events(&kind.subject(), since, usize::MAX)
                     .await
                 {
                     Ok(mut rows) => {
@@ -71,7 +92,7 @@ impl<B: BusApi> Bridge<B> {
                         rows
                     }
                     Err(e) => {
-                        tracing::warn!(%seat, "reading failed events for the controller: {e}");
+                        tracing::warn!(%seat, %kind, "reading events for the controller: {e}");
                         Vec::new()
                     }
                 }
@@ -80,25 +101,30 @@ impl<B: BusApi> Bridge<B> {
     }
 
     pub async fn record_failed_cursor(&self, seat: &Seat, seq: u64, at: DateTime<Utc>) {
-        let key = cursor_key(seat);
+        self.record_event_cursor(seat, CURSOR_PREFIX, seq, at).await;
+    }
+
+    pub async fn record_soft_limit_cursor(&self, seat: &Seat, seq: u64, at: DateTime<Utc>) {
+        self.record_event_cursor(seat, SOFT_CURSOR_PREFIX, seq, at)
+            .await;
+    }
+
+    async fn record_event_cursor(&self, seat: &Seat, prefix: &str, seq: u64, at: DateTime<Utc>) {
+        let key = event_cursor_key(prefix, seat);
         let value = cursor_json(seq, at);
         if let Err(e) = self.bus.state_put(&key, &value).await {
-            tracing::warn!(%seat, "recording the failed-event cursor: {e}; the events wait for the next batch");
+            tracing::warn!(%seat, "recording the event cursor: {e}; the events wait for the next batch");
         }
     }
 
     /// The oldest failed events after `after`, up to the batch bound, read by sequence so
     /// a long absence pages forward instead of dropping the older events. A read error
     /// keeps what was already read; the next batch asks again from the last sequence.
-    async fn failed_events_after(&self, after: u64) -> Vec<(u64, DateTime<Utc>, Event)> {
+    async fn events_after(&self, kind: EventKind, after: u64) -> Vec<(u64, DateTime<Utc>, Event)> {
         let mut out = Vec::new();
         let mut from = after;
         while out.len() < self.opts.controller_failed_max {
-            match self
-                .bus
-                .event_after(&EventKind::Failed.subject(), from)
-                .await
-            {
+            match self.bus.event_after(&kind.subject(), from).await {
                 Ok(Some(row)) => {
                     from = row.0;
                     out.push(row);
@@ -174,6 +200,59 @@ pub fn batch_lines(events: &[(u64, DateTime<Utc>, Event)], max: usize) -> String
     s
 }
 
+/// The prompt section of soft-limit warnings. Every answer names both the exact turn and
+/// warning; the worker, not the controller, decides whether its deadline is still valid.
+pub fn soft_limit_batch_lines(events: &[(u64, DateTime<Utc>, Event)], max: usize) -> String {
+    use std::fmt::Write as _;
+    if events.is_empty() {
+        return String::new();
+    }
+    let mut s = String::from(
+        "\nSoft-limit warnings since your last batch. Skip a warning id already answered. For each other warning, record the decision and reason with `hgl-ai decision add`, then send one authenticated `answer` note to the named seat. Use a JSON body `{\"v\":1,\"turn\":\"TURN\",\"warning\":\"WARNING\",\"decision\":{\"action\":\"go-on\",\"after_secs\":SECONDS},\"reason\":\"REASON\"}` to continue, or replace the decision with `{\"action\":\"end\"}` to end the turn. The turn and warning strings below are the exact values to use. A go-on extension must be nonzero and its new deadline must be strictly before the original hard deadline; the worker rejects a past, hard-limit, stale or duplicate answer. No answer leaves the original hard limit in force. Send with `hgl-ai note send --to SEAT --kind answer [--repo REPO --issue TASK] --body-file FILE`.\n",
+    );
+    if events.len() >= max {
+        let _ = writeln!(
+            s,
+            "This batch carries the oldest {max}; more soft-limit warnings follow in the next batch."
+        );
+    }
+    for (seq, at, event) in events {
+        let _ = write!(
+            s,
+            "- `{}` at {}, seat `{}`",
+            event.id,
+            at.to_rfc3339(),
+            event.by
+        );
+        if let Some(task) = &event.task {
+            let _ = write!(s, ": {}#{}", task.repo, task.issue);
+        } else {
+            s.push_str(": inbox turn");
+        }
+        if let Some(turn) = &event.turn {
+            let _ = write!(s, ", turn `{turn}`");
+        } else {
+            s.push_str(", legacy warning without a turn id: observe only; do not answer");
+        }
+        if let Some(note) = &event.note {
+            let _ = write!(
+                s,
+                ", triggering note seq {} ({} from {})",
+                note.seq, note.kind, note.from
+            );
+        }
+        let _ = writeln!(s, "; stream seq {seq}");
+        if let Some(progress) = &event.progress {
+            let _ = writeln!(
+                s,
+                "  progress: {}",
+                hgl_ai_proto::redact::single_line(progress, 600)
+            );
+        }
+    }
+    s
+}
+
 fn ending_text(ending: &hgl_ai_proto::EventEnding) -> String {
     match ending {
         hgl_ai_proto::EventEnding::Crashed { exit: Some(code) } => {
@@ -183,6 +262,9 @@ fn ending_text(ending: &hgl_ai_proto::EventEnding) -> String {
         hgl_ai_proto::EventEnding::Limit { limit } => format!("stopped at the {limit}"),
         hgl_ai_proto::EventEnding::StartFailed { why } => {
             format!("could not start: {why}")
+        }
+        hgl_ai_proto::EventEnding::ControllerEnded { reason } => {
+            format!("controller ended: {reason}")
         }
         hgl_ai_proto::EventEnding::AllowanceSpent => "allowance spent".into(),
     }
@@ -218,6 +300,7 @@ pub(crate) fn failed_event(
             kind: *kind,
             from: from.clone(),
         }),
+        turn: None,
         ending: Some(failure.ending.event()),
         progress: Some(failure.progress.clone()),
         retry: retry.map(|(rule, attempt)| EventRetry {

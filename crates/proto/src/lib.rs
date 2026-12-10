@@ -16,6 +16,7 @@ pub mod render;
 pub mod routing;
 pub mod runbook;
 pub mod screen;
+pub mod soft_limit;
 pub mod task_tree;
 pub mod timer;
 pub mod usage;
@@ -25,6 +26,9 @@ pub use events::{
     EVENTS_DUPLICATE_WINDOW, EVENTS_MAX_AGE, EVENTS_PREFIX, Event, EventEnding, EventKind,
     EventLimit, EventMerge, EventNoteRef, EventRetry, EventTask, FORGE_BACKUP_SCHEDULE, MergeFact,
     STREAM_EVENTS, TickEvent, check_publisher, responder_consumer,
+};
+pub use soft_limit::{
+    SOFT_LIMIT_ANSWER_VERSION, SOFT_LIMIT_REASON_MAX, SoftLimitAnswer, SoftLimitDecision,
 };
 pub use usage::{
     KV_USAGE, ProviderTurnUsage, QuotaRefusal, STREAM_USAGE, USAGE_PREFIX, UsageBucket, UsageLabel,

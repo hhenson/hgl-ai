@@ -215,9 +215,12 @@ impl<B: BusApi> Bridge<B> {
             })
             .collect();
         let (stop_tx, stop_rx) = watch::channel(Stop::None);
+        let (soft_limit_tx, soft_limit_rx) = mpsc::unbounded_channel();
+        let turn_id = self.next_turn_id(seat.name());
         let slot = TreeSlot::default();
         let job = turn::Job {
             seat: seat.clone(),
+            turn_id: turn_id.clone(),
             target: target.clone(),
             create,
             notes,
@@ -227,6 +230,8 @@ impl<B: BusApi> Bridge<B> {
             mode,
             binding_idx,
             stop: stop_rx,
+            stop_control: stop_tx.clone(),
+            soft_limit_replies: Some(soft_limit_rx),
             slot: slot.clone(),
         };
         let host = self.clone();
@@ -235,10 +240,12 @@ impl<B: BusApi> Bridge<B> {
         drop(state);
         Some(Running {
             tick_seqs,
+            turn_id,
             target,
             start,
             deliveries: Arc::new(Mutex::new(group)),
             stop: stop_tx,
+            soft_limit_replies: soft_limit_tx,
             handle,
             slot,
         })
