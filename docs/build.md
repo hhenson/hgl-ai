@@ -332,6 +332,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     the other process's pool holds there, so a step waits for the bytes the outgoing
     builds hold, not for them to end. A process with no pool, or a builder older than
     this, publishes nothing: then the incoming pool counts only its own steps.
+    The ledger fails closed: each check and write is made under the registry's
+    `.gate`, a reservation counts only once written, and a gate, directory, read or
+    parse error, or a held file with no byte count, admits no step until it clears.
     A pool smaller than the sum of the caps of the steps its builds run at once
     serialises the lane: with production caps of 32-64 GiB, `step_memory_gib = 128`
     runs about two steps at a time however many slots are free. Set it to at least

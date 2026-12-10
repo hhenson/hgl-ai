@@ -102,12 +102,17 @@ impl Host {
     }
 
     /// Bytes this pool may still reserve: its total less its own reservations and those
-    /// the lane's other processes hold now. Call it under the ledger's gate.
-    fn free(&self, state: &State) -> u64 {
-        let others = self.ledger.as_ref().map_or(0, Ledger::others);
-        self.total
+    /// the lane's other processes hold now. Call it under the ledger's gate. An error
+    /// reading the ledger is no capacity: the caller reserves nothing (hgl-ai#1530).
+    fn free(&self, state: &State) -> std::io::Result<u64> {
+        let others = match &self.ledger {
+            Some(ledger) => ledger.others()?,
+            None => 0,
+        };
+        Ok(self
+            .total
             .saturating_sub(state.reserved)
-            .saturating_sub(others)
+            .saturating_sub(others))
     }
 
     /// Whether a waiting build must look again on its own: another process's release
@@ -209,22 +214,35 @@ impl Client {
             #[cfg(test)]
             self.host.queued.notify_all();
         }
-        // Held from the check to the published reservation: two processes never both
-        // count the same free bytes.
-        let _gate = self.host.ledger.as_ref().map(Ledger::gate);
-        if bytes > self.host.free(&state)
-            || state
-                .queue
-                .front()
-                .is_some_and(|front| *front != (self.id, bytes))
+        if state
+            .queue
+            .front()
+            .is_some_and(|front| *front != (self.id, bytes))
         {
             state.wakes.insert(self.id, self.wake.clone());
             return None;
         }
-        state.reserved += bytes;
-        if let Some(ledger) = &self.host.ledger {
-            ledger.publish(state.reserved);
+        // Held from the check to the published reservation: two processes never both
+        // count the same free bytes. Any ledger error grants nothing: the build looks
+        // again on its next poll (hgl-ai#1530).
+        let reserved = match self.host.ledger.as_ref() {
+            Some(ledger) => match ledger.reserve(&state, bytes, || self.host.free(&state)) {
+                Ok(granted) => granted,
+                Err(e) => {
+                    tracing::warn!(
+                        "step pool ledger {}: {e}; no step admitted until it reads and writes again",
+                        ledger.dir.display()
+                    );
+                    false
+                }
+            },
+            None => self.host.free(&state).is_ok_and(|free| bytes <= free),
+        };
+        if !reserved {
+            state.wakes.insert(self.id, self.wake.clone());
+            return None;
         }
+        state.reserved += bytes;
         state.wakes.remove(&self.id);
         if state.queue.pop_front().is_some() {
             state.notify();
@@ -258,8 +276,15 @@ impl Drop for Permit {
         let mut state = self.host.state.lock().unwrap();
         state.reserved -= self.bytes;
         if let Some(ledger) = &self.host.ledger {
-            let _gate = ledger.gate();
-            ledger.publish(state.reserved);
+            // A release that is not written leaves the file saying more than this pool
+            // holds (or nothing a reader can parse): the other pools admit less, never
+            // more, until this pool's next reservation rewrites it.
+            let written = ledger
+                .gate()
+                .and_then(|_gate| ledger.publish(state.reserved));
+            if let Err(e) = written {
+                tracing::warn!("step pool ledger {}: {e}", ledger.dir.display());
+            }
         }
         state.notify();
     }
@@ -276,10 +301,18 @@ const LEDGER_GATE: &str = ".gate";
 /// `flock` and writes its reserved bytes there; a pool counts what the other held files
 /// say. A file nobody holds was left by a process that is gone, and is removed. A process
 /// without a ledger (no pool, or older than this) is not counted.
+///
+/// It fails closed: every check and every write is made under the registry's gate, and a
+/// gate, directory, entry, read or parse error, or a held file that does not hold a
+/// number, admits nothing. A reservation counts only once it is written.
 pub(crate) struct Ledger {
     dir: std::path::PathBuf,
     path: std::path::PathBuf,
     own: crate::lock::FileLock,
+    /// Scripted write failures: each rewrite truncates the file and then fails, as a
+    /// full disk does.
+    #[cfg(test)]
+    fail_writes: std::sync::atomic::AtomicBool,
 }
 
 impl Ledger {
@@ -287,52 +320,67 @@ impl Ledger {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = dir.join(format!("{LEDGER_PREFIX}{}.{n}", std::process::id()));
-        // The name is this pool's alone. Another pool that found the new file before it
-        // was locked takes it for stale and removes it: make it again.
-        let mut tries = 0;
-        let own = loop {
-            match crate::lock::FileLock::try_lock(&path)? {
-                Some(l) if l.is_at(&path) => break l,
-                _ if tries < 100 => {
-                    tries += 1;
-                    std::thread::yield_now();
-                }
-                _ => {
-                    return Err(std::io::Error::other(format!(
-                        "{} is held by another pool",
-                        path.display()
-                    )));
-                }
-            }
-        };
+        // Made, locked and written under the gate: no other pool reads it before it
+        // holds a number, or takes it for stale before it is locked.
+        let _gate = crate::lock::FileLock::lock(&dir.join(LEDGER_GATE))?;
+        let own = crate::lock::FileLock::try_lock(&path)?
+            .filter(|l| l.is_at(&path))
+            .ok_or_else(|| {
+                std::io::Error::other(format!("{} is held by another pool", path.display()))
+            })?;
         own.rewrite(b"0\n")?;
         Ok(Ledger {
             dir: dir.to_path_buf(),
             path,
             own,
+            #[cfg(test)]
+            fail_writes: Default::default(),
         })
     }
 
-    /// Order a check and its reservation against the other pools'. `None` when the gate
-    /// cannot be taken: the pool goes on with what it reads.
-    fn gate(&self) -> Option<crate::lock::FileLock> {
-        crate::lock::FileLock::lock(&self.dir.join(LEDGER_GATE)).ok()
+    /// Order a check and its reservation against the other pools'.
+    fn gate(&self) -> std::io::Result<crate::lock::FileLock> {
+        crate::lock::FileLock::lock(&self.dir.join(LEDGER_GATE))
     }
 
-    fn publish(&self, reserved: u64) {
-        let _ = self.own.rewrite(format!("{reserved}\n").as_bytes());
+    /// Under the gate: whether `bytes` more fit in what `free` reports, and if so this
+    /// pool's reservations with them, written. `Ok(false)`: they do not fit. An error
+    /// grants nothing; a failed write leaves the file saying what the pool held before
+    /// if it can still be written, else nothing a reader can parse (no capacity).
+    fn reserve(
+        &self,
+        state: &State,
+        bytes: u64,
+        free: impl FnOnce() -> std::io::Result<u64>,
+    ) -> std::io::Result<bool> {
+        let _gate = self.gate()?;
+        if bytes > free()? {
+            return Ok(false);
+        }
+        if let Err(e) = self.publish(state.reserved.saturating_add(bytes)) {
+            let _ = self.publish(state.reserved);
+            return Err(e);
+        }
+        Ok(true)
     }
 
-    /// The bytes the other pools hold now.
-    fn others(&self) -> u64 {
-        let Ok(entries) = std::fs::read_dir(&self.dir) else {
-            return 0;
-        };
+    /// Write this pool's reserved bytes. Call it under the gate.
+    fn publish(&self, reserved: u64) -> std::io::Result<()> {
+        #[cfg(test)]
+        if self.fail_writes.load(std::sync::atomic::Ordering::SeqCst) {
+            self.own.rewrite(b"")?;
+            return Err(std::io::Error::other("scripted write failure"));
+        }
+        self.own.rewrite(format!("{reserved}\n").as_bytes())
+    }
+
+    /// The bytes the other pools hold now. Call it under the gate.
+    fn others(&self) -> std::io::Result<u64> {
         let mut sum = 0u64;
-        for entry in entries.flatten() {
+        for entry in std::fs::read_dir(&self.dir)? {
+            let entry = entry?;
             let path = entry.path();
-            let ours = path == self.path;
-            if ours
+            if path == self.path
                 || !entry
                     .file_name()
                     .to_string_lossy()
@@ -340,20 +388,32 @@ impl Ledger {
             {
                 continue;
             }
-            match crate::lock::FileLock::try_lock_existing(&path) {
-                Ok(Some(stale)) => {
-                    if stale.is_at(&path) {
-                        let _ = std::fs::remove_file(&path);
-                    }
+            if let Some(stale) = crate::lock::FileLock::try_lock_existing(&path)? {
+                if stale.is_at(&path) {
+                    std::fs::remove_file(&path)?;
                 }
-                Ok(None) => {
-                    let held = std::fs::read_to_string(&path).unwrap_or_default();
-                    sum = sum.saturating_add(held.trim().parse().unwrap_or(0));
-                }
-                Err(_) => {}
+                continue;
             }
+            let held = match std::fs::read_to_string(&path) {
+                Ok(text) => text,
+                // Removed since it was listed: by its pool, which is gone and holds
+                // nothing, or by another reader as stale.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            let bytes: u64 = held.trim().parse().map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "{} holds {:?}, not a byte count",
+                        path.display(),
+                        held.chars().take(32).collect::<String>()
+                    ),
+                )
+            })?;
+            sum = sum.saturating_add(bytes);
         }
-        sum
+        Ok(sum)
     }
 }
 
@@ -426,7 +486,7 @@ mod tests {
         drop(held);
         let big = new.take(50, false).expect("released bytes are free again");
         drop((small, big));
-        assert_eq!(outgoing.free(&outgoing.state.lock().unwrap()), 100);
+        assert_eq!(outgoing.free(&outgoing.state.lock().unwrap()).unwrap(), 100);
 
         // A stale file (its process gone) is removed and counts for nothing.
         let stale = dir.path().join(format!("{LEDGER_PREFIX}1.99"));
@@ -441,5 +501,106 @@ mod tests {
             .filter(|n| n.starts_with(LEDGER_PREFIX))
             .collect();
         assert_eq!(left.len(), 1, "only the live pool's file: {left:?}");
+    }
+
+    fn shared_pool(dir: &std::path::Path) -> Arc<Host> {
+        Host::with_ledger(
+            100,
+            8,
+            2,
+            BTreeMap::new(),
+            false,
+            Some(Ledger::open(dir).unwrap()),
+        )
+    }
+
+    /// hgl-ai#1530 r24: the registry's gate cannot be taken. No pool checks or writes
+    /// without it, so none admits a step; once it can be taken again, they do.
+    #[test]
+    fn a_pool_admits_nothing_without_the_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = shared_pool(dir.path());
+        let client = pool.build("demo", 1).client(|| {});
+        let gate = dir.path().join(LEDGER_GATE);
+        std::fs::remove_file(&gate).unwrap();
+        std::fs::create_dir(&gate).unwrap();
+        assert!(client.take(1, false).is_none(), "no gate, no step");
+        std::fs::remove_dir(&gate).unwrap();
+        assert!(client.take(1, false).is_some());
+    }
+
+    /// hgl-ai#1530 r24: another pool's file that cannot be read, or that holds no byte
+    /// count (torn, garbage), is no capacity, never zero.
+    #[test]
+    fn an_unreadable_or_malformed_ledger_entry_admits_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = shared_pool(dir.path());
+        let client = pool.build("demo", 1).client(|| {});
+
+        // Held by a live pool, and not a number.
+        let held = dir.path().join(format!("{LEDGER_PREFIX}1.1"));
+        let lock = crate::lock::FileLock::try_lock(&held).unwrap().unwrap();
+        for text in ["", "lots\n", "-5\n", "18446744073709551616\n"] {
+            lock.rewrite(text.as_bytes()).unwrap();
+            assert!(
+                client.take(1, false).is_none(),
+                "{text:?} counted as nothing"
+            );
+        }
+        lock.rewrite(b"99\n").unwrap();
+        assert!(client.take(2, false).is_none(), "99 of 100 held elsewhere");
+        let one = client.take(1, false).expect("1 byte is free");
+        drop((one, lock));
+
+        // An entry that cannot be opened.
+        let odd = dir.path().join(format!("{LEDGER_PREFIX}2.2"));
+        std::fs::create_dir(&odd).unwrap();
+        assert!(client.take(1, false).is_none(), "an unreadable entry");
+        std::fs::remove_dir(&odd).unwrap();
+        assert!(client.take(1, false).is_some());
+    }
+
+    /// hgl-ai#1530 r24: a pool whose write fails (truncated first, as on a full disk)
+    /// grants no permit, and the other pool, finding the file empty, admits nothing
+    /// either. Once writes succeed, the next reservation is written and both admit
+    /// against it. A release that cannot be written leaves the others admitting less.
+    #[test]
+    fn a_reservation_counts_only_once_it_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let (outgoing, incoming) = (shared_pool(dir.path()), shared_pool(dir.path()));
+        let old = outgoing.build("demo", 1).client(|| {});
+        let new = incoming.build("demo", 1).client(|| {});
+        let fail = |pool: &Host, on: bool| {
+            pool.ledger
+                .as_ref()
+                .unwrap()
+                .fail_writes
+                .store(on, std::sync::atomic::Ordering::SeqCst);
+        };
+
+        fail(&outgoing, true);
+        assert!(old.take(60, false).is_none(), "not written, not granted");
+        assert_eq!(outgoing.state.lock().unwrap().reserved, 0);
+        assert!(new.take(1, false).is_none(), "an empty file is no capacity");
+
+        fail(&outgoing, false);
+        let held = old.take(60, false).expect("written now");
+        assert!(new.take(41, false).is_none());
+        let small = new.take(40, false).unwrap();
+
+        // The release cannot be written: the file is left torn, so no capacity.
+        fail(&outgoing, true);
+        drop(held);
+        drop(small);
+        assert!(
+            new.take(41, false).is_none(),
+            "the others admit less, never more"
+        );
+        fail(&outgoing, false);
+        let again = old
+            .take(10, false)
+            .expect("its next reservation rewrites it");
+        assert!(new.take(90, false).is_some());
+        drop(again);
     }
 }
