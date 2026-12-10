@@ -468,7 +468,25 @@ fn specs(sys: &dyn System, o: &SystemOpts, console: bool) -> Vec<Spec> {
     out
 }
 
-fn wait_port(sys: &dyn System, host: &str, port: u16, wait: Duration) -> bool {
+/// How long the printed steps wait for the restarted hub before provisioning.
+const PRINTED_HUB_WAIT_SECS: u64 = 60;
+
+/// The printed step that waits for the hub: bounded, and it stops the script when the
+/// hub never answers (hgl-ai#1507).
+pub fn hub_wait_step(exe: &Path, host: &str, port: u16) -> String {
+    let wait = Cmd::new(exe.display().to_string()).args([
+        "server",
+        "wait",
+        host,
+        &port.to_string(),
+        "--timeout",
+        &PRINTED_HUB_WAIT_SECS.to_string(),
+    ]);
+    format!("{wait} || exit 1")
+}
+
+/// Poll `host:port` until it answers or `wait` ends; `true` when it answered.
+pub fn wait_port(sys: &dyn System, host: &str, port: u16, wait: Duration) -> bool {
     let start = Instant::now();
     loop {
         if sys.port_open(host, port) {
@@ -837,6 +855,7 @@ mv -f "$t" "$1""#;
             "wait until the hub answers on {host}:{}",
             network.port
         ));
+        root.script.push(hub_wait_step(&exe, &host, network.port));
     } else if !wait_port(sys, &host, network.port, o.wait) {
         return Err(other(format!(
             "the hub did not answer on {host}:{} within {} s; see {}",
@@ -1412,7 +1431,7 @@ mod tests {
             "--console-listen '[::1]:9100' --websocket-path /telemetry/view --websocket-port 5130",
             "#   tailscale serve --bg --https=9443 'http://[::1]:9100'",
             "#   tailscale serve --bg --https=9443 --set-path /telemetry/view http://127.0.0.1:5130",
-            "# wait until the hub answers on 192.0.2.10:4222",
+            "# wait until the hub answers on 192.0.2.10:4222\n/usr/local/bin/hgl-ai server wait 192.0.2.10 4222 --timeout 60 || exit 1\n# provision",
             "HGL_AI_HUB_CREDENTIAL=/var/lib/hgl-ai/.config/hgl-ai/hub-users/hub-admin.cred",
             " init",
             "sudo systemctl restart hgl-ai-console.service",
@@ -1612,11 +1631,17 @@ mod tests {
     }
 
     /// `script` with the terminal replaced by files under `d`, `answer` its input, and
-    /// `stty` by nothing: a test never reads the real terminal.
+    /// `stty` and the wait for the hub by nothing: a test never reads the real terminal,
+    /// and has no hub.
     fn off_tty(d: &Path, script: &str, answer: &str) -> String {
         let (tin, tout) = (d.join("tty.in"), d.join("tty.out"));
         std::fs::write(&tin, answer).unwrap();
         let q = |p: &Path| shell_quote(&p.display().to_string());
+        let script = script
+            .lines()
+            .map(|l| if l.contains(" server wait ") { ":" } else { l })
+            .collect::<Vec<_>>()
+            .join("\n");
         format!(
             "stty() {{ :; }}\n{}",
             script

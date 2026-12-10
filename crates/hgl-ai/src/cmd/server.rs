@@ -22,6 +22,14 @@ enum Sub {
         #[arg(long, value_name = "FILE")]
         nats_conf: Option<std::path::PathBuf>,
     },
+    /// Wait until the hub port answers; fail after --timeout.
+    #[command(hide = true)]
+    Wait {
+        host: String,
+        port: u16,
+        #[arg(long, value_name = "SECONDS")]
+        timeout: u64,
+    },
     /// Start the hub services.
     Start {
         /// Print the root steps of a system install; run none.
@@ -362,6 +370,17 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             )
             .await
             .map_err(lift)?;
+        }
+        Sub::Wait {
+            host,
+            port,
+            timeout,
+        } => {
+            let wait = std::time::Duration::from_secs(timeout);
+            if !install::system::wait_port(&real, &host, port, wait) {
+                eprintln!("hgl-ai: the hub did not answer on {host}:{port} within {timeout} s");
+                return Ok(EXIT_FAIL);
+            }
         }
         Sub::Start { print_root_steps } if server_user(&real).is_some() => {
             if let Some(s) =
