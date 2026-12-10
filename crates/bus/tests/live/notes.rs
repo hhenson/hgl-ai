@@ -546,7 +546,66 @@ async fn pages_go_on_past_a_malformed_message(layout: Layout) {
     assert_eq!((notes.len(), last), (0, None));
 }
 
+/// hgl-ai#1530: a durable's pending-ack cap is set in place. Its pending delivery and ack
+/// floor survive the update, an open without a cap keeps it, the cap holds back a fresh
+/// note, and a returned note still comes back at the cap.
+async fn a_pending_ack_cap_is_set_in_place_and_redelivers_at_it(layout: Layout) {
+    let Some(hub) = Hub::start(layout) else {
+        return;
+    };
+    let bus = hub.ready().await;
+    let w = seat("w5");
+    let mut inbox = bus.inbox(&w).await.unwrap();
+    for body in ["one", "two", "three"] {
+        bus.send(&note("claude", "w5", body)).await.unwrap();
+    }
+    let first = inbox.fetch(1, LONG).await.unwrap();
+    first[0].ack().await.unwrap();
+    let held = inbox.fetch(1, LONG).await.unwrap();
+    assert_eq!(held[0].note.body.trim(), "two");
+    let stream = hub
+        .raw()
+        .await
+        .get_stream(hgl_ai_proto::STREAM_NOTES)
+        .await
+        .unwrap();
+    let before = stream.consumer_info(w.consumer()).await.unwrap();
+    assert_eq!(before.config.max_ack_pending, -1);
+
+    let capped = InboxOptions {
+        max_ack_pending: Some(1),
+        ..InboxOptions::default()
+    };
+    let mut inbox = bus.inbox_with(&w, capped).await.unwrap();
+    let after = stream.consumer_info(w.consumer()).await.unwrap();
+    assert_eq!(after.config.max_ack_pending, 1);
+    assert_eq!(
+        after.ack_floor.stream_sequence,
+        before.ack_floor.stream_sequence
+    );
+    assert_eq!(after.num_ack_pending, 1, "the pending delivery survives");
+    let _plain = bus.inbox(&w).await.unwrap();
+    let kept = stream.consumer_info(w.consumer()).await.unwrap();
+    assert_eq!(
+        kept.config.max_ack_pending, 1,
+        "an open without a cap keeps it"
+    );
+
+    assert!(
+        inbox.fetch(1, SHORT).await.unwrap().is_empty(),
+        "no fresh note at the cap"
+    );
+    held[0].nak(Duration::ZERO).await.unwrap();
+    let again = inbox.fetch(1, LONG).await.unwrap();
+    assert_eq!((again[0].seq, again[0].delivered), (held[0].seq, 2));
+    again[0].ack().await.unwrap();
+    let three = inbox.fetch(1, LONG).await.unwrap();
+    assert_eq!(three[0].note.body.trim(), "three");
+    three[0].ack().await.unwrap();
+}
+
 live_cases! { shared_token: Token, single_account: Users, role_accounts: Accounts; {
+    a_pending_ack_cap_is_set_in_place_and_redelivers_at_it,
     send_fetch_ack,
     fetch_returns_at_the_first_note_and_respects_max,
     duplicate_send_is_reported,

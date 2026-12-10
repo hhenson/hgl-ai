@@ -16,6 +16,11 @@ use crate::lock::FileLock;
 
 /// Serializes adding a job directory with the startup cleanup of job directories.
 const GATE: &str = ".gate";
+/// Marks a run file of a process that releases the run before it acknowledges the job
+/// (hgl-ai#1530): while the file is held, the job is still handed out on the hub. An older
+/// builder acknowledges first; its files lack the line and prove nothing. Older readers
+/// take the line for a job directory name, which no cleanup finds.
+pub const RELEASED_FIRST: &str = "# released before ack";
 
 pub struct Live {
     dir: PathBuf,
@@ -40,6 +45,9 @@ pub struct Others {
     /// The job directories they use (names under `jobs/`).
     pub dirs: BTreeSet<String>,
     pooled: bool,
+    /// How many of `runs` come from processes that release a run before they acknowledge
+    /// its job ([`RELEASED_FIRST`]): only those prove the job is still handed out.
+    pub released_first: usize,
 }
 
 impl Others {
@@ -61,6 +69,8 @@ impl Live {
 
     fn content(&self, dirs: &[String], pooled: bool) -> Vec<u8> {
         let mut s = format!("pid {}\n", std::process::id());
+        s.push_str(RELEASED_FIRST);
+        s.push('\n');
         if pooled {
             // Older readers treat an unknown line as an unused job directory.
             s.push_str("# step admission\n");
@@ -188,6 +198,8 @@ impl Live {
                     for line in lines.filter(|l| !l.is_empty()) {
                         if line == "# step admission" {
                             out.pooled = true;
+                        } else if line == RELEASED_FIRST {
+                            out.released_first += 1;
                         } else {
                             out.dirs.insert(line.to_owned());
                         }

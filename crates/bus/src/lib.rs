@@ -324,6 +324,10 @@ pub struct StateEntry {
 pub struct InboxOptions {
     pub ack_wait: Duration,
     pub max_deliver: i64,
+    /// The most deliveries handed out and not acknowledged (hgl-ai#1530: a builder bounds
+    /// what its queue keeps outstanding). `None` keeps what the durable has, or none for
+    /// a new one, so opening an inbox with defaults never lifts a builder's cap.
+    pub max_ack_pending: Option<i64>,
 }
 
 impl Default for InboxOptions {
@@ -331,6 +335,7 @@ impl Default for InboxOptions {
         InboxOptions {
             ack_wait: INBOX_ACK_WAIT,
             max_deliver: INBOX_MAX_DELIVER,
+            max_ack_pending: None,
         }
     }
 }
@@ -788,6 +793,16 @@ impl Bus {
             let start = previous.unwrap_or(stream.cached_info().state.last_sequence);
             metadata.insert(SHADOW_START.to_owned(), start.to_string());
         }
+        let max_ack_pending = match (controller, opts.max_ack_pending) {
+            (Some(_), _) => 1,
+            (None, Some(cap)) => cap,
+            // Updated in place: the durable keeps its pending deliveries and ack floor.
+            (None, None) => match stream.consumer_info(seat.consumer()).await {
+                Ok(info) => info.config.max_ack_pending,
+                Err(e) if e.kind() == jetstream::context::ConsumerInfoErrorKind::NotFound => -1,
+                Err(e) => return Err(nats(&format!("reading the inbox of {seat}"), e)),
+            },
+        };
         stream
             .create_consumer(pull::Config {
                 durable_name: Some(seat.consumer()),
@@ -797,8 +812,8 @@ impl Bus {
                 ack_wait: opts.ack_wait,
                 max_deliver: opts.max_deliver,
                 // Shadow intake advances one note at a time. Other inboxes hold
-                // the complete backlog while choosing a turn.
-                max_ack_pending: if controller.is_some() { 1 } else { -1 },
+                // the complete backlog while choosing a turn, unless capped.
+                max_ack_pending,
                 filter_subjects: filters,
                 metadata,
                 ..Default::default()
