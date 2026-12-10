@@ -123,9 +123,9 @@ for source in snapshot $mirrors; do
         uri="${APT_SNAPSHOT_BASE%/}/$snapshot"
         update_limit=180
         install_limit=1800
-        # snapshot.ubuntu.com answers 5xx to about half of all requests for minutes at a
-        # time (hgl-ai#1554), and it is the only source of superseded pins. Let apt retry
-        # each file with its own backoff, then retry the whole attempt before the mirrors.
+        # The Ubuntu snapshot service answers 5xx to about half of all requests for
+        # minutes at a time (hgl-ai#1554), and it is the only source of superseded pins.
+        # Let apt retry each file with its own backoff, then retry the whole attempt.
         retries=10
         attempts=4
     fi

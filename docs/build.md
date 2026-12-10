@@ -1462,8 +1462,8 @@ from the step environment.
 
 The per-architecture apt plans lock every package and version selected for each
 install stage, including transitive dependencies. APT verifies package sources
-with Ubuntu archive keys. A snapshot probe retries with backoff. snapshot.ubuntu.com
-answers 5xx to many requests at times, so apt retries each snapshot file up to ten
+with Ubuntu archive keys. A snapshot probe retries with backoff. The Ubuntu snapshot
+service answers 5xx to many requests at times, so apt retries each snapshot file up to ten
 times and the whole snapshot attempt runs up to four times (20s, 40s, 80s apart)
 before bounded attempts against Azure, archive and ports mirrors. The mirrors drop
 superseded versions: when the snapshot stayed down and a mirror lacks a pin, the
