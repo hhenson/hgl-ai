@@ -380,7 +380,7 @@ async fn pull_forge(head: &str) -> String {
 }
 
 /// hgl-ai#1550: a controller credential stages a pull request's recipe at its head with no
-/// checkout; the revision records the full head and runs with `--recipe-rev`. A seat
+/// checkout; the revision records the full head and runs with `--recipe-rev` alone. A seat
 /// credential is refused both this and a non-review import.
 #[test]
 fn controller_stages_a_pull_requests_recipe_without_a_checkout() {
@@ -562,18 +562,10 @@ fn controller_stages_a_pull_requests_recipe_without_a_checkout() {
     )
     .unwrap();
     g.run(&checkout, ["switch", "codex/q1-recipe"]).unwrap();
+    // No --steps: the revision's own steps for this platform run.
     let result = hgl(
         &seat,
-        &[
-            "--json",
-            "build",
-            "run",
-            "demo",
-            "--recipe-rev",
-            &revision,
-            "--steps",
-            "review-step",
-        ],
+        &["--json", "build", "run", "demo", "--recipe-rev", &revision],
     )
     .current_dir(&checkout)
     .output()

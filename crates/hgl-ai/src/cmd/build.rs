@@ -143,13 +143,9 @@ struct RunArgs {
     /// A recipe file in place of the hub's (a local run).
     #[arg(long, value_name = "FILE", conflicts_with = "platform")]
     recipe: Option<PathBuf>,
-    /// Run these steps at an exact imported recipe revision.
-    #[arg(
-        long,
-        value_name = "REV",
-        conflicts_with = "recipe",
-        requires = "steps"
-    )]
+    /// Run at an exact imported recipe revision: the --steps named, or every step it has
+    /// for the platform.
+    #[arg(long, value_name = "REV", conflicts_with = "recipe")]
     recipe_rev: Option<u64>,
     /// With --platform: check out and build from scratch, preserving the warm slot.
     #[arg(long, requires = "platform")]
@@ -493,6 +489,32 @@ fn requester(cfg: Option<&Config>) -> String {
 fn sender(cfg: &Config) -> anyhow::Result<Seat> {
     let s = std::env::var("HGL_AI_SEAT").unwrap_or_default();
     Ok(Seat::new(if s.is_empty() { cfg.host.clone() } else { s })?)
+}
+
+/// The steps a run selects: those named, or for a pinned revision with none named, every
+/// step the revision has for `platform`, in recipe order (hgl-ai#1550). A tree-less run of
+/// a staged review revision so needs no step list from its caller.
+fn revision_steps(
+    steps: Option<Vec<String>>,
+    rev: Option<u64>,
+    recipe: &Recipe,
+    platform: Option<Platform>,
+) -> anyhow::Result<Option<Vec<String>>> {
+    let Some(rev) = rev.filter(|_| steps.is_none()) else {
+        return Ok(steps);
+    };
+    let platform = platform.context("this host has no build platform; name the --steps")?;
+    let names: Vec<String> = recipe
+        .steps
+        .iter()
+        .filter(|step| step.applies(platform))
+        .map(|step| step.name.clone())
+        .collect();
+    anyhow::ensure!(
+        !names.is_empty(),
+        "recipe revision {rev} has no step for {platform}"
+    );
+    Ok(Some(names))
 }
 
 /// The seat recorded on a review import: `--imported-by`, else `HGL_AI_SEAT`, which an
@@ -1036,7 +1058,7 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     };
     let opts = Options {
         admission: None,
-        only: a.steps.clone(),
+        only: revision_steps(a.steps.clone(), a.recipe_rev, &recipe, Platform::current())?,
         keep_going: a.keep_going,
         trigger: if a.recipe_rev.is_some() {
             Trigger::Full
@@ -1201,7 +1223,12 @@ async fn run_worktree(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         head: snapshot.head.clone(),
         base: None,
         issue,
-        steps: a.steps.clone(),
+        steps: revision_steps(
+            a.steps.clone(),
+            a.recipe_rev,
+            &stored.recipe,
+            Some(platform),
+        )?,
         recipe_rev: a.recipe_rev,
         keep_going: a.keep_going,
         cold: false,
@@ -1307,7 +1334,12 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         head: head.clone(),
         base: a.base.clone(),
         issue,
-        steps: a.steps.clone(),
+        steps: revision_steps(
+            a.steps.clone(),
+            a.recipe_rev,
+            &stored.recipe,
+            Some(platform),
+        )?,
         recipe_rev: a.recipe_rev,
         keep_going: a.keep_going,
         cold: a.cold,
@@ -2360,6 +2392,59 @@ mod tests {
     use super::*;
 
     use hgl_ai_proto::build::BuilderRecord;
+
+    #[test]
+    fn a_pinned_revision_without_steps_runs_every_step_for_the_platform() {
+        let recipe = Recipe::parse(
+            "repo = 'demo'\n\
+             [[step]]\nname = 'both'\nrun = 'true'\n\
+             [[step]]\nname = 'linux-only'\nrun = 'true'\nplatforms = ['linux']\n\
+             [[step]]\nname = 'mac-command'\nrun.macos = 'true'\n\
+             [[step]]\nname = 'last'\nrun = 'true'\n",
+        )
+        .unwrap();
+        let named = Some(vec!["last".to_string()]);
+        let select = |steps: Option<Vec<String>>, rev, platform| {
+            revision_steps(steps, rev, &recipe, platform).map_err(|e| e.to_string())
+        };
+        assert_eq!(
+            select(None, Some(7), Some(Platform::Linux))
+                .unwrap()
+                .unwrap(),
+            ["both", "linux-only", "last"]
+        );
+        assert_eq!(
+            select(None, Some(7), Some(Platform::Macos))
+                .unwrap()
+                .unwrap(),
+            ["both", "mac-command", "last"]
+        );
+        // Named steps stand, and an unpinned run keeps its trigger's selection.
+        assert_eq!(
+            select(named.clone(), Some(7), Some(Platform::Linux)).unwrap(),
+            named
+        );
+        assert_eq!(select(None, None, Some(Platform::Linux)).unwrap(), None);
+        assert_eq!(select(named.clone(), None, None).unwrap(), named);
+        assert!(select(None, Some(7), None).unwrap_err().contains("--steps"));
+        assert_eq!(
+            select(None, Some(7), Some(Platform::Windows))
+                .unwrap()
+                .unwrap(),
+            ["both", "last"]
+        );
+        let linux_only = Recipe::parse(
+            "repo = 'demo'\n[[step]]\nname = 'l'\nrun = 'true'\nplatforms = ['linux']\n",
+        )
+        .unwrap();
+        let windows = revision_steps(None, Some(7), &linux_only, Some(Platform::Windows))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            windows.contains("revision 7 has no step for windows"),
+            "{windows}"
+        );
+    }
 
     fn signal_summary() -> Summary {
         serde_json::from_value(serde_json::json!({
