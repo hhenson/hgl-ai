@@ -20,8 +20,6 @@
 # Wrapper, IDE and verifier downloads use the builder's network and stay in its
 # Gradle home. The compiler checkout, SDK and dependency prefix live in the build
 # directory, so a builder job starts without them and makes them once.
-# The compiler and Gradle steps cap at 64G because each includes a C++ build: the
-# SDK in the compiler step, and the tests' native fixtures in the Gradle step.
 repo = "hgl_jetbrains_plugin"
 env = { CXX = "g++-15" }
 
@@ -50,7 +48,7 @@ esac
 } > "$env_file"
 '''
 platforms = ["linux"]
-memcap_gb = 64
+memcap_gb = 48
 time = "60m"
 parser = "lines"
 patterns = { error = ['^error(\[[A-Za-z0-9]+\])?: .+$', '^CMake Error.*$', '^cargo: error: .+$'], warning = ['^warning: .+$', '^CMake Warning.*$'] }
@@ -64,7 +62,7 @@ tools/refresh_test_data.sh
 test -z "$(git status --porcelain -- src/test/testData/parser)"
 '''
 platforms = ["linux"]
-memcap_gb = 4
+memcap_gb = 2
 time = "10m"
 parser = "lines"
 needs = ["tool:python3", "tool:git"]
@@ -77,7 +75,7 @@ python3 tools/refresh_doc_fixture.py "$HGL_AI_BUILD_DIR/test-compiler"
 git diff --exit-code -- src/test/testData/documentation
 '''
 platforms = ["linux"]
-memcap_gb = 32
+memcap_gb = 2
 time = "10m"
 parser = "lines"
 needs = ["tool:python3", "tool:git", "step:compiler"]
@@ -119,7 +117,7 @@ esac
 ./gradlew --no-daemon test testRustRover buildPlugin verifyPlugin
 '''
 platforms = ["linux"]
-memcap_gb = 64
+memcap_gb = 28
 time = "90m"
 parser = "lines"
 patterns = { error = ['^> Task .+ FAILED$', '^.+ > .+ FAILED$', '^e: .+$', '^[[:space:]]*error: .+$'], warning = ['^w: .+$', '^[[:space:]]*warning: .+$'] }
