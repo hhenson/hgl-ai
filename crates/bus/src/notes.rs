@@ -142,13 +142,16 @@ impl Bus {
             info.delivered.stream_sequence,
             info.config.ack_wait,
         );
+        let opened_pending = u64::try_from(info.num_ack_pending).unwrap_or(0);
         Ok(Inbox {
             allow_unknown: false,
             intake: self.intake.clone(),
             seat: seat.clone(),
             consumer,
             client: self.client.clone(),
+            js: self.js.clone(),
             startup,
+            opened_pending,
         })
     }
 
@@ -390,6 +393,24 @@ impl Inbox {
             .await
             .map_err(|e| nats(&format!("reading the inbox of {}", self.seat), e))?;
         Ok(u64::try_from(info.num_ack_pending).unwrap_or(0))
+    }
+
+    /// The lowest stream sequence the notes stream still keeps (hgl-ai#1530). A delivery
+    /// below it has aged out (`max_age`, the stream's only limit): the hub no longer counts
+    /// it as handed out and never hands it out again.
+    pub async fn first_kept(&self) -> Result<u64> {
+        let stream = self
+            .js
+            .get_stream(STREAM_NOTES)
+            .await
+            .map_err(|e| nats(&format!("reading stream {STREAM_NOTES}"), e))?;
+        Ok(stream.cached_info().state.first_sequence)
+    }
+
+    /// Deliveries this consumer had handed out and not had acknowledged when it opened:
+    /// more than a cap set at the open where a former setting allowed more (hgl-ai#1530).
+    pub fn opened_pending(&self) -> u64 {
+        self.opened_pending
     }
 
     /// Deliveries already outstanding when this consumer was opened. They can be

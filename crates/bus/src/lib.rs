@@ -1009,7 +1009,10 @@ pub struct Inbox {
     seat: Seat,
     consumer: jetstream::consumer::PullConsumer,
     client: async_nats::Client,
+    js: jetstream::Context,
     startup: startup::Startup,
+    /// Deliveries outstanding when the inbox opened (hgl-ai#1530).
+    opened_pending: u64,
     allow_unknown: bool,
 }
 
