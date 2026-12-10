@@ -314,8 +314,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   handed out that no process of the lane holds (one a former process took and did not
   return) is older than any job taken since: nothing newer starts until it comes back,
   at most its `ack_wait` later (`waiting for N earlier jobs a former builder process took
-  to come back`). It pulls for it even with its queue full, and a process stops
-  counting a finished job as its own before acknowledging it. An inbox read never drops what it took: it bounds itself and returns
+  to come back`). It pulls for it even with its queue full, handing the newest held job
+  back for a second each time so the queue stays at its limit, and a process stops
+  counting a finished job as its own before acknowledging it. The hub is read before the
+  lane counts its own, so a job that ends meanwhile can only make it wait. An inbox read never drops what it took: it bounds itself and returns
   those jobs on a stall or an error. `build run --platform P
   --detach`, and a remote or worktree build inside a turn, return once the hub records the
   job and fail when nothing records it within 60 s; the job may still start later. The
