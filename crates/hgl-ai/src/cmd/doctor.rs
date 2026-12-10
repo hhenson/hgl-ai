@@ -13,7 +13,7 @@ pub async fn run(ctx: &Ctx, podman: bool) -> anyhow::Result<i32> {
     let mut checks = if podman {
         doctor::podman_checks(&sys)
     } else {
-        doctor::run_with(&sys, &BusHub, Some(&PortFiles::new())).await
+        Box::pin(doctor::run_with(&sys, &BusHub, Some(&PortFiles::new()))).await
     };
     if !podman {
         checks.extend(builder_tool_preflight(ctx).await);
