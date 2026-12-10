@@ -338,6 +338,7 @@ mod tests {
                 effort: None,
                 turn: None,
                 held: None,
+                activity: None,
             }],
             memcap_gb: 64,
             work_root_free_gb: 812,

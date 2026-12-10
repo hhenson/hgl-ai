@@ -1,11 +1,10 @@
 use std::{collections::BTreeSet, fs, path::Path};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 
-use crate::common::{at, git, line_of, normalize_join, nul_fields, optional, parent};
+use crate::common::{line_of, normalize_join, parent};
 
 const SCRATCH: &str = "scratch-prototypes";
-const BASELINE: &str = "ci/legacy-scripts.txt";
 
 fn script(path: &str) -> bool {
     path.rsplit_once('.').is_some_and(|(_, suffix)| {
@@ -18,29 +17,6 @@ fn script(path: &str) -> bool {
 fn in_scratch(path: &str) -> bool {
     path.strip_prefix(SCRATCH)
         .is_some_and(|rest| rest.starts_with('/'))
-}
-
-fn baseline_paths(text: &str) -> Result<BTreeSet<&str>> {
-    let mut paths = BTreeSet::new();
-    for (i, line) in text.lines().enumerate() {
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if !script(line)
-            || in_scratch(line)
-            || line.contains(['*', '?', '[', ']', '\\', '\t'])
-            || line.split('/').any(|part| matches!(part, "" | "." | ".."))
-        {
-            bail!(
-                "{BASELINE}:{}: expected an exact repository script path",
-                i + 1
-            );
-        }
-        if !paths.insert(line) {
-            bail!("{BASELINE}:{}: duplicate path {line}", i + 1);
-        }
-    }
-    Ok(paths)
 }
 
 fn farm_input(path: &str) -> bool {
@@ -74,22 +50,9 @@ fn uses_scratch(text: &str) -> Option<usize> {
     })
 }
 
-pub(crate) fn check(root: &Path, commit: &str, files: &BTreeSet<String>) -> Result<Vec<String>> {
+pub(crate) fn check(root: &Path, files: &BTreeSet<String>) -> Result<Vec<String>> {
     let scratch = root.canonicalize()?.join(SCRATCH);
     let scratch = scratch.canonicalize().unwrap_or(scratch);
-    let text = optional(root, BASELINE)?;
-    let current = baseline_paths(&text)?;
-    let previous = at(root, commit, BASELINE)?;
-    // Bootstrap from the merge-base tree once. After that, the list can only shrink.
-    let base_files;
-    let old = if let Some(previous) = &previous {
-        baseline_paths(previous)?
-    } else {
-        base_files = git(root, &["ls-tree", "-r", "--name-only", "-z", commit])?;
-        nul_fields(&base_files)
-            .filter(|path| script(path) && !in_scratch(path))
-            .collect()
-    };
     let mut errors = Vec::new();
     let marker = format!("{SCRATCH}/README.md");
     if files.iter().any(|path| in_scratch(path) && script(path))
@@ -99,21 +62,11 @@ pub(crate) fn check(root: &Path, commit: &str, files: &BTreeSet<String>) -> Resu
             "{marker}: document the standalone prototype directory"
         ));
     }
-    for &path in &current {
-        if !old.contains(path) {
-            errors.push(format!(
-                "{BASELINE}: new exception for {path}; the legacy list can only shrink"
-            ));
-        }
-        if !files.contains(path) || !root.join(path).is_file() {
-            errors.push(format!("{BASELINE}: stale exception for {path}; delete it"));
-        }
-    }
     for path in files {
         if in_scratch(path) {
             continue;
         }
-        if script(path) && !current.contains(path.as_str()) {
+        if script(path) {
             errors.push(format!(
                 "{path}: new Python, Ruby or Perl files belong in {SCRATCH}/"
             ));

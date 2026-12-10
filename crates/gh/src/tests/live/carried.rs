@@ -154,6 +154,7 @@ async fn scenarios() {
                 effort: None,
                 turn: None,
                 held: None,
+                activity: None,
             })
             .collect(),
         memcap_gb: 64,

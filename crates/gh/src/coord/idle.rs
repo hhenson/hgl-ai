@@ -235,6 +235,7 @@ mod tests {
             effort: None,
             turn: None,
             held: None,
+            activity: None,
         }
     }
 

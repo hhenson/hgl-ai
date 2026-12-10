@@ -114,6 +114,21 @@ async fn plan_uses_all_version_sources_at_one_main_and_all_tag_pages() {
 }
 
 #[tokio::test]
+async fn a_new_month_starts_the_count_again() {
+    let file = Config::parse("hgl-ai", CONFIG).unwrap();
+    let release = file.select("hgl-ai", None).unwrap();
+    let gh = ReadOnly(github(
+        FakeGh::default().on("git/ref/heads/main", &main_ref(MAIN)),
+    ));
+    let december = PlanOpts {
+        today: NaiveDate::from_ymd_opt(2126, 12, 1).unwrap(),
+        ..opts(release)
+    };
+    let result = plan(&gh, &settings(), december).await.unwrap();
+    assert_eq!(result.next, "2126.12.1");
+}
+
+#[tokio::test]
 async fn plan_refuses_main_that_advanced_during_the_read() {
     let file = Config::parse("hgl-ai", CONFIG).unwrap();
     let gh = ReadOnly(github(

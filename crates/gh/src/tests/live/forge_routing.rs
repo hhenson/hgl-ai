@@ -236,6 +236,7 @@ async fn hosts_and_trees(b: &Bus, repos: &[&str]) {
         effort: None,
         turn: None,
         held: None,
+        activity: None,
     };
     b.host_put(&HostRecord {
         policy: Default::default(),

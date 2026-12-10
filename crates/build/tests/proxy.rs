@@ -329,104 +329,33 @@ exec {} "$@"
     conn.close();
 }
 
+/// A `sh` shim in `w` that runs the Windows stand-in (`support/fake-windows.rs`) as `name`.
+fn windows_fake(w: &World, name: &str, mode: &str, state: &[&Path]) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let state: String = state
+        .iter()
+        .map(|path| format!(" '{}'", path.display()))
+        .collect();
+    let shim = w.root.join(name);
+    let program = env!("CARGO_BIN_EXE_hgl-ai-fake-windows");
+    std::fs::write(
+        &shim,
+        format!("#!/bin/sh\nexec '{program}' {mode}{state} \"$@\"\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+    shim
+}
+
 #[test]
 fn windows_checkout_imports_proxy_objects_and_checks_each_stage() {
     use hgl_ai_build::exec::ssh::OwnerMarker;
-    use std::os::unix::fs::PermissionsExt as _;
 
     let w = World::new();
-    let write_program = |name: &str, script: String| {
-        let path = w.root.join(name);
-        std::fs::write(&path, script).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        path
-    };
     // Model the PowerShell transport, using real Git on both sides of the bundle.
-    let ssh = write_program(
-        "ssh",
-        format!(
-            r#"#!/usr/bin/env python3
-import base64, os, re, shutil, subprocess, sys, threading, time
-state = {state:?}
-command = sys.argv[-1]
-if command == "exit 0":
-    sys.exit(0)
-script = base64.b64decode(command.split()[-1]).decode("utf-16le")
-if "FromBase64String((@($input)" in script:
-    assert "ControlPath=none" in sys.argv, sys.argv
-    no_ack = os.path.join(state, "no-ack")
-    if os.path.exists(no_ack):
-        os.unlink(no_ack)
-        with open(os.path.join(state, "no-ack-pid"), "w") as f:
-            f.write(str(os.getpid()))
-        threading.Event().wait()
-    data = base64.b64decode(sys.stdin.buffer.read())
-    assert len(data) == int(re.search(r"\$bytes.Length -ne (\d+)", script)[1])
-    wrapper = data.decode("utf-8")
-    print("hgl-ai-powershell-stdin-received", file=sys.stderr, flush=True)
-    if "[IO.File]::WriteAllText(($rec + '.cancel.part')" in wrapper:
-        if os.path.exists(os.path.join(state, "fail-fence")):
-            sys.exit(1)
-        rec = re.search(r"\$rec = '([^']+)'", wrapper)[1]
-        os.makedirs(os.path.dirname(rec), exist_ok=True)
-        open(rec + ".cancel.part", "w").close()
-        print("missing=1 empty=0 killed=0")
-        sys.exit(0)
-    script = re.search(r"& \(\[ScriptBlock\]::Create\('((?:''|[^'])*)'\)\)", wrapper)[1].replace("''", "'")
-    if "quiet-startup-test" in script:
-        time.sleep(31)
-        sys.exit(0)
-args = lambda line: [s.replace("''", "'") for s in re.findall(r"'((?:''|[^'])*)'", line)]
-for line in script.splitlines():
-    if line.startswith("git -C "):
-        argv = args(line)
-        if "fetch" in argv:
-            assert "--no-write-fetch-head" in argv and "protocol.file.allow=always" in argv, argv
-            assert any(a.endswith(".bundle") for a in argv), argv
-            if os.path.exists(os.path.join(state, "empty-import")):
-                sys.exit(0)
-        if "submodule" in argv and "update" in argv:
-            assert "protocol.allow=never" in argv and "protocol.file.allow=always" in argv, argv
-            assert any(a.startswith("submodule.") and a.endswith(".bundle") for a in argv), argv
-        if "HEAD^{{commit}}" in argv and os.path.exists(os.path.join(state, "wrong-head")):
-            print("f" * 40)
-            sys.exit(0)
-        sys.exit(subprocess.call(["git", "-C", *argv]))
-    if line.startswith("if (Test-Path -LiteralPath "):
-        sys.exit(0 if os.path.exists(args(line)[0]) else 1)
-    if line.startswith("New-Item -ItemType Directory "):
-        os.makedirs(args(line)[0], exist_ok=True)
-        sys.exit(0)
-    if line.startswith("try {{ $root = Get-Item -LiteralPath "):
-        path = args(line)[0]
-        if os.path.isdir(path):
-            shutil.rmtree(path)
-        elif os.path.exists(path):
-            os.unlink(path)
-        sys.exit(0)
-raise AssertionError(script)
-"#,
-            state = w.state.display().to_string()
-        ),
-    );
-    write_program(
-        "scp",
-        format!(
-            r#"#!/usr/bin/env python3
-import os, shutil, sys
-dest = sys.argv[-1].split(":", 1)[1]
-if os.path.exists(os.path.join({state:?}, "failed-copy")) or (
-    ".hgl-submodule-" in dest and os.path.exists(os.path.join({state:?}, "failed-submodule-copy"))
-):
-    with open(dest, "wb") as partial:
-        partial.write(b"partial")
-    print("copy failed", file=sys.stderr)
-    sys.exit(1)
-shutil.copyfile(sys.argv[-2], dest)
-"#,
-            state = w.state.display().to_string()
-        ),
-    );
+    let ssh = windows_fake(&w, "ssh", "checkout-ssh", &[&w.state]);
+    windows_fake(&w, "scp", "scp", &[&w.state]);
     let conn = Conn::borrowed(
         "win1",
         w.state.to_str().unwrap(),
@@ -3157,8 +3086,6 @@ fi
     /// a scripted PowerShell protocol stand-in driving `Ssh` (`Dialect::PowerShell`).
     #[test]
     fn powershell_remote_takeover_keeps_roots_when_job_objects_empty_and_replaces_when_stuck() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let w = World::new();
         let log_path = w.root.join("takeover.log");
         let subscriber = tracing_subscriber::fmt()
@@ -3169,161 +3096,15 @@ fi
             .finish();
         // Use the builder's process-wide logging setup while proxy tests run in parallel.
         tracing::subscriber::set_global_default(subscriber).unwrap();
-        // A tiny Python stand-in for `ssh` -> PowerShell that decodes our `-EncodedCommand`
-        // bootstrap, decodes the UTF-8 PowerShell script from stdin, and executes the exact
-        // owner-marker / record / generation / Job-Object protocol against `w.remote`.
-        let fake_ps = w.root.join("fake-ps-ssh");
-        let py_script = format!(
-            r#"#!/usr/bin/env python3
-import base64, json, os, re, shutil, sys
-args = sys.argv[1:]
-cmd = args[-1] if args else ""
-if cmd == "exit 0":
-    sys.exit(0)
-if "-EncodedCommand" not in cmd:
-    sys.exit(0)
-b64 = cmd.rsplit(" ", 1)[-1]
-boot = base64.b64decode(b64).decode("utf-16-le")
-if "FromBase64String((@($input) -join ''))" in boot:
-    script = base64.b64decode("".join(sys.stdin.read().splitlines()), validate=True).decode("utf-8")
-    print("hgl-ai-powershell-stdin-received", file=sys.stderr, flush=True)
-else:
-    script = boot
-
-work = {work:?}
-odir = os.path.join(work, "owner")
-rdir = os.path.join(work, "records")
-stuck_file = {stuck:?}
-
-def hi_owner():
-    if not os.path.isdir(odir):
-        return ""
-    best = None
-    best_name = ""
-    for f in os.listdir(odir):
-        p = os.path.join(odir, f)
-        if not os.path.isfile(p) or os.path.islink(p):
-            continue
-        m = re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", f)
-        if m:
-            k = (int(m.group(1)), int(m.group(2)))
-            if best is None or k > best:
-                best = k
-                best_name = f
-    return best_name
-
-def check_owner(script_text):
-    m = re.search(r"\$hi\s*-ne\s*(?:'([^']+)'|\$own)", script_text)
-    if not m:
-        return None
-    own = m.group(1)
-    if own is None:
-        m2 = re.search(r"\$own\s*=\s*'([^']+)'", script_text)
-        own = m2.group(1) if m2 else ""
-    hi = hi_owner()
-    if hi != own:
-        sys.stderr.write("hgl-ai-fenced: owner %s != %s\n" % (hi, own))
-        sys.exit(77)
-    return own
-
-if "[IO.FileMode]::CreateNew" in script:
-    own = re.search(r"\$own\s*=\s*'([^']+)'", script).group(1)
-    inst = re.search(r"\$inst\s*=\s*'([^']+)'", script).group(1)
-    os.makedirs(odir, exist_ok=True)
-    mp = os.path.join(odir, own)
-    try:
-        fd = os.open(mp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        os.write(fd, (inst + "\n").encode())
-        os.close(fd)
-    except FileExistsError:
-        if not (os.path.isfile(mp) and open(mp).read().strip() == inst):
-            sys.stderr.write("hgl-ai-owner-exists: %s\n" % own)
-            sys.exit(78)
-    check_owner(script)
-    sys.exit(0)
-
-if "Write-Output ([HglJob]::TerminateAndProveEmpty(" in script:
-    check_owner(script)
-    m = re.search(r"TerminateAndProveEmpty\('([^']+)'", script)
-    job_name = m.group(1)
-    stuck = set(open(stuck_file).read().splitlines()) if os.path.isfile(stuck_file) else set()
-    if job_name in stuck:
-        print("empty=0 killed=1")
-    else:
-        print("empty=1 killed=1")
-    sys.exit(0)
-
-if "Write-Output ('GEN '" in script:
-    check_owner(script)
-    gp = os.path.join(work, "generation")
-    if os.path.isfile(gp):
-        print("GEN " + open(gp).readline().strip())
-    if os.path.isdir(work):
-        for e in os.listdir(work):
-            print("ENTRY " + e)
-    sys.exit(0)
-
-if "Write-Output ('DIR '" in script:
-    check_owner(script)
-    if os.path.isdir(rdir):
-        for d in os.listdir(rdir):
-            dp = os.path.join(rdir, d)
-            if os.path.isdir(dp):
-                print("DIR " + d)
-                for f in os.listdir(dp):
-                    fp = os.path.join(dp, f)
-                    if os.path.isfile(fp):
-                        print("FILE " + d + " " + f)
-    sys.exit(0)
-
-if "[IO.File]::ReadAllBytes($p)" in script:
-    check_owner(script)
-    p = re.search(r"\$p\s*=\s*'([^']+)'", script).group(1)
-    sys.stdout.write(open(p).read())
-    sys.exit(0)
-
-if "[IO.Directory]::Delete($p, $false)" in script:
-    check_owner(script)
-    p = re.search(r"\$p\s*=\s*'([^']+)'", script).group(1)
-    try:
-        os.rmdir(p)
-    except OSError:
-        pass
-    sys.exit(0)
-
-if "[IO.File]::Delete($p)" in script:
-    check_owner(script)
-    p = re.search(r"\$p\s*=\s*'([^']+)'", script).group(1)
-    try:
-        os.unlink(p)
-    except OSError:
-        pass
-    sys.exit(0)
-
-if "generation." in script and "[IO.File]::Move(" in script:
-    check_owner(script)
-    if os.path.isfile(os.path.join(work, "fail-generation-write")):
-        sys.exit(1)
-    g = re.search(r'WriteAllText\([^,]+,\s*"(\d+)`n"', script).group(1)
-    os.makedirs(work, exist_ok=True)
-    with open(os.path.join(work, "generation"), "w") as f:
-        f.write(g + "\n")
-    sys.exit(0)
-
-if "[HglJob]::CreateAndJoin" in script:
-    check_owner(script)
-    m = re.search(r"New-Item -ItemType Directory -Force -Path ''([^']+)''", script)
-    if m:
-        os.makedirs(m.group(1), exist_ok=True)
-    sys.exit(0)
-
-sys.exit(0)
-"#,
-            work = w.remote.display().to_string(),
-            stuck = w.root.join("stuck-jobs.txt").display().to_string(),
+        // The Windows stand-in decodes our `-EncodedCommand` bootstrap, reads the UTF-8
+        // PowerShell script from stdin, and executes the exact owner-marker / record /
+        // generation / Job-Object protocol against `w.remote`.
+        let fake_ps = windows_fake(
+            &w,
+            "fake-ps-ssh",
+            "takeover-ssh",
+            &[&w.remote, &w.root.join("stuck-jobs.txt")],
         );
-        std::fs::write(&fake_ps, py_script).unwrap();
-        std::fs::set_permissions(&fake_ps, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         // Case A: lower marker 100.1 has a JobObject record that proves empty -> roots KEPT.
         let nonce_a = "11111111111111111111111111111111";

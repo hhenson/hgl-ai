@@ -6,6 +6,6 @@ build/
 target/
 !/crates/build/
 
-# Python bytecode from ci guard runs
+# Python bytecode from scratch prototypes
 __pycache__/
 *.pyc

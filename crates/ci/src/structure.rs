@@ -624,7 +624,7 @@ pub(crate) fn run(root: &Path, reference: Option<&str>, print: bool) -> Result<u
         )]
     };
     errors.extend(tier3_errors(root, &commit, &diff)?);
-    errors.extend(scripts::check(root, &commit, &tracked(root, &[])?)?);
+    errors.extend(scripts::check(root, &tracked(root, &[])?)?);
     for change in changes {
         println!("structure: {change}");
     }

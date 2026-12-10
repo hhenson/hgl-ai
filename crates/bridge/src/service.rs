@@ -127,6 +127,11 @@ impl<B: BusApi> Bridge<B> {
                         effort: r.effort,
                         turn: lock(&s.turn).as_ref().map(|(_, t)| t.clone()),
                         held: lock(&s.held).clone(),
+                        activity: {
+                            let mut activity = lock(&s.activity);
+                            activity.serving(chrono::Utc::now());
+                            activity.advertise()
+                        },
                     })
                 })
                 .collect()

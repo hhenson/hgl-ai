@@ -40,6 +40,7 @@ async fn coordinator_drops_superseded_heads_and_retargets_reviews() {
                 effort: None,
                 turn: None,
                 held: None,
+                activity: None,
             })
             .collect(),
         memcap_gb: 64,
