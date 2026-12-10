@@ -21,10 +21,12 @@
 repo = "hgl-compiler"
 env = { CARGO_TERM_COLOR = "never", CARGO_INCREMENTAL = "0", CARGO_PROFILE_DEV_DEBUG = "0", HGL_NATIVE_CACHE = "$HGL_AI_BUILD_DIR/native-cache" }
 
-# Concurrent steps (hgl-ai#1555, as #1522): each cap is at least 1.4 times
-# the worst linux192 or macOS peak in about 90 recent builds, and at least
-# 4 GiB; core-cases takes 10 so that it fits beside sdk-sanitize in the
-# 42 GiB a build gets on the 3-wide lane. Every Linux step outside `test`
+# Concurrent steps (hgl-ai#1555, as #1522): each Linux cap is at least 1.4
+# times the worst linux192 or macOS peak in about 90 recent builds, at least
+# 4 GiB, and within the 42 GiB a build gets on the 3-wide Linux lane;
+# core-cases takes 10 so that it fits beside sdk-sanitize there. The
+# macOS-only steps keep their caps: a macOS lane runs one step per build.
+# Every Linux step outside `test`
 # has a cargo_group, so steps that share no target can overlap: lint (fmt,
 # clippy), sdk (the two SDK runs), core (build-tool-test, core-cases and
 # core-doc-examples, which runs core-cases' hgl), cpp-plain and cpp-sanitize
