@@ -50,6 +50,9 @@ case "$SCENARIO:$uri:$*" in
   candidate:*:*install*) echo "E: Package 'example' has no installation candidate"; exit 100;;
   hard-500:*:*install*) printf '%s\n' 'Get:1 http://mirror/pool/e/example_2.0.deb [500 kB]' 'E: Sub-process /usr/bin/dpkg returned an error code (1)'; exit 100;;
   hard-429:*:*install*) printf '%s\n' 'Fetched 429 kB in 1s (503 kB/s)' 'E: Failed to fetch http://mirror/pool/e/example_2.0.deb  503  Service Unavailable' 'E: dpkg was interrupted, you must manually run dpkg --configure -a'; exit 100;;
+  local-lists:*:*update*) printf '%s\n' "Hit:1 $uri resolute InRelease" "Err:2 $uri resolute-updates InRelease" '  Could not open file /var/lib/apt/lists/partial/mirror_dists_resolute-updates_InRelease - open (13: Permission denied) [IP: 127.0.0.1 80]' "E: Failed to fetch $uri/dists/resolute-updates/InRelease  Could not open file /var/lib/apt/lists/partial/mirror_dists_resolute-updates_InRelease - open (13: Permission denied) [IP: 127.0.0.1 80]" 'E: Some index files failed to download. They have been ignored, or old ones used instead.'; exit 100;;
+  local-disk:*:*install*) printf '%s\n' 'Get:1 http://mirror/pool/e/example_2.0.deb [500 kB]' 'E: Failed to fetch http://mirror/pool/e/example_2.0.deb  Write error - write (28: No space left on device)' 'E: Unable to fetch some archives, maybe run apt-get update or try with --fix-missing?'; exit 100;;
+  local-timeout:*:*update*) printf '%s\n' "Err:1 $uri resolute InRelease" '  Could not open file /var/lib/apt/lists/partial/x_InRelease - open (13: Permission denied)'; exit 124;;
 esac
 case "$*" in
   *' install '*)
@@ -378,7 +381,8 @@ fn apt_a_config_files_package_is_not_installed() {
 }
 
 /// Only apt's error lines decide: a "[500 kB]" or "429 kB" in download output does
-/// not turn a dpkg failure into an outage (r5, r21 review).
+/// not turn a dpkg failure into an outage (r5, r21 review); nor does apt reporting a
+/// local write fault (permission, full disk) as "Failed to fetch", even on a timeout.
 #[test]
 fn apt_a_missing_package_or_hard_failure_stops_without_other_mirrors() {
     let hard = "Ubuntu apt failed using http://azure.archive.ubuntu.com/ubuntu";
@@ -387,6 +391,9 @@ fn apt_a_missing_package_or_hard_failure_stops_without_other_mirrors() {
         ("candidate", "is not in the archive; nothing installed"),
         ("hard-500", hard),
         ("hard-429", hard),
+        ("local-lists", hard),
+        ("local-disk", hard),
+        ("local-timeout", hard),
     ] {
         let run = install(scenario, ARCHIVE);
         assert_ne!(run.status, Some(0), "{scenario}");

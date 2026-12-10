@@ -69,6 +69,12 @@ packages() {
     dpkg-query -W -f '${Status}\t${Package}=${Version}\n' |
         awk -F '\t' '$1 ~ / ok installed$/ {print $2}' | LC_ALL=C sort
 }
+# apt also reports a local fault as "Failed to fetch" (a lists or archives file it
+# cannot write, a full disk, a held lock): a diagnostic line (E:, W:, Err: or its
+# indented detail) naming one stops the install, whichever mirror is in use.
+local_fault() {
+    grep -Eq '^(E: |W: |Err:|[[:space:]]).*(Permission denied|Could not open file|No space left on device|Read-only file system|Disk quota exceeded|Too many open files|Write error|Could not get lock|Unable to lock|Problem renaming|Could not create)' "$1"
+}
 # A source was unreachable only when every apt error line (E:) says a fetch failed.
 # A dpkg, resolver or other apt error stops the install; so does text such as a
 # "[500 kB]" download size, which is not an error line.
@@ -118,7 +124,7 @@ for source in $mirrors; do
     if grep -Eq "^E: (Unable to locate package |Package '.*' has no installation candidate)" "$log"; then
         echo "An Ubuntu package in containers/versions.toml is not in the archive; nothing installed." >&2
         exit 1
-    elif [ "$status" = 124 ] || unreachable "$log"; then
+    elif ! local_fault "$log" && { [ "$status" = 124 ] || unreachable "$log"; }; then
         echo "Source $source unavailable; trying the next source." >&2
     else
         echo "Ubuntu apt failed using $source (exit $status); see the error above." >&2
