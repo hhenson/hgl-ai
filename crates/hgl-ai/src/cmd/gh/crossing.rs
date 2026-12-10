@@ -928,7 +928,7 @@ mod tests {
             ]
         );
         let short = &HEAD[..12];
-        let upper = HEAD.to_ascii_uppercase();
+        let upper = "A".repeat(40);
         let long_seat = "w".repeat(33);
         for args in [
             vec!["--review-recipe", "hgl-ai", "1550", HEAD],
