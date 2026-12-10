@@ -1382,9 +1382,11 @@ async fn lane_loop(
             }
         })
     });
-    let running = Arc::new(Mutex::new(
-        std::collections::BTreeMap::<String, Cancel>::new(),
-    ));
+    // Each running job's cancel and its delivery's stream sequence.
+    let running = Arc::new(Mutex::new(std::collections::BTreeMap::<
+        String,
+        (Cancel, u64),
+    >::new()));
     let mut jobs = tokio::task::JoinSet::new();
     let idle = Arc::new(Notify::new());
     // The jobs accepted and not started, by stream sequence: the lane starts the oldest
@@ -1420,13 +1422,13 @@ async fn lane_loop(
         // An older job outstanding elsewhere comes back only through a pull: the lane pulls
         // for it even with its queue full (hgl-ai#1530 r23).
         let mut older_elsewhere = false;
-        if waiting.is_none()
-            && let Some(&first) = held.keys().next()
-        {
-            let running = || running.lock().unwrap_or_else(|e| e.into_inner()).len();
+        if waiting.is_none() && !held.is_empty() {
+            let running = || {
+                let running = running.lock().unwrap_or_else(|e| e.into_inner());
+                running.values().map(|(_, seq)| *seq).collect()
+            };
             let own = Own {
-                first_held: first,
-                held: held.len(),
+                held: held.keys().copied().collect(),
                 running,
             };
             waiting = match held_back(inbox, &lane.runs, own, &mut returned).await {
@@ -1542,7 +1544,7 @@ async fn lane_loop(
             let mut jobs = running.lock().unwrap_or_else(|e| e.into_inner());
             match jobs.entry(job.id.clone()) {
                 std::collections::btree_map::Entry::Vacant(slot) => {
-                    slot.insert(cancel.clone());
+                    slot.insert((cancel.clone(), d.seq));
                     false
                 }
                 std::collections::btree_map::Entry::Occupied(_) => true,
@@ -1553,7 +1555,7 @@ async fn lane_loop(
             continue;
         }
         // Held on this host's disk while it runs: an incoming builder leaves it alone.
-        let run = match lane.runs.register(&job.id) {
+        let run = match lane.runs.register(&job.id, d.seq) {
             Ok(r) => Arc::new(Mutex::new(r)),
             Err(e) => {
                 tracing::warn!(builder = %lane.label, "registering build {}: {e}", job.id);
@@ -1692,7 +1694,7 @@ async fn lane_loop(
         }
     } else {
         // Shutdown: stop running builds; they clean up and return their jobs.
-        for c in running.lock().unwrap_or_else(|e| e.into_inner()).values() {
+        for (c, _) in running.lock().unwrap_or_else(|e| e.into_inner()).values() {
             c.cancel();
         }
         while jobs.join_next().await.is_some() {}
@@ -1790,13 +1792,13 @@ pub(crate) fn same_host(holder: &str, host: &str, id: &str) -> bool {
 async fn finish_handed_over(
     lane: &Lane,
     jobs: &mut tokio::task::JoinSet<()>,
-    running: &Mutex<std::collections::BTreeMap<String, Cancel>>,
+    running: &Mutex<std::collections::BTreeMap<String, (Cancel, u64)>>,
     mut outer: watch::Receiver<bool>,
     mut handing: watch::Receiver<Handing>,
 ) {
     let stop_all = || {
         let running = running.lock().unwrap_or_else(|e| e.into_inner());
-        for c in running.values() {
+        for (c, _) in running.values() {
             c.cancel();
         }
         running.len()
@@ -2729,21 +2731,22 @@ impl Outstanding for hgl_ai_bus::Inbox {
 }
 
 /// This process's share of its inbox's outstanding deliveries, as admission samples it.
-struct Own<R: FnOnce() -> usize> {
-    /// The stream sequence of the oldest job held.
-    first_held: u64,
-    /// Jobs held.
-    held: usize,
-    /// Jobs running now, sampled only after the hub answers.
+struct Own<R: FnOnce() -> Vec<u64>> {
+    /// The stream sequences of the jobs held, oldest first.
+    held: Vec<u64>,
+    /// The stream sequences of the jobs running now, sampled only after the hub answers.
     running: R,
 }
 
 /// Why the oldest held job must not start yet (hgl-ai#1530), or `None`; an error when the
 /// hub or the run registry cannot be read (the lane waits on that too).
 ///
-/// The hub's count of deliveries handed out is read first. A job handed back that the
-/// stream no longer keeps has aged out: the hub counts it no more and never hands it out
-/// again, so it is forgotten, not waited for (r23, Forge 7770). Then:
+/// The hub's count of deliveries handed out is read first, then the lowest sequence the
+/// stream keeps. A delivery below it has aged out: the hub counts it no more and never
+/// hands it out again. A job handed back that aged out is forgotten, not waited for (r23,
+/// Forge 7770), and no aged-out delivery is credited, held, running here or elsewhere
+/// (Forge 7789): a run outlives its delivery, and its credit would hide an older job.
+/// Then:
 /// - a job handed back that is older than all held starts first, once pulled again;
 /// - a live run of an older builder process proves nothing about its delivery (it
 ///   acknowledges before it releases the run): nothing starts until it ends;
@@ -2751,7 +2754,7 @@ struct Own<R: FnOnce() -> usize> {
 ///   nor the lane's other processes provably account for is older: a job a former process
 ///   took and never returned (it stopped first) or returned with a delay. It comes back
 ///   here when its `ack_wait` or delay ends; until then nothing newer starts.
-async fn held_back<R: FnOnce() -> usize>(
+async fn held_back<R: FnOnce() -> Vec<u64>>(
     inbox: &mut impl Outstanding,
     live: &Live,
     own: Own<R>,
@@ -2761,21 +2764,26 @@ async fn held_back<R: FnOnce() -> usize>(
         .ack_pending()
         .await
         .map_err(|e| format!("reading the inbox's outstanding jobs: {e}"))?;
-    // After the count: a job aging out in between is forgotten while still counted, and the
-    // lane waits a pass; never the other way round (r23).
-    if !returned.is_empty() {
-        let first = inbox
-            .first_kept()
-            .await
-            .map_err(|e| format!("reading what the notes stream keeps: {e}"))?;
-        *returned = returned.split_off(&first);
-    }
-    if returned.first().is_some_and(|&back| back < own.first_held) {
+    // After the count: a delivery aging out in between is not credited while still counted,
+    // and the lane waits a pass; never the other way round (r23).
+    let first = inbox
+        .first_kept()
+        .await
+        .map_err(|e| format!("reading what the notes stream keeps: {e}"))?;
+    *returned = returned.split_off(&first);
+    let Some(&first_held) = own.held.first() else {
+        return Ok(None);
+    };
+    if returned.first().is_some_and(|&back| back < first_held) {
         return Ok(Some(
             "waiting for an earlier job it handed back to come back".into(),
         ));
     }
-    let ours = || accounted(live, own.held + returned.len() + (own.running)());
+    let kept = |seqs: &[u64]| seqs.iter().filter(|&&s| s >= first).count();
+    let ours = || {
+        let running = kept(&(own.running)());
+        accounted(live, kept(&own.held) + returned.len() + running, first)
+    };
     unaccounted(pending, ours)
 }
 
@@ -2792,14 +2800,16 @@ enum Ours {
 /// the lane's other processes hold now, from a fresh scan of the run registry; never the
 /// heartbeat's cached count, which may be older (hgl-ai#1530 r23). Only runs of processes
 /// that release a run before acknowledging its job ([`crate::live::RELEASED_FIRST`])
-/// count. An older builder acknowledges first, so while one of its runs is live the count
-/// proves nothing ([`Ours::Legacy`]). A run file that cannot be read is an error.
-fn accounted(live: &Live, own: usize) -> std::io::Result<Ours> {
+/// count, and only while the stream keeps their delivery (sequence `first` on). An older
+/// builder acknowledges first, so while one of its runs is live the count proves nothing
+/// ([`Ours::Legacy`]). A run file that cannot be read is an error.
+fn accounted(live: &Live, own: usize, first: u64) -> std::io::Result<Ours> {
     let others = live.others()?;
     Ok(match others.legacy() {
-        0 => Ours::Counted(
-            u64::try_from(own.saturating_add(others.released_first)).unwrap_or(u64::MAX),
-        ),
+        0 => {
+            let kept = others.released_first.iter().filter(|&&s| s >= first);
+            Ours::Counted(u64::try_from(own.saturating_add(kept.count())).unwrap_or(u64::MAX))
+        }
         n => Ours::Legacy(n),
     })
 }
@@ -3324,9 +3334,8 @@ mod tests {
         returned: &mut std::collections::BTreeSet<u64>,
     ) -> Result<Option<String>, String> {
         let own = Own {
-            first_held,
-            held,
-            running: || 0,
+            held: (first_held..).take(held).collect(),
+            running: Vec::new,
         };
         held_back(hub, live, own, returned).await
     }
@@ -3344,10 +3353,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let logs = dir.path().join("lab1");
         let (outgoing, incoming) = (Live::new(&logs), Live::new(&logs));
-        let x = std::cell::Cell::new(Some(outgoing.register("20261210-150000-aaaaaa").unwrap()));
+        let x = std::cell::Cell::new(Some(
+            outgoing.register("20261210-150000-aaaaaa", 1).unwrap(),
+        ));
         let cache = std::cell::Cell::new(None::<(u32, u32)>);
         assert_eq!(
-            accounted(&incoming, 1).unwrap(),
+            accounted(&incoming, 1, 1).unwrap(),
             Ours::Counted(2),
             "X counts while it is held"
         );
@@ -3357,7 +3368,7 @@ mod tests {
                 cache.set(Some((std::process::id(), 1)));
             },
             pending: Some(2),
-            first_kept: None,
+            first_kept: Some(1),
             reads: Vec::new(),
         };
         let mut returned = Default::default();
@@ -3378,7 +3389,7 @@ mod tests {
         std::fs::write(logs.with_extension("live"), "not a directory").unwrap();
         let broken = Live::new(&logs);
         let none = Default::default;
-        let scan = admit(&mut hub(Some(2), None), &broken, 7, 1, &mut none()).await;
+        let scan = admit(&mut hub(Some(2), Some(1)), &broken, 7, 1, &mut none()).await;
         assert!(scan.unwrap_err().contains("reading the lane's runs"));
         let fine = Live::new(&dir.path().join("lab2"));
         let count = admit(&mut hub(None, Some(1)), &fine, 7, 1, &mut none()).await;
@@ -3433,9 +3444,9 @@ mod tests {
         let legacy = logs.with_extension("live").join("20261210-150001-bbbbbb");
         let lock = crate::lock::FileLock::try_lock(&legacy).unwrap().unwrap();
         lock.rewrite(b"pid 1\njob-dir\n").unwrap();
-        assert_eq!(accounted(&incoming, 1).unwrap(), Ours::Legacy(1));
+        assert_eq!(accounted(&incoming, 1, 1).unwrap(), Ours::Legacy(1));
         let none = Default::default;
-        let why = admit(&mut hub(Some(1), None), &incoming, 7, 1, &mut none()).await;
+        let why = admit(&mut hub(Some(1), Some(1)), &incoming, 7, 1, &mut none()).await;
         assert_eq!(
             why,
             Ok(Some(
@@ -3443,10 +3454,12 @@ mod tests {
             ))
         );
         drop(lock);
-        let why = admit(&mut hub(Some(1), None), &incoming, 7, 1, &mut none()).await;
+        let why = admit(&mut hub(Some(1), Some(1)), &incoming, 7, 1, &mut none()).await;
         assert_eq!(why, Ok(None), "once its run ends");
-        let current = Live::new(&logs).register("20261210-150002-cccccc").unwrap();
-        assert_eq!(accounted(&incoming, 1).unwrap(), Ours::Counted(2));
+        let current = Live::new(&logs)
+            .register("20261210-150002-cccccc", 1)
+            .unwrap();
+        assert_eq!(accounted(&incoming, 1, 1).unwrap(), Ours::Counted(2));
         drop(current);
     }
 
@@ -3461,13 +3474,43 @@ mod tests {
         let lock = crate::lock::FileLock::try_lock(&path).unwrap().unwrap();
         lock.rewrite(b"pid 1\n\xff\xfe\n").unwrap();
         let none = Default::default;
-        let why = admit(&mut hub(Some(1), None), &incoming, 7, 1, &mut none()).await;
+        let why = admit(&mut hub(Some(1), Some(1)), &incoming, 7, 1, &mut none()).await;
         let why = why.unwrap_err();
         assert!(
             why.contains("reading the lane's runs: reading run"),
             "{why}"
         );
         drop(lock);
+    }
+
+    /// hgl-ai#1530 r23 (Forge 7789): two slots, a held limit of one. In stream order, X
+    /// runs (here, or in the outgoing process), a former reader holds A, B is held and C
+    /// is handed back. The hub counts four and the lane accounts for three, so B waits for
+    /// A. X's delivery then ages out while X still runs: the hub counts three (A, B, C).
+    /// X is no longer credited, so B still waits for A, with a slot free.
+    #[tokio::test]
+    async fn a_running_job_whose_delivery_aged_out_is_not_credited() {
+        let (x, b, c) = (1, 3, 4);
+        let dir = tempfile::tempdir().unwrap();
+        let logs = dir.path().join("lab1");
+        let incoming = Live::new(&logs);
+        let wait = Ok(Some(ELSEWHERE_1.to_string()));
+        for here in [true, false] {
+            let outgoing = Live::new(&logs);
+            let marker = (!here).then(|| outgoing.register("20261210-150000-aaaaaa", x));
+            for (pending, first_kept) in [(4, x), (3, x + 1)] {
+                let mut returned = std::collections::BTreeSet::from([c]);
+                let own = Own {
+                    held: vec![b],
+                    running: || if here { vec![x] } else { Vec::new() },
+                };
+                let mut hub = hub(Some(pending), Some(first_kept));
+                let why = held_back(&mut hub, &incoming, own, &mut returned).await;
+                assert_eq!(why, wait, "X here {here}, X kept {}", first_kept == x);
+                assert_eq!(returned, [c].into());
+            }
+            drop(marker);
+        }
     }
 
     /// hgl-ai#1530 r23: a published job stops counting as this process's before its ack

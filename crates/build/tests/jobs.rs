@@ -431,6 +431,20 @@ impl Rig {
         js.update_stream(&kept).await.unwrap();
     }
 
+    /// Remove the notes below stream sequence `seq` from the head of the notes stream, as
+    /// its `max_age` ages the oldest out: the hub no longer counts them as handed out.
+    async fn age_out_notes_below(&self, seq: u64) {
+        let client = async_nats::ConnectOptions::with_token(self._nats.token().to_string())
+            .connect(self._nats.url())
+            .await
+            .unwrap();
+        let js = async_nats::jetstream::new(client);
+        let stream = js.get_stream("HGL_NOTES").await.unwrap();
+        stream.purge().sequence(seq).await.unwrap();
+        let first = js.get_stream("HGL_NOTES").await.unwrap();
+        assert_eq!(first.cached_info().state.first_sequence, seq);
+    }
+
     /// The builder inbox's consumer as the hub counts it: handed out and not acknowledged,
     /// not handed out yet, and its cap.
     async fn inbox_counts(&self) -> (u64, u64, i64) {
@@ -4401,6 +4415,105 @@ async fn a_lane_opening_above_its_cap_recovers_the_oldest_and_drains_in_order() 
         held <= 1 && returned < 9,
         "high water {held} held, {returned} handed back"
     );
+    let _ = tx.send(true);
+    tokio::time::timeout(Duration::from_secs(60), svc)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+/// hgl-ai#1530 r23 (Forge 7789): a run outlives its delivery. Two slots, a held limit of
+/// one. In stream order: X, which the outgoing process runs (its run file held, its
+/// delivery with it); A, which a former reader holds; B, held here; C, handed back at the
+/// limit. The hub counts four and the lane accounts for three, so B waits for A with a
+/// slot free. X's note then ages out of the stream while X still runs: the hub counts
+/// three. X's run is no longer credited, so B still waits; once A comes back, A, B and C
+/// run in that order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_whose_delivery_aged_out_hides_no_older_job() {
+    let Some(mut r) = Rig::start_with(Opts {
+        concurrency: Some(2),
+        ..Opts::default()
+    })
+    .await
+    else {
+        return;
+    };
+    r.halt().await;
+    store::recipe_put(&r.bus, &queue_recipe(&r.root), None)
+        .await
+        .unwrap();
+    let x = step_job(&r, "20261210-200000-aaaaaa", "quick");
+    let a = step_job(&r, "20261210-200001-bbbbbb", "quick");
+    r.send(&x).await;
+    r.send(&a).await;
+    let mut former = r
+        .bus
+        .inbox(&Seat::new("builder-lab1").unwrap())
+        .await
+        .unwrap();
+    let mut took = Vec::new();
+    while took.len() < 2 {
+        let more = former
+            .fetch(2 - took.len(), Duration::from_secs(30))
+            .await
+            .unwrap();
+        took.extend(more);
+    }
+    let (dx, da) = (took.remove(0), took.remove(0));
+    assert!(dx.note.body.contains(&x.id) && da.note.body.contains(&a.id));
+
+    // The outgoing process runs X (its run file, with X's delivery) before this one starts.
+    let logs = service::lanes(&r.cfg, PathBuf::from("ssh")).unwrap()[0]
+        .logs
+        .clone();
+    let outgoing = hgl_ai_build::live::Live::new(&logs);
+    let run_x = outgoing.register(&x.id, dx.seq).unwrap();
+    let (lane, tx, svc) = lane_holding(&r, 1);
+    let b = step_job(&r, "20261210-200002-cccccc", "quick");
+    let c = step_job(&r, "20261210-200003-dddddd", "quick");
+    r.send(&b).await;
+    r.send(&c).await;
+    let why = "waiting for 1 earlier jobs a former builder process took to come back";
+    until("B does not wait for A, with C handed back", || async {
+        let (handed_out, _, _) = r.inbox_counts().await;
+        handed_out == 4
+            && lane.queue_high_water().1 >= 1
+            && queued(&r, &b.id).await == Some((1, why.to_string()))
+    })
+    .await;
+    assert_eq!(
+        lane.outgoing().map(|(_, jobs)| jobs),
+        Some(1),
+        "a slot free"
+    );
+
+    r.age_out_notes_below(dx.seq + 1).await;
+    until("the hub still counts X", || async {
+        r.inbox_counts().await.0 == 3
+    })
+    .await;
+    // Admission passes with X aged out and its run still held.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(queued(&r, &b.id).await, Some((1, why.to_string())));
+    assert!(marks(&r).is_empty(), "B started before A: {:?}", marks(&r));
+
+    da.nak(Duration::ZERO).await.unwrap();
+    drop(run_x);
+    for j in [&a, &b, &c] {
+        let s = r.receipt(&j.id).await;
+        assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+    }
+    assert_eq!(
+        marks(&r),
+        [&a, &b, &c]
+            .iter()
+            .map(|j| format!("quick {}", j.id))
+            .collect::<Vec<_>>(),
+        "A, B, C"
+    );
+    drop(dx);
     let _ = tx.send(true);
     tokio::time::timeout(Duration::from_secs(60), svc)
         .await

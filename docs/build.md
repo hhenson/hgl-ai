@@ -325,8 +325,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   incoming builder waits for the old builder's running jobs to end. A run file that
   cannot be read makes it wait too. A job it handed back that is older than every job it
   holds starts first, once pulled again; one that ages out of the notes stream (14 days)
-  meanwhile is never handed out again, and is forgotten, not waited for. The bound: the
-  builder inbox hands out at most H + slots + 4 jobs unacknowledged (H = its held limit,
+  meanwhile is never handed out again, and is forgotten, not waited for. Nothing whose
+  delivery has aged out counts as the lane's own: a run outlives its delivery, and its
+  credit would hide an older job (run files name their delivery's stream sequence).
+  The bound: the builder inbox hands out at most H + slots + 4 jobs unacknowledged (H = its held limit,
   64; held, running, handed back and held elsewhere alike), set on the durable as
   `max_ack_pending`, so the lane holds at most H and remembers at most that many handed
   back, whatever the backlog; the rest wait in the inbox, and a job handed back still
