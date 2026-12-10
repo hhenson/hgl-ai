@@ -499,6 +499,12 @@ const ALLOWED_WAITS: &[(&str, &str, &str)] = &[
         "wait_port",
         "install port readiness poll",
     ),
+    // One deadline bounds it; a listening port sends no event.
+    (
+        "crates/install/src/system.rs",
+        "answers_within",
+        "printed install steps' hub readiness poll",
+    ),
     (
         "crates/owner/src/lib.rs",
         "wait_folded",
