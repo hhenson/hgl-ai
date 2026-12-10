@@ -140,6 +140,8 @@ pub struct Options {
     /// Retry of a seat whose seat lock or lease another process holds.
     pub seat_retry: Duration,
     pub turn_timeout: Duration,
+    /// When a still running turn publishes its `soft-limit` event; none publishes nothing.
+    pub turn_soft_timeout: Option<Duration>,
     pub shutdown_grace: Duration,
     pub kill_grace: Duration,
     /// Longest line of agent output kept.
@@ -180,6 +182,7 @@ impl Options {
             usage_sources: usage::configured_sources(cfg),
             seat_retry: Duration::from_secs(30),
             turn_timeout: cfg.turn_timeout(),
+            turn_soft_timeout: cfg.turn_soft_timeout(),
             shutdown_grace: Duration::from_secs(30),
             kill_grace: Duration::from_secs(10),
             max_line: 16 << 20,

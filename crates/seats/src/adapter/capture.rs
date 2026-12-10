@@ -7,6 +7,8 @@
 //! know contributes nothing, never an error. Thinking text is model output and is
 //! redacted and bounded by the turn record like every other free-text field.
 
+use std::sync::{Mutex, PoisonError};
+
 use hgl_ai_proto::Runtime;
 use hgl_ai_proto::turns::{ACTION_MAX, THINKING_MAX, TurnAction};
 use serde_json::Value;
@@ -29,6 +31,20 @@ pub struct Captured {
     pub actions: Vec<TurnAction>,
     pub files_changed: u64,
     pub thinking: Option<CapturedThinking>,
+}
+
+/// The summary and actions of a turn still running, shared with a reader beside it.
+#[derive(Debug, Default)]
+pub struct LiveCapture(Mutex<Captured>);
+
+impl LiveCapture {
+    /// The summary and actions so far; the other fields stay empty until the turn ends.
+    pub fn so_far(&self) -> Captured {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
 }
 
 pub struct Capture {
@@ -58,6 +74,17 @@ impl Capture {
             Runtime::Codex => self.codex(&v),
             Runtime::Agy => self.agy(&v),
             Runtime::Kimi => self.kimi(&v),
+        }
+    }
+
+    /// Copy what is new since the last call.
+    pub fn share(&self, live: &LiveCapture) {
+        let mut live = live.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(new) = self.captured.actions.get(live.actions.len()..) {
+            live.actions.extend_from_slice(new);
+        }
+        if live.summary != self.captured.summary {
+            live.summary.clone_from(&self.captured.summary);
         }
     }
 
