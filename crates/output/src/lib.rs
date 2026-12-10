@@ -56,6 +56,11 @@ pub fn stdout() -> Stdout {
     Stdout(io::stdout())
 }
 
+/// Stdout without the quiet-exit adapter, for callers that must clean up before exiting.
+pub fn raw_stdout() -> io::Stdout {
+    io::stdout()
+}
+
 fn stdout_result<T>(result: io::Result<T>) -> io::Result<T> {
     match result {
         Err(e) if e.kind() == io::ErrorKind::BrokenPipe => std::process::exit(0),

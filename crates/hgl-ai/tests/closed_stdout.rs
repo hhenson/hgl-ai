@@ -48,6 +48,24 @@ fn help_exits_successfully_without_a_panic() {
 }
 
 #[test]
+fn invalid_option_preserves_the_parse_exit_status() {
+    let readable = Command::new(env!("CARGO_BIN_EXE_hgl-ai"))
+        .arg("--invalid-option")
+        .output()
+        .unwrap();
+    assert_eq!(readable.status.code(), Some(2), "{readable:?}");
+    assert!(String::from_utf8_lossy(&readable.stderr).contains("--invalid-option"));
+
+    let closed = Command::new(env!("CARGO_BIN_EXE_hgl-ai"))
+        .arg("--invalid-option")
+        .stderr(Stdio::from(closed_pipe()))
+        .output()
+        .unwrap();
+    assert_eq!(closed.status.code(), Some(2), "{closed:?}");
+    assert!(closed.stdout.is_empty(), "{closed:?}");
+}
+
+#[test]
 fn a_closed_non_stdout_writer_returns_broken_pipe() {
     let writer = closed_pipe();
     let output = Command::new(env!("CARGO_BIN_EXE_hgl-ai"))

@@ -70,6 +70,19 @@ impl Drop for Scratch {
     }
 }
 
+#[cfg(all(unix, feature = "integration-tests"))]
+fn closed_pipe() -> std::os::fd::OwnedFd {
+    use std::os::fd::{FromRawFd as _, OwnedFd};
+
+    let mut pipe = [0; 2];
+    // SAFETY: pipe initializes two new file descriptors on success.
+    assert_eq!(unsafe { libc::pipe(pipe.as_mut_ptr()) }, 0);
+    // SAFETY: pipe[0] is an open read descriptor owned by this test.
+    assert_eq!(unsafe { libc::close(pipe[0]) }, 0);
+    // SAFETY: pipe[1] is an open write descriptor owned by this test.
+    unsafe { OwnedFd::from_raw_fd(pipe[1]) }
+}
+
 /// Synthetic tier models for fixtures; never live deployment names (hgl-ai#850).
 #[cfg(feature = "integration-tests")]
 fn models() -> std::collections::BTreeMap<hgl_ai_proto::Family, hgl_ai_config::TierModels> {
@@ -1185,6 +1198,59 @@ fn an_interactive_wait_holds_the_seat_lease() {
     assert_eq!(refused.status.code(), Some(1), "{}", err(&refused));
     assert!(err(&refused).contains(&format!("seat w5 is held by {other}")));
     rt.block_on(lease.release()).unwrap();
+}
+
+/// Closed stdout still returns unprinted deliveries and releases the receive lease.
+#[cfg(all(unix, feature = "integration-tests"))]
+#[test]
+fn closed_stdout_note_receives_clean_up_before_exiting() {
+    let Some(hub) = Hub::start("closed-stdout") else {
+        return;
+    };
+    ok(&hub.run(&["init"]));
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let bus = rt.block_on(async {
+        hgl_ai_bus::Bus::connect_url(&hub.url, Some(hub.token()))
+            .await
+            .unwrap()
+    });
+    let holder = |seat: &str| {
+        rt.block_on(bus.lock_get(&format!("seat.{seat}")))
+            .unwrap()
+            .map(|r| r.holder)
+    };
+    for body in ["first", "second"] {
+        ok(&hub.run(&[
+            "note", "send", "--from", "w1", "--to", "w6", "--kind", "note", "--body", body,
+        ]));
+    }
+    let closed = hub
+        .cmd(&["note", "wait", "w6", "--timeout", "5s"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(closed_pipe()))
+        .output()
+        .unwrap();
+    assert!(closed.status.success(), "{}", err(&closed));
+    assert_eq!(holder("w6"), None, "wait released its lease");
+
+    let retried = hub.run(&["note", "wait", "w6", "--timeout", "5s"]);
+    let shown = ok(&retried);
+    let first = shown.find("first").expect("first note redelivered");
+    let second = shown.find("second").expect("second note redelivered");
+    assert!(first < second, "{shown}");
+
+    ok(&hub.run(&[
+        "note", "send", "--from", "w1", "--to", "w7", "--kind", "note", "--body", "peeked",
+    ]));
+    let closed = hub
+        .cmd(&["note", "peek", "w7"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(closed_pipe()))
+        .output()
+        .unwrap();
+    assert!(closed.status.success(), "{}", err(&closed));
+    assert_eq!(holder("w7"), None, "peek released its lease");
+    assert!(ok(&hub.run(&["note", "peek", "w7"])).contains("peeked"));
 }
 
 /// Store one raw status record, as any writer of the owner stream could.

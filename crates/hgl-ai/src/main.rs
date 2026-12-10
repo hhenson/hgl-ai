@@ -10,10 +10,6 @@ use std::io::{self, Write as _};
 
 use clap::{Parser, Subcommand};
 
-fn print_result(result: io::Result<()>) {
-    result.unwrap_or_else(|e| panic!("failed printing to stdout: {e}"));
-}
-
 #[cfg(feature = "integration-tests")]
 const CLOSED_WRITER_PROBE_ARG: &str = "__test-closed-writer";
 
@@ -206,11 +202,7 @@ fn main() {
         Ok(cli) => cli,
         Err(e) => {
             let code = e.exit_code();
-            let stdout = !e.use_stderr();
-            match e.print() {
-                Err(e) if stdout && e.kind() == io::ErrorKind::BrokenPipe => std::process::exit(0),
-                result => print_result(result),
-            }
+            let _ = e.print();
             std::process::exit(code);
         }
     };
