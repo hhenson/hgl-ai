@@ -305,14 +305,32 @@ const LEDGER_GATE: &str = ".gate";
 /// It fails closed: every check and every write is made under the registry's gate, and a
 /// gate, directory, entry, read or parse error, or a held file that does not hold a
 /// number, admits nothing. A reservation counts only once it is written.
+///
+/// A record is the count in decimal digits and a newline, the last byte written: a write
+/// that stopped part way leaves a prefix without it, which no reader counts (hgl-ai#1530
+/// r24), never a smaller number.
 pub(crate) struct Ledger {
     dir: std::path::PathBuf,
     path: std::path::PathBuf,
     own: crate::lock::FileLock,
-    /// Scripted write failures: each rewrite truncates the file and then fails, as a
-    /// full disk does.
+    /// Scripted write failures: each rewrite writes only the first byte of the record
+    /// and then fails, as a full disk can part way.
     #[cfg(test)]
     fail_writes: std::sync::atomic::AtomicBool,
+}
+
+/// A pool's ledger record: its reserved bytes in decimal and a newline.
+fn record(reserved: u64) -> Vec<u8> {
+    format!("{reserved}\n").into_bytes()
+}
+
+/// The count a whole record holds; `None` for anything else, a write's prefix included.
+fn parse_count(text: &str) -> Option<u64> {
+    let digits = text.strip_suffix('\n')?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
 }
 
 impl Ledger {
@@ -328,7 +346,7 @@ impl Ledger {
             .ok_or_else(|| {
                 std::io::Error::other(format!("{} is held by another pool", path.display()))
             })?;
-        own.rewrite(b"0\n")?;
+        own.rewrite(&record(0))?;
         Ok(Ledger {
             dir: dir.to_path_buf(),
             path,
@@ -368,10 +386,10 @@ impl Ledger {
     fn publish(&self, reserved: u64) -> std::io::Result<()> {
         #[cfg(test)]
         if self.fail_writes.load(std::sync::atomic::Ordering::SeqCst) {
-            self.own.rewrite(b"")?;
+            self.own.rewrite(&record(reserved)[..1])?;
             return Err(std::io::Error::other("scripted write failure"));
         }
-        self.own.rewrite(format!("{reserved}\n").as_bytes())
+        self.own.rewrite(&record(reserved))
     }
 
     /// The bytes the other pools hold now. Call it under the gate.
@@ -401,7 +419,7 @@ impl Ledger {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e),
             };
-            let bytes: u64 = held.trim().parse().map_err(|_| {
+            let bytes = parse_count(&held).ok_or_else(|| {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     format!(
@@ -540,7 +558,15 @@ mod tests {
         // Held by a live pool, and not a number.
         let held = dir.path().join(format!("{LEDGER_PREFIX}1.1"));
         let lock = crate::lock::FileLock::try_lock(&held).unwrap().unwrap();
-        for text in ["", "lots\n", "-5\n", "18446744073709551616\n"] {
+        for text in [
+            "",
+            "lots\n",
+            "-5\n",
+            "+5\n",
+            "99",
+            "9 9\n",
+            "18446744073709551616\n",
+        ] {
             lock.rewrite(text.as_bytes()).unwrap();
             assert!(
                 client.take(1, false).is_none(),
@@ -581,7 +607,7 @@ mod tests {
         fail(&outgoing, true);
         assert!(old.take(60, false).is_none(), "not written, not granted");
         assert_eq!(outgoing.state.lock().unwrap().reserved, 0);
-        assert!(new.take(1, false).is_none(), "an empty file is no capacity");
+        assert!(new.take(1, false).is_none(), "a torn record is no capacity");
 
         fail(&outgoing, false);
         let held = old.take(60, false).expect("written now");
@@ -602,5 +628,56 @@ mod tests {
             .expect("its next reservation rewrites it");
         assert!(new.take(90, false).is_some());
         drop(again);
+    }
+
+    /// hgl-ai#1530 r24: a write that stops part way leaves a numeric prefix of the record
+    /// (`6` of `60\n`). No reader counts it as a smaller reservation: after a release
+    /// written part way, and after a failed reservation whose restore is written part
+    /// way, the other pool admits nothing until a whole record is written again.
+    #[test]
+    fn a_partly_written_record_is_never_a_smaller_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let (outgoing, incoming) = (shared_pool(dir.path()), shared_pool(dir.path()));
+        let old = outgoing.build("demo", 1).client(|| {});
+        let new = incoming.build("demo", 1).client(|| {});
+        let ledger = outgoing.ledger.as_ref().unwrap();
+        let fail = |on: bool| {
+            ledger
+                .fail_writes
+                .store(on, std::sync::atomic::Ordering::SeqCst)
+        };
+        let on_disk = || std::fs::read_to_string(&ledger.path).unwrap();
+
+        // A release written part way: 60 still held, the file says "6".
+        let held = old.take(60, false).unwrap();
+        let more = old.take(15, false).unwrap();
+        fail(true);
+        drop(more);
+        assert_eq!(on_disk(), "6");
+        assert!(
+            new.take(1, false).is_none(),
+            "a prefix counts as no capacity"
+        );
+        fail(false);
+        let one = old.take(1, false).expect("a whole record again");
+        assert_eq!(on_disk(), "61\n");
+        drop(one);
+        let p = new.take(40, false).expect("40 of 100 are free");
+        drop(p);
+
+        // A reservation that fails, and whose restore of 60 also stops part way.
+        fail(true);
+        assert!(old.take(15, false).is_none());
+        assert_eq!(outgoing.state.lock().unwrap().reserved, 60);
+        assert_eq!(on_disk(), "6");
+        assert!(
+            new.take(1, false).is_none(),
+            "a prefix counts as no capacity"
+        );
+        fail(false);
+        let one = old.take(1, false).expect("a whole record again");
+        assert!(new.take(40, false).is_none(), "61 held there");
+        assert!(new.take(39, false).is_some());
+        drop((one, held));
     }
 }
