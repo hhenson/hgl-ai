@@ -121,6 +121,23 @@ impl Host {
         self.ledger.is_some()
     }
 
+    /// Rewrite this pool's record if its last write failed (hgl-ai#1530 r23): a pool that
+    /// tore the write of its last release and then went idle would otherwise leave its
+    /// peers stopped on that record until it reserved again. The lane calls this each
+    /// heartbeat. A write that fails again leaves the record as it was, read as no
+    /// capacity, and is tried again next time.
+    pub(crate) fn repair(&self) -> std::io::Result<()> {
+        let Some(ledger) = &self.ledger else {
+            return Ok(());
+        };
+        if !ledger.stale.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(());
+        }
+        let state = self.state.lock().unwrap();
+        let _gate = ledger.gate()?;
+        ledger.publish(state.reserved)
+    }
+
     #[cfg(test)]
     pub(super) fn wait_for_queued(&self) {
         let (state, _) = self
@@ -745,5 +762,52 @@ mod tests {
         assert!(old.take(41, false).is_none(), "60 held by the peer");
         let q = old.take(40, false).expect("the first recovers");
         drop((p, q));
+    }
+
+    /// hgl-ai#1530 r23 (Forge, a3cfb444): the outgoing pool tears the write of its last
+    /// release and goes idle; it never reserves again. Only the blocked peer retries:
+    /// its checks keep stopping on the torn record, until the idle owner's heartbeat
+    /// repair rewrites the count it holds (0), after which the peer admits. A repair while
+    /// writes still fail changes nothing, and one with nothing to repair writes nothing.
+    #[test]
+    fn an_idle_pool_repairs_its_torn_record_for_a_waiting_peer() {
+        let dir = tempfile::tempdir().unwrap();
+        let (outgoing, incoming) = (shared_pool(dir.path()), shared_pool(dir.path()));
+        let old = outgoing.build("demo", 1).client(|| {});
+        let new = incoming.build("demo", 1).client(|| {});
+        let ledger = outgoing.ledger.as_ref().unwrap();
+        let fail = |on: bool| {
+            ledger
+                .fail_writes
+                .store(on, std::sync::atomic::Ordering::SeqCst)
+        };
+        let on_disk = || std::fs::read_to_string(&ledger.path).unwrap();
+
+        let last = old.take(70, false).unwrap();
+        fail(true);
+        drop(last);
+        drop(old);
+        assert_eq!(on_disk(), "0");
+        assert!(outgoing.repair().is_err(), "writes still fail");
+        fail(false);
+        for _ in 0..3 {
+            assert!(
+                new.take(1, false).is_none(),
+                "only the peer retries: still torn"
+            );
+        }
+        outgoing.repair().unwrap();
+        assert_eq!(on_disk(), "0\n");
+        let all = new
+            .take(100, false)
+            .expect("the peer admits after the repair");
+        let before = std::fs::metadata(&ledger.path).unwrap().modified().unwrap();
+        outgoing.repair().unwrap();
+        assert_eq!(on_disk(), "0\n", "nothing to repair");
+        assert_eq!(
+            std::fs::metadata(&ledger.path).unwrap().modified().unwrap(),
+            before
+        );
+        drop(all);
     }
 }

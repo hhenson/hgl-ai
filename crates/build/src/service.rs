@@ -1137,6 +1137,16 @@ async fn lane_loop(
                 let gate = read_gate(&bus, &lane.label).await;
                 *lane.gate.lock().unwrap_or_else(|e| e.into_inner()) = gate;
                 lane.refresh_outgoing(false);
+                // A step pool whose last ledger write failed rewrites its record even
+                // while idle, so a peer is not stopped on it (hgl-ai#1530 r23).
+                if let Some(pool) = lane.step_pool.clone() {
+                    match blocking(move || pool.repair()).await {
+                        Ok(()) => {}
+                        Err(e) => {
+                            tracing::warn!(builder = %lane.label, "repairing the step pool ledger: {e}")
+                        }
+                    }
+                }
                 let reachable = lane.reachable();
                 let outgoing = lane.outgoing().is_some();
                 let promoting = adopted && !outgoing;
