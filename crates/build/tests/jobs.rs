@@ -3830,3 +3830,57 @@ async fn a_pooled_handover_admits_against_the_outgoing_reservations() {
         .unwrap();
     assert!(matches!(stopped, Ok(Ok(()))), "{stopped:?}");
 }
+
+/// hgl-ai#1530 r23: a former builder process took job A and stopped before it returned
+/// it (here the test holds A, unacknowledged, as that process). A job B sent later to the
+/// replacement, with its one slot free, waits for A: it shows why and does not start.
+/// Once A comes back (its delay over), A runs first, then B.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_job_a_former_process_took_runs_before_a_later_one() {
+    let Some(mut r) = Rig::start().await else {
+        return;
+    };
+    r.halt().await;
+    store::recipe_put(&r.bus, &queue_recipe(&r.root), None)
+        .await
+        .unwrap();
+    let a = step_job(&r, "20261210-110000-aaaaaa", "quick");
+    r.send(&a).await;
+    // The former process: it took A and has not returned it.
+    let mut former = r
+        .bus
+        .inbox(&Seat::new("builder-lab1").unwrap())
+        .await
+        .unwrap();
+    let took = former.fetch(1, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(took.len(), 1);
+    assert!(took[0].note.body.contains(&a.id), "{:?}", took[0].note);
+
+    let (tx, next) = r.second();
+    let b = step_job(&r, "20261210-110001-bbbbbb", "quick");
+    r.send(&b).await;
+    let why = "waiting for 1 earlier jobs a former builder process took to come back";
+    until("B does not wait for A", || async {
+        queued(&r, &b.id).await == Some((1, why.to_string()))
+    })
+    .await;
+    assert!(marks(&r).is_empty(), "{:?}", marks(&r));
+
+    // A comes back: it starts first.
+    took[0].nak(Duration::ZERO).await.unwrap();
+    for id in [&a.id, &b.id] {
+        let s = r.receipt(id).await;
+        assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+    }
+    assert_eq!(
+        marks(&r),
+        [format!("quick {}", a.id), format!("quick {}", b.id)],
+        "first sent, first run"
+    );
+    let _ = tx.send(true);
+    tokio::time::timeout(Duration::from_secs(60), next)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}

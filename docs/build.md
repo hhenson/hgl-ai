@@ -310,7 +310,12 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   why it waits in `reason`, e.g. `3/3 slots busy` or, during a handover, `3/3 slots
   busy, 2 by outgoing PID N`; `build status` and `build list` show it, and the builder record's `waiting`
   (`builder list`: `queued N (why)`) counts them. A builder that stops, drains, hands over
-  or sleeps returns the jobs it has not started to its inbox. `build run --platform P
+  or sleeps returns the jobs it has not started to its inbox. A job the hub still counts as
+  handed out that no process of the lane holds (one a former process took and did not
+  return) is older than any job taken since: nothing newer starts until it comes back,
+  at most its `ack_wait` later (`waiting for N earlier jobs a former builder process took
+  to come back`). An inbox read never drops what it took: it bounds itself and returns
+  those jobs on a stall or an error. `build run --platform P
   --detach`, and a remote or worktree build inside a turn, return once the hub records the
   job and fail when nothing records it within 60 s; the job may still start later. The
   coordinator/lander comparison path still records its queued run before sending.
