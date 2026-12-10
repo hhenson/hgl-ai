@@ -160,6 +160,8 @@ const ARCHIVE: &str = "http://archive.ubuntu.com/ubuntu";
 
 /// apt-install.sh tries the snapshot this many times before the mirrors (hgl-ai#1554).
 const SNAPSHOT_ATTEMPTS: usize = 4;
+/// ...after probing its InRelease this many times.
+const PROBE_ATTEMPTS: usize = 5;
 
 fn first_words(calls: &str) -> Vec<&str> {
     calls
@@ -279,10 +281,16 @@ fn apt_mirrors_follow_the_image_sources_with_bounded_apt() {
             run.probes
         );
         for line in run.calls.lines() {
+            // The snapshot lets apt retry each file; a mirror fails over quickly.
+            let retries = if line.starts_with(snapshot.as_str()) {
+                "Acquire::Retries=10"
+            } else {
+                "Acquire::Retries=1 "
+            };
             for option in [
                 "Acquire::http::Timeout=10",
                 "Acquire::https::Timeout=10",
-                "Acquire::Retries=1",
+                retries,
             ] {
                 assert!(line.contains(option), "{uri}: {line}");
             }
@@ -325,7 +333,11 @@ fn apt_snapshot_5xx_retries_with_backoff_before_the_mirrors() {
         run.calls
     );
     assert_eq!(run.calls.matches(" update\n").count(), 3, "{}", run.calls);
-    assert!(run.probes.contains("sleep 20\nsleep 40\n"), "{}", run.probes);
+    assert!(
+        run.probes.contains("sleep 20\nsleep 40\n"),
+        "{}",
+        run.probes
+    );
     assert!(!run.probes.contains("sleep 80"), "{}", run.probes);
     assert!(
         run.stderr
@@ -365,12 +377,14 @@ fn apt_failed_probe_skips_snapshot_after_bounded_retries() {
     assert_eq!(run.status, Some(0), "{}", run.stderr);
     assert_eq!(
         run.probes.matches("download-file").count(),
-        3,
+        PROBE_ATTEMPTS,
         "{}",
         run.probes
     );
-    assert!(run.probes.contains("sleep 5"));
-    assert!(run.probes.contains("sleep 10"));
+    for delay in ["sleep 5\n", "sleep 10\n", "sleep 15\n", "sleep 20\n"] {
+        assert!(run.probes.contains(delay), "{}", run.probes);
+    }
+    assert!(!run.probes.contains("sleep 25"));
     assert!(!run.calls.contains("snapshot.ubuntu.com/ubuntu/"));
     assert!(run.calls.contains("http://azure.archive.ubuntu.com/ubuntu"));
     assert!(run.calls.contains("http://archive.ubuntu.com/ubuntu"));
@@ -382,7 +396,7 @@ fn apt_sustained_probe_outage_does_not_relax_missing_pins() {
     assert_ne!(run.status, Some(0));
     assert_eq!(
         run.probes.matches("download-file").count(),
-        3,
+        PROBE_ATTEMPTS,
         "{}",
         run.probes
     );
@@ -548,6 +562,67 @@ fn role_image_steps_run_the_rust_tooling_or_skip_an_older_checkout() {
                 "{name} module={module} declared={declared}"
             );
         }
+    }
+}
+
+/// The snapshot step fails on a missing pin, passes an unreachable snapshot
+/// (infrastructure) and skips a checkout without the check (hgl-ai#1554).
+#[test]
+fn role_image_snapshot_step_fails_only_on_a_missing_pin() {
+    let step = recipe_step("hgl-ai.toml", "role-image-snapshot");
+    let paths: Vec<_> = step["paths"].as_array().unwrap().iter().collect();
+    assert!(
+        paths
+            .iter()
+            .any(|p| p.as_str() == Some("containers/versions.toml"))
+    );
+    for (present, code, expected_code, expected) in [
+        (false, 1, 0, "skipped: no snapshot check in this checkout\n"),
+        (
+            true,
+            0,
+            0,
+            "run --locked -q -p hgl-ai-ci -- image check-snapshot\n",
+        ),
+        (
+            true,
+            1,
+            1,
+            "run --locked -q -p hgl-ai-ci -- image check-snapshot\n",
+        ),
+        (
+            true,
+            2,
+            0,
+            "run --locked -q -p hgl-ai-ci -- image check-snapshot\n",
+        ),
+    ] {
+        let repo = Fixture::new();
+        if present {
+            repo.write("crates/ci/src/image/snapshot.rs", "");
+        }
+        let bin = repo.root().join("bin");
+        fs::create_dir(&bin).unwrap();
+        executable(
+            &bin.join("cargo"),
+            &format!("#!/bin/sh\necho \"$*\"\nexit {code}\n"),
+        );
+        let output = Command::new("sh")
+            .args(["-c", step["run"].as_str().unwrap()])
+            .current_dir(repo.root())
+            .env(
+                "PATH",
+                format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+            )
+            .output()
+            .unwrap();
+        let (stdout, stderr) = text(&output);
+        assert_eq!(
+            output.status.code(),
+            Some(expected_code),
+            "present={present} code={code}: {stderr}"
+        );
+        assert_eq!(stdout, expected, "present={present} code={code}");
     }
 }
 

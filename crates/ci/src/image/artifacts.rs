@@ -53,6 +53,9 @@ pub(crate) struct Lock {
     pub artifact_sources: String,
     pub platforms: Vec<String>,
     pub ubuntu_snapshot: String,
+    /// The base image's suite, for `image check-snapshot`.
+    #[serde(default)]
+    pub ubuntu_suite: Option<String>,
     pub base: String,
     /// The default toolchain first, then those selected by downstream repositories.
     pub rust: Vec<String>,

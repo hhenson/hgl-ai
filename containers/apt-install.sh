@@ -63,7 +63,7 @@ apt_source() {
         set -- -o Acquire::Check-Valid-Until=false "$@"
     fi
     timeout "$limit" apt-get -o "Dir::Etc::sourcelist=$dir/current.sources" -o Dir::Etc::sourceparts=- \
-        -o Acquire::Retries=1 \
+        -o "Acquire::Retries=$retries" \
         -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 -o "$tls_option" "$@"
 }
 # One attempt at $source: install the locked plan and exit 0, or set outcome to
@@ -117,13 +117,16 @@ for source in snapshot $mirrors; do
     update_limit=45
     install_limit=600
     attempts=1
+    retries=1
     uri=$source
     if [ "$source" = snapshot ]; then
         uri="${APT_SNAPSHOT_BASE%/}/$snapshot"
         update_limit=180
         install_limit=1800
-        # snapshot.ubuntu.com answers 5xx for minutes at a time (hgl-ai#1554), and it
-        # is the only source of superseded pins: retry it before the mirrors.
+        # snapshot.ubuntu.com answers 5xx to about half of all requests for minutes at a
+        # time (hgl-ai#1554), and it is the only source of superseded pins. Let apt retry
+        # each file with its own backoff, then retry the whole attempt before the mirrors.
+        retries=10
         attempts=4
     fi
     # Replace only the checked URIs. Keep suites, components and Signed-By.
@@ -146,15 +149,15 @@ for source in snapshot $mirrors; do
         probe=failed
         if [ -n "$suite" ]; then
             # Do not let one transient failure discard the only source of superseded pins.
-            for attempt in 1 2 3; do
+            for attempt in 1 2 3 4 5; do
                 if timeout 15 "${APT_HELPER:-/usr/lib/apt/apt-helper}" -o Acquire::Retries=0 \
                     -o Acquire::https::Timeout=10 -o "$tls_option" download-file \
                     "$uri/dists/$suite/InRelease" "$dir/probe" >"$log" 2>&1; then
                     probe=ok
                     break
                 fi
-                if [ "$attempt" != 3 ]; then
-                    echo "Snapshot probe failed (attempt $attempt/3); retrying." >&2
+                if [ "$attempt" != 5 ]; then
+                    echo "Snapshot probe failed (attempt $attempt/5); retrying." >&2
                     sleep "$((attempt * 5))"
                 fi
             done

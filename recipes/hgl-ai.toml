@@ -127,6 +127,25 @@ parser = "lines"
 needs = ["tool:cargo", "tool:podman"]
 
 [[step]]
+name = "role-image-snapshot"
+# Check that the lock's dated Ubuntu snapshot serves every apt pin (hgl-ai#1554); the
+# mirrors drop superseded versions. Exit 2 is an unreachable snapshot (infrastructure):
+# the image build retries it, so it does not fail this step.
+run = """
+if [ ! -f crates/ci/src/image/snapshot.rs ]; then
+  echo 'skipped: no snapshot check in this checkout'
+else
+  cargo run --locked -q -p hgl-ai-ci -- image check-snapshot || test $? -eq 2
+fi
+"""
+platforms = ["linux"]
+paths = ["containers/versions.toml", "examples/artifact-sources.toml", "crates/ci/src/image/snapshot.rs", "recipes/hgl-ai.toml"]
+memcap_gb = 4
+time = "15m"
+parser = "lines"
+needs = ["tool:cargo", "tool:curl", "tool:gzip"]
+
+[[step]]
 name = "fmt"
 run = "cargo fmt --all --check"
 platforms = ["linux", "macos"]
