@@ -202,6 +202,29 @@ pub async fn read_pr_recipe(
     if hgl_ai_proto::check_head(head).is_err() {
         return Err("a pull request's review recipe needs its full 40-character head".into());
     }
+    require_on_pull(forge, owner, repo, pr, head).await?;
+    let content = forge
+        .recipe_at(repo, head)
+        .await?
+        .ok_or_else(|| format!("{head} has no recipes/{repo}.toml"))?;
+    if content.len() > hgl_ai_bus::MAX_VALUE_BYTES {
+        return Err("the recipe is over the hub's size limit".into());
+    }
+    let text = String::from_utf8(content).map_err(|_| "the recipe is not UTF-8".to_string())?;
+    // The file at a commit cannot change, but the pull request can close or drop the
+    // commit meanwhile: check again immediately before the caller stores it.
+    require_on_pull(forge, owner, repo, pr, head).await?;
+    Ok(text)
+}
+
+/// `head` is a commit of open pull request `pr` of `owner/repo`.
+async fn require_on_pull(
+    forge: &impl PrReads,
+    owner: &str,
+    repo: &str,
+    pr: u64,
+    head: &str,
+) -> Result<(), String> {
     let pull = forge.pull(repo, pr).await?;
     if pull.number != pr {
         return Err(format!(
@@ -220,7 +243,7 @@ pub async fn read_pr_recipe(
             "pull request #{pr}'s branch is in another repository"
         ));
     }
-    if pull.head != *head {
+    if pull.head != head {
         let on_branch = forge.is_ancestor(repo, head, &pull.head).await?;
         let on_main = on_branch && {
             let main = forge.main_head(repo).await?;
@@ -230,14 +253,7 @@ pub async fn read_pr_recipe(
             return Err(format!("{head} is not a commit of pull request #{pr}"));
         }
     }
-    let content = forge
-        .recipe_at(repo, head)
-        .await?
-        .ok_or_else(|| format!("{head} has no recipes/{repo}.toml"))?;
-    if content.len() > hgl_ai_bus::MAX_VALUE_BYTES {
-        return Err("the recipe is over the hub's size limit".into());
-    }
-    String::from_utf8(content).map_err(|_| "the recipe is not UTF-8".into())
+    Ok(())
 }
 
 /// Stage the recipe [`read_pr_recipe`] reads as a review revision recording `seat`, the
@@ -276,6 +292,9 @@ mod tests {
         pull: PullSource,
         main: String,
         recipe: Option<Vec<u8>>,
+        /// The pull request once the recipe was read, when it changed meanwhile.
+        after_read: Option<PullSource>,
+        read: std::sync::atomic::AtomicBool,
     }
 
     impl Fixture {
@@ -290,15 +309,21 @@ mod tests {
                 },
                 main: sha('a'),
                 recipe: Some(RECIPE.as_bytes().to_vec()),
+                after_read: None,
+                read: Default::default(),
             }
         }
     }
 
     impl PrReads for Fixture {
         async fn pull(&self, _repo: &str, pr: u64) -> Result<PullSource, String> {
+            let pull = match &self.after_read {
+                Some(after) if self.read.load(std::sync::atomic::Ordering::SeqCst) => after,
+                _ => &self.pull,
+            };
             Ok(PullSource {
                 number: if pr == 41 { 41 } else { pr + 1 },
-                ..self.pull.clone()
+                ..pull.clone()
             })
         }
 
@@ -324,8 +349,40 @@ mod tests {
         }
 
         async fn recipe_at(&self, _repo: &str, _head: &str) -> Result<Option<Vec<u8>>, String> {
+            self.read.store(true, std::sync::atomic::Ordering::SeqCst);
             Ok(self.recipe.clone())
         }
+    }
+
+    #[tokio::test]
+    async fn a_pull_request_closed_or_moved_off_the_head_during_the_read_is_refused() {
+        // Closed while the recipe was read.
+        let mut forge = Fixture::new();
+        forge.after_read = Some(PullSource {
+            state: "closed".into(),
+            ..forge.pull.clone()
+        });
+        let closed = read(&forge, 41, &sha('c')).await.unwrap_err();
+        assert!(closed.contains("is not open"), "{closed}");
+        // Force-pushed to another branch tip that no longer holds the head.
+        let mut forge = Fixture::new();
+        forge.after_read = Some(PullSource {
+            head: sha('d'),
+            ..forge.pull.clone()
+        });
+        let moved = read(&forge, 41, &sha('c')).await.unwrap_err();
+        assert!(
+            moved.contains("is not a commit of pull request #41"),
+            "{moved}"
+        );
+        // A push on top of the head keeps it on the branch.
+        let mut forge = Fixture::new();
+        forge.pull.head = sha('b');
+        forge.after_read = Some(PullSource {
+            head: sha('c'),
+            ..forge.pull.clone()
+        });
+        assert_eq!(read(&forge, 41, &sha('b')).await.unwrap(), RECIPE);
     }
 
     fn request(pr: u64, head: &str) -> PrRecipe {

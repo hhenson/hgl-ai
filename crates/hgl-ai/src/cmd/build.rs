@@ -518,8 +518,14 @@ fn revision_steps(
 }
 
 /// The seat recorded on a review import: `--imported-by`, else `HGL_AI_SEAT`, which an
-/// operator sets by hand.
-fn review_importer(named: Option<&str>) -> anyhow::Result<Seat> {
+/// operator sets by hand and the bridge sets to a turn's seat. Inside a bridge turn
+/// (`turn`) a named seat is refused on every path: the turn's seat is recorded
+/// (hgl-ai#1550, r13). The landing helper's own run has no turn and takes it.
+fn review_importer(named: Option<&str>, turn: bool) -> anyhow::Result<Seat> {
+    anyhow::ensure!(
+        named.is_none() || !turn,
+        "the bridge records the turn's seat; drop --imported-by"
+    );
     if let Some(name) = named {
         return Seat::new(name)
             .map_err(|_| anyhow::anyhow!("--imported-by is not a valid seat name"));
@@ -553,7 +559,7 @@ async fn import_pr_review(
         hgl_ai_proto::check_head(head).is_ok(),
         "--head must be the full 40-character commit ID"
     );
-    let seat = review_importer(imported_by)?;
+    let seat = review_importer(imported_by, in_turn())?;
     if bus.credential_role() == Some("seat") {
         anyhow::ensure!(
             cfg.github.landing_via_sudo,
@@ -2175,7 +2181,7 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
             };
             // The host name is no substitute: seats share a host (hgl-ai#866).
             let importer = if review {
-                Some(review_importer(imported_by.as_deref())?)
+                Some(review_importer(imported_by.as_deref(), in_turn())?)
             } else {
                 None
             };
@@ -2392,6 +2398,21 @@ mod tests {
     use super::*;
 
     use hgl_ai_proto::build::BuilderRecord;
+
+    #[test]
+    fn a_turn_cannot_name_the_seat_its_review_import_records() {
+        let refused = review_importer(Some("controller"), true).unwrap_err();
+        assert!(
+            refused.to_string().contains("drop --imported-by"),
+            "{refused}"
+        );
+        // The landing helper's own run is no turn: it records the seat it was given.
+        assert_eq!(
+            review_importer(Some("controller"), false).unwrap().as_str(),
+            "controller"
+        );
+        assert!(review_importer(Some("Not A Seat"), false).is_err());
+    }
 
     #[test]
     fn a_pinned_revision_without_steps_runs_every_step_for_the_platform() {

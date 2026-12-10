@@ -490,6 +490,36 @@ fn controller_stages_a_pull_requests_recipe_without_a_checkout() {
 
     // Review only: without --review the command does not parse.
     refusal(stage(&controller, "41", &head, &[]), "--review");
+    // In a bridge turn the recorded seat is the turn's own: --imported-by is refused
+    // before any credential or forge use, whatever the credential (r13).
+    for config in [&seat, &controller] {
+        let forged = hgl(
+            config,
+            &[
+                "build",
+                "recipe",
+                "import",
+                "--review",
+                "--repo",
+                "demo",
+                "--pr",
+                "41",
+                "--head",
+                &head,
+                "--imported-by",
+                "controller",
+            ],
+        )
+        .current_dir(&treeless)
+        .env("HGL_AI_TURN", "fixture")
+        .env("HGL_AI_SEAT", "w1")
+        .output()
+        .unwrap();
+        refusal(
+            forged,
+            "the bridge records the turn's seat; drop --imported-by",
+        );
+    }
     // A short head, a head not on the pull request and an unknown pull request.
     refusal(
         stage(&controller, "41", &head[..12], &["--review"]),
