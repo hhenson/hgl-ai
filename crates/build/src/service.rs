@@ -1392,8 +1392,9 @@ async fn lane_loop(
                 record_queued(&bus, &lane, &mut held, why).await;
             }
             if !held.is_empty() && kept_at.elapsed() >= KEEPALIVE {
+                let by = tokio::time::Instant::now() + HUB_SIGNALS;
                 for h in held.values() {
-                    let _ = tokio::time::timeout(Duration::from_secs(5), h.d.in_progress()).await;
+                    let _ = tokio::time::timeout_at(by, h.d.in_progress()).await;
                 }
                 kept_at = tokio::time::Instant::now();
             }
@@ -1412,10 +1413,13 @@ async fn lane_loop(
             } else {
                 Duration::from_millis(500)
             };
-            let got = tokio::select! {
-                r = inbox.fetch(HELD_MAX - held.len(), wait) => r,
-                _ = shutdown.changed() => continue,
-                () = fired(&mut drain) => continue,
+            // Never cancelled by a shutdown or a drain: a pull dropped after the hub sent its
+            // job would hide that job from every builder until `ack_wait` ends. Bounded for a
+            // hub that does not answer; the loop stops once the fetch returns.
+            let fetch = inbox.fetch(HELD_MAX - held.len(), wait);
+            let Ok(got) = tokio::time::timeout(wait + FETCH_MARGIN, fetch).await else {
+                tracing::warn!(builder = %lane.label, "reading the inbox: no answer");
+                continue;
             };
             let deliveries = match got {
                 Ok(d) => d,
@@ -2557,6 +2561,10 @@ enum Claim {
 /// built for.
 /// The most jobs a lane holds accepted and not started; more wait in its inbox, unseen.
 const HELD_MAX: usize = 64;
+/// How long past its own wait an inbox read may take before the lane gives up on it.
+const FETCH_MARGIN: Duration = Duration::from_secs(2);
+/// The longest a lane spends signalling the hub about all the jobs it holds at once.
+const HUB_SIGNALS: Duration = Duration::from_secs(5);
 
 /// A job a lane accepted from its inbox and has not started (hgl-ai#1530).
 struct Held {
@@ -2621,9 +2629,11 @@ async fn accept(
 
 /// Return every held job to the inbox, at once and in order.
 async fn release(held: &mut std::collections::BTreeMap<u64, Held>) {
+    // Bounded: a lane stopping for a partition must not wait on the hub. A job not
+    // returned comes back when its `ack_wait` ends.
+    let by = tokio::time::Instant::now() + HUB_SIGNALS;
     for h in std::mem::take(held).into_values() {
-        // Bounded: a lane stopping for a partition must not wait on the hub.
-        let _ = tokio::time::timeout(Duration::from_secs(5), h.d.nak(Duration::ZERO)).await;
+        let _ = tokio::time::timeout_at(by, h.d.nak(Duration::ZERO)).await;
     }
 }
 
