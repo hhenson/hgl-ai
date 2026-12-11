@@ -567,7 +567,7 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
                     .iter()
                     .map(|(k, v)| format!("{k}: {v}"))
                     .collect();
-                tools.extend(sdk_text(b));
+                tools.extend(sdk_text(&b));
                 let queue = b.queue.as_ref().map(queue_text).unwrap_or_default();
                 let handover = b
                     .outgoing
