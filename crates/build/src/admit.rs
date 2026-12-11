@@ -17,7 +17,6 @@ use hgl_ai_proto::build::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::recipe::Need;
 use crate::store::StoreError;
 
 /// How often a follower reads the record of the build it follows.
@@ -69,7 +68,7 @@ impl Default for Policy {
 /// What a lane's result depends on besides the job: its platform and toolchain.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LaneFacts {
-    /// The lane's label: an identity that depends on what no record verifies stays on it.
+    /// The lane's label: part of every identity, so no job shares another lane's build.
     pub label: String,
     /// `[builder.sdk]`: SDK names and prefixes. A prefix is no verified identity of
     /// the SDK in it.
@@ -89,14 +88,7 @@ pub struct Identity(String);
 impl Identity {
     /// `None`: the job is not admitted (a gate build, which BUILD-15 dedupes by its
     /// verdict key; a train base; a `base` that names a branch and so can move).
-    /// `needs`: the planned steps' prerequisites.
-    pub fn of(
-        job: &BuildJob,
-        recipe_rev: u64,
-        plan: &[&str],
-        needs: &[Need],
-        lane: &LaneFacts,
-    ) -> Option<Self> {
+    pub fn of(job: &BuildJob, recipe_rev: u64, plan: &[&str], lane: &LaneFacts) -> Option<Self> {
         if job.verdict.is_some() || job.full || !job.train_base.is_empty() {
             return None;
         }
@@ -108,19 +100,9 @@ impl Identity {
         }
         // The trigger the builder gives the job (PR or main) changes which steps run.
         let pr = job.issue > 0 || job.base.is_some();
-        // Where the result may depend on what no lane record verifies, the identity stays
-        // on this lane, never shared with another of the same platform: an architecture
-        // a remote lane does not know; SDKs, which every step sees and a step may need
-        // (only their prefixes are known); a tool a step needs that the lane did not
-        // probe. Two lanes alike in all that is recorded still share.
-        let unverified = lane.arch.is_empty()
-            || !lane.sdks.is_empty()
-            || needs.iter().any(|n| match n {
-                Need::Sdk(_) => true,
-                Need::Tool(t) => !lane.toolchains.contains_key(t),
-                Need::Step(_) | Need::Source(_) | Need::Git(_) => false,
-            });
-        let confined = unverified.then_some(lane.label.as_str());
+        // One lane only (hgl-ai#1662 slice 1): what makes a pass on one lane true of
+        // another (architecture, SDKs, tools known only as present) is not verified, so
+        // the label is part of every identity. Sharing across lanes is hgl-ai#1747.
         let tools: Vec<String> = lane
             .toolchains
             .iter()
@@ -139,7 +121,7 @@ impl Identity {
             "worktree": job.worktree,
             "platform": lane.platform,
             "arch": lane.arch,
-            "lane": confined,
+            "lane": lane.label,
             "sdks": lane.sdks,
             "executor": lane.executor,
             "image": lane.image_digest,

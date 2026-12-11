@@ -142,7 +142,7 @@ fn facts() -> LaneFacts {
 }
 
 fn ident(j: &BuildJob) -> Identity {
-    Identity::of(j, 5, &["fmt", "test"], &[], &facts()).unwrap()
+    Identity::of(j, 5, &["fmt", "test"], &facts()).unwrap()
 }
 
 fn me(id: &str, label: &str) -> Me {
@@ -527,13 +527,10 @@ fn the_identity_holds_what_the_result_depends_on() {
         assert_ne!(ident(&k), base, "{k:?}");
     }
     assert_ne!(
-        Identity::of(&j, 6, &["fmt", "test"], &[], &facts()),
+        Identity::of(&j, 6, &["fmt", "test"], &facts()),
         Some(base.clone())
     );
-    assert_ne!(
-        Identity::of(&j, 5, &["fmt"], &[], &facts()),
-        Some(base.clone())
-    );
+    assert_ne!(Identity::of(&j, 5, &["fmt"], &facts()), Some(base.clone()));
     for f in [
         |l: &mut LaneFacts| l.platform = "macos".into(),
         |l: &mut LaneFacts| l.arch = "aarch64".into(),
@@ -546,7 +543,7 @@ fn the_identity_holds_what_the_result_depends_on() {
         let mut l = facts();
         f(&mut l);
         assert_ne!(
-            Identity::of(&j, 5, &["fmt", "test"], &[], &l),
+            Identity::of(&j, 5, &["fmt", "test"], &l),
             Some(base.clone())
         );
     }
@@ -559,7 +556,7 @@ fn the_identity_holds_what_the_result_depends_on() {
     ] {
         let mut k = job("a");
         f(&mut k);
-        assert_eq!(Identity::of(&k, 5, &["fmt", "test"], &[], &facts()), None);
+        assert_eq!(Identity::of(&k, 5, &["fmt", "test"], &facts()), None);
     }
 }
 
@@ -659,41 +656,6 @@ async fn a_follower_keeps_its_leaders_result_when_the_record_moves_on() {
         }
         assert_eq!(hub.record(&key).unwrap().leader, "c");
     }
-}
-
-/// r24 finding: a remote lane does not know its architecture, so its jobs are not
-/// identical to another lane's of the same platform; on the lane itself they still are.
-#[test]
-fn an_unknown_architecture_keeps_the_identity_on_its_lane() {
-    let j = job("a");
-    let remote = |label: &str| LaneFacts {
-        label: label.into(),
-        arch: String::new(),
-        ..facts()
-    };
-    let one = Identity::of(&j, 5, &["test"], &[], &remote("mac1")).unwrap();
-    assert_eq!(
-        Identity::of(&j, 5, &["test"], &[], &remote("mac1")),
-        Some(one.clone())
-    );
-    assert_ne!(
-        Identity::of(&j, 5, &["test"], &[], &remote("mac2")),
-        Some(one.clone())
-    );
-    let known = LaneFacts {
-        label: "mac1".into(),
-        ..facts()
-    };
-    assert_ne!(Identity::of(&j, 5, &["test"], &[], &known), Some(one));
-    // A known architecture does not divide lanes.
-    let other = LaneFacts {
-        label: "lab9".into(),
-        ..facts()
-    };
-    assert_eq!(
-        Identity::of(&j, 5, &["test"], &[], &other),
-        Identity::of(&j, 5, &["test"], &[], &facts())
-    );
 }
 
 /// r24 finding: the sweep keeps a record whose leader may still run however old, and
@@ -871,53 +833,6 @@ impl Hub for Saving<'_> {
     }
 }
 
-/// r6 finding 2: a lane missing the SDK a step needs must not take the pass of a lane
-/// that has it, nor any lane with SDKs share with another; a tool a step needs that the
-/// lane did not probe keeps the identity on the lane too.
-#[test]
-fn sdks_and_unprobed_tools_keep_the_identity_on_its_lane() {
-    let j = job("a");
-    let lane = |label: &str, sdks: &[(&str, &str)]| LaneFacts {
-        label: label.into(),
-        sdks: sdks
-            .iter()
-            .map(|(n, p)| (n.to_string(), p.to_string()))
-            .collect(),
-        ..facts()
-    };
-    let sdk = [Need::Sdk("hgraph-sdks".into())];
-    let with = lane("lab1", &[("hgraph-sdks", "/opt/sdks")]);
-    let without = lane("lab2", &[]);
-    let has = Identity::of(&j, 5, &["test"], &sdk, &with).unwrap();
-    assert_ne!(
-        Identity::of(&j, 5, &["test"], &sdk, &without),
-        Some(has.clone())
-    );
-    // Even with the same SDK names and prefixes on two lanes.
-    let twin = lane("lab3", &[("hgraph-sdks", "/opt/sdks")]);
-    assert_ne!(
-        Identity::of(&j, 5, &["test"], &sdk, &twin),
-        Some(has.clone())
-    );
-    assert_ne!(
-        Identity::of(&j, 5, &["test"], &[], &twin),
-        Identity::of(&j, 5, &["test"], &[], &with)
-    );
-    // On its own lane it is still one identity.
-    assert_eq!(Identity::of(&j, 5, &["test"], &sdk, &with), Some(has));
-    // A needed tool: probed (with its version) shares; unprobed does not.
-    let cargo = [Need::Tool("rustc".into())];
-    assert_eq!(
-        Identity::of(&j, 5, &["test"], &cargo, &lane("lab1", &[])),
-        Identity::of(&j, 5, &["test"], &cargo, &lane("lab2", &[]))
-    );
-    let ninja = [Need::Tool("ninja".into())];
-    assert_ne!(
-        Identity::of(&j, 5, &["test"], &ninja, &lane("lab1", &[])),
-        Identity::of(&j, 5, &["test"], &ninja, &lane("lab2", &[]))
-    );
-}
-
 /// r6 finding 3: the record an execution led is bound to that execution. A retry clears
 /// it before it is admitted again (with dedupe off it stays clear); a judged result
 /// under another recipe revision ends no record; an unjudged end always frees it.
@@ -958,4 +873,39 @@ fn a_saved_result_ends_only_the_record_its_execution_led() {
     begin_attempt(dir.path()).unwrap();
     assert_eq!(bound_lead(dir.path(), &at(5, BuildStatus::Pass)), None);
     begin_attempt(dir.path()).unwrap();
+}
+
+/// hgl-ai#1662 slice 1 (architect's call on #1710): every identity is its lane's. Two
+/// lanes alike in everything recorded, down to a needed tool known only as "on PATH",
+/// never share; a lane without the SDK a step needs never takes another's pass; on one
+/// lane the identity is one.
+#[test]
+fn every_identity_stays_on_its_lane() {
+    let j = job("a");
+    let lane = |label: &str, sdks: &[(&str, &str)]| {
+        let mut l = LaneFacts {
+            label: label.into(),
+            sdks: sdks
+                .iter()
+                .map(|(n, p)| (n.to_string(), p.to_string()))
+                .collect(),
+            ..facts()
+        };
+        // The value a lane's probe records for a recipe tool it found on PATH.
+        l.toolchains.insert("ninja".into(), "on PATH".into());
+        l
+    };
+    let of = |l: &LaneFacts| Identity::of(&j, 5, &["test"], l).unwrap();
+    assert_ne!(of(&lane("lab1", &[])), of(&lane("lab2", &[])));
+    assert_eq!(of(&lane("lab1", &[])), of(&lane("lab1", &[])));
+    let sdk = [("hgraph-sdks", "/opt/sdks")];
+    assert_ne!(of(&lane("lab1", &sdk)), of(&lane("lab2", &[])));
+    assert_ne!(of(&lane("lab1", &sdk)), of(&lane("lab2", &sdk)));
+    // A remote lane that does not know its architecture is its own lane too.
+    let remote = |label: &str| LaneFacts {
+        arch: String::new(),
+        ..lane(label, &[])
+    };
+    assert_ne!(of(&remote("mac1")), of(&remote("mac2")));
+    assert_eq!(of(&remote("mac1")), of(&remote("mac1")));
 }

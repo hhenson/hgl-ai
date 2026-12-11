@@ -2664,7 +2664,7 @@ async fn admit(
         image_digest: r.image_digest,
         toolchains,
     };
-    let Some(identity) = admit::Identity::of(job, stored.revision, &names, &needs, &facts) else {
+    let Some(identity) = admit::Identity::of(job, stored.revision, &names, &facts) else {
         return Admitted::Run;
     };
     let key = identity.key();

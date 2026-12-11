@@ -550,46 +550,55 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     credential and write a verdict. Keep that file readable only by an OS user no agent
     runs as. Separate OS accounts, and verdicts signed by the builder's key, are
     hgl-ai#16. On a hub with one shared token, any client can write a verdict.
-- **BUILD-26 — Admission (hgl-ai#1662).** Identical non-gate builder jobs share one
-  execution, whatever client sent them. When a builder claims a job, before checkout, it
-  computes the job's identity: repository, head, `base` commit, PR or main trigger,
-  recipe revision, the effective step plan, `keep_going`, `cold`, worktree, and the
-  lane's platform, arch, executor, image, SDK prefixes, and the versions of its
-  configured tools and of the tools the plan needs (a lane admits nothing before it
-  has probed its configured tools). Where the
-  result may depend on what no lane record verifies (a remote lane's unknown arch, any
-  SDK on the lane or needed by a step, a needed tool the lane did not probe), the
-  identity includes the lane's label: never shared with another lane. Requester, seat, issue
-  number, build id and note time are not part of it. The builder then reads
-  `HGL_BUILD/completion.admit.<digest>` (builder-written only; seats cannot write it)
-  and, by compare-and-set on the revision read:
-  - **leads** when there is no record, the record is its own (a redelivery), the leader
-    ended without a pass in the window, or the leader is gone (its builder missing from
-    three reads 5 s apart, or past its steps' time limits and 15 minutes);
-  - **follows** a running leader: its run shows `attached to build ID on LABEL`, and it
-    takes the leader's result, pass or fail, once recorded. The leader also keeps its
-    result under `completion.admit.<digest>.<id>`, so a follower reads its own leader's
-    result after a later job has replaced the record. The follower records its leader
-    in its job directory, so a redelivery of it keeps that leader. It keeps its build slot
-    while it waits, and does no work in it;
-  - **answers** from the leader's pass when it ended within `[builder] reuse_pass_hours`
-    (default 4, at most 24; 0: attach only). A failure, not-run or stopped build never answers a new
-    job; a later run of the identity replaces the record, so an older pass cannot.
-  A leader records the key it leads and its recipe revision in its job directory; each
-  execution attempt clears it first. Its final summary ends that record only when the
-  revisions match, or when it is not judged (not run, stopped), which only frees it.
-  The answered job runs nothing. Its summary and receipt carry its own id and requester,
-  the leader's steps and result, and `reused` (`from`, `host`, `how`: `attached` or
-  `pass`); the text says which build ran and where its logs are. The leader records its
-  final summary in the record before its receipts go out. Gate jobs (`verdict`, `full`),
-  projected train bases and a `base` that is not a commit are not admitted (BUILD-15
-  dedupes gates by their verdict keys). A hub error retries the job; a record that keeps
-  changing runs it unrecorded. Worktree snapshots are deterministic (fixed author, date
-  and message), so the same worktree on the same HEAD is one commit and one identity.
-  `[builder] dedupe = false` turns admission off. The builder sweep removes records and
-  results 48 hours after their last write (a day beyond the longest pass window), except
-  a record whose leader may still run. BUILD-15's limitation on a shared builder credential
-  applies to these records too.
+- **BUILD-26 — Admission (hgl-ai#1662, slice 1).** Identical non-gate builder jobs on
+  one lane share one execution, whatever client sent them. When a lane claims a job,
+  before checkout, it computes the job's identity: the lane's label, repository, head,
+  `base` commit, PR or main trigger, recipe revision, the effective step plan,
+  `keep_going`, `cold`, worktree, and the lane's platform, arch, executor, image, SDK
+  prefixes and the versions of its configured tools and of the tools the plan needs. A
+  lane admits nothing before it has probed its configured tools. Requester, seat, issue
+  number, build id and note time are not part of it. The lane then reads
+  `HGL_BUILD/completion.admit.<digest>` (builder-written only) and, by compare-and-set
+  on the revision read, **leads** (no record, its own record, the leader ended without
+  a pass in the window, or the leader is gone), **follows** the running leader (its run
+  shows `attached to build ID on LABEL`) and takes its pass or fail, or **answers** from
+  the leader's pass if it ended within `[builder] reuse_pass_hours` (default 4, at most
+  24; 0: attach only). The leader keeps its result under
+  `completion.admit.<digest>.<id>` and the follower its leader in its job directory, so a
+  follower normally reports the very leader it attached to.
+
+  Guarantees:
+  1. **Same work.** A job that did not run reports the result of an execution on its own
+     lane with its own identity. An execution under another recipe revision never ends
+     this identity's record with a pass or a fail: a leader records the key and revision
+     it leads, each attempt clears that first, and a judged result ends the record only
+     under the same revision.
+  2. **No stale pass.** A fail, a not-run or a stopped build never answers a new job. A
+     later run of the identity replaces the record, so an older pass answers nothing.
+     The window runs from the end of the execution that ran; an answer extends nothing.
+  3. **When in doubt, run.** On a hub error, a lost or unreadable local file, a restart,
+     a redelivery, a recipe change or `dedupe = false`, the job retries, is admitted
+     afresh as a new job would be, or runs. A second execution is the accepted cost.
+  4. **Bounded wait.** A follower waits at most its leader's budget (its steps' time
+     limits and 15 minutes); a leader whose builder is missing from three reads 5 s
+     apart is taken over.
+  5. **Gates untouched.** Gate jobs (`verdict`, `full`), projected train bases and a
+     `base` that is not a commit are not admitted. An answered job writes no verdict;
+     its summary and receipt carry its own id and requester, the leader's steps and
+     result, and `reused` (`from`, `host`, `how`: `attached` or `pass`).
+  6. **Proof.** The refusal and expiry paths are unit-tested on virtual time; an
+     integration test shows a resubmit loop as one recipe run; `dedupe = false` turns
+     admission off.
+
+  Limits: one lane only (sharing across lanes, and a tool known only as "on PATH" that
+  is upgraded on the lane inside the window, are hgl-ai#1747); admission happens at
+  claim, so a repeat still takes a queue place; a follower holds its build slot while it
+  waits, doing no work; after a leader is retried under another recipe revision, its old
+  record stays running until its budget ends (hgl-ai#1748). Worktree snapshots are
+  deterministic (fixed author, date and message), so the same worktree on the same HEAD
+  is one commit and one identity. The builder sweep removes records and results 48 hours
+  after their last write, except a record whose leader may still run. BUILD-15's
+  limitation on a shared builder credential applies to these records too.
 
 ## 2a. Proxy builders
 
