@@ -48,7 +48,8 @@ fn jetbrains_plugin_recipe_runs_the_linux_gate() {
             "compiler",
             "parser-fixtures",
             "documentation-fixture",
-            "gradle"
+            "gradle",
+            "verifier-integration"
         ]
     );
 
@@ -112,11 +113,6 @@ fn jetbrains_plugin_recipe_runs_the_linux_gate() {
 
     let run = plan[3].run_for(Platform::Linux).unwrap();
     assert!(
-        run.contains(r#"JAVA_HOME="${HGL_SDK_JAVA:-$HOME/.jdks/temurin-25}""#),
-        "{run}"
-    );
-    assert!(run.contains(r#"*'"25.'*)"#), "{run}");
-    assert!(
         run.contains("HGL_AI_BUILD_DIR/hgl-test-compiler.env"),
         "{run}"
     );
@@ -137,6 +133,33 @@ fn jetbrains_plugin_recipe_runs_the_linux_gate() {
             .iter()
             .any(|n| matches!(n, Need::Step(s) if s == "compiler")),
         "gradle does not need the compiler step"
+    );
+
+    let verifier = plan[4];
+    assert!(!verifier.applies(Platform::Macos));
+    assert_eq!(verifier.needs(), [Need::Tool("python3".into())]);
+    let probe = verifier.run_for(Platform::Linux).unwrap();
+    for script in [run, probe] {
+        assert!(
+            script.contains(r#"JAVA_HOME="${HGL_SDK_JAVA:-$HOME/.jdks/temurin-25}""#),
+            "{script}"
+        );
+        assert!(script.contains(r#"*'"25.'*)"#), "{script}");
+    }
+    assert!(probe.contains("python3 -m unittest discover -s tools/integration -p 'test_*.py'"));
+
+    assert_eq!(
+        verifier.paths.as_deref().unwrap(),
+        &[
+            "build.gradle.kts",
+            "settings.gradle.kts",
+            "gradle.properties",
+            "gradlew",
+            "gradle/wrapper/**",
+            "tools/integration/**",
+            "recipes/hgl_jetbrains_plugin.toml",
+            ".github/workflows/ci.yml",
+        ]
     );
 }
 
