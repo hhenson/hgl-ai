@@ -288,12 +288,17 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     cold, and its summary says so.
     Builders also advertise their `[builder.sdk]` key names, not paths (hgl-ai#1690;
     `builder list` shows them). The sender, `build compare` and the gate place a job only
-    on a builder whose keys cover the `sdk:` needs of its steps for the platform; a builder
-    that reports no keys (an older one) is taken only when none advertises them. With
-    none, the request is refused at submit time naming the missing key. A build that
+    on a builder whose keys cover the `sdk:` needs of the steps the builder will run: its
+    step selection, its trigger's `on` exclusions and the steps a running step needs. A
+    gate build's path-filtered steps may be skipped by the change, which the sender cannot
+    compare: their keys only prefer a builder, never refuse one. A builder that reports no
+    keys (an older one) is taken only when none advertises them. With none, the request is
+    refused at submit time naming the missing key. A build that
     still does not run for a missing SDK is asked again once, on another builder that
     advertises the key: by the gate, and by a waiting `build run --platform` without
-    `--builder`; a detached or in-turn request gets the not-run receipt. `--cold` explicitly requests a fresh checkout and outputs,
+    `--builder`; a detached or in-turn request gets the not-run receipt. The gate records
+    the retry with its request, so the retry's own missing SDK is the verdict for any gate
+    client. `--cold` explicitly requests a fresh checkout and outputs,
   preserving the change's warm slot; it does not prefer the builder holding that slot. Cold
   jobs carry job format version 2, which an older builder rejects rather than silently
   building warm (hgl-ai#1066).

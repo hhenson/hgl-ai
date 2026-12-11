@@ -1054,6 +1054,11 @@ async fn resolve(
                     lacked.extend(request::missing_sdk(r).map(str::to_owned));
                     lacked.extend(run.iter().flat_map(request::summary_missing_sdks));
                 }
+                // The retry is spent: its own missing SDK is the verdict, for every gate
+                // client, whatever it remembers (hgl-ai#1690).
+                r if request::missing_sdk(r).is_some() => {
+                    return Ok(VerdictState::NotRun(reason));
+                }
                 store::ABANDONED | store::CANCELLED => {}
                 _ if moved || train || memory.as_ref().is_some_and(|a| a.id == id) => {
                     return Ok(VerdictState::NotRun(reason));
@@ -1183,21 +1188,24 @@ async fn resolve(
         live
     };
     let slot = hgl_ai_proto::build::ChangeSlot::of(w.repo, w.pr, w.head);
+    let id = new_build_id();
+    // The keys the builder's own plan of this gate build may need (hgl-ai#1690).
     let mut needs = match store::recipe_get(bus, w.repo, Some(w.recipe))
         .await
         .map_err(store_err)?
     {
-        Some(stored) => request::sdk_needs(&stored.recipe, platform, None),
+        Some(stored) => request::sdk_needs(&stored.recipe, platform, &builds.job(w, &id)?),
         None => Default::default(),
     };
     let lacked_any = !lacked.is_empty();
     let live = if lacked.is_empty() {
         live
     } else {
-        // A retry goes only to a builder that advertises the keys (hgl-ai#1690).
-        needs.extend(lacked);
+        // A retry goes only to a builder that advertises the keys.
+        needs.soft.retain(|k| !lacked.contains(k));
+        needs.hard.extend(lacked);
         live.into_iter()
-            .filter(|b| request::serves(b, &needs) == Some(true))
+            .filter(|b| request::serves(b, &needs.hard) == Some(true))
             .collect()
     };
     let chosen = match request::choose_serving(&live, platform, None, Some(&slot), &needs) {
@@ -1213,7 +1221,12 @@ async fn resolve(
         let why = if lacked_any {
             format!(
                 "no other live {platform} builder advertises sdk:{}",
-                needs.iter().cloned().collect::<Vec<_>>().join(", sdk:")
+                needs
+                    .hard
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", sdk:")
             )
         } else {
             format!("no live {platform} builder is registered")
@@ -1230,7 +1243,7 @@ async fn resolve(
         head: w.head.into(),
         main: w.main.into(),
         recipe: w.recipe,
-        id: new_build_id(),
+        id,
         builder: builder.label.clone(),
         asks: if !train && memory.is_none() {
             1

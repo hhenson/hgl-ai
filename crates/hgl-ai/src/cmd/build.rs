@@ -1209,7 +1209,35 @@ async fn run_worktree(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         &stored.recipe,
         Some(platform),
     )?;
-    let needs = hgl_ai_build::request::sdk_needs(&stored.recipe, platform, steps.as_deref());
+    let id = match &a.id {
+        Some(id) => {
+            check_build_id(id)?;
+            id.clone()
+        }
+        None => new_build_id(),
+    };
+    // Staged once a builder is chosen; `head` and `source` are the snapshot's.
+    let mut job = BuildJob {
+        train_base: Vec::new(),
+        v: WORKTREE_BUILD_VERSION,
+        id: id.clone(),
+        repo: repo.clone(),
+        head: String::new(),
+        base: None,
+        issue,
+        steps,
+        recipe_rev: a.recipe_rev,
+        keep_going: a.keep_going,
+        cold: false,
+        worktree: true,
+        source: None,
+        verdict: None,
+        full: false,
+        reply_to: reply_seat(&id)?,
+        notify: Some(seat.clone()),
+        requester: seat.to_string(),
+    };
+    let needs = hgl_ai_build::request::sdk_needs(&stored.recipe, platform, &job);
     let Some(b) =
         choose_serving(&builders, platform, Some(&cfg.host), None, &needs).map_err(NotReady)?
     else {
@@ -1226,35 +1254,10 @@ async fn run_worktree(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
             b.reason.as_deref().unwrap_or("no reason given")
         );
     }
-    let id = match &a.id {
-        Some(id) => {
-            check_build_id(id)?;
-            id.clone()
-        }
-        None => new_build_id(),
-    };
     let snapshot =
         hgl_ai_build::worktree::stage(&src, &cfg.work_root()?, &id).map_err(anyhow::Error::msg)?;
-    let job = BuildJob {
-        train_base: Vec::new(),
-        v: WORKTREE_BUILD_VERSION,
-        id: id.clone(),
-        repo: repo.clone(),
-        head: snapshot.head.clone(),
-        base: None,
-        issue,
-        steps,
-        recipe_rev: a.recipe_rev,
-        keep_going: a.keep_going,
-        cold: false,
-        worktree: true,
-        source: Some(snapshot.source.display().to_string()),
-        verdict: None,
-        full: false,
-        reply_to: reply_seat(&id)?,
-        notify: Some(seat.clone()),
-        requester: seat.to_string(),
-    };
+    job.head = snapshot.head.clone();
+    job.source = Some(snapshot.source.display().to_string());
     if let Err(e) = hgl_ai_build::request::send(&bus, seat, &b, &job).await {
         let _ = std::fs::remove_file(&snapshot.source);
         return Err(e.into());
@@ -1325,23 +1328,6 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         &stored.recipe,
         Some(platform),
     )?;
-    let needs = hgl_ai_build::request::sdk_needs(&stored.recipe, platform, steps.as_deref());
-    let Some(b) = choose_serving(&builders, platform, a.builder.as_deref(), change, &needs)
-        .map_err(NotReady)?
-    else {
-        return Err(NotReady(match &a.builder {
-            Some(l) => format!("no {platform} builder {l} is registered"),
-            None => format!("no {platform} builder is registered on the hub"),
-        })
-        .into());
-    };
-    if !b.reachable {
-        eprintln!(
-            "hgl-ai: builder {} is unreachable ({}); the job waits for it",
-            b.label,
-            b.reason.as_deref().unwrap_or("no reason given")
-        );
-    }
     let id = new_build_id();
     let reply = reply_seat(&id)?;
     let mut job = BuildJob {
@@ -1372,6 +1358,23 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         },
         requester: requester(Some(&cfg)),
     };
+    let needs = hgl_ai_build::request::sdk_needs(&stored.recipe, platform, &job);
+    let Some(b) = choose_serving(&builders, platform, a.builder.as_deref(), change, &needs)
+        .map_err(NotReady)?
+    else {
+        return Err(NotReady(match &a.builder {
+            Some(l) => format!("no {platform} builder {l} is registered"),
+            None => format!("no {platform} builder is registered on the hub"),
+        })
+        .into());
+    };
+    if !b.reachable {
+        eprintln!(
+            "hgl-ai: builder {} is unreachable ({}); the job waits for it",
+            b.label,
+            b.reason.as_deref().unwrap_or("no reason given")
+        );
+    }
     hgl_ai_build::request::send(&bus, sender(&cfg)?, &b, &job).await?;
     if a.detach || turn {
         await_record(&bus, &id, &b.label).await?;
@@ -1571,7 +1574,6 @@ async fn compare(ctx: &Ctx, a: CompareArgs) -> anyhow::Result<i32> {
         return Err(NotReady(store::missing_recipe(&a.repo, None)).into());
     };
     let builders = bus.builders().await?;
-    let needs = hgl_ai_build::request::sdk_needs(&stored.recipe, platform, None);
     let sender = sender(&cfg)?;
     let requester = requester(Some(&cfg));
     let slot = hgl_ai_proto::build::ChangeSlot::of(&a.repo, a.pr, &a.head);
@@ -1612,21 +1614,6 @@ async fn compare(ctx: &Ctx, a: CompareArgs) -> anyhow::Result<i32> {
         let (id, builder) = match follow {
             Some(follow) => follow,
             None => {
-                let Some(b) = choose_serving(
-                    &builders,
-                    platform,
-                    a.builder.as_deref(),
-                    (!cold).then_some(&slot),
-                    &needs,
-                )
-                .map_err(NotReady)?
-                else {
-                    return Err(NotReady(match &a.builder {
-                        Some(l) => format!("no {platform} builder {l} is registered"),
-                        None => format!("no {platform} builder is registered on the hub"),
-                    })
-                    .into());
-                };
                 let id = new_build_id();
                 let job = BuildJob {
                     train_base: Vec::new(),
@@ -1651,6 +1638,22 @@ async fn compare(ctx: &Ctx, a: CompareArgs) -> anyhow::Result<i32> {
                     reply_to: reply_seat(&id)?,
                     notify: None,
                     requester: requester.clone(),
+                };
+                let needs = hgl_ai_build::request::sdk_needs(&stored.recipe, platform, &job);
+                let Some(b) = choose_serving(
+                    &builders,
+                    platform,
+                    a.builder.as_deref(),
+                    (!cold).then_some(&slot),
+                    &needs,
+                )
+                .map_err(NotReady)?
+                else {
+                    return Err(NotReady(match &a.builder {
+                        Some(l) => format!("no {platform} builder {l} is registered"),
+                        None => format!("no {platform} builder is registered on the hub"),
+                    })
+                    .into());
                 };
                 hgl_ai_build::request::send_recorded(&bus, sender.clone(), &b, &job).await?;
                 (id, b.label)

@@ -2440,7 +2440,6 @@ async fn execute_job(
                 }
             }
         }
-        let is_pr = job.verdict.is_some() || job.issue > 0 || job.base.is_some();
         let mut env = driver::build_env(&job.id, &ws);
         env.push((
             "HGL_AI_BUILD_COLD".into(),
@@ -2457,14 +2456,7 @@ async fn execute_job(
             // classify as PR (`verdict`, `issue > 0`, or `base`) or `main` (`Trigger::Full`).
             // A full PR verdict still skips main/release-only steps while running every
             // PR-applicable step regardless of changed paths (hgl-ai#1385).
-            trigger: if is_pr {
-                driver::Trigger::PullRequest {
-                    base: ws.base_sha.clone(),
-                    full: job.verdict.is_none() || job.full,
-                }
-            } else {
-                driver::Trigger::Full
-            },
+            trigger: crate::selection::job_trigger(job, ws.base_sha.clone()),
             gate: job.verdict.is_some(),
             env,
             git_urls: driver::git_urls(&stored.recipe, |repo| (settings.clone_url)(repo)),

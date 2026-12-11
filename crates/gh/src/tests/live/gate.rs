@@ -741,7 +741,45 @@ async fn a_missing_sdk_gate_build_is_retried_once_on_a_builder_that_has_it() {
     assert!(
         matches!(request().await, VerdictState::NotRun(s) if s.contains("needs sdk:hgraph-sdks")),
     );
+    // r25: a fresh coordinator, which remembers no ask, reads the spent retry from the
+    // hub and asks no more either.
+    for _ in 0..2 {
+        let fresh = controller_builds();
+        let state = verdict_state(Some(&r.b), Some(&fresh), "demo", 7, r.name, &r.head, &r.m1)
+            .await
+            .unwrap();
+        assert!(
+            matches!(&state, VerdictState::NotRun(s) if s.contains("needs sdk:hgraph-sdks")),
+            "{state:?}"
+        );
+    }
     assert_eq!(store::runs(&r.b, None, false, 10).await.unwrap().len(), 2);
+}
+
+/// hgl-ai#1690 r25: a gate build's SDK steps that its path filter or trigger may skip
+/// never refuse placement: a docs-only change still gets its verdict built, preferably on
+/// a builder that has the SDK.
+#[tokio::test]
+async fn path_filtered_and_main_only_sdk_steps_do_not_refuse_a_gate_build() {
+    use crate::builds::{VerdictState, verdict_state};
+    use hgl_ai_build::store;
+    let Some(r) = GateRig::start(false).await else {
+        return;
+    };
+    let recipe = "repo = \"demo\"\n[[step]]\nname = \"docs\"\nrun = \"true\"\n[[step]]\nname = \"compiler\"\nrun = \"true\"\npaths = [\"src/**\"]\nneeds = [\"sdk:hgraph-sdks\"]\n[[step]]\nname = \"pack\"\nrun = \"true\"\non = [\"main\", \"release\"]\nneeds = [\"sdk:signing\"]\n";
+    store::recipe_put(&r.b, recipe, None).await.unwrap();
+    let mut parked = super::train::parked_builder(&r).await;
+    parked.busy = 0;
+    parked.sdks = Some(Default::default());
+    r.b.builder_put(&parked).await.unwrap();
+    let builds = controller_builds();
+    let state = verdict_state(Some(&r.b), Some(&builds), "demo", 7, r.name, &r.head, &r.m1)
+        .await
+        .unwrap();
+    assert!(
+        matches!(&state, VerdictState::Building(s) if s.ends_with("of parked")),
+        "{state:?}"
+    );
 }
 
 #[tokio::test]
