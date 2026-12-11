@@ -598,9 +598,13 @@ pub(crate) async fn observe(
             .as_ref()
             .and_then(|r| r.not_run_reason())
             .or_else(|| refused.and_then(|v| v.reason.clone()));
-        // These the gate asks again; a missing SDK once, elsewhere (hgl-ai#1690).
-        let sdk_retry = reason.as_deref().and_then(request::missing_sdk).is_some()
-            && !dispatch.as_ref().is_some_and(|d| d.asked.sdk_retried);
+        // These the gate asks again; a missing SDK, on any step, once elsewhere
+        // (hgl-ai#1690).
+        let sdk_missing = reason.as_deref().and_then(request::missing_sdk).is_some()
+            || run
+                .as_ref()
+                .is_some_and(|r| !request::summary_missing_sdks(r).is_empty());
+        let sdk_retry = sdk_missing && !dispatch.as_ref().is_some_and(|d| d.asked.sdk_retried);
         return Ok(match reason.as_deref() {
             Some(store::CARGO_CACHE_MISS | store::ABANDONED | store::CANCELLED) => {
                 Observed::missing()
@@ -1029,8 +1033,9 @@ async fn resolve(
     let mut lost = None;
     let mut attempts = a.map_or(0, |a| a.asks);
     let mut sdk_retried = a.is_some_and(|a| a.sdk_retried);
-    // The keys a build did not run for, to retry once on a builder advertising them.
+    // The keys of the steps a build that lacked an SDK selected, for its one retry.
     let mut lacked = std::collections::BTreeSet::new();
+    let mut lacked_run = None;
     if let Some((id, label)) = observed {
         let reason = run
             .as_ref()
@@ -1046,17 +1051,24 @@ async fn resolve(
             || ours.is_some_and(|v| v.word == VerdictWord::NotRun);
         if refused {
             let reason = reason.unwrap_or_else(|| "no reason given".into());
+            // Every step's, not only the first reason's: a gate build keeps going, so an
+            // earlier missing tool can come first (hgl-ai#1690 r22).
+            let sdk_missing: std::collections::BTreeSet<String> = run
+                .iter()
+                .flat_map(request::summary_missing_sdks)
+                .chain(request::missing_sdk(&reason).map(str::to_owned))
+                .collect();
             match reason.as_str() {
                 store::CARGO_CACHE_MISS => avoid = Some(label),
-                r if !sdk_retried && request::missing_sdk(r).is_some() => {
+                _ if !sdk_retried && !sdk_missing.is_empty() => {
                     avoid = Some(label);
                     sdk_retried = true;
-                    lacked.extend(request::missing_sdk(r).map(str::to_owned));
-                    lacked.extend(run.iter().flat_map(request::summary_missing_sdks));
+                    lacked = sdk_missing;
+                    lacked_run = run.clone();
                 }
                 // The retry is spent: its own missing SDK is the verdict, for every gate
                 // client, whatever it remembers (hgl-ai#1690).
-                r if request::missing_sdk(r).is_some() => {
+                _ if !sdk_missing.is_empty() => {
                     return Ok(VerdictState::NotRun(reason));
                 }
                 store::ABANDONED | store::CANCELLED => {}
@@ -1190,10 +1202,10 @@ async fn resolve(
     let slot = hgl_ai_proto::build::ChangeSlot::of(w.repo, w.pr, w.head);
     let id = new_build_id();
     // The keys the builder's own plan of this gate build may need (hgl-ai#1690).
-    let mut needs = match store::recipe_get(bus, w.repo, Some(w.recipe))
+    let recipe = store::recipe_get(bus, w.repo, Some(w.recipe))
         .await
-        .map_err(store_err)?
-    {
+        .map_err(store_err)?;
+    let mut needs = match &recipe {
         Some(stored) => request::sdk_needs(&stored.recipe, platform, &builds.job(w, &id)?),
         None => Default::default(),
     };
@@ -1201,9 +1213,12 @@ async fn resolve(
     let live = if lacked.is_empty() {
         live
     } else {
-        // A retry goes only to a builder that advertises the keys.
-        needs.soft.retain(|k| !lacked.contains(k));
-        needs.hard.extend(lacked);
+        // A retry goes only to a builder that advertises every key of the steps the
+        // build selected (r22): its builder compared the paths.
+        if let (Some(stored), Some(done)) = (&recipe, &lacked_run) {
+            lacked.extend(request::summary_sdk_needs(&stored.recipe, done));
+        }
+        needs = request::retry_needs(&needs, &lacked);
         live.into_iter()
             .filter(|b| request::serves(b, &needs.hard) == Some(true))
             .collect()

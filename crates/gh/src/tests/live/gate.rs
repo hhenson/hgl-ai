@@ -681,13 +681,25 @@ async fn gate_queue_attaches_cancels_and_recovers_without_a_heartbeat() {
 /// once, on another builder that advertises the key; a second one is the verdict.
 #[tokio::test]
 async fn a_missing_sdk_gate_build_is_retried_once_on_a_builder_that_has_it() {
+    missing_sdk_retry(false).await;
+}
+
+/// r22: the same when each build's first not-run step lacks a tool and a later one the
+/// SDK (a gate build keeps going): the masked SDK is still retried once, and the retry's
+/// is still the verdict for a fresh coordinator.
+#[tokio::test]
+async fn a_missing_sdk_behind_a_missing_tool_is_retried_once() {
+    missing_sdk_retry(true).await;
+}
+
+async fn missing_sdk_retry(tool_first: bool) {
     use crate::builds::{VerdictState, verdict_state};
     use hgl_ai_build::{request, store};
     use hgl_ai_proto::build::{BuildStatus, StepStatus, StepSummary};
     let Some(r) = GateRig::start(false).await else {
         return;
     };
-    let recipe = "repo = \"demo\"\n[[step]]\nname = \"check\"\nrun = \"true\"\nneeds = [\"sdk:hgraph-sdks\"]\n";
+    let recipe = "repo = \"demo\"\n[[step]]\nname = \"tools\"\nrun = \"true\"\n[[step]]\nname = \"check\"\nrun = \"true\"\nneeds = [\"sdk:hgraph-sdks\"]\n";
     store::recipe_put(&r.b, recipe, None).await.unwrap();
     let keys = |k: &[&str]| Some(k.iter().map(|k| k.to_string()).collect());
     let mut parked = super::train::parked_builder(&r).await;
@@ -716,10 +728,20 @@ async fn a_missing_sdk_gate_build_is_retried_once_on_a_builder_that_has_it() {
             .find(|s| s.host == host && s.status == BuildStatus::Queued)
             .unwrap();
         run.status = BuildStatus::NotRun;
+        let mut tools = StepSummary::new("tools", StepStatus::Pass);
+        if tool_first {
+            tools.status = StepStatus::NotRun;
+            tools.reason = Some("needs tool:cmake: not on PATH".into());
+        }
         let mut st = StepSummary::new("check", StepStatus::NotRun);
         st.reason = Some(request::missing_sdk_reason("hgraph-sdks"));
-        run.steps = vec![st];
+        run.steps = vec![tools, st];
         store::run_put(&r.b, &run).await.unwrap();
+    };
+    let first = if tool_first {
+        "needs tool:cmake"
+    } else {
+        "needs sdk:hgraph-sdks"
     };
     not_run("parked").await;
     // No other builder advertises it: nothing is asked.
@@ -738,8 +760,10 @@ async fn a_missing_sdk_gate_build_is_retried_once_on_a_builder_that_has_it() {
     assert!(matches!(request().await, VerdictState::Building(s) if s.ends_with("of spare")));
     // The retry did not run either: no third ask.
     not_run("spare").await;
+    let state = request().await;
     assert!(
-        matches!(request().await, VerdictState::NotRun(s) if s.contains("needs sdk:hgraph-sdks")),
+        matches!(&state, VerdictState::NotRun(s) if s.contains(first)),
+        "{state:?}"
     );
     // r25: a fresh coordinator, which remembers no ask, reads the spent retry from the
     // hub and asks no more either.
@@ -749,11 +773,83 @@ async fn a_missing_sdk_gate_build_is_retried_once_on_a_builder_that_has_it() {
             .await
             .unwrap();
         assert!(
-            matches!(&state, VerdictState::NotRun(s) if s.contains("needs sdk:hgraph-sdks")),
+            matches!(&state, VerdictState::NotRun(s) if s.contains(first)),
             "{state:?}"
         );
     }
     assert_eq!(store::runs(&r.b, None, false, 10).await.unwrap().len(), 2);
+}
+
+/// r22: path-gated steps need A, B and C. The first build selected A and B and lacked B
+/// (its builder has A and C). The retry needs A and B: not the less busy spare with B and
+/// C, which would lack A, but the builder with A and B.
+#[tokio::test]
+async fn the_sdk_retry_needs_every_key_the_build_selected() {
+    use crate::builds::{VerdictState, verdict_state};
+    use hgl_ai_build::{request, store};
+    use hgl_ai_proto::build::{BuildStatus, StepSelection, StepStatus, StepSummary};
+    let Some(r) = GateRig::start(false).await else {
+        return;
+    };
+    let step = |n: &str| {
+        format!(
+            "[[step]]\nname = \"{n}\"\nrun = \"true\"\npaths = [\"{n}/**\"]\nneeds = [\"sdk:{n}\"]\n"
+        )
+    };
+    let recipe = format!("repo = \"demo\"\n{}{}{}", step("a"), step("b"), step("c"));
+    store::recipe_put(&r.b, &recipe, None).await.unwrap();
+    let parked = super::train::parked_builder(&r).await;
+    let lane = |label: &str, busy: u32, keys: &[&str]| {
+        let mut b = parked.clone();
+        b.label = label.into();
+        b.inbox = hgl_ai_proto::build::builder_inbox(label).unwrap();
+        b.slots = 4;
+        b.busy = busy;
+        b.sdks = Some(keys.iter().map(|k| k.to_string()).collect());
+        b
+    };
+    r.b.builder_put(&lane("parked", 0, &["a", "c"]))
+        .await
+        .unwrap();
+    r.b.builder_put(&lane("spare", 1, &["b", "c"]))
+        .await
+        .unwrap();
+    r.b.builder_put(&lane("third", 2, &["a", "b"]))
+        .await
+        .unwrap();
+    let builds = controller_builds();
+    let request = async || {
+        verdict_state(Some(&r.b), Some(&builds), "demo", 7, r.name, &r.head, &r.m1)
+            .await
+            .unwrap()
+    };
+    // No builder covers every soft key: the least busy takes it.
+    assert!(matches!(request().await, VerdictState::Building(s) if s.ends_with("of parked")));
+    let mut run = store::runs(&r.b, None, false, 10)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|s| s.host == "parked")
+        .unwrap();
+    run.status = BuildStatus::NotRun;
+    let mut a = StepSummary::new("a", StepStatus::Pass);
+    a.selection = Some(StepSelection::Matched);
+    let mut b = StepSummary::new("b", StepStatus::NotRun);
+    b.selection = Some(StepSelection::Matched);
+    b.reason = Some(request::missing_sdk_reason("b"));
+    let mut c = StepSummary::new("c", StepStatus::Skipped);
+    c.selection = Some(StepSelection::Unrelated);
+    run.steps = vec![a, b, c];
+    store::run_put(&r.b, &run).await.unwrap();
+    // The spare is now idle, the third busier.
+    r.b.builder_put(&lane("spare", 0, &["b", "c"]))
+        .await
+        .unwrap();
+    let state = request().await;
+    assert!(
+        matches!(&state, VerdictState::Building(s) if s.ends_with("of third")),
+        "{state:?}"
+    );
 }
 
 /// hgl-ai#1690 r25: a gate build's SDK steps that its path filter or trigger may skip

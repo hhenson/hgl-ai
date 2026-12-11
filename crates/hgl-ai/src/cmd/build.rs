@@ -1413,7 +1413,14 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         let next = if retried || a.builder.is_some() {
             None
         } else {
-            hgl_ai_build::request::reroute(&bus.builders().await?, &s, platform, change, &needs)
+            hgl_ai_build::request::reroute(
+                &bus.builders().await?,
+                &stored.recipe,
+                &s,
+                platform,
+                change,
+                &needs,
+            )
         };
         let Some(next) = next else {
             print_summary(ctx, &s);

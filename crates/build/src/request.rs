@@ -203,24 +203,52 @@ fn sdk_refusal(
     )
 }
 
+/// The SDK keys a finished build's own plan selected (hgl-ai#1690 r22): those of every
+/// step of `recipe` it did not skip by trigger or path, and every key it reports missing.
+/// Its builder compared the paths the sender could not, so a retry knows what will run.
+pub fn summary_sdk_needs(recipe: &Recipe, s: &Summary) -> BTreeSet<String> {
+    use hgl_ai_proto::build::StepSelection;
+    let mut keys = summary_missing_sdks(s);
+    for st in &s.steps {
+        if st.trigger_skip.is_some() || st.selection == Some(StepSelection::Unrelated) {
+            continue;
+        }
+        let Some(step) = recipe.steps.iter().find(|step| step.name == st.name) else {
+            continue;
+        };
+        keys.extend(step.needs().into_iter().filter_map(|need| match need {
+            Need::Sdk(name) => Some(name),
+            _ => None,
+        }));
+    }
+    keys
+}
+
+/// `needs` for the one retry of a build that did not run for a missing SDK: every key
+/// `selected` (from [`summary_sdk_needs`]) becomes hard.
+pub fn retry_needs(needs: &SdkNeeds, selected: &BTreeSet<String>) -> SdkNeeds {
+    SdkNeeds {
+        hard: needs.hard.union(selected).cloned().collect(),
+        soft: needs.soft.difference(selected).cloned().collect(),
+    }
+}
+
 /// The builder to retry a finished build on, once (hgl-ai#1690): when it did not run for a
-/// missing `[builder.sdk]` key, another builder that advertises that key and the job's
-/// hard `needs`. Builders that do not report their keys are not retried on.
+/// missing `[builder.sdk]` key, another builder that advertises every key of the steps the
+/// build selected and the job's hard `needs`. Builders that do not report their keys are
+/// not retried on.
 pub fn reroute(
     builders: &[BuilderRecord],
+    recipe: &Recipe,
     done: &Summary,
     platform: Platform,
     change: Option<&ChangeSlot>,
     needs: &SdkNeeds,
 ) -> Option<BuilderRecord> {
-    let missing = summary_missing_sdks(done);
-    if missing.is_empty() {
+    if summary_missing_sdks(done).is_empty() {
         return None;
     }
-    let needs = SdkNeeds {
-        hard: needs.hard.union(&missing).cloned().collect(),
-        soft: needs.soft.difference(&missing).cloned().collect(),
-    };
+    let needs = retry_needs(needs, &summary_sdk_needs(recipe, done));
     let c: Vec<_> = builders
         .iter()
         .filter(|b| b.label != done.host && serves(b, &needs.hard) == Some(true))
@@ -578,12 +606,13 @@ needs = ["step:smoke"]
         let all = [stale.clone(), mac192.clone(), legacy.clone()];
         let none = SdkNeeds::default();
         assert_eq!(
-            reroute(&all, &done, Platform::Macos, None, &none).map(|b| b.label),
+            reroute(&all, &recipe(), &done, Platform::Macos, None, &none).map(|b| b.label),
             Some("mac192".into())
         );
         assert!(
             reroute(
                 &[stale.clone(), legacy],
+                &recipe(),
                 &done,
                 Platform::Macos,
                 None,
@@ -592,10 +621,78 @@ needs = ["step:smoke"]
             .is_none()
         );
         let other = not_run("mac256", "needs tool:cmake: not on PATH");
-        assert!(reroute(&all, &other, Platform::Macos, None, &none).is_none());
+        assert!(reroute(&all, &recipe(), &other, Platform::Macos, None, &none).is_none());
         let mut passed = done.clone();
         passed.status = BuildStatus::Pass;
-        assert!(reroute(&all, &passed, Platform::Macos, None, &none).is_none());
+        assert!(reroute(&all, &recipe(), &passed, Platform::Macos, None, &none).is_none());
+    }
+
+    /// hgl-ai#1690 r22: path-gated steps need A, B and C; the build selected A and B and
+    /// lacked B. The retry needs A and B: not the faster spare with B and C, but the
+    /// builder with A and B.
+    #[test]
+    fn the_retry_needs_every_key_the_build_selected() {
+        use hgl_ai_proto::build::StepSelection;
+        let r = Recipe::parse(
+            r#"
+repo = "demo"
+[[step]]
+name = "a"
+run = "true"
+paths = ["a/**"]
+needs = ["sdk:a"]
+[[step]]
+name = "b"
+run = "true"
+paths = ["b/**"]
+needs = ["sdk:b"]
+[[step]]
+name = "c"
+run = "true"
+paths = ["c/**"]
+needs = ["sdk:c"]
+"#,
+        )
+        .unwrap();
+        let mut done = not_run("warm", &missing_sdk_reason("b"));
+        done.steps.clear();
+        let mut a = StepSummary::new("a", StepStatus::Pass);
+        a.selection = Some(StepSelection::Matched);
+        let mut b = StepSummary::new("b", StepStatus::NotRun);
+        b.selection = Some(StepSelection::Matched);
+        b.reason = Some(missing_sdk_reason("b"));
+        let mut c = StepSummary::new("c", StepStatus::Skipped);
+        c.selection = Some(StepSelection::Unrelated);
+        done.steps = vec![a, b, c];
+        assert_eq!(summary_sdk_needs(&r, &done), keys(&["a", "b"]));
+        let soft = needs(&[], &["a", "b", "c"]);
+        let builders = [
+            builder("warm", 0, Some(&["a", "c"])),
+            builder("spare", 0, Some(&["b", "c"])),
+            builder("third", 3, Some(&["a", "b"])),
+        ];
+        assert_eq!(
+            reroute(&builders, &r, &done, Platform::Macos, None, &soft).map(|b| b.label),
+            Some("third".into())
+        );
+        assert_eq!(
+            retry_needs(&soft, &summary_sdk_needs(&r, &done)),
+            needs(&["a", "b"], &["c"])
+        );
+    }
+
+    /// r22: an earlier step's missing tool does not hide a later step's missing SDK.
+    #[test]
+    fn every_not_run_step_is_read_for_a_missing_sdk() {
+        let mut done = not_run("warm", "needs tool:cmake: not on PATH");
+        let mut later = StepSummary::new("later", StepStatus::NotRun);
+        later.reason = Some(missing_sdk_reason("hgraph-sdks"));
+        done.steps.push(later);
+        assert_eq!(
+            done.not_run_reason().as_deref(),
+            Some("needs tool:cmake: not on PATH")
+        );
+        assert_eq!(summary_missing_sdks(&done), keys(&["hgraph-sdks"]));
     }
 
     /// Builders advertise key names only; older records without them still parse.

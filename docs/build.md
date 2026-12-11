@@ -294,8 +294,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     compare: their keys only prefer a builder, never refuse one. A builder that reports no
     keys (an older one) is taken only when none advertises them. With none, the request is
     refused at submit time naming the missing key. A build that
-    still does not run for a missing SDK is asked again once, on another builder that
-    advertises the key: by the gate, and by a waiting `build run --platform` without
+    still does not run for a missing SDK (on any step) is asked again once, on another
+    builder that advertises every key of the steps that build selected: by the gate, and by a waiting `build run --platform` without
     `--builder`; a detached or in-turn request gets the not-run receipt. The gate records
     the retry with its request, so the retry's own missing SDK is the verdict for any gate
     client. `--cold` explicitly requests a fresh checkout and outputs,
