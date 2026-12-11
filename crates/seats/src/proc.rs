@@ -361,11 +361,11 @@ pub async fn run_agent(
             return not_started(Ended::SpawnFailed("not signed in".into()));
         }
     }
-    if Instant::now() >= limits.deadline {
-        return not_started(Ended::TimedOut);
-    }
     match &*stop.borrow() {
+        // The role accepted this end before the deadline. Probe cleanup can
+        // cross the deadline before we reach the launch handoff.
         Stop::SoftLimitEnd(why) => return not_started(Ended::ControllerEnded(why.clone())),
+        _ if Instant::now() >= limits.deadline => return not_started(Ended::TimedOut),
         Stop::Now | Stop::Graceful(_) => return not_started(Ended::Stopped),
         Stop::None => {}
     }

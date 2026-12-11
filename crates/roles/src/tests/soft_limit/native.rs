@@ -21,13 +21,17 @@ fn assign(h: &H) -> u64 {
     )
 }
 
-async fn end_before_settlement(h: &H, a: u64) -> hgl_ai_proto::Event {
+async fn end_before_settlement(h: &H, a: u64, hold_after_reply: Duration) -> hgl_ai_proto::Event {
     let warning = soft_events(h).remove(0);
     let end = reply(h, &warning, SoftLimitDecision::End {});
     paused_until("the end delivered during cleanup", || {
         h.bus.events(end) == [Ev::Ack]
     })
     .await;
+    // The delivery ack follows enqueueing the reply. Give the role a poll to
+    // accept it before advancing the cleanup clock.
+    tokio::task::yield_now().await;
+    advance(hold_after_reply).await;
     assert!(h.bus.events(a).is_empty());
     std::fs::write(h.calls.join("drain"), "").unwrap();
     paused_until("the assignment settled", || h.bus.events(a) == [Ev::Ack]).await;
@@ -76,7 +80,7 @@ cat '{ok}'"#,
                 !hgl_ai_seats::proc::alive(leader)
             })
             .await;
-            end_before_settlement(&h, a).await;
+            end_before_settlement(&h, a, Duration::ZERO).await;
             assert!(h.bus.failed_events().is_empty());
             assert_eq!(h.calls("codex").len(), 1);
             stop_paused(tx, j).await;
@@ -88,7 +92,8 @@ async fn an_end_at_the_agy_handoff_settles_with_its_reason() {
     let mut h = soft_harness();
     h.cfg.seats[0].binding = h.cfg.seats[0].fallback.remove(0);
     h.opts.turn_soft_timeout = Some(Duration::from_secs(1));
-    h.opts.kill_grace = Duration::from_secs(60);
+    h.opts.turn_timeout = Duration::from_secs(60);
+    h.opts.kill_grace = h.opts.turn_timeout * 2;
     // TERM to the helper proves the cap has returned the successful models
     // exit and the role is still reaping the probe before launching the agent.
     std::fs::write(
@@ -116,7 +121,8 @@ echo fixture-model"#,
         h.calls.join("reaping").exists()
     })
     .await;
-    let warning = end_before_settlement(&h, a).await;
+    // Keep the probe in cleanup across the original deadline after delivering end.
+    let warning = end_before_settlement(&h, a, h.opts.turn_timeout).await;
     let failures = h.bus.failed_events();
     assert_eq!(failures.len(), 1);
     assert_eq!(failures[0].note, warning.note);
