@@ -20,7 +20,7 @@ use crate::builds::{LandingTrees, Requests, VerdictState};
 use crate::forge::{ChangedPath, Forge, LandPull};
 use crate::gate::signoff::{self, SignoffNeed};
 use crate::train::history::{self, Prediction};
-use crate::{Error, Result, Settings, state};
+use crate::{Error, Result, Settings};
 
 /// The prerequisites, in the order of hgl-ai#1761.
 pub const NAMES: [&str; 9] = [
@@ -286,7 +286,7 @@ pub fn evidence(
 ) -> BTreeMap<(String, u64), Evidence> {
     let mut out: BTreeMap<(String, u64), Evidence> = BTreeMap::new();
     for StreamNote { seq, note, .. } in notes {
-        if let Some(r) = state::bound_receipt(owner, &note, note.recipient == *controller) {
+        if let Some(r) = crate::gate::bound_receipt(owner, &note, note.recipient == *controller) {
             let entry = out.entry((repo_key(&r.repo), r.pr)).or_default();
             let head = r.head.to_ascii_lowercase();
             match r.kind {
@@ -1132,7 +1132,7 @@ pub async fn check<F: Forge>(
     let evidence = read_evidence(bus, s).await?;
 
     let url = s.clone_url_for(repo);
-    let auth = crate::coord::conflicts::fetch_auth(forge.git_read_token(), s, repo);
+    let auth = crate::forge::fetch_auth(forge.git_read_token(), s, repo);
     let (main, git) = match &auth {
         Err(e) => (Err(reason(e)), Err(reason(e))),
         Ok(auth) => {

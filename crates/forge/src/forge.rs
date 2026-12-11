@@ -1626,6 +1626,42 @@ pub fn git_read_header(settings: &Settings, repo: &str) -> Result<String> {
     Ok(format!("Basic {basic}"))
 }
 
+/// The credential of a repository's Git read (hgl-ai#1220).
+#[derive(Debug, PartialEq, Eq)]
+pub enum FetchAuth {
+    /// GitHub, through `gh`'s credential helper, with this token if any.
+    Github(Option<String>),
+    /// Another forge: this `Authorization` header, never through `gh`.
+    Header(String),
+}
+
+impl FetchAuth {
+    pub fn git_read(&self) -> git::GitRead<'_> {
+        match self {
+            FetchAuth::Github(token) => git::GitRead::Github(token.as_deref()),
+            FetchAuth::Header(header) => git::GitRead::Header(header),
+        }
+    }
+}
+
+/// The same credential as the repository's API read: another forge's profile token, never
+/// GitHub's; a GitHub repository's own profile token when it has one, else `fleet` (the
+/// token `gh` runs with). A token that cannot be read is refused for this repository only.
+pub fn fetch_auth(fleet: Option<&str>, settings: &Settings, repo: &str) -> Result<FetchAuth> {
+    let unreadable = |_| Error::Invalid("the repository's profile token cannot be read".into());
+    if !settings.github_serves(repo) {
+        return git_read_header(settings, repo)
+            .map(FetchAuth::Header)
+            .map_err(unreadable);
+    }
+    if settings.has_own_credential(repo) {
+        return read_token(settings, repo)
+            .map(|token| FetchAuth::Github(Some(token)))
+            .map_err(unreadable);
+    }
+    Ok(FetchAuth::Github(fleet.map(str::to_owned)))
+}
+
 /// Resolve `repo` from [`Settings`] and construct its configured forge adapter.
 pub fn for_repo<'a, G: Gh>(
     gh: &'a G,

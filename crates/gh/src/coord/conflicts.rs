@@ -102,46 +102,8 @@ async fn check_repo(
     ))
 }
 
-impl FetchAuth {
-    pub(crate) fn git_read(&self) -> history::GitRead<'_> {
-        match self {
-            FetchAuth::Github(token) => history::GitRead::Github(token.as_deref()),
-            FetchAuth::Header(header) => history::GitRead::Header(header),
-        }
-    }
-}
-
-/// The credential of a repository's conflict fetch (hgl-ai#1220).
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum FetchAuth {
-    /// GitHub, through `gh`'s credential helper, with this token if any.
-    Github(Option<String>),
-    /// Another forge: this `Authorization` header, never through `gh`.
-    Header(String),
-}
-
-/// The same credential as the repository's API read: another forge's profile token, never
-/// GitHub's; a GitHub repository's own profile token when it has one, else `fleet` (the
-/// token `gh` runs with). A token that cannot be read skips this repository only: it is
-/// not the GitHub sign-in the survey stops for.
-pub(crate) fn fetch_auth(
-    fleet: Option<&str>,
-    settings: &Settings,
-    repo: &str,
-) -> Result<FetchAuth> {
-    let unreadable = |_| invalid("the repository's profile token cannot be read");
-    if !settings.github_serves(repo) {
-        return forge::git_read_header(settings, repo)
-            .map(FetchAuth::Header)
-            .map_err(unreadable);
-    }
-    if settings.has_own_credential(repo) {
-        return forge::read_token(settings, repo)
-            .map(|token| FetchAuth::Github(Some(token)))
-            .map_err(unreadable);
-    }
-    Ok(FetchAuth::Github(fleet.map(str::to_owned)))
-}
+/// The credential of a repository's conflict fetch (hgl-ai#1220): [`forge::fetch_auth`].
+pub(crate) use forge::{FetchAuth, fetch_auth};
 
 fn add_heads(prs: &mut std::collections::BTreeMap<u64, String>, reading: &RepoRound) -> Result<()> {
     let pulls = reading

@@ -1214,6 +1214,15 @@ fn moved_in(mine: &FileList, theirs: &FileList, global_paths: &[String]) -> Opti
     (!w.is_empty()).then(|| w.trim_end().to_string())
 }
 
+/// A `receipt` note's PROTO-19 body bound to its note as the gate binds receipts.
+pub(crate) fn bound_receipt(
+    owner: &str,
+    note: &hgl_ai_proto::Note,
+    to_controller: bool,
+) -> Option<ReviewReceipt> {
+    state::bound_receipt(owner, note, to_controller)
+}
+
 pub(crate) fn independent_clean(r: &SeenReceipt, authors: &[Family]) -> bool {
     r.receipt.reviewer.as_str() == r.sender
         && r.receipt.verdict == Verdict::Clean
@@ -1867,7 +1876,7 @@ async fn fill<F: Forge>(
         Need::SignoffFiles => {
             // An unread list is kept as its reason: the sign-off is then needed.
             let read = async {
-                let auth = crate::coord::conflicts::fetch_auth(forge.git_read_token(), s, repo)?;
+                let auth = forge::fetch_auth(forge.git_read_token(), s, repo)?;
                 signoff::read_changes(&s.clone_url_for(repo), main, &head, auth.git_read()).await
             };
             f.signoff_files = Some(Box::pin(read).await.map_err(|e| {
