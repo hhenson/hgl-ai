@@ -118,7 +118,8 @@ jobs:
           fetch-depth: 2
       - name: Install the Rust toolchain
         run: |
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          # build_cli's warm/cold cache fixture runs cargo clippy with this toolchain.
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy
           rustup default "$RUST_TOOLCHAIN"
       - name: Select pinned NATS asset
         id: nats
@@ -197,14 +198,9 @@ jobs:
         env:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
         run: |
-          status=0
           target/debug/hgl-ai build run hgl-ai --recipe recipes/hgl-ai.toml \
             --steps client-relabel-integration --pr-base "$PR_BASE" \
-            --build-dir "$GITHUB_WORKSPACE" --log-dir "$RUNNER_TEMP/build-logs" || status=$?
-          if [ "$status" -ne 0 ]; then
-            find "$RUNNER_TEMP/build-logs" -name client-relabel-integration.log -exec tail -n 80 {} +
-          fi
-          exit "$status"
+            --build-dir "$GITHUB_WORKSPACE" --log-dir "$RUNNER_TEMP/build-logs"
       - name: Path-gated CLI integration tests
         env:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
@@ -240,6 +236,33 @@ jobs:
           target/debug/hgl-ai build run hgl-ai --recipe recipes/hgl-ai.toml \
             --steps cap-stopper-integration --pr-base "$PR_BASE" \
             --build-dir "$GITHUB_WORKSPACE" --log-dir "$RUNNER_TEMP/build-logs"
+      - name: Print failing build log excerpts
+        if: failure()
+        shell: bash
+        run: |
+          log_dir="$RUNNER_TEMP/build-logs"
+          # Build output can contain workflow commands. Treat it as plain text.
+          token=$(openssl rand -hex 16)
+          printf '::stop-commands::%s\n' "$token"
+          trap 'printf "::%s::\n" "$token"' EXIT
+          for summary in "$log_dir"/*/summary.json; do
+            [ -f "$summary" ] || continue
+            run_dir=${summary%/summary.json}
+            id=${run_dir##*/}
+            while IFS=$'\t' read -r step source range; do
+              printf '\n%s %s [%s %s]\n' "$id" "$step" "$source" "$range"
+              target/debug/hgl-ai build log --log-dir "$log_dir" --bytes "$range" -- "$id" "$source" || true
+            done < <(jq -r '
+              . as $run | .steps[] | select(.status == "fail") as $step |
+              (limit(4; ($run.tests.failures[]?, $run.errors[]?) |
+                 select(.step == $step.name and .end > .start) |
+                 [$step.name, (.source // $step.name), "\(.start)-\([.end, .start + 4096] | min)"]),
+               # A Cargo rerun hint may be the only recorded diagnostic. Include the
+               # bounded tail for context such as libtest names and assertions.
+               ($step | select(.log_bytes > 0) |
+                 [.name, .name, "\([0, .log_bytes - 8192] | max)-\(.log_bytes)"])) | @tsv
+            ' "$summary")
+          done
       # The per-step logs of a failed run, for diagnosing a red step off-host.
       - name: Upload build logs
         if: failure()
