@@ -647,7 +647,10 @@ fn print_summary(ctx: &Ctx, s: &Summary) {
     if ctx.json {
         println!("{}", serde_json::to_string_pretty(s).unwrap_or_default());
     } else {
-        print!("{}", summary::render(s));
+        // A running build's record stands still between steps; its time does not.
+        let mut s = s.clone();
+        s.wall_ms = s.wall_ms_at(chrono::Utc::now());
+        print!("{}", summary::render(&s));
     }
 }
 
@@ -2055,7 +2058,7 @@ async fn list(ctx: &Ctx, repo: Option<String>, failed: bool, limit: usize) -> an
             s.host,
             s.platform,
             s.status,
-            summary::ms(s.wall_ms),
+            summary::ms(s.wall_ms_at(chrono::Utc::now())),
             s.errors_total,
             s.tests.failed
         );
@@ -2806,6 +2809,7 @@ mod tests {
             restarts: None,
             outgoing: None,
             waiting: None,
+            takeover_pending: false,
             remote_boot: None,
             restart_window: None,
         }
@@ -2924,6 +2928,58 @@ mod tests {
                 .label,
             "b",
             "none ready: the job waits for the holder"
+        );
+    }
+
+    /// hgl-ai#1712: a remote lane taking the remote over from the outgoing builder of a
+    /// handover is reachable with a slot free, yet starts nothing until its adopted builds
+    /// end. A warm job goes to an idle builder of the platform instead; with none, it
+    /// queues on that lane.
+    #[test]
+    fn a_pending_remote_takeover_is_a_fallback_not_a_ready_builder() {
+        use hgl_ai_proto::build::ChangeSlot;
+        let slot = ChangeSlot::of("demo", 12, &"a".repeat(40));
+        let mut promoting = rec("win1", Platform::Windows, true, 1);
+        promoting.slots = 2;
+        promoting.takeover_pending = true;
+        promoting.change_slots.push(slot.clone());
+        let idle = rec("win2", Platform::Windows, true, 0);
+        assert!(!promoting.ready());
+        assert!(idle.ready());
+        let both = vec![promoting.clone(), idle];
+        for change in [Some(&slot), None] {
+            assert_eq!(
+                choose(&both, Platform::Windows, None, change)
+                    .unwrap()
+                    .label,
+                "win2",
+                "{change:?}"
+            );
+        }
+        assert_eq!(
+            choose(
+                std::slice::from_ref(&promoting),
+                Platform::Windows,
+                None,
+                Some(&slot)
+            )
+            .unwrap()
+            .label,
+            "win1",
+            "the only one of the platform: the job waits for it"
+        );
+        promoting.takeover_pending = false;
+        assert_eq!(
+            choose(
+                &[promoting, rec("win2", Platform::Windows, true, 0)],
+                Platform::Windows,
+                None,
+                Some(&slot)
+            )
+            .unwrap()
+            .label,
+            "win1",
+            "promoted: the slot holder builds it warm"
         );
     }
 

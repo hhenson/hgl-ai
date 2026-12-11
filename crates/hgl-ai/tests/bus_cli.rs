@@ -805,6 +805,7 @@ async fn hub_startup_provisioning_restores_bridge_and_builder_registration() {
             restarts: None,
             outgoing: None,
             waiting: None,
+            takeover_pending: false,
             remote_boot: None,
             restart_window: None,
         };
