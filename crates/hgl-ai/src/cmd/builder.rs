@@ -562,11 +562,12 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
                         None => format!(" remote boot {}", boot.at),
                     });
                 let free = b.free_gb.map(|g| format!(" free {g}G")).unwrap_or_default();
-                let tools: Vec<String> = b
+                let mut tools: Vec<String> = b
                     .toolchains
                     .iter()
                     .map(|(k, v)| format!("{k}: {v}"))
                     .collect();
+                tools.extend(sdk_text(&b));
                 let queue = b.queue.as_ref().map(queue_text).unwrap_or_default();
                 let handover = b
                     .outgoing
@@ -620,6 +621,23 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
         }
     }
     Ok(EXIT_OK)
+}
+
+/// What `builder list` says of a builder's `[builder.sdk]` keys (hgl-ai#1690): their names,
+/// never their paths; nothing for an older builder that does not report them.
+fn sdk_text(b: &hgl_ai_proto::build::BuilderRecord) -> Option<String> {
+    let keys = b.sdks.as_ref()?;
+    Some(if keys.is_empty() {
+        "sdk: none".into()
+    } else {
+        format!(
+            "sdk: {}",
+            keys.iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    })
 }
 
 /// What `builder list` says of a builder's queue time: how long its recent jobs waited to start.
@@ -699,6 +717,23 @@ mod tests {
         assert_eq!(roots.fetch, dir.path().join("builder/fetch.4"));
         assert_eq!(roots.cache, dir.path().join("builder/stepcache.4"));
         assert!(no_rust);
+    }
+
+    /// hgl-ai#1690: `builder list` shows a builder's `[builder.sdk]` key names, and
+    /// nothing for an older builder that does not report them.
+    #[test]
+    fn the_list_shows_sdk_key_names() {
+        let mut b: hgl_ai_proto::build::BuilderRecord = serde_json::from_value(serde_json::json!({
+            "label": "mac192", "inbox": "builder-mac192", "platform": "macos",
+            "executor": "local", "reachable": true, "state": "active", "slots": 4,
+            "busy": 0, "updated_at": "20261211T000000Z"
+        }))
+        .unwrap();
+        assert_eq!(sdk_text(&b), None);
+        b.sdks = Some(Default::default());
+        assert_eq!(sdk_text(&b).as_deref(), Some("sdk: none"));
+        b.sdks = Some(["hgraph-sdks".to_string(), "hgraph".to_string()].into());
+        assert_eq!(sdk_text(&b).as_deref(), Some("sdk: hgraph, hgraph-sdks"));
     }
 
     /// hgl-ai#1321: `builder list` says how long a host's recent jobs waited to start.

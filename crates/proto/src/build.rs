@@ -596,6 +596,10 @@ pub struct BuilderRecord {
     /// unprobed, including on older builders that supplied only `toolchains`.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub missing_toolchains: BTreeSet<String>,
+    /// The `[builder.sdk]` key names it serves (hgl-ai#1690), never their paths. `None`:
+    /// an older builder that does not report them, so its SDKs are unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sdks: Option<BTreeSet<String>>,
     pub updated_at: String,
     /// Service-manager counters for the process serving this lane, where available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
