@@ -254,6 +254,7 @@ async fn hosts_and_trees(b: &Bus, repos: &[&str]) {
         updated_at: utc_now_stamp(),
         bridge: None,
         accounts_capable: false,
+        seat_builds: None,
     })
     .await
     .unwrap();

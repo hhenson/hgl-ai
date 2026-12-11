@@ -916,8 +916,8 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         let p = Platform::current().map_or("linux", Platform::as_str);
         return Err(NotReady(format!(
             "a build detached inside an agent turn ends with the turn; hand it to this \
-             host's builder, which outlives the turn: `hgl-ai build run --platform {p} \
-             --detach` (then `build wait ID`), or run it without --detach"
+             host's builder, which outlives the turn: `hgl-ai build run --platform {p}` \
+             (its receipt starts your next turn with the summary), or run it without --detach"
         ))
         .into());
     }
@@ -993,6 +993,16 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
             eprintln!("detached; `hgl-ai build wait {id}` prints the summary");
         }
         return Ok(EXIT_OK);
+    }
+    let role = std::env::var("HGL_AI_ROLE").ok();
+    if holds_turn_applies(in_turn, role.as_deref(), &a)
+        && let (Some(c), Some(b)) = (&cfg, &bus)
+    {
+        // hgl-ai#1797: tell the seat the build holds its turn; it still runs.
+        let builders = b.builders().await.unwrap_or_default();
+        if let Some(line) = holds_turn_line(&builders, &c.host) {
+            eprintln!("{line}");
+        }
     }
     std::fs::create_dir_all(&run_dir)?;
     let foreground = if let Some(config) = cfg.as_ref().filter(|_| bus.is_some()) {
@@ -1177,8 +1187,27 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     Ok(s.status.exit_code())
 }
 
-#[cfg(test)]
 use hgl_ai_build::request::choose;
+
+/// What a foreground build of a whole recipe in an implementor's turn prints when this
+/// host has a registered builder (hgl-ai#1797).
+const HOLDS_TURN: &str =
+    "hgl-ai: this build holds the turn; `[builder] worktree = true` sends it to the builder";
+
+/// A foreground build of a whole recipe (no `--steps`; not a detached child's `--id`) in
+/// an implementor's turn: the build [`HOLDS_TURN`] is for.
+fn holds_turn_applies(in_turn: bool, role: Option<&str>, a: &RunArgs) -> bool {
+    in_turn && role == Some("implementor") && a.steps.is_none() && a.id.is_none() && !a.detach
+}
+
+/// [`HOLDS_TURN`] when this host's builder (labelled `host`, this platform) is registered.
+fn holds_turn_line(
+    builders: &[hgl_ai_proto::build::BuilderRecord],
+    host: &str,
+) -> Option<&'static str> {
+    let platform = Platform::current()?;
+    choose(builders, platform, Some(host), None).map(|_| HOLDS_TURN)
+}
 pub use hgl_ai_build::request::choose_serving;
 
 async fn run_worktree(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
@@ -2858,6 +2887,59 @@ mod tests {
         state.progress(&s);
         mark_turn_interruption(&mut s, &state);
         assert_eq!(s.status, BuildStatus::Stopped);
+    }
+
+    #[derive(clap::Parser)]
+    struct RunCli {
+        #[command(flatten)]
+        a: RunArgs,
+    }
+
+    fn run_args(args: &[&str]) -> RunArgs {
+        use clap::Parser as _;
+        RunCli::try_parse_from(std::iter::once("run").chain(args.iter().copied()))
+            .unwrap()
+            .a
+    }
+
+    /// hgl-ai#1797: only an implementor's whole-recipe foreground build in a turn.
+    #[test]
+    fn holds_turn_applies_to_an_implementors_whole_build_in_a_turn() {
+        let whole = run_args(&[]);
+        assert!(holds_turn_applies(true, Some("implementor"), &whole));
+        assert!(!holds_turn_applies(false, Some("implementor"), &whole));
+        assert!(!holds_turn_applies(true, Some("reviewer"), &whole));
+        assert!(!holds_turn_applies(true, None, &whole));
+        let steps = run_args(&["--steps", "fmt,clippy"]);
+        assert!(!holds_turn_applies(true, Some("implementor"), &steps));
+        let child = run_args(&["--id", "20261211-120000-abcdef"]);
+        assert!(!holds_turn_applies(true, Some("implementor"), &child));
+        let detached = run_args(&["--detach"]);
+        assert!(!holds_turn_applies(true, Some("implementor"), &detached));
+    }
+
+    /// hgl-ai#1797: the line prints only when this host's own builder is registered.
+    #[test]
+    fn holds_turn_line_names_the_builder_setting_when_the_host_has_a_builder() {
+        let Some(platform) = Platform::current() else {
+            return;
+        };
+        let line = holds_turn_line(&[rec("host-a", platform, true, 0)], "host-a");
+        assert_eq!(
+            line,
+            Some(
+                "hgl-ai: this build holds the turn; `[builder] worktree = true` sends it to \
+                 the builder"
+            )
+        );
+        assert_eq!(holds_turn_line(&[], "host-a"), None);
+        assert_eq!(
+            holds_turn_line(&[rec("host-b", platform, true, 0)], "host-a"),
+            None
+        );
+        let mut retired = rec("host-a", platform, true, 0);
+        retired.state = "retired".into();
+        assert_eq!(holds_turn_line(&[retired], "host-a"), None);
     }
 
     fn rec(label: &str, platform: Platform, reachable: bool, busy: u32) -> BuilderRecord {
