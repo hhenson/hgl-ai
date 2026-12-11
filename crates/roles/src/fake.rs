@@ -161,6 +161,8 @@ struct Inner {
     trees: Mutex<BTreeMap<String, TreeRecord>>,
     tree_put_down: AtomicBool,
     state_down: AtomicBool,
+    /// Remaining `state_get` failures by key.
+    state_get_failures: Mutex<HashMap<String, u64>>,
     /// While set, each `tree_merge` waits for a permit ([`FakeBus::hold_tree_merges`]).
     merge_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
     /// `tree_merge` calls waiting at the gate.
@@ -767,6 +769,11 @@ impl FakeBus {
     /// Every `state_get` fails while `down`.
     pub fn set_state_down(&self, down: bool) {
         self.0.state_down.store(down, Ordering::SeqCst);
+    }
+
+    /// Fail the next `count` reads of `key`, leaving later reads healthy.
+    pub fn fail_state_get(&self, key: &str, count: u64) {
+        g(&self.0.state_get_failures).insert(key.into(), count);
     }
 
     pub fn trees(&self) -> BTreeMap<String, TreeRecord> {
@@ -1405,6 +1412,14 @@ impl BusApi for FakeBus {
         if self.0.state_down.load(Ordering::SeqCst) {
             return Err(no_responders());
         }
+        let mut failures = g(&self.0.state_get_failures);
+        if let Some(remaining) = failures.get_mut(key)
+            && *remaining > 0
+        {
+            *remaining -= 1;
+            return Err(no_responders());
+        }
+        drop(failures);
         Ok(g(&self.0.state).get(key).cloned())
     }
     async fn state_put(&self, key: &str, value: &str) -> Result<()> {

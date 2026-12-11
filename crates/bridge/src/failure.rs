@@ -77,13 +77,20 @@ impl<B: BusApi> Bridge<B> {
         let stored = match self.bus.state_get(&key).await {
             Ok(value) => value,
             Err(e) => {
-                tracing::warn!(%seat, %kind, "reading the controller's event cursor: {e}; reading the bootstrap window from its start");
-                None
+                tracing::warn!(%seat, %kind, "reading the controller's event cursor: {e}; leaving this event kind pending");
+                return Vec::new();
             }
         };
-        let cursor = stored
-            .as_deref()
-            .and_then(|v| serde_json::from_str::<Cursor>(v).ok());
+        let cursor = match stored.as_deref() {
+            Some(value) => match serde_json::from_str::<Cursor>(value) {
+                Ok(cursor) => Some(cursor),
+                Err(e) => {
+                    tracing::warn!(%seat, %kind, "invalid controller event cursor: {e}; leaving this event kind pending");
+                    return Vec::new();
+                }
+            },
+            None => None,
+        };
         match cursor {
             Some(cursor) => self.events_after(kind, cursor.seq).await,
             None => {
