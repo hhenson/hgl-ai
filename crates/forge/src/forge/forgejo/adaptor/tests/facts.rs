@@ -311,35 +311,59 @@ async fn tag_pushes_name_the_peeled_commit_and_keep_the_ref_object() {
     }
 }
 
-#[tokio::test]
-async fn sync_recovers_distinct_transitions_from_the_timeline() {
-    let push = |id, commits: &[&str], force| {
+fn timeline_push(id: u64, author: i64, date: &str, commits: &[&str], force: bool) -> Value {
+    json!({
+        "id": id, "type": "pull_push", "created_at": date, "user": {"id": author},
+        "body": json!({"is_force_push": force, "commit_ids": commits}).to_string()
+    })
+}
+
+fn sync_delivery(head: &str, base: &str, author: i64, revision: &str) -> Value {
+    with(
+        "synchronized",
         json!({
-            "id": id, "type": "pull_push", "created_at": DATE,
-            "body": json!({"is_force_push": force, "commit_ids": commits}).to_string()
-        })
-    };
+            "sender": {"id": author},
+            "pull_request": {"number": 7, "user": {"id": 8}, "updated_at": revision,
+                "head": {"sha": head}, "base": {"sha": base}}
+        }),
+    )
+}
+
+#[tokio::test]
+async fn sync_excludes_the_opening_snapshot_and_keeps_later_returns() {
+    let third = "cccccccccccccccccccccccccccccccccccccccc";
     let timeline = json!([
-        push(81, &[HEAD], false),
-        push(82, &[LATER], false),
-        push(83, &[LATER, HEAD], true)
+        timeline_push(81, 8, DATE, &[HEAD], false),
+        timeline_push(82, 8, DATE, &[LATER], false),
+        timeline_push(83, 8, DATE, &[third], false),
+        timeline_push(84, 8, DATE, &[third, LATER], true),
+        timeline_push(85, 8, DATE, &[LATER, HEAD], true)
     ]);
     let script = Arc::new(
         Scripted::new(API)
             .ok(TIMELINE, &timeline.to_string())
+            .ok(TIMELINE, &timeline.to_string())
+            .ok(TIMELINE, &timeline.to_string())
             .ok(TIMELINE, &timeline.to_string()),
     );
     let forge = provider(script.clone());
-    let mut pull = with(
-        "synchronized",
-        json!({
-            "pull_request": {"number": 7, "updated_at": DATE, "head": {"sha": HEAD}}
-        }),
-    );
-    let events = normalized(&forge, "pull_request", &pull).await.unwrap();
-    assert_eq!(events.len(), 3);
-    for (event, (push, sha)) in events.iter().zip([(81, HEAD), (82, LATER), (83, HEAD)]) {
-        let later_read = ForgeFact::PullRequestSynchronized { push }
+    let back = sync_delivery(HEAD, HEAD, 8, DATE);
+    let later = sync_delivery(LATER, HEAD, 8, DATE);
+    let events = normalized(&forge, "pull_request", &later).await.unwrap();
+    let third_event = normalize(&forge, "pull_request", &sync_delivery(third, HEAD, 8, DATE))
+        .await
+        .unwrap()
+        .unwrap();
+    let back_event = normalize(&forge, "pull_request", &back)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(events.len(), 2);
+    for (event, (push, sha)) in [&events[0], &third_event, &events[1], &back_event]
+        .into_iter()
+        .zip([(82, LATER), (83, third), (84, LATER), (85, HEAD)])
+    {
+        let provider = ForgeFact::PullRequestSynchronized { push }
             .into_event(
                 "alpha",
                 Some(7),
@@ -348,17 +372,64 @@ async fn sync_recovers_distinct_transitions_from_the_timeline() {
                 "catch-up".into(),
             )
             .unwrap();
-        assert_eq!(event.id, later_read.id);
-        assert_eq!(event.forge, later_read.forge);
-        assert_eq!(event.commit, later_read.commit);
+        assert_eq!(event.id, provider.id);
+        assert_eq!(event.forge, provider.forge);
+        assert_eq!(event.commit, provider.commit);
     }
-    assert_ne!(events[0].id, events[2].id);
-    pull["pull_request"]["head"]["sha"] = json!(LATER);
+    assert_ne!(events[0].id, events[1].id);
     assert_eq!(
-        normalized(&forge, "pull_request", &pull).await.unwrap(),
-        events
+        normalize(&forge, "pull_request", &back).await.unwrap(),
+        Some(back_event)
     );
-    assert_eq!(script.calls(), [TIMELINE, TIMELINE]);
+    assert_eq!(script.calls(), [TIMELINE; 4]);
+}
+
+#[tokio::test]
+async fn an_empty_range_needs_a_unique_row_and_a_base_reachable_signed_head() {
+    let base = "cccccccccccccccccccccccccccccccccccccccc";
+    let count = format!(
+        "repos/Owner/alpha/commits?sha={LATER}&not={base}&limit=1&stat=false&verification=false&files=false"
+    );
+    let delivery = sync_delivery(LATER, base, 9, DATE);
+    let row = timeline_push(82, 9, DATE, &[], false);
+    let visible = json!([timeline_push(81, 8, DATE, &[HEAD], false), row]).to_string();
+    let ambiguous = json!([row, timeline_push(83, 9, DATE, &[], false)]).to_string();
+    let script = Arc::new(
+        Scripted::new(API)
+            .ok(TIMELINE, &visible)
+            .page(&count, "[]", 0, None)
+            .ok(TIMELINE, &visible)
+            .page(&count, "[]", 0, None)
+            .ok(TIMELINE, &ambiguous)
+            .page(&count, "[]", 0, None)
+            .ok(TIMELINE, &visible)
+            .page(&count, &json!([{"sha": LATER}]).to_string(), 1, None)
+            .ok(TIMELINE, &visible),
+    );
+    let forge = provider(script);
+    let event = normalize(&forge, "pull_request", &delivery)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(event.commit.as_deref(), Some(LATER));
+    assert_eq!(
+        event.forge,
+        Some(ForgeFact::PullRequestSynchronized { push: 82 })
+    );
+    assert_eq!(
+        normalize(&forge, "pull_request", &delivery).await.unwrap(),
+        Some(event)
+    );
+    for unresolved in [
+        delivery.clone(),
+        delivery,
+        sync_delivery(LATER, base, 99, DATE),
+    ] {
+        assert_eq!(
+            normalize(&forge, "pull_request", &unresolved).await,
+            Err(StatusCode::BAD_GATEWAY)
+        );
+    }
 }
 
 #[test]

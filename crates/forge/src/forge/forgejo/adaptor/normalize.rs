@@ -169,7 +169,7 @@ impl Delivery {
             }
             Self::Sync => {
                 let number = number(pull, payload)?;
-                return sync::observe(repo, number)
+                return sync::observe(repo, number, payload)
                     .await?
                     .into_iter()
                     .map(|(push, head)| {

@@ -121,8 +121,8 @@ async fn wait_for_sync(
     .await
 }
 
-fn git(dir: &Path, token: &str, args: &[&str]) -> String {
-    let auth = base64::engine::general_purpose::STANDARD.encode(format!("fleet:{token}"));
+fn git(dir: &Path, (user, token): (&str, &str), args: &[&str]) -> String {
+    let auth = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{token}"));
     let output = Command::new("git")
         .current_dir(dir)
         .env("GIT_CONFIG_COUNT", "1")
@@ -478,9 +478,10 @@ async fn live_signed_issue_comment_review_push_and_pull_request_deliveries() {
     assert_ne!(third_head, later_head);
     wait_for_sync(&admin, &stats, third_head, 1).await;
 
+    let owner = ("fleet", token.as_str());
     git(
         dir.path(),
-        &token,
+        owner,
         &[
             "clone",
             "--no-checkout",
@@ -491,7 +492,7 @@ async fn live_signed_issue_comment_review_push_and_pull_request_deliveries() {
     let checkout = dir.path().join("push-fixture");
     git(
         &checkout,
-        &token,
+        owner,
         &[
             "push",
             "--force",
@@ -500,23 +501,84 @@ async fn live_signed_issue_comment_review_push_and_pull_request_deliveries() {
         ],
     );
     let updates = wait_for_sync(&admin, &stats, later_head, 2).await;
-    let transitions = updates.iter()
-        .filter(|event| matches!(event.commit.as_deref(), Some(sha) if sha == later_head || sha == third_head))
-        .collect::<Vec<_>>();
     assert_eq!(
-        transitions
+        updates
             .iter()
             .map(|event| event.commit.as_deref().unwrap())
             .collect::<Vec<_>>(),
         [later_head, third_head, later_head],
     );
-    assert_ne!(transitions[0].id, transitions[2].id);
-    assert!(transitions.iter().all(|event| event.pr == Some(pr)));
+    assert_ne!(updates[0].id, updates[2].id);
 
-    git(&checkout, &token, &["tag", "lightweight", later_head]);
     git(
         &checkout,
-        &token,
+        owner,
+        &[
+            "push",
+            "--force",
+            "origin",
+            &format!("{head}:refs/heads/feature"),
+        ],
+    );
+    let returned = wait_for_sync(&admin, &stats, head, 1).await;
+    assert_eq!(returned.len(), 4);
+    assert_eq!(returned[3].commit.as_deref(), Some(head));
+
+    // Advance the base through B and C before fast-forwarding the feature
+    // branch from A to B. Forgejo omits the resulting base-reachable range.
+    git(
+        &checkout,
+        owner,
+        &["push", "origin", &format!("{third_head}:refs/heads/main")],
+    );
+    git(
+        &checkout,
+        ("reviewer", &reviewer),
+        &[
+            "push",
+            "origin",
+            &format!("{later_head}:refs/heads/feature"),
+        ],
+    );
+    let updates = wait_for_sync(&admin, &stats, later_head, 3).await;
+    assert_eq!(
+        updates
+            .iter()
+            .map(|event| event.commit.as_deref().unwrap())
+            .collect::<Vec<_>>(),
+        [later_head, third_head, later_head, head, later_head],
+    );
+    assert_eq!(
+        updates
+            .iter()
+            .map(|event| &event.id)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        5
+    );
+    assert!(updates.iter().all(|event| event.pr == Some(pr)));
+    let timeline = forge.get(&format!("issues/{pr}/timeline?page=0")).await;
+    let last_push = timeline
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|row| row["type"] == "pull_push")
+        .unwrap();
+    let range: Value = serde_json::from_str(last_push["body"].as_str().unwrap()).unwrap();
+    assert_eq!(range["is_force_push"], false);
+    assert_eq!(range["commit_ids"], json!([]));
+    assert_eq!(
+        updates[4].forge,
+        Some(ForgeFact::PullRequestSynchronized {
+            push: last_push["id"].as_u64().unwrap(),
+        })
+    );
+
+    git(&checkout, owner, &["tag", "lightweight", later_head]);
+    git(
+        &checkout,
+        owner,
         &[
             "-c",
             "user.name=Fixture",
@@ -530,11 +592,11 @@ async fn live_signed_issue_comment_review_push_and_pull_request_deliveries() {
             later_head,
         ],
     );
-    let annotated = git(&checkout, &token, &["rev-parse", "refs/tags/annotated"]);
+    let annotated = git(&checkout, owner, &["rev-parse", "refs/tags/annotated"]);
     assert_ne!(annotated, later_head);
     git(
         &checkout,
-        &token,
+        owner,
         &[
             "push",
             "origin",
@@ -564,7 +626,7 @@ async fn live_signed_issue_comment_review_push_and_pull_request_deliveries() {
         .unwrap();
     let replay_sync = json!({
         "action": "synchronized", "repository": {"full_name": "fleet/alpha"},
-        "number": pr, "pull_request": forge.get(&pr_path).await,
+        "number": pr, "pull_request": forge.get(&pr_path).await, "sender": made_review["user"],
     })
     .to_string();
     assert_eq!(
