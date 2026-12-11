@@ -246,13 +246,11 @@ fn plain(note: &Note) -> Option<(Plain, String, u64, String)> {
     }
     let (kind, rest) = if let Some(r) = rest.strip_prefix("Signoff:") {
         (Plain::Signoff, r)
-    } else if let Some(r) = ["Findings:", "Signoff withheld:", "Sign-off withheld:"]
-        .iter()
-        .find_map(|word| rest.strip_prefix(word))
-    {
-        (Plain::Objection, r)
     } else {
-        return None;
+        let r = ["Findings:", "Signoff withheld:", "Sign-off withheld:"]
+            .iter()
+            .find_map(|word| rest.strip_prefix(word))?;
+        (Plain::Objection, r)
     };
     let words: Vec<&str> = rest.split_whitespace().map(token).collect();
     let (at, repo, pr) = words

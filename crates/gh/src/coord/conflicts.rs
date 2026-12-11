@@ -102,8 +102,10 @@ async fn check_repo(
     ))
 }
 
+#[cfg(test)]
+use forge::FetchAuth;
 /// The credential of a repository's conflict fetch (hgl-ai#1220): [`forge::fetch_auth`].
-pub(crate) use forge::{FetchAuth, fetch_auth};
+use forge::fetch_auth;
 
 fn add_heads(prs: &mut std::collections::BTreeMap<u64, String>, reading: &RepoRound) -> Result<()> {
     let pulls = reading
