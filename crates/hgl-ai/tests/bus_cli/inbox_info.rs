@@ -3,6 +3,26 @@ use hgl_ai_proto::{Kind, Note, STREAM_NOTES, Tier};
 
 use super::*;
 
+fn configured_seat(seat: Seat) -> SeatConfig {
+    SeatConfig {
+        name: seat,
+        role: Role::Implementor,
+        binding: Binding {
+            runtime: Runtime::Codex,
+            profile: None,
+            family: None,
+            tier: Some(Tier::Fast),
+            model: None,
+            effort: None,
+        },
+        cost: None,
+        qualities: Vec::new(),
+        fallback: Vec::new(),
+        memcap_gb: None,
+        headless: false,
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct ConsumerState {
     config: async_nats::jetstream::consumer::Config,
@@ -43,25 +63,12 @@ fn inbox_info_verifies_b2c_filters_without_changing_consumer_state() {
     };
     ok(&hub.run(&["init"]));
     let w1 = Seat::new("w1").unwrap();
+    let w9 = Seat::new("w9").unwrap();
     let controller = Seat::new("tier-two").unwrap();
     let mut cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
-    cfg.seats.push(SeatConfig {
-        name: w1.clone(),
-        role: Role::Implementor,
-        binding: Binding {
-            runtime: Runtime::Codex,
-            profile: None,
-            family: None,
-            tier: Some(Tier::Fast),
-            model: None,
-            effort: None,
-        },
-        cost: None,
-        qualities: Vec::new(),
-        fallback: Vec::new(),
-        memcap_gb: None,
-        headless: false,
-    });
+    for seat in [w1.clone(), w9.clone()] {
+        cfg.seats.push(configured_seat(seat));
+    }
     cfg.github.controller = controller.to_string();
     cfg.github.screen_intake = Some(Seat::screen());
     cfg.save(&hub.config).unwrap();
@@ -131,9 +138,24 @@ fn inbox_info_verifies_b2c_filters_without_changing_consumer_state() {
     let legacy = hub.run(&["--json", "note", "inbox-info"]);
     assert_eq!(legacy.status.code(), Some(3), "{}", err(&legacy));
     let rows: Vec<serde_json::Value> = serde_json::from_str(&out(&legacy)).unwrap();
-    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.len(), 3);
+    let missing_row = rows.iter().find(|row| row["seat"] == "w9").unwrap();
+    assert_eq!(missing_row["consumer"], "inbox-w9");
+    assert_eq!(missing_row["missing"], true);
+    assert_eq!(missing_row["ready"], false);
+    assert_eq!(missing_row["ack_floor"], serde_json::Value::Null);
+    assert_eq!(missing_row["max_ack_pending"], serde_json::Value::Null);
+    assert_eq!(
+        missing_row["missing_b2c_subjects"],
+        serde_json::json!([w9.builder_subject(), w9.build_recovery_subject()])
+    );
     let seat_row = rows.iter().find(|row| row["seat"] == "w1").unwrap();
     assert_eq!(seat_row["consumer"], "inbox-w1");
+    assert_eq!(seat_row["missing"], false);
+    assert_eq!(
+        seat_row["max_ack_pending"],
+        w1_before.config.max_ack_pending
+    );
     assert_eq!(seat_row["ack_floor"], w1_before.ack_stream);
     assert_eq!(seat_row["shadow_start"], serde_json::Value::Null);
     assert_eq!(seat_row["b2c_present"], false);
@@ -144,6 +166,8 @@ fn inbox_info_verifies_b2c_filters_without_changing_consumer_state() {
     );
     let screen_row = rows.iter().find(|row| row["seat"] == "screen").unwrap();
     assert_eq!(screen_row["controller"], "tier-two");
+    assert_eq!(screen_row["missing"], false);
+    assert_eq!(screen_row["max_ack_pending"], 1);
     assert_eq!(screen_row["ack_floor"], screen_before.ack_stream);
     assert_eq!(
         screen_row["shadow_start"].as_u64(),
@@ -169,6 +193,10 @@ fn inbox_info_verifies_b2c_filters_without_changing_consumer_state() {
     assert!(out(&text).contains("ack_floor="), "{}", out(&text));
     assert!(out(&text).contains("b2c=false ready=false"));
     assert!(out(&text).contains(&w1.builder_subject()));
+    let missing_text = hub.run(&["note", "inbox-info", "w9"]);
+    assert_eq!(missing_text.status.code(), Some(3));
+    assert!(out(&missing_text).contains("inbox-w9"));
+    assert!(out(&missing_text).contains("missing=true"));
     ok(&hub.run(&["note", "inbox-info", "screen"]));
 
     rt.block_on(async {
@@ -180,7 +208,12 @@ fn inbox_info_verifies_b2c_filters_without_changing_consumer_state() {
         let bus = hgl_ai_bus::Bus::connect_url(&hub.url, Some(hub.token()))
             .await
             .unwrap();
+        assert!(matches!(
+            bus.inbox_info(&w9).await,
+            Err(hgl_ai_bus::BusError::ConsumerNotFound(_))
+        ));
         drop(bus.inbox(&w1).await.unwrap());
+        drop(bus.inbox(&w9).await.unwrap());
     });
 
     let upgraded: Vec<serde_json::Value> =
@@ -232,5 +265,86 @@ fn inbox_info_verifies_b2c_filters_without_changing_consumer_state() {
         "hgl.notes.build-recovery.w1",
     ] {
         assert!(log.contains(expected), "missing {expected:?}: {log}");
+    }
+}
+
+#[test]
+fn inbox_info_admin_override_works_with_single_user_intake() {
+    for accounts in [false, true] {
+        let mut registry = Registry::default();
+        let admin = registry.issue("test-admin", HubRole::Admin, false).unwrap();
+        let seat = registry.issue("test-seat", HubRole::Seat, false).unwrap();
+        let auth = if accounts {
+            Auth::Accounts(&registry)
+        } else {
+            Auth::Users(&registry)
+        };
+        let Some(hub) = Hub::start_conf("inbox-info-single-user", &seat, |dir| {
+            let store = dir.join("store");
+            std::fs::create_dir_all(&store).unwrap();
+            render_conf("127.0.0.1", 0, &store, &auth)
+        }) else {
+            return;
+        };
+        let admin_cred = hub.dir.0.join("admin.cred");
+        std::fs::write(&admin_cred, &admin).unwrap();
+        ok(&hub
+            .cmd(&["init"])
+            .env("HGL_AI_HUB_CREDENTIAL", &admin_cred)
+            .output()
+            .unwrap());
+
+        let w1 = Seat::new("w1").unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let bus = Bus::connect_with(&hub.url, parse_credential(&admin).unwrap())
+                .await
+                .unwrap();
+            drop(bus.inbox(&w1).await.unwrap());
+        });
+        let mut cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
+        cfg.seats.push(configured_seat(w1.clone()));
+        cfg.github.repos = vec!["sample".into()];
+        cfg.github.note_authors = vec!["fleet".into()];
+        cfg.single_user = Some(hgl_ai_config::SingleUser {
+            fleet_bot: "fleet".into(),
+            ..Default::default()
+        });
+        cfg.save(&hub.config).unwrap();
+
+        let inspected = hub
+            .cmd(&["--json", "note", "inbox-info", "w1"])
+            .env("HGL_AI_HUB_CREDENTIAL", &admin_cred)
+            .output()
+            .unwrap();
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&ok(&inspected)).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["consumer"], "inbox-w1");
+        assert_eq!(rows[0]["missing"], false);
+        assert_eq!(rows[0]["ready"], true);
+
+        let ordinary_admin = hub
+            .cmd(&["note", "peek", "w1"])
+            .env("HGL_AI_HUB_CREDENTIAL", &admin_cred)
+            .output()
+            .unwrap();
+        assert_eq!(ordinary_admin.status.code(), Some(1));
+        assert!(
+            err(&ordinary_admin).contains("single-user intake requires a role-specific hub NKey"),
+            "{}",
+            err(&ordinary_admin)
+        );
+
+        let host = hub.run(&["note", "inbox-info", "w1"]);
+        if accounts {
+            ok(&host);
+        } else {
+            assert_eq!(host.status.code(), Some(1));
+            assert!(
+                err(&host).contains("single-user intake requires a role-account hub"),
+                "{}",
+                err(&host)
+            );
+        }
     }
 }

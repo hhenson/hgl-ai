@@ -162,10 +162,12 @@ struct InboxInfoReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     controller: Option<String>,
     filter_subjects: Vec<String>,
-    ack_floor: u64,
+    ack_floor: Option<u64>,
+    max_ack_pending: Option<i64>,
     shadow_start: Option<u64>,
     b2c_present: bool,
     missing_b2c_subjects: Vec<String>,
+    missing: bool,
     ready: bool,
 }
 
@@ -195,19 +197,29 @@ async fn inbox_info(ctx: &Ctx, args: InboxInfoArgs) -> anyhow::Result<i32> {
         bail!("no configured seat inbox; pass SEAT to inspect one durable");
     }
 
-    let bus = Bus::connect(&cfg).await?;
+    let bus = Bus::connect_inbox_info(&cfg).await?;
     let mut reports = Vec::new();
     for (seat, controller) in targets {
-        let info = bus.inbox_info(&seat).await?;
-        reports.push(inbox_info_report(seat, controller, info));
+        match bus.inbox_info(&seat).await {
+            Ok(info) => reports.push(inbox_info_report(seat, controller, info)),
+            Err(BusError::ConsumerNotFound(_)) => {
+                reports.push(missing_inbox_info_report(seat, controller));
+            }
+            Err(e) => return Err(e.into()),
+        }
     }
     if ctx.json {
         println!("{}", serde_json::to_string_pretty(&reports)?);
     } else {
         for report in &reports {
-            let shadow_start = report
-                .shadow_start
-                .map_or_else(|| "-".to_string(), |seq| seq.to_string());
+            let optional = |value: Option<u64>| {
+                value.map_or_else(|| "-".to_string(), |value| value.to_string())
+            };
+            let ack_floor = optional(report.ack_floor);
+            let max_ack_pending = report
+                .max_ack_pending
+                .map_or_else(|| "-".to_string(), |value| value.to_string());
+            let shadow_start = optional(report.shadow_start);
             let controller = report
                 .controller
                 .as_deref()
@@ -218,14 +230,16 @@ async fn inbox_info(ctx: &Ctx, args: InboxInfoArgs) -> anyhow::Result<i32> {
                 report.missing_b2c_subjects.join(",")
             };
             println!(
-                "{} seat={}{} ack_floor={} shadow_start={} b2c={} ready={} missing_b2c={} filters={}",
+                "{} seat={}{} ack_floor={} max_ack_pending={} shadow_start={} b2c={} ready={} missing={} missing_b2c={} filters={}",
                 report.consumer,
                 report.seat,
                 controller,
-                report.ack_floor,
+                ack_floor,
+                max_ack_pending,
                 shadow_start,
                 report.b2c_present,
                 report.ready,
+                report.missing,
                 missing,
                 report.filter_subjects.join(",")
             );
@@ -258,17 +272,40 @@ fn inbox_info_report(seat: Seat, controller: Option<Seat>, info: InboxInfo) -> I
         .filter(|subject| !info.filter_subjects.contains(subject))
         .collect();
     let b2c_present = missing_b2c_subjects.is_empty();
-    let ready = b2c_present && (!seat.is_screen() || info.shadow_start.is_some());
+    let ready = b2c_present && (!seat.is_screen() || info.shadow_ready(filtered));
     InboxInfoReport {
         consumer: info.consumer,
         seat: seat.to_string(),
         controller: controller.map(|seat| seat.to_string()),
         filter_subjects: info.filter_subjects,
-        ack_floor: info.ack_floor,
+        ack_floor: Some(info.ack_floor),
+        max_ack_pending: Some(info.max_ack_pending),
         shadow_start: info.shadow_start,
         b2c_present,
         missing_b2c_subjects,
+        missing: false,
         ready,
+    }
+}
+
+fn missing_inbox_info_report(seat: Seat, controller: Option<Seat>) -> InboxInfoReport {
+    let filtered = controller.as_ref().unwrap_or(&seat);
+    let missing_b2c_subjects = vec![
+        filtered.builder_subject(),
+        filtered.build_recovery_subject(),
+    ];
+    InboxInfoReport {
+        consumer: seat.consumer(),
+        seat: seat.to_string(),
+        controller: controller.map(|seat| seat.to_string()),
+        filter_subjects: Vec::new(),
+        ack_floor: None,
+        max_ack_pending: None,
+        shadow_start: None,
+        b2c_present: false,
+        missing_b2c_subjects,
+        missing: true,
+        ready: false,
     }
 }
 
@@ -1099,7 +1136,7 @@ mod tests {
     }
 
     #[test]
-    fn inbox_info_requires_b2c_filters_and_a_shadow_cursor() {
+    fn inbox_info_requires_worker_readiness_and_reports_missing_consumers() {
         let w1 = seat("w1");
         let report = inbox_info_report(
             w1.clone(),
@@ -1108,10 +1145,11 @@ mod tests {
                 consumer: w1.consumer(),
                 filter_subjects: vec![w1.builder_subject()],
                 ack_floor: 17,
+                max_ack_pending: -1,
                 shadow_start: None,
             },
         );
-        assert_eq!(report.ack_floor, 17);
+        assert_eq!(report.ack_floor, Some(17));
         assert!(!report.b2c_present);
         assert!(!report.ready);
         assert_eq!(report.missing_b2c_subjects, [w1.build_recovery_subject()]);
@@ -1120,24 +1158,54 @@ mod tests {
         let info = InboxInfo {
             consumer: Seat::screen().consumer(),
             filter_subjects: vec![
+                controller.subject(),
+                controller.owner_subject(),
                 controller.builder_subject(),
                 controller.build_recovery_subject(),
             ],
             ack_floor: 23,
+            max_ack_pending: 1,
             shadow_start: None,
         };
         let report = inbox_info_report(Seat::screen(), Some(controller.clone()), info.clone());
         assert!(report.b2c_present);
         assert!(!report.ready);
+        let healthy = InboxInfo {
+            shadow_start: Some(11),
+            ..info
+        };
+        let report = inbox_info_report(Seat::screen(), Some(controller.clone()), healthy.clone());
+        assert!(report.ready);
+
+        for missing in [controller.subject(), controller.owner_subject()] {
+            let mut broken = healthy.clone();
+            broken.filter_subjects.retain(|subject| subject != &missing);
+            let report = inbox_info_report(Seat::screen(), Some(controller.clone()), broken);
+            assert!(report.b2c_present);
+            assert!(!report.ready, "missing filter {missing}");
+        }
         let report = inbox_info_report(
             Seat::screen(),
-            Some(controller),
+            Some(controller.clone()),
             InboxInfo {
-                shadow_start: Some(11),
-                ..info
+                max_ack_pending: 2,
+                ..healthy
             },
         );
-        assert!(report.ready);
+        assert!(report.b2c_present);
+        assert!(!report.ready);
+
+        let w9 = seat("w9");
+        let report = missing_inbox_info_report(w9.clone(), None);
+        assert_eq!(report.consumer, w9.consumer());
+        assert_eq!(report.ack_floor, None);
+        assert_eq!(report.max_ack_pending, None);
+        assert!(report.missing);
+        assert!(!report.ready);
+        assert_eq!(
+            report.missing_b2c_subjects,
+            [w9.builder_subject(), w9.build_recovery_subject()]
+        );
     }
 
     #[test]

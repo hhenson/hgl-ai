@@ -1,5 +1,31 @@
 use super::*;
 
+fn shadow_inbox_ready(
+    filter_subjects: &[String],
+    max_ack_pending: i64,
+    shadow_start: Option<u64>,
+    controller: &Seat,
+) -> bool {
+    max_ack_pending == 1
+        && filter_subjects.contains(&controller.subject())
+        && filter_subjects.contains(&controller.owner_subject())
+        && filter_subjects.contains(&controller.builder_subject())
+        && filter_subjects.contains(&controller.build_recovery_subject())
+        && shadow_start.is_some()
+}
+
+impl InboxInfo {
+    /// Whether this durable meets the same readiness checks as [`Bus::shadow_inbox`].
+    pub fn shadow_ready(&self, controller: &Seat) -> bool {
+        shadow_inbox_ready(
+            &self.filter_subjects,
+            self.max_ack_pending,
+            self.shadow_start,
+            controller,
+        )
+    }
+}
+
 impl Bus {
     /// A retained note at one exact sequence, signed by a configured user key.
     pub async fn signed_note(&self, seq: u64, trusted: &[String]) -> Result<Option<Note>> {
@@ -100,15 +126,19 @@ impl Bus {
             .get_stream_no_info(STREAM_NOTES)
             .await
             .map_err(|e| missing(&format!("stream {STREAM_NOTES}"), e))?;
-        let info = stream
-            .consumer_info(seat.consumer())
-            .await
-            .map_err(|e| nats(&format!("reading the inbox of {seat}"), e))?;
+        let info = stream.consumer_info(seat.consumer()).await.map_err(|e| {
+            if e.kind() == jetstream::context::ConsumerInfoErrorKind::NotFound {
+                BusError::ConsumerNotFound(seat.consumer())
+            } else {
+                nats(&format!("reading the inbox of {seat}"), e)
+            }
+        })?;
         let shadow_start = shadow_start(&info.config);
         Ok(InboxInfo {
             consumer: seat.consumer(),
             filter_subjects: info.config.filter_subjects,
             ack_floor: info.ack_floor.stream_sequence,
+            max_ack_pending: info.config.max_ack_pending,
             shadow_start,
         })
     }
@@ -123,15 +153,12 @@ impl Bus {
     pub async fn shadow_inbox(&self, controller: &Seat) -> Result<Inbox> {
         let inbox = self.inbox(&Seat::screen()).await?;
         let cfg = &inbox.consumer.cached_info().config;
-        if cfg.max_ack_pending != 1
-            || !cfg.filter_subjects.contains(&controller.subject())
-            || !cfg.filter_subjects.contains(&controller.owner_subject())
-            || !cfg.filter_subjects.contains(&controller.builder_subject())
-            || !cfg
-                .filter_subjects
-                .contains(&controller.build_recovery_subject())
-            || shadow_start(cfg).is_none()
-        {
+        if !shadow_inbox_ready(
+            &cfg.filter_subjects,
+            cfg.max_ack_pending,
+            shadow_start(cfg),
+            controller,
+        ) {
             return Err(nats(
                 "opening the shadow inbox",
                 "provision the hub with github.screen_intake first",

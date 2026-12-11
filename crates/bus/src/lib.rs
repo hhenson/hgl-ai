@@ -145,6 +145,9 @@ pub enum BusError {
     /// [`Lease::refresh`]: the lease expired or another holder took it.
     #[error("the lease {name} is no longer ours (it expired or was taken)")]
     LeaseLost { name: String },
+    /// The requested durable inbox does not exist.
+    #[error("inbox consumer {0} does not exist")]
+    ConsumerNotFound(String),
     /// The hub refused a publish this connection's hub user may not make (OWN-5).
     #[error("the hub refused {subject}: this hub user ({who}) may not publish there")]
     Denied { subject: String, who: String },
@@ -235,6 +238,7 @@ pub struct InboxInfo {
     pub consumer: String,
     pub filter_subjects: Vec<String>,
     pub ack_floor: u64,
+    pub max_ack_pending: i64,
     pub shadow_start: Option<u64>,
 }
 
