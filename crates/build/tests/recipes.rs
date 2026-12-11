@@ -557,14 +557,14 @@ fn hgraph_deps_bounds_uv_installs_before_installing() {
 }
 
 /// hgl-ai#862: unbounded tokio/rayon worker threads on a many-CPU host can abort
-/// inside `DeltaTable.__init__` under the Linux `wheel-test` 32 GiB cap.
+/// inside `DeltaTable.__init__` under the Linux `wheel-test` memory cap.
 #[test]
 fn hgraph_wheel_test_bounds_worker_threads() {
     use hgl_ai_proto::build::Platform;
     let r = hgraph();
     let step = step_of(&r, "wheel-test");
     assert_eq!(step.platforms.as_deref(), Some(&[Platform::Linux][..]));
-    assert_eq!(step.memcap_bytes(), 32u64 << 30);
+    assert_eq!(step.memcap_bytes(), 16u64 << 30);
     for key in ["TOKIO_WORKER_THREADS", "RAYON_NUM_THREADS"] {
         let val = step
             .env
