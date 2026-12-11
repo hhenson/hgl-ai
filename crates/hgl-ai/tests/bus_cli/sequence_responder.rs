@@ -2,6 +2,7 @@
 
 use hgl_ai_bus::StreamNote;
 use hgl_ai_gh::forge::forgejo::ForgejoForge;
+use hgl_ai_gh::sequence::responder::{blocks_key, purge_superseded};
 use hgl_ai_gh::sequence::{Outcome, Phase, TaskSequence};
 use hgl_ai_proto::utc_stamp;
 
@@ -406,6 +407,24 @@ async fn the_responder_starts_exactly_one_successor_on_live_jetstream() {
         Outcome::Blocked { ref codes, .. } if codes == &["delivery_ambiguous"]
     ));
     assert_eq!(reports(&bus, &controller_seat).await.len(), 3);
+
+    // A publishing pass purges only the blocks revision it read under its lease: a newer
+    // holder's record, written while that pass stalled, survives (hgl-ai#1570).
+    let blocks = blocks_key(&task);
+    let (read, read_rev) = bus.state_last(&blocks).await.unwrap();
+    let mut newer: Value = serde_json::from_str(&read.unwrap().value).unwrap();
+    newer["updated_at"] = json!("20261207T180200Z");
+    let newer_rev = bus
+        .state_replace(&blocks, &newer.to_string(), read_rev)
+        .await
+        .unwrap();
+    assert!(!purge_superseded(&bus, &task, read_rev).await.unwrap());
+    let (kept, kept_rev) = bus.state_last(&blocks).await.unwrap();
+    assert_eq!(kept_rev, newer_rev);
+    assert_eq!(
+        serde_json::from_str::<Value>(&kept.unwrap().value).unwrap(),
+        newer
+    );
     let rev = status().await["revision"].to_string();
     ok(&cli(args(&[
         "--json",

@@ -80,8 +80,23 @@ pub struct Recorded {
     pub updated_at: String,
 }
 
-fn blocks_key(task: &TaskKey) -> String {
+/// `sequence.<digest>.blocks`, the state key of a sequence's [`Recorded`] blockers.
+pub fn blocks_key(task: &TaskKey) -> String {
     format!("{}.blocks", key(task))
+}
+
+/// Purge the blockers record only if it is still at `revision`, the one a pass read under
+/// its lease. A newer record, written by another holder after that lease lapsed, is kept
+/// with its pending notice. Returns whether it purged.
+pub async fn purge_superseded(bus: &Bus, task: &TaskKey, revision: u64) -> Result<bool> {
+    match bus.state_update(&blocks_key(task), "", revision).await {
+        Ok(_) => Ok(true),
+        Err(BusError::Conflict { .. }) => {
+            tracing::info!(%task, revision, "keeping a newer sequence blocks record");
+            Ok(false)
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 fn lease_name(task: &TaskKey) -> String {
@@ -516,6 +531,12 @@ impl<F: Forge> TaskSequence<'_, F> {
         lease: &mut Lease,
     ) -> Result<Option<Outcome>> {
         let started = sequence.intent.clone().expect("claimed intent");
+        // The blocks this start supersedes, read under the lease before it is published.
+        let superseded = self
+            .bus
+            .state_get(&blocks_key(self.task))
+            .await?
+            .map(|entry| entry.revision);
         let retained = self
             .bus
             .retained_note(Some(&started.recipient), 1, &started.message_id)
@@ -546,9 +567,12 @@ impl<F: Forge> TaskSequence<'_, F> {
             at: utc_stamp(now),
         };
         self.save(&sequence, revision).await?;
-        // The queued start supersedes the blocks recorded before it, under the same lease,
-        // so a racing pass that finds the lease held leaves none behind (hgl-ai#1570).
-        self.clear().await?;
+        // The queued start supersedes the blocks read above, so a racing pass that finds the
+        // lease held leaves none behind (hgl-ai#1570). Only that revision is purged: a pass
+        // stalled past its lease keeps a newer holder's record and pending notice.
+        if let Some(superseded) = superseded {
+            purge_superseded(self.bus, self.task, superseded).await?;
+        }
         Ok(Some(Outcome::Queued {
             item: started.item,
             seq,
