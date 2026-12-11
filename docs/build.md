@@ -495,16 +495,19 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
        step passed. The only steps allowed to be skipped are those the recipe limits to
        another trigger or platform (for example `main-release-only`); no step may be left
        out by path. `hgl-ai build status ID` marks the steps `(full build)`.
-    2. **Current main.** The `tree` in `hgl-ai --json build status ID` equals
-       `git merge-tree --write-tree` of the head on current forge `main`
-       (`git ls-remote origin main`). A build of an older `main` does not count (ROLE-10).
+    2. **Current main.** Fetch forge `main` and pin its commit:
+       `git fetch origin main && M=$(git rev-parse FETCH_HEAD)`, and check that
+       `git ls-remote origin main` prints M. The `tree` in
+       `hgl-ai --json build status ID` must equal `git merge-tree --write-tree M SHA`.
+       A build of an older `main` does not count (ROLE-10).
     3. **Current recipe.** Its `recipe_rev` is the newest revision in
        `hgl-ai build recipe history REPO`, and `hgl-ai build recipe export REPO` is
-       identical to `recipes/<repo>.toml` on forge `main`
-       (`git show origin/main:recipes/<repo>.toml`).
-       `hgl-ai build recipe check` is the same check, but it also needs `gh` from a seat
-       (hgl-ai#1738).
+       identical to `git show M:recipes/<repo>.toml`, at the same M as check 2. Never
+       compare it against a local tracking ref such as `origin/main`, which can be older
+       than the forge. `hgl-ai build recipe check` is the same check, but it also needs
+       `gh` from a seat (hgl-ai#1738).
 
+    Run checks 2 and 3 again, with a fresh fetch, immediately before the Land ask.
     A stand-in pass writes no verdict key. A new commit, a moved `main` or a new recipe
     revision voids it, as it voids a verdict.
   - The builder refuses a verdict for another platform, a job without a pull request, a

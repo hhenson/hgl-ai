@@ -193,9 +193,13 @@ gate names (linux and macOS for hgl-ai), send the operator
 a Land ask (a `note` to `operator` whose first line is `Land: REPO#PR head SHA`,
 docs/protocol.md §4). A gate build stands in only under docs/build.md BUILD-15:
 - full recipe: no step left out by path;
-- its `tree` equals the head's merge-tree on current forge `main`;
+- fetch forge `main` and pin it (`git fetch origin main && M=$(git rev-parse FETCH_HEAD)`;
+  `git ls-remote origin main` prints M); its `tree` equals `git merge-tree --write-tree M SHA`;
 - its `recipe_rev` is the newest in `build recipe history`, and `build recipe export`
-  equals `recipes/<repo>.toml` on forge `main`. After the merge, reconcile it (docs/roles.md ROLE-2):
+  equals `git show M:recipes/<repo>.toml` at the same M;
+- run the last two checks again, with a fresh fetch, just before the Land ask.
+
+After the merge, reconcile it (docs/roles.md ROLE-2):
 1. Check on the forge that it merged at the asked head and that `land pending` no longer
    lists the ask.
 2. Check that `landed.log` has its line (the operator's lander appends it); if not, ask the
