@@ -1456,6 +1456,50 @@ fn hgl_ai_recipe_needs_neither_python_nor_perl() {
     }
 }
 
+/// hgl-ai#1700: a file outside `crates/` that Rust compiles in with `include_str!`
+/// changes the `test` step's result, so a change to only
+/// that file selects `test` (a path-filtered gate build must not skip it).
+#[test]
+fn hgl_ai_test_step_paths_cover_every_included_file_outside_crates() {
+    use hgl_ai_proto::build::Platform;
+    fn sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                sources(&p, out);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                out.push(p);
+            }
+        }
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let root = root.canonicalize().unwrap();
+    let r =
+        Recipe::parse(&std::fs::read_to_string(root.join("recipes/hgl-ai.toml")).unwrap()).unwrap();
+    let mut files = Vec::new();
+    sources(&root.join("crates"), &mut files);
+    let mut outside = std::collections::BTreeSet::new();
+    for f in files {
+        let text = std::fs::read_to_string(&f).unwrap();
+        for (at, _) in text.match_indices("include_str!(\"") {
+            let rest = &text[at + "include_str!(\"".len()..];
+            let target = &rest[..rest.find('"').unwrap()];
+            let full = f.parent().unwrap().join(target).canonicalize().unwrap();
+            let rel = full.strip_prefix(&root).unwrap().to_path_buf();
+            if !rel.starts_with("crates") {
+                outside.insert(rel.to_string_lossy().into_owned());
+            }
+        }
+    }
+    assert!(outside.contains("docs/roles.md"), "{outside:?}");
+    for rel in &outside {
+        assert!(
+            selected(&r, Platform::Linux, &[rel]).contains(&"test".to_string()),
+            "{rel}: a change to it skips the test step"
+        );
+    }
+}
+
 /// hgl-ai#1109: the recipe builds the x86_64 Linux package the release publishes,
 /// through the script `release.yml`'s `build` job calls, with the release's target,
 /// C toolchain and pinned Rust toolchain, and keeps the archive and its sidecar.
