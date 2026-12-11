@@ -993,6 +993,11 @@ impl HostOps for Local {
             .map_err(|e| HostError::Failed(format!("locking {clone}: {e}")))?;
         Ok(Box::new(l))
     }
+    fn try_lock_clone(&self, clone: &str) -> Result<Option<super::CloneGuard>, HostError> {
+        let l = crate::lock::FileLock::try_lock(Path::new(&format!("{clone}.lock")))
+            .map_err(|e| HostError::Failed(format!("locking {clone}: {e}")))?;
+        Ok(l.map(|l| Box::new(l) as super::CloneGuard))
+    }
 
     fn exists(&self, path: &str) -> Result<bool, HostError> {
         Ok(std::fs::symlink_metadata(path).is_ok())
@@ -1571,10 +1576,20 @@ cargo fetch --offline --locked --target "$host""#;
                 drop(hold);
             }
         }
-        // Worktrees of removed job directories.
+        // Worktrees of removed job directories, under each clone's lock: a cleanup retried
+        // beside this process's builds (hgl-ai#1250) must not prune while a checkout adds a
+        // worktree, or the prune removes the empty `worktrees` directory under the add
+        // (hgl-ai#1530: "git worktree add: fatal: Invalid path '<clone>/worktrees'"). A clone
+        // in use is skipped; its checkout or removal prunes under the lock.
         if let Ok(rd) = std::fs::read_dir(self.clones_dir()) {
-            for e in rd.flatten() {
-                let _ = self.git(&e.path().display().to_string(), &["worktree", "prune"]);
+            for e in rd
+                .flatten()
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            {
+                let clone = e.path().display().to_string();
+                if let Some(_guard) = self.try_lock_clone(&clone)? {
+                    let _ = self.git(&clone, &["worktree", "prune"]);
+                }
             }
         }
         match busy.first() {
@@ -2087,6 +2102,38 @@ mod tests {
         assert!(!exists("jobs.1") && !exists("clone.1"));
         assert!(older.iter().all(|d| !exists(d)), "older lane roots go");
         assert!(newer.iter().all(|d| exists(d)) && exists("clones/demo"));
+    }
+
+    /// hgl-ai#1530 (macOS run 20261210-152025-29c7dc): a cleanup retried beside builds
+    /// pruned a clone while a checkout added a worktree to it, removing the empty
+    /// `worktrees` directory under the add. The cleanup prunes a clone only under its lock,
+    /// and skips one a checkout holds.
+    #[test]
+    fn a_cleanup_prunes_no_clone_a_checkout_holds() {
+        let fixture = tempfile::tempdir().unwrap();
+        let local = Local::new(
+            fixture.path().join("builder"),
+            BTreeMap::new(),
+            Git::default(),
+        )
+        .recorded_with(Method::Rlimit)
+        .unwrap();
+        let clone = local.clones_dir().join("demo");
+        std::fs::create_dir_all(&clone).unwrap();
+        let path = clone.display().to_string();
+        assert!(local.git(&path, &["init", "--quiet", "--bare"]).unwrap().ok);
+        // A worktree whose directory is gone: what a prune removes.
+        let stale = clone.join("worktrees/gone");
+        std::fs::create_dir_all(&stale).unwrap();
+        let gone = fixture.path().join("gone/.git");
+        std::fs::write(stale.join("gitdir"), format!("{}\n", gone.display())).unwrap();
+
+        let checkout = local.lock_clone(&path).unwrap();
+        local.clean_all(&Default::default()).unwrap();
+        assert!(stale.is_dir(), "pruned under a checkout's lock");
+        drop(checkout);
+        local.clean_all(&Default::default()).unwrap();
+        assert!(!clone.join("worktrees").exists(), "pruned once free");
     }
 
     /// hgl-ai#778 r3 F2: a replacing takeover beside an outgoing builder: the outgoing

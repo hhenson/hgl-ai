@@ -43,6 +43,9 @@ pub enum Role {
     /// The ticks-only scheduler service (hgl-ai#786, hgl-ai#1018): holds its lease,
     /// writes `HGL_TIMERS`, reads `HGL_STATE/schedule.>` and publishes `tick` events.
     Scheduler,
+    /// Publishes Forgejo issue, comment, review, push and merge events.
+    #[serde(rename = "forge-adaptor")]
+    ForgeAdaptor,
     /// Pulls and acknowledges the provisioned Forge backup tick feed.
     #[serde(rename = "forge-backup")]
     ForgeBackup,
@@ -54,7 +57,7 @@ pub enum Role {
 }
 
 impl Role {
-    pub const ALL: [Role; 17] = [
+    pub const ALL: [Role; 18] = [
         Role::Seat,
         Role::Lander,
         Role::Controller,
@@ -69,6 +72,7 @@ impl Role {
         Role::Precheck,
         Role::ControllerBridge,
         Role::Scheduler,
+        Role::ForgeAdaptor,
         Role::ForgeBackup,
         Role::ReviewRecipe,
         Role::Admin,
@@ -90,6 +94,7 @@ impl Role {
             Role::Precheck => "precheck",
             Role::ControllerBridge => "controller-bridge",
             Role::Scheduler => "scheduler",
+            Role::ForgeAdaptor => "forge-adaptor",
             Role::ForgeBackup => "forge-backup",
             Role::ReviewRecipe => "review-recipe",
             Role::Admin => "admin",
@@ -111,7 +116,7 @@ impl FromStr for Role {
             .find(|r| r.as_str() == s)
             .ok_or_else(|| {
                 format!(
-                    "unknown hub role {s:?}: seat, lander, coord, builder, console, viewer, slack, screen, screen-rules, precheck-rules, precheck, controller, controller-bridge, scheduler, forge-backup, review-recipe or admin"
+                    "unknown hub role {s:?}: seat, lander, coord, builder, console, viewer, slack, screen, screen-rules, precheck-rules, precheck, controller, controller-bridge, scheduler, forge-adaptor, forge-backup, review-recipe or admin"
                 )
             })
     }

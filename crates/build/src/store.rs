@@ -6,8 +6,8 @@ use std::{collections::BTreeMap, path::Path};
 
 use hgl_ai_bus::{Bus, BusError};
 use hgl_ai_proto::build::{
-    BuildJob, BuildStatus, Summary, TRAIN_BUILD_PREFIX, VerdictValue, VerdictWord, recipe_key,
-    run_key, train_build_prefix, verdict_prefix,
+    BuildJob, BuildStatus, Summary, TRAIN_BUILD_PREFIX, VerdictValue, VerdictWord, check_repo,
+    recipe_key, run_key, train_build_prefix, verdict_prefix,
 };
 use hgl_ai_proto::{Kind, Note, Seat};
 
@@ -99,6 +99,8 @@ pub async fn recipe_put(
 /// First line of a stored review recipe: the seat that imported it (hgl-ai#866). The
 /// revision and its recorded importer are one hub write, so they cannot disagree.
 const IMPORTED_BY: &str = "# imported-by: ";
+/// An optional suffix on the importer line, which the store always writes itself.
+const SOURCE_REPO: &str = " source-repo: ";
 /// Second line of a review recipe read from a commit: its full head (hgl-ai#1550).
 const HEAD: &str = "# head: ";
 /// The line after the head when the import named its pull request.
@@ -106,8 +108,20 @@ const PR: &str = "# pr: ";
 
 /// The seat recorded in a stored review recipe, if its first line names one.
 pub fn imported_by(text: &str) -> Option<&str> {
-    let seat = text.lines().next()?.strip_prefix(IMPORTED_BY)?;
-    Seat::new(seat).is_ok().then_some(seat)
+    review_importer_record(text).map(|(seat, _)| seat)
+}
+
+fn review_importer_record(text: &str) -> Option<(&str, Option<&str>)> {
+    let record = text.lines().next()?.strip_prefix(IMPORTED_BY)?;
+    let (seat, source_repo) = match record.split_once(SOURCE_REPO) {
+        Some((seat, repo)) => {
+            check_repo(repo).ok()?;
+            (seat, Some(repo))
+        }
+        None => (record, None),
+    };
+    Seat::new(seat).ok()?;
+    Some((seat, source_repo))
 }
 
 /// The full head a stored review recipe was read from, if its record names one.
@@ -141,16 +155,24 @@ impl Stored {
         self.is_review().then(|| review_pr(&self.text)).flatten()
     }
 
+    /// The repository of a pull request staged from outside the recipe's repository.
+    pub fn source_repo(&self) -> Option<&str> {
+        self.pr()?;
+        review_importer_record(&self.text)?.1
+    }
+
     fn is_review(&self) -> bool {
         self.key.starts_with(REVIEW_PREFIX)
     }
 }
 
-/// Where a review recipe was read: the full commit ID, and its pull request when named.
+/// Where a review recipe was read: the full commit ID, its pull request when named,
+/// and the pull request's repository when it differs from the recipe's repository.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReviewSource<'a> {
     pub head: &'a str,
     pub pr: Option<u64>,
+    pub source_repo: Option<&'a str>,
 }
 
 /// The text a review import stores: the importing seat and its source, then the recipe
@@ -167,7 +189,11 @@ fn review_blob(text: &str, seat: &Seat, source: Option<ReviewSource<'_>>) -> Str
             }
         }
     }
-    let mut record = format!("{IMPORTED_BY}{}\n", seat.as_str());
+    let mut record = format!("{IMPORTED_BY}{}", seat.as_str());
+    if let Some(repo) = source.and_then(|source| source.source_repo) {
+        let _ = write!(record, "{SOURCE_REPO}{repo}");
+    }
+    record.push('\n');
     if let Some(source) = source {
         let _ = writeln!(record, "{HEAD}{}", source.head);
         if let Some(pr) = source.pr {
@@ -198,7 +224,12 @@ pub async fn review_import(
     seat: &Seat,
     source: ReviewSource<'_>,
 ) -> Result<(String, u64), StoreError> {
-    if hgl_ai_proto::check_head(source.head).is_err() || source.pr == Some(0) {
+    if hgl_ai_proto::check_head(source.head).is_err()
+        || source.pr == Some(0)
+        || source
+            .source_repo
+            .is_some_and(|repo| source.pr.is_none() || check_repo(repo).is_err())
+    {
         return Err(StoreError::Other("invalid review recipe source".into()));
     }
     import(bus, text, Some(repo), Some((seat, Some(source)))).await
@@ -358,6 +389,39 @@ pub async fn run_put_claimed(
             Err(e) => return Err(e.into()),
         }
     }
+}
+
+/// Show a builder job that waits in its builder's queue (hgl-ai#1530): `s` is its queued
+/// summary with its place and why it waits. Written only where the run has no record or
+/// a queued one of the same builder, at the revision read, and while this delivery owns
+/// the build; never over a started, ended or cancelled run. `false`: not written.
+pub async fn run_put_queued(
+    bus: &Bus,
+    s: &Summary,
+    job: &BuildJob,
+    seq: u64,
+) -> Result<bool, StoreError> {
+    let revision = bus.build_revision(&run_key(&s.id)).await?;
+    let value = match run_revision(bus, &s.id).await? {
+        None => s.clone(),
+        Some((prev, seen)) => {
+            if seen != revision || prev.status != BuildStatus::Queued || prev.host != s.host {
+                return Ok(false);
+            }
+            let mut next = prev;
+            next.queue_position = s.queue_position;
+            // A job a shutdown requeued keeps saying so (fleet health counts it).
+            if next.reason.as_deref() != Some(SHUTDOWN_REQUEUE) {
+                next.reason = s.reason.clone();
+            }
+            next
+        }
+    };
+    if !crate::request::owns_delivery(bus, job, &s.host, seq).await? {
+        return Ok(false);
+    }
+    run_update_revision(bus, &value, revision).await?;
+    Ok(true)
 }
 
 /// A displaced builder may have had a verdict CAS outstanding at handoff.
@@ -1052,6 +1116,7 @@ mod tests {
         let source = ReviewSource {
             head: &head,
             pr: Some(1522),
+            source_repo: None,
         };
         let earlier = format!(
             "# imported-by: w1\n# head: {}\n# pr: 7\n{recipe}",
@@ -1079,6 +1144,7 @@ mod tests {
             Some(ReviewSource {
                 head: &head,
                 pr: None,
+                source_repo: None,
             }),
         );
         assert_eq!(review_head(&unnamed), Some(head.as_str()));
@@ -1090,6 +1156,44 @@ mod tests {
         assert_eq!(review_pr("# imported-by: w1\n# pr: 3\n"), None);
         let zero = format!("# imported-by: w1\n# head: {head}\n# pr: 0\n");
         assert_eq!(review_pr(&zero), None);
+    }
+
+    #[test]
+    fn a_cross_repository_revision_keeps_only_its_verified_source() {
+        let seat = Seat::new("controller").unwrap();
+        let head = "a".repeat(40);
+        let recipe = "repo = 'target'\n[[step]]\nname = 't'\nrun = 'true'\n";
+        let exported = format!(
+            "# imported-by: prior source-repo: prior-repo\n# head: {head}\n# pr: 9\n{recipe}"
+        );
+        let source = ReviewSource {
+            head: &head,
+            pr: Some(41),
+            source_repo: Some("verified"),
+        };
+        let blob = review_blob(&exported, &seat, Some(source));
+        let stored = Stored {
+            key: "review-recipe.target".into(),
+            recipe: Recipe::parse(&blob).unwrap(),
+            text: blob,
+            revision: 1,
+            created: 0,
+        };
+        assert_eq!(stored.recipe.repo, "target");
+        assert_eq!(stored.imported_by(), Some("controller"));
+        assert_eq!(stored.head(), Some(head.as_str()));
+        assert_eq!(stored.pr(), Some(41));
+        assert_eq!(stored.source_repo(), Some("verified"));
+        assert_eq!(
+            review_blob(&stored.text, &seat, None),
+            format!("# imported-by: controller\n{recipe}")
+        );
+
+        let active = Stored {
+            key: "recipe.target".into(),
+            ..stored
+        };
+        assert_eq!(active.source_repo(), None);
     }
 
     #[test]
@@ -1112,6 +1216,7 @@ mod tests {
             Some("c".repeat(40).as_str())
         );
         assert_eq!(stored("review-recipe.x").pr(), Some(9));
+        assert_eq!(stored("review-recipe.x").source_repo(), None);
         assert_eq!(stored("recipe.x").imported_by(), None);
         assert_eq!(stored("recipe.x").head(), None);
         assert_eq!(stored("recipe.x").pr(), None);

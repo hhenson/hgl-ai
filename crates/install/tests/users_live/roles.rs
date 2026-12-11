@@ -1,6 +1,83 @@
 use super::*;
 
 #[tokio::test]
+async fn forge_adaptor_grants_survive_reprovisioning() {
+    use hgl_ai_proto::{Event, EventKind, MergeFact, STREAM_EVENTS, responder_consumer};
+
+    for accounts in [false, true] {
+        let hub = Hub::start_layout(accounts, &[], |_, conf| conf).unwrap();
+        let admin = hub.bus("hub-admin").await;
+        admin.provision().await.unwrap();
+        let adaptor = hub.bus("forge-adaptor").await;
+        let at = "20261205T041100Z";
+        let head = "a".repeat(40);
+        let merge = "b".repeat(40);
+        let fact = MergeFact::new("demo", 7, &head, &merge, &merge).unwrap();
+        let merged = fact.clone().into_event(at.into(), "forge-adaptor".into());
+        let sent = adaptor.publish_hub_event(&merged).await.unwrap();
+        assert!(!sent.duplicate);
+
+        let stream = hub
+            .admin_js()
+            .await
+            .get_stream(STREAM_EVENTS)
+            .await
+            .unwrap();
+        let durable = responder_consumer("forge-adaptor");
+        let before = stream.consumer_info(&durable).await.unwrap();
+        hub.reload();
+        admin.provision().await.unwrap();
+        let after = stream.consumer_info(&durable).await.unwrap();
+        assert_eq!(before.created, after.created);
+        assert_eq!(after.num_pending, 1);
+
+        let lander = hub.bus("hub-lander").await;
+        let landed = fact.into_event(at.into(), "lander".into());
+        let receipt = lander.publish_hub_event(&landed).await.unwrap();
+        assert!(receipt.duplicate);
+        assert_eq!(sent.seq, receipt.seq);
+        assert_eq!(
+            admin.event_find(&landed.id).await.unwrap(),
+            Some(merged.clone())
+        );
+
+        let adaptor = hub.bus("forge-adaptor").await;
+        let seat = hub.bus("build-1").await;
+        denied(seat.publish_hub_event(&merged).await);
+        for kind in [
+            EventKind::Issue,
+            EventKind::Comment,
+            EventKind::Review,
+            EventKind::Push,
+        ] {
+            let mut event = Event::new(
+                format!("forge-{kind}"),
+                at.into(),
+                "forge-adaptor".into(),
+                kind,
+            );
+            event.repo = Some("demo".into());
+            event.commit = Some(head.clone());
+            denied(seat.publish_hub_event(&event).await);
+            assert!(!adaptor.publish_hub_event(&event).await.unwrap().duplicate);
+            assert_eq!(admin.event_find(&event.id).await.unwrap(), Some(event));
+        }
+        let gate = Event {
+            repo: Some("demo".into()),
+            commit: Some(head),
+            ..Event::new(
+                "forge-gate".into(),
+                at.into(),
+                "forge-adaptor".into(),
+                EventKind::Gate,
+            )
+        };
+        denied(adaptor.publish_hub_event(&gate).await);
+        assert_eq!(admin.event_find(&gate.id).await.unwrap(), None);
+    }
+}
+
+#[tokio::test]
 async fn idle_intake_incidents_and_acknowledgements_have_separate_writers() {
     let keys = [
         ("idle-intake.alpha", Role::Coord, "hub-coord"),

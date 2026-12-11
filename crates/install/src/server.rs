@@ -1657,6 +1657,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn forge_adaptor_user_keeps_its_private_credential_across_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let sys = fake(dir.path(), Os::Linux);
+        let hub = FakeHub::up();
+        let opts = ServerOpts::default();
+        let cfg = install(&sys, &hub, &opts).await.unwrap();
+        let role = "forge-adaptor".parse().unwrap();
+        let added = user_add(&sys, &hub, "forge-adaptor", role, None, false)
+            .await
+            .unwrap();
+        let path = added.cred.unwrap();
+        let Some(hgl_ai_bus::Credential::Nkey { seed, .. }) =
+            token::read_credential(&sys, &path).unwrap()
+        else {
+            panic!("expected an issued NKey");
+        };
+        let data = sys.env.expand(&cfg.paths.data_dir);
+        let registry = Registry::load(&sys, &data).unwrap();
+        let user = registry.get("forge-adaptor").unwrap();
+        assert_eq!(user.role, Role::ForgeAdaptor);
+        assert_eq!(
+            nkeys::KeyPair::from_seed(&seed).unwrap().public_key(),
+            user.nkey
+        );
+
+        install(&sys, &hub, &opts).await.unwrap();
+        assert_eq!(Registry::load(&sys, &data).unwrap(), registry);
+        assert_eq!(cred_key(&sys, &path).as_ref(), Some(&user.nkey));
+        assert_eq!(sys.mode(&path).unwrap(), 0o600);
+        for rendered in [
+            sys.output(),
+            sys.read_to_string(&data.join("nats.conf")).unwrap(),
+            sys.read_to_string(&users::registry_path(&data)).unwrap(),
+            users::render_accounts(&registry),
+        ] {
+            assert!(!rendered.contains(&seed), "credential seed was exposed");
+        }
+    }
+
+    #[tokio::test]
     async fn users_are_added_and_removed() {
         let d = tempfile::tempdir().unwrap();
         let f = fake(d.path(), Os::Linux);

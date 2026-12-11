@@ -402,6 +402,7 @@ pub(super) async fn parked_builder(r: &GateRig) -> BuilderRecord {
         updated_at: hgl_ai_proto::utc_now_stamp(),
         restarts: None,
         outgoing: None,
+        waiting: None,
         remote_boot: None,
         restart_window: None,
     };
@@ -1680,8 +1681,13 @@ async fn train_requests_gate_builds_for_candidates_and_cars() {
     let origin = r.seed.parent().unwrap().join("origin.git");
     let url = origin.to_str().unwrap();
     let builds = controller_builds();
-    let read_verdict =
-        |pr, head, base| verdict_state(Some(&r.b), None, "demo", pr, r.name, head, base);
+    let bus = &r.b;
+    let name = r.name;
+    let read_verdict = |pr, head: &str, base: &str| {
+        let head = head.to_owned();
+        let base = base.to_owned();
+        async move { verdict_state(Some(bus), None, "demo", pr, name, &head, &base).await }
+    };
     let planned = train::step(&gh, &s, &r.b, "demo", url, true, Some(&builds))
         .await
         .unwrap()
@@ -1735,21 +1741,44 @@ async fn train_requests_gate_builds_for_candidates_and_cars() {
             "#11: entered train"
         ]
     );
-    let initial_runs = store::runs(&r.b, None, false, 3).await.unwrap();
-    assert_eq!(initial_runs.len(), 3);
-    let third_base = initial_runs
-        .iter()
-        .find(|run| run.head.as_deref() == Some(&third))
-        .unwrap()
-        .base
-        .as_deref()
-        .unwrap();
-    assert_ne!(third_base, &follower);
-    let wait_for_passes = async |round: &str, recipe, advertised| {
+    let wait_for_passes = async |round: &str,
+                                 recipe,
+                                 advertised,
+                                 expected_third_base: Option<&str>| {
+        let expected = [(7, r.head.as_str()), (8, &follower), (11, &third)];
+        let runs = wait_for_train_gate_runs(
+            round,
+            recipe,
+            &expected,
+            Duration::from_secs(60),
+            || async {
+                store::runs(&r.b, Some("demo"), false, 16)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .filter(|run| run.recipe_rev == Some(recipe))
+                    .map(|run| TrainGateRun {
+                        pr: run.issue.unwrap_or_default(),
+                        head: run.head.unwrap_or_default(),
+                        base: run.base,
+                        recipe,
+                    })
+                    .collect()
+            },
+        )
+        .await
+        .unwrap_or_else(|error| {
+            panic!("{error}\nlab1 busy/slots before scheduling: {advertised:?}")
+        });
+        let third_base = runs[2].base.clone().unwrap();
+        assert_ne!(third_base, follower);
+        if let Some(expected) = expected_third_base {
+            assert_eq!(third_base, expected, "{round}: PR #11 changed base");
+        }
         for (pr, head, base) in [
             (7, r.head.as_str(), r.m1.as_str()),
             (8, &follower, &r.head),
-            (11, &third, third_base),
+            (11, &third, third_base.as_str()),
         ] {
             let result = tokio::time::timeout(Duration::from_secs(60), async {
                 loop {
@@ -1770,8 +1799,10 @@ async fn train_requests_gate_builds_for_candidates_and_cars() {
                 );
             }
         }
+        runs
     };
-    wait_for_passes("initial", initial_recipe, initial_capacity).await;
+    let initial_runs = wait_for_passes("initial", initial_recipe, initial_capacity, None).await;
+    let initial_third_base = initial_runs[2].base.clone().unwrap();
     assert_eq!(
         read_verdict(8, &follower, &r.m1).await.unwrap(),
         VerdictState::Missing(None)
@@ -1826,8 +1857,128 @@ async fn train_requests_gate_builds_for_candidates_and_cars() {
             .iter()
             .any(|c| c.contains("-X POST") || c.contains("pulls/9"))
     );
-    wait_for_passes("recipe update", updated_recipe, rebuild_capacity).await;
+    wait_for_passes(
+        "recipe update",
+        updated_recipe,
+        rebuild_capacity,
+        Some(initial_third_base.as_str()),
+    )
+    .await;
     r.stop().await;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TrainGateRun {
+    pr: u64,
+    head: String,
+    base: Option<String>,
+    recipe: u64,
+}
+
+async fn wait_for_train_gate_runs<F, Fut>(
+    round: &str,
+    recipe: u64,
+    expected: &[(u64, &str)],
+    wait: Duration,
+    mut read: F,
+) -> Result<Vec<TrainGateRun>, String>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Vec<TrainGateRun>>,
+{
+    let mut observed = Vec::new();
+    let result = tokio::time::timeout(wait, async {
+        loop {
+            observed = read()
+                .await
+                .into_iter()
+                .filter(|run| run.recipe == recipe)
+                .collect();
+            for (pr, head) in expected {
+                if observed
+                    .iter()
+                    .filter(|run| run.pr == *pr && run.head == *head)
+                    .count()
+                    > 1
+                {
+                    return Err(format!(
+                        "{round} r{recipe}: duplicate gate run for #{pr} at {head}: {observed:?}"
+                    ));
+                }
+            }
+            if observed.len() == expected.len()
+                && expected.iter().all(|(pr, head)| {
+                    observed
+                        .iter()
+                        .any(|run| run.pr == *pr && run.head == *head)
+                })
+            {
+                return Ok(expected
+                    .iter()
+                    .map(|(pr, head)| {
+                        observed
+                            .iter()
+                            .find(|run| run.pr == *pr && run.head == *head)
+                            .unwrap()
+                            .clone()
+                    })
+                    .collect());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    match result {
+        Ok(result) => result,
+        Err(_) => Err(format!(
+            "{round} r{recipe}: missing or unexpected gate runs; expected {expected:?}, observed {observed:?}"
+        )),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn train_gate_run_wait_accepts_delayed_and_rejects_missing_or_duplicate_records() {
+    let run = |pr, head: &str| TrainGateRun {
+        pr,
+        head: head.into(),
+        base: Some("base".into()),
+        recipe: 1,
+    };
+    let first = run(7, "first");
+    let second = run(8, "second");
+    let expected = [(7, "first"), (8, "second")];
+    let mut observations = std::collections::VecDeque::from([
+        vec![first.clone()],
+        vec![first.clone(), second.clone()],
+    ]);
+    let delayed =
+        wait_for_train_gate_runs("delayed", 1, &expected, Duration::from_secs(60), || {
+            std::future::ready(observations.pop_front().unwrap())
+        })
+        .await
+        .unwrap();
+    assert_eq!(delayed, [first.clone(), second.clone()]);
+
+    let missing =
+        wait_for_train_gate_runs("missing", 1, &expected, Duration::from_secs(60), || {
+            std::future::ready(vec![first.clone()])
+        })
+        .await;
+    assert!(missing.unwrap_err().contains("missing"));
+
+    let duplicate_reads = std::cell::Cell::new(0);
+    let duplicate =
+        wait_for_train_gate_runs("check", 1, &expected, Duration::from_secs(60), || {
+            duplicate_reads.set(duplicate_reads.get() + 1);
+            std::future::ready(vec![first.clone(), second.clone(), second.clone()])
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(duplicate_reads.get(), 1);
+    assert!(
+        duplicate.contains("duplicate gate run for #8"),
+        "{duplicate}"
+    );
 }
 
 async fn train_verdict_evidence(bus: &Bus, pr: u64, key: &str) -> String {

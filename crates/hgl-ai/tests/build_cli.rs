@@ -1548,20 +1548,25 @@ fn worktree_submission_and_turn_platform_run_return_for_a_session_receipt() {
         .0
         .join("work/snapshots")
         .join(format!("{id}.bundle"));
-    assert!(
-        !staged.exists(),
-        "snapshot {} remains; request:\n{}\nbuilder log:\n{}",
-        staged.display(),
-        std::fs::read_to_string(
-            hub.dir
-                .0
-                .join("work/builder/logs/lab1")
-                .join(id)
-                .join("request.json")
-        )
-        .unwrap_or_default(),
-        std::fs::read_to_string(hub.dir.0.join("builder.log")).unwrap_or_default()
-    );
+    // The builder removes it after publishing the result `build wait` returns.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while staged.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "snapshot {} remains; request:\n{}\nbuilder log:\n{}",
+            staged.display(),
+            std::fs::read_to_string(
+                hub.dir
+                    .0
+                    .join("work/builder/logs/lab1")
+                    .join(id)
+                    .join("request.json")
+            )
+            .unwrap_or_default(),
+            std::fs::read_to_string(hub.dir.0.join("builder.log")).unwrap_or_default()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
 
     // A pushed --platform request in a turn uses the same non-waiting session receipt flow.
     let o = hub
@@ -2897,6 +2902,187 @@ parser = "cargo"
     }
     assert_ne!(outputs[0].0, outputs[1].0);
     assert_ne!(outputs[0].1, outputs[1].1);
+}
+
+#[cfg(feature = "integration-tests")]
+#[test]
+fn local_clippy_matches_cold_after_a_workspace_api_change() {
+    let dir = Scratch::new("checkout-clippy");
+    let task = dir.0.join("task");
+    let shared = dir.0.join("shared-build");
+    let recipe = dir.0.join("recipe.toml");
+    std::fs::create_dir(&task).unwrap();
+    let write_revision = |src: &Path, api_field: &str, caller_field: &str| {
+        std::fs::write(
+            src.join("api/src/lib.rs"),
+            format!("pub struct Record {{\n    pub {api_field}: u32,\n}}\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            src.join("caller/src/lib.rs"),
+            format!(
+                "pub fn record() -> cache_probe_api::Record {{\n    cache_probe_api::Record {{ {caller_field}: 1 }}\n}}\n"
+            ),
+        )
+        .unwrap();
+    };
+    for name in ["old", "new"] {
+        let src = dir.0.join(name);
+        std::fs::create_dir_all(src.join("api/src")).unwrap();
+        std::fs::create_dir_all(src.join("caller/src")).unwrap();
+        std::fs::write(
+            src.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"api\", \"caller\"]\nresolver = \"2\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            src.join("api/Cargo.toml"),
+            "[package]\nname = \"cache-probe-api\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            src.join("caller/Cargo.toml"),
+            "[package]\nname = \"cache-probe-caller\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ncache-probe-api = { path = \"../api\" }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            src.join("Cargo.lock"),
+            "version = 4\n\n[[package]]\nname = \"cache-probe-api\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"cache-probe-caller\"\nversion = \"0.1.0\"\ndependencies = [\n \"cache-probe-api\",\n]\n",
+        )
+        .unwrap();
+        write_revision(&src, "old", "old");
+        git(&src, &["init", "-q"]);
+        git(&src, &["add", "."]);
+        git(&src, &["commit", "-qm", "old API"]);
+    }
+    let cargo = Path::new(env!("CARGO"));
+    std::fs::write(
+        &recipe,
+        format!(
+            r#"repo = "demo"
+env = {{ FIXTURE_CARGO = {}, RUSTC = {}, CARGO_TERM_COLOR = "never" }}
+[[step]]
+name = "clippy"
+run = 'printf "%s\n" "$CARGO_TARGET_DIR" && "$FIXTURE_CARGO" clippy --workspace --all-targets --locked --offline --message-format=json -- -D warnings'
+parser = "cargo"
+needs = ["tool:cargo"]
+"#,
+            toml::Value::String(cargo.display().to_string()),
+            toml::Value::String(cargo.with_file_name("rustc").display().to_string())
+        ),
+    )
+    .unwrap();
+    let run = |src: &Path, build: &Path, pass: bool| {
+        let out = hgl_ai()
+            .args(["--json", "build", "run", "demo", "--recipe"])
+            .arg(&recipe)
+            .arg("--dir")
+            .arg(src)
+            .arg("--build-dir")
+            .arg(build)
+            .env("HGL_AI_TASK_DIR", &task)
+            .env("HGL_AI_CONFIG", dir.0.join("missing"))
+            .env("CARGO_HOME", dir.0.join("empty-home"))
+            .env("CARGO_BUILD_BUILD_DIR", dir.0.join("inherited"))
+            .output()
+            .unwrap();
+        assert_eq!(out.status.success(), pass, "{}", text(&out));
+        let summary: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(summary["status"], if pass { "pass" } else { "fail" });
+        let log = std::fs::read_to_string(
+            task.join("build-logs")
+                .join(summary["id"].as_str().unwrap())
+                .join("clippy.log"),
+        )
+        .unwrap();
+        (PathBuf::from(log.lines().next().unwrap()), summary)
+    };
+
+    let old = dir.0.join("old");
+    let new = dir.0.join("new");
+    let (old_target, old_summary) = run(&old, &shared, true);
+    let (new_target, new_old_summary) = run(&new, &shared, true);
+    assert_ne!(old_target, new_target);
+    assert_eq!(old_summary["steps"][0]["cache"], "miss");
+    assert_eq!(new_old_summary["steps"][0]["cache"], "miss");
+
+    write_revision(&new, "new", "new");
+    git(&new, &["add", "."]);
+    git(&new, &["commit", "-qm", "new API and caller"]);
+    let (warm_target, warm) = run(&new, &shared, true);
+    assert_eq!(warm_target, new_target);
+    assert_eq!(warm["steps"][0]["cache"], "miss");
+    let (repeat_target, repeat) = run(&new, &shared, true);
+    assert_eq!(repeat_target, new_target);
+    assert_eq!(repeat["steps"][0]["cache"], "hit");
+    let (cold_target, cold) = run(&new, &dir.0.join("cold-pass"), true);
+    assert_ne!(cold_target, new_target);
+    assert_eq!(cold["steps"][0]["cache"], "miss");
+    assert_eq!(cold["checkout_sha"], warm["checkout_sha"]);
+    assert_eq!(cold["tree"], warm["tree"]);
+
+    let (old_warm_target, old_warm) = run(&old, &shared, true);
+    assert_eq!(old_warm_target, old_target);
+    assert_eq!(old_warm["steps"][0]["cache"], "hit");
+    let (old_cold_target, old_cold) = run(&old, &dir.0.join("cold-old"), true);
+    assert_ne!(old_cold_target, old_target);
+    assert_eq!(old_cold["steps"][0]["cache"], "miss");
+    assert_eq!(old_cold["status"], old_warm["status"]);
+    assert_eq!(old_cold["checkout_sha"], old_warm["checkout_sha"]);
+    assert_eq!(old_cold["tree"], old_warm["tree"]);
+    assert_eq!(old_warm["checkout_sha"], old_summary["checkout_sha"]);
+    assert_eq!(old_warm["tree"], old_summary["tree"]);
+
+    std::fs::write(
+        new.join("caller/src/lib.rs"),
+        "pub fn record() -> cache_probe_api::Record {\n    cache_probe_api::Record { old: 1 }\n}\n",
+    )
+    .unwrap();
+    git(&new, &["add", "caller/src/lib.rs"]);
+    git(&new, &["commit", "-qm", "stale caller control"]);
+    let (stale_warm_target, stale_warm) = run(&new, &shared, false);
+    assert_eq!(stale_warm_target, new_target);
+    let stale_warm_log = std::fs::read_to_string(
+        task.join("build-logs")
+            .join(stale_warm["id"].as_str().unwrap())
+            .join("clippy.log"),
+    )
+    .unwrap();
+    assert!(
+        stale_warm_log
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .any(|message| {
+                message["reason"] == "compiler-artifact"
+                    && message["package_id"]
+                        .as_str()
+                        .is_some_and(|id| id.contains("cache-probe-api"))
+                    && message["fresh"] == true
+            }),
+        "the warm control rebuilt the API: {stale_warm_log}"
+    );
+    let (stale_cold_target, stale_cold) = run(&new, &dir.0.join("cold-fail"), false);
+    assert_ne!(stale_cold_target, new_target);
+    assert_eq!(stale_cold["steps"][0]["cache"], "miss");
+    assert_eq!(stale_cold["checkout_sha"], stale_warm["checkout_sha"]);
+    assert_eq!(stale_cold["tree"], stale_warm["tree"]);
+    for summary in [&stale_warm, &stale_cold] {
+        let error = &summary["errors"][0];
+        assert_eq!(error["code"], "E0560");
+        assert!(
+            error["file"]
+                .as_str()
+                .unwrap()
+                .ends_with("caller/src/lib.rs")
+        );
+        assert_eq!(error["line"], 2);
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .contains("no field named `old`")
+        );
+    }
 }
 
 #[test]
