@@ -53,6 +53,10 @@ struct Asked {
     builder: String,
     /// Asks for this head, `main` and recipe so far.
     asks: u32,
+    /// Asked again after a build did not run for a missing `[builder.sdk]` key: that retry
+    /// is made once (hgl-ai#1690).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    sdk_retried: bool,
 }
 
 /// Dispatch intent shared across commands. Older train slots omit the originating
@@ -594,11 +598,18 @@ pub(crate) async fn observe(
             .as_ref()
             .and_then(|r| r.not_run_reason())
             .or_else(|| refused.and_then(|v| v.reason.clone()));
-        // These the gate asks again.
+        // These the gate asks again; a missing SDK, on any step, once elsewhere
+        // (hgl-ai#1690).
+        let sdk_missing = reason.as_deref().and_then(request::missing_sdk).is_some()
+            || run
+                .as_ref()
+                .is_some_and(|r| !request::summary_missing_sdks(r).is_empty());
+        let sdk_retry = sdk_missing && !dispatch.as_ref().is_some_and(|d| d.asked.sdk_retried);
         return Ok(match reason.as_deref() {
             Some(store::CARGO_CACHE_MISS | store::ABANDONED | store::CANCELLED) => {
                 Observed::missing()
             }
+            _ if sdk_retry => Observed::missing(),
             _ => of("not run", asked),
         });
     }
@@ -836,6 +847,7 @@ async fn pending_legacy(
                         id: job.id,
                         builder: builder.label.clone(),
                         asks: 1,
+                        sdk_retried: false,
                     },
                     sent: true,
                     exhausted: false,
@@ -1020,7 +1032,23 @@ async fn resolve(
     let mut avoid = None;
     let mut lost = None;
     let mut attempts = a.map_or(0, |a| a.asks);
+    let mut sdk_retried = a.is_some_and(|a| a.sdk_retried);
+    // The keys of the steps a build that lacked an SDK selected, for its one retry.
+    let mut lacked = std::collections::BTreeSet::new();
+    let mut lacked_run = None;
     if let Some((id, label)) = observed {
+        // The builder writes its verdict before its final run record: a caller that can
+        // ask again acts on a not-run once that summary says which steps lacked what,
+        // while its builder lives (hgl-ai#1690 r22). A read-only one reads it as before.
+        if builds.is_some()
+            && ours.is_some_and(|v| v.word == VerdictWord::NotRun)
+            && run.as_ref().is_some_and(|s| !s.status.is_final())
+            && alive(&builders, label)
+        {
+            return Ok(VerdictState::Building(format!(
+                "{id} on {label} did not run; waiting for its summary"
+            )));
+        }
         let reason = run
             .as_ref()
             .filter(|s| s.status == BuildStatus::NotRun || s.status == BuildStatus::Stopped)
@@ -1035,7 +1063,35 @@ async fn resolve(
             || ours.is_some_and(|v| v.word == VerdictWord::NotRun);
         if refused {
             let reason = reason.unwrap_or_else(|| "no reason given".into());
+            // The final step data, when written: a stale builder's `Running` record or an
+            // absent one shows neither which steps ran nor which lacked what (r22).
+            let done = run.as_ref().filter(|s| s.status.is_final());
+            // Every step's, not only the first reason's: a gate build keeps going, so an
+            // earlier missing tool can come first (hgl-ai#1690 r22).
+            let sdk_missing: std::collections::BTreeSet<String> = done
+                .into_iter()
+                .flat_map(request::summary_missing_sdks)
+                .chain(request::missing_sdk(&reason).map(str::to_owned))
+                .collect();
             match reason.as_str() {
+                // A spent retry without its final summary cannot show it lacked no SDK,
+                // whatever its first reason, a cache miss included (r22).
+                _ if sdk_retried && done.is_none() => {
+                    return Ok(VerdictState::NotRun(reason));
+                }
+                // A recorded missing SDK wins over cache recovery: a gate build keeps
+                // going, so a cache miss can come first (r6).
+                _ if !sdk_retried && !sdk_missing.is_empty() => {
+                    avoid = Some(label);
+                    sdk_retried = true;
+                    lacked = sdk_missing;
+                    lacked_run = done.cloned();
+                }
+                // The retry is spent: its own missing SDK is the verdict, for every gate
+                // client, whatever it remembers (hgl-ai#1690).
+                _ if !sdk_missing.is_empty() => {
+                    return Ok(VerdictState::NotRun(reason));
+                }
                 store::CARGO_CACHE_MISS => avoid = Some(label),
                 store::ABANDONED | store::CANCELLED => {}
                 _ if moved || train || memory.as_ref().is_some_and(|a| a.id == id) => {
@@ -1166,8 +1222,56 @@ async fn resolve(
         live
     };
     let slot = hgl_ai_proto::build::ChangeSlot::of(w.repo, w.pr, w.head);
-    let Some(builder) = request::choose(&live, platform, None, Some(&slot)) else {
-        let why = format!("no live {platform} builder is registered");
+    let id = new_build_id();
+    // The keys the builder's own plan of this gate build may need (hgl-ai#1690).
+    let recipe = store::recipe_get(bus, w.repo, Some(w.recipe))
+        .await
+        .map_err(store_err)?;
+    let mut needs = match &recipe {
+        Some(stored) => request::sdk_needs(&stored.recipe, platform, &builds.job(w, &id)?),
+        None => Default::default(),
+    };
+    let lacked_any = !lacked.is_empty();
+    let live = if lacked.is_empty() {
+        live
+    } else {
+        // A retry goes only to a builder that advertises every key of the steps the
+        // build selected (r22): its builder compared the paths. Without its final
+        // summary, every key the job may need: a builder that serves any selection.
+        match (&recipe, &lacked_run) {
+            (Some(stored), Some(done)) => {
+                lacked.extend(request::summary_sdk_needs(&stored.recipe, done));
+            }
+            _ => lacked.extend(needs.all()),
+        }
+        needs = request::retry_needs(&needs, &lacked);
+        live.into_iter()
+            .filter(|b| request::serves(b, &needs.hard) == Some(true))
+            .collect()
+    };
+    let chosen = match request::choose_serving(&live, platform, None, Some(&slot), &needs) {
+        Ok(chosen) => chosen,
+        Err(why) => {
+            return Ok(VerdictState::Missing(Some(match lost {
+                Some(l) => format!("{l}; {why}"),
+                None => why,
+            })));
+        }
+    };
+    let Some(builder) = chosen else {
+        let why = if lacked_any {
+            format!(
+                "no other live {platform} builder advertises sdk:{}",
+                needs
+                    .hard
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", sdk:")
+            )
+        } else {
+            format!("no live {platform} builder is registered")
+        };
         return Ok(VerdictState::Missing(Some(match lost {
             Some(l) => format!("{l}; {why}"),
             None => why,
@@ -1180,13 +1284,14 @@ async fn resolve(
         head: w.head.into(),
         main: w.main.into(),
         recipe: w.recipe,
-        id: new_build_id(),
+        id,
         builder: builder.label.clone(),
         asks: if !train && memory.is_none() {
             1
         } else {
             attempts + 1
         },
+        sdk_retried,
     };
     let mut d = Dispatch {
         asked: a.clone(),
