@@ -2393,14 +2393,23 @@ async fn execute_job(
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Summary>();
         let fwd = {
             let job = job.clone();
-            let (bus, dir, lane) = (bus.clone(), log_dir.clone(), lane.clone());
+            let (bus, dir, lane, cancel) =
+                (bus.clone(), log_dir.clone(), lane.clone(), cancel.clone());
             tokio::spawn(async move {
                 while let Some(s) = rx.recv().await {
                     let _ = store::write_status(&dir, &s);
-                    if lane.awake(&bus).await
-                        && let Err(e) = store::run_put_claimed(&bus, &s, &job, seq).await
-                    {
-                        tracing::warn!("writing run {}: {e}", s.id);
+                    if lane.awake(&bus).await {
+                        // Bounded once cancelled: a lane stopping for a partition must not
+                        // wait out the hub's request timeout for each last update.
+                        match bounded_when_cancelled(
+                            &cancel,
+                            store::run_put_claimed(&bus, &s, &job, seq),
+                        )
+                        .await
+                        {
+                            Some(Err(e)) => tracing::warn!("writing run {}: {e}", s.id),
+                            Some(Ok(_)) | None => {}
+                        }
                     }
                 }
             })
@@ -2550,7 +2559,8 @@ async fn execute_job(
             s.ended_at = None;
             s.reason = Some(store::SHUTDOWN_REQUEUE.into());
             if lane.awake(bus).await {
-                let _ = store::run_put_claimed(bus, &s, job, seq).await;
+                let _ =
+                    bounded_when_cancelled(cancel, store::run_put_claimed(bus, &s, job, seq)).await;
             }
             return None;
         }
@@ -2645,6 +2655,20 @@ enum Claim {
 const HELD_MAX: usize = 64;
 /// The longest a lane spends signalling the hub about all the jobs it holds at once.
 const HUB_SIGNALS: Duration = Duration::from_secs(5);
+
+/// `fut`, given at most [`HUB_SIGNALS`] once `cancel` is set (`None` when it ran out): a
+/// lane stopping for a partition or a lost lease must not wait on the hub's request
+/// timeout for each write. Uncancelled, `fut` runs as it is.
+async fn bounded_when_cancelled<T>(
+    cancel: &Cancel,
+    fut: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    if !cancel.is_cancelled() {
+        return Some(fut.await);
+    }
+    tokio::time::timeout(HUB_SIGNALS, fut).await.ok()
+}
+
 /// How long a job handed back at the held limit stays away: pulls in between can bring
 /// the older job the lane waits for.
 const RETURN_DELAY: Duration = Duration::from_secs(1);
