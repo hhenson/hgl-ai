@@ -579,9 +579,10 @@ async fn live_signed_issue_comment_review_push_and_pull_request_deliveries() {
         .timeout(WATCHDOG)
         .build()
         .unwrap();
+    let after_return = forge.get(&pr_path).await;
     let replay_sync = json!({
         "action": "synchronized", "repository": {"full_name": "fleet/alpha"},
-        "number": pr, "pull_request": forge.get(&pr_path).await, "sender": first["user"],
+        "number": pr, "pull_request": after_return, "sender": first["user"],
     })
     .to_string();
     assert_eq!(
@@ -764,6 +765,38 @@ async fn live_signed_issue_comment_review_push_and_pull_request_deliveries() {
     assert_eq!(complete.len(), 5);
     assert_eq!(&complete[..4], &updates);
     assert_eq!(complete[4].pr, Some(even_pr));
+    let timeline = forge.get(&timeline_path).await;
+    let push = timeline
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["type"] == "pull_push")
+        .unwrap();
+    assert_eq!(
+        complete[4].forge,
+        Some(ForgeFact::PullRequestSynchronized {
+            push: push["id"].as_u64().unwrap(),
+        })
+    );
+    assert_eq!(complete[4].commit.as_deref(), Some(first_head));
+    let first_replay = json!({
+        "action": "synchronized", "repository": {"full_name": "fleet/alpha"},
+        "number": even_pr, "pull_request": first_real, "sender": even["user"],
+    })
+    .to_string();
+    assert_eq!(
+        post(
+            &http,
+            &url,
+            "pull_request",
+            "first-real-replay",
+            &first_replay,
+            Some(&sign(&first_replay))
+        )
+        .await,
+        204
+    );
+    assert_eq!(synchronized(&admin).await, complete);
 
     // Advance the base past two commits and then push both in quick
     // succession from different users. Their PR timeline ranges are empty.
@@ -829,7 +862,31 @@ async fn live_signed_issue_comment_review_push_and_pull_request_deliveries() {
             502
         );
     }
-    assert_eq!(stats.rejected(), 4);
+    let mut stale = after_return;
+    stale["head"]["sha"] = json!(third_head);
+    let conflicting = json!({
+        "action": "synchronized", "repository": {"full_name": "fleet/alpha"},
+        "number": pr, "pull_request": stale, "sender": even["user"],
+    })
+    .to_string();
+    for delivery in [
+        "older-match-with-conflict",
+        "older-match-with-conflict-replay",
+    ] {
+        assert_eq!(
+            post(
+                &http,
+                &url,
+                "pull_request",
+                delivery,
+                &conflicting,
+                Some(&sign(&conflicting))
+            )
+            .await,
+            502
+        );
+    }
+    assert_eq!(stats.rejected(), 6);
     assert_eq!(synchronized(&admin).await, complete);
 
     stop.send(()).unwrap();

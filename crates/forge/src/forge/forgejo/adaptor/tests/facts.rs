@@ -341,8 +341,16 @@ async fn sync_excludes_a_delayed_opening_snapshot_and_keeps_later_returns() {
         timeline_push(84, 8, published, &[third, LATER], true),
         timeline_push(85, 8, published, &[LATER, HEAD], true),
     ];
+    let opening_only = json!([
+        {"id": 12, "op_type": "create_pull_request", "act_user_id": 8,
+            "content": "[\"7\",\"PR\"]"},
+        {"id": 11, "op_type": "commit_repo", "act_user_id": 8, "ref_name": "refs/heads/work",
+            "content": json!({"HeadCommit": {"Sha1": HEAD}}).to_string()}
+    ]);
     let script = Arc::new(
         Scripted::new(API)
+            .ok(TIMELINE, &json!(timeline[..1]).to_string())
+            .page(ACTIVITIES, &opening_only.to_string(), 2, None)
             .ok(TIMELINE, &json!(timeline[..3]).to_string())
             .ok(TIMELINE, &json!(timeline[..4]).to_string())
             .ok(TIMELINE, &json!(timeline).to_string())
@@ -351,6 +359,10 @@ async fn sync_excludes_a_delayed_opening_snapshot_and_keeps_later_returns() {
     let forge = provider(script.clone());
     let back = sync_delivery(HEAD, 8, DATE, published);
     let later = sync_delivery(LATER, 8, DATE, published);
+    assert_eq!(
+        normalize(&forge, "pull_request", &back).await,
+        Err(StatusCode::BAD_GATEWAY)
+    );
     let third_event = normalize(
         &forge,
         "pull_request",
@@ -387,7 +399,10 @@ async fn sync_excludes_a_delayed_opening_snapshot_and_keeps_later_returns() {
         normalize(&forge, "pull_request", &back).await.unwrap(),
         Some(back_event)
     );
-    assert_eq!(script.calls(), [TIMELINE; 4]);
+    assert_eq!(
+        script.calls(),
+        [TIMELINE, ACTIVITIES, TIMELINE, TIMELINE, TIMELINE, TIMELINE]
+    );
 }
 
 #[tokio::test]
@@ -419,16 +434,28 @@ async fn a_first_real_push_survives_an_absent_opening_row_and_a_split_revision()
     ])
     .to_string();
     let unproven = json!([opened, activity_push(11, ZERO, LATER)]).to_string();
+    let disconnected = json!([
+        activity_push(13, "cccccccccccccccccccccccccccccccccccccccc", LATER),
+        opened,
+        activity_push(11, ZERO, HEAD)
+    ])
+    .to_string();
+    let same_second = sync_delivery(LATER, 8, DATE, DATE);
+    let split = sync_delivery(LATER, 8, DATE, revised_at);
     let forge = provider(Arc::new(
         Scripted::new(API)
             .ok(TIMELINE, &visible)
             .page(ACTIVITIES, &proven, 3, None)
             .ok(TIMELINE, &replay)
             .page(ACTIVITIES, &proven, 3, None)
+            .ok(TIMELINE, &replay)
+            .page(ACTIVITIES, &proven, 3, None)
             .ok(TIMELINE, &visible)
-            .page(ACTIVITIES, &unproven, 2, None),
+            .page(ACTIVITIES, &unproven, 2, None)
+            .ok(TIMELINE, &visible)
+            .page(ACTIVITIES, &disconnected, 3, None),
     ));
-    let event = normalize(&forge, "pull_request", &sync_delivery(LATER, 8, DATE, DATE))
+    let event = normalize(&forge, "pull_request", &same_second)
         .await
         .unwrap()
         .unwrap();
@@ -437,25 +464,21 @@ async fn a_first_real_push_survives_an_absent_opening_row_and_a_split_revision()
         Some(ForgeFact::PullRequestSynchronized { push: 82 })
     );
     assert_eq!(event.commit.as_deref(), Some(LATER));
-    assert_eq!(
-        normalize(
-            &forge,
-            "pull_request",
-            &sync_delivery(LATER, 8, DATE, revised_at)
-        )
-        .await
-        .unwrap(),
-        Some(event)
-    );
-    assert_eq!(
-        normalize(
-            &forge,
-            "pull_request",
-            &sync_delivery(LATER, 8, DATE, revised_at)
-        )
-        .await,
-        Err(StatusCode::BAD_GATEWAY)
-    );
+    for observed in [&same_second, &split] {
+        assert_eq!(
+            normalize(&forge, "pull_request", observed)
+                .await
+                .unwrap()
+                .as_ref(),
+            Some(&event)
+        );
+    }
+    for _ in 0..2 {
+        assert_eq!(
+            normalize(&forge, "pull_request", &same_second).await,
+            Err(StatusCode::BAD_GATEWAY)
+        );
+    }
 }
 
 #[tokio::test]
@@ -472,19 +495,32 @@ async fn a_newer_conflicting_push_prevents_an_old_exact_match_from_acknowledging
     let forge = provider(Arc::new(
         Scripted::new(API)
             .ok(TIMELINE, &timeline)
+            .ok(TIMELINE, &timeline)
+            .ok(TIMELINE, &timeline)
             .ok(TIMELINE, &timeline),
     ));
-    assert_eq!(
-        normalize(&forge, "pull_request", &sync_delivery(c, 8, DATE, revision)).await,
-        Err(StatusCode::BAD_GATEWAY)
-    );
-    let bob = normalize(&forge, "pull_request", &sync_delivery(c, 9, DATE, revision))
+    let alice_delivery = sync_delivery(c, 8, DATE, revision);
+    let bob_delivery = sync_delivery(c, 9, DATE, revision);
+    for _ in 0..2 {
+        assert_eq!(
+            normalize(&forge, "pull_request", &alice_delivery).await,
+            Err(StatusCode::BAD_GATEWAY)
+        );
+    }
+    let bob = normalize(&forge, "pull_request", &bob_delivery)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(
         bob.forge,
         Some(ForgeFact::PullRequestSynchronized { push: 84 })
+    );
+    assert_eq!(bob.commit.as_deref(), Some(c));
+    assert_eq!(
+        normalize(&forge, "pull_request", &bob_delivery)
+            .await
+            .unwrap(),
+        Some(bob)
     );
 }
 
