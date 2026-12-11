@@ -622,6 +622,7 @@ async fn send_in_turn(ctx: &Ctx, a: SendArgs, turn: TurnSend, body: String) -> a
     note.issue = issue;
     note.head = turn.head(a.kind, a.head.as_deref())?;
     note.validate()?;
+    note.check_send()?;
     // A Ready retried from the inbox (no task record) still needs its open pull request.
     let retry_ready = note.kind == Kind::Ready
         && std::env::var("HGL_AI_ROLE").as_deref() == Ok("implementor")
@@ -719,6 +720,7 @@ async fn send_outside_turn(ctx: &Ctx, a: SendArgs, body: String) -> anyhow::Resu
     note.base = a.base;
     note.class = a.class;
     note.validate()?;
+    note.check_send()?;
     let task_dir = std::env::var_os("HGL_AI_TASK_DIR").filter(|dir| !dir.is_empty());
     let retry_ready = note.kind == Kind::Ready
         && std::env::var("HGL_AI_ROLE").as_deref() == Ok("implementor")

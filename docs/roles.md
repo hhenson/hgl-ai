@@ -214,6 +214,56 @@ In practice:
   remaining member, none touches a global path, and CI passes on the rebuilt
   tip. Otherwise the reviewer re-reviews the rebuilt tip, focusing on overlap.
   Batch landing is tracked in hgl-ai#201.
+- **Batch landing (every repository; owner 2026-12-11).** Land reviewed pull
+  requests together. When two or more pull requests in one repository are each
+  ready to land on their own (clean receipt or sign-off at the exact head, no open
+  findings), the controller merges them into one batch pull request from current
+  `main`, each member at its reviewed head, and sends one Land ask. Owner: "This was
+  something I had been asking for and it is doing it!"
+  - A member enters at its reviewed head. A head that moved only by merging `main`
+    keeps its review only under ROLE-10 and ROLE-11: what `main` changed since the
+    reviewed merge base touches no file the member changes (documentation
+    excepted, as in ROLE-11) and no global path. Otherwise the member gets a merge-only review at its new head first.
+  - A reviewer from another family than the members' authors reviews the batch
+    head before the Land ask: how the members interact, even where Git merged them
+    without a conflict, and every hand resolution, which it replays and records in
+    its receipt.
+  - One full gate runs on the batch head against current `main`, on every platform
+    the repository requires, and must have built the exact merge tree.
+  - The Land ask lists every member, its reviewed head, and the issues each closes.
+    After landing, the operator closes every member pull request and the issues
+    they close; issues a member is only part of stay open.
+  - A member with findings leaves the batch. The rest keep their verdicts only when
+    every remaining member has a clean verdict, the removed member shares no changed
+    file with any remaining member, none of them touches a global path, and the
+    rebuilt batch passes its gate. Otherwise the reviewer re-reviews the rebuilt
+    batch head, focusing on the overlap.
+- **Endorsed behaviour is recorded (owner 2026-12-11).** When the owner approves of
+  something a role did, as well as when he corrects one, the seat that hears it
+  records it for every role: a rule in this file (or the role's runbook) with the
+  owner's words and date, through a pull request, and a line in the wrapper's
+  `context/agent-working-rules.md` when it applies across projects. A private
+  memory note or an inbox `AGENTS.md` line alone is not a record. Owner: "We need
+  these good outcomes / behaviours tracked and captured for shared use."
+- **The rule-books stay current (owner 2026-12-11).** This file, the role runbooks and
+  the wrapper's working rules describe the best of what the fleet does now, and
+  nothing it no longer does. A change to how a role works updates them in the same
+  pull request. An owner rule written first into a seat's inbox `AGENTS.md` is folded
+  in here within a day and then removed from the inbox. The documentation lead
+  sweeps them weekly against current practice and removes what is obsolete. The
+  fleet works on the forge; GitHub is only the public mirror and the release
+  target, and the documents and code say so (hgl-ai#1725). Owner: "This should be
+  kept up to date with the best of what we do constantly, we no longer work with
+  github directly that is the past and the docs and code should reflect that."
+- **Reports are readable without links (owner 2026-12-11).** Every status post, note
+  to the owner or operator, landing report and release note says in plain words what
+  each item is, what was done, and what it improves, affects or corrects. Issue,
+  pull request and release numbers go with that text, never in its place. Each
+  reference is a full forge URL (or `repo#N` that the renderer turns into one); a
+  bare `#N` is never written, because viewers resolve it against the wrapper's
+  GitHub repository. Owner: "as a human I need to know what is done, what the
+  improvement/impact/correction is, I am not wanting to link to each id to find
+  the information."
 - **ROLE-12 — Pins follow merges.** A merge in `hgl_spec`, `hgl_core` or
   `hgl-compiler` is followed by the wrapper pin update and a new `main` state.
 - **ROLE-13 — No scope creep.** A defect found on the way that the change does

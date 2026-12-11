@@ -162,6 +162,20 @@ fn diff_status(
     }
 }
 
+/// The trigger a builder gives a remote job (hgl-ai#1385): a pull request (`verdict`,
+/// `issue > 0` or `base`) or `main`. Only a gate build that is not a full verdict filters
+/// its steps by path; `base` is the prepared checkout's base commit.
+pub(crate) fn job_trigger(job: &hgl_ai_proto::build::BuildJob, base: Option<String>) -> Trigger {
+    if job.verdict.is_some() || job.issue > 0 || job.base.is_some() {
+        Trigger::PullRequest {
+            base,
+            full: job.verdict.is_none() || job.full,
+        }
+    } else {
+        Trigger::Full
+    }
+}
+
 pub(crate) fn plan<'a>(
     exec: &dyn Executor,
     ws: &Workspace,
@@ -186,7 +200,7 @@ pub(crate) fn plan<'a>(
         .as_ref()
         .map(|(base, head)| (*base, head.as_str()));
     // With a recipe that names every path, one changed path nothing names selects every
-    // step that has a path filter; unavailable is as good as unnamed (hgl-ai#1742).
+    // step that has a path filter; a failed query selects them as unavailable (hgl-ai#1742).
     let unnamed = match (trigger, named) {
         (Trigger::PullRequest { full: false, .. }, Some(named))
             if steps.iter().any(|s| s.paths.is_some()) =>
@@ -195,7 +209,21 @@ pub(crate) fn plan<'a>(
         }
         _ => Some(false),
     };
+    plan_by(steps, trigger, |paths| match unnamed {
+        Some(true) => Selection::Unnamed,
+        Some(false) => compare(exec, ws, comparison, paths),
+        None => Selection::Unavailable,
+    })
+}
 
+/// [`plan`] with the path comparison of a pull request's step given: `compare` answers
+/// for a step's `paths` filter. Submission plans with every filter unrelated and with
+/// every one matched to bound the steps that may run (hgl-ai#1690).
+pub(crate) fn plan_by<'a>(
+    steps: Vec<&'a Step>,
+    trigger: &Trigger,
+    mut compare: impl FnMut(&[String]) -> Selection,
+) -> Vec<(&'a Step, StepPlan)> {
     // A selected step can require any earlier step in the plan, including one
     // that would otherwise be omitted by its own path filter. Trigger exclusions
     // (`on`) are never bypassed by downstream dependencies.
@@ -211,11 +239,7 @@ pub(crate) fn plan<'a>(
             }
         } else {
             let selection = step.paths.as_ref().map(|paths| match trigger {
-                Trigger::PullRequest { full: false, .. } => match unnamed {
-                    Some(true) => Selection::Unnamed,
-                    Some(false) => compare(exec, ws, comparison, paths),
-                    None => Selection::Unavailable,
-                },
+                Trigger::PullRequest { full: false, .. } => compare(paths),
                 Trigger::Full | Trigger::PullRequest { full: true, .. } => Selection::Full,
                 Trigger::ReleaseTag => Selection::ReleaseTag,
                 Trigger::WorkflowDispatch => Selection::WorkflowDispatch,

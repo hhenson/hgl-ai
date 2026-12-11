@@ -1361,6 +1361,24 @@ fn hgl_core_recipe_pins_compiler_and_filters_doc_changes() {
             && !compiler_run.contains("crates/hgl_cpp"),
         "{compiler_run}"
     );
+    // hgl-ai#1723: the rejection cases run on a release hgl; the cache name
+    // keeps an older debug binary at the same pin from being reused.
+    assert!(
+        compiler_run.contains("cargo build --release --locked --bin hgl")
+            && compiler_run.contains("hgl-compiler-target/release/hgl")
+            && compiler_run.contains("compiler-release-$PIN")
+            && !compiler_run.contains("debug/hgl")
+            && !compiler_run.contains("t=\"$cache/compiler-$PIN\""),
+        "{compiler_run}"
+    );
+    // hgl-ai#1722: one CMake job at a time in the C++ conformance step.
+    assert_eq!(
+        step_of(&r, "conformance-cpp")
+            .env
+            .get("CMAKE_BUILD_PARALLEL_LEVEL")
+            .map(String::as_str),
+        Some("1")
+    );
     let conformance_run = step_of(&r, "conformance-cpp")
         .run_for(Platform::Linux)
         .unwrap();
