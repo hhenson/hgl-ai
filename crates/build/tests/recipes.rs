@@ -1465,11 +1465,42 @@ fn included_paths(src: &str) -> Result<Vec<String>, String> {
     let b = src.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
-    let skip_ws = |mut i: usize| {
-        while b.get(i).is_some_and(u8::is_ascii_whitespace) {
-            i += 1;
+    // The end of the line or (nested) block comment starting at `i`, if one does.
+    let comment_end = |mut i: usize| -> Option<usize> {
+        if src[i..].starts_with("//") {
+            Some(src[i..].find('\n').map_or(b.len(), |n| i + n))
+        } else if src[i..].starts_with("/*") {
+            let mut depth = 0;
+            while i < b.len() {
+                if src[i..].starts_with("/*") {
+                    depth += 1;
+                    i += 2;
+                } else if src[i..].starts_with("*/") {
+                    depth -= 1;
+                    i += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            Some(i)
+        } else {
+            None
         }
-        i
+    };
+    // Whitespace and comments between tokens.
+    let skip_ws = |mut i: usize| {
+        loop {
+            if b.get(i).is_some_and(u8::is_ascii_whitespace) {
+                i += 1;
+            } else if let Some(end) = comment_end(i) {
+                i = end;
+            } else {
+                return i;
+            }
+        }
     };
     // The end of a raw string starting at `i` (`r#"`), or None when `i` starts none.
     let raw_end = |i: usize| -> Option<(usize, usize, usize)> {
@@ -1498,24 +1529,8 @@ fn included_paths(src: &str) -> Result<Vec<String>, String> {
     };
     while i < b.len() {
         let c = b[i];
-        if src[i..].starts_with("//") {
-            i += src[i..].find('\n').unwrap_or(b.len() - i);
-        } else if src[i..].starts_with("/*") {
-            let mut depth = 0;
-            while i < b.len() {
-                if src[i..].starts_with("/*") {
-                    depth += 1;
-                    i += 2;
-                } else if src[i..].starts_with("*/") {
-                    depth -= 1;
-                    i += 2;
-                    if depth == 0 {
-                        break;
-                    }
-                } else {
-                    i += 1;
-                }
-            }
+        if let Some(end) = comment_end(i) {
+            i = end;
         } else if c == b'"' {
             i += 1;
             while i < b.len() && b[i] != b'"' {
@@ -1639,6 +1654,12 @@ fn included_paths_reads_every_supported_form_and_refuses_the_rest() {
         const D: &[u8] = include_bytes!{ "../bytes.bin" };
         const Q: char = '"'; fn f<'a>(_: &'a str) {}
         include!("gen.rs");
+        const G: &str = include_str!(/* c */ "../c1.md");
+        const H: &str = include_str! /* c */ ( // c
+            "../c2.md" /* c */);
+        const I: &str = include_str /* c */ ! /* /* nested */ */ ("../c3.md");
+        const J: &str = include_str!(concat!( /* c */ "../c4", // c
+            ".md" /* c */, ));
         const E: &str = include_str!(concat!(env!("OUT_DIR"), "/x.toml"));
         const F: &str = include_str!(concat!("profiles/", $part, ".sb"));
         include!(concat!(
@@ -1654,6 +1675,10 @@ fn included_paths_reads_every_supported_form_and_refuses_the_rest() {
             "../raw.md",
             "../bytes.bin",
             "gen.rs",
+            "../c1.md",
+            "../c2.md",
+            "../c3.md",
+            "../c4.md",
             "$OUT_DIR/x.toml",
             "profiles/$$.sb",
             "$CARGO_MANIFEST_DIR/tests/short.rs"
