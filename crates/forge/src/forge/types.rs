@@ -319,29 +319,6 @@ pub fn label_tier(pr: &Value) -> Option<u8> {
         .max()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rollup_states() {
-        assert_eq!(Checks::from_rollup(None), Checks::None);
-        assert_eq!(Checks::from_rollup(Some("SUCCESS")), Checks::Pass);
-        assert_eq!(Checks::from_rollup(Some("ERROR")), Checks::Fail);
-        assert_eq!(Checks::from_rollup(Some("EXPECTED")), Checks::Pending);
-    }
-
-    #[test]
-    fn parse_time_and_hold_active_forms() {
-        let now = parse_time("2026-01-05T12:00:00Z").unwrap();
-        assert!(hold_active("2026-01-05T12:55:49Z", now));
-        assert!(hold_active("20260105T125549Z", now));
-        assert!(!hold_active("2026-01-05T11:59Z", now));
-        assert!(hold_active("until the owner says", now));
-        assert!(!hold_active("", now));
-    }
-}
-
 /// [`super::LandPull`] from a `pulls/N` object. Every field it decides on must be present and of its
 /// type: a missing label list is an error, never "no labels".
 pub fn parse_land_pull(v: &Value) -> Result<super::LandPull> {
@@ -374,4 +351,27 @@ pub fn parse_land_pull(v: &Value) -> Result<super::LandPull> {
         author: v["user"]["login"].as_str().map(str::to_owned),
         labels,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rollup_states() {
+        assert_eq!(Checks::from_rollup(None), Checks::None);
+        assert_eq!(Checks::from_rollup(Some("SUCCESS")), Checks::Pass);
+        assert_eq!(Checks::from_rollup(Some("ERROR")), Checks::Fail);
+        assert_eq!(Checks::from_rollup(Some("EXPECTED")), Checks::Pending);
+    }
+
+    #[test]
+    fn parse_time_and_hold_active_forms() {
+        let now = parse_time("2026-01-05T12:00:00Z").unwrap();
+        assert!(hold_active("2026-01-05T12:55:49Z", now));
+        assert!(hold_active("20260105T125549Z", now));
+        assert!(!hold_active("2026-01-05T11:59Z", now));
+        assert!(hold_active("until the owner says", now));
+        assert!(!hold_active("", now));
+    }
 }
