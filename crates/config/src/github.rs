@@ -186,6 +186,32 @@ pub struct RepoGate {
         skip_serializing_if = "is_default_train_wait_minutes"
     )]
     pub train_wait_minutes: u32,
+    /// A pull request is small when its diff has this many changed lines or fewer
+    /// ([`is_small`]); a small one is never held for a batch (docs/roles.md). `0` means no
+    /// pull request is small.
+    #[serde(
+        default = "default_small_lines",
+        skip_serializing_if = "is_default_small_lines"
+    )]
+    pub small_lines: u64,
+}
+
+/// The default [`RepoGate::small_lines`].
+pub const DEFAULT_SMALL_LINES: u64 = 40;
+
+fn default_small_lines() -> u64 {
+    DEFAULT_SMALL_LINES
+}
+
+fn is_default_small_lines(value: &u64) -> bool {
+    *value == DEFAULT_SMALL_LINES
+}
+
+/// Whether a diff of `additions` and `deletions` is small under `limit`
+/// ([`RepoGate::small_lines`]): the two counts, every file, sum to at most `limit`. A `limit`
+/// of 0 turns smallness off. The only place that decides it.
+pub fn is_small(additions: u64, deletions: u64, limit: u64) -> bool {
+    limit > 0 && additions.saturating_add(deletions) <= limit
 }
 
 fn default_train_wait_minutes() -> u32 {
@@ -242,6 +268,7 @@ impl Default for RepoGate {
             auto_land_block_labels: default_auto_land_block_labels(),
             train: false,
             train_wait_minutes: default_train_wait_minutes(),
+            small_lines: DEFAULT_SMALL_LINES,
         }
     }
 }
@@ -608,6 +635,38 @@ mod tests {
         assert!(validate_gates(&gates, &[]).is_ok());
         gates.get_mut("alpha").unwrap().train_wait_minutes = 0;
         assert!(validate_gates(&gates, &[]).is_err());
+    }
+
+    #[test]
+    fn forty_lines_is_small_and_forty_one_is_not() {
+        assert!(is_small(40, 0, 40));
+        assert!(is_small(0, 40, 40));
+        assert!(is_small(25, 15, 40));
+        assert!(!is_small(25, 16, 40));
+        assert!(!is_small(41, 0, 40));
+        assert!(is_small(0, 0, 40));
+        assert!(!is_small(u64::MAX, 1, 40));
+    }
+
+    #[test]
+    fn small_lines_zero_turns_smallness_off() {
+        assert!(!is_small(0, 0, 0));
+        assert!(!is_small(1, 0, 0));
+    }
+
+    #[test]
+    fn small_lines_defaults_to_forty_and_is_per_repository() {
+        assert_eq!(RepoGate::default().small_lines, 40);
+        let gate: RepoGate = toml::from_str("").unwrap();
+        assert_eq!(gate.small_lines, 40);
+        assert_eq!(toml::to_string(&gate).unwrap(), "");
+        let gate: RepoGate = toml::from_str("small_lines = 10").unwrap();
+        assert_eq!(gate.small_lines, 10);
+        assert!(is_small(5, 5, gate.small_lines));
+        assert!(!is_small(5, 6, gate.small_lines));
+        assert_eq!(toml::to_string(&gate).unwrap().trim(), "small_lines = 10");
+        let off: RepoGate = toml::from_str("small_lines = 0").unwrap();
+        assert_eq!(off.small_lines, 0);
     }
 
     #[test]

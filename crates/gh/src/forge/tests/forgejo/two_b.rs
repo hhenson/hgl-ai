@@ -421,6 +421,40 @@ async fn forgejo_2b_round_lists_each_answer_and_names_the_silent() {
     assert!(fx.t.all_authenticated());
 }
 
+/// The round carries each pull request's added and deleted lines at its head (hgl-ai#1784);
+/// a pull request the forge gives no counts for has none.
+#[tokio::test]
+async fn forgejo_2b_round_carries_the_changed_lines_at_the_head() {
+    let open = json!([
+        pull(
+            1,
+            "b1",
+            C_HEAD,
+            "org-alpha/alpha",
+            json!({"labels": [], "additions": 25, "deletions": 15})
+        ),
+        pull(2, "b2", C_OTHER, "org-alpha/alpha", json!({"labels": []})),
+    ]);
+    let t = script()
+        .ok(R, "{}")
+        .ok(&format!("{R}/branches/main"), &branch(C_MAIN))
+        .page(
+            &format!("{R}/pulls?state=open&limit=50"),
+            &open.to_string(),
+            2,
+            None,
+        );
+    let t = quiet_evidence(t, "alpha", 1, C_HEAD);
+    let t = quiet_evidence(t, "alpha", 2, C_OTHER);
+    let fx = fleet_of(t, &["alpha"], |_| {});
+    let round = fx.fleet.open_pull_requests().await.unwrap();
+    let pulls = round.repo("alpha").unwrap().pulls.clone().unwrap();
+    assert_eq!(
+        pulls.iter().map(|p| p.lines).collect::<Vec<_>>(),
+        [Some((25, 15)), None]
+    );
+}
+
 /// R1's allowance: Forgejo meters no reads, so a round never sets `hold`.
 #[tokio::test]
 async fn forgejo_2b_round_is_unmetered() {

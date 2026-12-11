@@ -510,6 +510,14 @@ impl Settings {
         self.repos.iter().any(|r| r == repo) && self.gates.get(repo).is_some_and(|g| g.train)
     }
 
+    /// `[github.gate.<repo>] small_lines`: the largest diff, in changed lines, that is small
+    /// (default 40; 0 means none is). Pass it to [`hgl_ai_config::github::is_small`].
+    pub fn small_lines(&self, repo: &str) -> u64 {
+        self.gates
+            .get(&self.repo_name(repo))
+            .map_or_else(|| RepoGate::default().small_lines, |gate| gate.small_lines)
+    }
+
     pub fn train_wait_minutes(&self, repo: &str) -> u32 {
         self.gates.get(repo).map_or_else(
             || RepoGate::default().train_wait_minutes,

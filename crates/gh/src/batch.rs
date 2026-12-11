@@ -81,6 +81,10 @@ pub struct Batch {
     #[serde(default, alias = "carry")]
     drop_source: Option<DropSource>,
     pending: Option<Drop>,
+    /// The members that are small at their heads (PR, changed lines), as `open` counted
+    /// them; not recorded.
+    #[serde(skip)]
+    pub small: Vec<(u64, u64)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,6 +134,17 @@ impl Batch {
                     .iter()
                     .all(|m| !source.overlaps.contains(&m.pr))
         })
+    }
+
+    /// One line for each small member: it never has to wait for a batch, and its place here
+    /// is the controller's exception (docs/roles.md).
+    pub fn small_notes(&self) -> Vec<String> {
+        self.small
+            .iter()
+            .map(|(pr, lines)| {
+                format!("#{pr} is small ({lines} lines): it does not have to wait for this batch")
+            })
+            .collect()
     }
 
     fn draft(&self) -> Result<u64> {
@@ -265,8 +280,16 @@ impl<G: Gh> Service<'_, G> {
                 dropped: Vec::new(),
                 pending: None,
                 drop_source: None,
+                small: Vec::new(),
             }
         };
+        batch.small = small_members(
+            &git,
+            &batch.main,
+            &batch.members,
+            self.settings.small_lines(self.repo),
+        )
+        .await?;
         let Some(lock) = lock else {
             self.verify_members(&batch.main, &batch.members, true)
                 .await?;
@@ -489,6 +512,25 @@ impl<G: Gh> Service<'_, G> {
             .paths
             .is_subset(&dropped))
     }
+}
+
+/// The members whose diff at their head is small ([`hgl_ai_config::github::is_small`] under
+/// `limit`), with their changed lines: counted from Git for the exact head, so a head that
+/// moved is counted again by the next `open`. Never refuses a member.
+async fn small_members(
+    git: &Git,
+    main: &str,
+    members: &[Member],
+    limit: u64,
+) -> Result<Vec<(u64, u64)>> {
+    let mut small = Vec::new();
+    for member in members {
+        let changes = git.member_changes(main, member).await?;
+        if hgl_ai_config::github::is_small(changes.additions, changes.deletions, limit) {
+            small.push((member.pr, changes.lines()));
+        }
+    }
+    Ok(small)
 }
 
 fn prefix(repo: &str) -> String {

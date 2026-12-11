@@ -205,7 +205,7 @@ In practice:
   findings on the member at its head and sends one
   PROTO-19 batch receipt. Charge findings involving multiple members to the
   later member in merge order. Send a PR to single review after an hour if
-  a batch has not formed.
+  a batch has not formed, and a small pull request (see Small change) at once.
   `gh batch drop REPO BATCH PR@HEAD` sends back a member with findings and
   rebuilds the draft. The returned member follows focused single-PR re-review.
   Further drops may use findings from the same receipt at each member's
@@ -238,6 +238,22 @@ In practice:
     file with any remaining member, none of them touches a global path, and the
     rebuilt batch passes its gate. Otherwise the reviewer re-reviews the rebuilt
     batch head, focusing on the overlap.
+- **Small change (owner 2026-12-11, hgl-ai#1721 thread q-a05e2c7e).** HPH: "accept a:
+  Both." Item 1: "Small change. It goes to one reviewer at Ready and is never held for
+  a batch (40 changed lines or fewer)."
+  - A pull request is *small* when its diff at the head has 40 changed lines or
+    fewer: additions plus deletions, every file counted. `[github.gate.<repo>]
+    small_lines` sets the limit (default 40; 0: none is small). The one function
+    `is_small` decides it, and `gh batch open` prints a line for each small member.
+  - A small pull request goes to one reviewer when it is Ready. It joins no review
+    set and waits for no batch review.
+  - When its receipt is clean and its gate has passed, it goes to landing alone. It
+    waits for no landing batch to form.
+  - Size changes the waiting and nothing else. The receipt from another family at the
+    exact head, the gate on the exact merged tree and any sign-off the paths need are
+    still required. A head that moves is counted again.
+  - The controller and the operator keep the exceptions: either may put a small
+    pull request in a batch that is going out anyway, and says so on the pull request.
 - **Endorsed behaviour is recorded (owner 2026-12-11).** When the owner approves of
   something a role did, as well as when he corrects one, the seat that hears it
   records it for every role: a rule in this file (or the role's runbook) with the

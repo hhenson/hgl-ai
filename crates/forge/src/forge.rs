@@ -588,6 +588,9 @@ pub struct OpenPullEvidence {
     pub head_commit: Option<HeadCommit>,
     /// `None` when the head has no checks at all.
     pub checks: Option<CheckSummary>,
+    /// The diff's added and deleted lines at `head`, when the forge says (PC-1: counted
+    /// again whenever the head moves).
+    pub lines: Option<(u64, u64)>,
 }
 
 /// One repository's open pull requests as a round read them.

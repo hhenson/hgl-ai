@@ -1003,3 +1003,117 @@ async fn batch_checks_the_account_that_writes() {
     unsupported(preflight(&forgejo, &gh).await);
     assert!(gh.calls().is_empty(), "{:?}", gh.calls());
 }
+
+/// A repository whose member `n` adds `lines[n - 1]` lines in a file of its own.
+fn sized_repo(lines: &[usize]) -> Repo {
+    let dir = tempfile::tempdir().unwrap();
+    git(dir.path(), &["init", "-qb", "main"]);
+    std::fs::write(dir.path().join("base"), "base\n").unwrap();
+    git(dir.path(), &["add", "."]);
+    git(dir.path(), &["commit", "-qm", "base"]);
+    let main = git(dir.path(), &["rev-parse", "HEAD"]);
+    let mut members = Vec::new();
+    for (i, n) in lines.iter().enumerate() {
+        let pr = i as u64 + 1;
+        git(dir.path(), &["switch", "-qC", &format!("pr-{pr}"), &main]);
+        std::fs::write(dir.path().join(format!("m{pr}")), "x\n".repeat(*n)).unwrap();
+        git(dir.path(), &["add", "."]);
+        git(dir.path(), &["commit", "-qm", "member"]);
+        members.push(MemberHead {
+            pr,
+            head: git(dir.path(), &["rev-parse", "HEAD"]),
+        });
+    }
+    git(dir.path(), &["switch", "-q", "main"]);
+    Repo { dir, main, members }
+}
+
+async fn small_of(repo: &Repo, limit: u64) -> Vec<(u64, u64)> {
+    let members: Vec<_> = repo
+        .members
+        .iter()
+        .cloned()
+        .map(|at| Member { task: at.pr, at })
+        .collect();
+    let git = Git::fetch(repo.url(), &repo.main, &members, None)
+        .await
+        .unwrap();
+    small_members(&git, &repo.main, &members, limit)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn batch_open_names_each_small_member_and_keeps_it() {
+    let repo = sized_repo(&[40, 41, 3]);
+    assert_eq!(small_of(&repo, 40).await, [(1, 40), (3, 3)]);
+    // A per-repository limit, and 0 turns smallness off: today's behaviour.
+    assert_eq!(small_of(&repo, 3).await, [(3, 3)]);
+    assert!(small_of(&repo, 0).await.is_empty());
+}
+
+#[tokio::test]
+async fn batch_small_count_follows_a_moved_head() {
+    let repo = sized_repo(&[40]);
+    assert_eq!(small_of(&repo, 40).await, [(1, 40)]);
+    // The member grows by one line: the new head, counted again, is not small.
+    git(repo.dir.path(), &["switch", "-q", "pr-1"]);
+    std::fs::write(repo.dir.path().join("m1"), "x\n".repeat(41)).unwrap();
+    git(repo.dir.path(), &["commit", "-qam", "grow"]);
+    let head = git(repo.dir.path(), &["rev-parse", "HEAD"]);
+    let moved = Repo {
+        members: vec![MemberHead { pr: 1, head }],
+        ..repo
+    };
+    assert!(small_of(&moved, 40).await.is_empty());
+}
+
+#[tokio::test]
+async fn batch_counts_deleted_lines_too() {
+    let repo = sized_repo(&[]);
+    let dir = repo.dir.path();
+    std::fs::write(dir.join("big"), "y\n".repeat(30)).unwrap();
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "-qm", "big on main"]);
+    let main = git(dir, &["rev-parse", "HEAD"]);
+    git(dir, &["switch", "-qC", "pr-2", &main]);
+    std::fs::write(dir.join("big"), "z\n".repeat(11)).unwrap();
+    git(dir, &["commit", "-qam", "shrink"]);
+    let head = git(dir, &["rev-parse", "HEAD"]);
+    git(dir, &["switch", "-q", "main"]);
+    let repo = Repo {
+        main,
+        members: vec![MemberHead { pr: 2, head }],
+        ..repo
+    };
+    // 11 added and 30 deleted: 41 lines, not small; at 41 it is.
+    assert!(small_of(&repo, 40).await.is_empty());
+    assert_eq!(small_of(&repo, 41).await, [(2, 41)]);
+}
+
+#[test]
+fn small_notes_name_the_member_and_its_lines() {
+    let mut batch = Batch {
+        id: 1,
+        main: "m".into(),
+        tip: "t".into(),
+        members: Vec::new(),
+        omitted: Vec::new(),
+        draft_pr: None,
+        dropped: Vec::new(),
+        reviewer_families: Vec::new(),
+        requested: Vec::new(),
+        drop_source: None,
+        pending: None,
+        small: vec![(7, 12)],
+    };
+    assert_eq!(
+        batch.small_notes(),
+        ["#7 is small (12 lines): it does not have to wait for this batch"]
+    );
+    // The count is not recorded: the batch round-trips without it.
+    let again: Batch = serde_json::from_str(&serde_json::to_string(&batch).unwrap()).unwrap();
+    assert!(again.small.is_empty());
+    batch.small.clear();
+    assert!(batch.small_notes().is_empty());
+}

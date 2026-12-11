@@ -42,7 +42,7 @@ fragment R on Repository {{
     totalCount
     pageInfo {{ hasNextPage endCursor }}
     nodes {{
-      number isDraft headRefOid headRefName isCrossRepository baseRefName updatedAt url
+      number isDraft headRefOid headRefName isCrossRepository baseRefName updatedAt url additions deletions
       labels(first: 100) {{ nodes {{ name }} pageInfo {{ hasNextPage }} }}
       reviewThreads(first: 100) {{ totalCount nodes {{ isResolved }} }}
       early: comments(first: {EARLY}) {{ totalCount nodes {{ databaseId author {{ login }} body createdAt updatedAt }} }}
@@ -246,6 +246,10 @@ pub fn evidence(p: &Value) -> Option<OpenPullEvidence> {
             .collect(),
         head_commit: commit.map(head_commit),
         checks,
+        lines: p
+            .get("additions")
+            .and_then(Value::as_u64)
+            .zip(p.get("deletions").and_then(Value::as_u64)),
         head,
     })
 }
@@ -449,4 +453,29 @@ pub(crate) async fn commit_evidence(
         .and_then(|page| page.pointer("/data/repository/object"))
         .filter(|commit| commit.is_object())
         .map(head_commit))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn the_scan_reads_the_diff_size_and_the_row_keeps_it() {
+        assert!(batch_query(1).contains("url additions deletions"));
+        let pull = |extra: Value| {
+            let mut p = json!({"number": 1, "headRefOid": "a".repeat(40)});
+            p.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            evidence(&p).unwrap()
+        };
+        assert_eq!(
+            pull(json!({"additions": 25, "deletions": 15})).lines,
+            Some((25, 15))
+        );
+        assert_eq!(pull(json!({"additions": 25})).lines, None);
+        assert_eq!(pull(json!({})).lines, None);
+    }
 }
