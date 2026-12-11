@@ -128,7 +128,8 @@ pub trait Hub {
     ) -> impl Future<Output = Result<Vec<HostRecord>, String>> {
         async { hosts_as(cfg, Some(credential)).await }
     }
-    /// Append one JSON record of a forge difference restored by `doctor --fix`.
+    /// Append one JSON record of a forge difference restored by `doctor --fix`. The exact
+    /// retained record is idempotent, so a lost response can be retried safely.
     fn record_forge_fix(
         &self,
         cfg: &Config,
@@ -862,7 +863,7 @@ impl Hub for BusHub {
 
     async fn record_forge_fix(&self, cfg: &Config, record: &str) -> Result<(), String> {
         let bus = Bus::connect(cfg).await.map_err(|e| e.to_string())?;
-        bus.append_line(hgl_ai_proto::KEY_FORGE_FIXES, record)
+        bus.append_line_once(hgl_ai_proto::KEY_FORGE_FIXES, record)
             .await
             .map(drop)
             .map_err(|e| e.to_string())
@@ -914,6 +915,8 @@ pub(crate) mod fake {
         pub forge_fixes: RefCell<Vec<String>>,
         /// One-based append attempt to reject, for partial-publication recovery tests.
         pub forge_fix_fail_at: Option<usize>,
+        /// Commit this one-based append attempt but return a lost-response error.
+        pub forge_fix_lose_response_at: Option<usize>,
         pub forge_fix_attempts: Cell<usize>,
         /// What [`Hub::server_version`] answers when reachable.
         pub version: String,
@@ -944,6 +947,7 @@ pub(crate) mod fake {
                 active_recipes: Vec::new(),
                 forge_fixes: RefCell::new(Vec::new()),
                 forge_fix_fail_at: None,
+                forge_fix_lose_response_at: None,
                 forge_fix_attempts: Cell::new(0),
                 version: "2.15.3".into(),
                 train_holder: None,
@@ -1062,12 +1066,18 @@ pub(crate) mod fake {
         }
         async fn record_forge_fix(&self, cfg: &Config, record: &str) -> Result<(), String> {
             self.answer("forge_fix", cfg).map_err(|e| e.to_string())?;
+            if self.forge_fixes.borrow().iter().any(|line| line == record) {
+                return Ok(());
+            }
             let attempt = self.forge_fix_attempts.get() + 1;
             self.forge_fix_attempts.set(attempt);
             if self.forge_fix_fail_at == Some(attempt) {
                 return Err("injected forge fix append failure".into());
             }
             self.forge_fixes.borrow_mut().push(record.to_string());
+            if self.forge_fix_lose_response_at == Some(attempt) {
+                return Err("injected lost forge fix append response".into());
+            }
             Ok(())
         }
         async fn active_recipes(&self, cfg: &Config) -> Result<Vec<ActiveRecipe>, String> {

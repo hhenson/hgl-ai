@@ -156,11 +156,24 @@ impl Bus {
     /// newline of `line` is dropped; the old value gets one if it lacks it.
     /// Returns the new revision.
     pub async fn append_line(&self, key: &str, line: &str) -> Result<u64> {
+        self.append_line_inner(key, line, false).await
+    }
+
+    /// Append `line` unless that exact line is already present. Retrying a committed append
+    /// whose response was lost is therefore a successful no-op.
+    pub async fn append_line_once(&self, key: &str, line: &str) -> Result<u64> {
+        self.append_line_inner(key, line, true).await
+    }
+
+    async fn append_line_inner(&self, key: &str, line: &str, once: bool) -> Result<u64> {
         let line = line.strip_suffix('\n').unwrap_or(line);
         for attempt in 0..APPEND_ATTEMPTS {
             let res = match self.state_get(key).await? {
                 None => self.state_create(key, &format!("{line}\n")).await,
                 Some(e) => {
+                    if once && e.value.lines().any(|existing| existing == line) {
+                        return Ok(e.revision);
+                    }
                     let mut value = e.value;
                     if !value.is_empty() && !value.ends_with('\n') {
                         value.push('\n');

@@ -5,6 +5,7 @@
 
 use std::future::Future;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use hgl_ai_bus::{Bus, TickClock, TickSource, TickSubscriber, UtcClock};
@@ -14,6 +15,7 @@ use hgl_ai_config::{
 use hgl_ai_proto::timer::SCHEDULE_FORGE_DOCTOR;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use super::Check;
 use crate::forge::api::{Client, Req};
@@ -42,6 +44,7 @@ struct Difference {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct FixRecord {
+    id: String,
     at: String,
     trigger: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -53,19 +56,96 @@ struct FixRecord {
 }
 
 impl FixRecord {
-    fn new(source: FixSource, found: Vec<Difference>, change: String) -> Self {
+    fn new(run: &str, source: FixSource, found: Vec<Difference>, change: String) -> Self {
         let (trigger, schedule, tick) = match source {
             FixSource::Manual => ("manual", None, None),
             FixSource::Scheduled { seq } => ("scheduled", Some(SCHEDULE_FORGE_DOCTOR), Some(seq)),
         };
+        let put_back = hgl_ai_proto::redact::single_line(&change, 4096);
+        let id = hex::encode(Sha256::digest(format!("{run}\n{put_back}").as_bytes()));
         Self {
+            id,
             at: hgl_ai_proto::utc_now_stamp(),
             trigger: trigger.to_string(),
             schedule: schedule.map(str::to_string),
             tick,
             found,
-            put_back: hgl_ai_proto::redact::single_line(&change, 4096),
+            put_back,
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum IntentState {
+    Intended,
+    Completed,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PendingFix {
+    run: String,
+    state: IntentState,
+    record: FixRecord,
+}
+
+fn new_fix_run() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let stamp = hgl_ai_proto::utc_now_stamp();
+    let mut hash = Sha256::new();
+    hash.update(stamp.as_bytes());
+    hash.update(std::process::id().to_be_bytes());
+    hash.update(COUNTER.fetch_add(1, Ordering::Relaxed).to_be_bytes());
+    hash.update(format!("{:?}", std::thread::current().id()).as_bytes());
+    format!("{}-{}", stamp, &hex::encode(hash.finalize())[..12])
+}
+
+struct FixJournal<'a> {
+    sys: &'a dyn System,
+    path: &'a Path,
+    source: FixSource,
+    found: &'a [Difference],
+    run: &'a str,
+    records: &'a mut Vec<PendingFix>,
+}
+
+impl FixJournal<'_> {
+    fn index(&self, change: &str) -> Option<usize> {
+        let put_back = hgl_ai_proto::redact::single_line(change, 4096);
+        self.records
+            .iter()
+            .position(|pending| pending.run == self.run && pending.record.put_back == put_back)
+    }
+}
+
+impl crate::forge::provision::ChangeObserver for FixJournal<'_> {
+    fn intend(&mut self, change: &str) -> crate::Result<()> {
+        if self.index(change).is_none() {
+            self.records.push(PendingFix {
+                run: self.run.to_string(),
+                state: IntentState::Intended,
+                record: FixRecord::new(
+                    self.run,
+                    self.source,
+                    self.found.to_vec(),
+                    change.to_string(),
+                ),
+            });
+            if let Err(e) = save_pending(self.sys, self.path, self.records) {
+                self.records.pop();
+                return Err(other(e));
+            }
+            return Ok(());
+        }
+        save_pending(self.sys, self.path, self.records).map_err(other)
+    }
+
+    fn complete(&mut self, change: &str) -> crate::Result<()> {
+        let index = self
+            .index(change)
+            .ok_or_else(|| other("forge fix completion has no durable intent"))?;
+        self.records[index].state = IntentState::Completed;
+        save_pending(self.sys, self.path, self.records).map_err(other)
     }
 }
 
@@ -81,7 +161,7 @@ fn pending_path(sys: &dyn System, f: &ForgeInstall) -> std::path::PathBuf {
         .join("forge-fixes.pending.json")
 }
 
-fn load_pending(sys: &dyn System, path: &Path) -> Result<Vec<FixRecord>, String> {
+fn load_pending(sys: &dyn System, path: &Path) -> Result<Vec<PendingFix>, String> {
     let text = match sys.read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -90,7 +170,7 @@ fn load_pending(sys: &dyn System, path: &Path) -> Result<Vec<FixRecord>, String>
     serde_json::from_str(&text).map_err(|e| format!("cannot parse {}: {e}", path.display()))
 }
 
-fn save_pending(sys: &dyn System, path: &Path, records: &[FixRecord]) -> Result<(), String> {
+fn save_pending(sys: &dyn System, path: &Path, records: &[PendingFix]) -> Result<(), String> {
     if records.is_empty() {
         return sys
             .remove_file(path)
@@ -106,10 +186,14 @@ async fn publish_pending(
     hub: &impl Hub,
     cfg: &Config,
     path: &Path,
-    mut records: Vec<FixRecord>,
+    mut records: Vec<PendingFix>,
 ) -> (Vec<Check>, bool) {
     let mut out = Vec::new();
-    while let Some(record) = records.first() {
+    while let Some(pending) = records.first() {
+        if pending.state == IntentState::Intended {
+            return (out, false);
+        }
+        let record = &pending.record;
         let json = serde_json::to_string(record).expect("forge fix record serializes");
         let change = record.put_back.clone();
         if let Err(e) = hub.record_forge_fix(cfg, &json).await {
@@ -198,45 +282,83 @@ pub(super) async fn fix(
             return out;
         }
     };
-    let (published, complete) = publish_pending(sys, hub, cfg, &path, pending).await;
-    out.extend(published);
-    if !complete || found.is_empty() {
-        if found.is_empty() {
-            let mut all = before;
-            all.extend(out);
-            return all;
+    let uncertain_run = pending
+        .iter()
+        .find(|pending| pending.state == IntentState::Intended)
+        .map(|pending| pending.run.clone());
+    let had_uncertain = uncertain_run.is_some();
+    let mut records;
+    let run;
+    if let Some(active_run) = uncertain_run {
+        records = pending;
+        run = active_run;
+    } else {
+        let (published, complete) = publish_pending(sys, hub, cfg, &path, pending).await;
+        out.extend(published);
+        if !complete || found.is_empty() {
+            if found.is_empty() {
+                let mut all = before;
+                all.extend(out);
+                return all;
+            }
+            out.extend(
+                checks_inner(
+                    sys,
+                    f,
+                    http,
+                    configured_hub_store,
+                    chrono::Utc::now(),
+                    inventory,
+                )
+                .await,
+            );
+            return out;
         }
-        out.extend(
-            checks_inner(
-                sys,
-                f,
-                http,
-                configured_hub_store,
-                chrono::Utc::now(),
-                inventory,
-            )
-            .await,
-        );
-        return out;
+        records = Vec::new();
+        run = new_fix_run();
     }
 
-    let mut records = Vec::new();
-    let attempted = crate::forge::provision::provision_report_observed(
-        sys,
-        f,
-        inventory,
-        http,
-        &mut |change| {
-            records.push(FixRecord::new(source, found.clone(), change));
-            save_pending(sys, &path, &records).map_err(other)
-        },
-    )
-    .await;
+    let attempted = {
+        let mut journal = FixJournal {
+            sys,
+            path: &path,
+            source,
+            found: &found,
+            run: &run,
+            records: &mut records,
+        };
+        crate::forge::provision::provision_report_observed(sys, f, inventory, http, &mut journal)
+            .await
+    };
     let (report, failure) = match attempted {
         Ok(report) => (report, None),
         Err(failure) => (failure.report, Some(failure.error)),
     };
     let changed = !report.changes.is_empty();
+    let after = checks_inner(
+        sys,
+        f,
+        http,
+        configured_hub_store,
+        chrono::Utc::now(),
+        inventory,
+    )
+    .await;
+    if !after.iter().any(fixable) {
+        for pending in records
+            .iter_mut()
+            .filter(|pending| pending.run == run && pending.state == IntentState::Intended)
+        {
+            pending.state = IntentState::Completed;
+        }
+        if let Err(e) = save_pending(sys, &path, &records) {
+            out.push(Check::fail(
+                "forge fix record",
+                format!("cannot confirm the pending repairs: {e}"),
+                "restore local state write access, then rerun `hgl-ai doctor --fix`",
+            ));
+        }
+    }
     let (published, _) = publish_pending(sys, hub, cfg, &path, records).await;
     out.extend(published);
     if let Some(error) = failure {
@@ -245,24 +367,14 @@ pub(super) async fn fix(
             error.to_string(),
             "rerun `hgl-ai doctor --fix`",
         ));
-    } else if !changed {
+    } else if !changed && !had_uncertain {
         out.push(Check::fail(
             "forge fix",
             "provisioning made no change for the reported differences",
             "inspect the remaining doctor findings",
         ));
     }
-    out.extend(
-        checks_inner(
-            sys,
-            f,
-            http,
-            configured_hub_store,
-            chrono::Utc::now(),
-            inventory,
-        )
-        .await,
-    );
+    out.extend(after);
     out
 }
 
@@ -1953,8 +2065,26 @@ required_approvals = 1
         let path = pending_path(&sys, &f);
         let cfg: Config = toml::from_str("host = \"test\"\n").unwrap();
         let records = vec![
-            FixRecord::new(FixSource::Scheduled { seq: 3 }, Vec::new(), "one".into()),
-            FixRecord::new(FixSource::Scheduled { seq: 3 }, Vec::new(), "two".into()),
+            PendingFix {
+                run: "run".into(),
+                state: IntentState::Completed,
+                record: FixRecord::new(
+                    "run",
+                    FixSource::Scheduled { seq: 3 },
+                    Vec::new(),
+                    "one".into(),
+                ),
+            },
+            PendingFix {
+                run: "run".into(),
+                state: IntentState::Completed,
+                record: FixRecord::new(
+                    "run",
+                    FixSource::Scheduled { seq: 3 },
+                    Vec::new(),
+                    "two".into(),
+                ),
+            },
         ];
         save_pending(&sys, &path, &records).unwrap();
         let mut hub = crate::hub::fake::FakeHub::up();
@@ -1964,13 +2094,150 @@ required_approvals = 1
         assert_eq!(hub.forge_fixes.borrow().len(), 1);
         let owed = load_pending(&sys, &path).unwrap();
         assert_eq!(owed.len(), 1);
-        assert_eq!(owed[0].put_back, "two");
+        assert_eq!(owed[0].record.put_back, "two");
 
         hub.forge_fix_fail_at = None;
         let (_, complete) = publish_pending(&sys, &hub, &cfg, &path, owed).await;
         assert!(complete);
         assert_eq!(hub.forge_fixes.borrow().len(), 2);
         assert!(!sys.exists(&path));
+    }
+
+    #[tokio::test]
+    async fn a_committed_append_with_a_lost_response_is_not_published_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let sys = Fake::new(dir.path(), crate::Os::Linux);
+        let f = forge(dir.path());
+        let path = pending_path(&sys, &f);
+        let cfg: Config = toml::from_str("host = \"test\"\n").unwrap();
+        let records = vec![PendingFix {
+            run: "stable-run".into(),
+            state: IntentState::Completed,
+            record: FixRecord::new(
+                "stable-run",
+                FixSource::Scheduled { seq: 4 },
+                Vec::new(),
+                "one".into(),
+            ),
+        }];
+        save_pending(&sys, &path, &records).unwrap();
+        let mut hub = crate::hub::fake::FakeHub::up();
+        hub.forge_fix_lose_response_at = Some(1);
+        let (_, complete) = publish_pending(&sys, &hub, &cfg, &path, records).await;
+        assert!(!complete);
+        assert_eq!(hub.forge_fixes.borrow().len(), 1);
+
+        hub.forge_fix_lose_response_at = None;
+        let owed = load_pending(&sys, &path).unwrap();
+        let (_, complete) = publish_pending(&sys, &hub, &cfg, &path, owed).await;
+        assert!(complete);
+        let records = hub.forge_fixes.borrow();
+        assert_eq!(records.len(), 1, "the committed line was appended twice");
+        let record: Value = serde_json::from_str(&records[0]).unwrap();
+        assert!(record["id"].as_str().is_some_and(|id| !id.is_empty()));
+        drop(records);
+        assert!(!sys.exists(&path));
+    }
+
+    #[tokio::test]
+    async fn interruption_after_remote_success_reconciles_the_intent_before_publishing() {
+        struct Interrupt<'a>(FixJournal<'a>);
+        impl crate::forge::provision::ChangeObserver for Interrupt<'_> {
+            fn intend(&mut self, line: &str) -> crate::Result<()> {
+                crate::forge::provision::ChangeObserver::intend(&mut self.0, line)
+            }
+            fn complete(&mut self, _: &str) -> crate::Result<()> {
+                Err(other("interrupted after remote success"))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let sys = setup(dir.path());
+        let issuer = crate::forge::attest::test_key();
+        sys.write(
+            &dir.path().join("attest.seed"),
+            format!("{}\n", issuer.seed().unwrap()).as_bytes(),
+            0o600,
+        )
+        .unwrap();
+        sys.write(
+            &dir.path().join("attest.pub"),
+            format!("{}\n", issuer.public_key()).as_bytes(),
+            0o644,
+        )
+        .unwrap();
+        let f = forge(dir.path());
+        let cfg: Config = toml::from_str("host = \"test\"\n").unwrap();
+        let w = provisioned();
+        w.protection.lock().unwrap()["merge_whitelist_usernames"] = json!(["lander", "bridge-a"]);
+        let (http, transport) = w.http_with_log();
+        let before = checks_with_inventory(&sys, &f, &inventory(), &http).await;
+        let found: Vec<Difference> = before
+            .iter()
+            .filter(|check| fixable(check))
+            .map(|check| Difference {
+                check: check.name.clone(),
+                detail: check.detail.clone(),
+            })
+            .collect();
+        let path = pending_path(&sys, &f);
+        let mut records = Vec::new();
+        let interrupted = {
+            let journal = FixJournal {
+                sys: &sys,
+                path: &path,
+                source: FixSource::Scheduled { seq: 7 },
+                found: &found,
+                run: "interrupted-run",
+                records: &mut records,
+            };
+            let mut observer = Interrupt(journal);
+            crate::forge::provision::provision_report_observed(
+                &sys,
+                &f,
+                Some(&inventory()),
+                &http,
+                &mut observer,
+            )
+            .await
+        };
+        assert!(interrupted.is_err());
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].state, IntentState::Intended);
+        let owed = load_pending(&sys, &path).unwrap();
+        assert_eq!(owed.len(), 1);
+        assert_eq!(owed[0].state, IntentState::Intended);
+        let owner_writes = || {
+            transport
+                .seen()
+                .into_iter()
+                .filter(|r| {
+                    token(r.authorization.as_deref()) == Some("admintoken")
+                        && r.method != Method::Get
+                })
+                .count()
+        };
+        assert_eq!(owner_writes(), 1, "the remote mutation succeeded");
+
+        let hub = crate::hub::fake::FakeHub::up();
+        let clean = checks_with_inventory(&sys, &f, &inventory(), &http).await;
+        assert!(!clean.iter().any(fixable));
+        let recovered = fix(
+            &sys,
+            &hub,
+            &cfg,
+            &f,
+            Some(&inventory()),
+            &http,
+            None,
+            clean,
+            FixSource::Scheduled { seq: 8 },
+        )
+        .await;
+        assert!(!crate::doctor::any_fail(&recovered), "{recovered:#?}");
+        assert_eq!(hub.forge_fixes.borrow().len(), 1);
+        assert!(!sys.exists(&path));
+        assert_eq!(owner_writes(), 1, "reconciliation did not mutate again");
     }
 
     #[tokio::test]
@@ -2021,7 +2288,7 @@ required_approvals = 1
             Level::Warn
         );
         let pending = pending_path(&sys, &f);
-        let owed: Vec<FixRecord> =
+        let owed: Vec<PendingFix> =
             serde_json::from_str(&sys.read_to_string(&pending).unwrap()).unwrap();
         assert_eq!(owed.len(), 2, "{owed:?}");
         assert!(unavailable.forge_fixes.borrow().is_empty());

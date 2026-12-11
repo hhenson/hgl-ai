@@ -71,11 +71,16 @@ async fn call(http: &Client, dry: bool, req: Req) -> Result<Reply> {
         .map_err(|e| other(format!("{line}: {e}")))
 }
 
+pub(crate) trait ChangeObserver {
+    fn intend(&mut self, line: &str) -> Result<()>;
+    fn complete(&mut self, line: &str) -> Result<()>;
+}
+
 #[derive(Default)]
 struct Log<'a> {
     lines: Vec<String>,
     changes: Vec<String>,
-    on_change: Option<&'a mut dyn FnMut(String) -> Result<()>>,
+    observer: Option<&'a mut dyn ChangeObserver>,
 }
 
 impl Log<'_> {
@@ -83,12 +88,19 @@ impl Log<'_> {
         self.lines.push(line);
     }
 
-    fn change(&mut self, line: String) -> Result<()> {
-        if let Some(on_change) = self.on_change.as_deref_mut() {
-            on_change(line.clone())?;
+    fn intend(&mut self, line: &str) -> Result<()> {
+        if let Some(observer) = self.observer.as_deref_mut() {
+            observer.intend(line)?;
         }
-        self.lines.push(line.clone());
-        self.changes.push(line);
+        Ok(())
+    }
+
+    fn change(&mut self, line: &str) -> Result<()> {
+        if let Some(observer) = self.observer.as_deref_mut() {
+            observer.complete(line)?;
+        }
+        self.lines.push(line.to_string());
+        self.changes.push(line.to_string());
         Ok(())
     }
 }
@@ -138,9 +150,9 @@ pub(crate) async fn provision_report_observed(
     f: &ForgeInstall,
     inventory: Option<&Forge>,
     http: &Client,
-    on_change: &mut dyn FnMut(String) -> Result<()>,
+    observer: &mut dyn ChangeObserver,
 ) -> std::result::Result<Report, Failure> {
-    provision_report_inner(sys, f, inventory, http, Some(on_change)).await
+    provision_report_inner(sys, f, inventory, http, Some(observer)).await
 }
 
 async fn provision_report_inner(
@@ -148,10 +160,10 @@ async fn provision_report_inner(
     f: &ForgeInstall,
     inventory: Option<&Forge>,
     http: &Client,
-    on_change: Option<&mut dyn FnMut(String) -> Result<()>>,
+    observer: Option<&mut dyn ChangeObserver>,
 ) -> std::result::Result<Report, Failure> {
     let mut log = Log {
-        on_change,
+        observer,
         ..Log::default()
     };
     let result = provision_inner(sys, f, inventory, http, &mut log).await;
@@ -233,8 +245,10 @@ async fn provision_inner(
         let path = format!("/repos/{}/{repo}", f.owner());
         let mut r = call(http, dry, Req::get(&path, &admin)).await?;
         if r.status == 404 && configured.is_some_and(|r| r.make) {
+            let change = format!("repo {repo}: created");
+            out.intend(&change)?;
             create_repository(http, dry, &admin, f.owner(), repo, &f.main_branch).await?;
-            out.change(format!("repo {repo}: created"))?;
+            out.change(&change)?;
             if dry {
                 continue;
             }
@@ -525,21 +539,25 @@ async fn ensure_teams(
                 if !team_permission_matches(v, team.permission) {
                     let path = format!("/teams/{team_id}");
                     let body = team_body(name, team.permission, false).to_string();
+                    let change = format!("team {name}: permission updated");
+                    out.intend(&change)?;
                     let r = call(http, dry, Req::with("PATCH", &path, admin, &body)).await?;
                     if !r.ok() {
                         return Err(refused(&format!("PATCH {path}"), &r));
                     }
-                    out.change(format!("team {name}: permission updated"))?;
+                    out.change(&change)?;
                 }
                 team_id
             }
             None => {
                 let body = team_body(name, team.permission, true).to_string();
+                let change = format!("team {name}: created");
+                out.intend(&change)?;
                 let r = call(http, dry, Req::with("POST", &base, admin, &body)).await?;
                 if !r.ok() {
                     return Err(refused(&format!("POST {base}"), &r));
                 }
-                out.change(format!("team {name}: created"))?;
+                out.change(&change)?;
                 if dry {
                     continue;
                 }
@@ -577,19 +595,23 @@ async fn ensure_team_members(
         .collect::<BTreeSet<_>>();
     for member in wanted.difference(&current) {
         let path = format!("{base}/{}", segment(member));
+        let change = format!("team {name}: member {member} added");
+        out.intend(&change)?;
         let r = call(http, dry, Req::with("PUT", &path, admin, "{}")).await?;
         if !r.ok() {
             return Err(refused(&format!("PUT {path}"), &r));
         }
-        out.change(format!("team {name}: member {member} added"))?;
+        out.change(&change)?;
     }
     for member in current.difference(&wanted) {
         let path = format!("{base}/{}", segment(member));
+        let change = format!("team {name}: member {member} removed");
+        out.intend(&change)?;
         let r = call(http, dry, Req::with("DELETE", &path, admin, "{}")).await?;
         if !r.ok() {
             return Err(refused(&format!("DELETE {path}"), &r));
         }
-        out.change(format!("team {name}: member {member} removed"))?;
+        out.change(&change)?;
     }
     Ok(())
 }
@@ -625,19 +647,23 @@ async fn ensure_repository_teams(
     for name in &missing {
         let remote_name = teams.get(name).map(String::as_str).unwrap_or(name);
         let path = format!("{base}/{}", segment(remote_name));
+        let change = format!("repo {repo}: team {name} added");
+        out.intend(&change)?;
         let r = call(http, dry, Req::with("PUT", &path, admin, "{}")).await?;
         if !r.ok() {
             return Err(refused(&format!("PUT {path}"), &r));
         }
-        out.change(format!("repo {repo}: team {name} added"))?;
+        out.change(&change)?;
     }
     for name in &detached {
         let path = format!("{base}/{}", segment(name));
+        let change = format!("repo {repo}: team {name} removed");
+        out.intend(&change)?;
         let r = call(http, dry, Req::with("DELETE", &path, admin, "{}")).await?;
         if !r.ok() {
             return Err(refused(&format!("DELETE {path}"), &r));
         }
-        out.change(format!("repo {repo}: team {name} removed"))?;
+        out.change(&change)?;
     }
     Ok(())
 }
@@ -686,19 +712,23 @@ async fn ensure_labels(
             Some(v) => {
                 let path = format!("{base}/{}", id(v, "label")?);
                 let body = label_body(name, label);
+                let change = format!("repo {repo}: label {name} updated");
+                out.intend(&change)?;
                 let r = call(http, dry, Req::with("PATCH", &path, admin, &body)).await?;
                 if !r.ok() {
                     return Err(refused(&format!("PATCH {path}"), &r));
                 }
-                out.change(format!("repo {repo}: label {name} updated"))?;
+                out.change(&change)?;
             }
             None => {
                 let body = label_body(name, label);
+                let change = format!("repo {repo}: label {name} created");
+                out.intend(&change)?;
                 let r = call(http, dry, Req::with("POST", &base, admin, &body)).await?;
                 if !r.ok() {
                     return Err(refused(&format!("POST {base}"), &r));
                 }
-                out.change(format!("repo {repo}: label {name} created"))?;
+                out.change(&change)?;
             }
         }
     }
@@ -722,6 +752,8 @@ async fn ensure_user(
     match r.status {
         200 => out.status(format!("user {name} ({role}): present")),
         404 => {
+            let change = format!("user {name} ({role}): created");
+            out.intend(&change)?;
             run_ok(
                 sys,
                 &product_cmd(
@@ -740,7 +772,7 @@ async fn ensure_user(
                     ],
                 ),
             )?;
-            out.change(format!("user {name} ({role}): created"))?;
+            out.change(&change)?;
         }
         _ => return Err(refused(&format!("GET /users/{name}"), &r)),
     }
@@ -758,6 +790,11 @@ async fn ensure_user(
     // another.
     let token_name = format!("hgl-ai-{}", short_nonce());
     let scopes = scope_list(role);
+    let change = format!(
+        "token {name}: issued with {scopes}, held at {}",
+        file.display()
+    );
+    out.intend(&change)?;
     let made = run_ok(
         sys,
         &product_cmd(
@@ -789,10 +826,7 @@ async fn ensure_user(
     }
     sys.write(&file, format!("{token}\n").as_bytes(), 0o600)
         .map_err(io_at(&file))?;
-    out.change(format!(
-        "token {name}: issued with {scopes}, held at {}",
-        file.display()
-    ))?;
+    out.change(&change)?;
     reconcile_attestation(sys, s, name, role, &file, issuer, out)?;
     Ok(())
 }
@@ -878,13 +912,15 @@ fn reconcile_attestation(
         Ok(scopes) => {
             let text = super::attest::render(&token, name, role, &scopes, issuer)
                 .map_err(other)?;
-            sys.write(&attest, text.as_bytes(), 0o644)
-                .map_err(io_at(&attest))?;
-            out.change(format!(
+            let change = format!(
                 "token {name}: attested [{}]; deliver it with `hgl-ai forge credential install --from - --attest {}` as the bridge's user on its host (the token file on standard input)",
                 scopes.join(","),
                 attest.display()
-            ))?;
+            );
+            out.intend(&change)?;
+            sys.write(&attest, text.as_bytes(), 0o644)
+                .map_err(io_at(&attest))?;
+            out.change(&change)?;
         }
         Err(why) => out.status(format!(
             "token {name}: NOT attested ({why}); no host will accept it until `hgl-ai forge provision` can attest it (it needs sqlite3 and read access to the database)"
@@ -953,13 +989,13 @@ async fn set_permission(
         return Err(refused(&format!("GET {path}/permission"), &current));
     }
     let body = json!({ "permission": permission }).to_string();
+    let change = format!("repo {repo}: collaborator {user} permission set to {permission}");
+    out.intend(&change)?;
     let r = call(http, dry, Req::with("PUT", path.clone(), admin, &body)).await?;
     if !r.ok() {
         return Err(refused(&format!("PUT {path}"), &r));
     }
-    out.change(format!(
-        "repo {repo}: collaborator {user} permission set to {permission}"
-    ))?;
+    out.change(&change)?;
     Ok(())
 }
 
@@ -1032,18 +1068,20 @@ async fn protect_configured(
         }
         _ => return Err(refused(&format!("GET {base}/{branch}"), &existing)),
     };
-    let r = call(http, dry, Req::with(method, &path, admin, &body)).await?;
-    if !r.ok() {
-        return Err(refused(&format!("{method} {path}"), &r));
-    }
-    out.change(format!(
+    let change = format!(
         "repo {repo}: {branch} protection {verb}: merge access, approvals and up-to-date policy set{}",
         if protection.required_statuses.is_empty() {
             ""
         } else {
             "; required status names recorded, not enforced"
         }
-    ))?;
+    );
+    out.intend(&change)?;
+    let r = call(http, dry, Req::with(method, &path, admin, &body)).await?;
+    if !r.ok() {
+        return Err(refused(&format!("{method} {path}"), &r));
+    }
+    out.change(&change)?;
     Ok(())
 }
 
@@ -1085,13 +1123,13 @@ async fn protect(
         ),
         _ => return Err(refused(&format!("GET {base}/{branch}"), &existing)),
     };
+    let change = format!("repo {repo}: {branch} protection {verb}: only {lander} pushes or merges");
+    out.intend(&change)?;
     let r = call(http, dry, Req::with(method, path.clone(), admin, &body)).await?;
     if !r.ok() {
         return Err(refused(&format!("{method} {path}"), &r));
     }
-    out.change(format!(
-        "repo {repo}: {branch} protection {verb}: only {lander} pushes or merges"
-    ))?;
+    out.change(&change)?;
     Ok(())
 }
 
