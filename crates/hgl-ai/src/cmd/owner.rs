@@ -335,6 +335,7 @@ pub async fn status(ctx: &Ctx, a: StatusArgs) -> anyhow::Result<i32> {
             }
             let seq = if from == cfg.controller()? && !cfg.github.repos.is_empty() {
                 let settings = hgl_ai_gh::Settings::from_config(&cfg)?;
+                append_landing_times(&cfg, &bus, &settings, &mut body).await;
                 hgl_ai_gh::review_record::post_status(&bus, &settings, &from, &body, || {
                     super::gh::configured_gh(&cfg, GhLaunch::Operator).ok()
                 })
@@ -382,6 +383,38 @@ pub async fn status(ctx: &Ctx, a: StatusArgs) -> anyhow::Result<i32> {
         }
     }
     Ok(EXIT_OK)
+}
+
+/// How long yesterday's landing table may hold up a status report.
+const LANDING_TIMES_WAIT: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// Add yesterday's landing-time table to the controller's first report of the day
+/// (hgl-ai#1740). A read that fails leaves the report as it is; the next one tries again.
+async fn append_landing_times(
+    cfg: &hgl_ai_config::Config,
+    bus: &Bus,
+    settings: &hgl_ai_gh::Settings,
+    body: &mut String,
+) {
+    let Ok(gh) = super::gh::configured_gh(cfg, GhLaunch::Operator) else {
+        eprintln!("landing times left out: the forge is not configured");
+        return;
+    };
+    let section = hgl_ai_gh::review_record::timeline::status_section(
+        bus,
+        |repo| hgl_ai_gh::forge::for_repo(&gh, settings, repo).map_err(Box::new),
+        settings,
+        cfg.owner.timezone,
+        chrono::Utc::now(),
+    );
+    match tokio::time::timeout(LANDING_TIMES_WAIT, section).await {
+        Ok(Ok(Some(table))) => {
+            body.push_str("\n\n");
+            body.push_str(&table);
+        }
+        Ok(Ok(None)) => {}
+        Ok(Err(_)) | Err(_) => eprintln!("landing times left out: its records were not read"),
+    }
 }
 
 /// Tick step 7's lookup as printed: `found: …` or `absent: …`, both exit 0. A read that

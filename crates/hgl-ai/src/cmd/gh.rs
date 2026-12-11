@@ -17,6 +17,7 @@ use super::{Ctx, EXIT_OK, NotReady};
 mod bump;
 mod crossing;
 pub(crate) use crossing::review_recipe_helper;
+mod pr;
 mod release_back;
 
 fn duration(s: &str) -> Result<Duration, String> {
@@ -45,6 +46,11 @@ enum Cmd {
         /// The picker is always read-only.
         #[arg(long = "dry-run")]
         _dry_run: bool,
+    },
+    /// Read a pull request's records (`timeline`).
+    Pr {
+        #[command(subcommand)]
+        cmd: pr::PrCmd,
     },
     /// Request a bot review using the controller’s own GitHub sign-in.
     Bot {
@@ -915,6 +921,7 @@ pub fn run(
             Box::pin(run_landing(ctx, cmd))
         }
         // Bump and import do not pass through `run_github`: record their write here.
+        Cmd::Pr { cmd } => Box::pin(pr::run(ctx, cmd)),
         Cmd::Bump(args) => {
             let dry_run = args.dry_run;
             let repo = args
@@ -1245,6 +1252,7 @@ async fn run_github_inner(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         Cmd::Labels {
             cmd: LabelsCmd::Show { .. },
         } => unreachable!("handled before GitHub authentication"),
+        Cmd::Pr { .. } => unreachable!("handled before GitHub authentication"),
         Cmd::Labels {
             cmd: LabelsCmd::Migrate { repo, apply, .. },
         } => {

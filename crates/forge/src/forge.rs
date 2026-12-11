@@ -16,6 +16,7 @@ pub mod github;
 pub mod http;
 pub mod intake;
 mod private_text;
+mod pull_times;
 pub mod release_back;
 pub mod tree_state;
 pub mod types;
@@ -702,6 +703,20 @@ pub struct PullSource {
     pub head_repo: Option<String>,
 }
 
+/// A pull request's times and size: what its timeline needs, without the merge fields a
+/// gate decides on (a forge behind a GitHub-shaped API does not send them).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullTimes {
+    pub number: u64,
+    pub head: String,
+    pub branch: String,
+    pub created_at: Option<DateTime<Utc>>,
+    /// `None` unless it merged.
+    pub merged_at: Option<DateTime<Utc>>,
+    /// Added plus deleted lines, when the forge reports both.
+    pub changed_lines: Option<u64>,
+}
+
 /// A pull request with who opened it and where it merges.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PullIdentity {
@@ -1046,6 +1061,10 @@ pub trait Forge: Sync {
             })
         }
     }
+
+    /// Pull request `number`'s times and changed lines.
+    fn pull_times(&self, repo: &str, number: u64)
+    -> impl Future<Output = Result<PullTimes>> + Send;
 
     /// Current commit SHA of `main`.
     fn main_head(&self, repo: &str) -> impl Future<Output = Result<String>> + Send;
@@ -1801,6 +1820,13 @@ impl<G: Gh> Forge for Adapter<'_, G> {
         }
     }
 
+    async fn pull_times(&self, repo: &str, number: u64) -> Result<PullTimes> {
+        match self {
+            Self::Github(f) => f.pull_times(repo, number).await,
+            Self::Forgejo(f) => f.pull_times(repo, number).await,
+        }
+    }
+
     async fn main_head(&self, repo: &str) -> Result<String> {
         match self {
             Self::Github(f) => f.main_head(repo).await,
@@ -2265,6 +2291,11 @@ impl<F: Forge> Forge for Guarded<'_, F> {
     async fn pull_source(&self, repo: &str, number: u64) -> Result<PullSource> {
         self.guard.check("reading pull request").await?;
         self.forge.pull_source(repo, number).await
+    }
+
+    async fn pull_times(&self, repo: &str, number: u64) -> Result<PullTimes> {
+        self.guard.check("reading pull request times").await?;
+        self.forge.pull_times(repo, number).await
     }
 
     async fn main_head(&self, repo: &str) -> Result<String> {
