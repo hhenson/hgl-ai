@@ -4,7 +4,7 @@ use hgl_ai_proto::build::{StepSelection as Selection, TriggerSkip};
 use hgl_ai_proto::check_head;
 
 use crate::exec::{Executor, Workspace};
-use crate::recipe::{Need, Step, StepTrigger};
+use crate::recipe::{Need, Step, StepTrigger, unnamed_pathspecs};
 
 /// What started the build.
 #[derive(Debug, Clone, Default)]
@@ -108,12 +108,36 @@ fn compare(
     comparison: Option<(&str, &str)>,
     paths: &[String],
 ) -> Selection {
-    let Some((base, head)) = comparison else {
-        return Selection::Unavailable;
-    };
+    let specs: Vec<_> = paths.iter().map(|p| format!(":(top,glob){p}")).collect();
+    match diff_status(exec, ws, comparison, &specs) {
+        Some(true) => Selection::Matched,
+        Some(false) => Selection::Unrelated,
+        None => Selection::Unavailable,
+    }
+}
+
+/// Whether a changed path is named by no step's `paths` and no `inert` pattern
+/// (hgl-ai#1742). `None`: the comparison is unavailable.
+fn unnamed_change(
+    exec: &dyn Executor,
+    ws: &Workspace,
+    comparison: Option<(&str, &str)>,
+    named: &[String],
+) -> Option<bool> {
+    diff_status(exec, ws, comparison, &unnamed_pathspecs(named))
+}
+
+/// Whether the change between the base and the head touches `specs`; `None` when it
+/// cannot be told.
+fn diff_status(
+    exec: &dyn Executor,
+    ws: &Workspace,
+    comparison: Option<(&str, &str)>,
+    specs: &[String],
+) -> Option<bool> {
+    let (base, head) = comparison?;
     // Git handles non-UTF-8 names, deletions and both sides of moves. Quiet diff
     // supplies only a status, so no paths or Git diagnostics enter the summary.
-    let specs: Vec<_> = paths.iter().map(|p| format!(":(top,glob){p}")).collect();
     let mut args = vec![
         "--no-replace-objects",
         "--no-literal-pathspecs",
@@ -130,11 +154,11 @@ fn compare(
     args.extend(specs.iter().map(String::as_str));
     match exec.git(&ws.src, &args) {
         Ok(out) if out.stderr.is_empty() => match out.code {
-            Some(0) => Selection::Unrelated,
-            Some(1) => Selection::Matched,
-            _ => Selection::Unavailable,
+            Some(0) => Some(false),
+            Some(1) => Some(true),
+            _ => None,
         },
-        _ => Selection::Unavailable,
+        _ => None,
     }
 }
 
@@ -157,6 +181,7 @@ pub(crate) fn plan<'a>(
     ws: &Workspace,
     steps: Vec<&'a Step>,
     trigger: &Trigger,
+    named: Option<&[String]>,
 ) -> Vec<(&'a Step, StepPlan)> {
     if steps.iter().all(|s| s.paths.is_none() && s.on.is_none()) {
         return steps
@@ -174,7 +199,21 @@ pub(crate) fn plan<'a>(
     let comparison = comparison
         .as_ref()
         .map(|(base, head)| (*base, head.as_str()));
-    plan_by(steps, trigger, |paths| compare(exec, ws, comparison, paths))
+    // With a recipe that names every path, one changed path nothing names selects every
+    // step that has a path filter; a failed query selects them as unavailable (hgl-ai#1742).
+    let unnamed = match (trigger, named) {
+        (Trigger::PullRequest { full: false, .. }, Some(named))
+            if steps.iter().any(|s| s.paths.is_some()) =>
+        {
+            unnamed_change(exec, ws, comparison, named)
+        }
+        _ => Some(false),
+    };
+    plan_by(steps, trigger, |paths| match unnamed {
+        Some(true) => Selection::Unnamed,
+        Some(false) => compare(exec, ws, comparison, paths),
+        None => Selection::Unavailable,
+    })
 }
 
 /// [`plan`] with the path comparison of a pull request's step given: `compare` answers
@@ -240,6 +279,11 @@ mod tests {
 
     struct FakeExec {
         diff_changed: bool,
+        /// A scripted tree: the paths the change touches. Diffs answer by matching their
+        /// pathspecs against it, as git does; without it `diff_changed` answers every diff.
+        tree: Option<Vec<&'static str>>,
+        /// Every diff fails with a usage error.
+        fail: bool,
     }
 
     impl Executor for FakeExec {
@@ -302,6 +346,26 @@ mod tests {
                     stderr: String::new(),
                 });
             }
+            if args.contains(&"diff") && self.fail {
+                return Ok(Out {
+                    ok: false,
+                    code: Some(129),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                });
+            }
+            if args.contains(&"diff")
+                && let Some(tree) = &self.tree
+            {
+                let specs = &args[args.iter().position(|a| *a == "--").unwrap() + 1..];
+                let touched = tree.iter().any(|p| pathspecs_match(specs, p));
+                return Ok(Out {
+                    ok: !touched,
+                    code: Some(i32::from(touched)),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                });
+            }
             if args.contains(&"diff") {
                 return Ok(Out {
                     ok: !self.diff_changed,
@@ -336,6 +400,66 @@ mod tests {
         fn shell(&self, _: &Workspace, _: &[(String, String)]) -> std::io::Result<i32> {
             unreachable!()
         }
+    }
+
+    /// A path against one glob, as git's `glob` pathspec reads it: `*` and `?` stay within
+    /// a component, a `**` component crosses directories, and a pattern with no wildcard
+    /// also names everything under it.
+    fn glob(pattern: &[&str], path: &[&str]) -> bool {
+        match (pattern.split_first(), path.split_first()) {
+            (None, None) => true,
+            (Some((&"**", rest)), _) => {
+                glob(rest, path)
+                    || path
+                        .split_first()
+                        .is_some_and(|(_, tail)| glob(pattern, tail))
+            }
+            (Some((p, rest)), Some((c, tail))) => component(p, c) && glob(rest, tail),
+            (None, Some(_)) => false,
+            (Some(_), None) => false,
+        }
+    }
+
+    fn component(pattern: &str, name: &str) -> bool {
+        match pattern.chars().next() {
+            None => name.is_empty(),
+            Some('*') => (0..=name.len())
+                .filter(|i| name.is_char_boundary(*i))
+                .any(|i| component(&pattern[1..], &name[i..])),
+            Some('?') => name
+                .chars()
+                .next()
+                .is_some_and(|c| component(&pattern[1..], &name[c.len_utf8()..])),
+            Some(c) => name
+                .strip_prefix(c)
+                .is_some_and(|n| component(&pattern[c.len_utf8()..], n)),
+        }
+    }
+
+    fn spec_matches(pattern: &str, path: &str) -> bool {
+        let pat: Vec<_> = pattern.split('/').collect();
+        let path: Vec<_> = path.split('/').collect();
+        let wildcard = pattern.contains(['*', '?']);
+        glob(&pat, &path) || (!wildcard && path.len() > pat.len() && glob(&pat, &path[..pat.len()]))
+    }
+
+    /// Whether git's pathspec list selects `path`: some include matches and no
+    /// `exclude` does.
+    fn pathspecs_match(specs: &[&str], path: &str) -> bool {
+        let mut included = false;
+        for spec in specs {
+            if let Some(p) = spec.strip_prefix(":(exclude,top,glob)") {
+                if spec_matches(p, path) {
+                    return false;
+                }
+            } else if *spec == ":(top)" {
+                included = true;
+            } else {
+                let p = spec.strip_prefix(":(top,glob)").expect("a known pathspec");
+                included |= spec_matches(p, path);
+            }
+        }
+        included
     }
 
     fn ws() -> Workspace {
@@ -382,7 +506,11 @@ paths = ["crates/**"]
         .unwrap();
         let steps = recipe.plan(Platform::Linux, None).unwrap();
         let base = "a".repeat(40);
-        let exec = FakeExec { diff_changed: true };
+        let exec = FakeExec {
+            diff_changed: true,
+            tree: None,
+            fail: false,
+        };
 
         let skip = |reason| StepPlan {
             selection: None,
@@ -402,6 +530,7 @@ paths = ["crates/**"]
                 base: Some(base.clone()),
                 full: false,
             },
+            None,
         );
         assert_eq!(pr[0].1, sel(Selection::Matched));
         assert_eq!(pr[1].1, skip(TriggerSkip::MainReleaseOnly));
@@ -418,6 +547,7 @@ paths = ["crates/**"]
                 base: Some(base),
                 full: true,
             },
+            None,
         );
         assert_eq!(full_pr[1].1, skip(TriggerSkip::MainReleaseOnly));
         assert_eq!(full_pr[2].1, skip(TriggerSkip::MainOnly));
@@ -425,14 +555,14 @@ paths = ["crates/**"]
         assert_eq!(full_pr[4].1, sel(Selection::Full));
 
         // Main build (Trigger::Full): musl and main-only run; release-only is skipped.
-        let main = plan(&exec, &ws(), steps.clone(), &Trigger::Full);
+        let main = plan(&exec, &ws(), steps.clone(), &Trigger::Full, None);
         assert_eq!(main[1].1, sel(Selection::Full));
         assert_eq!(main[2].1, StepPlan::default());
         assert_eq!(main[3].1, skip(TriggerSkip::ReleaseOnly));
         assert_eq!(main[4].1, sel(Selection::Full));
 
         // Release build: musl and release-only run; main-only is skipped.
-        let rel = plan(&exec, &ws(), steps, &Trigger::ReleaseTag);
+        let rel = plan(&exec, &ws(), steps, &Trigger::ReleaseTag, None);
         assert_eq!(rel[1].1, sel(Selection::ReleaseTag));
         assert_eq!(rel[2].1, skip(TriggerSkip::MainOnly));
         assert_eq!(rel[3].1, StepPlan::default());
@@ -464,6 +594,8 @@ needs = ["step:musl"]
         let planned = plan(
             &FakeExec {
                 diff_changed: false,
+                tree: None,
+                fail: false,
             },
             &ws(),
             steps,
@@ -471,6 +603,7 @@ needs = ["step:musl"]
                 base: Some("a".repeat(40)),
                 full: false,
             },
+            None,
         );
         // `musl` stays trigger-skipped even though `downstream` needs it, and `prep` stays
         // `Unrelated` because `musl` was skipped by trigger.
@@ -489,5 +622,178 @@ needs = ["step:musl"]
             }
         );
         assert_eq!(planned[2].1, StepPlan::default());
+    }
+
+    const NAMED: &str = r#"
+repo = "demo"
+inert = ["CHANGELOG.md", "notes/**"]
+[[step]]
+name = "lib"
+run = "true"
+paths = ["src/**", "Cargo.lock"]
+[[step]]
+name = "docs"
+run = "true"
+paths = ["docs/**"]
+"#;
+
+    /// The plan of every step of `recipe` for a pull request that touches `changed`.
+    fn planned(recipe: &str, changed: &[&'static str], trigger: &Trigger) -> Vec<StepPlan> {
+        let recipe = Recipe::parse(recipe).unwrap();
+        let steps = recipe.plan(Platform::Linux, None).unwrap();
+        let exec = FakeExec {
+            diff_changed: false,
+            tree: Some(changed.to_vec()),
+            fail: false,
+        };
+        let named = recipe.named_patterns();
+        plan(&exec, &ws(), steps, trigger, named.as_deref())
+            .into_iter()
+            .map(|(_, p)| p)
+            .collect()
+    }
+
+    fn pr() -> Trigger {
+        Trigger::PullRequest {
+            base: Some("a".repeat(40)),
+            full: false,
+        }
+    }
+
+    fn picks(plans: &[StepPlan]) -> Vec<Option<Selection>> {
+        plans.iter().map(|p| p.selection).collect()
+    }
+
+    #[test]
+    fn a_change_under_a_steps_paths_runs_that_step_and_skips_the_other() {
+        let p = planned(NAMED, &["src/a.rs"], &pr());
+        assert_eq!(
+            picks(&p),
+            [Some(Selection::Matched), Some(Selection::Unrelated)]
+        );
+        assert!(!p[0].is_skipped() && p[1].is_skipped());
+    }
+
+    #[test]
+    fn a_change_to_an_inert_file_runs_no_step() {
+        for changed in [
+            &["CHANGELOG.md"][..],
+            &["notes/2026/a.md"],
+            &["CHANGELOG.md", "notes/b.md"],
+        ] {
+            let p = planned(NAMED, changed, &pr());
+            assert_eq!(
+                picks(&p),
+                [Some(Selection::Unrelated), Some(Selection::Unrelated)],
+                "{changed:?}"
+            );
+            assert!(p.iter().all(|p| p.is_skipped()), "{changed:?}");
+        }
+    }
+
+    #[test]
+    fn a_change_to_a_file_no_step_or_inert_pattern_names_runs_every_step() {
+        for changed in [
+            &["README.md"][..],
+            &["docs.md"],
+            &["src/a.rs", "README.md"],
+            &["CHANGELOG.md", "tools/x.sh"],
+            &["notes.txt"],
+        ] {
+            let p = planned(NAMED, changed, &pr());
+            assert_eq!(
+                picks(&p),
+                [Some(Selection::Unnamed), Some(Selection::Unnamed)],
+                "{changed:?}"
+            );
+            assert!(p.iter().all(|p| !p.is_skipped()), "{changed:?}");
+        }
+    }
+
+    #[test]
+    fn a_recipe_without_inert_selects_by_paths_alone_as_before() {
+        let before = NAMED.replace("inert = [\"CHANGELOG.md\", \"notes/**\"]\n", "");
+        let p = planned(&before, &["README.md"], &pr());
+        assert_eq!(
+            picks(&p),
+            [Some(Selection::Unrelated), Some(Selection::Unrelated)]
+        );
+        let p = planned(&before, &["docs/a.md"], &pr());
+        assert_eq!(
+            picks(&p),
+            [Some(Selection::Unrelated), Some(Selection::Matched)]
+        );
+    }
+
+    #[test]
+    fn an_empty_inert_list_names_only_what_the_steps_name() {
+        let r = NAMED.replace("inert = [\"CHANGELOG.md\", \"notes/**\"]", "inert = []");
+        assert_eq!(
+            picks(&planned(&r, &["CHANGELOG.md"], &pr())),
+            [Some(Selection::Unnamed), Some(Selection::Unnamed)]
+        );
+        assert_eq!(
+            picks(&planned(&r, &["Cargo.lock"], &pr())),
+            [Some(Selection::Matched), Some(Selection::Unrelated)]
+        );
+    }
+
+    #[test]
+    fn steps_without_paths_run_whatever_the_change_and_stay_unmarked() {
+        let r = format!("{NAMED}[[step]]\nname = \"always\"\nrun = \"true\"\n");
+        for changed in [&["CHANGELOG.md"][..], &["README.md"]] {
+            let p = planned(&r, changed, &pr());
+            assert_eq!(p[2], StepPlan::default(), "{changed:?}");
+        }
+    }
+
+    #[test]
+    fn every_other_trigger_and_an_unavailable_comparison_keep_their_reasons() {
+        for (trigger, want) in [
+            (Trigger::ReleaseTag, Selection::ReleaseTag),
+            (Trigger::Nightly, Selection::Nightly),
+            (Trigger::WorkflowDispatch, Selection::WorkflowDispatch),
+            (Trigger::Full, Selection::Full),
+            (
+                Trigger::PullRequest {
+                    base: Some("a".repeat(40)),
+                    full: true,
+                },
+                Selection::Full,
+            ),
+            (
+                Trigger::PullRequest {
+                    base: None,
+                    full: false,
+                },
+                Selection::Unavailable,
+            ),
+        ] {
+            let p = planned(NAMED, &["CHANGELOG.md"], &trigger);
+            assert_eq!(picks(&p), [Some(want), Some(want)], "{trigger:?}");
+            assert!(p.iter().all(|p| !p.is_skipped()), "{trigger:?}");
+        }
+    }
+
+    #[test]
+    fn a_failed_comparison_runs_every_step() {
+        let recipe = Recipe::parse(NAMED).unwrap();
+        let steps = recipe.plan(Platform::Linux, None).unwrap();
+        let exec = FakeExec {
+            diff_changed: false,
+            tree: None,
+            fail: true,
+        };
+        let out = plan(
+            &exec,
+            &ws(),
+            steps,
+            &pr(),
+            recipe.named_patterns().as_deref(),
+        );
+        assert!(
+            out.iter()
+                .all(|(_, p)| p.selection == Some(Selection::Unavailable) && !p.is_skipped())
+        );
     }
 }

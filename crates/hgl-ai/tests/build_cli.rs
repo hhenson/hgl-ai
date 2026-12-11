@@ -1844,6 +1844,84 @@ fn turn_term_build(
     }
 }
 
+/// hgl-ai#1742: `build recipe check --tracked` lists the tracked files no step's `paths`
+/// and no `inert` pattern names, with no hub; `--strict` fails while there is one.
+#[test]
+fn recipe_check_tracked_lists_unnamed_files_and_strict_fails_on_them() {
+    let dir = Scratch::new("unnamed");
+    let src = dir.0.join("src");
+    std::fs::create_dir_all(src.join("docs")).unwrap();
+    git(&src, &["init", "--quiet"]);
+    for f in ["a.rs", "docs/n.md", "README.md"] {
+        std::fs::write(src.join(f), f).unwrap();
+    }
+    git(&src, &["add", "."]);
+    git(&src, &["commit", "--quiet", "-m", "initial"]);
+    // Untracked files are not the recipe's concern.
+    std::fs::write(src.join("scratch.txt"), "x").unwrap();
+    let recipe = dir.0.join("r.toml");
+    let write = |inert: &str| {
+        std::fs::write(
+            &recipe,
+            format!(
+                "repo = \"demo\"\n{inert}\n[[step]]\nname = \"a\"\nrun = \"true\"\npaths = [\"*.rs\"]\n"
+            ),
+        )
+        .unwrap();
+    };
+    let check = |global: &[&str], extra: &[&str]| {
+        hgl_ai()
+            .args(global)
+            .args(["build", "recipe", "check", "--tracked"])
+            .arg(&src)
+            .arg("--recipe")
+            .arg(&recipe)
+            .args(extra)
+            .env("HGL_AI_CONFIG", dir.0.join("none.toml"))
+            .env_remove("HGL_AI_TASK_DIR")
+            .env_remove("HGL_AI_TURN")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    write("inert = [\"README.md\"]");
+    let o = check(&[], &[]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "docs/n.md\n");
+    let o = check(&[], &["--strict"]);
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+    let o = check(&["--json"], &["--strict"]);
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+    let j: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(j["ok"], false);
+    assert_eq!(j["enforced"], true);
+    assert_eq!(j["unnamed"], serde_json::json!(["docs/n.md"]));
+    // GIT_LITERAL_PATHSPECS in the environment does not hide the unnamed files.
+    let o = hgl_ai()
+        .args(["build", "recipe", "check", "--strict", "--tracked"])
+        .arg(&src)
+        .arg("--recipe")
+        .arg(&recipe)
+        .env("GIT_LITERAL_PATHSPECS", "1")
+        .env("HGL_AI_CONFIG", dir.0.join("none.toml"))
+        .env_remove("HGL_AI_TASK_DIR")
+        .env_remove("HGL_AI_TURN")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "docs/n.md\n");
+    write("inert = [\"README.md\", \"docs/**\"]");
+    let o = check(&[], &["--strict"]);
+    assert!(o.status.success(), "{}", text(&o));
+    // A recipe without `inert` lists the same files and says it selects nothing by them.
+    write("");
+    let o = check(&[], &[]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "README.md\ndocs/n.md\n");
+    assert!(String::from_utf8_lossy(&o.stderr).contains("no `inert` list"));
+}
+
 #[test]
 fn local_build_from_subdirectory_discovers_dirty_checkout() {
     let dir = Scratch::new("subdir");
