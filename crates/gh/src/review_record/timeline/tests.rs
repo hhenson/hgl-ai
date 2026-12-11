@@ -68,11 +68,13 @@ fn job(id: &str, issue: u64, base: Value) -> String {
     .to_string()
 }
 
+/// A record of a build that ran its one step in full.
 fn summary(status: &str, started: u32, ended: Option<u32>) -> Summary {
     serde_json::from_value(json!({
         "v": 1, "id": BUILD, "repo": "alpha", "host": "h", "platform": "linux",
         "executor": "local", "status": status, "started_at": stamp(started),
-        "ended_at": ended.map(stamp), "log_dir": "", "steps": [],
+        "ended_at": ended.map(stamp), "log_dir": "",
+        "steps": [{"name": "test", "status": "pass", "selection": "full"}],
     }))
     .unwrap()
 }
@@ -514,6 +516,41 @@ fn a_pull_request_with_only_an_iteration_run_has_no_gate_stages() {
     records.runs.clear();
     let found = assemble(&settings(), &pull(), &records);
     assert!(gate_records(&found).iter().all(|r| !r.contains(ITER)));
+}
+
+#[test]
+fn a_record_that_ran_nothing_is_not_a_gate_beside_a_genuine_one() {
+    const EMPTY_RUNNING: &str = "20261201-100900-000008";
+    const EMPTY_NOT_RUN: &str = "20261201-100900-000009";
+    const RUNNING: &str = "20261201-100900-00000a";
+    let genuine = gate_records(&assemble(&settings(), &pull(), &records()));
+    let mut records = records();
+    // A build still running with no step listed, a checkout that failed before any step, and
+    // one still running with a step started: each a job naming no steps, none a gate.
+    let mut empty_running = summary("running", 12, None);
+    empty_running.steps.clear();
+    let mut empty_not_run = summary("not-run", 12, Some(12));
+    empty_not_run.steps.clear();
+    let running = summary("running", 12, None);
+    for (seq, id, run) in [
+        (40, EMPTY_RUNNING, empty_running),
+        (41, EMPTY_NOT_RUN, empty_not_run),
+        (42, RUNNING, running),
+    ] {
+        records.notes.push(build_note(seq, id, json!({})));
+        records.runs.insert(
+            id.into(),
+            Summary {
+                id: id.into(),
+                ..run
+            },
+        );
+    }
+    let with = gate_records(&assemble(&settings(), &pull(), &records));
+    for id in [EMPTY_RUNNING, EMPTY_NOT_RUN, RUNNING] {
+        assert!(with.iter().all(|r| !r.contains(id)), "{id}: {with:?}");
+    }
+    assert_eq!(with, genuine);
 }
 
 #[test]

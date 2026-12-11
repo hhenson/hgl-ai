@@ -230,6 +230,15 @@ pub fn gate_jobs<'a>(notes: &'a Notes, repo: &str, pr: u64) -> Vec<(BuildJob, &'
         .collect()
 }
 
+/// Whether a kept record shows a build that ran every step of its recipe in full: it lists a
+/// step, the build ended judged (`pass` or `fail`), and no step was chosen by path. An empty
+/// record, a build still running and one that ran nothing (`not-run`) show no such thing.
+fn ran_every_step(run: &Summary) -> bool {
+    !run.steps.is_empty()
+        && matches!(run.status, BuildStatus::Pass | BuildStatus::Fail)
+        && run.ran_full()
+}
+
 /// A builder's own receipt for build `id`: what is left once the run record is trimmed.
 fn receipt_summary(notes: &[StreamNote], id: &str) -> Option<(u64, Summary)> {
     notes
@@ -505,7 +514,8 @@ impl Build<'_> {
             // subset that passed in full is still a subset. No gate stage counts either.
             let gate = job.verdict.is_some()
                 || job.full
-                || (job.steps.is_none() && run.as_ref().is_some_and(|(run, _)| run.ran_full()));
+                || (job.steps.is_none()
+                    && run.as_ref().is_some_and(|(run, _)| ran_every_step(run)));
             if !gate {
                 continue;
             }
