@@ -1,7 +1,8 @@
 use std::collections::BTreeSet;
 
 use axum::http::StatusCode;
-use hgl_ai_proto::events::forge::{exact_commit, timestamp};
+use chrono::{DateTime, FixedOffset};
+use hgl_ai_proto::events::forge::exact_commit;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -23,6 +24,7 @@ pub(super) async fn observe(
     payload: &Value,
 ) -> Result<Vec<(u64, String)>, StatusCode> {
     let pull = &payload["pull_request"];
+    let opened = date(&pull["created_at"]).ok_or(BAD)?;
     let revision = date(&pull["updated_at"]).ok_or(BAD)?;
     let head = sha(&pull["head"]["sha"]).ok_or(BAD)?;
     let sender = actor(&payload["sender"]).ok_or(BAD)?;
@@ -41,7 +43,8 @@ pub(super) async fn observe(
 
     let mut ids = BTreeSet::new();
     let mut exact = Vec::new();
-    let mut omitted = Vec::new();
+    let mut latest_exact = None;
+    let mut latest_omitted = None;
     for row in timeline.as_array().ok_or(UPSTREAM)? {
         if row["type"] != "pull_push" {
             continue;
@@ -52,7 +55,11 @@ pub(super) async fn observe(
             return Err(UPSTREAM);
         }
         let author = actor(&row["user"]).ok_or(UPSTREAM)?;
-        if author != sender || date(&row["created_at"]).ok_or(UPSTREAM)? != revision {
+        let created = date(&row["created_at"]).ok_or(UPSTREAM)?;
+        // Forgejo inserts the comment and updates the issue in separate
+        // writes. The signed revision bounds the read. The record itself
+        // supplies the durable identity and exact target.
+        if author != sender || created > revision {
             continue;
         }
         let body = row["body"].as_str().ok_or(UPSTREAM)?;
@@ -61,36 +68,24 @@ pub(super) async fn observe(
             return Err(UPSTREAM);
         }
         match push.commit_ids.last() {
-            // PR creation can insert a normal nonempty push row by the opener.
-            // A first row with that shape cannot establish a synchronization.
-            Some(_) if first && author == opener && !push.is_force_push => {}
-            Some(commit) if commit == head => exact.push((row_id, commit.clone())),
+            // An opening snapshot is a first nonempty, non-force push by
+            // the opener at creation. A later first row can be a real push.
+            Some(_) if first && author == opener && !push.is_force_push && created <= opened => {}
+            Some(commit) if commit == head => {
+                latest_exact = latest_exact.max(Some(created));
+                exact.push((row_id, commit.clone()));
+            }
             Some(commit) if exact_commit(commit) => {}
             Some(_) => return Err(UPSTREAM),
-            None => omitted.push(row_id),
+            None => latest_omitted = latest_omitted.max(Some(created)),
         }
     }
 
-    if !omitted.is_empty() {
-        let base = sha(&pull["base"]["sha"]).ok_or(BAD)?;
-        let reachable = head == base
-            || repo
-                .count_commits(&api, head, base)
-                .await
-                .map_err(|_| UPSTREAM)?
-                == Some(0);
-        if reachable {
-            // An empty fast-forward range means its head was reachable from
-            // the base. Require a single compatible row before using the
-            // signed head as its target. Replays keep the same timeline ID.
-            let ([row_id], []) = (omitted.as_slice(), exact.as_slice()) else {
-                return Err(UPSTREAM);
-            };
-            return Ok(vec![(*row_id, head.to_owned())]);
-        }
-    }
-
-    if exact.is_empty() {
+    // An empty range carries no target. The signed head comes from a live
+    // branch lookup and may already reflect a concurrent push. An omitted
+    // target in or beyond the latest matching second leaves this delivery
+    // unresolved, even when an older push happened to name the same head.
+    if latest_exact.is_none() || latest_omitted >= latest_exact {
         return Err(UPSTREAM);
     }
     Ok(exact)
@@ -100,8 +95,8 @@ fn actor(value: &Value) -> Option<i64> {
     value["id"].as_i64().filter(|id| *id != 0)
 }
 
-fn date(value: &Value) -> Option<String> {
-    timestamp(value.as_str()?)
+fn date(value: &Value) -> Option<DateTime<FixedOffset>> {
+    DateTime::parse_from_rfc3339(value.as_str()?).ok()
 }
 
 fn sha(value: &Value) -> Option<&str> {

@@ -520,60 +520,15 @@ async fn live_signed_issue_comment_review_push_and_pull_request_deliveries() {
             &format!("{head}:refs/heads/feature"),
         ],
     );
-    let returned = wait_for_sync(&admin, &stats, head, 1).await;
-    assert_eq!(returned.len(), 4);
-    assert_eq!(returned[3].commit.as_deref(), Some(head));
-
-    // Advance the base through B and C before fast-forwarding the feature
-    // branch from A to B. Forgejo omits the resulting base-reachable range.
-    git(
-        &checkout,
-        owner,
-        &["push", "origin", &format!("{third_head}:refs/heads/main")],
-    );
-    git(
-        &checkout,
-        ("reviewer", &reviewer),
-        &[
-            "push",
-            "origin",
-            &format!("{later_head}:refs/heads/feature"),
-        ],
-    );
-    let updates = wait_for_sync(&admin, &stats, later_head, 3).await;
+    let updates = wait_for_sync(&admin, &stats, head, 1).await;
     assert_eq!(
         updates
             .iter()
             .map(|event| event.commit.as_deref().unwrap())
             .collect::<Vec<_>>(),
-        [later_head, third_head, later_head, head, later_head],
-    );
-    assert_eq!(
-        updates
-            .iter()
-            .map(|event| &event.id)
-            .collect::<std::collections::BTreeSet<_>>()
-            .len(),
-        5
+        [later_head, third_head, later_head, head],
     );
     assert!(updates.iter().all(|event| event.pr == Some(pr)));
-    let timeline = forge.get(&format!("issues/{pr}/timeline?page=0")).await;
-    let last_push = timeline
-        .as_array()
-        .unwrap()
-        .iter()
-        .rev()
-        .find(|row| row["type"] == "pull_push")
-        .unwrap();
-    let range: Value = serde_json::from_str(last_push["body"].as_str().unwrap()).unwrap();
-    assert_eq!(range["is_force_push"], false);
-    assert_eq!(range["commit_ids"], json!([]));
-    assert_eq!(
-        updates[4].forge,
-        Some(ForgeFact::PullRequestSynchronized {
-            push: last_push["id"].as_u64().unwrap(),
-        })
-    );
 
     git(&checkout, owner, &["tag", "lightweight", later_head]);
     git(
@@ -626,7 +581,7 @@ async fn live_signed_issue_comment_review_push_and_pull_request_deliveries() {
         .unwrap();
     let replay_sync = json!({
         "action": "synchronized", "repository": {"full_name": "fleet/alpha"},
-        "number": pr, "pull_request": forge.get(&pr_path).await, "sender": made_review["user"],
+        "number": pr, "pull_request": forge.get(&pr_path).await, "sender": first["user"],
     })
     .to_string();
     assert_eq!(
@@ -695,7 +650,7 @@ async fn live_signed_issue_comment_review_push_and_pull_request_deliveries() {
         &stats,
         ForgeFact::PullRequestEdited { revision },
         Some(pr),
-        Some(later_head),
+        Some(head),
     )
     .await;
 
@@ -709,7 +664,7 @@ async fn live_signed_issue_comment_review_push_and_pull_request_deliveries() {
         &stats,
         ForgeFact::PullRequestClosed { closed_at },
         Some(pr),
-        Some(later_head),
+        Some(head),
     )
     .await;
     assert!(
@@ -756,6 +711,118 @@ async fn live_signed_issue_comment_review_push_and_pull_request_deliveries() {
             .is_none()
     );
     assert_eq!(stats.rejected(), 0);
+
+    // Open a PR whose head is already on the base. It has no creation push
+    // row. The opener's first real update must still be delivered.
+    let main = git(&checkout, owner, &["rev-parse", "refs/remotes/origin/main"]);
+    git(
+        &checkout,
+        owner,
+        &["push", "origin", &format!("{main}:refs/heads/even")],
+    );
+    let even = forge
+        .call(
+            Method::Post,
+            "pulls",
+            json!({
+                "head": "even", "base": "main", "title": "opened even with base",
+            }),
+        )
+        .await;
+    let even_pr = even["number"].as_u64().unwrap();
+    let even_path = format!("pulls/{even_pr}");
+    let timeline_path = format!("issues/{even_pr}/timeline?page=0");
+    assert_eq!(even["head"]["sha"], even["base"]["sha"]);
+    let timeline = forge.get(&timeline_path).await;
+    assert!(
+        timeline.is_null()
+            || timeline
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row["type"] != "pull_push")
+    );
+    let created =
+        chrono::DateTime::parse_from_rfc3339(even["created_at"].as_str().unwrap()).unwrap();
+    wait_for(
+        "the first push to start after the creation second",
+        async || (chrono::Utc::now().timestamp() > created.timestamp()).then_some(()),
+    )
+    .await;
+    forge.add_file("even", "first-real-push.txt").await;
+    let first_real = forge.get(&even_path).await;
+    let first_head = first_real["head"]["sha"].as_str().unwrap();
+    let complete = wait_for_sync(&admin, &stats, first_head, 1).await;
+    assert_eq!(complete.len(), 5);
+    assert_eq!(&complete[..4], &updates);
+    assert_eq!(complete[4].pr, Some(even_pr));
+
+    // Advance the base past two commits and then push both in quick
+    // succession from different users. Their PR timeline ranges are empty.
+    git(&checkout, owner, &["fetch", "origin", "even"]);
+    git(
+        &checkout,
+        owner,
+        &["push", "origin", &format!("{first_head}:refs/heads/main")],
+    );
+    forge.add_file("main", "base-only-b.txt").await;
+    forge.add_file("main", "base-only-c.txt").await;
+    git(&checkout, owner, &["fetch", "origin", "main"]);
+    let base_c = git(&checkout, owner, &["rev-parse", "refs/remotes/origin/main"]);
+    let base_b = git(
+        &checkout,
+        owner,
+        &["rev-parse", "refs/remotes/origin/main^"],
+    );
+    git(
+        &checkout,
+        owner,
+        &["push", "origin", &format!("{base_b}:refs/heads/even")],
+    );
+    git(
+        &checkout,
+        ("reviewer", &reviewer),
+        &["push", "origin", &format!("{base_c}:refs/heads/even")],
+    );
+    wait_for(
+        "both unresolved native synchronization deliveries",
+        async || (stats.rejected() >= 2).then_some(()),
+    )
+    .await;
+    assert_eq!(stats.rejected(), 2);
+    let timeline = forge.get(&timeline_path).await;
+    let omitted = timeline.as_array().unwrap().iter().filter(|row| {
+        row["type"] == "pull_push"
+            && serde_json::from_str::<Value>(row["body"].as_str().unwrap()).unwrap()["commit_ids"] == json!([])
+    }).collect::<Vec<_>>();
+    assert_eq!(omitted.len(), 2);
+    let snapshot = forge.get(&even_path).await;
+    assert_eq!(snapshot["head"]["sha"], base_c);
+    for (delivery, sender) in [
+        ("first-base-only-replay", &even["user"]),
+        ("second-base-only-replay", &made_review["user"]),
+    ] {
+        assert!(omitted.iter().any(|row| row["user"]["id"] == sender["id"]));
+        let replay = json!({
+            "action": "synchronized", "repository": {"full_name": "fleet/alpha"},
+            "number": even_pr, "pull_request": snapshot, "sender": sender,
+        })
+        .to_string();
+        assert_eq!(
+            post(
+                &http,
+                &url,
+                "pull_request",
+                delivery,
+                &replay,
+                Some(&sign(&replay))
+            )
+            .await,
+            502
+        );
+    }
+    assert_eq!(stats.rejected(), 4);
+    assert_eq!(synchronized(&admin).await, complete);
 
     stop.send(()).unwrap();
     tokio::time::timeout(WATCHDOG, server)

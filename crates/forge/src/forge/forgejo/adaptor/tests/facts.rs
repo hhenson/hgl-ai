@@ -318,13 +318,13 @@ fn timeline_push(id: u64, author: i64, date: &str, commits: &[&str], force: bool
     })
 }
 
-fn sync_delivery(head: &str, base: &str, author: i64, revision: &str) -> Value {
+fn sync_delivery(head: &str, author: i64, opened: &str, revision: &str) -> Value {
     with(
         "synchronized",
         json!({
             "sender": {"id": author},
-            "pull_request": {"number": 7, "user": {"id": 8}, "updated_at": revision,
-                "head": {"sha": head}, "base": {"sha": base}}
+            "pull_request": {"number": 7, "user": {"id": 8}, "created_at": opened,
+                "updated_at": revision, "head": {"sha": head}}
         }),
     )
 }
@@ -347,10 +347,10 @@ async fn sync_excludes_the_opening_snapshot_and_keeps_later_returns() {
             .ok(TIMELINE, &timeline.to_string()),
     );
     let forge = provider(script.clone());
-    let back = sync_delivery(HEAD, HEAD, 8, DATE);
-    let later = sync_delivery(LATER, HEAD, 8, DATE);
+    let back = sync_delivery(HEAD, 8, DATE, DATE);
+    let later = sync_delivery(LATER, 8, DATE, DATE);
     let events = normalized(&forge, "pull_request", &later).await.unwrap();
-    let third_event = normalize(&forge, "pull_request", &sync_delivery(third, HEAD, 8, DATE))
+    let third_event = normalize(&forge, "pull_request", &sync_delivery(third, 8, DATE, DATE))
         .await
         .unwrap()
         .unwrap();
@@ -385,51 +385,70 @@ async fn sync_excludes_the_opening_snapshot_and_keeps_later_returns() {
 }
 
 #[tokio::test]
-async fn an_empty_range_needs_a_unique_row_and_a_base_reachable_signed_head() {
-    let base = "cccccccccccccccccccccccccccccccccccccccc";
-    let count = format!(
-        "repos/Owner/alpha/commits?sha={LATER}&not={base}&limit=1&stat=false&verification=false&files=false"
-    );
-    let delivery = sync_delivery(LATER, base, 9, DATE);
-    let row = timeline_push(82, 9, DATE, &[], false);
-    let visible = json!([timeline_push(81, 8, DATE, &[HEAD], false), row]).to_string();
-    let ambiguous = json!([row, timeline_push(83, 9, DATE, &[], false)]).to_string();
-    let script = Arc::new(
+async fn a_first_real_push_survives_an_absent_opening_row_and_a_split_revision() {
+    let pushed_at = "2026-12-06T12:00:00Z";
+    let revised_at = "2026-12-06T12:00:01Z";
+    let visible = json!([timeline_push(82, 8, pushed_at, &[LATER], false)]).to_string();
+    let replay = json!([
+        timeline_push(82, 8, pushed_at, &[LATER], false),
+        timeline_push(83, 8, "2026-12-06T12:01:00Z", &[HEAD, LATER], true)
+    ])
+    .to_string();
+    let forge = provider(Arc::new(
         Scripted::new(API)
             .ok(TIMELINE, &visible)
-            .page(&count, "[]", 0, None)
-            .ok(TIMELINE, &visible)
-            .page(&count, "[]", 0, None)
-            .ok(TIMELINE, &ambiguous)
-            .page(&count, "[]", 0, None)
-            .ok(TIMELINE, &visible)
-            .page(&count, &json!([{"sha": LATER}]).to_string(), 1, None)
-            .ok(TIMELINE, &visible),
-    );
-    let forge = provider(script);
+            .ok(TIMELINE, &replay),
+    ));
+    let delivery = sync_delivery(LATER, 8, DATE, revised_at);
     let event = normalize(&forge, "pull_request", &delivery)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(event.commit.as_deref(), Some(LATER));
     assert_eq!(
         event.forge,
         Some(ForgeFact::PullRequestSynchronized { push: 82 })
     );
+    assert_eq!(event.commit.as_deref(), Some(LATER));
     assert_eq!(
         normalize(&forge, "pull_request", &delivery).await.unwrap(),
         Some(event)
     );
-    for unresolved in [
-        delivery.clone(),
-        delivery,
-        sync_delivery(LATER, base, 99, DATE),
+}
+
+#[tokio::test]
+async fn overlapping_base_only_pushes_cannot_borrow_the_live_head() {
+    let pushed_at = "2026-12-06T12:00:00Z";
+    let revised_at = "2026-12-06T12:00:01Z";
+    let old_exact = timeline_push(81, 8, "2026-12-06T11:59:00Z", &[LATER], false);
+    let alice = timeline_push(82, 8, pushed_at, &[], false);
+    let bob = timeline_push(83, 9, revised_at, &[], false);
+    let first = json!([old_exact, alice]).to_string();
+    let overlap = json!([old_exact, alice, bob]).to_string();
+    let script = Arc::new(
+        Scripted::new(API)
+            .ok(TIMELINE, &first)
+            .ok(TIMELINE, &overlap)
+            .ok(TIMELINE, &overlap)
+            .ok(TIMELINE, &overlap),
+    );
+    let forge = provider(script.clone());
+    // The head branch has already reached Bob's commit in both signed
+    // deliveries. Alice's older exact row for the same head cannot prove
+    // the target of either empty row.
+    let alice_delivery = sync_delivery(LATER, 8, DATE, revised_at);
+    let bob_delivery = sync_delivery(LATER, 9, DATE, revised_at);
+    for delivery in [
+        &alice_delivery,
+        &alice_delivery,
+        &bob_delivery,
+        &bob_delivery,
     ] {
         assert_eq!(
-            normalize(&forge, "pull_request", &unresolved).await,
+            normalized(&forge, "pull_request", delivery).await,
             Err(StatusCode::BAD_GATEWAY)
         );
     }
+    assert_eq!(script.calls(), [TIMELINE; 4]);
 }
 
 #[test]
