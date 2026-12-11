@@ -233,6 +233,10 @@ pub struct StepSummary {
     /// Why the trigger selector (`on`) omitted this step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger_skip: Option<TriggerSkip>,
+    /// How many changed paths an iteration build gave the step to choose its own tests
+    /// from (hgl-ai#1698). Never on a gate build; a summary with one is no verdict.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_paths: Option<u32>,
     /// The step's log (stdout and stderr together), which byte ranges refer to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log: Option<String>,
@@ -263,6 +267,7 @@ impl StepSummary {
             reason: None,
             selection: None,
             trigger_skip: None,
+            changed_paths: None,
             log: None,
             log_bytes: 0,
             errors: 0,
@@ -458,14 +463,21 @@ impl Summary {
     /// its path filter (hgl-ai#1073), and no non-trigger-excluded step was skipped
     /// (hgl-ai#1385).
     pub fn ran_full(&self) -> bool {
-        self.steps.iter().all(|st| {
-            if st.trigger_skip.is_some() {
-                st.status == StepStatus::Skipped && st.selection.is_none()
-            } else {
-                st.selection.is_none_or(|x| x == StepSelection::Full)
-                    && st.status != StepStatus::Skipped
-            }
-        })
+        !self.narrowed()
+            && self.steps.iter().all(|st| {
+                if st.trigger_skip.is_some() {
+                    st.status == StepStatus::Skipped && st.selection.is_none()
+                } else {
+                    st.selection.is_none_or(|x| x == StepSelection::Full)
+                        && st.status != StepStatus::Skipped
+                }
+            })
+    }
+
+    /// A step chose its own tests from the changed paths (hgl-ai#1698): an iteration
+    /// result, never a gate verdict and never reused as one.
+    pub fn narrowed(&self) -> bool {
+        self.steps.iter().any(|st| st.changed_paths.is_some())
     }
 
     /// Build-level reason, or the first prerequisite failure, for the gate.
@@ -1640,7 +1652,11 @@ impl VerdictValue {
     /// The value a build's summary gives, if it is the build of `head` merged onto a base.
     pub fn of(s: &Summary) -> Option<VerdictValue> {
         let head = s.head.clone()?;
-        let word = VerdictWord::of(s.status);
+        let mut word = VerdictWord::of(s.status);
+        // A narrowed build judged only some tests: it decides no gate (hgl-ai#1698).
+        if s.narrowed() && word != VerdictWord::Running {
+            word = VerdictWord::NotRun;
+        }
         // A judged build always knows the main it judged.
         let main = match (&s.base_sha, word) {
             (Some(m), _) => m.clone(),
@@ -1656,6 +1672,9 @@ impl VerdictValue {
                     .map(|step| step.name.as_str())
                     .collect();
                 (!skipped.is_empty()).then(|| format!("skipped: {}", skipped.join(", ")))
+            }
+            VerdictWord::NotRun if s.narrowed() => {
+                Some("an iteration build that chose its tests by changed path".into())
             }
             VerdictWord::NotRun => s.not_run_reason(),
             VerdictWord::Fail => s
@@ -2423,6 +2442,27 @@ mod tests {
             serde_json::to_string(&TriggerSkip::MainReleaseOnly).unwrap(),
             "\"main-release-only\""
         );
+
+        // hgl-ai#1698: a step that chose its tests from changed paths judged only some of
+        // them. Its pass or failure is never a gate verdict, nor full.
+        s.steps.truncate(1);
+        s.head = Some("a".repeat(40));
+        s.base_sha = Some("b".repeat(40));
+        assert_eq!(VerdictValue::of(&s).unwrap().word, VerdictWord::Pass);
+        s.steps[0].changed_paths = Some(3);
+        assert!(s.narrowed() && !s.ran_full());
+        for status in [BuildStatus::Pass, BuildStatus::Fail] {
+            s.status = status;
+            let v = VerdictValue::of(&s).unwrap();
+            assert_eq!(v.word, VerdictWord::NotRun, "{status:?}");
+            assert!(!v.judged() && !v.full, "{status:?}");
+            assert!(v.reason.unwrap().contains("changed path"), "{status:?}");
+        }
+        let text = serde_json::to_string(&s.steps[0]).unwrap();
+        assert!(text.contains("\"changed_paths\":3"), "{text}");
+        s.steps[0].changed_paths = None;
+        let text = serde_json::to_string(&s.steps[0]).unwrap();
+        assert!(!text.contains("changed_paths"), "{text}");
     }
 
     #[test]

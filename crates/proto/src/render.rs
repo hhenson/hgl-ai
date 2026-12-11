@@ -213,6 +213,9 @@ fn render_at(s: &Summary, width: usize, shown: usize) -> String {
         } else if let Some(selection) = st.selection {
             let _ = write!(line, " ({})", selection.reason());
         }
+        if let Some(n) = st.changed_paths {
+            let _ = write!(line, " (tests chosen from {n} changed paths)");
+        }
         if let Some(r) = &st.reason {
             let _ = write!(line, ": {}", cut(r, width));
         }

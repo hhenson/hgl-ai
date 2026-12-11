@@ -142,7 +142,7 @@ needs = ["tool:cargo", "tool:podman"]
 name = "fmt"
 run = "cargo fmt --all --check"
 platforms = ["linux", "macos"]
-paths = ["crates/**", "Cargo.*", ".cargo/**", "web/**", "recipes/**", "ci/**"]
+paths = ["crates/**", "Cargo.*", ".cargo/**", "rust-toolchain", "rust-toolchain.toml", "web/**", "recipes/**", "ci/**"]
 cargo_group = "checks"
 memcap_gb = 4
 time = "10m"
@@ -155,7 +155,7 @@ patterns = { error = ['^Diff in (?P<file>.+?):(?P<line>\d+):'] }
 name = "clippy"
 run = "cargo clippy --workspace --all-targets --all-features --locked --message-format=json -- -D warnings"
 platforms = ["linux", "macos"]
-paths = ["crates/**", "Cargo.*", "clippy.toml", ".cargo/**", "web/**", "recipes/**", "ci/**", "examples/**", "packaging/**", "skill/**", "docs/roles.md", "release.toml", "containers/versions.toml", ".github/workflows/release.yml"]
+paths = ["crates/**", "Cargo.*", "clippy.toml", ".cargo/**", "rust-toolchain", "rust-toolchain.toml", "web/**", "recipes/**", "ci/**", "examples/**", "packaging/**", "skill/**", "docs/roles.md", "release.toml", "containers/versions.toml", ".github/workflows/release.yml"]
 cargo_group = "clippy"
 memcap_gb = 16
 time = "30m"
@@ -192,7 +192,10 @@ else
 fi
 """
 platforms = ["linux", "macos"]
-paths = ["release.toml", "containers/versions.toml", "crates/**", "Cargo.*", ".cargo/**", "web/**", "recipes/**", "ci/**", "examples/**", "packaging/**", "skill/**", "docs/roles.md", ".github/workflows/release.yml"]
+paths = ["release.toml", "containers/versions.toml", "crates/**", "Cargo.*", ".cargo/**", "rust-toolchain", "rust-toolchain.toml", "web/**", "recipes/**", "ci/**", "examples/**", "packaging/**", "skill/**", "docs/roles.md", ".github/workflows/release.yml"]
+# An iteration build gives the runner its changed paths; it runs the harnesses of the
+# changed packages and their dependents. A gate build always runs all (hgl-ai#1698).
+env = { HGL_AI_TEST_SELECT = "changed-paths" }
 cargo_group = "workspace"
 memcap_gb = 40
 time = "40m"
@@ -262,13 +265,20 @@ name = "build-jobs-integration"
 # Real nats-server, git and fake-ssh processes: the builder service's job handling and
 # the proxy lane's checkouts, kills, reconnects and shutdown (hgl-ai#940, hgl-ai#305).
 # The foreign-owner case must not trust a host's safe.directory=* system config (#1343).
-# Fails without nats-server.
+# Fails without nats-server. Imported recipes run on older checkouts too: the
+# selection_env target (hgl-ai#1698) is left out only where neither the checkout nor its
+# own recipe has it; a recipe naming it without the fixture fails the step.
 run = """
 system_config=$(mktemp "${TMPDIR:?}/hgl-ai-git-system.XXXXXX")
 trap 'rm -f "$system_config"' EXIT
 printf '[safe]\n\tdirectory = *\n' >"$system_config"
+selection_env='--test selection_env'
+if [ ! -f crates/build/tests/selection_env.rs ] && [ -f recipes/hgl-ai.toml ] && ! grep -Fq 'selection_env' recipes/hgl-ai.toml; then
+  echo 'skipped: no selection_env fixture in this checkout'
+  selection_env=
+fi
 GIT_CONFIG_SYSTEM="$system_config" cargo test -p hgl-ai-build --locked --features integration-tests --test worktree a_builder_of_another_owner_reads_a_snapshot_read_only -- --exact &&
-cargo test -p hgl-ai-build --locked --features integration-tests --test jobs --test proxy --test worktree &&
+cargo test -p hgl-ai-build --locked --features integration-tests --test jobs --test proxy --test worktree $selection_env &&
 cargo test -p hgl-ai-build --locked --features integration-tests --test local builder_only_profile_builds_core_with_a_fresh_compiler_cache -- --exact
 """
 platforms = ["linux", "macos"]

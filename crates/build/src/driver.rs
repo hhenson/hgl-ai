@@ -441,6 +441,12 @@ fn drive_at_width<const WIDTH: usize>(
         &opts.trigger,
         recipe.named_patterns().as_deref(),
     );
+    // A gate step always runs its whole suite (hgl-ai#1698).
+    let changed = if opts.gate {
+        BTreeMap::new()
+    } else {
+        selection::changed_paths(exec, ws, &planned, &opts.trigger)
+    };
     s.total_steps = u32::try_from(planned.len()).ok();
     // Dependencies before the first step, outside every step's profile (hgl-ai#555). A
     // fetch that fails is the builder's, not the change's: the build is not run.
@@ -569,6 +575,7 @@ fn drive_at_width<const WIDTH: usize>(
         opts,
         build_env,
         mirrors,
+        changed,
         cargo_root,
         scratch_root,
     };
