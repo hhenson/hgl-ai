@@ -589,8 +589,9 @@ fn an_answer_carries_the_leaders_result_under_its_own_id() {
 }
 
 /// r24 finding: the leader a job attached to ends (fail, or a pass under attach-only)
-/// and a new job replaces the record before the follower reads it again. The follower
-/// still answers with its own leader's result, never the new leader's.
+/// and a new job replaces the record before the follower reads it again. Its leader's
+/// failure still answers it. Its leader's pass never does once the record moved on (r6
+/// review 8637): the follower is admitted afresh and follows the new leader.
 #[tokio::test(start_paused = true)]
 async fn a_follower_keeps_its_leaders_result_when_the_record_moves_on() {
     for (status, policy) in [
@@ -648,9 +649,15 @@ async fn a_follower_keeps_its_leaders_result_when_the_record_moves_on() {
             }
         };
         let (out, ()) = tokio::join!(follower, others);
+        // A's fail; or, A having passed, C's later fail, never A's pass.
+        let want = if status == BuildStatus::Fail {
+            "a"
+        } else {
+            "c"
+        };
         match out {
             Outcome::Answer(s, ReuseKind::Attached) => {
-                assert_eq!((s.id.as_str(), s.status), ("a", status));
+                assert_eq!((s.id.as_str(), s.status), (want, BuildStatus::Fail));
             }
             other => panic!("{status:?}: {other:?}"),
         }
@@ -910,31 +917,41 @@ fn every_identity_stays_on_its_lane() {
     assert_eq!(of(&remote("mac1")), of(&remote("mac1")));
 }
 
-/// r6 (review on 80831a20): attach-only. B attaches to A and goes back to the inbox; A
-/// passes; C runs the same identity and fails. The redelivered B, restoring A, must not
-/// answer with A's pass: a later judged run exists, so B is admitted afresh and runs.
-/// With C still running instead, A's pass still answers B.
+/// r6 (reviews on 80831a20 and f354f441): attach-only. B attaches to A and goes back to
+/// the inbox; A passes; another job then takes the record. The redelivered B, restoring
+/// A, never answers with A's pass, whatever followed: C failed (B runs); C still running
+/// (B follows C and takes C's result); C failed and D running (B follows D).
 #[tokio::test(start_paused = true)]
-async fn a_restored_leaders_pass_never_answers_after_a_later_judged_run() {
+async fn a_restored_leaders_pass_never_answers_once_the_record_moved_on() {
     let attach_only = Policy {
         reuse_pass: None,
         ..POLICY
     };
-    for c_ends in [true, false] {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum After {
+        CFailed,
+        CRunning,
+        DRunningAfterCFailed,
+    }
+    for after in [After::CFailed, After::CRunning, After::DRunningAfterCFailed] {
         let hub = Fake::new();
         let j = job("a");
         let key = ident(&j).key();
         let id = ident(&j);
-        admit(
-            &mut hub.clone(),
-            &me("a", "lab1"),
-            &id,
-            &attach_only,
-            None,
-            || false,
-        )
-        .await
-        .unwrap();
+        let lead_as = |hub: &Fake, who: &'static str| {
+            let (mut hub, id) = (hub.clone(), ident(&j));
+            async move {
+                admit(&mut hub, &me(who, "lab1"), &id, &attach_only, None, || {
+                    false
+                })
+                .await
+                .unwrap()
+            }
+        };
+        assert_eq!(
+            lead_as(&hub, "a").await,
+            Some(Outcome::Run(Some(key.clone())))
+        );
         // B attaches, then a read fails: back to the inbox, its leader kept on disk.
         let dir = tempfile::tempdir().unwrap();
         let first = {
@@ -965,50 +982,68 @@ async fn a_restored_leaders_pass_never_answers_after_a_later_judged_run() {
         };
         let (first, ()) = tokio::join!(first, fail);
         assert!(first.is_err());
-        // A passes; C leads (attach-only: no pass reuse) and, in the first case, fails.
+        // A passes; C leads (attach-only: no pass reuse); then, by case, C fails and D
+        // leads.
         let mut other = hub.clone();
-        let a = summary("a", "lab1", BuildStatus::Pass, other.now());
+        let end = |other: &mut Fake, who: &str, status| summary(who, "lab1", status, other.now());
+        let a = end(&mut other, "a", BuildStatus::Pass);
         conclude(&mut other, &key, &a).await.unwrap();
-        let c = admit(
-            &mut other,
-            &me("c", "lab1"),
-            &id,
-            &attach_only,
-            None,
-            || false,
-        )
-        .await
-        .unwrap();
-        assert_eq!(c, Some(Outcome::Run(Some(key.clone()))));
-        if c_ends {
-            let c = summary("c", "lab1", BuildStatus::Fail, other.now());
+        assert_eq!(
+            lead_as(&hub, "c").await,
+            Some(Outcome::Run(Some(key.clone())))
+        );
+        if after != After::CRunning {
+            let c = end(&mut other, "c", BuildStatus::Fail);
             conclude(&mut other, &key, &c).await.unwrap();
+        }
+        if after == After::DRunningAfterCFailed {
+            assert_eq!(
+                lead_as(&hub, "d").await,
+                Some(Outcome::Run(Some(key.clone())))
+            );
         }
         let restored = restore_attached(dir.path(), &key);
         assert_eq!(restored.as_deref(), Some("a"));
-        let again = admit(
-            &mut hub.clone(),
-            &me("b", "lab1"),
-            &id,
-            &attach_only,
-            restored,
-            || false,
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        if c_ends {
-            assert_eq!(
-                again,
-                Outcome::Run(Some(key.clone())),
-                "admitted afresh: it runs"
-            );
-            assert_eq!(hub.record(&key).unwrap().leader, "b");
-        } else {
-            assert!(
-                matches!(&again, Outcome::Answer(s, ReuseKind::Attached) if s.id == "a"),
-                "{again:?}"
-            );
+        // The redelivery; the running leader, if any, ends 30 s later with a pass.
+        let again = {
+            let mut hub = hub.clone();
+            async move {
+                admit(
+                    &mut hub,
+                    &me("b", "lab1"),
+                    &id,
+                    &attach_only,
+                    restored,
+                    || false,
+                )
+                .await
+                .unwrap()
+                .unwrap()
+            }
+        };
+        let running = match after {
+            After::CFailed => None,
+            After::CRunning => Some("c"),
+            After::DRunningAfterCFailed => Some("d"),
+        };
+        let ender = {
+            let (mut hub, key) = (hub.clone(), key.clone());
+            async move {
+                if let Some(who) = running {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    let s = summary(who, "lab1", BuildStatus::Pass, hub.now());
+                    conclude(&mut hub, &key, &s).await.unwrap();
+                }
+            }
+        };
+        let (again, ()) = tokio::join!(again, ender);
+        match (after, &again) {
+            (After::CFailed, Outcome::Run(Some(k))) => {
+                assert_eq!(k, &key);
+                assert_eq!(hub.record(&key).unwrap().leader, "b");
+            }
+            (_, Outcome::Answer(s, ReuseKind::Attached)) if running == Some(s.id.as_str()) => {}
+            _ => panic!("{after:?}: {again:?}"),
         }
     }
 }

@@ -584,8 +584,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   shows `attached to build ID on LABEL`) and takes its pass or fail, or **answers** from
   the leader's pass if it ended within `[builder] reuse_pass_hours` (default 4, at most
   24; 0: attach only). The leader keeps its result under
-  `completion.admit.<digest>.<id>` and the follower its leader in its job directory, so a
-  follower normally reports the very leader it attached to.
+  `completion.admit.<digest>.<id>` and the follower its leader in its job directory. Once
+  another job holds the record, the follower takes its leader's failure but never its
+  pass (later runs may have been judged): it is admitted afresh, as a new job would be.
 
   Guarantees:
   1. **Same work.** A job that did not run reports the result of an execution on its own
