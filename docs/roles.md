@@ -222,9 +222,8 @@ In practice:
   something I had been asking for and it is doing it!"
   - A member enters at its reviewed head. A head that moved only by merging `main`
     keeps its review only under ROLE-10 and ROLE-11: what `main` changed since the
-    reviewed merge base touches no file the member changes (documentation and
-    generated files that the repository's check reproduces excepted) and no global
-    path. Otherwise the member gets a merge-only review at its new head first.
+    reviewed merge base touches no file the member changes (documentation
+    excepted, as in ROLE-11) and no global path. Otherwise the member gets a merge-only review at its new head first.
   - A reviewer from another family than the members' authors reviews the batch
     head before the Land ask: how the members interact, even where Git merged them
     without a conflict, and every hand resolution, which it replays and records in
