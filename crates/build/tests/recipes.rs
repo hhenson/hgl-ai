@@ -192,7 +192,7 @@ fn assert_jdk_25_version_check(script: &str) {
 }
 
 /// hgl-ai#1101 (owner ruling, 5 Dec): the recipe requires the release wheel, its Python
-/// 3.12 suite and the five extension wheels on every platform (the extensions tested on
+/// 3.12 suite and the extension wheels on every platform (the extensions tested on
 /// Linux only), the Linux source distributions and the AddressSanitizer steps. The
 /// plain C++ ctest steps and the builds that only fed them are gone. Each plan is
 /// exactly what remains, and no step runs ctest outside the sanitizer one.
@@ -221,12 +221,10 @@ fn hgraph_plans_are_the_wheels_and_the_sanitizer() {
             "ext-analytics",
             "ext-web",
             "ext-persistence",
-            "ext-fabric",
             "ext-test-kafka",
             "ext-test-analytics",
             "ext-test-web",
-            "ext-test-persistence",
-            "ext-test-fabric"
+            "ext-test-persistence"
         ]
     );
     assert_eq!(
@@ -238,8 +236,7 @@ fn hgraph_plans_are_the_wheels_and_the_sanitizer() {
             "ext-kafka-macos",
             "ext-analytics-macos",
             "ext-web-macos",
-            "ext-persistence-macos",
-            "ext-fabric-macos"
+            "ext-persistence-macos"
         ]
     );
     assert_eq!(
@@ -253,8 +250,7 @@ fn hgraph_plans_are_the_wheels_and_the_sanitizer() {
             "ext-kafka-msvc",
             "ext-analytics-msvc",
             "ext-web-msvc",
-            "ext-persistence-msvc",
-            "ext-fabric-msvc"
+            "ext-persistence-msvc"
         ]
     );
     for s in &r.steps {
@@ -764,7 +760,7 @@ fn hgraph_windows_wheel_mirrors_the_release() {
     }
 }
 
-const PACKAGES: [&str; 5] = ["kafka", "analytics", "web", "persistence", "fabric"];
+const PACKAGES: [&str; 4] = ["kafka", "analytics", "web", "persistence"];
 
 fn step_of<'a>(r: &'a Recipe, name: &str) -> &'a hgl_ai_build::Step {
     r.steps
@@ -785,11 +781,10 @@ fn full_run(r: &Recipe, name: &str, p: hgl_ai_proto::build::Platform) -> String 
 }
 
 /// hgl-ai#1101: the owner's choice "build the extensions but only test on one platform
-/// for now". All three platforms build and audit the five extension wheels, one step
-/// each after one environment step, with persistence before fabric; only Linux runs
-/// their suites (Kafka's integration tier and the Fabric SDK consumer with them); no
-/// source distributions are built. The macOS build is offline: every fetched dependency
-/// is a staged source at the directory its archive unpacks to.
+/// for now". All three platforms build and audit the four extension wheels, one step
+/// each after one environment step; only Linux runs their suites (Kafka's integration
+/// tier with them); no source distributions are built. The macOS build is offline: every
+/// fetched dependency is a staged source at the directory its archive unpacks to.
 #[test]
 fn hgraph_extensions_are_built_everywhere_and_tested_on_linux() {
     use hgl_ai_build::recipe::{Need, source_var};
@@ -839,20 +834,11 @@ fn hgraph_extensions_are_built_everywhere_and_tested_on_linux() {
             assert!(paths.contains(&own), "{name}: {paths:?}");
             assert!(paths.contains(&"src/**".to_string()), "{name}: the core");
         }
-        let fabric = step_of(&r, &format!("ext-fabric{suffix}"));
-        assert!(
-            fabric
-                .needs()
-                .contains(&Need::Step(format!("ext-persistence{suffix}"))),
-            "fabric builds on persistence"
-        );
-        assert!(
-            fabric
-                .paths
-                .as_ref()
-                .unwrap()
-                .contains(&"extensions/persistence/**".to_string())
-        );
+    }
+    // The Fabric extension is removed (hgraph#2092): no step builds, tests or watches it.
+    for s in &r.steps {
+        let step = format!("{s:?}").to_lowercase();
+        assert!(!step.contains("fabric"), "{}: {step}", s.name);
     }
     // Linux web links the release's pinned private static OpenSSL, not the host's.
     let run = step_of(&r, "ext-web").run_for(Platform::Linux).unwrap();
@@ -876,11 +862,6 @@ fn hgraph_extensions_are_built_everywhere_and_tested_on_linux() {
             run.contains("extensions/kafka/python/tests -q -m integration"),
             pkg == "kafka",
             "{name}: Kafka's integration tier"
-        );
-        assert_eq!(
-            run.contains("extensions/fabric/test_package/check.py"),
-            pkg == "fabric",
-            "{name}: the Fabric SDK consumer"
         );
     }
     // macOS: offline, so each fetched dependency is a staged source its package needs.
@@ -1012,9 +993,8 @@ fn selected(r: &Recipe, p: hgl_ai_proto::build::Platform, changed: &[&str]) -> V
 }
 
 /// hgl-ai#1101: build only what a change affects. A change confined to one extension
-/// selects its steps and what they need (the environment step; for fabric, persistence's
-/// build) and no other extension's; persistence's change also selects fabric, which
-/// builds on it; a core change, or one to a shared tool, selects every extension; a
+/// selects its steps and what they need (the environment step) and no other
+/// extension's; a core change, or one to a shared tool, selects every extension; a
 /// change to docs selects none.
 #[test]
 fn hgraph_extension_steps_follow_the_changed_paths() {
@@ -1045,30 +1025,14 @@ fn hgraph_extension_steps_follow_the_changed_paths() {
             web,
             "{p}"
         );
-        // Fabric needs persistence's build, but not its tests.
-        let mut fabric = vec![
-            env.to_string(),
-            format!("ext-persistence{suffix}"),
-            format!("ext-fabric{suffix}"),
-        ];
+        let mut persistence = vec![env.to_string(), format!("ext-persistence{suffix}")];
         if p == Platform::Linux {
-            fabric.push("ext-test-fabric".into());
+            persistence.push("ext-test-persistence".into());
         }
-        assert_eq!(ext(p, &["extensions/fabric/include/a.h"]), fabric, "{p}");
-        // Persistence's change reaches fabric, which builds on it.
-        let persistence = ext(p, &["extensions/persistence/src/a.cpp"]);
-        for want in [
-            env,
-            &format!("ext-persistence{suffix}"),
-            &format!("ext-fabric{suffix}"),
-        ] {
-            assert!(persistence.iter().any(|n| n == want), "{p}: {want}");
-        }
-        assert!(
-            persistence
-                .iter()
-                .all(|n| !n.contains("kafka") && !n.contains("web")),
-            "{p}: {persistence:?}"
+        assert_eq!(
+            ext(p, &["extensions/persistence/src/a.cpp"]),
+            persistence,
+            "{p}"
         );
         // The core, and the shared tools and build files, select every extension.
         for core in [
