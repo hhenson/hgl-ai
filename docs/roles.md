@@ -268,18 +268,32 @@ In practice:
   `hgl-compiler` is followed by the wrapper pin update and a new `main` state.
 - **ROLE-13 — No scope creep.** A defect found on the way that the change does
   not need is filed or linked, not fixed in the same pull request.
-- **Focused re-review for hgl-ai.** After a sendback, if the fix changes only what the
-  findings named, the reviewer checks each finding against the diff since the reviewed
-  head and checks that diff for regressions. The receipt binds the new exact head
-  (ROLE-9). A fix beyond the findings gets a full review. This follows the owner's
-  decision (HPH, 2026-11-28: "4. Yes to both", hgl-ai#118); ROLE-10, ROLE-11 and
-  ROLE-20 also remain in force.
-- **Review rounds for hgl-ai.** The first review of a pull request is exhaustive: it
-  reports every finding at once. A focused re-review checks only the named findings and
-  any regression their fix causes. A new finding outside that delta is filed as a
-  follow-up issue (ROLE-13) unless it is P1; a P3 found in a focused re-review is filed
-  too and does not hold the pull request (HPH 2026-11-29: "Agree to the review
-  changes").
+- **Review rounds (every repository).** The first review of a pull request by a
+  reviewer is exhaustive: it reports every finding at once, each with file, line and
+  P1, P2 or P3, and a finding it could have made then and makes later is a review
+  fault. A later round by the same reviewer checks each finding of its earlier
+  receipt against the diff since the head it reviewed, and that diff for
+  regressions; it does not review the rest again. A new finding outside that diff
+  is reported if it is P1; a P2 or P3 is filed as a follow-up issue (ROLE-13),
+  named in the receipt, and does not hold the pull request. After round 2 a P2
+  outside the fix's diff is a follow-up issue by rule. A fix that goes beyond the
+  findings is said so in the receipt and what it added is reviewed in full. A
+  reviewer new to the pull request is in round 1 whenever it is asked, and the
+  final reviewer reads from round 1 alongside the first, not after it. The receipt
+  binds the new exact head (ROLE-9); ROLE-10, ROLE-11 and ROLE-20 stay in force.
+  Code carries it: every `review` request (the pool's or `hgl-ai note send --kind
+  review`) is stamped at send with the round (1, or one more than the heads this
+  reviewer has reviewed there; a merge-only review is not a round), the full earlier
+  head (its latest receipt, round 2 on) and the findings receipts at that head with
+  a link to the posted reviews. The sender neither writes nor changes them. The
+  review tree records the stamp in `task.json`, fetches the earlier head, and the
+  reviewer's prompt states the round's rule (same for every repository). Owner
+  rulings: HPH 2026-11-28 "4. Yes to both" (hgl-ai#118, focused re-review); HPH
+  2026-11-29 "Agree to the review changes" (exhaustive first round, findings outside
+  the delta are filed); HPH 2026-12-11, trial C of hgl-ai#1794 "Reviews converge: the
+  first round lists every finding; later rounds cover the fix diff only; the final
+  reviewer (Astra on compiler) reads from round 1, alongside the first, not after
+  it; after round 2 a P2 outside the fix diff becomes a follow-up issue".
 - **Review record.** Each landing records the highest PR tier label (or `null`),
   `batch` (or `null`), `rounds` (mirrored sendbacks), `reviewer_turns` (retained
   receipts), `bot_rounds` (visible completed reviews), `ready_to_landed` (seconds

@@ -472,6 +472,22 @@ impl TurnSend {
 
 /// The pre-send checks the sender makes: not to a sleeping seat, not for a task another
 /// live tree holds, and high priority only from the controller or triage.
+/// A `review` request carries its round, earlier head and findings, stamped here from the
+/// pull request's history whoever sends it (hgl-ai#1798); the sender cannot set them.
+async fn stamp_review(
+    cfg: &hgl_ai_config::Config,
+    bus: &Bus,
+    note: &mut Note,
+) -> anyhow::Result<()> {
+    note.review = None;
+    if note.kind != Kind::Review {
+        return Ok(());
+    }
+    let settings = hgl_ai_gh::Settings::from_config(cfg)?;
+    hgl_ai_gh::routing::stamp_review(bus, &settings, note).await?;
+    Ok(())
+}
+
 async fn check_target(cfg: &hgl_ai_config::Config, bus: &Bus, note: &Note) -> anyhow::Result<()> {
     if matches!(note.kind, Kind::Assign | Kind::Review) {
         let hosts = bus.hosts().await?;
@@ -641,6 +657,7 @@ async fn send_in_turn(ctx: &Ctx, a: SendArgs, turn: TurnSend, body: String) -> a
     if note.priority == NotePriority::High || matches!(note.kind, Kind::Assign | Kind::Review) {
         let bus = Bus::connect(&cfg).await?;
         check_target(&cfg, &bus, &note).await?;
+        stamp_review(&cfg, &bus, &mut note).await?;
     }
     // The bridge answers the header itself; these task headers and the sender are dropped
     // with one warning per send, however many of them the caller passed.
@@ -661,6 +678,7 @@ async fn send_in_turn(ctx: &Ctx, a: SendArgs, turn: TurnSend, body: String) -> a
         issue,
         head: a.head,
         from: a.from,
+        review: note.review.clone(),
     };
     let sent = hgl_ai_bridge::note_send::submit(&turn.endpoint, &turn.token, draft)
         .await
@@ -742,6 +760,8 @@ async fn send_outside_turn(ctx: &Ctx, a: SendArgs, body: String) -> anyhow::Resu
     hgl_ai_gh::routing::redirect(&cfg.github, &mut note, review_task.as_ref())?;
     let bus = Bus::connect(&cfg).await?;
     check_target(&cfg, &bus, &note).await?;
+    stamp_review(&cfg, &bus, &mut note).await?;
+    note.validate()?;
     let r = bus.send(&note).await?;
     if let Some(event) = hgl_ai_proto::Event::for_note(&note) {
         bus.publish_hub_event_best_effort(&event).await;

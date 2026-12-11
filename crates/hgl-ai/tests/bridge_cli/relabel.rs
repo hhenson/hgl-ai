@@ -52,6 +52,7 @@ fn relabel_keeps_existing_checkouts_and_refuses_busy_clients() {
                 &Create::Review {
                     head: head.into(),
                     base: None,
+                    stamp: None,
                 },
             )
             .unwrap(),

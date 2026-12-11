@@ -280,6 +280,7 @@ fn review_tree_merges_head_onto_main() {
             &Create::Review {
                 head: head.clone(),
                 base: None,
+                stamp: None,
             },
         )
         .unwrap();
@@ -313,7 +314,11 @@ fn review_tree_merges_head_onto_main() {
         e.trees.create(
             &seat("r1"),
             &task(919),
-            &Create::Review { head, base: None }
+            &Create::Review {
+                head,
+                base: None,
+                stamp: None
+            }
         ),
         Err(TreeError::Exists(_))
     ));
@@ -351,6 +356,7 @@ fn review_conflict_is_a_result_not_an_error() {
             &Create::Review {
                 head: head.clone(),
                 base: None,
+                stamp: None,
             },
         )
         .unwrap();
@@ -366,13 +372,93 @@ fn review_conflict_is_a_result_not_an_error() {
     );
 }
 
+/// hgl-ai#1798: the request's earlier head is in the tree's clone, so `git diff EARLIER
+/// HEAD` runs with no fetch; one the remote no longer has leaves the round and the tree.
+#[test]
+fn review_tree_fetches_the_earlier_head_of_the_stamp() {
+    use hgl_ai_proto::ReviewStamp;
+    let stamp = |earlier: &str| ReviewStamp {
+        round: 2,
+        earlier: Some(earlier.to_string()),
+        findings: vec![],
+    };
+    let e = env();
+    // The earlier head is on a branch of its own, not under the head: only a fetch brings it.
+    e.git
+        .run(&e.seed, ["checkout", "--quiet", "-b", "old"])
+        .unwrap();
+    let earlier = commit(&e.git, &e.seed, "old.txt", "o\n", "first try");
+    e.git
+        .run(&e.seed, ["push", "--quiet", "origin", "old"])
+        .unwrap();
+    e.git.run(&e.seed, ["checkout", "--quiet", "main"]).unwrap();
+    e.git
+        .run(&e.seed, ["checkout", "--quiet", "-b", "feature"])
+        .unwrap();
+    let head = commit(&e.git, &e.seed, "feature.txt", "f\n", "fix");
+    e.git
+        .run(&e.seed, ["push", "--quiet", "origin", "feature"])
+        .unwrap();
+
+    let c = e
+        .trees
+        .create(
+            &seat("r1"),
+            &task(920),
+            &Create::Review {
+                head: head.clone(),
+                base: None,
+                stamp: Some(stamp(&earlier)),
+            },
+        )
+        .unwrap();
+    assert!(c.file.earlier_fetched);
+    assert_eq!(c.file.stamp, Some(stamp(&earlier)));
+    let diff = e
+        .git
+        .run(&c.dir.join("src"), ["diff", "--name-only", &earlier, &head])
+        .unwrap();
+    assert!(
+        diff.contains("old.txt") && diff.contains("feature.txt"),
+        "{diff}"
+    );
+    let written: hgl_ai_proto::task_tree::TaskFile =
+        serde_json::from_str(&std::fs::read_to_string(c.dir.join("task.json")).unwrap()).unwrap();
+    assert_eq!(written.stamp, Some(stamp(&earlier)));
+    assert!(written.earlier_fetched);
+
+    // An earlier head no remote has: the tree is made, the round is kept, the fetch is said
+    // not to have happened.
+    let gone = "0123456789abcdef0123456789abcdef01234567";
+    let c = e
+        .trees
+        .create(
+            &seat("r2"),
+            &task(920),
+            &Create::Review {
+                head,
+                base: None,
+                stamp: Some(stamp(gone)),
+            },
+        )
+        .unwrap();
+    assert!(!c.file.earlier_fetched);
+    assert_eq!(c.file.stamp.as_ref().map(|s| s.round), Some(2));
+}
+
 #[test]
 fn missing_head_fails_and_leaves_nothing() {
     let e = env();
     let head = "0123456789abcdef0123456789abcdef01234567".to_string();
-    let r = e
-        .trees
-        .create(&seat("r1"), &task(6), &Create::Review { head, base: None });
+    let r = e.trees.create(
+        &seat("r1"),
+        &task(6),
+        &Create::Review {
+            head,
+            base: None,
+            stamp: None,
+        },
+    );
     assert!(matches!(r, Err(TreeError::MissingCommit(_))), "{r:?}");
     assert!(!e.root.join("work/r1/demo-6-review").exists());
 }
@@ -2645,6 +2731,7 @@ fn a_review_trees_bundle_needs_only_origin() {
             &Create::Review {
                 head: head_,
                 base: None,
+                stamp: None,
             },
         )
         .unwrap();
@@ -3878,6 +3965,7 @@ fn a_replace_never_removes_a_directory_it_cannot_read_as_this_tree() {
     let review = Create::Review {
         head: head.clone(),
         base: None,
+        stamp: None,
     };
     let c = e.trees.create(&seat("r1"), &task(147), &review).unwrap();
     std::fs::remove_file(c.dir.join("task.json")).unwrap();
@@ -4073,6 +4161,7 @@ fn a_review_tree_goes_when_untouched_and_its_pull_request_is_done() {
                 &Create::Review {
                     head: head.clone(),
                     base: None,
+                    stamp: None,
                 },
             )
             .unwrap();
@@ -4096,6 +4185,7 @@ fn a_review_tree_goes_when_untouched_and_its_pull_request_is_done() {
             &Create::Review {
                 head: head.clone(),
                 base: None,
+                stamp: None,
             },
         )
         .unwrap();

@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 mod checks;
 pub(crate) mod class;
 pub(crate) mod events;
+pub(crate) mod stamp;
 mod watchdog;
 pub mod worker;
 use crate::bot::{self, Comment, NoteState};
@@ -21,6 +22,7 @@ use crate::lock::LandLock;
 use crate::table::PrInfo;
 use crate::{Error, Result, Settings, invalid, redacted_gh_error, short, state, verdict};
 pub use checks::{CheckRequest, Judgement, JudgementEvaluation, JudgementResult, ready_digest};
+pub use stamp::stamp_review;
 
 const CHECKPOINT: &str = "coord.routing";
 const LOCK: &str = "lock.coord.routing";
@@ -147,6 +149,8 @@ impl Pull<'_> {
 #[derive(Default)]
 struct History {
     pulls: BTreeMap<TaskKey, PullHistory>,
+    /// Every reviewer's receipts on every pull request, for the round a request carries.
+    stamps: stamp::StampHistory,
 }
 
 #[derive(Default)]
@@ -208,7 +212,6 @@ impl PullHistory {
 
 struct EarlierReview {
     seq: u64,
-    focused_head: Option<String>,
 }
 
 impl History {
@@ -221,6 +224,7 @@ impl History {
         settings: &Settings,
         hosts: &[HostRecord],
     ) {
+        self.stamps.record(&item, id, settings, hosts);
         let n = &item.note;
         if n.recipient.is_reserved()
             || hgl_ai_proto::is_protected_build_subject(&item.subject)
@@ -289,10 +293,7 @@ impl History {
                 if n.sender == settings.controller || n.sender == settings.coord_seat =>
             {
                 let history = self.pulls.entry(key).or_default();
-                if n.body.lines().nth(2).is_some_and(|line| {
-                    line.starts_with("Review only the merge of ")
-                        || line.starts_with("Review only the merge and its resolution since ")
-                }) {
+                if stamp::is_merge_only(&n.body) {
                     history.merge_reviews.insert(head.clone());
                 }
                 history
@@ -390,7 +391,7 @@ impl History {
                         )
                     })
                 });
-            past.receipts.retain(|(sha, seat), (seq, verdict)| {
+            past.receipts.retain(|(sha, seat), (seq, _)| {
                 if sha == head {
                     return true;
                 }
@@ -400,17 +401,8 @@ impl History {
                         .get(seat)
                         .is_none_or(|earlier| *seq > earlier.seq)
                 {
-                    let focused_head = (key.repo == "hgl-ai"
-                        && *verdict == Verdict::Findings
-                        && past.sendbacks.contains(sha))
-                    .then(|| sha.clone());
-                    past.earlier.insert(
-                        seat.clone(),
-                        EarlierReview {
-                            seq: *seq,
-                            focused_head,
-                        },
-                    );
+                    past.earlier
+                        .insert(seat.clone(), EarlierReview { seq: *seq });
                 }
                 false
             });
@@ -482,7 +474,10 @@ enum Action {
     Review {
         pr: u64,
         to: Seat,
-        earlier: Option<String>,
+        /// The round, earlier head and findings the request carries (hgl-ai#1798); none in
+        /// an outbox entry written before it.
+        #[serde(default)]
+        stamp: Option<hgl_ai_proto::ReviewStamp>,
         url: String,
         /// The review still out at an older head that this one replaces.
         #[serde(default)]
@@ -1018,10 +1013,15 @@ impl Facts<'_> {
         Action::Review {
             pr: pull.number(),
             to: to.clone(),
-            earlier: past
-                .earlier
-                .get(to)
-                .and_then(|earlier| earlier.focused_head.clone()),
+            stamp: Some(self.history.stamps.stamp(
+                &TaskKey {
+                    repo: pull.pr.row.repo.clone(),
+                    issue: pull.number(),
+                },
+                to,
+                &pull.pr.row.head,
+                &pull.pr.url,
+            )),
             url: pull.pr.url.clone(),
             retargets,
         }
@@ -1718,7 +1718,7 @@ fn review_note(coord: &Seat, action: &Action, n: &Note, url: &str) -> Note {
     let Action::Review {
         pr,
         to,
-        earlier,
+        stamp,
         retargets,
         ..
     } = action
@@ -1727,9 +1727,9 @@ fn review_note(coord: &Seat, action: &Action, n: &Note, url: &str) -> Note {
     };
     let repo = n.repo.as_deref().expect("review repo");
     let head = n.head.as_deref().expect("review head");
-    let prior = earlier.as_ref().map_or_else(String::new, |sha| {
-                format!("\nEarlier reviewed head: {sha}. Check the fixes and their diff if the changes are limited to the findings (hgl-ai#118).")
-            });
+    let prior = stamp
+        .as_ref()
+        .map_or_else(String::new, |stamp| format!("\n{}", stamp.body_lines()));
     let moved = retargets.as_ref().map_or_else(String::new, |(seat, old)| {
         format!(
             "\nReplaces the review by {seat} at {}; a receipt there is dropped as superseded.",
@@ -1741,7 +1741,9 @@ fn review_note(coord: &Seat, action: &Action, n: &Note, url: &str) -> Note {
         short(head),
         n.sender,
     );
-    routed_note(coord, to, n, Kind::Review, *pr, body)
+    let mut note = routed_note(coord, to, n, Kind::Review, *pr, body);
+    note.review.clone_from(stamp);
+    note
 }
 
 pub(crate) async fn add_bot_threads(
@@ -3912,13 +3914,8 @@ mod tests {
                 .or_default();
             past.reviewed_heads.extend([prior.clone(), "9".repeat(40)]);
             past.prior_clean = Some((reviewer.clone(), prior.clone(), None));
-            past.earlier.insert(
-                reviewer.clone(),
-                EarlierReview {
-                    seq: 1,
-                    focused_head: None,
-                },
-            );
+            past.earlier
+                .insert(reviewer.clone(), EarlierReview { seq: 1 });
             let gh = gh
                 .on(
                     &format!("git/commits/{tip}"),
@@ -4059,16 +4056,111 @@ mod tests {
         }
     }
 
+    /// hgl-ai#1798: the pool's request carries the round, the earlier head and the findings
+    /// for every repository, from the same history `hgl-ai note send --kind review` reads.
+    #[tokio::test]
+    async fn the_pools_request_carries_the_round_the_earlier_head_and_the_findings() {
+        let gh = crate::exec::fake::FakeGh::default();
+        let (old, head) = ("a".repeat(40), "b".repeat(40));
+        let (mut s, mut infos) = (crate::testutil::settings(), Vec::new());
+        let mut f = facts(
+            &mut s,
+            &mut infos,
+            &[(7, &head, "codex/q980-fix")],
+            &[(980, "codex/q980-fix")],
+        );
+        let (r1, r2) = (Seat::new("r1").unwrap(), Seat::new("r2").unwrap());
+        let n = ready(980, &head);
+        let key = TaskKey {
+            repo: "alpha".into(),
+            issue: 7,
+        };
+        let plan = |stamp: Option<hgl_ai_proto::ReviewStamp>| match stamp {
+            Some(stamp) => stamp,
+            None => panic!("the request has no stamp"),
+        };
+        // Nobody has reviewed: round 1, nothing earlier.
+        let Action::Review { stamp, .. } = f.plan(&gh, &n).await.unwrap() else {
+            panic!("a review");
+        };
+        let first = plan(stamp);
+        assert_eq!(
+            (first.round, first.earlier, first.findings.len()),
+            (1, None, 0)
+        );
+
+        // r1's findings at `old`, then the sendback: r1 again is round 2 with them.
+        let body = serde_json::json!({
+            "repo": "alpha", "pr": 7, "head": old, "main": "9".repeat(40),
+            "reviewer": "r1", "family": "claude", "model": "m", "verdict": "findings",
+            "evidence": "src/x.rs:4 P2 leaks", "limitations": "unit",
+        })
+        .to_string();
+        let mut receipt = Note::new(
+            r1.clone(),
+            f.settings.controller.clone(),
+            Kind::Receipt,
+            body,
+        );
+        receipt.repo = Some("alpha".into());
+        receipt.issue = 7;
+        receipt.head = Some(old.clone());
+        f.history
+            .stamps
+            .record(&StreamNote::new(41, receipt), None, f.settings, &f.hosts);
+        f.history
+            .pulls
+            .entry(key.clone())
+            .or_default()
+            .earlier
+            .insert(r1.clone(), EarlierReview { seq: 41 });
+        let action = f.plan(&gh, &n).await.unwrap();
+        let Action::Review { to, stamp, .. } = &action else {
+            panic!("a review: {action:?}");
+        };
+        assert_eq!(to, &r1);
+        let stamp = plan(stamp.clone());
+        assert_eq!((stamp.round, stamp.earlier.as_ref()), (2, Some(&old)));
+        assert_eq!(stamp.findings.len(), 1);
+        assert_eq!(stamp.findings[0].seq, 41);
+        let note = review_note(&f.settings.coord_seat, &action, &n, "https://x/pulls/7");
+        assert_eq!(note.review.as_ref(), Some(&stamp));
+        note.validate().unwrap();
+        assert!(
+            note.body
+                .contains(&format!("Round 2. Earlier reviewed head: {old}.\n")),
+            "{}",
+            note.body
+        );
+        // Restart: the planned action is the outbox's entry, and sends the same note again;
+        // an entry written before stamps (with `earlier`, without `stamp`) still reads.
+        let kept: Action = serde_json::from_str(&serde_json::to_string(&action).unwrap()).unwrap();
+        let again = review_note(&f.settings.coord_seat, &kept, &n, "https://x/pulls/7");
+        assert_eq!(
+            (again.review.as_ref(), &again.body),
+            (Some(&stamp), &note.body)
+        );
+        let mut old_entry = serde_json::to_value(&action).unwrap();
+        let review = old_entry["Review"].as_object_mut().unwrap();
+        review.remove("stamp");
+        review.insert("earlier".into(), serde_json::json!(old));
+        let legacy: Action = serde_json::from_value(old_entry).unwrap();
+        assert!(matches!(legacy, Action::Review { stamp: None, .. }));
+        // A reviewer new to the pull request is in round 1 whenever it is asked.
+        let joiner = f.history.stamps.stamp(&key, &r2, &head, "l");
+        assert_eq!((joiner.round, joiner.earlier), (1, None));
+    }
+
     #[test]
-    fn earlier_review_retains_focus_only_for_hgl_ai_findings_with_a_sendback() {
+    fn the_earlier_review_is_kept_the_same_for_every_repository() {
         let head = "a".repeat(40);
         let old = "b".repeat(40);
         let seat = Seat::new("r1").unwrap();
-        for (repo, verdict, sendback, focused) in [
-            ("hgl-ai", Verdict::Findings, true, true),
-            ("hgl-ai", Verdict::Findings, false, false),
-            ("hgl-ai", Verdict::Clean, true, false),
-            ("example", Verdict::Findings, true, false),
+        for (repo, verdict, sendback) in [
+            ("hgl-ai", Verdict::Findings, true),
+            ("hgl-ai", Verdict::Findings, false),
+            ("hgl-ai", Verdict::Clean, true),
+            ("example", Verdict::Findings, true),
         ] {
             let key = TaskKey {
                 repo: repo.into(),
@@ -4104,10 +4196,7 @@ mod tests {
             assert_eq!(history.load(&seat, repo, 0), 1);
             let past = &history.pulls[&key];
             assert!(past.reviews.is_empty() && past.receipts.is_empty());
-            assert_eq!(
-                past.earlier[&seat].focused_head.as_ref(),
-                focused.then_some(&old)
-            );
+            assert_eq!(past.earlier[&seat].seq, 1);
         }
     }
 

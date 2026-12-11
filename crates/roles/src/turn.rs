@@ -294,6 +294,7 @@ impl Service {
                     create: Some(Create::Review {
                         head: h.clone(),
                         base: n.base.clone(),
+                        stamp: n.review.clone(),
                     }),
                 },
                 None => inbox,
@@ -1566,6 +1567,8 @@ mod tests {
             start: "c".repeat(40),
             created_at: "20261205T000000Z".into(),
             conflicts: Vec::new(),
+            stamp: None,
+            earlier_fetched: false,
             sessions: Default::default(),
             seq: None,
             families: Vec::new(),
@@ -1802,6 +1805,7 @@ mod tests {
         Some(Create::Review {
             head: h.to_string().repeat(40),
             base: None,
+            stamp: None,
         })
     }
 

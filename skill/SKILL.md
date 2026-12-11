@@ -293,6 +293,7 @@ name them, with the full tip as the head.
 hgl-ai note send --to controller --kind receipt --repo REPO --issue DRAFT_PR --head TIP --body-file "$HGL_AI_TASK_DIR/receipt.json"
 ```
 
-For a focused re-review (hgl-ai#118), check the findings and the diff since the
-last reviewed head.
+Your prompt states your round: round 1 reports every finding now; a later round
+checks the listed findings against `git diff <earlier> <head>` and that diff only
+(docs/roles.md, Review rounds).
 Never review work you wrote, paired on or coordinated: send `blocked`.

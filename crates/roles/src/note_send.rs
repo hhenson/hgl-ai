@@ -40,6 +40,9 @@ impl TurnContext {
         note.class = draft.class;
         note.branch = draft.branch.clone();
         note.base = draft.base.clone();
+        if draft.kind == Kind::Review {
+            note.review = draft.review.clone();
+        }
         match &self.task {
             Some(task) => {
                 // The task record is the header: an agent's claim can never replace it,
@@ -207,6 +210,7 @@ mod tests {
             issue: Some(99),
             head: Some("f".repeat(40)),
             from: Some(Seat::owner()),
+            review: None,
         }
     }
 
@@ -325,6 +329,7 @@ mod tests {
             issue: Some(9),
             head: Some(head.clone()),
             from: Some(Seat::owner()),
+            review: None,
         };
         let sent = ctx.send(&bus, draft).await.unwrap();
         assert_eq!(sent.note.sender, seat("controller"));
@@ -366,14 +371,40 @@ mod tests {
             issue: Some(9),
             head: Some(head.clone()),
             from: None,
+            review: None,
         };
         let err = ctx.send(&bus, draft(Kind::Note)).await.unwrap_err();
         assert!(err.contains("--kind review"), "{err}");
         assert!(bus.sent().is_empty());
         assert!(bus.events_published().is_empty());
         let sent = ctx.send(&bus, draft(Kind::Review)).await.unwrap();
-        assert_eq!(sent.note.head, Some(head));
+        assert_eq!(sent.note.head, Some(head.clone()));
         assert_eq!(bus.sent(), [sent.note]);
+
+        // hgl-ai#1798: the stamp `hgl-ai note send` made goes with a review request, and
+        // with no other kind; an invalid one is refused.
+        let stamp = hgl_ai_proto::ReviewStamp {
+            round: 2,
+            earlier: Some("d".repeat(40)),
+            findings: vec![],
+        };
+        let stamped = |kind, stamp: &hgl_ai_proto::ReviewStamp| Draft {
+            review: Some(stamp.clone()),
+            ..draft(kind)
+        };
+        let sent = ctx.send(&bus, stamped(Kind::Review, &stamp)).await.unwrap();
+        assert_eq!(sent.note.review.as_ref(), Some(&stamp));
+        let sent = ctx
+            .send(&bus, stamped(Kind::Question, &stamp))
+            .await
+            .unwrap();
+        assert_eq!(sent.note.review, None, "no other kind carries a round");
+        let bad = hgl_ai_proto::ReviewStamp { round: 1, ..stamp };
+        let err = ctx
+            .send(&bus, stamped(Kind::Review, &bad))
+            .await
+            .unwrap_err();
+        assert!(err.contains("review stamp"), "{err}");
     }
 
     #[tokio::test]
@@ -409,6 +440,7 @@ mod tests {
             issue: Some(8),
             head: Some("e".repeat(40)),
             from: Some(Seat::owner()),
+            review: None,
         };
         let sent = ctx.send(&bus, draft).await.unwrap();
         assert_eq!(sent.note.sender, seat("r1"));
@@ -507,6 +539,7 @@ mod tests {
             issue: Some(17),
             head: None,
             from: Some(Seat::owner()),
+            review: None,
         };
         let err = submit(&address, "not-the-token", draft.clone())
             .await
