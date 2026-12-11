@@ -1611,6 +1611,78 @@ time = "2m"
     r.stop().await;
 }
 
+/// hgl-ai#1698: an iteration build of a pull request (no verdict) chooses its steps by
+/// path, and gives a matched step that asks its changed paths; it writes no verdict. One
+/// naming its steps runs them all, and the gate build of the same pair runs the asking
+/// step without them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_iteration_build_chooses_by_path_and_the_gate_build_does_not_narrow() {
+    use hgl_ai_proto::build::{StepSelection, StepStatus, VerdictValue, VerdictWord, new_build_id};
+
+    let Some(r) = Rig::start().await else { return };
+    // The change from heads[0] to heads[1] touches only f.txt. The `test` step prints the
+    // changed paths it was given, or `all`.
+    let recipe = r#"
+repo = "demo"
+[[step]]
+name = "test"
+run = 'echo "given: ${HGL_AI_CHANGED_PATHS:-all}"; test -f f.txt'
+paths = ["*.txt"]
+env = { HGL_AI_TEST_SELECT = "changed-paths" }
+memcap_gb = 1
+time = "2m"
+[[step]]
+name = "integration"
+run = "true"
+paths = ["other/**"]
+memcap_gb = 1
+time = "2m"
+"#;
+    store::recipe_put(&r.bus, recipe, None).await.unwrap();
+    let logs = r.root.join("work/builder/logs/lab1");
+    let given = |s: &hgl_ai_proto::build::Summary| {
+        let step = s.steps.iter().find(|x| x.name == "test").unwrap();
+        let log = std::fs::read_to_string(logs.join(&s.id).join("test.log")).unwrap();
+        (
+            step.changed_paths,
+            log.lines().next().unwrap_or_default().to_owned(),
+        )
+    };
+
+    let mut iteration = gate_job(&r, &new_build_id(), &r.heads[1], mine());
+    iteration.verdict = None;
+    send_pr(&r, &iteration).await;
+    let s = r.receipt(&iteration.id).await;
+    assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+    let it = s.steps.iter().find(|x| x.name == "integration").unwrap();
+    assert_eq!(it.status, StepStatus::Skipped);
+    assert_eq!(it.selection, Some(StepSelection::Unrelated));
+    assert_eq!(given(&s), (Some(1), "given: f.txt".to_owned()));
+    assert!(s.narrowed() && !s.ran_full());
+    assert_eq!(verdict(&r, &r.heads[1], &r.heads[0]).await.1, None);
+
+    let mut named = gate_job(&r, &new_build_id(), &r.heads[1], mine());
+    named.verdict = None;
+    named.steps = Some(vec!["test".into(), "integration".into()]);
+    send_pr(&r, &named).await;
+    let s = r.receipt(&named.id).await;
+    assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+    let it = s.steps.iter().find(|x| x.name == "integration").unwrap();
+    assert_eq!(it.status, StepStatus::Pass);
+    assert_eq!(given(&s), (None, "given: all".to_owned()));
+
+    let gate = gate_job(&r, &new_build_id(), &r.heads[1], mine());
+    send_pr(&r, &gate).await;
+    let s = r.receipt(&gate.id).await;
+    assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+    assert_eq!(given(&s), (None, "given: all".to_owned()));
+    let (_, v) = verdict(&r, &r.heads[1], &r.heads[0]).await;
+    let v = VerdictValue::parse(&v.unwrap()).unwrap();
+    assert_eq!(v.word, VerdictWord::Pass);
+    assert_eq!(v.id.as_ref(), Some(&gate.id));
+    r.stop().await;
+}
+
 /// hgl-ai#1385: a step with `on = ["main", "release"]` is skipped as main/release only on
 /// PR gate builds (including `full = true`), while a full PR gate build still records
 /// `scope=full`, and a main build (no PR head/base/verdict) selects and runs the step.

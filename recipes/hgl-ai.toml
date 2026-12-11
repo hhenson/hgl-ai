@@ -193,6 +193,9 @@ fi
 """
 platforms = ["linux", "macos"]
 paths = ["release.toml", "containers/versions.toml", "crates/**", "Cargo.*", ".cargo/**", "web/**", "recipes/**", "ci/**", "examples/**", "packaging/**", "skill/**"]
+# An iteration build gives the runner its changed paths; it runs the harnesses of the
+# changed packages and their dependents. A gate build always runs all (hgl-ai#1698).
+env = { HGL_AI_TEST_SELECT = "changed-paths" }
 cargo_group = "workspace"
 memcap_gb = 40
 time = "40m"

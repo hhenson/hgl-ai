@@ -86,6 +86,23 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   `GIT_ICASE_PATHSPECS=1` allows case-insensitive matches. `*` and `?` match within one
   path component, and a `**` component matches across directories. Deleted paths and
   both sides of moves count. A selected step also selects its prerequisites in the plan.
+- Iteration selection (hgl-ai#1698). A builder job with a base and no verdict, like a
+  local `--pr-base` build, chooses its steps by `paths`; one naming `--steps` runs them
+  all. A matched step with `env = { HGL_AI_TEST_SELECT = "changed-paths" }` gets
+  `HGL_AI_CHANGED_PATHS`: the changed paths under its filter from the same exact-base
+  comparison, space-separated. A list over 2,000 paths or 64 KiB, or with a name outside
+  `[A-Za-z0-9._/@+-]`, is not given and the step runs in full. The summary records the
+  count (`tests chosen from N changed paths`). Such a summary is never a verdict (its
+  pass or fail is written as `not-run`) and never full. A gate build never gives the
+  list, so the landing gate runs each step's whole suite.
+  The hgl-ai workspace `test` runner still builds every harness as the full suite does,
+  then runs those of: the changed packages and packages compiling in one of their files;
+  every package depending on those (normal, dev or build); and packages whose sources
+  name a changed path or walk up from `CARGO_MANIFEST_DIR` with `.parent()`. A changed
+  manifest, lockfile, `.cargo`, toolchain file, build script, or a path outside every
+  package runs the full suite. The step log's `test selection:` line gives the choice;
+  `hgl-ai-ci test-workspace --plan` prints it for `HGL_AI_CHANGED_PATHS` without running.
+  The names come from reading the sources, not from proof: a miss surfaces at the gate.
 - BUILD-15 compares the exact base commit to the prepared pull request merge.
   For a local or CI pull request build, check out that merge with its base available
   and pass `hgl-ai build run --pr-base SHA`. An absent or unusable comparison, including

@@ -137,6 +137,7 @@ impl<'a> Schedule<'a> {
                 }
                 (Ok(spec), None) => {
                     st.log = Some(ctx.log(step).display().to_string());
+                    st.changed_paths = ctx.changed.get(&index).map(|(n, _)| *n);
                     self.slots[index].prepared = Some((spec, st));
                     return true;
                 }

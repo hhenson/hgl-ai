@@ -21,7 +21,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, ValueEnum};
 use serde::Deserialize;
 
-use crate::common::normalize_path;
+use crate::{common::normalize_path, select};
 
 type Env = BTreeMap<OsString, OsString>;
 type Binaries = BTreeMap<String, BTreeMap<String, PathBuf>>;
@@ -37,6 +37,10 @@ pub(crate) struct Options {
     message_format: Option<MessageFormat>,
     #[arg(long)]
     verify_test_list: bool,
+    /// Print the packages the changed paths in `HGL_AI_CHANGED_PATHS` choose, and run
+    /// nothing (hgl-ai#1698).
+    #[arg(long, conflicts_with_all = ["message_format", "verify_test_list"])]
+    plan: bool,
 }
 
 #[derive(Deserialize)]
@@ -531,15 +535,59 @@ fn test_list_diff(actual: &[&str], expected: &[&str]) -> String {
     result
 }
 
+/// Keep only the harnesses an iteration build chose from its changed paths
+/// (hgl-ai#1698). Without the list, or when the choice cannot be made, every harness runs.
+fn narrow(discovery: &mut Discovery, root: &Path, out: &mut impl Write) -> Result<()> {
+    let value = env::var(select::CHANGED_ENV).ok();
+    let Some(changed) = select::changed_from(value.as_deref()) else {
+        return Ok(());
+    };
+    let all = discovery.harnesses.len();
+    let members = match select::load(root) {
+        Ok(members) => members,
+        Err(error) => {
+            writeln!(out, "test selection: full suite: {error:#}")?;
+            return Ok(());
+        }
+    };
+    let choice = select::choose(&members, &changed);
+    if let select::Choice::Some { chosen, .. } = &choice {
+        let ids: BTreeSet<_> = chosen.iter().map(|&i| members[i].id.as_str()).collect();
+        discovery
+            .harnesses
+            .retain(|h| ids.contains(h.artifact.package_id.as_str()));
+    }
+    let kept = discovery.harnesses.len();
+    writeln!(
+        out,
+        "{}",
+        select::describe(&members, &choice, Some((kept, all)))
+    )?;
+    out.flush()?;
+    Ok(())
+}
+
 pub(crate) fn run(options: &Options) -> Result<u8> {
     let root = env::current_dir()?;
     let mut out = io::stdout().lock();
+    if options.plan {
+        let value = env::var(select::CHANGED_ENV).ok();
+        let Some(changed) = select::changed_from(value.as_deref()) else {
+            bail!("--plan needs {}", select::CHANGED_ENV);
+        };
+        let members = select::load(&root)?;
+        let choice = select::choose(&members, &changed);
+        writeln!(out, "{}", select::describe(&members, &choice, None))?;
+        return Ok(0);
+    }
     let Some(discovery) = discover(&root, options.message_format.is_some(), &mut out)? else {
         return Ok(1);
     };
     if options.verify_test_list {
         verify_test_list(&discovery, &root, &mut out)?;
     }
+    let mut discovery = discovery;
+    narrow(&mut discovery, &root, &mut out)?;
     let mut base: Env = env::vars_os().collect();
     ensure_target_tmpdir(&root, &base)?;
     base.entry("RUST_TEST_THREADS".into()).or_insert_with(|| {

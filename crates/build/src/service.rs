@@ -2455,11 +2455,14 @@ async fn execute_job(
             // Remote builder jobs carry no external workflow event or tag trigger, so they
             // classify as PR (`verdict`, `issue > 0`, or `base`) or `main` (`Trigger::Full`).
             // A full PR verdict still skips main/release-only steps while running every
-            // PR-applicable step regardless of changed paths (hgl-ai#1385).
+            // PR-applicable step regardless of changed paths (hgl-ai#1385). An iteration
+            // job (no verdict) naming no steps chooses them by path too, and its steps that
+            // ask may choose their tests from the changed paths (hgl-ai#1698); named steps
+            // all run.
             trigger: if is_pr {
                 driver::Trigger::PullRequest {
                     base: ws.base_sha.clone(),
-                    full: job.verdict.is_none() || job.full,
+                    full: job.full || (job.verdict.is_none() && job.steps.is_some()),
                 }
             } else {
                 driver::Trigger::Full

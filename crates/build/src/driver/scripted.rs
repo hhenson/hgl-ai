@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use super::{Driven, Meta, Options, drive_at_width};
+use super::{Driven, Meta, Options, Trigger, drive_at_width};
 use crate::exec::{
     Cancel, Checkout, Executor, HostError, Out, Prep, Probe, StepRun, StepSpec, Workspace,
 };
@@ -43,13 +43,29 @@ impl<F: Fn(&StepSpec, &Path, &Cancel) -> StepRun + Send + Sync> Executor for Scr
         Vec::new()
     }
     fn git(&self, _: &str, args: &[&str]) -> Result<Out, HostError> {
-        if args.first() == Some(&"show") {
-            return Ok(Out {
-                ok: true,
-                code: Some(0),
-                stdout: format!("{} {}\n", "a".repeat(40), "c".repeat(40)),
+        let answer = |code: i32, stdout: String| {
+            Ok(Out {
+                ok: code == 0,
+                code: Some(code),
+                stdout,
                 stderr: String::new(),
-            });
+            })
+        };
+        if args.first() == Some(&"show") {
+            return answer(0, format!("{} {}\n", "a".repeat(40), "c".repeat(40)));
+        }
+        // A pull request comparison (BUILD-15): HEAD descends from the base and differs.
+        if args.contains(&"rev-parse") {
+            return answer(0, format!("{}\n", "b".repeat(40)));
+        }
+        if args.contains(&"merge-base") {
+            return answer(0, String::new());
+        }
+        if args.contains(&"--quiet") {
+            return answer(1, String::new());
+        }
+        if args.contains(&"--name-only") {
+            return answer(0, CHANGED.replace(' ', "\0") + "\0");
         }
         Ok(Out::default())
     }
@@ -159,6 +175,103 @@ impl Build {
             cancel,
             &mut progress,
         )
+    }
+}
+
+/// The paths the scripted comparison reports as changed.
+const CHANGED: &str = "crates/a/src/lib.rs crates/b/tests/it.rs";
+
+/// hgl-ai#1698: an iteration build gives a matched step that asks its changed paths, and
+/// marks it narrowed; a gate build of the same comparison never does, so its result can
+/// be a verdict. Neither gives them to a step that does not ask, nor to a step chosen for
+/// another reason.
+#[test]
+fn only_an_iteration_build_gives_a_step_its_changed_paths() {
+    let recipe = Recipe::parse(
+        r#"
+repo = 'fixture'
+[[step]]
+name = 'prep'
+run = 'prep'
+paths = ['docs/**']
+[[step]]
+name = 'test'
+run = 'test'
+paths = ['crates/**']
+needs = ['step:prep']
+env = { HGL_AI_TEST_SELECT = 'changed-paths', HGL_AI_CHANGED_PATHS = 'forged' }
+[[step]]
+name = 'other'
+run = 'other'
+paths = ['crates/**']
+"#,
+    )
+    .unwrap();
+    let seen = std::sync::Mutex::new(Vec::new());
+    let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
+        let given: Vec<_> = step
+            .env
+            .iter()
+            .filter(|(k, _)| k == crate::selection::CHANGED_ENV)
+            .map(|(_, v)| v.clone())
+            .collect();
+        seen.lock().unwrap().push((step.name.clone(), given));
+        pass()
+    });
+    for gate in [false, true] {
+        seen.lock().unwrap().clear();
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().display().to_string();
+        let ws = Workspace {
+            src: path.clone(),
+            build: path.clone(),
+            tmp: path,
+            job: None,
+            clone: None,
+            base_sha: Some("a".repeat(40)),
+            slot: false,
+        };
+        let opts = Options {
+            trigger: Trigger::PullRequest {
+                base: Some("a".repeat(40)),
+                full: false,
+            },
+            gate,
+            log_dir: tmp.path().join("logs"),
+            ..Default::default()
+        };
+        let s = drive_at_width::<1>(
+            &exec,
+            &ws,
+            &recipe,
+            &Meta::default(),
+            &opts,
+            &Cancel::default(),
+            &mut |_| {},
+        )
+        .summary;
+        assert_eq!(s.status, BuildStatus::Pass, "gate {gate}");
+        let mut seen = seen.lock().unwrap().clone();
+        seen.sort();
+        let test = if gate {
+            vec![]
+        } else {
+            vec![CHANGED.to_owned()]
+        };
+        assert_eq!(
+            seen,
+            [
+                ("other".to_owned(), vec![]),
+                ("prep".to_owned(), vec![]),
+                ("test".to_owned(), test),
+            ],
+            "gate {gate}"
+        );
+        let counts: Vec<_> = s.steps.iter().map(|st| st.changed_paths).collect();
+        let want = if gate { None } else { Some(2) };
+        assert_eq!(counts, [None, want, None], "gate {gate}");
+        assert_eq!(s.narrowed(), !gate);
+        assert!(!s.ran_full());
     }
 }
 
