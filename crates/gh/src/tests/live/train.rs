@@ -404,6 +404,7 @@ pub(super) async fn parked_builder(r: &GateRig) -> BuilderRecord {
         restarts: None,
         outgoing: None,
         waiting: None,
+        takeover_pending: false,
         remote_boot: None,
         restart_window: None,
     };

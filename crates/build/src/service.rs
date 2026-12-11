@@ -413,7 +413,10 @@ impl Lane {
         } else if !self.reachable() {
             "the builder is unreachable".to_string()
         } else if self.promoting.load(Ordering::SeqCst) {
-            "remote takeover pending".to_string()
+            match self.busy() {
+                0 => "remote takeover pending".to_string(),
+                n => format!("remote takeover pending: {n} running builds finish first"),
+            }
         } else if !self.swept.load(Ordering::SeqCst) {
             "cleaning up leftover job directories first".to_string()
         } else if self.load() >= self.slots {
@@ -483,8 +486,11 @@ impl Lane {
             .map_or((true, None, None), |conn| conn.health_snapshot());
         // Another outage within the same window can be a second restart.
         let restart_window = self.restart_window(remote_boot.filter(|_| connected));
+        // A promotion waiting for the builds it runs under the adopted marker leaves the
+        // lane reachable and busy, not down, and not ready for a new job (hgl-ai#1712).
+        let promoting = self.promoting.load(Ordering::SeqCst);
         let ready = self.conn.is_none()
-            || (self.swept.load(Ordering::SeqCst) && !self.promoting.load(Ordering::SeqCst));
+            || (self.swept.load(Ordering::SeqCst) && (!promoting || self.busy() > 0));
         BuilderRecord {
             projected_bases: true,
             power: Default::default(),
@@ -542,6 +548,7 @@ impl Lane {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone(),
+            takeover_pending: promoting,
         }
     }
 }
@@ -1190,33 +1197,41 @@ async fn lane_loop(
                             None
                         }
                     } else {
-                        // Drain builds under the adopted marker before switching owners.
-                        // Jobs that fetched concurrently recheck promoting under this lock.
-                        let _owner = if promoting {
+                        // Drain builds under the adopted marker before switching owners: no
+                        // job starts while `promoting`, and jobs that fetched concurrently
+                        // recheck it under this lock. Never awaited here: those builds run
+                        // for as long as their steps take, and this heartbeat keeps the
+                        // lane's record on the hub meanwhile (hgl-ai#1712). The next
+                        // heartbeat tries again.
+                        let owner = if promoting {
                             lane.promoting.store(true, Ordering::SeqCst);
-                            Some(tokio::select! {
-                                g = lane.owner_gate.write() => g,
-                                _ = stop.changed() => break,
-                            })
+                            lane.owner_gate.clone().try_write_owned().ok().map(Some)
                         } else {
-                            None
+                            Some(None)
                         };
-                        let result = take_remote_owner(&lane, &stop, own_locks, own_gen).await;
-                        if result.is_ok() {
-                            adopted = false;
-                            if promoting {
-                                let l = lane.clone();
-                                let cleaned = blocking(move || clean_leftovers(&l)).await.is_ok();
-                                lane.cleaned.store(cleaned, Ordering::SeqCst);
-                                lane.promoting.store(false, Ordering::SeqCst);
+                        match owner {
+                            None => None,
+                            Some(_owner) => {
+                                let result =
+                                    take_remote_owner(&lane, &stop, own_locks, own_gen).await;
+                                if result.is_ok() {
+                                    adopted = false;
+                                    if promoting {
+                                        let l = lane.clone();
+                                        let cleaned =
+                                            blocking(move || clean_leftovers(&l)).await.is_ok();
+                                        lane.cleaned.store(cleaned, Ordering::SeqCst);
+                                        lane.promoting.store(false, Ordering::SeqCst);
+                                    }
+                                }
+                                let step = if promoting {
+                                    "remote marker promotion"
+                                } else {
+                                    "remote takeover"
+                                };
+                                Some((step, result))
                             }
                         }
-                        let step = if promoting {
-                            "remote marker promotion"
-                        } else {
-                            "remote takeover"
-                        };
-                        Some((step, result))
                     };
                     if *stop.borrow() {
                         break;
