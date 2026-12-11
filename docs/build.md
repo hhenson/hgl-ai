@@ -562,7 +562,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     ended without a pass in the window, or the leader is gone (its builder missing from
     three reads 5 s apart, or past its steps' time limits and 15 minutes);
   - **follows** a running leader: its run shows `attached to build ID on LABEL`, and it
-    takes the leader's result, pass or fail, once recorded;
+    takes the leader's result, pass or fail, once recorded. It keeps its build slot
+    while it waits, and does no work in it;
   - **answers** from the leader's pass when it ended within `[builder] reuse_pass_hours`
     (default 4; 0: attach only). A failure, not-run or stopped build never answers a new
     job; a later run of the identity replaces the record, so an older pass cannot.
