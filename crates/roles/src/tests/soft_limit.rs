@@ -153,7 +153,7 @@ async fn go_on_applies_to_the_live_turn_and_rejects_foreign_stale_and_duplicate_
     ] {
         delivered.push(h.bus.push(
             "w1",
-            answer(&first, from, turn, hgl_ai_proto::SoftLimitDecision::End),
+            answer(&first, from, turn, hgl_ai_proto::SoftLimitDecision::End {}),
         ));
     }
     let mut wrong_warning = first.clone();
@@ -164,7 +164,7 @@ async fn go_on_applies_to_the_live_turn_and_rejects_foreign_stale_and_duplicate_
             &wrong_warning,
             "claude",
             first.turn.as_deref().unwrap(),
-            hgl_ai_proto::SoftLimitDecision::End,
+            hgl_ai_proto::SoftLimitDecision::End {},
         ),
     ));
     for body in [
@@ -179,6 +179,12 @@ async fn go_on_applies_to_the_live_turn_and_rejects_foreign_stale_and_duplicate_
             "{}\n{{\"v\":1,\"turn\":\"{}\"}}",
             hgl_ai_proto::SOFT_LIMIT_ANSWER_MARKER,
             first.turn.as_deref().unwrap()
+        ),
+        format!(
+            "{}\n{{\"v\":1,\"turn\":\"{}\",\"warning\":\"{}\",\"decision\":{{\"action\":\"end\",\"after_secs\":1}},\"reason\":\"invalid end\"}}",
+            hgl_ai_proto::SOFT_LIMIT_ANSWER_MARKER,
+            first.turn.as_deref().unwrap(),
+            first.id
         ),
     ] {
         delivered.push(h.bus.push("w1", note(Kind::Answer, "w1", 10, &body)));
@@ -213,7 +219,7 @@ async fn go_on_applies_to_the_live_turn_and_rejects_foreign_stale_and_duplicate_
             &first,
             "claude",
             first.turn.as_deref().unwrap(),
-            hgl_ai_proto::SoftLimitDecision::End,
+            hgl_ai_proto::SoftLimitDecision::End {},
         ),
     );
     paused_until("the stale answer acknowledged", || {
@@ -235,7 +241,7 @@ async fn go_on_applies_to_the_live_turn_and_rejects_foreign_stale_and_duplicate_
             &events[1],
             "claude",
             first.turn.as_deref().unwrap(),
-            hgl_ai_proto::SoftLimitDecision::End,
+            hgl_ai_proto::SoftLimitDecision::End {},
         ),
     );
     paused_until("the late answer acknowledged", || {
@@ -260,7 +266,7 @@ async fn end_stops_the_live_turn_once_with_controller_ended_and_no_retry() {
             &warning,
             "claude",
             warning.turn.as_deref().unwrap(),
-            hgl_ai_proto::SoftLimitDecision::End,
+            hgl_ai_proto::SoftLimitDecision::End {},
         ),
     );
     paused_until("the controller-ended turn settled", || {
@@ -303,7 +309,7 @@ async fn controller_ended_failure_is_settled_in_the_next_controller_batch() {
             &warning,
             "claude",
             warning.turn.as_deref().unwrap(),
-            hgl_ai_proto::SoftLimitDecision::End,
+            hgl_ai_proto::SoftLimitDecision::End {},
         ),
     );
     paused_until("the worker ended", || {
@@ -359,13 +365,13 @@ async fn a_decision_recorded_before_a_controller_crash_is_resent_on_replay() {
     h.cfg.seats.push(controller);
     h.cfg.validate().unwrap();
     hold_script(&h);
-    let (tx, j) = h.start(&["w1", "claude"]);
+    let (worker_tx, worker_j) = h.start(&["w1"]);
     let (a, warning) = first_warning(&h, 13).await;
     let planned = answer(
         &warning,
         "claude",
         warning.turn.as_deref().unwrap(),
-        hgl_ai_proto::SoftLimitDecision::End,
+        hgl_ai_proto::SoftLimitDecision::End {},
     );
     let planned_path = h.calls.join("planned-answer");
     let recorded_path = h.calls.join("recorded-decision");
@@ -391,6 +397,7 @@ async fn a_decision_recorded_before_a_controller_crash_is_resent_on_replay() {
             ok = fixture("claude-ok.jsonl"),
         ),
     );
+    let (controller_tx, controller_j) = h.start(&["claude"]);
     let q1 = h.bus.push(
         "claude",
         note(Kind::Question, "claude", 6, "[claude] Question: decide"),
@@ -407,7 +414,20 @@ async fn a_decision_recorded_before_a_controller_crash_is_resent_on_replay() {
         h.bus.events(a).is_empty(),
         "no answer was sent before the crash"
     );
+    stop_paused(controller_tx, controller_j).await;
 
+    // Simulate two hours between the interrupted intake and its restart. Both the original
+    // cutoff and warning move into the past together: a fresh one-hour bootstrap would omit
+    // the warning, while the persisted starting position still carries it.
+    let bootstrap_key = "soft-limit.seen.bootstrap.claude";
+    let original = h.bus.state(bootstrap_key).expect("persisted intake cutoff");
+    let original = chrono::DateTime::parse_from_rfc3339(&original).unwrap();
+    let age = chrono::TimeDelta::hours(-2);
+    h.bus.shift_event_time(&warning.id, age);
+    let aged_cutoff = (original + age).to_rfc3339();
+    h.bus.set_state(bootstrap_key, &aged_cutoff);
+
+    let (controller_tx, controller_j) = h.start(&["claude"]);
     let q2 = h.bus.push(
         "claude",
         note(Kind::Question, "claude", 6, "[claude] Question: replay"),
@@ -417,6 +437,10 @@ async fn a_decision_recorded_before_a_controller_crash_is_resent_on_replay() {
     })
     .await;
     let replay = &h.calls("claude")[1].stdin;
+    assert_eq!(
+        h.bus.state(bootstrap_key).as_deref(),
+        Some(aged_cutoff.as_str())
+    );
     assert!(replay.contains(&warning.id), "{replay}");
     assert!(replay.contains("decision record is not proof"), "{replay}");
     assert!(replay.contains(hgl_ai_proto::SOFT_LIMIT_ANSWER_MARKER));
@@ -443,7 +467,8 @@ async fn a_decision_recorded_before_a_controller_crash_is_resent_on_replay() {
     })
     .await;
     assert_eq!(h.calls("codex").len(), 1);
-    stop_paused(tx, j).await;
+    stop_paused(controller_tx, controller_j).await;
+    stop_paused(worker_tx, worker_j).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -461,7 +486,7 @@ async fn legacy_configuration_consumes_an_answer_without_starting_a_turn() {
             &warning,
             "claude",
             warning.turn.as_deref().unwrap(),
-            hgl_ai_proto::SoftLimitDecision::End,
+            hgl_ai_proto::SoftLimitDecision::End {},
         ),
     );
     paused_until("the legacy answer acknowledged", || {

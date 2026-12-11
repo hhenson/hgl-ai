@@ -1464,7 +1464,10 @@ one build event.
   warning is current and dropped when the turn ends.
 
   The configured controller reads warnings through its cursor-based exception batch
-  (`HGL_STATE/soft-limit.seen.<controller>`), alongside the failed-event batch. It records
+  (`HGL_STATE/soft-limit.seen.<controller>`), alongside the failed-event batch. Before the
+  first intake it persists `HGL_STATE/soft-limit.seen.bootstrap.<controller>` as the original
+  lower bound; a restart before the first clean cursor commit reuses that bound even after a
+  fresh one-hour bootstrap window would exclude the warning. It records
   the warning id and complete marked answer body, including its reason, as one decision line,
   then sends an authenticated `answer` note to the event's seat.
   The note body starts with `soft-limit-answer:` on its own line, followed by this versioned

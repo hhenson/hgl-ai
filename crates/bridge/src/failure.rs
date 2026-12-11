@@ -33,6 +33,13 @@ fn event_cursor_key(prefix: &str, seat: &Seat) -> String {
     format!("{prefix}.{seat}")
 }
 
+/// The first intake's lower bound, persisted before reading it. Until a clean turn commits
+/// the cursor, restarting uses this original bound rather than aging decisions out of a new
+/// bootstrap window.
+fn bootstrap_key(prefix: &str, seat: &Seat) -> String {
+    format!("{prefix}.bootstrap.{seat}")
+}
+
 /// The state value that records `seq`/`at` as read.
 pub(crate) fn cursor_json(seq: u64, at: DateTime<Utc>) -> String {
     serde_json::to_string(&Cursor { seq, at }).expect("the cursor encodes")
@@ -43,7 +50,8 @@ impl<B: BusApi> Bridge<B> {
     /// the cursor its last clean turn left, up to the batch bound. A failed turn leaves
     /// the cursor, so the same events wait for the next batch; the event id lets the
     /// controller skip a duplicate. With no cursor, the oldest of a bounded bootstrap
-    /// window is carried, so nothing inside that window is skipped.
+    /// window is carried; its starting position is persisted before intake so nothing inside
+    /// that original window is skipped by a restart.
     pub async fn controller_failed_events(&self, seat: &Seat) -> Vec<(u64, DateTime<Utc>, Event)> {
         self.controller_events(seat, EventKind::Failed, CURSOR_PREFIX)
             .await
@@ -80,8 +88,37 @@ impl<B: BusApi> Bridge<B> {
             Some(cursor) => self.events_after(kind, cursor.seq).await,
             None => {
                 // The oldest of the window, not the newest: a batch is paged forward by
-                // its cursor, so every event in the window is carried exactly once.
-                let since = Utc::now() - BOOTSTRAP;
+                // its cursor, so every event in the window is carried exactly once. Preserve
+                // its starting position before intake so a crash cannot age an unanswered
+                // decision out before the first cursor commit.
+                let bootstrap = bootstrap_key(prefix, seat);
+                let since = match self.bus.state_get(&bootstrap).await {
+                    Ok(Some(value)) => match DateTime::parse_from_rfc3339(&value) {
+                        Ok(since) => Some(since.with_timezone(&Utc)),
+                        Err(e) => {
+                            tracing::warn!(%seat, %kind, "invalid controller bootstrap position: {e}");
+                            None
+                        }
+                    },
+                    Ok(None) => {
+                        let since = Utc::now() - BOOTSTRAP;
+                        let value = since.to_rfc3339();
+                        match self.bus.state_put(&bootstrap, &value).await {
+                            Ok(()) => Some(since),
+                            Err(e) => {
+                                tracing::warn!(%seat, %kind, "recording the controller bootstrap position: {e}; no events are taken yet");
+                                None
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(%seat, %kind, "reading the controller bootstrap position: {e}; no events are taken yet");
+                        None
+                    }
+                };
+                let Some(since) = since else {
+                    return Vec::new();
+                };
                 match self
                     .bus
                     .history_events(&kind.subject(), since, usize::MAX)

@@ -106,7 +106,7 @@ pub(crate) async fn beside<B: BusApi, T>(
                             publishing = None;
                         }
                     }
-                    SoftLimitDecision::End => {
+                    SoftLimitDecision::End {} => {
                         answered = Some(answer.warning);
                         next = None;
                         publishing = None;
@@ -405,7 +405,7 @@ mod tests {
             assert!(events[1].progress.as_deref().unwrap().contains("120s"));
             // The older warning is stale once its replacement exists.
             answers
-                .send(answer("turn-1", &first, SoftLimitDecision::End))
+                .send(answer("turn-1", &first, SoftLimitDecision::End {}))
                 .unwrap();
         };
         let (ran, ()) = tokio::join!(turn_with(control, &bus, HARD), actor);
@@ -476,7 +476,7 @@ mod tests {
         let actor = async {
             sleep(SOFT + MARGIN).await;
             let warning = bus.events_published()[0].clone();
-            let mut ending = answer("turn-1", &warning, SoftLimitDecision::End);
+            let mut ending = answer("turn-1", &warning, SoftLimitDecision::End {});
             ending.reason = "no longer useful".into();
             answers.send(ending.clone()).unwrap();
             answers.send(ending).unwrap();

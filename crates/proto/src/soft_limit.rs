@@ -28,7 +28,7 @@ pub enum SoftLimitDecision {
     GoOn {
         after_secs: u64,
     },
-    End,
+    End {},
 }
 
 impl SoftLimitAnswer {
@@ -106,7 +106,7 @@ mod tests {
     fn answers_round_trip_and_reject_empty_or_unbounded_decisions() {
         for decision in [
             SoftLimitDecision::GoOn { after_secs: 1200 },
-            SoftLimitDecision::End,
+            SoftLimitDecision::End {},
         ] {
             let answer = SoftLimitAnswer {
                 v: SOFT_LIMIT_ANSWER_VERSION,
@@ -133,6 +133,13 @@ mod tests {
                 r#"{"v":1,"turn":"turn-1","warning":"soft-limit-a","decision":{"action":"end"},"reason":"x","extra":true}"#,
             ))
             .is_err()
+        );
+        assert!(
+            SoftLimitAnswer::parse(&prefixed(
+                r#"{"v":1,"turn":"turn-1","warning":"soft-limit-a","decision":{"action":"end","after_secs":1},"reason":"bad"}"#,
+            ))
+            .is_err(),
+            "end accepts no action-specific fields"
         );
         assert!(SoftLimitAnswer::is_envelope(&prefixed("{not json")));
         assert!(SoftLimitAnswer::parse(&prefixed("{not json")).is_err());

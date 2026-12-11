@@ -260,6 +260,14 @@ impl FakeBus {
         g(&self.0.published_ids).insert(event.id.clone());
         g(&self.0.events_published).push((seq, chrono::Utc::now(), event));
     }
+    /// Move a stored event's publication time, for recovery beyond a later bootstrap window.
+    pub fn shift_event_time(&self, id: &str, by: chrono::TimeDelta) {
+        let mut events = g(&self.0.events_published);
+        let mut matching = events.iter_mut().filter(|(_, _, event)| event.id == id);
+        let (_, at, _) = matching.next().expect("the stored event");
+        *at += by;
+        assert!(matching.next().is_none(), "one stable event id");
+    }
     /// Every held set recorded for `seat`, oldest first, with the sequences acked then.
     pub fn held_records(&self, seat: &str) -> Vec<HeldRecord> {
         g(&self.0.held)
