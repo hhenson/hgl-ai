@@ -16,6 +16,11 @@ pub struct Args {
 
 #[derive(clap::Subcommand)]
 enum Sub {
+    /// Run the loopback receiver for one configured Forgejo webhook.
+    Adaptor {
+        #[command(subcommand)]
+        cmd: AdaptorCmd,
+    },
     /// Install the forge from `[forge]`: its user, a verified binary, `app.ini`, the service.
     /// Run as root on the forge's host.
     Install {
@@ -85,6 +90,16 @@ enum Sub {
     },
 }
 
+#[derive(clap::Subcommand)]
+enum AdaptorCmd {
+    /// Publish signed merge deliveries under the forge-adaptor hub credential.
+    Run {
+        /// Name under [forge.webhooks].
+        #[arg(long, default_value = "adaptor")]
+        webhook: String,
+    },
+}
+
 #[derive(Clone, Copy, clap::ValueEnum)]
 enum CliSurvivor {
     PrimaryLost,
@@ -125,6 +140,9 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     let real = RealSystem::new(Env::from_process(ctx.config_path()?)?);
     let dry = DryRun::new(&real);
     match args.cmd {
+        Sub::Adaptor {
+            cmd: AdaptorCmd::Run { webhook },
+        } => run_adaptor(ctx, &webhook).await?,
         Sub::Install { dry_run } => {
             let sys: &dyn System = if dry_run { &dry } else { &real };
             let f = forge_config(sys)?;
@@ -339,6 +357,24 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         }
     }
     Ok(EXIT_OK)
+}
+
+async fn run_adaptor(ctx: &Ctx, webhook: &str) -> anyhow::Result<()> {
+    use hgl_ai_gh::forge::forgejo::adaptor::{ROLE, Receiver};
+
+    let cfg = ctx.load_config()?;
+    let credential = hgl_ai_bus::read_credential(&cfg.token_file()?)
+        .ok()
+        .flatten()
+        .filter(|credential| credential.role() == Some(ROLE))
+        .ok_or_else(|| {
+            anyhow::anyhow!("Forgejo adaptor requires a hub NKey with role forge-adaptor")
+        })?;
+    let bus = hgl_ai_bus::Bus::connect_with(&cfg.hub.url, Some(credential)).await?;
+    let receiver = Receiver::bind(&cfg, webhook, bus).await?;
+    tracing::info!(addr = %receiver.local_addr()?, "Forgejo adaptor listening");
+    receiver.serve(super::bridge::shutdown_signal()).await?;
+    Ok(())
 }
 
 fn resolve_release_provider(

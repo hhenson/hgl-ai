@@ -1499,6 +1499,7 @@ dependencies = [
 name = "hgl-ai-forge"
 version = "2026.12.6"
 dependencies = [
+ "axum",
  "base64 0.22.1",
  "chrono",
  "hex",
@@ -1506,6 +1507,7 @@ dependencies = [
  "hgl-ai-config",
  "hgl-ai-proto",
  "hgl-ai-usage",
+ "hmac 0.12.1",
  "libc",
  "regex",
  "reqwest",
@@ -1521,6 +1523,7 @@ dependencies = [
  "toml 0.8.23",
  "toml_edit",
  "tracing",
+ "url",
 ]
 
 [[package]]
@@ -1540,8 +1543,10 @@ dependencies = [
  "hgl-ai-proto",
  "hgl-ai-release",
  "hgl-ai-test-hub",
+ "hmac 0.12.1",
  "libc",
  "regex",
+ "reqwest",
  "rustls",
  "semver",
  "serde",
