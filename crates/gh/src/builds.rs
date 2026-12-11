@@ -1037,6 +1037,18 @@ async fn resolve(
     let mut lacked = std::collections::BTreeSet::new();
     let mut lacked_run = None;
     if let Some((id, label)) = observed {
+        // The builder writes its verdict before its final run record: a caller that can
+        // ask again acts on a not-run once that summary says which steps lacked what,
+        // while its builder lives (hgl-ai#1690 r22). A read-only one reads it as before.
+        if builds.is_some()
+            && ours.is_some_and(|v| v.word == VerdictWord::NotRun)
+            && run.as_ref().is_some_and(|s| !s.status.is_final())
+            && alive(&builders, label)
+        {
+            return Ok(VerdictState::Building(format!(
+                "{id} on {label} did not run; waiting for its summary"
+            )));
+        }
         let reason = run
             .as_ref()
             .filter(|s| s.status == BuildStatus::NotRun || s.status == BuildStatus::Stopped)
@@ -1069,6 +1081,10 @@ async fn resolve(
                 // The retry is spent: its own missing SDK is the verdict, for every gate
                 // client, whatever it remembers (hgl-ai#1690).
                 _ if !sdk_missing.is_empty() => {
+                    return Ok(VerdictState::NotRun(reason));
+                }
+                // A spent retry whose summary is gone cannot show it lacked no SDK.
+                _ if sdk_retried && run.is_none() => {
                     return Ok(VerdictState::NotRun(reason));
                 }
                 store::ABANDONED | store::CANCELLED => {}

@@ -692,6 +692,59 @@ async fn a_missing_sdk_behind_a_missing_tool_is_retried_once() {
     missing_sdk_retry(true).await;
 }
 
+/// r22 (review 8213): the builder writes a not-run verdict before its final run record.
+/// Stage that interval: the run `Running`, the verdict `not-run` with `reason`; a gate
+/// call, from the same and from a fresh coordinator, waits and asks for no build.
+async fn not_run_before_its_summary(
+    r: &GateRig,
+    builds: &crate::builds::GateBuilds,
+    host: &str,
+    reason: &str,
+) -> hgl_ai_proto::build::Summary {
+    use crate::builds::{VerdictState, verdict_state};
+    use hgl_ai_build::store;
+    use hgl_ai_proto::build::{BuildStatus, VerdictValue, VerdictWord};
+    let mut run = store::runs(&r.b, None, false, 10)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|s| s.host == host && !s.status.is_final())
+        .unwrap();
+    run.status = BuildStatus::Running;
+    store::run_put(&r.b, &run).await.unwrap();
+    let rev = r.rev().await;
+    let v = VerdictValue {
+        head: r.head.clone(),
+        main: r.m1.clone(),
+        word: VerdictWord::NotRun,
+        id: Some(run.id.clone()),
+        builder: Some(host.into()),
+        recipe: Some(rev),
+        delivery: None,
+        until: None,
+        tree: None,
+        full: false,
+        reason: Some(reason.into()),
+    };
+    let key = hgl_ai_proto::build::verdict_key("demo", 7, r.name, &r.head, &r.m1, rev);
+    r.b.verdict_put(&key, &v.render()).await.unwrap();
+    let runs = store::runs(&r.b, None, false, 10).await.unwrap().len();
+    for client in [builds, &controller_builds()] {
+        let state = verdict_state(Some(&r.b), Some(client), "demo", 7, r.name, &r.head, &r.m1)
+            .await
+            .unwrap();
+        assert!(
+            matches!(&state, VerdictState::Building(s) if s.contains("waiting for its summary")),
+            "{state:?}"
+        );
+    }
+    assert_eq!(
+        store::runs(&r.b, None, false, 10).await.unwrap().len(),
+        runs
+    );
+    run
+}
+
 async fn missing_sdk_retry(tool_first: bool) {
     use crate::builds::{VerdictState, verdict_state};
     use hgl_ai_build::{request, store};
@@ -721,12 +774,12 @@ async fn missing_sdk_retry(tool_first: bool) {
     r.b.builder_put(&parked).await.unwrap();
     assert!(matches!(request().await, VerdictState::Building(s) if s.ends_with("of parked")));
     let not_run = async |host: &str| {
-        let mut run = store::runs(&r.b, None, false, 10)
-            .await
-            .unwrap()
-            .into_iter()
-            .find(|s| s.host == host && s.status == BuildStatus::Queued)
-            .unwrap();
+        let reason = if tool_first {
+            "needs tool:cmake: not on PATH".to_string()
+        } else {
+            request::missing_sdk_reason("hgraph-sdks")
+        };
+        let mut run = not_run_before_its_summary(&r, &builds, host, &reason).await;
         run.status = BuildStatus::NotRun;
         let mut tools = StepSummary::new("tools", StepStatus::Pass);
         if tool_first {
@@ -825,12 +878,13 @@ async fn the_sdk_retry_needs_every_key_the_build_selected() {
     };
     // No builder covers every soft key: the least busy takes it.
     assert!(matches!(request().await, VerdictState::Building(s) if s.ends_with("of parked")));
-    let mut run = store::runs(&r.b, None, false, 10)
+    // The spare is now idle, the third busier.
+    r.b.builder_put(&lane("spare", 0, &["b", "c"]))
         .await
-        .unwrap()
-        .into_iter()
-        .find(|s| s.host == "parked")
         .unwrap();
+    // Before the summary, only the verdict's missing B is known: the gate waits.
+    let mut run =
+        not_run_before_its_summary(&r, &builds, "parked", &request::missing_sdk_reason("b")).await;
     run.status = BuildStatus::NotRun;
     let mut a = StepSummary::new("a", StepStatus::Pass);
     a.selection = Some(StepSelection::Matched);
@@ -841,10 +895,6 @@ async fn the_sdk_retry_needs_every_key_the_build_selected() {
     c.selection = Some(StepSelection::Unrelated);
     run.steps = vec![a, b, c];
     store::run_put(&r.b, &run).await.unwrap();
-    // The spare is now idle, the third busier.
-    r.b.builder_put(&lane("spare", 0, &["b", "c"]))
-        .await
-        .unwrap();
     let state = request().await;
     assert!(
         matches!(&state, VerdictState::Building(s) if s.ends_with("of third")),
