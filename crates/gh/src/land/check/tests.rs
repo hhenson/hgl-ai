@@ -437,13 +437,15 @@ fn two_ready_in_one_repository() {
     assert_eq!(report.outcome, Outcome::NotReady);
 }
 
+type Unread = fn(&mut Facts);
+
 /// It never prints "all hold" when a record could not be read.
 #[test]
 fn an_unread_record_is_missing_never_holds() {
     let r = recorded();
     for c in &r.cases {
         let base = facts(&r, c);
-        let unread: [(u8, fn(&mut Facts)); 7] = [
+        let unread: [(u8, Unread); 7] = [
             (1, |f| f.pull = Err("HTTP 502".into())),
             (2, |f| f.authors = Err("task unknown".into())),
             (5, |f| f.main = Err("ls-remote failed".into())),
