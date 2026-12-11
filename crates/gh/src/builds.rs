@@ -71,6 +71,11 @@ struct Dispatch {
     pr: Option<u64>,
     #[serde(default)]
     name: Option<String>,
+    /// Asked by the coordinator at a Ready (hgl-ai#1741), not for a landing: the only
+    /// builds a later Ready of the same pull request may stop, and queued behind any
+    /// landing's. A landing that needs the same pair takes it over ([`resolve`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    at_ready: bool,
 }
 
 /// A hold prevents reconstructing projected bases from Git. The dispatch
@@ -109,7 +114,11 @@ pub struct GateBuilds {
     /// Who asked, in the summaries.
     pub requester: String,
     asked: Mutex<BTreeMap<String, Asked>>,
+    /// The ids of the builds this value sent itself, not those it found already asked.
+    made: Mutex<Vec<String>>,
     ahead: Option<Vec<String>>,
+    /// Its builds are the coordinator's, asked at Ready (hgl-ai#1741).
+    at_ready: bool,
 }
 
 /// What one verdict needs: the gate's pull request, name, head, `main` and the recipe
@@ -160,8 +169,31 @@ impl GateBuilds {
             sender,
             requester: requester.into(),
             asked: Mutex::new(BTreeMap::new()),
+            made: Mutex::new(Vec::new()),
             ahead: None,
+            at_ready: false,
         }
+    }
+
+    /// The builds the coordinator asks for at a pull request's Ready (hgl-ai#1741): marked
+    /// so that a builder starts a landing's first, and so that a later Ready may stop them.
+    pub fn at_ready(sender: Seat, requester: impl Into<String>) -> GateBuilds {
+        GateBuilds {
+            at_ready: true,
+            ..GateBuilds::new(sender, requester)
+        }
+    }
+
+    /// The ids of the builds this value sent, in order.
+    pub(crate) fn made(&self) -> Vec<String> {
+        self.made.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn sent(&self, id: &str) {
+        self.made
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(id.to_string());
     }
 
     pub(crate) fn ahead(&self, parts: &[String]) -> Self {
@@ -182,6 +214,7 @@ impl GateBuilds {
 
     fn job(&self, w: &Want<'_>, id: &str) -> Result<BuildJob> {
         Ok(BuildJob {
+            at_ready: self.at_ready,
             train_base: self.ahead.clone().unwrap_or_default(),
             v: BUILD_VERSION,
             id: id.to_string(),
@@ -213,6 +246,7 @@ impl GateBuilds {
         builder: &BuilderRecord,
         id: &str,
         recovering: bool,
+        at_ready: bool,
     ) -> Result<bool> {
         hgl_ai_proto::build::check_build_id(id)?;
         let msg_id = format!("train-build-{id}");
@@ -224,7 +258,8 @@ impl GateBuilds {
         {
             return Ok(true);
         }
-        let job = self.job(w, id)?;
+        let mut job = self.job(w, id)?;
+        job.at_ready = at_ready;
         let note = request::note(self.sender.clone(), builder, &job).map_err(store_err)?;
         let run = hgl_ai_build::store::run_get(bus, id)
             .await
@@ -853,6 +888,7 @@ async fn pending_legacy(
                     exhausted: false,
                     pr: Some(job.issue),
                     name: job.verdict,
+                    at_ready: job.at_ready,
                 }));
             }
             let Some(seq) = last else { break };
@@ -1134,6 +1170,30 @@ async fn resolve(
                 "{id} is queued again with builder {label}, which takes no jobs"
             ));
         } else if let Some(d) = dispatch.as_ref() {
+            // A landing never waits behind a build asked at Ready (hgl-ai#1741): one not yet
+            // started is cancelled and asked again as the landing's, ahead of them in the
+            // builder's queue. One that has started is waited for as it is.
+            if d.at_ready
+                && d.sent
+                && builds.is_some_and(|b| !b.at_ready)
+                && run
+                    .as_ref()
+                    .is_some_and(|s| s.status == BuildStatus::Queued)
+            {
+                return match store::cancel_queued(bus, id).await {
+                    // Read again: a cancelled run is lost and the landing asks; one the
+                    // builder claimed first runs and the landing waits for it.
+                    Ok(_)
+                    | Err(
+                        store::StoreError::Other(_)
+                        | store::StoreError::Bus(BusError::Conflict { .. }),
+                    ) => Err(Error::Bus(BusError::Conflict {
+                        key: pair.to_string(),
+                        expected: revision,
+                    })),
+                    Err(e) => Err(store_err(e)),
+                };
+            }
             if !d.sent
                 && !moved
                 && let Some(builds) = builds
@@ -1142,8 +1202,11 @@ async fn resolve(
                     .iter()
                     .find(|b| b.label == label)
                     .expect("live builder");
+                // Whoever sends it decides its place in the queue: a landing's is never an
+                // at-Ready build, and a Ready never makes a landing's one.
+                let at_ready = d.at_ready && builds.at_ready;
                 if !builds
-                    .dispatch(bus, &origin, lock, builder, id, true)
+                    .dispatch(bus, &origin, lock, builder, id, true, at_ready)
                     .await?
                 {
                     return Ok(VerdictState::Missing(Some(format!(
@@ -1152,6 +1215,8 @@ async fn resolve(
                 }
                 let mut d = dispatch.expect("observed request");
                 d.sent = true;
+                d.at_ready = at_ready;
+                builds.sent(&d.asked.id);
                 d.pr.get_or_insert(w.pr);
                 d.name.get_or_insert_with(|| w.name.into());
                 save_dispatch(bus, pair, &d, revision, lock).await?;
@@ -1170,6 +1235,7 @@ async fn resolve(
                         exhausted: false,
                         pr: Some(origin.pr),
                         name: Some(origin.name.into()),
+                        at_ready: d.at_ready,
                     };
                     save_dispatch(bus, pair, &promoted, 0, lock).await?;
                 }
@@ -1299,13 +1365,15 @@ async fn resolve(
         name: Some(w.name.into()),
         sent: false,
         exhausted: false,
+        at_ready: builds.at_ready,
     };
     let revision = save_dispatch(bus, pair, &d, revision, lock).await?;
     builds
-        .dispatch(bus, w, lock, &builder, &a.id, false)
+        .dispatch(bus, w, lock, &builder, &a.id, false, builds.at_ready)
         .await?;
     d.sent = true;
     save_dispatch(bus, pair, &d, revision, lock).await?;
+    builds.sent(&a.id);
     builds
         .asked
         .lock()
@@ -1346,6 +1414,20 @@ pub async fn gate<G: crate::exec::Gh>(
     repo: &str,
     pr: u64,
 ) -> Result<(String, String, Vec<(String, VerdictState)>)> {
+    gate_at(gh, s, bus, builds, repo, pr, None).await
+}
+
+/// [`gate`] for the head `expect`, when given: a pull request whose head is another asks
+/// for nothing (PC-1).
+pub async fn gate_at<G: crate::exec::Gh>(
+    gh: &G,
+    s: &crate::Settings,
+    bus: &Bus,
+    builds: &GateBuilds,
+    repo: &str,
+    pr: u64,
+    expect: Option<&str>,
+) -> Result<(String, String, Vec<(String, VerdictState)>)> {
     let rules = s.gate_rules(repo);
     if rules.verdicts.is_empty() {
         return Err(Error::Invalid(format!(
@@ -1355,6 +1437,15 @@ pub async fn gate<G: crate::exec::Gh>(
     let p = crate::gate::fetch_pr(gh, s, repo, pr).await?;
     if p.merged || p.state != "open" {
         return Err(Error::Invalid(format!("{repo} #{pr} is not open")));
+    }
+    if let Some(head) = expect
+        && p.head != head
+    {
+        return Err(Error::Invalid(format!(
+            "{repo} #{pr} is at {}, not {}",
+            crate::short(&p.head),
+            crate::short(head)
+        )));
     }
     let main = crate::gate::main_head(gh, s, repo).await?;
     let mut out = Vec::new();

@@ -1440,12 +1440,21 @@ async fn run_github_inner(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 if once {
                     round.await.map_err(lift)?;
                     judgement.shadow_pass(&gh, &bus, &s).await?;
+                    let sender = gate_builds(&cfg)?.sender.clone();
+                    if let Err(e) =
+                        coord::at_ready::look(&gh, &bus, &s, &sender, &coord::at_ready::Wall).await
+                    {
+                        tracing::warn!("gate builds at Ready: {e}");
+                    }
                 } else {
-                    // Beside the rounds, every few seconds: each task's last note.
+                    // Beside the rounds, every few seconds: each task's last note, and each
+                    // Ready's gate builds (hgl-ai#1741).
+                    let sender = gate_builds(&cfg)?.sender.clone();
                     tokio::select! {
                         r = round => r.map_err(lift)?,
                         () = hgl_ai_gh::tasks::run(&bus) => {}
                         () = judgement.shadow_worker(&gh,&bus,&s) => {}
+                        () = coord::at_ready::watch(&gh, &bus, &s, &sender) => {}
                     }
                 }
             }

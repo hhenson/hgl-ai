@@ -15,6 +15,7 @@ use super::*;
 
 fn sample_job(id: &str, notify: &str) -> BuildJob {
     BuildJob {
+        at_ready: false,
         v: BUILD_VERSION,
         id: id.into(),
         repo: "demo".into(),

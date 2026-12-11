@@ -108,6 +108,7 @@ impl Hub for Fake {
 
 fn job(id: &str) -> BuildJob {
     BuildJob {
+        at_ready: false,
         train_base: Vec::new(),
         v: BUILD_VERSION,
         id: id.into(),

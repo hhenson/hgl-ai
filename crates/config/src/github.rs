@@ -147,6 +147,11 @@ pub struct RepoGate {
     /// (docs/build.md BUILD-15).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub verdicts: Vec<String>,
+    /// The coordinator asks for the `verdicts` builds when a Ready arrives, beside the
+    /// review (docs/build.md BUILD-15, hgl-ai#1741). Default `true`; `false` leaves them to
+    /// the landing and to `build gate`.
+    #[serde(default = "yes", skip_serializing_if = "is_yes")]
+    pub at_ready: bool,
     /// Advisory checks are reported once all configured local build verdicts pass.
     #[serde(default, skip_serializing_if = "HostedChecks::is_required")]
     pub hosted: HostedChecks,
@@ -233,6 +238,7 @@ impl Default for RepoGate {
             tier3_new_exceptions: Vec::new(),
             verdicts_skip_paths: Vec::new(),
             verdicts: Vec::new(),
+            at_ready: true,
             hosted: HostedChecks::Required,
             checks: Vec::new(),
             relax_paths: Vec::new(),
@@ -574,6 +580,18 @@ pub fn validate_pins(pins: &[Pin]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// hgl-ai#1741: the gate's builds start at Ready unless a repository says otherwise,
+    /// and the default is not written back out.
+    #[test]
+    fn gate_builds_start_at_ready_unless_turned_off() {
+        let on: RepoGate = toml::from_str("verdicts = [\"linux\"]").unwrap();
+        assert!(on.at_ready && RepoGate::default().at_ready);
+        assert!(!toml::to_string(&on).unwrap().contains("at_ready"));
+        let off: RepoGate = toml::from_str("at_ready = false").unwrap();
+        assert!(!off.at_ready);
+        assert!(toml::to_string(&off).unwrap().contains("at_ready = false"));
+    }
 
     #[test]
     fn host_disk_keeps_both_bridge_path_origins_and_the_sensitive_fallback() {
