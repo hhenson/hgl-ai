@@ -280,6 +280,16 @@ In practice:
   follow-up issue (ROLE-13) unless it is P1; a P3 found in a focused re-review is filed
   too and does not hold the pull request (HPH 2026-11-29: "Agree to the review
   changes").
+- **Reviewer families (owner 2026-12-11).** Code reviews are by the gemini and gpt
+  families only; Claude may review architecture and documents. Review rounds come
+  before audits.
+  - Code written by Claude, or by any family outside gpt and gemini: Terra for first
+    rounds, Sol for interim rounds, Astra for the final round; never a seat run through
+    Antigravity.
+  - Code written by GPT: Gemini through Antigravity, else a cross-model GPT reviewer.
+  - Every pull request to the compiler repository needs a clean Astra round at its head before the
+    Land ask. When Astra wrote it: Sol rounds, then a final review by the architect
+    (Claude Fable).
 - **Review record.** Each landing records the highest PR tier label (or `null`),
   `batch` (or `null`), `rounds` (mirrored sendbacks), `reviewer_turns` (retained
   receipts), `bot_rounds` (visible completed reviews), `ready_to_landed` (seconds
@@ -432,9 +442,32 @@ The controller routes specification and Core reviews by hand, following the
 owner's 2026-12-01 preference in [#641](https://github.com/hhenson/hgl-ai/issues/641)
 within ROLE-11's eligibility rules.
 
-- **ROLE-14 — Spread by subscription.** The table spreads work over the three
-  subscriptions (GPT implements runtime work, Claude refactors and tooling, Gemini
-  reviews and checker work); when one runs out, its rows move to their second choice.
+- **ROLE-14 — Spread by subscription.** Review and analysis spread over the gpt and
+  gemini subscriptions; implementation goes to Claude (ROLE-22). When a subscription
+  runs out, its rows move to their second choice.
+- **ROLE-22 — Claude implements, GPT reviews (owner 2026-12-11).** New implementation
+  goes to Claude seats: Opus for any class, complex tasks first; Sonnet for simple and
+  standard. The Implementation rows above name the preferred model for each kind of
+  work only within that. Codex implementors take no new tasks while Claude quota
+  remains, and keep only sendbacks on their own open pull requests. Codex quota is
+  for reviews and analysis.
+- **ROLE-23 — Claude quota.** Claude seats run to 100% of each account's included
+  weekly quota, then stop; never on paid credits. When one account stops, its busy
+  seats move to the other account, keeping their tree and context.
+- **ROLE-24 — No idle seat with work waiting.** An idle seat while suitable work waits
+  is waste: the controller assigns it.
+- **ROLE-25 — Out of scope (owner 2026-12-11).**
+  - `hgraph_std` is an experiment: no tasks, reviews, Land asks or new issues for it.
+  - `hgraph_spec` is a reference, not an authority; the HGL specification repository is
+    the source of runtime behaviour. No `hgraph_spec` work, pull requests or questions.
+  - No new work on the web, kafka, analytics and persistence extensions or on the
+    fabric until HGL real-time plugins are designed; extension issues stay parked. Removing the Fabric extension continues, because it saves effort. A flaky
+    extension test gets only the cheapest fix that makes the gates deterministic, e.g.
+    a path-gated integration tier.
+- **ROLE-26 — Priority, not caps (owner 2026-12-11).** Open-pull-request caps are not
+  raised; raise priority instead. Order: P1 faults seen in the last 7 days, with the
+  evidence on the issue (keep 1-2 hgl-ai slots for them); then delivery speed-up work;
+  then the rest.
 - **ROLE-15 — Escalate once.** A task whose work is sent back twice for the same
   finding moves up a class (simple to standard, standard to complex). The controller
   judges "the same finding" and sends that second sendback with the next class and a
@@ -466,6 +499,9 @@ within ROLE-11's eligibility rules.
 - **ROLE-19 — Hold and drain.** While `HGL_STATE/hold` exists, defer every
   GitHub call that can wait. In `drain` mode, finish in-flight work only and
   go idle.
+- **ROLE-27 — Build economy (owner 2026-12-11).** Spread non-gating builds to macOS
+  where the recipe has macOS steps. Never build unchanged `main` as a baseline. One
+  build per head: wait for it, don't resubmit; iterate with `--steps`.
 
 ## 5. Hosts
 
