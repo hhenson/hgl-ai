@@ -580,15 +580,16 @@ pub(crate) fn run(options: &Options) -> Result<u8> {
         writeln!(out, "{}", select::describe(&members, &choice, None))?;
         return Ok(0);
     }
-    let Some(discovery) = discover(&root, options.message_format.is_some(), &mut out)? else {
+    let Some(mut discovery) = discover(&root, options.message_format.is_some(), &mut out)? else {
         return Ok(1);
     };
     if options.verify_test_list {
         verify_test_list(&discovery, &root, &mut out)?;
     }
-    let mut discovery = discovery;
     narrow(&mut discovery, &root, &mut out)?;
     let mut base: Env = env::vars_os().collect();
+    // The tests run as in the full suite, whatever chose them.
+    base.remove(std::ffi::OsStr::new(select::CHANGED_ENV));
     ensure_target_tmpdir(&root, &base)?;
     base.entry("RUST_TEST_THREADS".into()).or_insert_with(|| {
         thread::available_parallelism()
