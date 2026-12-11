@@ -1310,6 +1310,7 @@ dependencies = [
  "hgl-ai-gh",
  "hgl-ai-install",
  "hgl-ai-lan",
+ "hgl-ai-output",
  "hgl-ai-owner",
  "hgl-ai-proto",
  "hgl-ai-roles",
@@ -1418,6 +1419,7 @@ dependencies = [
 name = "hgl-ai-cap"
 version = "2026.12.6"
 dependencies = [
+ "hgl-ai-output",
  "libc",
  "serde_json",
  "tempfile",
@@ -1497,6 +1499,7 @@ dependencies = [
 name = "hgl-ai-forge"
 version = "2026.12.6"
 dependencies = [
+ "axum",
  "base64 0.22.1",
  "chrono",
  "hex",
@@ -1504,6 +1507,7 @@ dependencies = [
  "hgl-ai-config",
  "hgl-ai-proto",
  "hgl-ai-usage",
+ "hmac 0.12.1",
  "libc",
  "regex",
  "reqwest",
@@ -1519,6 +1523,7 @@ dependencies = [
  "toml 0.8.23",
  "toml_edit",
  "tracing",
+ "url",
 ]
 
 [[package]]
@@ -1538,8 +1543,10 @@ dependencies = [
  "hgl-ai-proto",
  "hgl-ai-release",
  "hgl-ai-test-hub",
+ "hmac 0.12.1",
  "libc",
  "regex",
+ "reqwest",
  "rustls",
  "semver",
  "serde",
@@ -1568,6 +1575,7 @@ dependencies = [
  "hgl-ai-cap",
  "hgl-ai-config",
  "hgl-ai-forge",
+ "hgl-ai-output",
  "hgl-ai-owner",
  "hgl-ai-proto",
  "hgl-ai-seatbelt",
@@ -1617,6 +1625,10 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
 ]
+
+[[package]]
+name = "hgl-ai-output"
+version = "2026.12.6"
 
 [[package]]
 name = "hgl-ai-owner"
@@ -1712,6 +1724,7 @@ dependencies = [
  "async-nats",
  "hex",
  "hgl-ai-config",
+ "hgl-ai-output",
  "libc",
  "rustc-stable-hash",
  "rustix",

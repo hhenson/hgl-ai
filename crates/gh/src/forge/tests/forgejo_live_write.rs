@@ -25,6 +25,8 @@ use crate::forge::{
 };
 use crate::thread_resolve::{self, Asker, Request};
 
+mod adaptor;
+
 struct Running(Child);
 impl Drop for Running {
     fn drop(&mut self) {
@@ -97,7 +99,8 @@ fn start(bin: &Path, dir: &Path) -> (Running, String, String, String) {
              [oauth2]\nJWT_SECRET = {jwt}\n\n\
              [service]\nDISABLE_REGISTRATION = true\n\n\
              [mailer]\nENABLED = false\n\n[actions]\nENABLED = false\n\n\
-             [session]\nPROVIDER = file\n\n[log]\nMODE = console\nLEVEL = warn\n",
+             [session]\nPROVIDER = file\n\n[log]\nMODE = console\nLEVEL = warn\n\n\
+             [webhook]\nALLOWED_HOST_LIST = loopback\n",
             w = dir.display(),
             d = data.display(),
             sk = secret(bin, "SECRET_KEY"),

@@ -140,6 +140,8 @@ pub struct Options {
     /// Retry of a seat whose seat lock or lease another process holds.
     pub seat_retry: Duration,
     pub turn_timeout: Duration,
+    /// When a still running turn publishes its `soft-limit` event; none publishes nothing.
+    pub turn_soft_timeout: Option<Duration>,
     pub shutdown_grace: Duration,
     pub kill_grace: Duration,
     /// Longest line of agent output kept.
@@ -180,6 +182,7 @@ impl Options {
             usage_sources: usage::configured_sources(cfg),
             seat_retry: Duration::from_secs(30),
             turn_timeout: cfg.turn_timeout(),
+            turn_soft_timeout: cfg.turn_soft_timeout(),
             shutdown_grace: Duration::from_secs(30),
             kill_grace: Duration::from_secs(10),
             max_line: 16 << 20,
@@ -500,12 +503,14 @@ struct FailedReport<D> {
 /// A turn in flight in a seat loop.
 struct Running<D> {
     tick_seqs: Vec<u64>,
+    turn_id: String,
     target: Target,
     /// The stream sequence of the note that made the tree the turn runs in (`task.json`
     /// `seq`, or this turn's creating note); `None` when unknown.
     start: Option<u64>,
     deliveries: Arc<Mutex<Vec<Arc<D>>>>,
     stop: watch::Sender<Stop>,
+    soft_limit_replies: mpsc::UnboundedSender<hgl_ai_proto::SoftLimitAnswer>,
     handle: JoinHandle<TurnOut>,
     slot: TreeSlot,
 }

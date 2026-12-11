@@ -173,7 +173,7 @@ impl Worker<'_> {
             binding,
             &request.prompt,
             Limits {
-                timeout,
+                deadline: tokio::time::Instant::now() + timeout,
                 mem_bytes: self
                     .bridge
                     .config()

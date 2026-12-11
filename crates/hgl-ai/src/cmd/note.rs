@@ -646,6 +646,14 @@ async fn served_by_bridge(bus: &Bus, seat: &Seat) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn is_broken_pipe(e: &anyhow::Error) -> bool {
+    e.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe)
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn receive_held(
     ctx: &Ctx,
@@ -672,9 +680,14 @@ async fn receive_held(
         if got.is_empty() {
             return Err(NotReady(format!("no note for {seat}")).into());
         }
-        let mut out = std::io::stdout().lock();
+        let mut out = hgl_ai_output::raw_stdout().lock();
         for n in &got {
-            print_peeked(&mut out, n, ctx.json, seat).context("printing a note")?;
+            if let Err(e) = print_peeked(&mut out, n, ctx.json, seat) {
+                if is_broken_pipe(&e) {
+                    return Ok(EXIT_OK);
+                }
+                return Err(e).context("printing a note");
+            }
         }
         return Ok(EXIT_OK);
     }
@@ -697,12 +710,15 @@ async fn receive_held(
         };
         return Err(NotReady(format!("no note for {seat}{within}")).into());
     }
-    let mut out = std::io::stdout().lock();
+    let mut out = hgl_ai_output::raw_stdout().lock();
     for (i, d) in got.iter().enumerate() {
         if let Err(e) = print_delivery(&mut out, d, ctx.json, seat) {
             // Not shown, so hand back this note and the rest at once.
             for rest in &got[i..] {
                 let _ = rest.nak(Duration::ZERO).await;
+            }
+            if is_broken_pipe(&e) {
+                return Ok(EXIT_OK);
             }
             return Err(e.context("printing a note"));
         }

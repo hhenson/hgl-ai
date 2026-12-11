@@ -460,6 +460,10 @@ pub struct Limits {
     /// A duration such as `3d`, `12h`, `90m`, `30s`.
     pub stale_after: String,
     pub turn_timeout: String,
+    /// When a still running turn publishes a `soft-limit` event (hgl-ai#1572): longer than
+    /// zero and shorter than `turn_timeout`. Absent, the turn has only its hard limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_soft_timeout: Option<String>,
     /// How long a seat stays on a fallback binding after a quota refusal before it tries
     /// its primary again (PROTO-17).
     #[serde(default = "default_failover_cooldown")]
@@ -507,6 +511,7 @@ impl Default for Limits {
             min_free_gb: 200,
             stale_after: "3d".into(),
             turn_timeout: "2h".into(),
+            turn_soft_timeout: None,
             failover_cooldown: default_failover_cooldown(),
             disk_alert_every: default_disk_alert_every(),
             reclaim: Reclaim::default(),
@@ -1690,6 +1695,16 @@ impl Config {
         ] {
             parse_duration(d).ok_or_else(|| ConfigError::Invalid(format!("duration {d:?}")))?;
         }
+        if let Some(soft) = &self.limits.turn_soft_timeout {
+            let at = parse_duration(soft)
+                .ok_or_else(|| ConfigError::Invalid(format!("duration {soft:?}")))?;
+            if at.is_zero() || at >= self.turn_timeout() {
+                return Err(ConfigError::Invalid(format!(
+                    "limits.turn_soft_timeout {soft:?}: longer than zero and shorter than limits.turn_timeout {:?}",
+                    self.limits.turn_timeout
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -1887,6 +1902,10 @@ impl Config {
     }
     pub fn turn_timeout(&self) -> Duration {
         parse_duration(&self.limits.turn_timeout).expect("validated")
+    }
+    pub fn turn_soft_timeout(&self) -> Option<Duration> {
+        let soft = self.limits.turn_soft_timeout.as_ref()?;
+        Some(parse_duration(soft).expect("validated"))
     }
     pub fn disk_alert_every(&self) -> Duration {
         parse_duration(&self.limits.disk_alert_every).expect("validated")
@@ -2431,6 +2450,31 @@ model = "gpt-6.2-sol"
         let mut bad = Config::new("h");
         bad.limits.failover_cooldown = "soon".into();
         assert!(bad.validate().is_err());
+    }
+
+    /// hgl-ai#1572: no soft limit unless written, and a written one is inside the hard one.
+    #[test]
+    fn the_soft_turn_limit() {
+        assert_eq!(Config::new("h").turn_soft_timeout(), None);
+        // A `[limits]` table written before the key existed keeps its hard limit alone.
+        let t = "host = \"h\"\n[limits]\nmemcap_gb = 8\nmin_free_gb = 10\nstale_after = \"3d\"\nturn_timeout = \"3h\"\n";
+        let old: Config = toml::from_str(t).unwrap();
+        assert_eq!(old.turn_soft_timeout(), None);
+        assert_eq!(old.turn_timeout(), Duration::from_secs(3 * 3600));
+        assert!(!toml::to_string(&old).unwrap().contains("turn_soft_timeout"));
+
+        let set: Config = toml::from_str(&format!("{t}turn_soft_timeout = \"90m\"\n")).unwrap();
+        assert_eq!(set.turn_soft_timeout(), Some(Duration::from_secs(90 * 60)));
+        assert_eq!(set.turn_timeout(), Duration::from_secs(3 * 3600));
+
+        let mut c = Config::new("h");
+        c.limits.turn_soft_timeout = Some("7199s".into());
+        c.validate().unwrap();
+        for bad in ["0", "0m", "2h", "3h", "soon"] {
+            c.limits.turn_soft_timeout = Some(bad.into());
+            let e = c.validate().unwrap_err().to_string();
+            assert!(e.contains(bad), "{bad}: {e}");
+        }
     }
 
     /// hgl-ai#538: the reclaim pass is a dry run by default, and `on` is not accepted yet.

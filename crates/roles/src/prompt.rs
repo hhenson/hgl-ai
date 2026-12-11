@@ -61,6 +61,8 @@ pub struct Context<'a> {
     /// Failed runs since the controller's last batch, with their stream sequence and
     /// publish time (hgl-ai#1023).
     pub failed_events: &'a [(u64, chrono::DateTime<chrono::Utc>, hgl_ai_proto::Event)],
+    /// Soft-limit warnings awaiting one controller decision (hgl-ai#1670).
+    pub soft_limit_events: &'a [(u64, chrono::DateTime<chrono::Utc>, hgl_ai_proto::Event)],
     /// Most failed events one batch carries; a full batch says the rest follow.
     pub controller_failed_max: usize,
     /// The periodic status cadence of that runbook, in seconds; absent: every tick.
@@ -403,6 +405,10 @@ pub fn build(c: &Context, notes: &[Item]) -> String {
                 c.failed_events,
                 c.controller_failed_max,
             ));
+            s.push_str(&hgl_ai_bridge::failure::soft_limit_batch_lines(
+                c.soft_limit_events,
+                c.controller_failed_max,
+            ));
             s.push_str(&tick_lines(notes, c.status_post_secs));
         }
         Role::Triage => s.push_str(
@@ -652,6 +658,7 @@ mod tests {
             controller_runbook: None,
             status_post_secs: None,
             failed_events: &[],
+            soft_limit_events: &[],
             controller_failed_max: hgl_ai_bridge::failure::CONTROLLER_BATCH_MAX,
             resolved_receipts: empty_receipts(),
         }

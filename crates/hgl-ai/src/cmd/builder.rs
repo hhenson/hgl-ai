@@ -573,6 +573,11 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
                     .as_ref()
                     .map(|o| format!(" handover: outgoing PID {} has {} jobs left", o.pid, o.jobs))
                     .unwrap_or_default();
+                let waiting = b
+                    .waiting
+                    .as_ref()
+                    .map(|w| format!(" queued {} ({})", w.jobs, w.reason))
+                    .unwrap_or_default();
                 let missing = if missing_tools.is_empty() {
                     String::new()
                 } else {
@@ -586,7 +591,7 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
                     )
                 };
                 println!(
-                    "{} {} {}{via} {}{power} {health} busy {}/{}{free}{queue}{handover}{restart}{boot}{}{missing}",
+                    "{} {} {}{via} {}{power} {health} busy {}/{}{waiting}{free}{queue}{handover}{restart}{boot}{}{missing}",
                     b.label,
                     b.platform,
                     b.executor,

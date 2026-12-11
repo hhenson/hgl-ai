@@ -1394,7 +1394,7 @@ fn a_cap_inside_a_turn_is_held_to_the_turn_cap() {
     };
     let limits = Limits {
         mem_bytes: 128 << 20,
-        timeout: Duration::from_secs(60),
+        deadline: tokio::time::Instant::now() + Duration::from_secs(60),
         kill_grace: Duration::from_secs(1),
         max_line: 1 << 20,
         method: Some(Method::Scope),

@@ -381,6 +381,8 @@ pub(crate) trait HostOps: Executor {
     /// Exclusive use of the shared clone `clone` (its config, refs and worktrees) for a
     /// checkout or a removal.
     fn lock_clone(&self, clone: &str) -> Result<CloneGuard, HostError>;
+    /// [`Self::lock_clone`] without waiting: `None` while another holds it.
+    fn try_lock_clone(&self, clone: &str) -> Result<Option<CloneGuard>, HostError>;
     fn exists(&self, path: &str) -> Result<bool, HostError>;
     /// `path` is a directory itself, not a link to one.
     fn is_dir(&self, path: &str) -> Result<bool, HostError>;

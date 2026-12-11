@@ -162,6 +162,7 @@ memcap_gb = 96                         # GiB: cap of one agent turn's command tr
 min_free_gb = 200                      # decimal GB free under work_root; no new tree below it
 stale_after = "3d"
 turn_timeout = "2h"
+# turn_soft_timeout = "90m"            # optional: a longer turn publishes `soft-limit` and runs on
 failover_cooldown = "1h"               # back to the primary binding after a failover
 disk_alert_every = "1h"                # a low or critical disk alert repeats this often (PROTO-26)
 reclaim = "dry-run"                    # the daily reclaim pass of build output (PROTO-27): dry-run or off
@@ -463,7 +464,10 @@ in `examples/hgl-host.toml` (hgl-ai#850). The screen's bindings are the `[screen
   print mode auto-approves tools and uses the Linux seat account or macOS
   Seatbelt profile, with a grant for the seat's Kimi state. A turn
   that exceeds `turn_timeout` is stopped, published as a `failed` event and settled
-  (PROTO-8).
+  (PROTO-8). The optional `turn_soft_timeout`, longer than zero and shorter than
+  `turn_timeout`, publishes a `soft-limit` event while the turn runs on. The controller's
+  authenticated, exact-turn answer can move the next soft deadline or end the run through
+  its normal cleanup with a controller-ended outcome; the original hard limit never moves.
 - The adapter recognises quota from the runtime's error protocol. Kimi 2.8.1
   uses a terminal `provider.rate_limit` diagnostic on stderr. A retry event
   alone does not trigger fallback. `agy` refuses with a failed result ("Third-party

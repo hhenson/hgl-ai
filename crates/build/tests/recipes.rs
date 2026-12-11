@@ -1471,8 +1471,8 @@ fn hgl_ai_recipe_builds_the_x86_64_linux_release_package() {
     let linux_plan = r.plan(Platform::Linux, None).unwrap();
     assert_eq!(
         linux_plan.len(),
-        63,
-        "63 Linux steps in recipes/hgl-ai.toml"
+        64,
+        "64 Linux steps in recipes/hgl-ai.toml"
     );
     let pr_applicable: Vec<_> = linux_plan
         .iter()
@@ -1484,8 +1484,8 @@ fn hgl_ai_recipe_builds_the_x86_64_linux_release_package() {
         .collect();
     assert_eq!(
         pr_applicable.len(),
-        62,
-        "62 applicable Linux steps for PR builds (excluding main/release-only musl)"
+        63,
+        "63 applicable Linux steps for PR builds (excluding main/release-only musl)"
     );
     assert!(
         pr_applicable
@@ -1605,8 +1605,8 @@ fn release_toolchain() -> String {
 /// that runs them concurrently (#1522's treatment). Every step, on every
 /// platform, has exactly its intended Cargo group: hgl-compiler's `test` and
 /// macOS steps stay in the default group, and each Core step has a group of
-/// its own. Every Linux cap fits a build's share of the 3-wide, 128 GiB
-/// lane; the macOS-only steps run one at a time and keep their caps. A step
+/// its own. Ordinary Linux caps fit a build's share of the 3-wide, 128 GiB
+/// lane. The sanitized SDK build can reserve 44 GiB and run alone. A step
 /// that names another's build-directory path needs the first step naming
 /// it, a step that runs another's `debug/hgl` needs exactly that producer in
 /// its group, and the plain and sanitized SDK runs keep separate native
@@ -1732,9 +1732,14 @@ fn hgl_compiler_and_core_steps_can_overlap() {
                 .collect::<std::collections::BTreeSet<_>>()
         };
         for (i, s) in linux.iter().enumerate() {
+            let limit = if file == "hgl-compiler.toml" && s.name == "sdk-sanitize" {
+                44u64 << 30
+            } else {
+                share
+            };
             assert!(
-                s.memcap_bytes() <= share,
-                "{file} {}: cap above the Linux lane's share",
+                s.memcap_bytes() <= limit,
+                "{file} {}: cap above its Linux reservation limit",
                 s.name
             );
             for path in paths(s) {

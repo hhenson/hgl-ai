@@ -117,7 +117,7 @@ pub(super) async fn run(ctx: &Ctx, a: ResendArgs) -> anyhow::Result<i32> {
     let cfg = ctx.load_config()?;
     let controller = cfg.controller()?;
     let bus = Bus::connect(&cfg).await?;
-    let mut out = std::io::stdout().lock();
+    let mut out = hgl_ai_output::stdout().lock();
     let failed = resend(&bus, &controller, &a, &mut out).await?;
     Ok(if failed { EXIT_FAIL } else { EXIT_OK })
 }

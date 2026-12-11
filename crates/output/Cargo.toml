@@ -1,0 +1,10 @@
+[package]
+name = "hgl-ai-output"
+description = "CLI stdout writes with quiet broken-pipe handling"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true

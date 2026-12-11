@@ -161,9 +161,10 @@ controller-login ALL=(LANDER_USER) NOPASSWD: NOSETENV: HGL_LAND
 `gh land` and `gh merge-if-clean` invoke the helper with the repository, PR
 number, head and current main SHA. `build recipe import --review --repo R --pr N
 --head SHA` from a seat credential invokes it as `--review-recipe R N SHA SEAT`
-(hgl-ai#1550). The helper then reads the recipe from the forge at SHA. It checks SHA
-against open PR N and stages a review revision as the lander. This needs
-`[forge]` profiles and tokens for those repositories in `landing.toml`. The helper takes its home from the OS account database and resets the
+(hgl-ai#1550). With `--source-repo SOURCE`, the helper receives SOURCE as its final
+argument (hgl-ai#1659). It checks SHA against open PR N in SOURCE (default R), reads
+`recipes/R.toml` there at SHA, and stages a review revision as the lander. This uses
+the source's `[forge]` profile and token in `landing.toml`. The helper takes its home from the OS account database and resets the
 environment and working directory and authorizes the target against `[github] repos` in the root-owned
 landing config. It checks the registered task and applies the repository's gate
 under its landing lock. Any `[github.gate.<repo>]` table replaces the entire
@@ -1205,7 +1206,11 @@ The Linux builder service alternates between `hgl-ai-builder.service` and
 (run as a separate builder account, with its builder-role credential as
 `--token-file`) start the other unit. `hgl-ai builder handover`, as the builder's
 account, does the same with the running unit's own file and drop-ins: a configuration
-change with no upgrade. The first install over a builder without handover support
+change with no upgrade. A handover recorded as unfinished whose outgoing unit has
+exited (a builder that handed itself over can exit on its own SIGHUP before it records
+the switch) is recorded as finished, with a line saying so, and the new handover goes on;
+one whose outgoing unit still runs is refused, naming both units and the outgoing
+one's state (hgl-ai#1530). The first install over a builder without handover support
 restarts it.
 
 The incoming builder signals readiness after it has connected to the hub, read its

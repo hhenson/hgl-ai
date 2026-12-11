@@ -503,7 +503,7 @@ impl System for RealSystem {
             return false;
         }
         print!("{question} [y/N] ");
-        let _ = std::io::stdout().flush();
+        let _ = hgl_ai_output::stdout().flush();
         let mut line = String::new();
         let _ = std::io::stdin().lock().read_line(&mut line);
         matches!(line.trim(), "y" | "Y" | "yes")

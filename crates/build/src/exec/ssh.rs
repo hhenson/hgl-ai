@@ -2391,6 +2391,17 @@ fn portable_submodule_path(path: &str) -> bool {
         })
 }
 
+impl Ssh {
+    /// The local file whose `flock` gives a remote clone's exclusive use.
+    fn clone_lock_path(&self, clone: &str) -> PathBuf {
+        let repo = clone.rsplit(['/', '\\']).next().unwrap_or(clone);
+        match &self.target {
+            Target::Ssh(conn) => conn.dir.join(format!("{}.clone.{repo}.lock", conn.label)),
+            Target::Container { locks, .. } => locks.join(format!("clone.{repo}.lock")),
+        }
+    }
+}
+
 impl HostOps for Ssh {
     fn fetch_source(&self, clone: &str, job: &str, c: &Checkout) -> Result<CheckoutSource, Prep> {
         if let Target::Ssh(conn) = &self.target
@@ -2426,14 +2437,16 @@ impl HostOps for Ssh {
     /// A `flock` on this host in the configured data directory: the proxy's builder
     /// and its `build shell`s, in their own processes, take turns on the remote clone.
     fn lock_clone(&self, clone: &str) -> Result<super::CloneGuard, HostError> {
-        let repo = clone.rsplit(['/', '\\']).next().unwrap_or(clone);
-        let path = match &self.target {
-            Target::Ssh(conn) => conn.dir.join(format!("{}.clone.{repo}.lock", conn.label)),
-            Target::Container { locks, .. } => locks.join(format!("clone.{repo}.lock")),
-        };
+        let path = self.clone_lock_path(clone);
         let l = crate::lock::FileLock::lock(&path)
             .map_err(|e| HostError::Failed(format!("locking {}: {e}", path.display())))?;
         Ok(Box::new(l))
+    }
+    fn try_lock_clone(&self, clone: &str) -> Result<Option<super::CloneGuard>, HostError> {
+        let path = self.clone_lock_path(clone);
+        let l = crate::lock::FileLock::try_lock(&path)
+            .map_err(|e| HostError::Failed(format!("locking {}: {e}", path.display())))?;
+        Ok(l.map(|l| Box::new(l) as super::CloneGuard))
     }
 
     fn exists(&self, path: &str) -> Result<bool, HostError> {
@@ -3373,8 +3386,14 @@ impl Executor for Ssh {
             }
         }
         let clones_now = self.clones_dir();
+        // Under each clone's lock: a prune beside a worktree add removes the empty
+        // `worktrees` directory under it (hgl-ai#1530). A clone in use is skipped; its
+        // checkout or removal prunes under the lock.
         for repo in self.list_dirs(&self.dialect.dirs(&clones_now, "*"), &clones_now)? {
-            let _ = self.git(&format!("{clones_now}/{repo}"), &["worktree", "prune"])?;
+            let clone = format!("{clones_now}/{repo}");
+            if let Some(_guard) = self.try_lock_clone(&clone)? {
+                let _ = self.git(&clone, &["worktree", "prune"])?;
+            }
         }
         Ok(())
     }

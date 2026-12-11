@@ -86,6 +86,7 @@ pub fn start(meta: &Meta, exec: &dyn Executor, log_dir: &Path, status: BuildStat
         slot: meta.slot,
         worktree: meta.worktree,
         queued_ms: meta.queued_ms,
+        queue_position: None,
         checkout_sha: None,
         tree: None,
         v: BUILD_VERSION,

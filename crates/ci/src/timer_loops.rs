@@ -105,6 +105,11 @@ const ALLOWED_WAITS: &[(&str, &str, &str)] = &[
         "bridge dispatcher hub retry backoff",
     ),
     (
+        "crates/roles/src/soft_limit.rs",
+        "beside",
+        "running turn's soft deadline and its event's hub retry backoff",
+    ),
+    (
         "crates/bridge/src/inbox_record.rs",
         "sync_release_tries",
         "durable release nak retry backoff",
@@ -423,6 +428,11 @@ const ALLOWED_WAITS: &[(&str, &str, &str)] = &[
         "crates/hgl-ai/src/cmd/build.rs",
         "wait",
         "CLI build wait poll",
+    ),
+    (
+        "crates/hgl-ai/src/cmd/build.rs",
+        "recorded_within",
+        "CLI poll for a sent job's hub record (hgl-ai#1530)",
     ),
     (
         "crates/hgl-ai/src/cmd/gh/crossing.rs",
