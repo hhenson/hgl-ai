@@ -66,6 +66,12 @@ enum Command {
         /// Check the Linux Podman builder as hgl_build.
         #[arg(long, value_parser = ["podman"])]
         builder_runtime: Option<String>,
+        /// Restore provision-owned forge differences and record each change on the hub.
+        #[arg(long, conflicts_with = "builder_runtime")]
+        fix: bool,
+        /// Wait for forge-doctor scheduler ticks and restore differences for each one.
+        #[arg(long, requires = "fix")]
+        watch: bool,
     },
     /// Read hub events (`HGL_EVENTS`).
     Event(cmd::event::Args),
@@ -231,13 +237,14 @@ fn main() {
 #[tokio::main]
 async fn run(cli: Cli, notify_socket: Option<std::ffi::OsString>) {
     // Logs go to stderr; `HGL_AI_LOG` sets the filter. The defaults include GraphQL
-    // usage, remote builder connections and takeover timings.
+    // usage, durable consumer updates, remote builder connections and takeover timings.
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_env("HGL_AI_LOG").unwrap_or_else(|_| {
                 tracing_subscriber::EnvFilter::new(concat!(
                     "warn,hgl_ai_gh::budget=info,hgl_ai_gh::meter=info,",
+                    "hgl_ai_bus::inbox=info,",
                     "hgl_ai_build::exec::route=info,hgl_ai_build::takeover=info"
                 ))
             }),
@@ -421,9 +428,11 @@ fn dispatch(
             })?;
             Ok(0)
         }),
-        Command::Doctor { builder_runtime } => {
-            Box::pin(cmd::doctor::run(ctx, builder_runtime.is_some()))
-        }
+        Command::Doctor {
+            builder_runtime,
+            fix,
+            watch,
+        } => Box::pin(cmd::doctor::run(ctx, builder_runtime.is_some(), fix, watch)),
         Command::Event(a) => Box::pin(cmd::event::run(ctx, a)),
         Command::Scheduler(a) => Box::pin(cmd::scheduler::run(ctx, a)),
         Command::Schedule(a) => Box::pin(cmd::schedule::run(ctx, a)),

@@ -32,7 +32,7 @@
   (subpath "/Library/Keychains")
   (regex #"^/Users/[^/]+/Library/Keychains(/|$)"))
 
-; No other process: no task ports, no debugging, no signals outside the sandbox.
+; Deny task ports by default. A builder step can opt in to debugging within its own sandbox.
 (deny mach-priv-task-port)
 (deny process-info-codesignature (target others))
 ; libproc lists every process of the uid, and common.sb's allowances did not

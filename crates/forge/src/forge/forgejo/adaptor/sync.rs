@@ -1,0 +1,121 @@
+use std::collections::BTreeSet;
+
+use axum::http::StatusCode;
+use chrono::{DateTime, FixedOffset};
+use hgl_ai_proto::events::forge::exact_commit;
+use serde::Deserialize;
+use serde_json::Value;
+
+use super::super::{ForgejoForge, MAX_LIST};
+use super::normalize::id;
+
+mod creation;
+
+const BAD: StatusCode = StatusCode::BAD_REQUEST;
+const UPSTREAM: StatusCode = StatusCode::BAD_GATEWAY;
+
+#[derive(Deserialize)]
+struct Push {
+    is_force_push: bool,
+    commit_ids: Vec<String>,
+}
+
+pub(super) async fn observe(
+    repo: &ForgejoForge<'_>,
+    pr: u64,
+    payload: &Value,
+) -> Result<Vec<(u64, String)>, StatusCode> {
+    let pull = &payload["pull_request"];
+    let revision = date(&pull["updated_at"]).ok_or(BAD)?;
+    let head = sha(&pull["head"]["sha"]).ok_or(BAD)?;
+    let sender = actor(&payload["sender"]).ok_or(BAD)?;
+    let opener = actor(&pull["user"]).ok_or(BAD)?;
+    let api = repo.repo_api(&repo.resolved().repo).map_err(|_| UPSTREAM)?;
+    // Forgejo writes the push row before notifying the synchronized hook.
+    // Page zero asks for the full visible timeline, bounded by MAX_LIST.
+    let timeline = repo
+        .get(
+            "adaptor PR push timeline",
+            &format!("{api}/issues/{pr}/timeline?page=0"),
+            MAX_LIST,
+        )
+        .await
+        .map_err(|_| UPSTREAM)?;
+
+    let mut ids = BTreeSet::new();
+    let mut exact = Vec::new();
+    let mut first_by_opener = None;
+    let mut latest = None;
+    let mut latest_exact = None;
+    let mut latest_omitted = None;
+    for row in timeline.as_array().ok_or(UPSTREAM)? {
+        if row["type"] != "pull_push" {
+            continue;
+        }
+        let row_id = id(&row["id"]).map_err(|_| UPSTREAM)?;
+        let first = ids.is_empty();
+        if !ids.insert(row_id) {
+            return Err(UPSTREAM);
+        }
+        let author = actor(&row["user"]).ok_or(UPSTREAM)?;
+        let created = date(&row["created_at"]).ok_or(UPSTREAM)?;
+        // Forgejo inserts the comment and updates the issue in separate
+        // writes. The signed revision bounds the read. The record itself
+        // supplies the durable identity and exact target.
+        if author != sender || created > revision {
+            continue;
+        }
+        let body = row["body"].as_str().ok_or(UPSTREAM)?;
+        let push: Push = serde_json::from_str(body).map_err(|_| UPSTREAM)?;
+        if push.is_force_push && push.commit_ids.len() != 2 {
+            return Err(UPSTREAM);
+        }
+        latest = Some((
+            row_id,
+            push.commit_ids.last().is_some_and(|commit| commit == head),
+        ));
+        match push.commit_ids.last() {
+            Some(commit) if commit == head => {
+                latest_exact = latest_exact.max(Some(created));
+                if first && author == opener && !push.is_force_push {
+                    first_by_opener = Some(row_id);
+                } else {
+                    exact.push((row_id, commit.clone()));
+                }
+            }
+            Some(commit) if exact_commit(commit) => {}
+            Some(_) => return Err(UPSTREAM),
+            None => latest_omitted = latest_omitted.max(Some(created)),
+        }
+    }
+
+    // An empty range carries no target. The signed head comes from a live
+    // branch lookup and may already reflect a concurrent push. An omitted
+    // target in or beyond the latest matching second leaves this delivery
+    // unresolved, even when an older push happened to name the same head.
+    let Some((last, true)) = latest else {
+        return Err(UPSTREAM);
+    };
+    if latest_omitted >= latest_exact {
+        return Err(UPSTREAM);
+    }
+    if first_by_opener == Some(last) {
+        // Opening snapshots and genuine first pushes have the same timeline
+        // shape. Corroborate a real ref update using the repository feed.
+        creation::prove_first_push(repo, &api, pr, opener, pull, head).await?;
+        exact.push((last, head.to_owned()));
+    }
+    Ok(exact)
+}
+
+fn actor(value: &Value) -> Option<i64> {
+    value["id"].as_i64().filter(|id| *id != 0)
+}
+
+fn date(value: &Value) -> Option<DateTime<FixedOffset>> {
+    DateTime::parse_from_rfc3339(value.as_str()?).ok()
+}
+
+fn sha(value: &Value) -> Option<&str> {
+    value.as_str().filter(|commit| exact_commit(commit))
+}

@@ -1,5 +1,7 @@
 use super::*;
 
+mod facts;
+
 #[test]
 fn webhook_endpoint_accepts_only_literal_http_loopback() {
     for (url, address, path) in [

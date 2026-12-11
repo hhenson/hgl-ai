@@ -1535,6 +1535,7 @@ exit 1
                 mem_bytes: 4 << 30,
                 time: Duration::from_secs(600),
                 address_limit: false,
+                macos_debug: false,
             }
         }
 
