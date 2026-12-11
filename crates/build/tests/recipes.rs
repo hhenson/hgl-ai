@@ -1456,194 +1456,128 @@ fn hgl_ai_recipe_needs_neither_python_nor_perl() {
     }
 }
 
-/// The paths a Rust source compiles in with `include_str!`, `include_bytes!` or
-/// `include!`, as written (relative to the file). Comments, strings and character
-/// literals are skipped; whitespace and line breaks inside the invocation, and plain or
-/// raw string literals, are accepted. Any other argument (`concat!`, an escape, a
-/// macro) is an error, so a new form cannot silently escape the check.
-fn included_paths(src: &str) -> Result<Vec<String>, String> {
-    let b = src.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    // The end of the line or (nested) block comment starting at `i`, if one does.
-    let comment_end = |mut i: usize| -> Option<usize> {
-        if src[i..].starts_with("//") {
-            Some(src[i..].find('\n').map_or(b.len(), |n| i + n))
-        } else if src[i..].starts_with("/*") {
-            let mut depth = 0;
-            while i < b.len() {
-                if src[i..].starts_with("/*") {
-                    depth += 1;
-                    i += 2;
-                } else if src[i..].starts_with("*/") {
-                    depth -= 1;
-                    i += 2;
-                    if depth == 0 {
-                        break;
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-            Some(i)
-        } else {
-            None
-        }
-    };
-    // Whitespace and comments between tokens.
-    let skip_ws = |mut i: usize| {
-        loop {
-            if b.get(i).is_some_and(u8::is_ascii_whitespace) {
-                i += 1;
-            } else if let Some(end) = comment_end(i) {
-                i = end;
-            } else {
-                return i;
-            }
-        }
-    };
-    // The end of a raw string starting at `i` (`r#"`), or None when `i` starts none.
-    let raw_end = |i: usize| -> Option<(usize, usize, usize)> {
-        let mut j = i + 1;
-        while b.get(j) == Some(&b'#') {
-            j += 1;
-        }
-        if b.get(j) != Some(&b'"') {
-            return None;
-        }
-        let close = format!("\"{}", "#".repeat(j - i - 1));
-        let body = j + 1;
-        let end = src[body..].find(&close)? + body;
-        Some((body, end, end + close.len()))
-    };
-    // A plain or raw string literal at `at` with no escape: its text and the end.
-    let lit = |at: usize| -> Option<(String, usize)> {
-        if b.get(at) == Some(&b'"') {
-            let end = src[at + 1..].find('"')? + at + 1;
-            (!src[at + 1..end].contains('\\')).then(|| (src[at + 1..end].to_string(), end + 1))
-        } else if b.get(at) == Some(&b'r') {
-            raw_end(at).map(|(body, end, next)| (src[body..end].to_string(), next))
-        } else {
-            None
-        }
-    };
-    while i < b.len() {
-        let c = b[i];
-        if let Some(end) = comment_end(i) {
-            i = end;
-        } else if c == b'"' {
-            i += 1;
-            while i < b.len() && b[i] != b'"' {
-                i += if b[i] == b'\\' { 2 } else { 1 };
-            }
-            i += 1;
-        } else if c == b'\'' {
-            // A character literal, else a lifetime.
-            if b.get(i + 1) == Some(&b'\\') {
-                i += 2;
-                while i < b.len() && b[i] != b'\'' {
-                    i += 1;
-                }
-                i += 1;
-            } else if src[i + 1..].chars().nth(1) == Some('\'') {
-                i += 1 + src[i + 1..].chars().next().map_or(1, char::len_utf8) + 1;
-            } else {
-                i += 1;
-            }
-        } else if let Some(next) = (!b
-            .get(i.wrapping_sub(1))
-            .is_some_and(|p| p.is_ascii_alphanumeric() || *p == b'_'))
-        .then(|| match c {
-            b'r' => raw_end(i),
-            // Raw byte (`br"`) and raw C (`cr"`) strings.
-            b'b' | b'c' if b.get(i + 1) == Some(&b'r') => raw_end(i + 1),
-            _ => None,
-        })
-        .flatten()
-        .map(|(_, _, next)| next)
-        {
-            i = next;
-        } else if c.is_ascii_alphabetic() || c == b'_' {
-            let start = i;
-            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
-                i += 1;
-            }
-            let word = &src[start..i];
-            let j = skip_ws(i);
-            if !matches!(word, "include_str" | "include_bytes" | "include")
-                || b.get(j) != Some(&b'!')
-            {
-                continue;
-            }
-            let open = skip_ws(j + 1);
-            if !matches!(b.get(open), Some(b'(' | b'[' | b'{')) {
-                continue;
-            }
-            let arg = skip_ws(open + 1);
-            let line = src[..start].matches('\n').count() + 1;
-            let parsed = if let Some(one) = lit(arg) {
-                Some(one)
-            } else if src[arg..].starts_with("concat") {
-                // `concat!(` of literals, `env!("OUT_DIR")`, `env!("CARGO_MANIFEST_DIR")`
-                // and macro parameters (`$name`), as one template.
-                let mut at = skip_ws(arg + "concat".len());
-                let mut template = Some(String::new());
-                if b.get(at) == Some(&b'!') && b.get(skip_ws(at + 1)) == Some(&b'(') {
-                    at = skip_ws(skip_ws(at + 1) + 1);
-                    while template.is_some() && b.get(at) != Some(&b')') {
-                        let piece = if let Some((s, n)) = lit(at) {
-                            at = n;
-                            s
-                        } else if let Some(var) =
-                            ["OUT_DIR", "CARGO_MANIFEST_DIR"].into_iter().find(|v| {
-                                let call = format!("env!(\"{v}\")");
-                                src[at..].starts_with(&call) && {
-                                    at += call.len();
-                                    true
-                                }
-                            })
-                        {
-                            format!("${var}")
-                        } else if b.get(at) == Some(&b'$') {
-                            at += 1;
-                            while b
-                                .get(at)
-                                .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
-                            {
-                                at += 1;
-                            }
-                            "$$".to_string()
-                        } else {
-                            template = None;
-                            break;
-                        };
-                        if let Some(t) = &mut template {
-                            t.push_str(&piece);
-                        }
-                        at = skip_ws(at);
-                        if b.get(at) == Some(&b',') {
-                            at = skip_ws(at + 1);
-                        } else if b.get(at) != Some(&b')') {
-                            template = None;
-                        }
-                    }
-                } else {
-                    template = None;
-                }
-                template.and_then(|t| (b.get(at) == Some(&b')')).then_some((t, at + 1)))
-            } else {
-                None
-            };
-            let Some((path, next)) = parsed else {
-                return Err(format!("line {line}: unrecognised {word}! argument"));
-            };
-            i = next;
-            out.push(path);
-        } else {
-            i += 1;
+/// Calls `f(tokens, i)` for every token position in `stream`, at every nesting depth.
+fn walk(stream: proc_macro2::TokenStream, f: &mut dyn FnMut(&[proc_macro2::TokenTree], usize)) {
+    use proc_macro2::TokenTree;
+    let tokens: Vec<_> = stream.into_iter().collect();
+    for i in 0..tokens.len() {
+        f(&tokens, i);
+        if let TokenTree::Group(g) = &tokens[i] {
+            walk(g.stream(), f);
         }
     }
-    Ok(out)
+}
+
+fn lex(src: &str) -> Result<proc_macro2::TokenStream, String> {
+    src.parse().map_err(|e| format!("not lexable as Rust: {e}"))
+}
+
+/// Whether `tokens[i]` is the punctuation `c`.
+fn is_punct(tokens: &[proc_macro2::TokenTree], i: usize, c: char) -> bool {
+    matches!(tokens.get(i), Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == c)
+}
+
+/// The identifier at `tokens[i]`.
+fn ident(tokens: &[proc_macro2::TokenTree], i: usize) -> Option<String> {
+    match tokens.get(i) {
+        Some(proc_macro2::TokenTree::Ident(id)) => Some(id.to_string()),
+        _ => None,
+    }
+}
+
+/// The text of a plain or raw string literal with no escape.
+fn string_literal(token: Option<&proc_macro2::TokenTree>) -> Option<String> {
+    let Some(proc_macro2::TokenTree::Literal(l)) = token else {
+        return None;
+    };
+    let s = l.to_string();
+    if let Some(body) = s.strip_prefix('"').and_then(|r| r.strip_suffix('"')) {
+        return (!body.contains('\\')).then(|| body.to_string());
+    }
+    let raw = s.strip_prefix('r')?;
+    let hashes = raw.len() - raw.trim_start_matches('#').len();
+    let inner = raw[hashes..].strip_prefix('"')?;
+    let inner = inner.strip_suffix(&format!("\"{}", "#".repeat(hashes)))?;
+    Some(inner.to_string())
+}
+
+/// The path an `include_*!` argument names, as a template: a string literal as written,
+/// or `concat!` of literals, `env!("OUT_DIR")` (`$OUT_DIR`), `env!("CARGO_MANIFEST_DIR")`
+/// (`$CARGO_MANIFEST_DIR`) and macro parameters (`$$`). None for anything else.
+fn include_template(args: proc_macro2::TokenStream) -> Option<String> {
+    use proc_macro2::TokenTree;
+    let t: Vec<_> = args.into_iter().collect();
+    if t.len() == 1 {
+        return string_literal(t.first());
+    }
+    let (true, true, Some(TokenTree::Group(g))) =
+        (ident(&t, 0)? == "concat", is_punct(&t, 1, '!'), t.get(2))
+    else {
+        return None;
+    };
+    if t.len() != 3 {
+        return None;
+    }
+    let p: Vec<_> = g.stream().into_iter().collect();
+    let mut out = String::new();
+    let mut k = 0;
+    while k < p.len() {
+        if let Some(s) = string_literal(p.get(k)) {
+            out.push_str(&s);
+            k += 1;
+        } else if ident(&p, k).as_deref() == Some("env") && is_punct(&p, k + 1, '!') {
+            let Some(TokenTree::Group(v)) = p.get(k + 2) else {
+                return None;
+            };
+            let v: Vec<_> = v.stream().into_iter().collect();
+            match string_literal(v.first()).filter(|_| v.len() == 1)?.as_str() {
+                var @ ("OUT_DIR" | "CARGO_MANIFEST_DIR") => out.push_str(&format!("${var}")),
+                _ => return None,
+            }
+            k += 3;
+        } else if is_punct(&p, k, '$') && ident(&p, k + 1).is_some() {
+            out.push_str("$$");
+            k += 2;
+        } else {
+            return None;
+        }
+        if k < p.len() {
+            if !is_punct(&p, k, ',') {
+                return None;
+            }
+            k += 1;
+        }
+    }
+    Some(out)
+}
+
+/// The paths a Rust source compiles in with `include_str!`, `include_bytes!` or
+/// `include!`, as templates (see `include_template`), found in the token tree: comments,
+/// whitespace, line breaks, nesting and string forms are the compiler-grade lexer's
+/// concern. A call whose argument is not recognised is an error, so a new form cannot
+/// silently escape the check.
+fn included_paths(src: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut bad = None;
+    walk(lex(src)?, &mut |t, i| {
+        let Some(name) = ident(t, i) else { return };
+        let Some(proc_macro2::TokenTree::Group(g)) = t.get(i + 2) else {
+            return;
+        };
+        if !matches!(name.as_str(), "include_str" | "include_bytes" | "include")
+            || !is_punct(t, i + 1, '!')
+        {
+            return;
+        }
+        match include_template(g.stream()) {
+            Some(p) => out.push(p),
+            None => {
+                let args: String = g.stream().to_string().chars().take(80).collect();
+                bad.get_or_insert(format!("unrecognised {name}!({args})"));
+            }
+        }
+    });
+    bad.map_or(Ok(out), Err)
 }
 
 #[test]
@@ -1666,6 +1600,8 @@ fn included_paths_reads_every_supported_form_and_refuses_the_rest() {
         const I: &str = include_str /* c */ ! /* /* nested */ */ ("../c3.md");
         const J: &str = include_str!(concat!( /* c */ "../c4", // c
             ".md" /* c */, ));
+        const K: &[u8] = br#"x" /* "#; const L: &str = include_str!("../after.md");
+        mod m { fn g() { assert!(x.contains(include_str!("../nested.md"))); } }
         const E: &str = include_str!(concat!(env!("OUT_DIR"), "/x.toml"));
         const F: &str = include_str!(concat!("profiles/", $part, ".sb"));
         include!(concat!(
@@ -1685,6 +1621,8 @@ fn included_paths_reads_every_supported_form_and_refuses_the_rest() {
             "../c2.md",
             "../c3.md",
             "../c4.md",
+            "../after.md",
+            "../nested.md",
             "$OUT_DIR/x.toml",
             "profiles/$$.sb",
             "$CARGO_MANIFEST_DIR/tests/short.rs"
@@ -1695,60 +1633,55 @@ fn included_paths_reads_every_supported_form_and_refuses_the_rest() {
         "include_str!(\n    env!(\"P\"));",
         r#"include_str!(path());"#,
         r#"include_str!("../a\u{2e}md");"#,
+        r#"include_str!(concat!("../a" "b"));"#,
+        r#"include_str!();"#,
+        r#"fn f() { include_str!(x) }"#,
     ] {
         assert!(included_paths(bad).is_err(), "{bad}");
     }
+    assert!(included_paths("fn f( {").is_err());
 }
 
-/// The literal arguments of every invocation of the macro `name` in `src`
-/// (`name!("a")`); any other invocation is an error, as a macro-parameter path
-/// cannot be proved against arguments the test does not read.
+/// The macros `macro_rules!` defines in `src`.
+fn macros_defined(src: &str) -> Result<Vec<String>, String> {
+    let mut names = Vec::new();
+    walk(lex(src)?, &mut |t, i| {
+        if ident(t, i).as_deref() == Some("macro_rules") && is_punct(t, i + 1, '!') {
+            names.extend(ident(t, i + 2));
+        }
+    });
+    Ok(names)
+}
+
+/// The literal argument of every invocation of the macro `name` in `src`
+/// (`name!("a")`, with any spacing or comments); any other invocation is an error, as a
+/// macro-parameter path cannot be proved against arguments the test does not read.
 fn macro_arguments(src: &str, name: &str) -> Result<Vec<String>, String> {
-    let call = format!("{name}!");
-    let b = src.as_bytes();
     let mut out = Vec::new();
-    for (at, _) in src.match_indices(&call) {
-        if at > 0 && (b[at - 1].is_ascii_alphanumeric() || b[at - 1] == b'_') {
-            continue;
+    let mut bad = None;
+    walk(lex(src)?, &mut |t, i| {
+        if ident(t, i).as_deref() != Some(name) || !is_punct(t, i + 1, '!') {
+            return;
         }
-        let line = src[..at].matches('\n').count() + 1;
-        let mut i = at + call.len();
-        while b.get(i).is_some_and(u8::is_ascii_whitespace) {
-            i += 1;
-        }
-        let close = match b.get(i) {
-            Some(b'(') => b')',
-            Some(b'[') => b']',
-            Some(b'{') => b'}',
-            _ => return Err(format!("line {line}: unrecognised {name}! invocation")),
+        // Only a delimited group after the bang is an invocation (`part != x` is not).
+        let Some(proc_macro2::TokenTree::Group(g)) = t.get(i + 2) else {
+            return;
         };
-        i += 1;
-        while b.get(i).is_some_and(u8::is_ascii_whitespace) {
-            i += 1;
+        let args: Vec<_> = g.stream().into_iter().collect();
+        match (args.len(), string_literal(args.first())) {
+            (1, Some(s)) => out.push(s),
+            _ => {
+                bad.get_or_insert(format!("unrecognised {name}! invocation"));
+            }
         }
-        let end = (b.get(i) == Some(&b'"'))
-            .then(|| src[i + 1..].find('"').map(|n| n + i + 1))
-            .flatten()
-            .filter(|end| !src[i + 1..*end].contains('\\'));
-        let Some(end) = end else {
-            return Err(format!("line {line}: unrecognised {name}! argument"));
-        };
-        let mut j = end + 1;
-        while b.get(j).is_some_and(u8::is_ascii_whitespace) {
-            j += 1;
-        }
-        if b.get(j) != Some(&close) {
-            return Err(format!("line {line}: unrecognised {name}! argument"));
-        }
-        out.push(src[i + 1..end].to_string());
-    }
-    Ok(out)
+    });
+    bad.map_or(Ok(out), Err)
 }
 
 /// The files outside `crates/` (relative to `root`) that the Rust sources under
 /// `root/crates` compile in. A path with a macro parameter is expanded with each
-/// literal argument the file gives the macros it defines; one the test cannot expand
-/// is an error.
+/// literal argument any source gives the macros its file defines; one the test cannot
+/// expand is an error.
 fn included_outside_crates(root: &std::path::Path) -> std::collections::BTreeSet<String> {
     fn sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
         for e in std::fs::read_dir(dir).unwrap() {
@@ -1762,11 +1695,17 @@ fn included_outside_crates(root: &std::path::Path) -> std::collections::BTreeSet
     }
     let mut files = Vec::new();
     sources(&root.join("crates"), &mut files);
+    let texts: Vec<_> = files
+        .into_iter()
+        .map(|f| {
+            let text = std::fs::read_to_string(&f).unwrap();
+            (f, text)
+        })
+        .collect();
     let mut outside = std::collections::BTreeSet::new();
-    for f in files {
-        let text = std::fs::read_to_string(&f).unwrap();
+    for (f, text) in &texts {
         let fail = |e: String| -> ! { panic!("{}: {e}", f.display()) };
-        let targets = included_paths(&text).unwrap_or_else(|e| fail(e));
+        let targets = included_paths(text).unwrap_or_else(|e| fail(e));
         let manifest = f
             .ancestors()
             .find(|a| a.join("Cargo.toml").is_file())
@@ -1783,17 +1722,11 @@ fn included_outside_crates(root: &std::path::Path) -> std::collections::BTreeSet
             } else if let Some(rest) = target.strip_prefix("$CARGO_MANIFEST_DIR") {
                 paths.push(manifest.join(rest.trim_start_matches('/')));
             } else if target.contains("$$") {
-                let macros: Vec<_> = text
-                    .match_indices("macro_rules!")
-                    .filter_map(|(at, m)| {
-                        let rest = text[at + m.len()..].trim_start();
-                        let end = rest.find(|c: char| !(c.is_alphanumeric() || c == '_'));
-                        end.map(|n| rest[..n].to_string())
-                    })
-                    .collect();
                 let mut args = Vec::new();
-                for name in &macros {
-                    args.extend(macro_arguments(&text, name).unwrap_or_else(|e| fail(e)));
+                for name in macros_defined(text).unwrap_or_else(|e| fail(e)) {
+                    for (_, other) in &texts {
+                        args.extend(macro_arguments(other, &name).unwrap_or_else(|e| fail(e)));
+                    }
                 }
                 if args.is_empty() {
                     fail(format!("{target}: no literal macro argument to expand it"));
@@ -1829,6 +1762,11 @@ fn included_outside_crates_expands_macro_parameters_and_reads_raw_byte_strings()
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(p, text).unwrap();
     };
+    let found = || {
+        included_outside_crates(&root)
+            .into_iter()
+            .collect::<Vec<_>>()
+    };
     w("crates/c/Cargo.toml", "");
     w("crates/c/src/profiles/a.sb", "");
     w("docs/fixture.sb", "");
@@ -1843,32 +1781,34 @@ fn included_outside_crates_expands_macro_parameters_and_reads_raw_byte_strings()
         const A: &str = part!("a");
         "##,
     );
-    assert_eq!(
-        included_outside_crates(&root)
-            .into_iter()
-            .collect::<Vec<_>>(),
-        ["docs/after.md"]
-    );
-    // An argument that leaves `crates/` through the parameter is found.
+    assert_eq!(found(), ["docs/after.md"]);
+    // An argument that leaves `crates/` through the parameter is found, however the
+    // invocation is spelled, and from another file of the crate.
     w(
         "crates/c/src/lib.rs",
         r#"
         macro_rules! part { ($part:literal) => { include_str!(concat!("profiles/", $part, ".sb")) }; }
         const A: &str = part!("a");
-        const B: &str = part!("../../../../docs/fixture");
+        const B: &str = part /* fixture */ !("../../../../docs/fixture");
         "#,
     );
-    assert_eq!(
-        included_outside_crates(&root)
-            .into_iter()
-            .collect::<Vec<_>>(),
-        ["docs/fixture.sb"]
+    assert_eq!(found(), ["docs/fixture.sb"]);
+    w(
+        "crates/c/src/lib.rs",
+        r#"
+        macro_rules! part { ($part:literal) => { include_str!(concat!("profiles/", $part, ".sb")) }; }
+        "#,
     );
+    w(
+        "crates/c/src/other.rs",
+        "const B: &str = part\n    !(\n  \"../../../../docs/fixture\" );",
+    );
+    assert_eq!(found(), ["docs/fixture.sb"]);
     assert_eq!(
-        macro_arguments("part!(\"x\") part!{ \"y\" } xpart!(1)", "part").unwrap(),
+        macro_arguments("part!(\"x\") part !{ r\"y\" } xpart!(1)", "part").unwrap(),
         ["x", "y"]
     );
-    for bad in ["part!(x)", "part!(\"a\", 1)", "part!(\"a\\n\")", "part!"] {
+    for bad in ["part!(x)", "part!(\"a\", 1)", "part!(\"a\\n\")", "part!()"] {
         assert!(macro_arguments(bad, "part").is_err(), "{bad}");
     }
 }
