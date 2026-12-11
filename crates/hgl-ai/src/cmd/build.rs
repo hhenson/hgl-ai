@@ -288,10 +288,20 @@ enum RecipeCmd {
         #[arg(long)]
         allow_missing: bool,
     },
-    /// Check active hub recipes against `recipes/<repo>.toml` on `main`.
+    /// Check active hub recipes against `recipes/<repo>.toml` on `main`; with `--tracked`,
+    /// list the files of a checkout that no step's `paths` and no `inert` pattern names.
     Check {
-        #[arg(value_parser = crate::cmd::repo_arg)]
+        #[arg(value_parser = crate::cmd::repo_arg, conflicts_with = "tracked")]
         repo: Option<String>,
+        /// The checkout whose tracked files to list (no hub needed); needs `--recipe`.
+        #[arg(long, value_name = "DIR", requires = "recipe")]
+        tracked: Option<PathBuf>,
+        /// The recipe file the tracked files are read against.
+        #[arg(long, value_name = "FILE", requires = "tracked")]
+        recipe: Option<PathBuf>,
+        /// Fail when a tracked file is named by no step and no `inert` pattern.
+        #[arg(long, requires = "tracked")]
+        strict: bool,
     },
 }
 
@@ -2163,7 +2173,71 @@ async fn shell(ctx: &Ctx, a: ShellArgs) -> anyhow::Result<i32> {
     Ok(code)
 }
 
+/// A tracked path for output: as it is, unless it holds a control or replacement character.
+fn display_path(p: &str) -> String {
+    if p.chars()
+        .any(|c| c.is_control() || c == char::REPLACEMENT_CHARACTER)
+    {
+        format!("{p:?}")
+    } else {
+        p.to_owned()
+    }
+}
+
+/// The tracked files of `dir` that no step's `paths` and no `inert` pattern of `recipe`
+/// matches (hgl-ai#1742).
+fn unnamed_files(dir: &Path, recipe: &Recipe) -> anyhow::Result<Vec<String>> {
+    let out = Git::default()
+        .output(dir, recipe.unnamed_files_args())
+        .with_context(|| format!("git ls-files in {}", dir.display()))?;
+    if !out.ok {
+        bail!("git ls-files in {} failed", dir.display());
+    }
+    Ok(out
+        .stdout
+        .split('\0')
+        .filter(|f| !f.is_empty())
+        .map(str::to_owned)
+        .collect())
+}
+
+fn recipe_unnamed(ctx: &Ctx, dir: &Path, file: &Path, strict: bool) -> anyhow::Result<i32> {
+    let text = std::fs::read_to_string(file).with_context(|| format!("{}", file.display()))?;
+    let recipe = Recipe::parse(&text).with_context(|| format!("{}", file.display()))?;
+    let unnamed = unnamed_files(dir, &recipe)?;
+    let ok = !strict || unnamed.is_empty();
+    if ctx.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "ok": ok,
+                "enforced": recipe.inert.is_some(),
+                "unnamed": unnamed,
+            }))?
+        );
+    } else {
+        for f in &unnamed {
+            println!("{}", display_path(f));
+        }
+        if unnamed.is_empty() {
+            println!("every tracked file is named by a step or an inert pattern");
+        } else if recipe.inert.is_none() {
+            eprintln!("hgl-ai: the recipe has no `inert` list: these files select no step");
+        }
+    }
+    Ok(if ok { EXIT_OK } else { EXIT_FAIL })
+}
+
 async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
+    if let RecipeCmd::Check {
+        tracked: Some(dir),
+        recipe: Some(file),
+        strict,
+        ..
+    } = &a.cmd
+    {
+        return recipe_unnamed(ctx, &std::path::absolute(dir)?, file, *strict);
+    }
     let (cfg, bus) = connect(ctx).await?;
     let repo_or = |r: Option<String>| -> anyhow::Result<String> {
         let src = source_dir(None)?;
@@ -2388,7 +2462,7 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
                 }
             }
         }
-        RecipeCmd::Check { repo } => {
+        RecipeCmd::Check { repo, .. } => {
             let active = match repo {
                 Some(repo) => {
                     let key = hgl_ai_proto::build::recipe_key(&repo);

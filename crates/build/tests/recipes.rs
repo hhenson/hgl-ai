@@ -960,22 +960,126 @@ fn hgraph_core_wheel_tests_run_the_installed_consumers() {
     }
 }
 
+/// Run git in `dir`: its exit status (0 or 1) and standard output.
+fn git_in(dir: &std::path::Path, args: &[&str]) -> (i32, Vec<u8>) {
+    let out = std::process::Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(out.status.code().is_some_and(|c| c <= 1), "git {args:?}");
+    (out.status.code().unwrap(), out.stdout)
+}
+
+/// hgl-ai#1742: against a real tree, the files nothing names are listed by
+/// `unnamed_files_args`, and a change to one is found by the pathspecs the planner
+/// uses; a file a step's `paths` or an `inert` pattern names is in neither.
+#[test]
+fn unnamed_files_are_listed_and_found_by_git() {
+    let recipe = |inert: &str| {
+        Recipe::parse(&format!(
+            "repo = \"demo\"\n{inert}\n[[step]]\nname = \"lib\"\nrun = \"true\"\npaths = [\"src/**\", \"Cargo.lock\"]\n[[step]]\nname = \"docs\"\nrun = \"true\"\npaths = [\"docs/*.md\"]\n"
+        ))
+        .unwrap()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| git_in(dir.path(), args);
+    git(&["init", "-q"]);
+    let files = [
+        "src/a.rs",
+        "src/deep/b.rs",
+        "Cargo.lock",
+        "docs/a.md",
+        "docs/deep/b.md",
+        "CHANGELOG.md",
+        "notes/x/y.md",
+        "README.md",
+        "tools/run.sh",
+    ];
+    for f in files {
+        let p = dir.path().join(f);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, f).unwrap();
+    }
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "base"]);
+    let unnamed = |r: &Recipe| {
+        let args: Vec<_> = r.unnamed_files_args();
+        let args: Vec<_> = args.iter().map(String::as_str).collect();
+        let (_, out) = git(&args);
+        String::from_utf8(out)
+            .unwrap()
+            .split('\0')
+            .filter(|f| !f.is_empty())
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    // `docs/*.md` stays within one component, so docs/deep/b.md is not named.
+    let plain = recipe("");
+    assert_eq!(
+        unnamed(&plain),
+        [
+            "CHANGELOG.md",
+            "README.md",
+            "docs/deep/b.md",
+            "notes/x/y.md",
+            "tools/run.sh"
+        ]
+    );
+    let inert = recipe(
+        "inert = [\"CHANGELOG.md\", \"notes/**\", \"README.md\", \"docs/deep/**\", \"tools\"]",
+    );
+    assert!(unnamed(&inert).is_empty(), "{:?}", unnamed(&inert));
+    assert_eq!(
+        inert.named_patterns().unwrap().len(),
+        3 + 5,
+        "paths of every step and every inert pattern"
+    );
+    assert_eq!(plain.named_patterns(), None);
+
+    // A change is unnamed exactly when it touches a file the list above holds.
+    let changed = |r: &Recipe, f: &str| {
+        let p = dir.path().join(f);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, "changed").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", f]);
+        let specs = hgl_ai_build::recipe::unnamed_pathspecs(&r.every_named_pattern());
+        let mut args = vec!["diff", "--quiet", "--no-renames", "HEAD~1", "HEAD", "--"];
+        args.extend(specs.iter().map(String::as_str));
+        git(&args).0 == 1
+    };
+    for (f, is_unnamed) in [
+        ("src/a.rs", false),
+        ("src/deep/b.rs", false),
+        ("Cargo.lock", false),
+        ("docs/a.md", false),
+        ("CHANGELOG.md", false),
+        ("notes/x/y.md", false),
+        ("docs/deep/b.md", false),
+        ("tools/run.sh", false),
+        ("new/file.txt", true),
+        ("docs/a.txt", true),
+    ] {
+        assert_eq!(changed(&inert, f), is_unnamed, "{f}");
+    }
+    // A deleted unnamed file counts, as does one moved out of a named path.
+    git(&["rm", "-q", "README.md"]);
+    git(&["commit", "-q", "-m", "rm"]);
+    let specs = hgl_ai_build::recipe::unnamed_pathspecs(&plain.every_named_pattern());
+    let mut args = vec!["diff", "--quiet", "--no-renames", "HEAD~1", "HEAD", "--"];
+    args.extend(specs.iter().map(String::as_str));
+    assert_eq!(git(&args).0, 1);
+}
+
 /// The steps a pull request selects, as the builder's changed-path selection decides
 /// it: a step without `paths` always runs, one with `paths` runs when `git diff` between
 /// the base and the head touches them, or when a selected later step needs it.
 fn selected(r: &Recipe, p: hgl_ai_proto::build::Platform, changed: &[&str]) -> Vec<String> {
     use hgl_ai_build::recipe::Need;
     let dir = tempfile::tempdir().unwrap();
-    let git = |args: &[&str]| {
-        let out = std::process::Command::new("git")
-            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
-            .args(args)
-            .current_dir(dir.path())
-            .output()
-            .unwrap();
-        assert!(out.status.code().is_some_and(|c| c <= 1), "git {args:?}");
-        out.status.code().unwrap()
-    };
+    let git = |args: &[&str]| git_in(dir.path(), args).0;
     git(&["init", "-q"]);
     std::fs::write(dir.path().join("README.md"), "base").unwrap();
     git(&["add", "."]);

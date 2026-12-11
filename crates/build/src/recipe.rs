@@ -22,6 +22,10 @@
 //! artifacts = ["$HGL_AI_BUILD_DIR/ctest.xml"]
 //! patterns = { error = ['^ERROR: (?P<message>.*)'], warning = [] }   # parser `lines`
 //!
+//! # Top level: `inert = ["CHANGELOG.md", "docs/notes/**"]` names files no step reads. With
+//! # it (even `inert = []`), a changed path that no step's `paths` and no `inert` pattern
+//! # names selects every step (hgl-ai#1742).
+//!
 //! [[source]]                                # a pinned archive steps read offline
 //! name = "date"                             # needs = ["source:date"]
 //! url = "https://archive.example/date-3.0.4.tar.gz"
@@ -59,6 +63,11 @@ pub struct Recipe {
     pub repo: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+    /// Patterns of files no step reads. Present (even empty), the recipe names every path:
+    /// a changed path that no step's `paths` and no `inert` pattern matches selects every
+    /// step. Absent, a path no step names selects nothing, as before (hgl-ai#1742).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inert: Option<Vec<String>>,
     #[serde(rename = "step")]
     pub steps: Vec<Step>,
     /// Pinned archives the dependency fetch stages for steps that need them.
@@ -149,6 +158,14 @@ pub(crate) fn cargo_group_ok(group: &str) -> bool {
             group.as_bytes(),
             [b'c', b'o', b'm', b'1'..=b'9'] | [b'l', b'p', b't', b'1'..=b'9']
         )
+}
+
+/// Git pathspecs that match every path none of `patterns` matches: the whole tree less
+/// each pattern, read as a step's `paths` are (hgl-ai#1742).
+pub fn unnamed_pathspecs(patterns: &[String]) -> Vec<String> {
+    std::iter::once(":(top)".to_owned())
+        .chain(patterns.iter().map(|p| format!(":(exclude,top,glob){p}")))
+        .collect()
 }
 
 /// The environment variable a staged source is given in: `HGL_AI_SOURCE_<NAME>`.
@@ -411,6 +428,11 @@ impl Recipe {
                 return bad(format!("env name {k:?}"));
             }
         }
+        if let Some(inert) = &self.inert
+            && !inert.iter().all(|p| path_pattern_ok(p))
+        {
+            return bad("inert must be repository-relative globs".into());
+        }
         let mut seen = BTreeSet::new();
         for s in &self.steps {
             let at = |m: &str| RecipeError::Invalid(format!("step {:?}: {m}", s.name));
@@ -507,6 +529,35 @@ impl Recipe {
             }
         }
         Ok(())
+    }
+
+    /// Every pattern a step's `paths` or the recipe's `inert` list names, from all steps
+    /// whatever their platform. `None` when the recipe has no `inert` list: it does not
+    /// claim to name every path (hgl-ai#1742).
+    pub fn named_patterns(&self) -> Option<Vec<String>> {
+        self.inert.as_ref()?;
+        Some(self.every_named_pattern())
+    }
+
+    /// [`Recipe::named_patterns`] whether or not the recipe has an `inert` list.
+    pub fn every_named_pattern(&self) -> Vec<String> {
+        self.steps
+            .iter()
+            .filter_map(|s| s.paths.as_deref())
+            .flatten()
+            .chain(self.inert.iter().flatten())
+            .cloned()
+            .collect()
+    }
+
+    /// The `git` arguments that list, NUL-separated, each tracked file no step's `paths`
+    /// and no `inert` pattern matches (`hgl-ai build recipe check --tracked`).
+    pub fn unnamed_files_args(&self) -> Vec<String> {
+        ["ls-files", "-z", "--"]
+            .map(String::from)
+            .into_iter()
+            .chain(unnamed_pathspecs(&self.every_named_pattern()))
+            .collect()
     }
 
     /// The steps that run on `p`, in order; `only` selects some of them by name.
@@ -713,6 +764,38 @@ time = "40m"
             let e = Recipe::parse(&text).unwrap_err().to_string();
             assert!(e.contains(want), "{text}: {e}");
         }
+    }
+
+    #[test]
+    fn inert_is_optional_validated_and_round_trips() {
+        let text = "repo = 'demo'\n[[step]]\nname = 'a'\nrun = 'x'\npaths = ['src/**']\n";
+        let plain = Recipe::parse(text).unwrap();
+        assert_eq!(plain.inert, None);
+        assert_eq!(plain.named_patterns(), None);
+        assert!(!toml::to_string(&plain).unwrap().contains("inert"));
+        for (inert, count) in [("[]", 1), ("['CHANGELOG.md', 'notes/**']", 3)] {
+            let r =
+                Recipe::parse(&format!("repo = 'demo'\ninert = {inert}\n{}", &text[14..])).unwrap();
+            assert_eq!(r.named_patterns().unwrap().len(), count, "{inert}");
+            assert_eq!(Recipe::parse(&toml::to_string(&r).unwrap()).unwrap(), r);
+        }
+        for bad in [
+            "['']",
+            "['../x']",
+            "['a/./b']",
+            "['a\\\\b']",
+            "['a:b']",
+            "['x**']",
+            "['/x']",
+        ] {
+            let t = format!("repo = 'demo'\ninert = {bad}\n{}", &text[14..]);
+            let e = Recipe::parse(&t).unwrap_err().to_string();
+            assert!(e.contains("inert"), "{bad}: {e}");
+        }
+        assert_eq!(
+            unnamed_pathspecs(&["a/**".into(), "b".into()]),
+            [":(top)", ":(exclude,top,glob)a/**", ":(exclude,top,glob)b"]
+        );
     }
 
     #[test]
