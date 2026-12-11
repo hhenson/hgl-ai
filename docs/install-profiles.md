@@ -501,7 +501,7 @@ hgl-ai server user ...`).
 | --- | --- |
 | `seat` | `hgl.notes.<seat>`, `hgl.console.>`, `hgl.turns.record.>`, `HGL_STATE`, `HGL_HOSTS`, `HGL_TREES`, `HGL_LOCKS`, `HGL_ENDED`, `HGL_SCREEN/intake.>`, `HGL_BUILD/run.*`, `HGL_USAGE`, `hgl.usage.>`; never `hgl.owner.>`, `hgl.notes.owner.>`, `HGL_THREADS`, recipes (`HGL_BUILD/recipe.*`), verdicts (`HGL_STATE/verdict.*`, `HGL_VERDICTS`), stream changes |
 | `lander` | a seat's, the active `HGL_BUILD/recipe.*` and `release.*`, review imports `HGL_BUILD/review-recipe.*`, release records `HGL_BUILD/release-back.*` and `release-back-epoch.*`, and the controller's runbook |
-| `forge-adaptor` | `hgl.events.issue`, `hgl.events.comment`, `hgl.events.review`, `hgl.events.push` and `hgl.events.merged` |
+| `forge-adaptor` | `hgl.events.issue`, `hgl.events.comment`, `hgl.events.review`, `hgl.events.push`, `hgl.events.pull-request` and `hgl.events.merged` |
 | `controller` | a seat's, the review imports `HGL_BUILD/review-recipe.*`, the capability table `HGL_CAPS` and ordered task plans; never the active `recipe.*`, release decisions or the runbook |
 | `review-recipe` | `HGL_BUILD/review-recipe.*` on the role-account layout, for supervised macOS bridges |
 | `coord` | a seat's, `HGL_METRICS`, `HGL_PRECHECK/counter.>`, judgement requests in `HGL_PRECHECK_REQUESTS`, and `hgl.notes.build-recovery.*` |
@@ -519,6 +519,8 @@ hgl-ai server user ...`).
 The operator provisions the Forgejo publisher with
 `hgl-ai server user add forge-adaptor --role forge-adaptor`. Give its private
 credential file to the adaptor service. The lander keeps its `merged` grant during rollout.
+The adaptor's Forgejo profile token reads reviews and repository activity with `read:repository`
+and PR push timeline records with `read:issue`.
 
 Refresh the hub's role grants with `hgl-ai server install` before registering
 ordered tasks or switching on their responder on an existing hub. The controller, the

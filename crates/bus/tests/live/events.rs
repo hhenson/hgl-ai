@@ -27,6 +27,7 @@ fn event(id: &str, kind: EventKind) -> Event {
             .then(|| "f53393f1a64070639cdb34a8ad9ef0a752ce3101".into()),
         pr: None,
         merge: None,
+        forge: None,
         task: None,
         note: None,
         turn: None,

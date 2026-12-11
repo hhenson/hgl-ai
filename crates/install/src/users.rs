@@ -1849,6 +1849,7 @@ mod tests {
                 (EventKind::Comment, Role::ForgeAdaptor),
                 (EventKind::Review, Role::ForgeAdaptor),
                 (EventKind::Push, Role::ForgeAdaptor),
+                (EventKind::PullRequest, Role::ForgeAdaptor),
                 (EventKind::DecisionController, Role::Controller),
                 (EventKind::DecisionOwner, Role::Console),
                 (EventKind::Tick, Role::Scheduler),
@@ -1870,8 +1871,15 @@ mod tests {
                 );
             }
         }
-        let adaptor_subjects = ["comment", "issue", "merged", "push", "review"]
-            .map(|kind| format!("hgl.events.{kind}"));
+        let adaptor_subjects = [
+            "comment",
+            "issue",
+            "merged",
+            "pull-request",
+            "push",
+            "review",
+        ]
+        .map(|kind| format!("hgl.events.{kind}"));
         assert_eq!(
             permissions(Role::ForgeAdaptor).unwrap().publish_allow,
             adaptor_subjects
