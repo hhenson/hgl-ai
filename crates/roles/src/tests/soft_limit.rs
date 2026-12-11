@@ -9,6 +9,7 @@ const SOFT: Duration = Duration::from_secs(60);
 
 /// A harness whose soft limit comes from the configuration, as a service's does. The hard
 /// limit is the cap's own clock, so it is set out of reach of these cases.
+#[cfg(feature = "integration-tests")]
 fn soft_harness() -> H {
     let mut h = harness();
     h.cfg.limits.turn_soft_timeout = Some("60s".into());
@@ -52,6 +53,7 @@ fn answer(
     note
 }
 
+#[cfg(feature = "integration-tests")]
 fn hold_script(h: &H) {
     h.script(
         "codex",
@@ -64,6 +66,7 @@ fn hold_script(h: &H) {
     );
 }
 
+#[cfg(feature = "integration-tests")]
 async fn first_warning(h: &H, issue: u64) -> (u64, hgl_ai_proto::Event) {
     let a = h.bus.push(
         "w1",
@@ -86,6 +89,7 @@ async fn first_warning(h: &H, issue: u64) -> (u64, hgl_ai_proto::Event) {
     (a, events[0].clone())
 }
 
+#[cfg(feature = "integration-tests")]
 #[tokio::test(start_paused = true)]
 async fn a_turn_past_its_soft_limit_publishes_once_and_runs_on() {
     let mut h = soft_harness();
@@ -142,6 +146,7 @@ async fn a_turn_past_its_soft_limit_publishes_once_and_runs_on() {
     stop_paused(tx, j).await;
 }
 
+#[cfg(feature = "integration-tests")]
 #[tokio::test(start_paused = true)]
 async fn go_on_applies_to_the_live_turn_and_rejects_foreign_stale_and_duplicate_answers() {
     let mut h = soft_harness();
@@ -257,6 +262,7 @@ async fn go_on_applies_to_the_live_turn_and_rejects_foreign_stale_and_duplicate_
     stop_paused(tx, j).await;
 }
 
+#[cfg(feature = "integration-tests")]
 #[tokio::test(start_paused = true)]
 async fn end_stops_the_live_turn_once_with_controller_ended_and_no_retry() {
     let h = soft_harness();
@@ -293,6 +299,7 @@ async fn end_stops_the_live_turn_once_with_controller_ended_and_no_retry() {
     stop_paused(tx, j).await;
 }
 
+#[cfg(feature = "integration-tests")]
 #[tokio::test(start_paused = true)]
 async fn controller_ended_failure_is_settled_in_the_next_controller_batch() {
     let mut h = soft_harness();
@@ -358,6 +365,7 @@ async fn controller_ended_failure_is_settled_in_the_next_controller_batch() {
     stop_paused(tx, j).await;
 }
 
+#[cfg(feature = "integration-tests")]
 #[tokio::test(start_paused = true)]
 async fn a_decision_recorded_before_a_controller_crash_is_resent_on_replay() {
     let mut h = soft_harness();
@@ -523,12 +531,13 @@ async fn legacy_configuration_consumes_an_answer_without_starting_a_turn() {
     })
     .await;
     settle(SOFT).await;
-    assert!(h.calls("codex").is_empty());
+    assert!(h.ready_call_dirs("codex").next().is_none());
     assert!(soft_events(&h).is_empty());
     assert!(h.bus.failed_events().is_empty());
     stop_paused(tx, j).await;
 }
 
+#[cfg(feature = "integration-tests")]
 #[tokio::test(start_paused = true)]
 async fn a_turn_that_finishes_early_publishes_no_soft_limit() {
     let h = soft_harness();
@@ -544,6 +553,7 @@ async fn a_turn_that_finishes_early_publishes_no_soft_limit() {
     stop_paused(tx, j).await;
 }
 
+#[cfg(feature = "integration-tests")]
 #[tokio::test(start_paused = true)]
 async fn controller_intake_carries_one_answerable_warning_and_advances_its_cursor() {
     let mut h = harness();

@@ -13,13 +13,14 @@ use hgl_ai_config::{Binding, Config, SeatConfig, TierModels};
 use hgl_ai_proto::{Family, Kind, Note, Role, Runtime, Seat, Tier};
 #[cfg(feature = "integration-tests")]
 use hgl_ai_proto::{TaskClass, TaskKey};
+use hgl_ai_tree::testing::git;
 #[cfg(feature = "integration-tests")]
-use hgl_ai_tree::testing::commit;
-use hgl_ai_tree::testing::{git, remote};
+use hgl_ai_tree::testing::{commit, remote};
 use hgl_ai_tree::{Git, Layout, Trees};
 use tokio::sync::watch;
 
 use crate::fake::{Ev, FakeBus, FixedDisk};
+#[cfg(feature = "integration-tests")]
 use hgl_ai_bridge::lock::FileLock;
 use hgl_ai_bridge::{Bridge, CapMethod, Options, RunState};
 
@@ -42,6 +43,7 @@ struct H {
     _dir: tempfile::TempDir,
     root: PathBuf,
     git: Git,
+    #[cfg(feature = "integration-tests")]
     seed: PathBuf,
     bus: FakeBus,
     bin: PathBuf,
@@ -95,8 +97,8 @@ fn landed_for(h: &H, seat_name: &str, issue: u64, review: bool) -> Note {
     n
 }
 
+#[cfg(feature = "integration-tests")]
 struct Call {
-    #[cfg(feature = "integration-tests")]
     args: Vec<String>,
     cwd: String,
     env: HashMap<String, String>,
@@ -174,6 +176,8 @@ fn harness() -> H {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let git = git(&root);
+    // The default fixtures exercise the fake bus and never need a checkout.
+    #[cfg(feature = "integration-tests")]
     let (_bare, seed) = remote(&git, &root, "demo");
     let mut cfg = Config::new("build-1");
     cfg.models = models();
@@ -281,6 +285,7 @@ fn harness() -> H {
         _dir: dir,
         root,
         git,
+        #[cfg(feature = "integration-tests")]
         seed,
         bus: FakeBus::default(),
         bin,
@@ -334,16 +339,18 @@ cat > "$d/stdin" && touch "$d/ready" || exit 1
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    fn calls(&self, rt: &str) -> Vec<Call> {
+    fn ready_call_dirs(&self, rt: &str) -> impl Iterator<Item = PathBuf> {
         let c = self.calls.join(rt);
         (1..)
-            .take_while(|i| c.join(i.to_string()).is_dir())
-            .filter_map(|i| {
-                let d = c.join(i.to_string());
-                if !d.join("ready").exists() {
-                    return None;
-                }
-                #[cfg(feature = "integration-tests")]
+            .map(move |i| c.join(i.to_string()))
+            .take_while(|d| d.is_dir())
+            .filter(|d| d.join("ready").exists())
+    }
+
+    #[cfg(feature = "integration-tests")]
+    fn calls(&self, rt: &str) -> Vec<Call> {
+        self.ready_call_dirs(rt)
+            .filter_map(|d| {
                 let args = std::fs::read_to_string(d.join("args"))
                     .ok()?
                     .lines()
@@ -363,7 +370,6 @@ cat > "$d/stdin" && touch "$d/ready" || exit 1
                     .collect();
                 let stdin = std::fs::read_to_string(d.join("stdin")).ok()?;
                 Some(Call {
-                    #[cfg(feature = "integration-tests")]
                     args,
                     cwd,
                     env,
@@ -589,6 +595,7 @@ fn note(kind: Kind, to: &str, issue: u64, body: &str) -> Note {
     n
 }
 
+#[cfg(feature = "integration-tests")]
 use hgl_ai_bridge::proc::alive;
 
 /// Every log line of the test binary, for tests that check what the bridge logs; set once.
@@ -663,6 +670,7 @@ fn held_after_the_first(h: &H) -> (PathBuf, PathBuf) {
     (pid, gate)
 }
 
+#[cfg(feature = "integration-tests")]
 fn pid_in(p: &std::path::Path) -> i32 {
     std::fs::read_to_string(p).unwrap().trim().parse().unwrap()
 }
@@ -724,6 +732,7 @@ async fn hanging_refreshes_stop_every_seat_before_its_lease_can_expire(n: usize)
     stop_paused(tx, j).await;
 }
 
+// The mixed suites feature-gate cases that depend on agent processes.
 mod leases;
 mod priority;
 mod soft_limit;

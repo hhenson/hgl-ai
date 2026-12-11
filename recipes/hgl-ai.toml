@@ -829,14 +829,23 @@ needs = ["tool:cargo", "tool:nats-server"]
 name = "roles-fixtures-integration"
 # Fake bus with real Git and scripted agent processes (hgl-ai#1574).
 # Keep the number of simultaneous fixture processes independent of builder size.
-# Detached recovery and the two process-limit cases have their own steps.
+# Skip the fake-only cases and those covered by dedicated integration steps.
 run = """
 cargo test --locked -p hgl-ai-roles --features integration-tests --lib -- \
   --test-threads=4 \
   tests::build_receipts:: tests::class:: tests::clean:: tests::disk:: tests::ends:: \
-  tests::failover:: tests::hold:: tests::registry:: tests::reuse:: tests::trees:: \
-  tests::turns:: tests::work:: \
+  tests::failover:: tests::hold:: tests::leases:: tests::priority:: tests::registry:: \
+  tests::reuse:: tests::soft_limit:: tests::trees:: tests::turns:: tests::work:: \
+  --skip tests::leases::a_hanging_refresh_stops_ \
+  --skip tests::leases::a_seat_another_hosts_bridge_serves_is_not_served \
+  --skip tests::leases::controllers_are_not_served_unless_named \
+  --skip tests::leases::hanging_refreshes_stop_ \
+  --skip tests::priority::backlog_batches_allow_ack_extensions_and_lease_loss \
+  --skip tests::priority::live_ \
   --skip tests::reuse::detached_recovery \
+  --skip tests::soft_limit::legacy_configuration_consumes_an_answer_without_starting_a_turn \
+  --skip tests::soft_limit::native:: \
+  --skip tests::soft_limit::the_hard_limit_still_stops_a_turn_after_its_soft_event \
   --skip tests::turns::an_oversized_line_is_skipped_and_the_next_line_is_parsed \
   --skip tests::turns::a_hang_is_killed_and_turns_never_overlap
 """
