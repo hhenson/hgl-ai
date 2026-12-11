@@ -32,7 +32,7 @@ Tick checklist:
 10. Run `hgl-ai build recipe check`: if any recipe drifts from `main` or is missing there, alert the operator with the drifting repository, active revision, source repository, and `main` commit SHA.
 
 Note rules:
-- A review request and a sendback carry the full 40-character head; a review request uses `--issue <PR>`.
+- A review request and a sendback carry the full 40-character head; a review request uses `--issue <PR>`. Send a review request, a re-review included, as `--kind review`: only it binds the reviewer's task to the head, and a `note` opening `Review request` is refused (hgl-ai#1709).
 - A note an implementor acts on in its tree uses the task issue; addressed to the PR, it runs without a tree and Ready fails.
 - Read an owner question's thread (`hgl-ai thread show`) before asking or acting on it. Never record a ruling from a non-answer.
 - A round-3 review escalation is your call; a focused check on the remaining finding is usually right.
