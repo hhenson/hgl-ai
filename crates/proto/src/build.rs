@@ -434,6 +434,20 @@ pub struct Summary {
 }
 
 impl Summary {
+    /// How long it has run as of `now`. A running build's record is written at step
+    /// boundaries, so its `wall_ms` stands still through a long step; this counts on from
+    /// `started_at` (hgl-ai#1712). In any other state, `wall_ms`.
+    pub fn wall_ms_at(&self, now: chrono::DateTime<chrono::Utc>) -> u64 {
+        if self.status != BuildStatus::Running {
+            return self.wall_ms;
+        }
+        let Some(start) = crate::parse_stamp(&self.started_at) else {
+            return self.wall_ms;
+        };
+        let since = u64::try_from((now - start).num_milliseconds()).unwrap_or(0);
+        self.wall_ms.max(since)
+    }
+
     /// Every applicable step ran as part of a full build: none was chosen or left out by
     /// its path filter (hgl-ai#1073), and no non-trigger-excluded step was skipped
     /// (hgl-ai#1385).
@@ -596,6 +610,10 @@ pub struct BuilderRecord {
     /// unprobed, including on older builders that supplied only `toolchains`.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub missing_toolchains: BTreeSet<String>,
+    /// The `[builder.sdk]` key names it serves (hgl-ai#1690), never their paths. `None`:
+    /// an older builder that does not report them, so its SDKs are unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sdks: Option<BTreeSet<String>>,
     pub updated_at: String,
     /// Service-manager counters for the process serving this lane, where available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -607,6 +625,11 @@ pub struct BuilderRecord {
     /// Jobs it accepted and has not started (hgl-ai#1530), and why they wait.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting: Option<WaitingJobs>,
+    /// A remote lane taking the remote over from the outgoing builder of a handover: it
+    /// starts no job until the builds it runs under that builder's marker finish
+    /// (hgl-ai#1712). Not [`Self::ready`], though reachable: a job sent to it waits.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub takeover_pending: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -727,9 +750,13 @@ pub fn change_key(issue: u64, head: &str) -> String {
 }
 
 impl BuilderRecord {
-    /// Takes new jobs now: active, reachable, and a slot free.
+    /// Takes new jobs now: active, reachable, no remote takeover pending, and a slot free.
     pub fn ready(&self) -> bool {
-        self.power.awake() && self.state == "active" && self.reachable && self.busy < self.slots
+        self.power.awake()
+            && self.state == "active"
+            && self.reachable
+            && !self.takeover_pending
+            && self.busy < self.slots
     }
 }
 
@@ -2477,6 +2504,25 @@ mod tests {
             tests: Tests::default(),
             warnings_total: 0,
             warnings: BTreeMap::new(),
+        }
+    }
+
+    /// hgl-ai#1712: a running build's elapsed time counts on from its start between the
+    /// step boundaries that write its record; a finished one keeps its own.
+    #[test]
+    fn a_running_builds_elapsed_time_counts_from_its_start() {
+        let job = sample_job("20261207-120000-aaaaaa", None);
+        let mut s = sample_summary(&job, "win1", BuildStatus::Running);
+        s.wall_ms = 7_200;
+        let at = |stamp: &str| crate::parse_stamp(stamp).unwrap();
+        assert_eq!(s.wall_ms_at(at("20261207T121500Z")), 15 * 60_000);
+        // Never less than the record says (a clock behind the builder's).
+        assert_eq!(s.wall_ms_at(at("20261207T115900Z")), 7_200);
+        s.started_at = "not a stamp".into();
+        assert_eq!(s.wall_ms_at(at("20261207T121500Z")), 7_200);
+        for status in [BuildStatus::Pass, BuildStatus::Queued, BuildStatus::Paused] {
+            let s = sample_summary(&job, "win1", status);
+            assert_eq!(s.wall_ms_at(at("20261207T121500Z")), 60_000, "{status:?}");
         }
     }
 

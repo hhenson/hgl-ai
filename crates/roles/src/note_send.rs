@@ -87,6 +87,7 @@ impl TurnContext {
             ));
         }
         note.validate().map_err(refusal)?;
+        note.check_send().map_err(refusal)?;
         let main = match draft.kind {
             Kind::Ready => self.main_at(bus, note.repo.as_deref()).await,
             Kind::Receipt => self.task.as_ref().and_then(|task| task.main.clone()),
@@ -332,6 +333,47 @@ mod tests {
         assert_eq!(sent.note.head, Some(head));
         assert!(sent.note.ready_authors.is_none());
         assert_eq!(sent.main, None);
+    }
+
+    /// hgl-ai#1709 (hgl_std#9, hgl-ai#1696): a re-review asked for in a prose note left
+    /// the reviewer's task at the earlier head, so the typed receipt at the new head was
+    /// refused. The bridge refuses that note, names `--kind review`, and publishes nothing.
+    #[tokio::test]
+    async fn a_review_request_sent_as_a_note_is_refused_and_names_kind_review() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bus = FakeBus::default();
+        let ctx = TurnContext {
+            seat: seat("controller"),
+            task: None,
+            checkout: tmp.path().to_path_buf(),
+            git: Git::default(),
+            family: "claude".into(),
+            model: "claude-opus-5-5".into(),
+            runtime: "claude".into(),
+            controller: seat("controller"),
+            triage: false,
+        };
+        let head = "4a3a5337".repeat(5);
+        let draft = |kind| Draft {
+            to: seat("r5"),
+            kind,
+            priority: NotePriority::Normal,
+            body: format!("[claude] Review request: hgl_std#9 at {head}\n"),
+            class: None,
+            branch: None,
+            base: None,
+            repo: Some("hgl_std".into()),
+            issue: Some(9),
+            head: Some(head.clone()),
+            from: None,
+        };
+        let err = ctx.send(&bus, draft(Kind::Note)).await.unwrap_err();
+        assert!(err.contains("--kind review"), "{err}");
+        assert!(bus.sent().is_empty());
+        assert!(bus.events_published().is_empty());
+        let sent = ctx.send(&bus, draft(Kind::Review)).await.unwrap();
+        assert_eq!(sent.note.head, Some(head));
+        assert_eq!(bus.sent(), [sent.note]);
     }
 
     #[tokio::test]

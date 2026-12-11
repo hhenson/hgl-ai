@@ -331,8 +331,9 @@ test "$(cat spec/hgl_core/core.txt)" = pinned
 test "$(cat HGRAPH_TAG)" = fixture
 test "$(git config --local --get remote.origin.url)" = "$HGL_AI_GIT_COMPILER"
 test -z "$(git --git-dir="$HGL_AI_GIT_COMPILER" config --local --get http.extraHeader || true)"
-mkdir -p "$CARGO_TARGET_DIR/debug"
-printf '#!/bin/sh\n' >"$CARGO_TARGET_DIR/debug/hgl"
+case " $* " in *" --release "*) ;; *) echo "cargo: expected --release" >&2; exit 1 ;; esac
+mkdir -p "$CARGO_TARGET_DIR/release"
+printf '#!/bin/sh\n' >"$CARGO_TARGET_DIR/release/hgl"
 "#,
         ),
     ] {
@@ -395,7 +396,9 @@ printf '#!/bin/sh\n' >"$CARGO_TARGET_DIR/debug/hgl"
     );
     assert!(
         Path::new(&ws.build)
-            .join(format!("compiler-cache/compiler-{compiler_pin}/.complete"))
+            .join(format!(
+                "compiler-cache/compiler-release-{compiler_pin}/.complete"
+            ))
             .is_file()
     );
     ex.cleanup(&ws).unwrap();

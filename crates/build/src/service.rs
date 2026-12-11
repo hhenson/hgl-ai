@@ -413,7 +413,10 @@ impl Lane {
         } else if !self.reachable() {
             "the builder is unreachable".to_string()
         } else if self.promoting.load(Ordering::SeqCst) {
-            "remote takeover pending".to_string()
+            match self.busy() {
+                0 => "remote takeover pending".to_string(),
+                n => format!("remote takeover pending: {n} running builds finish first"),
+            }
         } else if !self.swept.load(Ordering::SeqCst) {
             "cleaning up leftover job directories first".to_string()
         } else if self.load() >= self.slots {
@@ -483,8 +486,11 @@ impl Lane {
             .map_or((true, None, None), |conn| conn.health_snapshot());
         // Another outage within the same window can be a second restart.
         let restart_window = self.restart_window(remote_boot.filter(|_| connected));
+        // A promotion waiting for the builds it runs under the adopted marker leaves the
+        // lane reachable and busy, not down, and not ready for a new job (hgl-ai#1712).
+        let promoting = self.promoting.load(Ordering::SeqCst);
         let ready = self.conn.is_none()
-            || (self.swept.load(Ordering::SeqCst) && !self.promoting.load(Ordering::SeqCst));
+            || (self.swept.load(Ordering::SeqCst) && (!promoting || self.busy() > 0));
         BuilderRecord {
             projected_bases: true,
             power: Default::default(),
@@ -531,6 +537,7 @@ impl Lane {
             free_gb: probe.free_gb,
             toolchains: probe.toolchains,
             missing_toolchains: probe.missing_toolchains,
+            sdks: Some(self.exec.sdk_names().into_iter().collect()),
             updated_at: utc_now_stamp(),
             restarts: self.restarts.get().cloned(),
             outgoing: self
@@ -541,6 +548,7 @@ impl Lane {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone(),
+            takeover_pending: promoting,
         }
     }
 }
@@ -1189,33 +1197,41 @@ async fn lane_loop(
                             None
                         }
                     } else {
-                        // Drain builds under the adopted marker before switching owners.
-                        // Jobs that fetched concurrently recheck promoting under this lock.
-                        let _owner = if promoting {
+                        // Drain builds under the adopted marker before switching owners: no
+                        // job starts while `promoting`, and jobs that fetched concurrently
+                        // recheck it under this lock. Never awaited here: those builds run
+                        // for as long as their steps take, and this heartbeat keeps the
+                        // lane's record on the hub meanwhile (hgl-ai#1712). The next
+                        // heartbeat tries again.
+                        let owner = if promoting {
                             lane.promoting.store(true, Ordering::SeqCst);
-                            Some(tokio::select! {
-                                g = lane.owner_gate.write() => g,
-                                _ = stop.changed() => break,
-                            })
+                            lane.owner_gate.clone().try_write_owned().ok().map(Some)
                         } else {
-                            None
+                            Some(None)
                         };
-                        let result = take_remote_owner(&lane, &stop, own_locks, own_gen).await;
-                        if result.is_ok() {
-                            adopted = false;
-                            if promoting {
-                                let l = lane.clone();
-                                let cleaned = blocking(move || clean_leftovers(&l)).await.is_ok();
-                                lane.cleaned.store(cleaned, Ordering::SeqCst);
-                                lane.promoting.store(false, Ordering::SeqCst);
+                        match owner {
+                            None => None,
+                            Some(_owner) => {
+                                let result =
+                                    take_remote_owner(&lane, &stop, own_locks, own_gen).await;
+                                if result.is_ok() {
+                                    adopted = false;
+                                    if promoting {
+                                        let l = lane.clone();
+                                        let cleaned =
+                                            blocking(move || clean_leftovers(&l)).await.is_ok();
+                                        lane.cleaned.store(cleaned, Ordering::SeqCst);
+                                        lane.promoting.store(false, Ordering::SeqCst);
+                                    }
+                                }
+                                let step = if promoting {
+                                    "remote marker promotion"
+                                } else {
+                                    "remote takeover"
+                                };
+                                Some((step, result))
                             }
                         }
-                        let step = if promoting {
-                            "remote marker promotion"
-                        } else {
-                            "remote takeover"
-                        };
-                        Some((step, result))
                     };
                     if *stop.borrow() {
                         break;
@@ -1610,6 +1626,11 @@ async fn lane_loop(
                     }
                 })
             };
+            // The job's hub writes after a cancellation share one budget, from the
+            // cancellation, to the last: the wake renewals, the claim, the verdict's, the
+            // forwarder's, the requeue and the final publication. Registered before the
+            // first of them.
+            let budget = StopBudget::new(&cancel);
             // A redelivered job that ended before (its receipt not yet published):
             // publish that result, build nothing again.
             let out = match claim {
@@ -1620,14 +1641,22 @@ async fn lane_loop(
                         JobOutcome::Retry
                     } else {
                         let at = d.note.created_at.clone();
-                        run_job(&bus, &lane, &settings, &job, &cancel, d.seq, &run, &at).await
+                        Box::pin(run_job(
+                            &bus, &lane, &settings, &job, &cancel, &budget, d.seq, &run, &at,
+                        ))
+                        .await
                     }
                 }
             };
             // Acknowledged only once the result is published; until then the job
             // stays ours (kept alive), and a crash redelivers it.
             let published = match &out {
-                JobOutcome::Publish(s) => finish(&bus, &lane, &job, s, &cancel, d.seq).await,
+                // Past the budget the result stays saved locally, for the redelivery.
+                JobOutcome::Publish(s) => {
+                    budget
+                        .holds(finish(&bus, &lane, &job, s, &cancel, d.seq))
+                        .await
+                }
                 JobOutcome::Done => true,
                 JobOutcome::Retry => false,
             };
@@ -1644,13 +1673,9 @@ async fn lane_loop(
             settle(
                 published,
                 forget,
-                || async {
-                    let _ = tokio::time::timeout(bounded, d.ack()).await;
-                },
+                || hub_settle(&budget, bounded, d.ack()),
                 // Stopped by a shutdown: back to the inbox.
-                || async {
-                    let _ = tokio::time::timeout(bounded, d.nak(Duration::from_secs(15))).await;
-                },
+                || hub_settle(&budget, bounded, d.nak(Duration::from_secs(15))),
             )
             .await;
             if !published {
@@ -1872,6 +1897,11 @@ async fn reconcile_runs(
         else {
             continue;
         };
+        // A build stopped to run again, whose redelivery claims it: checked under the run's
+        // guard, which its job releases only after it has marked it.
+        if requeued(&lane.logs.join(id), &idle) {
+            continue;
+        }
         let _cleanup = if let Some((conn, generation)) = remote
             && matches!(idle, orphan::Idle::Builder { .. })
         {
@@ -2164,6 +2194,7 @@ async fn run_job(
     settings: &Settings,
     job: &BuildJob,
     cancel: &Cancel,
+    budget: &StopBudget,
     seq: u64,
     run: &Arc<Mutex<live::Run>>,
     enqueued: &str,
@@ -2185,7 +2216,7 @@ async fn run_job(
         worktree: job.worktree,
         queued_ms: queued_ms(enqueued, chrono::Utc::now()),
     };
-    if !lane.await_wake(bus, cancel).await {
+    if !budget.holds(lane.await_wake(bus, cancel)).await {
         return JobOutcome::Retry;
     }
     let log_dir = lane.logs.join(&job.id);
@@ -2227,14 +2258,33 @@ async fn run_job(
                     return JobOutcome::Done;
                 }
             }
-            match crate::request::owns_delivery(bus, job, &lane.label, seq).await {
-                Ok(true) => {}
-                Ok(false) => return JobOutcome::Done,
-                Err(_) => return JobOutcome::Retry,
-            }
-            if let Err(e) = store::run_update_revision(bus, &s0, revision).await {
-                tracing::warn!("claiming build {}: {e}", job.id);
-                return JobOutcome::Retry;
+            // Under the stop budget: a claim a cancellation catches waiting on the hub
+            // gives up with the rest of the job's writes.
+            let claimed = budget
+                .run(async {
+                    match crate::request::owns_delivery(bus, job, &lane.label, seq).await {
+                        Ok(true) => {}
+                        Ok(false) => return Err(JobOutcome::Done),
+                        Err(_) => return Err(JobOutcome::Retry),
+                    }
+                    store::run_update_revision(bus, &s0, revision)
+                        .await
+                        .map_err(|e| {
+                            tracing::warn!("claiming build {}: {e}", job.id);
+                            // The write may have landed: the hub can show the build running.
+                            mark_requeued(&log_dir);
+                            JobOutcome::Retry
+                        })
+                })
+                .await;
+            match claimed {
+                Some(Ok(_)) => {}
+                Some(Err(outcome)) => return outcome,
+                None => {
+                    tracing::warn!("claiming build {}: no answer in time", job.id);
+                    mark_requeued(&log_dir);
+                    return JobOutcome::Retry;
+                }
             }
         }
         Err(e) => {
@@ -2242,12 +2292,26 @@ async fn run_job(
             return JobOutcome::Retry;
         }
     }
+    // Claimed again: the hub's record is this run's now.
+    let _ = std::fs::remove_file(lane.logs.join(&job.id).join(REQUEUED_MARKER));
     if let Some(ms) = meta.queued_ms {
         lane.note_queue(ms);
     }
-    match execute_job(bus, lane, settings, job, cancel, meta, s0, seq, run).await {
+    match Box::pin(execute_job(
+        bus, lane, settings, job, cancel, budget, meta, s0, seq, run,
+    ))
+    .await
+    {
         Some(summary) => JobOutcome::Publish(Box::new(summary)),
-        None => JobOutcome::Retry,
+        None => {
+            // Claimed, and handed back for its redelivery (a shutdown or a cancellation,
+            // in the wait for the remote or before the checkout, or a hub that did not
+            // answer): the hub still shows it running, and this run's recovery must not
+            // stop it as `owner restarted`. Under the run's guard, which the caller
+            // holds until the delivery is settled.
+            mark_requeued(&log_dir);
+            JobOutcome::Retry
+        }
     }
 }
 
@@ -2259,6 +2323,7 @@ async fn execute_job(
     settings: &Settings,
     job: &BuildJob,
     cancel: &Cancel,
+    budget: &StopBudget,
     meta: Meta,
     mut s0: Summary,
     seq: u64,
@@ -2393,13 +2458,19 @@ async fn execute_job(
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Summary>();
         let fwd = {
             let job = job.clone();
-            let (bus, dir, lane) = (bus.clone(), log_dir.clone(), lane.clone());
+            let (bus, dir, lane, budget) =
+                (bus.clone(), log_dir.clone(), lane.clone(), budget.clone());
             tokio::spawn(async move {
                 while let Some(s) = rx.recv().await {
                     let _ = store::write_status(&dir, &s);
-                    if lane.awake(&bus).await
-                        && let Err(e) = store::run_put_claimed(&bus, &s, &job, seq).await
-                    {
+                    let put = budget.run(async {
+                        if lane.awake(&bus).await {
+                            store::run_put_claimed(&bus, &s, &job, seq).await.err()
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(Some(e)) = put.await {
                         tracing::warn!("writing run {}: {e}", s.id);
                     }
                 }
@@ -2415,31 +2486,37 @@ async fn execute_job(
             }),
             ..meta.clone()
         };
-        if job.verdict.is_some() && lane.await_wake(bus, cancel).await {
+        if job.verdict.is_some() && budget.holds(lane.await_wake(bus, cancel)).await {
             let mut s = s0.clone();
             s.base_sha = ws.base_sha.clone();
             // Bounded: every step's time limit and a margin. A builder not done by then
             // is presumed gone, and the gate asks another (BUILD-15).
-            let budget: Duration = stored
+            let limit: Duration = stored
                 .recipe
                 .plan(lane.exec.platform(), None)
                 .map(|p| p.iter().map(|st| st.time_limit()).sum::<Duration>())
                 .unwrap_or_default()
                 + RUNNING_MARGIN;
             let until = hgl_ai_proto::utc_stamp(
-                chrono::Utc::now() + chrono::Duration::from_std(budget).unwrap_or_default(),
+                chrono::Utc::now() + chrono::Duration::from_std(limit).unwrap_or_default(),
             );
-            match store::verdict_put_claimed(bus, job, &s, Some(until), seq).await {
-                Ok(true) => {}
-                Ok(false) => {
+            // Under the stop budget, as the job's other writes.
+            match budget
+                .run(store::verdict_put_claimed(bus, job, &s, Some(until), seq))
+                .await
+            {
+                Some(Ok(true)) => {}
+                Some(Ok(false)) => {
                     tracing::info!(builder = %lane.label, "{}: a later gate build holds the verdict", job.id)
                 }
-                Err(e) => {
+                Some(Err(e)) => {
                     tracing::warn!(builder = %lane.label, "writing the verdict of {}: {e}", job.id)
+                }
+                None => {
+                    tracing::warn!(builder = %lane.label, "writing the verdict of {}: no answer in time", job.id)
                 }
             }
         }
-        let is_pr = job.verdict.is_some() || job.issue > 0 || job.base.is_some();
         let mut env = driver::build_env(&job.id, &ws);
         env.push((
             "HGL_AI_BUILD_COLD".into(),
@@ -2456,14 +2533,7 @@ async fn execute_job(
             // classify as PR (`verdict`, `issue > 0`, or `base`) or `main` (`Trigger::Full`).
             // A full PR verdict still skips main/release-only steps while running every
             // PR-applicable step regardless of changed paths (hgl-ai#1385).
-            trigger: if is_pr {
-                driver::Trigger::PullRequest {
-                    base: ws.base_sha.clone(),
-                    full: job.verdict.is_none() || job.full,
-                }
-            } else {
-                driver::Trigger::Full
-            },
+            trigger: crate::selection::job_trigger(job, ws.base_sha.clone()),
             gate: job.verdict.is_some(),
             env,
             git_urls: driver::git_urls(&stored.recipe, |repo| (settings.clone_url)(repo)),
@@ -2479,13 +2549,18 @@ async fn execute_job(
             meta.clone(),
             cancel.clone(),
         );
-        let check = lane
-            .sleep_grace
-            .map(|_| (tokio::runtime::Handle::current(), lane.clone(), bus.clone()));
+        let check = lane.sleep_grace.map(|_| {
+            (
+                tokio::runtime::Handle::current(),
+                lane.clone(),
+                bus.clone(),
+                budget.clone(),
+            )
+        });
         let driven = blocking(move || {
             driver::drive(ex.as_ref(), &w, &recipe, &m, &opts, &c, &mut |s| {
-                if let Some((rt, lane, bus)) = &check
-                    && !rt.block_on(lane.await_wake(bus, &c))
+                if let Some((rt, lane, bus, budget)) = &check
+                    && !rt.block_on(budget.holds(lane.await_wake(bus, &c)))
                 {
                     c.cancel();
                 }
@@ -2549,9 +2624,17 @@ async fn execute_job(
             s.status = BuildStatus::Queued;
             s.ended_at = None;
             s.reason = Some(store::SHUTDOWN_REQUEUE.into());
-            if lane.awake(bus).await {
-                let _ = store::run_put_claimed(bus, &s, job, seq).await;
-            }
+            // The retry intent first, before any wait on the hub: until the delivery is
+            // claimed again, a restart or a sweep leaves the hub's running record for it,
+            // whether or not the write below lands.
+            mark_requeued(&log_dir);
+            let _ = budget
+                .run(async {
+                    if lane.awake(bus).await {
+                        let _ = store::run_put_claimed(bus, &s, job, seq).await;
+                    }
+                })
+                .await;
             return None;
         }
         return Some(driven.summary);
@@ -2645,6 +2728,95 @@ enum Claim {
 const HELD_MAX: usize = 64;
 /// The longest a lane spends signalling the hub about all the jobs it holds at once.
 const HUB_SIGNALS: Duration = Duration::from_secs(5);
+
+/// In a job's log directory: the builder stopped it to run it again, and the hub's record
+/// may still show it running (the queued write may not land). A start of the builder
+/// leaves that record for the redelivery to claim, where it would stop it as `owner
+/// restarted`, and a sweep as stale, for [`REQUEUE_GRACE`], after which the delivery is
+/// gone (hgl-ai#1699). Cleared when the job is claimed again.
+const REQUEUED_MARKER: &str = "requeued";
+
+fn mark_requeued(log_dir: &Path) {
+    // Never creates the directory: one without the request file is another request's.
+    if let Err(e) = std::fs::write(log_dir.join(REQUEUED_MARKER), b"") {
+        tracing::warn!("marking {} to run again: {e}", log_dir.display());
+    }
+}
+
+/// How long after the marker the redelivery can still come: a lost NAK, a delivery
+/// waiting behind a busy slot or a held queue, however long, until the hub's stream has
+/// dropped the job's note.
+const REQUEUE_GRACE: Duration = hgl_ai_bus::NOTES_MAX_AGE;
+
+/// Whether recovery (a start or a sweep) leaves the run to its redelivery. Takes the run's
+/// idle guard: the job writes its marker before it releases the guard, so a check made
+/// while holding it cannot miss a marker that is on its way.
+fn requeued(log_dir: &Path, _idle: &orphan::Idle) -> bool {
+    let Ok(meta) = std::fs::metadata(log_dir.join(REQUEUED_MARKER)) else {
+        return false;
+    };
+    meta.modified()
+        .ok()
+        .and_then(|at| at.elapsed().ok())
+        .is_none_or(|age| age < REQUEUE_GRACE)
+}
+
+/// The hub writes of one job after it is cancelled: they share [`HUB_SIGNALS`] from the
+/// moment of cancellation, a write already waiting on the hub included, so a lane stopping
+/// for a partition or a lost lease waits that long once, not the hub's request timeout for
+/// each write. Before cancellation a write runs as it is. A clone shares the deadline.
+#[derive(Clone)]
+struct StopBudget {
+    at: Arc<std::sync::OnceLock<tokio::time::Instant>>,
+    cancelled: watch::Receiver<bool>,
+    _hook: Arc<crate::exec::Hook>,
+}
+
+impl StopBudget {
+    fn new(cancel: &Cancel) -> StopBudget {
+        let at = Arc::new(std::sync::OnceLock::new());
+        let (tx, cancelled) = watch::channel(false);
+        let hook = {
+            let at = at.clone();
+            cancel.hook(move || {
+                let _ = at.set(tokio::time::Instant::now() + HUB_SIGNALS);
+                tx.send_replace(true);
+            })
+        };
+        StopBudget {
+            at,
+            cancelled,
+            _hook: Arc::new(hook),
+        }
+    }
+
+    /// `fut`'s answer, `false` once the budget since cancellation is spent: not awake, or
+    /// not published (the saved result is for the redelivery).
+    async fn holds(&self, fut: impl std::future::Future<Output = bool>) -> bool {
+        self.run(fut).await == Some(true)
+    }
+
+    /// `fut`, or `None` once the budget since cancellation is spent.
+    async fn run<T>(&self, fut: impl std::future::Future<Output = T>) -> Option<T> {
+        let mut cancelled = self.cancelled.clone();
+        tokio::pin!(fut);
+        let at = match self.at.get() {
+            Some(at) => *at,
+            None => {
+                tokio::select! {
+                    r = &mut fut => return Some(r),
+                    _ = cancelled.wait_for(|c| *c) => {}
+                }
+                self.at
+                    .get()
+                    .copied()
+                    .unwrap_or_else(|| tokio::time::Instant::now() + HUB_SIGNALS)
+            }
+        };
+        tokio::time::timeout_at(at, fut).await.ok()
+    }
+}
+
 /// How long a job handed back at the held limit stays away: pulls in between can bring
 /// the older job the lane waits for.
 const RETURN_DELAY: Duration = Duration::from_secs(1);
@@ -2862,6 +3034,17 @@ async fn settle<A, N>(
         nak().await;
         forget();
     }
+}
+
+/// A delivery's ack or nak at the hub: given up after `bound`, and once the job is
+/// cancelled when its stop budget is spent, whichever comes first, so the wait for the
+/// final publication and for this one together are the budget (hgl-ai#1699).
+async fn hub_settle<T>(
+    budget: &StopBudget,
+    bound: Duration,
+    fut: impl std::future::Future<Output = T>,
+) {
+    let _ = tokio::time::timeout(bound, budget.run(fut)).await;
 }
 
 /// Return every held job to the inbox, at once and in order.
@@ -3531,6 +3714,40 @@ mod tests {
         }
     }
 
+    /// hgl-ai#1699: a nak (or ack) pending on a partitioned hub after the publication has
+    /// used the budget up is given up at once, not after a fresh ten seconds, and the
+    /// job is forgotten all the same.
+    #[tokio::test(start_paused = true)]
+    async fn a_settlement_after_the_budget_is_spent_does_not_wait() {
+        use tokio::time::{Instant, advance};
+
+        for published in [false, true] {
+            let cancel = Cancel::default();
+            let budget = StopBudget::new(&cancel);
+            // The publication held pending across the cancellation used the budget.
+            let publication = {
+                let budget = budget.clone();
+                tokio::spawn(async move { budget.holds(std::future::pending::<bool>()).await })
+            };
+            tokio::task::yield_now().await;
+            cancel.cancel();
+            advance(HUB_SIGNALS).await;
+            assert!(!publication.await.unwrap());
+            let before = Instant::now();
+            let seen = std::cell::RefCell::new(Vec::new());
+            let bound = Duration::from_secs(10);
+            settle(
+                published,
+                || seen.borrow_mut().push("forget"),
+                || hub_settle(&budget, bound, std::future::pending::<()>()),
+                || hub_settle(&budget, bound, std::future::pending::<()>()),
+            )
+            .await;
+            assert_eq!(seen.into_inner(), ["forget"], "published {published}");
+            assert_eq!(Instant::now(), before, "waited for the hub");
+        }
+    }
+
     #[test]
     fn builder_maintenance_requires_a_matching_fresh_tick() {
         let clock = hgl_ai_bus::ScriptedClock::new(100);
@@ -3719,5 +3936,115 @@ mod tests {
         assert_eq!(queued_ms("20261207T101600Z", now), Some(0));
         assert_eq!(queued_ms("yesterday", now), None);
         assert_eq!(queued_ms("", now), None);
+    }
+
+    /// hgl-ai#1699: a hub write already waiting when the job is cancelled gets
+    /// `HUB_SIGNALS` from the cancellation, not the hub's whole request timeout; until
+    /// then it is not bounded at all.
+    #[tokio::test(start_paused = true)]
+    async fn a_write_in_flight_at_cancellation_gets_the_budget_from_then() {
+        use tokio::time::advance;
+
+        let cancel = Cancel::default();
+        let budget = StopBudget::new(&cancel);
+        let write = tokio::spawn(async move { budget.run(std::future::pending::<()>()).await });
+        tokio::task::yield_now().await;
+        advance(Duration::from_secs(3600)).await;
+        assert!(!write.is_finished(), "bounded before any cancellation");
+        cancel.cancel();
+        tokio::task::yield_now().await;
+        advance(HUB_SIGNALS - Duration::from_millis(1)).await;
+        assert!(!write.is_finished(), "ended before the budget");
+        advance(Duration::from_millis(1)).await;
+        assert_eq!(write.await.unwrap(), None);
+    }
+
+    /// hgl-ai#1699: several buffered updates share one budget, so the lane waits
+    /// `HUB_SIGNALS` in all after the cancellation, and a write that answers in time still
+    /// completes.
+    #[tokio::test(start_paused = true)]
+    async fn buffered_writes_share_one_budget_from_the_cancellation() {
+        use tokio::time::{Instant, advance};
+
+        let cancel = Cancel::default();
+        let budget = StopBudget::new(&cancel);
+        assert_eq!(budget.run(async { 7 }).await, Some(7));
+        let writes = tokio::spawn(async move {
+            let mut ended = Vec::new();
+            for _ in 0..3 {
+                ended.push(budget.run(std::future::pending::<()>()).await);
+            }
+            (ended, Instant::now())
+        });
+        tokio::task::yield_now().await;
+        advance(Duration::from_secs(2)).await;
+        let cancelled_at = Instant::now();
+        cancel.cancel();
+        let (ended, at) = writes.await.unwrap();
+        assert_eq!(ended, vec![None, None, None]);
+        assert_eq!(at - cancelled_at, HUB_SIGNALS);
+    }
+
+    /// hgl-ai#1699: a write that starts after the budget is spent (a checkout that
+    /// outlasted it, then the gate's verdict) waits no longer for the hub; and one held
+    /// pending across the cancellation is cut at the deadline, not at the hub's timeout.
+    #[tokio::test(start_paused = true)]
+    async fn a_write_after_the_budget_is_spent_does_not_wait() {
+        use tokio::time::{Instant, advance};
+
+        let cancel = Cancel::default();
+        let budget = StopBudget::new(&cancel);
+        let held = {
+            let budget = budget.clone();
+            tokio::spawn(async move { budget.run(std::future::pending::<()>()).await })
+        };
+        tokio::task::yield_now().await;
+        cancel.cancel();
+        advance(Duration::from_secs(60)).await;
+        assert_eq!(held.await.unwrap(), None);
+        let before = Instant::now();
+        assert_eq!(budget.run(std::future::pending::<()>()).await, None);
+        assert_eq!(Instant::now(), before, "waited for the hub");
+    }
+
+    /// hgl-ai#1699: the final publication and a wake renewal held pending across the
+    /// cancellation end at the budget as not done (the result stays saved for the
+    /// redelivery), and an answer in time passes through.
+    #[tokio::test(start_paused = true)]
+    async fn a_publication_pending_across_cancellation_ends_at_the_budget() {
+        use tokio::time::{Instant, advance};
+
+        let cancel = Cancel::default();
+        let budget = StopBudget::new(&cancel);
+        assert!(budget.holds(async { true }).await);
+        assert!(!budget.holds(async { false }).await);
+        let publishing = {
+            let budget = budget.clone();
+            tokio::spawn(async move {
+                let ended = budget.holds(std::future::pending::<bool>()).await;
+                (ended, Instant::now())
+            })
+        };
+        tokio::task::yield_now().await;
+        advance(Duration::from_secs(60)).await;
+        assert!(!publishing.is_finished(), "bounded before any cancellation");
+        let cancelled_at = Instant::now();
+        cancel.cancel();
+        let (ended, at) = publishing.await.unwrap();
+        assert!(!ended);
+        assert_eq!(at - cancelled_at, HUB_SIGNALS);
+    }
+
+    /// A job cancelled before its budget exists still gets the budget, from that moment.
+    #[tokio::test(start_paused = true)]
+    async fn a_budget_made_after_cancellation_starts_at_once() {
+        use tokio::time::Instant;
+
+        let cancel = Cancel::default();
+        cancel.cancel();
+        let budget = StopBudget::new(&cancel);
+        let start = Instant::now();
+        assert_eq!(budget.run(std::future::pending::<()>()).await, None);
+        assert_eq!(Instant::now() - start, HUB_SIGNALS);
     }
 }
