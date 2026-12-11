@@ -114,7 +114,7 @@ before hub users takes one shared token until it moves.
 | Usage | KV `HGL_USAGE`; stream `HGL_USAGE_LOG`, subjects `hgl.usage.>` | KV file storage, history 1; stream file storage, `max_age` 35 d, dedup window 24 h (§10) |
 | Turns | stream `HGL_TURNS`, subjects `hgl.turns.record.>` | file storage, `max_age` 14 d, `max_bytes` 256 MiB, discard old, dedup window 24 h: one immutable JSON record per completed controller, architect or triage turn (§11) |
 | Events | stream `HGL_EVENTS`, one subject per kind, `hgl.events.<kind>` | file storage, `max_age` 14 d, dedup window 24 h: one JSON event per subject, no receiver; one provisioned durable per responder (§12) |
-| Builds | KV `HGL_BUILD` | file storage, history 64: `recipe.<repo>` (TOML), `run.<id>` (summary JSON; newest 1000 kept), `completion.<delivery>` (builder completion evidence, `builder` writes) |
+| Builds | KV `HGL_BUILD` | file storage, history 64: `recipe.<repo>` (TOML), `run.<id>` (summary JSON; newest 1000 kept), `completion.<delivery>` (builder completion evidence, `builder` writes), `completion.admit.<digest>[.<id>]` (admission records and leader results, BUILD-26; `builder` writes, the sweep removes them after 48 h) |
 | Canary | KV `HGL_CANARY` | file storage, history 1, no age limit, no rollup, purge or delete. No role writes it; every role reads it. `doctor` (`hub boundary`) tries a write there outside its role's rights and reports one that arrives |
 
 Screen records use `rule.<id>` for the rule and `rule._ids` for discovery.

@@ -114,6 +114,8 @@ struct Opts {
     ended: Option<Vec<u64>>,
     /// The rig's builder builds Rust: a macOS session lane provisions its rustup home.
     rust: bool,
+    /// Admit identical jobs as one build (BUILD-26); the other tests count executions.
+    dedupe: bool,
 }
 
 /// The fake `ssh`; its POSIX remotes run the test build of the remote helper.
@@ -259,6 +261,7 @@ impl Rig {
         // Most of the rig's jobs build no Rust: a macOS session lane seeds no toolchain for
         // them (hgl-ai#778).
         cfg.builder.rust = o.rust;
+        cfg.builder.dedupe = o.dedupe;
         cfg.builder.step_memory_gib = o.step_memory_gib;
         if let Some(concurrency) = o.concurrency {
             cfg.builder.concurrency = concurrency;
@@ -2257,6 +2260,115 @@ async fn a_worktree_build_runs_an_unpushed_snapshot_and_gives_no_verdict() {
     })
     .await;
     assert_eq!(verdict_events().await, std::slice::from_ref(&pushed.id));
+    r.stop().await;
+}
+
+/// hgl-ai#1662 (BUILD-26): a seat resubmitting one build with fresh ids, and another seat
+/// asking for the same, get one execution. Jobs claimed while it runs attach to it; one
+/// claimed after it passed takes that pass. Every job gets its own receipt naming the
+/// build that ran. Another head runs (the positive control).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn identical_jobs_share_one_execution() {
+    let Some(r) = Rig::start_with(Opts {
+        dedupe: true,
+        concurrency: Some(3),
+        ..Opts::default()
+    })
+    .await
+    else {
+        return;
+    };
+    let runs = r.root.join("runs");
+    let go = r.root.join("go");
+    let _go = GoOnDrop(go.clone());
+    let recipe = format!(
+        "repo = \"demo\"\n[[step]]\nname = \"check\"\nmemcap_gb = 1\ntime = \"2m\"\n\
+         run = \"echo $HGL_AI_BUILD_ID >> {runs} && while [ ! -e {go} ]; do sleep 0.1; done && test -f f.txt\"\n",
+        runs = runs.display(),
+        go = go.display(),
+    );
+    store::recipe_put(&r.bus, &recipe, None).await.unwrap();
+    let executions = || {
+        std::fs::read_to_string(&runs)
+            .unwrap_or_default()
+            .lines()
+            .map(String::from)
+            .collect::<Vec<_>>()
+    };
+    // A lane admits once its configured tools are probed (their versions are identity).
+    until("the lane's tools are probed", || async {
+        r.lane.record().toolchains.contains_key("git")
+    })
+    .await;
+    let head = &r.heads[1];
+    let leader = r.job("20261211-100000-aaaaaa", head);
+    r.send(&leader).await;
+    until("the leader runs", || async { executions().len() == 1 }).await;
+    // The same request again with fresh ids, from the same seat and another.
+    let mut again = Vec::new();
+    for (id, seat) in [
+        ("20261211-100001-bbbbbb", "w1"),
+        ("20261211-100002-cccccc", "w2"),
+    ] {
+        let mut j = r.job(id, head);
+        j.requester = seat.into();
+        r.send(&j).await;
+        again.push(j);
+    }
+    for j in &again {
+        until("the repeat attaches", || async {
+            store::run_get(&r.bus, &j.id)
+                .await
+                .unwrap()
+                .and_then(|s| s.reason)
+                .is_some_and(|why| why == format!("attached to build {} on lab1", leader.id))
+        })
+        .await;
+    }
+    std::fs::write(&go, "").unwrap();
+    assert_eq!(r.receipt(&leader.id).await.status, BuildStatus::Pass);
+    for j in &again {
+        let s = r.receipt(&j.id).await;
+        assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+        let reused = s.reused.expect("a repeat names the build that ran");
+        assert_eq!(
+            (reused.from.as_str(), reused.how),
+            (leader.id.as_str(), hgl_ai_proto::build::ReuseKind::Attached)
+        );
+        assert_eq!(s.requester.as_deref(), Some(j.requester.as_str()));
+    }
+    // After the pass: answered at once, from the record.
+    let late = r.job("20261211-100003-dddddd", head);
+    r.send(&late).await;
+    let s = r.receipt(&late.id).await;
+    assert_eq!(
+        s.reused.map(|u| (u.from, u.how)),
+        Some((leader.id.clone(), hgl_ai_proto::build::ReuseKind::Pass))
+    );
+    assert_eq!(executions(), vec![leader.id.clone()]);
+    // Another head is other work.
+    let other = r.job("20261211-100004-eeeeee", &r.heads[0]);
+    r.send(&other).await;
+    assert_eq!(r.receipt(&other.id).await.status, BuildStatus::Pass);
+    assert_eq!(executions(), vec![leader.id.clone(), other.id.clone()]);
+    // Only builders write the records: they sit under the builder-only completion keys.
+    let keys = r
+        .bus
+        .build_keys(hgl_ai_proto::build::ADMISSION_PREFIX)
+        .await
+        .unwrap();
+    // One record per identity, and each leader's result under its own key.
+    let records: Vec<_> = keys
+        .iter()
+        .filter(|k| k.matches('.').count() == 2)
+        .collect();
+    assert_eq!(records.len(), 2, "{keys:?}");
+    for leader in [&leader.id, &other.id] {
+        assert!(
+            keys.iter().any(|k| k.ends_with(&format!(".{leader}"))),
+            "{keys:?}"
+        );
+    }
     r.stop().await;
 }
 

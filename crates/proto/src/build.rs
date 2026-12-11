@@ -395,6 +395,10 @@ pub struct Summary {
     /// worktree as it stands, not a pushed commit. It gives no verdict.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub worktree: bool,
+    /// This build ran nothing itself: it carries the result of an identical execution
+    /// (BUILD-26, hgl-ai#1662).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reused: Option<Reused>,
     /// How long the job waited, from its note's stamp (whole seconds) to the start of its
     /// execution on the builder, in milliseconds (hgl-ai#1321). `None` for a local run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -477,6 +481,71 @@ impl Summary {
                     .and_then(bounded_verdict_reason)
             })
     }
+}
+
+/// How a builder job answered from an identical execution instead of running
+/// (BUILD-26, hgl-ai#1662).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReuseKind {
+    /// It waited for the identical build running when it was claimed.
+    Attached,
+    /// A recent pass of the identical build answered it.
+    Pass,
+}
+
+impl ReuseKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ReuseKind::Attached => "attached",
+            ReuseKind::Pass => "pass",
+        }
+    }
+}
+
+/// The execution whose result a build carries (BUILD-26).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reused {
+    /// The build that ran.
+    pub from: String,
+    /// The builder that ran it.
+    pub host: String,
+    pub how: ReuseKind,
+}
+
+/// Prefix of builder admission records in `HGL_BUILD` (BUILD-26, hgl-ai#1662). Under
+/// [`COMPLETION_PREFIX`], so only a builder's user writes them.
+pub const ADMISSION_PREFIX: &str = "completion.admit.";
+/// Format version of [`Admission`].
+pub const ADMISSION_VERSION: u32 = 1;
+
+/// `completion.admit.<digest>`: the admission record of one build identity.
+pub fn admission_key(identity: &str) -> String {
+    format!(
+        "{ADMISSION_PREFIX}{}",
+        hex::encode(&Sha256::digest(identity.as_bytes())[..16])
+    )
+}
+
+/// `HGL_BUILD/completion.admit.<digest>` (BUILD-26): the one execution of a build
+/// identity that identical jobs follow, and its result once it ended. Written only by
+/// builders, each change a compare-and-set on the revision read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Admission {
+    pub v: u32,
+    /// Everything the result depends on, in the builder's canonical form; the key is
+    /// its digest.
+    pub identity: String,
+    /// The build that runs (or ran) it.
+    pub leader: String,
+    /// The builder running it.
+    pub label: String,
+    pub admitted_at: String,
+    /// After this the leader is presumed gone: another job of the identity may run.
+    pub until: String,
+    /// The leader's final summary (bounded), once it ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<Box<Summary>>,
 }
 
 /// Maximum number of source commits in one projected build base.
@@ -2279,6 +2348,7 @@ mod tests {
     #[test]
     fn a_summary_ran_full_only_with_no_step_chosen_by_path() {
         let mut s = Summary {
+            reused: None,
             builder_job: true,
             slot: None,
             worktree: false,
@@ -2376,6 +2446,7 @@ mod tests {
     #[test]
     fn summary_round_trip() {
         let s = Summary {
+            reused: None,
             builder_job: false,
             slot: None,
             worktree: false,
@@ -2472,6 +2543,7 @@ mod tests {
 
     fn sample_summary(job: &BuildJob, host: &str, status: BuildStatus) -> Summary {
         Summary {
+            reused: None,
             builder_job: true,
             slot: None,
             worktree: job.worktree,
