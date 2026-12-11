@@ -3,6 +3,7 @@
 //! test reads, and its verdicts are written by hand.
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use hgl_ai_proto::build::{BuildJob, BuildStatus, StepStatus, builder_inbox};
@@ -33,6 +34,8 @@ impl Clock for Scripted {
 struct TestPorts<'a> {
     gh: &'a FakeGh,
     s: &'a crate::Settings,
+    /// Cancellations that fail, as a hub that does not answer.
+    cancel_fails: &'a AtomicUsize,
 }
 
 impl Ports for TestPorts<'_> {
@@ -56,12 +59,29 @@ impl Ports for TestPorts<'_> {
             crate::builds::gate(self.gh, self.s, bus, builds, repo, pr, Some(head)).await?;
         Ok((main, states))
     }
+
+    async fn cancel(&self, bus: &Bus, id: &str) -> crate::Result<()> {
+        if self
+            .cancel_fails
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            return Err(crate::Error::Bus(hgl_ai_bus::BusError::Nats(
+                "the hub did not answer".into(),
+            )));
+        }
+        hgl_ai_build::store::cancel_queued(bus, id)
+            .await
+            .map(drop)
+            .map_err(|e| crate::Error::Invalid(e.to_string()))
+    }
 }
 
 struct Rig {
     r: GateRig,
     s: crate::Settings,
     clock: Scripted,
+    cancel_fails: AtomicUsize,
 }
 
 impl Rig {
@@ -75,6 +95,7 @@ impl Rig {
             r,
             s,
             clock: Scripted::new(),
+            cancel_fails: AtomicUsize::new(0),
         })
     }
 
@@ -103,7 +124,11 @@ impl Rig {
     }
 
     async fn look(&self, gh: &FakeGh) {
-        let ports = TestPorts { gh, s: &self.s };
+        let ports = TestPorts {
+            gh,
+            s: &self.s,
+            cancel_fails: &self.cancel_fails,
+        };
         at_ready::look(&ports, &self.r.b, &self.s, &self.s.coord_seat, &self.clock)
             .await
             .unwrap();
@@ -122,6 +147,24 @@ impl Rig {
             out.push((job, run));
         }
         out
+    }
+
+    async fn ledger(&self) -> String {
+        self.r
+            .b
+            .state_get(at_ready::KEY)
+            .await
+            .unwrap()
+            .map(|e| e.value)
+            .unwrap_or_default()
+    }
+
+    async fn put_ledger(&self, v: serde_json::Value) {
+        self.r
+            .b
+            .state_put(at_ready::KEY, &v.to_string())
+            .await
+            .unwrap();
     }
 
     async fn notes_to(&self, seat: &str) -> Vec<Note> {
@@ -204,7 +247,11 @@ async fn two_coordinators_and_a_restart_ask_once() {
     t.ready(&h1, "[codex] Ready").await;
     let gh = t.forge(&h1, &m1);
     // Two looks at once: the lease and the claim leave one build.
-    let ports = TestPorts { gh: &gh, s: &t.s };
+    let ports = TestPorts {
+        gh: &gh,
+        s: &t.s,
+        cancel_fails: &t.cancel_fails,
+    };
     let (a, b) = tokio::join!(
         at_ready::look(&ports, &t.r.b, &t.s, &t.s.coord_seat, &t.clock),
         at_ready::look(&ports, &t.r.b, &t.s, &t.s.coord_seat, &t.clock)
@@ -230,10 +277,113 @@ async fn two_coordinators_and_a_restart_ask_once() {
         .state_replace(at_ready::KEY, &json.to_string(), revision)
         .await
         .unwrap();
+    // Within the minute its coordinator may still be in the ask: nothing is asked again.
+    t.look(&gh).await;
+    assert!(!t.ledger().await.contains("\"asked\":true"));
+    t.clock.advance(TimeDelta::seconds(61));
     t.look(&gh).await;
     assert_eq!(t.jobs().await.len(), 1);
-    let kept = t.r.b.state_get(at_ready::KEY).await.unwrap().unwrap().value;
-    assert!(kept.contains("\"asked\":true"), "{kept}");
+    assert!(t.ledger().await.contains("\"asked\":true"));
+    t.r.stop().await;
+}
+
+/// The loser of a claim moves the cursor past the Ready and the winner stops after the
+/// claim: the claim is asked once, by a later look, not by the Ready.
+#[tokio::test]
+async fn a_claim_left_unasked_is_asked_once_whatever_the_cursor_says() {
+    let Some(t) = Rig::start().await else { return };
+    let (h1, m1) = (t.r.head.clone(), t.r.m1.clone());
+    let gh = t.forge(&h1, &m1);
+    let at = hgl_ai_proto::utc_stamp(t.clock.now());
+    t.put_ledger(serde_json::json!({
+        "cursor": 1_000_000,
+        "prs": {"demo#7": {"head": h1, "author": "w1", "at": at}},
+    }))
+    .await;
+    t.look(&gh).await;
+    assert!(t.jobs().await.is_empty(), "inside the minute");
+    t.clock.advance(TimeDelta::seconds(61));
+    t.look(&gh).await;
+    t.look(&gh).await;
+    assert_eq!(t.jobs().await.len(), 1);
+    assert!(t.ledger().await.contains("\"asked\":true"));
+    // A claim at a head the pull request has left is not asked at all.
+    let h2 = commit_on(&t.r.seed, "feature", &m1, "g.txt", "two\n");
+    let moved = t.forge(&h2, &m1);
+    t.put_ledger(serde_json::json!({
+        "cursor": 1_000_000,
+        "prs": {"demo#7": {"head": h1, "author": "w1", "at": hgl_ai_proto::utc_stamp(t.clock.now())}},
+    }))
+    .await;
+    t.clock.advance(TimeDelta::seconds(61));
+    t.look(&moved).await;
+    assert_eq!(t.jobs().await.len(), 1);
+    t.r.stop().await;
+}
+
+/// The build was sent and the process stopped before it recorded the build: a newer Ready
+/// still stops it, because the build is found by its dispatch intent.
+#[tokio::test]
+async fn a_build_sent_before_a_restart_is_still_stopped_by_a_newer_ready() {
+    let Some(t) = Rig::start().await else { return };
+    let (h1, m1) = (t.r.head.clone(), t.r.m1.clone());
+    let gh = t.forge(&h1, &m1);
+    let ports = TestPorts {
+        gh: &gh,
+        s: &t.s,
+        cancel_fails: &t.cancel_fails,
+    };
+    let builds = GateBuilds::at_ready(t.s.coord_seat.clone(), "lost");
+    ports.gate(&t.r.b, &builds, "demo", 7, &h1).await.unwrap();
+    drop(builds);
+    t.put_ledger(serde_json::json!({
+        "cursor": 1,
+        "prs": {"demo#7": {"head": h1, "author": "w1", "at": hgl_ai_proto::utc_stamp(t.clock.now())}},
+    }))
+    .await;
+    let h2 = commit_on(&t.r.seed, "feature", &m1, "g.txt", "two\n");
+    t.ready(&h2, "[codex] Ready two").await;
+    t.look(&t.forge(&h2, &m1)).await;
+    let jobs = t.jobs().await;
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs[0].1.as_ref().unwrap().status, BuildStatus::NotRun);
+    assert!(jobs[1].0.head == h2 && queued(&jobs[1].1));
+    t.r.stop().await;
+}
+
+/// A cancellation the hub did not answer is kept and tried again; a build already started
+/// is told apart and not kept.
+#[tokio::test]
+async fn a_failed_cancellation_is_retried_and_a_started_build_is_let_go() {
+    let Some(t) = Rig::start().await else { return };
+    let (h1, m1) = (t.r.head.clone(), t.r.m1.clone());
+    t.ready(&h1, "[codex] Ready").await;
+    t.look(&t.forge(&h1, &m1)).await;
+    let h2 = commit_on(&t.r.seed, "feature", &m1, "g.txt", "two\n");
+    // A look tries twice: when the Ready is handled and again at its end.
+    t.cancel_fails.store(2, Ordering::SeqCst);
+    t.ready(&h2, "[codex] Ready two").await;
+    t.look(&t.forge(&h2, &m1)).await;
+    let jobs = t.jobs().await;
+    assert_eq!(jobs.len(), 2);
+    assert!(queued(&jobs[0].1), "the obsolete build is still queued");
+    assert!(t.ledger().await.contains("\"stopping\":[{"));
+    t.look(&t.forge(&h2, &m1)).await;
+    let jobs = t.jobs().await;
+    assert_eq!(jobs[0].1.as_ref().unwrap().status, BuildStatus::NotRun);
+    assert!(queued(&jobs[1].1));
+    assert!(t.ledger().await.contains("\"stopping\":[]"));
+    // A third head, whose predecessor a builder has started: not cancellable, so settled.
+    let h3 = commit_on(&t.r.seed, "feature", &m1, "g.txt", "three\n");
+    let mut run = jobs[1].1.clone().unwrap();
+    run.status = BuildStatus::Running;
+    hgl_ai_build::store::run_put(&t.r.b, &run).await.unwrap();
+    t.ready(&h3, "[codex] Ready three").await;
+    t.look(&t.forge(&h3, &m1)).await;
+    let jobs = t.jobs().await;
+    assert_eq!(jobs.len(), 3);
+    assert_eq!(jobs[1].1.as_ref().unwrap().status, BuildStatus::Running);
+    assert!(t.ledger().await.contains("\"stopping\":[]"));
     t.r.stop().await;
 }
 

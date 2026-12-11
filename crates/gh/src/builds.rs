@@ -116,8 +116,6 @@ pub struct GateBuilds {
     /// Who asked, in the summaries.
     pub requester: String,
     asked: Mutex<BTreeMap<String, Asked>>,
-    /// The ids of the builds this value sent itself, not those it found already asked.
-    made: Mutex<Vec<String>>,
     ahead: Option<Vec<String>>,
     /// Its builds are the coordinator's, asked at Ready (hgl-ai#1741).
     at_ready: bool,
@@ -171,7 +169,6 @@ impl GateBuilds {
             sender,
             requester: requester.into(),
             asked: Mutex::new(BTreeMap::new()),
-            made: Mutex::new(Vec::new()),
             ahead: None,
             at_ready: false,
         }
@@ -184,18 +181,6 @@ impl GateBuilds {
             at_ready: true,
             ..GateBuilds::new(sender, requester)
         }
-    }
-
-    /// The ids of the builds this value sent, in order.
-    pub(crate) fn made(&self) -> Vec<String> {
-        self.made.lock().unwrap_or_else(|e| e.into_inner()).clone()
-    }
-
-    fn sent(&self, id: &str) {
-        self.made
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(id.to_string());
     }
 
     pub(crate) fn ahead(&self, parts: &[String]) -> Self {
@@ -1219,7 +1204,6 @@ async fn resolve(
                 let mut d = dispatch.expect("observed request");
                 d.sent = true;
                 d.at_ready = at_ready;
-                builds.sent(&d.asked.id);
                 d.pr.get_or_insert(w.pr);
                 d.name.get_or_insert_with(|| w.name.into());
                 save_dispatch(bus, pair, &d, revision, lock).await?;
@@ -1376,7 +1360,6 @@ async fn resolve(
         .await?;
     d.sent = true;
     save_dispatch(bus, pair, &d, revision, lock).await?;
-    builds.sent(&a.id);
     builds
         .asked
         .lock()
