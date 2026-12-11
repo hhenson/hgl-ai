@@ -593,7 +593,7 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     PC-11). A Ready older than 6 h is left to the controller. A Ready at a newer head
     cancels the older head's builds this rule sent while they are queued; it stops none a
     landing asked for, and none that a builder has started (a running build is not yet
-    stopped: hgl-ai#1741). A builder starts the jobs it holds that are not `at_ready`
+    stopped: hgl-ai#1806). A builder starts the jobs it holds that are not `at_ready`
     first, so a landing's build is never behind one asked at Ready; a landing that finds
     the pair's build queued as `at_ready` cancels it and asks as its own, and waits for
     one already started. A `fail` of a build goes to the Ready's author as one note

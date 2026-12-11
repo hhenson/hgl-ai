@@ -14,7 +14,7 @@
 //!   nothing (PC-1).
 //! - **A newer Ready stops the older head's builds** this rule asked for while they are
 //!   still queued. It never stops a build a landing asked for, and none that has started:
-//!   a builder cannot yet be told to stop a running build (a limit, hgl-ai#1741).
+//!   a builder cannot yet be told to stop a running build (a limit, hgl-ai#1806).
 //! - **A failed build goes to the author** as one note with its summary, whatever the
 //!   review says: the verdict is read by its key, so a build another command asked for
 //!   counts as well.
