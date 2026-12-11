@@ -250,6 +250,7 @@ fn a_selection_chooses_harnesses_and_never_reaches_a_child() {
         cmd.current_dir(repo.root())
             .env("CARGO_TARGET_DIR", &target)
             .env("CARGO_BUILD_BUILD_DIR", repo.root().join("intermediates"))
+            .env("CARGO_TERM_COLOR", "never")
             .env_remove("HGL_AI_CHANGED_PATHS")
             .env_remove("HGL_AI_CHANGED_ALL");
     };
