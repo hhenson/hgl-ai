@@ -1321,7 +1321,7 @@ fn hgl_core_conformance_map_step_and_selection() {
 
     let step = step_of(&r, "conformance-map");
     assert_eq!(step.platforms.as_deref(), Some(&[Platform::Linux][..]));
-    assert_eq!(step.memcap_gb, Some(4));
+    assert_eq!(step.memcap_gb, Some(2));
     assert_eq!(step.parser, ParserKind::Lines);
     assert_eq!(
         step.needs(),
