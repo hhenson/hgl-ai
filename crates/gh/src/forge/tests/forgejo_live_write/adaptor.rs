@@ -9,6 +9,8 @@ use sha2::Sha256;
 
 use crate::forge::forgejo::adaptor::Receiver;
 
+mod facts;
+
 const SECRET: &str = "fixture signing key";
 const WATCHDOG: Duration = Duration::from_secs(90);
 
@@ -130,25 +132,25 @@ async fn live_signed_merge_deliveries_share_the_lander_fact() {
         .await
         .unwrap();
     admin.provision().await.unwrap();
-    let mut push_only = cfg.clone();
-    push_only
+    let mut unsupported = cfg.clone();
+    unsupported
         .forge
         .as_mut()
         .unwrap()
         .webhooks
         .get_mut("adaptor")
         .unwrap()
-        .events = vec!["push".into()];
-    push_only.validate().unwrap();
+        .events = vec!["create".into()];
+    unsupported.validate().unwrap();
     let ingress = Bus::connect_with(hub.url(), Some(adaptor_cred.clone()))
         .await
         .unwrap();
-    let Err(error) = Receiver::bind(&push_only, "adaptor", ingress).await else {
-        panic!("a push-only subscription started a merge receiver");
+    let Err(error) = Receiver::bind(&unsupported, "adaptor", ingress).await else {
+        panic!("an unsupported subscription started a receiver");
     };
     assert_eq!(
         error.to_string(),
-        "the selected Forgejo webhook must subscribe to pull_request"
+        "the selected Forgejo webhook has no supported subscriptions"
     );
     let ingress = Bus::connect_with(hub.url(), Some(adaptor_cred))
         .await
@@ -314,9 +316,7 @@ async fn live_signed_merge_deliveries_share_the_lander_fact() {
     foreign["repository"]["full_name"] = json!("other/alpha");
     let mut disabled = replay.clone();
     disabled["repository"]["full_name"] = json!("fleet/disabled");
-    let mut ordinary_close = replay;
-    ordinary_close["pull_request"]["merged"] = json!(false);
-    for ignored in [foreign, disabled, ordinary_close] {
+    for ignored in [foreign, disabled] {
         let ignored = ignored.to_string();
         assert_eq!(
             post(

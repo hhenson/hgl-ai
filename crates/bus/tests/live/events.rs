@@ -27,6 +27,7 @@ fn event(id: &str, kind: EventKind) -> Event {
             .then(|| "f53393f1a64070639cdb34a8ad9ef0a752ce3101".into()),
         pr: None,
         merge: None,
+        forge: None,
         task: None,
         note: None,
         turn: None,
@@ -382,6 +383,7 @@ async fn provision_makes_the_responders_durables(layout: Layout) {
         );
         let filter = if [
             hgl_ai_proto::FORGE_BACKUP_SCHEDULE,
+            hgl_ai_proto::timer::SCHEDULE_FORGE_DOCTOR,
             SCHEDULE_RELEASE_BACK,
             hgl_ai_proto::timer::SCHEDULE_FLEET_HEALTH,
         ]

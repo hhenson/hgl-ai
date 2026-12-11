@@ -319,6 +319,34 @@ async fn concurrent_appends_keep_every_line(layout: Layout) {
     assert!(value.ends_with('\n'));
 }
 
+async fn idempotent_append_retries_a_committed_line(layout: Layout) {
+    let Some(hub) = Hub::start(layout) else {
+        return;
+    };
+    hub.ready().await;
+    let bus = hub.bus().await;
+    let first = bus
+        .append_line_once("landed.log", r#"{"id":"stable","put_back":"one"}"#)
+        .await
+        .unwrap();
+    let retry = bus
+        .append_line_once("landed.log", r#"{"id":"stable","put_back":"one"}"#)
+        .await
+        .unwrap();
+    assert_eq!(retry, first);
+    bus.append_line_once("landed.log", r#"{"id":"next","put_back":"two"}"#)
+        .await
+        .unwrap();
+    let value = bus.state_get("landed.log").await.unwrap().unwrap().value;
+    assert_eq!(
+        value.lines().collect::<Vec<_>>(),
+        [
+            r#"{"id":"stable","put_back":"one"}"#,
+            r#"{"id":"next","put_back":"two"}"#
+        ]
+    );
+}
+
 async fn bridge_host_names_the_serving_host(layout: Layout) {
     let Some(hub) = Hub::start(layout) else {
         return;
@@ -789,6 +817,7 @@ live_cases! { shared_token: Token, single_account: Users, role_accounts: Account
     compare_and_set,
     concurrent_tree_merges_lose_nothing,
     concurrent_appends_keep_every_line,
+    idempotent_append_retries_a_committed_line,
     bridge_host_names_the_serving_host,
     ended_tasks_are_shared_and_a_later_end_stands,
     kv_snapshots,

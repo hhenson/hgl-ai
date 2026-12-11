@@ -1378,6 +1378,7 @@ dependencies = [
  "hgl-ai-test-hub",
  "hgl-ai-tree",
  "libc",
+ "proc-macro2",
  "regex",
  "rustix",
  "serde",
