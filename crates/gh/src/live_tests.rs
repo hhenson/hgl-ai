@@ -719,6 +719,8 @@ mod intake;
 mod intent;
 #[path = "tests/live/landing.rs"]
 mod landing;
+#[path = "tests/live/landing_times.rs"]
+mod landing_times;
 #[path = "tests/live/lock.rs"]
 mod lock;
 #[path = "tests/live/merge_ready.rs"]

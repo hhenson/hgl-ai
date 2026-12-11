@@ -12,6 +12,7 @@ use hgl_ai_proto::{Role, STREAM_TURNS, Seat, parse_stamp, repo_key};
 use super::{
     DayReport, Notes, Pull, Records, Timeline, assemble, day as table, gate_jobs, task_of_ready,
 };
+use crate::forge::closing::{ClosingKind, find_closing_matches};
 use crate::forge::{Forge, Guarded};
 use crate::guard::Guard;
 use crate::table::{hold_active, parse_time};
@@ -69,6 +70,18 @@ pub(super) fn task_of_branch(prefix: &str, branch: &str) -> Option<u64> {
     issue.parse().ok().filter(|n| *n > 0)
 }
 
+/// The first issue of this repository that the description closes.
+pub(super) fn task_of_body(full: &str, body: &str) -> Option<u64> {
+    find_closing_matches(full, body)
+        .into_iter()
+        .find(|m| {
+            m.kind == ClosingKind::Close
+                && !m.negated
+                && m.issue.full_repo.eq_ignore_ascii_case(full)
+        })
+        .map(|m| m.issue.number)
+}
+
 /// What the forge says about `repo#number`.
 async fn forge_pull<F: Forge>(
     forge: &F,
@@ -78,19 +91,9 @@ async fn forge_pull<F: Forge>(
     number: u64,
 ) -> Result<Pull> {
     let pr = forge.pull_times(repo, number).await?;
-    let mut task = task_of_branch(&s.branch_prefix, &pr.branch)
-        .or_else(|| task_of_ready(&records.notes, repo, number));
-    if task.is_none() {
-        // A forge that cannot answer leaves the task unknown.
-        let full = s.full(repo);
-        task = forge
-            .closing_issues(repo, number)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .find(|issue| issue.full_repo.eq_ignore_ascii_case(&full))
-            .map(|issue| issue.number);
-    }
+    let task = task_of_branch(&s.branch_prefix, &pr.branch)
+        .or_else(|| task_of_ready(&records.notes, repo, number))
+        .or_else(|| task_of_body(&s.full(repo), &pr.body));
     let task_opened = match task {
         Some(issue) => forge
             .issue(repo, issue)
@@ -225,7 +228,8 @@ pub(super) fn carried(reports: &[(u64, Status)], controller: &Seat, day: NaiveDa
 }
 
 /// Yesterday's table for the controller's status report, when no report since carries it
-/// (hgl-ai#1740). `None`: already carried, or the forge is held.
+/// (hgl-ai#1740). `None`: already carried, or the forge is held. A table is carried once,
+/// so one missing any pull request is an error: the next report reads the day again.
 pub async fn status_section<F: Forge>(
     bus: &Bus,
     forge_for: impl Fn(&str) -> std::result::Result<F, Box<Error>>,
@@ -250,5 +254,11 @@ pub async fn status_section<F: Forge>(
         return Ok(None);
     }
     let report = day(bus, forge_for, s, zone, yesterday).await?;
+    if !report.unread.is_empty() {
+        return Err(invalid(format!(
+            "not readable: {}",
+            report.unread.join(", ")
+        )));
+    }
     Ok(Some(report.render()))
 }

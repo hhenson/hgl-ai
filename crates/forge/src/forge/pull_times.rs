@@ -26,6 +26,7 @@ pub(super) fn parse(v: &Value, number: u64) -> Result<PullTimes> {
         changed_lines: count("additions")
             .zip(count("deletions"))
             .and_then(|(a, d)| a.checked_add(d)),
+        body: text("/body").unwrap_or_default().to_owned(),
     })
 }
 
@@ -39,12 +40,14 @@ mod tests {
     fn times_and_size_need_none_of_the_merge_fields() {
         let mut pr = json!({"number": 7, "merged": true, "additions": 29, "deletions": 3,
             "created_at": "2026-12-11T15:51:22+04:00", "merged_at": "2026-12-11T16:49:19+04:00",
-            "head": {"sha": "1111111111111111111111111111111111111111", "ref": "codex/q5-x"}});
+            "head": {"sha": "1111111111111111111111111111111111111111", "ref": "codex/q5-x"},
+            "body": "Closes #5."});
         let times = parse(&pr, 7).unwrap();
         let utc = |at: Option<chrono::DateTime<chrono::Utc>>| at.unwrap().to_rfc3339();
         assert_eq!(utc(times.created_at), "2026-12-11T11:51:22+00:00");
         assert_eq!(utc(times.merged_at), "2026-12-11T12:49:19+00:00");
         assert_eq!(times.changed_lines, Some(32));
+        assert_eq!(times.body, "Closes #5.");
         assert!(parse(&pr, 8).is_err());
         // A closed, unmerged pull request has no merge time; a missing count, no size.
         pr["merged"] = json!(false);

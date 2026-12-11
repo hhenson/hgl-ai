@@ -464,6 +464,9 @@ fn the_task_comes_from_the_branch_and_the_day_from_the_landed_log() {
     assert_eq!(read::task_of_branch("codex/", "codex/829-test"), Some(829));
     assert_eq!(read::task_of_branch("codex/", "pins-compiler-1234"), None);
     assert_eq!(task_of_ready(&records().notes, "alpha", 7), Some(5));
+    let body = "Does not close #1. Fixes other/repo#2.\nCloses #5.";
+    assert_eq!(read::task_of_body("o/alpha", body), Some(5));
+    assert_eq!(read::task_of_body("o/alpha", "Part of #5."), None);
     let log = "20261130T235959Z alpha #1 aa\n\
                20261201T120000Z Alpha #2 bb\t{}\n\
                20261201T120000Z alpha #2 bb\n\

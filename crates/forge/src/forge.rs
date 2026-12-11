@@ -715,6 +715,8 @@ pub struct PullTimes {
     pub merged_at: Option<DateTime<Utc>>,
     /// Added plus deleted lines, when the forge reports both.
     pub changed_lines: Option<u64>,
+    /// The description, empty when it has none.
+    pub body: String,
 }
 
 /// A pull request with who opened it and where it merges.

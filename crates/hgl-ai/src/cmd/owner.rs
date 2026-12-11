@@ -413,6 +413,8 @@ async fn append_landing_times(
             body.push_str(&table);
         }
         Ok(Ok(None)) => {}
+        // Its own refusals name what was not read; other errors may carry forge text.
+        Ok(Err(e @ hgl_ai_gh::Error::Invalid(_))) => eprintln!("landing times left out: {e}"),
         Ok(Err(_)) | Err(_) => eprintln!("landing times left out: its records were not read"),
     }
 }
