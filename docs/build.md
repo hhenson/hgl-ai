@@ -485,6 +485,28 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   run just linux builds for normal checkins. We can enforce full platform builds on
   our side", hgl-ai#342). Manual CI runs also include macOS. The recipe runs on
   Linux and macOS.
+  - **Stand-in on the forge.** `build gate`, `gh land`, `gh merge-if-clean` and `gh train`
+    still need a GitHub `gh` sign-in, so on the forge they do not run from a seat
+    (hgl-ai#1738). Until they do, a `build run` pass stands in for each verdict the gate
+    names. That is linux and macOS for hgl-ai (ROLE-10); each other repository's gate list
+    names its own. A pass stands in only if all three of these hold:
+    1. **Full recipe.** It is
+       `hgl-ai build run REPO --platform P --head SHA --base main --issue PR`, and every
+       step passed. The only steps allowed to be skipped are those the recipe limits to
+       another trigger or platform (for example `main-release-only`); no step may be left
+       out by path. `hgl-ai build status ID` marks the steps `(full build)`.
+    2. **Current main.** The `tree` in `hgl-ai --json build status ID` equals
+       `git merge-tree --write-tree` of the head on current forge `main`
+       (`git ls-remote origin main`). A build of an older `main` does not count (ROLE-10).
+    3. **Current recipe.** Its `recipe_rev` is the newest revision in
+       `hgl-ai build recipe history REPO`, and `hgl-ai build recipe export REPO` is
+       identical to `recipes/<repo>.toml` on forge `main`
+       (`git show origin/main:recipes/<repo>.toml`).
+       `hgl-ai build recipe check` is the same check, but it also needs `gh` from a seat
+       (hgl-ai#1738).
+
+    A stand-in pass writes no verdict key. A new commit, a moved `main` or a new recipe
+    revision voids it, as it voids a verdict.
   - The builder refuses a verdict for another platform, a job without a pull request, a
     `base` that is not a commit, one limited to some steps, or one pinned to a recipe
     revision. It merges the head onto `base`, runs the current recipe with its path

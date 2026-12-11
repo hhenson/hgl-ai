@@ -153,7 +153,9 @@ In practice:
   The actual head must pass ROLE-20.
   Before each hgl-ai landing, the controller runs the full workspace tests (the recipe's `test` step)
   on a trial merge of the exact head onto current `main` and requires the macOS gate verdict
-  for that pair (BUILD-15). The forge runs no hosted checks; these local runs are the
+  for that pair (BUILD-15). While `build gate` cannot run on the forge (hgl-ai#1738), a
+  full-recipe `build run` pass on linux and on macOS stands in for those verdicts, under
+  BUILD-15's three conditions: full recipe, current forge `main`, current recipe. The forge runs no hosted checks; these local runs are the
   pull request's checks (HPH, 2026-11-30, "The full local tests is what
   supports the remote exception of not needing a full test run. This should be documented as a
   balancing act to reduce wasted builds a local build is faster than remote, if the balance were
@@ -189,15 +191,16 @@ In practice:
   coordinated. When a receipt is required, the change waits for another family.
   Failover preserves access to an independent family (PROTO-17).
 - **ROLE-20 — Checks.** The forge runs no hosted checks; gate builds are the pull request's
-  checks. For each platform the repository gates on (`[github.gate.<repo>] verdicts`), the
-  controller runs `hgl-ai build run REPO --platform P --head SHA --base main --issue PR` at
-  the exact head. It asks for the landing only when every one passes and each build's
-  `tree` (`--json` summary) equals `git merge-tree --write-tree` of the head on current
-  forge `main`. A build of an older `main` does not count (ROLE-10), and the forge must
-  report the pull request mergeable.
-  These runs write no BUILD-15 verdict. `hgl-ai build gate REPO PR`, `gh land` and
+  checks. The gate needs the BUILD-15 verdicts that `[github.gate.<repo>] verdicts` names
+  for the exact head on current `main` and the current recipe, and the forge must report
+  the pull request mergeable. `hgl-ai build gate REPO PR`, `gh land` and
   `gh merge-if-clean` request and judge those verdicts, but they still need a GitHub `gh`
-  sign-in and do not run against the forge from a seat (hgl-ai#1738).
+  sign-in and do not run against the forge from a seat (hgl-ai#1738). Until they do, the
+  controller asks for a landing only on BUILD-15's stand-in: a full-recipe
+  `hgl-ai build run REPO --platform P --head SHA --base main --issue PR` pass for every
+  named platform (linux and macOS for hgl-ai, ROLE-10). Each pass needs a `tree` equal to
+  the head's merge-tree on current forge `main`, and a `recipe_rev` that is the current
+  recipe.
   GitHub's hosted checks gate a release to the public mirror, not a pull request (owner
   decision H, design.md §12.10). `[github.gate.<repo>] hosted` still says how a provider's
   check runs and statuses count; the forge reports none.

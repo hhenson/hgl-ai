@@ -75,8 +75,10 @@ hgl-ai gh approve|sendback REPO PR HEAD --body-file F   one forge comment, then 
                                         (sendback --class C --to SEAT: moves the task up a
                                         class to SEAT in one step, ROLE-15; no assign)
 hgl-ai build run REPO --platform P --head SHA --base main --issue PR [--detach]
-                                        a gate build of the head merged onto forge main
-                                        (docs/roles.md ROLE-20; `build gate` needs `gh`, hgl-ai#1738)
+                                        a gate build of the head merged onto forge main;
+                                        stands in for a verdict only under docs/build.md
+                                        BUILD-15 (`build gate` needs `gh`, hgl-ai#1738)
+hgl-ai build recipe history|export REPO the recipe revisions; the newest one's text
 hgl-ai land pending                     the open Land asks to the operator
 hgl-ai gh release watch SHA             every GitHub workflow run on a release SHA
 hgl-ai gh tap release VERSION           the Homebrew bottle flow (GitHub release target)
@@ -186,10 +188,14 @@ blocked, backlog changes. Judge each receipt at its exact head on the
 current `main`. A merge needs a clean receipt from a family other than the
 author's; with no other family available nothing lands. The forge's `main` is
 protected and only the operator, as the lander, merges. Ask for one landing at a time:
-when the receipts pass at the exact head, and every gate build passes with a `tree` equal
-to the head's merge-tree on current forge `main` (docs/roles.md ROLE-20), send the operator
+when the receipts pass at the exact head, and a gate build stands in for every verdict the
+gate names (linux and macOS for hgl-ai), send the operator
 a Land ask (a `note` to `operator` whose first line is `Land: REPO#PR head SHA`,
-docs/protocol.md §4). After the merge, reconcile it (docs/roles.md ROLE-2):
+docs/protocol.md §4). A gate build stands in only under docs/build.md BUILD-15:
+- full recipe: no step left out by path;
+- its `tree` equals the head's merge-tree on current forge `main`;
+- its `recipe_rev` is the newest in `build recipe history`, and `build recipe export`
+  equals `recipes/<repo>.toml` on forge `main`. After the merge, reconcile it (docs/roles.md ROLE-2):
 1. Check on the forge that it merged at the asked head and that `land pending` no longer
    lists the ask.
 2. Check that `landed.log` has its line (the operator's lander appends it); if not, ask the
