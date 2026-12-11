@@ -1079,7 +1079,8 @@ async fn resolve(
                 _ if sdk_retried && done.is_none() => {
                     return Ok(VerdictState::NotRun(reason));
                 }
-                store::CARGO_CACHE_MISS => avoid = Some(label),
+                // A recorded missing SDK wins over cache recovery: a gate build keeps
+                // going, so a cache miss can come first (r6).
                 _ if !sdk_retried && !sdk_missing.is_empty() => {
                     avoid = Some(label);
                     sdk_retried = true;
@@ -1091,6 +1092,7 @@ async fn resolve(
                 _ if !sdk_missing.is_empty() => {
                     return Ok(VerdictState::NotRun(reason));
                 }
+                store::CARGO_CACHE_MISS => avoid = Some(label),
                 store::ABANDONED | store::CANCELLED => {}
                 _ if moved || train || memory.as_ref().is_some_and(|a| a.id == id) => {
                     return Ok(VerdictState::NotRun(reason));

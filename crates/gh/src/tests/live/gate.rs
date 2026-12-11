@@ -681,7 +681,7 @@ async fn gate_queue_attaches_cancels_and_recovers_without_a_heartbeat() {
 /// once, on another builder that advertises the key; a second one is the verdict.
 #[tokio::test]
 async fn a_missing_sdk_gate_build_is_retried_once_on_a_builder_that_has_it() {
-    missing_sdk_retry(false, None).await;
+    missing_sdk_retry(None, None).await;
 }
 
 /// r22: the same when each build's first not-run step lacks a tool and a later one the
@@ -689,7 +689,16 @@ async fn a_missing_sdk_gate_build_is_retried_once_on_a_builder_that_has_it() {
 /// is still the verdict for a fresh coordinator.
 #[tokio::test]
 async fn a_missing_sdk_behind_a_missing_tool_is_retried_once() {
-    missing_sdk_retry(true, None).await;
+    missing_sdk_retry(Some(TOOL), None).await;
+}
+
+/// r6 (review 8379): the same when each build's first not-run step is a Cargo cache
+/// miss and a later one lacks the SDK: the recorded missing SDK wins over cache recovery,
+/// on the first build (an SDK retry) and on the retry (the verdict, for a fresh
+/// coordinator too).
+#[tokio::test]
+async fn a_missing_sdk_behind_a_cache_miss_is_retried_once() {
+    missing_sdk_retry(Some(hgl_ai_build::store::CARGO_CACHE_MISS), None).await;
 }
 
 /// r22 (review 8256): the retry's final summary never comes. Its builder went away after
@@ -697,12 +706,12 @@ async fn a_missing_sdk_behind_a_missing_tool_is_retried_once() {
 /// reason is a missing tool, and no coordinator may ask for a third build.
 #[tokio::test]
 async fn a_spent_sdk_retry_without_its_summary_from_a_stale_builder_is_final() {
-    missing_sdk_retry(true, Some((Gone::Stale, TOOL))).await;
+    missing_sdk_retry(Some(TOOL), Some((Gone::Stale, TOOL))).await;
 }
 
 #[tokio::test]
 async fn a_spent_sdk_retry_without_its_run_record_is_final() {
-    missing_sdk_retry(true, Some((Gone::Absent, TOOL))).await;
+    missing_sdk_retry(Some(TOOL), Some((Gone::Absent, TOOL))).await;
 }
 
 /// r22 (review on 3b971692): the same when the spent retry reports a Cargo cache miss.
@@ -710,7 +719,7 @@ async fn a_spent_sdk_retry_without_its_run_record_is_final() {
 #[tokio::test]
 async fn a_spent_sdk_retry_reporting_a_cache_miss_from_a_stale_builder_is_final() {
     missing_sdk_retry(
-        true,
+        Some(TOOL),
         Some((Gone::Stale, hgl_ai_build::store::CARGO_CACHE_MISS)),
     )
     .await;
@@ -719,7 +728,7 @@ async fn a_spent_sdk_retry_reporting_a_cache_miss_from_a_stale_builder_is_final(
 #[tokio::test]
 async fn a_spent_sdk_retry_reporting_a_cache_miss_without_its_run_record_is_final() {
     missing_sdk_retry(
-        true,
+        Some(TOOL),
         Some((Gone::Absent, hgl_ai_build::store::CARGO_CACHE_MISS)),
     )
     .await;
@@ -801,7 +810,7 @@ async fn not_run_before_its_summary(
     run
 }
 
-async fn missing_sdk_retry(tool_first: bool, gone: Option<(Gone, &str)>) {
+async fn missing_sdk_retry(first: Option<&str>, gone: Option<(Gone, &str)>) {
     use crate::builds::{VerdictState, verdict_state};
     use hgl_ai_build::{request, store};
     use hgl_ai_proto::build::{BuildStatus, StepStatus, StepSummary};
@@ -830,27 +839,25 @@ async fn missing_sdk_retry(tool_first: bool, gone: Option<(Gone, &str)>) {
     r.b.builder_put(&parked).await.unwrap();
     assert!(matches!(request().await, VerdictState::Building(s) if s.ends_with("of parked")));
     let not_run = async |host: &str| {
-        let reason = if tool_first {
-            "needs tool:cmake: not on PATH".to_string()
-        } else {
-            request::missing_sdk_reason("hgraph-sdks")
+        let reason = match first {
+            Some(first) => first.to_string(),
+            None => request::missing_sdk_reason("hgraph-sdks"),
         };
         let mut run = not_run_before_its_summary(&r, &builds, host, &reason).await;
         run.status = BuildStatus::NotRun;
         let mut tools = StepSummary::new("tools", StepStatus::Pass);
-        if tool_first {
+        if let Some(first) = first {
             tools.status = StepStatus::NotRun;
-            tools.reason = Some("needs tool:cmake: not on PATH".into());
+            tools.reason = Some(first.into());
         }
         let mut st = StepSummary::new("check", StepStatus::NotRun);
         st.reason = Some(request::missing_sdk_reason("hgraph-sdks"));
         run.steps = vec![tools, st];
         store::run_put(&r.b, &run).await.unwrap();
     };
-    let first = match gone {
-        Some((_, reason)) => reason,
-        None if tool_first => "needs tool:cmake",
-        None => "needs sdk:hgraph-sdks",
+    let verdict = match (gone, first) {
+        (Some((_, reason)), _) | (None, Some(reason)) => reason,
+        (None, None) => "needs sdk:hgraph-sdks",
     };
     not_run("parked").await;
     // No other builder advertises it: nothing is asked.
@@ -881,7 +888,7 @@ async fn missing_sdk_retry(tool_first: bool, gone: Option<(Gone, &str)>) {
     }
     let state = request().await;
     assert!(
-        matches!(&state, VerdictState::NotRun(s) if s.contains(first)),
+        matches!(&state, VerdictState::NotRun(s) if s.contains(verdict)),
         "{state:?}"
     );
     // r25: a fresh coordinator, which remembers no ask, reads the spent retry from the
@@ -892,7 +899,7 @@ async fn missing_sdk_retry(tool_first: bool, gone: Option<(Gone, &str)>) {
             .await
             .unwrap();
         assert!(
-            matches!(&state, VerdictState::NotRun(s) if s.contains(first)),
+            matches!(&state, VerdictState::NotRun(s) if s.contains(verdict)),
             "{state:?}"
         );
     }
