@@ -15,6 +15,7 @@
 //! paths = ["crates/bridge/**", "Cargo.lock"] # optional pull request filter
 //! memcap_gb = 64                            # default 32; no cap on a Windows remote
 //! address_limit = false                     # sanitizer builds: no per-process address limit
+//! macos_debug = true                        # allow debugging within the same macOS step sandbox
 //! time = "40m"                              # default 60m
 //! parser = "cargo"                          # default lines
 //! needs = ["sdk:hgraph", "tool:cmake", "step:build"]
@@ -228,6 +229,9 @@ pub struct Step {
     /// where the cap falls back to one (`hgl-ai cap --no-address-limit`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address_limit: Option<bool>,
+    /// Allow a debugger to access processes in the same macOS builder-step sandbox.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub macos_debug: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time: Option<String>,
     #[serde(default)]

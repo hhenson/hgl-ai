@@ -138,6 +138,7 @@ fn step(script: &str) -> StepSpec {
         mem_bytes: 1 << 30,
         time: Duration::from_secs(600),
         address_limit: false,
+        macos_debug: false,
     }
 }
 
