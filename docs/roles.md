@@ -40,22 +40,15 @@ In practice:
 - **ROLE-1 — Owner.** Decides language and specification questions, release
   tags, priorities, and the fleet's budget and mode.
 - **ROLE-2 — Controller** (seat `controller` by default, or `[github] controller`; whatever
-  runtime holds it). The only role that approves, merges and updates configured
+  runtime holds it). The only role that approves, asks for merges and updates configured
   submodule pins. Judges receipts, adds a few probes of its own, sends back or approves,
-  lands one change at a time against the current `main`, and updates `main`
-  and `landed.log`.
-  On hgl-ai, the controller lands only through the delegated lander's exact-head
-  approval with `gh land` and `landing_via_sudo` (see
-  [auto-land setup](install-profiles.md#auto-land-owner-setup)).
-  `gated_main` requires the single code owner's approval, dismisses stale reviews,
-  requires approval of the last push and requires `lint`, `test (ubuntu-latest)`
-  and `web`. The lander supplies the owner's exact-head approval. With no bypass
-  actors, an owner-authored or owner-last-pushed PR cannot obtain that approval;
-  agents author and push PRs.
-  Strict up-to-date checks, admin merges and bypasses are disabled (HPH,
-  2026-11-29, "Ultimately we need to remove the admin merge and rather use fine
-  grained tokens with appropriate rights to manage this. I don't like the having
-  to force to merge", hgl-ai#342).
+  and asks for one landing at a time against the current `main`.
+  The fleet works on the forge (Forgejo, design.md §12). Its `main` is protected and only
+  the lander moves it: when every gate holds at the exact head, the controller sends the
+  operator a Land ask (protocol §4, `Land: REPO#PR head SHA`) and the operator merges it on
+  the forge. `hgl-ai land pending` lists the open asks. After the merge the controller sends
+  `landed` or `closed` to the task's seat. No admin merges or bypasses (HPH, 2026-11-29,
+  "I don't like the having to force to merge", hgl-ai#342).
 - **Screen** (seat and hub role `screen`). The bridge checks a fast model's
   shadow decisions against active rules, the note kind, the sender role and
   the decision log. It forwards sensitive or uncertain notes and records
@@ -84,7 +77,7 @@ In practice:
   programs (accepting and rejecting, with native runtime checks), checks the
   status labels of any rule the change relies on, and sends one receipt.
 - **ROLE-7 — Services.** Deterministic programs, not agents:
-  - *coordinator*: one batched GitHub read at most every 5 minutes into
+  - *coordinator*: one batched forge read at most every 5 minutes into
     `HGL_STATE/prs`; an immediate `note` when a review bot finding or a failed
     check lands on a `ready` or `approved` pull request. Every 15 minutes it
     sends triage one note covering newly opened or reopened items in watched
@@ -105,15 +98,17 @@ In practice:
   hub credential (hgl-ai#16); until then a build that is *not run* goes to the
   controller.
 
-- **ROLE-21 — No direct GitHub access** (the rule is agreed; its mechanism is
-  proposed and not implemented, [design.md](design.md) §11, hgl-ai#755). HPH,
+- **ROLE-21 — No direct forge access** (the rule is agreed; its mechanism is
+  proposed and not implemented, [design.md](design.md) §11 and §12, hgl-ai#755). HPH,
   2026-12-02: "Github access is not meant to be available directly to agents. The
   bridge is meant to handle checkout and check-in of branches. Status checks etc.
-  should be going through the bridge / hub." GitHub is reached only by the bridge, the
-  hub services and the builders. No agent, in a bridge turn or an interactive session,
-  holds a GitHub credential. An agent reads GitHub from hub state and writes by
-  asking: each write is one operation the bridge or a hub service carries out,
-  stamped with the asking seat and recorded.
+  should be going through the bridge / hub." The rule now applies to the forge: it is
+  reached only by the bridge, the hub services and the builders. No agent, in a bridge
+  turn or an interactive session, holds a forge credential. An agent reads the forge from
+  hub state and writes by asking: each write is one operation the bridge or a hub service
+  carries out, stamped with the asking seat and recorded. Until the cut-over, seats use the
+  forge's own token from their host's Git configuration (design.md §12.12). No seat calls
+  GitHub.
 
   | Role | Reads from hub state | Asks for |
   | --- | --- | --- |
@@ -121,7 +116,7 @@ In practice:
   | Reviewer | the pull request, its threads and checks | the review at its exact head with the receipt, thread replies and dismissals |
   | Triage | the backlog, issues and their comments | labels, issue edits, slices, duplicates closed |
   | Architect | issues, pull requests and reviews | design issues and slices, the sign-off; on an assigned design, the work verbs of an implementor |
-  | Controller | all of it | approve, sendback, bot request, tier and other labels, re-runs, landing, batches, pins, releases |
+  | Controller | all of it | approve, sendback, tier and other labels, re-runs, landing, batches, pins, releases |
   | Every seat | every mirrored item | a stamped comment, a new unlabelled issue (ROLE-13), `risk-high` |
 
   Until a role's cut-over (design.md §11.6) the text of ROLE-2 to ROLE-6 and the skill
@@ -139,7 +134,7 @@ In practice:
   a tier. `gh land` and `gh merge-if-clean` recompute the minimum at the head
   being landed and require a tier label at or above it. The highest label
   governs. Anyone may add `risk-high` to raise the minimum to tier 3. Only
-  the owner's removal in GitHub's label history clears that minimum on the PR
+  the owner's removal in the forge's label history clears that minimum on the PR
   or an associated issue.
 - **ROLE-10 — Current main.** A change lands only after its gates ran on the
   `main` it merges onto. When `main` moves, the next candidate is revalidated. A
@@ -148,8 +143,8 @@ In practice:
   The actual head must pass ROLE-20.
   Before each hgl-ai landing, the controller runs the full workspace tests (the recipe's `test` step)
   on a trial merge of the exact head onto current `main` and requires the macOS gate verdict
-  for that pair (BUILD-15). That local run lets GitHub use Linux-only PR CI and skip rebuilding
-  the merge result with strict up-to-date checks off (HPH, 2026-11-30, "The full local tests is what
+  for that pair (BUILD-15). The forge runs no hosted checks; these local runs are the
+  pull request's checks (HPH, 2026-11-30, "The full local tests is what
   supports the remote exception of not needing a full test run. This should be documented as a
   balancing act to reduce wasted builds a local build is faster than remote, if the balance were
   the other way we would wait for the remote build instead.", hgl-ai#342).
@@ -158,8 +153,9 @@ In practice:
   receipt that carries from a reviewed parent. The bridges record the authors'
   families in `HGL_TREES`. Set `[github.gate.<repo>] review_receipt = false` to
   exempt a repository. An architect can sign off on an owner-bar PR they authored.
-  The sign-off family counts among the author families. When the optional review
-  bot is configured, its open P0 and P1 threads at the landing head or along the
+  The sign-off family counts among the author families. The forge has no review bot
+  (design.md §12.10 F); the reviewer seats are the review. When a review bot is
+  configured on a provider, its open P0 and P1 threads at the landing head or along the
   verified receipt-carry chain also block. Set `[github] review_bot = ""` to
   disable it. The coordinator sends the open threads at the current head to the
   reviewer, who replies to each thread and sends back fixes, defers to an issue,
@@ -167,7 +163,7 @@ In practice:
   ancestor when every intervening commit merges a commit reachable from `main`
   with no conflict outside documentation files (`docs/**`, `*.md`): a commit of
   `main`, or the head of the train car ahead once that car has landed (HPH
-  2026-11-29, hgl-ai#231; CI still runs at the new head); an empty
+  2026-11-29, hgl-ai#231; the gate builds still run at the new head); an empty
   remerge-diff, or one that touches only the conflicting documentation files (HPH
   2026-11-28, hgl-ai#215). A merge carries only if main's changes since the merge base
   touch no file the pull request changed, documentation excepted: a conflict-free merge
@@ -182,38 +178,13 @@ In practice:
   no author and needs none. An agent never reviews work it wrote, paired on or
   coordinated. When a receipt is required, the change waits for another family.
   Failover preserves access to an independent family (PROTO-17).
-- **ROLE-20 — Checks.** `gh land` and `gh merge-if-clean` judge check runs and commit
-  statuses before approving the head. GitHub enforces its rules at merge time.
-  The gate requires GitHub to compute the pull request `mergeable` and all configured
-  local build verdicts to pass. The default `hosted = "required"` also requires every
-  listed check to be present and every check present to pass. The `relax_optional`
-  checks may still be running when the path relaxation applies.
-  With `[github.gate.<repo>] hosted = "advisory"` and at least one local verdict configured,
-  the gate waits for every local verdict to pass for the exact head on current `main`.
-  A cached hosted failure in `HGL_STATE/prs` lets `gh land` reach the gate to check or
-  request those verdicts.
-  It lists non-passing or missing hosted checks with states and GitHub links in the gate
-  output and the landed note. hgl-ai uses advisory mode in the built-in gate map.
-  Repositories without local verdicts enforce hosted checks in either mode.
-- **Batch review for hgl-ai (#195).** The controller opens a draft from current
-  `main` with `gh batch open REPO PR@HEAD ...`. Use three to five tier 2 PRs
-  with green CI and no blocking review threads at their exact heads, at most 1,500
-  changed lines in total, and an independent reviewer family. Merge in PR
-  order, omitting conflicts. Open the draft only when at least three remain.
-  Route a `review` note at the draft PR and tip to an independent family.
-  The reviewer reads the integration diff and each member diff, posts
-  findings on the member at its head and sends one
-  PROTO-19 batch receipt. Charge findings involving multiple members to the
-  later member in merge order. Send a PR to single review after an hour if
-  a batch has not formed.
-  `gh batch drop REPO BATCH PR@HEAD` sends back a member with findings and
-  rebuilds the draft. The returned member follows focused single-PR re-review.
-  Further drops may use findings from the same receipt at each member's
-  exact head. Clean verdicts carry only when every remaining member has a
-  clean verdict, the dropped members share no changed file with any
-  remaining member, none touches a global path, and CI passes on the rebuilt
-  tip. Otherwise the reviewer re-reviews the rebuilt tip, focusing on overlap.
-  Batch landing is tracked in hgl-ai#201.
+- **ROLE-20 — Checks.** The forge runs no hosted checks. The gate judges the local build
+  verdicts configured in `[github.gate.<repo>] verdicts` (BUILD-15) for the exact head on
+  current `main`, and the forge must report the pull request mergeable. The controller
+  submits the gate builds (`hgl-ai build run --platform P`) and asks for the landing only
+  when every one passes. GitHub's hosted checks gate a release to the public mirror, not a
+  pull request (owner decision H, design.md §12.10). `[github.gate.<repo>] hosted` still
+  says how a provider's check runs and statuses count; the forge reports none.
 - **ROLE-12 — Pins follow merges.** A merge in `hgl_spec`, `hgl_core` or
   `hgl-compiler` is followed by the wrapper pin update and a new `main` state.
 - **ROLE-13 — No scope creep.** A defect found on the way that the change does
@@ -261,7 +232,7 @@ path, file shape, a parser or metadata can match the finding. Use judgement
 only when the finding requires reading. Install mechanical rules once their
 checks exist. Keep rule text on the hub and post counts on #203, including the
 number and share of findings that were mechanised.
-[Owner ruling on #209](https://github.com/hhenson/hgl-ai/issues/209#issuecomment-7281279027).
+Owner ruling on hgl-ai#209.
 
 `hgl-ai precheck report` reads the hub ledger for landed PRs. The date filter
 uses the UTC landing date. Upkeep uses all recorded evidence. A reported
@@ -379,8 +350,7 @@ is pending in hgl-ai#1070. C1d pool removal also requires the owner's grid confi
 When ROLE-11 requires a receipt, its reviewer is never of the author's family.
 A change a GPT model wrote needs a Neon or Carbon receipt in that case.
 The controller routes specification and Core reviews by hand, following the
-owner's 2026-12-01 preference in [#641](https://github.com/hhenson/hgl-ai/issues/641)
-within ROLE-11's eligibility rules.
+owner's 2026-12-01 preference in hgl-ai#641 within ROLE-11's eligibility rules.
 
 - **ROLE-14 — Spread by subscription.** The table spreads work over the three
   subscriptions (GPT implements runtime work, Claude refactors and tooling, Gemini
@@ -414,7 +384,7 @@ within ROLE-11's eligibility rules.
   `min_free_gb`, and says so to the controller. Below twice `min_free_gb` the controller
   and the owner are alerted (docs/protocol.md PROTO-26).
 - **ROLE-19 — Hold and drain.** While `HGL_STATE/hold` exists, defer every
-  GitHub call that can wait. In `drain` mode, finish in-flight work only and
+  forge call that can wait. In `drain` mode, finish in-flight work only and
   go idle.
 
 ## 5. Hosts
@@ -425,6 +395,6 @@ within ROLE-11's eligibility rules.
 | Linux build hosts | implementors, reviewers, desk | Many cores, 128–256 GiB, 200 GB+ free NVMe |
 | Platform hosts (macOS, Windows) | release and platform gates | Native toolchains |
 
-Hosts share only GitHub and the hub. Moving a seat is stopping its bridge on
+Hosts share only the forge and the hub. Moving a seat is stopping its bridge on
 one host and starting it on another; queued notes follow, because the inbox
 lives on the hub.

@@ -1159,7 +1159,7 @@ note = "console phases"
             "take the first matching work preference's first eligible seat",
             "one whose action is `escalate`, or from a seat whose bridge bypasses the coordinator",
             "a hand-written Ready comment",
-            "Call `gh` only for a fact the hub lacks, at most once per fact per turn",
+            "Read the forge only for a fact the hub lacks, at most once per fact per turn",
             "Never the author's family.",
             "prepare the owner's exact force-merge command",
             "for the interval each tick line below names",

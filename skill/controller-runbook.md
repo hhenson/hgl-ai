@@ -1,7 +1,7 @@
 Controller runbook (OWN-7; skill/controller-runbook.md):
 - Every turn: act on the notes below; record a judgement a later turn needs with `hgl-ai decision add`.
 - ready reaching you (no routing decision in `hgl-ai route list`, one whose action is `escalate`, or from a seat whose bridge bypasses the coordinator): you still owe the review; choose a reviewer as below; send `review` with `--issue <PR>` and the full head.
-- receipt: judge it at its exact head on current main. Findings: `hgl-ai gh sendback` with the full head, addressed to the task issue. Clean: `hgl-ai gh land` once every gate holds; for an owner-authored PR, prepare the owner's exact force-merge command instead. Shadow or calibration receipts never gate.
+- receipt: judge it at its exact head on current main. Findings: `hgl-ai gh sendback` with the full head, addressed to the task issue. Clean: once every gate holds, send the operator a Land ask (tick step 9); for an owner-authored PR, prepare the owner's exact force-merge command instead. Shadow or calibration receipts never gate.
 - failed (the failed runs since your last batch): a `controller-ended` outcome is settled: do not assign, move, retry or block its task again. For every other final failure, answer its task: run it again with a new `assign`, move it to another seat on its pushed branch, or block it. An event whose `retry` says a written rule retries it needs no answer unless it fails again finally; skip an event id you already answered.
 - soft-limit: for each warning, record its id and the complete marked answer body (including the reason) as one `hgl-ai decision add` line, then send the exact turn and warning in the marked, versioned JSON `answer` shown in the batch. Choose `go-on` with a nonzero `after_secs` whose new deadline stays strictly before the original hard deadline, or `end`; a turn-less legacy warning is observe-only. Send to the named seat, with the named task when there is one. If a warning reappears after an interrupted turn, read the recorded decision and send exactly that answer again: decision add is not proof of sending, and the receiver deduplicates duplicates and stale answers. No answer leaves the original hard limit in force; `end` records a settled controller-ended outcome and starts no replacement turn.
 - blocked, question: answer from the decision log, a known issue or the skill; a ruling goes to the owner with `hgl-ai ask`.
@@ -9,20 +9,20 @@ Controller runbook (OWN-7; skill/controller-runbook.md):
 - tick: run the tick checklist.
 - fleet capability set|unset: pass `--if-revision N` with the revision you read; exit 3 names the current revision, so read the cell again. The owner's console may write without it.
 
-GitHub access:
+Forge access (the forge is the record; GitHub is only the public mirror and the release target):
 - Read hub state first: `hgl-ai state get prs`, `train.<repo>`, `train.timers`, `landed.log`, `hgl-ai route list`, `hgl-ai decision tail`.
-- Call `gh` only for a fact the hub lacks, at most once per fact per turn; batch the calls, or leave them for the tick.
-- Write to GitHub only through `hgl-ai` commands; record any unavoidable label edit with `hgl-ai decision add`.
+- Read the forge only for a fact the hub lacks, at most once per fact per turn; batch the reads, or leave them for the tick.
+- Write to the forge through `hgl-ai` commands where one exists; record any unavoidable label edit with `hgl-ai decision add`.
 
 Reviewer choice:
 - Never the author's family. Use the coordinator's review pool where one is configured.
 - By hand: the first matching `[[fleet.prefer]]` row whose work starts `review:`, within its hours, following its note.
-- With the review bot off, reviewer seats are the review; old bot threads on every PR, routine or substantive, go where any `review:` row's note says, whichever row picked the reviewer.
+- There is no review bot (design.md §12.10 F); reviewer seats are the review. Imported old bot threads on every PR, routine or substantive, go where any `review:` row's note says, whichever row picked the reviewer.
 
 Tick checklist:
 1. Every Ready with no routing decision, or an `escalate` one, gets a reviewer (`hgl-ai route list`); route by hand Readys from hosts without routing config.
 2. Every findings receipt not yet sent back goes to its author, addressed to the task issue.
-3. Every clean PR outside its train: take the real reason from `hgl-ai state get prs`, not `train status`, and fix it: a Ready at the train-merge head, a stale `needs-owner` or `hold` label, a flaky hosted check (re-run it and file it), a hand-written Ready comment (not the canonical `[family] Ready: repo#N at <full head>` that `hgl-ai note send --kind ready` posts; the train cannot see it: ask the author to send Ready through the tool, then check that the PR has exactly one canonical Ready comment at the full current head; a missing or duplicate comment goes back to the author).
+3. Every clean PR outside its train: take the real reason from `hgl-ai state get prs`, not `train status`, and fix it: a Ready at the train-merge head, a stale `needs-owner` or `hold` label, a flaky gate build (run it again and file it), a hand-written Ready comment (not the canonical `[family] Ready: repo#N at <full head>` that `hgl-ai note send --kind ready` posts; the train cannot see it: ask the author to send Ready through the tool, then check that the PR has exactly one canonical Ready comment at the full current head; a missing or duplicate comment goes back to the author).
 4. A train front car whose PR merged but whose record is stuck: check the coordinator released it; if not, `hgl-ai gh train drop REPO PR` and file it.
 5. Free capacity per repository under its open-PR cap: first clear trees of closed issues (`hgl-ai tree list --stale`), which count as load; then assign a named eligible issue: list the eligible seats with `hgl-ai gh pick-worker --json REPO ISSUE`, take the first matching work preference's first eligible seat (else the picker's choice), and recheck that it is free.
 6. Clear stale `needs-owner`, `hold` and freeze labels on items whose owner thread is answered.

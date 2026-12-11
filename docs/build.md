@@ -2,8 +2,11 @@
 
 Status: proposed. §1, §2, §2a, BUILD-15 and BUILD-16's role prerequisite are implemented
 (`crates/build`, `crates/gh`);
-§3, the merge queue, is not: today the controller lands with `hgl-ai gh land`
-(`docs/protocol.md` §8). The
+§3, the merge queue, is not: today the controller sends the operator a Land ask once
+the gate verdicts pass, and the operator merges on the forge (`docs/roles.md` ROLE-2,
+`docs/protocol.md` §4, §8). The forge runs no hosted checks; these builds are the pull
+request's checks. GitHub's hosted checks gate a release to the public mirror, not a pull request
+(owner decision H, `docs/design.md` §12.10). The
 current rules are in `docs/protocol.md`, `docs/roles.md` and `docs/design.md`.
 
 Building and testing is deterministic work: a tool runs it, an agent only writes and
@@ -521,11 +524,11 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     `Cargo.lock`. A cache miss or a network-denied dependency fetch yields `not-run`.
     The gate retries on another builder. A code failure remains final for its pair.
   - Verdict keys go on facts, never on a note's word (notes are not authenticated,
-    hgl-ai#16). On a `landed` or `closed` note, a builder asks GitHub for the pull
-    request's state. Once GitHub confirms a merge or closure, the builder purges the PR's
+    hgl-ai#16). On a `landed` or `closed` note, a builder asks the forge for the pull
+    request's state. Once the forge confirms a merge or closure, the builder purges the PR's
     verdicts and durable train requests. Its hourly sweep also finds PRs with only a
     request slot, including candidates closed before admission. Verdict keys and shared dispatch intents expire
-    after 15 days, measured from the hub's write time. While GitHub is on hold or
+    after 15 days, measured from the hub's write time. While the forge is on hold or
     unreachable, request slots stay queued for a later sweep.
   - `hgl-ai build gate REPO PR [--wait] [--timeout DUR]` does the same by hand. It prints
     each verdict for the head on the present `main` and asks for the missing or lost ones.
@@ -770,7 +773,7 @@ label, which holds the same label and the same delivery sequence:
     | Write | Why |
     | --- | --- |
     | Receipts | sent only from an accepted owed record, or as the refusal built from the validated job; one id per delivery |
-    | `trim`, and the purge of an ended pull request's verdicts | true whoever does them: retention, and GitHub's answer |
+    | `trim`, and the purge of an ended pull request's verdicts | true whoever does them: retention, and the forge's answer |
     | `HGL_HOSTS/builder.<label>` and the power record | unchanged here. The record is rewritten each heartbeat and the inbox is the label's, so a stale one moves no job |
     | The legacy verdict copy in `HGL_STATE` | written after the accepted write in `HGL_VERDICTS`; a stale non-final copy can delay the gate until its `until`. Ends with the verdict cutover |
     | Foreground `build run` | no lane and no lease; its id is its own |
@@ -1027,7 +1030,7 @@ record has a fence at both.
   requests that merge cleanly together (or one, for a change marked to land alone), merges
   them onto the current `main` in an integration branch, and sends that one head to the
   builder of every platform the recipe names (Linux, macOS, Windows). When all platforms
-  pass, it lands each pull request in order (`gh` merge at its approved head, `landed.log`,
+  pass, it lands each pull request in order (the forge merge at its approved head, `landed.log`,
   `main`, pins, `landed` notes) and takes the next batch. Platform results are recorded as
   the gate verdicts `hgl-ai gh land` reads.
 - **BUILD-10 — Failure.** When a batch fails, the service bisects it (each half on the
@@ -1538,7 +1541,7 @@ version in the image lock when the workspace version changes.
 
 The recipes accept `HGL_SDK_HGRAPH` and `HGL_SDK_HGRAPH_DEPS` at runtime.
 A supplied conda prefix must appear at its original build path. SDK placement
-and registry selection remain open on [#384](https://github.com/hhenson/hgl-ai/issues/384).
+and registry selection remain open on hgl-ai#384.
 
 ### Linux Podman builder
 
