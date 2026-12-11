@@ -2722,6 +2722,15 @@ async fn a_partitioned_builder_stops_before_its_lease_expires() {
         "{:?}",
         cut_at.elapsed()
     );
+    // The queued write could not land: the build is marked to run again after a restart.
+    assert!(
+        r.root
+            .join("work/builder/logs/lab1")
+            .join(&job.id)
+            .join("requeued")
+            .is_file(),
+        "no requeue marker"
+    );
 }
 
 async fn log_fixture() -> Option<(Rig, hgl_ai_proto::build::Summary)> {
@@ -2880,6 +2889,38 @@ async fn restart_abandons_owned_runs_and_skips_cancelled_deliveries() {
             Some(expected)
         );
     }
+    r.stop().await;
+}
+
+/// hgl-ai#1699: a build the builder stopped to run again, whose queued write did not land
+/// (the hub still shows it running), is not stopped as `owner restarted` at the next start:
+/// its redelivery claims and runs it.
+#[tokio::test]
+async fn a_requeued_build_is_run_again_after_a_restart() {
+    let Some(mut r) = Rig::start().await else {
+        return;
+    };
+    let builder = service::lanes(&r.cfg, PathBuf::from("ssh")).unwrap()[0].record();
+    r.halt().await;
+    let job = r.job("20261127-150000-acacac", &r.heads[0]);
+    let mut running = hgl_ai_build::request::queued(&job, &builder);
+    running.status = BuildStatus::Running;
+    store::run_put(&r.bus, &running).await.unwrap();
+    let dir = r.root.join("work/builder/logs/lab1").join(&job.id);
+    // What the first run left: the request it was claimed for, and the marker.
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("request.json"), serde_json::to_vec(&job).unwrap()).unwrap();
+    std::fs::write(dir.join("requeued"), b"").unwrap();
+    r.send(&job).await;
+    let (stop, svc) = r.second();
+    r.stop = stop;
+    r.svc = Some(svc);
+    let done = r.receipt(&job.id).await;
+    assert_eq!(done.status, BuildStatus::Pass, "{:?}", done.reason);
+    assert!(
+        !dir.join("requeued").exists(),
+        "the marker outlived the claim"
+    );
     r.stop().await;
 }
 

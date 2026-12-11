@@ -1864,6 +1864,8 @@ async fn reconcile_runs(
         if !orphan::active(s.status)
             || record.completion.is_some()
             || timeout.is_some_and(|age| !orphan::overdue(s, now, age))
+            // At a start: a build stopped to run again, whose redelivery claims it.
+            || (timeout.is_none() && requeued(&lane.logs.join(id)))
         {
             continue;
         }
@@ -2242,6 +2244,8 @@ async fn run_job(
             return JobOutcome::Retry;
         }
     }
+    // Claimed again: the hub's record is this run's now.
+    let _ = std::fs::remove_file(lane.logs.join(&job.id).join(REQUEUED_MARKER));
     if let Some(ms) = meta.queued_ms {
         lane.note_queue(ms);
     }
@@ -2265,6 +2269,9 @@ async fn execute_job(
     run: &Arc<Mutex<live::Run>>,
 ) -> Option<Summary> {
     let log_dir = lane.logs.join(&job.id);
+    // The forwarder's hub writes after a cancellation share one budget, from the
+    // cancellation. Registered before the checkout, which may outlast it.
+    let budget = StopBudget::new(cancel);
     // A worktree build never gives a verdict (hgl-ai#1321), whatever the job says.
     if job.worktree && (job.verdict.is_some() || job.full) {
         return Some(driver::not_run(s0, "a worktree build gives no verdict"));
@@ -2391,8 +2398,6 @@ async fn execute_job(
             }
         };
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Summary>();
-        // The hub writes after a cancellation share one budget, from the cancellation.
-        let budget = StopBudget::new(cancel);
         let fwd = {
             let job = job.clone();
             let (bus, dir, lane, budget) =
@@ -2557,13 +2562,20 @@ async fn execute_job(
             s.status = BuildStatus::Queued;
             s.ended_at = None;
             s.reason = Some(store::SHUTDOWN_REQUEUE.into());
-            let _ = budget
-                .run(async {
-                    if lane.awake(bus).await {
-                        let _ = store::run_put_claimed(bus, &s, job, seq).await;
-                    }
-                })
-                .await;
+            // Its own window, from here: the cleanup above may have used the shared
+            // budget, and a healthy hub must still take the write.
+            let landed = tokio::time::timeout(HUB_SIGNALS, async {
+                lane.awake(bus).await
+                    && matches!(store::run_put_claimed(bus, &s, job, seq).await, Ok(true))
+            })
+            .await
+            .unwrap_or(false);
+            if !landed {
+                // The hub still shows the build running: without this, the next start of
+                // the builder stops it as `owner restarted`, and its redelivery is
+                // refused.
+                mark_requeued(&log_dir);
+            }
             return None;
         }
         return Some(driven.summary);
@@ -2657,6 +2669,23 @@ enum Claim {
 const HELD_MAX: usize = 64;
 /// The longest a lane spends signalling the hub about all the jobs it holds at once.
 const HUB_SIGNALS: Duration = Duration::from_secs(5);
+
+/// In a job's log directory: the builder stopped it to run it again, and the hub's record
+/// still shows it running because the queued write did not land. The next start of the
+/// builder leaves that record for the redelivery to claim, where it would stop it as
+/// `owner restarted` (hgl-ai#1699).
+const REQUEUED_MARKER: &str = "requeued";
+
+fn mark_requeued(log_dir: &Path) {
+    // Never creates the directory: one without the request file is another request's.
+    if let Err(e) = std::fs::write(log_dir.join(REQUEUED_MARKER), b"") {
+        tracing::warn!("marking {} to run again: {e}", log_dir.display());
+    }
+}
+
+fn requeued(log_dir: &Path) -> bool {
+    log_dir.join(REQUEUED_MARKER).is_file()
+}
 
 /// The hub writes of one job after it is cancelled: they share [`HUB_SIGNALS`] from the
 /// moment of cancellation, a write already waiting on the hub included, so a lane stopping
