@@ -1625,9 +1625,9 @@ async fn lane_loop(
                         JobOutcome::Retry
                     } else {
                         let at = d.note.created_at.clone();
-                        run_job(
+                        Box::pin(run_job(
                             &bus, &lane, &settings, &job, &cancel, &budget, d.seq, &run, &at,
-                        )
+                        ))
                         .await
                     }
                 }
@@ -2285,11 +2285,7 @@ async fn run_job(
     if let Some(ms) = meta.queued_ms {
         lane.note_queue(ms);
     }
-    match execute_job(
-        bus, lane, settings, job, cancel, &budget, meta, s0, seq, run,
-    )
-    .await
-    {
+    match execute_job(bus, lane, settings, job, cancel, budget, meta, s0, seq, run).await {
         Some(summary) => JobOutcome::Publish(Box::new(summary)),
         None => {
             // Claimed, and handed back for its redelivery (a shutdown or a cancellation,
