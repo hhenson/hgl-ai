@@ -61,11 +61,9 @@ impl Ports for TestPorts<'_> {
     }
 
     async fn cancel(&self, bus: &Bus, id: &str) -> crate::Result<()> {
-        if self
-            .cancel_fails
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-            .is_ok()
-        {
+        // One test task: the load and the subtraction are not raced.
+        if self.cancel_fails.load(Ordering::SeqCst) > 0 {
+            self.cancel_fails.fetch_sub(1, Ordering::SeqCst);
             return Err(crate::Error::Bus(hgl_ai_bus::BusError::Nats(
                 "the hub did not answer".into(),
             )));
