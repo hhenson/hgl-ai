@@ -2401,14 +2401,13 @@ async fn execute_job(
                     if lane.awake(&bus).await {
                         // Bounded once cancelled: a lane stopping for a partition must not
                         // wait out the hub's request timeout for each last update.
-                        match bounded_when_cancelled(
+                        if let Some(Err(e)) = bounded_when_cancelled(
                             &cancel,
                             store::run_put_claimed(&bus, &s, &job, seq),
                         )
                         .await
                         {
-                            Some(Err(e)) => tracing::warn!("writing run {}: {e}", s.id),
-                            Some(Ok(_)) | None => {}
+                            tracing::warn!("writing run {}: {e}", s.id);
                         }
                     }
                 }
