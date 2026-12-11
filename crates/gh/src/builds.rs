@@ -314,7 +314,7 @@ impl LandingTrees {
 
     /// The tree of `head` merged onto `base`; `None` on a conflict or when Git cannot say,
     /// so the gate asks for a build as it would without this.
-    async fn of(&self, head: &str, base: &str) -> Option<String> {
+    pub(crate) async fn of(&self, head: &str, base: &str) -> Option<String> {
         let pair = (head.to_string(), base.to_string());
         if let Some(t) = self
             .seen

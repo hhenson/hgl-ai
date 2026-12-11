@@ -26,6 +26,7 @@
 //! needs; [`evaluate`] fetches facts until it decides, and acts unless it is a dry run.
 
 mod carry;
+pub(crate) mod generated;
 mod owner_questions;
 mod signoff;
 pub(crate) mod stack;
@@ -204,6 +205,14 @@ pub struct Facts {
     pub authors: Option<std::result::Result<Vec<Family>, String>>,
     /// The verified first-parent chain, excluding the head and ending at the reviewed commit.
     pub receipt_carry: Option<std::result::Result<Option<Vec<String>>, String>>,
+    /// The repository's declared generated files, read with the receipts (hgl-ai#1750).
+    /// Empty: no declaration, and the carry is as it was.
+    pub(crate) declared: Vec<hgl_ai_build::recipe::Generated>,
+    /// A chain that carries only over declared generated files, or why it was not checked.
+    pub(crate) generated_carry:
+        Option<std::result::Result<Option<generated::GeneratedCarry>, String>>,
+    /// What the gate's builds prove of that chain's checks.
+    pub(crate) generated_proof: Option<generated::Proof>,
     pub tier: Option<LandingTier>,
     /// Declared closing issues resolved for this PR (`--closes`, ledger, trees, branch, `Closes-task:`).
     pub declared_closing: Option<Box<[IssueRef]>>,
@@ -230,6 +239,10 @@ pub enum Need {
     OwnerQuestion,
     Authors,
     ReceiptCarry,
+    /// hgl-ai#1750: the chain over declared generated files.
+    GeneratedCarry,
+    /// hgl-ai#1750: the builds' proof of its checks.
+    GeneratedProof,
     ClosingKeywords,
 }
 
@@ -828,6 +841,7 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
         }
     }
     let mut carried = None;
+    let mut generated_line = None;
     if needs_receipt {
         let authors = need!(f.authors, Need::Authors);
         let receipts = need!(f.receipts, Need::Receipts);
@@ -891,6 +905,84 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
                                     false,
                                 );
                             }
+                        }
+                    }
+                }
+                // hgl-ai#1750: a change in declared generated files alone carries when the
+                // step that checks them passed in a build of the tree that lands.
+                if carried.is_none()
+                    && !f.declared.is_empty()
+                    && verdicts.get(head) != Some(&Verdict::Findings)
+                    && verdicts.values().any(|v| *v == Verdict::Clean)
+                {
+                    match need!(f.generated_carry, Need::GeneratedCarry) {
+                        Ok(Some(g)) => {
+                            if let Some(commit) =
+                                g.ancestors.iter().find(|sha| threads.bot_at(sha) != 0)
+                            {
+                                return blocked(
+                                    GateFailure::Unresolved,
+                                    format!(
+                                        "{line} unresolved bot P0/P1 threads at carried commit {} BLOCKED",
+                                        short(commit)
+                                    ),
+                                    false,
+                                );
+                            }
+                            let _ = need!(f.verdicts, Need::Verdicts);
+                            match need!(f.generated_proof, Need::GeneratedProof) {
+                                generated::Proof::Passed(checks) => {
+                                    let reviewed = g.ancestors.last().map_or("", String::as_str);
+                                    let ran: Vec<String> = checks
+                                        .iter()
+                                        .map(|c| {
+                                            format!(
+                                                "{} in build {} ({}) on tree {}",
+                                                c.step,
+                                                c.build,
+                                                c.verdict,
+                                                short(&c.tree)
+                                            )
+                                        })
+                                        .collect();
+                                    generated_line = Some(format!(
+                                        " receipt carried from {reviewed} over generated files {}: checked by step {} (hgl-ai#1750)",
+                                        single_line(&g.files.join(","), 256),
+                                        single_line(&ran.join("; "), 512)
+                                    ));
+                                    carried = g.ancestors.last();
+                                }
+                                generated::Proof::Waiting(open) => {
+                                    let mut outcome = Outcome::new(
+                                        Kind::Wait,
+                                        format!(
+                                            "{line} receipt carry over generated files {} waits for the build of step {}: {} WAIT",
+                                            single_line(&g.files.join(","), 256),
+                                            single_line(&g.steps.join(","), 128),
+                                            single_line(open, 256)
+                                        ),
+                                        true,
+                                        head,
+                                    );
+                                    outcome.waiting_for_verdict = true;
+                                    return Step::Done(outcome);
+                                }
+                                generated::Proof::Refused(no) => why.push_str(&format!(
+                                    "; generated files {} do not carry: {}",
+                                    single_line(&g.files.join(","), 256),
+                                    single_line(no, 512)
+                                )),
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            return done(
+                                Kind::Blocked,
+                                format!(
+                                    "{line} ROLE-11: receipt carry over generated files could not be checked ({e}) BLOCKED"
+                                ),
+                                false,
+                            );
                         }
                     }
                 }
@@ -1113,7 +1205,9 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
             checks.len()
         ));
     }
-    if let Some(from) = carried.filter(|_| repo == RECEIPT_CARRY_REPO) {
+    if let Some(generated) = generated_line {
+        line.push_str(&generated);
+    } else if let Some(from) = carried.filter(|_| repo == RECEIPT_CARRY_REPO) {
         line.push_str(&format!(" receipt carried from {from} (verified merge)"));
     }
     let files = need!(f.pr_files, Need::PrFiles);
@@ -1821,6 +1915,7 @@ async fn fill<F: Forge>(
             f.update_files = Some((mine, theirs));
         }
         Need::Receipts => {
+            f.declared = generated::declared(bus, repo).await;
             f.receipts = Some(match bus {
                 Some(b) => {
                     Ok(
@@ -1896,6 +1991,54 @@ async fn fill<F: Forge>(
                 )
             };
             f.receipt_carry = Some(from);
+        }
+        Need::GeneratedCarry => {
+            let main = f
+                .main
+                .as_deref()
+                .ok_or_else(|| resp("receipt carry", "no main"))?;
+            let paths: Vec<String> = f
+                .declared
+                .iter()
+                .flat_map(|g| g.paths.iter().cloned())
+                .collect();
+            let url = if repo == RECEIPT_CARRY_REPO {
+                s.receipt_carry_url.clone()
+            } else {
+                s.clone_url_for(repo)
+            };
+            let chain = carry::from_remote_declared(
+                &url,
+                &head,
+                &[main],
+                &carry_verdicts(f),
+                forge.git_read_token(),
+                carry::Policy::Review,
+                &paths,
+            )
+            .await
+            .map(|chain| {
+                chain
+                    .map(|c| generated::GeneratedCarry::new(&f.declared, c.ancestors, &c.generated))
+            });
+            f.generated_carry = Some(chain);
+        }
+        Need::GeneratedProof => {
+            let Some(Ok(Some(g))) = &f.generated_carry else {
+                return Err(resp("generated carry", "no chain"));
+            };
+            let base = f.verdict_base.as_deref().unwrap_or(main);
+            let trees = crate::builds::LandingTrees::new(
+                position
+                    .and_then(|p| p.projected_url())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| s.clone_url_for(repo)),
+                forge.git_read_token(),
+            );
+            let landing = trees.of(&head, base).await;
+            let seen =
+                generated::evidence(bus, repo, f.verdicts.as_deref().unwrap_or_default()).await?;
+            f.generated_proof = Some(generated::judge(g, landing.as_deref(), &seen));
         }
         Need::ClosingKeywords => {
             let (declared, block) = Box::pin(closing_block_for_pr(
@@ -2906,6 +3049,9 @@ mod tests {
             owner_question: None,
             authors: Some(Ok(vec![Family::Gpt])),
             receipt_carry: None,
+            declared: Vec::new(),
+            generated_carry: None,
+            generated_proof: None,
             tier: Some(LandingTier::Labeled(3)),
             declared_closing: Some(Box::new([])),
             closing_block: Some(None),
@@ -3409,6 +3555,176 @@ mod tests {
             assert!(receipt_check(&Ok(vec![family]), &receipts, HEAD).is_err());
             assert!(receipt_check(&Ok(vec![Family::Gpt]), &receipts, MAIN).is_err());
         }
+    }
+
+    /// hgl-ai#1750: the reviewed head, the declared files that differ, and the build that ran
+    /// the check, from facts a scripted repository and its builds would give.
+    fn generated_facts() -> (Facts, GateRules, String) {
+        use generated::{Check, GeneratedCarry, Proof};
+        let head = "a".repeat(40);
+        let mut f = allowed();
+        f.pr.head.clone_from(&head);
+        f.declared = vec![hgl_ai_build::recipe::Generated {
+            step: "check".into(),
+            paths: vec!["map.json".into()],
+        }];
+        let mut rules = rules();
+        rules.verdicts = vec!["linux".into()];
+        rules.required_checks.clear();
+        f.generated_carry = Some(Ok(Some(GeneratedCarry {
+            ancestors: vec!["b".repeat(40), HEAD.into()],
+            files: vec!["map.json".into()],
+            steps: vec!["check".into()],
+        })));
+        f.verdicts = Some(vec![verdict_at(&head, "linux", true)]);
+        f.generated_proof = Some(Proof::Passed(vec![Check {
+            step: "check".into(),
+            build: "b-17".into(),
+            verdict: "linux".into(),
+            tree: "c".repeat(40),
+        }]));
+        (f, rules, head)
+    }
+
+    fn verdict_at(head: &str, name: &str, pass: bool) -> VerdictResult {
+        let (n, state) = verdict(name, pass);
+        let state = match state {
+            VerdictState::Pass(v) => VerdictState::Pass(v.replacen(HEAD, head, 1)),
+            VerdictState::Fail(v) => VerdictState::Fail(v.replacen(HEAD, head, 1)),
+            other => other,
+        };
+        (n, state)
+    }
+
+    #[test]
+    fn a_review_carries_over_generated_files_whose_check_passed_on_the_landing_tree() {
+        let (mut f, rules, head) = generated_facts();
+        let step = |f: &Facts| decide(f, REPO, &head, &rules, &Opts::default());
+        // The chain, the builds and their proof are read in that order.
+        let (mut asking, ..) = generated_facts();
+        asking.generated_carry = None;
+        asking.verdicts = None;
+        asking.generated_proof = None;
+        assert_eq!(step(&asking), Step::Need(Need::GeneratedCarry));
+        asking.generated_carry.clone_from(&f.generated_carry);
+        assert_eq!(step(&asking), Step::Need(Need::Verdicts));
+        asking.verdicts.clone_from(&f.verdicts);
+        assert_eq!(step(&asking), Step::Need(Need::GeneratedProof));
+
+        // The line names the reviewed head, the files and the build.
+        let Step::Merge(line) = step(&f) else {
+            panic!("{:?}", step(&f));
+        };
+        for fact in [
+            format!("receipt carried from {HEAD} over generated files map.json"),
+            "step check in build b-17 (linux) on tree cccccccc".to_string(),
+        ] {
+            assert!(line.contains(&fact), "{fact}: {line}");
+        }
+
+        // The step skipped, run on another tree, failed or not run: the reason says which.
+        for (proof, why) in [
+            (
+                generated::Proof::Refused("linux build b-17: step check skipped".into()),
+                "step check skipped",
+            ),
+            (
+                generated::Proof::Refused(
+                    "linux build b-17 ran check on dddddddddddd, not the tree that lands cccccccccccc"
+                        .into(),
+                ),
+                "not the tree that lands",
+            ),
+        ] {
+            f.generated_proof = Some(proof);
+            let Step::Done(o) = step(&f) else {
+                panic!("refused")
+            };
+            assert!(
+                o.kind == Kind::Blocked
+                    && o.line.contains("do not carry")
+                    && o.line.contains(why)
+                    && !o.line.contains("receipt carried from"),
+                "{}",
+                o.line
+            );
+        }
+        // A build still to come is waited for.
+        f.generated_proof = Some(generated::Proof::Waiting("linux: queued".into()));
+        let Step::Done(o) = step(&f) else {
+            panic!("waiting")
+        };
+        assert!(
+            o.kind == Kind::Wait && o.retry && o.waiting_for_verdict,
+            "{}",
+            o.line
+        );
+    }
+
+    #[test]
+    fn generated_files_carry_nothing_without_a_declaration_a_clean_receipt_or_resolved_threads() {
+        let (mut f, rules, head) = generated_facts();
+        let step = |f: &Facts| decide(f, REPO, &head, &rules, &Opts::default());
+        // No declaration: as today.
+        let declared = std::mem::take(&mut f.declared);
+        let Step::Done(o) = step(&f) else {
+            panic!("no declaration")
+        };
+        assert!(
+            o.kind == Kind::Blocked && o.line.contains("no clean review receipt"),
+            "{}",
+            o.line
+        );
+        f.declared = declared;
+        // A findings receipt at the head does not carry.
+        let mut bad = receipt();
+        bad.verdict = Verdict::Findings;
+        bad.head.clone_from(&head);
+        f.receipts = Some(Ok(vec![seen("r1", receipt()), seen("r1", bad)]));
+        let Step::Done(o) = step(&f) else {
+            panic!("findings")
+        };
+        assert!(
+            o.kind == Kind::Blocked && !o.line.contains("receipt carried"),
+            "{}",
+            o.line
+        );
+        f.receipts = Some(Ok(vec![seen("r1", receipt())]));
+        // No clean receipt in the chain.
+        f.receipts = Some(Ok(vec![]));
+        let Step::Done(o) = step(&f) else {
+            panic!("no receipt")
+        };
+        assert!(
+            o.kind == Kind::Blocked && !o.line.contains("receipt carried"),
+            "{}",
+            o.line
+        );
+        f.receipts = Some(Ok(vec![seen("r1", receipt())]));
+        // A chain with nothing to check is not this rule's.
+        f.generated_carry = Some(Ok(None));
+        let Step::Done(o) = step(&f) else {
+            panic!("no chain")
+        };
+        assert!(
+            o.kind == Kind::Blocked && o.line.contains("no clean review receipt"),
+            "{}",
+            o.line
+        );
+        // An unresolved bot P0/P1 thread along the chain still blocks.
+        let (mut f, ..) = generated_facts();
+        f.threads = Some(BlockingThreads {
+            bot: vec![("b".repeat(40), 1)].into_iter().collect(),
+            ..BlockingThreads::default()
+        });
+        let Step::Done(o) = step(&f) else {
+            panic!("threads")
+        };
+        assert!(
+            o.kind == Kind::Blocked && o.line.contains("unresolved"),
+            "{}",
+            o.line
+        );
     }
 
     #[test]

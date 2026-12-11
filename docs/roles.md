@@ -177,6 +177,22 @@ In practice:
   only, and only when a clean receipt already covers the work before the merge; an
   intervening non-merge commit needs a fresh receipt. A findings receipt at any merge
   in the chain requires a clean other-family receipt at that commit to carry.
+  Generated files carry for every repository whose recipe declares them (hgl-ai#1721,
+  hgl-ai#1750). HPH, 2026-12-11: "Owner ruling (HPH 2026-12-11): option a. When a
+  reviewed PR's only difference since its review is in files the repository declares
+  as generated, and the gate ran the check that regenerates them on the exact merge
+  tree, the review carries automatically: no reviewer round. This amends ROLE-11 for
+  generated files." A clean receipt covers a head whose commits since it are merges of
+  a commit reachable from `main` and commits that change declared files only, where a
+  merge's conflicts, edits and overlap with `main`'s changes are in documentation or
+  declared files, and the declared step passed in a gate build of the exact tree that
+  lands (the head merged onto its `main`). A difference in any other file (the
+  hgl-ai#606 rule stays), a step skipped, failed, not run or run on another tree, a
+  findings receipt, or an open P0 or P1 bot thread along the chain does not carry. The
+  gate's line names the reviewed head, the generated files that differ and the build
+  that ran the check; `gh merge-if-clean --dry-run` prints it. A repository with no
+  declaration carries as before. The merge train does not read this carry yet: it
+  asks for a merge-only review.
   The proof uses each merge's first-parent `.gitattributes` and Git 2.43 or later.
   A pull request the tool makes (the wrapper's pins) has
   no author and needs none. An agent never reviews work it wrote, paired on or

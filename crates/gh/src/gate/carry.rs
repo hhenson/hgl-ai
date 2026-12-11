@@ -15,6 +15,15 @@ pub(super) enum Policy {
     Signoff,
 }
 
+/// A proven chain from the head to a reviewed commit.
+pub(super) struct Chain {
+    /// The first-parent commits from the head's parent to the reviewed commit, which is last.
+    pub(super) ancestors: Vec<String>,
+    /// The declared generated files (not documentation) the chain changed, which only a
+    /// declaration lets it carry; empty when it would carry without one (hgl-ai#1750).
+    pub(super) generated: BTreeSet<String>,
+}
+
 /// A merged commit counts when it is reachable from one of `bases`: `main`, and for a
 /// receipt waiting on a train, the car ahead.
 pub(super) async fn from_remote(
@@ -25,6 +34,34 @@ pub(super) async fn from_remote(
     token: Option<&str>,
     policy: Policy,
 ) -> Proof<Option<Vec<String>>> {
+    Ok(
+        from_remote_declared(url, head, bases, verdicts, token, policy, &[])
+            .await?
+            .map(|chain| chain.ancestors),
+    )
+}
+
+/// [`from_remote`] where the repository declares `generated` files (hgl-ai#1750): a commit
+/// that changes only those files, and a merge whose conflicts, edits and overlap with
+/// `main` are in documentation or those files, also carry. What only the declaration let
+/// through is named in the chain. It applies to review carries only.
+pub(super) async fn from_remote_declared(
+    url: &str,
+    head: &str,
+    bases: &[&str],
+    verdicts: &BTreeMap<&str, Verdict>,
+    token: Option<&str>,
+    policy: Policy,
+    generated: &[String],
+) -> Proof<Option<Chain>> {
+    let declared: BTreeSet<&[u8]> = if policy == Policy::Review {
+        generated.iter().map(|g| g.as_bytes()).collect()
+    } else {
+        BTreeSet::new()
+    };
+    // Documentation carries by ruling; a declared file carries only with a passing check.
+    let allowed = |path: &[u8]| documentation(path) || declared.contains(path);
+    let mut relied: BTreeSet<Vec<u8>> = BTreeSet::new();
     let mut wanted = vec![head];
     wanted.extend_from_slice(bases);
     let scratch = fetch_commits(url, &wanted, token)
@@ -48,6 +85,23 @@ pub(super) async fn from_remote(
         )
         .await?;
         let fields: Vec<&str> = info.split_whitespace().collect();
+        if let [_, parent] = fields.as_slice()
+            && !declared.is_empty()
+        {
+            // A commit on the branch that changes declared generated files alone.
+            let changed = changed_paths(git, parent, &commit).await?;
+            if !changed.iter().all(|p| declared.contains(p.as_slice())) {
+                return Ok(None);
+            }
+            rely(&mut relied, &declared, changed.iter().map(Vec::as_slice));
+            ancestors.push((*parent).to_string());
+            match verdicts.get(parent) {
+                Some(Verdict::Clean) => return Ok(Some(chain(ancestors, relied))),
+                Some(Verdict::Findings) => return Ok(None),
+                None => commit = (*parent).to_string(),
+            }
+            continue;
+        }
         let [tree, parent, merged] = fields.as_slice() else {
             return Ok(None);
         };
@@ -95,7 +149,7 @@ pub(super) async fn from_remote(
                     terminated = true;
                     break;
                 }
-                if !documentation(path) {
+                if !allowed(path) {
                     return Ok(None);
                 }
                 conflicts.insert(path);
@@ -106,8 +160,11 @@ pub(super) async fn from_remote(
         }
         // A conflict-free merge does not mean a reviewed edit still behaves as reviewed: main
         // may change what it means from another line of the same file (hgl-ai#606).
-        if policy == Policy::Review && !disjoint_changes(git, parent, merged).await? {
-            return Ok(None);
+        if policy == Policy::Review {
+            let Some(overlap) = disjoint_changes(git, parent, merged, &declared).await? else {
+                return Ok(None);
+            };
+            rely(&mut relied, &declared, overlap.iter().map(Vec::as_slice));
         }
         if policy == Policy::Review && auto_tree != *tree {
             let diff = output(
@@ -123,17 +180,19 @@ pub(super) async fn from_remote(
                 ],
             )
             .await?;
-            if diff
-                .split(|&b| b == 0)
-                .filter(|p| !p.is_empty())
-                .any(|p| !conflicts.contains(p))
+            let edited: Vec<&[u8]> = diff.split(|&b| b == 0).filter(|p| !p.is_empty()).collect();
+            if edited
+                .iter()
+                .any(|p| !conflicts.contains(p) && !declared.contains(p))
             {
                 return Ok(None);
             }
+            rely(&mut relied, &declared, edited.iter().copied());
         }
+        rely(&mut relied, &declared, conflicts.iter().copied());
         ancestors.push((*parent).to_string());
         match verdicts.get(parent) {
-            Some(Verdict::Clean) => return Ok(Some(ancestors)),
+            Some(Verdict::Clean) => return Ok(Some(chain(ancestors, relied))),
             Some(Verdict::Findings) => return Ok(None),
             None => commit = (*parent).to_string(),
         }
@@ -164,17 +223,50 @@ async fn same_changes(git: &Path, parent: &str, merged: &str, tree: &str) -> Pro
     Ok(output(git, &changes(base, parent)).await? == output(git, &changes(merged, tree)).await?)
 }
 
-/// Whether main's changes since the merge base touch no file the pull request changed.
-/// Documentation may overlap: its conflict resolutions carry by ruling (hgl-ai#215). With no
-/// single merge base nothing is shown, so nothing carries.
-async fn disjoint_changes(git: &Path, parent: &str, merged: &str) -> Proof<bool> {
+/// Record the declared generated files among `paths` that a carry relies on.
+fn rely<'a>(
+    relied: &mut BTreeSet<Vec<u8>>,
+    declared: &BTreeSet<&[u8]>,
+    paths: impl Iterator<Item = &'a [u8]>,
+) {
+    relied.extend(
+        paths
+            .filter(|p| declared.contains(p) && !documentation(p))
+            .map(<[u8]>::to_vec),
+    );
+}
+
+fn chain(ancestors: Vec<String>, relied: BTreeSet<Vec<u8>>) -> Chain {
+    Chain {
+        ancestors,
+        generated: relied
+            .iter()
+            .map(|p| String::from_utf8_lossy(p).into_owned())
+            .collect(),
+    }
+}
+
+/// The files both sides changed, when main's changes since the merge base touch no file the
+/// pull request changed but `allowed` ones: documentation (its conflict resolutions carry by
+/// ruling, hgl-ai#215) and declared generated files. `None` when another file overlaps. With
+/// no single merge base nothing is shown, so nothing carries.
+async fn disjoint_changes(
+    git: &Path,
+    parent: &str,
+    merged: &str,
+    declared: &BTreeSet<&[u8]>,
+) -> Proof<Option<BTreeSet<Vec<u8>>>> {
     let bases = success(git, &["merge-base", "--all", parent, merged]).await?;
     let [base] = bases.split_whitespace().collect::<Vec<_>>()[..] else {
-        return Ok(false);
+        return Ok(None);
     };
     let mine = changed_paths(git, base, parent).await?;
     let theirs = changed_paths(git, base, merged).await?;
-    Ok(mine.intersection(&theirs).all(|path| documentation(path)))
+    let overlap: BTreeSet<Vec<u8>> = mine.intersection(&theirs).cloned().collect();
+    Ok(overlap
+        .iter()
+        .all(|path| documentation(path) || declared.contains(path.as_slice()))
+        .then_some(overlap))
 }
 
 async fn changed_paths(git: &Path, base: &str, to: &str) -> Proof<BTreeSet<Vec<u8>>> {
@@ -290,6 +382,38 @@ mod tests {
             .await
             .unwrap()
             .and_then(|mut ancestors| ancestors.pop())
+        }
+
+        /// The chain `carry` finds when the repository declares `generated`, as the reviewed
+        /// commit and the declared files it relied on.
+        async fn carry_declared(
+            &self,
+            candidates: &[&str],
+            generated: &[&str],
+        ) -> Option<(String, Vec<String>)> {
+            from_remote_declared(
+                self.0.path().to_str().unwrap(),
+                &self.git(&["rev-parse", "HEAD"]),
+                &[&self.git(&["rev-parse", "main"])],
+                &candidates
+                    .iter()
+                    .map(|&head| (head, Verdict::Clean))
+                    .collect(),
+                None,
+                Policy::Review,
+                &generated
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>(),
+            )
+            .await
+            .unwrap()
+            .map(|c| {
+                (
+                    c.ancestors.last().cloned().unwrap(),
+                    c.generated.into_iter().collect(),
+                )
+            })
         }
     }
 
@@ -582,5 +706,169 @@ mod tests {
             repo.carry(&[&reviewed]).await.as_deref(),
             Some(reviewed.as_str())
         );
+    }
+
+    const MAP: &str = "tests/rule-map.json";
+
+    /// hgl-ai#1750: reviewed, then a merge of main and a commit that regenerates the map.
+    #[tokio::test]
+    async fn declared_generated_files_carry_over_a_merge_and_a_regenerating_commit() {
+        let repo = History::new();
+        let reviewed = repo.commit(MAP, "reviewed map");
+        repo.advance_main("ordinary.rs", "main code");
+        repo.git(&["merge", "--no-ff", "--no-edit", "main"]);
+        // Without a declaration the regenerating commit is an unreviewed change.
+        repo.commit(MAP, "regenerated map");
+        assert_eq!(repo.carry(&[&reviewed]).await, None);
+        assert_eq!(
+            repo.carry_declared(&[&reviewed], &[MAP]).await,
+            Some((reviewed.clone(), vec![MAP.to_string()]))
+        );
+        // Another file declared does not cover this one.
+        assert_eq!(
+            repo.carry_declared(&[&reviewed], &["other.json"]).await,
+            None
+        );
+
+        // The regeneration inside the merge commit itself.
+        let repo = History::new();
+        let reviewed = repo.commit(MAP, "reviewed map");
+        repo.advance_main("ordinary.rs", "main code");
+        repo.git(&["merge", "--no-ff", "--no-edit", "main"]);
+        std::fs::write(repo.0.path().join(MAP), "regenerated in the merge").unwrap();
+        repo.git(&["commit", "-a", "--amend", "--no-edit"]);
+        assert_eq!(repo.carry(&[&reviewed]).await, None);
+        assert_eq!(
+            repo.carry_declared(&[&reviewed], &[MAP]).await,
+            Some((reviewed.clone(), vec![MAP.to_string()]))
+        );
+
+        // A commit of generated files alone on the reviewed head, with no merge.
+        let repo = History::new();
+        let reviewed = repo.commit("code.rs", "reviewed");
+        repo.commit(MAP, "regenerated map");
+        assert_eq!(repo.carry(&[&reviewed]).await, None);
+        assert_eq!(
+            repo.carry_declared(&[&reviewed], &[MAP]).await,
+            Some((reviewed.clone(), vec![MAP.to_string()]))
+        );
+    }
+
+    /// A difference in any other file never carries by this rule.
+    #[tokio::test]
+    async fn a_difference_in_another_file_does_not_carry_with_the_generated_files() {
+        // A regenerating commit that also changes one line of source.
+        let repo = History::new();
+        let reviewed = repo.commit("code.rs", "reviewed");
+        std::fs::create_dir_all(repo.0.path().join("tests")).unwrap();
+        std::fs::write(repo.0.path().join(MAP), "regenerated").unwrap();
+        std::fs::write(repo.0.path().join("code.rs"), "one more line").unwrap();
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "-m", "regenerate and change"]);
+        assert_eq!(repo.carry_declared(&[&reviewed], &[MAP]).await, None);
+
+        // The same after a merge of main; the source change is a commit of its own.
+        let repo = History::new();
+        let reviewed = repo.commit(MAP, "reviewed map");
+        repo.advance_main("ordinary.rs", "main code");
+        repo.git(&["merge", "--no-ff", "--no-edit", "main"]);
+        repo.commit(MAP, "regenerated map");
+        repo.commit("code.rs", "unreviewed");
+        assert_eq!(repo.carry_declared(&[&reviewed], &[MAP]).await, None);
+
+        // A source edit inside the merge commit.
+        let repo = History::new();
+        let reviewed = repo.commit(MAP, "reviewed map");
+        repo.advance_main("ordinary.rs", "main code");
+        repo.git(&["merge", "--no-ff", "--no-edit", "main"]);
+        std::fs::write(repo.0.path().join(MAP), "regenerated").unwrap();
+        std::fs::write(repo.0.path().join("ordinary.rs"), "edited in the merge").unwrap();
+        repo.git(&["commit", "-a", "--amend", "--no-edit"]);
+        assert_eq!(repo.carry_declared(&[&reviewed], &[MAP]).await, None);
+    }
+
+    /// hgl-ai#606 stays for every other file: main changed a file the pull request changed.
+    #[tokio::test]
+    async fn main_changing_a_file_the_pr_changed_still_needs_a_review() {
+        let lines = |first: &str, last: &str| format!("{first}\nb\nc\nd\ne\nf\n{last}\n");
+        let repo = History::new();
+        repo.advance_main("delay.rs", &lines("delay = 0ms", "unit = ms"));
+        repo.git(&["merge", "--ff-only", "main"]);
+        let reviewed = repo.commit("delay.rs", &lines("delay = 2ms", "unit = ms"));
+        repo.advance_main("delay.rs", &lines("delay = 0ms", "unit = s"));
+        repo.git(&["merge", "--no-ff", "--no-edit", "main"]);
+        repo.commit(MAP, "regenerated map");
+        assert_eq!(repo.carry_declared(&[&reviewed], &[MAP]).await, None);
+    }
+
+    /// Both sides regenerated the file: its conflict, resolved on the branch, carries.
+    #[tokio::test]
+    async fn a_generated_file_conflict_resolved_on_the_branch_carries_once_declared() {
+        let repo = History::new();
+        repo.commit(MAP, "base");
+        repo.git(&["switch", "main"]);
+        repo.commit(MAP, "base");
+        repo.git(&["switch", "pr"]);
+        let reviewed = repo.commit(MAP, "pr");
+        repo.advance_main(MAP, "main");
+        repo.git(&["merge", "--no-ff", "--no-edit", "-Xours", "main"]);
+        assert_eq!(repo.carry(&[&reviewed]).await, None);
+        assert_eq!(
+            repo.carry_declared(&[&reviewed], &[MAP]).await,
+            Some((reviewed, vec![MAP.to_string()]))
+        );
+    }
+
+    /// A chain that would carry without the declaration relies on none, so it needs no check.
+    #[tokio::test]
+    async fn a_chain_that_needs_no_declaration_names_no_generated_file() {
+        let repo = History::new();
+        let reviewed = repo.commit("guide.md", "reviewed");
+        repo.advance_main("ordinary.rs", "main code");
+        repo.git(&["merge", "--no-ff", "--no-edit", "main"]);
+        assert_eq!(
+            repo.carry_declared(&[&reviewed], &[MAP]).await,
+            Some((reviewed, Vec::new()))
+        );
+    }
+
+    /// A findings receipt does not carry, with or without a declaration.
+    #[tokio::test]
+    async fn a_findings_receipt_does_not_carry_over_generated_files() {
+        let repo = History::new();
+        let reviewed = repo.commit(MAP, "reviewed map");
+        repo.commit(MAP, "regenerated map");
+        let chain = from_remote_declared(
+            repo.0.path().to_str().unwrap(),
+            &repo.git(&["rev-parse", "HEAD"]),
+            &[&repo.git(&["rev-parse", "main"])],
+            &BTreeMap::from([(reviewed.as_str(), Verdict::Findings)]),
+            None,
+            Policy::Review,
+            &[MAP.to_string()],
+        )
+        .await
+        .unwrap();
+        assert!(chain.is_none());
+    }
+
+    /// A signoff never carries by a declaration.
+    #[tokio::test]
+    async fn a_signoff_does_not_carry_over_generated_files() {
+        let repo = History::new();
+        let signed = repo.commit(MAP, "signed");
+        repo.commit(MAP, "regenerated map");
+        let chain = from_remote_declared(
+            repo.0.path().to_str().unwrap(),
+            &repo.git(&["rev-parse", "HEAD"]),
+            &[&repo.git(&["rev-parse", "main"])],
+            &BTreeMap::from([(signed.as_str(), Verdict::Clean)]),
+            None,
+            Policy::Signoff,
+            &[MAP.to_string()],
+        )
+        .await
+        .unwrap();
+        assert!(chain.is_none());
     }
 }

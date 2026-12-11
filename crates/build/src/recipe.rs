@@ -31,6 +31,10 @@
 //! name = "compiler"                         # needs = ["git:compiler"]
 //! repo = "compiler"
 //! rev = "d92d91d159c84a02343112bb92c667efd7983e41"
+//!
+//! [[generated]]                             # files a step regenerates and checks (hgl-ai#1750)
+//! step = "conformance-map"                  # the step that fails when they are stale
+//! paths = ["tests/conformance/rule-map.json"] # exact repository-relative files
 //! ```
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -67,6 +71,21 @@ pub struct Recipe {
     /// Pinned fleet repositories the builder stages through its checkout transport.
     #[serde(default, rename = "git", skip_serializing_if = "Vec::is_empty")]
     pub git_dependencies: Vec<GitDependency>,
+    /// Files the repository generates, each set with the step that checks them.
+    #[serde(default, rename = "generated", skip_serializing_if = "Vec::is_empty")]
+    pub generated: Vec<Generated>,
+}
+
+/// Generated files and the step that checks they are current (hgl-ai#1750). The gate
+/// carries a clean review over a change in these files alone when that step passed on the
+/// tree that lands. Declared with the steps, so the two cannot drift: a declaration that
+/// names no step is refused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Generated {
+    pub step: String,
+    /// Exact repository-relative file paths, no patterns.
+    pub paths: Vec<String>,
 }
 
 /// A pinned commit exposed to steps as a local bare repository at `HGL_AI_GIT_<NAME>`.
@@ -330,6 +349,11 @@ fn path_pattern_ok(pattern: &str) -> bool {
             .all(|part| !matches!(part, "" | "." | "..") && (part == "**" || !part.contains("**")))
 }
 
+/// A declared generated file is one exact path: no pattern, nothing that leaves the checkout.
+fn generated_path_ok(path: &str) -> bool {
+    path_pattern_ok(path) && !path.contains(['*', '?', '{', '}', '!'])
+}
+
 impl Step {
     /// The command on `p`, if the step has one there.
     pub fn run_for(&self, p: Platform) -> Option<&str> {
@@ -412,6 +436,26 @@ impl Recipe {
             }
         }
         let mut seen = BTreeSet::new();
+        let mut declared = BTreeSet::new();
+        for g in &self.generated {
+            let at = |m: &str| RecipeError::Invalid(format!("generated {:?}: {m}", g.step));
+            if !self.steps.iter().any(|s| s.name == g.step) {
+                return Err(at("names no step of the recipe"));
+            }
+            if g.paths.is_empty() {
+                return Err(at("paths must be nonempty"));
+            }
+            for p in &g.paths {
+                if !generated_path_ok(p) {
+                    return Err(at(&format!(
+                        "path {p:?}: use an exact repository-relative file"
+                    )));
+                }
+                if !declared.insert(p.as_str()) {
+                    return Err(at(&format!("path {p:?} is declared twice")));
+                }
+            }
+        }
         for s in &self.steps {
             let at = |m: &str| RecipeError::Invalid(format!("step {:?}: {m}", s.name));
             if !name_ok(&s.name) {
@@ -652,6 +696,48 @@ time = "40m"
             let e = Recipe::parse(text).unwrap_err().to_string();
             assert!(e.contains(want), "{text}: {e}");
         }
+    }
+
+    /// hgl-ai#1750: generated files name a step of the recipe and exact files.
+    #[test]
+    fn generated_files_name_a_step_and_exact_paths() {
+        let step = "[[step]]\nname = \"check\"\nrun = \"x\"\n";
+        let ok = format!(
+            "repo = \"x\"\n{step}[[generated]]\nstep = \"check\"\npaths = [\"a/map.json\"]\n"
+        );
+        let r = Recipe::parse(&ok).unwrap();
+        assert_eq!(r.generated[0].step, "check");
+        assert_eq!(r.generated[0].paths, ["a/map.json"]);
+        assert_eq!(Recipe::parse(&toml::to_string(&r).unwrap()).unwrap(), r);
+        assert!(
+            Recipe::parse(&format!("repo = \"x\"\n{step}"))
+                .unwrap()
+                .generated
+                .is_empty()
+        );
+
+        for (decl, want) in [
+            ("step = \"nope\"\npaths = [\"a\"]", "names no step"),
+            ("step = \"check\"\npaths = []", "nonempty"),
+            ("step = \"check\"\npaths = [\"a/**\"]", "exact"),
+            ("step = \"check\"\npaths = [\"../a\"]", "exact"),
+            ("step = \"check\"\npaths = [\"a/\"]", "exact"),
+            ("step = \"check\"\npaths = [\"a\", \"a\"]", "twice"),
+        ] {
+            let text = format!("repo = \"x\"\n{step}[[generated]]\n{decl}\n");
+            let e = Recipe::parse(&text).unwrap_err().to_string();
+            assert!(e.contains(want), "{decl}: {e}");
+        }
+        let twice = format!(
+            "repo = \"x\"\n{step}[[generated]]\nstep = \"check\"\npaths = [\"a\"]\n\
+             [[generated]]\nstep = \"check\"\npaths = [\"a\"]\n"
+        );
+        assert!(
+            Recipe::parse(&twice)
+                .unwrap_err()
+                .to_string()
+                .contains("twice")
+        );
     }
 
     const SUM: &str = "56e05531ee8994124eeb498d0e6a5e1c3b9d4fccbecdf555fe266631368fb55f";
