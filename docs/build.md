@@ -49,6 +49,7 @@ platforms = ["linux", "macos", "windows"] # default: all
 cwd = "."                                 # in the checkout
 memcap_gb = 64                            # default 32; no cap on a Windows remote
 address_limit = false                     # sanitizers: no per-process address limit
+macos_debug = true                        # debugger tests within the same step sandbox
 time = "40m"                              # default 60m
 parser = "cargo"                          # default lines
 needs = ["sdk:hgraph", "tool:cmake", "step:build"]
@@ -56,6 +57,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
 ```
 
 - A step's `run` may be a table per platform: `run.default = "..."`, `run.windows = "..."`.
+- `macos_debug = true` lets a profiled macOS builder step debug processes in that same
+  sandbox. The default denies debugger task ports. The flag applies only to macOS
+  builder-step profiles. Deploy a binary that supports it before staging or activating
+  recipes that use it.
 - A step may set `on = ["main", "release"]` (`main`, `release`, `pull-request`,
   `workflow-dispatch`, `nightly`) to run only for matching triggers. `main` is a build
   of the default branch with no pull request head; `release` is the release workflow or a
@@ -285,7 +290,22 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     one, the one holding the change's build slot first, then the least busy
     (`--builder LABEL` to choose); with none ready, the holder first, and an unreachable
     one holds the job until it is back. A job no ready builder holds the slot of builds
-    cold, and its summary says so. `--cold` explicitly requests a fresh checkout and outputs,
+    cold, and its summary says so.
+    Builders also advertise their `[builder.sdk]` key names, not paths (hgl-ai#1690;
+    `builder list` shows them). The sender, `build compare` and the gate place a job only
+    on a builder whose keys cover the `sdk:` needs of the steps the builder will run: its
+    step selection, its trigger's `on` exclusions and the steps a running step needs. A
+    gate build's path-filtered steps may be skipped by the change, which the sender cannot
+    compare: their keys only prefer a builder, never refuse one. A builder that reports no
+    keys (an older one) is taken only when none advertises them. With none, the request is
+    refused at submit time naming the missing key. A build that
+    still does not run for a missing SDK (on any step) is asked again once, on another
+    builder that advertises every key of the steps that build selected: by the gate, and by a waiting `build run --platform` without
+    `--builder`; a detached or in-turn request gets the not-run receipt. The gate records
+    the retry with its request, so the retry's own missing SDK is the verdict for any gate
+    client, and acts on a not-run only once its final summary is written. Without that
+    summary (its builder gone, or its record), the retry needs every key the job may need,
+    and a spent retry is the verdict. `--cold` explicitly requests a fresh checkout and outputs,
   preserving the change's warm slot; it does not prefer the builder holding that slot. Cold
   jobs carry job format version 2, which an older builder rejects rather than silently
   building warm (hgl-ai#1066).

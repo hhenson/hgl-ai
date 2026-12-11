@@ -11,6 +11,10 @@ mod forge_backup;
 mod fleet_health;
 
 #[cfg(feature = "integration-tests")]
+#[path = "bus_cli/inbox_info.rs"]
+mod inbox_info;
+
+#[cfg(feature = "integration-tests")]
 #[path = "bus_cli/scheduler_maintenance.rs"]
 mod scheduler_maintenance;
 
@@ -796,10 +800,12 @@ async fn hub_startup_provisioning_restores_bridge_and_builder_registration() {
             free_gb: Some(500),
             toolchains: Default::default(),
             missing_toolchains: Default::default(),
+            sdks: None,
             updated_at: "20261204T090000Z".into(),
             restarts: None,
             outgoing: None,
             waiting: None,
+            takeover_pending: false,
             remote_boot: None,
             restart_window: None,
         };
@@ -3587,6 +3593,7 @@ async fn event_tail_lists_newest_events_and_filters_by_kind() {
         commit: Some("f53393f1a64070639cdb34a8ad9ef0a752ce3101".into()),
         pr: None,
         merge: None,
+        forge: None,
         task: None,
         note: None,
         turn: None,

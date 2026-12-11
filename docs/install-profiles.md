@@ -501,7 +501,7 @@ hgl-ai server user ...`).
 | --- | --- |
 | `seat` | `hgl.notes.<seat>`, `hgl.console.>`, `hgl.turns.record.>`, `HGL_STATE`, `HGL_HOSTS`, `HGL_TREES`, `HGL_LOCKS`, `HGL_ENDED`, `HGL_SCREEN/intake.>`, `HGL_BUILD/run.*`, `HGL_USAGE`, `hgl.usage.>`; never `hgl.owner.>`, `hgl.notes.owner.>`, `HGL_THREADS`, recipes (`HGL_BUILD/recipe.*`), verdicts (`HGL_STATE/verdict.*`, `HGL_VERDICTS`), stream changes |
 | `lander` | a seat's, the active `HGL_BUILD/recipe.*` and `release.*`, review imports `HGL_BUILD/review-recipe.*`, release records `HGL_BUILD/release-back.*` and `release-back-epoch.*`, and the controller's runbook |
-| `forge-adaptor` | `hgl.events.issue`, `hgl.events.comment`, `hgl.events.review`, `hgl.events.push` and `hgl.events.merged` |
+| `forge-adaptor` | `hgl.events.issue`, `hgl.events.comment`, `hgl.events.review`, `hgl.events.push`, `hgl.events.pull-request` and `hgl.events.merged` |
 | `controller` | a seat's, the review imports `HGL_BUILD/review-recipe.*`, the capability table `HGL_CAPS` and ordered task plans; never the active `recipe.*`, release decisions or the runbook |
 | `review-recipe` | `HGL_BUILD/review-recipe.*` on the role-account layout, for supervised macOS bridges |
 | `coord` | a seat's, `HGL_METRICS`, `HGL_PRECHECK/counter.>`, judgement requests in `HGL_PRECHECK_REQUESTS`, and `hgl.notes.build-recovery.*` |
@@ -519,6 +519,8 @@ hgl-ai server user ...`).
 The operator provisions the Forgejo publisher with
 `hgl-ai server user add forge-adaptor --role forge-adaptor`. Give its private
 credential file to the adaptor service. The lander keeps its `merged` grant during rollout.
+The adaptor's Forgejo profile token reads reviews and repository activity with `read:repository`
+and PR push timeline records with `read:issue`.
 
 Refresh the hub's role grants with `hgl-ai server install` before registering
 ordered tasks or switching on their responder on an existing hub. The controller, the
@@ -626,6 +628,18 @@ nk -inkey ~/.config/hgl-ai/hub-users/controller-rules.seed -pubout
 Register the printed public key as the hub's server user with
 `hgl-ai server user add controller-rules --role screen-rules --nkey U...`.
 Rerun `hgl-ai server install` on an existing hub to load the updated grants.
+
+After re-provisioning B2c readers, verify their durable consumers with
+`hgl-ai note inbox-info` under the existing host/operator credential, or an
+admin credential through `HGL_AI_HUB_CREDENTIAL`. With no seat it checks the
+host's configured seats and screen; `hgl-ai note inbox-info SEAT` checks one.
+The read-only report includes every filter, the acknowledgement floor and the
+screen's shadow start. It checks the same filters, serial delivery limit and
+shadow cursor as the shadow worker. A missing durable or any failed readiness
+condition is reported and exits with status 3 after all targets are checked;
+the command never creates, updates, pulls or acknowledges a consumer delivery.
+On a single-user host, the admin override is specific to this consumer-info
+path and leaves restricted note intake and ordinary credential rules unchanged.
 
 Use that key as `HGL_AI_HUB_CREDENTIAL` with `hgl-ai screen rule add FILE`,
 `rule retire ID`, `rule list`, `rule show ID` and `screen log [--since SEQ]`.
@@ -1454,10 +1468,24 @@ off_host_dir = "<backup-user>@<backup-host>:<dumps-dir>"
    Existing status checks and signing stay as they are. Configured required status names are
    recorded but not enforced until the per-repository landing slices enable them. Each step looks
    first, so a run stopped anywhere is finished by the next; two runs cannot overlap.
-   `doctor` compares the running forge against the same inventory, read-only, and names every
-   difference: a repository missing (a `make` one the provision creates, an `adopt` one the
-   import makes), a team or its members, a repository label, a team attachment, and each
-   protection field. Nothing is changed by it; the scheduled fix is the next part.
+   `doctor` compares the running forge against the same inventory and names every difference:
+   a repository missing (a `make` one the provision creates, an `adopt` one the import makes),
+   a team or its members, a repository label, a team attachment, and each protection field.
+   Without `--fix` nothing is changed. `hgl-ai doctor --fix`, run as the forge service user,
+   restores only the findings owned by provisioning. It prints each finding and restoration,
+   then appends one JSON record per actual change to `HGL_STATE/forge.fixes.log`; a clean pass
+   appends nothing. Each mutation is written as an intent in an atomic local pending file before
+   it runs, then marked complete; after interruption, idempotent provisioning and each intent's
+   own passing doctor check reconcile uncertain outcomes before publication. A missing or failed
+   check retains the intent. Server-token intents use an explicit internal server identity, never
+   a same-named client credential or aggregate check. A stable change ID and idempotent append make a retry after a lost
+   hub response a no-op. The initial findings do not fail a successful repair:
+   the recheck and repair or recording errors determine the exit.
+   For the scheduled pass, run `hgl-ai doctor --fix --watch` with a hub
+   credential that can consume `forge-doctor` ticks and append that log (the `forge-backup`
+   role has both grants). A tick stays unacknowledged when repair, recheck or recording fails.
+   Deploying the watcher and adding the schedule are operator steps, for
+   example `hgl-ai schedule add forge-doctor --every 1h`.
 3. **Deliver.** On each consuming host, as the bridge's own user, `hgl-ai forge credential
    install --from - --attest FILE` takes the token on standard input (never as an argument) and
    the attestation `provision` wrote beside it (`<token file>.attest`). The attestation is the

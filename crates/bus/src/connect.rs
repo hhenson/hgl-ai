@@ -8,6 +8,17 @@ impl Bus {
         Box::pin(Self::connect_configured(cfg, cred)).await
     }
 
+    /// Connect for read-only durable consumer inspection. A single-user host's normal
+    /// role rules apply, except that an admin NKey may use its direct hub permissions.
+    /// Every connection still applies the configured note intake policy.
+    pub async fn connect_inbox_info(cfg: &Config) -> Result<Bus> {
+        let cred = read_credential(&cfg.token_file()?)?;
+        if cfg.single_user.is_none() || cred.as_ref().and_then(Credential::role) != Some("admin") {
+            return Box::pin(Self::connect_configured(cfg, cred)).await;
+        }
+        Self::open_with_intake(cfg, cred).await
+    }
+
     /// Apply the same intake policy when a service supplies its own credential.
     pub async fn connect_configured(cfg: &Config, cred: Option<Credential>) -> Result<Bus> {
         if cfg.single_user.is_some()
@@ -17,6 +28,16 @@ impl Bus {
                 "single-user intake requires a role-specific hub NKey".into(),
             ));
         }
+        let bus = Self::open_with_intake(cfg, cred).await?;
+        if cfg.single_user.is_some() && bus.api_prefix != HUB_API_PREFIX {
+            return Err(BusError::Nats(
+                "single-user intake requires a role-account hub".into(),
+            ));
+        }
+        Ok(bus)
+    }
+
+    async fn open_with_intake(cfg: &Config, cred: Option<Credential>) -> Result<Bus> {
         let intake = Intake::new(cfg)?;
         let mut bus = Box::pin(Bus::open(
             &cfg.hub.url,
@@ -24,11 +45,6 @@ impl Bus {
             format!("hgl-ai {}", cfg.host),
         ))
         .await?;
-        if cfg.single_user.is_some() && bus.api_prefix != HUB_API_PREFIX {
-            return Err(BusError::Nats(
-                "single-user intake requires a role-account hub".into(),
-            ));
-        }
         bus.intake = Arc::new(intake);
         Ok(bus)
     }

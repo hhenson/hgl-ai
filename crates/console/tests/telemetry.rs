@@ -371,10 +371,12 @@ async fn telemetry_builders_reads_bus_builders_and_build_records() {
             free_gb: Some(500),
             toolchains: BTreeMap::new(),
             missing_toolchains: Default::default(),
+            sdks: None,
             updated_at: "20261207T180000Z".into(),
             restarts: None,
             outgoing: None,
             waiting: None,
+            takeover_pending: false,
             remote_boot: None,
             restart_window: None,
         };

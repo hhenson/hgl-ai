@@ -64,9 +64,7 @@ impl StepContext<'_> {
                 Need::Sdk(n) => match exec.sdk(n) {
                     Some(p) => env.push((sdk_var(n), p)),
                     None => {
-                        return Err(HostError::Failed(format!(
-                            "needs {need}: set its prefix in [builder.sdk] of this host"
-                        )));
+                        return Err(HostError::Failed(crate::request::missing_sdk_reason(n)));
                     }
                 },
                 Need::Source(n) => {
@@ -123,6 +121,7 @@ impl StepContext<'_> {
             mem_bytes: step.memcap_bytes(),
             time: step.time_limit(),
             address_limit: step.address_limit.unwrap_or(true),
+            macos_debug: step.macos_debug.unwrap_or(false),
         })
     }
 

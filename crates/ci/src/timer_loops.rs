@@ -148,7 +148,7 @@ const ALLOWED_WAITS: &[(&str, &str, &str)] = &[
     ),
     (
         "crates/bus/src/state.rs",
-        "append_line",
+        "append_line_inner",
         "CAS retry backoff",
     ),
     ("crates/bus/src/usage.rs", "usage_put", "CAS retry backoff"),

@@ -711,6 +711,9 @@ async fn b2c2_compatible_readers_preserve_order_floors_and_shadow_on_both_layout
         // Re-open `w1`'s inbox through B2c.2 reader -> updates filter_subjects in place, keeps ack_floor & unacked msg 2!
         let mut inbox = seat_bus.inbox(&w1).await.unwrap();
         let info = stream.consumer_info(w1.consumer()).await.unwrap();
+        let observed = seat_bus.inbox_info(&w1).await.unwrap();
+        assert_eq!(observed.ack_floor, floor_before);
+        assert_eq!(observed.filter_subjects, info.config.filter_subjects);
         assert!(
             info.config.filter_subjects.contains(&w1.builder_subject()),
             "accounts {accounts}: missing builder filter"
@@ -857,6 +860,13 @@ async fn b2c2_compatible_readers_preserve_order_floors_and_shadow_on_both_layout
             .consumer_info(Seat::screen().consumer())
             .await
             .unwrap();
+        let observed_screen = screen.inbox_info(&Seat::screen()).await.unwrap();
+        assert_eq!(observed_screen.ack_floor, ctrl_seq);
+        assert_eq!(observed_screen.shadow_start, Some(shadow_start_seq));
+        assert_eq!(
+            observed_screen.filter_subjects,
+            sinfo.config.filter_subjects
+        );
         assert_eq!(
             sinfo
                 .config

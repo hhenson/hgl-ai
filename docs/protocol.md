@@ -73,7 +73,16 @@ and the configured controller recipient. Screen notes use the screen key.
   Host labels are unique in a fleet; a machine that shares a label by mistake
   has another host id, so its leases are never taken.
   `note peek` reads the stream after the inbox's acknowledged floor and spends
-  no delivery.
+  no delivery. `note inbox-info [SEAT]` only reads consumer information: it
+  creates or updates nothing, takes no lock or lease, and spends no delivery.
+  It prints the durable's filters, acknowledgement floor, delivery limit and
+  shadow start, and whether both B2c protected subjects are present. Screen
+  readiness uses the worker's ordinary, owner and protected filters, serial
+  delivery limit and shadow cursor. A named seat checks one durable; with no
+  seat it checks the host's configured seats and configured screen. A missing
+  durable is reported with `missing=true` and null state. Any missing durable,
+  B2c filter or screen readiness condition exits with status 3 after all
+  configured targets have been reported.
 
 ```sh
 hgl-ai note send --to controller --issue 980 --kind ready --body-file ready.md
@@ -207,7 +216,7 @@ in numeric order.
 | `ready` | implementor → controller or coordinator | Pull request at `head` passes the author's checks. From an implementor tree, `ready_authors` stamps the tree's task and `task.json` families read at send time. |
 | `blocked` | any → controller | Cannot proceed; states the question or dependency. |
 | `question` / `answer` | any ↔ any | Clarification; no GitHub comment unless it settles something. |
-| `review` | controller or coordinator → reviewer | Review `repo#issue` at `head`. The bridge creates a review worktree. |
+| `review` | controller or coordinator → reviewer | Review `repo#issue` at `head`. The bridge creates a review worktree. A review request is only a `review`: a `note` whose first line opens with `Review request` (after an optional `[runtime]` tag) is refused at send, since it leaves the reviewer's task at its earlier head (hgl-ai#1709). |
 | `receipt` | reviewer or desk → controller, reviewer → coordinator | Gate result at `head` (§7). |
 | `sendback` | controller or coordinator → implementor | Findings at `head`; fix with new commits. The controller may set `class` to move the task up (ROLE-15). |
 | `approved` | controller → implementor | Sign-off for `head` on a verified `main`. |
@@ -856,6 +865,7 @@ standing Ready while it is retained.
 | `sequence.<digest>` | controller, console, coordinator | Revisioned plan for one parent task, with its seat, ordered items, priority source, current PR/head binding, proofs for predecessors, generation, responder switch and the current item's start intent. |
 | `sequence.<digest>.blocks` | coordinator | The responder's recorded blockers for the due item and its pending controller report (hgl-ai#1466). |
 | `decisions.log` | controller, console | The controller's decision log (OWN-8): newest 2000 lines. |
+| `forge.fixes.log` | forge doctor (the `forge-backup` role) | One JSON line per actual provisioning change: stable ID, UTC time, manual or scheduled trigger, the failed checks found and the change put back. Retrying the same line is idempotent; scheduled clean passes append nothing (FORGE-4, I1d). |
 | `controller.runbook`, `controller.runbook.r<N>` | `hgl-ai runbook publish`, as the lander only | The controller's runbook and fleet policy, one versioned JSON document (docs/owner.md §5); `.r<N>` keeps each revision. |
 | `landing.<repo>.<pr>` | `gh land`, `gh merge-if-clean` | JSON `{"head","merge","done","by","sent","uuid","last_failure","retired","branch","pins","notes_at","landed_body","config_revisions","hosted_advisory","task","updated_at"}`: what a landing has done. Written under the landing lock from right before the merge call, every write fenced (below), by the intent's state table only (crates/gh/src/intent.rs); deleted when every step is done. An optional `hosted_advisory` keeps the gate's report for the landed note. A failed request records its UUID and sanitized reason in `last_failure`. A confirmed failure retires the matching intent with `retired: true` at the same key, readable until the next attempt. |
 | `landing.<repo>.batch-<n>` | `gh batch` | Review batch main, tip, member heads and tasks, draft PR, drop history and pending operation. The largest allocated number is the repository's counter. The landing lock fences writes. |
@@ -1388,7 +1398,7 @@ notices something publishes one on `HGL_EVENTS` and knows nothing of who listens
 responder reads through its own provisioned durable, `ev-<responder>` — one each for
 `coordinator`, `console`, `controller`, `notifier`, `pin-updater`, `recipe-refresher`,
 `watcher`, `forge-adaptor`, `usage-service`, `state-projector` and, for schedule ticks
-only, `forge-backup`, `release-back` and `fleet-health` — so an event
+only, `forge-backup`, `forge-doctor`, `release-back` and `fleet-health` — so an event
 published while a responder is away waits there and is delivered once when the
 responder pulls; the role that will run a responder pulls from and acknowledges its
 durables only. `hgl-ai event tail [--kind K]` reads the newest events.

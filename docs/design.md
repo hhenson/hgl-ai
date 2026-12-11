@@ -85,6 +85,7 @@ hgl-ai bridge run [--seat NAME ...]       the daemon (the user service runs this
 hgl-ai note send --to SEAT --kind KIND [--repo R] [--issue N] [--head SHA] (--body TEXT | --body-file F)
 hgl-ai note wait SEAT [--timeout DUR]     block, print, ack; holds the seat lock and lease
 hgl-ai note peek SEAT                     print what the inbox has not acked; spends no delivery
+hgl-ai note inbox-info [SEAT]              read durable filters, ack floor and shadow start; no state change
 hgl-ai note resend (--seat SEAT --seq N ... | --since STAMP [--until STAMP] [--seat SEAT]) [--dry-run]
                                           send notes again, each once (--since reads pre-1023 notices)
 hgl-ai state get|put|del KEY [VALUE|-] [--if-revision N]
