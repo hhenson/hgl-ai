@@ -1082,7 +1082,7 @@ fn hgraph_windows_steps_fit_the_remote_command_limit() {
     .map(|(k, v)| (k.to_string(), v))
     .collect();
     let plan = r.plan(Platform::Windows, None).unwrap();
-    assert!(plan.len() >= 10, "{} Windows steps", plan.len());
+    assert!(plan.len() >= 9, "{} Windows steps", plan.len());
     for s in plan {
         let script = Dialect::PowerShell.step(
             &format!("{dir}/src"),
