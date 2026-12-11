@@ -74,7 +74,10 @@ async fn first_warning(h: &H, issue: u64) -> (u64, hgl_ai_proto::Event) {
     let started = h.calls.join("started");
     let advanced = paused_until("the turn running", || started.exists()).await;
     settle(SOFT.saturating_sub(advanced)).await;
-    paused_until("the first soft-limit warning", || !soft_events(h).is_empty()).await;
+    paused_until("the first soft-limit warning", || {
+        !soft_events(h).is_empty()
+    })
+    .await;
     let events = soft_events(h);
     assert_eq!(events.len(), 1, "{events:?}");
     (a, events[0].clone())
