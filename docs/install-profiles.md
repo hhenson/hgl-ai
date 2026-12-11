@@ -1454,10 +1454,16 @@ off_host_dir = "<backup-user>@<backup-host>:<dumps-dir>"
    Existing status checks and signing stay as they are. Configured required status names are
    recorded but not enforced until the per-repository landing slices enable them. Each step looks
    first, so a run stopped anywhere is finished by the next; two runs cannot overlap.
-   `doctor` compares the running forge against the same inventory, read-only, and names every
-   difference: a repository missing (a `make` one the provision creates, an `adopt` one the
-   import makes), a team or its members, a repository label, a team attachment, and each
-   protection field. Nothing is changed by it; the scheduled fix is the next part.
+   `doctor` compares the running forge against the same inventory and names every difference:
+   a repository missing (a `make` one the provision creates, an `adopt` one the import makes),
+   a team or its members, a repository label, a team attachment, and each protection field.
+   Without `--fix` nothing is changed. `hgl-ai doctor --fix`, run as the forge service user,
+   restores only the findings owned by provisioning. It prints each finding and restoration,
+   then appends one JSON record per actual change to `HGL_STATE/forge.fixes.log`; a clean pass
+   appends nothing. For the scheduled pass, run `hgl-ai doctor --fix --watch` with a hub
+   credential that can consume `forge-doctor` ticks and append that log (the `forge-backup`
+   role has both grants). Deploying the watcher and adding the schedule are operator steps, for
+   example `hgl-ai schedule add forge-doctor --every 1h`.
 3. **Deliver.** On each consuming host, as the bridge's own user, `hgl-ai forge credential
    install --from - --attest FILE` takes the token on standard input (never as an argument) and
    the attestation `provision` wrote beside it (`<token file>.attest`). The attestation is the

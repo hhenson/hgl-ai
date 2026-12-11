@@ -1,5 +1,5 @@
-//! `hgl-ai doctor`: one line per check, with the fix. It changes nothing (but for
-//! a probe directory it removes again, and the `HGL_CANARY` keys a hub that does not
+//! `hgl-ai doctor`: one line per check, with the fix. Without `--fix` it changes nothing
+//! (but for a probe directory it removes again, and the `HGL_CANARY` keys a hub that does not
 //! enforce role boundaries lets `hub boundary` write) and never spends a model turn.
 
 use std::os::unix::fs::MetadataExt as _;
@@ -104,7 +104,7 @@ mod forge;
 pub use forge::{
     checks as forge_checks, checks_at as forge_checks_at, checks_for as forge_checks_for,
     checks_for_at as forge_checks_for_at, checks_for_inventory as forge_checks_for_inventory,
-    checks_with_inventory as forge_checks_with_inventory,
+    checks_with_inventory as forge_checks_with_inventory, watch as watch_forge_fixes,
 };
 mod host;
 mod macos;
@@ -160,7 +160,7 @@ async fn provider_probe(env: &hgl_ai_config::provider::ProviderEnv, model: &str)
 /// Run every check. Checks that need the configuration are skipped when it
 /// does not load.
 pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
-    run_with(sys, hub, None).await
+    run_inner(sys, hub, None, false).await
 }
 
 /// [`run`], with the recipe drift check reading each source through `files`.
@@ -168,6 +168,24 @@ pub async fn run_with(
     sys: &dyn System,
     hub: &impl Hub,
     files: Option<&dyn ForgeFiles>,
+) -> Vec<Check> {
+    run_inner(sys, hub, files, false).await
+}
+
+/// Run every check and restore provision-owned forge differences, recording each change.
+pub async fn run_fix_with(
+    sys: &dyn System,
+    hub: &impl Hub,
+    files: Option<&dyn ForgeFiles>,
+) -> Vec<Check> {
+    run_inner(sys, hub, files, true).await
+}
+
+async fn run_inner(
+    sys: &dyn System,
+    hub: &impl Hub,
+    files: Option<&dyn ForgeFiles>,
+    fix: bool,
 ) -> Vec<Check> {
     let env = sys.env();
     let mut out = Vec::new();
@@ -276,6 +294,22 @@ pub async fn run_with(
                         .await
                     }
                     None => forge::checks_for(sys, &f, &client, hub_store.as_deref()).await,
+                };
+                let checks = if fix && let Some(c) = cfg.as_ref() {
+                    forge::fix(
+                        sys,
+                        hub,
+                        c,
+                        &f,
+                        c.forge.as_ref(),
+                        &client,
+                        hub_store.as_deref(),
+                        checks,
+                        forge::FixSource::Manual,
+                    )
+                    .await
+                } else {
+                    checks
                 };
                 out.extend(checks);
             }

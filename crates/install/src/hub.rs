@@ -128,6 +128,12 @@ pub trait Hub {
     ) -> impl Future<Output = Result<Vec<HostRecord>, String>> {
         async { hosts_as(cfg, Some(credential)).await }
     }
+    /// Append one JSON record of a forge difference restored by `doctor --fix`.
+    fn record_forge_fix(
+        &self,
+        cfg: &Config,
+        record: &str,
+    ) -> impl Future<Output = Result<(), String>>;
     /// Doctor: every active recipe in the build bucket.
     fn active_recipes(
         &self,
@@ -854,6 +860,14 @@ impl Hub for BusHub {
         hosts_as(cfg, config_credential(cfg).map_err(|e| e.to_string())?).await
     }
 
+    async fn record_forge_fix(&self, cfg: &Config, record: &str) -> Result<(), String> {
+        let bus = Bus::connect(cfg).await.map_err(|e| e.to_string())?;
+        bus.append_line(hgl_ai_proto::KEY_FORGE_FIXES, record)
+            .await
+            .map(drop)
+            .map_err(|e| e.to_string())
+    }
+
     async fn active_recipes(&self, cfg: &Config) -> Result<Vec<ActiveRecipe>, String> {
         let bus = Bus::connect(cfg).await.map_err(|e| e.to_string())?;
         let mut recipes = Vec::new();
@@ -896,6 +910,8 @@ pub(crate) mod fake {
         pub hosts: Vec<HostRecord>,
         /// What [`Hub::active_recipes`] answers when reachable.
         pub active_recipes: Vec<ActiveRecipe>,
+        /// JSON lines appended by forge doctor fixes.
+        pub forge_fixes: RefCell<Vec<String>>,
         /// What [`Hub::server_version`] answers when reachable.
         pub version: String,
         /// What [`Hub::train_holder`] answers when reachable.
@@ -923,6 +939,7 @@ pub(crate) mod fake {
                 })),
                 hosts: Vec::new(),
                 active_recipes: Vec::new(),
+                forge_fixes: RefCell::new(Vec::new()),
                 version: "2.15.3".into(),
                 train_holder: None,
                 scheduler_health: SchedulerHealth::default(),
@@ -1037,6 +1054,11 @@ pub(crate) mod fake {
             self.answer("hosts", cfg)
                 .map(|()| self.hosts.clone())
                 .map_err(|e| e.to_string())
+        }
+        async fn record_forge_fix(&self, cfg: &Config, record: &str) -> Result<(), String> {
+            self.answer("forge_fix", cfg).map_err(|e| e.to_string())?;
+            self.forge_fixes.borrow_mut().push(record.to_string());
+            Ok(())
         }
         async fn active_recipes(&self, cfg: &Config) -> Result<Vec<ActiveRecipe>, String> {
             self.answer("active_recipes", cfg)

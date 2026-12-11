@@ -3,15 +3,41 @@
 use hgl_ai_config::Config;
 use hgl_ai_gh::exec::GhLaunch;
 use hgl_ai_gh::forge::{self, Forge};
-use hgl_ai_install::{BusHub, doctor};
+use hgl_ai_install::{BusHub, System, doctor};
 
 use super::server::real_system;
 use super::{Ctx, EXIT_FAIL, EXIT_OK};
 
-pub async fn run(ctx: &Ctx, podman: bool) -> anyhow::Result<i32> {
+pub async fn run(ctx: &Ctx, podman: bool, fix: bool, watch: bool) -> anyhow::Result<i32> {
     let sys = real_system(ctx)?;
+    if watch {
+        let cfg = ctx.load_config()?;
+        let bus = hgl_ai_bus::Bus::connect(&cfg).await?;
+        #[cfg(unix)]
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        let shutdown = async move {
+            let sigterm = async {
+                #[cfg(unix)]
+                {
+                    term.recv().await;
+                }
+                #[cfg(not(unix))]
+                std::future::pending::<()>().await;
+            };
+            tokio::select! {
+                _ = sigterm => {}
+                _ = tokio::signal::ctrl_c() => {}
+            }
+        };
+        doctor::watch_forge_fixes(&bus, sys.env().clone(), shutdown)
+            .await
+            .map_err(super::server::lift)?;
+        return Ok(EXIT_OK);
+    }
     let mut checks = if podman {
         doctor::podman_checks(&sys)
+    } else if fix {
+        Box::pin(doctor::run_fix_with(&sys, &BusHub, Some(&PortFiles::new()))).await
     } else {
         Box::pin(doctor::run_with(&sys, &BusHub, Some(&PortFiles::new()))).await
     };

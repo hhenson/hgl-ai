@@ -1191,7 +1191,7 @@ mod tests {
                 "hgl.events.tick",
             ]
         );
-        assert!(writes(Role::ForgeBackup).is_empty());
+        assert_eq!(writes(Role::ForgeBackup), ["$KV.HGL_STATE.forge.fixes.log"]);
         assert_eq!(
             writes(Role::ReviewRecipe),
             ["$KV.HGL_BUILD.review-recipe.>"]

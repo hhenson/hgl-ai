@@ -68,6 +68,9 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                             "controller.runbook" => ("controller.runbook", "seed.a"),
                             "controller.runbook.>" => ("controller.runbook.r1", "seed.a"),
                             "forge.findings.>" => ("forge.findings.seed", "seed.a"),
+                            hgl_ai_proto::KEY_FORGE_FIXES => {
+                                (hgl_ai_proto::KEY_FORGE_FIXES, "seed.a")
+                            }
                             "inbox.release.>" => ("inbox.release.seed", "seed.a"),
                             "schedule.>" => ("schedule.seed", "seed.a"),
                             hgl_ai_proto::SEQUENCE_STATE_KEYS => ("sequence.seed", "seed.a"),
@@ -84,7 +87,12 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                         };
                         let got = get(key).await;
                         // Exact-key rows already hold a preceding role's `ok` or the seed.
-                        if matches!(
+                        if keys == hgl_ai_proto::KEY_FORGE_FIXES {
+                            assert!(
+                                matches!(got.as_deref(), None | Some("")),
+                                "{what}: a new log starts absent"
+                            );
+                        } else if matches!(
                             keys.as_str(),
                             "rules"
                                 | "controller.runbook"
@@ -110,6 +118,7 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                             assert_eq!(get(private).await, None, "{what}");
                         }
                         let stream_info = (role != Role::ScreenRules || bucket != KV_SCREEN)
+                            && role != Role::ForgeBackup
                             && (role != Role::Scheduler
                                 || (bucket != hgl_ai_proto::KV_LOCKS
                                     && bucket != hgl_ai_proto::KV_STATE))
