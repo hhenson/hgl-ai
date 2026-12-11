@@ -19,6 +19,7 @@ integration-tests = ["hgl-ai-bus/integration-tests"]
 [dependencies]
 hgl-ai-seatbelt.workspace = true
 hgl-ai-proto.workspace = true
+hgl-ai-output.workspace = true
 hgl-ai-config.workspace = true
 anyhow.workspace = true
 clap.workspace = true

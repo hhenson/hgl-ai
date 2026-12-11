@@ -263,7 +263,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 }),
             }
             let findings = fleet_health::evaluate(&cfg.fleet, cfg.turn_timeout(), &snapshot, now);
-            report_health(&findings, ctx.json, std::io::stdout().lock())
+            report_health(&findings, ctx.json, hgl_ai_output::stdout().lock())
         }
         Cmd::Capability { cmd: CapCmd::List } => {
             let bus = Bus::connect(&ctx.load_config()?).await?;

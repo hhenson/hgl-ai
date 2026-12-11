@@ -2046,7 +2046,7 @@ async fn log(
     .map_err(anyhow::Error::msg)
     .with_context(hint)?;
     use std::io::Write;
-    std::io::stdout().write_all(&data)?;
+    hgl_ai_output::stdout().write_all(&data)?;
     if !data.ends_with(b"\n") {
         println!();
     }

@@ -14,6 +14,7 @@ large_futures = "deny"
 
 [workspace.dependencies]
 hgl-ai-proto = { path = "crates/proto" }
+hgl-ai-output = { path = "crates/output" }
 hgl-ai-config = { path = "crates/config" }
 hgl-ai-bus = { path = "crates/bus" }
 hgl-ai-cap = { path = "crates/cap" }

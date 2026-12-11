@@ -5,6 +5,9 @@
 //! Every filesystem and process action goes through [`sys::System`], so a dry
 //! run ([`sys::DryRun`]) or a test fake never touches the host.
 
+#[macro_use]
+extern crate hgl_ai_output;
+
 pub mod agent;
 pub mod client;
 pub mod conf;
