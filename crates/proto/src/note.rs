@@ -466,8 +466,11 @@ mod tests {
         ] {
             note(Kind::Note, body).check_send().unwrap();
         }
-        note(Kind::Review, &format!("Review request: hgl-ai#1696 at {head}"))
-            .check_send()
-            .unwrap();
+        note(
+            Kind::Review,
+            &format!("Review request: hgl-ai#1696 at {head}"),
+        )
+        .check_send()
+        .unwrap();
     }
 }
