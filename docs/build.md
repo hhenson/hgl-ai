@@ -554,7 +554,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   execution, whatever client sent them. When a builder claims a job, before checkout, it
   computes the job's identity: repository, head, `base` commit, PR or main trigger,
   recipe revision, the effective step plan, `keep_going`, `cold`, worktree, and the
-  lane's platform, arch, executor, image and tool versions. Requester, seat, issue
+  lane's platform, arch, executor, image and tool versions. A remote lane does not know
+  its arch, so its identity includes its label: never shared with another lane. Requester, seat, issue
   number, build id and note time are not part of it. The builder then reads
   `HGL_BUILD/completion.admit.<digest>` (builder-written only; seats cannot write it)
   and, by compare-and-set on the revision read:
@@ -562,10 +563,12 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     ended without a pass in the window, or the leader is gone (its builder missing from
     three reads 5 s apart, or past its steps' time limits and 15 minutes);
   - **follows** a running leader: its run shows `attached to build ID on LABEL`, and it
-    takes the leader's result, pass or fail, once recorded. It keeps its build slot
+    takes the leader's result, pass or fail, once recorded. The leader also keeps its
+    result under `completion.admit.<digest>.<id>`, so a follower reads its own leader's
+    result after a later job has replaced the record. It keeps its build slot
     while it waits, and does no work in it;
   - **answers** from the leader's pass when it ended within `[builder] reuse_pass_hours`
-    (default 4; 0: attach only). A failure, not-run or stopped build never answers a new
+    (default 4, at most 24; 0: attach only). A failure, not-run or stopped build never answers a new
     job; a later run of the identity replaces the record, so an older pass cannot.
   The answered job runs nothing. Its summary and receipt carry its own id and requester,
   the leader's steps and result, and `reused` (`from`, `host`, `how`: `attached` or
@@ -575,8 +578,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   dedupes gates by their verdict keys). A hub error retries the job; a record that keeps
   changing runs it unrecorded. Worktree snapshots are deterministic (fixed author, date
   and message), so the same worktree on the same HEAD is one commit and one identity.
-  `[builder] dedupe = false` turns admission off. The builder sweep removes records two
-  days after their last write. BUILD-15's limitation on a shared builder credential
+  `[builder] dedupe = false` turns admission off. The builder sweep removes records and
+  results 48 hours after their last write (a day beyond the longest pass window), except
+  a record whose leader may still run. BUILD-15's limitation on a shared builder credential
   applies to these records too.
 
 ## 2a. Proxy builders

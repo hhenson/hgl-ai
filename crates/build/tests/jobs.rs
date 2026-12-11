@@ -2352,7 +2352,18 @@ async fn identical_jobs_share_one_execution() {
         .build_keys(hgl_ai_proto::build::ADMISSION_PREFIX)
         .await
         .unwrap();
-    assert_eq!(keys.len(), 2, "{keys:?}");
+    // One record per identity, and each leader's result under its own key.
+    let records: Vec<_> = keys
+        .iter()
+        .filter(|k| k.matches('.').count() == 2)
+        .collect();
+    assert_eq!(records.len(), 2, "{keys:?}");
+    for leader in [&leader.id, &other.id] {
+        assert!(
+            keys.iter().any(|k| k.ends_with(&format!(".{leader}"))),
+            "{keys:?}"
+        );
+    }
     r.stop().await;
 }
 

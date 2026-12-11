@@ -23,8 +23,12 @@ pub const FOLLOW_POLL: Duration = Duration::from_secs(5);
 pub const ABSENT_READS: u32 = 3;
 /// Compare-and-set conflicts one admission tolerates before it runs unrecorded.
 const CONFLICTS: u32 = 16;
-/// How long the builder sweep keeps an admission record, from the hub's last write.
-pub const ADMISSION_KEEP: Duration = Duration::from_secs(2 * 86_400);
+/// How long the builder sweep keeps an ended admission record or a leader's result,
+/// from the hub's last write: a day beyond the longest pass window
+/// ([`hgl_ai_config::builder::MAX_REUSE_PASS_HOURS`]). A record whose leader may still
+/// run (before its `until`) is kept however old.
+pub const ADMISSION_KEEP: Duration =
+    Duration::from_secs((hgl_ai_config::builder::MAX_REUSE_PASS_HOURS as u64 + 24) * 3600);
 /// The file in a job's log directory naming the record it leads.
 pub const ADMISSION_FILE: &str = "admission";
 
@@ -40,8 +44,12 @@ impl Policy {
     pub fn from_config(b: &hgl_ai_config::builder::Builder) -> Policy {
         Policy {
             dedupe: b.dedupe,
-            reuse_pass: (b.reuse_pass_hours > 0)
-                .then(|| Duration::from_secs(u64::from(b.reuse_pass_hours) * 3600)),
+            reuse_pass: (b.reuse_pass_hours > 0).then(|| {
+                let hours = b
+                    .reuse_pass_hours
+                    .min(hgl_ai_config::builder::MAX_REUSE_PASS_HOURS);
+                Duration::from_secs(u64::from(hours) * 3600)
+            }),
         }
     }
 }
@@ -55,6 +63,8 @@ impl Default for Policy {
 /// What a lane's result depends on besides the job: its platform and toolchain.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LaneFacts {
+    /// The lane's label: an identity whose architecture is unknown stays on it.
+    pub label: String,
     pub platform: String,
     pub arch: String,
     pub executor: String,
@@ -82,6 +92,13 @@ impl Identity {
         }
         // The trigger the builder gives the job (PR or main) changes which steps run.
         let pr = job.issue > 0 || job.base.is_some();
+        // A remote lane does not know its architecture: its jobs are identical only to
+        // jobs on the same lane, never to another lane's of the same platform.
+        let arch = if lane.arch.is_empty() {
+            format!("unknown, lane {}", lane.label)
+        } else {
+            lane.arch.clone()
+        };
         let tools: Vec<String> = lane
             .toolchains
             .iter()
@@ -99,7 +116,7 @@ impl Identity {
             "cold": job.cold,
             "worktree": job.worktree,
             "platform": lane.platform,
-            "arch": lane.arch,
+            "arch": arch,
             "executor": lane.executor,
             "image": lane.image_digest,
             "tools": tools,
@@ -141,6 +158,9 @@ pub trait Hub {
     async fn read(&mut self, key: &str) -> Result<Option<(Admission, u64)>, StoreError>;
     /// Write at `revision` (zero: create). `false`: another writer came first.
     async fn write(&mut self, key: &str, a: &Admission, revision: u64) -> Result<bool, StoreError>;
+    /// A leader's final summary kept under its own key ([`result_key`]).
+    async fn result(&mut self, key: &str) -> Result<Option<Summary>, StoreError>;
+    async fn put_result(&mut self, key: &str, s: &Summary) -> Result<(), StoreError>;
     /// The builder `label` is on the hub and serving.
     async fn live(&mut self, label: &str) -> Result<bool, StoreError>;
     /// The job now follows `leader`: show it.
@@ -156,6 +176,16 @@ enum Step {
     Follow,
 }
 
+/// `<record>.<leader>`: the leader's final summary, kept apart from the record so a
+/// job that attached to it reads it even after another job has replaced the record.
+pub fn result_key(record: &str, leader: &str) -> String {
+    format!("{record}.{leader}")
+}
+
+fn judged(s: &Summary) -> bool {
+    matches!(s.status, BuildStatus::Pass | BuildStatus::Fail)
+}
+
 fn decide(
     a: &Admission,
     me: &Me,
@@ -168,9 +198,8 @@ fn decide(
         return Step::Lead;
     }
     if let Some(s) = &a.ended {
-        let judged = matches!(s.status, BuildStatus::Pass | BuildStatus::Fail);
         // The run it attached to decides it, pass or fail.
-        if judged && followed == Some(a.leader.as_str()) {
+        if judged(s) && followed == Some(a.leader.as_str()) {
             return Step::Answer(ReuseKind::Attached);
         }
         let ended = s.ended_at.as_deref().and_then(hgl_ai_proto::parse_stamp);
@@ -220,6 +249,15 @@ pub async fn admit<H: Hub>(
     let mut absent = 0;
     loop {
         let read = hub.read(&key).await?;
+        // The leader it attached to is no longer the record's (it ended and another
+        // job leads now, or the record was swept): its own result decides, if judged.
+        if let Some(leader) = followed.as_deref()
+            && read.as_ref().is_none_or(|(a, _)| a.leader != leader)
+            && let Some(s) = hub.result(&result_key(&key, leader)).await?
+            && judged(&s)
+        {
+            return Ok(Some(Outcome::Answer(Box::new(s), ReuseKind::Attached)));
+        }
         let now = hub.now();
         let (step, revision) = match &read {
             None => (Step::Lead, 0),
@@ -287,7 +325,10 @@ pub async fn conclude<H: Hub>(hub: &mut H, key: &str, s: &Summary) -> Result<(),
         if a.leader != s.id || a.ended.is_some() {
             return Ok(());
         }
-        a.ended = Some(Box::new(crate::summary::bounded(s)));
+        let bounded = crate::summary::bounded(s);
+        // Its own key first: a follower finds it there once the record moves on.
+        hub.put_result(&result_key(key, &s.id), &bounded).await?;
+        a.ended = Some(Box::new(bounded));
         if hub.write(key, &a, revision).await? {
             return Ok(());
         }
@@ -362,6 +403,21 @@ where
         }
     }
 
+    async fn result(&mut self, key: &str) -> Result<Option<Summary>, StoreError> {
+        let Some(e) = self.bus.build_get(key).await? else {
+            return Ok(None);
+        };
+        serde_json::from_slice(&e.value)
+            .map(Some)
+            .map_err(|err| StoreError::Other(format!("{key}: {err}")))
+    }
+
+    async fn put_result(&mut self, key: &str, s: &Summary) -> Result<(), StoreError> {
+        let v = serde_json::to_vec(s).map_err(|e| StoreError::Other(e.to_string()))?;
+        self.bus.build_put(key, &v).await?;
+        Ok(())
+    }
+
     async fn live(&mut self, label: &str) -> Result<bool, StoreError> {
         Ok(self
             .bus
@@ -380,8 +436,9 @@ where
     }
 }
 
-/// Remove admission records the hub wrote more than `age` ago (the builder sweep): an
-/// older one answers nothing a pass window or a running build still needs.
+/// Remove admission records and leader results the hub wrote more than `age` ago (the
+/// builder sweep, [`ADMISSION_KEEP`]), except a record whose leader may still be running
+/// (before its `until`).
 pub async fn sweep(bus: &Bus, now_secs: i64, age: Duration) -> Result<usize, StoreError> {
     let cutoff = now_secs - i64::try_from(age.as_secs()).unwrap_or(i64::MAX);
     let mut removed = 0;
@@ -392,7 +449,7 @@ pub async fn sweep(bus: &Bus, now_secs: i64, age: Duration) -> Result<usize, Sto
         let Some(e) = bus.build_get(&key).await? else {
             continue;
         };
-        if e.created >= cutoff {
+        if !expired(&e.value, e.created, cutoff, now_secs) {
             continue;
         }
         match bus.build_del_revision(&key, e.revision).await {
@@ -404,5 +461,17 @@ pub async fn sweep(bus: &Bus, now_secs: i64, age: Duration) -> Result<usize, Sto
     Ok(removed)
 }
 
+/// An entry written at `created` (Unix seconds) the sweep may remove.
+fn expired(value: &[u8], created: i64, cutoff: i64, now_secs: i64) -> bool {
+    if created >= cutoff {
+        return false;
+    }
+    match serde_json::from_slice::<Admission>(value) {
+        Ok(a) if a.ended.is_none() => {
+            hgl_ai_proto::parse_stamp(&a.until).is_none_or(|until| until.timestamp() <= now_secs)
+        }
+        _ => true,
+    }
+}
 #[cfg(test)]
 mod tests;

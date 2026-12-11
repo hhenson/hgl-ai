@@ -16,6 +16,7 @@ const BASE: &str = "2222222222222222222222222222222222222222";
 #[derive(Default)]
 struct World {
     records: BTreeMap<String, (Admission, u64)>,
+    results: BTreeMap<String, Summary>,
     live: BTreeSet<String>,
     /// Writes that take effect and then report an error (a lost reply).
     lose_replies: u32,
@@ -72,6 +73,18 @@ impl Hub for Fake {
         Ok(true)
     }
 
+    async fn result(&mut self, key: &str) -> Result<Option<Summary>, StoreError> {
+        Ok(self.world.borrow().results.get(key).cloned())
+    }
+
+    async fn put_result(&mut self, key: &str, s: &Summary) -> Result<(), StoreError> {
+        self.world
+            .borrow_mut()
+            .results
+            .insert(key.to_string(), s.clone());
+        Ok(())
+    }
+
     async fn live(&mut self, label: &str) -> Result<bool, StoreError> {
         Ok(self.world.borrow().live.contains(label))
     }
@@ -110,6 +123,7 @@ fn job(id: &str) -> BuildJob {
 
 fn facts() -> LaneFacts {
     LaneFacts {
+        label: "lab1".into(),
         platform: "linux".into(),
         arch: "x86_64".into(),
         executor: "local".into(),
@@ -549,5 +563,173 @@ fn an_answer_carries_the_leaders_result_under_its_own_id() {
             host: "lab1".into(),
             how: ReuseKind::Attached
         })
+    );
+}
+
+/// r24 finding: the leader a job attached to ends (fail, or a pass under attach-only)
+/// and a new job replaces the record before the follower reads it again. The follower
+/// still answers with its own leader's result, never the new leader's.
+#[tokio::test(start_paused = true)]
+async fn a_follower_keeps_its_leaders_result_when_the_record_moves_on() {
+    for (status, policy) in [
+        (BuildStatus::Fail, POLICY),
+        (
+            BuildStatus::Pass,
+            Policy {
+                reuse_pass: None,
+                ..POLICY
+            },
+        ),
+    ] {
+        let hub = Fake::new();
+        let j = job("a");
+        let key = ident(&j).key();
+        admit(
+            &mut hub.clone(),
+            &me("a", "lab1"),
+            &ident(&j),
+            &policy,
+            || false,
+        )
+        .await
+        .unwrap();
+        let follower = {
+            let (mut hub, id) = (hub.clone(), ident(&j));
+            async move {
+                admit(&mut hub, &me("b", "lab2"), &id, &policy, || false)
+                    .await
+                    .unwrap()
+                    .unwrap()
+            }
+        };
+        let others = {
+            let (mut hub, key, id) = (hub.clone(), key.clone(), ident(&j));
+            async move {
+                // Inside the follower's poll: A ends and C takes the record.
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let a = summary("a", "lab1", status, hub.now());
+                conclude(&mut hub, &key, &a).await.unwrap();
+                let c = admit(&mut hub, &me("c", "lab1"), &id, &policy, || false)
+                    .await
+                    .unwrap();
+                assert_eq!(c, Some(Outcome::Run(Some(key.clone()))));
+                // C ends otherwise later.
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                let other = if status == BuildStatus::Pass {
+                    BuildStatus::Fail
+                } else {
+                    BuildStatus::Pass
+                };
+                let c = summary("c", "lab1", other, hub.now());
+                conclude(&mut hub, &key, &c).await.unwrap();
+            }
+        };
+        let (out, ()) = tokio::join!(follower, others);
+        match out {
+            Outcome::Answer(s, ReuseKind::Attached) => {
+                assert_eq!((s.id.as_str(), s.status), ("a", status));
+            }
+            other => panic!("{status:?}: {other:?}"),
+        }
+        assert_eq!(hub.record(&key).unwrap().leader, "c");
+    }
+}
+
+/// r24 finding: a remote lane does not know its architecture, so its jobs are not
+/// identical to another lane's of the same platform; on the lane itself they still are.
+#[test]
+fn an_unknown_architecture_keeps_the_identity_on_its_lane() {
+    let j = job("a");
+    let remote = |label: &str| LaneFacts {
+        label: label.into(),
+        arch: String::new(),
+        ..facts()
+    };
+    let one = Identity::of(&j, 5, &["test"], &remote("mac1")).unwrap();
+    assert_eq!(
+        Identity::of(&j, 5, &["test"], &remote("mac1")),
+        Some(one.clone())
+    );
+    assert_ne!(
+        Identity::of(&j, 5, &["test"], &remote("mac2")),
+        Some(one.clone())
+    );
+    let known = LaneFacts {
+        label: "mac1".into(),
+        ..facts()
+    };
+    assert_ne!(Identity::of(&j, 5, &["test"], &known), Some(one));
+    // A known architecture does not divide lanes.
+    let other = LaneFacts {
+        label: "lab9".into(),
+        ..facts()
+    };
+    assert_eq!(
+        Identity::of(&j, 5, &["test"], &other),
+        Identity::of(&j, 5, &["test"], &facts())
+    );
+}
+
+/// r24 finding: the sweep keeps a record whose leader may still run however old, and
+/// removes only what no pass window can still use.
+#[test]
+fn the_sweep_keeps_what_a_window_or_a_running_leader_needs() {
+    let now = DateTime::parse_from_rfc3339("2026-12-11T10:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let keep = i64::try_from(ADMISSION_KEEP.as_secs()).unwrap();
+    assert!(
+        keep >= i64::from(hgl_ai_config::builder::MAX_REUSE_PASS_HOURS) * 3600 + 86_400,
+        "a day beyond the longest pass window"
+    );
+    let (now_s, cutoff) = (now.timestamp(), now.timestamp() - keep);
+    let old = cutoff - 1;
+    let j = job("a");
+    let leader = |until: DateTime<Utc>| {
+        let mut a = lead(
+            &ident(&j),
+            &me("a", "lab1"),
+            now - chrono::Duration::days(3),
+        );
+        a.until = utc_stamp(until);
+        serde_json::to_vec(&a).unwrap()
+    };
+    // A long leader, still inside its time: kept.
+    let running = leader(now + chrono::Duration::hours(1));
+    assert!(!expired(&running, old, cutoff, now_s));
+    // Past its time and old: removed. Young: kept.
+    let gone = leader(now - chrono::Duration::hours(1));
+    assert!(expired(&gone, old, cutoff, now_s));
+    assert!(!expired(&gone, cutoff, cutoff, now_s));
+    // An ended record or a leader's result: by age alone.
+    let mut a = lead(&ident(&j), &me("a", "lab1"), now);
+    a.ended = Some(Box::new(summary("a", "lab1", BuildStatus::Pass, now)));
+    let ended = serde_json::to_vec(&a).unwrap();
+    assert!(expired(&ended, old, cutoff, now_s));
+    assert!(!expired(&ended, cutoff, cutoff, now_s));
+    let result = serde_json::to_vec(&summary("a", "lab1", BuildStatus::Pass, now)).unwrap();
+    assert!(expired(&result, old, cutoff, now_s));
+    assert!(!expired(&result, cutoff, cutoff, now_s));
+}
+
+#[test]
+fn the_pass_window_is_bounded_by_the_retention() {
+    let mut b = hgl_ai_config::builder::Builder {
+        reuse_pass_hours: hgl_ai_config::builder::MAX_REUSE_PASS_HOURS,
+        ..Default::default()
+    };
+    assert!(hgl_ai_config::builder::validate(&b, "lab1").is_ok());
+    b.reuse_pass_hours += 1;
+    assert!(
+        hgl_ai_config::builder::validate(&b, "lab1")
+            .unwrap_err()
+            .contains("reuse_pass_hours")
+    );
+    // Even unchecked, the builder never uses a longer window.
+    assert_eq!(
+        Policy::from_config(&b).reuse_pass,
+        Some(Duration::from_secs(
+            u64::from(hgl_ai_config::builder::MAX_REUSE_PASS_HOURS) * 3600
+        ))
     );
 }

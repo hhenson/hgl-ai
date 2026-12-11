@@ -2613,6 +2613,7 @@ async fn admit(
     let names: Vec<&str> = plan.iter().map(|st| st.name.as_str()).collect();
     let r = lane.record();
     let facts = admit::LaneFacts {
+        label: lane.label.clone(),
         platform: r.platform.as_str().to_string(),
         arch: r.arch,
         executor: r.executor,
