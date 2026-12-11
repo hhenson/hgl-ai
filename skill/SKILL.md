@@ -17,6 +17,7 @@ hgl-ai note send --to SEAT --kind KIND [--class C] --body-file F   the bridge se
 hgl-ai note wait SEAT [--timeout DUR]   interactive controller only: block, print, ack
 hgl-ai state get KEY                    main, prs, landed.log, hold, mode
 hgl-ai land pending                     open operator Land asks, oldest first, with age
+hgl-ai gh pr timeline REPO PR           stage times and their records; --day DATE: the day's table
 hgl-ai hosts                            live hosts and their seats
 hgl-ai gh labels show REPO              print the configured work label names to write
 hgl-ai gh pick-worker REPO ISSUE        recommend an implementor; read-only snapshot
