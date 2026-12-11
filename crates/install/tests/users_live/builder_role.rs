@@ -523,6 +523,7 @@ fn b2c2_job(id: &str, repo: &str, notify: Option<&str>) -> BuildJob {
 
 fn b2c2_summary(job: &BuildJob, host: &str, status: BuildStatus) -> hgl_ai_proto::build::Summary {
     hgl_ai_proto::build::Summary {
+        reused: None,
         builder_job: true,
         slot: None,
         worktree: job.worktree,

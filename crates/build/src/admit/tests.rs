@@ -1,0 +1,553 @@
+//! Admission on a scripted hub and paused Tokio time (hgl-ai#305): no wall clock.
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
+
+use hgl_ai_proto::build::{BUILD_VERSION, Platform, Tests};
+use hgl_ai_proto::{Seat, utc_stamp};
+
+use super::*;
+
+const HEAD: &str = "1111111111111111111111111111111111111111";
+const BASE: &str = "2222222222222222222222222222222222222222";
+
+/// The hub's records, shared by every job of a test, and the live builders.
+#[derive(Default)]
+struct World {
+    records: BTreeMap<String, (Admission, u64)>,
+    live: BTreeSet<String>,
+    /// Writes that take effect and then report an error (a lost reply).
+    lose_replies: u32,
+    writes: u32,
+}
+
+#[derive(Clone)]
+struct Fake {
+    world: Rc<RefCell<World>>,
+    start: DateTime<Utc>,
+    t0: tokio::time::Instant,
+    followed: Rc<RefCell<Vec<String>>>,
+}
+
+impl Fake {
+    fn new() -> Fake {
+        let world = World {
+            live: ["lab1", "lab2"].map(String::from).into(),
+            ..World::default()
+        };
+        Fake {
+            world: Rc::new(RefCell::new(world)),
+            start: DateTime::parse_from_rfc3339("2026-12-11T10:00:00Z")
+                .unwrap()
+                .with_timezone(&Utc),
+            t0: tokio::time::Instant::now(),
+            followed: Rc::default(),
+        }
+    }
+
+    fn record(&self, key: &str) -> Option<Admission> {
+        self.world.borrow().records.get(key).map(|(a, _)| a.clone())
+    }
+}
+
+impl Hub for Fake {
+    async fn read(&mut self, key: &str) -> Result<Option<(Admission, u64)>, StoreError> {
+        Ok(self.world.borrow().records.get(key).cloned())
+    }
+
+    async fn write(&mut self, key: &str, a: &Admission, revision: u64) -> Result<bool, StoreError> {
+        let mut w = self.world.borrow_mut();
+        let current = w.records.get(key).map_or(0, |(_, r)| *r);
+        if current != revision {
+            return Ok(false);
+        }
+        w.writes += 1;
+        let next = w.writes as u64 + 100;
+        w.records.insert(key.to_string(), (a.clone(), next));
+        if w.lose_replies > 0 {
+            w.lose_replies -= 1;
+            return Err(StoreError::Other("no answer".into()));
+        }
+        Ok(true)
+    }
+
+    async fn live(&mut self, label: &str) -> Result<bool, StoreError> {
+        Ok(self.world.borrow().live.contains(label))
+    }
+
+    async fn following(&mut self, leader: &Admission) {
+        self.followed.borrow_mut().push(leader.leader.clone());
+    }
+
+    fn now(&self) -> DateTime<Utc> {
+        self.start + chrono::Duration::from_std(self.t0.elapsed()).unwrap()
+    }
+}
+
+fn job(id: &str) -> BuildJob {
+    BuildJob {
+        train_base: Vec::new(),
+        v: BUILD_VERSION,
+        id: id.into(),
+        repo: "demo".into(),
+        head: HEAD.into(),
+        base: None,
+        issue: 7,
+        steps: None,
+        recipe_rev: None,
+        keep_going: false,
+        cold: false,
+        worktree: false,
+        source: None,
+        verdict: None,
+        full: false,
+        reply_to: Seat::new("r-x").unwrap(),
+        notify: None,
+        requester: "w1".into(),
+    }
+}
+
+fn facts() -> LaneFacts {
+    LaneFacts {
+        platform: "linux".into(),
+        arch: "x86_64".into(),
+        executor: "local".into(),
+        image_digest: None,
+        toolchains: [("rustc".to_string(), "1.92.0".to_string())].into(),
+    }
+}
+
+fn ident(j: &BuildJob) -> Identity {
+    Identity::of(j, 5, &["fmt", "test"], &facts()).unwrap()
+}
+
+fn me(id: &str, label: &str) -> Me {
+    Me {
+        id: id.into(),
+        label: label.into(),
+        budget: Duration::from_secs(3600),
+    }
+}
+
+const POLICY: Policy = Policy {
+    dedupe: true,
+    reuse_pass: Some(Duration::from_secs(4 * 3600)),
+};
+
+fn summary(id: &str, host: &str, status: BuildStatus, ended: DateTime<Utc>) -> Summary {
+    Summary {
+        v: 1,
+        id: id.into(),
+        repo: "demo".into(),
+        head: Some(HEAD.into()),
+        checkout_sha: Some(HEAD.into()),
+        tree: Some("3".repeat(40)),
+        base: None,
+        base_sha: None,
+        dirty: false,
+        host: host.into(),
+        platform: Platform::Linux,
+        executor: "local".into(),
+        proxy: None,
+        requester: Some("w1".into()),
+        issue: Some(7),
+        builder_job: true,
+        slot: None,
+        worktree: false,
+        reused: None,
+        queued_ms: None,
+        queue_position: None,
+        status,
+        reason: None,
+        not_run_cause: None,
+        recipe_rev: Some(5),
+        started_at: utc_stamp(ended - chrono::Duration::minutes(20)),
+        ended_at: Some(utc_stamp(ended)),
+        wall_ms: 1_200_000,
+        log_dir: format!("/logs/{id}"),
+        steps: Vec::new(),
+        total_steps: Some(2),
+        errors: Vec::new(),
+        errors_total: 0,
+        tests: Tests::default(),
+        warnings_total: 0,
+        warnings: BTreeMap::new(),
+    }
+}
+
+async fn run(hub: &mut Fake, id: &str, label: &str, j: &BuildJob) -> Outcome {
+    admit(hub, &me(id, label), &ident(j), &POLICY, || false)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_first_job_leads_and_records_itself() {
+    let mut hub = Fake::new();
+    let j = job("a");
+    let key = ident(&j).key();
+    assert_eq!(
+        run(&mut hub, "a", "lab1", &j).await,
+        Outcome::Run(Some(key.clone()))
+    );
+    let a = hub.record(&key).unwrap();
+    assert_eq!((a.leader.as_str(), a.label.as_str()), ("a", "lab1"));
+    assert!(a.ended.is_none());
+}
+
+/// A resubmit loop with fresh ids from two seats, racing before and while the leader
+/// runs: one execution, every other job attached to it, each answered once.
+#[tokio::test(start_paused = true)]
+async fn identical_jobs_attach_to_the_one_running_build() {
+    let hub = Fake::new();
+    let j = job("a");
+    let key = ident(&j).key();
+    let leader = run(&mut hub.clone(), "a", "lab1", &j).await;
+    assert_eq!(leader, Outcome::Run(Some(key.clone())));
+    let followers: Vec<_> = ["b", "c", "d"]
+        .into_iter()
+        .map(|id| {
+            let mut hub = hub.clone();
+            let mut j = job(id);
+            j.requester = format!("seat-{id}");
+            j.issue = 9;
+            async move { run(&mut hub, id, "lab2", &j).await }
+        })
+        .collect();
+    let ended = {
+        let mut hub = hub.clone();
+        let key = key.clone();
+        async move {
+            tokio::time::sleep(Duration::from_secs(600)).await;
+            let s = summary("a", "lab1", BuildStatus::Fail, hub.now());
+            conclude(&mut hub, &key, &s).await.unwrap();
+        }
+    };
+    let (answers, ()) = tokio::join!(futures::future::join_all(followers), ended);
+    for a in answers {
+        match a {
+            Outcome::Answer(s, ReuseKind::Attached) => {
+                assert_eq!((s.id.as_str(), s.status), ("a", BuildStatus::Fail));
+            }
+            other => panic!("not attached: {other:?}"),
+        }
+    }
+    assert_eq!(hub.followed.borrow().len(), 3);
+    // One record write for the leader and one for its end: no follower wrote.
+    assert_eq!(hub.world.borrow().writes, 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_recent_pass_answers_until_the_window_closes() {
+    let mut hub = Fake::new();
+    let j = job("a");
+    let key = ident(&j).key();
+    run(&mut hub, "a", "lab1", &j).await;
+    let s = summary("a", "lab1", BuildStatus::Pass, hub.now());
+    conclude(&mut hub, &key, &s).await.unwrap();
+    // Just inside four hours from its end.
+    tokio::time::advance(Duration::from_secs(4 * 3600 - 1)).await;
+    match run(&mut hub, "b", "lab2", &job("b")).await {
+        Outcome::Answer(s, ReuseKind::Pass) => assert_eq!(s.id, "a"),
+        other => panic!("{other:?}"),
+    }
+    // At four hours, one new run.
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert_eq!(
+        run(&mut hub, "c", "lab2", &job("c")).await,
+        Outcome::Run(Some(key.clone()))
+    );
+    assert_eq!(hub.record(&key).unwrap().leader, "c");
+    // Attach-only policy: no pass reuse at all.
+    let mut hub = Fake::new();
+    run(&mut hub, "a", "lab1", &j).await;
+    conclude(
+        &mut hub.clone(),
+        &key,
+        &summary("a", "lab1", BuildStatus::Pass, hub.now()),
+    )
+    .await
+    .unwrap();
+    let attach_only = Policy {
+        reuse_pass: None,
+        ..POLICY
+    };
+    let out = admit(&mut hub, &me("b", "lab2"), &ident(&j), &attach_only, || {
+        false
+    })
+    .await
+    .unwrap();
+    assert_eq!(out, Some(Outcome::Run(Some(key))));
+}
+
+/// A failure, a build that did not run, and a later failure over an earlier pass never
+/// answer a new job.
+#[tokio::test(start_paused = true)]
+async fn only_a_pass_answers_a_new_job() {
+    for status in [BuildStatus::Fail, BuildStatus::NotRun, BuildStatus::Stopped] {
+        let mut hub = Fake::new();
+        let j = job("a");
+        let key = ident(&j).key();
+        run(&mut hub, "a", "lab1", &j).await;
+        conclude(
+            &mut hub.clone(),
+            &key,
+            &summary("a", "lab1", status, hub.now()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            run(&mut hub, "b", "lab2", &job("b")).await,
+            Outcome::Run(Some(key.clone())),
+            "{status:?}"
+        );
+    }
+    // Pass, then the identity runs again (window closed) and fails: the failure is the
+    // record, and the older pass answers nothing.
+    let mut hub = Fake::new();
+    let j = job("a");
+    let key = ident(&j).key();
+    run(&mut hub, "a", "lab1", &j).await;
+    conclude(
+        &mut hub.clone(),
+        &key,
+        &summary("a", "lab1", BuildStatus::Pass, hub.now()),
+    )
+    .await
+    .unwrap();
+    tokio::time::advance(Duration::from_secs(4 * 3600)).await;
+    run(&mut hub, "b", "lab1", &job("b")).await;
+    conclude(
+        &mut hub.clone(),
+        &key,
+        &summary("b", "lab1", BuildStatus::Fail, hub.now()),
+    )
+    .await
+    .unwrap();
+    // A delayed end of the superseded leader changes nothing.
+    conclude(
+        &mut hub.clone(),
+        &key,
+        &summary("a", "lab1", BuildStatus::Pass, hub.now()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        hub.record(&key).unwrap().ended.unwrap().status,
+        BuildStatus::Fail
+    );
+    assert_eq!(
+        run(&mut hub, "c", "lab1", &job("c")).await,
+        Outcome::Run(Some(key))
+    );
+}
+
+/// A follower whose leader ends without a verdict runs the build itself.
+#[tokio::test(start_paused = true)]
+async fn a_follower_runs_when_its_leader_did_not_judge() {
+    let hub = Fake::new();
+    let j = job("a");
+    let key = ident(&j).key();
+    run(&mut hub.clone(), "a", "lab1", &j).await;
+    let follower = {
+        let mut hub = hub.clone();
+        async move { run(&mut hub, "b", "lab2", &job("b")).await }
+    };
+    let ended = {
+        let mut hub = hub.clone();
+        let key = key.clone();
+        async move {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            let s = summary("a", "lab1", BuildStatus::NotRun, hub.now());
+            conclude(&mut hub, &key, &s).await.unwrap();
+        }
+    };
+    let (out, ()) = tokio::join!(follower, ended);
+    assert_eq!(out, Outcome::Run(Some(key.clone())));
+    assert_eq!(hub.record(&key).unwrap().leader, "b");
+}
+
+/// A leader whose builder left the hub, or whose time ran out, is replaced once.
+#[tokio::test(start_paused = true)]
+async fn a_gone_leader_is_taken_over() {
+    let hub = Fake::new();
+    let j = job("a");
+    let key = ident(&j).key();
+    run(&mut hub.clone(), "a", "lab1", &j).await;
+    hub.world.borrow_mut().live.remove("lab1");
+    let racers: Vec<_> = ["b", "c"]
+        .into_iter()
+        .map(|id| {
+            let mut hub = hub.clone();
+            async move { run(&mut hub, id, "lab2", &job(id)).await }
+        })
+        .collect();
+    let at = tokio::time::Instant::now();
+    let outs = futures::future::join_all(racers);
+    let ended = {
+        let mut hub = hub.clone();
+        let key = key.clone();
+        async move {
+            // The new leader's end answers the job that lost the race.
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                if let Some(a) = hub.record(&key)
+                    && a.leader != "a"
+                {
+                    let s = summary(&a.leader, "lab2", BuildStatus::Pass, hub.now());
+                    conclude(&mut hub, &key, &s).await.unwrap();
+                    return a.leader;
+                }
+            }
+        }
+    };
+    let (outs, winner) = tokio::join!(outs, ended);
+    assert!(at.elapsed() >= FOLLOW_POLL * ABSENT_READS);
+    let ran: Vec<_> = outs
+        .iter()
+        .filter(|o| matches!(o, Outcome::Run(Some(_))))
+        .collect();
+    assert_eq!(ran.len(), 1, "{outs:?}");
+    assert!(
+        outs.iter()
+            .any(|o| matches!(o, Outcome::Answer(s, _) if s.id == winner))
+    );
+
+    // A live builder past the leader's `until`.
+    let mut hub = Fake::new();
+    let short = Me {
+        budget: Duration::from_secs(120),
+        ..me("a", "lab1")
+    };
+    admit(&mut hub, &short, &ident(&j), &POLICY, || false)
+        .await
+        .unwrap();
+    let at = tokio::time::Instant::now();
+    assert_eq!(
+        run(&mut hub, "b", "lab2", &job("b")).await,
+        Outcome::Run(Some(key))
+    );
+    assert!(at.elapsed() >= Duration::from_secs(120));
+}
+
+/// A redelivered leader (a restart, a handover, a lost reply) leads its record again.
+#[tokio::test(start_paused = true)]
+async fn a_redelivered_leader_keeps_its_record() {
+    let mut hub = Fake::new();
+    let j = job("a");
+    let key = ident(&j).key();
+    hub.world.borrow_mut().lose_replies = 1;
+    let lost = admit(&mut hub, &me("a", "lab1"), &ident(&j), &POLICY, || false).await;
+    assert!(lost.is_err(), "the lost reply is an error: the job retries");
+    // The record was written: the redelivery finds itself the leader.
+    assert_eq!(
+        run(&mut hub, "a", "lab2", &j).await,
+        Outcome::Run(Some(key.clone()))
+    );
+    assert_eq!(hub.record(&key).unwrap().label, "lab2");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_follower_returns_its_job() {
+    let mut hub = Fake::new();
+    let j = job("a");
+    run(&mut hub, "a", "lab1", &j).await;
+    let stop = std::cell::Cell::new(false);
+    let (mut other, b, id) = (hub.clone(), me("b", "lab2"), ident(&j));
+    let follow = admit(&mut other, &b, &id, &POLICY, || stop.get());
+    let cancel = async {
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        stop.set(true);
+    };
+    let (out, ()) = tokio::join!(follow, cancel);
+    assert_eq!(out.unwrap(), None);
+}
+
+#[test]
+fn the_identity_holds_what_the_result_depends_on() {
+    let j = job("a");
+    let base = ident(&j);
+    // Who asked, under which id and issue, does not divide identical work.
+    let mut same = job("zzz");
+    same.requester = "w9".into();
+    same.issue = 42;
+    same.notify = Some(Seat::new("w9").unwrap());
+    assert_eq!(ident(&same), base);
+    // Each input that can change the result does.
+    let differs: [fn(&mut BuildJob); 7] = [
+        |j| j.head = "4".repeat(40),
+        |j| j.base = Some(BASE.into()),
+        |j| j.repo = "other".into(),
+        |j| j.issue = 0,
+        |j| j.keep_going = true,
+        |j| j.cold = true,
+        |j| j.worktree = true,
+    ];
+    for f in differs {
+        let mut k = job("a");
+        f(&mut k);
+        assert_ne!(ident(&k), base, "{k:?}");
+    }
+    assert_ne!(
+        Identity::of(&j, 6, &["fmt", "test"], &facts()),
+        Some(base.clone())
+    );
+    assert_ne!(Identity::of(&j, 5, &["fmt"], &facts()), Some(base.clone()));
+    for f in [
+        |l: &mut LaneFacts| l.platform = "macos".into(),
+        |l: &mut LaneFacts| l.arch = "aarch64".into(),
+        |l: &mut LaneFacts| l.executor = "ssh".into(),
+        |l: &mut LaneFacts| l.image_digest = Some("sha256:x".into()),
+        |l: &mut LaneFacts| {
+            l.toolchains.insert("rustc".into(), "1.93.0".into());
+        },
+    ] {
+        let mut l = facts();
+        f(&mut l);
+        assert_ne!(
+            Identity::of(&j, 5, &["fmt", "test"], &l),
+            Some(base.clone())
+        );
+    }
+    // Not admitted: gate builds, a projected train base, a base that can move.
+    for f in [
+        |j: &mut BuildJob| j.verdict = Some("linux".into()),
+        |j: &mut BuildJob| j.full = true,
+        |j: &mut BuildJob| j.train_base = vec![BASE.into()],
+        |j: &mut BuildJob| j.base = Some("main".into()),
+    ] {
+        let mut k = job("a");
+        f(&mut k);
+        assert_eq!(Identity::of(&k, 5, &["fmt", "test"], &facts()), None);
+    }
+}
+
+#[test]
+fn an_answer_carries_the_leaders_result_under_its_own_id() {
+    let now = DateTime::parse_from_rfc3339("2026-12-11T10:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let mut leader = summary("a", "lab1", BuildStatus::Fail, now);
+    leader.errors_total = 3;
+    leader.slot = Some(hgl_ai_proto::build::SlotUse::Warm);
+    let mut own = summary("b", "lab2", BuildStatus::Running, now);
+    own.requester = Some("w9".into());
+    own.issue = Some(9);
+    own.ended_at = None;
+    own.started_at = utc_stamp(now - chrono::Duration::seconds(30));
+    let s = answer(own, &leader, ReuseKind::Attached, now);
+    assert_eq!((s.id.as_str(), s.host.as_str()), ("b", "lab2"));
+    assert_eq!((s.requester.as_deref(), s.issue), (Some("w9"), Some(9)));
+    assert_eq!((s.status, s.errors_total), (BuildStatus::Fail, 3));
+    assert_eq!(s.wall_ms, 30_000, "its own time, not the leader's");
+    assert_eq!(
+        s.reused,
+        Some(Reused {
+            from: "a".into(),
+            host: "lab1".into(),
+            how: ReuseKind::Attached
+        })
+    );
+}

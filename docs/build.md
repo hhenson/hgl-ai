@@ -1,6 +1,6 @@
 # Builds
 
-Status: proposed. §1, §2, §2a, BUILD-15 and BUILD-16's role prerequisite are implemented
+Status: proposed. §1, §2 (with BUILD-26), §2a, BUILD-15 and BUILD-16's role prerequisite are implemented
 (`crates/build`, `crates/gh`);
 §3, the merge queue, is not: today the controller lands with `hgl-ai gh land`
 (`docs/protocol.md` §8). The
@@ -550,6 +550,33 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     credential and write a verdict. Keep that file readable only by an OS user no agent
     runs as. Separate OS accounts, and verdicts signed by the builder's key, are
     hgl-ai#16. On a hub with one shared token, any client can write a verdict.
+- **BUILD-26 — Admission (hgl-ai#1662).** Identical non-gate builder jobs share one
+  execution, whatever client sent them. When a builder claims a job, before checkout, it
+  computes the job's identity: repository, head, `base` commit, PR or main trigger,
+  recipe revision, the effective step plan, `keep_going`, `cold`, worktree, and the
+  lane's platform, arch, executor, image and tool versions. Requester, seat, issue
+  number, build id and note time are not part of it. The builder then reads
+  `HGL_BUILD/completion.admit.<digest>` (builder-written only; seats cannot write it)
+  and, by compare-and-set on the revision read:
+  - **leads** when there is no record, the record is its own (a redelivery), the leader
+    ended without a pass in the window, or the leader is gone (its builder missing from
+    three reads 5 s apart, or past its steps' time limits and 15 minutes);
+  - **follows** a running leader: its run shows `attached to build ID on LABEL`, and it
+    takes the leader's result, pass or fail, once recorded;
+  - **answers** from the leader's pass when it ended within `[builder] reuse_pass_hours`
+    (default 4; 0: attach only). A failure, not-run or stopped build never answers a new
+    job; a later run of the identity replaces the record, so an older pass cannot.
+  The answered job runs nothing. Its summary and receipt carry its own id and requester,
+  the leader's steps and result, and `reused` (`from`, `host`, `how`: `attached` or
+  `pass`); the text says which build ran and where its logs are. The leader records its
+  final summary in the record before its receipts go out. Gate jobs (`verdict`, `full`),
+  projected train bases and a `base` that is not a commit are not admitted (BUILD-15
+  dedupes gates by their verdict keys). A hub error retries the job; a record that keeps
+  changing runs it unrecorded. Worktree snapshots are deterministic (fixed author, date
+  and message), so the same worktree on the same HEAD is one commit and one identity.
+  `[builder] dedupe = false` turns admission off. The builder sweep removes records two
+  days after their last write. BUILD-15's limitation on a shared builder credential
+  applies to these records too.
 
 ## 2a. Proxy builders
 

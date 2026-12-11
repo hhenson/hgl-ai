@@ -142,6 +142,17 @@ fn render_at(s: &Summary, width: usize, shown: usize) -> String {
             "  worktree build: the role's tree as it stands, not a pushed commit; no verdict\n",
         );
     }
+    if let Some(r) = &s.reused {
+        let how = match r.how {
+            crate::build::ReuseKind::Attached => "attached to the identical build",
+            crate::build::ReuseKind::Pass => "answered by the recent pass of the identical build",
+        };
+        let _ = writeln!(
+            o,
+            "  reused: {how} {} on {}; nothing ran again (logs: `hgl-ai build log {} STEP`)",
+            r.from, r.host, r.from
+        );
+    }
     if let Some(q) = s.queued_ms {
         let _ = writeln!(o, "  queued {} before it started", ms(q));
     }

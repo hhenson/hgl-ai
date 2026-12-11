@@ -563,6 +563,44 @@ fn production_snapshot_stages_the_worktree_without_changing_it() {
     assert_eq!(worktree_fingerprint(&rig.seat), files_before);
 }
 
+/// hgl-ai#1662 (BUILD-26): the same worktree on the same HEAD stages as the same commit,
+/// whatever the build id, the time or the seat's identity, so a builder admits identical
+/// snapshots as one build. Any change to the tested files (an edit, a deletion, a new
+/// file) is another commit.
+#[test]
+fn identical_worktrees_stage_as_one_commit() {
+    let rig = Rig::new();
+    let work = rig.root.join("work");
+    let stage = |id: &str| {
+        hgl_ai_build::worktree::stage(&rig.seat, &work, id)
+            .unwrap()
+            .head
+    };
+    let first = stage("20261211-100000-aaaaaa");
+    // Not the clock's time: the same commit in any second.
+    assert_eq!(
+        git(&rig.seat, &["show", "-s", "--format=%at %ct", &first]),
+        "946684800 946684800"
+    );
+    // Not the seat's identity either.
+    git(&rig.seat, &["config", "user.name", "someone-else"]);
+    git(&rig.seat, &["config", "user.email", "else@example.invalid"]);
+    assert_eq!(first, stage("20261211-100001-bbbbbb"));
+    let tree = |c: &str| git(&rig.seat, &["rev-parse", &format!("{c}^{{tree}}")]);
+    let mut seen = vec![first.clone()];
+    for change in [
+        |s: &Path| std::fs::write(s.join("edit.txt"), "edited again\n").unwrap(),
+        |s: &Path| std::fs::remove_file(s.join("keep.txt")).unwrap(),
+        |s: &Path| std::fs::write(s.join("another.txt"), "new\n").unwrap(),
+    ] {
+        change(&rig.seat);
+        let next = stage(&hgl_ai_proto::build::new_build_id());
+        assert!(!seen.contains(&next), "a changed worktree staged as {next}");
+        assert!(seen.iter().all(|c| tree(c) != tree(&next)));
+        seen.push(next);
+    }
+}
+
 /// The required two-effective-UID acceptance (hgl-ai#1322), in the user namespace made by
 /// `two_uid_namespace.rs`: seat 1000 stages under umask 077, builder 1001 fetches read-only,
 /// and the still-running seat then proves its HEAD, refs, index and files are unchanged.

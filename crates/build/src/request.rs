@@ -65,6 +65,7 @@ pub fn choose(
 /// takes it.
 pub fn queued(job: &BuildJob, b: &BuilderRecord) -> Summary {
     Summary {
+        reused: None,
         builder_job: true,
         slot: None,
         worktree: job.worktree,

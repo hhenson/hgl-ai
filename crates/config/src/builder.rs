@@ -68,6 +68,18 @@ pub struct Builder {
     /// nothing in it: a child's rustup finds no default and installs none.
     #[serde(default = "yes", skip_serializing_if = "is_yes")]
     pub rust: bool,
+    /// Identical non-gate jobs share one execution (docs/build.md BUILD-26, hgl-ai#1662):
+    /// a repeat attaches to the running build or takes a recent pass. `false`: every job
+    /// runs.
+    #[serde(default = "yes", skip_serializing_if = "is_yes")]
+    pub dedupe: bool,
+    /// How long, in hours from its end, a pass answers an identical request (BUILD-26).
+    /// Zero: a repeat only attaches to a running build.
+    #[serde(
+        default = "reuse_pass_hours",
+        skip_serializing_if = "is_default_reuse_pass_hours"
+    )]
+    pub reuse_pass_hours: u32,
 }
 
 impl Default for Builder {
@@ -87,6 +99,8 @@ impl Default for Builder {
             user: None,
             rust_default: None,
             rust: true,
+            dedupe: true,
+            reuse_pass_hours: reuse_pass_hours(),
         }
     }
 }
@@ -215,6 +229,12 @@ fn cache_gib() -> u32 {
 }
 fn is_default_cache_gib(n: &u32) -> bool {
     *n == cache_gib()
+}
+fn reuse_pass_hours() -> u32 {
+    4
+}
+fn is_default_reuse_pass_hours(n: &u32) -> bool {
+    *n == reuse_pass_hours()
 }
 fn powershell() -> String {
     "powershell".into()
