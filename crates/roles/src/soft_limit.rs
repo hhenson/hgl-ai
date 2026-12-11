@@ -438,40 +438,50 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_go_on_deadline_at_or_past_the_original_hard_limit_is_rejected() {
+    async fn a_go_on_deadline_equal_to_the_hard_limit_leaves_the_warning_open() {
+        rejected_then_renewed(Duration::ZERO).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_go_on_deadline_beyond_the_hard_limit_leaves_the_warning_open() {
+        rejected_then_renewed(MARGIN).await;
+    }
+
+    async fn rejected_then_renewed(overrun: Duration) {
         let received_at = SOFT + MARGIN;
-        for overrun in [Duration::ZERO, MARGIN] {
-            let bus = FakeBus::default();
-            let (control, answers) = control();
-            let actor = async {
-                sleep(received_at).await;
-                let warning = bus.events_published()[0].clone();
-                for interval in [HARD - received_at + overrun, RETRY] {
-                    answers
-                        .send(answer(
-                            "turn-1",
-                            &warning,
-                            SoftLimitDecision::GoOn {
-                                after_secs: interval.as_secs(),
-                            },
-                        ))
-                        .unwrap();
-                }
-                sleep(RETRY - MARGIN).await;
-                assert_eq!(bus.events_published().len(), 1);
-                sleep(MARGIN * 2).await;
-                let warnings = bus.events_published();
-                assert_eq!(
-                    warnings.len(),
-                    2,
-                    "the short answer was accepted: {overrun:?}"
-                );
-                assert_ne!(warning.id, warnings[1].id);
-                assert_eq!(warnings[1].progress.as_deref(), Some("soft 15s"));
-            };
-            let (ran, ()) = tokio::join!(turn_with(control, &bus, HARD), actor);
-            assert_eq!(ran, HARD);
-        }
+        let bus = FakeBus::default();
+        let (control, answers) = control();
+        let hard_at = control.hard_at;
+        let actor = async {
+            sleep(received_at).await;
+            let candidate = HARD - received_at + overrun;
+            assert_eq!(Instant::now() + candidate, hard_at + overrun);
+            let warning = bus.events_published()[0].clone();
+            for interval in [candidate, RETRY] {
+                answers
+                    .send(answer(
+                        "turn-1",
+                        &warning,
+                        SoftLimitDecision::GoOn {
+                            after_secs: interval.as_secs(),
+                        },
+                    ))
+                    .unwrap();
+            }
+            sleep(RETRY - MARGIN).await;
+            assert_eq!(bus.events_published().len(), 1);
+            sleep(MARGIN * 2).await;
+            let warnings = bus.events_published();
+            assert_eq!(
+                warnings.len(),
+                2,
+                "the short answer was accepted: {overrun:?}"
+            );
+            assert_ne!(warning.id, warnings[1].id);
+            assert_eq!(warnings[1].progress.as_deref(), Some("soft 15s"));
+        };
+        let (ran, ()) = tokio::join!(turn_with(control, &bus, HARD), actor);
+        assert_eq!(ran, HARD);
     }
 
     #[tokio::test(start_paused = true)]

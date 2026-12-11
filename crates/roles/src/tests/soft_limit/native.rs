@@ -263,15 +263,18 @@ async fn a_delayed_launch_and_renewal_keep_the_original_cap_deadline() {
     })
     .await;
     assert!(!ready.exists());
-    let warning = &bus.events_published()[0];
+    let answer = |warning: &hgl_ai_proto::Event, decision| hgl_ai_proto::SoftLimitAnswer {
+        v: hgl_ai_proto::SOFT_LIMIT_ANSWER_VERSION,
+        turn: "turn-1".into(),
+        warning: warning.id.clone(),
+        decision,
+        reason: "controller decision".into(),
+    };
     answers
-        .send(hgl_ai_proto::SoftLimitAnswer {
-            v: hgl_ai_proto::SOFT_LIMIT_ANSWER_VERSION,
-            turn: "turn-1".into(),
-            warning: warning.id.clone(),
-            decision: SoftLimitDecision::GoOn { after_secs: 90 },
-            reason: "continue".into(),
-        })
+        .send(answer(
+            &bus.events_published()[0],
+            SoftLimitDecision::GoOn { after_secs: 90 },
+        ))
         .unwrap();
     tokio::task::yield_now().await;
     advance(launch_at - Instant::now()).await;
@@ -280,6 +283,13 @@ async fn a_delayed_launch_and_renewal_keep_the_original_cap_deadline() {
     paused_until("the renewed warning", || bus.events_published().len() == 2).await;
     advance(hard_at - Instant::now() - Duration::from_secs(1)).await;
     assert!(!run.is_finished());
+    // Queue end without yielding. The role next polls its inbox at hard_at.
+    answers
+        .send(answer(
+            &bus.events_published()[1],
+            SoftLimitDecision::End {},
+        ))
+        .unwrap();
     advance(Duration::from_secs(1)).await;
     // The watchdog allows less virtual time than the launch delay.
     paused_until("the original hard cap reaped the process", || {
