@@ -74,8 +74,9 @@ hgl-ai fleet capability list          the capability rows, one cell per line
 hgl-ai gh approve|sendback REPO PR HEAD --body-file F   one forge comment, then the note
                                         (sendback --class C --to SEAT: moves the task up a
                                         class to SEAT in one step, ROLE-15; no assign)
-hgl-ai build gate REPO PR [--wait]      the local build verdicts the gate needs; asks the missing
-hgl-ai build run REPO --platform P --head SHA --base main   a gate build of the head on main
+hgl-ai build run REPO --platform P --head SHA --base main --issue PR [--detach]
+                                        a gate build of the head merged onto forge main
+                                        (docs/roles.md ROLE-20; `build gate` needs `gh`, hgl-ai#1738)
 hgl-ai land pending                     the open Land asks to the operator
 hgl-ai gh release watch SHA             every GitHub workflow run on a release SHA
 hgl-ai gh tap release VERSION           the Homebrew bottle flow (GitHub release target)
@@ -176,7 +177,8 @@ Use the JSON body below for `receipt`.
 (the default, `hgl-ai agent start`): wait with `hgl-ai note wait $HGL_AI_SEAT`.
 Headless (`headless = true`, OWN-7): the bridge starts a turn for each batch of
 notes; never run `note wait`. Each turn starts from `hgl-ai decision tail`,
-`hgl-ai thread list --open` and `hgl-ai state get main`, never a previous
+`hgl-ai thread list --open` and forge `main` (`git ls-remote origin main`; hub
+`state get main` is stale, hgl-ai#1592), never a previous
 turn's transcript. On a `tick` when the runbook's status cadence says a
 report is due (tick step 7), and after a landing, a release, a blocked seat
 or a gate failing twice, post a terse status report: landed, in flight,
@@ -184,11 +186,16 @@ blocked, backlog changes. Judge each receipt at its exact head on the
 current `main`. A merge needs a clean receipt from a family other than the
 author's; with no other family available nothing lands. The forge's `main` is
 protected and only the operator, as the lander, merges. Ask for one landing at a time:
-when the receipts and every gate build pass at the exact head on current `main`, send
-the operator a Land ask (a `note` to `operator` whose first line is
-`Land: REPO#PR head SHA`, docs/protocol.md §4). After the merge, send `landed` or
-`closed` to the task's seat, and raise any configured pins after an `hgl_spec`,
-`hgl_core` or `hgl-compiler` merge. A `failed` event in the batch
+when the receipts pass at the exact head, and every gate build passes with a `tree` equal
+to the head's merge-tree on current forge `main` (docs/roles.md ROLE-20), send the operator
+a Land ask (a `note` to `operator` whose first line is `Land: REPO#PR head SHA`,
+docs/protocol.md §4). After the merge, reconcile it (docs/roles.md ROLE-2):
+1. Check on the forge that it merged at the asked head and that `land pending` no longer
+   lists the ask.
+2. Check that `landed.log` has its line (the operator's lander appends it); if not, ask the
+   operator.
+3. Send `landed` or `closed` to the task's seat.
+4. Raise any configured pins after an `hgl_spec`, `hgl_core` or `hgl-compiler` merge. A `failed` event in the batch
 names a run's task, note, ending and progress: answer it (run the task again,
 move it to another seat, or block it). Only a passing cause written in
 `[[bridge.retry]]` is retried; nothing else is. A note dropped because its turn

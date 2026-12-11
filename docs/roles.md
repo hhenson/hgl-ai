@@ -46,9 +46,19 @@ In practice:
   The fleet works on the forge (Forgejo, design.md §12). Its `main` is protected and only
   the lander moves it: when every gate holds at the exact head, the controller sends the
   operator a Land ask (protocol §4, `Land: REPO#PR head SHA`) and the operator merges it on
-  the forge. `hgl-ai land pending` lists the open asks. After the merge the controller sends
-  `landed` or `closed` to the task's seat. No admin merges or bypasses (HPH, 2026-11-29,
-  "I don't like the having to force to merge", hgl-ai#342).
+  the forge. `hgl-ai land pending` lists the open asks. No admin merges or bypasses (HPH,
+  2026-11-29, "I don't like the having to force to merge", hgl-ai#342).
+  After each merge the controller reconciles, as `gh land` did when it landed:
+  1. It checks on the forge that the pull request merged at the asked head, and that
+     `hgl-ai land pending` no longer lists the ask.
+  2. It checks that `landed.log` has the landing's line. The operator's lander tooling,
+     outside hgl-ai, appends it with a `landed_via` naming the forge and the operator. If the
+     line is missing, the controller asks the operator for it.
+  3. It sends `landed` or `closed` to the task's seat, then raises any configured pins.
+
+  Nothing updates hub `main` after a forge merge today (hgl-ai#1592). `hgl-ai state get main`
+  and the `main=` stamp on notes are stale. Read forge `main` instead
+  (`git ls-remote origin main`).
 - **Screen** (seat and hub role `screen`). The bridge checks a fast model's
   shadow decisions against active rules, the note kind, the sender role and
   the decision log. It forwards sensitive or uncertain notes and records
@@ -178,13 +188,19 @@ In practice:
   no author and needs none. An agent never reviews work it wrote, paired on or
   coordinated. When a receipt is required, the change waits for another family.
   Failover preserves access to an independent family (PROTO-17).
-- **ROLE-20 — Checks.** The forge runs no hosted checks. The gate judges the local build
-  verdicts configured in `[github.gate.<repo>] verdicts` (BUILD-15) for the exact head on
-  current `main`, and the forge must report the pull request mergeable. The controller
-  submits the gate builds (`hgl-ai build run --platform P`) and asks for the landing only
-  when every one passes. GitHub's hosted checks gate a release to the public mirror, not a
-  pull request (owner decision H, design.md §12.10). `[github.gate.<repo>] hosted` still
-  says how a provider's check runs and statuses count; the forge reports none.
+- **ROLE-20 — Checks.** The forge runs no hosted checks; gate builds are the pull request's
+  checks. For each platform the repository gates on (`[github.gate.<repo>] verdicts`), the
+  controller runs `hgl-ai build run REPO --platform P --head SHA --base main --issue PR` at
+  the exact head. It asks for the landing only when every one passes and each build's
+  `tree` (`--json` summary) equals `git merge-tree --write-tree` of the head on current
+  forge `main`. A build of an older `main` does not count (ROLE-10), and the forge must
+  report the pull request mergeable.
+  These runs write no BUILD-15 verdict. `hgl-ai build gate REPO PR`, `gh land` and
+  `gh merge-if-clean` request and judge those verdicts, but they still need a GitHub `gh`
+  sign-in and do not run against the forge from a seat (hgl-ai#1738).
+  GitHub's hosted checks gate a release to the public mirror, not a pull request (owner
+  decision H, design.md §12.10). `[github.gate.<repo>] hosted` still says how a provider's
+  check runs and statuses count; the forge reports none.
 - **ROLE-12 — Pins follow merges.** A merge in `hgl_spec`, `hgl_core` or
   `hgl-compiler` is followed by the wrapper pin update and a new `main` state.
 - **ROLE-13 — No scope creep.** A defect found on the way that the change does

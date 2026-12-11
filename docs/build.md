@@ -3,7 +3,8 @@
 Status: proposed. §1, §2, §2a, BUILD-15 and BUILD-16's role prerequisite are implemented
 (`crates/build`, `crates/gh`);
 §3, the merge queue, is not: today the controller sends the operator a Land ask once
-the gate verdicts pass, and the operator merges on the forge (`docs/roles.md` ROLE-2,
+the gate builds pass at the exact head on current forge `main` (`docs/roles.md` ROLE-20;
+those runs write no BUILD-15 verdict), and the operator merges on the forge (`docs/roles.md` ROLE-2,
 `docs/protocol.md` §4, §8). The forge runs no hosted checks; these builds are the pull
 request's checks. GitHub's hosted checks gate a release to the public mirror, not a pull request
 (owner decision H, `docs/design.md` §12.10). The

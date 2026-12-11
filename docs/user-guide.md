@@ -370,7 +370,8 @@ Rules: [landing gates](owner.md#landing-gates).
   Cars go in Ready order unless `gh train order` sets another; the console
   Landings tab shows each train's real order.
 - **Our builders decide.** The forge runs no hosted checks: each repository's
-  gate builds (`hgl-ai build run --platform P`) are its checks, and a failure on
+  gate builds (`hgl-ai build run REPO --platform P --head SHA --base main --issue PR`,
+  judged as in ROLE-20) are its checks, and a failure on
   `main` is fixed forward ([ROLE-20](roles.md#2-gates)). GitHub's hosted checks
   gate a release instead.
 - **Specification owner bar** (`hgl_spec`, `hgl_core`): the architect's sign-off

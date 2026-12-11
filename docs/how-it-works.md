@@ -241,7 +241,10 @@ Agents never merge. The forge's `main` is protected and only the lander moves it
 Today the lander is the operator: when every gate holds at the exact commit, the
 controller sends a Land ask (`Land: REPO#PR head SHA`), `hgl-ai land pending`
 lists the open ones, and the operator merges on the forge. An ask at an older
-commit no longer counts. The delegated lander helper
+commit no longer counts. The operator's lander tooling appends the landing to
+`landed.log`, and the controller checks the line and tells the task's seat. Nothing
+updates the hub's `main` after a forge merge yet (hgl-ai#1592), so seats read the
+forge's `main` directly. The delegated lander helper
 ([setup](install-profiles.md#auto-land-owner-setup)), a separate OS user that
 runs the whole gate itself and merges, was built for GitHub's owner approval.
 
