@@ -53,7 +53,7 @@ fn config(web: &str, api: &str, secret_file: &Path, token_file: &Path) -> Config
     cfg
 }
 
-async fn wait_for<T>(mut check: impl AsyncFnMut() -> Option<T>) -> T {
+async fn wait_for<T>(condition: &str, mut check: impl AsyncFnMut() -> Option<T>) -> T {
     tokio::time::timeout(WATCHDOG, async {
         loop {
             if let Some(value) = check().await {
@@ -63,7 +63,7 @@ async fn wait_for<T>(mut check: impl AsyncFnMut() -> Option<T>) -> T {
         }
     })
     .await
-    .expect("fixture condition did not become true")
+    .unwrap_or_else(|_| panic!("timed out waiting for {condition}"))
 }
 
 fn issue(registry: &mut Registry, name: &str, role: Role) -> hgl_ai_bus::Credential {
@@ -116,13 +116,10 @@ async fn live_signed_merge_deliveries_share_the_lander_fact() {
     let admin_cred = issue(&mut registry, "fixture-admin", Role::Admin);
     let adaptor_cred = issue(&mut registry, "forge-adaptor", Role::ForgeAdaptor);
     let lander_cred = issue(&mut registry, "fixture-lander", Role::Lander);
-    let hub = HubOptions::conf(render_conf(
-        "127.0.0.1",
-        0,
-        &dir.path().join("jetstream"),
-        &Auth::Users(&registry),
-    ))
-    .start();
+    let store = dir.path().join("jetstream");
+    std::fs::create_dir(&store).unwrap();
+    let hub =
+        HubOptions::conf(render_conf("127.0.0.1", 0, &store, &Auth::Users(&registry))).start();
     let admin = Bus::connect_with(hub.url(), Some(admin_cred.clone()))
         .await
         .unwrap();
@@ -195,7 +192,7 @@ async fn live_signed_merge_deliveries_share_the_lander_fact() {
     let number = pr["number"].as_u64().unwrap();
     let head = pr["head"]["sha"].as_str().unwrap();
     let pr_path = format!("{r}/pulls/{number}");
-    wait_for(async || {
+    wait_for("Forgejo to mark the pull request mergeable", async || {
         (get(&http, &api, &token, &pr_path).await["mergeable"] == true).then_some(())
     })
     .await;
@@ -215,7 +212,11 @@ async fn live_signed_merge_deliveries_share_the_lander_fact() {
     assert_ne!(merge, head);
 
     let subject = EventKind::Merged.subject();
-    let message = wait_for(async || admin.event_next(&subject, 0).await.unwrap()).await;
+    let message = wait_for("the signed merge in JetStream", async || {
+        assert_eq!(stats.rejected(), 0, "Forgejo's delivery was rejected");
+        admin.event_next(&subject, 0).await.unwrap()
+    })
+    .await;
     let event: Event = serde_json::from_slice(&message.payload).unwrap();
     event.check().unwrap();
     assert_eq!(event.by, "forge-adaptor");
