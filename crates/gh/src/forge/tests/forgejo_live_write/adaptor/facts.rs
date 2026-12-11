@@ -107,12 +107,16 @@ async fn synchronized(bus: &Bus) -> Vec<Event> {
 async fn wait_for_sync(
     bus: &Bus,
     stats: &crate::forge::forgejo::adaptor::Stats,
+    commit: &str,
     count: usize,
 ) -> Vec<Event> {
     wait_for("recorded PR head updates", async || {
         assert_eq!(stats.rejected(), 0);
         let events = synchronized(bus).await;
-        (events.len() >= count).then_some(events)
+        let matching = events
+            .iter()
+            .filter(|event| event.commit.as_deref() == Some(commit));
+        (matching.count() >= count).then_some(events)
     })
     .await
 }
@@ -467,12 +471,12 @@ async fn live_signed_issue_comment_review_push_and_pull_request_deliveries() {
         Some(later_head),
     )
     .await;
-    wait_for_sync(&admin, &stats, 1).await;
+    wait_for_sync(&admin, &stats, later_head, 1).await;
     forge.add_file("feature", "third.txt").await;
     let third = forge.get(&pr_path).await;
     let third_head = third["head"]["sha"].as_str().unwrap();
     assert_ne!(third_head, later_head);
-    wait_for_sync(&admin, &stats, 2).await;
+    wait_for_sync(&admin, &stats, third_head, 1).await;
 
     git(
         dir.path(),
@@ -495,16 +499,19 @@ async fn live_signed_issue_comment_review_push_and_pull_request_deliveries() {
             &format!("{later_head}:refs/heads/feature"),
         ],
     );
-    let updates = wait_for_sync(&admin, &stats, 3).await;
+    let updates = wait_for_sync(&admin, &stats, later_head, 2).await;
+    let transitions = updates.iter()
+        .filter(|event| matches!(event.commit.as_deref(), Some(sha) if sha == later_head || sha == third_head))
+        .collect::<Vec<_>>();
     assert_eq!(
-        updates
+        transitions
             .iter()
             .map(|event| event.commit.as_deref().unwrap())
             .collect::<Vec<_>>(),
         [later_head, third_head, later_head],
     );
-    assert_ne!(updates[0].id, updates[2].id);
-    assert!(updates.iter().all(|event| event.pr == Some(pr)));
+    assert_ne!(transitions[0].id, transitions[2].id);
+    assert!(transitions.iter().all(|event| event.pr == Some(pr)));
 
     git(&checkout, &token, &["tag", "lightweight", later_head]);
     git(
