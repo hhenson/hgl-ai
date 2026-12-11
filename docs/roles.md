@@ -225,9 +225,10 @@ In practice:
     reviewed merge base touches no file the member changes (documentation and
     generated files that the repository's check reproduces excepted) and no global
     path. Otherwise the member gets a merge-only review at its new head first.
-  - Each merge commit is Git's automatic merge, or a hand resolution that a GPT
-    reviewer replays at the batch head and records in its receipt. A resolution
-    outside generated files gets that review before the Land ask.
+  - A reviewer from another family than the members' authors reviews the batch
+    head before the Land ask: how the members interact, even where Git merged them
+    without a conflict, and every hand resolution, which it replays and records in
+    its receipt.
   - One full gate runs on the batch head against current `main`, on every platform
     the repository requires, and must have built the exact merge tree.
   - The Land ask lists every member, its reviewed head, and the issues each closes.
