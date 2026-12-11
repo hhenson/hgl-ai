@@ -43,6 +43,7 @@ async fn register_seats(b: &Bus, s: &crate::Settings) {
         updated_at: utc_now_stamp(),
         bridge: None,
         accounts_capable: false,
+        seat_builds: None,
     })
     .await
     .unwrap();
