@@ -1456,6 +1456,219 @@ fn hgl_ai_recipe_needs_neither_python_nor_perl() {
     }
 }
 
+/// The paths a Rust source compiles in with `include_str!`, `include_bytes!` or
+/// `include!`, as written (relative to the file). Comments, strings and character
+/// literals are skipped; whitespace and line breaks inside the invocation, and plain or
+/// raw string literals, are accepted. Any other argument (`concat!`, an escape, a
+/// macro) is an error, so a new form cannot silently escape the check.
+fn included_paths(src: &str) -> Result<Vec<String>, String> {
+    let b = src.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    let skip_ws = |mut i: usize| {
+        while b.get(i).is_some_and(u8::is_ascii_whitespace) {
+            i += 1;
+        }
+        i
+    };
+    // The end of a raw string starting at `i` (`r#"`), or None when `i` starts none.
+    let raw_end = |i: usize| -> Option<(usize, usize, usize)> {
+        let mut j = i + 1;
+        while b.get(j) == Some(&b'#') {
+            j += 1;
+        }
+        if b.get(j) != Some(&b'"') {
+            return None;
+        }
+        let close = format!("\"{}", "#".repeat(j - i - 1));
+        let body = j + 1;
+        let end = src[body..].find(&close)? + body;
+        Some((body, end, end + close.len()))
+    };
+    // A plain or raw string literal at `at` with no escape: its text and the end.
+    let lit = |at: usize| -> Option<(String, usize)> {
+        if b.get(at) == Some(&b'"') {
+            let end = src[at + 1..].find('"')? + at + 1;
+            (!src[at + 1..end].contains('\\')).then(|| (src[at + 1..end].to_string(), end + 1))
+        } else if b.get(at) == Some(&b'r') {
+            raw_end(at).map(|(body, end, next)| (src[body..end].to_string(), next))
+        } else {
+            None
+        }
+    };
+    while i < b.len() {
+        let c = b[i];
+        if src[i..].starts_with("//") {
+            i += src[i..].find('\n').unwrap_or(b.len() - i);
+        } else if src[i..].starts_with("/*") {
+            let mut depth = 0;
+            while i < b.len() {
+                if src[i..].starts_with("/*") {
+                    depth += 1;
+                    i += 2;
+                } else if src[i..].starts_with("*/") {
+                    depth -= 1;
+                    i += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        } else if c == b'"' {
+            i += 1;
+            while i < b.len() && b[i] != b'"' {
+                i += if b[i] == b'\\' { 2 } else { 1 };
+            }
+            i += 1;
+        } else if c == b'\'' {
+            // A character literal, else a lifetime.
+            if b.get(i + 1) == Some(&b'\\') {
+                i += 2;
+                while i < b.len() && b[i] != b'\'' {
+                    i += 1;
+                }
+                i += 1;
+            } else if src[i + 1..].chars().nth(1) == Some('\'') {
+                i += 1 + src[i + 1..].chars().next().map_or(1, char::len_utf8) + 1;
+            } else {
+                i += 1;
+            }
+        } else if c == b'r'
+            && !b
+                .get(i.wrapping_sub(1))
+                .is_some_and(|p| p.is_ascii_alphanumeric() || *p == b'_')
+            && raw_end(i).is_some()
+        {
+            i = raw_end(i).unwrap().2;
+        } else if c.is_ascii_alphabetic() || c == b'_' {
+            let start = i;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            let word = &src[start..i];
+            let j = skip_ws(i);
+            if !matches!(word, "include_str" | "include_bytes" | "include")
+                || b.get(j) != Some(&b'!')
+            {
+                continue;
+            }
+            let open = skip_ws(j + 1);
+            if !matches!(b.get(open), Some(b'(' | b'[' | b'{')) {
+                continue;
+            }
+            let arg = skip_ws(open + 1);
+            let line = src[..start].matches('\n').count() + 1;
+            let parsed = if let Some(one) = lit(arg) {
+                Some(one)
+            } else if src[arg..].starts_with("concat") {
+                // `concat!(` of literals, `env!("OUT_DIR")`, `env!("CARGO_MANIFEST_DIR")`
+                // and macro parameters (`$name`), as one template.
+                let mut at = skip_ws(arg + "concat".len());
+                let mut template = Some(String::new());
+                if b.get(at) == Some(&b'!') && b.get(skip_ws(at + 1)) == Some(&b'(') {
+                    at = skip_ws(skip_ws(at + 1) + 1);
+                    while template.is_some() && b.get(at) != Some(&b')') {
+                        let piece = if let Some((s, n)) = lit(at) {
+                            at = n;
+                            s
+                        } else if let Some(var) =
+                            ["OUT_DIR", "CARGO_MANIFEST_DIR"].into_iter().find(|v| {
+                                let call = format!("env!(\"{v}\")");
+                                src[at..].starts_with(&call) && {
+                                    at += call.len();
+                                    true
+                                }
+                            })
+                        {
+                            format!("${var}")
+                        } else if b.get(at) == Some(&b'$') {
+                            at += 1;
+                            while b
+                                .get(at)
+                                .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
+                            {
+                                at += 1;
+                            }
+                            "$$".to_string()
+                        } else {
+                            template = None;
+                            break;
+                        };
+                        if let Some(t) = &mut template {
+                            t.push_str(&piece);
+                        }
+                        at = skip_ws(at);
+                        if b.get(at) == Some(&b',') {
+                            at = skip_ws(at + 1);
+                        } else if b.get(at) != Some(&b')') {
+                            template = None;
+                        }
+                    }
+                } else {
+                    template = None;
+                }
+                template.and_then(|t| (b.get(at) == Some(&b')')).then_some((t, at + 1)))
+            } else {
+                None
+            };
+            let Some((path, next)) = parsed else {
+                return Err(format!("line {line}: unrecognised {word}! argument"));
+            };
+            i = next;
+            out.push(path);
+        } else {
+            i += 1;
+        }
+    }
+    Ok(out)
+}
+
+#[test]
+fn included_paths_reads_every_supported_form_and_refuses_the_rest() {
+    let src = r##"
+        // include_str!("../comment.md")
+        /* include_str!("../block.md") */
+        const S: &str = "include_str!(\"../string.md\")";
+        const A: &str = include_str!("../a.md");
+        const B: &str = include_str!(
+            "../multi/line.md"
+        );
+        const C: &str = include_str! ( r#"../raw.md"# );
+        const D: &[u8] = include_bytes!{ "../bytes.bin" };
+        const Q: char = '"'; fn f<'a>(_: &'a str) {}
+        include!("gen.rs");
+        const E: &str = include_str!(concat!(env!("OUT_DIR"), "/x.toml"));
+        const F: &str = include_str!(concat!("profiles/", $part, ".sb"));
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/short.rs"
+        ));
+    "##;
+    assert_eq!(
+        included_paths(src).unwrap(),
+        [
+            "../a.md",
+            "../multi/line.md",
+            "../raw.md",
+            "../bytes.bin",
+            "gen.rs",
+            "$OUT_DIR/x.toml",
+            "profiles/$$.sb",
+            "$CARGO_MANIFEST_DIR/tests/short.rs"
+        ]
+    );
+    for bad in [
+        r#"include_str!(concat!("../a", env!("P")));"#,
+        "include_str!(\n    env!(\"P\"));",
+        r#"include_str!(path());"#,
+        r#"include_str!("../a\u{2e}md");"#,
+    ] {
+        assert!(included_paths(bad).is_err(), "{bad}");
+    }
+}
+
 /// hgl-ai#1700: a file outside `crates/` that Rust compiles in with `include_str!`
 /// changes the `test` step's result, so a change to only
 /// that file selects `test` (a path-filtered gate build must not skip it).
@@ -1481,10 +1694,30 @@ fn hgl_ai_test_step_paths_cover_every_included_file_outside_crates() {
     let mut outside = std::collections::BTreeSet::new();
     for f in files {
         let text = std::fs::read_to_string(&f).unwrap();
-        for (at, _) in text.match_indices("include_str!(\"") {
-            let rest = &text[at + "include_str!(\"".len()..];
-            let target = &rest[..rest.find('"').unwrap()];
-            let full = f.parent().unwrap().join(target).canonicalize().unwrap();
+        let targets = included_paths(&text).unwrap_or_else(|e| panic!("{}: {e}", f.display()));
+        let manifest = f
+            .ancestors()
+            .find(|a| a.join("Cargo.toml").is_file())
+            .unwrap();
+        for target in targets {
+            let full = if target.starts_with("$OUT_DIR") {
+                // Generated by the crate's build script, which names its own inputs.
+                assert!(
+                    manifest.join("build.rs").is_file(),
+                    "{}: {target}",
+                    f.display()
+                );
+                continue;
+            } else if let Some(rest) = target.strip_prefix("$CARGO_MANIFEST_DIR") {
+                manifest.join(rest.trim_start_matches('/'))
+            } else if let Some((head, _)) = target.split_once("$$") {
+                // A macro parameter picks the file: its directory must stay in a crate.
+                let dir = head.rsplit_once('/').map_or("", |(d, _)| d);
+                f.parent().unwrap().join(dir).canonicalize().unwrap()
+            } else {
+                f.parent().unwrap().join(&target)
+            };
+            let full = full.canonicalize().unwrap();
             let rel = full.strip_prefix(&root).unwrap().to_path_buf();
             if !rel.starts_with("crates") {
                 outside.insert(rel.to_string_lossy().into_owned());
