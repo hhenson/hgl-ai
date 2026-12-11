@@ -15,6 +15,7 @@ pub mod git;
 pub mod github;
 pub mod http;
 pub mod intake;
+mod private_text;
 pub mod release_back;
 pub mod tree_state;
 pub mod types;

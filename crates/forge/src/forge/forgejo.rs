@@ -28,6 +28,7 @@
 //! [`Error::Unsupported`] with the entry's name, as does `poll_merge`: a landing here is
 //! finished when `merge_at_head` answers, never accepted for later.
 
+pub mod adaptor;
 pub mod findings;
 mod fleet;
 mod land;

@@ -730,44 +730,9 @@ fn parse_commit_parents(commit: &Value, what: &str) -> Result<Vec<String>> {
 }
 
 /// Read a private role credential file without echoing its path or contents on failure.
-/// Opens the file nonblocking on Unix so a FIFO or special file cannot hang before the
-/// handle metadata check, validates `is_file()` + mode `0600` + size on that open handle,
-/// and bounds the read to 4097 bytes.
 pub(super) fn read_role_token(path: &std::path::Path) -> Result<String> {
-    use std::io::Read as _;
-    const MAX_TOKEN_BYTES: u64 = 4096;
     let err = || Error::Auth("could not read forge role credential".into());
-    let path_str = path.to_str().ok_or_else(err)?;
-    let expanded = hgl_ai_config::expand(path_str).map_err(|_| err())?;
-    let file = {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            opts.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC);
-        }
-        opts.open(&expanded).map_err(|_| err())?
-    };
-    let meta = file.metadata().map_err(|_| err())?;
-    if !meta.is_file() || meta.len() > MAX_TOKEN_BYTES {
-        return Err(err());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        if meta.permissions().mode() & 0o077 != 0 {
-            return Err(err());
-        }
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_TOKEN_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| err())?;
-    if bytes.len() > MAX_TOKEN_BYTES as usize {
-        return Err(err());
-    }
-    let raw = std::str::from_utf8(&bytes).map_err(|_| err())?;
+    let raw = super::private_text::read(path).ok_or_else(err)?;
     let trimmed = raw.trim();
     if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_graphic()) {
         return Err(err());
