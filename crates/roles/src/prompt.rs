@@ -1222,7 +1222,7 @@ note = "console phases"
             "one whose action is `escalate`, or from a seat whose bridge bypasses the coordinator",
             "a hand-written Ready comment",
             "Call `gh` only for a fact the hub lacks, at most once per fact per turn",
-            "Never the author's family.",
+            "Never the author's family, except the owner's exceptions",
             "prepare the owner's exact force-merge command",
             "for the interval each tick line below names",
             "exactly one canonical Ready comment at the full current head",

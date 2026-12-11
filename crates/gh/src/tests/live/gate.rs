@@ -93,6 +93,63 @@ async fn gate_builds_write_verdicts_and_a_moved_main_is_built_again() {
     r.stop().await;
 }
 
+/// hgl-ai#1750: the declaration comes from the hub's active recipe, and the proof of its
+/// step comes from the summary of a real build: its tree must be the tree that lands.
+#[cfg(feature = "integration-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_real_builds_step_proves_the_generated_check_only_on_its_own_tree() {
+    use crate::builds::VerdictState;
+    use crate::gate::generated::{Evidence, GeneratedCarry, Proof, declared, evidence, judge};
+    let Some(r) = GateRig::start(true).await else {
+        return;
+    };
+    let (b, head, m1, name) = (&r.b, r.head.clone(), r.m1.clone(), r.name);
+    assert!(declared(Some(b), "demo").await.is_empty());
+    let text = format!("{GATE_RECIPE}[[generated]]\nstep = \"check\"\npaths = [\"g.txt\"]\n");
+    hgl_ai_build::store::recipe_put(b, &text, None)
+        .await
+        .unwrap();
+    let decl = declared(Some(b), "demo").await;
+    assert_eq!(decl.len(), 1);
+    assert_eq!(decl[0].paths, ["g.txt"]);
+
+    let first = judged(b, &controller_builds(), name, &head, &m1).await;
+    let VerdictState::Pass(raw) = &first else {
+        panic!("{first:?}")
+    };
+    let tree = git(&r.seed, &["rev-parse", &format!("{head}^{{tree}}")]);
+    let seen = evidence(Some(b), "demo", &[(name.to_string(), first.clone())])
+        .await
+        .unwrap();
+    let id = VerdictValue::parse(raw).unwrap().id.unwrap();
+    assert!(matches!(
+        &seen[..],
+        [Evidence::Built { id: built, tree: Some(t), steps, .. }]
+            if *built == id && *t == tree
+                && steps.iter().any(|(n, s)| n == "check" && *s == hgl_ai_proto::build::StepStatus::Pass)
+    ));
+    let carry = GeneratedCarry::new(&decl, vec![m1.clone()], &["g.txt".to_string()].into());
+    assert!(matches!(
+        judge(&carry, Some(&tree), &seen),
+        Proof::Passed(checks) if checks.len() == 1 && checks[0].build == id
+    ));
+    // The check ran on another tree than the one that lands.
+    assert!(matches!(
+        judge(&carry, Some(&m1), &seen),
+        Proof::Refused(why) if why.contains("not the tree that lands")
+    ));
+    // A build that has no such step proves nothing about it.
+    let other = GeneratedCarry {
+        steps: vec!["lint".into()],
+        ..carry
+    };
+    assert!(matches!(
+        judge(&other, Some(&tree), &seen),
+        Proof::Refused(_)
+    ));
+    r.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn gate_path_skips_pass_but_missing_requirements_block() {
     use crate::builds::VerdictState;

@@ -263,6 +263,7 @@ pub fn reroute(
 /// takes it.
 pub fn queued(job: &BuildJob, b: &BuilderRecord) -> Summary {
     Summary {
+        reused: None,
         builder_job: true,
         slot: None,
         worktree: job.worktree,
@@ -457,9 +458,9 @@ needs = ["sdk:linux-sdk"]
     }
 
     /// hgl-ai#1690 r25: the keys follow the plan the builder makes. A `main` build needs
-    /// every step's; a pull request skips main/release-only steps, and a gate build's
-    /// path-filtered steps (and the steps they need) are soft: a docs-only change may skip
-    /// them, which the sender cannot tell.
+    /// every step's; a pull request skips main/release-only steps, and the path-filtered
+    /// steps of a gate or iteration build (and the steps they need) are soft: a docs-only
+    /// change may skip them, which the sender cannot tell.
     #[test]
     fn sdk_needs_follow_the_builders_plan() {
         let r = recipe();
@@ -469,11 +470,18 @@ needs = ["sdk:linux-sdk"]
             sdk_needs(&r, Platform::Macos, &j),
             needs(&["hgraph-sdks", "runtime", "signing"], &[])
         );
-        // A pull request build that is no gate runs every PR step, paths aside.
+        // A pull request build that is no gate filters by path too (hgl-ai#1698):
+        // `compiler` is soft; naming the steps makes them all run.
         j.issue = 7;
         assert_eq!(
             sdk_needs(&r, Platform::Macos, &j),
-            needs(&["hgraph-sdks", "runtime"], &[])
+            needs(&["runtime"], &["hgraph-sdks"])
+        );
+        let mut named = j.clone();
+        named.steps = Some(vec!["compiler".into()]);
+        assert_eq!(
+            sdk_needs(&r, Platform::Macos, &named),
+            needs(&["hgraph-sdks"], &[])
         );
         // A gate build filters by path: `compiler` is soft; `runtime` stays hard because
         // `smoke`, which always runs, needs it.

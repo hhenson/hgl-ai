@@ -10,9 +10,11 @@
 #       (3.12 only: no 3.13 or 3.14 steps): the suite and the installed Python
 #       extension and native consumers (python_extension_consumer, install_consumer);
 #   (c) the extension packages' tests on Linux only, "for now" (the owner: "build the
-#       extensions but only test on one platform for now"): each suite, Kafka's
-#       integration tier and the installed Fabric SDK consumer; and
+#       extensions but only test on one platform for now"): each suite and Kafka's
+#       integration tier; and
 #   (d) the AddressSanitizer steps on Linux.
+# The owner has since removed the Fabric extension (hgl-ai#1754): no step builds or
+# tests it, leaving four extension packages.
 # Builds 7 choices of the owner, 2026-12-05 (recorded by hgl-ai#1111 as machine entries
 # once it lands): the extensions' tests on macOS and Windows are left out, for time; and
 # the source distributions are not built, "no real value for now".
@@ -20,9 +22,9 @@
 # the macOS configure, build and test, the MSVC configure, build and test) are
 # removed: "mostly a neatness" that takes time. Only what the wheel, extension and
 # ASan steps need stays. The GitHub workflows are unchanged.
-# The extension steps carry changed-path filters: the package's, those of what it
-# builds on (fabric on persistence) and the core's (sources, bindings, shared build
-# files), so a change confined to one extension builds and tests only that one.
+# The extension steps carry changed-path filters: the package's and the core's (sources,
+# bindings, shared build files), so a change confined to one extension builds and tests
+# only that one.
 # tools/build_extension_wheel.py is not used: it always tests what it builds, so the
 # steps split building and auditing from testing.
 #
@@ -208,7 +210,7 @@ run = '''
   -DHGRAPH_FETCH_SIMDJSON=ON -DHGRAPH_FETCH_DATE=ON -DHGRAPH_WARNINGS_AS_ERRORS=ON \
   -DHGRAPH_BUILD_KAFKA_EXTENSION=ON -DHGRAPH_KAFKA_FORCE_FETCH_LIBRDKAFKA=ON \
   -DHGRAPH_BUILD_ANALYTICS_EXTENSION=ON -DHGRAPH_BUILD_WEB_EXTENSION=ON \
-  -DHGRAPH_BUILD_PERSISTENCE_EXTENSION=ON -DHGRAPH_BUILD_FABRIC_EXTENSION=ON
+  -DHGRAPH_BUILD_PERSISTENCE_EXTENSION=ON
 '''
 platforms = ["linux"]
 memcap_gb = 4
@@ -280,14 +282,13 @@ parser = "junit"
 artifacts = ["$HGL_AI_BUILD_DIR/pytest.xml"]
 needs = ["step:wheel"]
 
-# --- Linux: the five extension packages ---
+# --- Linux: the four extension packages ---
 #
 # Builds 7 (owner's choices, 2026-12-05): the release's source distributions are not
 # built here ("no real value for now"), and the extensions' tests run on Linux only
 # ("only test on one platform for now"). Each package's steps carry the paths of the
-# package, of what it builds on (fabric on persistence) and of the core, so a change
-# confined to one extension builds and tests that one (and the prerequisites it needs),
-# and a core change builds them all.
+# package and of the core, so a change confined to one extension builds and tests that
+# one (and the prerequisites it needs), and a core change builds them all.
 
 [[step]]
 # The extension environment: the core wheel with its test extra in a fresh venv, the
@@ -467,34 +468,6 @@ paths = ["CMakeLists.txt", "pyproject.toml", "uv.lock", "cmake/**", "include/**"
 needs = ["step:ext-env"]
 
 [[step]]
-name = "ext-fabric"
-run = '''
-set -eu
-. "$HGL_AI_BUILD_DIR/hgraph-deps.env"
-. "$HGL_AI_BUILD_DIR/hgraph-ext.env"
-b="$HGL_AI_BUILD_DIR"
-p=fabric
-vpy="$HGRAPH_EXT_VENV/bin/python"
-rm -rf "${b:?}/${p:?}-dist"
-(
-  "$vpy" -m build --wheel --no-isolation --skip-dependency-check \
-    "-Cbuild-dir=$b/ext-build/$p/{wheel_tag}" --outdir "$b/$p-dist" "extensions/$p"
-)
-set -- "$b/$p-dist"/hgraph_$p-*.whl
-[ "$#" -eq 1 ] && [ -f "$1" ] || { echo "ext-$p: expected one $p wheel, found: $*" >&2; exit 1; }
-"$vpy" "$b/check_wheel.py" "$1" "$p" linux_x86_64
-"$HGRAPH_EXT_VENV/bin/abi3audit" --strict "$1"
-"$vpy" "extensions/$p/tools/audit_distribution.py" "$1"
-uv pip install --python "$vpy" --no-deps --force-reinstall "$1"
-'''
-platforms = ["linux"]
-memcap_gb = 12
-time = "90m"
-parser = "gcc"
-paths = ["CMakeLists.txt", "pyproject.toml", "uv.lock", "cmake/**", "include/**", "src/**", "python/**", "external/**", "tools/**", "extensions/fabric/**", "extensions/persistence/**"]
-needs = ["step:ext-env", "step:ext-persistence"]
-
-[[step]]
 # The kafka suite, on Linux only for now (the owner's choice, hgl-ai#1101).
 # Kafka's integration tier too, as test-kafka-integration.yml runs it (its mock cluster, no broker).
 name = "ext-test-kafka"
@@ -572,27 +545,6 @@ parser = "junit"
 artifacts = ["$HGL_AI_BUILD_DIR/pytest-persistence.xml"]
 paths = ["CMakeLists.txt", "pyproject.toml", "uv.lock", "cmake/**", "include/**", "src/**", "python/**", "external/**", "tools/**", "extensions/persistence/**"]
 needs = ["step:ext-persistence"]
-
-[[step]]
-# The fabric suite, on Linux only for now (the owner's choice, hgl-ai#1101).
-# And the installed Fabric SDK consumer, as test-platform-wheel.yml runs it.
-name = "ext-test-fabric"
-run = '''
-set -eu
-. "$HGL_AI_BUILD_DIR/hgraph-deps.env"
-. "$HGL_AI_BUILD_DIR/hgraph-ext.env"
-b="$HGL_AI_BUILD_DIR"
-python -m pytest extensions/fabric/python/tests -q -m "not wip and not integration" \
-  --junitxml="$b/pytest-fabric.xml"
-python extensions/fabric/test_package/check.py
-'''
-platforms = ["linux"]
-memcap_gb = 2
-time = "60m"
-parser = "junit"
-artifacts = ["$HGL_AI_BUILD_DIR/pytest-fabric.xml"]
-paths = ["CMakeLists.txt", "pyproject.toml", "uv.lock", "cmake/**", "include/**", "src/**", "python/**", "external/**", "tools/**", "extensions/fabric/**", "extensions/persistence/**"]
-needs = ["step:ext-fabric"]
 
 # --- macOS and Windows: the release wheel (hgl-ai#1101) ---
 
@@ -803,32 +755,6 @@ time = "90m"
 parser = "clang"
 paths = ["CMakeLists.txt", "pyproject.toml", "uv.lock", "cmake/**", "include/**", "src/**", "python/**", "external/**", "tools/**", "extensions/persistence/**"]
 needs = ["tool:cmake", "tool:ninja", "source:curl", "step:ext-env-macos"]
-
-[[step]]
-name = "ext-fabric-macos"
-run = '''
-set -eu
-. "$HGL_AI_BUILD_DIR/hgraph-ext.env"
-b="$HGL_AI_BUILD_DIR"
-p=fabric
-vpy="$HGRAPH_EXT_VENV/bin/python"
-export CMAKE_ARGS="-DHGRAPH_WARNINGS_AS_ERRORS=ON -DCMAKE_OSX_DEPLOYMENT_TARGET=26.0 -DFETCHCONTENT_FULLY_DISCONNECTED=ON"
-rm -rf "${b:?}/${p:?}-dist"
-"$vpy" -m build --wheel --no-isolation --skip-dependency-check \
-  "-Cbuild-dir=$b/ext-build/$p/{wheel_tag}" --outdir "$b/$p-dist" "extensions/$p"
-set -- "$b/$p-dist"/hgraph_$p-*.whl
-[ "$#" -eq 1 ] && [ -f "$1" ] || { echo "ext-$p-macos: expected one $p wheel, found: $*" >&2; exit 1; }
-"$vpy" "$b/check_wheel.py" "$1" "$p" macosx_26_0_arm64
-"$HGRAPH_EXT_VENV/bin/abi3audit" --strict "$1"
-"$vpy" "extensions/$p/tools/audit_distribution.py" "$1"
-"$vpy" -m zipfile -e "$1" "$HGRAPH_EXT_SITE"
-'''
-platforms = ["macos"]
-memcap_gb = 8
-time = "90m"
-parser = "clang"
-paths = ["CMakeLists.txt", "pyproject.toml", "uv.lock", "cmake/**", "include/**", "src/**", "python/**", "external/**", "tools/**", "extensions/fabric/**", "extensions/persistence/**"]
-needs = ["tool:cmake", "tool:ninja", "step:ext-env-macos", "step:ext-persistence-macos"]
 
 # --- Windows: the helper script, the core wheel, the extension wheels ---
 #
@@ -1052,24 +978,3 @@ time = "90m"
 parser = "msvc"
 paths = ["CMakeLists.txt", "pyproject.toml", "uv.lock", "cmake/**", "include/**", "src/**", "python/**", "external/**", "tools/**", "extensions/persistence/**"]
 needs = ["tool:msvc-cmake", "tool:git", "step:ext-env-msvc"]
-
-[[step]]
-# fabric: the developer environment is adopted as in wheel-msvc; OpenSSL (static libraries,
-# which kafka and web need) comes from OPENSSL_ROOT_DIR, else the default install directory.
-name = "ext-fabric-msvc"
-run = '''
-. "$env:HGL_AI_BUILD_DIR/hgraph-msvc.ps1"
-$venv = "$b/ext-venv"
-$py = "$venv/Scripts/python.exe"
-Adopt
-$env:PATH = "$venv/Scripts;$env:PATH"
-if (-not $env:OPENSSL_ROOT_DIR -and (Test-Path "$env:ProgramFiles/OpenSSL-Win64")) { $env:OPENSSL_ROOT_DIR = "$env:ProgramFiles/OpenSSL-Win64" }
-$env:CMAKE_PREFIX_PATH = (& $py -c "import sysconfig; print(sysconfig.get_path('purelib'))")
-CmakeEnv
-BuildExt fabric
-'''
-platforms = ["windows"]
-time = "90m"
-parser = "msvc"
-paths = ["CMakeLists.txt", "pyproject.toml", "uv.lock", "cmake/**", "include/**", "src/**", "python/**", "external/**", "tools/**", "extensions/fabric/**", "extensions/persistence/**"]
-needs = ["tool:msvc-cmake", "tool:git", "step:ext-env-msvc", "step:ext-persistence-msvc"]

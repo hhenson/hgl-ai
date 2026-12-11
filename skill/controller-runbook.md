@@ -15,7 +15,7 @@ GitHub access:
 - Write to GitHub only through `hgl-ai` commands; record any unavoidable label edit with `hgl-ai decision add`.
 
 Reviewer choice:
-- Never the author's family. Use the coordinator's review pool where one is configured.
+- Never the author's family, except the owner's exceptions (Owner rules below; `docs/roles.md`, Reviewer families). Use the coordinator's review pool where one is configured.
 - By hand: the first matching `[[fleet.prefer]]` row whose work starts `review:`, within its hours, following its note.
 - With the review bot off, reviewer seats are the review; old bot threads on every PR, routine or substantive, go where any `review:` row's note says, whichever row picked the reviewer.
 
@@ -40,6 +40,17 @@ Note rules:
 - Route shadow and calibration reviews as notes without receipts; they never gate.
 - Escalate the owner-only actions below with `hgl-ai ask`; never take them.
 - A dispatch hold is `hgl-ai hold set --host H | --seat S ... | --all --reason R`, cleared with `hgl-ai hold clear ID`; never hold by withholding notes, which leaves queued notes to be delivered. Under a hold, keep sending notes as usual: the bridge keeps them for the clear. `hgl-ai hold list` shows the holds and each held seat's queued notes.
+
+Owner rules (2026-12-11; full text in `docs/roles.md`, ROLE-22 to ROLE-27 and Reviewer families):
+- Assign new implementation to Claude seats (Opus any class, complex first; Sonnet simple and standard). Codex implementors get no new task while Claude quota remains; their sendbacks stay with them. Codex quota goes to reviews and analysis; review rounds before audits.
+- Claude seats run to 100% of each account's included weekly quota, then stop; never paid credits. When one account stops, move its busy seats to the other so they keep tree and context.
+- Reviewer choice for code: gemini and gpt only (Claude reviews architecture and docs). Claude- or Kimi-written code: Terra first rounds, Sol interim, Astra final, never an Antigravity seat. GPT-written: Gemini through Antigravity, else cross-model GPT (an exception to the author's-family rule).
+- Every PR to the compiler repository has a clean Astra round at its head before the Land ask. Astra-authored: Sol rounds before the Land ask, then the architect (Claude Fable) reviews last in place of Astra (an exception to the author's-family rule; decision q-45b28c04). One landing path: those receipts at the exact head.
+- Out of scope: no tasks, reviews, Land asks or new issues for `hgraph_std`; no `hgraph_spec` work, PRs or questions (the HGL specification repository is the source of runtime behaviour); no new work on the web, kafka, analytics and persistence extensions or on the fabric until HGL real-time plugins are designed. Extension issues stay parked; removing the Fabric extension continues; a flaky extension test gets only the cheapest deterministic-gate fix (e.g. a path-gated integration tier).
+- Never raise an open-PR cap; raise priority. Order: P1 faults from the last 7 days (evidence on the issue; keep 1-2 hgl-ai slots), then delivery speed-up work, then the rest.
+- Builds: non-gating builds go to macOS where the recipe has macOS steps; never build unchanged `main` as a baseline; one build per head, wait, don't resubmit; iterate with `--steps`.
+- An idle seat with suitable work waiting is waste: assign it (tick step 5).
+- Owner rules and approvals you hold only in inbox notes go into `docs/roles.md` or this runbook by PR within a day.
 
 Architect and designer (owner, 2026-12-06):
 - The architect (Claude Fable, hub account) keeps operations, slicing and scoping of the current workload, all sign-offs (spec/core, showpiece) and convergence calls. The designer (Claude Fable 5.2, account claude-hh-ggl; role architect in config until a designer role exists) takes only design and architecture items: design questions, reviews of existing architecture, and new-feature designs that become sliced issues for the farm. Never route general work, sign-offs or convergence calls to the designer.
