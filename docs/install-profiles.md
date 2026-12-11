@@ -1460,9 +1460,13 @@ off_host_dir = "<backup-user>@<backup-host>:<dumps-dir>"
    Without `--fix` nothing is changed. `hgl-ai doctor --fix`, run as the forge service user,
    restores only the findings owned by provisioning. It prints each finding and restoration,
    then appends one JSON record per actual change to `HGL_STATE/forge.fixes.log`; a clean pass
-   appends nothing. For the scheduled pass, run `hgl-ai doctor --fix --watch` with a hub
+   appends nothing. Each result is also held in an atomic local pending file until appended,
+   so a failed append or restart replays it without provisioning again. The initial findings do
+   not fail a successful repair: the recheck and repair or recording errors determine the exit.
+   For the scheduled pass, run `hgl-ai doctor --fix --watch` with a hub
    credential that can consume `forge-doctor` ticks and append that log (the `forge-backup`
-   role has both grants). Deploying the watcher and adding the schedule are operator steps, for
+   role has both grants). A tick stays unacknowledged when repair, recheck or recording fails.
+   Deploying the watcher and adding the schedule are operator steps, for
    example `hgl-ai schedule add forge-doctor --every 1h`.
 3. **Deliver.** On each consuming host, as the bridge's own user, `hgl-ai forge credential
    install --from - --attest FILE` takes the token on standard input (never as an argument) and

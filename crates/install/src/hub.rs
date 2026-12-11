@@ -887,7 +887,7 @@ impl Hub for BusHub {
 
 #[cfg(test)]
 pub(crate) mod fake {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
 
     use super::*;
 
@@ -912,6 +912,9 @@ pub(crate) mod fake {
         pub active_recipes: Vec<ActiveRecipe>,
         /// JSON lines appended by forge doctor fixes.
         pub forge_fixes: RefCell<Vec<String>>,
+        /// One-based append attempt to reject, for partial-publication recovery tests.
+        pub forge_fix_fail_at: Option<usize>,
+        pub forge_fix_attempts: Cell<usize>,
         /// What [`Hub::server_version`] answers when reachable.
         pub version: String,
         /// What [`Hub::train_holder`] answers when reachable.
@@ -940,6 +943,8 @@ pub(crate) mod fake {
                 hosts: Vec::new(),
                 active_recipes: Vec::new(),
                 forge_fixes: RefCell::new(Vec::new()),
+                forge_fix_fail_at: None,
+                forge_fix_attempts: Cell::new(0),
                 version: "2.15.3".into(),
                 train_holder: None,
                 scheduler_health: SchedulerHealth::default(),
@@ -1057,6 +1062,11 @@ pub(crate) mod fake {
         }
         async fn record_forge_fix(&self, cfg: &Config, record: &str) -> Result<(), String> {
             self.answer("forge_fix", cfg).map_err(|e| e.to_string())?;
+            let attempt = self.forge_fix_attempts.get() + 1;
+            self.forge_fix_attempts.set(attempt);
+            if self.forge_fix_fail_at == Some(attempt) {
+                return Err("injected forge fix append failure".into());
+            }
             self.forge_fixes.borrow_mut().push(record.to_string());
             Ok(())
         }

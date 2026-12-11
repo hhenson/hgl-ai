@@ -52,11 +52,15 @@ pub async fn run(ctx: &Ctx, podman: bool, fix: bool, watch: bool) -> anyhow::Res
             println!("{}", c.line());
         }
     }
-    Ok(if doctor::any_fail(&checks) {
+    Ok(exit_code(&checks))
+}
+
+fn exit_code(checks: &[doctor::Check]) -> i32 {
+    if doctor::any_fail(checks) {
         EXIT_FAIL
     } else {
         EXIT_OK
-    })
+    }
 }
 
 /// Every live builder's reported tools against every step of every active recipe.
@@ -393,5 +397,20 @@ clone_url = "https://forge.example.test/forge/{owner}/{repo}.git"
             .await
             .unwrap_err();
         assert!(!err.contains("secret-in-reply"), "{err}");
+    }
+
+    #[test]
+    fn a_successful_manual_repair_exits_successfully() {
+        let checks = vec![
+            doctor::Check {
+                name: "forge protection one".into(),
+                level: doctor::Level::Warn,
+                detail: "before repair: merge access differs".into(),
+                fix: None,
+            },
+            doctor::Check::ok("forge fix", "put back: protection updated; recorded"),
+            doctor::Check::ok("forge protection one", "protection matches [forge]"),
+        ];
+        assert_eq!(exit_code(&checks), EXIT_OK);
     }
 }

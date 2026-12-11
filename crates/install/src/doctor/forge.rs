@@ -12,7 +12,7 @@ use hgl_ai_config::{
     Config, Forge, ForgeInstall, ForgeProtection, ForgeRepository, ForgeRole, parse_version,
 };
 use hgl_ai_proto::timer::SCHEDULE_FORGE_DOCTOR;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::Check;
@@ -34,26 +34,110 @@ pub(super) enum FixSource {
     Scheduled { seq: u64 },
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Difference {
     check: String,
     detail: String,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct FixRecord {
     at: String,
-    trigger: &'static str,
+    trigger: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    schedule: Option<&'static str>,
+    schedule: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tick: Option<u64>,
     found: Vec<Difference>,
     put_back: String,
 }
 
+impl FixRecord {
+    fn new(source: FixSource, found: Vec<Difference>, change: String) -> Self {
+        let (trigger, schedule, tick) = match source {
+            FixSource::Manual => ("manual", None, None),
+            FixSource::Scheduled { seq } => ("scheduled", Some(SCHEDULE_FORGE_DOCTOR), Some(seq)),
+        };
+        Self {
+            at: hgl_ai_proto::utc_now_stamp(),
+            trigger: trigger.to_string(),
+            schedule: schedule.map(str::to_string),
+            tick,
+            found,
+            put_back: hgl_ai_proto::redact::single_line(&change, 4096),
+        }
+    }
+}
+
 fn fixable(check: &Check) -> bool {
     check.level == super::Level::Fail && check.fix.as_deref() == Some(FIX)
+}
+
+fn pending_path(sys: &dyn System, f: &ForgeInstall) -> std::path::PathBuf {
+    f.server
+        .as_ref()
+        .map(|server| sys.env().expand(&server.data_dir))
+        .unwrap_or_else(|| sys.env().config_dir())
+        .join("forge-fixes.pending.json")
+}
+
+fn load_pending(sys: &dyn System, path: &Path) -> Result<Vec<FixRecord>, String> {
+    let text = match sys.read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    };
+    serde_json::from_str(&text).map_err(|e| format!("cannot parse {}: {e}", path.display()))
+}
+
+fn save_pending(sys: &dyn System, path: &Path, records: &[FixRecord]) -> Result<(), String> {
+    if records.is_empty() {
+        return sys
+            .remove_file(path)
+            .map_err(|e| format!("cannot remove {}: {e}", path.display()));
+    }
+    let json = serde_json::to_vec(records).expect("pending forge fix records serialize");
+    sys.write(path, &json, 0o600)
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+async fn publish_pending(
+    sys: &dyn System,
+    hub: &impl Hub,
+    cfg: &Config,
+    path: &Path,
+    mut records: Vec<FixRecord>,
+) -> (Vec<Check>, bool) {
+    let mut out = Vec::new();
+    while let Some(record) = records.first() {
+        let json = serde_json::to_string(record).expect("forge fix record serializes");
+        let change = record.put_back.clone();
+        if let Err(e) = hub.record_forge_fix(cfg, &json).await {
+            out.push(Check::fail(
+                "forge fix record",
+                format!("put back: {change}; cannot record it: {e}"),
+                "restore hub access, then rerun `hgl-ai doctor --fix` to publish the pending record",
+            ));
+            return (out, false);
+        }
+        records.remove(0);
+        if let Err(e) = save_pending(sys, path, &records) {
+            out.push(Check::fail(
+                "forge fix record",
+                format!("put back: {change}; recorded, but cannot clear the pending record: {e}"),
+                "restore local state write access, then rerun `hgl-ai doctor --fix`",
+            ));
+            return (out, false);
+        }
+        out.push(Check::ok(
+            "forge fix",
+            format!(
+                "put back: {change}; recorded in HGL_STATE/{}",
+                hgl_ai_proto::KEY_FORGE_FIXES
+            ),
+        ));
+    }
+    (out, true)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -76,50 +160,85 @@ pub(super) async fn fix(
             detail: hgl_ai_proto::redact::single_line(&check.detail, 4096),
         })
         .collect();
-    if found.is_empty() {
-        return before;
-    }
-
+    let path = pending_path(sys, f);
     let mut out: Vec<Check> = before
         .iter()
         .filter(|check| fixable(check))
-        .cloned()
+        .map(|check| Check {
+            name: check.name.clone(),
+            level: super::Level::Warn,
+            detail: format!("before repair: {}", check.detail),
+            fix: None,
+        })
         .collect();
-    let attempted = crate::forge::provision::provision_report(sys, f, inventory, http).await;
+    let pending = match load_pending(sys, &path) {
+        Ok(pending) => pending,
+        Err(e) => {
+            out.push(Check::fail(
+                "forge fix record",
+                e,
+                "repair the pending record file, then rerun `hgl-ai doctor --fix`",
+            ));
+            if found.is_empty() {
+                let mut all = before;
+                all.extend(out);
+                return all;
+            }
+            out.extend(
+                checks_inner(
+                    sys,
+                    f,
+                    http,
+                    configured_hub_store,
+                    chrono::Utc::now(),
+                    inventory,
+                )
+                .await,
+            );
+            return out;
+        }
+    };
+    let (published, complete) = publish_pending(sys, hub, cfg, &path, pending).await;
+    out.extend(published);
+    if !complete || found.is_empty() {
+        if found.is_empty() {
+            let mut all = before;
+            all.extend(out);
+            return all;
+        }
+        out.extend(
+            checks_inner(
+                sys,
+                f,
+                http,
+                configured_hub_store,
+                chrono::Utc::now(),
+                inventory,
+            )
+            .await,
+        );
+        return out;
+    }
+
+    let mut records = Vec::new();
+    let attempted = crate::forge::provision::provision_report_observed(
+        sys,
+        f,
+        inventory,
+        http,
+        &mut |change| {
+            records.push(FixRecord::new(source, found.clone(), change));
+            save_pending(sys, &path, &records).map_err(other)
+        },
+    )
+    .await;
     let (report, failure) = match attempted {
         Ok(report) => (report, None),
         Err(failure) => (failure.report, Some(failure.error)),
     };
     let changed = !report.changes.is_empty();
-    for change in report.changes {
-        let (trigger, schedule, tick) = match source {
-            FixSource::Manual => ("manual", None, None),
-            FixSource::Scheduled { seq } => ("scheduled", Some(SCHEDULE_FORGE_DOCTOR), Some(seq)),
-        };
-        let record = FixRecord {
-            at: hgl_ai_proto::utc_now_stamp(),
-            trigger,
-            schedule,
-            tick,
-            found: found.clone(),
-            put_back: hgl_ai_proto::redact::single_line(&change, 4096),
-        };
-        let json = serde_json::to_string(&record).expect("forge fix record serializes");
-        out.push(match hub.record_forge_fix(cfg, &json).await {
-            Ok(()) => Check::ok(
-                "forge fix",
-                format!(
-                    "put back: {change}; recorded in HGL_STATE/{}",
-                    hgl_ai_proto::KEY_FORGE_FIXES
-                ),
-            ),
-            Err(e) => Check::fail(
-                "forge fix record",
-                format!("put back: {change}; cannot record it: {e}"),
-                "restore hub access, then inspect the forge against the recorded changes",
-            ),
-        });
-    }
+    let (published, _) = publish_pending(sys, hub, cfg, &path, records).await;
+    out.extend(published);
     if let Some(error) = failure {
         out.push(Check::fail(
             "forge fix",
@@ -182,6 +301,24 @@ async fn fix_installation(env: Env, source: FixSource) -> crate::Result<Vec<Chec
     .await)
 }
 
+fn scheduled_result(checks: Vec<Check>) -> crate::Result<()> {
+    let failed = checks.iter().any(|check| {
+        fixable(check)
+            || (matches!(check.name.as_str(), "forge fix" | "forge fix record")
+                && check.level == super::Level::Fail)
+    });
+    for check in checks {
+        println!("{}", check.line());
+    }
+    if failed {
+        Err(other(
+            "forge doctor repair or recording failed; leaving the tick unacknowledged",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 /// Restore forge inventory differences when the scheduler emits `forge-doctor` ticks.
 pub async fn watch(bus: &Bus, env: Env, shutdown: impl Future<Output = ()>) -> crate::Result<()> {
     let mut subscriber =
@@ -189,17 +326,18 @@ pub async fn watch(bus: &Bus, env: Env, shutdown: impl Future<Output = ()>) -> c
             .await
             .map_err(|e| other(e.to_string()))?;
     println!("watching {SCHEDULE_FORGE_DOCTOR} ticks");
-    run_fix_ticks(&mut subscriber, &UtcClock, shutdown, async |seq| {
-        match fix_installation(env.clone(), FixSource::Scheduled { seq }).await {
-            Ok(checks) => {
-                for check in checks {
-                    println!("{}", check.line());
-                }
+    run_fix_ticks(
+        &mut subscriber,
+        &UtcClock,
+        shutdown,
+        async |seq| match fix_installation(env.clone(), FixSource::Scheduled { seq }).await {
+            Ok(checks) => scheduled_result(checks),
+            Err(e) => {
+                eprintln!("{SCHEDULE_FORGE_DOCTOR} tick: {e}");
+                Err(e)
             }
-            Err(e) => eprintln!("{SCHEDULE_FORGE_DOCTOR} tick: {e}"),
-        }
-        Ok(())
-    })
+        },
+    )
     .await
 }
 
@@ -1751,6 +1889,11 @@ required_approvals = 1
             Level::Ok,
             "{fixed:#?}"
         );
+        assert_eq!(by_name(&fixed, "forge protection one").level, Level::Warn);
+        assert!(
+            !crate::doctor::any_fail(&fixed),
+            "a repaired and recorded manual pass must not exit with failure: {fixed:#?}"
+        );
         assert!(fixed.iter().any(|check| {
             check.name == "forge fix"
                 && check.detail.contains("protection updated")
@@ -1800,6 +1943,135 @@ required_approvals = 1
             .collect();
         assert_eq!(owner_writes.len(), 1, "{owner_writes:?}");
         assert_eq!(owner_writes[0].method, Method::Patch);
+    }
+
+    #[tokio::test]
+    async fn a_partial_publication_failure_keeps_only_the_unpublished_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let sys = Fake::new(dir.path(), crate::Os::Linux);
+        let f = forge(dir.path());
+        let path = pending_path(&sys, &f);
+        let cfg: Config = toml::from_str("host = \"test\"\n").unwrap();
+        let records = vec![
+            FixRecord::new(FixSource::Scheduled { seq: 3 }, Vec::new(), "one".into()),
+            FixRecord::new(FixSource::Scheduled { seq: 3 }, Vec::new(), "two".into()),
+        ];
+        save_pending(&sys, &path, &records).unwrap();
+        let mut hub = crate::hub::fake::FakeHub::up();
+        hub.forge_fix_fail_at = Some(2);
+        let (_, complete) = publish_pending(&sys, &hub, &cfg, &path, records).await;
+        assert!(!complete);
+        assert_eq!(hub.forge_fixes.borrow().len(), 1);
+        let owed = load_pending(&sys, &path).unwrap();
+        assert_eq!(owed.len(), 1);
+        assert_eq!(owed[0].put_back, "two");
+
+        hub.forge_fix_fail_at = None;
+        let (_, complete) = publish_pending(&sys, &hub, &cfg, &path, owed).await;
+        assert!(complete);
+        assert_eq!(hub.forge_fixes.borrow().len(), 2);
+        assert!(!sys.exists(&path));
+    }
+
+    #[tokio::test]
+    async fn unpublished_changes_are_replayed_after_restart_on_a_clean_forge() {
+        let dir = tempfile::tempdir().unwrap();
+        let sys = setup(dir.path());
+        let issuer = crate::forge::attest::test_key();
+        sys.write(
+            &dir.path().join("attest.seed"),
+            format!("{}\n", issuer.seed().unwrap()).as_bytes(),
+            0o600,
+        )
+        .unwrap();
+        sys.write(
+            &dir.path().join("attest.pub"),
+            format!("{}\n", issuer.public_key()).as_bytes(),
+            0o644,
+        )
+        .unwrap();
+        let f = forge(dir.path());
+        let cfg: Config = toml::from_str("host = \"test\"\n").unwrap();
+        let mut w = provisioned();
+        w.protection.lock().unwrap()["merge_whitelist_usernames"] = json!(["lander", "bridge-a"]);
+        w.labels.clear();
+        let (http, transport) = w.http_with_log();
+        let before = checks_with_inventory(&sys, &f, &inventory(), &http).await;
+        let unavailable = crate::hub::fake::FakeHub::down();
+        let failed = fix(
+            &sys,
+            &unavailable,
+            &cfg,
+            &f,
+            Some(&inventory()),
+            &http,
+            None,
+            before,
+            FixSource::Scheduled { seq: 9 },
+        )
+        .await;
+        assert!(by_name(&failed, "forge fix record").level == Level::Fail);
+        assert!(scheduled_result(failed.clone()).is_err());
+        assert_eq!(
+            failed
+                .iter()
+                .find(|check| check.name == "forge protection one")
+                .unwrap()
+                .level,
+            Level::Warn
+        );
+        let pending = pending_path(&sys, &f);
+        let owed: Vec<FixRecord> =
+            serde_json::from_str(&sys.read_to_string(&pending).unwrap()).unwrap();
+        assert_eq!(owed.len(), 2, "{owed:?}");
+        assert!(unavailable.forge_fixes.borrow().is_empty());
+        let writes = transport
+            .seen()
+            .into_iter()
+            .filter(|r| {
+                token(r.authorization.as_deref()) == Some("admintoken") && r.method != Method::Get
+            })
+            .count();
+        assert_eq!(writes, 2);
+
+        let w = provisioned();
+        let (http, transport) = w.http_with_log();
+        let recovered_hub = crate::hub::fake::FakeHub::up();
+        let clean = checks_with_inventory(&sys, &f, &inventory(), &http).await;
+        assert!(!clean.iter().any(fixable));
+        let recovered = fix(
+            &sys,
+            &recovered_hub,
+            &cfg,
+            &f,
+            Some(&inventory()),
+            &http,
+            None,
+            clean,
+            FixSource::Scheduled { seq: 10 },
+        )
+        .await;
+        assert!(
+            scheduled_result(recovered.clone()).is_ok(),
+            "{recovered:#?}"
+        );
+        assert!(!sys.exists(&pending));
+        let records = recovered_hub.forge_fixes.borrow();
+        assert_eq!(records.len(), 2, "{records:?}");
+        for record in records.iter() {
+            let record: Value = serde_json::from_str(record).unwrap();
+            assert_eq!(record["tick"], json!(9));
+            assert!(!record["put_back"].as_str().unwrap().is_empty());
+        }
+        drop(records);
+        let after = transport
+            .seen()
+            .into_iter()
+            .filter(|r| {
+                token(r.authorization.as_deref()) == Some("admintoken") && r.method != Method::Get
+            })
+            .count();
+        assert_eq!(after, 0, "recovery must not provision again");
     }
 
     #[tokio::test(start_paused = true)]
@@ -1913,6 +2185,104 @@ required_approvals = 1
                 .contains("end of scripted ticks")
         );
         assert_eq!(passes, [2, 3]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_record_failure_leaves_the_scheduled_tick_unacknowledged() {
+        use hgl_ai_bus::{ScriptedClock, TickMessage};
+        use hgl_ai_proto::timer::secs_to_stamp;
+        use hgl_ai_proto::{Event, EventKind, TickEvent};
+
+        struct Msg {
+            acks: Arc<Mutex<Vec<u64>>>,
+            subject: String,
+            payload: Vec<u8>,
+        }
+        impl TickMessage for Msg {
+            fn seq(&self) -> u64 {
+                1
+            }
+            fn subject(&self) -> &str {
+                &self.subject
+            }
+            fn published_at(&self) -> chrono::DateTime<chrono::Utc> {
+                chrono::DateTime::UNIX_EPOCH
+            }
+            fn payload(&self) -> &[u8] {
+                &self.payload
+            }
+            async fn ack(&self) -> hgl_ai_bus::Result<()> {
+                self.acks.lock().unwrap().push(self.seq());
+                Ok(())
+            }
+            async fn nak(&self, _: Duration) -> hgl_ai_bus::Result<()> {
+                unreachable!()
+            }
+        }
+        struct Source {
+            tick: Option<Msg>,
+        }
+        impl TickSource for Source {
+            type Msg = Msg;
+            fn is_durable(&self) -> bool {
+                true
+            }
+            fn cursor(&self) -> Option<u64> {
+                None
+            }
+            async fn next_raw(&mut self, _: Duration) -> hgl_ai_bus::Result<Option<Msg>> {
+                self.tick
+                    .take()
+                    .map(Some)
+                    .ok_or_else(|| hgl_ai_bus::BusError::Nats("end of scripted ticks".into()))
+            }
+        }
+
+        let due = secs_to_stamp(90);
+        let mut event = Event::new(
+            "tick-forge-doctor-9".into(),
+            due.clone(),
+            "scheduler".into(),
+            EventKind::Tick,
+        );
+        event.tick = Some(TickEvent {
+            schedule: SCHEDULE_FORGE_DOCTOR.into(),
+            seq: 9,
+            due,
+            not_after: secs_to_stamp(110),
+            manual: false,
+        });
+        let acks = Arc::new(Mutex::new(Vec::new()));
+        let source = Source {
+            tick: Some(Msg {
+                acks: acks.clone(),
+                subject: EventKind::Tick.subject(),
+                payload: serde_json::to_vec(&event).unwrap(),
+            }),
+        };
+        let clock = ScriptedClock::new(100);
+        let mut subscriber =
+            TickSubscriber::with_parts(source, clock.clone(), [SCHEDULE_FORGE_DOCTOR]).unwrap();
+        let result = run_fix_ticks(
+            &mut subscriber,
+            &clock,
+            std::future::pending(),
+            async |_| {
+                scheduled_result(vec![Check::fail(
+                    "forge fix record",
+                    "hub unavailable",
+                    "rerun",
+                )])
+            },
+        )
+        .await;
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("leaving the tick unacknowledged")
+        );
+        assert!(acks.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

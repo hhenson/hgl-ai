@@ -72,19 +72,24 @@ async fn call(http: &Client, dry: bool, req: Req) -> Result<Reply> {
 }
 
 #[derive(Default)]
-struct Log {
+struct Log<'a> {
     lines: Vec<String>,
     changes: Vec<String>,
+    on_change: Option<&'a mut dyn FnMut(String) -> Result<()>>,
 }
 
-impl Log {
+impl Log<'_> {
     fn status(&mut self, line: String) {
         self.lines.push(line);
     }
 
-    fn change(&mut self, line: String) {
+    fn change(&mut self, line: String) -> Result<()> {
+        if let Some(on_change) = self.on_change.as_deref_mut() {
+            on_change(line.clone())?;
+        }
         self.lines.push(line.clone());
         self.changes.push(line);
+        Ok(())
     }
 }
 
@@ -125,7 +130,30 @@ pub(crate) async fn provision_report(
     inventory: Option<&Forge>,
     http: &Client,
 ) -> std::result::Result<Report, Failure> {
-    let mut log = Log::default();
+    provision_report_inner(sys, f, inventory, http, None).await
+}
+
+pub(crate) async fn provision_report_observed(
+    sys: &dyn System,
+    f: &ForgeInstall,
+    inventory: Option<&Forge>,
+    http: &Client,
+    on_change: &mut dyn FnMut(String) -> Result<()>,
+) -> std::result::Result<Report, Failure> {
+    provision_report_inner(sys, f, inventory, http, Some(on_change)).await
+}
+
+async fn provision_report_inner(
+    sys: &dyn System,
+    f: &ForgeInstall,
+    inventory: Option<&Forge>,
+    http: &Client,
+    on_change: Option<&mut dyn FnMut(String) -> Result<()>>,
+) -> std::result::Result<Report, Failure> {
+    let mut log = Log {
+        on_change,
+        ..Log::default()
+    };
     let result = provision_inner(sys, f, inventory, http, &mut log).await;
     let report = Report {
         lines: log.lines,
@@ -146,7 +174,7 @@ async fn provision_inner(
     f: &ForgeInstall,
     inventory: Option<&Forge>,
     http: &Client,
-    out: &mut Log,
+    out: &mut Log<'_>,
 ) -> Result<()> {
     let s = f.server.as_ref().ok_or_else(|| {
         other("no [forge.server] on this host: provision runs on the forge's host")
@@ -206,7 +234,7 @@ async fn provision_inner(
         let mut r = call(http, dry, Req::get(&path, &admin)).await?;
         if r.status == 404 && configured.is_some_and(|r| r.make) {
             create_repository(http, dry, &admin, f.owner(), repo, &f.main_branch).await?;
-            out.change(format!("repo {repo}: created"));
+            out.change(format!("repo {repo}: created"))?;
             if dry {
                 continue;
             }
@@ -478,7 +506,7 @@ async fn ensure_teams(
     owner: &str,
     inventory: &Forge,
     names: &BTreeSet<String>,
-    out: &mut Log,
+    out: &mut Log<'_>,
 ) -> Result<BTreeMap<String, String>> {
     let base = format!("/orgs/{owner}/teams");
     let existing = list(http, dry, admin, &base).await?;
@@ -501,7 +529,7 @@ async fn ensure_teams(
                     if !r.ok() {
                         return Err(refused(&format!("PATCH {path}"), &r));
                     }
-                    out.change(format!("team {name}: permission updated"));
+                    out.change(format!("team {name}: permission updated"))?;
                 }
                 team_id
             }
@@ -511,7 +539,7 @@ async fn ensure_teams(
                 if !r.ok() {
                     return Err(refused(&format!("POST {base}"), &r));
                 }
-                out.change(format!("team {name}: created"));
+                out.change(format!("team {name}: created"))?;
                 if dry {
                     continue;
                 }
@@ -534,7 +562,7 @@ async fn ensure_team_members(
     name: &str,
     team_id: &str,
     team: &ForgeTeam,
-    out: &mut Log,
+    out: &mut Log<'_>,
 ) -> Result<()> {
     let base = format!("/teams/{team_id}/members");
     let existing = list(http, dry, admin, &base).await?;
@@ -553,7 +581,7 @@ async fn ensure_team_members(
         if !r.ok() {
             return Err(refused(&format!("PUT {path}"), &r));
         }
-        out.change(format!("team {name}: member {member} added"));
+        out.change(format!("team {name}: member {member} added"))?;
     }
     for member in current.difference(&wanted) {
         let path = format!("{base}/{}", segment(member));
@@ -561,7 +589,7 @@ async fn ensure_team_members(
         if !r.ok() {
             return Err(refused(&format!("DELETE {path}"), &r));
         }
-        out.change(format!("team {name}: member {member} removed"));
+        out.change(format!("team {name}: member {member} removed"))?;
     }
     Ok(())
 }
@@ -575,7 +603,7 @@ async fn ensure_repository_teams(
     repo: &str,
     repository: &ForgeRepository,
     teams: &BTreeMap<String, String>,
-    out: &mut Log,
+    out: &mut Log<'_>,
 ) -> Result<()> {
     let base = format!("/repos/{owner}/{repo}/teams");
     if teams.is_empty()
@@ -601,7 +629,7 @@ async fn ensure_repository_teams(
         if !r.ok() {
             return Err(refused(&format!("PUT {path}"), &r));
         }
-        out.change(format!("repo {repo}: team {name} added"));
+        out.change(format!("repo {repo}: team {name} added"))?;
     }
     for name in &detached {
         let path = format!("{base}/{}", segment(name));
@@ -609,7 +637,7 @@ async fn ensure_repository_teams(
         if !r.ok() {
             return Err(refused(&format!("DELETE {path}"), &r));
         }
-        out.change(format!("repo {repo}: team {name} removed"));
+        out.change(format!("repo {repo}: team {name} removed"))?;
     }
     Ok(())
 }
@@ -637,7 +665,7 @@ async fn ensure_labels(
     repo: &str,
     repository: &ForgeRepository,
     inventory: &Forge,
-    out: &mut Log,
+    out: &mut Log<'_>,
 ) -> Result<()> {
     let base = format!("/repos/{owner}/{repo}/labels");
     let existing = list(http, dry, admin, &base).await?;
@@ -662,7 +690,7 @@ async fn ensure_labels(
                 if !r.ok() {
                     return Err(refused(&format!("PATCH {path}"), &r));
                 }
-                out.change(format!("repo {repo}: label {name} updated"));
+                out.change(format!("repo {repo}: label {name} updated"))?;
             }
             None => {
                 let body = label_body(name, label);
@@ -670,7 +698,7 @@ async fn ensure_labels(
                 if !r.ok() {
                     return Err(refused(&format!("POST {base}"), &r));
                 }
-                out.change(format!("repo {repo}: label {name} created"));
+                out.change(format!("repo {repo}: label {name} created"))?;
             }
         }
     }
@@ -687,7 +715,7 @@ async fn ensure_user(
     name: &str,
     role: ForgeRole,
     issuer: Option<&nkeys::KeyPair>,
-    out: &mut Log,
+    out: &mut Log<'_>,
 ) -> Result<()> {
     let dry = sys.dry_run();
     let r = call(http, dry, Req::get(format!("/users/{name}"), admin)).await?;
@@ -712,7 +740,7 @@ async fn ensure_user(
                     ],
                 ),
             )?;
-            out.change(format!("user {name} ({role}): created"));
+            out.change(format!("user {name} ({role}): created"))?;
         }
         _ => return Err(refused(&format!("GET /users/{name}"), &r)),
     }
@@ -764,7 +792,7 @@ async fn ensure_user(
     out.change(format!(
         "token {name}: issued with {scopes}, held at {}",
         file.display()
-    ));
+    ))?;
     reconcile_attestation(sys, s, name, role, &file, issuer, out)?;
     Ok(())
 }
@@ -817,7 +845,7 @@ fn reconcile_attestation(
     role: ForgeRole,
     file: &std::path::Path,
     issuer: Option<&nkeys::KeyPair>,
-    out: &mut Log,
+    out: &mut Log<'_>,
 ) -> Result<()> {
     let Some(issuer) = issuer else {
         out.status(format!("token {name}: its attestation would be made"));
@@ -856,7 +884,7 @@ fn reconcile_attestation(
                 "token {name}: attested [{}]; deliver it with `hgl-ai forge credential install --from - --attest {}` as the bridge's user on its host (the token file on standard input)",
                 scopes.join(","),
                 attest.display()
-            ));
+            ))?;
         }
         Err(why) => out.status(format!(
             "token {name}: NOT attested ({why}); no host will accept it until `hgl-ai forge provision` can attest it (it needs sqlite3 and read access to the database)"
@@ -879,7 +907,7 @@ async fn code_owner(
     owner: &str,
     repo: &str,
     code_owner: &str,
-    out: &mut Log,
+    out: &mut Log<'_>,
 ) -> Result<()> {
     let r = call(http, dry, Req::get(format!("/users/{code_owner}"), admin)).await?;
     if r.status == 404 {
@@ -908,7 +936,7 @@ async fn set_permission(
     repo: &str,
     user: &str,
     permission: &str,
-    out: &mut Log,
+    out: &mut Log<'_>,
 ) -> Result<()> {
     let path = format!("/repos/{owner}/{repo}/collaborators/{user}");
     let current = call(http, dry, Req::get(format!("{path}/permission"), admin)).await?;
@@ -931,7 +959,7 @@ async fn set_permission(
     }
     out.change(format!(
         "repo {repo}: collaborator {user} permission set to {permission}"
-    ));
+    ))?;
     Ok(())
 }
 
@@ -971,7 +999,7 @@ async fn protect_configured(
     branch: &str,
     lander: &str,
     protection: &ForgeProtection,
-    out: &mut Log,
+    out: &mut Log<'_>,
 ) -> Result<()> {
     // Status names are configuration for the landing slices, not forge enforcement yet. With
     // nothing else configured, the established lander-only rule remains the whole rule.
@@ -1015,7 +1043,7 @@ async fn protect_configured(
         } else {
             "; required status names recorded, not enforced"
         }
-    ));
+    ))?;
     Ok(())
 }
 
@@ -1028,7 +1056,7 @@ async fn protect(
     repo: &str,
     branch: &str,
     lander: &str,
-    out: &mut Log,
+    out: &mut Log<'_>,
 ) -> Result<()> {
     let base = format!("/repos/{owner}/{repo}/branch_protections");
     let existing = call(http, dry, Req::get(format!("{base}/{branch}"), admin)).await?;
@@ -1063,7 +1091,7 @@ async fn protect(
     }
     out.change(format!(
         "repo {repo}: {branch} protection {verb}: only {lander} pushes or merges"
-    ));
+    ))?;
     Ok(())
 }
 
