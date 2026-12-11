@@ -546,6 +546,9 @@ impl<F: Forge> TaskSequence<'_, F> {
             at: utc_stamp(now),
         };
         self.save(&sequence, revision).await?;
+        // The queued start supersedes the blocks recorded before it, under the same lease,
+        // so a racing pass that finds the lease held leaves none behind (hgl-ai#1570).
+        self.clear().await?;
         Ok(Some(Outcome::Queued {
             item: started.item,
             seq,

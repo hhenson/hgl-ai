@@ -324,10 +324,15 @@ async fn the_responder_starts_exactly_one_successor_on_live_jetstream() {
     };
     assert!(automatic == queued || matches!(automatic, Outcome::Busy { .. }));
     assert!(manual == serde_json::to_value(&queued).unwrap() || manual["outcome"] == "busy");
+    // Both passes have returned, so the winner's committed start is what status reads; the
+    // loser may have found the lease held and written nothing (hgl-ai#1570).
     let shown = status().await;
-    assert_eq!(shown["current"]["id"], "B");
-    assert_eq!(shown["intent"]["delivery"]["seq"], start.seq);
-    assert!(shown["recorded"].is_null());
+    assert_eq!(shown["current"]["id"], "B", "{shown}");
+    assert_eq!(shown["intent"]["delivery"]["seq"], start.seq, "{shown}");
+    assert!(
+        shown["recorded"].is_null(),
+        "{automatic:?} {manual} {shown}"
+    );
 
     // Repeated or out-of-order landings, and a crash after publishing but before the
     // queued mark, reconcile with the retained note instead of sending again.
@@ -417,7 +422,10 @@ async fn the_responder_starts_exactly_one_successor_on_live_jetstream() {
         panic!("a re-enabled start is published once");
     };
     assert!(resent > seq);
-    assert_eq!(status().await["generation"], 2);
+    let shown = status().await;
+    assert_eq!(shown["generation"], 2);
+    // The publishing pass itself clears the block it replaced (hgl-ai#1570).
+    assert!(shown["recorded"].is_null(), "{shown}");
 
     // The final item lands: complete, and no work note follows.
     fixture.pull(43, LAST, None);
