@@ -781,7 +781,7 @@ async fn live_signed_issue_comment_review_push_and_pull_request_deliveries() {
     assert_eq!(complete[4].commit.as_deref(), Some(first_head));
     let first_replay = json!({
         "action": "synchronized", "repository": {"full_name": "fleet/alpha"},
-        "number": even_pr, "pull_request": first_real, "sender": even["user"],
+        "number": even_pr, "pull_request": forge.get(&even_path).await, "sender": even["user"],
     })
     .to_string();
     assert_eq!(
