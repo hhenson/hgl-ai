@@ -341,3 +341,37 @@ mod tests {
         assert!(!hold_active("", now));
     }
 }
+
+/// [`super::LandPull`] from a `pulls/N` object. Every field it decides on must be present and of its
+/// type: a missing label list is an error, never "no labels".
+pub fn parse_land_pull(v: &Value) -> Result<super::LandPull> {
+    let bad = |what: &str| Error::Response {
+        what: "pull request".into(),
+        msg: format!("no {what}"),
+    };
+    let text = |v: &Value, what: &str| {
+        v.as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| bad(what))
+    };
+    let head = text(&v["head"]["sha"], "head.sha")?;
+    hgl_ai_proto::check_head(&head).map_err(|_| bad("40-hex head.sha"))?;
+    let labels = v["labels"]
+        .as_array()
+        .ok_or_else(|| bad("labels list"))?
+        .iter()
+        .map(|l| text(&l["name"], "label name"))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(super::LandPull {
+        number: v["number"].as_u64().ok_or_else(|| bad("number"))?,
+        state: text(&v["state"], "state")?,
+        merged: v["merged"].as_bool().ok_or_else(|| bad("merged boolean"))?,
+        draft: v["draft"].as_bool().ok_or_else(|| bad("draft boolean"))?,
+        base: text(&v["base"]["ref"], "base.ref")?,
+        head: head.to_ascii_lowercase(),
+        branch: text(&v["head"]["ref"], "head.ref")?,
+        author: v["user"]["login"].as_str().map(str::to_owned),
+        labels,
+    })
+}

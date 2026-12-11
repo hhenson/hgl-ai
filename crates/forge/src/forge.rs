@@ -24,7 +24,7 @@ pub mod write;
 
 pub use types::{
     Asked, Checks, Comment, FAILED, FileList, Merge, RateLimit, Review, Stop, Submission,
-    hold_active, label_tier, landing_read_error, parse_time,
+    hold_active, label_tier, landing_read_error, parse_land_pull, parse_time,
 };
 pub use write::{
     BranchMerge, BranchMergeOutcome, CommentOutcome, CreatedIssue, Fence, ForgeWrite, Gitlink,
@@ -733,40 +733,6 @@ pub struct LandPull {
     pub author: Option<String>,
     /// Its label names, complete.
     pub labels: Vec<String>,
-}
-
-/// [`LandPull`] from a `pulls/N` object. Every field it decides on must be present and of its
-/// type: a missing label list is an error, never "no labels".
-pub fn parse_land_pull(v: &serde_json::Value) -> Result<LandPull> {
-    let bad = |what: &str| Error::Response {
-        what: "pull request".into(),
-        msg: format!("no {what}"),
-    };
-    let text = |v: &serde_json::Value, what: &str| {
-        v.as_str()
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .ok_or_else(|| bad(what))
-    };
-    let head = text(&v["head"]["sha"], "head.sha")?;
-    hgl_ai_proto::check_head(&head).map_err(|_| bad("40-hex head.sha"))?;
-    let labels = v["labels"]
-        .as_array()
-        .ok_or_else(|| bad("labels list"))?
-        .iter()
-        .map(|l| text(&l["name"], "label name"))
-        .collect::<Result<Vec<_>>>()?;
-    Ok(LandPull {
-        number: v["number"].as_u64().ok_or_else(|| bad("number"))?,
-        state: text(&v["state"], "state")?,
-        merged: v["merged"].as_bool().ok_or_else(|| bad("merged boolean"))?,
-        draft: v["draft"].as_bool().ok_or_else(|| bad("draft boolean"))?,
-        base: text(&v["base"]["ref"], "base.ref")?,
-        head: head.to_ascii_lowercase(),
-        branch: text(&v["head"]["ref"], "head.ref")?,
-        author: v["user"]["login"].as_str().map(str::to_owned),
-        labels,
-    })
 }
 
 /// The fleet-wide reads of the coordinator, the backlog and intake (FORGE-2, 2b). A provider
