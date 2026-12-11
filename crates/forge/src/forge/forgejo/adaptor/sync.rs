@@ -9,6 +9,8 @@ use serde_json::Value;
 use super::super::{ForgejoForge, MAX_LIST};
 use super::normalize::id;
 
+mod creation;
+
 const BAD: StatusCode = StatusCode::BAD_REQUEST;
 const UPSTREAM: StatusCode = StatusCode::BAD_GATEWAY;
 
@@ -24,7 +26,6 @@ pub(super) async fn observe(
     payload: &Value,
 ) -> Result<Vec<(u64, String)>, StatusCode> {
     let pull = &payload["pull_request"];
-    let opened = date(&pull["created_at"]).ok_or(BAD)?;
     let revision = date(&pull["updated_at"]).ok_or(BAD)?;
     let head = sha(&pull["head"]["sha"]).ok_or(BAD)?;
     let sender = actor(&payload["sender"]).ok_or(BAD)?;
@@ -43,6 +44,8 @@ pub(super) async fn observe(
 
     let mut ids = BTreeSet::new();
     let mut exact = Vec::new();
+    let mut first_by_opener = None;
+    let mut latest = None;
     let mut latest_exact = None;
     let mut latest_omitted = None;
     for row in timeline.as_array().ok_or(UPSTREAM)? {
@@ -67,13 +70,18 @@ pub(super) async fn observe(
         if push.is_force_push && push.commit_ids.len() != 2 {
             return Err(UPSTREAM);
         }
+        latest = Some((
+            row_id,
+            push.commit_ids.last().is_some_and(|commit| commit == head),
+        ));
         match push.commit_ids.last() {
-            // An opening snapshot is a first nonempty, non-force push by
-            // the opener at creation. A later first row can be a real push.
-            Some(_) if first && author == opener && !push.is_force_push && created <= opened => {}
             Some(commit) if commit == head => {
                 latest_exact = latest_exact.max(Some(created));
-                exact.push((row_id, commit.clone()));
+                if first && author == opener && !push.is_force_push {
+                    first_by_opener = Some(row_id);
+                } else {
+                    exact.push((row_id, commit.clone()));
+                }
             }
             Some(commit) if exact_commit(commit) => {}
             Some(_) => return Err(UPSTREAM),
@@ -85,8 +93,17 @@ pub(super) async fn observe(
     // branch lookup and may already reflect a concurrent push. An omitted
     // target in or beyond the latest matching second leaves this delivery
     // unresolved, even when an older push happened to name the same head.
-    if latest_exact.is_none() || latest_omitted >= latest_exact {
+    let Some((last, true)) = latest else {
         return Err(UPSTREAM);
+    };
+    if latest_omitted >= latest_exact {
+        return Err(UPSTREAM);
+    }
+    if first_by_opener == Some(last) {
+        // Opening snapshots and genuine first pushes have the same timeline
+        // shape. Corroborate a real ref update using the repository feed.
+        creation::prove_first_push(repo, &api, pr, opener, pull, head).await?;
+        exact.push((last, head.to_owned()));
     }
     Ok(exact)
 }

@@ -720,6 +720,21 @@ async fn live_signed_issue_comment_review_push_and_pull_request_deliveries() {
         owner,
         &["push", "origin", &format!("{main}:refs/heads/even")],
     );
+    wait_for("the branch's initial activity record", async || {
+        let feed = forge.get("activities/feeds?page=1&limit=50").await;
+        feed.as_array()
+            .unwrap()
+            .iter()
+            .any(|action| {
+                action["ref_name"] == "refs/heads/even"
+                    && action["content"]
+                        .as_str()
+                        .and_then(|body| serde_json::from_str::<Value>(body).ok())
+                        .is_some_and(|push| push["HeadCommit"]["Sha1"] == main)
+            })
+            .then_some(())
+    })
+    .await;
     let even = forge
         .call(
             Method::Post,
@@ -742,13 +757,6 @@ async fn live_signed_issue_comment_review_push_and_pull_request_deliveries() {
                 .iter()
                 .all(|row| row["type"] != "pull_push")
     );
-    let created =
-        chrono::DateTime::parse_from_rfc3339(even["created_at"].as_str().unwrap()).unwrap();
-    wait_for(
-        "the first push to start after the creation second",
-        async || (chrono::Utc::now().timestamp() > created.timestamp()).then_some(()),
-    )
-    .await;
     forge.add_file("even", "first-real-push.txt").await;
     let first_real = forge.get(&even_path).await;
     let first_head = first_real["head"]["sha"].as_str().unwrap();

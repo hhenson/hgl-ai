@@ -519,7 +519,7 @@ hgl-ai server user ...`).
 The operator provisions the Forgejo publisher with
 `hgl-ai server user add forge-adaptor --role forge-adaptor`. Give its private
 credential file to the adaptor service. The lander keeps its `merged` grant during rollout.
-The adaptor's Forgejo profile token reads review records with `read:repository`
+The adaptor's Forgejo profile token reads reviews and repository activity with `read:repository`
 and PR push timeline records with `read:issue`.
 
 Refresh the hub's role grants with `hgl-ai server install` before registering

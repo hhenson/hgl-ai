@@ -16,6 +16,7 @@ const AT: &str = "20261205T041100Z";
 const LIST: &str = "repos/Owner/alpha/pulls/7/reviews?page=0";
 const ITEM: &str = "repos/Owner/alpha/pulls/7/reviews/42";
 const TIMELINE: &str = "repos/Owner/alpha/issues/7/timeline?page=0";
+const ACTIVITIES: &str = "repos/Owner/alpha/activities/feeds?page=1&limit=50";
 
 fn provider(script: Arc<Scripted>) -> ForgejoForge<'static> {
     let repo = ResolvedRepo::new("alpha", ForgeProvider::Forgejo, "Owner", API, API, "");
@@ -324,36 +325,41 @@ fn sync_delivery(head: &str, author: i64, opened: &str, revision: &str) -> Value
         json!({
             "sender": {"id": author},
             "pull_request": {"number": 7, "user": {"id": 8}, "created_at": opened,
-                "updated_at": revision, "head": {"sha": head}}
+                "updated_at": revision, "head": {"sha": head, "ref": "work", "repo": {"full_name": "Owner/alpha"}}}
         }),
     )
 }
 
 #[tokio::test]
-async fn sync_excludes_the_opening_snapshot_and_keeps_later_returns() {
+async fn sync_excludes_a_delayed_opening_snapshot_and_keeps_later_returns() {
     let third = "cccccccccccccccccccccccccccccccccccccccc";
-    let timeline = json!([
-        timeline_push(81, 8, DATE, &[HEAD], false),
-        timeline_push(82, 8, DATE, &[LATER], false),
-        timeline_push(83, 8, DATE, &[third], false),
-        timeline_push(84, 8, DATE, &[third, LATER], true),
-        timeline_push(85, 8, DATE, &[LATER, HEAD], true)
-    ]);
+    let published = "2026-12-05T04:11:01Z";
+    let timeline = [
+        timeline_push(81, 8, published, &[HEAD], false),
+        timeline_push(82, 8, published, &[LATER], false),
+        timeline_push(83, 8, published, &[third], false),
+        timeline_push(84, 8, published, &[third, LATER], true),
+        timeline_push(85, 8, published, &[LATER, HEAD], true),
+    ];
     let script = Arc::new(
         Scripted::new(API)
-            .ok(TIMELINE, &timeline.to_string())
-            .ok(TIMELINE, &timeline.to_string())
-            .ok(TIMELINE, &timeline.to_string())
-            .ok(TIMELINE, &timeline.to_string()),
+            .ok(TIMELINE, &json!(timeline[..3]).to_string())
+            .ok(TIMELINE, &json!(timeline[..4]).to_string())
+            .ok(TIMELINE, &json!(timeline).to_string())
+            .ok(TIMELINE, &json!(timeline).to_string()),
     );
     let forge = provider(script.clone());
-    let back = sync_delivery(HEAD, 8, DATE, DATE);
-    let later = sync_delivery(LATER, 8, DATE, DATE);
+    let back = sync_delivery(HEAD, 8, DATE, published);
+    let later = sync_delivery(LATER, 8, DATE, published);
+    let third_event = normalize(
+        &forge,
+        "pull_request",
+        &sync_delivery(third, 8, DATE, published),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     let events = normalized(&forge, "pull_request", &later).await.unwrap();
-    let third_event = normalize(&forge, "pull_request", &sync_delivery(third, 8, DATE, DATE))
-        .await
-        .unwrap()
-        .unwrap();
     let back_event = normalize(&forge, "pull_request", &back)
         .await
         .unwrap()
@@ -386,21 +392,43 @@ async fn sync_excludes_the_opening_snapshot_and_keeps_later_returns() {
 
 #[tokio::test]
 async fn a_first_real_push_survives_an_absent_opening_row_and_a_split_revision() {
-    let pushed_at = "2026-12-06T12:00:00Z";
-    let revised_at = "2026-12-06T12:00:01Z";
+    let pushed_at = DATE;
+    let revised_at = "2026-12-05T04:11:01Z";
     let visible = json!([timeline_push(82, 8, pushed_at, &[LATER], false)]).to_string();
     let replay = json!([
         timeline_push(82, 8, pushed_at, &[LATER], false),
         timeline_push(83, 8, "2026-12-06T12:01:00Z", &[HEAD, LATER], true)
     ])
     .to_string();
+    let activity_push = |id, before, after| {
+        json!({
+            "id": id, "op_type": "commit_repo", "act_user_id": 8, "ref_name": "refs/heads/work",
+            "content": json!({
+                "HeadCommit": {"Sha1": after},
+                "CompareURL": format!("Owner/alpha/compare/{before}...{after}")
+            }).to_string()
+        })
+    };
+    let opened = json!({
+        "id": 12, "op_type": "create_pull_request", "act_user_id": 8, "content": "[\"7\",\"PR\"]"
+    });
+    let proven = json!([
+        activity_push(13, HEAD, LATER),
+        opened,
+        activity_push(11, ZERO, HEAD)
+    ])
+    .to_string();
+    let unproven = json!([opened, activity_push(11, ZERO, LATER)]).to_string();
     let forge = provider(Arc::new(
         Scripted::new(API)
             .ok(TIMELINE, &visible)
-            .ok(TIMELINE, &replay),
+            .page(ACTIVITIES, &proven, 3, None)
+            .ok(TIMELINE, &replay)
+            .page(ACTIVITIES, &proven, 3, None)
+            .ok(TIMELINE, &visible)
+            .page(ACTIVITIES, &unproven, 2, None),
     ));
-    let delivery = sync_delivery(LATER, 8, DATE, revised_at);
-    let event = normalize(&forge, "pull_request", &delivery)
+    let event = normalize(&forge, "pull_request", &sync_delivery(LATER, 8, DATE, DATE))
         .await
         .unwrap()
         .unwrap();
@@ -410,8 +438,53 @@ async fn a_first_real_push_survives_an_absent_opening_row_and_a_split_revision()
     );
     assert_eq!(event.commit.as_deref(), Some(LATER));
     assert_eq!(
-        normalize(&forge, "pull_request", &delivery).await.unwrap(),
+        normalize(
+            &forge,
+            "pull_request",
+            &sync_delivery(LATER, 8, DATE, revised_at)
+        )
+        .await
+        .unwrap(),
         Some(event)
+    );
+    assert_eq!(
+        normalize(
+            &forge,
+            "pull_request",
+            &sync_delivery(LATER, 8, DATE, revised_at)
+        )
+        .await,
+        Err(StatusCode::BAD_GATEWAY)
+    );
+}
+
+#[tokio::test]
+async fn a_newer_conflicting_push_prevents_an_old_exact_match_from_acknowledging() {
+    let c = "cccccccccccccccccccccccccccccccccccccccc";
+    let revision = "2026-12-05T04:12:00Z";
+    let timeline = json!([
+        timeline_push(81, 8, DATE, &[HEAD], false),
+        timeline_push(82, 8, DATE, &[c], false),
+        timeline_push(83, 8, revision, &[c, LATER], true),
+        timeline_push(84, 9, revision, &[LATER, c], false)
+    ])
+    .to_string();
+    let forge = provider(Arc::new(
+        Scripted::new(API)
+            .ok(TIMELINE, &timeline)
+            .ok(TIMELINE, &timeline),
+    ));
+    assert_eq!(
+        normalize(&forge, "pull_request", &sync_delivery(c, 8, DATE, revision)).await,
+        Err(StatusCode::BAD_GATEWAY)
+    );
+    let bob = normalize(&forge, "pull_request", &sync_delivery(c, 9, DATE, revision))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        bob.forge,
+        Some(ForgeFact::PullRequestSynchronized { push: 84 })
     );
 }
 
