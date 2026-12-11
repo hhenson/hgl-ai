@@ -9,6 +9,7 @@ use hgl_ai_config::{
     Forge, ForgeInstall, ForgeLabel, ForgeProtection, ForgeRepository, ForgeRole, ForgeServer,
     ForgeTeam, ForgeTeamPermission,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::api::{Client, Reply, Req};
@@ -71,7 +72,7 @@ async fn call(http: &Client, dry: bool, req: Req) -> Result<Reply> {
         .map_err(|e| other(format!("{line}: {e}")))
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Postcondition {
     Repository { repo: String },
     Teams,

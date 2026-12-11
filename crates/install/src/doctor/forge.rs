@@ -86,7 +86,7 @@ enum IntentState {
 struct PendingFix {
     run: String,
     state: IntentState,
-    postcondition: String,
+    postcondition: crate::forge::provision::Postcondition,
     record: FixRecord,
 }
 
@@ -139,7 +139,7 @@ impl crate::forge::provision::ChangeObserver for FixJournal<'_> {
         change: &str,
         postcondition: &crate::forge::provision::Postcondition,
     ) -> crate::Result<()> {
-        let postcondition = postcondition_name(postcondition);
+        let postcondition = postcondition.clone();
         if let Some(index) = self.index(change) {
             self.records[index].postcondition = postcondition;
         } else {
@@ -218,7 +218,7 @@ async fn publish_pending(
                 "forge fix record",
                 format!(
                     "put back is not confirmed by {}: pending intent retained",
-                    pending.postcondition
+                    postcondition_name(&pending.postcondition)
                 ),
                 "rerun `hgl-ai doctor --fix` when the forge and its doctor checks are available",
             ));
@@ -255,15 +255,37 @@ async fn publish_pending(
     (out, true)
 }
 
+fn postcondition_met(
+    postcondition: &crate::forge::provision::Postcondition,
+    after: &[Check],
+) -> bool {
+    let name = postcondition_name(postcondition);
+    let server_only = matches!(
+        postcondition,
+        crate::forge::provision::Postcondition::Token { .. }
+    );
+    let checks = if server_only {
+        let Some(end) = after
+            .iter()
+            .position(|check| check.name == "forge token scopes")
+        else {
+            return false;
+        };
+        &after[..end]
+    } else {
+        after
+    };
+    checks
+        .iter()
+        .any(|check| check.name == name && check.level == super::Level::Ok)
+}
+
 fn confirm_intents(records: &mut [PendingFix], run: &str, after: &[Check]) {
     for pending in records
         .iter_mut()
         .filter(|pending| pending.run == run && pending.state == IntentState::Intended)
     {
-        if after
-            .iter()
-            .any(|check| check.name == pending.postcondition && check.level == super::Level::Ok)
-        {
+        if postcondition_met(&pending.postcondition, after) {
             pending.state = IntentState::Completed;
         }
     }
@@ -2115,7 +2137,7 @@ required_approvals = 1
             PendingFix {
                 run: "run".into(),
                 state: IntentState::Completed,
-                postcondition: "test".into(),
+                postcondition: crate::forge::provision::Postcondition::Teams,
                 record: FixRecord::new(
                     "run",
                     FixSource::Scheduled { seq: 3 },
@@ -2126,7 +2148,7 @@ required_approvals = 1
             PendingFix {
                 run: "run".into(),
                 state: IntentState::Completed,
-                postcondition: "test".into(),
+                postcondition: crate::forge::provision::Postcondition::Teams,
                 record: FixRecord::new(
                     "run",
                     FixSource::Scheduled { seq: 3 },
@@ -2162,7 +2184,7 @@ required_approvals = 1
         let records = vec![PendingFix {
             run: "stable-run".into(),
             state: IntentState::Completed,
-            postcondition: "test".into(),
+            postcondition: crate::forge::provision::Postcondition::Teams,
             record: FixRecord::new(
                 "stable-run",
                 FixSource::Scheduled { seq: 4 },
@@ -2232,7 +2254,10 @@ required_approvals = 1
         let pending = load_pending(&sys, &path).unwrap();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].state, IntentState::Intended);
-        assert_eq!(pending[0].postcondition, "forge protection one");
+        assert_eq!(
+            pending[0].postcondition,
+            crate::forge::provision::Postcondition::Protection { repo: "one".into() }
+        );
 
         w.protection_patch = 200;
         let (http, _) = w.http_with_log();
@@ -2255,6 +2280,89 @@ required_approvals = 1
     }
 
     #[tokio::test]
+    async fn a_client_token_check_cannot_confirm_a_server_token_intent_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let sys = setup(dir.path());
+        let client_token = dir.path().join("cred/bridge-a");
+        sys.write(&client_token, b"tbridge\n", 0o600).unwrap();
+        attest_for(
+            &sys,
+            &client_token,
+            "tbridge",
+            "bridge-a",
+            ForgeRole::Bridge,
+        );
+        let mut f = forge(dir.path());
+        f.credential = Some(hgl_ai_config::ForgeCredential {
+            user: "bridge-a".into(),
+            role: ForgeRole::Bridge,
+            file: client_token.display().to_string(),
+        });
+        sys.remove_file(&dir.path().join("tokens/bridge-a.attest"))
+            .unwrap();
+        let duplicated = checks_with_inventory(&sys, &f, &inventory(), &provisioned().http()).await;
+        let tokens: Vec<_> = duplicated
+            .iter()
+            .filter(|check| check.name == "forge token bridge-a")
+            .collect();
+        assert_eq!(tokens.len(), 2, "{duplicated:#?}");
+        assert_eq!(tokens[0].level, Level::Fail, "server token");
+        assert_eq!(tokens[1].level, Level::Ok, "client credential");
+        let scopes = duplicated
+            .iter()
+            .position(|check| check.name == "forge token scopes")
+            .unwrap();
+        assert!(duplicated[..scopes].contains(tokens[0]));
+        assert!(!duplicated[..scopes].contains(tokens[1]));
+
+        let path = pending_path(&sys, &f);
+        let records = vec![PendingFix {
+            run: "token-restart".into(),
+            state: IntentState::Intended,
+            postcondition: crate::forge::provision::Postcondition::Token {
+                user: "bridge-a".into(),
+            },
+            record: FixRecord::new(
+                "token-restart",
+                FixSource::Scheduled { seq: 14 },
+                Vec::new(),
+                "token bridge-a: issued".into(),
+            ),
+        }];
+        save_pending(&sys, &path, &records).unwrap();
+        let mut restarted = load_pending(&sys, &path).unwrap();
+        confirm_intents(&mut restarted, "token-restart", &duplicated);
+        assert_eq!(restarted[0].state, IntentState::Intended);
+        let server_verification_absent = vec![
+            Check::fail("forge service", "unavailable", "restore the forge"),
+            Check::ok("forge token bridge-a", "client credential is valid"),
+        ];
+        confirm_intents(&mut restarted, "token-restart", &server_verification_absent);
+        assert_eq!(restarted[0].state, IntentState::Intended);
+        let cfg: Config = toml::from_str("host = \"test\"\n").unwrap();
+        let hub = crate::hub::fake::FakeHub::up();
+        let (_, complete) = publish_pending(&sys, &hub, &cfg, &path, restarted.clone()).await;
+        assert!(!complete);
+        assert!(hub.forge_fixes.borrow().is_empty());
+
+        attest_for(
+            &sys,
+            &dir.path().join("tokens/bridge-a"),
+            "tbridge",
+            "bridge-a",
+            ForgeRole::Bridge,
+        );
+        let server_ok = checks_with_inventory(&sys, &f, &inventory(), &provisioned().http()).await;
+        confirm_intents(&mut restarted, "token-restart", &server_ok);
+        assert_eq!(restarted[0].state, IntentState::Completed);
+        save_pending(&sys, &path, &restarted).unwrap();
+        let (_, complete) = publish_pending(&sys, &hub, &cfg, &path, restarted).await;
+        assert!(complete);
+        assert_eq!(hub.forge_fixes.borrow().len(), 1);
+        assert!(!sys.exists(&path));
+    }
+
+    #[tokio::test]
     async fn a_recheck_outage_retains_the_intent_until_its_own_check_passes() {
         let dir = tempfile::tempdir().unwrap();
         let sys = setup(dir.path());
@@ -2264,7 +2372,9 @@ required_approvals = 1
         let mut records = vec![PendingFix {
             run: "outage-run".into(),
             state: IntentState::Intended,
-            postcondition: "forge protection one".into(),
+            postcondition: crate::forge::provision::Postcondition::Protection {
+                repo: "one".into(),
+            },
             record: FixRecord::new(
                 "outage-run",
                 FixSource::Scheduled { seq: 13 },
