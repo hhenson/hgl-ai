@@ -35,9 +35,10 @@ pub(crate) struct Draft {
     pub(crate) capture: bool,
     /// The revision the prompt was built under; absent on other roles and before it.
     pub runbook: Option<TurnRunbook>,
-    /// A controller turn: the newest failed event it carried, to record once the turn
-    /// completes cleanly (hgl-ai#1023).
+    /// A controller turn: the newest failed and soft-limit events it carried, to record
+    /// once the turn completes cleanly (hgl-ai#1023, hgl-ai#1670).
     pub failed_cursor: Option<(u64, chrono::DateTime<chrono::Utc>)>,
+    pub soft_limit_cursor: Option<(u64, chrono::DateTime<chrono::Utc>)>,
     /// The turn's directory, replaced with `$TASK` in every field.
     pub task_dir: Option<String>,
     /// CLI audit actions, merged at the end.
@@ -120,6 +121,7 @@ impl Draft {
             capture: cfg.turns.captures(&seat.name, seat.role),
             runbook: None,
             failed_cursor: None,
+            soft_limit_cursor: None,
             task_dir: None,
             audit: Vec::new(),
             captured: Captured::default(),

@@ -1,14 +1,19 @@
-//! A running turn's soft time limit (hgl-ai#1572, seats.md 5): one `soft-limit` event,
-//! published beside the run. It never stops, delays or outlives the run: the hard limit
-//! stays with the process cap.
+//! A running turn's soft time limit (hgl-ai#1572, hgl-ai#1670, seats.md 5): warnings are
+//! published beside the run and authenticated controller answers apply only to that exact
+//! turn and warning. The original hard limit stays with the process cap throughout.
 
 use std::future::Future;
 use std::time::Duration;
 
 use hgl_ai_bridge::BusApi;
 use hgl_ai_bridge::adapter::capture::LiveProgress;
+use hgl_ai_bridge::proc::Stop;
 use hgl_ai_proto::turns::{TurnAction, sanitize_text};
-use hgl_ai_proto::{Event, EventNoteRef, EventTask, Kind, Seat, TaskKey, utc_now_stamp};
+use hgl_ai_proto::{
+    Event, EventNoteRef, EventTask, Kind, Seat, SoftLimitAnswer, SoftLimitDecision, TaskKey,
+    utc_now_stamp,
+};
+use tokio::sync::{mpsc, watch};
 
 /// Actions the progress names, the newest of them.
 const LAST_ACTIONS: usize = 3;
@@ -18,39 +23,103 @@ const PROGRESS_BYTES: usize = 2048;
 /// The longest one publication waits for the hub's acknowledgement.
 const PUBLISH_ATTEMPT: Duration = Duration::from_secs(30);
 
-/// Run `turn` to its end. Once it has run for `after`, publish `event()` beside it, and
-/// again `retry` after an attempt that fails or is not acknowledged within
-/// [`PUBLISH_ATTEMPT`], until the hub confirms it. A turn that ends first drops all of
-/// that, an unconfirmed publication too.
+/// The live turn's reply input and original hard deadline. The stop sender drives the same
+/// TERM/KILL and reap path as the bridge's other stop requests.
+pub(crate) struct Control {
+    pub turn_id: String,
+    pub hard: Duration,
+    pub stop: watch::Sender<Stop>,
+    pub replies: mpsc::UnboundedReceiver<SoftLimitAnswer>,
+}
+
+/// Run `turn` to its end. Each crossed soft deadline publishes `event(sequence, soft)`;
+/// failed or unacknowledged attempts retry with the same event after `retry`. A valid go-on
+/// answer moves only the next soft deadline. A valid end answer requests normal process
+/// cleanup. A turn that finishes first drops every pending publication and keeps its outcome.
 pub(crate) async fn beside<B: BusApi, T>(
     turn: impl Future<Output = T>,
     bus: &B,
     after: Option<Duration>,
     retry: Duration,
-    event: impl FnOnce() -> Event,
+    mut control: Control,
+    mut event: impl FnMut(u64, Duration) -> Event,
 ) -> T {
-    let publish = async {
-        let Some(after) = after else { return };
-        tokio::time::sleep(after).await;
-        let event = event();
-        loop {
-            let why = match tokio::time::timeout(PUBLISH_ATTEMPT, bus.publish_event(&event)).await {
-                Ok(Ok(())) => break,
-                Ok(Err(e)) => e.to_string(),
-                Err(_) => format!("no acknowledgement in {PUBLISH_ATTEMPT:?}"),
-            };
-            tracing::warn!(seat = %event.by, event = %event.id, "publishing the soft-limit event: {why}");
-            tokio::time::sleep(retry).await;
-        }
-    };
-    tokio::pin!(turn, publish);
-    let mut publishing = true;
+    let started = tokio::time::Instant::now();
+    let hard_at = started + control.hard;
+    let mut soft = after;
+    let mut next = after.map(|after| started + after);
+    let mut sequence = 0_u64;
+    let mut current: Option<Event> = None;
+    let mut answered: Option<String> = None;
+    let mut publishing: Option<std::pin::Pin<Box<dyn Future<Output = ()> + Send + '_>>> = None;
+    let mut replies_open = true;
+    tokio::pin!(turn);
     loop {
+        if publishing.is_none() && next.is_some_and(|at| at <= tokio::time::Instant::now()) {
+            next = None;
+            sequence += 1;
+            let warning = event(sequence, soft.unwrap_or_default());
+            answered = None;
+            current = Some(warning.clone());
+            publishing = Some(Box::pin(async move {
+                loop {
+                    let why =
+                        match tokio::time::timeout(PUBLISH_ATTEMPT, bus.publish_event(&warning))
+                            .await
+                        {
+                            Ok(Ok(())) => break,
+                            Ok(Err(e)) => e.to_string(),
+                            Err(_) => format!("no acknowledgement in {PUBLISH_ATTEMPT:?}"),
+                        };
+                    tracing::warn!(seat = %warning.by, event = %warning.id, "publishing the soft-limit event: {why}");
+                    tokio::time::sleep(retry).await;
+                }
+            }));
+        }
         tokio::select! {
-            // A finished turn wins over a limit it reached in the same poll.
+            // A finished turn wins over a limit or answer it reached in the same poll.
             biased;
             out = &mut turn => return out,
-            () = &mut publish, if publishing => publishing = false,
+            _ = tokio::time::sleep_until(next.unwrap_or_else(tokio::time::Instant::now)), if next.is_some() => {},
+            answer = control.replies.recv(), if replies_open => {
+                let Some(answer) = answer else {
+                    replies_open = false;
+                    continue;
+                };
+                let Some(warning) = current.as_ref() else { continue };
+                if answer.turn != control.turn_id
+                    || answer.warning != warning.id
+                    || answered.as_deref() == Some(&answer.warning)
+                {
+                    continue;
+                }
+                match answer.decision {
+                    SoftLimitDecision::GoOn { after_secs } => {
+                        let now = tokio::time::Instant::now();
+                        let deadline = now.checked_add(Duration::from_secs(after_secs));
+                        if deadline.is_some_and(|deadline| deadline > now && deadline < hard_at) {
+                            soft = Some(Duration::from_secs(after_secs));
+                            next = deadline;
+                            answered = Some(answer.warning);
+                            // This warning was answered. Do not let an old unconfirmed
+                            // publication hold back the next warning's fresh identity.
+                            publishing = None;
+                        }
+                    }
+                    SoftLimitDecision::End {} => {
+                        answered = Some(answer.warning);
+                        next = None;
+                        publishing = None;
+                        control.stop.send_replace(Stop::SoftLimitEnd(answer.reason));
+                    }
+                }
+            },
+            _ = async {
+                match publishing.as_mut() {
+                    Some(publishing) => publishing.await,
+                    None => std::future::pending().await,
+                }
+            }, if publishing.is_some() => publishing = None,
         }
     }
 }
@@ -60,11 +129,13 @@ pub(crate) async fn beside<B: BusApi, T>(
 pub(crate) fn event(
     seat: &Seat,
     turn_id: &str,
+    warning: u64,
     task: Option<&TaskKey>,
     note: Option<&(u64, Kind, Seat)>,
     progress: String,
 ) -> Event {
-    let mut event = Event::for_soft_limit(turn_id, utc_now_stamp(), seat.to_string());
+    let mut event =
+        Event::for_soft_limit_warning(turn_id, warning, utc_now_stamp(), seat.to_string());
     event.repo = task.map(|task| task.repo.clone());
     event.task = task.map(|task| EventTask {
         repo: task.repo.clone(),
@@ -145,13 +216,28 @@ mod tests {
 
     fn sample() -> Event {
         let seat = Seat::new("w1").unwrap();
-        event(&seat, "turn-1", None, None, "progress".into())
+        event(&seat, "turn-1", 1, None, None, "progress".into())
+    }
+
+    fn control() -> (Control, mpsc::UnboundedSender<SoftLimitAnswer>) {
+        let (answers, replies) = mpsc::unbounded_channel();
+        let (stop, _) = watch::channel(Stop::None);
+        (
+            Control {
+                turn_id: "turn-1".into(),
+                hard: HARD,
+                stop,
+                replies,
+            },
+            answers,
+        )
     }
 
     /// A turn of `length`, watched by the soft limit.
     async fn turn(bus: &FakeBus, soft: Option<Duration>, length: Duration) -> Duration {
         let start = Instant::now();
-        beside(sleep(length), bus, soft, RETRY, sample).await;
+        let (control, _answers) = control();
+        beside(sleep(length), bus, soft, RETRY, control, |_, _| sample()).await;
         start.elapsed()
     }
 
@@ -235,6 +321,7 @@ mod tests {
         let e = event(
             &seat,
             "20261210T120000Z-build.example-w1-7-1",
+            1,
             Some(&task),
             Some(&note),
             "x".into(),
@@ -247,6 +334,7 @@ mod tests {
             event(
                 &seat,
                 "20261210T120000Z-build.example-w1-7-1",
+                1,
                 None,
                 None,
                 "y".into()
@@ -254,6 +342,149 @@ mod tests {
             .id
         );
         assert_ne!(e.id, sample().id, "another turn, another event");
+    }
+
+    fn answer(turn: &str, warning: &Event, decision: SoftLimitDecision) -> SoftLimitAnswer {
+        SoftLimitAnswer {
+            v: hgl_ai_proto::SOFT_LIMIT_ANSWER_VERSION,
+            turn: turn.into(),
+            warning: warning.id.clone(),
+            decision,
+            reason: "still making progress".into(),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn go_on_moves_only_the_soft_deadline_and_uses_a_fresh_warning() {
+        let bus = FakeBus::default();
+        let (control, answers) = control();
+        let extension = Duration::from_secs(120);
+        let actor = async {
+            sleep(SOFT + MARGIN).await;
+            let first = bus.events_published()[0].clone();
+            answers
+                .send(answer(
+                    "another-turn",
+                    &first,
+                    SoftLimitDecision::GoOn { after_secs: 30 },
+                ))
+                .unwrap();
+            let other_warning =
+                Event::for_soft_limit_warning("turn-1", 2, "20261211T000000Z".into(), "w1".into());
+            answers
+                .send(answer(
+                    "turn-1",
+                    &other_warning,
+                    SoftLimitDecision::GoOn { after_secs: 30 },
+                ))
+                .unwrap();
+            answers
+                .send(answer(
+                    "turn-1",
+                    &first,
+                    SoftLimitDecision::GoOn {
+                        after_secs: extension.as_secs(),
+                    },
+                ))
+                .unwrap();
+            // Delivery retries of the applied answer cannot extend the turn twice.
+            answers
+                .send(answer(
+                    "turn-1",
+                    &first,
+                    SoftLimitDecision::GoOn { after_secs: 30 },
+                ))
+                .unwrap();
+            sleep(extension - MARGIN).await;
+            assert_eq!(bus.events_published().len(), 1);
+            sleep(MARGIN * 2).await;
+            let events = bus.events_published();
+            assert_eq!(events.len(), 2);
+            assert_ne!(events[0].id, events[1].id);
+            assert_eq!(events[0].turn, Some("turn-1".into()));
+            assert!(events[1].progress.as_deref().unwrap().contains("120s"));
+            // The older warning is stale once its replacement exists.
+            answers
+                .send(answer("turn-1", &first, SoftLimitDecision::End {}))
+                .unwrap();
+        };
+        let (ran, ()) = tokio::join!(turn_with(control, &bus, HARD), actor);
+        assert_eq!(ran, HARD, "the original hard deadline is unchanged");
+        assert_eq!(bus.events_published().len(), 2);
+    }
+
+    async fn turn_with(control: Control, bus: &FakeBus, length: Duration) -> Duration {
+        let start = Instant::now();
+        beside(
+            sleep(length),
+            bus,
+            Some(SOFT),
+            RETRY,
+            control,
+            |warning, current_soft| {
+                event(
+                    &Seat::new("w1").unwrap(),
+                    "turn-1",
+                    warning,
+                    None,
+                    None,
+                    format!("soft {current_soft:?}"),
+                )
+            },
+        )
+        .await;
+        start.elapsed()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_go_on_deadline_at_or_past_the_original_hard_limit_is_rejected() {
+        for after_secs in [HARD.as_secs() - SOFT.as_secs(), HARD.as_secs() + 1] {
+            let bus = FakeBus::default();
+            let (control, answers) = control();
+            let actor = async {
+                sleep(SOFT + MARGIN).await;
+                let warning = bus.events_published()[0].clone();
+                answers
+                    .send(answer(
+                        "turn-1",
+                        &warning,
+                        SoftLimitDecision::GoOn { after_secs },
+                    ))
+                    .unwrap();
+            };
+            let (ran, ()) = tokio::join!(turn_with(control, &bus, HARD), actor);
+            assert_eq!(ran, HARD);
+            assert_eq!(bus.events_published().len(), 1);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn end_requests_normal_stop_with_the_recorded_reason() {
+        let bus = FakeBus::default();
+        let (control, answers) = control();
+        let mut stopped = control.stop.subscribe();
+        let running = async {
+            stopped
+                .wait_for(|stop| matches!(stop, Stop::SoftLimitEnd(_)))
+                .await
+                .unwrap();
+            match stopped.borrow().clone() {
+                Stop::SoftLimitEnd(reason) => reason,
+                _ => unreachable!(),
+            }
+        };
+        let actor = async {
+            sleep(SOFT + MARGIN).await;
+            let warning = bus.events_published()[0].clone();
+            let mut ending = answer("turn-1", &warning, SoftLimitDecision::End {});
+            ending.reason = "no longer useful".into();
+            answers.send(ending.clone()).unwrap();
+            answers.send(ending).unwrap();
+        };
+        let run = beside(running, &bus, Some(SOFT), RETRY, control, |_, _| sample());
+        let (reason, ()) = tokio::join!(run, actor);
+        assert_eq!(reason, "no longer useful");
+        assert_eq!(bus.events_published().len(), 1);
     }
 
     #[test]

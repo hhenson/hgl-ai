@@ -465,7 +465,9 @@ in `examples/hgl-host.toml` (hgl-ai#850). The screen's bindings are the `[screen
   Seatbelt profile, with a grant for the seat's Kimi state. A turn
   that exceeds `turn_timeout` is stopped, published as a `failed` event and settled
   (PROTO-8). The optional `turn_soft_timeout`, longer than zero and shorter than
-  `turn_timeout`, publishes one `soft-limit` event while the turn runs on.
+  `turn_timeout`, publishes a `soft-limit` event while the turn runs on. The controller's
+  authenticated, exact-turn answer can move the next soft deadline or end the run through
+  its normal cleanup with a controller-ended outcome; the original hard limit never moves.
 - The adapter recognises quota from the runtime's error protocol. Kimi 2.8.1
   uses a terminal `provider.rate_limit` diagnostic on stderr. A retry event
   alone does not trigger fallback. `agy` refuses with a failed result ("Third-party
