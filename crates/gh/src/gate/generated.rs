@@ -87,6 +87,9 @@ pub(crate) fn judge(carry: &GeneratedCarry, landing: Option<&str>, evidence: &[E
             "no gate build is required here, so none checked the generated files".into(),
         );
     }
+    if carry.steps.is_empty() {
+        return Proof::Refused("no declared step checks the generated files".into());
+    }
     let Some(landing) = landing else {
         return Proof::Refused("the tree that lands cannot be computed".into());
     };
@@ -298,6 +301,23 @@ mod tests {
             ),
             Proof::Passed(_)
         ));
+    }
+
+    #[test]
+    fn a_carry_with_no_step_to_check_proves_nothing() {
+        let none = GeneratedCarry {
+            steps: Vec::new(),
+            ..carry()
+        };
+        for evidence in [
+            vec![built(LANDS, Some(StepStatus::Pass))],
+            vec![Evidence::Open("linux: queued".into())],
+        ] {
+            assert!(matches!(
+                judge(&none, Some(LANDS), &evidence),
+                Proof::Refused(_)
+            ));
+        }
     }
 
     #[test]

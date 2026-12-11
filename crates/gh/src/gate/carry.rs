@@ -93,7 +93,30 @@ pub(super) async fn from_remote_declared(
             if !changed.iter().all(|p| declared.contains(p.as_slice())) {
                 return Ok(None);
             }
-            rely(&mut relied, &declared, changed.iter().map(Vec::as_slice));
+            // Documentation carries by the merge rule only; here a declared file of any
+            // kind relies on its step.
+            rely(
+                &mut relied,
+                &declared,
+                changed.iter().map(Vec::as_slice),
+                false,
+            );
+            if ancestors.is_empty() {
+                // No merge above this commit checks the branch against `main`: do it for the
+                // head, as a merge would (hgl-ai#606). Merges lower in the chain check theirs.
+                for base in bases {
+                    let Some(overlap) = disjoint_changes(git, &commit, base, &declared).await?
+                    else {
+                        return Ok(None);
+                    };
+                    rely(
+                        &mut relied,
+                        &declared,
+                        overlap.iter().map(Vec::as_slice),
+                        true,
+                    );
+                }
+            }
             ancestors.push((*parent).to_string());
             match verdicts.get(parent) {
                 Some(Verdict::Clean) => return Ok(Some(chain(ancestors, relied))),
@@ -164,7 +187,12 @@ pub(super) async fn from_remote_declared(
             let Some(overlap) = disjoint_changes(git, parent, merged, &declared).await? else {
                 return Ok(None);
             };
-            rely(&mut relied, &declared, overlap.iter().map(Vec::as_slice));
+            rely(
+                &mut relied,
+                &declared,
+                overlap.iter().map(Vec::as_slice),
+                true,
+            );
         }
         if policy == Policy::Review && auto_tree != *tree {
             let diff = output(
@@ -187,9 +215,15 @@ pub(super) async fn from_remote_declared(
             {
                 return Ok(None);
             }
-            rely(&mut relied, &declared, edited.iter().copied());
+            // A conflict resolution is the documentation rule's; any other edit is not.
+            rely(
+                &mut relied,
+                &declared,
+                edited.iter().copied().filter(|p| !conflicts.contains(p)),
+                false,
+            );
         }
-        rely(&mut relied, &declared, conflicts.iter().copied());
+        rely(&mut relied, &declared, conflicts.iter().copied(), true);
         ancestors.push((*parent).to_string());
         match verdicts.get(parent) {
             Some(Verdict::Clean) => return Ok(Some(chain(ancestors, relied))),
@@ -223,15 +257,17 @@ async fn same_changes(git: &Path, parent: &str, merged: &str, tree: &str) -> Pro
     Ok(output(git, &changes(base, parent)).await? == output(git, &changes(merged, tree)).await?)
 }
 
-/// Record the declared generated files among `paths` that a carry relies on.
+/// Record the declared generated files among `paths` that a carry relies on. With
+/// `docs_carry`, documentation is the documentation rule's and needs no step.
 fn rely<'a>(
     relied: &mut BTreeSet<Vec<u8>>,
     declared: &BTreeSet<&[u8]>,
     paths: impl Iterator<Item = &'a [u8]>,
+    docs_carry: bool,
 ) {
     relied.extend(
         paths
-            .filter(|p| declared.contains(p) && !documentation(p))
+            .filter(|p| declared.contains(p) && !(docs_carry && documentation(p)))
             .map(<[u8]>::to_vec),
     );
 }
@@ -870,5 +906,69 @@ mod tests {
         .await
         .unwrap();
         assert!(chain.is_none());
+    }
+
+    /// hgl-ai#606 for a head that merges nothing: main changed another line of a file the
+    /// reviewed change touched, and a commit of the declared map alone sits on top.
+    #[tokio::test]
+    async fn a_generated_only_head_is_checked_against_main_as_a_merge_is() {
+        let lines = |first: &str, last: &str| format!("{first}\nb\nc\nd\ne\nf\n{last}\n");
+        let repo = History::new();
+        repo.advance_main("delay.rs", &lines("delay = 0ms", "unit = ms"));
+        repo.git(&["merge", "--ff-only", "main"]);
+        let reviewed = repo.commit("delay.rs", &lines("delay = 2ms", "unit = ms"));
+        repo.commit(MAP, "regenerated map");
+        repo.advance_main("delay.rs", &lines("delay = 0ms", "unit = s"));
+        assert_eq!(repo.carry_declared(&[&reviewed], &[MAP]).await, None);
+
+        // The control: main moved in a file the pull request did not change.
+        let repo = History::new();
+        let reviewed = repo.commit("delay.rs", &lines("delay = 2ms", "unit = ms"));
+        repo.commit(MAP, "regenerated map");
+        repo.advance_main("Cargo.toml", "version = 2\n");
+        assert_eq!(
+            repo.carry_declared(&[&reviewed], &[MAP]).await,
+            Some((reviewed, vec![MAP.to_string()]))
+        );
+    }
+
+    /// A declared documentation file is no documentation merge's conflict: a commit that
+    /// changes it, or a merge that edits it, relies on the declared step.
+    #[tokio::test]
+    async fn declared_generated_documentation_relies_on_its_step() {
+        const DOC: &str = "map.md";
+        let repo = History::new();
+        let reviewed = repo.commit("code.rs", "reviewed");
+        repo.commit(DOC, "regenerated");
+        assert_eq!(repo.carry(&[&reviewed]).await, None);
+        assert_eq!(
+            repo.carry_declared(&[&reviewed], &[DOC]).await,
+            Some((reviewed, vec![DOC.to_string()]))
+        );
+
+        let repo = History::new();
+        let reviewed = repo.commit(DOC, "reviewed");
+        repo.advance_main("ordinary.rs", "main code");
+        repo.git(&["merge", "--no-ff", "--no-edit", "main"]);
+        std::fs::write(repo.0.path().join(DOC), "edited in the merge").unwrap();
+        repo.git(&["commit", "-a", "--amend", "--no-edit"]);
+        assert_eq!(
+            repo.carry_declared(&[&reviewed], &[DOC]).await,
+            Some((reviewed, vec![DOC.to_string()]))
+        );
+
+        // A documentation conflict is still the documentation rule's.
+        let repo = History::new();
+        repo.commit(DOC, "base");
+        repo.git(&["switch", "main"]);
+        repo.commit(DOC, "base");
+        repo.git(&["switch", "pr"]);
+        let reviewed = repo.commit(DOC, "pr");
+        repo.advance_main(DOC, "main");
+        repo.git(&["merge", "--no-ff", "--no-edit", "-Xours", "main"]);
+        assert_eq!(
+            repo.carry_declared(&[&reviewed], &[DOC]).await,
+            Some((reviewed, Vec::new()))
+        );
     }
 }

@@ -2018,7 +2018,9 @@ async fn fill<F: Forge>(
             )
             .await
             .map(|chain| {
+                // A chain that relies on no declared file carries, or not, by the other rules.
                 chain
+                    .filter(|c| !c.generated.is_empty())
                     .map(|c| generated::GeneratedCarry::new(&f.declared, c.ancestors, &c.generated))
             });
             f.generated_carry = Some(chain);
