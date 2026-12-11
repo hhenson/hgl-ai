@@ -10,6 +10,9 @@ use serde::{Deserialize, Serialize};
 
 use super::*;
 
+pub mod forge;
+use forge::ForgeFact;
+
 /// The events stream.
 pub const STREAM_EVENTS: &str = "HGL_EVENTS";
 
@@ -68,6 +71,8 @@ string_enum!(
     Comment => "comment",
     Review => "review",
     Push => "push",
+    #[serde(rename = "pull-request")]
+    PullRequest => "pull-request",
 });
 
 impl EventKind {
@@ -314,6 +319,9 @@ pub struct Event {
     /// Legacy merged events stored before A1a can omit this payload.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge: Option<EventMerge>,
+    /// Normalized provider facts. Older issue, comment, review and push envelopes may omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forge: Option<ForgeFact>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<EventTask>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -391,6 +399,7 @@ impl Event {
             commit: None,
             pr: None,
             merge: None,
+            forge: None,
             task: None,
             note: None,
             ending: None,
@@ -548,6 +557,13 @@ impl Event {
                 return Err(ProtoError::Note("event id does not match the merge".into()));
             }
         }
+        if let Some(fact) = &self.forge {
+            fact.check_event(self)?;
+        } else if self.kind == EventKind::PullRequest {
+            return Err(ProtoError::Note(
+                "a pull-request event needs its forge fact".into(),
+            ));
+        }
         match (self.kind == EventKind::Tick, &self.tick) {
             (true, Some(t)) => t.check()?,
             (true, None) => {
@@ -689,6 +705,7 @@ mod tests {
             commit: Some("f53393f1a64070639cdb34a8ad9ef0a752ce3101".into()),
             pr: None,
             merge: None,
+            forge: None,
             task: None,
             note: None,
             ending,

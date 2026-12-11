@@ -93,6 +93,7 @@ pub(super) fn rows() -> Vec<Row> {
         forge_event(EventKind::Comment),
         forge_event(EventKind::Review),
         forge_event(EventKind::Push),
+        forge_event(EventKind::PullRequest),
         Row {
             lander: W,
             ..forge_event(EventKind::Merged)
