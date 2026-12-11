@@ -214,6 +214,44 @@ pub(crate) async fn authors(
     Ok(families.into_iter().collect())
 }
 
+/// [`authors`]; for a pull request whose own ledger names no task (its Ready a plain note on
+/// the forge, hgl-ai#1761), the tasks of the implementor trees the bridges registered on its
+/// branch, with those tasks' ledgers and trees. No tree: [`TASK_UNKNOWN`].
+pub(crate) async fn authors_or_branch_tasks(
+    bus: &Bus,
+    repo: &str,
+    pr: u64,
+    branch: &str,
+) -> Result<Vec<Family>> {
+    match authors(bus, repo, pr, branch, None).await {
+        Err(crate::Error::Invalid(e)) if e == TASK_UNKNOWN => {}
+        other => return other,
+    }
+    let trees = bus.trees().await?;
+    let mine = |tree: &&TreeRecord| !tree.review && tree.task.repo == repo;
+    let tasks: BTreeSet<u64> = trees
+        .iter()
+        .filter(mine)
+        .filter(|tree| !branch.is_empty() && tree.branch.as_deref() == Some(branch))
+        .map(|tree| tree.task.issue)
+        .collect();
+    if tasks.is_empty() {
+        return Err(invalid(TASK_UNKNOWN));
+    }
+    let mut families = BTreeSet::new();
+    for task in &tasks {
+        families.extend(read(bus, repo, *task).await?.families);
+    }
+    families.extend(
+        trees
+            .iter()
+            .filter(mine)
+            .filter(|tree| tasks.contains(&tree.task.issue))
+            .flat_map(|tree| tree.families.iter().copied()),
+    );
+    Ok(families.into_iter().collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

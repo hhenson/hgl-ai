@@ -15,6 +15,7 @@
 //! | [`builds`] | the gate builds that write the local build verdicts (BUILD-15) |
 //! | [`land`] | `gh land`: the gate in a loop, then `main`, `landed.log`, `landed` notes, pins |
 //! | [`land::queue`] | `land pending`: open operator asks, exact-head reconciliation and age |
+//! | [`land::check`] | `land check`: the Land prerequisites of one pull request at an exact head, read only |
 //! | [`progress`] | `HGL_STATE/landing.<repo>.<pr>`: what a landing has done, so a retry resumes |
 //! | [`intent`] | the landing record's states: the only writer of `landing.<repo>.<pr>` |
 //! | [`pins`] | `gh pins sync`: the wrapper's submodule pins |

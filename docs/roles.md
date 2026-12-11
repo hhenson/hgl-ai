@@ -74,7 +74,13 @@ In practice:
   (quiet windows on hot files). Does not approve or merge; implements only a spike that
   proves a design, never on `main` directly (HPH, 2026-11-27).
   Records that an owner-bar PR matches the agreed design with
-  `hgl-ai gh signoff REPO PR HEAD --body-file FILE`.
+  `hgl-ai gh signoff REPO PR HEAD --body-file FILE`. Under
+  `[github.gate.<repo>] signoff_paths`, only a pull request that changes a file under
+  one of its prefixes, by the old or the new name, against its merge base with `main`,
+  needs the sign-off (`hgl_core`: `spec/` and `hgl/`); a file list that cannot be read
+  counts as needing it. Owner ruling 2026-12-11, the operator's relay in note 66308 on
+  hgl-ai#1751: "in hgl_core the architect signs off only PRs changing rule text (spec/ or
+  hgl/); tests/conformance/scripts-only PRs need a clean GPT receipt + gate only."
 - **ROLE-5 — Implementor** (`w1`..`wN`). One bounded issue at a time in the
   worktree its bridge made. Runs formatting, lints and tests under the memory
   cap before `ready` with the exact head. Answers a `sendback` with new
@@ -230,6 +236,8 @@ In practice:
     its receipt.
   - One full gate runs on the batch head against current `main`, on every platform
     the repository requires, and must have built the exact merge tree.
+  - `hgl-ai land check REPO PR [HEAD]` reads the Land prerequisites of one pull
+    request and names the others in its repository that are ready too (hgl-ai#1761).
   - The Land ask lists every member, its reviewed head, and the issues each closes.
     After landing, the operator closes every member pull request and the issues
     they close; issues a member is only part of stay open.

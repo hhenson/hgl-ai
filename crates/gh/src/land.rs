@@ -10,6 +10,7 @@
 //! the pull request merged finishes the steps an earlier attempt left, rather than report
 //! success with them undone.
 
+pub mod check;
 pub mod queue;
 
 use std::time::{Duration, Instant};

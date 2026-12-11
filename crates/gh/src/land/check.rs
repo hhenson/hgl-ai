@@ -1,0 +1,1197 @@
+//! `land check REPO PR [HEAD]` (hgl-ai#1761): the Land prerequisites at one exact head, as
+//! code on the forge. It reads the forge, Git and the hub and writes nothing: no note, no
+//! build request, no label. Each prerequisite is `holds`, `missing` or `fails` with the
+//! record it read. An unreadable record is `missing`, never `holds`.
+//!
+//! [`judge`] and [`report`] decide over [`Facts`] alone, so the decision is tested on
+//! recorded pull requests; [`check`] gathers the facts.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use hgl_ai_bus::{Bus, StreamNote};
+use hgl_ai_proto::dispatch_hold::{self, Holds};
+use hgl_ai_proto::{
+    Family, HostRecord, Note, ReceiptKind, Role, Seat, Verdict, check_head, repo_key,
+};
+use serde::Serialize;
+
+use super::queue::{self, LandAsk};
+use crate::builds::{LandingTrees, Requests, VerdictState};
+use crate::forge::{ChangedPath, Forge, LandPull};
+use crate::gate::signoff::{self, SignoffNeed};
+use crate::train::history::{self, Prediction};
+use crate::{Error, Result, Settings, state};
+
+/// The prerequisites, in the order of hgl-ai#1761.
+pub const NAMES: [&str; 9] = [
+    "pull request",
+    "receipt",
+    "sign-off",
+    "findings",
+    "gate",
+    "merges",
+    "holds",
+    "land ask",
+    "batch",
+];
+
+/// Labels that stop a landing besides the repository's owner question labels.
+const BLOCK_LABELS: [&str; 2] = ["hold", "freeze"];
+
+/// A forge list page this long may be cut short by the forge's page size (the fleet's
+/// `gh` stand-in follows no next page): the batch check is then `missing`.
+const OPEN_LIST_PAGE: usize = 30;
+
+const PAGE: usize = 1000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Status {
+    Holds,
+    Missing,
+    Fails,
+}
+
+impl Status {
+    pub fn word(self) -> &'static str {
+        match self {
+            Status::Holds => "holds",
+            Status::Missing => "missing",
+            Status::Fails => "fails",
+        }
+    }
+}
+
+/// One prerequisite: its number, name, status and the record it read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Line {
+    pub item: u8,
+    pub name: &'static str,
+    pub status: Status,
+    pub record: String,
+}
+
+impl Line {
+    fn new(item: u8, status: Status, record: impl AsRef<str>) -> Line {
+        Line {
+            item,
+            name: NAMES[usize::from(item) - 1],
+            status,
+            record: super::status_line(record.as_ref()),
+        }
+    }
+
+    pub fn text(&self) -> String {
+        format!(
+            "{}. {}: {} ({})",
+            self.item,
+            self.name,
+            self.status.word(),
+            self.record
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    /// All hold and it is the only one ready: exit 0.
+    Ready,
+    /// Something is missing, or another is ready too: exit 3.
+    NotReady,
+    /// Something fails: exit 1.
+    Fails,
+}
+
+impl Outcome {
+    pub fn exit_code(self) -> i32 {
+        match self {
+            Outcome::Ready => 0,
+            Outcome::NotReady => 3,
+            Outcome::Fails => 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Report {
+    pub repo: String,
+    pub pr: u64,
+    /// The full head judged; `None` when neither given nor read.
+    pub head: Option<String>,
+    pub main: Option<String>,
+    pub outcome: Outcome,
+    /// The first line: what decided the outcome.
+    pub summary: String,
+    /// Other pull requests of the repository that pass 1 to 7.
+    pub ready_too: Vec<u64>,
+    pub lines: Vec<Line>,
+}
+
+impl Report {
+    pub fn text(&self) -> String {
+        let mut out = self.summary.clone();
+        for line in &self.lines {
+            out.push('\n');
+            out.push_str(&line.text());
+        }
+        out
+    }
+}
+
+/// A typed review receipt, as the gate reads it (PROTO-19), with its stream sequence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Review {
+    pub seq: u64,
+    pub reviewer: String,
+    pub family: Family,
+    pub head: String,
+    pub clean: bool,
+    pub review_base: Option<String>,
+}
+
+/// An architect's sign-off: a typed `signoff` receipt, or a note whose first line is
+/// `Signoff: REPO#PR`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Signed {
+    pub seq: u64,
+    pub seat: String,
+    pub family: Family,
+    pub head: String,
+}
+
+/// An architect's note whose first line is `Findings:`, `Signoff withheld:` or
+/// `Sign-off withheld:`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Objection {
+    pub seq: u64,
+    pub seat: String,
+    pub head: String,
+}
+
+/// What the controller's notes hold for one pull request.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Evidence {
+    pub reviews: Vec<Review>,
+    pub signoffs: Vec<Signed>,
+    pub objections: Vec<Objection>,
+}
+
+/// The seats the live hosts serve: each seat's role and family records.
+#[derive(Debug, Clone, Default)]
+pub struct Seats(BTreeMap<String, Vec<(Role, Family)>>);
+
+impl Seats {
+    pub fn from_hosts(hosts: &[HostRecord]) -> Seats {
+        let mut seats = Seats::default();
+        for record in hosts.iter().flat_map(|h| &h.seats) {
+            seats.insert(record.seat.as_str(), record.role, record.family);
+        }
+        seats
+    }
+
+    pub fn insert(&mut self, seat: &str, role: Role, family: Family) {
+        self.0
+            .entry(seat.to_owned())
+            .or_default()
+            .push((role, family));
+    }
+
+    /// As the gate's seat identity check: `None` when no live host serves the seat.
+    fn matches(&self, seat: &str, role: Role, family: Family) -> Option<bool> {
+        let records = self.0.get(seat).filter(|r| !r.is_empty())?;
+        Some(records.iter().all(|r| *r == (role, family)))
+    }
+
+    /// The seat's family when every record of it is an architect of one family.
+    fn architect(&self, seat: &str) -> Option<Family> {
+        let records = self.0.get(seat)?;
+        let (_, family) = *records.first()?;
+        records
+            .iter()
+            .all(|r| *r == (Role::Architect, family))
+            .then_some(family)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Plain {
+    Signoff,
+    Objection,
+}
+
+fn token(word: &str) -> &str {
+    word.trim_matches([',', ';', '.', ':', '(', ')', '[', ']', '`', '*'])
+}
+
+fn pull_ref(word: &str) -> Option<(String, u64)> {
+    let (repo, pr) = token(word).rsplit_once('#')?;
+    let pr = pr.parse().ok().filter(|pr| *pr > 0)?;
+    let repo = repo_key(repo);
+    hgl_ai_proto::build::check_repo(&repo).ok()?;
+    Some((repo, pr))
+}
+
+/// A plain sign-off or objection, from its first line only: the word, then `REPO#PR`, then
+/// the head from the note's head field or the first full head after the reference. Both
+/// given and different: neither is trusted.
+fn plain(note: &Note) -> Option<(Plain, String, u64, String)> {
+    let mut rest = note.body.trim_start().lines().next()?.trim();
+    // An optional `[runtime]` and `(role, model)` before the word.
+    if let Some(after) = rest.strip_prefix('[') {
+        rest = after.split_once(']')?.1.trim_start();
+    }
+    if let Some(after) = rest.strip_prefix('(') {
+        rest = after.split_once(')')?.1.trim_start();
+    }
+    let (kind, rest) = if let Some(r) = rest.strip_prefix("Signoff:") {
+        (Plain::Signoff, r)
+    } else if let Some(r) = ["Findings:", "Signoff withheld:", "Sign-off withheld:"]
+        .iter()
+        .find_map(|word| rest.strip_prefix(word))
+    {
+        (Plain::Objection, r)
+    } else {
+        return None;
+    };
+    let words: Vec<&str> = rest.split_whitespace().map(token).collect();
+    let (at, repo, pr) = words
+        .iter()
+        .enumerate()
+        .find_map(|(i, w)| pull_ref(w).map(|(repo, pr)| (i, repo, pr)))?;
+    let in_line = words[at + 1..]
+        .iter()
+        .copied()
+        .find(|w| check_head(w).is_ok());
+    let field = note.head.as_deref().filter(|h| check_head(h).is_ok());
+    let head = match (field, in_line) {
+        (Some(f), Some(l)) if !f.eq_ignore_ascii_case(l) => return None,
+        (Some(h), _) | (None, Some(h)) => h,
+        (None, None) => return None,
+    };
+    if note.repo.as_deref().is_some_and(|r| repo_key(r) != repo) {
+        return None;
+    }
+    Some((kind, repo, pr, head.to_ascii_lowercase()))
+}
+
+/// Fold the notes to the controller (and the coordinator) into each pull request's
+/// [`Evidence`]. Typed receipts bind as the gate binds them; a plain sign-off or objection
+/// counts only from a seat every live record of which is an architect.
+pub fn evidence(
+    notes: impl IntoIterator<Item = StreamNote>,
+    owner: &str,
+    controller: &Seat,
+    seats: &Seats,
+) -> BTreeMap<(String, u64), Evidence> {
+    let mut out: BTreeMap<(String, u64), Evidence> = BTreeMap::new();
+    for StreamNote { seq, note, .. } in notes {
+        if let Some(r) = state::bound_receipt(owner, &note, note.recipient == *controller) {
+            let entry = out.entry((repo_key(&r.repo), r.pr)).or_default();
+            let head = r.head.to_ascii_lowercase();
+            match r.kind {
+                ReceiptKind::Review
+                    if seats.matches(r.reviewer.as_str(), Role::Reviewer, r.family)
+                        != Some(false) =>
+                {
+                    entry.reviews.push(Review {
+                        seq,
+                        reviewer: r.reviewer.to_string(),
+                        family: r.family,
+                        head,
+                        clean: r.verdict == Verdict::Clean,
+                        review_base: r.review_base.map(|b| b.to_ascii_lowercase()),
+                    });
+                }
+                ReceiptKind::Signoff
+                    if seats.matches(r.reviewer.as_str(), Role::Architect, r.family)
+                        == Some(true) =>
+                {
+                    if r.verdict == Verdict::Clean {
+                        entry.signoffs.push(Signed {
+                            seq,
+                            seat: r.reviewer.to_string(),
+                            family: r.family,
+                            head,
+                        });
+                    } else {
+                        entry.objections.push(Objection {
+                            seq,
+                            seat: r.reviewer.to_string(),
+                            head,
+                        });
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        let Some(family) = seats.architect(note.sender.as_str()) else {
+            continue;
+        };
+        let Some((kind, repo, pr, head)) = plain(&note) else {
+            continue;
+        };
+        let entry = out.entry((repo, pr)).or_default();
+        let seat = note.sender.to_string();
+        match kind {
+            Plain::Signoff => entry.signoffs.push(Signed {
+                seq,
+                seat,
+                family,
+                head,
+            }),
+            Plain::Objection => entry.objections.push(Objection { seq, seat, head }),
+        }
+    }
+    out
+}
+
+/// Git's answer for the head merged onto `main`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Merge {
+    Clean,
+    Conflict(Vec<String>),
+}
+
+/// The local build verdicts the gate needs for the head on `main`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdicts {
+    /// `[github.gate.<repo>] verdicts` names none.
+    NoneRequired,
+    /// Every changed path matches `verdicts_skip_paths`.
+    Skipped,
+    /// Each required verdict as the gate reads it, without asking for a build.
+    States(Vec<(String, VerdictState)>),
+}
+
+type Read<T> = std::result::Result<T, String>;
+
+/// What one pull request's prerequisites are judged on. `Err` is why a record was not read.
+#[derive(Debug, Clone)]
+pub struct Facts {
+    pub repo: String,
+    pub pr: u64,
+    /// The head asked about; `None`: its present head.
+    pub asked: Option<String>,
+    pub pull: Read<LandPull>,
+    pub main: Read<String>,
+    /// The files the head changes against its merge base with `main`.
+    pub changes: Read<Vec<ChangedPath>>,
+    pub merges: Read<Merge>,
+    pub authors: Read<Vec<Family>>,
+    pub evidence: Evidence,
+    /// The review bases of delta receipts that are on `main`.
+    pub bases_on_main: BTreeSet<String>,
+    pub verdicts: Read<Verdicts>,
+}
+
+impl Facts {
+    /// The full head judged: the one asked, else the one read.
+    pub fn head(&self) -> Option<&str> {
+        self.asked
+            .as_deref()
+            .or_else(|| self.pull.as_ref().ok().map(|p| p.head.as_str()))
+    }
+}
+
+/// What every pull request of the repository is judged against.
+#[derive(Debug, Clone)]
+pub struct Shared {
+    pub owner: String,
+    pub controller: Seat,
+    pub owner_bar: bool,
+    pub signoff_paths: Vec<String>,
+    pub owner_question_labels: Vec<String>,
+    pub holds: Read<Holds>,
+    /// The hub's `mode`; `None`: unset.
+    pub mode: Read<Option<String>>,
+    pub asks: Read<Vec<LandAsk>>,
+}
+
+fn names(families: impl IntoIterator<Item = Family>) -> String {
+    let names: Vec<String> = families.into_iter().map(|f| f.to_string()).collect();
+    if names.is_empty() {
+        "none".into()
+    } else {
+        names.join(",")
+    }
+}
+
+fn sign_off_need(f: &Facts, shared: &Shared) -> SignoffNeed {
+    signoff::needed(
+        shared.owner_bar,
+        &shared.signoff_paths,
+        f.changes.as_deref().map_err(String::as_str),
+    )
+}
+
+/// The sign-offs at `head` that no later objection at `head` stands against.
+fn signers<'a>(ev: &'a Evidence, head: &str) -> Vec<&'a Signed> {
+    ev.signoffs
+        .iter()
+        .filter(|s| s.head == head)
+        .filter(|s| {
+            !ev.objections
+                .iter()
+                .any(|o| o.head == head && o.seq > s.seq)
+        })
+        .collect()
+}
+
+fn pull_line(f: &Facts) -> Line {
+    let p = match &f.pull {
+        Ok(p) => p,
+        Err(e) => return Line::new(1, Status::Missing, format!("not read: {e}")),
+    };
+    let mut why = Vec::new();
+    if p.merged {
+        why.push("merged".to_string());
+    } else if p.state != "open" {
+        why.push(format!("state {}", p.state));
+    }
+    if p.draft {
+        why.push("a draft".into());
+    }
+    if p.base != "main" {
+        why.push(format!("targets {}", p.base));
+    }
+    if let Some(asked) = &f.asked
+        && *asked != p.head
+    {
+        why.push(format!("head moved: it is {}, not {asked}", p.head));
+    }
+    if why.is_empty() {
+        Line::new(
+            1,
+            Status::Holds,
+            format!("open, not a draft, targets main, head {}", p.head),
+        )
+    } else {
+        Line::new(1, Status::Fails, why.join("; "))
+    }
+}
+
+/// Item 2 and the clean receipt it found.
+fn receipt_line<'a>(f: &'a Facts, head: &str, need: &SignoffNeed) -> (Line, Option<&'a Review>) {
+    let authors = match &f.authors {
+        Ok(a) if a.is_empty() => {
+            return (
+                Line::new(2, Status::Missing, "no author family known"),
+                None,
+            );
+        }
+        Ok(a) => a,
+        Err(e) => {
+            return (
+                Line::new(2, Status::Missing, format!("author families not read: {e}")),
+                None,
+            );
+        }
+    };
+    let mut excluded: BTreeSet<Family> = authors.iter().copied().collect();
+    if need.required() {
+        excluded.extend(signers(&f.evidence, head).iter().map(|s| s.family));
+    }
+    let on_main = |r: &Review| {
+        r.review_base
+            .as_ref()
+            .is_none_or(|b| f.bases_on_main.contains(b))
+    };
+    let at_head: Vec<&Review> = f
+        .evidence
+        .reviews
+        .iter()
+        .filter(|r| r.head == head && r.clean)
+        .collect();
+    let clean = at_head
+        .iter()
+        .copied()
+        .filter(|r| on_main(r) && !excluded.contains(&r.family))
+        .max_by_key(|r| r.seq);
+    if let Some(r) = clean {
+        let line = Line::new(
+            2,
+            Status::Holds,
+            format!(
+                "clean receipt from {} ({}) seq {}; excluded families {}",
+                r.reviewer,
+                r.family,
+                r.seq,
+                names(excluded.iter().copied())
+            ),
+        );
+        return (line, Some(r));
+    }
+    let record = if at_head.iter().any(|r| excluded.contains(&r.family)) {
+        format!(
+            "the clean receipts at the head are from the excluded families {} only; another family must review",
+            names(excluded.iter().copied())
+        )
+    } else if let Some(r) = at_head.first() {
+        format!(
+            "the clean delta receipt from {} (seq {}) has a review base not on main",
+            r.reviewer, r.seq
+        )
+    } else {
+        format!(
+            "no clean receipt at the head from a family other than {}",
+            names(excluded.iter().copied())
+        )
+    };
+    (Line::new(2, Status::Missing, record), None)
+}
+
+fn signoff_line(f: &Facts, head: &str, need: &SignoffNeed, shared: &Shared) -> Line {
+    let why = match need {
+        SignoffNeed::Off => return Line::new(3, Status::Holds, "not needed: no owner bar"),
+        SignoffNeed::NotNeeded => {
+            return Line::new(
+                3,
+                Status::Holds,
+                format!(
+                    "not needed: no file under {}",
+                    shared.signoff_paths.join(", ")
+                ),
+            );
+        }
+        SignoffNeed::Every => "needed: the owner bar, every pull request".to_string(),
+        SignoffNeed::Path { file, prefix } => format!("needed: {file} is under {prefix}"),
+        SignoffNeed::Unknown(e) => format!("needed: the changed files were not read ({e})"),
+    };
+    match signers(&f.evidence, head).last() {
+        Some(s) => Line::new(
+            3,
+            Status::Holds,
+            format!("{why}; signed by {} ({}) seq {}", s.seat, s.family, s.seq),
+        ),
+        None => Line::new(
+            3,
+            Status::Missing,
+            format!("{why}; no architect sign-off at the head"),
+        ),
+    }
+}
+
+fn findings_line(f: &Facts, head: &str, clean: Option<&Review>) -> Line {
+    let ev = &f.evidence;
+    let after_clean = |seq: u64| clean.is_none_or(|c| seq > c.seq);
+    let mut open = Vec::new();
+    let mut answered = 0;
+    for r in ev.reviews.iter().filter(|r| r.head == head && !r.clean) {
+        if after_clean(r.seq) {
+            open.push(format!("{} seq {}", r.reviewer, r.seq));
+        } else {
+            answered += 1;
+        }
+    }
+    for o in ev.objections.iter().filter(|o| o.head == head) {
+        // A later sign-off from the same architect withdraws its objection.
+        let withdrawn = ev
+            .signoffs
+            .iter()
+            .any(|s| s.head == head && s.seat == o.seat && s.seq > o.seq);
+        if after_clean(o.seq) && !withdrawn {
+            open.push(format!("{} seq {}", o.seat, o.seq));
+        } else {
+            answered += 1;
+        }
+    }
+    if !open.is_empty() {
+        let since = match clean {
+            Some(c) => format!("newer than the clean receipt seq {}", c.seq),
+            None => "and no clean receipt after them".into(),
+        };
+        return Line::new(
+            4,
+            Status::Fails,
+            format!("findings at the head {since}: {}", open.join(", ")),
+        );
+    }
+    if answered == 0 {
+        Line::new(4, Status::Holds, "no findings at the head")
+    } else {
+        Line::new(
+            4,
+            Status::Holds,
+            format!(
+                "{answered} finding notes at the head are older than the clean receipt or withdrawn"
+            ),
+        )
+    }
+}
+
+fn gate_line(f: &Facts) -> Line {
+    let main = match &f.main {
+        Ok(m) => m,
+        Err(e) => return Line::new(5, Status::Missing, format!("main not read: {e}")),
+    };
+    let states = match &f.verdicts {
+        Err(e) => return Line::new(5, Status::Missing, format!("verdicts not read: {e}")),
+        Ok(Verdicts::NoneRequired) => {
+            return Line::new(5, Status::Holds, "no local build verdict is required");
+        }
+        Ok(Verdicts::Skipped) => {
+            return Line::new(
+                5,
+                Status::Holds,
+                "not needed: every changed path matches verdicts_skip_paths",
+            );
+        }
+        Ok(Verdicts::States(states)) => states,
+    };
+    if states.is_empty() {
+        return Line::new(5, Status::Missing, "no verdict read");
+    }
+    let mut failed = Vec::new();
+    let mut open = Vec::new();
+    let mut passed = Vec::new();
+    for (name, state) in states {
+        match state {
+            VerdictState::Pass(v) => passed.push(format!("{name} pass {v}")),
+            VerdictState::Fail(v) => failed.push(format!("{name} fail {v}")),
+            VerdictState::Building(d) => open.push(format!("{name} building: {d}")),
+            VerdictState::NotRun(d) => open.push(format!("{name} not run: {d}")),
+            VerdictState::Missing(d) => open.push(format!(
+                "{name} none for the head on main {main}{}",
+                d.as_ref().map(|d| format!(": {d}")).unwrap_or_default()
+            )),
+        }
+    }
+    if !failed.is_empty() {
+        Line::new(5, Status::Fails, failed.join("; "))
+    } else if !open.is_empty() {
+        Line::new(5, Status::Missing, open.join("; "))
+    } else {
+        Line::new(
+            5,
+            Status::Holds,
+            format!("on main {main}: {}", passed.join("; ")),
+        )
+    }
+}
+
+fn merges_line(f: &Facts) -> Line {
+    let main = match &f.main {
+        Ok(m) => m,
+        Err(e) => return Line::new(6, Status::Missing, format!("main not read: {e}")),
+    };
+    match &f.merges {
+        Ok(Merge::Clean) => Line::new(6, Status::Holds, format!("merges with main {main}")),
+        Ok(Merge::Conflict(paths)) => Line::new(
+            6,
+            Status::Fails,
+            format!("conflicts with main {main}: {}", paths.join(" ")),
+        ),
+        Err(e) => Line::new(6, Status::Missing, format!("not checked: {e}")),
+    }
+}
+
+fn holds_line(f: &Facts, shared: &Shared) -> Line {
+    let mut fails = Vec::new();
+    let mut missing = Vec::new();
+    let mut held = Vec::new();
+    match &f.pull {
+        Err(_) => missing.push("labels and author not read".to_string()),
+        Ok(p) => {
+            for label in &p.labels {
+                let blocks = BLOCK_LABELS
+                    .iter()
+                    .copied()
+                    .chain(shared.owner_question_labels.iter().map(String::as_str))
+                    .any(|b| b.eq_ignore_ascii_case(label.trim()));
+                if blocks {
+                    fails.push(format!("label {label}"));
+                }
+            }
+            match &p.author {
+                None => missing.push("author not read".into()),
+                Some(a) if a.eq_ignore_ascii_case(&shared.owner) => {
+                    fails.push(format!("the owner ({a}) wrote it"));
+                }
+                Some(a) => held.push(format!("author {a}")),
+            }
+        }
+    }
+    match &shared.holds {
+        Err(e) => missing.push(format!("dispatch holds not read: {e}")),
+        Ok(h) => {
+            // A hold has no repository scope (`dispatch_hold::Hold`: a host and seats): the
+            // ones that stop a landing hold every seat, or the controller.
+            for hold in &h.holds {
+                if hold.host.is_none() && hold.seats.is_empty() {
+                    missing.push(format!("dispatch hold #{} on every seat", hold.id));
+                } else if hold.seats.contains(&shared.controller) {
+                    missing.push(format!("dispatch hold #{} on the controller", hold.id));
+                }
+            }
+        }
+    }
+    match &shared.mode {
+        Err(e) => missing.push(format!("mode not read: {e}")),
+        Ok(None) => held.push("mode unset (normal)".into()),
+        Ok(Some(m)) if m.trim() == "normal" => held.push("mode normal".into()),
+        Ok(Some(m)) => missing.push(format!("mode is {}", m.trim())),
+    }
+    if !fails.is_empty() {
+        fails.extend(missing);
+        Line::new(7, Status::Fails, fails.join("; "))
+    } else if !missing.is_empty() {
+        Line::new(7, Status::Missing, missing.join("; "))
+    } else {
+        held.insert(0, "no hold, needs-owner or freeze label".into());
+        held.push("no dispatch hold on every seat or the controller".into());
+        Line::new(7, Status::Holds, held.join("; "))
+    }
+}
+
+fn ask_line(f: &Facts, head: &str, shared: &Shared) -> Line {
+    let asks = match &shared.asks {
+        Ok(a) => a,
+        Err(e) => return Line::new(8, Status::Missing, format!("open Land asks not read: {e}")),
+    };
+    let repo = repo_key(&f.repo);
+    let mine: Vec<&LandAsk> = asks
+        .iter()
+        .filter(|a| a.repo == repo && a.pr == f.pr)
+        .collect();
+    if let Some(a) = mine.iter().find(|a| a.head == head) {
+        return Line::new(
+            8,
+            Status::Missing,
+            format!(
+                "a Land ask at this head is open: seq {}, asked {}",
+                a.seq, a.asked_at
+            ),
+        );
+    }
+    match mine.first() {
+        Some(a) => Line::new(
+            8,
+            Status::Holds,
+            format!(
+                "none at this head; an older ask at {} (seq {}) is open: withdraw it",
+                a.head, a.seq
+            ),
+        ),
+        None => Line::new(8, Status::Holds, "no open Land ask"),
+    }
+}
+
+/// Prerequisites 1 to 8 of one pull request.
+pub fn judge(f: &Facts, shared: &Shared) -> Vec<Line> {
+    let first = pull_line(f);
+    let Some(head) = f.head().map(str::to_owned) else {
+        let mut lines = vec![first];
+        for item in 2..=8 {
+            lines.push(Line::new(item, Status::Missing, "no head to judge"));
+        }
+        return lines;
+    };
+    let need = sign_off_need(f, shared);
+    let (receipt, clean) = receipt_line(f, &head, &need);
+    vec![
+        first,
+        receipt,
+        signoff_line(f, &head, &need, shared),
+        findings_line(f, &head, clean),
+        gate_line(f),
+        merges_line(f),
+        holds_line(f, shared),
+        ask_line(f, &head, shared),
+    ]
+}
+
+/// Whether a pull request passes prerequisites 1 to 7 (the batch rule's test).
+pub fn ready(f: &Facts, shared: &Shared) -> bool {
+    judge(f, shared)
+        .iter()
+        .take(7)
+        .all(|l| l.status == Status::Holds)
+}
+
+/// The full report: 1 to 8 for `f`, and 9 over the repository's other open pull requests.
+pub fn report(f: &Facts, others: &Read<Vec<Facts>>, shared: &Shared) -> Report {
+    let mut lines = judge(f, shared);
+    let mut ready_too = Vec::new();
+    lines.push(match others {
+        Err(e) => Line::new(
+            9,
+            Status::Missing,
+            format!("other pull requests not read: {e}"),
+        ),
+        Ok(others) => {
+            ready_too = others
+                .iter()
+                .filter(|o| o.pr != f.pr && ready(o, shared))
+                .map(|o| o.pr)
+                .collect();
+            if ready_too.is_empty() {
+                let checked: Vec<_> = others
+                    .iter()
+                    .filter(|o| o.pr != f.pr)
+                    .map(|o| format!("#{}", o.pr))
+                    .collect();
+                Line::new(
+                    9,
+                    Status::Holds,
+                    if checked.is_empty() {
+                        "no other open pull request".to_string()
+                    } else {
+                        format!(
+                            "no other open pull request passes 1 to 7 ({})",
+                            checked.join(" ")
+                        )
+                    },
+                )
+            } else {
+                Line::new(
+                    9,
+                    Status::Missing,
+                    format!(
+                        "also ready: {} (batch rule, docs/roles.md)",
+                        ready_too
+                            .iter()
+                            .map(|n| format!("#{n}"))
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    ),
+                )
+            }
+        }
+    });
+    let of = |status: Status| -> Vec<&str> {
+        lines
+            .iter()
+            .filter(|l| l.status == status)
+            .map(|l| l.name)
+            .collect()
+    };
+    let (fails, missing) = (of(Status::Fails), of(Status::Missing));
+    let outcome = if !fails.is_empty() {
+        Outcome::Fails
+    } else if !missing.is_empty() {
+        Outcome::NotReady
+    } else {
+        Outcome::Ready
+    };
+    let head = f.head().map(str::to_owned);
+    let at = format!(
+        "{}#{} at {}",
+        f.repo,
+        f.pr,
+        head.as_deref().unwrap_or("an unread head")
+    );
+    let summary = match outcome {
+        Outcome::Ready => format!("{at}: all hold; the only one ready"),
+        Outcome::Fails if missing.is_empty() => format!("{at}: fails: {}", fails.join(", ")),
+        Outcome::Fails => format!(
+            "{at}: fails: {}; missing: {}",
+            fails.join(", "),
+            missing.join(", ")
+        ),
+        Outcome::NotReady if missing == ["batch"] => format!(
+            "{at}: all hold; another is ready too: {}",
+            ready_too
+                .iter()
+                .map(|n| format!("#{n}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        ),
+        Outcome::NotReady => format!("{at}: missing: {}", missing.join(", ")),
+    };
+    Report {
+        repo: f.repo.clone(),
+        pr: f.pr,
+        head,
+        main: f.main.as_ref().ok().cloned(),
+        outcome,
+        summary: super::status_line(&summary),
+        ready_too,
+        lines,
+    }
+}
+
+fn reason(e: &Error) -> String {
+    super::status_line(&e.to_string())
+        .chars()
+        .take(200)
+        .collect()
+}
+
+/// The present `main` of `url`, from the remote itself.
+async fn remote_main(dir: &std::path::Path, url: &str, auth: history::GitRead<'_>) -> Read<String> {
+    let out = history::run_as(
+        dir,
+        None,
+        &["ls-remote", "--", url, "refs/heads/main"],
+        None,
+        auth,
+    )
+    .await
+    .map_err(|e| reason(&e))?;
+    if !out.status.success() {
+        return Err("git ls-remote failed".into());
+    }
+    let text = String::from_utf8(out.stdout).map_err(|_| "git ls-remote gave invalid output")?;
+    let mut lines = text.lines();
+    let main = match (lines.next(), lines.next()) {
+        (Some(line), None) => line.split_whitespace().next().unwrap_or_default(),
+        _ => return Err("git ls-remote did not name one main".into()),
+    };
+    check_head(main).map_err(|_| "git ls-remote gave no full main")?;
+    Ok(main.to_ascii_lowercase())
+}
+
+async fn ancestor(dir: &std::path::Path, base: &str, main: &str) -> bool {
+    check_head(base).is_ok()
+        && history::run(dir, &["merge-base", "--is-ancestor", base, main], None)
+            .await
+            .is_ok_and(|o| o.status.success())
+}
+
+/// Read the controller's notes (and the coordinator's) once, as the gate reads receipts.
+async fn read_evidence(bus: &Bus, s: &Settings) -> Result<BTreeMap<(String, u64), Evidence>> {
+    let seats = Seats::from_hosts(&bus.hosts().await?);
+    let mut read = vec![s.controller.clone()];
+    if s.coord_seat != s.controller && !s.coord_seat.is_reserved() {
+        read.push(s.coord_seat.clone());
+    }
+    let mut notes = Vec::new();
+    let mut from = 1;
+    loop {
+        let (page, last) = bus.read_page(&read, from, PAGE).await?;
+        notes.extend(page);
+        match last {
+            Some(last) => from = last + 1,
+            None => break,
+        }
+    }
+    Ok(evidence(notes, &s.owner, &s.controller, &seats))
+}
+
+/// Everything about one pull request but the shared reads.
+struct Gather<'a, F> {
+    forge: &'a F,
+    bus: &'a Bus,
+    repo: &'a str,
+    rules: crate::GateRules,
+    main: Read<String>,
+    /// The scratch repository holding `main` and the heads, or why there is none.
+    git: Read<tempfile::TempDir>,
+    trees: LandingTrees,
+    evidence: BTreeMap<(String, u64), Evidence>,
+}
+
+impl<F: Forge> Gather<'_, F> {
+    async fn facts(&self, pr: u64, asked: Option<String>, pull: Read<LandPull>) -> Result<Facts> {
+        let repo = self.repo;
+        let head = asked
+            .clone()
+            .or_else(|| pull.as_ref().ok().map(|p| p.head.clone()));
+        let evidence = self
+            .evidence
+            .get(&(repo_key(repo), pr))
+            .cloned()
+            .unwrap_or_default();
+        let (changes, merges, bases_on_main) = match (&self.git, &self.main, &head) {
+            (Ok(dir), Ok(main), Some(head)) => {
+                let dir = dir.path();
+                let changes = signoff::changes_in(dir, main, head)
+                    .await
+                    .map_err(|e| reason(&e));
+                let merges = match history::merge_tree(dir, head, main).await {
+                    Ok(Prediction::Conflict(paths)) => Ok(Merge::Conflict(paths)),
+                    Ok(_) => Ok(Merge::Clean),
+                    Err(e) => Err(reason(&e)),
+                };
+                let mut bases = BTreeSet::new();
+                for base in evidence
+                    .reviews
+                    .iter()
+                    .filter_map(|r| r.review_base.as_ref())
+                {
+                    if ancestor(dir, base, main).await {
+                        bases.insert(base.clone());
+                    }
+                }
+                (changes, merges, bases)
+            }
+            (Err(e), _, _) | (_, Err(e), _) => (Err(e.clone()), Err(e.clone()), BTreeSet::new()),
+            (_, _, None) => (
+                Err("no head".to_string()),
+                Err("no head".to_string()),
+                BTreeSet::new(),
+            ),
+        };
+        let authors = match &pull {
+            Err(e) => Err(e.clone()),
+            Ok(p) => {
+                match crate::authors::authors_or_branch_tasks(self.bus, repo, pr, &p.branch).await {
+                    Ok(families) => Ok(families),
+                    Err(Error::Invalid(e)) => Err(e),
+                    Err(e) => return Err(e),
+                }
+            }
+        };
+        let verdicts = self.verdicts(pr, head.as_deref(), &changes).await;
+        Ok(Facts {
+            repo: repo.to_owned(),
+            pr,
+            asked,
+            pull,
+            main: self.main.clone(),
+            changes,
+            merges,
+            authors,
+            evidence,
+            bases_on_main,
+            verdicts,
+        })
+    }
+
+    async fn verdicts(
+        &self,
+        pr: u64,
+        head: Option<&str>,
+        changes: &Read<Vec<ChangedPath>>,
+    ) -> Read<Verdicts> {
+        if self.rules.verdicts.is_empty() {
+            return Ok(Verdicts::NoneRequired);
+        }
+        let main = self
+            .main
+            .as_deref()
+            .map_err(|e| format!("main not read: {e}"))?;
+        let head = head.ok_or("no head")?;
+        if let Ok(changes) = changes
+            && crate::gate::every_path_matches(changes, &self.rules.verdicts_skip_paths)
+        {
+            return Ok(Verdicts::Skipped);
+        }
+        let mut states = Vec::new();
+        for name in &self.rules.verdicts {
+            let state = Box::pin(crate::builds::verdict_state_with(
+                Some(self.bus),
+                Requests::Landing(None),
+                Some(&self.trees),
+                self.repo,
+                pr,
+                name,
+                head,
+                main,
+            ))
+            .await
+            .map_err(|e| reason(&e))?;
+            states.push((name.clone(), state));
+        }
+        Ok(Verdicts::States(states))
+    }
+
+    async fn pull(&self, pr: u64) -> Read<LandPull> {
+        self.forge
+            .land_pull(self.repo, pr)
+            .await
+            .map_err(|e| reason(&e))
+    }
+}
+
+/// Read every fact of `repo#pr` at `asked` (else its present head) and of the repository's
+/// other open pull requests, and report. Writes nothing. A failed read of the pull request
+/// itself, the hub or the open pull request list is an error (the command's exit 10);
+/// any other unread record is `missing`.
+pub async fn check<F: Forge>(
+    forge: &F,
+    s: &Settings,
+    bus: &Bus,
+    repo: &str,
+    pr: u64,
+    asked: Option<&str>,
+) -> Result<Report> {
+    if let Some(asked) = asked {
+        check_head(asked)
+            .map_err(|_| Error::Invalid("HEAD must be a full 40-hex commit".into()))?;
+    }
+    let asked = asked.map(str::to_ascii_lowercase);
+    let rules = s.gate_rules(repo);
+    let holds = bus.state_get(dispatch_hold::KEY).await?.map(|e| e.value);
+    let mode = bus.state_get("mode").await?.map(|e| e.value);
+    let asks = queue::history(bus, s).await?;
+    let shared = Shared {
+        owner: s.owner.clone(),
+        controller: s.controller.clone(),
+        owner_bar: rules.owner_bar,
+        signoff_paths: rules.signoff_paths.clone(),
+        owner_question_labels: rules.owner_question_labels.clone(),
+        holds: Holds::parse(holds.as_deref()),
+        mode: Ok(mode),
+        asks: Ok(asks),
+    };
+    let target = forge.land_pull(repo, pr).await?;
+    let open = forge.open_pr_heads(repo).await?;
+    let evidence = read_evidence(bus, s).await?;
+
+    let url = s.clone_url_for(repo);
+    let auth = crate::coord::conflicts::fetch_auth(forge.git_read_token(), s, repo);
+    let (main, git) = match &auth {
+        Err(e) => (Err(reason(e)), Err(reason(e))),
+        Ok(auth) => {
+            let probe = tempfile::tempdir().map_err(crate::io_err("create Git scratch"))?;
+            history::success(
+                probe.path(),
+                &[
+                    "init",
+                    "--bare",
+                    "--quiet",
+                    "--template=",
+                    "--object-format=sha1",
+                ],
+                None,
+            )
+            .await?;
+            let main = remote_main(probe.path(), &url, auth.git_read()).await;
+            let git = match &main {
+                Err(e) => Err(e.clone()),
+                Ok(main) => {
+                    let mut shas: Vec<&str> = vec![main, &target.head];
+                    shas.extend(open.iter().map(|o| o.head.as_str()));
+                    shas.extend(asked.as_deref());
+                    shas.sort_unstable();
+                    shas.dedup();
+                    history::fetch_commits_as(&url, &shas, auth.git_read())
+                        .await
+                        .map_err(|e| reason(&e))
+                }
+            };
+            (main, git)
+        }
+    };
+    let gather = Gather {
+        forge,
+        bus,
+        repo,
+        main,
+        git,
+        trees: LandingTrees::new(url, forge.git_read_token()),
+        evidence,
+        rules,
+    };
+    let facts = gather.facts(pr, asked, Ok(target)).await?;
+    let others = if open.len() >= OPEN_LIST_PAGE {
+        Err(format!(
+            "{} open pull requests listed; the list may be cut short",
+            open.len()
+        ))
+    } else {
+        let mut others = Vec::new();
+        for other in open.iter().filter(|o| o.number != pr) {
+            let pull = gather.pull(other.number).await;
+            others.push(gather.facts(other.number, None, pull).await?);
+        }
+        Ok(others)
+    };
+    Ok(report(&facts, &others, &shared))
+}
+
+#[cfg(test)]
+mod tests;

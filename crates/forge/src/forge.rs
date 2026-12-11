@@ -713,6 +713,62 @@ pub struct PullIdentity {
     pub base_repo: Option<String>,
 }
 
+/// A pull request as `land check` reads it (hgl-ai#1761): the fields both a GitHub-shaped API
+/// and Forgejo send, none of GitHub's merge-state fields. Mergeability is Git's answer, not
+/// the forge's.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LandPull {
+    pub number: u64,
+    /// `open` or `closed`.
+    pub state: String,
+    pub merged: bool,
+    pub draft: bool,
+    /// The branch it merges into.
+    pub base: String,
+    /// The full head commit.
+    pub head: String,
+    /// The head branch.
+    pub branch: String,
+    /// Who opened it; `None` when the forge does not say.
+    pub author: Option<String>,
+    /// Its label names, complete.
+    pub labels: Vec<String>,
+}
+
+/// [`LandPull`] from a `pulls/N` object. Every field it decides on must be present and of its
+/// type: a missing label list is an error, never "no labels".
+pub fn parse_land_pull(v: &serde_json::Value) -> Result<LandPull> {
+    let bad = |what: &str| Error::Response {
+        what: "pull request".into(),
+        msg: format!("no {what}"),
+    };
+    let text = |v: &serde_json::Value, what: &str| {
+        v.as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| bad(what))
+    };
+    let head = text(&v["head"]["sha"], "head.sha")?;
+    hgl_ai_proto::check_head(&head).map_err(|_| bad("40-hex head.sha"))?;
+    let labels = v["labels"]
+        .as_array()
+        .ok_or_else(|| bad("labels list"))?
+        .iter()
+        .map(|l| text(&l["name"], "label name"))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(LandPull {
+        number: v["number"].as_u64().ok_or_else(|| bad("number"))?,
+        state: text(&v["state"], "state")?,
+        merged: v["merged"].as_bool().ok_or_else(|| bad("merged boolean"))?,
+        draft: v["draft"].as_bool().ok_or_else(|| bad("draft boolean"))?,
+        base: text(&v["base"]["ref"], "base.ref")?,
+        head: head.to_ascii_lowercase(),
+        branch: text(&v["head"]["ref"], "head.ref")?,
+        author: v["user"]["login"].as_str().map(str::to_owned),
+        labels,
+    })
+}
+
 /// The fleet-wide reads of the coordinator, the backlog and intake (FORGE-2, 2b). A provider
 /// owns its batching, paging and allowance; each answer is complete or an error.
 pub trait FleetReads: Sync {
@@ -1395,6 +1451,20 @@ pub trait Forge: Sync {
         number: u64,
     ) -> impl Future<Output = Result<PullIdentity>> + Send;
 
+    /// Pull request `number` as `land check` reads it ([`LandPull`]). A provider without
+    /// this read refuses.
+    fn land_pull(
+        &self,
+        _repo: &str,
+        _number: u64,
+    ) -> impl Future<Output = Result<LandPull>> + Send {
+        async {
+            Err(Error::Invalid(
+                "this forge has no land check pull request read".into(),
+            ))
+        }
+    }
+
     // Slice 2d (#920): the pin reads.
 
     /// The commit the submodule at `path` pins at `rev` (a commit or a branch) of `repo`, or
@@ -1798,6 +1868,13 @@ impl<G: Gh> Forge for Adapter<'_, G> {
         match self {
             Self::Github(f) => f.pull_source(repo, number).await,
             Self::Forgejo(f) => f.pull_source(repo, number).await,
+        }
+    }
+
+    async fn land_pull(&self, repo: &str, number: u64) -> Result<LandPull> {
+        match self {
+            Self::Github(f) => f.land_pull(repo, number).await,
+            Self::Forgejo(f) => f.land_pull(repo, number).await,
         }
     }
 
@@ -2265,6 +2342,11 @@ impl<F: Forge> Forge for Guarded<'_, F> {
     async fn pull_source(&self, repo: &str, number: u64) -> Result<PullSource> {
         self.guard.check("reading pull request").await?;
         self.forge.pull_source(repo, number).await
+    }
+
+    async fn land_pull(&self, repo: &str, number: u64) -> Result<LandPull> {
+        self.guard.check("reading pull request").await?;
+        self.forge.land_pull(repo, number).await
     }
 
     async fn main_head(&self, repo: &str) -> Result<String> {

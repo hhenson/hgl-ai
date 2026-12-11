@@ -1,0 +1,698 @@
+//! `land check` on recorded pull requests (hgl-ai#1761): each as its notes, receipts and
+//! verdicts stood when the controller sent its Land ask (eligible), and the same with one
+//! prerequisite removed in turn (not eligible, and the line names it). No real time.
+
+use super::*;
+use crate::forge::ChangedPath;
+use hgl_ai_proto::Kind;
+use serde::Deserialize;
+
+const FIXTURE: &str = include_str!("fixtures/recorded.json");
+const OTHER: &str = "0123456789abcdef0123456789abcdef01234567";
+
+#[derive(Deserialize)]
+struct Recorded {
+    owner: String,
+    controller: String,
+    cases: Vec<Case>,
+}
+
+#[derive(Deserialize, Clone)]
+struct Case {
+    repo: String,
+    pr: u64,
+    head: String,
+    main: String,
+    branch: String,
+    author: String,
+    labels: Vec<String>,
+    authors: Vec<String>,
+    seats: BTreeMap<String, (String, String)>,
+    verdicts: Vec<String>,
+    files: Vec<File>,
+    notes: Vec<Recorded1>,
+}
+
+#[derive(Deserialize, Clone)]
+struct File {
+    path: String,
+    previous_path: Option<String>,
+    status: String,
+}
+
+#[derive(Deserialize, Clone)]
+struct Recorded1 {
+    seq: u64,
+    note: Note,
+}
+
+fn recorded() -> Recorded {
+    serde_json::from_str(FIXTURE).expect("the fixture parses")
+}
+
+fn family(name: &str) -> Family {
+    name.parse().expect("a family")
+}
+
+fn role(name: &str) -> Role {
+    serde_json::from_value(serde_json::json!(name)).expect("a role")
+}
+
+fn seats(case: &Case) -> Seats {
+    let mut seats = Seats::default();
+    for (seat, (r, f)) in &case.seats {
+        seats.insert(seat, role(r), family(f));
+    }
+    seats
+}
+
+fn shared(repo: &str) -> Shared {
+    let core = repo == "hgl_core";
+    Shared {
+        owner: "hhenson".into(),
+        controller: Seat::new("controller").unwrap(),
+        owner_bar: core || repo == "hgl_spec",
+        signoff_paths: if core {
+            vec!["spec/".into(), "hgl/".into()]
+        } else {
+            Vec::new()
+        },
+        owner_question_labels: vec!["needs-owner".into()],
+        holds: Ok(Holds::default()),
+        mode: Ok(Some("normal\n".into())),
+        asks: Ok(Vec::new()),
+    }
+}
+
+fn pass(case: &Case) -> VerdictState {
+    VerdictState::Pass(format!(
+        "{} {} pass 20261211-000000-abcdef lab r1",
+        case.head, case.main
+    ))
+}
+
+fn facts(r: &Recorded, case: &Case) -> Facts {
+    let controller = Seat::new(&r.controller).unwrap();
+    let notes = case
+        .notes
+        .iter()
+        .map(|n| StreamNote::new(n.seq, n.note.clone()));
+    let evidence = evidence(notes, &r.owner, &controller, &seats(case))
+        .remove(&(repo_key(&case.repo), case.pr))
+        .unwrap_or_default();
+    Facts {
+        repo: case.repo.clone(),
+        pr: case.pr,
+        asked: Some(case.head.clone()),
+        pull: Ok(LandPull {
+            number: case.pr,
+            state: "open".into(),
+            merged: false,
+            draft: false,
+            base: "main".into(),
+            head: case.head.clone(),
+            branch: case.branch.clone(),
+            author: Some(case.author.clone()),
+            labels: case.labels.clone(),
+        }),
+        main: Ok(case.main.clone()),
+        changes: Ok(case
+            .files
+            .iter()
+            .map(|f| ChangedPath {
+                path: f.path.clone(),
+                previous_path: f.previous_path.clone(),
+                status: f.status.clone(),
+            })
+            .collect()),
+        merges: Ok(Merge::Clean),
+        authors: Ok(case.authors.iter().map(|a| family(a)).collect()),
+        evidence,
+        bases_on_main: BTreeSet::new(),
+        verdicts: Ok(if case.verdicts.is_empty() {
+            Verdicts::NoneRequired
+        } else {
+            Verdicts::States(
+                case.verdicts
+                    .iter()
+                    .map(|v| (v.clone(), pass(case)))
+                    .collect(),
+            )
+        }),
+    }
+}
+
+fn alone(f: &Facts) -> Report {
+    report(f, &Ok(Vec::new()), &shared(&f.repo))
+}
+
+fn line(report: &Report, item: u8) -> &Line {
+    &report.lines[usize::from(item) - 1]
+}
+
+/// Not eligible, and the line for `item` says so with `status`.
+#[track_caller]
+fn refused(f: &Facts, item: u8, status: Status, why: &str) -> Report {
+    let report = alone(f);
+    assert_ne!(report.outcome, Outcome::Ready, "{why}:\n{}", report.text());
+    assert_eq!(
+        line(&report, item).status,
+        status,
+        "{why}:\n{}",
+        report.text()
+    );
+    assert!(
+        report.summary.contains(NAMES[usize::from(item) - 1]),
+        "{why}: the first line names it:\n{}",
+        report.text()
+    );
+    report
+}
+
+fn case<'a>(r: &'a Recorded, repo: &str, pr: u64) -> &'a Case {
+    r.cases
+        .iter()
+        .find(|c| c.repo == repo && c.pr == pr)
+        .unwrap_or_else(|| panic!("{repo}#{pr} is in the fixture"))
+}
+
+#[test]
+fn the_fixture_has_twelve_recorded_pull_requests_and_no_host_details() {
+    let r = recorded();
+    assert!(r.cases.len() >= 12, "{}", r.cases.len());
+    for word in ["ts.net", "/home/", "hg-linux"] {
+        assert!(!FIXTURE.contains(word), "{word}");
+    }
+}
+
+/// Every recorded Land ask's pull request is eligible on its own.
+#[test]
+fn every_recorded_land_ask_is_eligible() {
+    let r = recorded();
+    for c in &r.cases {
+        let report = alone(&facts(&r, c));
+        assert_eq!(report.outcome, Outcome::Ready, "\n{}", report.text());
+        assert!(report.summary.ends_with("all hold; the only one ready"));
+        assert_eq!(report.outcome.exit_code(), 0);
+        assert_eq!(report.lines.len(), 9);
+    }
+}
+
+/// Each prerequisite removed in turn: not eligible, and the line names it.
+#[test]
+fn each_removed_prerequisite_is_named() {
+    let r = recorded();
+    for c in &r.cases {
+        let base = facts(&r, c);
+        let at = format!("{}#{}", c.repo, c.pr);
+
+        let mut f = base.clone();
+        f.asked = Some(OTHER.into());
+        let report = refused(&f, 1, Status::Fails, &format!("{at} stale head"));
+        assert_eq!(report.outcome.exit_code(), 1);
+
+        let mut f = base.clone();
+        f.pull.as_mut().unwrap().draft = true;
+        refused(&f, 1, Status::Fails, &format!("{at} draft"));
+
+        let mut f = base.clone();
+        f.pull.as_mut().unwrap().base = "release".into();
+        refused(&f, 1, Status::Fails, &format!("{at} base"));
+
+        let mut f = base.clone();
+        f.evidence.reviews.clear();
+        let report = refused(&f, 2, Status::Missing, &format!("{at} no receipt"));
+        assert_eq!(report.outcome.exit_code(), 3);
+
+        // A receipt from the author's family: every reviewer family is an author's.
+        let mut f = base.clone();
+        let reviewers: Vec<Family> = f.evidence.reviews.iter().map(|r| r.family).collect();
+        f.authors = Ok(reviewers);
+        let report = refused(&f, 2, Status::Missing, &format!("{at} author's family"));
+        assert!(line(&report, 2).record.contains("excluded families"));
+
+        if shared(&c.repo).owner_bar && sign_off_need(&base, &shared(&c.repo)).required() {
+            let mut f = base.clone();
+            f.evidence.signoffs.clear();
+            refused(&f, 3, Status::Missing, &format!("{at} no sign-off"));
+        }
+
+        let mut f = base.clone();
+        let head = f.head().unwrap().to_owned();
+        f.evidence.reviews.push(Review {
+            seq: u64::MAX,
+            reviewer: "r99".into(),
+            family: Family::Gpt,
+            head,
+            clean: false,
+            review_base: None,
+        });
+        refused(&f, 4, Status::Fails, &format!("{at} newer findings"));
+
+        if !c.verdicts.is_empty() {
+            let mut f = base.clone();
+            f.verdicts = Ok(Verdicts::States(vec![(
+                c.verdicts[0].clone(),
+                VerdictState::Fail("fail".into()),
+            )]));
+            refused(&f, 5, Status::Fails, &format!("{at} gate failed"));
+            let mut f = base.clone();
+            f.verdicts = Ok(Verdicts::States(vec![
+                (c.verdicts[0].clone(), pass(c)),
+                (
+                    c.verdicts[1].clone(),
+                    VerdictState::Building("asked".into()),
+                ),
+            ]));
+            refused(&f, 5, Status::Missing, &format!("{at} gate running"));
+        }
+
+        let mut f = base.clone();
+        f.merges = Ok(Merge::Conflict(vec!["\"src/a.rs\"".into()]));
+        refused(&f, 6, Status::Fails, &format!("{at} conflict"));
+
+        for label in ["hold", "needs-owner", "Freeze"] {
+            let mut f = base.clone();
+            f.pull.as_mut().unwrap().labels.push(label.into());
+            refused(&f, 7, Status::Fails, &format!("{at} label {label}"));
+        }
+        let mut f = base.clone();
+        f.pull.as_mut().unwrap().author = Some("HHenson".into());
+        refused(&f, 7, Status::Fails, &format!("{at} the owner's"));
+
+        let ask = |head: &str| LandAsk {
+            repo: repo_key(&c.repo),
+            pr: c.pr,
+            head: head.into(),
+            seq: 7,
+            asked_at: "20261211T000000Z".into(),
+            body: String::new(),
+        };
+        let mut s = shared(&c.repo);
+        s.asks = Ok(vec![ask(&c.head)]);
+        let report = super::report(&base, &Ok(Vec::new()), &s);
+        assert_eq!(line(&report, 8).status, Status::Missing, "{at} open ask");
+        assert_eq!(report.outcome, Outcome::NotReady);
+        s.asks = Ok(vec![ask(OTHER)]);
+        let report = super::report(&base, &Ok(Vec::new()), &s);
+        assert_eq!(report.outcome, Outcome::Ready, "{at} an older ask is named");
+        assert!(line(&report, 8).record.contains(OTHER));
+    }
+}
+
+/// The hub's mode and dispatch holds: a fleet or controller hold, or a mode other than
+/// normal, is missing; a hold of other seats is not.
+#[test]
+fn mode_and_dispatch_holds() {
+    let r = recorded();
+    let f = facts(&r, &r.cases[0]);
+    let with = |mode: Read<Option<String>>, holds: &str| {
+        let mut s = shared(&f.repo);
+        s.mode = mode;
+        s.holds = Holds::parse(Some(holds));
+        super::report(&f, &Ok(Vec::new()), &s)
+    };
+    let none = r#"{"next":1,"holds":[]}"#;
+    assert_eq!(with(Ok(None), none).outcome, Outcome::Ready);
+    let report = with(Ok(Some("drain".into())), none);
+    assert_eq!(line(&report, 7).status, Status::Missing);
+    assert!(line(&report, 7).record.contains("mode is drain"));
+    assert_eq!(
+        line(&with(Err("unreadable".into()), none), 7).status,
+        Status::Missing
+    );
+    let every = r#"{"next":2,"holds":[{"id":1,"reason":"maintenance","by":"operator","at":"x"}]}"#;
+    assert_eq!(line(&with(Ok(None), every), 7).status, Status::Missing);
+    let controller =
+        r#"{"next":2,"holds":[{"id":1,"seats":["controller"],"reason":"r","by":"o","at":"x"}]}"#;
+    assert_eq!(line(&with(Ok(None), controller), 7).status, Status::Missing);
+    // A seat hold whose reason cites a repository is no repository hold.
+    let other = r#"{"next":2,"holds":[{"id":4,"seats":["w32"],"reason":"back-tests only (hgl-ai#1212)","by":"o","at":"x"}]}"#;
+    assert_eq!(with(Ok(None), other).outcome, Outcome::Ready);
+    assert_eq!(line(&with(Ok(None), "not json"), 7).status, Status::Missing);
+}
+
+/// Owner ruling 2026-12-11 (hgl-ai#1751): in hgl_core the sign-off keys on the diff's paths.
+#[test]
+fn hgl_core_sign_off_keys_on_rule_text_paths() {
+    let r = recorded();
+    // A pull request that changes `hgl/`, with its sign-off: eligible; without: not.
+    let rule = case(&r, "hgl_core", 425);
+    assert!(rule.files.iter().any(|f| f.path.starts_with("hgl/")));
+    let f = facts(&r, rule);
+    let report = alone(&f);
+    assert_eq!(report.outcome, Outcome::Ready, "\n{}", report.text());
+    assert!(line(&report, 3).record.contains("is under"));
+    let mut unsigned = f.clone();
+    unsigned.evidence.signoffs.clear();
+    refused(&unsigned, 3, Status::Missing, "hgl/ without a sign-off");
+
+    // Tests only, no sign-off: eligible, and the line says it is not needed.
+    let tests = case(&r, "hgl_core", 422);
+    assert!(tests.files.iter().all(|f| f.path.starts_with("tests/")));
+    let mut f = facts(&r, tests);
+    f.evidence.signoffs.clear();
+    let report = alone(&f);
+    assert_eq!(report.outcome, Outcome::Ready, "\n{}", report.text());
+    assert_eq!(
+        line(&report, 3).record,
+        "not needed: no file under spec/, hgl/"
+    );
+
+    // A rename out of `spec/` needs it, by its old name.
+    let mut moved = f.clone();
+    moved.changes = Ok(vec![ChangedPath {
+        path: "tests/rules.md".into(),
+        previous_path: Some("spec/rules.md".into()),
+        status: "renamed".into(),
+    }]);
+    let report = refused(&moved, 3, Status::Missing, "renamed out of spec/");
+    assert!(
+        line(&report, 3)
+            .record
+            .contains("spec/rules.md is under spec/")
+    );
+
+    // A file list that was not read (or was cut short) is never "not needed".
+    let mut unread = f.clone();
+    unread.changes = Err("the comparison is incomplete".into());
+    let report = refused(&unread, 3, Status::Missing, "unread file list");
+    assert!(line(&report, 3).record.contains("not read"));
+
+    // hgl_spec has no `signoff_paths`: every pull request needs it.
+    let mut spec = facts(&r, case(&r, "hgl_spec", 440));
+    spec.evidence.signoffs.clear();
+    refused(&spec, 3, Status::Missing, "hgl_spec without a sign-off");
+}
+
+/// A pull request that needs the sign-off is reviewed by neither an author's family nor the
+/// signing architect's.
+#[test]
+fn the_signing_architects_family_cannot_review() {
+    let r = recorded();
+    let mut f = facts(&r, case(&r, "hgl_core", 425));
+    f.authors = Ok(vec![Family::Kimi]);
+    for s in &mut f.evidence.signoffs {
+        s.family = Family::Gpt;
+    }
+    let report = refused(&f, 2, Status::Missing, "the signer's family reviewed");
+    assert!(line(&report, 2).record.contains("gpt"));
+    // A pull request that needs no sign-off is not held to its signer's family.
+    let mut f = facts(&r, case(&r, "hgl_core", 422));
+    f.authors = Ok(vec![Family::Kimi]);
+    for s in &mut f.evidence.signoffs {
+        s.family = Family::Gpt;
+    }
+    assert_eq!(alone(&f).outcome, Outcome::Ready);
+}
+
+/// The batch rule: two ready in one repository are both named, and neither is alone.
+#[test]
+fn two_ready_in_one_repository() {
+    let r = recorded();
+    let a = facts(&r, case(&r, "hgl-ai", 1749));
+    let mut b = facts(&r, case(&r, "hgl-ai", 1733));
+    b.asked = None;
+    let report = super::report(&a, &Ok(vec![b.clone()]), &shared("hgl-ai"));
+    assert_eq!(report.outcome, Outcome::NotReady, "\n{}", report.text());
+    assert_eq!(report.ready_too, [1733]);
+    assert_eq!(line(&report, 9).status, Status::Missing);
+    assert!(report.summary.contains("another is ready too: #1733"));
+    // Another one with findings is not ready, so this one is alone.
+    let head = b.head().unwrap().to_owned();
+    b.evidence.reviews.push(Review {
+        seq: u64::MAX,
+        reviewer: "r5".into(),
+        family: Family::Gpt,
+        head,
+        clean: false,
+        review_base: None,
+    });
+    let report = super::report(&a, &Ok(vec![b]), &shared("hgl-ai"));
+    assert_eq!(report.outcome, Outcome::Ready, "\n{}", report.text());
+    assert!(line(&report, 9).record.contains("#1733"));
+    // The list of others not read: missing.
+    let report = super::report(&a, &Err("cut short".into()), &shared("hgl-ai"));
+    assert_eq!(line(&report, 9).status, Status::Missing);
+    assert_eq!(report.outcome, Outcome::NotReady);
+}
+
+/// It never prints "all hold" when a record could not be read.
+#[test]
+fn an_unread_record_is_missing_never_holds() {
+    let r = recorded();
+    for c in &r.cases {
+        let base = facts(&r, c);
+        let unread: [(u8, fn(&mut Facts)); 7] = [
+            (1, |f| f.pull = Err("HTTP 502".into())),
+            (2, |f| f.authors = Err("task unknown".into())),
+            (5, |f| f.main = Err("ls-remote failed".into())),
+            (5, |f| f.verdicts = Err("hub".into())),
+            (6, |f| f.merges = Err("git fetch failed".into())),
+            (2, |f| f.authors = Ok(Vec::new())),
+            (5, |f| {
+                f.verdicts = Ok(Verdicts::States(vec![(
+                    "linux".into(),
+                    VerdictState::Missing(None),
+                )]))
+            }),
+        ];
+        for (item, unread) in unread {
+            let mut f = base.clone();
+            unread(&mut f);
+            let report = alone(&f);
+            assert_ne!(report.outcome, Outcome::Ready, "\n{}", report.text());
+            assert_eq!(
+                line(&report, item).status,
+                Status::Missing,
+                "\n{}",
+                report.text()
+            );
+            assert!(!report.summary.contains("all hold"));
+        }
+        let mut s = shared(&c.repo);
+        s.asks = Err("hub".into());
+        let report = super::report(&base, &Ok(Vec::new()), &s);
+        assert_eq!(line(&report, 8).status, Status::Missing);
+        // No head at all: every item after the first is missing.
+        let mut f = base.clone();
+        f.asked = None;
+        f.pull = Err("HTTP 404".into());
+        let report = alone(&f);
+        assert!(
+            report.lines[1..8]
+                .iter()
+                .all(|l| l.status == Status::Missing)
+        );
+        assert_eq!(report.head, None);
+    }
+}
+
+/// Findings at the head: newer than the clean receipt fail; older ones, and an architect's
+/// objection its own later sign-off withdraws, do not.
+#[test]
+fn findings_are_judged_by_their_order() {
+    let r = recorded();
+    let mut f = facts(&r, case(&r, "hgl_core", 425));
+    let head = f.head().unwrap().to_owned();
+    let clean = f
+        .evidence
+        .reviews
+        .iter()
+        .filter(|r| r.clean && r.head == head)
+        .map(|r| r.seq)
+        .max()
+        .unwrap();
+    f.evidence.reviews.push(Review {
+        seq: clean - 1,
+        reviewer: "r5".into(),
+        family: Family::Gpt,
+        head: head.clone(),
+        clean: false,
+        review_base: None,
+    });
+    assert_eq!(alone(&f).outcome, Outcome::Ready);
+    let signed = f.evidence.signoffs.iter().map(|s| s.seq).max().unwrap();
+    f.evidence.objections.push(Objection {
+        seq: signed.max(clean) + 1,
+        seat: "architect".into(),
+        head: head.clone(),
+    });
+    let report = alone(&f);
+    assert_eq!(
+        line(&report, 4).status,
+        Status::Fails,
+        "\n{}",
+        report.text()
+    );
+    assert_eq!(
+        line(&report, 3).status,
+        Status::Missing,
+        "a later objection voids the sign-off"
+    );
+    f.evidence.signoffs.push(Signed {
+        seq: signed.max(clean) + 2,
+        seat: "architect".into(),
+        family: Family::Claude,
+        head,
+    });
+    assert_eq!(alone(&f).outcome, Outcome::Ready);
+}
+
+/// A delta receipt counts only when its review base is on `main`.
+#[test]
+fn a_delta_receipt_needs_its_base_on_main() {
+    let r = recorded();
+    let mut f = facts(&r, case(&r, "hgl-ai", 1714));
+    for review in &mut f.evidence.reviews {
+        review.review_base = Some(OTHER.into());
+    }
+    let report = refused(&f, 2, Status::Missing, "delta base not on main");
+    assert!(line(&report, 2).record.contains("review base"));
+    f.bases_on_main.insert(OTHER.into());
+    assert_eq!(alone(&f).outcome, Outcome::Ready);
+}
+
+fn note(sender: &str, body: &str, head: Option<&str>) -> StreamNote {
+    let mut n = Note::new(
+        Seat::new(sender).unwrap(),
+        Seat::new("controller").unwrap(),
+        Kind::Note,
+        body,
+    );
+    n.repo = Some("hgl_core".into());
+    n.issue = 430;
+    n.head = head.map(str::to_owned);
+    StreamNote::new(1, n)
+}
+
+fn folded(notes: Vec<StreamNote>) -> Evidence {
+    let mut seats = Seats::default();
+    seats.insert("architect", Role::Architect, Family::Claude);
+    seats.insert("r5", Role::Reviewer, Family::Gpt);
+    evidence(notes, "hhenson", &Seat::new("controller").unwrap(), &seats)
+        .remove(&("hgl_core".to_string(), 430))
+        .unwrap_or_default()
+}
+
+/// A plain sign-off is read from its first line, and only from an architect seat.
+#[test]
+fn plain_sign_offs_and_objections() {
+    let a = "a".repeat(40);
+    let b = "b".repeat(40);
+    let ev = folded(vec![note(
+        "architect",
+        &format!("[claude] Signoff: hgl_core#430 at {a} on main {b} (review 1).\nmore"),
+        None,
+    )]);
+    assert_eq!(ev.signoffs.len(), 1);
+    assert_eq!(
+        ev.signoffs[0].head, a,
+        "the first full head after the reference"
+    );
+    assert_eq!(ev.signoffs[0].family, Family::Claude);
+
+    let ev = folded(vec![note(
+        "architect",
+        "Signoff: hgl_core#430 (task #9).",
+        Some(&a),
+    )]);
+    assert_eq!(ev.signoffs[0].head, a, "the head field");
+
+    for (sender, body, head) in [
+        // The head field and the line disagree.
+        (
+            "architect",
+            format!("Signoff: hgl_core#430 at {b}"),
+            Some(a.as_str()),
+        ),
+        // Not an architect seat.
+        ("r5", format!("Signoff: hgl_core#430 at {a}"), None),
+        (
+            "controller",
+            format!("Signoff request: hgl_core#430 head {a}"),
+            None,
+        ),
+        // Not on the first line.
+        (
+            "architect",
+            format!("Note.\nSignoff: hgl_core#430 at {a}"),
+            None,
+        ),
+        // No full head.
+        (
+            "architect",
+            "Signoff: hgl_core#430 at aaaaaaaa".to_string(),
+            None,
+        ),
+        // Another repository than the note's.
+        ("architect", format!("Signoff: hgl_spec#430 at {a}"), None),
+    ] {
+        let ev = folded(vec![note(sender, &body, head)]);
+        assert!(ev.signoffs.is_empty(), "{body}");
+    }
+
+    for body in [
+        format!("Findings: hgl_core#430 at {a} on main {b}. No sign-off at this head."),
+        format!("[claude] Signoff withheld: hgl_core#430 head {a}, main {b}"),
+        format!("[claude] Sign-off withheld: hgl_core#430 head {a} (task #421)."),
+        format!("Findings: [claude] (architect, claude-fable-5-2) hgl_core#430 at {a}, on main"),
+    ] {
+        let ev = folded(vec![note("architect", &body, None)]);
+        assert!(ev.signoffs.is_empty(), "{body}");
+        assert_eq!(ev.objections.len(), 1, "{body}");
+        assert_eq!(ev.objections[0].head, a, "{body}");
+    }
+}
+
+/// The forge read: Forgejo's pull request object has no `mergeable_state`; labels must be
+/// present and the head a full one.
+#[test]
+fn the_pull_request_read_needs_no_github_merge_state() {
+    let forgejo = serde_json::json!({
+        "number": 1759, "state": "open", "draft": false, "merged": false, "mergeable": true,
+        "user": {"login": "hgl-bot"},
+        "labels": [{"name": "ready"}],
+        "base": {"ref": "main"},
+        "head": {"ref": "topic", "sha": "8914ee7624e3f702e54848a56990f5420405d3cd"},
+    });
+    let pull = crate::forge::parse_land_pull(&forgejo).unwrap();
+    assert_eq!(pull.head, "8914ee7624e3f702e54848a56990f5420405d3cd");
+    assert_eq!(pull.labels, ["ready"]);
+    assert_eq!(pull.author.as_deref(), Some("hgl-bot"));
+    for (pointer, value) in [
+        ("/labels", serde_json::Value::Null),
+        ("/draft", serde_json::Value::Null),
+        ("/head/sha", serde_json::json!("8914ee76")),
+        ("/base/ref", serde_json::json!("")),
+    ] {
+        let mut v = forgejo.clone();
+        *v.pointer_mut(pointer).unwrap() = value;
+        assert!(crate::forge::parse_land_pull(&v).is_err(), "{pointer}");
+    }
+}
+
+/// Untrusted text is bounded and redacted; the JSON form carries the same lines.
+#[test]
+fn records_are_bounded_and_redacted_and_json_matches() {
+    let r = recorded();
+    let mut f = facts(&r, &r.cases[0]);
+    f.pull.as_mut().unwrap().labels.push(format!(
+        "hold\nghp_abcdefghijklmnopqrstuvwxyz1234567890{}",
+        "x".repeat(900)
+    ));
+    f.pull.as_mut().unwrap().labels.push("hold".into());
+    let report = alone(&f);
+    let text = report.text();
+    assert!(!text.contains("ghp_"));
+    assert!(
+        report
+            .lines
+            .iter()
+            .all(|l| l.record.len() <= 512 && !l.record.contains('\n'))
+    );
+    let json = serde_json::to_value(&report).unwrap();
+    assert_eq!(json["outcome"], "fails");
+    assert_eq!(json["lines"][6]["status"], "fails");
+    assert_eq!(json["lines"].as_array().unwrap().len(), 9);
+}

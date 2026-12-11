@@ -2586,6 +2586,15 @@ impl Forge for ForgejoForge<'_> {
         self.read_pull_identity(repo, number).await
     }
 
+    async fn land_pull(&self, repo: &str, number: u64) -> Result<crate::forge::LandPull> {
+        let raw = self.pr_value(repo, number, MAX_JSON).await?;
+        let pr = crate::forge::parse_land_pull(&raw)?;
+        if pr.number != number {
+            return Err(invalid("a pull request read answered for another number"));
+        }
+        Ok(pr)
+    }
+
     async fn merged_pulls_holding(
         &self,
         repo: &str,
