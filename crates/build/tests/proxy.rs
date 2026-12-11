@@ -2003,9 +2003,22 @@ mod remote_takeover {
         dialect: Dialect,
         owner: OwnerMarker,
     ) -> (Arc<Conn>, Ssh) {
+        direct_ssh_at(w, &w.state, label, program, dialect, owner)
+    }
+
+    /// [`direct_ssh`] over the fake ssh state directory `state`: a second state directory
+    /// reaches the same remote with its own `path` shims.
+    fn direct_ssh_at(
+        w: &World,
+        state: &Path,
+        label: &str,
+        program: PathBuf,
+        dialect: Dialect,
+        owner: OwnerMarker,
+    ) -> (Arc<Conn>, Ssh) {
         let conn = Conn::direct(
             label,
-            w.state.to_str().unwrap(),
+            state.to_str().unwrap(),
             program,
             &w.socket_path,
             dialect,
@@ -2516,23 +2529,21 @@ fi
         std::fs::write(&mv_path, mv_script).unwrap();
         std::fs::set_permissions(&mv_path, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let wrapped_ssh = w.root.join("hook-ssh");
-        std::fs::write(
-            &wrapped_ssh,
-            format!(
-                "#!/bin/sh\nexport PATH=\"{}:$PATH\"\nexec \"{}\" \"$@\"\n",
-                hook_bin.display(),
-                fake_ssh().display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&wrapped_ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // The hooks reach the remote's commands through the fake ssh's `path` shims, in a
+        // state directory of their own, so the hooked proxies run the checked-in fake
+        // ssh. Running a script written a moment before (a generated ssh wrapper) can
+        // fail to start with "text file busy" when a concurrent test's fork holds its
+        // write descriptor (Linux; the "remote does not answer" flake, hgl-ai#1718).
+        let hooked_state = w.root.join("winbox-hooked");
+        std::fs::create_dir_all(&hooked_state).unwrap();
+        std::fs::write(hooked_state.join("path"), hook_bin.display().to_string()).unwrap();
 
         // --- Case (a): command checks just BEFORE successor creates marker ---
-        let (_, p1) = direct_ssh(
+        let (_, p1) = direct_ssh_at(
             &w,
+            &hooked_state,
             "win1-race1",
-            wrapped_ssh.clone(),
+            fake_ssh(),
             Dialect::Posix,
             OwnerMarker {
                 locks: 100,
@@ -2597,10 +2608,11 @@ fi
         let _ = std::fs::remove_file(&reached_file);
         let _ = std::fs::remove_file(&release_file);
         let _ = std::fs::remove_file(&mode_file);
-        let (_, p3) = direct_ssh(
+        let (_, p3) = direct_ssh_at(
             &w,
+            &hooked_state,
             "win1-race3",
-            wrapped_ssh,
+            fake_ssh(),
             Dialect::Posix,
             OwnerMarker {
                 locks: 100,
