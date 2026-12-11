@@ -27,6 +27,8 @@ use regex::Regex;
 use serde::Deserialize;
 
 pub(crate) const CHANGED_ENV: &str = "HGL_AI_CHANGED_PATHS";
+/// Every changed path, from the same comparison, outside the step's filter too.
+pub(crate) const CHANGED_ALL_ENV: &str = "HGL_AI_CHANGED_ALL";
 
 /// Names that change what Cargo builds for more than their own package.
 const WIDE_NAMES: &[&str] = &[
@@ -91,9 +93,10 @@ fn owner(members: &[Member], path: &str) -> Option<usize> {
         .map(|(i, _)| i)
 }
 
-pub(crate) fn choose(members: &[Member], changed: &[String]) -> Choice {
-    let mut direct = BTreeSet::new();
-    for path in changed {
+/// Choose from `changed`, the paths under the step's filter. `all` is every changed path:
+/// a shared input among them widens the choice even where the filter leaves it out.
+pub(crate) fn choose(members: &[Member], changed: &[String], all: &[String]) -> Choice {
+    for path in all.iter().chain(changed) {
         if !usable(path) {
             return Choice::Full(format!("{path}: not a plain repository path"));
         }
@@ -106,6 +109,9 @@ pub(crate) fn choose(members: &[Member], changed: &[String]) -> Choice {
                 "{path}: a manifest, lockfile, Cargo configuration, toolchain file or build script"
             ));
         }
+    }
+    let mut direct = BTreeSet::new();
+    for path in changed {
         match owner(members, path) {
             Some(i) if !members[i].dir.is_empty() => {
                 direct.insert(i);
@@ -397,6 +403,11 @@ mod tests {
         ]
     }
 
+    /// With every changed path under the step's filter.
+    fn choose1(members: &[Member], changed: &[String]) -> Choice {
+        choose(members, changed, changed)
+    }
+
     fn paths(list: &[&str]) -> Vec<String> {
         list.iter().map(|p| (*p).to_owned()).collect()
     }
@@ -412,18 +423,18 @@ mod tests {
     fn a_changed_package_runs_with_its_dependents_only() {
         let ws = workspace();
         assert_eq!(
-            choose(&ws, &paths(&["crates/bus/src/lib.rs"])),
+            choose1(&ws, &paths(&["crates/bus/src/lib.rs"])),
             some(&[1], &[1, 2, 3])
         );
         assert_eq!(
-            choose(
+            choose1(
                 &ws,
                 &paths(&["crates/proto/tests/x.rs", "crates/console/web/a.ts"])
             ),
             some(&[0, 5], &[0, 1, 2, 3, 5])
         );
         assert_eq!(
-            choose(&ws, &paths(&["crates/cli/src/main.rs"])),
+            choose1(&ws, &paths(&["crates/cli/src/main.rs"])),
             some(&[3], &[3])
         );
     }
@@ -446,7 +457,7 @@ mod tests {
             ("crates/../Cargo.lock", "not a plain repository path"),
             ("/etc/passwd", "not a plain repository path"),
         ] {
-            let Choice::Full(text) = choose(&ws, &paths(&["crates/bus/src/lib.rs", path])) else {
+            let Choice::Full(text) = choose1(&ws, &paths(&["crates/bus/src/lib.rs", path])) else {
                 panic!("{path} must run the full suite");
             };
             assert!(
@@ -454,6 +465,33 @@ mod tests {
                 "{path}: {text}"
             );
         }
+    }
+
+    /// r25: a shared input the step's filter leaves out still widens the choice, alone
+    /// or with a package change; a path outside the filter otherwise chooses nothing.
+    #[test]
+    fn a_shared_input_outside_the_filter_widens_to_the_full_suite() {
+        let ws = workspace();
+        let lib = paths(&["crates/bus/src/lib.rs"]);
+        for shared in [
+            "rust-toolchain.toml",
+            "rust-toolchain",
+            ".cargo/config.toml",
+            "Cargo.lock",
+            "crates/config/build.rs",
+        ] {
+            let all = paths(&["crates/bus/src/lib.rs", shared]);
+            let Choice::Full(why) = choose(&ws, &lib, &all) else {
+                panic!("{shared} with a package change must run the full suite");
+            };
+            assert!(why.starts_with(shared), "{shared}: {why}");
+            assert!(
+                matches!(choose(&ws, &[], &paths(&[shared])), Choice::Full(_)),
+                "{shared} alone"
+            );
+        }
+        let docs = paths(&["crates/bus/src/lib.rs", "docs/build.md"]);
+        assert_eq!(choose(&ws, &lib, &docs), some(&[1], &[1, 2, 3]));
     }
 
     #[test]
@@ -480,11 +518,11 @@ mod tests {
         assert!(root[1].includes.is_empty() && !root[1].reads_anywhere);
         // A test reading console's files runs again; the reader's dependents need not.
         assert_eq!(
-            choose(&root, &paths(&["crates/console/src/lib.rs"])),
+            choose1(&root, &paths(&["crates/console/src/lib.rs"])),
             some(&[5], &[1, 5])
         );
         assert_eq!(
-            choose(&root, &paths(&["crates/console/web/a.ts"])),
+            choose1(&root, &paths(&["crates/console/web/a.ts"])),
             some(&[5], &[5])
         );
         scan_reads(&mut ws, &sources);
@@ -499,16 +537,16 @@ mod tests {
         assert_eq!(ws[4].includes, hub);
         assert!(ws[5].reads.is_empty() && ws[5].includes.is_empty());
         assert_eq!(
-            choose(&ws, &paths(&["crates/cli/src/cmd/bridge.rs"])),
+            choose1(&ws, &paths(&["crates/cli/src/cmd/bridge.rs"])),
             some(&[3], &[2, 3])
         );
         assert_eq!(
-            choose(&ws, &paths(&["crates/console/web/src/hub.ts"])),
+            choose1(&ws, &paths(&["crates/console/web/src/hub.ts"])),
             some(&[5], &[3, 4, 5])
         );
         // Console's other files reach neither config nor its dependents.
         assert_eq!(
-            choose(&ws, &paths(&["crates/console/src/lib.rs"])),
+            choose1(&ws, &paths(&["crates/console/src/lib.rs"])),
             some(&[5], &[5])
         );
         let walker = r#"let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();"#;
@@ -518,7 +556,7 @@ mod tests {
         );
         assert!(ws[1].reads_anywhere);
         assert_eq!(
-            choose(&ws, &paths(&["crates/console/src/lib.rs"])),
+            choose1(&ws, &paths(&["crates/console/src/lib.rs"])),
             some(&[5], &[1, 5])
         );
     }
@@ -532,7 +570,7 @@ mod tests {
             Some(paths(&["a/b.rs", "c.rs"]))
         );
         let ws = workspace();
-        let choice = choose(&ws, &paths(&["crates/bus/src/lib.rs"]));
+        let choice = choose1(&ws, &paths(&["crates/bus/src/lib.rs"]));
         assert_eq!(
             describe(&ws, &choice, Some((4, 9))),
             "test selection: 4 of 9 harnesses in 3 of 6 packages; changed: bus; with: gh, cli"

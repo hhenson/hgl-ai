@@ -144,9 +144,23 @@ fn compare(
 pub const SELECT_ENV: &str = "HGL_AI_TEST_SELECT";
 /// The only [`SELECT_ENV`] value understood.
 pub const SELECT_CHANGED: &str = "changed-paths";
-/// The changed paths an iteration step may choose its tests from: repository-relative,
-/// separated by single spaces.
+/// The changed paths an iteration step may choose its tests from: those under its own
+/// path filter, repository-relative, separated by single spaces.
 pub const CHANGED_ENV: &str = "HGL_AI_CHANGED_PATHS";
+/// Every changed path, in the same form: a shared input outside the step's filter (a
+/// toolchain file, say) still widens its choice to the full suite.
+pub const CHANGED_ALL_ENV: &str = "HGL_AI_CHANGED_ALL";
+
+/// The changed paths an asking step gets (hgl-ai#1698).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Offer {
+    /// How many paths are under the step's filter.
+    pub count: u32,
+    /// The paths under the step's filter.
+    pub under: String,
+    /// Every changed path.
+    pub all: String,
+}
 const CHANGED_MAX: usize = 2_000;
 const CHANGED_MAX_BYTES: usize = 64 * 1024;
 
@@ -155,14 +169,16 @@ const CHANGED_MAX_BYTES: usize = 64 * 1024;
 /// Only an iteration build gets them: the caller never asks on a gate build, so a gate
 /// step always runs its whole suite. A step gets them only when its own path filter
 /// matched against the exact base (BUILD-15); a step run for any other reason (full,
-/// required, unavailable comparison) runs in full. A path list that is too long or holds
-/// a name outside `[A-Za-z0-9._/@+-]` is not given, so the step runs in full.
+/// required, unavailable comparison) runs in full. It gets every changed path too, so a
+/// shared input its filter leaves out still widens the choice. A path list that is too
+/// long or holds a name outside `[A-Za-z0-9._/@+-]` is not given, so the step runs in
+/// full.
 pub(crate) fn changed_paths(
     exec: &dyn Executor,
     ws: &Workspace,
     planned: &[(&Step, StepPlan)],
     trigger: &Trigger,
-) -> std::collections::BTreeMap<usize, (u32, String)> {
+) -> std::collections::BTreeMap<usize, Offer> {
     let mut offered = std::collections::BTreeMap::new();
     let Trigger::PullRequest {
         base: Some(base),
@@ -182,13 +198,23 @@ pub(crate) fn changed_paths(
     let Some(head) = comparison_head(exec, ws, base) else {
         return offered;
     };
+    let Some((_, all)) = names(exec, ws, base, &head, &[]) else {
+        return offered;
+    };
     for (index, (step, plan)) in planned.iter().enumerate() {
         if !asks(step, plan) {
             continue;
         }
         let paths = step.paths.as_deref().unwrap_or_default();
-        if let Some(list) = names(exec, ws, base, &head, paths) {
-            offered.insert(index, list);
+        if let Some((count, under)) = names(exec, ws, base, &head, paths) {
+            offered.insert(
+                index,
+                Offer {
+                    count,
+                    under,
+                    all: all.clone(),
+                },
+            );
         }
     }
     offered
@@ -201,6 +227,7 @@ fn names(
     head: &str,
     paths: &[String],
 ) -> Option<(u32, String)> {
+    // No filter: every changed path.
     let specs: Vec<_> = paths.iter().map(|p| format!(":(top,glob){p}")).collect();
     let mut args = vec![
         "--no-replace-objects",
@@ -384,10 +411,17 @@ mod tests {
                 });
             }
             if args.contains(&"--name-only") {
+                // Without a filter, a shared input the filters leave out changed too.
+                let all = args.last() == Some(&"--");
                 return Ok(Out {
                     ok: true,
                     code: Some(0),
-                    stdout: "crates/a/src/lib.rs\0crates/a/Cargo.toml\0".into(),
+                    stdout: if all {
+                        "crates/a/src/lib.rs\0crates/a/Cargo.toml\0rust-toolchain.toml\0"
+                    } else {
+                        "crates/a/src/lib.rs\0crates/a/Cargo.toml\0"
+                    }
+                    .into(),
                     stderr: String::new(),
                 });
             }
@@ -617,9 +651,19 @@ env = { HGL_AI_TEST_SELECT = "changed-paths" }
         };
         let planned = plan(&exec, &ws(), steps.clone(), &pr(false));
         let offered = changed_paths(&exec, &ws(), &planned, &pr(false));
+        // The step also gets every changed path, so the toolchain file its filter leaves
+        // out still widens its choice (r25).
         assert_eq!(
             offered,
-            [(0, (2, "crates/a/src/lib.rs crates/a/Cargo.toml".to_owned()))].into()
+            [(
+                0,
+                Offer {
+                    count: 2,
+                    under: "crates/a/src/lib.rs crates/a/Cargo.toml".into(),
+                    all: "crates/a/src/lib.rs crates/a/Cargo.toml rust-toolchain.toml".into(),
+                }
+            )]
+            .into()
         );
         for trigger in [
             pr(true),

@@ -6,7 +6,7 @@ use super::{Options, read_log};
 use crate::exec::{Cancel, Executor, HostError, StepSpec, Workspace, expand_vars};
 use crate::parse::{self, Parsed, Reports};
 use crate::recipe::{Need, Recipe, Step, sdk_var};
-use crate::selection::CHANGED_ENV;
+use crate::selection::{CHANGED_ALL_ENV, CHANGED_ENV, Offer};
 use hgl_ai_proto::build::{StepStatus, StepSummary};
 
 pub(super) struct StepContext<'a> {
@@ -18,7 +18,7 @@ pub(super) struct StepContext<'a> {
     pub mirrors: BTreeMap<String, String>,
     /// Changed paths, and how many, for the steps of an iteration build that ask for
     /// them (hgl-ai#1698), by plan index.
-    pub changed: BTreeMap<usize, (u32, String)>,
+    pub changed: BTreeMap<usize, Offer>,
     pub cargo_root: String,
     pub scratch_root: String,
 }
@@ -107,9 +107,12 @@ impl StepContext<'_> {
             env.push((k.clone(), v));
         }
         // Only the driver says which paths changed; a recipe or caller value is dropped.
-        env.retain(|(k, _)| !k.eq_ignore_ascii_case(CHANGED_ENV));
-        if let Some((_, list)) = self.changed.get(&index) {
-            env.push((CHANGED_ENV.into(), list.clone()));
+        env.retain(|(k, _)| {
+            !k.eq_ignore_ascii_case(CHANGED_ENV) && !k.eq_ignore_ascii_case(CHANGED_ALL_ENV)
+        });
+        if let Some(offer) = self.changed.get(&index) {
+            env.push((CHANGED_ENV.into(), offer.under.clone()));
+            env.push((CHANGED_ALL_ENV.into(), offer.all.clone()));
         }
         if let Some(admission) = &self.opts.admission {
             admission.bound_jobs(&mut env);

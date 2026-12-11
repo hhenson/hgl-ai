@@ -1428,6 +1428,40 @@ fn hgl_core_conformance_execution_selection() {
     );
 }
 
+/// hgl-ai#1698 (r25): a shared Rust input selects the workspace `test` step, which asks
+/// for its changed paths, so a change to it alone never skips the suite; the runner then
+/// widens to the full suite. Lint and format follow the toolchain too.
+#[test]
+fn hgl_ai_shared_rust_inputs_select_the_test_step() {
+    use hgl_ai_proto::build::Platform;
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../recipes/hgl-ai.toml");
+    let r = Recipe::parse(&std::fs::read_to_string(p).unwrap()).unwrap();
+    let test = r.steps.iter().find(|s| s.name == "test").unwrap();
+    assert_eq!(
+        test.env.get("HGL_AI_TEST_SELECT").map(String::as_str),
+        Some("changed-paths")
+    );
+    for shared in [
+        "rust-toolchain.toml",
+        "rust-toolchain",
+        "Cargo.lock",
+        "Cargo.toml",
+        "crates/bus/Cargo.toml",
+        ".cargo/config.toml",
+        "crates/config/build.rs",
+    ] {
+        for platform in [Platform::Linux, Platform::Macos] {
+            let picked = selected(&r, platform, &[shared]);
+            for step in ["test", "clippy", "fmt"] {
+                assert!(
+                    picked.iter().any(|s| s == step),
+                    "{shared} on {platform}: {step} not in {picked:?}"
+                );
+            }
+        }
+    }
+}
+
 /// hgl-ai#1449 (owner ruling on hgl-ai#1444): hgl-ai's own farm code is Rust, so no
 /// step of its recipe declares or runs Python or Perl.
 #[test]

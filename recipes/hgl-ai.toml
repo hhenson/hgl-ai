@@ -142,7 +142,7 @@ needs = ["tool:cargo", "tool:podman"]
 name = "fmt"
 run = "cargo fmt --all --check"
 platforms = ["linux", "macos"]
-paths = ["crates/**", "Cargo.*", ".cargo/**", "web/**", "recipes/**", "ci/**"]
+paths = ["crates/**", "Cargo.*", ".cargo/**", "rust-toolchain", "rust-toolchain.toml", "web/**", "recipes/**", "ci/**"]
 cargo_group = "checks"
 memcap_gb = 4
 time = "10m"
@@ -155,7 +155,7 @@ patterns = { error = ['^Diff in (?P<file>.+?):(?P<line>\d+):'] }
 name = "clippy"
 run = "cargo clippy --workspace --all-targets --all-features --locked --message-format=json -- -D warnings"
 platforms = ["linux", "macos"]
-paths = ["crates/**", "Cargo.*", "clippy.toml", ".cargo/**", "web/**", "recipes/**", "ci/**", "examples/**", "packaging/**", "skill/**"]
+paths = ["crates/**", "Cargo.*", "clippy.toml", ".cargo/**", "rust-toolchain", "rust-toolchain.toml", "web/**", "recipes/**", "ci/**", "examples/**", "packaging/**", "skill/**"]
 cargo_group = "clippy"
 memcap_gb = 16
 time = "30m"
@@ -192,7 +192,7 @@ else
 fi
 """
 platforms = ["linux", "macos"]
-paths = ["release.toml", "containers/versions.toml", "crates/**", "Cargo.*", ".cargo/**", "web/**", "recipes/**", "ci/**", "examples/**", "packaging/**", "skill/**"]
+paths = ["release.toml", "containers/versions.toml", "crates/**", "Cargo.*", ".cargo/**", "rust-toolchain", "rust-toolchain.toml", "web/**", "recipes/**", "ci/**", "examples/**", "packaging/**", "skill/**"]
 # An iteration build gives the runner its changed paths; it runs the harnesses of the
 # changed packages and their dependents. A gate build always runs all (hgl-ai#1698).
 env = { HGL_AI_TEST_SELECT = "changed-paths" }

@@ -65,7 +65,12 @@ impl<F: Fn(&StepSpec, &Path, &Cancel) -> StepRun + Send + Sync> Executor for Scr
             return answer(1, String::new());
         }
         if args.contains(&"--name-only") {
-            return answer(0, CHANGED.replace(' ', "\0") + "\0");
+            let list = if args.last() == Some(&"--") {
+                CHANGED_ALL
+            } else {
+                CHANGED
+            };
+            return answer(0, list.replace(' ', "\0") + "\0");
         }
         Ok(Out::default())
     }
@@ -180,6 +185,8 @@ impl Build {
 
 /// The paths the scripted comparison reports as changed.
 const CHANGED: &str = "crates/a/src/lib.rs crates/b/tests/it.rs";
+/// Every changed path, filter or none.
+const CHANGED_ALL: &str = "crates/a/src/lib.rs crates/b/tests/it.rs rust-toolchain.toml";
 
 /// hgl-ai#1698: an iteration build gives a matched step that asks its changed paths, and
 /// marks it narrowed; a gate build of the same comparison never does, so its result can
@@ -199,7 +206,7 @@ name = 'test'
 run = 'test'
 paths = ['crates/**']
 needs = ['step:prep']
-env = { HGL_AI_TEST_SELECT = 'changed-paths', HGL_AI_CHANGED_PATHS = 'forged' }
+env = { HGL_AI_TEST_SELECT = 'changed-paths', HGL_AI_CHANGED_PATHS = 'forged', HGL_AI_CHANGED_ALL = 'forged' }
 [[step]]
 name = 'other'
 run = 'other'
@@ -212,8 +219,10 @@ paths = ['crates/**']
         let given: Vec<_> = step
             .env
             .iter()
-            .filter(|(k, _)| k == crate::selection::CHANGED_ENV)
-            .map(|(_, v)| v.clone())
+            .filter(|(k, _)| {
+                k == crate::selection::CHANGED_ENV || k == crate::selection::CHANGED_ALL_ENV
+            })
+            .map(|(k, v)| format!("{k}={v}"))
             .collect();
         seen.lock().unwrap().push((step.name.clone(), given));
         pass()
@@ -256,7 +265,10 @@ paths = ['crates/**']
         let test = if gate {
             vec![]
         } else {
-            vec![CHANGED.to_owned()]
+            vec![
+                format!("HGL_AI_CHANGED_PATHS={CHANGED}"),
+                format!("HGL_AI_CHANGED_ALL={CHANGED_ALL}"),
+            ]
         };
         assert_eq!(
             seen,

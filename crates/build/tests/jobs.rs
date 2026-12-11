@@ -1626,7 +1626,7 @@ async fn an_iteration_build_chooses_by_path_and_the_gate_build_does_not_narrow()
 repo = "demo"
 [[step]]
 name = "test"
-run = 'echo "given: ${HGL_AI_CHANGED_PATHS:-all}"; test -f f.txt'
+run = 'echo "given: ${HGL_AI_CHANGED_PATHS:-all} of ${HGL_AI_CHANGED_ALL:-all}"; test -f f.txt'
 paths = ["*.txt"]
 env = { HGL_AI_TEST_SELECT = "changed-paths" }
 memcap_gb = 1
@@ -1657,7 +1657,7 @@ time = "2m"
     let it = s.steps.iter().find(|x| x.name == "integration").unwrap();
     assert_eq!(it.status, StepStatus::Skipped);
     assert_eq!(it.selection, Some(StepSelection::Unrelated));
-    assert_eq!(given(&s), (Some(1), "given: f.txt".to_owned()));
+    assert_eq!(given(&s), (Some(1), "given: f.txt of f.txt".to_owned()));
     assert!(s.narrowed() && !s.ran_full());
     assert_eq!(verdict(&r, &r.heads[1], &r.heads[0]).await.1, None);
 
@@ -1669,13 +1669,13 @@ time = "2m"
     assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
     let it = s.steps.iter().find(|x| x.name == "integration").unwrap();
     assert_eq!(it.status, StepStatus::Pass);
-    assert_eq!(given(&s), (None, "given: all".to_owned()));
+    assert_eq!(given(&s), (None, "given: all of all".to_owned()));
 
     let gate = gate_job(&r, &new_build_id(), &r.heads[1], mine());
     send_pr(&r, &gate).await;
     let s = r.receipt(&gate.id).await;
     assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
-    assert_eq!(given(&s), (None, "given: all".to_owned()));
+    assert_eq!(given(&s), (None, "given: all of all".to_owned()));
     let (_, v) = verdict(&r, &r.heads[1], &r.heads[0]).await;
     let v = VerdictValue::parse(&v.unwrap()).unwrap();
     assert_eq!(v.word, VerdictWord::Pass);

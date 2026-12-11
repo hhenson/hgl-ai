@@ -90,7 +90,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   local `--pr-base` build, chooses its steps by `paths`; one naming `--steps` runs them
   all. A matched step with `env = { HGL_AI_TEST_SELECT = "changed-paths" }` gets
   `HGL_AI_CHANGED_PATHS`: the changed paths under its filter from the same exact-base
-  comparison, space-separated. A list over 2,000 paths or 64 KiB, or with a name outside
+  comparison, space-separated; and `HGL_AI_CHANGED_ALL`: every changed path, so a shared
+  input the filter leaves out still widens the choice. A list over 2,000 paths or 64 KiB, or with a name outside
   `[A-Za-z0-9._/@+-]`, is not given and the step runs in full. The summary records the
   count (`tests chosen from N changed paths`). Such a summary is never a verdict (its
   pass or fail is written as `not-run`) and never full. A gate build never gives the
@@ -99,9 +100,11 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   then runs those of: the changed packages and packages compiling in one of their files;
   every package depending on those (normal, dev or build); and packages whose sources
   name a changed path or walk up from `CARGO_MANIFEST_DIR` with `.parent()`. A changed
-  manifest, lockfile, `.cargo`, toolchain file, build script, or a path outside every
-  package runs the full suite. The step log's `test selection:` line gives the choice;
-  `hgl-ai-ci test-workspace --plan` prints it for `HGL_AI_CHANGED_PATHS` without running.
+  manifest, lockfile, `.cargo`, toolchain file or build script anywhere in the change,
+  or a path under the filter outside every package, runs the full suite; the recipe's
+  `test` paths include each of these, so one alone selects the step. The step log's `test selection:` line gives the choice;
+  `hgl-ai-ci test-workspace --plan` prints it without running (`HGL_AI_CHANGED_ALL`
+  defaults to `HGL_AI_CHANGED_PATHS` there).
   The names come from reading the sources, not from proof: a miss surfaces at the gate.
 - BUILD-15 compares the exact base commit to the prepared pull request merge.
   For a local or CI pull request build, check out that merge with its base available
