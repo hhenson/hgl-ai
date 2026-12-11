@@ -2722,6 +2722,15 @@ async fn a_partitioned_builder_stops_before_its_lease_expires() {
         "{:?}",
         cut_at.elapsed()
     );
+    // The queued write could not land: the build is marked to run again after a restart.
+    assert!(
+        r.root
+            .join("work/builder/logs/lab1")
+            .join(&job.id)
+            .join("requeued")
+            .is_file(),
+        "no requeue marker"
+    );
 }
 
 async fn log_fixture() -> Option<(Rig, hgl_ai_proto::build::Summary)> {
@@ -2880,6 +2889,193 @@ async fn restart_abandons_owned_runs_and_skips_cancelled_deliveries() {
             Some(expected)
         );
     }
+    r.stop().await;
+}
+
+/// hgl-ai#1699: a build the builder stopped to run again, whose queued write did not land
+/// (the hub still shows it running), is not stopped as `owner restarted` at the next start:
+/// its redelivery claims and runs it.
+#[tokio::test]
+async fn a_requeued_build_is_run_again_after_a_restart() {
+    let Some(mut r) = Rig::start().await else {
+        return;
+    };
+    let builder = service::lanes(&r.cfg, PathBuf::from("ssh")).unwrap()[0].record();
+    r.halt().await;
+    let job = r.job("20261127-150000-acacac", &r.heads[0]);
+    let mut running = hgl_ai_build::request::queued(&job, &builder);
+    running.status = BuildStatus::Running;
+    store::run_put(&r.bus, &running).await.unwrap();
+    let dir = r.root.join("work/builder/logs/lab1").join(&job.id);
+    // What the first run left: the request it was claimed for, and the marker.
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("request.json"), serde_json::to_vec(&job).unwrap()).unwrap();
+    std::fs::write(dir.join("requeued"), b"").unwrap();
+    r.send(&job).await;
+    let (stop, svc) = r.second();
+    r.stop = stop;
+    r.svc = Some(svc);
+    let done = r.receipt(&job.id).await;
+    assert_eq!(done.status, BuildStatus::Pass, "{:?}", done.reason);
+    assert!(
+        !dir.join("requeued").exists(),
+        "the marker outlived the claim"
+    );
+    r.stop().await;
+}
+
+/// Set the age of `path`'s modification time.
+fn age_file(path: &Path, age: Duration) {
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - age)
+        .unwrap();
+}
+
+/// hgl-ai#1699: a build claimed (the hub shows it running) and handed back while it waits
+/// for its remote, by a shutdown, is not stopped as `owner restarted` when the builder
+/// starts again: its redelivery runs it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_build_handed_back_in_the_remote_wait_runs_after_a_restart() {
+    let Some(mut r) = Rig::start_with(Opts {
+        remote: true,
+        ..Opts::default()
+    })
+    .await
+    else {
+        return;
+    };
+    let (go, marks) = (r.root.join("go"), r.root.join("marks"));
+    let _release = GoOnDrop(go.clone());
+    let recipe = format!(
+        "repo = \"demo\"\n[[step]]\nname = \"long\"\nmemcap_gb = 1\ntime = \"2m\"\n\
+         run = \"echo \\\"long $HGL_AI_BUILD_ID\\\" >> {m} && while [ ! -e {g} ]; do sleep 0.1; done\"\n",
+        m = marks.display(),
+        g = go.display(),
+    );
+    store::recipe_put(&r.bus, &recipe, None).await.unwrap();
+    let job = r.job("20261211-120000-0a0a0a", &r.heads[0]);
+    r.send_to(&job, "builder-win1").await;
+    until("the remote build did not start", || async {
+        std::fs::read_to_string(&marks).is_ok_and(|m| m.contains("long "))
+    })
+    .await;
+    // The remote goes away mid-step: the build waits for it to come back.
+    std::fs::write(r.root.join("winbox/down"), "").unwrap();
+    until("the build did not lose its remote", || async {
+        r.bus
+            .builders()
+            .await
+            .unwrap()
+            .iter()
+            .any(|b| b.label == "win1" && !b.reachable)
+    })
+    .await;
+    // The shutdown ends the wait; the job goes back to the inbox.
+    r.halt().await;
+    assert_eq!(
+        store::run_get(&r.bus, &job.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        BuildStatus::Running,
+        "the hub shows it running"
+    );
+    // The remote is back, the step ends, and the builder starts again.
+    std::fs::remove_file(r.root.join("winbox/down")).unwrap();
+    std::fs::write(&go, "").unwrap();
+    let cfg = r.cfg.clone();
+    let (stop, hup, svc) = r.incoming(&cfg, None);
+    r.stop = stop;
+    r.hup = hup;
+    r.svc = Some(svc);
+    let done = r.receipt(&job.id).await;
+    assert_eq!(done.status, BuildStatus::Pass, "{:?}", done.reason);
+    r.stop().await;
+}
+
+/// hgl-ai#1699: a sweep that comes before the delayed redelivery leaves an overdue
+/// requeued build alone, however long the delivery waits (a lost NAK, a busy slot: here
+/// an hour past the marker), unlike an overdue run with no marker; the redelivery then
+/// claims and runs it. Once the stream has dropped the job's note (14 days) its marker
+/// no longer holds the sweep off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sweep_before_the_redelivery_leaves_a_requeued_build() {
+    use hgl_ai_proto::timer::{PendingTick, SCHEDULE_BUILDER_SWEEP, TimerName, tick_event_id};
+
+    let Some(r) = Rig::start().await else {
+        return;
+    };
+    until("builder startup", || async {
+        r.bus
+            .builders()
+            .await
+            .unwrap()
+            .iter()
+            .any(|b| b.label == r.lane.label)
+    })
+    .await;
+    let now = chrono::Utc::now().timestamp();
+    let old = hgl_ai_proto::timer::secs_to_stamp(now - r.cfg.turn_timeout().as_secs() as i64 - 600);
+    let builder = r.lane.record();
+    let job = r.job("20261127-150000-000000", &r.heads[0]);
+    // Ids sort by key: the unmarked run, stopped by the same sweep, comes after.
+    let unmarked = r.job("20261127-150000-000001", &r.heads[0]);
+    let mut marked_run = hgl_ai_build::request::queued(&job, &builder);
+    marked_run.status = BuildStatus::Running;
+    marked_run.started_at = old.clone();
+    let mut unmarked_run = hgl_ai_build::request::queued(&unmarked, &builder);
+    unmarked_run.status = BuildStatus::Running;
+    unmarked_run.started_at = old.clone();
+    let gone = r.job("20261127-150000-000002", &r.heads[0]);
+    let mut gone_run = hgl_ai_build::request::queued(&gone, &builder);
+    gone_run.status = BuildStatus::Running;
+    gone_run.started_at = old;
+    for run in [&marked_run, &unmarked_run, &gone_run] {
+        store::run_put(&r.bus, run).await.unwrap();
+    }
+    let logs = r.root.join("work/builder/logs/lab1");
+    let dir = logs.join(&job.id);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("request.json"), serde_json::to_vec(&job).unwrap()).unwrap();
+    std::fs::write(dir.join("requeued"), b"").unwrap();
+    age_file(&dir.join("requeued"), Duration::from_secs(3600));
+    // Its note is older than the stream keeps: no delivery can come.
+    let gone_dir = logs.join(&gone.id);
+    std::fs::create_dir_all(&gone_dir).unwrap();
+    std::fs::write(gone_dir.join("requeued"), b"").unwrap();
+    age_file(&gone_dir.join("requeued"), Duration::from_secs(15 * 86_400));
+    let schedule = TimerName::new(SCHEDULE_BUILDER_SWEEP).unwrap();
+    let tick = PendingTick {
+        id: tick_event_id(&schedule, i128::from(now), 1, 1),
+        seq: 1,
+        due: now,
+        fired_at: now,
+        not_after: now + 120,
+        manual: true,
+    };
+    r.bus
+        .publish_hub_event(&tick.to_event(&schedule, "scheduler"))
+        .await
+        .unwrap();
+    // Both stopped, and the marked one is read before either: ids sort by key.
+    for id in [&unmarked.id, &gone.id] {
+        until("orphan sweep", || async {
+            store::run_get(&r.bus, id)
+                .await
+                .unwrap()
+                .is_some_and(|s| s.status == BuildStatus::Stopped)
+        })
+        .await;
+    }
+    let kept = store::run_get(&r.bus, &job.id).await.unwrap().unwrap();
+    assert_eq!(kept.status, BuildStatus::Running, "{:?}", kept.reason);
+    r.send(&job).await;
+    let done = r.receipt(&job.id).await;
+    assert_eq!(done.status, BuildStatus::Pass, "{:?}", done.reason);
     r.stop().await;
 }
 
