@@ -413,6 +413,6 @@ skill/SKILL.md	hgl_core	1	deployment	Operator guidance embeds a deployment value
 skill/SKILL.md	hgl_spec	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 skill/SKILL.md	kimi-code/k3.1-pro	3	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 skill/SKILL.md	r9	2	protocol	r9 is an existing quoted protocol/documentation example in skill/SKILL.md, not a deployment route
-skill/controller-runbook.md	GitHub	2	deployment	Operational guidance still names the old forge provider; generate provider-neutral instructions (#856)
+skill/controller-runbook.md	GitHub	1	deployment	Operational guidance still names the old forge provider; generate provider-neutral instructions (#856)
 docs/install-profiles.md	slack.com	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 docs/install-profiles.md	.slack.com	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
