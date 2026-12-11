@@ -358,6 +358,7 @@ async fn a_lost_running_with_a_queued_replacement_is_asked_once() {
         free_gb: None,
         toolchains: Default::default(),
         missing_toolchains: Default::default(),
+        sdks: None,
         updated_at: hgl_ai_proto::utc_now_stamp(),
         restarts: None,
         outgoing: None,
@@ -673,6 +674,74 @@ async fn gate_queue_attaches_cancels_and_recovers_without_a_heartbeat() {
     assert!(
         matches!(request(&other, 7).await, VerdictState::Building(s) if s.ends_with("of parked"))
     );
+}
+
+/// hgl-ai#1690: a gate build places only on builders whose advertised `[builder.sdk]`
+/// keys cover the recipe's, and a missing-SDK result from a stale record is asked again
+/// once, on another builder that advertises the key; a second one is the verdict.
+#[tokio::test]
+async fn a_missing_sdk_gate_build_is_retried_once_on_a_builder_that_has_it() {
+    use crate::builds::{VerdictState, verdict_state};
+    use hgl_ai_build::{request, store};
+    use hgl_ai_proto::build::{BuildStatus, StepStatus, StepSummary};
+    let Some(r) = GateRig::start(false).await else {
+        return;
+    };
+    let recipe = "repo = \"demo\"\n[[step]]\nname = \"check\"\nrun = \"true\"\nneeds = [\"sdk:hgraph-sdks\"]\n";
+    store::recipe_put(&r.b, recipe, None).await.unwrap();
+    let keys = |k: &[&str]| Some(k.iter().map(|k| k.to_string()).collect());
+    let mut parked = super::train::parked_builder(&r).await;
+    parked.busy = 0;
+    parked.sdks = keys(&[]);
+    r.b.builder_put(&parked).await.unwrap();
+    let builds = controller_builds();
+    let request = async || {
+        verdict_state(Some(&r.b), Some(&builds), "demo", 7, r.name, &r.head, &r.m1)
+            .await
+            .unwrap()
+    };
+    // The only builder advertises no hgraph-sdks: refused, naming the key.
+    assert!(
+        matches!(request().await, VerdictState::Missing(Some(s)) if s.contains("sdk:hgraph-sdks") && s.contains("parked lacks")),
+    );
+    // Its stale record now claims the key: the build goes there and does not run.
+    parked.sdks = keys(&["hgraph-sdks"]);
+    r.b.builder_put(&parked).await.unwrap();
+    assert!(matches!(request().await, VerdictState::Building(s) if s.ends_with("of parked")));
+    let not_run = async |host: &str| {
+        let mut run = store::runs(&r.b, None, false, 10)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|s| s.host == host && s.status == BuildStatus::Queued)
+            .unwrap();
+        run.status = BuildStatus::NotRun;
+        let mut st = StepSummary::new("check", StepStatus::NotRun);
+        st.reason = Some(request::missing_sdk_reason("hgraph-sdks"));
+        run.steps = vec![st];
+        store::run_put(&r.b, &run).await.unwrap();
+    };
+    not_run("parked").await;
+    // No other builder advertises it: nothing is asked.
+    assert!(
+        matches!(request().await, VerdictState::Missing(Some(s)) if s.contains("no other live") && s.contains("sdk:hgraph-sdks")),
+    );
+    let mut spare = parked.clone();
+    spare.label = "spare".into();
+    spare.inbox = hgl_ai_proto::build::builder_inbox("spare").unwrap();
+    let mut unknown = spare.clone();
+    unknown.label = "unknown".into();
+    unknown.inbox = hgl_ai_proto::build::builder_inbox("unknown").unwrap();
+    unknown.sdks = None;
+    r.b.builder_put(&unknown).await.unwrap();
+    r.b.builder_put(&spare).await.unwrap();
+    assert!(matches!(request().await, VerdictState::Building(s) if s.ends_with("of spare")));
+    // The retry did not run either: no third ask.
+    not_run("spare").await;
+    assert!(
+        matches!(request().await, VerdictState::NotRun(s) if s.contains("needs sdk:hgraph-sdks")),
+    );
+    assert_eq!(store::runs(&r.b, None, false, 10).await.unwrap().len(), 2);
 }
 
 #[tokio::test]

@@ -53,6 +53,10 @@ struct Asked {
     builder: String,
     /// Asks for this head, `main` and recipe so far.
     asks: u32,
+    /// Asked again after a build did not run for a missing `[builder.sdk]` key: that retry
+    /// is made once (hgl-ai#1690).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    sdk_retried: bool,
 }
 
 /// Dispatch intent shared across commands. Older train slots omit the originating
@@ -594,11 +598,14 @@ pub(crate) async fn observe(
             .as_ref()
             .and_then(|r| r.not_run_reason())
             .or_else(|| refused.and_then(|v| v.reason.clone()));
-        // These the gate asks again.
+        // These the gate asks again; a missing SDK once, elsewhere (hgl-ai#1690).
+        let sdk_retry = reason.as_deref().and_then(request::missing_sdk).is_some()
+            && !dispatch.as_ref().is_some_and(|d| d.asked.sdk_retried);
         return Ok(match reason.as_deref() {
             Some(store::CARGO_CACHE_MISS | store::ABANDONED | store::CANCELLED) => {
                 Observed::missing()
             }
+            _ if sdk_retry => Observed::missing(),
             _ => of("not run", asked),
         });
     }
@@ -836,6 +843,7 @@ async fn pending_legacy(
                         id: job.id,
                         builder: builder.label.clone(),
                         asks: 1,
+                        sdk_retried: false,
                     },
                     sent: true,
                     exhausted: false,
@@ -1020,6 +1028,9 @@ async fn resolve(
     let mut avoid = None;
     let mut lost = None;
     let mut attempts = a.map_or(0, |a| a.asks);
+    let mut sdk_retried = a.is_some_and(|a| a.sdk_retried);
+    // The keys a build did not run for, to retry once on a builder advertising them.
+    let mut lacked = std::collections::BTreeSet::new();
     if let Some((id, label)) = observed {
         let reason = run
             .as_ref()
@@ -1037,6 +1048,12 @@ async fn resolve(
             let reason = reason.unwrap_or_else(|| "no reason given".into());
             match reason.as_str() {
                 store::CARGO_CACHE_MISS => avoid = Some(label),
+                r if !sdk_retried && request::missing_sdk(r).is_some() => {
+                    avoid = Some(label);
+                    sdk_retried = true;
+                    lacked.extend(request::missing_sdk(r).map(str::to_owned));
+                    lacked.extend(run.iter().flat_map(request::summary_missing_sdks));
+                }
                 store::ABANDONED | store::CANCELLED => {}
                 _ if moved || train || memory.as_ref().is_some_and(|a| a.id == id) => {
                     return Ok(VerdictState::NotRun(reason));
@@ -1166,8 +1183,41 @@ async fn resolve(
         live
     };
     let slot = hgl_ai_proto::build::ChangeSlot::of(w.repo, w.pr, w.head);
-    let Some(builder) = request::choose(&live, platform, None, Some(&slot)) else {
-        let why = format!("no live {platform} builder is registered");
+    let mut needs = match store::recipe_get(bus, w.repo, Some(w.recipe))
+        .await
+        .map_err(store_err)?
+    {
+        Some(stored) => request::sdk_needs(&stored.recipe, platform, None),
+        None => Default::default(),
+    };
+    let lacked_any = !lacked.is_empty();
+    let live = if lacked.is_empty() {
+        live
+    } else {
+        // A retry goes only to a builder that advertises the keys (hgl-ai#1690).
+        needs.extend(lacked);
+        live.into_iter()
+            .filter(|b| request::serves(b, &needs) == Some(true))
+            .collect()
+    };
+    let chosen = match request::choose_serving(&live, platform, None, Some(&slot), &needs) {
+        Ok(chosen) => chosen,
+        Err(why) => {
+            return Ok(VerdictState::Missing(Some(match lost {
+                Some(l) => format!("{l}; {why}"),
+                None => why,
+            })));
+        }
+    };
+    let Some(builder) = chosen else {
+        let why = if lacked_any {
+            format!(
+                "no other live {platform} builder advertises sdk:{}",
+                needs.iter().cloned().collect::<Vec<_>>().join(", sdk:")
+            )
+        } else {
+            format!("no live {platform} builder is registered")
+        };
         return Ok(VerdictState::Missing(Some(match lost {
             Some(l) => format!("{l}; {why}"),
             None => why,
@@ -1187,6 +1237,7 @@ async fn resolve(
         } else {
             attempts + 1
         },
+        sdk_retried,
     };
     let mut d = Dispatch {
         asked: a.clone(),

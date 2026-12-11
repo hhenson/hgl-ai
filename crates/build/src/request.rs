@@ -2,6 +2,8 @@
 //! queued summary on the hub, and the note. `build run --platform` and the merge gate's
 //! gate builds (BUILD-15) send through here.
 
+use std::collections::BTreeSet;
+
 use hgl_ai_bus::Bus;
 use hgl_ai_proto::build::{
     BUILD_VERSION, BuildJob, BuildStatus, BuilderRecord, ChangeSlot, Platform, Summary, Tests,
@@ -9,6 +11,7 @@ use hgl_ai_proto::build::{
 pub use hgl_ai_proto::build::{BuildMove, move_key};
 use hgl_ai_proto::{Kind, Note, Seat, utc_now_stamp};
 
+use crate::recipe::{Need, Recipe};
 use crate::store::{self, StoreError};
 
 /// The run CAS fences the old writer and records the destination before it can
@@ -59,6 +62,140 @@ pub fn choose(
         )
     });
     c.first().map(|b| (*b).clone())
+}
+
+/// What a step says when its builder has no `[builder.sdk]` key `name`; [`missing_sdk`]
+/// reads it back.
+pub fn missing_sdk_reason(name: &str) -> String {
+    format!("needs sdk:{name}: set its prefix in [builder.sdk] of this host")
+}
+
+/// The SDK key a [`missing_sdk_reason`] names.
+pub fn missing_sdk(reason: &str) -> Option<&str> {
+    let rest = reason.strip_prefix("needs sdk:")?;
+    let (name, hint) = rest.split_once(':')?;
+    (hint
+        .trim_start()
+        .starts_with("set its prefix in [builder.sdk]")
+        && Need::parse(&format!("sdk:{name}")).is_ok())
+    .then_some(name)
+}
+
+/// The SDK keys a finished build did not run for: its not-run steps' [`missing_sdk`] keys.
+pub fn summary_missing_sdks(s: &Summary) -> BTreeSet<String> {
+    if s.status != BuildStatus::NotRun {
+        return BTreeSet::new();
+    }
+    s.steps
+        .iter()
+        .filter(|st| st.status == hgl_ai_proto::build::StepStatus::NotRun)
+        .filter_map(|st| st.reason.as_deref().and_then(missing_sdk))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The `[builder.sdk]` keys a job needs on `platform`: those of `steps` when it names them,
+/// else of every step of the platform.
+pub fn sdk_needs(
+    recipe: &Recipe,
+    platform: Platform,
+    steps: Option<&[String]>,
+) -> BTreeSet<String> {
+    recipe
+        .steps
+        .iter()
+        .filter(|step| step.applies(platform))
+        .filter(|step| steps.is_none_or(|names| names.contains(&step.name)))
+        .flat_map(|step| step.needs())
+        .filter_map(|need| match need {
+            Need::Sdk(name) => Some(name),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether `b` advertises every key of `needs`; `None` for a builder that does not report
+/// its keys.
+pub fn serves(b: &BuilderRecord, needs: &BTreeSet<String>) -> Option<bool> {
+    b.sdks.as_ref().map(|have| needs.is_subset(have))
+}
+
+/// [`choose`] among the builders that can serve `needs` (hgl-ai#1690): those advertising
+/// every key first, then those that report no keys. `Err` refuses the job, naming the
+/// missing keys, when every builder [`choose`] could take advertises lacking one.
+pub fn choose_serving(
+    builders: &[BuilderRecord],
+    platform: Platform,
+    label: Option<&str>,
+    change: Option<&ChangeSlot>,
+    needs: &BTreeSet<String>,
+) -> Result<Option<BuilderRecord>, String> {
+    if needs.is_empty() {
+        return Ok(choose(builders, platform, label, change));
+    }
+    for known in [Some(true), None] {
+        let c: Vec<_> = builders
+            .iter()
+            .filter(|b| serves(b, needs) == known)
+            .cloned()
+            .collect();
+        if let Some(b) = choose(&c, platform, label, change) {
+            return Ok(Some(b));
+        }
+    }
+    if choose(builders, platform, label, change).is_none() {
+        return Ok(None);
+    }
+    Err(sdk_refusal(builders, platform, label, needs))
+}
+
+/// Why no builder of `platform` (or `label`) can take a job needing `needs`.
+fn sdk_refusal(
+    builders: &[BuilderRecord],
+    platform: Platform,
+    label: Option<&str>,
+    needs: &BTreeSet<String>,
+) -> String {
+    let lacking: Vec<String> = builders
+        .iter()
+        .filter(|b| b.platform == platform && b.state != "retired")
+        .filter(|b| label.is_none_or(|l| b.label == l))
+        .filter_map(|b| {
+            let have = b.sdks.as_ref()?;
+            let missing: Vec<_> = needs.difference(have).map(|n| format!("sdk:{n}")).collect();
+            (!missing.is_empty()).then(|| format!("{} lacks {}", b.label, missing.join(", ")))
+        })
+        .collect();
+    let needs: Vec<_> = needs.iter().map(|n| format!("sdk:{n}")).collect();
+    format!(
+        "no {platform} builder{} advertises {} in [builder.sdk] ({})",
+        label.map(|l| format!(" {l}")).unwrap_or_default(),
+        needs.join(", "),
+        lacking.join("; ")
+    )
+}
+
+/// The builder to retry a finished build on, once (hgl-ai#1690): when it did not run for a
+/// missing `[builder.sdk]` key, another builder that advertises that key and `needs`.
+/// Builders that do not report their keys are not retried on.
+pub fn reroute(
+    builders: &[BuilderRecord],
+    done: &Summary,
+    platform: Platform,
+    change: Option<&ChangeSlot>,
+    needs: &BTreeSet<String>,
+) -> Option<BuilderRecord> {
+    let missing = summary_missing_sdks(done);
+    if missing.is_empty() {
+        return None;
+    }
+    let needs: BTreeSet<String> = needs.union(&missing).cloned().collect();
+    let c: Vec<_> = builders
+        .iter()
+        .filter(|b| b.label != done.host && serves(b, &needs) == Some(true))
+        .cloned()
+        .collect();
+    choose(&c, platform, None, change)
 }
 
 /// The summary of a job sent and not started, as `build status` shows it until the builder
@@ -136,4 +273,210 @@ pub fn note(sender: Seat, b: &BuilderRecord, job: &BuildJob) -> Result<Note, Sto
     n.base = job.base.clone();
     n.issue = job.issue;
     Ok(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hgl_ai_proto::build::{StepStatus, StepSummary};
+
+    fn builder(label: &str, busy: u32, sdks: Option<&[&str]>) -> BuilderRecord {
+        let mut b: BuilderRecord = serde_json::from_value(serde_json::json!({
+            "label": label,
+            "inbox": format!("builder-{label}"),
+            "platform": "macos",
+            "executor": "local",
+            "reachable": true,
+            "state": "active",
+            "slots": 4,
+            "busy": busy,
+            "updated_at": "20261211T000000Z"
+        }))
+        .unwrap();
+        b.sdks = sdks.map(|keys| keys.iter().map(|k| k.to_string()).collect());
+        b
+    }
+
+    fn recipe() -> Recipe {
+        Recipe::parse(
+            r#"
+repo = "hgl_core"
+[[step]]
+name = "unit"
+run = "true"
+[[step]]
+name = "compiler"
+run = "true"
+platforms = ["macos"]
+needs = ["sdk:hgraph-sdks", "tool:cmake"]
+[[step]]
+name = "linux-only"
+run = "true"
+platforms = ["linux"]
+needs = ["sdk:linux-sdk"]
+"#,
+        )
+        .unwrap()
+    }
+
+    fn needs(keys: &[&str]) -> BTreeSet<String> {
+        keys.iter().map(|k| k.to_string()).collect()
+    }
+
+    fn not_run(host: &str, reason: &str) -> Summary {
+        let job = BuildJob {
+            train_base: Vec::new(),
+            v: BUILD_VERSION,
+            id: "20261211-043446-ddf991".into(),
+            repo: "hgl_core".into(),
+            head: "1".repeat(40),
+            base: None,
+            issue: 0,
+            steps: None,
+            recipe_rev: None,
+            keep_going: false,
+            cold: false,
+            worktree: false,
+            source: None,
+            verdict: None,
+            full: false,
+            reply_to: hgl_ai_proto::build::reply_seat("20261211-043446-ddf991").unwrap(),
+            notify: None,
+            requester: "w48".into(),
+        };
+        let mut s = queued(&job, &builder(host, 0, None));
+        s.status = BuildStatus::NotRun;
+        let mut st = StepSummary::new("compiler", StepStatus::NotRun);
+        st.reason = Some(reason.into());
+        s.steps.push(st);
+        s
+    }
+
+    /// hgl-ai#1690: the step's reason and the reader agree, and other reasons are not read
+    /// as a missing SDK.
+    #[test]
+    fn a_missing_sdk_reason_names_its_key() {
+        let r = missing_sdk_reason("hgraph-sdks");
+        assert_eq!(
+            r,
+            "needs sdk:hgraph-sdks: set its prefix in [builder.sdk] of this host"
+        );
+        assert_eq!(missing_sdk(&r), Some("hgraph-sdks"));
+        assert_eq!(missing_sdk("needs tool:cmake: not on PATH"), None);
+        assert_eq!(missing_sdk("needs sdk:x: something else"), None);
+        assert_eq!(missing_sdk("compiler did not run"), None);
+    }
+
+    /// The keys are those of the platform's steps, or of the steps named.
+    #[test]
+    fn sdk_needs_follow_the_platform_and_the_step_selection() {
+        let r = recipe();
+        assert_eq!(
+            sdk_needs(&r, Platform::Macos, None),
+            needs(&["hgraph-sdks"])
+        );
+        assert_eq!(sdk_needs(&r, Platform::Linux, None), needs(&["linux-sdk"]));
+        let unit = ["unit".to_string()];
+        assert!(sdk_needs(&r, Platform::Macos, Some(&unit)).is_empty());
+    }
+
+    /// mac256 (no hgraph-sdks) is idle and mac192 (has it) is busy: the job goes to
+    /// mac192. A builder that reports no keys is taken only when none advertises them.
+    #[test]
+    fn placement_prefers_a_builder_that_advertises_the_keys() {
+        let n = needs(&["hgraph-sdks"]);
+        let mac256 = builder("mac256", 0, Some(&["other"]));
+        let mac192 = builder("mac192", 3, Some(&["hgraph-sdks"]));
+        let legacy = builder("legacy", 0, None);
+        let all = [mac256.clone(), mac192.clone(), legacy.clone()];
+        let pick = |bs: &[BuilderRecord], label: Option<&str>| {
+            choose_serving(bs, Platform::Macos, label, None, &n).map(|b| b.map(|b| b.label))
+        };
+        assert_eq!(pick(&all, None), Ok(Some("mac192".into())));
+        assert_eq!(
+            pick(&[mac256.clone(), legacy.clone()], None),
+            Ok(Some("legacy".into()))
+        );
+        // Without the requirement, the least busy wins as before.
+        assert_eq!(
+            choose_serving(&all, Platform::Macos, None, None, &BTreeSet::new())
+                .unwrap()
+                .unwrap()
+                .label,
+            "legacy"
+        );
+        assert_eq!(pick(&[], None), Ok(None));
+    }
+
+    /// hgl-ai#1690: with no builder advertising the key, the job is refused at submit
+    /// time, naming the key and each builder that lacks it.
+    #[test]
+    fn a_missing_key_is_refused_at_submit() {
+        let n = needs(&["hgraph-sdks"]);
+        let mac256 = builder("mac256", 0, Some(&[]));
+        let mac192 = builder("mac192", 0, Some(&["hgraph-sdks"]));
+        let why = choose_serving(
+            std::slice::from_ref(&mac256),
+            Platform::Macos,
+            None,
+            None,
+            &n,
+        )
+        .unwrap_err();
+        assert_eq!(
+            why,
+            "no macos builder advertises sdk:hgraph-sdks in [builder.sdk] (mac256 lacks sdk:hgraph-sdks)"
+        );
+        // A named builder that lacks it is refused even when another has it.
+        let why = choose_serving(&[mac256, mac192], Platform::Macos, Some("mac256"), None, &n)
+            .unwrap_err();
+        assert!(
+            why.starts_with("no macos builder mac256 advertises"),
+            "{why}"
+        );
+    }
+
+    /// A missing-SDK result is retried on another builder that advertises the key; not
+    /// on the one that failed, nor on one that does not report its keys, and not for
+    /// another not-run reason.
+    #[test]
+    fn a_missing_sdk_result_is_rerouted_to_a_compatible_builder() {
+        let stale = builder("mac256", 0, Some(&["hgraph-sdks"]));
+        let mac192 = builder("mac192", 2, Some(&["hgraph-sdks"]));
+        let legacy = builder("legacy", 0, None);
+        let done = not_run("mac256", &missing_sdk_reason("hgraph-sdks"));
+        let all = [stale.clone(), mac192.clone(), legacy.clone()];
+        assert_eq!(
+            reroute(&all, &done, Platform::Macos, None, &BTreeSet::new()).map(|b| b.label),
+            Some("mac192".into())
+        );
+        assert!(
+            reroute(
+                &[stale.clone(), legacy],
+                &done,
+                Platform::Macos,
+                None,
+                &BTreeSet::new()
+            )
+            .is_none()
+        );
+        let other = not_run("mac256", "needs tool:cmake: not on PATH");
+        assert!(reroute(&all, &other, Platform::Macos, None, &BTreeSet::new()).is_none());
+        let mut passed = done.clone();
+        passed.status = BuildStatus::Pass;
+        assert!(reroute(&all, &passed, Platform::Macos, None, &BTreeSet::new()).is_none());
+    }
+
+    /// Builders advertise key names only; older records without them still parse.
+    #[test]
+    fn builder_records_carry_sdk_key_names() {
+        let b = builder("mac192", 0, Some(&["hgraph-sdks"]));
+        let json = serde_json::to_value(&b).unwrap();
+        assert_eq!(json["sdks"], serde_json::json!(["hgraph-sdks"]));
+        let legacy = builder("legacy", 0, None);
+        let json = serde_json::to_value(&legacy).unwrap();
+        assert!(json.get("sdks").is_none());
+        let back: BuilderRecord = serde_json::from_value(json).unwrap();
+        assert_eq!(back.sdks, None);
+    }
 }

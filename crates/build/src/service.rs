@@ -531,6 +531,7 @@ impl Lane {
             free_gb: probe.free_gb,
             toolchains: probe.toolchains,
             missing_toolchains: probe.missing_toolchains,
+            sdks: Some(self.exec.sdk_names().into_iter().collect()),
             updated_at: utc_now_stamp(),
             restarts: self.restarts.get().cloned(),
             outgoing: self
