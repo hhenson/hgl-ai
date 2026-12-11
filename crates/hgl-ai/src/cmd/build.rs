@@ -647,7 +647,10 @@ fn print_summary(ctx: &Ctx, s: &Summary) {
     if ctx.json {
         println!("{}", serde_json::to_string_pretty(s).unwrap_or_default());
     } else {
-        print!("{}", summary::render(s));
+        // A running build's record stands still between steps; its time does not.
+        let mut s = s.clone();
+        s.wall_ms = s.wall_ms_at(chrono::Utc::now());
+        print!("{}", summary::render(&s));
     }
 }
 
@@ -2007,7 +2010,7 @@ async fn list(ctx: &Ctx, repo: Option<String>, failed: bool, limit: usize) -> an
             s.host,
             s.platform,
             s.status,
-            summary::ms(s.wall_ms),
+            summary::ms(s.wall_ms_at(chrono::Utc::now())),
             s.errors_total,
             s.tests.failed
         );
