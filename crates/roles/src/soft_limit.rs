@@ -27,7 +27,8 @@ const PUBLISH_ATTEMPT: Duration = Duration::from_secs(30);
 /// TERM/KILL and reap path as the bridge's other stop requests.
 pub(crate) struct Control {
     pub turn_id: String,
-    pub hard: Duration,
+    pub started: tokio::time::Instant,
+    pub hard_at: tokio::time::Instant,
     pub stop: watch::Sender<Stop>,
     pub replies: mpsc::UnboundedReceiver<SoftLimitAnswer>,
 }
@@ -44,10 +45,8 @@ pub(crate) async fn beside<B: BusApi, T>(
     mut control: Control,
     mut event: impl FnMut(u64, Duration) -> Event,
 ) -> T {
-    let started = tokio::time::Instant::now();
-    let hard_at = started + control.hard;
+    let mut next = after.map(|after| control.started + after);
     let mut soft = after;
-    let mut next = after.map(|after| started + after);
     let mut sequence = 0_u64;
     let mut current: Option<Event> = None;
     let mut answered: Option<String> = None;
@@ -87,7 +86,8 @@ pub(crate) async fn beside<B: BusApi, T>(
                     continue;
                 };
                 let Some(warning) = current.as_ref() else { continue };
-                if answer.turn != control.turn_id
+                let now = tokio::time::Instant::now();
+                if now >= control.hard_at || answer.turn != control.turn_id
                     || answer.warning != warning.id
                     || answered.as_deref() == Some(&answer.warning)
                 {
@@ -95,9 +95,8 @@ pub(crate) async fn beside<B: BusApi, T>(
                 }
                 match answer.decision {
                     SoftLimitDecision::GoOn { after_secs } => {
-                        let now = tokio::time::Instant::now();
                         let deadline = now.checked_add(Duration::from_secs(after_secs));
-                        if deadline.is_some_and(|deadline| deadline > now && deadline < hard_at) {
+                        if deadline.is_some_and(|deadline| deadline > now && deadline < control.hard_at) {
                             soft = Some(Duration::from_secs(after_secs));
                             next = deadline;
                             answered = Some(answer.warning);
@@ -222,10 +221,12 @@ mod tests {
     fn control() -> (Control, mpsc::UnboundedSender<SoftLimitAnswer>) {
         let (answers, replies) = mpsc::unbounded_channel();
         let (stop, _) = watch::channel(Stop::None);
+        let started = Instant::now();
         (
             Control {
                 turn_id: "turn-1".into(),
-                hard: HARD,
+                started,
+                hard_at: started + HARD,
                 stop,
                 replies,
             },
@@ -437,25 +438,70 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_go_on_deadline_at_or_past_the_original_hard_limit_is_rejected() {
-        for after_secs in [HARD.as_secs() - SOFT.as_secs(), HARD.as_secs() + 1] {
-            let bus = FakeBus::default();
-            let (control, answers) = control();
-            let actor = async {
-                sleep(SOFT + MARGIN).await;
-                let warning = bus.events_published()[0].clone();
+    async fn a_go_on_deadline_equal_to_the_hard_limit_leaves_the_warning_open() {
+        rejected_then_renewed(Duration::ZERO).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_go_on_deadline_beyond_the_hard_limit_leaves_the_warning_open() {
+        rejected_then_renewed(MARGIN).await;
+    }
+
+    async fn rejected_then_renewed(overrun: Duration) {
+        let received_at = SOFT + MARGIN;
+        let bus = FakeBus::default();
+        let (control, answers) = control();
+        let hard_at = control.hard_at;
+        let actor = async {
+            sleep(received_at).await;
+            let candidate = HARD - received_at + overrun;
+            assert_eq!(Instant::now() + candidate, hard_at + overrun);
+            let warning = bus.events_published()[0].clone();
+            for interval in [candidate, RETRY] {
                 answers
                     .send(answer(
                         "turn-1",
                         &warning,
-                        SoftLimitDecision::GoOn { after_secs },
+                        SoftLimitDecision::GoOn {
+                            after_secs: interval.as_secs(),
+                        },
                     ))
                     .unwrap();
-            };
-            let (ran, ()) = tokio::join!(turn_with(control, &bus, HARD), actor);
-            assert_eq!(ran, HARD);
+            }
+            sleep(RETRY - MARGIN).await;
             assert_eq!(bus.events_published().len(), 1);
-        }
+            sleep(MARGIN * 2).await;
+            let warnings = bus.events_published();
+            assert_eq!(
+                warnings.len(),
+                2,
+                "the short answer was accepted: {overrun:?}"
+            );
+            assert_ne!(warning.id, warnings[1].id);
+            assert_eq!(warnings[1].progress.as_deref(), Some("soft 15s"));
+        };
+        let (ran, ()) = tokio::join!(turn_with(control, &bus, HARD), actor);
+        assert_eq!(ran, HARD);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_end_at_the_hard_deadline_cannot_stop_the_turn() {
+        let bus = FakeBus::default();
+        let (control, answers) = control();
+        let stop = control.stop.subscribe();
+        let actor = async {
+            sleep(HARD).await;
+            answers
+                .send(answer(
+                    "turn-1",
+                    &bus.events_published()[0],
+                    SoftLimitDecision::End {},
+                ))
+                .unwrap();
+        };
+        // The cap has reached its limit but its waiter has yet to return.
+        tokio::join!(turn_with(control, &bus, HARD + RETRY), actor);
+        assert_eq!(*stop.borrow(), Stop::None);
     }
 
     #[tokio::test(start_paused = true)]

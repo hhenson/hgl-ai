@@ -115,7 +115,7 @@ impl Runner for ConfiguredRunner {
             prompt,
             Limits {
                 mem_bytes: self.mem_bytes,
-                timeout: MODEL_TIMEOUT,
+                deadline: tokio::time::Instant::now() + MODEL_TIMEOUT,
                 kill_grace: Duration::from_secs(2),
                 max_line: 0,
                 method: None,

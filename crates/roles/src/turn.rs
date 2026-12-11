@@ -930,13 +930,6 @@ impl<B: BusApi> Execution<'_, B> {
             tracing::warn!(dir = %dir.display(), "recording the prompt: {e}");
         }
         tracing::info!(seat = %name, target = %job.target, runtime = %r.runtime, model = %r.model, resume = resume.is_some(), "turn starting");
-        let limits = Limits {
-            mem_bytes: mem_gb.saturating_mul(1 << 30),
-            timeout: self.opts.turn_timeout,
-            kill_grace: self.opts.kill_grace,
-            max_line: self.opts.max_line,
-            method: self.opts.cap_method,
-        };
         // The turn id is the marker of the turn's processes (`HGL_AI_TURN`) and the id of
         // its record; the CLI audit uses the marker's presence.
         let marker = turn_id.to_string();
@@ -998,6 +991,14 @@ impl<B: BusApi> Execution<'_, B> {
             captured,
         } = {
             let live = LiveCapture::default();
+            let started = tokio::time::Instant::now();
+            let limits = Limits {
+                mem_bytes: mem_gb.saturating_mul(1 << 30),
+                deadline: started + self.opts.turn_timeout,
+                kill_grace: self.opts.kill_grace,
+                max_line: self.opts.max_line,
+                method: self.opts.cap_method,
+            };
             let run = turn.run(
                 &self.opts.usage_sources.credentials,
                 sandbox.as_ref(),
@@ -1016,7 +1017,8 @@ impl<B: BusApi> Execution<'_, B> {
             let soft = self.opts.turn_soft_timeout;
             let control = soft_limit::Control {
                 turn_id: turn_id.into(),
-                hard: self.opts.turn_timeout,
+                started,
+                hard_at: limits.deadline,
                 stop: job.stop_control.clone(),
                 replies: job
                     .soft_limit_replies

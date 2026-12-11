@@ -984,24 +984,39 @@ impl CapChild {
     /// Block until the command ends, enforcing the time limit, the stop request
     /// and (for [`Method::Rlimit`]) the memory watchdog.
     pub fn wait(self) -> io::Result<CapOutcome> {
-        self.supervise(None, Instant::duration_since)
+        self.wait_with_signals(None)
     }
 
-    /// Supply elapsed time for the time limit in a process test. The TERM grace
+    fn wait_with_signals(self, signals: Option<&AtomicU32>) -> io::Result<CapOutcome> {
+        let started = self.started;
+        let time = self.spec.time;
+        self.supervise(signals, |now| time.is_some_and(|t| now - started >= t))
+    }
+
+    /// Wait using the caller's hard deadline for the time limit. The TERM grace
     /// and process polling still use the monotonic system clock.
+    pub fn wait_with_deadline(
+        self,
+        expired: impl FnMut(Instant) -> bool,
+    ) -> io::Result<CapOutcome> {
+        self.supervise(None, expired)
+    }
+
+    /// Supply elapsed time for the time limit in a process test.
     #[cfg(feature = "integration-tests")]
     #[doc(hidden)]
     pub fn wait_with_time_limit_clock(
         self,
         mut elapsed: impl FnMut(Instant) -> Duration,
     ) -> io::Result<CapOutcome> {
-        self.supervise(None, |now, _| elapsed(*now))
+        let time = self.spec.time;
+        self.wait_with_deadline(|now| time.is_some_and(|t| elapsed(now) >= t))
     }
 
     fn supervise(
         mut self,
         signals: Option<&AtomicU32>,
-        mut elapsed: impl FnMut(&Instant, Instant) -> Duration,
+        mut expired: impl FnMut(Instant) -> bool,
     ) -> io::Result<CapOutcome> {
         let me = self.child.id();
         let mut phase = Phase::Running;
@@ -1043,10 +1058,7 @@ impl CapChild {
             }
             match phase {
                 Phase::Running => {
-                    let over_time = self
-                        .spec
-                        .time
-                        .is_some_and(|t| elapsed(&now, self.started) >= t);
+                    let over_time = expired(now);
                     let stop = self.stop.load(Ordering::SeqCst);
                     if over_time || stop {
                         time_limit = over_time;
@@ -1482,7 +1494,7 @@ pub fn run_with(spec: &CapSpec, method: Method, argv: &[OsString]) -> io::Result
             return Ok(code);
         }
     };
-    let outcome = child.supervise(Some(&RECEIVED), Instant::duration_since)?;
+    let outcome = child.wait_with_signals(Some(&RECEIVED))?;
     // A signal may have arrived after the supervisor's last check; any signal
     // received means the user ended the run.
     let interrupted = outcome.forwarded || RECEIVED.load(Ordering::SeqCst) != 0;

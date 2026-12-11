@@ -844,7 +844,7 @@ cargo test -p hgl-ai-seats --locked --features integration-tests --lib -- proc::
 cargo test -p hgl-ai-bridge --locked --features integration-tests --lib -- launch_tests:: &&
 cargo test -p hgl-ai-roles --locked --features integration-tests --lib -- tests::turns::an_oversized_line_is_skipped_and_the_next_line_is_parsed --exact &&
 cargo test -p hgl-ai-roles --locked --features integration-tests --lib -- tests::turns::a_hang_is_killed_and_turns_never_overlap --exact &&
-cargo test -p hgl-ai-roles --locked --features integration-tests --lib -- tests::soft_limit::the_hard_limit_still_stops_a_turn_after_its_soft_event --exact
+cargo test -p hgl-ai-roles --locked --features integration-tests --lib -- tests::soft_limit::the_hard_limit_still_stops_a_turn_after_its_soft_event tests::soft_limit::native::
 """
 platforms = ["linux", "macos"]
 paths = ["crates/bridge/**", "crates/roles/**", "crates/seats/**", "crates/watchers/**", "crates/cap/**", "crates/seatbelt/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
