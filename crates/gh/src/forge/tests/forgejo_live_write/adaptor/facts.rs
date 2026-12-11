@@ -74,7 +74,7 @@ async fn observed(
     let event = wait_for(
         &format!("{} {:?}", expected.kind, expected.forge),
         async || {
-            assert_eq!(stats.rejected(), 0);
+            assert_eq!(stats.rejected(), 0, "Forgejo rejected {:?}", expected.forge);
             bus.event_find(&expected.id).await.unwrap()
         },
     )
@@ -93,8 +93,46 @@ async fn live_signed_issue_comment_review_push_and_pull_request_deliveries() {
     };
     let dir = tempfile::tempdir().unwrap();
     let (_forge, api, web, token) = start(&bin, dir.path());
+    let ini = dir.path().join("app.ini");
+    run(
+        &bin,
+        &ini,
+        dir.path(),
+        &[
+            "admin",
+            "user",
+            "create",
+            "--username",
+            "reviewer",
+            "--email",
+            "reviewer@users.invalid",
+            "--random-password",
+            "--must-change-password=false",
+        ],
+    );
+    let access_token = |user: &str, scope: &str| {
+        run(
+            &bin,
+            &ini,
+            dir.path(),
+            &[
+                "admin",
+                "user",
+                "generate-access-token",
+                "--username",
+                user,
+                "--token-name",
+                "fixture",
+                "--scopes",
+                scope,
+                "--raw",
+            ],
+        )
+    };
+    let reader = access_token("fleet", "read:repository");
+    let reviewer = access_token("reviewer", "write:repository");
     let secret_file = write_secret_file(dir.path(), "webhook.secret", SECRET);
-    let token_file = write_secret_file(dir.path(), "forge.token", &token);
+    let token_file = write_secret_file(dir.path(), "forge.token", &reader);
     let mut cfg = config(&web, &api, &secret_file, &token_file);
     cfg.forge
         .as_mut()
@@ -310,15 +348,24 @@ async fn live_signed_issue_comment_review_push_and_pull_request_deliveries() {
     )
     .await;
 
-    let made_review = forge
+    forge
         .call(
-            Method::Post,
-            &format!("{pr_path}/reviews"),
-            json!({
-                "event": "APPROVED", "commit_id": head, "body": "verified"
-            }),
+            Method::Put,
+            "collaborators/reviewer",
+            json!({"permission": "write"}),
         )
         .await;
+    let made_review = call(
+        &forge.http,
+        &api,
+        &reviewer,
+        Method::Post,
+        &format!("{REPO}/{pr_path}/reviews"),
+        json!({
+            "event": "APPROVED", "commit_id": head, "body": "verified"
+        }),
+    )
+    .await;
     let review = made_review["id"].as_u64().unwrap();
     let expected_review = ForgeFact::Review {
         review,
