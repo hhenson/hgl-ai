@@ -28,7 +28,6 @@ use crate::table::{self, Alert, HoldChange, PrInfo, RateLimit, Row, Table};
 use crate::{Error, Result, Settings, intake, state, store};
 
 mod alerts;
-pub mod at_ready;
 mod conflicts;
 pub(crate) mod fleet_health;
 mod harvest;

@@ -21,6 +21,8 @@ use hgl_ai_proto::{Seat, utc_now_stamp};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+pub mod at_ready;
+
 use crate::{Error, Result, lock::LandLock};
 
 /// One local build verdict as the gate reads it, for this head on this `main` under the
@@ -238,6 +240,7 @@ impl GateBuilds {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn dispatch(
         &self,
         bus: &Bus,
@@ -1406,20 +1409,9 @@ async fn save_dispatch(
 /// `hgl-ai build gate`: every local build verdict `repo#pr` needs, for its head on the
 /// present `main`, asking for those neither judged nor being built (as `gh land` does).
 /// Returns the head, `main` and each verdict.
+///
+/// With `expect`, a pull request whose head is another asks for nothing (PC-1).
 pub async fn gate<G: crate::exec::Gh>(
-    gh: &G,
-    s: &crate::Settings,
-    bus: &Bus,
-    builds: &GateBuilds,
-    repo: &str,
-    pr: u64,
-) -> Result<(String, String, Vec<(String, VerdictState)>)> {
-    gate_at(gh, s, bus, builds, repo, pr, None).await
-}
-
-/// [`gate`] for the head `expect`, when given: a pull request whose head is another asks
-/// for nothing (PC-1).
-pub async fn gate_at<G: crate::exec::Gh>(
     gh: &G,
     s: &crate::Settings,
     bus: &Bus,

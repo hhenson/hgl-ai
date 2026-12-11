@@ -9,8 +9,8 @@ use hgl_ai_proto::build::{BuildJob, BuildStatus, StepStatus, builder_inbox};
 
 use super::train::parked_builder;
 use super::*;
+use crate::builds::at_ready::{self, Clock, Ports, Pull};
 use crate::builds::{GateBuilds, VerdictState};
-use crate::coord::at_ready::{self, Clock};
 
 struct Scripted(Mutex<DateTime<Utc>>);
 
@@ -26,6 +26,35 @@ impl Scripted {
 impl Clock for Scripted {
     fn now(&self) -> DateTime<Utc> {
         *self.0.lock().unwrap()
+    }
+}
+
+/// The forge a test scripts, and the gate as `build gate` reaches it.
+struct TestPorts<'a> {
+    gh: &'a FakeGh,
+    s: &'a crate::Settings,
+}
+
+impl Ports for TestPorts<'_> {
+    async fn pull(&self, repo: &str, pr: u64) -> crate::Result<Pull> {
+        let p = crate::gate::fetch_pr(self.gh, self.s, repo, pr).await?;
+        Ok(Pull {
+            open: !p.merged && p.state == "open",
+            head: p.head,
+        })
+    }
+
+    async fn gate(
+        &self,
+        bus: &Bus,
+        builds: &GateBuilds,
+        repo: &str,
+        pr: u64,
+        head: &str,
+    ) -> crate::Result<(String, Vec<(String, VerdictState)>)> {
+        let (_, main, states) =
+            crate::builds::gate(self.gh, self.s, bus, builds, repo, pr, Some(head)).await?;
+        Ok((main, states))
     }
 }
 
@@ -74,7 +103,8 @@ impl Rig {
     }
 
     async fn look(&self, gh: &FakeGh) {
-        at_ready::look(gh, &self.r.b, &self.s, &self.s.coord_seat, &self.clock)
+        let ports = TestPorts { gh, s: &self.s };
+        at_ready::look(&ports, &self.r.b, &self.s, &self.s.coord_seat, &self.clock)
             .await
             .unwrap();
     }
@@ -174,9 +204,10 @@ async fn two_coordinators_and_a_restart_ask_once() {
     t.ready(&h1, "[codex] Ready").await;
     let gh = t.forge(&h1, &m1);
     // Two looks at once: the lease and the claim leave one build.
+    let ports = TestPorts { gh: &gh, s: &t.s };
     let (a, b) = tokio::join!(
-        at_ready::look(&gh, &t.r.b, &t.s, &t.s.coord_seat, &t.clock),
-        at_ready::look(&gh, &t.r.b, &t.s, &t.s.coord_seat, &t.clock)
+        at_ready::look(&ports, &t.r.b, &t.s, &t.s.coord_seat, &t.clock),
+        at_ready::look(&ports, &t.r.b, &t.s, &t.s.coord_seat, &t.clock)
     );
     a.unwrap();
     b.unwrap();

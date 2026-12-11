@@ -46,14 +46,14 @@ async fn gate_builds_write_verdicts_and_a_moved_main_is_built_again() {
         "git/ref/heads/main",
         &format!("{{\"object\":{{\"sha\":\"{m1}\"}}}}"),
     );
-    let (h0, m0, by_hand) = crate::builds::gate(&fake, &st, b, &builds, "demo", 7)
+    let (h0, m0, by_hand) = crate::builds::gate(&fake, &st, b, &builds, "demo", 7, None)
         .await
         .unwrap();
     assert_eq!((h0.as_str(), m0.as_str()), (head.as_str(), m1.as_str()));
     assert_eq!(by_hand, vec![(name.to_string(), first.clone())]);
     st.gates.get_mut("demo").unwrap().verdicts.clear();
     assert!(
-        crate::builds::gate(&fake, &st, b, &builds, "demo", 7)
+        crate::builds::gate(&fake, &st, b, &builds, "demo", 7, None)
             .await
             .is_err()
     );

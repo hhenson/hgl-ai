@@ -4,7 +4,7 @@
 //! notes sent to the controller and the coordinator seat, and for each one at the head the
 //! pull request still has, in a repository whose gate names local build verdicts, asks the
 //! builders for them as `hgl-ai build gate` does, marked as asked at Ready so a landing's
-//! build starts before them ([`hgl_ai_build`] queue order). No controller turn is involved.
+//! build starts before them (the builder's queue order). No controller turn is involved.
 //!
 //! - **One Ready, one ask.** `HGL_STATE/coord.atready` records the head asked per pull
 //!   request, claimed by compare-and-set before the ask: a redelivered Ready, a second
@@ -33,14 +33,11 @@ use hgl_ai_proto::build::{BuildStatus, VerdictValue};
 use hgl_ai_proto::{Kind, Note, Seat, parse_stamp, utc_stamp};
 use serde::{Deserialize, Serialize};
 
-use crate::builds::{self, GateBuilds, VerdictState};
-use crate::exec::Gh;
-use crate::lock::{LandLock, holder};
+use super::{GateBuilds, VerdictState, verdict_state};
 use crate::{Error, Result, Settings, invalid, short};
 
 /// `HGL_STATE` key of the cursor and of what each pull request was asked at.
 pub const KEY: &str = "coord.atready";
-const LOCK: &str = "lock.coord.atready";
 /// Between looks at the notes and at the builds asked.
 const LOOK: Duration = Duration::from_secs(10);
 /// A Ready older than this is left to the controller's own `build gate` and the landing.
@@ -48,6 +45,31 @@ const FRESH: TimeDelta = TimeDelta::hours(6);
 /// A pull request's record is dropped this long after its ask, built or not.
 const KEEP: TimeDelta = TimeDelta::hours(48);
 const PAGE: usize = 256;
+
+/// What a look needs of the forge and the gate, so the module stays apart from how they are
+/// reached and a test scripts them.
+#[allow(async_fn_in_trait)]
+pub trait Ports {
+    /// The pull request as the forge shows it now.
+    async fn pull(&self, repo: &str, pr: u64) -> Result<Pull>;
+    /// Ask for the gate's builds of `repo#pr` at `head`, as `hgl-ai build gate` does
+    /// ([`super::gate`]): the `main` they were asked on and each verdict's state. A head
+    /// the pull request no longer has asks for nothing and is an error.
+    async fn gate(
+        &self,
+        bus: &Bus,
+        builds: &GateBuilds,
+        repo: &str,
+        pr: u64,
+        head: &str,
+    ) -> Result<(String, Vec<(String, VerdictState)>)>;
+}
+
+/// A pull request as a Ready needs it.
+pub struct Pull {
+    pub open: bool,
+    pub head: String,
+}
 
 /// What a look needs of the clock, so a test scripts time.
 pub trait Clock: Send + Sync {
@@ -132,18 +154,19 @@ fn transient(e: &Error) -> bool {
 
 /// Serve it beside the coordinator's rounds, until the process ends. `sender` is the seat
 /// the build requests come from, as the coordinator's train sends its own.
-pub async fn watch<G: Gh>(gh: &G, bus: &Bus, s: &Settings, sender: &Seat) {
+pub async fn watch(ports: &impl Ports, bus: &Bus, s: &Settings, sender: &Seat) {
     loop {
-        if let Err(e) = look(gh, bus, s, sender, &Wall).await {
+        if let Err(e) = look(ports, bus, s, sender, &Wall).await {
             tracing::warn!("gate builds at Ready: {e}");
         }
         tokio::time::sleep(LOOK).await;
     }
 }
 
-/// One look: the Ready notes since the cursor, then the builds asked.
-pub async fn look<G: Gh>(
-    gh: &G,
+/// One look: the Ready notes since the cursor, then the builds asked. Two coordinators may
+/// look at once: a Ready is claimed by compare-and-set before it is asked.
+pub async fn look(
+    ports: &impl Ports,
     bus: &Bus,
     s: &Settings,
     sender: &Seat,
@@ -152,32 +175,24 @@ pub async fn look<G: Gh>(
     if s.repos.iter().all(|r| !wants(s, r)) {
         return Ok(());
     }
-    if crate::train::hold_now(bus).await?.is_some() {
-        return Ok(());
+    match Box::pin(serve(ports, bus, s, sender, clock)).await {
+        // Another coordinator wrote the record first: it has the look, and the next one
+        // starts from what it wrote.
+        Err(Error::Bus(hgl_ai_bus::BusError::Conflict { .. })) => Ok(()),
+        done => done,
     }
-    let lock = match LandLock::acquire_named(bus, LOCK, &holder(s, "gate at Ready"), Duration::ZERO)
-        .await
-    {
-        Ok(lock) => lock,
-        Err(Error::Locked(_)) => return Ok(()),
-        Err(e) => return Err(e),
-    };
-    let result = Box::pin(serve(gh, bus, s, sender, clock, &lock)).await;
-    lock.release().await;
-    result
 }
 
 fn wants(s: &Settings, repo: &str) -> bool {
     s.gate_at_ready(repo) && !s.gate_rules(repo).verdicts.is_empty()
 }
 
-async fn serve<G: Gh>(
-    gh: &G,
+async fn serve(
+    ports: &impl Ports,
     bus: &Bus,
     s: &Settings,
     sender: &Seat,
     clock: &dyn Clock,
-    lock: &LandLock,
 ) -> Result<()> {
     let inbox = [s.coord_seat.clone(), s.controller.clone()];
     let (mut ledger, mut revision) = load(bus).await?;
@@ -189,20 +204,13 @@ async fn serve<G: Gh>(
             if n.kind == Kind::Ready {
                 let ready = Ready::of(n, clock.now());
                 if let Some(ready) = ready.filter(|r| wants(s, &r.repo)) {
-                    lock.confirm("a gate build at Ready").await?;
-                    match handle(
-                        gh,
+                    let at = Look {
+                        ports,
                         bus,
-                        s,
                         sender,
                         clock,
-                        lock,
-                        &mut ledger,
-                        &mut revision,
-                        &ready,
-                    )
-                    .await
-                    {
+                    };
+                    match handle(&at, &mut ledger, &mut revision, &ready).await {
                         Ok(()) => {}
                         Err(e) if transient(&e) => return Err(e),
                         Err(e) => {
@@ -217,7 +225,7 @@ async fn serve<G: Gh>(
         ledger.cursor = ledger.cursor.max(last + 1);
         revision = save(bus, &ledger, revision).await?;
     }
-    check(bus, s, clock, lock, &mut ledger, &mut revision).await
+    check(bus, s, clock, &mut ledger, &mut revision).await
 }
 
 /// A Ready note at a head, fresh enough to act on.
@@ -247,19 +255,21 @@ impl Ready {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn handle<G: Gh>(
-    gh: &G,
-    bus: &Bus,
-    s: &Settings,
-    sender: &Seat,
-    clock: &dyn Clock,
-    lock: &LandLock,
+/// What one Ready is handled with.
+struct Look<'a, P> {
+    ports: &'a P,
+    bus: &'a Bus,
+    sender: &'a Seat,
+    clock: &'a dyn Clock,
+}
+
+async fn handle<P: Ports>(
+    at: &Look<'_, P>,
     ledger: &mut Ledger,
     revision: &mut u64,
     ready: &Ready,
 ) -> Result<()> {
-    let name = key(&ready.repo, ready.pr);
+    let (bus, name) = (at.bus, key(&ready.repo, ready.pr));
     let held = ledger.prs.get(&name).cloned();
     // A Ready already asked at this head (redelivered, or forwarded by the coordinator):
     // nothing more. One claimed and not asked (a restart): the ask is made again, and
@@ -271,8 +281,8 @@ async fn handle<G: Gh>(
         return Ok(());
     }
     // PC-1: a Ready at a head that is not the pull request's head asks for nothing.
-    let pr = crate::gate::fetch_pr(gh, s, &ready.repo, ready.pr).await?;
-    if pr.merged || pr.state != "open" || pr.head != ready.head {
+    let pr = at.ports.pull(&ready.repo, ready.pr).await?;
+    if !pr.open || pr.head != ready.head {
         return Ok(());
     }
     if let Some(old) = held.as_ref().filter(|e| e.head != ready.head) {
@@ -283,7 +293,7 @@ async fn handle<G: Gh>(
         _ => Entry {
             head: ready.head.clone(),
             author: ready.author.to_string(),
-            at: utc_stamp(clock.now()),
+            at: utc_stamp(at.clock.now()),
             asked: false,
             main: String::new(),
             names: Vec::new(),
@@ -308,18 +318,22 @@ async fn handle<G: Gh>(
         Err(e) => return Err(e),
     };
     *ledger = next;
-    lock.confirm("a gate build at Ready").await?;
-    let builds = GateBuilds::at_ready(sender.clone(), format!("{sender}, at Ready"));
-    let (_, main, states) = builds::gate_at(
-        gh,
-        s,
-        bus,
-        &builds,
-        &ready.repo,
-        ready.pr,
-        Some(&ready.head),
-    )
-    .await?;
+    let builds = GateBuilds::at_ready(at.sender.clone(), format!("{}, at Ready", at.sender));
+    let (main, states) = match at
+        .ports
+        .gate(bus, &builds, &ready.repo, ready.pr, &ready.head)
+        .await
+    {
+        Ok(asked) => asked,
+        Err(e) => {
+            // A claim that can ask no more is let go, so a later Ready may try again.
+            if !transient(&e) {
+                ledger.prs.remove(&name);
+                *revision = save(bus, ledger, *revision).await?;
+            }
+            return Err(e);
+        }
+    };
     let done = Entry {
         asked: true,
         main,
@@ -334,7 +348,7 @@ async fn handle<G: Gh>(
 
 /// Stop the builds `old` sent that no builder has started. Never one a landing asked for:
 /// only the ids this rule sent are named, and a landing that needs one takes it over as its
-/// own ([`builds`]).
+/// own.
 async fn stop(bus: &Bus, repo: &str, pr: u64, old: &Entry) {
     for id in &old.ids {
         match store::cancel_queued(bus, id).await {
@@ -356,7 +370,6 @@ async fn check(
     bus: &Bus,
     s: &Settings,
     clock: &dyn Clock,
-    lock: &LandLock,
     ledger: &mut Ledger,
     revision: &mut u64,
 ) -> Result<()> {
@@ -367,7 +380,13 @@ async fn check(
         let pr: u64 = pr
             .parse()
             .map_err(|_| invalid("invalid coord.atready key"))?;
+        let aged = parse_stamp(&entry.at).is_none_or(|at| now - at > KEEP);
+        // A claim whose ask never finished goes with its window, as one whose builds never end.
         if !entry.asked {
+            if aged {
+                ledger.prs.remove(&name);
+                changed = true;
+            }
             continue;
         }
         let mut next = entry.clone();
@@ -376,12 +395,10 @@ async fn check(
                 continue;
             }
             let state =
-                builds::verdict_state(Some(bus), None, repo, pr, verdict, &entry.head, &entry.main)
-                    .await?;
+                verdict_state(Some(bus), None, repo, pr, verdict, &entry.head, &entry.main).await?;
             match state {
                 VerdictState::Pass(_) => next.settled.push(verdict.clone()),
                 VerdictState::Fail(raw) => {
-                    lock.confirm("a failed gate build").await?;
                     tell(bus, s, repo, pr, verdict, &entry, &raw).await?;
                     next.settled.push(verdict.clone());
                 }

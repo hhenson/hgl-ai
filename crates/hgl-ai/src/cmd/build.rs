@@ -1781,7 +1781,7 @@ async fn gate(
     let deadline = Instant::now() + timeout;
     let mut shown = String::new();
     loop {
-        let (head, main, states) = hgl_ai_gh::builds::gate(&gh, &s, &bus, &builds, repo, pr)
+        let (head, main, states) = hgl_ai_gh::builds::gate(&gh, &s, &bus, &builds, repo, pr, None)
             .await
             .map_err(super::gh::lift)?;
         let mut lines = format!(
