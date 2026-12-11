@@ -1610,6 +1610,11 @@ async fn lane_loop(
                     }
                 })
             };
+            // The job's hub writes after a cancellation share one budget, from the
+            // cancellation, to the last: the wake renewals, the claim, the verdict's, the
+            // forwarder's, the requeue and the final publication. Registered before the
+            // first of them.
+            let budget = StopBudget::new(&cancel);
             // A redelivered job that ended before (its receipt not yet published):
             // publish that result, build nothing again.
             let out = match claim {
@@ -1620,14 +1625,22 @@ async fn lane_loop(
                         JobOutcome::Retry
                     } else {
                         let at = d.note.created_at.clone();
-                        run_job(&bus, &lane, &settings, &job, &cancel, d.seq, &run, &at).await
+                        run_job(
+                            &bus, &lane, &settings, &job, &cancel, &budget, d.seq, &run, &at,
+                        )
+                        .await
                     }
                 }
             };
             // Acknowledged only once the result is published; until then the job
             // stays ours (kept alive), and a crash redelivers it.
             let published = match &out {
-                JobOutcome::Publish(s) => finish(&bus, &lane, &job, s, &cancel, d.seq).await,
+                // Past the budget the result stays saved locally, for the redelivery.
+                JobOutcome::Publish(s) => {
+                    budget
+                        .holds(finish(&bus, &lane, &job, s, &cancel, d.seq))
+                        .await
+                }
                 JobOutcome::Done => true,
                 JobOutcome::Retry => false,
             };
@@ -2169,6 +2182,7 @@ async fn run_job(
     settings: &Settings,
     job: &BuildJob,
     cancel: &Cancel,
+    budget: &StopBudget,
     seq: u64,
     run: &Arc<Mutex<live::Run>>,
     enqueued: &str,
@@ -2190,13 +2204,9 @@ async fn run_job(
         worktree: job.worktree,
         queued_ms: queued_ms(enqueued, chrono::Utc::now()),
     };
-    if !lane.await_wake(bus, cancel).await {
+    if !budget.holds(lane.await_wake(bus, cancel)).await {
         return JobOutcome::Retry;
     }
-    // The job's hub writes after a cancellation share one budget, from the cancellation:
-    // the claim, the verdict's, the forwarder's and the requeue. Registered before the
-    // claim and the checkout, which may outlast it.
-    let budget = StopBudget::new(cancel);
     let log_dir = lane.logs.join(&job.id);
     let mut s0 = driver::start(&meta, lane.exec.as_ref(), &log_dir, BuildStatus::Running);
     // A queued cancellation and starting the job compete on one revision.
@@ -2464,7 +2474,7 @@ async fn execute_job(
             }),
             ..meta.clone()
         };
-        if job.verdict.is_some() && lane.await_wake(bus, cancel).await {
+        if job.verdict.is_some() && budget.holds(lane.await_wake(bus, cancel)).await {
             let mut s = s0.clone();
             s.base_sha = ws.base_sha.clone();
             // Bounded: every step's time limit and a margin. A builder not done by then
@@ -2535,13 +2545,18 @@ async fn execute_job(
             meta.clone(),
             cancel.clone(),
         );
-        let check = lane
-            .sleep_grace
-            .map(|_| (tokio::runtime::Handle::current(), lane.clone(), bus.clone()));
+        let check = lane.sleep_grace.map(|_| {
+            (
+                tokio::runtime::Handle::current(),
+                lane.clone(),
+                bus.clone(),
+                budget.clone(),
+            )
+        });
         let driven = blocking(move || {
             driver::drive(ex.as_ref(), &w, &recipe, &m, &opts, &c, &mut |s| {
-                if let Some((rt, lane, bus)) = &check
-                    && !rt.block_on(lane.await_wake(bus, &c))
+                if let Some((rt, lane, bus, budget)) = &check
+                    && !rt.block_on(budget.holds(lane.await_wake(bus, &c)))
                 {
                     c.cancel();
                 }
@@ -2769,6 +2784,12 @@ impl StopBudget {
             cancelled,
             _hook: Arc::new(hook),
         }
+    }
+
+    /// `fut`'s answer, `false` once the budget since cancellation is spent: not awake, or
+    /// not published (the saved result is for the redelivery).
+    async fn holds(&self, fut: impl std::future::Future<Output = bool>) -> bool {
+        self.run(fut).await == Some(true)
     }
 
     /// `fut`, or `None` once the budget since cancellation is spent.
@@ -3935,6 +3956,34 @@ mod tests {
         let before = Instant::now();
         assert_eq!(budget.run(std::future::pending::<()>()).await, None);
         assert_eq!(Instant::now(), before, "waited for the hub");
+    }
+
+    /// hgl-ai#1699: the final publication and a wake renewal held pending across the
+    /// cancellation end at the budget as not done (the result stays saved for the
+    /// redelivery), and an answer in time passes through.
+    #[tokio::test(start_paused = true)]
+    async fn a_publication_pending_across_cancellation_ends_at_the_budget() {
+        use tokio::time::{Instant, advance};
+
+        let cancel = Cancel::default();
+        let budget = StopBudget::new(&cancel);
+        assert!(budget.holds(async { true }).await);
+        assert!(!budget.holds(async { false }).await);
+        let publishing = {
+            let budget = budget.clone();
+            tokio::spawn(async move {
+                let ended = budget.holds(std::future::pending::<bool>()).await;
+                (ended, Instant::now())
+            })
+        };
+        tokio::task::yield_now().await;
+        advance(Duration::from_secs(60)).await;
+        assert!(!publishing.is_finished(), "bounded before any cancellation");
+        let cancelled_at = Instant::now();
+        cancel.cancel();
+        let (ended, at) = publishing.await.unwrap();
+        assert!(!ended);
+        assert_eq!(at - cancelled_at, HUB_SIGNALS);
     }
 
     /// A job cancelled before its budget exists still gets the budget, from that moment.
