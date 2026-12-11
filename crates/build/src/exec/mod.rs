@@ -165,6 +165,8 @@ pub struct StepSpec {
     pub time: Duration,
     /// A per-process address-space limit where the cap uses one (off for sanitizers).
     pub address_limit: bool,
+    /// Allow debugging within the same sandbox for a profiled macOS step.
+    pub macos_debug: bool,
 }
 
 /// Writable Cargo paths come from the task or the builder's cache lease.
