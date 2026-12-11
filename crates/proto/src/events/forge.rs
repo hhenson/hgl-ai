@@ -96,12 +96,17 @@ pub enum ForgeFact {
     Push {
         reference: String,
         before: String,
+        /// Ref target object. An annotated tag's object differs from the commit.
+        after: String,
     },
     PullRequestOpened,
     PullRequestEdited {
         revision: Revision,
     },
-    PullRequestSynchronized,
+    PullRequestSynchronized {
+        /// Provider timeline record for this push to the PR.
+        push: u64,
+    },
     PullRequestClosed {
         closed_at: String,
     },
@@ -116,7 +121,7 @@ impl ForgeFact {
         at: String,
         by: String,
     ) -> Result<Event, ProtoError> {
-        let mut event = Event::new(self.id(repo, pr, commit), at, by, self.kind());
+        let mut event = Event::new(self.id(repo, pr), at, by, self.kind());
         event.repo = Some(repo.into());
         event.pr = pr;
         event.commit = commit.map(str::to_owned);
@@ -138,18 +143,20 @@ impl ForgeFact {
             Self::Push { .. } => EventKind::Push,
             Self::PullRequestOpened
             | Self::PullRequestEdited { .. }
-            | Self::PullRequestSynchronized
+            | Self::PullRequestSynchronized { .. }
             | Self::PullRequestClosed { .. } => EventKind::PullRequest,
         }
     }
 
-    fn id(&self, repo: &str, pr: Option<u64>, commit: Option<&str>) -> String {
+    fn id(&self, repo: &str, pr: Option<u64>) -> String {
         let pr = pr.unwrap_or_default();
-        let commit = commit.unwrap_or_default();
         let fingerprint = match self {
             Self::Review { review, .. } => digest(&(repo, pr, review)),
-            Self::Push { reference, before } => digest(&(repo, reference, before, commit)),
-            Self::PullRequestSynchronized => digest(&(repo, pr, self, commit)),
+            Self::Push {
+                reference,
+                before,
+                after,
+            } => digest(&(repo, reference, before, after)),
             _ => digest(&(repo, pr, self)),
         };
         format!("{}-{}", self.kind(), &fingerprint[..24])
@@ -195,7 +202,11 @@ impl ForgeFact {
                     && event.pr.is_some()
                     && event.commit.as_deref().is_some_and(exact_commit)
             }
-            Self::Push { reference, before } => {
+            Self::Push {
+                reference,
+                before,
+                after,
+            } => {
                 event.pr.is_none()
                     && reference.starts_with("refs/")
                     && reference.len() > 5
@@ -204,12 +215,15 @@ impl ForgeFact {
                         .chars()
                         .any(|c| c.is_control() || c.is_whitespace())
                     && check_head(before).is_ok()
+                    && exact_commit(after)
                     && event.commit.as_deref().is_some_and(exact_commit)
+                    && (reference.starts_with("refs/tags/")
+                        || event.commit.as_deref() == Some(after))
             }
             Self::PullRequestOpened => event.pr.is_some(),
             Self::PullRequestEdited { revision } => event.pr.is_some() && revision.valid(),
-            Self::PullRequestSynchronized => {
-                event.pr.is_some() && event.commit.as_deref().is_some_and(exact_commit)
+            Self::PullRequestSynchronized { push } => {
+                *push > 0 && event.pr.is_some() && event.commit.as_deref().is_some_and(exact_commit)
             }
             Self::PullRequestClosed { closed_at } => {
                 event.pr.is_some() && canonical_timestamp(closed_at)
@@ -218,7 +232,7 @@ impl ForgeFact {
         if !valid || event.kind != self.kind() {
             return Err(invalid());
         }
-        if event.id != self.id(repo, event.pr, event.commit.as_deref()) {
+        if event.id != self.id(repo, event.pr) {
             return Err(ProtoError::Note(
                 "event id does not match the forge fact".into(),
             ));

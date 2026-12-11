@@ -13,8 +13,9 @@ const LATER: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const ZERO: &str = "0000000000000000000000000000000000000000";
 const DATE: &str = "2026-12-05T04:11:00Z";
 const AT: &str = "20261205T041100Z";
-const LIST: &str = "repos/Owner/alpha/pulls/7/reviews";
+const LIST: &str = "repos/Owner/alpha/pulls/7/reviews?page=0";
 const ITEM: &str = "repos/Owner/alpha/pulls/7/reviews/42";
+const TIMELINE: &str = "repos/Owner/alpha/issues/7/timeline?page=0";
 
 fn provider(script: Arc<Scripted>) -> ForgejoForge<'static> {
     let repo = ResolvedRepo::new("alpha", ForgeProvider::Forgejo, "Owner", API, API, "");
@@ -37,6 +38,16 @@ async fn normalize(
     header: &str,
     payload: &Value,
 ) -> std::result::Result<Option<Event>, StatusCode> {
+    let mut events = normalized(forge, header, payload).await?;
+    assert!(events.len() <= 1);
+    Ok(events.pop())
+}
+
+async fn normalized(
+    forge: &ForgejoForge<'_>,
+    header: &str,
+    payload: &Value,
+) -> std::result::Result<Vec<Event>, StatusCode> {
     Delivery::route(header, payload)
         .unwrap()
         .normalize(forge, "main", "advisory", payload, AT.into())
@@ -159,6 +170,7 @@ async fn normalizes_forgejo_actions_and_uses_provider_fact_identity() {
             ForgeFact::Push {
                 reference: "refs/heads/work".into(),
                 before: ZERO.into(),
+                after: HEAD.into(),
             },
             None,
             Some(HEAD),
@@ -176,13 +188,6 @@ async fn normalizes_forgejo_actions_and_uses_provider_fact_identity() {
             ForgeFact::PullRequestEdited {
                 revision: Revision::new(DATE, &["title", "body", "main"]).unwrap(),
             },
-            Some(7),
-            Some(HEAD),
-        ),
-        (
-            "pull_request",
-            pull("synchronized", HEAD),
-            ForgeFact::PullRequestSynchronized,
             Some(7),
             Some(HEAD),
         ),
@@ -221,7 +226,7 @@ async fn normalizes_forgejo_actions_and_uses_provider_fact_identity() {
 }
 
 #[tokio::test]
-async fn observations_preserve_edits_labels_and_heads_without_ordering_by_delivery() {
+async fn observations_preserve_distinct_edits_and_labels() {
     let forge = provider(Arc::new(Scripted::new(API)));
     let mut issue = with(
         "edited",
@@ -269,23 +274,32 @@ async fn observations_preserve_edits_labels_and_heads_without_ordering_by_delive
             .unwrap()
             .id
     );
+}
 
-    let mut pull = with(
-        "synchronized",
-        json!({"pull_request": {"number": 7, "head": {"sha": LATER}}}),
+#[tokio::test]
+async fn tag_pushes_name_the_peeled_commit_and_keep_the_ref_object() {
+    let forge = provider(Arc::new(Scripted::new(API)));
+    let mut ids = std::collections::BTreeSet::new();
+    for target in [HEAD, LATER] {
+        let push = json!({"ref": "refs/tags/v1", "before": ZERO, "after": target,
+            "head_commit": {"id": HEAD}});
+        let event = normalize(&forge, "push", &push).await.unwrap().unwrap();
+        assert_eq!(event.commit.as_deref(), Some(HEAD));
+        assert_eq!(
+            event.forge,
+            Some(ForgeFact::Push {
+                reference: "refs/tags/v1".into(),
+                before: ZERO.into(),
+                after: target.into()
+            })
+        );
+        assert!(ids.insert(event.id));
+    }
+    let unpeeled = json!({"ref": "refs/tags/v1", "before": ZERO, "after": LATER});
+    assert_eq!(
+        normalize(&forge, "push", &unpeeled).await,
+        Err(StatusCode::BAD_REQUEST)
     );
-    let latest = normalize(&forge, "pull_request", &pull)
-        .await
-        .unwrap()
-        .unwrap();
-    pull["pull_request"]["head"]["sha"] = json!(HEAD);
-    let earlier = normalize(&forge, "pull_request", &pull)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(earlier.commit.as_deref(), Some(HEAD));
-    assert_ne!(latest.id, earlier.id);
-
     for after in [ZERO, "", "short"] {
         let push = json!({"ref": "refs/heads/work", "before": HEAD, "after": after});
         let result = normalize(&forge, "push", &push).await;
@@ -295,6 +309,56 @@ async fn observations_preserve_edits_labels_and_heads_without_ordering_by_delive
             assert_eq!(result, Err(StatusCode::BAD_REQUEST));
         }
     }
+}
+
+#[tokio::test]
+async fn sync_recovers_distinct_transitions_from_the_timeline() {
+    let push = |id, commits: &[&str], force| {
+        json!({
+            "id": id, "type": "pull_push", "created_at": DATE,
+            "body": json!({"is_force_push": force, "commit_ids": commits}).to_string()
+        })
+    };
+    let timeline = json!([
+        push(81, &[HEAD], false),
+        push(82, &[LATER], false),
+        push(83, &[LATER, HEAD], true)
+    ]);
+    let script = Arc::new(
+        Scripted::new(API)
+            .ok(TIMELINE, &timeline.to_string())
+            .ok(TIMELINE, &timeline.to_string()),
+    );
+    let forge = provider(script.clone());
+    let mut pull = with(
+        "synchronized",
+        json!({
+            "pull_request": {"number": 7, "updated_at": DATE, "head": {"sha": HEAD}}
+        }),
+    );
+    let events = normalized(&forge, "pull_request", &pull).await.unwrap();
+    assert_eq!(events.len(), 3);
+    for (event, (push, sha)) in events.iter().zip([(81, HEAD), (82, LATER), (83, HEAD)]) {
+        let later_read = ForgeFact::PullRequestSynchronized { push }
+            .into_event(
+                "alpha",
+                Some(7),
+                Some(sha),
+                "20261206T041100Z".into(),
+                "catch-up".into(),
+            )
+            .unwrap();
+        assert_eq!(event.id, later_read.id);
+        assert_eq!(event.forge, later_read.forge);
+        assert_eq!(event.commit, later_read.commit);
+    }
+    assert_ne!(events[0].id, events[2].id);
+    pull["pull_request"]["head"]["sha"] = json!(LATER);
+    assert_eq!(
+        normalized(&forge, "pull_request", &pull).await.unwrap(),
+        events
+    );
+    assert_eq!(script.calls(), [TIMELINE, TIMELINE]);
 }
 
 #[test]
@@ -344,20 +408,14 @@ fn recorded_review(id: u64, commit: &str) -> Value {
 }
 
 #[tokio::test]
-async fn review_reads_only_the_identified_record_and_never_uses_the_pr_head() {
-    let approval = review("pull_request_review_approved");
+async fn review_by_id_reads_the_exact_record_or_refuses_a_replacement() {
+    let mut approval = review("pull_request_review_approved");
+    approval["review"]["id"] = json!(42);
     let exact = recorded_review(42, HEAD);
-    let later = json!({"id": 43, "user": {"id": 8}, "state": "APPROVED",
-        "body": "another review", "commit_id": LATER});
     let script = Arc::new(
         Scripted::new(API)
-            .page(
-                &format!("{LIST}?limit=50"),
-                &json!([later, exact]).to_string(),
-                2,
-                None,
-            )
-            .ok(ITEM, &exact.to_string()),
+            .ok(ITEM, &exact.to_string())
+            .status(ITEM, 404),
     );
     let forge = provider(script.clone());
     let event = normalize(&forge, "pull_request_approved", &approval)
@@ -373,41 +431,67 @@ async fn review_reads_only_the_identified_record_and_never_uses_the_pr_head() {
             verdict: ReviewVerdict::Approved
         })
     );
-    assert_eq!(script.calls(), [format!("{LIST}?limit=50"), ITEM.into()]);
-
-    let mut with_id = approval.clone();
-    with_id["review"]["id"] = json!(42);
-    let script = Arc::new(Scripted::new(API).ok(ITEM, &exact.to_string()));
-    let forge = provider(script.clone());
-    let by_id = normalize(&forge, "pull_request_approved", &with_id)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(by_id.id, event.id);
-    assert_eq!(script.calls(), [ITEM]);
-
-    let mut newer = recorded_review(43, LATER);
-    let script = Arc::new(Scripted::new(API).page(
-        &format!("{LIST}?limit=50"),
-        &json!([exact, newer]).to_string(),
-        2,
-        None,
-    ));
-    let forge = provider(script.clone());
     assert_eq!(
         normalize(&forge, "pull_request_approved", &approval).await,
         Err(StatusCode::BAD_GATEWAY)
     );
-    assert_eq!(script.calls(), [format!("{LIST}?limit=50")]);
+    assert_eq!(script.calls(), [ITEM, ITEM]);
+}
 
-    newer["id"] = json!(42);
-    newer["commit_id"] = json!(ZERO);
-    let script = Arc::new(Scripted::new(API).ok(ITEM, &newer.to_string()));
-    let forge = provider(script);
-    assert_eq!(
-        normalize(&forge, "pull_request_approved", &with_id).await,
-        Err(StatusCode::BAD_GATEWAY)
+#[tokio::test]
+async fn review_without_id_reconciles_visible_records_after_deletion_and_replacement() {
+    let approval = review("pull_request_review_approved");
+    let original = recorded_review(42, HEAD);
+    let replacement = recorded_review(43, LATER);
+    let same_verdict = json!({"id": 44, "user": {"id": 8}, "state": "APPROVED",
+        "body": "different content", "commit_id": HEAD});
+    let wrong_reviewer = json!({"id": 45, "user": {"id": 99}, "state": "APPROVED",
+        "body": "review", "commit_id": HEAD});
+    let pending = json!({"id": 46, "user": {"id": 8}, "state": "PENDING",
+        "body": "review", "commit_id": HEAD});
+    // The total counts one hidden draft in addition to the visible records.
+    let script = Arc::new(
+        Scripted::new(API)
+            .page(LIST, &json!([original]).to_string(), 2, None)
+            .page(LIST, "[]", 1, None)
+            .page(
+                LIST,
+                &json!([replacement, same_verdict, wrong_reviewer, pending]).to_string(),
+                5,
+                None,
+            ),
     );
+    let forge = provider(script.clone());
+    let original = normalize(&forge, "pull_request_approved", &approval)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(original.commit.as_deref(), Some(HEAD));
+    assert_eq!(
+        normalize(&forge, "pull_request_approved", &approval).await,
+        Ok(None)
+    );
+
+    // The same old delivery now observes independently identified records.
+    let events = normalized(&forge, "pull_request_approved", &approval)
+        .await
+        .unwrap();
+    assert_eq!(events.len(), 2);
+    for (event, (review, commit)) in events.iter().zip([(43, LATER), (44, HEAD)]) {
+        let fact = ForgeFact::Review {
+            review,
+            verdict: ReviewVerdict::Approved,
+        };
+        let expected = fact
+            .clone()
+            .into_event("alpha", Some(7), Some(commit), AT.into(), "catch-up".into())
+            .unwrap();
+        assert_eq!(event.forge, Some(fact));
+        assert_eq!(event.commit.as_deref(), Some(commit));
+        assert_eq!(event.id, expected.id);
+        assert_ne!(event.id, original.id);
+    }
+    assert_eq!(script.calls(), [LIST, LIST, LIST]);
 }
 
 #[tokio::test]

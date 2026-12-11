@@ -3,6 +3,7 @@ use hgl_ai_proto::events::forge::{ForgeFact, ReviewVerdict, Revision, timestamp}
 use super::*;
 
 const REPO: &str = "repos/fleet/alpha";
+const ZERO: &str = "0000000000000000000000000000000000000000";
 const EVENTS: &[&str] = &[
     "issues",
     "issue_label",
@@ -85,6 +86,56 @@ async fn observed(
     event
 }
 
+async fn synchronized(bus: &Bus) -> Vec<Event> {
+    let subject = EventKind::PullRequest.subject();
+    let mut seq = 0;
+    let mut events = Vec::new();
+    while let Some(message) = bus.event_next(&subject, seq).await.unwrap() {
+        seq = message.seq;
+        let event: Event = serde_json::from_slice(&message.payload).unwrap();
+        if matches!(
+            &event.forge,
+            Some(ForgeFact::PullRequestSynchronized { .. })
+        ) {
+            event.check().unwrap();
+            events.push(event);
+        }
+    }
+    events
+}
+
+async fn wait_for_sync(
+    bus: &Bus,
+    stats: &crate::forge::forgejo::adaptor::Stats,
+    count: usize,
+) -> Vec<Event> {
+    wait_for("recorded PR head updates", async || {
+        assert_eq!(stats.rejected(), 0);
+        let events = synchronized(bus).await;
+        (events.len() >= count).then_some(events)
+    })
+    .await
+}
+
+fn git(dir: &Path, token: &str, args: &[&str]) -> String {
+    let auth = base64::engine::general_purpose::STANDARD.encode(format!("fleet:{token}"));
+    let output = Command::new("git")
+        .current_dir(dir)
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "http.extraHeader")
+        .env("GIT_CONFIG_VALUE_0", format!("Authorization: Basic {auth}"))
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "fixture git {} failed: {}",
+        args[0],
+        output.status
+    );
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
 #[tokio::test]
 async fn live_signed_issue_comment_review_push_and_pull_request_deliveries() {
     let Some(bin) = forgejo_bin() else {
@@ -110,7 +161,7 @@ async fn live_signed_issue_comment_review_push_and_pull_request_deliveries() {
             "--must-change-password=false",
         ],
     );
-    let access_token = |user: &str, scope: &str| {
+    let access_token = |user: &str, name: &str, scope: &str| {
         run(
             &bin,
             &ini,
@@ -122,15 +173,15 @@ async fn live_signed_issue_comment_review_push_and_pull_request_deliveries() {
                 "--username",
                 user,
                 "--token-name",
-                "fixture",
+                name,
                 "--scopes",
                 scope,
                 "--raw",
             ],
         )
     };
-    let reader = access_token("fleet", "read:repository");
-    let reviewer = access_token("reviewer", "write:repository");
+    let reader = access_token("reviewer", "fixture-read", "read:repository,read:issue");
+    let reviewer = access_token("reviewer", "fixture-review", "write:repository");
     let secret_file = write_secret_file(dir.path(), "webhook.secret", SECRET);
     let token_file = write_secret_file(dir.path(), "forge.token", &reader);
     let mut cfg = config(&web, &api, &secret_file, &token_file);
@@ -355,12 +406,23 @@ async fn live_signed_issue_comment_review_push_and_pull_request_deliveries() {
             json!({"permission": "write"}),
         )
         .await;
+    let reviews = format!("{pr_path}/reviews");
+    let draft = forge
+        .call(
+            Method::Post,
+            &reviews,
+            json!({
+                "commit_id": head, "body": "private draft"
+            }),
+        )
+        .await;
+    assert_eq!(draft["state"], "PENDING");
     let made_review = call(
         &forge.http,
         &api,
         &reviewer,
         Method::Post,
-        &format!("{REPO}/{pr_path}/reviews"),
+        &format!("{REPO}/{reviews}"),
         json!({
             "event": "APPROVED", "commit_id": head, "body": "verified"
         }),
@@ -372,6 +434,22 @@ async fn live_signed_issue_comment_review_push_and_pull_request_deliveries() {
         verdict: ReviewVerdict::Approved,
     };
     let original = observed(&admin, &stats, expected_review, Some(pr), Some(head)).await;
+    let auth = format!("token {reader}");
+    let listed = forge
+        .http
+        .send(HttpRequest::get(
+            &format!("{api}/{REPO}/{reviews}?page=0"),
+            http::JSON,
+            Some(&auth),
+            1 << 20,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(listed.status, 200);
+    assert_eq!(listed.header("x-total-count"), Some("2"));
+    let visible: Value = serde_json::from_str(&listed.body).unwrap();
+    assert_eq!(visible.as_array().unwrap().len(), 1);
+    assert_eq!(visible[0]["id"].as_u64(), Some(review));
 
     forge.add_file("feature", "next.txt").await;
     let later = forge.get(&pr_path).await;
@@ -383,19 +461,157 @@ async fn live_signed_issue_comment_review_push_and_pull_request_deliveries() {
         ForgeFact::Push {
             reference: "refs/heads/feature".into(),
             before: head.into(),
+            after: later_head.into(),
         },
         None,
         Some(later_head),
     )
     .await;
-    observed(
+    wait_for_sync(&admin, &stats, 1).await;
+    forge.add_file("feature", "third.txt").await;
+    let third = forge.get(&pr_path).await;
+    let third_head = third["head"]["sha"].as_str().unwrap();
+    assert_ne!(third_head, later_head);
+    wait_for_sync(&admin, &stats, 2).await;
+
+    git(
+        dir.path(),
+        &token,
+        &[
+            "clone",
+            "--no-checkout",
+            &format!("{web}/fleet/alpha.git"),
+            "push-fixture",
+        ],
+    );
+    let checkout = dir.path().join("push-fixture");
+    git(
+        &checkout,
+        &token,
+        &[
+            "push",
+            "--force",
+            "origin",
+            &format!("{later_head}:refs/heads/feature"),
+        ],
+    );
+    let updates = wait_for_sync(&admin, &stats, 3).await;
+    assert_eq!(
+        updates
+            .iter()
+            .map(|event| event.commit.as_deref().unwrap())
+            .collect::<Vec<_>>(),
+        [later_head, third_head, later_head],
+    );
+    assert_ne!(updates[0].id, updates[2].id);
+    assert!(updates.iter().all(|event| event.pr == Some(pr)));
+
+    git(&checkout, &token, &["tag", "lightweight", later_head]);
+    git(
+        &checkout,
+        &token,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@users.invalid",
+            "tag",
+            "-a",
+            "annotated",
+            "-m",
+            "fixture",
+            later_head,
+        ],
+    );
+    let annotated = git(&checkout, &token, &["rev-parse", "refs/tags/annotated"]);
+    assert_ne!(annotated, later_head);
+    git(
+        &checkout,
+        &token,
+        &[
+            "push",
+            "origin",
+            "refs/tags/lightweight",
+            "refs/tags/annotated",
+        ],
+    );
+    for (tag, after) in [("lightweight", later_head), ("annotated", &annotated)] {
+        observed(
+            &admin,
+            &stats,
+            ForgeFact::Push {
+                reference: format!("refs/tags/{tag}"),
+                before: ZERO.into(),
+                after: after.into(),
+            },
+            None,
+            Some(later_head),
+        )
+        .await;
+    }
+
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(WATCHDOG)
+        .build()
+        .unwrap();
+    let replay_sync = json!({
+        "action": "synchronized", "repository": {"full_name": "fleet/alpha"},
+        "number": pr, "pull_request": forge.get(&pr_path).await,
+    })
+    .to_string();
+    assert_eq!(
+        post(
+            &http,
+            &url,
+            "pull_request",
+            "sync-replay",
+            &replay_sync,
+            Some(&sign(&replay_sync))
+        )
+        .await,
+        204
+    );
+    assert_eq!(synchronized(&admin).await, updates);
+
+    forge
+        .call(Method::Delete, &format!("{reviews}/{review}"), Value::Null)
+        .await;
+    let replacement = call(
+        &forge.http,
+        &api,
+        &reviewer,
+        Method::Post,
+        &format!("{REPO}/{reviews}"),
+        json!({
+            "event": "APPROVED", "commit_id": later_head, "body": "verified"
+        }),
+    )
+    .await;
+    let replacement_id = replacement["id"].as_u64().unwrap();
+    assert_ne!(replacement_id, review);
+    let replacement = observed(
         &admin,
         &stats,
-        ForgeFact::PullRequestSynchronized,
+        ForgeFact::Review {
+            review: replacement_id,
+            verdict: ReviewVerdict::Approved,
+        },
         Some(pr),
         Some(later_head),
     )
     .await;
+    let replacement_subject = EventKind::Review.subject();
+    let first_review = admin
+        .event_next(&replacement_subject, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    let second_review = admin
+        .event_next(&replacement_subject, first_review.seq)
+        .await
+        .unwrap()
+        .unwrap();
 
     let edited = forge
         .call(Method::Patch, &pr_path, json!({"title": "edited PR"}))
@@ -437,17 +653,10 @@ async fn live_signed_issue_comment_review_push_and_pull_request_deliveries() {
 
     let replay = json!({
         "action": "reviewed", "repository": {"full_name": "fleet/alpha"},
-        "number": pr, "pull_request": closed, "sender": made_review["user"],
+        "number": pr, "pull_request": first, "sender": made_review["user"],
         "commit_id": "", "review": {"type": "pull_request_review_approved", "content": "verified"}
     })
     .to_string();
-    let http = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(WATCHDOG)
-        .build()
-        .unwrap();
-    let review_subject = EventKind::Review.subject();
-    let before = admin.event_next(&review_subject, 0).await.unwrap().unwrap();
     for delivery in ["replay", "different-delivery"] {
         assert_eq!(
             post(
@@ -466,9 +675,13 @@ async fn live_signed_issue_comment_review_push_and_pull_request_deliveries() {
         admin.event_find(&original.id).await.unwrap(),
         Some(original)
     );
+    assert_eq!(
+        admin.event_find(&replacement.id).await.unwrap(),
+        Some(replacement)
+    );
     assert!(
         admin
-            .event_next(&review_subject, before.seq)
+            .event_next(&replacement_subject, second_review.seq)
             .await
             .unwrap()
             .is_none()

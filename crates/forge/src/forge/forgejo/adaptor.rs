@@ -26,6 +26,7 @@ use crate::{Result, invalid, io_err};
 
 mod normalize;
 mod review;
+mod sync;
 use normalize::Delivery;
 
 pub const ROLE: &str = "forge-adaptor";
@@ -291,7 +292,7 @@ async fn delivery(ingress: &Ingress, request: Request) -> std::result::Result<()
     let Some(repo) = ingress.repos.get(&full_name.to_ascii_lowercase()) else {
         return Ok(());
     };
-    if let Some(event) = delivery
+    for event in delivery
         .normalize(
             repo,
             &ingress.main_branch,

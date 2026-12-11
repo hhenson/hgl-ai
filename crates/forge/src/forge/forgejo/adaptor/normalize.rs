@@ -6,7 +6,7 @@ use hgl_ai_proto::events::forge::{ForgeFact, ReviewVerdict, Revision, exact_comm
 use serde_json::Value;
 
 use super::super::ForgejoForge;
-use super::{ROLE, review};
+use super::{ROLE, review, sync};
 
 const BAD: StatusCode = StatusCode::BAD_REQUEST;
 const UPSTREAM: StatusCode = StatusCode::BAD_GATEWAY;
@@ -103,7 +103,7 @@ impl Delivery {
         review_bot: &str,
         payload: &Value,
         at: String,
-    ) -> Result<Option<Event>, StatusCode> {
+    ) -> Result<Vec<Event>, StatusCode> {
         let mut pr = None;
         let mut commit = None;
         let action = payload["action"].as_str().unwrap_or_default();
@@ -126,7 +126,7 @@ impl Delivery {
             }
             Self::Review(verdict) => {
                 let number = number(pull, payload)?;
-                let Some((id, reviewed_commit)) = review::resolve(
+                return review::observe(
                     repo,
                     number,
                     review_bot,
@@ -135,34 +135,65 @@ impl Delivery {
                     payload,
                 )
                 .await?
-                else {
-                    return Ok(None);
-                };
-                pr = Some(number);
-                commit = Some(reviewed_commit);
-                ForgeFact::Review {
-                    review: id,
-                    verdict,
-                }
+                .into_iter()
+                .map(|(review, commit)| {
+                    event(
+                        repo,
+                        Some(number),
+                        Some(&commit),
+                        &at,
+                        ForgeFact::Review { review, verdict },
+                    )
+                })
+                .collect();
             }
             Self::Push => {
                 let after = string(&payload["after"])?;
                 if after == "0000000000000000000000000000000000000000" {
-                    return Ok(None);
+                    return Ok(Vec::new());
                 }
-                commit = Some(after.to_owned());
+                let reference = string(&payload["ref"])?;
+                // Forgejo peels the tag in the repository before constructing
+                // head_commit. The signed after field retains the ref object.
+                let head = if reference.starts_with("refs/tags/") {
+                    string(&payload["head_commit"]["id"])?
+                } else {
+                    after
+                };
+                commit = Some(head.to_owned());
                 ForgeFact::Push {
-                    reference: string(&payload["ref"])?.to_owned(),
+                    reference: reference.to_owned(),
                     before: string(&payload["before"])?.to_owned(),
+                    after: after.to_owned(),
                 }
             }
-            Self::PullRequest | Self::Sync => {
+            Self::Sync => {
+                let number = number(pull, payload)?;
+                return sync::observe(repo, number)
+                    .await?
+                    .into_iter()
+                    .map(|(push, head)| {
+                        event(
+                            repo,
+                            Some(number),
+                            Some(&head),
+                            &at,
+                            ForgeFact::PullRequestSynchronized { push },
+                        )
+                    })
+                    .collect();
+            }
+            Self::PullRequest => {
                 if action == "closed" && pull["merged"] != false {
                     return repo
                         .merge_from_delivery(main_branch, payload)
                         .await
                         .map_err(|_| UPSTREAM)
-                        .map(|fact| fact.map(|fact| fact.into_event(at, ROLE.into())));
+                        .map(|fact| {
+                            fact.map(|fact| fact.into_event(at, ROLE.into()))
+                                .into_iter()
+                                .collect()
+                        });
                 }
                 pr = Some(number(pull, payload)?);
                 commit = pull["head"]["sha"]
@@ -172,16 +203,19 @@ impl Delivery {
                 pull_fact(action, pull)?
             }
         };
-        fact.into_event(
-            &repo.resolved().repo,
-            pr,
-            commit.as_deref(),
-            at,
-            ROLE.into(),
-        )
-        .map(Some)
-        .map_err(|_| BAD)
+        event(repo, pr, commit.as_deref(), &at, fact).map(|event| vec![event])
     }
+}
+
+fn event(
+    repo: &ForgejoForge<'_>,
+    pr: Option<u64>,
+    commit: Option<&str>,
+    at: &str,
+    fact: ForgeFact,
+) -> Result<Event, StatusCode> {
+    fact.into_event(&repo.resolved().repo, pr, commit, at.into(), ROLE.into())
+        .map_err(|_| BAD)
 }
 
 fn issue_fact(action: &str, issue: &Value, payload: &Value) -> Result<ForgeFact, StatusCode> {
@@ -239,7 +273,6 @@ fn pull_fact(action: &str, pull: &Value) -> Result<ForgeFact, StatusCode> {
         "edited" => ForgeFact::PullRequestEdited {
             revision: revision(pull, &[&pull["title"], &pull["body"], &pull["base"]["ref"]])?,
         },
-        "synchronized" => ForgeFact::PullRequestSynchronized,
         "closed" => ForgeFact::PullRequestClosed {
             closed_at: date(&pull["closed_at"])?,
         },
