@@ -1480,7 +1480,11 @@ fn is_punct(tokens: &[proc_macro2::TokenTree], i: usize, c: char) -> bool {
 /// The identifier at `tokens[i]`.
 fn ident(tokens: &[proc_macro2::TokenTree], i: usize) -> Option<String> {
     match tokens.get(i) {
-        Some(proc_macro2::TokenTree::Ident(id)) => Some(id.to_string()),
+        // `r#part` names the same item as `part`.
+        Some(proc_macro2::TokenTree::Ident(id)) => {
+            let s = id.to_string();
+            Some(s.strip_prefix("r#").unwrap_or(&s).to_string())
+        }
         _ => None,
     }
 }
@@ -1602,6 +1606,7 @@ fn included_paths_reads_every_supported_form_and_refuses_the_rest() {
             ".md" /* c */, ));
         const K: &[u8] = br#"x" /* "#; const L: &str = include_str!("../after.md");
         mod m { fn g() { assert!(x.contains(include_str!("../nested.md"))); } }
+        const M: &str = r#include_str!(r#concat!("../r1", ".md"));
         const E: &str = include_str!(concat!(env!("OUT_DIR"), "/x.toml"));
         const F: &str = include_str!(concat!("profiles/", $part, ".sb"));
         include!(concat!(
@@ -1623,6 +1628,7 @@ fn included_paths_reads_every_supported_form_and_refuses_the_rest() {
             "../c4.md",
             "../after.md",
             "../nested.md",
+            "../r1.md",
             "$OUT_DIR/x.toml",
             "profiles/$$.sb",
             "$CARGO_MANIFEST_DIR/tests/short.rs"
@@ -1770,6 +1776,7 @@ fn included_outside_crates_expands_macro_parameters_and_reads_raw_byte_strings()
     w("crates/c/Cargo.toml", "");
     w("crates/c/src/profiles/a.sb", "");
     w("docs/fixture.sb", "");
+    w("docs/raw.sb", "");
     w("docs/after.md", "");
     // A raw byte string holding `/*` must not swallow the include after it.
     w(
@@ -1790,9 +1797,10 @@ fn included_outside_crates_expands_macro_parameters_and_reads_raw_byte_strings()
         macro_rules! part { ($part:literal) => { include_str!(concat!("profiles/", $part, ".sb")) }; }
         const A: &str = part!("a");
         const B: &str = part /* fixture */ !("../../../../docs/fixture");
+        const C: &str = r#part!("../../../../docs/raw");
         "#,
     );
-    assert_eq!(found(), ["docs/fixture.sb"]);
+    assert_eq!(found(), ["docs/fixture.sb", "docs/raw.sb"]);
     w(
         "crates/c/src/lib.rs",
         r#"
