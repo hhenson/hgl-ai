@@ -3,6 +3,8 @@
 //! given, so a LAN endpoint that changes hands after the probe fails closed.
 
 use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpStream;
@@ -72,9 +74,36 @@ where
     }
 }
 
+struct Stdout(tokio::io::Stdout);
+
+impl AsyncWrite for Stdout {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        stdout_result(Pin::new(&mut self.0).poll_write(cx, buf))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        stdout_result(Pin::new(&mut self.0).poll_flush(cx))
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        stdout_result(Pin::new(&mut self.0).poll_shutdown(cx))
+    }
+}
+
+fn stdout_result<T>(result: Poll<io::Result<T>>) -> Poll<io::Result<T>> {
+    match result {
+        Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::BrokenPipe => std::process::exit(0),
+        result => result,
+    }
+}
+
 /// The ProxyCommand: one connection to `peer:port`.
 pub async fn ssh<P: Probe>(resolver: &Resolver<P>, peer: &str, port: u16) -> io::Result<()> {
     let (stream, _) = connect(resolver, peer, Service::Ssh(port)).await?;
     let _ = stream.set_nodelay(true);
-    relay(tokio::io::stdin(), tokio::io::stdout(), stream).await
+    relay(tokio::io::stdin(), Stdout(tokio::io::stdout()), stream).await
 }

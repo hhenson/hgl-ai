@@ -39,6 +39,9 @@
 //! it, and call the blocking [`CapChild::wait`] (from async code, inside
 //! `spawn_blocking`); [`Stopper::stop`] ends a run early from any thread.
 
+#[macro_use]
+extern crate hgl_ai_output;
+
 pub mod container;
 pub mod nofile;
 pub mod procs;
