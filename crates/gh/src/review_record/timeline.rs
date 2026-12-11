@@ -499,12 +499,13 @@ impl Build<'_> {
                 let from = format!("build {id} receipt note {seq} ({})", run.status.as_str());
                 Some((run, from))
             });
-            // A verdict or a full job is a gate. A job with a base alone is one only when its
-            // kept record ran every step in full: since hgl-ai#1698 such a job is an
-            // iteration run that may choose its tests by path, which no gate stage may count.
+            // A verdict or a full job is a gate. A job with a base alone is one only when it
+            // named no steps and its kept record ran every step in full: since hgl-ai#1698
+            // such a job is an iteration run that may choose its tests by path, and a `steps`
+            // subset that passed in full is still a subset. No gate stage counts either.
             let gate = job.verdict.is_some()
                 || job.full
-                || run.as_ref().is_some_and(|(run, _)| run.ran_full());
+                || (job.steps.is_none() && run.as_ref().is_some_and(|(run, _)| run.ran_full()));
             if !gate {
                 continue;
             }

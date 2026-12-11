@@ -434,12 +434,27 @@ fn run_of(id: &str, narrowed: bool) -> Summary {
     run
 }
 
-fn build_note(seq: u64, id: &str, base: Value) -> StreamNote {
+/// A `build` note to the builder for job `id`, based on main; `extra` holds more job fields.
+fn build_note(seq: u64, id: &str, extra: Value) -> StreamNote {
+    let mut body: Value = serde_json::from_str(&job(id, 7, json!("main"))).unwrap();
+    for (key, value) in extra.as_object().unwrap() {
+        body[key] = value.clone();
+    }
     note(
         seq,
         9,
-        sent("build", "w1", "builder-h", 7, Some(HEAD), &job(id, 7, base)),
+        sent("build", "w1", "builder-h", 7, Some(HEAD), &body.to_string()),
     )
+}
+
+/// A record of a build that ran every step of its recipe, each in full.
+fn every_step(id: &str) -> Summary {
+    let mut run = run_of(id, false);
+    let mut clippy =
+        hgl_ai_proto::build::StepSummary::new("clippy", hgl_ai_proto::build::StepStatus::Pass);
+    clippy.selection = Some(hgl_ai_proto::build::StepSelection::Full);
+    run.steps.push(clippy);
+    run
 }
 
 fn gate_records(found: &Timeline) -> Vec<String> {
@@ -459,17 +474,23 @@ fn gate_records(found: &Timeline) -> Vec<String> {
 #[test]
 fn a_based_iteration_run_is_not_a_gate_beside_a_genuine_one() {
     const ITER: &str = "20261201-100900-000003";
+    const SUBSET: &str = "20261201-100900-000006";
+    let genuine = gate_records(&assemble(&settings(), &pull(), &records()));
     let mut records = records();
-    records.notes.push(build_note(40, ITER, json!("main")));
+    records.notes.push(build_note(40, ITER, json!({})));
     records.runs.insert(ITER.into(), run_of(ITER, true));
+    // A passed `--steps` subset ran each step it named in full, yet is no gate.
+    records
+        .notes
+        .push(build_note(41, SUBSET, json!({"steps": ["test"]})));
+    records.runs.insert(SUBSET.into(), run_of(SUBSET, false));
     let found = assemble(&settings(), &pull(), &records);
     let with = gate_records(&found);
-    assert!(with.iter().all(|r| !r.contains(ITER)), "{with:?}");
-    // The genuine gate still has its three lines, unchanged by the iteration run.
-    assert_eq!(
-        with,
-        gate_records(&assemble(&settings(), &pull(), &self::records()))
-    );
+    for id in [ITER, SUBSET] {
+        assert!(with.iter().all(|r| !r.contains(id)), "{id}: {with:?}");
+    }
+    // The genuine gate still has its three lines, unchanged by the other runs.
+    assert_eq!(with, genuine);
     assert!(with.iter().any(|r| r.contains(BUILD)), "{with:?}");
 }
 
@@ -477,7 +498,7 @@ fn a_based_iteration_run_is_not_a_gate_beside_a_genuine_one() {
 fn a_pull_request_with_only_an_iteration_run_has_no_gate_stages() {
     const ITER: &str = "20261201-100900-000003";
     let mut records = Records::default();
-    records.notes.push(build_note(40, ITER, json!("main")));
+    records.notes.push(build_note(40, ITER, json!({})));
     records.runs.insert(ITER.into(), run_of(ITER, true));
     let found = assemble(&settings(), &pull(), &records);
     for line in found.stages.iter().filter(|l| {
@@ -496,30 +517,26 @@ fn a_pull_request_with_only_an_iteration_run_has_no_gate_stages() {
 }
 
 #[test]
-fn a_verdict_job_or_a_full_run_is_a_gate_whatever_its_record() {
+fn a_verdict_job_a_full_job_or_a_record_of_every_step_is_a_gate() {
     const VERDICT: &str = "20261201-100900-000004";
     const FULL: &str = "20261201-100900-000005";
+    const EVERY: &str = "20261201-100900-000007";
     let mut records = Records::default();
-    let mut verdict: Value = serde_json::from_str(&job(VERDICT, 7, json!("main"))).unwrap();
-    verdict["verdict"] = json!("linux");
-    records.notes.push(note(
-        40,
-        9,
-        sent(
-            "build",
-            "controller",
-            "builder-h",
-            7,
-            Some(HEAD),
-            &verdict.to_string(),
-        ),
-    ));
-    records.notes.push(build_note(41, FULL, json!("main")));
-    records.runs.insert(VERDICT.into(), run_of(VERDICT, false));
-    records.runs.insert(FULL.into(), run_of(FULL, false));
+    records
+        .notes
+        .push(build_note(40, VERDICT, json!({"verdict": "linux"})));
+    records
+        .notes
+        .push(build_note(41, FULL, json!({"full": true})));
+    records.notes.push(build_note(42, EVERY, json!({})));
+    // The first two count whatever their record; the last, a based job naming no steps, by
+    // its record of every step.
+    records.runs.insert(VERDICT.into(), run_of(VERDICT, true));
+    records.runs.insert(FULL.into(), run_of(FULL, true));
+    records.runs.insert(EVERY.into(), every_step(EVERY));
     let found = assemble(&settings(), &pull(), &records);
     let shown = gate_records(&found);
-    for id in [VERDICT, FULL] {
+    for id in [VERDICT, FULL, EVERY] {
         assert!(shown.iter().any(|r| r.contains(id)), "{id}: {shown:?}");
     }
 }
