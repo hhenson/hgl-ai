@@ -214,6 +214,25 @@ In practice:
   remaining member, none touches a global path, and CI passes on the rebuilt
   tip. Otherwise the reviewer re-reviews the rebuilt tip, focusing on overlap.
   Batch landing is tracked in hgl-ai#201.
+- **Batch landing (every repository; owner 2026-12-11).** Land reviewed pull
+  requests together. When two or more pull requests in one repository are each
+  ready to land on their own (clean receipt or sign-off at the exact head, no open
+  findings), the controller merges them into one batch pull request from current
+  `main`, each member at its reviewed head, and sends one Land ask. Owner: "This was
+  something I had been asking for and it is doing it!"
+  - A member enters at its reviewed head. A head that moved only by merging `main`
+    keeps its review when its diff against `main` is unchanged, or differs only in
+    generated files that the repository's check reproduces.
+  - Each merge commit is Git's automatic merge, or a hand resolution that a GPT
+    reviewer replays at the batch head and records in its receipt. A resolution
+    outside generated files gets that review before the Land ask.
+  - One full gate runs on the batch head against current `main`, on every platform
+    the repository requires, and must have built the exact merge tree.
+  - The Land ask lists every member, its reviewed head, and the issues each closes.
+    After landing, the operator closes every member pull request and the issues
+    they close; issues a member is only part of stay open.
+  - A member with findings leaves the batch; the rest keep their reviews when the
+    rebuilt batch differs from the reviewed one only by that member.
 - **ROLE-12 — Pins follow merges.** A merge in `hgl_spec`, `hgl_core` or
   `hgl-compiler` is followed by the wrapper pin update and a new `main` state.
 - **ROLE-13 — No scope creep.** A defect found on the way that the change does
