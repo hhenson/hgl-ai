@@ -2934,6 +2934,69 @@ fn age_file(path: &Path, age: Duration) {
         .unwrap();
 }
 
+/// hgl-ai#1699: a build claimed (the hub shows it running) and handed back while it waits
+/// for its remote, by a shutdown, is not stopped as `owner restarted` when the builder
+/// starts again: its redelivery runs it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_build_handed_back_in_the_remote_wait_runs_after_a_restart() {
+    let Some(mut r) = Rig::start_with(Opts {
+        remote: true,
+        ..Opts::default()
+    })
+    .await
+    else {
+        return;
+    };
+    let (go, marks) = (r.root.join("go"), r.root.join("marks"));
+    let _release = GoOnDrop(go.clone());
+    let recipe = format!(
+        "repo = \"demo\"\n[[step]]\nname = \"long\"\nmemcap_gb = 1\ntime = \"2m\"\n\
+         run = \"echo \\\"long $HGL_AI_BUILD_ID\\\" >> {m} && while [ ! -e {g} ]; do sleep 0.1; done\"\n",
+        m = marks.display(),
+        g = go.display(),
+    );
+    store::recipe_put(&r.bus, &recipe, None).await.unwrap();
+    let job = r.job("20261211-120000-0a0a0a", &r.heads[0]);
+    r.send_to(&job, "builder-win1").await;
+    until("the remote build did not start", || async {
+        std::fs::read_to_string(&marks).is_ok_and(|m| m.contains("long "))
+    })
+    .await;
+    // The remote goes away mid-step: the build waits for it to come back.
+    std::fs::write(r.root.join("winbox/down"), "").unwrap();
+    until("the build did not lose its remote", || async {
+        r.bus
+            .builders()
+            .await
+            .unwrap()
+            .iter()
+            .any(|b| b.label == "win1" && !b.reachable)
+    })
+    .await;
+    // The shutdown ends the wait; the job goes back to the inbox.
+    r.halt().await;
+    assert_eq!(
+        store::run_get(&r.bus, &job.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        BuildStatus::Running,
+        "the hub shows it running"
+    );
+    // The remote is back, the step ends, and the builder starts again.
+    std::fs::remove_file(r.root.join("winbox/down")).unwrap();
+    std::fs::write(&go, "").unwrap();
+    let cfg = r.cfg.clone();
+    let (stop, hup, svc) = r.incoming(&cfg, None);
+    r.stop = stop;
+    r.hup = hup;
+    r.svc = Some(svc);
+    let done = r.receipt(&job.id).await;
+    assert_eq!(done.status, BuildStatus::Pass, "{:?}", done.reason);
+    r.stop().await;
+}
+
 /// hgl-ai#1699: a sweep that comes before the delayed redelivery leaves an overdue
 /// requeued build alone, however long the delivery waits (a lost NAK, a busy slot: here
 /// an hour past the marker), unlike an overdue run with no marker; the redelivery then

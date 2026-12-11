@@ -2193,6 +2193,10 @@ async fn run_job(
     if !lane.await_wake(bus, cancel).await {
         return JobOutcome::Retry;
     }
+    // The job's hub writes after a cancellation share one budget, from the cancellation:
+    // the claim, the verdict's, the forwarder's and the requeue. Registered before the
+    // claim and the checkout, which may outlast it.
+    let budget = StopBudget::new(cancel);
     let log_dir = lane.logs.join(&job.id);
     let mut s0 = driver::start(&meta, lane.exec.as_ref(), &log_dir, BuildStatus::Running);
     // A queued cancellation and starting the job compete on one revision.
@@ -2232,14 +2236,33 @@ async fn run_job(
                     return JobOutcome::Done;
                 }
             }
-            match crate::request::owns_delivery(bus, job, &lane.label, seq).await {
-                Ok(true) => {}
-                Ok(false) => return JobOutcome::Done,
-                Err(_) => return JobOutcome::Retry,
-            }
-            if let Err(e) = store::run_update_revision(bus, &s0, revision).await {
-                tracing::warn!("claiming build {}: {e}", job.id);
-                return JobOutcome::Retry;
+            // Under the stop budget: a claim a cancellation catches waiting on the hub
+            // gives up with the rest of the job's writes.
+            let claimed = budget
+                .run(async {
+                    match crate::request::owns_delivery(bus, job, &lane.label, seq).await {
+                        Ok(true) => {}
+                        Ok(false) => return Err(JobOutcome::Done),
+                        Err(_) => return Err(JobOutcome::Retry),
+                    }
+                    store::run_update_revision(bus, &s0, revision)
+                        .await
+                        .map_err(|e| {
+                            tracing::warn!("claiming build {}: {e}", job.id);
+                            // The write may have landed: the hub can show the build running.
+                            mark_requeued(&log_dir);
+                            JobOutcome::Retry
+                        })
+                })
+                .await;
+            match claimed {
+                Some(Ok(_)) => {}
+                Some(Err(outcome)) => return outcome,
+                None => {
+                    tracing::warn!("claiming build {}: no answer in time", job.id);
+                    mark_requeued(&log_dir);
+                    return JobOutcome::Retry;
+                }
             }
         }
         Err(e) => {
@@ -2252,9 +2275,21 @@ async fn run_job(
     if let Some(ms) = meta.queued_ms {
         lane.note_queue(ms);
     }
-    match execute_job(bus, lane, settings, job, cancel, meta, s0, seq, run).await {
+    match execute_job(
+        bus, lane, settings, job, cancel, &budget, meta, s0, seq, run,
+    )
+    .await
+    {
         Some(summary) => JobOutcome::Publish(Box::new(summary)),
-        None => JobOutcome::Retry,
+        None => {
+            // Claimed, and handed back for its redelivery (a shutdown or a cancellation,
+            // in the wait for the remote or before the checkout, or a hub that did not
+            // answer): the hub still shows it running, and this run's recovery must not
+            // stop it as `owner restarted`. Under the run's guard, which the caller
+            // holds until the delivery is settled.
+            mark_requeued(&log_dir);
+            JobOutcome::Retry
+        }
     }
 }
 
@@ -2266,15 +2301,13 @@ async fn execute_job(
     settings: &Settings,
     job: &BuildJob,
     cancel: &Cancel,
+    budget: &StopBudget,
     meta: Meta,
     mut s0: Summary,
     seq: u64,
     run: &Arc<Mutex<live::Run>>,
 ) -> Option<Summary> {
     let log_dir = lane.logs.join(&job.id);
-    // The forwarder's hub writes after a cancellation share one budget, from the
-    // cancellation. Registered before the checkout, which may outlast it.
-    let budget = StopBudget::new(cancel);
     // A worktree build never gives a verdict (hgl-ai#1321), whatever the job says.
     if job.worktree && (job.verdict.is_some() || job.full) {
         return Some(driver::not_run(s0, "a worktree build gives no verdict"));
@@ -2436,22 +2469,29 @@ async fn execute_job(
             s.base_sha = ws.base_sha.clone();
             // Bounded: every step's time limit and a margin. A builder not done by then
             // is presumed gone, and the gate asks another (BUILD-15).
-            let budget: Duration = stored
+            let limit: Duration = stored
                 .recipe
                 .plan(lane.exec.platform(), None)
                 .map(|p| p.iter().map(|st| st.time_limit()).sum::<Duration>())
                 .unwrap_or_default()
                 + RUNNING_MARGIN;
             let until = hgl_ai_proto::utc_stamp(
-                chrono::Utc::now() + chrono::Duration::from_std(budget).unwrap_or_default(),
+                chrono::Utc::now() + chrono::Duration::from_std(limit).unwrap_or_default(),
             );
-            match store::verdict_put_claimed(bus, job, &s, Some(until), seq).await {
-                Ok(true) => {}
-                Ok(false) => {
+            // Under the stop budget, as the job's other writes.
+            match budget
+                .run(store::verdict_put_claimed(bus, job, &s, Some(until), seq))
+                .await
+            {
+                Some(Ok(true)) => {}
+                Some(Ok(false)) => {
                     tracing::info!(builder = %lane.label, "{}: a later gate build holds the verdict", job.id)
                 }
-                Err(e) => {
+                Some(Err(e)) => {
                     tracing::warn!(builder = %lane.label, "writing the verdict of {}: {e}", job.id)
+                }
+                None => {
+                    tracing::warn!(builder = %lane.label, "writing the verdict of {}: no answer in time", job.id)
                 }
             }
         }
@@ -3873,6 +3913,28 @@ mod tests {
         let (ended, at) = writes.await.unwrap();
         assert_eq!(ended, vec![None, None, None]);
         assert_eq!(at - cancelled_at, HUB_SIGNALS);
+    }
+
+    /// hgl-ai#1699: a write that starts after the budget is spent (a checkout that
+    /// outlasted it, then the gate's verdict) waits no longer for the hub; and one held
+    /// pending across the cancellation is cut at the deadline, not at the hub's timeout.
+    #[tokio::test(start_paused = true)]
+    async fn a_write_after_the_budget_is_spent_does_not_wait() {
+        use tokio::time::{Instant, advance};
+
+        let cancel = Cancel::default();
+        let budget = StopBudget::new(&cancel);
+        let held = {
+            let budget = budget.clone();
+            tokio::spawn(async move { budget.run(std::future::pending::<()>()).await })
+        };
+        tokio::task::yield_now().await;
+        cancel.cancel();
+        advance(Duration::from_secs(60)).await;
+        assert_eq!(held.await.unwrap(), None);
+        let before = Instant::now();
+        assert_eq!(budget.run(std::future::pending::<()>()).await, None);
+        assert_eq!(Instant::now(), before, "waited for the hub");
     }
 
     /// A job cancelled before its budget exists still gets the budget, from that moment.
