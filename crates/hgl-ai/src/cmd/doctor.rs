@@ -407,6 +407,7 @@ clone_url = "https://forge.example.test/forge/{owner}/{repo}.git"
                 level: doctor::Level::Warn,
                 detail: "before repair: merge access differs".into(),
                 fix: None,
+                identity: None,
             },
             doctor::Check::ok("forge fix", "put back: protection updated; recorded"),
             doctor::Check::ok("forge protection one", "protection matches [forge]"),

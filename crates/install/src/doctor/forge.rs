@@ -101,6 +101,10 @@ fn new_fix_run() -> String {
     format!("{}-{}", stamp, &hex::encode(hash.finalize())[..12])
 }
 
+fn server_token_identity(user: &str) -> String {
+    format!("server-token:{user}")
+}
+
 fn postcondition_name(postcondition: &crate::forge::provision::Postcondition) -> String {
     use crate::forge::provision::Postcondition;
     match postcondition {
@@ -259,23 +263,14 @@ fn postcondition_met(
     postcondition: &crate::forge::provision::Postcondition,
     after: &[Check],
 ) -> bool {
+    if let crate::forge::provision::Postcondition::Token { user } = postcondition {
+        let identity = server_token_identity(user);
+        return after.iter().any(|check| {
+            check.identity.as_deref() == Some(identity.as_str()) && check.level == super::Level::Ok
+        });
+    }
     let name = postcondition_name(postcondition);
-    let server_only = matches!(
-        postcondition,
-        crate::forge::provision::Postcondition::Token { .. }
-    );
-    let checks = if server_only {
-        let Some(end) = after
-            .iter()
-            .position(|check| check.name == "forge token scopes")
-        else {
-            return false;
-        };
-        &after[..end]
-    } else {
-        after
-    };
-    checks
+    after
         .iter()
         .any(|check| check.name == name && check.level == super::Level::Ok)
 }
@@ -320,6 +315,7 @@ pub(super) async fn fix(
             level: super::Level::Warn,
             detail: format!("before repair: {}", check.detail),
             fix: None,
+            identity: None,
         })
         .collect();
     let pending = match load_pending(sys, &path) {
@@ -914,20 +910,26 @@ async fn hub_checks(
         let path = token_path(s, &u.name);
         let path = sys.env().expand(&path.display().to_string());
         if sys.exists(&path) {
-            out.push(match read_token(sys, &path) {
-                Ok(t) => token_check(sys, http, f, &u.name, u.role, &t, &path).await,
-                Err(e) => Check::fail(
-                    format!("forge token {}", u.name),
-                    e.to_string(),
-                    format!("`chmod 600 {}`", path.display()),
-                ),
-            });
+            out.push(
+                match read_token(sys, &path) {
+                    Ok(t) => token_check(sys, http, f, &u.name, u.role, &t, &path).await,
+                    Err(e) => Check::fail(
+                        format!("forge token {}", u.name),
+                        e.to_string(),
+                        format!("`chmod 600 {}`", path.display()),
+                    ),
+                }
+                .with_identity(server_token_identity(&u.name)),
+            );
         } else {
-            out.push(Check::warn(
-                format!("forge token {}", u.name),
-                "no token issued yet",
-                "`hgl-ai forge provision`",
-            ));
+            out.push(
+                Check::warn(
+                    format!("forge token {}", u.name),
+                    "no token issued yet",
+                    "`hgl-ai forge provision`",
+                )
+                .with_identity(server_token_identity(&u.name)),
+            );
         }
     }
     // The authoritative record of every token's scopes, whoever holds it.
@@ -1614,6 +1616,8 @@ role = "builder"
             "tlander" => ("lander", ForgeRole::Lander),
             "tbridge" => ("bridge-a", ForgeRole::Bridge),
             "tbuilder" => ("builder-a", ForgeRole::Builder),
+            "tscopes" => ("scopes", ForgeRole::Bridge),
+            "tsecond" => ("second", ForgeRole::Bridge),
             _ => ("nobody", ForgeRole::Builder),
         }
     }
@@ -1744,6 +1748,8 @@ role = "builder"
         match t {
             "tlander" => "tlander",
             "tbridge" => "tbridge",
+            "tscopes" => "tscopes",
+            "tsecond" => "tsecond",
             _ => "tbuilder",
         }
     }
@@ -2280,6 +2286,72 @@ required_approvals = 1
     }
 
     #[tokio::test]
+    async fn a_user_named_scopes_does_not_hide_later_server_token_intents_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let sys = setup(dir.path());
+        let mut f = forge(dir.path());
+        for (user, token) in [("scopes", "tscopes"), ("second", "tsecond")] {
+            f.users.push(hgl_ai_config::ForgeUser {
+                name: user.into(),
+                role: ForgeRole::Bridge,
+            });
+            let path = dir.path().join(format!("tokens/{user}"));
+            sys.write(&path, format!("{token}\n").as_bytes(), 0o600)
+                .unwrap();
+            attest_for(&sys, &path, token, user, ForgeRole::Bridge);
+        }
+        let after = checks_with_inventory(&sys, &f, &inventory(), &provisioned().http()).await;
+        let user_scopes = after
+            .iter()
+            .find(|check| check.identity.as_deref() == Some("server-token:scopes"))
+            .unwrap();
+        assert_eq!(user_scopes.name, "forge token scopes");
+        assert_eq!(user_scopes.level, Level::Ok);
+        let second = after
+            .iter()
+            .find(|check| check.identity.as_deref() == Some("server-token:second"))
+            .unwrap();
+        assert_eq!(second.level, Level::Ok);
+        let aggregate = after
+            .iter()
+            .rfind(|check| check.name == "forge token scopes")
+            .unwrap();
+        assert_eq!(aggregate.identity, None);
+
+        let path = pending_path(&sys, &f);
+        let records: Vec<_> = ["scopes", "second"]
+            .into_iter()
+            .map(|user| PendingFix {
+                run: "scopes-restart".into(),
+                state: IntentState::Intended,
+                postcondition: crate::forge::provision::Postcondition::Token { user: user.into() },
+                record: FixRecord::new(
+                    "scopes-restart",
+                    FixSource::Scheduled { seq: 15 },
+                    Vec::new(),
+                    format!("token {user}: issued"),
+                ),
+            })
+            .collect();
+        save_pending(&sys, &path, &records).unwrap();
+        let mut restarted = load_pending(&sys, &path).unwrap();
+        confirm_intents(&mut restarted, "scopes-restart", &after);
+        assert!(
+            restarted
+                .iter()
+                .all(|pending| pending.state == IntentState::Completed),
+            "{restarted:#?}"
+        );
+        save_pending(&sys, &path, &restarted).unwrap();
+        let cfg: Config = toml::from_str("host = \"test\"\n").unwrap();
+        let hub = crate::hub::fake::FakeHub::up();
+        let (_, complete) = publish_pending(&sys, &hub, &cfg, &path, restarted).await;
+        assert!(complete);
+        assert_eq!(hub.forge_fixes.borrow().len(), 2);
+        assert!(!sys.exists(&path));
+    }
+
+    #[tokio::test]
     async fn a_client_token_check_cannot_confirm_a_server_token_intent_after_restart() {
         let dir = tempfile::tempdir().unwrap();
         let sys = setup(dir.path());
@@ -2308,12 +2380,8 @@ required_approvals = 1
         assert_eq!(tokens.len(), 2, "{duplicated:#?}");
         assert_eq!(tokens[0].level, Level::Fail, "server token");
         assert_eq!(tokens[1].level, Level::Ok, "client credential");
-        let scopes = duplicated
-            .iter()
-            .position(|check| check.name == "forge token scopes")
-            .unwrap();
-        assert!(duplicated[..scopes].contains(tokens[0]));
-        assert!(!duplicated[..scopes].contains(tokens[1]));
+        assert_eq!(tokens[0].identity.as_deref(), Some("server-token:bridge-a"));
+        assert_eq!(tokens[1].identity, None);
 
         let path = pending_path(&sys, &f);
         let records = vec![PendingFix {

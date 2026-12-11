@@ -1463,8 +1463,8 @@ off_host_dir = "<backup-user>@<backup-host>:<dumps-dir>"
    appends nothing. Each mutation is written as an intent in an atomic local pending file before
    it runs, then marked complete; after interruption, idempotent provisioning and each intent's
    own passing doctor check reconcile uncertain outcomes before publication. A missing or failed
-   check retains the intent. Server-token intents use only the server token check, never a
-   same-named client credential check. A stable change ID and idempotent append make a retry after a lost
+   check retains the intent. Server-token intents use an explicit internal server identity, never
+   a same-named client credential or aggregate check. A stable change ID and idempotent append make a retry after a lost
    hub response a no-op. The initial findings do not fail a successful repair:
    the recheck and repair or recording errors determine the exit.
    For the scheduled pass, run `hgl-ai doctor --fix --watch` with a hub

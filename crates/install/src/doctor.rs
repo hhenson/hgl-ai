@@ -43,6 +43,8 @@ pub struct Check {
     pub detail: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fix: Option<String>,
+    #[serde(skip)]
+    pub identity: Option<String>,
 }
 
 impl Check {
@@ -57,7 +59,12 @@ impl Check {
             level,
             detail: detail.into(),
             fix,
+            identity: None,
         }
+    }
+    fn with_identity(mut self, identity: String) -> Self {
+        self.identity = Some(identity);
+        self
     }
     pub fn ok(name: impl Into<String>, detail: impl Into<String>) -> Self {
         Check::new(name, Level::Ok, detail, None)
