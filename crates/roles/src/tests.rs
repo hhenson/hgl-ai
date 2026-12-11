@@ -4,21 +4,29 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
+#[cfg(feature = "integration-tests")]
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use hgl_ai_config::{Binding, Config, SeatConfig, TierModels};
-use hgl_ai_proto::{Family, Kind, Note, Role, Runtime, Seat, TaskClass, TaskKey, Tier};
-use hgl_ai_tree::testing::{commit, git, remote};
+use hgl_ai_proto::{Family, Kind, Note, Role, Runtime, Seat, Tier};
+#[cfg(feature = "integration-tests")]
+use hgl_ai_proto::{TaskClass, TaskKey};
+use hgl_ai_tree::testing::git;
+#[cfg(feature = "integration-tests")]
+use hgl_ai_tree::testing::{commit, remote};
 use hgl_ai_tree::{Git, Layout, Trees};
 use tokio::sync::watch;
 
 use crate::fake::{Ev, FakeBus, FixedDisk};
+#[cfg(feature = "integration-tests")]
 use hgl_ai_bridge::lock::FileLock;
 use hgl_ai_bridge::{Bridge, CapMethod, Options, RunState};
 
 use crate::{Deps, Service};
 
+#[cfg(feature = "integration-tests")]
 const THREAD: &str = "00000000-0000-4000-8000-000000000002";
 
 const SEAT_FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../seats/fixtures");
@@ -35,6 +43,7 @@ struct H {
     _dir: tempfile::TempDir,
     root: PathBuf,
     git: Git,
+    #[cfg(feature = "integration-tests")]
     seed: PathBuf,
     bus: FakeBus,
     bin: PathBuf,
@@ -43,8 +52,10 @@ struct H {
     opts: Options,
     disk: Arc<FixedDisk>,
     /// Issue titles by number, as GitHub would answer; an issue not here is unknown.
+    #[cfg(feature = "integration-tests")]
     titles: Arc<std::sync::Mutex<HashMap<u64, Result<String, String>>>>,
     /// The issues whose title was asked for, in order.
+    #[cfg(feature = "integration-tests")]
     asked: Arc<std::sync::Mutex<Vec<u64>>>,
     title: Arc<dyn crate::IssueTitle + Send + Sync>,
     /// Pull requests as GitHub would answer; one not here is unknown.
@@ -67,6 +78,7 @@ impl hgl_ai_tree::clean::GitHubPulls for FakePulls {
     }
 }
 
+#[cfg(feature = "integration-tests")]
 fn landed_for(h: &H, seat_name: &str, issue: u64, review: bool) -> Note {
     let dir = h.work().join(seat_name).join(format!(
         "demo-{issue}{}",
@@ -85,6 +97,7 @@ fn landed_for(h: &H, seat_name: &str, issue: u64, review: bool) -> Note {
     n
 }
 
+#[cfg(feature = "integration-tests")]
 struct Call {
     args: Vec<String>,
     cwd: String,
@@ -163,6 +176,8 @@ fn harness() -> H {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let git = git(&root);
+    // The default fixtures exercise the fake bus and never need a checkout.
+    #[cfg(feature = "integration-tests")]
     let (_bare, seed) = remote(&git, &root, "demo");
     let mut cfg = Config::new("build-1");
     cfg.models = models();
@@ -270,6 +285,7 @@ fn harness() -> H {
         _dir: dir,
         root,
         git,
+        #[cfg(feature = "integration-tests")]
         seed,
         bus: FakeBus::default(),
         bin,
@@ -277,7 +293,9 @@ fn harness() -> H {
         cfg,
         opts,
         disk,
+        #[cfg(feature = "integration-tests")]
         titles,
+        #[cfg(feature = "integration-tests")]
         asked,
         title,
         prs: Arc::default(),
@@ -321,15 +339,18 @@ cat > "$d/stdin" && touch "$d/ready" || exit 1
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    fn calls(&self, rt: &str) -> Vec<Call> {
+    fn ready_call_dirs(&self, rt: &str) -> impl Iterator<Item = PathBuf> {
         let c = self.calls.join(rt);
         (1..)
-            .take_while(|i| c.join(i.to_string()).is_dir())
-            .filter_map(|i| {
-                let d = c.join(i.to_string());
-                if !d.join("ready").exists() {
-                    return None;
-                }
+            .map(move |i| c.join(i.to_string()))
+            .take_while(|d| d.is_dir())
+            .filter(|d| d.join("ready").exists())
+    }
+
+    #[cfg(feature = "integration-tests")]
+    fn calls(&self, rt: &str) -> Vec<Call> {
+        self.ready_call_dirs(rt)
+            .filter_map(|d| {
                 let args = std::fs::read_to_string(d.join("args"))
                     .ok()?
                     .lines()
@@ -358,6 +379,7 @@ cat > "$d/stdin" && touch "$d/ready" || exit 1
             .collect()
     }
 
+    #[cfg(feature = "integration-tests")]
     fn slow_claude_usage(&mut self) {
         self.opts.usage_sources.timeout = Duration::from_secs(60);
         self.script(
@@ -379,6 +401,7 @@ esac"#,
         );
     }
 
+    #[cfg(feature = "integration-tests")]
     fn claude_usage_calls(&self, args: [&str; 2]) -> usize {
         self.calls("claude-usage")
             .iter()
@@ -402,6 +425,7 @@ esac"#,
 
     /// The configuration of another host, `host`, on the same hub: its own work root and
     /// data directory.
+    #[cfg(feature = "integration-tests")]
     fn other_host(&self, host: &str) -> Config {
         let mut cfg = self.cfg.clone();
         cfg.host = host.into();
@@ -447,6 +471,7 @@ esac"#,
     }
 }
 
+#[cfg(feature = "integration-tests")]
 async fn stop(tx: watch::Sender<RunState>, h: tokio::task::JoinHandle<hgl_ai_bridge::Result<()>>) {
     tx.send(RunState::Shutdown).unwrap();
     tokio::time::timeout(Duration::from_secs(15), h)
@@ -456,6 +481,7 @@ async fn stop(tx: watch::Sender<RunState>, h: tokio::task::JoinHandle<hgl_ai_bri
         .unwrap();
 }
 
+#[cfg(feature = "integration-tests")]
 async fn eventually(what: &str, f: impl Fn() -> bool) {
     let end = std::time::Instant::now() + Duration::from_secs(20);
     while !f() {
@@ -503,6 +529,7 @@ async fn settle(d: Duration) {
 
 /// Wait for the bridge task to finish on its own under paused time (a handover deadline,
 /// a lost lease), advancing the clock until it does: the join without a shutdown send.
+#[cfg(feature = "integration-tests")]
 async fn join_paused(what: &str, h: tokio::task::JoinHandle<hgl_ai_bridge::Result<()>>) {
     let mut advanced = Duration::ZERO;
     while !h.is_finished() {
@@ -539,6 +566,7 @@ async fn stop_paused(
 /// `FileLock::turn_patiently` under paused Tokio time: poll while advancing the clock, so
 /// a lock the bridge holds between retries is taken without the patient retries hanging
 /// on unfired timer sleeps.
+#[cfg(feature = "integration-tests")]
 async fn turn_lock_paused(path: &std::path::Path) -> FileLock {
     let mut advanced = Duration::ZERO;
     loop {
@@ -567,9 +595,11 @@ fn note(kind: Kind, to: &str, issue: u64, body: &str) -> Note {
     n
 }
 
+#[cfg(feature = "integration-tests")]
 use hgl_ai_bridge::proc::alive;
 
 /// Every log line of the test binary, for tests that check what the bridge logs; set once.
+#[cfg(feature = "integration-tests")]
 fn logs() -> &'static Arc<std::sync::Mutex<Vec<u8>>> {
     static LOGS: std::sync::OnceLock<Arc<std::sync::Mutex<Vec<u8>>>> = std::sync::OnceLock::new();
     LOGS.get_or_init(|| {
@@ -595,6 +625,7 @@ fn logs() -> &'static Arc<std::sync::Mutex<Vec<u8>>> {
     })
 }
 
+#[cfg(feature = "integration-tests")]
 fn logged(text: &str) -> Vec<String> {
     String::from_utf8_lossy(&logs().lock().unwrap())
         .lines()
@@ -605,6 +636,7 @@ fn logged(text: &str) -> Vec<String> {
 
 /// A question to `to` whose encoded note is one byte under the bus's limit, its body full
 /// of what JSON escapes.
+#[cfg(feature = "integration-tests")]
 fn near_limit(to: &str) -> Note {
     let mk = |b: String| Note::new(seat("claude"), seat(to), Kind::Question, b);
     let size = |n: &Note| serde_json::to_vec(n).unwrap().len();
@@ -623,6 +655,7 @@ fn near_limit(to: &str) -> Note {
 }
 
 /// A fake `codex` whose turns after the first write their pid to `pid` and wait for `go`.
+#[cfg(feature = "integration-tests")]
 fn held_after_the_first(h: &H) -> (PathBuf, PathBuf) {
     let (pid, gate) = (h.calls.join("pid"), h.calls.join("go"));
     h.script(
@@ -637,6 +670,7 @@ fn held_after_the_first(h: &H) -> (PathBuf, PathBuf) {
     (pid, gate)
 }
 
+#[cfg(feature = "integration-tests")]
 fn pid_in(p: &std::path::Path) -> i32 {
     std::fs::read_to_string(p).unwrap().trim().parse().unwrap()
 }
@@ -698,30 +732,42 @@ async fn hanging_refreshes_stop_every_seat_before_its_lease_can_expire(n: usize)
     stop_paused(tx, j).await;
 }
 
-mod reuse;
+// The mixed suites feature-gate cases that depend on agent processes.
+mod leases;
+mod priority;
 mod soft_limit;
 
+// These fixtures wait on real Git or agent processes, including hold recovery
+// cases whose hold polling itself uses paused Tokio time.
+#[cfg(feature = "integration-tests")]
+mod build_receipts;
+#[cfg(feature = "integration-tests")]
 mod class;
+#[cfg(feature = "integration-tests")]
 mod clean;
 #[cfg(feature = "integration-tests")]
 mod controller;
+#[cfg(feature = "integration-tests")]
+mod controller_delivery;
+#[cfg(feature = "integration-tests")]
 mod disk;
+#[cfg(feature = "integration-tests")]
 mod ends;
+#[cfg(feature = "integration-tests")]
 mod failover;
+#[cfg(feature = "integration-tests")]
 mod hold;
 #[cfg(feature = "integration-tests")]
 mod kimi;
-mod leases;
-mod registry;
-mod trees;
-mod turns;
-mod work;
-
-mod build_receipts;
-mod priority;
-
 #[cfg(feature = "integration-tests")]
 mod provider;
-
 #[cfg(feature = "integration-tests")]
-mod controller_delivery;
+mod registry;
+#[cfg(feature = "integration-tests")]
+mod reuse;
+#[cfg(feature = "integration-tests")]
+mod trees;
+#[cfg(feature = "integration-tests")]
+mod turns;
+#[cfg(feature = "integration-tests")]
+mod work;
