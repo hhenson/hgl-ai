@@ -2,12 +2,16 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use hgl_ai_bus::Bus;
 use hgl_ai_proto::build::{Summary, check_build_id, new_build_id, reply_seat};
+use hgl_ai_proto::redact::{redact_range, sensitive_ranges};
 use hgl_ai_proto::{Kind, Note, Seat};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::io::{Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::path::{Component, Path};
 use std::time::Duration;
+
+use crate::parse::xml;
 
 pub const MAX: u64 = 64 << 10;
 // Redaction needs the complete source, including the start of a multiline match.
@@ -169,7 +173,7 @@ fn read_in(
             return Err("log size changed during redaction".into());
         }
         let source = std::str::from_utf8(&source).map_err(|_| "log is not UTF-8")?;
-        return Ok(hgl_ai_proto::redact::redact_range(
+        return Ok(redacted_excerpt(
             source,
             range.start as usize..range.end as usize,
         ));
@@ -181,6 +185,19 @@ fn read_in(
         .read_to_end(&mut data)
         .map_err(|e| e.to_string())?;
     Ok(data)
+}
+
+fn redacted_excerpt(source: &str, range: Range<usize>) -> Vec<u8> {
+    // XML reports can be artifacts or can appear inside a step's log.
+    let Cow::Owned(decoded) = xml::unescape(source) else {
+        return redact_range(source, range, std::iter::empty());
+    };
+    let mut original_offset = xml::original_offsets(source);
+    let end = range.end;
+    let decoded_masks = sensitive_ranges(&decoded)
+        .map(|m| original_offset(m.start)..original_offset(m.end))
+        .take_while(|m| m.start < end);
+    redact_range(source, range, decoded_masks)
 }
 
 fn byte_range(bytes: Option<&str>, len: u64) -> Result<Range<u64>, String> {
@@ -463,6 +480,50 @@ mod tests {
         assert_eq!(excerpt, b"[redacted] assertion failed [redacted]");
         let raw = read(dir.path(), &s, Some(name), Some(&range)).unwrap();
         assert_eq!(raw, report.as_bytes()[start..end]);
+    }
+
+    #[test]
+    fn redacted_junit_attribute_masks_full_diagnostic_and_inner_slices() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "artifacts/check/report.xml";
+        std::fs::create_dir_all(dir.path().join("artifacts/check")).unwrap();
+        let report = concat!(
+            "<testsuite name=\"setup &amp; check\">",
+            "<testcase name=\"check\"><failure message=\"",
+            "visible password=&quot;REVIEW_ONLY_SAMPLE WIDER_MARKER&quot; and ",
+            "t&#111;ken=&#x27;NUMERIC&#x1F4A0;&amp;MARKER EXTRA&#39; assertion",
+            "\"/></testcase></testsuite>"
+        );
+        std::fs::write(dir.path().join(name), report).unwrap();
+        let mut s = summary();
+        let mut step = StepSummary::new("check", StepStatus::Fail);
+        step.artifacts.push(name.into());
+        s.steps.push(step);
+        let parsed = crate::parse::parse(
+            crate::recipe::ParserKind::Junit,
+            b"",
+            None,
+            &crate::parse::Reports {
+                files: vec![(name.into(), report.as_bytes())],
+            },
+        );
+        let failure = &parsed.tests[0];
+        let range = format!("{}-{}", failure.start, failure.end);
+        let excerpt = read_redacted(dir.path(), &s, Some(name), Some(&range)).unwrap();
+        assert_eq!(
+            excerpt,
+            b"<testcase name=\"check\"><failure message=\"visible [redacted] and [redacted] assertion\"/></testcase>"
+        );
+
+        for marker in ["REVIEW_ONLY_SAMPLE", "WIDER_MARKER", "&#x1F4A0;", "EXTRA"] {
+            let start = report.find(marker).unwrap() + 1;
+            let end = start + 3;
+            let range = format!("{start}-{end}");
+            let excerpt = read_redacted(dir.path(), &s, Some(name), Some(&range)).unwrap();
+            assert_eq!(excerpt, b"[redacted]");
+            let raw = read(dir.path(), &s, Some(name), Some(&range)).unwrap();
+            assert_eq!(raw, report.as_bytes()[start..end]);
+        }
     }
 
     #[test]
