@@ -1864,8 +1864,8 @@ async fn reconcile_runs(
         if !orphan::active(s.status)
             || record.completion.is_some()
             || timeout.is_some_and(|age| !orphan::overdue(s, now, age))
-            // At a start: a build stopped to run again, whose redelivery claims it.
-            || (timeout.is_none() && requeued(&lane.logs.join(id)))
+            // A build stopped to run again, whose redelivery claims it.
+            || requeued(&lane.logs.join(id), timeout.is_some())
         {
             continue;
         }
@@ -2562,20 +2562,17 @@ async fn execute_job(
             s.status = BuildStatus::Queued;
             s.ended_at = None;
             s.reason = Some(store::SHUTDOWN_REQUEUE.into());
-            // Its own window, from here: the cleanup above may have used the shared
-            // budget, and a healthy hub must still take the write.
-            let landed = tokio::time::timeout(HUB_SIGNALS, async {
-                lane.awake(bus).await
-                    && matches!(store::run_put_claimed(bus, &s, job, seq).await, Ok(true))
-            })
-            .await
-            .unwrap_or(false);
-            if !landed {
-                // The hub still shows the build running: without this, the next start of
-                // the builder stops it as `owner restarted`, and its redelivery is
-                // refused.
-                mark_requeued(&log_dir);
-            }
+            // The retry intent first, before any wait on the hub: until the delivery is
+            // claimed again, a restart or a sweep leaves the hub's running record for it,
+            // whether or not the write below lands.
+            mark_requeued(&log_dir);
+            let _ = budget
+                .run(async {
+                    if lane.awake(bus).await {
+                        let _ = store::run_put_claimed(bus, &s, job, seq).await;
+                    }
+                })
+                .await;
             return None;
         }
         return Some(driven.summary);
@@ -2671,9 +2668,10 @@ const HELD_MAX: usize = 64;
 const HUB_SIGNALS: Duration = Duration::from_secs(5);
 
 /// In a job's log directory: the builder stopped it to run it again, and the hub's record
-/// still shows it running because the queued write did not land. The next start of the
-/// builder leaves that record for the redelivery to claim, where it would stop it as
-/// `owner restarted` (hgl-ai#1699).
+/// may still show it running (the queued write may not land). A start of the builder
+/// leaves that record for the redelivery to claim, where it would stop it as `owner
+/// restarted`; a sweep does the same for [`REQUEUE_GRACE`], after which the delivery is
+/// taken as gone (hgl-ai#1699). Cleared when the job is claimed again.
 const REQUEUED_MARKER: &str = "requeued";
 
 fn mark_requeued(log_dir: &Path) {
@@ -2683,8 +2681,22 @@ fn mark_requeued(log_dir: &Path) {
     }
 }
 
-fn requeued(log_dir: &Path) -> bool {
-    log_dir.join(REQUEUED_MARKER).is_file()
+/// How long after the marker a sweep still leaves the run to its redelivery: the inbox's
+/// `ack_wait` (a lost NAK) twice over.
+const REQUEUE_GRACE: Duration = Duration::from_secs(2 * hgl_ai_bus::INBOX_ACK_WAIT.as_secs());
+
+/// Whether recovery leaves the run to its redelivery: at a start (`sweep` false) whatever
+/// the marker's age, in a sweep while it is within [`REQUEUE_GRACE`].
+fn requeued(log_dir: &Path, sweep: bool) -> bool {
+    let Ok(meta) = std::fs::metadata(log_dir.join(REQUEUED_MARKER)) else {
+        return false;
+    };
+    !sweep
+        || meta
+            .modified()
+            .ok()
+            .and_then(|at| at.elapsed().ok())
+            .is_none_or(|age| age < REQUEUE_GRACE)
 }
 
 /// The hub writes of one job after it is cancelled: they share [`HUB_SIGNALS`] from the

@@ -2924,6 +2924,72 @@ async fn a_requeued_build_is_run_again_after_a_restart() {
     r.stop().await;
 }
 
+/// hgl-ai#1699: a sweep that comes before the delayed redelivery (a lost NAK: the inbox's
+/// `ack_wait`) leaves an overdue requeued build alone too, unlike an overdue run with no
+/// marker; the redelivery then claims and runs it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sweep_before_the_redelivery_leaves_a_requeued_build() {
+    use hgl_ai_proto::timer::{PendingTick, SCHEDULE_BUILDER_SWEEP, TimerName, tick_event_id};
+
+    let Some(r) = Rig::start().await else {
+        return;
+    };
+    until("builder startup", || async {
+        r.bus
+            .builders()
+            .await
+            .unwrap()
+            .iter()
+            .any(|b| b.label == r.lane.label)
+    })
+    .await;
+    let now = chrono::Utc::now().timestamp();
+    let old = hgl_ai_proto::timer::secs_to_stamp(now - r.cfg.turn_timeout().as_secs() as i64 - 600);
+    let builder = r.lane.record();
+    let job = r.job("20261127-150000-000000", &r.heads[0]);
+    // Ids sort by key: the unmarked run, stopped by the same sweep, comes after.
+    let unmarked = r.job("20261127-150000-000001", &r.heads[0]);
+    let mut marked_run = hgl_ai_build::request::queued(&job, &builder);
+    marked_run.status = BuildStatus::Running;
+    marked_run.started_at = old.clone();
+    let mut unmarked_run = hgl_ai_build::request::queued(&unmarked, &builder);
+    unmarked_run.status = BuildStatus::Running;
+    unmarked_run.started_at = old;
+    for run in [&marked_run, &unmarked_run] {
+        store::run_put(&r.bus, run).await.unwrap();
+    }
+    let dir = r.root.join("work/builder/logs/lab1").join(&job.id);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("request.json"), serde_json::to_vec(&job).unwrap()).unwrap();
+    std::fs::write(dir.join("requeued"), b"").unwrap();
+    let schedule = TimerName::new(SCHEDULE_BUILDER_SWEEP).unwrap();
+    let tick = PendingTick {
+        id: tick_event_id(&schedule, i128::from(now), 1, 1),
+        seq: 1,
+        due: now,
+        fired_at: now,
+        not_after: now + 120,
+        manual: true,
+    };
+    r.bus
+        .publish_hub_event(&tick.to_event(&schedule, "scheduler"))
+        .await
+        .unwrap();
+    until("orphan sweep", || async {
+        store::run_get(&r.bus, &unmarked.id)
+            .await
+            .unwrap()
+            .is_some_and(|s| s.status == BuildStatus::Stopped)
+    })
+    .await;
+    let kept = store::run_get(&r.bus, &job.id).await.unwrap().unwrap();
+    assert_eq!(kept.status, BuildStatus::Running, "{:?}", kept.reason);
+    r.send(&job).await;
+    let done = r.receipt(&job.id).await;
+    assert_eq!(done.status, BuildStatus::Pass, "{:?}", done.reason);
+    r.stop().await;
+}
+
 #[tokio::test]
 async fn a_sweep_stops_old_unheld_runs_and_preserves_recent_and_live_runs() {
     use hgl_ai_proto::timer::{PendingTick, SCHEDULE_BUILDER_SWEEP, TimerName, tick_event_id};
