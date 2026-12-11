@@ -1063,10 +1063,13 @@ async fn resolve(
             || ours.is_some_and(|v| v.word == VerdictWord::NotRun);
         if refused {
             let reason = reason.unwrap_or_else(|| "no reason given".into());
+            // The final step data, when written: a stale builder's `Running` record or an
+            // absent one shows neither which steps ran nor which lacked what (r22).
+            let done = run.as_ref().filter(|s| s.status.is_final());
             // Every step's, not only the first reason's: a gate build keeps going, so an
             // earlier missing tool can come first (hgl-ai#1690 r22).
-            let sdk_missing: std::collections::BTreeSet<String> = run
-                .iter()
+            let sdk_missing: std::collections::BTreeSet<String> = done
+                .into_iter()
                 .flat_map(request::summary_missing_sdks)
                 .chain(request::missing_sdk(&reason).map(str::to_owned))
                 .collect();
@@ -1076,15 +1079,15 @@ async fn resolve(
                     avoid = Some(label);
                     sdk_retried = true;
                     lacked = sdk_missing;
-                    lacked_run = run.clone();
+                    lacked_run = done.cloned();
                 }
                 // The retry is spent: its own missing SDK is the verdict, for every gate
                 // client, whatever it remembers (hgl-ai#1690).
                 _ if !sdk_missing.is_empty() => {
                     return Ok(VerdictState::NotRun(reason));
                 }
-                // A spent retry whose summary is gone cannot show it lacked no SDK.
-                _ if sdk_retried && run.is_none() => {
+                // A spent retry without its final summary cannot show it lacked no SDK.
+                _ if sdk_retried && done.is_none() => {
                     return Ok(VerdictState::NotRun(reason));
                 }
                 store::ABANDONED | store::CANCELLED => {}
@@ -1230,9 +1233,13 @@ async fn resolve(
         live
     } else {
         // A retry goes only to a builder that advertises every key of the steps the
-        // build selected (r22): its builder compared the paths.
-        if let (Some(stored), Some(done)) = (&recipe, &lacked_run) {
-            lacked.extend(request::summary_sdk_needs(&stored.recipe, done));
+        // build selected (r22): its builder compared the paths. Without its final
+        // summary, every key the job may need: a builder that serves any selection.
+        match (&recipe, &lacked_run) {
+            (Some(stored), Some(done)) => {
+                lacked.extend(request::summary_sdk_needs(&stored.recipe, done));
+            }
+            _ => lacked.extend(needs.all()),
         }
         needs = request::retry_needs(&needs, &lacked);
         live.into_iter()

@@ -298,7 +298,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     builder that advertises every key of the steps that build selected: by the gate, and by a waiting `build run --platform` without
     `--builder`; a detached or in-turn request gets the not-run receipt. The gate records
     the retry with its request, so the retry's own missing SDK is the verdict for any gate
-    client, and acts on a not-run only once its final summary is written. `--cold` explicitly requests a fresh checkout and outputs,
+    client, and acts on a not-run only once its final summary is written. Without that
+    summary (its builder gone, or its record), the retry needs every key the job may need,
+    and a spent retry is the verdict. `--cold` explicitly requests a fresh checkout and outputs,
   preserving the change's warm slot; it does not prefer the builder holding that slot. Cold
   jobs carry job format version 2, which an older builder rejects rather than silently
   building warm (hgl-ai#1066).

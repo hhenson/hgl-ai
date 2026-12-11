@@ -681,7 +681,7 @@ async fn gate_queue_attaches_cancels_and_recovers_without_a_heartbeat() {
 /// once, on another builder that advertises the key; a second one is the verdict.
 #[tokio::test]
 async fn a_missing_sdk_gate_build_is_retried_once_on_a_builder_that_has_it() {
-    missing_sdk_retry(false).await;
+    missing_sdk_retry(false, None).await;
 }
 
 /// r22: the same when each build's first not-run step lacks a tool and a later one the
@@ -689,7 +689,41 @@ async fn a_missing_sdk_gate_build_is_retried_once_on_a_builder_that_has_it() {
 /// is still the verdict for a fresh coordinator.
 #[tokio::test]
 async fn a_missing_sdk_behind_a_missing_tool_is_retried_once() {
-    missing_sdk_retry(true).await;
+    missing_sdk_retry(true, None).await;
+}
+
+/// r22 (review 8256): the retry's final summary never comes. Its builder went away after
+/// the verdict (its `Running` record stale), or the record is gone: the verdict's first
+/// reason is a missing tool, and no coordinator may ask for a third build.
+#[tokio::test]
+async fn a_spent_sdk_retry_without_its_summary_from_a_stale_builder_is_final() {
+    missing_sdk_retry(true, Some(Gone::Stale)).await;
+}
+
+#[tokio::test]
+async fn a_spent_sdk_retry_without_its_run_record_is_final() {
+    missing_sdk_retry(true, Some(Gone::Absent)).await;
+}
+
+/// How a build's final summary is unavailable to the gate (review 8256).
+#[derive(Clone, Copy, PartialEq)]
+enum Gone {
+    /// Its builder went away after the verdict; its `Running` record stays.
+    Stale,
+    /// Its run record is gone.
+    Absent,
+}
+
+/// Make `run`'s final summary unavailable as `gone` says.
+async fn lose_summary(r: &GateRig, run: &hgl_ai_proto::build::Summary, gone: Gone) {
+    match gone {
+        Gone::Stale => r.b.builder_del(&run.host).await.unwrap(),
+        Gone::Absent => {
+            r.b.build_del(&hgl_ai_proto::build::run_key(&run.id))
+                .await
+                .unwrap()
+        }
+    }
 }
 
 /// r22 (review 8213): the builder writes a not-run verdict before its final run record.
@@ -745,7 +779,7 @@ async fn not_run_before_its_summary(
     run
 }
 
-async fn missing_sdk_retry(tool_first: bool) {
+async fn missing_sdk_retry(tool_first: bool, gone: Option<Gone>) {
     use crate::builds::{VerdictState, verdict_state};
     use hgl_ai_build::{request, store};
     use hgl_ai_proto::build::{BuildStatus, StepStatus, StepSummary};
@@ -812,7 +846,18 @@ async fn missing_sdk_retry(tool_first: bool) {
     r.b.builder_put(&spare).await.unwrap();
     assert!(matches!(request().await, VerdictState::Building(s) if s.ends_with("of spare")));
     // The retry did not run either: no third ask.
-    not_run("spare").await;
+    let mut runs = 2;
+    match gone {
+        None => not_run("spare").await,
+        Some(gone) => {
+            let reason = "needs tool:cmake: not on PATH";
+            let run = not_run_before_its_summary(&r, &builds, "spare", reason).await;
+            lose_summary(&r, &run, gone).await;
+            if gone == Gone::Absent {
+                runs = 1;
+            }
+        }
+    }
     let state = request().await;
     assert!(
         matches!(&state, VerdictState::NotRun(s) if s.contains(first)),
@@ -830,7 +875,10 @@ async fn missing_sdk_retry(tool_first: bool) {
             "{state:?}"
         );
     }
-    assert_eq!(store::runs(&r.b, None, false, 10).await.unwrap().len(), 2);
+    assert_eq!(
+        store::runs(&r.b, None, false, 10).await.unwrap().len(),
+        runs
+    );
 }
 
 /// r22: path-gated steps need A, B and C. The first build selected A and B and lacked B
@@ -838,6 +886,24 @@ async fn missing_sdk_retry(tool_first: bool) {
 /// C, which would lack A, but the builder with A and B.
 #[tokio::test]
 async fn the_sdk_retry_needs_every_key_the_build_selected() {
+    selected_keys_retry(None).await;
+}
+
+/// r22 (review 8256): the first build's final summary never comes (its builder went away,
+/// or its record is gone), so which steps it selected is unknown. The retry then needs
+/// every key the gate build may need: neither the B+C spare nor the A+B builder, but one
+/// with A, B and C, or none.
+#[tokio::test]
+async fn an_sdk_retry_after_a_stale_builder_needs_every_key() {
+    selected_keys_retry(Some(Gone::Stale)).await;
+}
+
+#[tokio::test]
+async fn an_sdk_retry_without_a_run_record_needs_every_key() {
+    selected_keys_retry(Some(Gone::Absent)).await;
+}
+
+async fn selected_keys_retry(gone: Option<Gone>) {
     use crate::builds::{VerdictState, verdict_state};
     use hgl_ai_build::{request, store};
     use hgl_ai_proto::build::{BuildStatus, StepSelection, StepStatus, StepSummary};
@@ -885,6 +951,32 @@ async fn the_sdk_retry_needs_every_key_the_build_selected() {
     // Before the summary, only the verdict's missing B is known: the gate waits.
     let mut run =
         not_run_before_its_summary(&r, &builds, "parked", &request::missing_sdk_reason("b")).await;
+    if let Some(gone) = gone {
+        lose_summary(&r, &run, gone).await;
+        let runs = store::runs(&r.b, None, false, 10).await.unwrap().len();
+        for client in [&builds, &controller_builds()] {
+            let state = verdict_state(Some(&r.b), Some(client), "demo", 7, r.name, &r.head, &r.m1)
+                .await
+                .unwrap();
+            assert!(
+                matches!(&state, VerdictState::Missing(Some(s)) if s.contains("sdk:a, sdk:b, sdk:c")),
+                "{state:?}"
+            );
+        }
+        assert_eq!(
+            store::runs(&r.b, None, false, 10).await.unwrap().len(),
+            runs
+        );
+        r.b.builder_put(&lane("full", 3, &["a", "b", "c"]))
+            .await
+            .unwrap();
+        let state = request().await;
+        assert!(
+            matches!(&state, VerdictState::Building(s) if s.ends_with("of full")),
+            "{state:?}"
+        );
+        return;
+    }
     run.status = BuildStatus::NotRun;
     let mut a = StepSummary::new("a", StepStatus::Pass);
     a.selection = Some(StepSelection::Matched);
