@@ -2794,6 +2794,15 @@ async fn a_partitioned_builder_stops_before_its_lease_expires() {
         "{:?}",
         cut_at.elapsed()
     );
+    // The queued write could not land: the build is marked to run again after a restart.
+    assert!(
+        r.root
+            .join("work/builder/logs/lab1")
+            .join(&job.id)
+            .join("requeued")
+            .is_file(),
+        "no requeue marker"
+    );
 }
 
 async fn log_fixture() -> Option<(Rig, hgl_ai_proto::build::Summary)> {
@@ -2952,6 +2961,193 @@ async fn restart_abandons_owned_runs_and_skips_cancelled_deliveries() {
             Some(expected)
         );
     }
+    r.stop().await;
+}
+
+/// hgl-ai#1699: a build the builder stopped to run again, whose queued write did not land
+/// (the hub still shows it running), is not stopped as `owner restarted` at the next start:
+/// its redelivery claims and runs it.
+#[tokio::test]
+async fn a_requeued_build_is_run_again_after_a_restart() {
+    let Some(mut r) = Rig::start().await else {
+        return;
+    };
+    let builder = service::lanes(&r.cfg, PathBuf::from("ssh")).unwrap()[0].record();
+    r.halt().await;
+    let job = r.job("20261127-150000-acacac", &r.heads[0]);
+    let mut running = hgl_ai_build::request::queued(&job, &builder);
+    running.status = BuildStatus::Running;
+    store::run_put(&r.bus, &running).await.unwrap();
+    let dir = r.root.join("work/builder/logs/lab1").join(&job.id);
+    // What the first run left: the request it was claimed for, and the marker.
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("request.json"), serde_json::to_vec(&job).unwrap()).unwrap();
+    std::fs::write(dir.join("requeued"), b"").unwrap();
+    r.send(&job).await;
+    let (stop, svc) = r.second();
+    r.stop = stop;
+    r.svc = Some(svc);
+    let done = r.receipt(&job.id).await;
+    assert_eq!(done.status, BuildStatus::Pass, "{:?}", done.reason);
+    assert!(
+        !dir.join("requeued").exists(),
+        "the marker outlived the claim"
+    );
+    r.stop().await;
+}
+
+/// Set the age of `path`'s modification time.
+fn age_file(path: &Path, age: Duration) {
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - age)
+        .unwrap();
+}
+
+/// hgl-ai#1699: a build claimed (the hub shows it running) and handed back while it waits
+/// for its remote, by a shutdown, is not stopped as `owner restarted` when the builder
+/// starts again: its redelivery runs it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_build_handed_back_in_the_remote_wait_runs_after_a_restart() {
+    let Some(mut r) = Rig::start_with(Opts {
+        remote: true,
+        ..Opts::default()
+    })
+    .await
+    else {
+        return;
+    };
+    let (go, marks) = (r.root.join("go"), r.root.join("marks"));
+    let _release = GoOnDrop(go.clone());
+    let recipe = format!(
+        "repo = \"demo\"\n[[step]]\nname = \"long\"\nmemcap_gb = 1\ntime = \"2m\"\n\
+         run = \"echo \\\"long $HGL_AI_BUILD_ID\\\" >> {m} && while [ ! -e {g} ]; do sleep 0.1; done\"\n",
+        m = marks.display(),
+        g = go.display(),
+    );
+    store::recipe_put(&r.bus, &recipe, None).await.unwrap();
+    let job = r.job("20261211-120000-0a0a0a", &r.heads[0]);
+    r.send_to(&job, "builder-win1").await;
+    until("the remote build did not start", || async {
+        std::fs::read_to_string(&marks).is_ok_and(|m| m.contains("long "))
+    })
+    .await;
+    // The remote goes away mid-step: the build waits for it to come back.
+    std::fs::write(r.root.join("winbox/down"), "").unwrap();
+    until("the build did not lose its remote", || async {
+        r.bus
+            .builders()
+            .await
+            .unwrap()
+            .iter()
+            .any(|b| b.label == "win1" && !b.reachable)
+    })
+    .await;
+    // The shutdown ends the wait; the job goes back to the inbox.
+    r.halt().await;
+    assert_eq!(
+        store::run_get(&r.bus, &job.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        BuildStatus::Running,
+        "the hub shows it running"
+    );
+    // The remote is back, the step ends, and the builder starts again.
+    std::fs::remove_file(r.root.join("winbox/down")).unwrap();
+    std::fs::write(&go, "").unwrap();
+    let cfg = r.cfg.clone();
+    let (stop, hup, svc) = r.incoming(&cfg, None);
+    r.stop = stop;
+    r.hup = hup;
+    r.svc = Some(svc);
+    let done = r.receipt(&job.id).await;
+    assert_eq!(done.status, BuildStatus::Pass, "{:?}", done.reason);
+    r.stop().await;
+}
+
+/// hgl-ai#1699: a sweep that comes before the delayed redelivery leaves an overdue
+/// requeued build alone, however long the delivery waits (a lost NAK, a busy slot: here
+/// an hour past the marker), unlike an overdue run with no marker; the redelivery then
+/// claims and runs it. Once the stream has dropped the job's note (14 days) its marker
+/// no longer holds the sweep off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sweep_before_the_redelivery_leaves_a_requeued_build() {
+    use hgl_ai_proto::timer::{PendingTick, SCHEDULE_BUILDER_SWEEP, TimerName, tick_event_id};
+
+    let Some(r) = Rig::start().await else {
+        return;
+    };
+    until("builder startup", || async {
+        r.bus
+            .builders()
+            .await
+            .unwrap()
+            .iter()
+            .any(|b| b.label == r.lane.label)
+    })
+    .await;
+    let now = chrono::Utc::now().timestamp();
+    let old = hgl_ai_proto::timer::secs_to_stamp(now - r.cfg.turn_timeout().as_secs() as i64 - 600);
+    let builder = r.lane.record();
+    let job = r.job("20261127-150000-000000", &r.heads[0]);
+    // Ids sort by key: the unmarked run, stopped by the same sweep, comes after.
+    let unmarked = r.job("20261127-150000-000001", &r.heads[0]);
+    let mut marked_run = hgl_ai_build::request::queued(&job, &builder);
+    marked_run.status = BuildStatus::Running;
+    marked_run.started_at = old.clone();
+    let mut unmarked_run = hgl_ai_build::request::queued(&unmarked, &builder);
+    unmarked_run.status = BuildStatus::Running;
+    unmarked_run.started_at = old.clone();
+    let gone = r.job("20261127-150000-000002", &r.heads[0]);
+    let mut gone_run = hgl_ai_build::request::queued(&gone, &builder);
+    gone_run.status = BuildStatus::Running;
+    gone_run.started_at = old;
+    for run in [&marked_run, &unmarked_run, &gone_run] {
+        store::run_put(&r.bus, run).await.unwrap();
+    }
+    let logs = r.root.join("work/builder/logs/lab1");
+    let dir = logs.join(&job.id);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("request.json"), serde_json::to_vec(&job).unwrap()).unwrap();
+    std::fs::write(dir.join("requeued"), b"").unwrap();
+    age_file(&dir.join("requeued"), Duration::from_secs(3600));
+    // Its note is older than the stream keeps: no delivery can come.
+    let gone_dir = logs.join(&gone.id);
+    std::fs::create_dir_all(&gone_dir).unwrap();
+    std::fs::write(gone_dir.join("requeued"), b"").unwrap();
+    age_file(&gone_dir.join("requeued"), Duration::from_secs(15 * 86_400));
+    let schedule = TimerName::new(SCHEDULE_BUILDER_SWEEP).unwrap();
+    let tick = PendingTick {
+        id: tick_event_id(&schedule, i128::from(now), 1, 1),
+        seq: 1,
+        due: now,
+        fired_at: now,
+        not_after: now + 120,
+        manual: true,
+    };
+    r.bus
+        .publish_hub_event(&tick.to_event(&schedule, "scheduler"))
+        .await
+        .unwrap();
+    // Both stopped, and the marked one is read before either: ids sort by key.
+    for id in [&unmarked.id, &gone.id] {
+        until("orphan sweep", || async {
+            store::run_get(&r.bus, id)
+                .await
+                .unwrap()
+                .is_some_and(|s| s.status == BuildStatus::Stopped)
+        })
+        .await;
+    }
+    let kept = store::run_get(&r.bus, &job.id).await.unwrap().unwrap();
+    assert_eq!(kept.status, BuildStatus::Running, "{:?}", kept.reason);
+    r.send(&job).await;
+    let done = r.receipt(&job.id).await;
+    assert_eq!(done.status, BuildStatus::Pass, "{:?}", done.reason);
     r.stop().await;
 }
 
@@ -3568,6 +3764,294 @@ async fn a_remote_lane_hands_over_with_its_own_ssh_master() {
     assert!(matches!(stopped, Ok(Ok(()))), "{stopped:?}");
 }
 
+/// hgl-ai#1712: a remote lane of one slot hands over while its slot runs a build. The
+/// label stays on the hub the whole drain, busy, naming the outgoing builder and written
+/// afresh; a job sent meanwhile is accepted and queued, and the incoming builder runs it
+/// once the outgoing one releases the slot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_one_slot_remote_stays_registered_while_the_outgoing_builder_drains() {
+    let Some(mut r) = Rig::start_with(Opts {
+        remote: true,
+        ..Opts::default()
+    })
+    .await
+    else {
+        return;
+    };
+    let (go, marks) = (r.root.join("go"), r.root.join("marks"));
+    let release = GoOnDrop(go.clone());
+    let recipe = format!(
+        "repo = \"demo\"\n\
+         [[step]]\nname = \"long\"\nmemcap_gb = 1\ntime = \"2m\"\n\
+         run = \"echo \\\"long $HGL_AI_BUILD_ID\\\" >> {m} && while [ ! -e {g} ]; do sleep 0.1; done && test -f f.txt\"\n\
+         [[step]]\nname = \"quick\"\nmemcap_gb = 1\ntime = \"2m\"\n\
+         run = \"echo \\\"quick $HGL_AI_BUILD_ID\\\" >> {m} && test -f f.txt\"\n",
+        m = marks.display(),
+        g = go.display(),
+    );
+    r.halt().await;
+    let mut cfg = r.cfg.clone();
+    cfg.builder.remote[0].concurrency = 1;
+    let (stop, hup, outgoing) = r.incoming(&cfg, None);
+    r.stop = stop;
+    r.hup = hup;
+    r.svc = Some(outgoing);
+    store::recipe_put(&r.bus, &recipe, None).await.unwrap();
+    let win1 = || async {
+        r.bus
+            .builders()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|b| b.label == "win1")
+    };
+    until("the remote lane did not connect", || async {
+        win1().await.is_some_and(|b| b.reachable)
+    })
+    .await;
+
+    let mut long = r.job("20261211-110000-aaaaaa", &r.heads[0]);
+    long.steps = Some(vec!["long".into()]);
+    r.send_to(&long, "builder-win1").await;
+    until("the remote long build did not start", || async {
+        std::fs::read_to_string(&marks).is_ok_and(|m| m.contains("long "))
+    })
+    .await;
+
+    let (in_stop, _in_hup, incoming) = r.incoming(&cfg, None);
+    let _ = r.hup.send(true);
+    until(
+        "the incoming builder did not take the remote lane",
+        || async { win1().await.is_some_and(|b| b.outgoing.is_some()) },
+    )
+    .await;
+
+    // A job for the remote during the drain is accepted and waits for the slot.
+    let mut quick = r.job("20261211-110001-bbbbbb", &r.heads[1]);
+    quick.steps = Some(vec!["quick".into()]);
+    r.send_to(&quick, "builder-win1").await;
+    until("the job sent during the drain was not queued", || async {
+        store::run_get(&r.bus, &quick.id)
+            .await
+            .unwrap()
+            .is_some_and(|s| s.status == BuildStatus::Queued)
+    })
+    .await;
+
+    // The drain goes on: the label stays registered, busy with the outgoing build, and
+    // its record is written afresh (a record left unwritten expires from the hub).
+    let first = win1()
+        .await
+        .expect("the remote left the hub during the drain");
+    for _ in 0..20 {
+        let b = win1()
+            .await
+            .expect("the remote left the hub during the drain");
+        assert_eq!(b.state, "active", "{b:?}");
+        assert_eq!(
+            b.outgoing.as_ref().map(|o| o.jobs),
+            Some(1),
+            "the outgoing build is not shown: {b:?}"
+        );
+        assert_eq!((b.busy, b.slots), (1, 1), "{b:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    until(
+        "the remote's record is not written during the drain",
+        || async {
+            win1()
+                .await
+                .is_some_and(|b| b.updated_at > first.updated_at)
+        },
+    )
+    .await;
+    assert!(
+        !std::fs::read_to_string(&marks).unwrap().contains("quick "),
+        "the queued job started beside the outgoing build in a one-slot lane"
+    );
+
+    // The outgoing builder releases the slot; the incoming one runs the queued job.
+    drop(release);
+    let s = r.receipt(&long.id).await;
+    assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+    let s = r.receipt(&quick.id).await;
+    assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+    let ended = tokio::time::timeout(Duration::from_secs(60), r.svc.take().unwrap())
+        .await
+        .unwrap();
+    assert!(matches!(ended, Ok(Ok(()))), "{ended:?}");
+    until(
+        "the incoming builder still names an outgoing one",
+        || async {
+            win1()
+                .await
+                .is_some_and(|b| b.outgoing.is_none() && b.reachable)
+        },
+    )
+    .await;
+    let m = std::fs::read_to_string(&marks).unwrap();
+    for id in [&long.id, &quick.id] {
+        assert_eq!(m.matches(id.as_str()).count(), 1, "{m}");
+    }
+    let _ = in_stop.send(true);
+    let stopped = tokio::time::timeout(Duration::from_secs(60), incoming)
+        .await
+        .unwrap();
+    assert!(matches!(stopped, Ok(Ok(()))), "{stopped:?}");
+}
+
+/// hgl-ai#1712, the issue's proof: the incoming builder runs a build under the outgoing
+/// builder's adopted marker; when the outgoing builder ends, its promotion to its own
+/// marker waits for that build. Meanwhile the label stays on the hub, reachable and
+/// busy, its record written afresh, and a job sent then queues and runs once promoted.
+/// Before the fix the heartbeat waited on the build, so the record went unwritten for the
+/// whole build and expired from the hub.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_promotion_waiting_for_an_adopted_build_keeps_the_remote_registered() {
+    let Some(mut r) = Rig::start_with(Opts {
+        remote: true,
+        ..Opts::default()
+    })
+    .await
+    else {
+        return;
+    };
+    let (go, go2, marks) = (r.root.join("go"), r.root.join("go2"), r.root.join("marks"));
+    let (release, release2) = (GoOnDrop(go.clone()), GoOnDrop(go2.clone()));
+    let recipe = format!(
+        "repo = \"demo\"\n\
+         [[step]]\nname = \"long\"\nmemcap_gb = 1\ntime = \"2m\"\n\
+         run = \"echo \\\"long $HGL_AI_BUILD_ID\\\" >> {m} && while [ ! -e {g} ]; do sleep 0.1; done && test -f f.txt\"\n\
+         [[step]]\nname = \"long2\"\nmemcap_gb = 1\ntime = \"2m\"\n\
+         run = \"echo \\\"long2 $HGL_AI_BUILD_ID\\\" >> {m} && while [ ! -e {g2} ]; do sleep 0.1; done && test -f f.txt\"\n\
+         [[step]]\nname = \"quick\"\nmemcap_gb = 1\ntime = \"2m\"\n\
+         run = \"echo \\\"quick $HGL_AI_BUILD_ID\\\" >> {m} && test -f f.txt\"\n",
+        m = marks.display(),
+        g = go.display(),
+        g2 = go2.display(),
+    );
+    r.halt().await;
+    let mut cfg = r.cfg.clone();
+    cfg.builder.remote[0].concurrency = 2;
+    let (stop, hup, outgoing) = r.incoming(&cfg, None);
+    r.stop = stop;
+    r.hup = hup;
+    r.svc = Some(outgoing);
+    store::recipe_put(&r.bus, &recipe, None).await.unwrap();
+    let win1 = || async {
+        r.bus
+            .builders()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|b| b.label == "win1")
+    };
+    let has = |what: &'static str| {
+        let marks = marks.clone();
+        move || {
+            let marks = marks.clone();
+            async move { std::fs::read_to_string(&marks).is_ok_and(|m| m.contains(what)) }
+        }
+    };
+    until("the remote lane did not connect", || async {
+        win1().await.is_some_and(|b| b.reachable)
+    })
+    .await;
+    let mut long = r.job("20261211-111000-aaaaaa", &r.heads[0]);
+    long.steps = Some(vec!["long".into()]);
+    r.send_to(&long, "builder-win1").await;
+    until("the outgoing build did not start", has("long ")).await;
+
+    // The incoming builder adopts the outgoing marker and starts a build beside it.
+    let (in_stop, _in_hup, incoming) = r.incoming(&cfg, None);
+    let _ = r.hup.send(true);
+    until(
+        "the incoming builder did not take the remote lane",
+        || async {
+            win1()
+                .await
+                .is_some_and(|b| b.outgoing.is_some() && b.reachable)
+        },
+    )
+    .await;
+    let mut adopted = r.job("20261211-111001-bbbbbb", &r.heads[1]);
+    adopted.steps = Some(vec!["long2".into()]);
+    r.send_to(&adopted, "builder-win1").await;
+    until("the adopted build did not start", has("long2 ")).await;
+
+    // The outgoing builder ends; the promotion waits for the adopted build.
+    drop(release);
+    let s = r.receipt(&long.id).await;
+    assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+    let ended = tokio::time::timeout(Duration::from_secs(60), r.svc.take().unwrap())
+        .await
+        .unwrap();
+    assert!(matches!(ended, Ok(Ok(()))), "{ended:?}");
+    until(
+        "the promotion did not wait for the adopted build",
+        || async {
+            // The record says so explicitly: an outgoing builder gone from it alone may be
+            // seen a heartbeat before the promotion starts, with a slot still free.
+            win1().await.is_some_and(|b| {
+                b.takeover_pending
+                    && b.outgoing.is_none()
+                    && b.waiting.is_none()
+                    && b.busy == 1
+                    && b.reachable
+                    && !b.ready()
+                    && b.reason.is_none()
+            })
+        },
+    )
+    .await;
+    let mut queued_job = r.job("20261211-111002-cccccc", &r.heads[1]);
+    queued_job.steps = Some(vec!["quick".into()]);
+    r.send_to(&queued_job, "builder-win1").await;
+    until(
+        "the job sent during the promotion did not queue",
+        || async {
+            win1().await.is_some_and(|b| {
+                b.waiting
+                    .as_ref()
+                    .is_some_and(|w| w.reason.contains("remote takeover pending"))
+            })
+        },
+    )
+    .await;
+    let seen = win1().await.expect("the remote left the hub");
+    until(
+        "the remote's record is not written during the promotion",
+        || async { win1().await.is_some_and(|b| b.updated_at > seen.updated_at) },
+    )
+    .await;
+    let b = win1().await.expect("the remote left the hub");
+    assert_eq!(
+        (b.state.as_str(), b.busy, b.reachable, b.takeover_pending),
+        ("active", 1, true, true),
+        "{b:?}"
+    );
+    assert!(
+        !std::fs::read_to_string(&marks).unwrap().contains("quick "),
+        "a job started before the promotion"
+    );
+
+    // The adopted build ends; the lane promotes and runs the queued job.
+    drop(release2);
+    let s = r.receipt(&adopted.id).await;
+    assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+    let s = r.receipt(&queued_job.id).await;
+    assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+    let m = std::fs::read_to_string(&marks).unwrap();
+    for id in [&long.id, &adopted.id, &queued_job.id] {
+        assert_eq!(m.matches(id.as_str()).count(), 1, "{m}");
+    }
+    let _ = in_stop.send(true);
+    let stopped = tokio::time::timeout(Duration::from_secs(60), incoming)
+        .await
+        .unwrap();
+    assert!(matches!(stopped, Ok(Ok(()))), "{stopped:?}");
+}
+
 /// hgl-ai#1122 review r6: a remote build whose connection drops waits for the remote; when
 /// the handover deadline comes first, it ends `stopped` with the steps it ran, and is not
 /// returned to the inbox for the incoming builder to run again.
@@ -4014,6 +4498,7 @@ async fn a_job_a_former_process_took_runs_before_a_later_one() {
 
     let lanes = service::lanes(&r.cfg, PathBuf::from("ssh")).unwrap();
     lanes[0].set_held_max(3);
+    let lane = lanes[0].clone();
     let (tx, rx) = tokio::sync::watch::channel(false);
     let next = tokio::spawn(service::serve(r.bus.clone(), lanes, r.settings.clone(), rx));
     let later: Vec<BuildJob> = ["bbbbbb", "cccccc", "dddddd", "eeeeee"]
@@ -4032,9 +4517,21 @@ async fn a_job_a_former_process_took_runs_before_a_later_one() {
         places == [1, 2, 3].map(|n| Some((n, why.to_string())))
     })
     .await;
-    // While A stays away, the pulls for it (one each half second) take E and hand it
-    // back: the queue holds 3, never more, and E is not counted as an older job
-    // elsewhere (r23 7724). The window only gives an unbounded queue time to show.
+    // The builder record is the heartbeat's, written apart from the run records: a
+    // heartbeat still probing tools has not written the count yet (hgl-ai#1708).
+    until(
+        "the builder record does not count the held jobs",
+        || async { waiting(&r).await == Some((3, why.to_string())) },
+    )
+    .await;
+    // While A stays away, the pulls for it take E and hand it back: the queue holds 3,
+    // never more.
+    until("E was not pulled and handed back", || async {
+        lane.queue_high_water() == (3, 1)
+    })
+    .await;
+    // E is not counted as an older job elsewhere (r23 7724). The window only gives the
+    // passes after its return time to show that it is.
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert_eq!(waiting(&r).await, Some((3, why.to_string())));
     assert_eq!(store::run_get(&r.bus, &later[3].id).await.unwrap(), None);

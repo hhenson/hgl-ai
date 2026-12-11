@@ -270,6 +270,22 @@ fn changed_list(stdout: &str) -> Option<(u32, String)> {
     Some((u32::try_from(names.len()).ok()?, list))
 }
 
+/// The trigger a builder gives a remote job (hgl-ai#1385): a pull request (`verdict`,
+/// `issue > 0` or `base`) or `main`. A gate build that is not a full verdict filters its
+/// steps by path, and so does an iteration build (no verdict) naming no steps, whose
+/// asking steps may then choose their tests from the changed paths (hgl-ai#1698); named
+/// steps all run. `base` is the prepared checkout's base commit.
+pub(crate) fn job_trigger(job: &hgl_ai_proto::build::BuildJob, base: Option<String>) -> Trigger {
+    if job.verdict.is_some() || job.issue > 0 || job.base.is_some() {
+        Trigger::PullRequest {
+            base,
+            full: job.full || (job.verdict.is_none() && job.steps.is_some()),
+        }
+    } else {
+        Trigger::Full
+    }
+}
+
 pub(crate) fn plan<'a>(
     exec: &dyn Executor,
     ws: &Workspace,
@@ -292,7 +308,17 @@ pub(crate) fn plan<'a>(
     let comparison = comparison
         .as_ref()
         .map(|(base, head)| (*base, head.as_str()));
+    plan_by(steps, trigger, |paths| compare(exec, ws, comparison, paths))
+}
 
+/// [`plan`] with the path comparison of a pull request's step given: `compare` answers
+/// for a step's `paths` filter. Submission plans with every filter unrelated and with
+/// every one matched to bound the steps that may run (hgl-ai#1690).
+pub(crate) fn plan_by<'a>(
+    steps: Vec<&'a Step>,
+    trigger: &Trigger,
+    mut compare: impl FnMut(&[String]) -> Selection,
+) -> Vec<(&'a Step, StepPlan)> {
     // A selected step can require any earlier step in the plan, including one
     // that would otherwise be omitted by its own path filter. Trigger exclusions
     // (`on`) are never bypassed by downstream dependencies.
@@ -308,7 +334,7 @@ pub(crate) fn plan<'a>(
             }
         } else {
             let selection = step.paths.as_ref().map(|paths| match trigger {
-                Trigger::PullRequest { full: false, .. } => compare(exec, ws, comparison, paths),
+                Trigger::PullRequest { full: false, .. } => compare(paths),
                 Trigger::Full | Trigger::PullRequest { full: true, .. } => Selection::Full,
                 Trigger::ReleaseTag => Selection::ReleaseTag,
                 Trigger::WorkflowDispatch => Selection::WorkflowDispatch,
