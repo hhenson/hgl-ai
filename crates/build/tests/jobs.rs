@@ -2295,6 +2295,11 @@ async fn identical_jobs_share_one_execution() {
             .map(String::from)
             .collect::<Vec<_>>()
     };
+    // A lane admits once its configured tools are probed (their versions are identity).
+    until("the lane's tools are probed", || async {
+        r.lane.record().toolchains.contains_key("git")
+    })
+    .await;
     let head = &r.heads[1];
     let leader = r.job("20261211-100000-aaaaaa", head);
     r.send(&leader).await;

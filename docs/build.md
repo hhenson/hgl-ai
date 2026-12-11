@@ -554,7 +554,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   execution, whatever client sent them. When a builder claims a job, before checkout, it
   computes the job's identity: repository, head, `base` commit, PR or main trigger,
   recipe revision, the effective step plan, `keep_going`, `cold`, worktree, and the
-  lane's platform, arch, executor, image, tool versions and SDK prefixes. Where the
+  lane's platform, arch, executor, image, SDK prefixes, and the versions of its
+  configured tools and of the tools the plan needs (a lane admits nothing before it
+  has probed its configured tools). Where the
   result may depend on what no lane record verifies (a remote lane's unknown arch, any
   SDK on the lane or needed by a step, a needed tool the lane did not probe), the
   identity includes the lane's label: never shared with another lane. Requester, seat, issue

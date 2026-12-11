@@ -2318,7 +2318,7 @@ async fn execute_job(
         }
     }
     // BUILD-26: an identical job running or recently passed answers this one.
-    match admit(bus, lane, job, &stored, &s0, cancel, seq).await {
+    match admit(bus, lane, settings, job, &stored, &s0, cancel, seq).await {
         Admitted::Run => {}
         Admitted::Answer(s) => return Some(*s),
         Admitted::Retry => return None,
@@ -2594,6 +2594,7 @@ enum Admitted {
 async fn admit(
     bus: &Bus,
     lane: &Lane,
+    settings: &Settings,
     job: &BuildJob,
     stored: &store::Stored,
     s0: &Summary,
@@ -2619,6 +2620,33 @@ async fn admit(
     let names: Vec<&str> = plan.iter().map(|st| st.name.as_str()).collect();
     let needs: Vec<crate::recipe::Need> = plan.iter().flat_map(|st| st.needs()).collect();
     let r = lane.record();
+    // The configured tools (probed with their versions) and the tools the plan needs: not
+    // every recipe's tools, which change as other repositories' recipes are activated.
+    // Before the configured tools are probed, the lane's tools are unknown: not admitted.
+    let needed: BTreeSet<&str> = needs
+        .iter()
+        .filter_map(|n| match n {
+            crate::recipe::Need::Tool(t) => Some(t.as_str()),
+            _ => None,
+        })
+        .collect();
+    if !settings
+        .toolchains
+        .iter()
+        .all(|t| r.toolchains.contains_key(t) || r.missing_toolchains.contains(t))
+    {
+        return Admitted::Run;
+    }
+    let mut toolchains: std::collections::BTreeMap<String, String> = r
+        .toolchains
+        .into_iter()
+        .filter(|(t, _)| settings.toolchains.contains(t) || needed.contains(t.as_str()))
+        .collect();
+    for t in &settings.toolchains {
+        if r.missing_toolchains.contains(t) {
+            toolchains.insert(t.clone(), "missing".into());
+        }
+    }
     let facts = admit::LaneFacts {
         label: lane.label.clone(),
         sdks: lane
@@ -2634,7 +2662,7 @@ async fn admit(
         arch: r.arch,
         executor: r.executor,
         image_digest: r.image_digest,
-        toolchains: r.toolchains,
+        toolchains,
     };
     let Some(identity) = admit::Identity::of(job, stored.revision, &names, &needs, &facts) else {
         return Admitted::Run;
