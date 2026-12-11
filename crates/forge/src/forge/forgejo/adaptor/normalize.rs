@@ -1,0 +1,312 @@
+//! Forgejo's grouped event headers and the subscribed event types they represent.
+
+use axum::http::StatusCode;
+use hgl_ai_proto::Event;
+use hgl_ai_proto::events::forge::{ForgeFact, ReviewVerdict, Revision, exact_commit, timestamp};
+use serde_json::Value;
+
+use super::super::ForgejoForge;
+use super::{ROLE, review, sync};
+
+const BAD: StatusCode = StatusCode::BAD_REQUEST;
+const UPSTREAM: StatusCode = StatusCode::BAD_GATEWAY;
+
+#[derive(Clone, Copy)]
+pub(super) enum Delivery {
+    Issue,
+    IssueLabel,
+    Comment { pull: bool },
+    Review(ReviewVerdict),
+    Push,
+    PullRequest,
+    Sync,
+}
+
+impl Delivery {
+    pub(super) fn supports_subscription(event: &str) -> bool {
+        matches!(
+            event,
+            "issues"
+                | "issue_label"
+                | "issue_comment"
+                | "pull_request_comment"
+                | "pull_request_review"
+                | "pull_request_review_approved"
+                | "pull_request_review_rejected"
+                | "pull_request_review_comment"
+                | "push"
+                | "pull_request"
+                | "pull_request_sync"
+        )
+    }
+
+    pub(super) fn supports_header(event: &str) -> bool {
+        matches!(
+            event,
+            "issues"
+                | "issue_comment"
+                | "pull_request_approved"
+                | "pull_request_rejected"
+                | "pull_request_comment"
+                | "push"
+                | "pull_request"
+        )
+    }
+
+    pub(super) fn route(event: &str, payload: &Value) -> Option<Self> {
+        let action = payload["action"].as_str().unwrap_or_default();
+        Some(match (event, action) {
+            ("issues", "opened" | "edited" | "closed") => Self::Issue,
+            ("issues", "label_updated" | "label_cleared") => Self::IssueLabel,
+            ("issue_comment", "created" | "edited" | "deleted") => Self::Comment {
+                pull: payload["is_pull"] == true
+                    || payload["pull_request"].is_object()
+                    || payload["issue"]["pull_request"].is_object(),
+            },
+            ("pull_request_approved", "reviewed") => Self::Review(ReviewVerdict::Approved),
+            ("pull_request_rejected", "reviewed") => Self::Review(ReviewVerdict::ChangesRequested),
+            ("pull_request_comment", "reviewed") => Self::Review(ReviewVerdict::Commented),
+            ("push", _) => Self::Push,
+            ("pull_request", "opened" | "edited" | "closed") => Self::PullRequest,
+            ("pull_request", "synchronized") => Self::Sync,
+            _ => return None,
+        })
+    }
+
+    fn event_type(self) -> &'static str {
+        match self {
+            Self::Issue => "issues",
+            Self::IssueLabel => "issue_label",
+            Self::Comment { pull: false } => "issue_comment",
+            Self::Comment { pull: true } => "pull_request_comment",
+            Self::Review(ReviewVerdict::Approved) => "pull_request_review_approved",
+            Self::Review(ReviewVerdict::ChangesRequested) => "pull_request_review_rejected",
+            Self::Review(ReviewVerdict::Commented) => "pull_request_review_comment",
+            Self::Push => "push",
+            Self::PullRequest => "pull_request",
+            Self::Sync => "pull_request_sync",
+        }
+    }
+
+    pub(super) fn in_scope(self, event_type: Option<&str>, subscriptions: &[String]) -> bool {
+        let expected = self.event_type();
+        event_type.is_none_or(|actual| actual == expected)
+            && subscriptions.iter().any(|sub| {
+                sub == expected || (matches!(self, Self::Review(_)) && sub == "pull_request_review")
+            })
+    }
+
+    pub(super) async fn normalize(
+        self,
+        repo: &ForgejoForge<'_>,
+        main_branch: &str,
+        review_bot: &str,
+        payload: &Value,
+        at: String,
+    ) -> Result<Vec<Event>, StatusCode> {
+        let mut pr = None;
+        let mut commit = None;
+        let action = payload["action"].as_str().unwrap_or_default();
+        let issue = &payload["issue"];
+        let pull = &payload["pull_request"];
+        let fact = match self {
+            Self::Issue => issue_fact(action, issue, payload)?,
+            Self::IssueLabel => label_fact(issue, payload)?,
+            Self::Comment { pull } => {
+                let number = number(issue, payload)?;
+                if pull {
+                    pr = Some(number);
+                    if payload["pull_request"].is_object()
+                        && payload["pull_request"]["number"].as_u64() != pr
+                    {
+                        return Err(BAD);
+                    }
+                }
+                comment_fact(action, number, &payload["comment"])?
+            }
+            Self::Review(verdict) => {
+                let number = number(pull, payload)?;
+                return review::observe(
+                    repo,
+                    number,
+                    review_bot,
+                    verdict,
+                    self.event_type(),
+                    payload,
+                )
+                .await?
+                .into_iter()
+                .map(|(review, commit)| {
+                    event(
+                        repo,
+                        Some(number),
+                        Some(&commit),
+                        &at,
+                        ForgeFact::Review { review, verdict },
+                    )
+                })
+                .collect();
+            }
+            Self::Push => {
+                let after = string(&payload["after"])?;
+                if after == "0000000000000000000000000000000000000000" {
+                    return Ok(Vec::new());
+                }
+                let reference = string(&payload["ref"])?;
+                // Forgejo peels the tag in the repository before constructing
+                // head_commit. The signed after field retains the ref object.
+                let head = if reference.starts_with("refs/tags/") {
+                    string(&payload["head_commit"]["id"])?
+                } else {
+                    after
+                };
+                commit = Some(head.to_owned());
+                ForgeFact::Push {
+                    reference: reference.to_owned(),
+                    before: string(&payload["before"])?.to_owned(),
+                    after: after.to_owned(),
+                }
+            }
+            Self::Sync => {
+                let number = number(pull, payload)?;
+                return sync::observe(repo, number, payload)
+                    .await?
+                    .into_iter()
+                    .map(|(push, head)| {
+                        event(
+                            repo,
+                            Some(number),
+                            Some(&head),
+                            &at,
+                            ForgeFact::PullRequestSynchronized { push },
+                        )
+                    })
+                    .collect();
+            }
+            Self::PullRequest => {
+                if action == "closed" && pull["merged"] != false {
+                    return repo
+                        .merge_from_delivery(main_branch, payload)
+                        .await
+                        .map_err(|_| UPSTREAM)
+                        .map(|fact| {
+                            fact.map(|fact| fact.into_event(at, ROLE.into()))
+                                .into_iter()
+                                .collect()
+                        });
+                }
+                pr = Some(number(pull, payload)?);
+                commit = pull["head"]["sha"]
+                    .as_str()
+                    .filter(|sha| exact_commit(sha))
+                    .map(str::to_owned);
+                pull_fact(action, pull)?
+            }
+        };
+        event(repo, pr, commit.as_deref(), &at, fact).map(|event| vec![event])
+    }
+}
+
+fn event(
+    repo: &ForgejoForge<'_>,
+    pr: Option<u64>,
+    commit: Option<&str>,
+    at: &str,
+    fact: ForgeFact,
+) -> Result<Event, StatusCode> {
+    fact.into_event(&repo.resolved().repo, pr, commit, at.into(), ROLE.into())
+        .map_err(|_| BAD)
+}
+
+fn issue_fact(action: &str, issue: &Value, payload: &Value) -> Result<ForgeFact, StatusCode> {
+    let number = number(issue, payload)?;
+    Ok(match action {
+        "opened" => ForgeFact::IssueOpened { number },
+        "edited" => ForgeFact::IssueEdited {
+            number,
+            revision: revision(issue, &[&issue["title"], &issue["body"]])?,
+        },
+        "closed" => ForgeFact::IssueClosed {
+            number,
+            closed_at: date(&issue["closed_at"])?,
+        },
+        _ => unreachable!("checked issue action"),
+    })
+}
+
+fn label_fact(issue: &Value, payload: &Value) -> Result<ForgeFact, StatusCode> {
+    let number = number(issue, payload)?;
+    // Forgejo supplies the resulting set and issue revision for both add and
+    // remove. It does not supply a label operation ID.
+    let mut labels = issue["labels"]
+        .as_array()
+        .ok_or(BAD)?
+        .iter()
+        .map(|label| id(&label["id"]))
+        .collect::<Result<Vec<_>, _>>()?;
+    labels.sort_unstable();
+    labels.dedup();
+    Ok(ForgeFact::IssueLabelled {
+        number,
+        updated_at: date(&issue["updated_at"])?,
+        labels,
+    })
+}
+
+fn comment_fact(action: &str, number: u64, value: &Value) -> Result<ForgeFact, StatusCode> {
+    let comment = id(&value["id"])?;
+    Ok(match action {
+        "created" => ForgeFact::CommentCreated { number, comment },
+        "edited" => ForgeFact::CommentEdited {
+            number,
+            comment,
+            revision: revision(value, &[&value["body"]])?,
+        },
+        "deleted" => ForgeFact::CommentDeleted { number, comment },
+        _ => unreachable!("checked comment action"),
+    })
+}
+
+fn pull_fact(action: &str, pull: &Value) -> Result<ForgeFact, StatusCode> {
+    Ok(match action {
+        "opened" => ForgeFact::PullRequestOpened,
+        "edited" => ForgeFact::PullRequestEdited {
+            revision: revision(pull, &[&pull["title"], &pull["body"], &pull["base"]["ref"]])?,
+        },
+        "closed" => ForgeFact::PullRequestClosed {
+            closed_at: date(&pull["closed_at"])?,
+        },
+        _ => unreachable!("checked pull request action"),
+    })
+}
+
+fn number(item: &Value, payload: &Value) -> Result<u64, StatusCode> {
+    let number = id(&item["number"])?;
+    if payload
+        .get("number")
+        .is_some_and(|outer| outer.as_u64() != Some(number))
+    {
+        return Err(BAD);
+    }
+    Ok(number)
+}
+
+pub(super) fn id(value: &Value) -> Result<u64, StatusCode> {
+    value.as_u64().filter(|id| *id != 0).ok_or(BAD)
+}
+
+pub(super) fn string(value: &Value) -> Result<&str, StatusCode> {
+    value.as_str().ok_or(BAD)
+}
+
+fn date(value: &Value) -> Result<String, StatusCode> {
+    timestamp(string(value)?).ok_or(BAD)
+}
+
+fn revision(item: &Value, fields: &[&Value]) -> Result<Revision, StatusCode> {
+    let fields = fields
+        .iter()
+        .map(|field| string(field))
+        .collect::<Result<Vec<_>, _>>()?;
+    Revision::new(string(&item["updated_at"])?, &fields).ok_or(BAD)
+}

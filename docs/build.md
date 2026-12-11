@@ -49,6 +49,7 @@ platforms = ["linux", "macos", "windows"] # default: all
 cwd = "."                                 # in the checkout
 memcap_gb = 64                            # default 32; no cap on a Windows remote
 address_limit = false                     # sanitizers: no per-process address limit
+macos_debug = true                        # debugger tests within the same step sandbox
 time = "40m"                              # default 60m
 parser = "cargo"                          # default lines
 needs = ["sdk:hgraph", "tool:cmake", "step:build"]
@@ -56,6 +57,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
 ```
 
 - A step's `run` may be a table per platform: `run.default = "..."`, `run.windows = "..."`.
+- `macos_debug = true` lets a profiled macOS builder step debug processes in that same
+  sandbox. The default denies debugger task ports. The flag applies only to macOS
+  builder-step profiles. Deploy a binary that supports it before staging or activating
+  recipes that use it.
 - A step may set `on = ["main", "release"]` (`main`, `release`, `pull-request`,
   `workflow-dispatch`, `nightly`) to run only for matching triggers. `main` is a build
   of the default branch with no pull request head; `release` is the release workflow or a

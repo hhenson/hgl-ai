@@ -48,7 +48,8 @@ fn jetbrains_plugin_recipe_runs_the_linux_gate() {
             "compiler",
             "parser-fixtures",
             "documentation-fixture",
-            "gradle"
+            "gradle",
+            "verifier-integration"
         ]
     );
 
@@ -112,11 +113,6 @@ fn jetbrains_plugin_recipe_runs_the_linux_gate() {
 
     let run = plan[3].run_for(Platform::Linux).unwrap();
     assert!(
-        run.contains(r#"JAVA_HOME="${HGL_SDK_JAVA:-$HOME/.jdks/temurin-25}""#),
-        "{run}"
-    );
-    assert!(run.contains(r#"*'"25.'*)"#), "{run}");
-    assert!(
         run.contains("HGL_AI_BUILD_DIR/hgl-test-compiler.env"),
         "{run}"
     );
@@ -138,6 +134,61 @@ fn jetbrains_plugin_recipe_runs_the_linux_gate() {
             .any(|n| matches!(n, Need::Step(s) if s == "compiler")),
         "gradle does not need the compiler step"
     );
+
+    let verifier = plan[4];
+    assert!(!verifier.applies(Platform::Macos));
+    assert_eq!(verifier.needs(), [Need::Tool("python3".into())]);
+    let probe = verifier.run_for(Platform::Linux).unwrap();
+    for script in [run, probe] {
+        assert!(
+            script.contains(r#"JAVA_HOME="${HGL_SDK_JAVA:-$HOME/.jdks/temurin-25}""#),
+            "{script}"
+        );
+        assert!(script.contains(r#"*'"25"'*|*'"25.'*)"#), "{script}");
+        #[cfg(feature = "integration-tests")]
+        assert_jdk_25_version_check(script);
+    }
+    assert!(probe.contains("python3 -m unittest discover -s tools/integration -p 'test_*.py'"));
+
+    assert_eq!(
+        verifier.paths.as_deref().unwrap(),
+        &[
+            "build.gradle.kts",
+            "settings.gradle.kts",
+            "gradle.properties",
+            "gradlew",
+            "gradle/wrapper/**",
+            "tools/integration/**",
+            "recipes/hgl_jetbrains_plugin.toml",
+            ".github/workflows/ci.yml",
+        ]
+    );
+}
+
+#[cfg(feature = "integration-tests")]
+fn assert_jdk_25_version_check(script: &str) {
+    let start = "case \"$version\" in\n";
+    let (_, arms) = script.split_once(start).unwrap();
+    let (arms, _) = arms.split_once("\nesac").unwrap();
+    let check = format!("{start}{arms}\nesac");
+
+    for (banner, expected_exit) in [
+        (r#"openjdk version "25" 2025-09-16"#, 0),
+        (r#"openjdk version "25.0.1" 2025-10-21"#, 0),
+        (r#"openjdk version "26.0.1" 2026-04-21"#, 1),
+    ] {
+        let result = std::process::Command::new("sh")
+            .args(["-c", &check])
+            .env("version", banner)
+            .output()
+            .unwrap();
+        assert_eq!(
+            result.status.code(),
+            Some(expected_exit),
+            "{banner}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
 }
 
 /// hgl-ai#1101 (owner ruling, 5 Dec): the recipe requires the release wheel, its Python
@@ -1321,7 +1372,7 @@ fn hgl_core_conformance_map_step_and_selection() {
 
     let step = step_of(&r, "conformance-map");
     assert_eq!(step.platforms.as_deref(), Some(&[Platform::Linux][..]));
-    assert_eq!(step.memcap_gb, Some(4));
+    assert_eq!(step.memcap_gb, Some(2));
     assert_eq!(step.parser, ParserKind::Lines);
     assert_eq!(
         step.needs(),
@@ -1486,6 +1537,394 @@ fn hgl_ai_recipe_needs_neither_python_nor_perl() {
             // Words as commands are named; `Python-era` in a message is another word.
             let words = run.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'));
             assert!(!words.into_iter().any(interpreter), "{}: {run}", step.name);
+        }
+    }
+}
+
+/// Calls `f(tokens, i)` for every token position in `stream`, at every nesting depth.
+fn walk(stream: proc_macro2::TokenStream, f: &mut dyn FnMut(&[proc_macro2::TokenTree], usize)) {
+    use proc_macro2::TokenTree;
+    let tokens: Vec<_> = stream.into_iter().collect();
+    for i in 0..tokens.len() {
+        f(&tokens, i);
+        if let TokenTree::Group(g) = &tokens[i] {
+            walk(g.stream(), f);
+        }
+    }
+}
+
+fn lex(src: &str) -> Result<proc_macro2::TokenStream, String> {
+    src.parse().map_err(|e| format!("not lexable as Rust: {e}"))
+}
+
+/// Whether `tokens[i]` is the punctuation `c`.
+fn is_punct(tokens: &[proc_macro2::TokenTree], i: usize, c: char) -> bool {
+    matches!(tokens.get(i), Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == c)
+}
+
+/// The identifier at `tokens[i]`.
+fn ident(tokens: &[proc_macro2::TokenTree], i: usize) -> Option<String> {
+    match tokens.get(i) {
+        // `r#part` names the same item as `part`.
+        Some(proc_macro2::TokenTree::Ident(id)) => {
+            let s = id.to_string();
+            Some(s.strip_prefix("r#").unwrap_or(&s).to_string())
+        }
+        _ => None,
+    }
+}
+
+/// The text of a plain or raw string literal with no escape.
+fn string_literal(token: Option<&proc_macro2::TokenTree>) -> Option<String> {
+    let Some(proc_macro2::TokenTree::Literal(l)) = token else {
+        return None;
+    };
+    let s = l.to_string();
+    if let Some(body) = s.strip_prefix('"').and_then(|r| r.strip_suffix('"')) {
+        return (!body.contains('\\')).then(|| body.to_string());
+    }
+    let raw = s.strip_prefix('r')?;
+    let hashes = raw.len() - raw.trim_start_matches('#').len();
+    let inner = raw[hashes..].strip_prefix('"')?;
+    let inner = inner.strip_suffix(&format!("\"{}", "#".repeat(hashes)))?;
+    Some(inner.to_string())
+}
+
+/// The path an `include_*!` argument names, as a template: a string literal as written,
+/// or `concat!` of literals, `env!("OUT_DIR")` (`$OUT_DIR`), `env!("CARGO_MANIFEST_DIR")`
+/// (`$CARGO_MANIFEST_DIR`) and macro parameters (`$$`). None for anything else.
+fn include_template(args: proc_macro2::TokenStream) -> Option<String> {
+    use proc_macro2::TokenTree;
+    let t: Vec<_> = args.into_iter().collect();
+    if t.len() == 1 {
+        return string_literal(t.first());
+    }
+    let (true, true, Some(TokenTree::Group(g))) =
+        (ident(&t, 0)? == "concat", is_punct(&t, 1, '!'), t.get(2))
+    else {
+        return None;
+    };
+    if t.len() != 3 {
+        return None;
+    }
+    let p: Vec<_> = g.stream().into_iter().collect();
+    let mut out = String::new();
+    let mut k = 0;
+    while k < p.len() {
+        if let Some(s) = string_literal(p.get(k)) {
+            out.push_str(&s);
+            k += 1;
+        } else if ident(&p, k).as_deref() == Some("env") && is_punct(&p, k + 1, '!') {
+            let Some(TokenTree::Group(v)) = p.get(k + 2) else {
+                return None;
+            };
+            let v: Vec<_> = v.stream().into_iter().collect();
+            match string_literal(v.first()).filter(|_| v.len() == 1)?.as_str() {
+                var @ ("OUT_DIR" | "CARGO_MANIFEST_DIR") => out.push_str(&format!("${var}")),
+                _ => return None,
+            }
+            k += 3;
+        } else if is_punct(&p, k, '$') && ident(&p, k + 1).is_some() {
+            out.push_str("$$");
+            k += 2;
+        } else {
+            return None;
+        }
+        if k < p.len() {
+            if !is_punct(&p, k, ',') {
+                return None;
+            }
+            k += 1;
+        }
+    }
+    Some(out)
+}
+
+/// The paths a Rust source compiles in with `include_str!`, `include_bytes!` or
+/// `include!`, as templates (see `include_template`), found in the token tree: comments,
+/// whitespace, line breaks, nesting and string forms are the compiler-grade lexer's
+/// concern. A call whose argument is not recognised is an error, so a new form cannot
+/// silently escape the check.
+fn included_paths(src: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut bad = None;
+    walk(lex(src)?, &mut |t, i| {
+        let Some(name) = ident(t, i) else { return };
+        let Some(proc_macro2::TokenTree::Group(g)) = t.get(i + 2) else {
+            return;
+        };
+        if !matches!(name.as_str(), "include_str" | "include_bytes" | "include")
+            || !is_punct(t, i + 1, '!')
+        {
+            return;
+        }
+        match include_template(g.stream()) {
+            Some(p) => out.push(p),
+            None => {
+                let args: String = g.stream().to_string().chars().take(80).collect();
+                bad.get_or_insert(format!("unrecognised {name}!({args})"));
+            }
+        }
+    });
+    bad.map_or(Ok(out), Err)
+}
+
+#[test]
+fn included_paths_reads_every_supported_form_and_refuses_the_rest() {
+    let src = r##"
+        // include_str!("../comment.md")
+        /* include_str!("../block.md") */
+        const S: &str = "include_str!(\"../string.md\")";
+        const A: &str = include_str!("../a.md");
+        const B: &str = include_str!(
+            "../multi/line.md"
+        );
+        const C: &str = include_str! ( r#"../raw.md"# );
+        const D: &[u8] = include_bytes!{ "../bytes.bin" };
+        const Q: char = '"'; fn f<'a>(_: &'a str) {}
+        include!("gen.rs");
+        const G: &str = include_str!(/* c */ "../c1.md");
+        const H: &str = include_str! /* c */ ( // c
+            "../c2.md" /* c */);
+        const I: &str = include_str /* c */ ! /* /* nested */ */ ("../c3.md");
+        const J: &str = include_str!(concat!( /* c */ "../c4", // c
+            ".md" /* c */, ));
+        const K: &[u8] = br#"x" /* "#; const L: &str = include_str!("../after.md");
+        mod m { fn g() { assert!(x.contains(include_str!("../nested.md"))); } }
+        const M: &str = r#include_str!(r#concat!("../r1", ".md"));
+        const E: &str = include_str!(concat!(env!("OUT_DIR"), "/x.toml"));
+        const F: &str = include_str!(concat!("profiles/", $part, ".sb"));
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/short.rs"
+        ));
+    "##;
+    assert_eq!(
+        included_paths(src).unwrap(),
+        [
+            "../a.md",
+            "../multi/line.md",
+            "../raw.md",
+            "../bytes.bin",
+            "gen.rs",
+            "../c1.md",
+            "../c2.md",
+            "../c3.md",
+            "../c4.md",
+            "../after.md",
+            "../nested.md",
+            "../r1.md",
+            "$OUT_DIR/x.toml",
+            "profiles/$$.sb",
+            "$CARGO_MANIFEST_DIR/tests/short.rs"
+        ]
+    );
+    for bad in [
+        r#"include_str!(concat!("../a", env!("P")));"#,
+        "include_str!(\n    env!(\"P\"));",
+        r#"include_str!(path());"#,
+        r#"include_str!("../a\u{2e}md");"#,
+        r#"include_str!(concat!("../a" "b"));"#,
+        r#"include_str!();"#,
+        r#"fn f() { include_str!(x) }"#,
+    ] {
+        assert!(included_paths(bad).is_err(), "{bad}");
+    }
+    assert!(included_paths("fn f( {").is_err());
+}
+
+/// The macros `macro_rules!` defines in `src`.
+fn macros_defined(src: &str) -> Result<Vec<String>, String> {
+    let mut names = Vec::new();
+    walk(lex(src)?, &mut |t, i| {
+        if ident(t, i).as_deref() == Some("macro_rules") && is_punct(t, i + 1, '!') {
+            names.extend(ident(t, i + 2));
+        }
+    });
+    Ok(names)
+}
+
+/// The literal argument of every invocation of the macro `name` in `src`
+/// (`name!("a")`, with any spacing or comments); any other invocation is an error, as a
+/// macro-parameter path cannot be proved against arguments the test does not read.
+fn macro_arguments(src: &str, name: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut bad = None;
+    walk(lex(src)?, &mut |t, i| {
+        if ident(t, i).as_deref() != Some(name) || !is_punct(t, i + 1, '!') {
+            return;
+        }
+        // Only a delimited group after the bang is an invocation (`part != x` is not).
+        let Some(proc_macro2::TokenTree::Group(g)) = t.get(i + 2) else {
+            return;
+        };
+        let args: Vec<_> = g.stream().into_iter().collect();
+        match (args.len(), string_literal(args.first())) {
+            (1, Some(s)) => out.push(s),
+            _ => {
+                bad.get_or_insert(format!("unrecognised {name}! invocation"));
+            }
+        }
+    });
+    bad.map_or(Ok(out), Err)
+}
+
+/// The files outside `crates/` (relative to `root`) that the Rust sources under
+/// `root/crates` compile in. A path with a macro parameter is expanded with each
+/// literal argument any source gives the macros its file defines; one the test cannot
+/// expand is an error.
+fn included_outside_crates(root: &std::path::Path) -> std::collections::BTreeSet<String> {
+    fn sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                sources(&p, out);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                out.push(p);
+            }
+        }
+    }
+    let mut files = Vec::new();
+    sources(&root.join("crates"), &mut files);
+    let texts: Vec<_> = files
+        .into_iter()
+        .map(|f| {
+            let text = std::fs::read_to_string(&f).unwrap();
+            (f, text)
+        })
+        .collect();
+    let mut outside = std::collections::BTreeSet::new();
+    for (f, text) in &texts {
+        let fail = |e: String| -> ! { panic!("{}: {e}", f.display()) };
+        let targets = included_paths(text).unwrap_or_else(|e| fail(e));
+        let manifest = f
+            .ancestors()
+            .find(|a| a.join("Cargo.toml").is_file())
+            .unwrap();
+        for target in targets {
+            let mut paths = Vec::new();
+            if target.starts_with("$OUT_DIR") {
+                // Generated by the crate's build script, which names its own inputs.
+                assert!(
+                    manifest.join("build.rs").is_file(),
+                    "{}: {target}",
+                    f.display()
+                );
+            } else if let Some(rest) = target.strip_prefix("$CARGO_MANIFEST_DIR") {
+                paths.push(manifest.join(rest.trim_start_matches('/')));
+            } else if target.contains("$$") {
+                let mut args = Vec::new();
+                for name in macros_defined(text).unwrap_or_else(|e| fail(e)) {
+                    for (_, other) in &texts {
+                        args.extend(macro_arguments(other, &name).unwrap_or_else(|e| fail(e)));
+                    }
+                }
+                if args.is_empty() {
+                    fail(format!("{target}: no literal macro argument to expand it"));
+                }
+                for arg in args {
+                    paths.push(f.parent().unwrap().join(target.replace("$$", &arg)));
+                }
+            } else {
+                paths.push(f.parent().unwrap().join(&target));
+            }
+            for path in paths {
+                let full = path
+                    .canonicalize()
+                    .unwrap_or_else(|e| fail(format!("{}: {e}", path.display())));
+                let rel = full.strip_prefix(root).unwrap_or_else(|_| {
+                    fail(format!("{} is outside the checkout", full.display()))
+                });
+                if !rel.starts_with("crates") {
+                    outside.insert(rel.to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+    outside
+}
+
+#[test]
+fn included_outside_crates_expands_macro_parameters_and_reads_raw_byte_strings() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let w = |p: &str, text: &str| {
+        let p = root.join(p);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    };
+    let found = || {
+        included_outside_crates(&root)
+            .into_iter()
+            .collect::<Vec<_>>()
+    };
+    w("crates/c/Cargo.toml", "");
+    w("crates/c/src/profiles/a.sb", "");
+    w("docs/fixture.sb", "");
+    w("docs/raw.sb", "");
+    w("docs/after.md", "");
+    // A raw byte string holding `/*` must not swallow the include after it.
+    w(
+        "crates/c/src/lib.rs",
+        r##"
+        const RAW: &[u8] = br#"x" /* "#;
+        const AFTER: &str = include_str!("../../../docs/after.md");
+        macro_rules! part { ($part:literal) => { include_str!(concat!("profiles/", $part, ".sb")) }; }
+        const A: &str = part!("a");
+        "##,
+    );
+    assert_eq!(found(), ["docs/after.md"]);
+    // An argument that leaves `crates/` through the parameter is found, however the
+    // invocation is spelled, and from another file of the crate.
+    w(
+        "crates/c/src/lib.rs",
+        r#"
+        macro_rules! part { ($part:literal) => { include_str!(concat!("profiles/", $part, ".sb")) }; }
+        const A: &str = part!("a");
+        const B: &str = part /* fixture */ !("../../../../docs/fixture");
+        const C: &str = r#part!("../../../../docs/raw");
+        "#,
+    );
+    assert_eq!(found(), ["docs/fixture.sb", "docs/raw.sb"]);
+    w(
+        "crates/c/src/lib.rs",
+        r#"
+        macro_rules! part { ($part:literal) => { include_str!(concat!("profiles/", $part, ".sb")) }; }
+        "#,
+    );
+    w(
+        "crates/c/src/other.rs",
+        "const B: &str = part\n    !(\n  \"../../../../docs/fixture\" );",
+    );
+    assert_eq!(found(), ["docs/fixture.sb"]);
+    assert_eq!(
+        macro_arguments("part!(\"x\") part !{ r\"y\" } xpart!(1)", "part").unwrap(),
+        ["x", "y"]
+    );
+    for bad in ["part!(x)", "part!(\"a\", 1)", "part!(\"a\\n\")", "part!()"] {
+        assert!(macro_arguments(bad, "part").is_err(), "{bad}");
+    }
+}
+
+/// hgl-ai#1700: a file outside `crates/` that Rust compiles in with `include_str!`
+/// changes the `test` and `clippy` steps' results (`--all-targets`), so a change to
+/// only that file selects both (a path-filtered gate build must not skip them).
+#[test]
+fn hgl_ai_test_step_paths_cover_every_included_file_outside_crates() {
+    use hgl_ai_proto::build::Platform;
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let root = root.canonicalize().unwrap();
+    let r =
+        Recipe::parse(&std::fs::read_to_string(root.join("recipes/hgl-ai.toml")).unwrap()).unwrap();
+    let outside = included_outside_crates(&root);
+    assert!(outside.contains("docs/roles.md"), "{outside:?}");
+    for rel in &outside {
+        let steps = selected(&r, Platform::Linux, &[rel]);
+        for step in ["test", "clippy"] {
+            assert!(
+                steps.contains(&step.to_string()),
+                "{rel}: a change to it skips the {step} step"
+            );
         }
     }
 }

@@ -1,4 +1,4 @@
-use hgl_ai_proto::timer::{SCHEDULE_FLEET_HEALTH, SCHEDULE_RELEASE_BACK};
+use hgl_ai_proto::timer::{SCHEDULE_FLEET_HEALTH, SCHEDULE_FORGE_DOCTOR, SCHEDULE_RELEASE_BACK};
 use hgl_ai_proto::{EventKind, FORGE_BACKUP_SCHEDULE, STREAM_EVENTS, responder_consumer};
 
 use super::{Access, Row, Target, row, subj};
@@ -43,6 +43,10 @@ pub(super) fn rows() -> Vec<Row> {
         Row {
             forge_backup: R,
             ..row(pull(FORGE_BACKUP_SCHEDULE), [No; 9])
+        },
+        Row {
+            forge_backup: R,
+            ..row(pull(SCHEDULE_FORGE_DOCTOR), [No; 9])
         },
         // Reading is by sequence only (`hgl-ai event tail`): no consumer, no ack.
         row(
@@ -93,6 +97,7 @@ pub(super) fn rows() -> Vec<Row> {
         forge_event(EventKind::Comment),
         forge_event(EventKind::Review),
         forge_event(EventKind::Push),
+        forge_event(EventKind::PullRequest),
         Row {
             lander: W,
             ..forge_event(EventKind::Merged)

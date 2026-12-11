@@ -92,7 +92,7 @@ enum Sub {
 
 #[derive(clap::Subcommand)]
 enum AdaptorCmd {
-    /// Publish signed merge deliveries under the forge-adaptor hub credential.
+    /// Publish signed Forgejo deliveries under the forge-adaptor hub credential.
     Run {
         /// Name under [forge.webhooks].
         #[arg(long, default_value = "adaptor")]
