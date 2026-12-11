@@ -71,7 +71,9 @@ pub async fn run(
         marker
     };
     limits.max_line = MAX_EVENT;
-    limits.timeout = limits.timeout.min(MODEL_TIMEOUT);
+    limits.deadline = limits
+        .deadline
+        .min(tokio::time::Instant::now() + MODEL_TIMEOUT);
     let (stop, stopped) = watch::channel(Stop::None);
     let mut events = Events::default();
     let mut parser = Parser::new(model.runtime);

@@ -2,6 +2,9 @@
 
 use super::*;
 
+#[cfg(feature = "integration-tests")]
+mod native;
+
 const SOFT: Duration = Duration::from_secs(60);
 
 /// A harness whose soft limit comes from the configuration, as a service's does. The hard
