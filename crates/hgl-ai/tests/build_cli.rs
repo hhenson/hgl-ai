@@ -1496,6 +1496,8 @@ fn worktree_submission_and_turn_platform_run_return_for_a_session_receipt() {
             start: pushed.clone(),
             created_at: "20261207T000000Z".into(),
             conflicts: Vec::new(),
+            stamp: None,
+            earlier_fetched: false,
             sessions: Default::default(),
             seq: None,
             handoff_seq: None,

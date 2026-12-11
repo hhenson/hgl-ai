@@ -66,6 +66,10 @@ pub struct Draft {
     pub head: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<Seat>,
+    /// A `review` request's round, earlier head and findings, which `hgl-ai note send`
+    /// stamps from the pull request's history (hgl-ai#1798). Only a review request keeps it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<hgl_ai_proto::ReviewStamp>,
 }
 
 /// A note the bridge sent, with the header it stamped into it.
