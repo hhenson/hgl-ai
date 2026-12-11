@@ -27,6 +27,7 @@ use crate::{Result, invalid, io_err};
 pub const ROLE: &str = "forge-adaptor";
 const SIGNATURE: &str = "x-forgejo-signature";
 const EVENT: &str = "x-forgejo-event";
+const PULL_REQUEST: &str = "pull_request";
 const MAX_BODY: usize = 4 * 1024 * 1024;
 const BODY_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -66,8 +67,8 @@ pub struct Receiver {
 }
 
 impl Receiver {
-    /// Bind to a named webhook's HTTP URL and admit only Forgejo repositories
-    /// that reference it in the inventory.
+    /// Bind to a named merge webhook's HTTP URL and admit active Forgejo
+    /// repositories provisioned for that hook.
     pub async fn bind(cfg: &Config, hook: &str, bus: Bus) -> Result<Self> {
         if bus.credential_role() != Some(ROLE) {
             return Err(invalid(
@@ -82,14 +83,23 @@ impl Receiver {
             .webhooks
             .get(hook)
             .ok_or_else(|| invalid("no such configured forge webhook"))?;
+        if !webhook.events.iter().any(|event| event == PULL_REQUEST) {
+            return Err(invalid(
+                "the selected Forgejo webhook must subscribe to pull_request",
+            ));
+        }
         let (addr, path) = endpoint(&webhook.url)?;
         let key = signing_key(Path::new(&webhook.secret_file))?;
         let mut repos = BTreeMap::new();
-        for (repo, inventory) in &forge.repositories {
-            if !inventory.webhooks.iter().any(|name| name == hook) {
+        for repo in &cfg.github.repos {
+            let provisioned = forge
+                .repositories
+                .get(repo)
+                .is_some_and(|inventory| inventory.webhooks.iter().any(|name| name == hook));
+            if !provisioned {
                 continue;
             }
-            let resolved = forge.resolve_repo(repo).map_err(invalid)?;
+            let resolved = cfg.resolve_forge_repo(repo)?;
             if resolved.provider.is_github() {
                 continue;
             }
@@ -110,7 +120,7 @@ impl Receiver {
         }
         if repos.is_empty() {
             return Err(invalid(
-                "no Forgejo repositories reference the selected webhook",
+                "no active Forgejo repositories reference the selected webhook",
             ));
         }
         let main_branch = cfg
@@ -237,7 +247,7 @@ async fn delivery(ingress: &Ingress, request: Request) -> std::result::Result<()
         .and_then(|value| value.to_str().ok())
         .filter(|value| !value.is_empty())
         .ok_or(StatusCode::BAD_REQUEST)?;
-    if event != "pull_request" {
+    if event != PULL_REQUEST {
         return Ok(());
     }
     let payload: Value = serde_json::from_slice(&bytes).map_err(|_| StatusCode::BAD_REQUEST)?;

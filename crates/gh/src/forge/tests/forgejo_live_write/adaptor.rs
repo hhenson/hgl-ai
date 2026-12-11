@@ -40,14 +40,16 @@ fn config(web: &str, api: &str, secret_file: &Path, token_file: &Path) -> Config
             secret_file: secret_file.display().to_string(),
         },
     );
-    forge.repositories.insert(
-        "alpha".into(),
-        ForgeRepository {
-            adopt: true,
-            webhooks: vec!["adaptor".into()],
-            ..ForgeRepository::default()
-        },
-    );
+    for repo in ["alpha", "disabled"] {
+        forge.repositories.insert(
+            repo.into(),
+            ForgeRepository {
+                adopt: true,
+                webhooks: vec!["adaptor".into()],
+                ..ForgeRepository::default()
+            },
+        );
+    }
     cfg.forge = Some(forge);
     cfg.validate().unwrap();
     cfg
@@ -128,6 +130,26 @@ async fn live_signed_merge_deliveries_share_the_lander_fact() {
         .await
         .unwrap();
     admin.provision().await.unwrap();
+    let mut push_only = cfg.clone();
+    push_only
+        .forge
+        .as_mut()
+        .unwrap()
+        .webhooks
+        .get_mut("adaptor")
+        .unwrap()
+        .events = vec!["push".into()];
+    push_only.validate().unwrap();
+    let ingress = Bus::connect_with(hub.url(), Some(adaptor_cred.clone()))
+        .await
+        .unwrap();
+    let Err(error) = Receiver::bind(&push_only, "adaptor", ingress).await else {
+        panic!("a push-only subscription started a merge receiver");
+    };
+    assert_eq!(
+        error.to_string(),
+        "the selected Forgejo webhook must subscribe to pull_request"
+    );
     let ingress = Bus::connect_with(hub.url(), Some(adaptor_cred))
         .await
         .unwrap();
@@ -290,9 +312,12 @@ async fn live_signed_merge_deliveries_share_the_lander_fact() {
 
     let mut foreign = replay.clone();
     foreign["repository"]["full_name"] = json!("other/alpha");
+    let mut disabled = replay.clone();
+    disabled["repository"]["full_name"] = json!("fleet/disabled");
     let mut ordinary_close = replay;
     ordinary_close["pull_request"]["merged"] = json!(false);
-    for ignored in [foreign.to_string(), ordinary_close.to_string()] {
+    for ignored in [foreign, disabled, ordinary_close] {
+        let ignored = ignored.to_string();
         assert_eq!(
             post(
                 &client,
@@ -306,10 +331,6 @@ async fn live_signed_merge_deliveries_share_the_lander_fact() {
             204
         );
     }
-    assert_eq!(
-        post(&client, &url, "push", "push", &body, Some(&signature)).await,
-        204
-    );
     assert!(
         admin
             .event_next(&subject, message.seq)
@@ -328,6 +349,11 @@ async fn live_signed_merge_deliveries_share_the_lander_fact() {
         .delete_stream(STREAM_EVENTS)
         .await
         .unwrap();
+    // Without the stream, a publish attempt fails even for the already observed merge.
+    assert_eq!(
+        post(&client, &url, "push", "push", &body, Some(&signature)).await,
+        204
+    );
     assert_eq!(
         post(
             &client,
