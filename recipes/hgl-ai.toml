@@ -826,6 +826,28 @@ parser = "lines"
 needs = ["tool:cargo", "tool:nats-server"]
 
 [[step]]
+name = "roles-fixtures-integration"
+# Fake bus with real Git and scripted agent processes (hgl-ai#1574).
+# Keep the number of simultaneous fixture processes independent of builder size.
+# Detached recovery and the two process-limit cases have their own steps.
+run = """
+cargo test --locked -p hgl-ai-roles --features integration-tests --lib -- \
+  --test-threads=4 \
+  tests::build_receipts:: tests::class:: tests::clean:: tests::disk:: tests::ends:: \
+  tests::failover:: tests::hold:: tests::registry:: tests::reuse:: tests::trees:: \
+  tests::turns:: tests::work:: \
+  --skip tests::reuse::detached_recovery \
+  --skip tests::turns::an_oversized_line_is_skipped_and_the_next_line_is_parsed \
+  --skip tests::turns::a_hang_is_killed_and_turns_never_overlap
+"""
+platforms = ["linux", "macos"]
+paths = ["crates/roles/**", "crates/bridge/**", "crates/seats/**", "crates/watchers/**", "crates/tree/**", "crates/bus/**", "crates/cap/**", "crates/config/**", "crates/proto/**", "crates/seatbelt/**", "crates/usage/**", "Cargo.*", ".cargo/**", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
+memcap_gb = 8
+time = "10m"
+parser = "cargo"
+needs = ["tool:cargo", "tool:git"]
+
+[[step]]
 name = "bridge-live-integration"
 run = "cargo test -p hgl-ai-roles --locked --features integration-tests --lib -- screen::tests::live_ tests::priority::live_"
 platforms = ["linux", "macos"]

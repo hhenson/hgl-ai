@@ -5,7 +5,6 @@
 process	crates/seats/src/adapter.rs	4	loop tests launch scripted child CLIs (hgl-ai#305 conversion pending)
 sleep	crates/roles/src/fake.rs	3	the fake bus models redelivery delays with tokio sleeps
 process	crates/bridge/src/holder.rs	1	a loop test starts a holder process and checks its tree
-clock	crates/roles/src/tests/disk.rs	1	a disk test stamps a file with SystemTime::now - age
 process	crates/build/src/exec/launch.rs	3	tests build commands to read back their arguments and environment; none is started
 process	crates/build/src/exec/local.rs	1	an inline test launches a scripted child CLI
 sleep	crates/build/src/exec/ssh.rs	2	inline ssh tests sleep while a child connects
