@@ -394,6 +394,10 @@ recipes/hgl-compiler.toml	~/sdk/hgraph-deps	1	deployment	Artifact/image source o
 recipes/hgl_core.toml	hgl-compiler	2	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
 recipes/hgl_core.toml	hgl_core	9	deployment	Fleet repository, landing target or branch policy moves to the resolved fleet/release configuration (#442/#847/#835)
 recipes/hgl_core.toml	hgraph	5	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
+recipes/hgl_std.toml	hgl-compiler	2	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
+recipes/hgl_std.toml	hgl_core	8	deployment	Fleet repository, landing target or branch policy moves to the resolved fleet/release configuration (#442/#847/#835)
+recipes/hgl_std.toml	hgl_std	3	deployment	Fleet repository, landing target or branch policy moves to the resolved fleet/release configuration (#442/#847/#835)
+recipes/hgl_std.toml	hgraph	3	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
 recipes/hgraph.toml	HowardHinnant	1	provenance	Upstream owner of the date v3.0.4 source archive (codeload tarball), pinned by its sha256 in the [[source]] entry; the macOS wheel stages it (#636, #1101)
 recipes/hgraph.toml	astral-sh	2	provenance	Upstream of the two pinned uv release archives selected by the deps step from its recipe environment
 recipes/hgraph.toml	boostorg	2	provenance	Upstream owner of the Boost 1.87.0 release archive and the Boost.Math boost-1.91.0 source archive, each pinned by its sha256 in a [[source]] entry; the macOS extension wheels stage them (#1101)
