@@ -158,6 +158,10 @@ In practice:
   receipt that carries from a reviewed parent. The bridges record the authors'
   families in `HGL_TREES`. Set `[github.gate.<repo>] review_receipt = false` to
   exempt a repository. An architect can sign off on an owner-bar PR they authored.
+  The owner's exceptions under Reviewer families (a cross-model GPT reviewer for
+  GPT-written code when no Gemini reviewer is available; Sol rounds and the architect's
+  final review for Astra-written compiler changes) replace the independent-family
+  requirement for those cases only.
   The sign-off family counts among the author families. When the optional review
   bot is configured, its open P0 and P1 threads at the landing head or along the
   verified receipt-carry chain also block. Set `[github] review_bot = ""` to
@@ -283,13 +287,16 @@ In practice:
 - **Reviewer families (owner 2026-12-11).** Code reviews are by the gemini and gpt
   families only; Claude may review architecture and documents. Review rounds come
   before audits.
-  - Code written by Claude, or by any family outside gpt and gemini: Terra for first
-    rounds, Sol for interim rounds, Astra for the final round; never a seat run through
-    Antigravity.
+  - Code written by Claude or Kimi: Terra for first rounds, Sol for interim rounds,
+    Astra for the final round; never a seat run through Antigravity.
   - Code written by GPT: Gemini through Antigravity, else a cross-model GPT reviewer.
-  - Every pull request to the compiler repository needs a clean Astra round at its head before the
-    Land ask. When Astra wrote it: Sol rounds, then a final review by the architect
-    (Claude Fable).
+  - Every pull request to the compiler repository needs a clean Astra round at its
+    head before the Land ask. For a pull request Astra wrote: Sol rounds before the
+    Land ask, and the architect's (Claude Fable) final review in place of the Astra
+    round.
+  - These are the owner's exceptions to ROLE-11's independence (decision q-45b28c04);
+    otherwise the reviewer is never of the author's family. Each pull request has one
+    landing path: the clean receipts above at its exact head.
 - **Review record.** Each landing records the highest PR tier label (or `null`),
   `batch` (or `null`), `rounds` (mirrored sendbacks), `reviewer_turns` (retained
   receipts), `bot_rounds` (visible completed reviews), `ready_to_landed` (seconds
@@ -436,8 +443,9 @@ preference and an ordered seat list with an overnight window. The recorded-week
 replay lacks decision-time inputs. The owner's ruling on the replacement check
 is pending in hgl-ai#1070. C1d pool removal also requires the owner's grid confirmation.
 
-When ROLE-11 requires a receipt, its reviewer is never of the author's family.
-A change a GPT model wrote needs a Neon or Carbon receipt in that case.
+When ROLE-11 requires a receipt, its reviewer is never of the author's family,
+except as Reviewer families allows. A change a GPT model wrote needs a Neon or Carbon
+receipt in that case, else the cross-model GPT reviewer that exception names.
 The controller routes specification and Core reviews by hand, following the
 owner's 2026-12-01 preference in [#641](https://github.com/hhenson/hgl-ai/issues/641)
 within ROLE-11's eligibility rules.
