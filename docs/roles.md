@@ -77,10 +77,10 @@ In practice:
   `hgl-ai gh signoff REPO PR HEAD --body-file FILE`. Under
   `[github.gate.<repo>] signoff_paths`, only a pull request that changes a file under
   one of its prefixes, by the old or the new name, against its merge base with `main`,
-  needs the sign-off (`hgl_core`: `spec/` and `hgl/`); a file list that cannot be read
-  counts as needing it. Owner ruling 2026-12-11, the operator's relay in note 66308 on
-  hgl-ai#1751: "in hgl_core the architect signs off only PRs changing rule text (spec/ or
-  hgl/); tests/conformance/scripts-only PRs need a clean GPT receipt + gate only."
+  needs the sign-off: a change to rule text, not one to tests, conformance cases or
+  scripts alone, which needs a clean receipt from another family and the gate. A file
+  list that cannot be read counts as needing it. Owner ruling 2026-12-11, relayed by the
+  operator (note 66308, quoted on hgl-ai#1751).
 - **ROLE-5 — Implementor** (`w1`..`wN`). One bounded issue at a time in the
   worktree its bridge made. Runs formatting, lints and tests under the memory
   cap before `ready` with the exact head. Answers a `sendback` with new
