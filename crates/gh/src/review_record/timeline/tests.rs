@@ -417,6 +417,113 @@ fn a_trimmed_run_record_falls_back_to_the_builders_receipt() {
     assert!(lines(&records).iter().all(|(at, _)| at.is_none()));
 }
 
+/// A based job's summary: one step, chosen by path, that picked its tests from `paths`
+/// changed paths (hgl-ai#1698), or one that ran in full.
+fn run_of(id: &str, narrowed: bool) -> Summary {
+    let mut run = summary("pass", 12, Some(14));
+    run.id = id.to_owned();
+    let mut step =
+        hgl_ai_proto::build::StepSummary::new("test", hgl_ai_proto::build::StepStatus::Pass);
+    if narrowed {
+        step.selection = Some(hgl_ai_proto::build::StepSelection::Matched);
+        step.changed_paths = Some(3);
+    } else {
+        step.selection = Some(hgl_ai_proto::build::StepSelection::Full);
+    }
+    run.steps = vec![step];
+    run
+}
+
+fn build_note(seq: u64, id: &str, base: Value) -> StreamNote {
+    note(
+        seq,
+        9,
+        sent("build", "w1", "builder-h", 7, Some(HEAD), &job(id, 7, base)),
+    )
+}
+
+fn gate_records(found: &Timeline) -> Vec<String> {
+    found
+        .stages
+        .iter()
+        .filter(|l| {
+            matches!(
+                l.stage,
+                Stage::GateQueued | Stage::GateStarted | Stage::GateEnded
+            )
+        })
+        .map(|l| l.record.clone())
+        .collect()
+}
+
+#[test]
+fn a_based_iteration_run_is_not_a_gate_beside_a_genuine_one() {
+    const ITER: &str = "20261201-100900-000003";
+    let mut records = records();
+    records.notes.push(build_note(40, ITER, json!("main")));
+    records.runs.insert(ITER.into(), run_of(ITER, true));
+    let found = assemble(&settings(), &pull(), &records);
+    let with = gate_records(&found);
+    assert!(with.iter().all(|r| !r.contains(ITER)), "{with:?}");
+    // The genuine gate still has its three lines, unchanged by the iteration run.
+    assert_eq!(
+        with,
+        gate_records(&assemble(&settings(), &pull(), &self::records()))
+    );
+    assert!(with.iter().any(|r| r.contains(BUILD)), "{with:?}");
+}
+
+#[test]
+fn a_pull_request_with_only_an_iteration_run_has_no_gate_stages() {
+    const ITER: &str = "20261201-100900-000003";
+    let mut records = Records::default();
+    records.notes.push(build_note(40, ITER, json!("main")));
+    records.runs.insert(ITER.into(), run_of(ITER, true));
+    let found = assemble(&settings(), &pull(), &records);
+    for line in found.stages.iter().filter(|l| {
+        matches!(
+            l.stage,
+            Stage::GateQueued | Stage::GateStarted | Stage::GateEnded
+        )
+    }) {
+        assert!(line.at.is_none(), "{line:?}");
+        assert!(!line.record.contains(ITER), "{line:?}");
+    }
+    // Trimmed away entirely, a based job with no verdict has nothing to show it was a gate.
+    records.runs.clear();
+    let found = assemble(&settings(), &pull(), &records);
+    assert!(gate_records(&found).iter().all(|r| !r.contains(ITER)));
+}
+
+#[test]
+fn a_verdict_job_or_a_full_run_is_a_gate_whatever_its_record() {
+    const VERDICT: &str = "20261201-100900-000004";
+    const FULL: &str = "20261201-100900-000005";
+    let mut records = Records::default();
+    let mut verdict: Value = serde_json::from_str(&job(VERDICT, 7, json!("main"))).unwrap();
+    verdict["verdict"] = json!("linux");
+    records.notes.push(note(
+        40,
+        9,
+        sent(
+            "build",
+            "controller",
+            "builder-h",
+            7,
+            Some(HEAD),
+            &verdict.to_string(),
+        ),
+    ));
+    records.notes.push(build_note(41, FULL, json!("main")));
+    records.runs.insert(VERDICT.into(), run_of(VERDICT, false));
+    records.runs.insert(FULL.into(), run_of(FULL, false));
+    let found = assemble(&settings(), &pull(), &records);
+    let shown = gate_records(&found);
+    for id in [VERDICT, FULL] {
+        assert!(shown.iter().any(|r| r.contains(id)), "{id}: {shown:?}");
+    }
+}
+
 #[test]
 fn the_day_table_groups_by_size_and_names_the_slowest() {
     let timeline = |pr, lines, merged: u32| {

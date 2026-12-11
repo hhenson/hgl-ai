@@ -209,8 +209,9 @@ pub(crate) fn task_of_ready(notes: &Notes, repo: &str, pr: u64) -> Option<u64> {
     })
 }
 
-/// The gate builds of a pull request: builder jobs naming it that merge onto a base or write
-/// a verdict. Each id once, with the note that queued it.
+/// The candidate gate builds of a pull request: builder jobs naming it that merge onto a base
+/// or write a verdict. Each id once, with the note that queued it. A job with a base alone
+/// may be an iteration run (hgl-ai#1698); the timeline keeps it only on positive evidence.
 pub fn gate_jobs<'a>(notes: &'a Notes, repo: &str, pr: u64) -> Vec<(BuildJob, &'a StreamNote)> {
     let mut seen = BTreeSet::new();
     notes
@@ -488,8 +489,6 @@ impl Build<'_> {
             }
             let id = &job.id;
             let to = &item.note.recipient;
-            let record = format!("build {id} job note {} (to {to})", item.seq);
-            self.add(Stage::GateQueued, Some(queued), record);
             let kept = records.runs.get(id).map(|run| {
                 let from = format!("build {id} run record ({})", run.status.as_str());
                 (run.clone(), from)
@@ -500,6 +499,17 @@ impl Build<'_> {
                 let from = format!("build {id} receipt note {seq} ({})", run.status.as_str());
                 Some((run, from))
             });
+            // A verdict or a full job is a gate. A job with a base alone is one only when its
+            // kept record ran every step in full: since hgl-ai#1698 such a job is an
+            // iteration run that may choose its tests by path, which no gate stage may count.
+            let gate = job.verdict.is_some()
+                || job.full
+                || run.as_ref().is_some_and(|(run, _)| run.ran_full());
+            if !gate {
+                continue;
+            }
+            let record = format!("build {id} job note {} (to {to})", item.seq);
+            self.add(Stage::GateQueued, Some(queued), record);
             let Some((run, from)) = run else {
                 let why = format!("build {id}: no run record or receipt kept");
                 self.place(Stage::GateStarted, None, Some(queued), why.clone());
