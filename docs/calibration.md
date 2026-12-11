@@ -158,7 +158,8 @@ no other binding is run.
 ```
 hgl-ai backtest archive DIR                          # hub notes and turn records (kept 14 days)
 hgl-ai backtest corpus triage DIR OUT [--since DATE] # first classed assign per issue, with the issue
-hgl-ai backtest run CORPUS ANSWERS --model B [--limit N] [--dry-run]
+hgl-ai backtest corpus controller DIR OUT [--since DATE] # each note to the controller, with its outcome
+hgl-ai backtest run CORPUS ANSWERS --model B [--limit N] [--dry-run] [--rules FILE]
 hgl-ai backtest score CORPUS ANSWERS                 # markdown tables; --json for the data
 ```
 
@@ -179,6 +180,49 @@ hgl-ai backtest score CORPUS ANSWERS                 # markdown tables; --json f
   that are not in the item's input. Turn time is the nearest-rank median and p90.
 - Limits: the issue body is the forge's current one, and a sendback is matched to its issue
   only through the task's `landed` note.
-- Corpus and answer files hold forge text, so keep them out of tracked trees.
+- Corpus and answer files hold forge text, so keep them out of tracked trees. `archive`,
+  `corpus` and `run` refuse a path inside a git work tree.
+
+### Controller inbox (hgl-ai#1762)
+
+Scores the first-stage controller's rule set and binding (design: hgl-ai#1751) on the notes
+the controller received. Nothing is run until the operator runs a binding.
+
+- `corpus controller` reads the archive only. One item for each note to the controller seat
+  (`[github] controller`): the note, and the recorded outcome. The outcome is what the
+  controller sent within 30 minutes about the same matter: the first `review`, `sendback` or
+  `land-ask` among those notes, else the first note on it, else `nothing`. The controller
+  handles several matters in a turn, so notes on other matters are passed over, and so are
+  build requests and the `landed` and `closed` notices of a landing.
+  - The matter of a received note is its own repository and number (`issue` or `pr`), or,
+    with none, the `repo#N` its text names. A note the controller sent also counts for the
+    `repo#N` in its text and the bare `#N` of its first line (`Sendback for PR #761`). A note
+    with no matter is matched by a note to its sender.
+  - Classes: `review` (a `review` note, or a plain note whose first line, after a `[tag]`,
+    opens `Review request`, `Review:`, `Re-review`, `Focused re-review` or `Signoff request`),
+    `sendback` (a `sendback` note, or a first line opening `Sendback`), `land-ask` (a note to
+    a `[controller] operators` seat opening `Land:` or `Land `), `reply` (any other note to the
+    sender) and `other` (an assign, a question to the owner, a note to a third seat).
+  - A note newer than 30 minutes before the history ends is left out as open.
+- `run --rules FILE` asks the binding for one JSON answer: the rule, the action (`close`,
+  `answer`, `review`, `sendback`, `land-ask`, `batch`, `wake`) and the fields (repository,
+  pull request, full head, verdict). The file is markdown with each rule a line
+  `**ID. title**` (the draft is hgl-ai#1751, comment 56439, until the hub lists the rules).
+  An answer names a rule of the file, and every action but `batch` and `wake` needs one.
+  Answers record the file's digest: another rule set asks again and scores apart.
+- `score` prints one table for each binding and rule set, a row for each rule and a total.
+  The fixed list of hgl-ai#1751 is applied in code before scoring: a note it sends to the main
+  controller, a failed answer and one over 2 minutes count as `wake`. Misroutes are shown
+  before and after it: an answer that handles a note whose outcome is `other` (before: or one
+  the fixed list sends to the main controller). Over-escalations are `batch` or `wake` where
+  the outcome is `nothing`. Differing fields are repository, pull request, head and verdict
+  the note does not hold (a head must be 40 hex digits and in the note). Agree maps `close` to
+  `nothing`, `answer` to `reply`, `review`, `sendback` and `land-ask` to themselves, and
+  `batch` or `wake` to `other`. Turn time and tokens are the recorded ones.
+- Limits: the fixed list's items 5 to 7 (an owner-written pull request, a third round or a
+  dispute, a second note on a handled matter) need the forge or earlier decisions and are not
+  applied. A decision line is not a note, so it reads as `nothing`. Matching is by number, so
+  a bare `#N` on the first line that names another matter, or a task number the controller
+  reuses, links the wrong notes.
 
 Results: none yet. The GLM run waits for the operator (w32 is under dispatch hold #3).
