@@ -2601,6 +2601,12 @@ async fn admit(
     seq: u64,
 ) -> Admitted {
     use crate::admit::{self, Outcome};
+    let dir = lane.logs.join(&job.id);
+    // Whatever an earlier attempt led does not describe this one (hgl-ai#1710 r6).
+    if let Err(e) = admit::begin_attempt(&dir) {
+        tracing::warn!(builder = %lane.label, "{}: clearing its admission: {e}; retrying", job.id);
+        return Admitted::Retry;
+    }
     if !lane.admission.dedupe {
         return Admitted::Run;
     }
@@ -2611,18 +2617,29 @@ async fn admit(
         return Admitted::Run;
     };
     let names: Vec<&str> = plan.iter().map(|st| st.name.as_str()).collect();
+    let needs: Vec<crate::recipe::Need> = plan.iter().flat_map(|st| st.needs()).collect();
     let r = lane.record();
     let facts = admit::LaneFacts {
         label: lane.label.clone(),
+        sdks: lane
+            .exec
+            .sdk_names()
+            .into_iter()
+            .map(|n| {
+                let prefix = lane.exec.sdk(&n).unwrap_or_default();
+                (n, prefix)
+            })
+            .collect(),
         platform: r.platform.as_str().to_string(),
         arch: r.arch,
         executor: r.executor,
         image_digest: r.image_digest,
         toolchains: r.toolchains,
     };
-    let Some(identity) = admit::Identity::of(job, stored.revision, &names, &facts) else {
+    let Some(identity) = admit::Identity::of(job, stored.revision, &names, &needs, &facts) else {
         return Admitted::Run;
     };
+    let key = identity.key();
     let me = admit::Me {
         id: job.id.clone(),
         label: lane.label.clone(),
@@ -2631,6 +2648,10 @@ async fn admit(
     let mut hub = admit::BusHub {
         bus,
         show: |a: hgl_ai_proto::build::Admission| {
+            // Kept for a later attempt: its leader's result decides this job.
+            if let Err(e) = admit::save_attached(&dir, &key, &a.leader) {
+                tracing::warn!("{}: recording its attachment: {e}", job.id);
+            }
             let mut s = s0.clone();
             s.reason = Some(format!("attached to build {} on {}", a.leader, a.label));
             async move {
@@ -2640,15 +2661,15 @@ async fn admit(
             }
         },
     };
-    match admit::admit(&mut hub, &me, &identity, &lane.admission, || {
+    let attached = admit::restore_attached(&dir, &key);
+    let admitted = admit::admit(&mut hub, &me, &identity, &lane.admission, attached, || {
         cancel.is_cancelled()
     })
-    .await
-    {
-        Ok(Some(Outcome::Run(Some(key)))) => {
-            let file = lane.logs.join(&job.id).join(admit::ADMISSION_FILE);
-            if let Err(e) = std::fs::write(&file, key) {
-                tracing::warn!("writing {}: {e}", file.display());
+    .await;
+    match admitted {
+        Ok(Some(Outcome::Run(Some(led)))) => {
+            if let Err(e) = admit::save_lead(&dir, &led, stored.revision) {
+                tracing::warn!("{}: recording its admission: {e}", job.id);
             }
             Admitted::Run
         }
@@ -3090,9 +3111,8 @@ async fn finish(
     let mut run_kept = store::recorded_refusal(s).is_some();
     let mut verdict_kept = job.verdict.is_none();
     // The record this job leads (BUILD-26) gets its result before anyone is told.
-    let admission = std::fs::read_to_string(dir.join(crate::admit::ADMISSION_FILE))
-        .ok()
-        .filter(|_| s.reused.is_none());
+    // Only the record the execution that produced `s` led (hgl-ai#1710 r6).
+    let admission = crate::admit::bound_lead(&dir, s);
     let mut concluded = admission.is_none();
     let mut to = vec![job.reply_to.clone()];
     to.extend(job.notify.clone());
@@ -3108,7 +3128,7 @@ async fn finish(
                 bus,
                 show: |_| async {},
             };
-            match crate::admit::conclude(&mut hub, key.trim(), s).await {
+            match crate::admit::conclude(&mut hub, key, s).await {
                 Ok(()) => concluded = true,
                 Err(e) if transient(&e) => {
                     tracing::warn!("recording the admission of {}: {e}; retrying", s.id)

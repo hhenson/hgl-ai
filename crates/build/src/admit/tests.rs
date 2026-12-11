@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::rc::Rc;
 
 use hgl_ai_proto::build::{BUILD_VERSION, Platform, Tests};
@@ -20,6 +21,8 @@ struct World {
     live: BTreeSet<String>,
     /// Writes that take effect and then report an error (a lost reply).
     lose_replies: u32,
+    /// Record reads that fail (a hub that does not answer).
+    fail_reads: u32,
     writes: u32,
 }
 
@@ -54,7 +57,12 @@ impl Fake {
 
 impl Hub for Fake {
     async fn read(&mut self, key: &str) -> Result<Option<(Admission, u64)>, StoreError> {
-        Ok(self.world.borrow().records.get(key).cloned())
+        let mut w = self.world.borrow_mut();
+        if w.fail_reads > 0 {
+            w.fail_reads -= 1;
+            return Err(StoreError::Other("no answer".into()));
+        }
+        Ok(w.records.get(key).cloned())
     }
 
     async fn write(&mut self, key: &str, a: &Admission, revision: u64) -> Result<bool, StoreError> {
@@ -124,6 +132,7 @@ fn job(id: &str) -> BuildJob {
 fn facts() -> LaneFacts {
     LaneFacts {
         label: "lab1".into(),
+        sdks: BTreeMap::new(),
         platform: "linux".into(),
         arch: "x86_64".into(),
         executor: "local".into(),
@@ -133,7 +142,7 @@ fn facts() -> LaneFacts {
 }
 
 fn ident(j: &BuildJob) -> Identity {
-    Identity::of(j, 5, &["fmt", "test"], &facts()).unwrap()
+    Identity::of(j, 5, &["fmt", "test"], &[], &facts()).unwrap()
 }
 
 fn me(id: &str, label: &str) -> Me {
@@ -191,7 +200,7 @@ fn summary(id: &str, host: &str, status: BuildStatus, ended: DateTime<Utc>) -> S
 }
 
 async fn run(hub: &mut Fake, id: &str, label: &str, j: &BuildJob) -> Outcome {
-    admit(hub, &me(id, label), &ident(j), &POLICY, || false)
+    admit(hub, &me(id, label), &ident(j), &POLICY, None, || false)
         .await
         .unwrap()
         .unwrap()
@@ -288,9 +297,14 @@ async fn a_recent_pass_answers_until_the_window_closes() {
         reuse_pass: None,
         ..POLICY
     };
-    let out = admit(&mut hub, &me("b", "lab2"), &ident(&j), &attach_only, || {
-        false
-    })
+    let out = admit(
+        &mut hub,
+        &me("b", "lab2"),
+        &ident(&j),
+        &attach_only,
+        None,
+        || false,
+    )
     .await
     .unwrap();
     assert_eq!(out, Some(Outcome::Run(Some(key))));
@@ -435,7 +449,7 @@ async fn a_gone_leader_is_taken_over() {
         budget: Duration::from_secs(120),
         ..me("a", "lab1")
     };
-    admit(&mut hub, &short, &ident(&j), &POLICY, || false)
+    admit(&mut hub, &short, &ident(&j), &POLICY, None, || false)
         .await
         .unwrap();
     let at = tokio::time::Instant::now();
@@ -453,7 +467,15 @@ async fn a_redelivered_leader_keeps_its_record() {
     let j = job("a");
     let key = ident(&j).key();
     hub.world.borrow_mut().lose_replies = 1;
-    let lost = admit(&mut hub, &me("a", "lab1"), &ident(&j), &POLICY, || false).await;
+    let lost = admit(
+        &mut hub,
+        &me("a", "lab1"),
+        &ident(&j),
+        &POLICY,
+        None,
+        || false,
+    )
+    .await;
     assert!(lost.is_err(), "the lost reply is an error: the job retries");
     // The record was written: the redelivery finds itself the leader.
     assert_eq!(
@@ -470,7 +492,7 @@ async fn a_cancelled_follower_returns_its_job() {
     run(&mut hub, "a", "lab1", &j).await;
     let stop = std::cell::Cell::new(false);
     let (mut other, b, id) = (hub.clone(), me("b", "lab2"), ident(&j));
-    let follow = admit(&mut other, &b, &id, &POLICY, || stop.get());
+    let follow = admit(&mut other, &b, &id, &POLICY, None, || stop.get());
     let cancel = async {
         tokio::time::sleep(Duration::from_secs(30)).await;
         stop.set(true);
@@ -505,10 +527,13 @@ fn the_identity_holds_what_the_result_depends_on() {
         assert_ne!(ident(&k), base, "{k:?}");
     }
     assert_ne!(
-        Identity::of(&j, 6, &["fmt", "test"], &facts()),
+        Identity::of(&j, 6, &["fmt", "test"], &[], &facts()),
         Some(base.clone())
     );
-    assert_ne!(Identity::of(&j, 5, &["fmt"], &facts()), Some(base.clone()));
+    assert_ne!(
+        Identity::of(&j, 5, &["fmt"], &[], &facts()),
+        Some(base.clone())
+    );
     for f in [
         |l: &mut LaneFacts| l.platform = "macos".into(),
         |l: &mut LaneFacts| l.arch = "aarch64".into(),
@@ -521,7 +546,7 @@ fn the_identity_holds_what_the_result_depends_on() {
         let mut l = facts();
         f(&mut l);
         assert_ne!(
-            Identity::of(&j, 5, &["fmt", "test"], &l),
+            Identity::of(&j, 5, &["fmt", "test"], &[], &l),
             Some(base.clone())
         );
     }
@@ -534,7 +559,7 @@ fn the_identity_holds_what_the_result_depends_on() {
     ] {
         let mut k = job("a");
         f(&mut k);
-        assert_eq!(Identity::of(&k, 5, &["fmt", "test"], &facts()), None);
+        assert_eq!(Identity::of(&k, 5, &["fmt", "test"], &[], &facts()), None);
     }
 }
 
@@ -589,6 +614,7 @@ async fn a_follower_keeps_its_leaders_result_when_the_record_moves_on() {
             &me("a", "lab1"),
             &ident(&j),
             &policy,
+            None,
             || false,
         )
         .await
@@ -596,7 +622,7 @@ async fn a_follower_keeps_its_leaders_result_when_the_record_moves_on() {
         let follower = {
             let (mut hub, id) = (hub.clone(), ident(&j));
             async move {
-                admit(&mut hub, &me("b", "lab2"), &id, &policy, || false)
+                admit(&mut hub, &me("b", "lab2"), &id, &policy, None, || false)
                     .await
                     .unwrap()
                     .unwrap()
@@ -609,7 +635,7 @@ async fn a_follower_keeps_its_leaders_result_when_the_record_moves_on() {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 let a = summary("a", "lab1", status, hub.now());
                 conclude(&mut hub, &key, &a).await.unwrap();
-                let c = admit(&mut hub, &me("c", "lab1"), &id, &policy, || false)
+                let c = admit(&mut hub, &me("c", "lab1"), &id, &policy, None, || false)
                     .await
                     .unwrap();
                 assert_eq!(c, Some(Outcome::Run(Some(key.clone()))));
@@ -645,28 +671,28 @@ fn an_unknown_architecture_keeps_the_identity_on_its_lane() {
         arch: String::new(),
         ..facts()
     };
-    let one = Identity::of(&j, 5, &["test"], &remote("mac1")).unwrap();
+    let one = Identity::of(&j, 5, &["test"], &[], &remote("mac1")).unwrap();
     assert_eq!(
-        Identity::of(&j, 5, &["test"], &remote("mac1")),
+        Identity::of(&j, 5, &["test"], &[], &remote("mac1")),
         Some(one.clone())
     );
     assert_ne!(
-        Identity::of(&j, 5, &["test"], &remote("mac2")),
+        Identity::of(&j, 5, &["test"], &[], &remote("mac2")),
         Some(one.clone())
     );
     let known = LaneFacts {
         label: "mac1".into(),
         ..facts()
     };
-    assert_ne!(Identity::of(&j, 5, &["test"], &known), Some(one));
+    assert_ne!(Identity::of(&j, 5, &["test"], &[], &known), Some(one));
     // A known architecture does not divide lanes.
     let other = LaneFacts {
         label: "lab9".into(),
         ..facts()
     };
     assert_eq!(
-        Identity::of(&j, 5, &["test"], &other),
-        Identity::of(&j, 5, &["test"], &facts())
+        Identity::of(&j, 5, &["test"], &[], &other),
+        Identity::of(&j, 5, &["test"], &[], &facts())
     );
 }
 
@@ -732,4 +758,204 @@ fn the_pass_window_is_bounded_by_the_retention() {
             u64::from(hgl_ai_config::builder::MAX_REUSE_PASS_HOURS) * 3600
         ))
     );
+}
+
+/// r6 finding 1: B attaches to A; a read fails and B goes back to the inbox; A fails and
+/// C replaces the record and passes. The redelivered B, restoring its attachment from
+/// its job directory, answers with A's failure, never C's pass. A restored attachment
+/// of another identity is ignored.
+#[tokio::test(start_paused = true)]
+async fn a_redelivered_follower_keeps_its_leader() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = Fake::new();
+    let j = job("a");
+    let key = ident(&j).key();
+    run(&mut hub.clone(), "a", "lab1", &j).await;
+    // First attempt: attaches (and records it), then the hub stops answering.
+    let first = {
+        let (mut hub, id, path) = (hub.clone(), ident(&j), dir.path().to_path_buf());
+        async move {
+            let mut saving = Saving {
+                hub: &mut hub,
+                dir: &path,
+                key: id.key(),
+            };
+            admit(&mut saving, &me("b", "lab2"), &id, &POLICY, None, || false).await
+        }
+    };
+    let fail = {
+        let hub = hub.clone();
+        async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            hub.world.borrow_mut().fail_reads = 1;
+        }
+    };
+    let (first, ()) = tokio::join!(first, fail);
+    assert!(first.is_err(), "the job returns to the inbox: {first:?}");
+    // Meanwhile A fails and C leads and passes.
+    let mut other = hub.clone();
+    let a = summary("a", "lab1", BuildStatus::Fail, other.now());
+    conclude(&mut other, &key, &a).await.unwrap();
+    assert_eq!(
+        run(&mut other, "c", "lab1", &job("c")).await,
+        Outcome::Run(Some(key.clone()))
+    );
+    let c = summary("c", "lab1", BuildStatus::Pass, other.now());
+    conclude(&mut other, &key, &c).await.unwrap();
+    // The redelivery.
+    let restored = restore_attached(dir.path(), &key);
+    assert_eq!(restored.as_deref(), Some("a"));
+    let again = admit(
+        &mut hub.clone(),
+        &me("b", "lab2"),
+        &ident(&j),
+        &POLICY,
+        restored,
+        || false,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    match again {
+        Outcome::Answer(s, ReuseKind::Attached) => {
+            assert_eq!((s.id.as_str(), s.status), ("a", BuildStatus::Fail));
+        }
+        other => panic!("{other:?}"),
+    }
+    // Not restored, it would have taken C's pass: the attachment is what decides.
+    let lost = admit(
+        &mut hub.clone(),
+        &me("b", "lab2"),
+        &ident(&j),
+        &POLICY,
+        None,
+        || false,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(matches!(lost, Outcome::Answer(s, ReuseKind::Pass) if s.id == "c"));
+    // Another identity (a new recipe revision) restores nothing.
+    assert_eq!(restore_attached(dir.path(), &admission_key("other")), None);
+}
+
+/// The fake hub, recording attachments in a job directory as the builder does.
+struct Saving<'a> {
+    hub: &'a mut Fake,
+    dir: &'a Path,
+    key: String,
+}
+
+impl Hub for Saving<'_> {
+    async fn read(&mut self, key: &str) -> Result<Option<(Admission, u64)>, StoreError> {
+        self.hub.read(key).await
+    }
+    async fn write(&mut self, key: &str, a: &Admission, revision: u64) -> Result<bool, StoreError> {
+        self.hub.write(key, a, revision).await
+    }
+    async fn result(&mut self, key: &str) -> Result<Option<Summary>, StoreError> {
+        self.hub.result(key).await
+    }
+    async fn put_result(&mut self, key: &str, s: &Summary) -> Result<(), StoreError> {
+        self.hub.put_result(key, s).await
+    }
+    async fn live(&mut self, label: &str) -> Result<bool, StoreError> {
+        self.hub.live(label).await
+    }
+    async fn following(&mut self, leader: &Admission) {
+        save_attached(self.dir, &self.key, &leader.leader).unwrap();
+        self.hub.following(leader).await;
+    }
+    fn now(&self) -> DateTime<Utc> {
+        self.hub.now()
+    }
+}
+
+/// r6 finding 2: a lane missing the SDK a step needs must not take the pass of a lane
+/// that has it, nor any lane with SDKs share with another; a tool a step needs that the
+/// lane did not probe keeps the identity on the lane too.
+#[test]
+fn sdks_and_unprobed_tools_keep_the_identity_on_its_lane() {
+    let j = job("a");
+    let lane = |label: &str, sdks: &[(&str, &str)]| LaneFacts {
+        label: label.into(),
+        sdks: sdks
+            .iter()
+            .map(|(n, p)| (n.to_string(), p.to_string()))
+            .collect(),
+        ..facts()
+    };
+    let sdk = [Need::Sdk("hgraph-sdks".into())];
+    let with = lane("lab1", &[("hgraph-sdks", "/opt/sdks")]);
+    let without = lane("lab2", &[]);
+    let has = Identity::of(&j, 5, &["test"], &sdk, &with).unwrap();
+    assert_ne!(
+        Identity::of(&j, 5, &["test"], &sdk, &without),
+        Some(has.clone())
+    );
+    // Even with the same SDK names and prefixes on two lanes.
+    let twin = lane("lab3", &[("hgraph-sdks", "/opt/sdks")]);
+    assert_ne!(
+        Identity::of(&j, 5, &["test"], &sdk, &twin),
+        Some(has.clone())
+    );
+    assert_ne!(
+        Identity::of(&j, 5, &["test"], &[], &twin),
+        Identity::of(&j, 5, &["test"], &[], &with)
+    );
+    // On its own lane it is still one identity.
+    assert_eq!(Identity::of(&j, 5, &["test"], &sdk, &with), Some(has));
+    // A needed tool: probed (with its version) shares; unprobed does not.
+    let cargo = [Need::Tool("rustc".into())];
+    assert_eq!(
+        Identity::of(&j, 5, &["test"], &cargo, &lane("lab1", &[])),
+        Identity::of(&j, 5, &["test"], &cargo, &lane("lab2", &[]))
+    );
+    let ninja = [Need::Tool("ninja".into())];
+    assert_ne!(
+        Identity::of(&j, 5, &["test"], &ninja, &lane("lab1", &[])),
+        Identity::of(&j, 5, &["test"], &ninja, &lane("lab2", &[]))
+    );
+}
+
+/// r6 finding 3: the record an execution led is bound to that execution. A retry clears
+/// it before it is admitted again (with dedupe off it stays clear); a judged result
+/// under another recipe revision ends no record; an unjudged end always frees it.
+#[test]
+fn a_saved_result_ends_only_the_record_its_execution_led() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = DateTime::parse_from_rfc3339("2026-12-11T10:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let at = |rev: u64, status: BuildStatus| {
+        let mut s = summary("a", "lab1", status, now);
+        s.recipe_rev = Some(rev);
+        s
+    };
+    assert_eq!(bound_lead(dir.path(), &at(5, BuildStatus::Pass)), None);
+    save_lead(dir.path(), "completion.admit.r5", 5).unwrap();
+    assert_eq!(
+        bound_lead(dir.path(), &at(5, BuildStatus::Pass)).as_deref(),
+        Some("completion.admit.r5")
+    );
+    // Requeued, then run again at revision 6: its pass is not revision 5's.
+    assert_eq!(bound_lead(dir.path(), &at(6, BuildStatus::Pass)), None);
+    assert_eq!(bound_lead(dir.path(), &at(6, BuildStatus::Fail)), None);
+    // A refusal or a stop frees revision 5's followers.
+    assert_eq!(
+        bound_lead(dir.path(), &at(6, BuildStatus::NotRun)).as_deref(),
+        Some("completion.admit.r5")
+    );
+    // A reused answer never ends a record.
+    let mut answered = at(5, BuildStatus::Pass);
+    answered.reused = Some(Reused {
+        from: "x".into(),
+        host: "lab1".into(),
+        how: ReuseKind::Pass,
+    });
+    assert_eq!(bound_lead(dir.path(), &answered), None);
+    // The next attempt (admission off by policy now) clears it: nothing is bound.
+    begin_attempt(dir.path()).unwrap();
+    assert_eq!(bound_lead(dir.path(), &at(5, BuildStatus::Pass)), None);
+    begin_attempt(dir.path()).unwrap();
 }

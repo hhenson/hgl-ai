@@ -554,8 +554,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   execution, whatever client sent them. When a builder claims a job, before checkout, it
   computes the job's identity: repository, head, `base` commit, PR or main trigger,
   recipe revision, the effective step plan, `keep_going`, `cold`, worktree, and the
-  lane's platform, arch, executor, image and tool versions. A remote lane does not know
-  its arch, so its identity includes its label: never shared with another lane. Requester, seat, issue
+  lane's platform, arch, executor, image, tool versions and SDK prefixes. Where the
+  result may depend on what no lane record verifies (a remote lane's unknown arch, any
+  SDK on the lane or needed by a step, a needed tool the lane did not probe), the
+  identity includes the lane's label: never shared with another lane. Requester, seat, issue
   number, build id and note time are not part of it. The builder then reads
   `HGL_BUILD/completion.admit.<digest>` (builder-written only; seats cannot write it)
   and, by compare-and-set on the revision read:
@@ -565,11 +567,15 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   - **follows** a running leader: its run shows `attached to build ID on LABEL`, and it
     takes the leader's result, pass or fail, once recorded. The leader also keeps its
     result under `completion.admit.<digest>.<id>`, so a follower reads its own leader's
-    result after a later job has replaced the record. It keeps its build slot
+    result after a later job has replaced the record. The follower records its leader
+    in its job directory, so a redelivery of it keeps that leader. It keeps its build slot
     while it waits, and does no work in it;
   - **answers** from the leader's pass when it ended within `[builder] reuse_pass_hours`
     (default 4, at most 24; 0: attach only). A failure, not-run or stopped build never answers a new
     job; a later run of the identity replaces the record, so an older pass cannot.
+  A leader records the key it leads and its recipe revision in its job directory; each
+  execution attempt clears it first. Its final summary ends that record only when the
+  revisions match, or when it is not judged (not run, stopped), which only frees it.
   The answered job runs nothing. Its summary and receipt carry its own id and requester,
   the leader's steps and result, and `reused` (`from`, `host`, `how`: `attached` or
   `pass`); the text says which build ran and where its logs are. The leader records its

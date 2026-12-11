@@ -7,6 +7,7 @@
 //! client sent the job, the builder that claims it decides.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -14,7 +15,9 @@ use hgl_ai_bus::{Bus, BusError};
 use hgl_ai_proto::build::{
     ADMISSION_VERSION, Admission, BuildJob, BuildStatus, ReuseKind, Reused, Summary, admission_key,
 };
+use serde::{Deserialize, Serialize};
 
+use crate::recipe::Need;
 use crate::store::StoreError;
 
 /// How often a follower reads the record of the build it follows.
@@ -29,8 +32,11 @@ const CONFLICTS: u32 = 16;
 /// run (before its `until`) is kept however old.
 pub const ADMISSION_KEEP: Duration =
     Duration::from_secs((hgl_ai_config::builder::MAX_REUSE_PASS_HOURS as u64 + 24) * 3600);
-/// The file in a job's log directory naming the record it leads.
+/// The file in a job's log directory naming the record its last execution led, and that
+/// execution's recipe revision ([`save_lead`]).
 pub const ADMISSION_FILE: &str = "admission";
+/// The file in a job's log directory naming the leader it attached to ([`save_attached`]).
+pub const ATTACHED_FILE: &str = "admission-attached";
 
 /// A builder's admission settings (`[builder] dedupe`, `reuse_pass_hours`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,8 +69,11 @@ impl Default for Policy {
 /// What a lane's result depends on besides the job: its platform and toolchain.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LaneFacts {
-    /// The lane's label: an identity whose architecture is unknown stays on it.
+    /// The lane's label: an identity that depends on what no record verifies stays on it.
     pub label: String,
+    /// `[builder.sdk]`: SDK names and prefixes. A prefix is no verified identity of
+    /// the SDK in it.
+    pub sdks: BTreeMap<String, String>,
     pub platform: String,
     pub arch: String,
     pub executor: String,
@@ -80,7 +89,14 @@ pub struct Identity(String);
 impl Identity {
     /// `None`: the job is not admitted (a gate build, which BUILD-15 dedupes by its
     /// verdict key; a train base; a `base` that names a branch and so can move).
-    pub fn of(job: &BuildJob, recipe_rev: u64, plan: &[&str], lane: &LaneFacts) -> Option<Self> {
+    /// `needs`: the planned steps' prerequisites.
+    pub fn of(
+        job: &BuildJob,
+        recipe_rev: u64,
+        plan: &[&str],
+        needs: &[Need],
+        lane: &LaneFacts,
+    ) -> Option<Self> {
         if job.verdict.is_some() || job.full || !job.train_base.is_empty() {
             return None;
         }
@@ -92,13 +108,19 @@ impl Identity {
         }
         // The trigger the builder gives the job (PR or main) changes which steps run.
         let pr = job.issue > 0 || job.base.is_some();
-        // A remote lane does not know its architecture: its jobs are identical only to
-        // jobs on the same lane, never to another lane's of the same platform.
-        let arch = if lane.arch.is_empty() {
-            format!("unknown, lane {}", lane.label)
-        } else {
-            lane.arch.clone()
-        };
+        // Where the result may depend on what no lane record verifies, the identity stays
+        // on this lane, never shared with another of the same platform: an architecture
+        // a remote lane does not know; SDKs, which every step sees and a step may need
+        // (only their prefixes are known); a tool a step needs that the lane did not
+        // probe. Two lanes alike in all that is recorded still share.
+        let unverified = lane.arch.is_empty()
+            || !lane.sdks.is_empty()
+            || needs.iter().any(|n| match n {
+                Need::Sdk(_) => true,
+                Need::Tool(t) => !lane.toolchains.contains_key(t),
+                Need::Step(_) | Need::Source(_) | Need::Git(_) => false,
+            });
+        let confined = unverified.then_some(lane.label.as_str());
         let tools: Vec<String> = lane
             .toolchains
             .iter()
@@ -116,7 +138,9 @@ impl Identity {
             "cold": job.cold,
             "worktree": job.worktree,
             "platform": lane.platform,
-            "arch": arch,
+            "arch": lane.arch,
+            "lane": confined,
+            "sdks": lane.sdks,
             "executor": lane.executor,
             "image": lane.image_digest,
             "tools": tools,
@@ -163,7 +187,8 @@ pub trait Hub {
     async fn put_result(&mut self, key: &str, s: &Summary) -> Result<(), StoreError>;
     /// The builder `label` is on the hub and serving.
     async fn live(&mut self, label: &str) -> Result<bool, StoreError>;
-    /// The job now follows `leader`: show it.
+    /// The job now follows `leader`: keep that across its attempts ([`save_attached`])
+    /// and show it.
     async fn following(&mut self, leader: &Admission);
     fn now(&self) -> DateTime<Utc>;
 }
@@ -235,17 +260,22 @@ fn lead(identity: &Identity, me: &Me, now: DateTime<Utc>) -> Admission {
 }
 
 /// Admit `me` under `identity`. `Ok(None)`: `cancelled` turned true while it followed.
+/// `attached`: the leader an earlier attempt of this job attached to
+/// ([`restore_attached`]); its result still decides the job.
 pub async fn admit<H: Hub>(
     hub: &mut H,
     me: &Me,
     identity: &Identity,
     policy: &Policy,
+    attached: Option<String>,
     cancelled: impl Fn() -> bool,
 ) -> Result<Option<Outcome>, StoreError> {
     let key = identity.key();
     let mut conflicts = 0;
-    // The leader followed, and how many reads in a row its builder was missing.
-    let mut followed: Option<String> = None;
+    // The leader followed, whether this attempt showed it, and how many reads in a row
+    // its builder was missing.
+    let mut followed: Option<String> = attached;
+    let mut shown = false;
     let mut absent = 0;
     loop {
         let read = hub.read(&key).await?;
@@ -294,8 +324,9 @@ pub async fn admit<H: Hub>(
             }
             Step::Follow => {
                 let (a, _) = read.as_ref().expect("a leader to follow");
-                if followed.as_deref() != Some(a.leader.as_str()) {
+                if followed.as_deref() != Some(a.leader.as_str()) || !shown {
                     followed = Some(a.leader.clone());
+                    shown = true;
                     hub.following(a).await;
                 }
                 absent = if hub.live(&a.label).await.unwrap_or(true) {
@@ -366,6 +397,71 @@ pub fn answer(mut own: Summary, leader: &Summary, how: ReuseKind, now: DateTime<
         .unwrap_or(0);
     own.ended_at = Some(hgl_ai_proto::utc_stamp(now));
     own
+}
+
+#[derive(Serialize, Deserialize)]
+struct Lead {
+    key: String,
+    recipe: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Attached {
+    key: String,
+    leader: String,
+}
+
+fn write_json(file: &Path, v: &impl Serialize) -> std::io::Result<()> {
+    let tmp = file.with_extension("tmp");
+    std::fs::write(&tmp, serde_json::to_vec(v).map_err(std::io::Error::other)?)?;
+    std::fs::rename(&tmp, file)
+}
+
+/// A new execution attempt of the job in `dir` begins: what an earlier attempt led no
+/// longer describes it (it may run another recipe, or not be admitted at all).
+pub fn begin_attempt(dir: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(dir.join(ADMISSION_FILE)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// This attempt leads record `key` under recipe revision `recipe`.
+pub fn save_lead(dir: &Path, key: &str, recipe: u64) -> std::io::Result<()> {
+    let lead = Lead {
+        key: key.to_string(),
+        recipe,
+    };
+    write_json(&dir.join(ADMISSION_FILE), &lead)
+}
+
+/// The record the execution that produced `s` led, if any. A judged result counts only
+/// under the recipe revision its execution was admitted with; an unjudged end (not run,
+/// stopped) answers no job and only frees the record, so it always ends it.
+pub fn bound_lead(dir: &Path, s: &Summary) -> Option<String> {
+    if s.reused.is_some() {
+        return None;
+    }
+    let bytes = std::fs::read(dir.join(ADMISSION_FILE)).ok()?;
+    let lead: Lead = serde_json::from_slice(&bytes).ok()?;
+    (!judged(s) || s.recipe_rev == Some(lead.recipe)).then_some(lead.key)
+}
+
+/// This job attached to `leader` under record `key`.
+pub fn save_attached(dir: &Path, key: &str, leader: &str) -> std::io::Result<()> {
+    let a = Attached {
+        key: key.to_string(),
+        leader: leader.to_string(),
+    };
+    write_json(&dir.join(ATTACHED_FILE), &a)
+}
+
+/// The leader an earlier attempt of the job attached to under record `key`; none for
+/// another identity.
+pub fn restore_attached(dir: &Path, key: &str) -> Option<String> {
+    let bytes = std::fs::read(dir.join(ATTACHED_FILE)).ok()?;
+    let a: Attached = serde_json::from_slice(&bytes).ok()?;
+    (a.key == key).then_some(a.leader)
 }
 
 /// The builder's hub. `following` shows the follower's run as running, attached.
