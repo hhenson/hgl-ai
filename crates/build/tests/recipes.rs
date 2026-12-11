@@ -835,7 +835,7 @@ fn hgraph_extensions_are_built_everywhere_and_tested_on_linux() {
             assert!(paths.contains(&"src/**".to_string()), "{name}: the core");
         }
     }
-    // The Fabric extension is removed (hgraph#2092): no step builds, tests or watches it.
+    // The Fabric extension is removed (hgl-ai#1754): no step builds, tests or watches it.
     for s in &r.steps {
         let step = format!("{s:?}").to_lowercase();
         assert!(!step.contains("fabric"), "{}: {step}", s.name);

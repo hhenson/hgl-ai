@@ -13,8 +13,8 @@
 #       extensions but only test on one platform for now"): each suite and Kafka's
 #       integration tier; and
 #   (d) the AddressSanitizer steps on Linux.
-# The owner has since removed the Fabric extension (hgraph#2092, hgl-ai#1754): no step
-# builds or tests it, leaving four extension packages.
+# The owner has since removed the Fabric extension (hgl-ai#1754): no step builds or
+# tests it, leaving four extension packages.
 # Builds 7 choices of the owner, 2026-12-05 (recorded by hgl-ai#1111 as machine entries
 # once it lands): the extensions' tests on macOS and Windows are left out, for time; and
 # the source distributions are not built, "no real value for now".
