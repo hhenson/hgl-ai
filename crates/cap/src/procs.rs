@@ -143,6 +143,11 @@ mod imp {
         // SAFETY: sysconf has no preconditions.
         let page = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(4096);
         let stat = crate::read_limited(format!("/proc/{pid}/stat"), crate::SMALL_READ).ok()?;
+        parse_stat(pid, &stat, page)
+    }
+
+    /// One `/proc/<pid>/stat` line; `page` is the page size that converts its RSS pages.
+    pub(super) fn parse_stat(pid: u32, stat: &str, page: u64) -> Option<Proc> {
         // Fields after the command name, which is in parentheses and may hold spaces.
         let rest = &stat[stat.rfind(')')? + 1..];
         let f: Vec<&str> = rest.split_whitespace().collect();
@@ -550,6 +555,10 @@ mod tests {
         // SAFETY: getpgrp has no preconditions.
         assert_eq!(i64::from(mine.pgid), i64::from(unsafe { libc::getpgrp() }));
         assert!(!mine.zombie);
+        // Linux documents the `/proc/<pid>/stat` RSS as inaccurate: a thread's recent page
+        // faults are not counted in it until they are folded in, so it can read 0 for a
+        // live process (hgl-ai#1414). Its parsing is checked on a fixed line below.
+        #[cfg(target_os = "macos")]
         assert!(mine.rss > 0);
         assert_eq!(get(me).map(|p| p.ppid), Some(ppid));
         let id = Process::open(me).unwrap().identity().unwrap();
@@ -564,6 +573,26 @@ mod tests {
             i64::from(me.session().unwrap()),
             i64::from(unsafe { libc::getsid(0) })
         );
+    }
+
+    /// RSS is field 24 of `/proc/<pid>/stat`, in pages, after a command name that may hold
+    /// spaces and parentheses.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stat_rss_is_pages_times_the_page_size() {
+        let stat = "42 (a) b (c)) S 7 9 9 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 5 1000 25 \
+                    18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0";
+        let p = imp::parse_stat(42, stat, 4096).unwrap();
+        let want = Proc {
+            pid: 42,
+            ppid: 7,
+            pgid: 9,
+            zombie: false,
+            rss: 25 * 4096,
+        };
+        assert_eq!(p, want);
+        let z = imp::parse_stat(42, &stat.replace(") S 7", ") Z 7"), 16384).unwrap();
+        assert!(z.zombie && z.rss == 25 * 16384);
     }
 
     #[test]
