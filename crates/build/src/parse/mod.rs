@@ -10,6 +10,7 @@ mod hgltest;
 mod junit;
 mod lines;
 mod msvc;
+pub(crate) mod xml;
 
 use std::borrow::Cow;
 use std::collections::HashMap;
