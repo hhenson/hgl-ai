@@ -736,16 +736,16 @@ needs = ["tool:cargo", "tool:nats-server", "tool:git"]
 
 [[step]]
 name = "forge-write-integration"
-# The Forgejo provider's writes and `thread resolve` against a throwaway Forgejo started from
-# `forgejo` on PATH (hgl-ai#833). Forgejo ships Linux builds only.
+# Provider writes, thread resolve and signed merge ingress against a private Forgejo.
+# The merge test also uses a private JetStream with the scoped adaptor credential.
 run = "cargo test -p hgl-ai-gh --locked --features integration-tests --lib -- forge::tests::forgejo_live_write"
 platforms = ["linux"]
-paths = ["crates/forge/src/forge/forgejo.rs", "crates/forge/src/forge/forgejo/**", "crates/forge/src/forge/http.rs", "crates/forge/src/forge/http/**", "crates/forge/src/forge/write.rs", "crates/gh/src/forge/tests/forgejo_live_write.rs", "crates/gh/src/thread_resolve.rs", "Cargo.*", "recipes/hgl-ai.toml"]
+paths = ["crates/forge/src/forge/forgejo.rs", "crates/forge/src/forge/forgejo/**", "crates/forge/src/forge/http.rs", "crates/forge/src/forge/http/**", "crates/forge/src/forge/private_text.rs", "crates/forge/src/forge/write.rs", "crates/hgl-ai/src/cmd/forge.rs", "crates/gh/src/forge/tests/forgejo_live_write.rs", "crates/gh/src/forge/tests/forgejo_live_write/**", "crates/gh/src/thread_resolve.rs", "crates/config/**", "crates/bus/**", "crates/proto/**", "crates/install/**", "crates/test-hub/**", "Cargo.*", "recipes/hgl-ai.toml"]
 cargo_group = "forge"
 memcap_gb = 16
 time = "15m"
 parser = "lines"
-needs = ["tool:cargo", "tool:forgejo"]
+needs = ["tool:cargo", "tool:forgejo", "tool:nats-server"]
 
 [[step]]
 name = "release-back-credentials"
