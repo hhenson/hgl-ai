@@ -221,8 +221,10 @@ In practice:
   `main`, each member at its reviewed head, and sends one Land ask. Owner: "This was
   something I had been asking for and it is doing it!"
   - A member enters at its reviewed head. A head that moved only by merging `main`
-    keeps its review when its diff against `main` is unchanged, or differs only in
-    generated files that the repository's check reproduces.
+    keeps its review only under ROLE-10 and ROLE-11: what `main` changed since the
+    reviewed merge base touches no file the member changes (documentation and
+    generated files that the repository's check reproduces excepted) and no global
+    path. Otherwise the member gets a merge-only review at its new head first.
   - Each merge commit is Git's automatic merge, or a hand resolution that a GPT
     reviewer replays at the batch head and records in its receipt. A resolution
     outside generated files gets that review before the Land ask.
@@ -231,8 +233,11 @@ In practice:
   - The Land ask lists every member, its reviewed head, and the issues each closes.
     After landing, the operator closes every member pull request and the issues
     they close; issues a member is only part of stay open.
-  - A member with findings leaves the batch; the rest keep their reviews when the
-    rebuilt batch differs from the reviewed one only by that member.
+  - A member with findings leaves the batch. The rest keep their verdicts only when
+    every remaining member has a clean verdict, the removed member shares no changed
+    file with any remaining member, none of them touches a global path, and the
+    rebuilt batch passes its gate. Otherwise the reviewer re-reviews the rebuilt
+    batch head, focusing on the overlap.
 - **Endorsed behaviour is recorded (owner 2026-12-11).** When the owner approves of
   something a role did, as well as when he corrects one, the seat that hears it
   records it for every role: a rule in this file (or the role's runbook) with the
