@@ -1894,6 +1894,21 @@ fn recipe_check_tracked_lists_unnamed_files_and_strict_fails_on_them() {
     assert_eq!(j["ok"], false);
     assert_eq!(j["enforced"], true);
     assert_eq!(j["unnamed"], serde_json::json!(["docs/n.md"]));
+    // GIT_LITERAL_PATHSPECS in the environment does not hide the unnamed files.
+    let o = hgl_ai()
+        .args(["build", "recipe", "check", "--strict", "--tracked"])
+        .arg(&src)
+        .arg("--recipe")
+        .arg(&recipe)
+        .env("GIT_LITERAL_PATHSPECS", "1")
+        .env("HGL_AI_CONFIG", dir.0.join("none.toml"))
+        .env_remove("HGL_AI_TASK_DIR")
+        .env_remove("HGL_AI_TURN")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "docs/n.md\n");
     write("inert = [\"README.md\", \"docs/**\"]");
     let o = check(&[], &["--strict"]);
     assert!(o.status.success(), "{}", text(&o));

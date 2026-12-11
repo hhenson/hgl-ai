@@ -553,7 +553,8 @@ impl Recipe {
     /// The `git` arguments that list, NUL-separated, each tracked file no step's `paths`
     /// and no `inert` pattern matches (`hgl-ai build recipe check --tracked`).
     pub fn unnamed_files_args(&self) -> Vec<String> {
-        ["ls-files", "-z", "--"]
+        // As the planner reads them, whatever GIT_LITERAL_PATHSPECS says.
+        ["--no-literal-pathspecs", "ls-files", "-z", "--"]
             .map(String::from)
             .into_iter()
             .chain(unnamed_pathspecs(&self.every_named_pattern()))
