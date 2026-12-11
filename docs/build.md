@@ -91,7 +91,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   all. A matched step with `env = { HGL_AI_TEST_SELECT = "changed-paths" }` gets
   `HGL_AI_CHANGED_PATHS`: the changed paths under its filter from the same exact-base
   comparison, space-separated; and `HGL_AI_CHANGED_ALL`: every changed path, so a shared
-  input the filter leaves out still widens the choice. A list over 2,000 paths or 64 KiB, or with a name outside
+  input the filter leaves out still widens the choice. Every step gets both keys, empty
+  without an offer, so a value in the builder's own environment never narrows a gate
+  step; the runner removes both from every process it starts. A list over 2,000 paths or 64 KiB, or with a name outside
   `[A-Za-z0-9._/@+-]`, is not given and the step runs in full. The summary records the
   count (`tests chosen from N changed paths`). Such a summary is never a verdict (its
   pass or fail is written as `not-run`) and never full. A gate build never gives the

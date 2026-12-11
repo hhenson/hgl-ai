@@ -262,8 +262,16 @@ paths = ['crates/**']
         assert_eq!(s.status, BuildStatus::Pass, "gate {gate}");
         let mut seen = seen.lock().unwrap().clone();
         seen.sort();
+        // Every step sets both, empty without an offer, so a value the executor would
+        // inherit from the builder's own environment never reaches it (r23).
+        let empty = || {
+            vec![
+                "HGL_AI_CHANGED_PATHS=".to_owned(),
+                "HGL_AI_CHANGED_ALL=".to_owned(),
+            ]
+        };
         let test = if gate {
-            vec![]
+            empty()
         } else {
             vec![
                 format!("HGL_AI_CHANGED_PATHS={CHANGED}"),
@@ -273,8 +281,8 @@ paths = ['crates/**']
         assert_eq!(
             seen,
             [
-                ("other".to_owned(), vec![]),
-                ("prep".to_owned(), vec![]),
+                ("other".to_owned(), empty()),
+                ("prep".to_owned(), empty()),
                 ("test".to_owned(), test),
             ],
             "gate {gate}"

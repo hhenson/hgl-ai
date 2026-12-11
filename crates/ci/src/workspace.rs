@@ -151,7 +151,7 @@ struct Discovery {
 }
 
 fn cargo_tests() -> Command {
-    let mut cargo = Command::new("cargo");
+    let mut cargo = select::child("cargo");
     cargo.args(["test", "--workspace", "--locked"]);
     cargo
 }
@@ -367,7 +367,7 @@ fn run_harness(harness: &Harness, bins: &Binaries, base: &Env, log: &Path) -> Re
     let mut log = File::create(log)?;
     let exe = &harness.executable;
     writeln!(log, "     Running {} ({})", harness.label(), exe.display())?;
-    let mut command = Command::new(exe);
+    let mut command = select::child(exe);
     command
         .current_dir(harness.manifest_dir())
         .envs(harness_env(harness, bins, base));
@@ -451,9 +451,9 @@ fn verify_test_list(discovery: &Discovery, root: &Path, out: &mut impl Write) ->
         return Ok(());
     };
     let args = ["--list", "--format", "terse"];
-    let warm = checked_stdout(Command::new(&sample.executable).args(args))?;
+    let warm = checked_stdout(select::child(&sample.executable).args(args))?;
     let temp = tempfile::tempdir()?;
-    let mut cargo = Command::new("cargo");
+    let mut cargo = select::child("cargo");
     cargo
         .current_dir(root)
         .env("CARGO_TARGET_DIR", temp.path().join("target"))

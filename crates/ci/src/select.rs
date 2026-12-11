@@ -30,6 +30,14 @@ pub(crate) const CHANGED_ENV: &str = "HGL_AI_CHANGED_PATHS";
 /// Every changed path, from the same comparison, outside the step's filter too.
 pub(crate) const CHANGED_ALL_ENV: &str = "HGL_AI_CHANGED_ALL";
 
+/// A child of the runner. The selection is the runner's alone: no build, list, harness
+/// or doctest it starts sees it, so each runs as in the full suite (r23).
+pub(crate) fn child(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut command = Command::new(program);
+    command.env_remove(CHANGED_ENV).env_remove(CHANGED_ALL_ENV);
+    command
+}
+
 /// Names that change what Cargo builds for more than their own package.
 const WIDE_NAMES: &[&str] = &[
     "Cargo.toml",
@@ -229,7 +237,7 @@ fn relative(root: &Path, path: &Path) -> Option<String> {
 
 /// The workspace members from `cargo metadata --no-deps`, with their source reads.
 pub(crate) fn load(root: &Path) -> Result<Vec<Member>> {
-    let out = Command::new("cargo")
+    let out = child("cargo")
         .current_dir(root)
         .args(["metadata", "--format-version", "1", "--no-deps", "--locked"])
         .output()

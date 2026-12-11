@@ -107,13 +107,20 @@ impl StepContext<'_> {
             env.push((k.clone(), v));
         }
         // Only the driver says which paths changed; a recipe or caller value is dropped.
+        // Without an offer both are set empty, never left out: every executor overlays the
+        // step's environment on what it inherits, so an empty value also hides one the
+        // builder process itself holds, and the step runs its whole suite (r23).
         env.retain(|(k, _)| {
             !k.eq_ignore_ascii_case(CHANGED_ENV) && !k.eq_ignore_ascii_case(CHANGED_ALL_ENV)
         });
-        if let Some(offer) = self.changed.get(&index) {
-            env.push((CHANGED_ENV.into(), offer.under.clone()));
-            env.push((CHANGED_ALL_ENV.into(), offer.all.clone()));
-        }
+        let (under, all) = self
+            .changed
+            .get(&index)
+            .map_or((String::new(), String::new()), |o| {
+                (o.under.clone(), o.all.clone())
+            });
+        env.push((CHANGED_ENV.into(), under));
+        env.push((CHANGED_ALL_ENV.into(), all));
         if let Some(admission) = &self.opts.admission {
             admission.bound_jobs(&mut env);
         }
