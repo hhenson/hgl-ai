@@ -119,7 +119,7 @@ before hub users takes one shared token until it moves.
 
 Screen records use `rule.<id>` for the rule and `rule._ids` for discovery.
 Retirement sets `retired_at` on the rule and preserves its older revisions.
-Each add or retirement records a line in `HGL_STATE/decisions.log`; a pending
+Each add, retirement, `act` or `shadow` records a line in `HGL_STATE/decisions.log`; a pending
 write travels with the rule revision so the command can resume after interruption.
 The first result for an original note sequence is kept at `log.<seq>`.
 `screen log --since SEQ` returns results with a strictly greater note sequence,
@@ -412,11 +412,27 @@ standing Ready while it is retained.
   In shadow the screen records `log.<sequence>` and sends a digest to the
   controller after ten items or ten minutes. Each row carries the original
   sequence, kind, sender, and proposed action. A hub outbox recovers a digest
-  interrupted during publication. The screen forwards receipts, sensitive
-  requests, replies on previously answered matters, notes ten minutes old,
-  and issue notes without a recent complete non-security label observation.
-  For notes without an issue, the follow-up window is ten minutes for the
-  same sender and repository.
+  interrupted during publication. A log row's action is `close`, `answer`,
+  `review`, `sendback`, `land-ask`, `batch` or `wake` (`forward` in rows written
+  before hgl-ai#1763 reads as `wake`). The fixed list of hgl-ai#1751 wakes the
+  main controller whatever a rule or the model says: a note from the owner, the
+  console or an operator; a `question`, `blocked` or `answer`; a failed run,
+  soft-limit warning, coordinator escalation or builder refusal; a request for
+  a ruling, permission, credential, deploy, release or force-merge, or
+  anything marked security; a pull request the owner wrote; a contested
+  finding; a second note on a handled matter. It is checked before the model
+  is asked and again on its answer. A note over 8 KiB, with secret-shaped
+  text, or ten minutes old also wakes it. Ready, receipts, sign-offs, builder
+  verdicts and notes on the specification repositories are not on the list. For
+  notes without an issue, the follow-up window is ten minutes for the same
+  sender and repository.
+
+  A rule is `act` only with `act_thread`, an owner question; the stored rule
+  is invalid otherwise. `screen rule act ID --thread Q` needs the rule's shadow
+  record (200 shadow decisions, or 7 days since the first) and an answer in Q
+  by the owner that names the rule's ID in its text, note or chosen option.
+  `screen rule shadow ID --reason TEXT` returns it. Each change writes a
+  `decisions.log` line (`screen rule act|shadow ID (revision N)`).
 
   Builder execution receipts and refusal alerts travel on
   `hgl.notes.builder.<recipient>` (published only by the builder role), and

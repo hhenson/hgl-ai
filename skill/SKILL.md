@@ -51,7 +51,9 @@ hgl-ai note peek SEAT                   print what is not acked yet; takes nothi
 hgl-ai note resend --seat SEAT --seq N  send a note again, once (--since STAMP: every pre-1023 dragged note since)
 hgl-ai screen rule add FILE             add a shadow rule from JSON (or - for stdin)
 hgl-ai screen rule retire ID            retire a rule and keep its history
-hgl-ai screen rule list                 list active, expired and retired rules
+hgl-ai screen rule list [--markdown]    list active, expired and retired rules; --markdown: the document the owner reads
+hgl-ai screen rule act ID --thread Q   move a rule to act: needs its shadow record and an owner answer in Q naming it
+hgl-ai screen rule shadow ID --reason T move a rule back to shadow
 hgl-ai screen rule show ID              display one rule
 hgl-ai screen log [--since SEQ]         decisions after the original note sequence
 hgl-ai hold set --host H | --seat S ... | --all --reason R
@@ -81,7 +83,7 @@ hgl-ai gh tap release VERSION           the Homebrew bottle flow
 
 Run `screen` commands with the owner's `screen-rules` NKey through
 `HGL_AI_HUB_CREDENTIAL`. Add and retire each record the change in
-`decisions.log`. See docs/install-profiles.md, Hub users, for the rule fields.
+`decisions.log`, as do `act` and `shadow`. See docs/install-profiles.md, Hub users, for the rule fields.
 Run `fleet capability set|unset` with the controller's (`controller`) or the
 owner's (`console`) hub credential through `HGL_AI_HUB_CREDENTIAL`; each change
 is revisioned and recorded in `decisions.log` with its reason. `list` reads with

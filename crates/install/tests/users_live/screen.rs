@@ -62,7 +62,7 @@ async fn shadow_intake_and_digest_use_scoped_grants_on_both_layouts() {
         let log = hgl_ai_proto::screen::ScreenLog {
             seq,
             rule: None,
-            action: hgl_ai_proto::screen::ScreenAction::Forward,
+            action: hgl_ai_proto::screen::ScreenAction::Wake,
             reply: String::new(),
             mode: hgl_ai_proto::screen::ScreenMode::Shadow,
             model: "none".into(),

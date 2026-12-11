@@ -77,6 +77,8 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                             hgl_ai_proto::usage_dispatch::KEY => (keys.as_str(), "seed.a"),
                             "st.>" => ("st.seed", "seed.a"),
                             "hb" => ("hb", "seed.a"),
+                            // One token: a thread ID; a two-token key is another row's.
+                            "*" => ("seed", "seed.a"),
                             "timer.generator" => ("timer.generator", "seed.a"),
                             _ => ("links.a.b", "d.a.b.c"),
                         };

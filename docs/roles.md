@@ -56,10 +56,20 @@ In practice:
   2026-11-29, "Ultimately we need to remove the admin merge and rather use fine
   grained tokens with appropriate rights to manage this. I don't like the having
   to force to merge", hgl-ai#342).
-- **Screen** (seat and hub role `screen`). The bridge checks a fast model's
-  shadow decisions against active rules, the note kind, the sender role and
-  the decision log. It forwards sensitive or uncertain notes and records
-  would-be closes and answers. Only the controller receives a digest.
+- **Screen** (seat and hub role `screen`; the first-stage controller,
+  hgl-ai#1751). The bridge checks a fast model's shadow decisions against
+  active rules, the note kind, the sender role and the decision log. It
+  records would-be actions (close, answer, review, sendback, land-ask, batch)
+  and wakes the main controller (`wake`; old log rows say `forward`) for
+  anything else. A list fixed in code always goes to the main controller at
+  once: the owner's, console's and operator's notes; questions, blocked and
+  answers; alarms; rulings, permissions, credentials and releases; owner-written
+  pull requests; contested findings; a second note on a handled matter. It is
+  checked before the model is asked and again on its answer. Ready, receipts,
+  sign-offs and builder verdicts are not on it. A rule is in `act` only after
+  its shadow record (200 decisions or 7 days) and an owner thread that names it
+  (`screen rule act`); `screen rule list --markdown` prints what the owner
+  reads. Only the controller receives a digest.
 - **ROLE-3 — Triage** (seat `triage`). Owns intake: labels and slices new
   issues, folds duplicates, keeps the claimable backlog ordered, and batches
   questions for the owner into one labelled list. Gives every task its class
