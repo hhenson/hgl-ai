@@ -1074,6 +1074,11 @@ async fn resolve(
                 .chain(request::missing_sdk(&reason).map(str::to_owned))
                 .collect();
             match reason.as_str() {
+                // A spent retry without its final summary cannot show it lacked no SDK,
+                // whatever its first reason, a cache miss included (r22).
+                _ if sdk_retried && done.is_none() => {
+                    return Ok(VerdictState::NotRun(reason));
+                }
                 store::CARGO_CACHE_MISS => avoid = Some(label),
                 _ if !sdk_retried && !sdk_missing.is_empty() => {
                     avoid = Some(label);
@@ -1084,10 +1089,6 @@ async fn resolve(
                 // The retry is spent: its own missing SDK is the verdict, for every gate
                 // client, whatever it remembers (hgl-ai#1690).
                 _ if !sdk_missing.is_empty() => {
-                    return Ok(VerdictState::NotRun(reason));
-                }
-                // A spent retry without its final summary cannot show it lacked no SDK.
-                _ if sdk_retried && done.is_none() => {
                     return Ok(VerdictState::NotRun(reason));
                 }
                 store::ABANDONED | store::CANCELLED => {}

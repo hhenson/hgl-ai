@@ -697,13 +697,35 @@ async fn a_missing_sdk_behind_a_missing_tool_is_retried_once() {
 /// reason is a missing tool, and no coordinator may ask for a third build.
 #[tokio::test]
 async fn a_spent_sdk_retry_without_its_summary_from_a_stale_builder_is_final() {
-    missing_sdk_retry(true, Some(Gone::Stale)).await;
+    missing_sdk_retry(true, Some((Gone::Stale, TOOL))).await;
 }
 
 #[tokio::test]
 async fn a_spent_sdk_retry_without_its_run_record_is_final() {
-    missing_sdk_retry(true, Some(Gone::Absent)).await;
+    missing_sdk_retry(true, Some((Gone::Absent, TOOL))).await;
 }
+
+/// r22 (review on 3b971692): the same when the spent retry reports a Cargo cache miss.
+/// Cache recovery may not ask for a third build that only soft SDK needs would place.
+#[tokio::test]
+async fn a_spent_sdk_retry_reporting_a_cache_miss_from_a_stale_builder_is_final() {
+    missing_sdk_retry(
+        true,
+        Some((Gone::Stale, hgl_ai_build::store::CARGO_CACHE_MISS)),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_spent_sdk_retry_reporting_a_cache_miss_without_its_run_record_is_final() {
+    missing_sdk_retry(
+        true,
+        Some((Gone::Absent, hgl_ai_build::store::CARGO_CACHE_MISS)),
+    )
+    .await;
+}
+
+const TOOL: &str = "needs tool:cmake: not on PATH";
 
 /// How a build's final summary is unavailable to the gate (review 8256).
 #[derive(Clone, Copy, PartialEq)]
@@ -779,7 +801,7 @@ async fn not_run_before_its_summary(
     run
 }
 
-async fn missing_sdk_retry(tool_first: bool, gone: Option<Gone>) {
+async fn missing_sdk_retry(tool_first: bool, gone: Option<(Gone, &str)>) {
     use crate::builds::{VerdictState, verdict_state};
     use hgl_ai_build::{request, store};
     use hgl_ai_proto::build::{BuildStatus, StepStatus, StepSummary};
@@ -825,10 +847,10 @@ async fn missing_sdk_retry(tool_first: bool, gone: Option<Gone>) {
         run.steps = vec![tools, st];
         store::run_put(&r.b, &run).await.unwrap();
     };
-    let first = if tool_first {
-        "needs tool:cmake"
-    } else {
-        "needs sdk:hgraph-sdks"
+    let first = match gone {
+        Some((_, reason)) => reason,
+        None if tool_first => "needs tool:cmake",
+        None => "needs sdk:hgraph-sdks",
     };
     not_run("parked").await;
     // No other builder advertises it: nothing is asked.
@@ -849,8 +871,7 @@ async fn missing_sdk_retry(tool_first: bool, gone: Option<Gone>) {
     let mut runs = 2;
     match gone {
         None => not_run("spare").await,
-        Some(gone) => {
-            let reason = "needs tool:cmake: not on PATH";
+        Some((gone, reason)) => {
             let run = not_run_before_its_summary(&r, &builds, "spare", reason).await;
             lose_summary(&r, &run, gone).await;
             if gone == Gone::Absent {
