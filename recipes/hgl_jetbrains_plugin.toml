@@ -108,7 +108,7 @@ export JAVA_HOME
 version="$("$JAVA_HOME/bin/java" -version 2>&1 | head -n 1)"
 echo "$version"
 case "$version" in
-  *'"25.'*) ;;
+  *'"25"'*|*'"25.'*) ;;
   *) echo "hgl_jetbrains_plugin builds with JDK 25; JAVA_HOME=$JAVA_HOME is not JDK 25" >&2; exit 1 ;;
 esac
 # --no-daemon leaves no Gradle process outside the step's cap. With HGL_TEST_CLI
@@ -132,7 +132,7 @@ export JAVA_HOME
 version="$("$JAVA_HOME/bin/java" -version 2>&1 | head -n 1)"
 echo "$version"
 case "$version" in
-  *'"25.'*) ;;
+  *'"25"'*|*'"25.'*) ;;
   *) echo "hgl_jetbrains_plugin builds with JDK 25; JAVA_HOME=$JAVA_HOME is not JDK 25" >&2; exit 1 ;;
 esac
 # The integration fixture invokes the checkout's Gradle wrapper.

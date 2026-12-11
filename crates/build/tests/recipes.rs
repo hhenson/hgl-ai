@@ -144,7 +144,9 @@ fn jetbrains_plugin_recipe_runs_the_linux_gate() {
             script.contains(r#"JAVA_HOME="${HGL_SDK_JAVA:-$HOME/.jdks/temurin-25}""#),
             "{script}"
         );
-        assert!(script.contains(r#"*'"25.'*)"#), "{script}");
+        assert!(script.contains(r#"*'"25"'*|*'"25.'*)"#), "{script}");
+        #[cfg(feature = "integration-tests")]
+        assert_jdk_25_version_check(script);
     }
     assert!(probe.contains("python3 -m unittest discover -s tools/integration -p 'test_*.py'"));
 
@@ -161,6 +163,32 @@ fn jetbrains_plugin_recipe_runs_the_linux_gate() {
             ".github/workflows/ci.yml",
         ]
     );
+}
+
+#[cfg(feature = "integration-tests")]
+fn assert_jdk_25_version_check(script: &str) {
+    let start = "case \"$version\" in\n";
+    let (_, arms) = script.split_once(start).unwrap();
+    let (arms, _) = arms.split_once("\nesac").unwrap();
+    let check = format!("{start}{arms}\nesac");
+
+    for (banner, expected_exit) in [
+        (r#"openjdk version "25" 2025-09-16"#, 0),
+        (r#"openjdk version "25.0.1" 2025-10-21"#, 0),
+        (r#"openjdk version "26.0.1" 2026-04-21"#, 1),
+    ] {
+        let result = std::process::Command::new("sh")
+            .args(["-c", &check])
+            .env("version", banner)
+            .output()
+            .unwrap();
+        assert_eq!(
+            result.status.code(),
+            Some(expected_exit),
+            "{banner}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
 }
 
 /// hgl-ai#1101 (owner ruling, 5 Dec): the recipe requires the release wheel, its Python
