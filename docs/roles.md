@@ -233,6 +233,13 @@ In practice:
     they close; issues a member is only part of stay open.
   - A member with findings leaves the batch; the rest keep their reviews when the
     rebuilt batch differs from the reviewed one only by that member.
+- **Endorsed behaviour is recorded (owner 2026-12-11).** When the owner approves of
+  something a role did, as well as when he corrects one, the seat that hears it
+  records it for every role: a rule in this file (or the role's runbook) with the
+  owner's words and date, through a pull request, and a line in the wrapper's
+  `context/agent-working-rules.md` when it applies across projects. A private
+  memory note or an inbox `AGENTS.md` line alone is not a record. Owner: "We need
+  these good outcomes / behaviours tracked and captured for shared use."
 - **ROLE-12 — Pins follow merges.** A merge in `hgl_spec`, `hgl_core` or
   `hgl-compiler` is followed by the wrapper pin update and a new `main` state.
 - **ROLE-13 — No scope creep.** A defect found on the way that the change does
