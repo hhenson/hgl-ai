@@ -433,7 +433,13 @@ fn drive_at_width<const WIDTH: usize>(
     if let Some(CargoPaths::Task { home }) = &opts.cargo {
         build_env.push(("CARGO_HOME".into(), home.display().to_string()));
     }
-    let planned = selection::plan(exec, ws, plan, &opts.trigger);
+    let planned = selection::plan(
+        exec,
+        ws,
+        plan,
+        &opts.trigger,
+        recipe.named_patterns().as_deref(),
+    );
     // A gate step always runs its whole suite (hgl-ai#1698).
     let changed = if opts.gate {
         BTreeMap::new()

@@ -91,6 +91,19 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   `GIT_ICASE_PATHSPECS=1` allows case-insensitive matches. `*` and `?` match within one
   path component, and a `**` component matches across directories. Deleted paths and
   both sides of moves count. A selected step also selects its prerequisites in the plan.
+- A recipe may set a top-level `inert = ["CHANGELOG.md", "notes/**"]` (hgl-ai#1742): files
+  no step reads, in the same patterns as `paths`. With an `inert` list (an empty one
+  too), nothing is left out by omission: on a pull request build, a changed path that
+  no step's `paths` and no `inert` pattern matches selects every step that has `paths`
+  (`selection` `unnamed`, "a changed path no step or inert pattern names"). A change
+  to inert files alone skips every step with `paths`; a step without `paths` still
+  runs. Without `inert` a recipe plans as before, so a path no step names selects
+  nothing. Release, tag, nightly, dispatch, `full` and unavailable-comparison builds
+  run every step as ever. Because `Recipe` denies unknown fields, an older `hgl-ai`
+  cannot parse a recipe with `inert`: deploy the new binary before activating one, as for
+  `on`. `hgl-ai build recipe check --tracked DIR --recipe FILE [--strict] [--json]` needs no
+  hub: it lists the tracked files of `DIR` that no step's `paths` and no `inert` pattern of
+  `FILE` matches, and with `--strict` exits `1` while there is one.
 - Iteration selection (hgl-ai#1698). A builder job with a base and no verdict, like a
   local `--pr-base` build, chooses its steps by `paths`; one naming `--steps` runs them
   all. A matched step with `env = { HGL_AI_TEST_SELECT = "changed-paths" }` gets

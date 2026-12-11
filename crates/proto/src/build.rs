@@ -151,6 +151,7 @@ impl StepStatus {
 pub enum StepSelection {
     Unrelated,
     Matched,
+    Unnamed,
     Unavailable,
     Required,
     Full,
@@ -164,6 +165,7 @@ impl StepSelection {
         match self {
             Self::Unrelated => "no changed paths matched",
             Self::Matched => "changed paths matched",
+            Self::Unnamed => "a changed path no step or inert pattern names",
             Self::Unavailable => "changed paths unavailable",
             Self::Required => "required by a selected step",
             Self::Full => "full build",
@@ -2340,6 +2342,7 @@ mod tests {
         for chosen in [
             StepSelection::Unrelated,
             StepSelection::Matched,
+            StepSelection::Unnamed,
             StepSelection::Unavailable,
             StepSelection::Required,
             StepSelection::ReleaseTag,
