@@ -1657,13 +1657,9 @@ async fn lane_loop(
             settle(
                 published,
                 forget,
-                || async {
-                    let _ = tokio::time::timeout(bounded, d.ack()).await;
-                },
+                || hub_settle(&budget, bounded, d.ack()),
                 // Stopped by a shutdown: back to the inbox.
-                || async {
-                    let _ = tokio::time::timeout(bounded, d.nak(Duration::from_secs(15))).await;
-                },
+                || hub_settle(&budget, bounded, d.nak(Duration::from_secs(15))),
             )
             .await;
             if !published {
@@ -3032,6 +3028,17 @@ async fn settle<A, N>(
     }
 }
 
+/// A delivery's ack or nak at the hub: given up after `bound`, and once the job is
+/// cancelled when its stop budget is spent, whichever comes first, so the wait for the
+/// final publication and for this one together are the budget (hgl-ai#1699).
+async fn hub_settle<T>(
+    budget: &StopBudget,
+    bound: Duration,
+    fut: impl std::future::Future<Output = T>,
+) {
+    let _ = tokio::time::timeout(bound, budget.run(fut)).await;
+}
+
 /// Return every held job to the inbox, at once and in order.
 async fn release(held: &mut std::collections::BTreeMap<u64, Held>) {
     // Bounded: a lane stopping for a partition must not wait on the hub. A job not
@@ -3696,6 +3703,40 @@ mod tests {
             )
             .await;
             assert_eq!(seen.into_inner(), want, "published {published}");
+        }
+    }
+
+    /// hgl-ai#1699: a nak (or ack) pending on a partitioned hub after the publication has
+    /// used the budget up is given up at once, not after a fresh ten seconds, and the
+    /// job is forgotten all the same.
+    #[tokio::test(start_paused = true)]
+    async fn a_settlement_after_the_budget_is_spent_does_not_wait() {
+        use tokio::time::{Instant, advance};
+
+        for published in [false, true] {
+            let cancel = Cancel::default();
+            let budget = StopBudget::new(&cancel);
+            // The publication held pending across the cancellation used the budget.
+            let publication = {
+                let budget = budget.clone();
+                tokio::spawn(async move { budget.holds(std::future::pending::<bool>()).await })
+            };
+            tokio::task::yield_now().await;
+            cancel.cancel();
+            advance(HUB_SIGNALS).await;
+            assert!(!publication.await.unwrap());
+            let before = Instant::now();
+            let seen = std::cell::RefCell::new(Vec::new());
+            let bound = Duration::from_secs(10);
+            settle(
+                published,
+                || seen.borrow_mut().push("forget"),
+                || hub_settle(&budget, bound, std::future::pending::<()>()),
+                || hub_settle(&budget, bound, std::future::pending::<()>()),
+            )
+            .await;
+            assert_eq!(seen.into_inner(), ["forget"], "published {published}");
+            assert_eq!(Instant::now(), before, "waited for the hub");
         }
     }
 
