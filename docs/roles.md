@@ -250,6 +250,15 @@ In practice:
   target, and the documents and code say so (hgl-ai#1725). Owner: "This should be
   kept up to date with the best of what we do constantly, we no longer work with
   github directly that is the past and the docs and code should reflect that."
+- **Reports are readable without links (owner 2026-12-11).** Every status post, note
+  to the owner or operator, landing report and release note says in plain words what
+  each item is, what was done, and what it improves, affects or corrects. Issue,
+  pull request and release numbers go with that text, never in its place. Each
+  reference is a full forge URL (or `repo#N` that the renderer turns into one); a
+  bare `#N` is never written, because viewers resolve it against the wrapper's
+  GitHub repository. Owner: "as a human I need to know what is done, what the
+  improvement/impact/correction is, I am not wanting to link to each id to find
+  the information."
 - **ROLE-12 — Pins follow merges.** A merge in `hgl_spec`, `hgl_core` or
   `hgl-compiler` is followed by the wrapper pin update and a new `main` state.
 - **ROLE-13 — No scope creep.** A defect found on the way that the change does
