@@ -78,6 +78,11 @@ struct Dispatch {
     /// landing's. A landing that needs the same pair takes it over ([`resolve`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     at_ready: bool,
+    /// The repository `pr` belongs to. The key is a hash of repository, head, `main` and
+    /// recipe, so without it two repositories' same-numbered pull requests at one head
+    /// could not be told apart when a build is found by its dispatch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    repo: Option<String>,
 }
 
 /// A hold prevents reconstructing projected bases from Git. The dispatch
@@ -877,6 +882,7 @@ async fn pending_legacy(
                     pr: Some(job.issue),
                     name: job.verdict,
                     at_ready: job.at_ready,
+                    repo: Some(job.repo),
                 }));
             }
             let Some(seq) = last else { break };
@@ -1204,6 +1210,7 @@ async fn resolve(
                 let mut d = dispatch.expect("observed request");
                 d.sent = true;
                 d.at_ready = at_ready;
+                d.repo.get_or_insert_with(|| w.repo.into());
                 d.pr.get_or_insert(w.pr);
                 d.name.get_or_insert_with(|| w.name.into());
                 save_dispatch(bus, pair, &d, revision, lock).await?;
@@ -1223,6 +1230,7 @@ async fn resolve(
                         pr: Some(origin.pr),
                         name: Some(origin.name.into()),
                         at_ready: d.at_ready,
+                        repo: Some(origin.repo.into()),
                     };
                     save_dispatch(bus, pair, &promoted, 0, lock).await?;
                 }
@@ -1353,6 +1361,7 @@ async fn resolve(
         sent: false,
         exhausted: false,
         at_ready: builds.at_ready,
+        repo: Some(w.repo.into()),
     };
     let revision = save_dispatch(bus, pair, &d, revision, lock).await?;
     builds

@@ -47,6 +47,9 @@ const LOOK: Duration = Duration::from_secs(10);
 const FRESH: TimeDelta = TimeDelta::hours(6);
 /// A pull request's record is dropped this long after its ask, built or not.
 const KEEP: TimeDelta = TimeDelta::hours(48);
+/// An unfinished ask that a newer Ready overtook may still send a build; its stop is kept
+/// this long, and the ask itself, finishing, cancels what it sent.
+const GRACE: TimeDelta = TimeDelta::minutes(10);
 /// A claim not asked after this long is asked again by the next look.
 const RESUME: TimeDelta = TimeDelta::seconds(60);
 const PAGE: usize = 256;
@@ -123,6 +126,10 @@ struct Stop {
     head: String,
     /// When it was ordered (a note stamp).
     at: String,
+    /// The older claim had not finished its ask: a build of it may still appear, so the
+    /// stop is kept, whatever the scan finds, until [`GRACE`] has passed.
+    #[serde(default)]
+    open: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -376,6 +383,7 @@ async fn handle<P: Ports>(
             key: name.clone(),
             head: old.head,
             at: now,
+            open: !old.asked,
         });
     }
     match save(at.bus, &next, *revision).await {
@@ -431,7 +439,10 @@ async fn ask<P: Ports>(
             e.names.clone_from(&names);
         }
     })
-    .await
+    .await?;
+    // A newer Ready may have overtaken this ask while it was in the gate: what it sent
+    // for the older head is cancelled against the stop that Ready ordered.
+    drain_stops(at, ledger, revision).await
 }
 
 /// Ask again for each claim not asked [`RESUME`] after it was made: its coordinator
@@ -466,7 +477,7 @@ async fn resume<P: Ports>(
 /// The dispatch intents of builds sent for `pr` at `head` and marked asked at Ready, and
 /// so not taken over by a landing: read from the hub, never from what a process
 /// remembers, so a build sent just before a restart is found.
-async fn sent(bus: &Bus, pr: u64, head: &str) -> Result<Vec<String>> {
+async fn sent(bus: &Bus, repo: &str, pr: u64, head: &str) -> Result<Vec<String>> {
     let mut ids = Vec::new();
     for key in bus.state_keys("gate.build.").await? {
         let Some(e) = bus.state_get(&key).await? else {
@@ -474,6 +485,7 @@ async fn sent(bus: &Bus, pr: u64, head: &str) -> Result<Vec<String>> {
         };
         if let Ok(d) = serde_json::from_str::<Dispatch>(&e.value)
             && d.at_ready
+            && d.repo.as_deref() == Some(repo)
             && d.pr == Some(pr)
             && d.asked.head == head
         {
@@ -496,21 +508,27 @@ async fn drain_stops<P: Ports>(
     let now = at.clock.now();
     let mut settled = Vec::new();
     for stop in ledger.stopping.clone() {
-        let (_, pr) = split(&stop.key)?;
+        let (repo, pr) = split(&stop.key)?;
+        let waited = parse_stamp(&stop.at).map(|t| now - t);
         let mut done = true;
-        for id in sent(at.bus, pr, &stop.head).await? {
+        for id in sent(at.bus, repo, pr, &stop.head).await? {
             if at.ports.cancel(at.bus, &id).await.is_ok() {
                 continue;
             }
-            // Not cancelled: started or ended is settled, still queued (or unreadable)
-            // is not.
-            let run = store::run_get(at.bus, &id).await;
-            if !matches!(&run, Ok(r) if r.as_ref().is_none_or(|s| s.status != BuildStatus::Queued))
-            {
-                done = false;
-            }
+            // Not cancelled: started or ended is settled. Still queued, unreadable, or
+            // with no run yet (its ask is between the dispatch and the run) is not,
+            // while the older ask may be in flight.
+            let resolved = match store::run_get(at.bus, &id).await {
+                Ok(Some(run)) => run.status != BuildStatus::Queued,
+                Ok(None) => !stop.open,
+                Err(_) => false,
+            };
+            done &= resolved;
         }
-        let aged = parse_stamp(&stop.at).is_none_or(|t| now - t > KEEP);
+        // An older ask still in flight sends nothing more once the grace has passed, and
+        // finishing late it cancels its own build against this stop.
+        done &= !stop.open || waited.is_none_or(|w| w >= GRACE);
+        let aged = waited.is_none_or(|w| w > KEEP);
         if done || aged {
             settled.push(stop);
         }

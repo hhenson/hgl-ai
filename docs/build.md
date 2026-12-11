@@ -592,7 +592,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     ask, so a redelivered Ready, two coordinators or a restart start one build (PC-10,
     PC-11). A Ready older than 6 h is left to the controller. A Ready at a newer head
     cancels the older head's builds this rule sent while they are queued (found by their
-    dispatch intents; a cancellation that failed is kept and retried); it stops none a
+    dispatch intents, which name the repository; a cancellation that failed is kept and
+    retried, and the stop is kept 10 min past an older ask that had not finished, which
+    cancels its own build when it comes out of the gate); it stops none a
     landing asked for, and none that a builder has started (a running build is not yet
     stopped: hgl-ai#1806). A builder starts the jobs it holds that are not `at_ready`
     first, so a landing's build is never behind one asked at Ready; a landing that finds
