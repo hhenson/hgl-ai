@@ -234,6 +234,21 @@ impl Note {
         Ok(())
     }
 
+    /// The send-time refusal of a prose review request (hgl-ai#1709): only a `review` note
+    /// binds the reviewer's task to its head, so a `note` opening with `Review request`
+    /// leaves the task at the head it had and the typed receipt at the new head is refused.
+    /// Not part of [`Note::validate`]: retained notes are still delivered.
+    pub fn check_send(&self) -> Result<(), ProtoError> {
+        if self.kind == Kind::Note && is_review_request(&self.body) {
+            return Err(ProtoError::Note(
+                "a review request is a `review` note: send it with --kind review and the full \
+                 head, so the reviewer's task is bound to that head and its receipt is accepted"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// High priority is reserved for the controller and triage assignments, never self-sent.
     pub fn may_prioritize(&self, controller: &Seat, is_triage: bool, seat: &Seat) -> bool {
         self.sender != *seat
@@ -324,6 +339,29 @@ impl Note {
     }
 }
 
+/// Whether a body's first non-blank line asks for a review: `Review request` or
+/// `Re-review request`, in any case, after Markdown emphasis or heading marks and an
+/// optional `[runtime]` tag (`[codex] Review request: ...`).
+fn is_review_request(body: &str) -> bool {
+    let Some(line) = body.lines().find(|line| !line.trim().is_empty()) else {
+        return false;
+    };
+    let marks = |s: &str| {
+        s.trim_start_matches(|c: char| c.is_whitespace() || "#*_>`".contains(c))
+            .to_string()
+    };
+    let mut line = marks(line);
+    if let Some(rest) = line.strip_prefix('[')
+        && let Some(end) = rest.find(']')
+    {
+        line = marks(&rest[end + 1..]);
+    }
+    let line = line.to_lowercase();
+    ["review request", "re-review request"]
+        .iter()
+        .any(|ask| line.starts_with(ask))
+}
+
 /// A bounded, unambiguous Git branch name. Never echo the input on failure.
 pub fn check_branch(branch: &str) -> Result<(), ProtoError> {
     if branch.is_empty()
@@ -389,5 +427,47 @@ mod tests {
         note.branch = Some("codex/q241b-landing-fence".into());
         note.kind = Kind::Review;
         assert!(note.validate().is_err());
+    }
+
+    /// hgl-ai#1709: a review request sent as a prose note leaves the reviewer's task at its
+    /// old head, and the typed receipt at the requested head is refused. The send names
+    /// `--kind review`; other notes and the `review` note itself go out.
+    #[test]
+    fn a_prose_review_request_is_refused_at_send_and_names_kind_review() {
+        let head = "8b11bd1d".repeat(5);
+        let note = |kind: Kind, body: &str| {
+            let mut n = Note::new(
+                Seat::new("controller").unwrap(),
+                Seat::new("r22").unwrap(),
+                kind,
+                body,
+            );
+            n.repo = Some("hgl-ai".into());
+            n.issue = 1696;
+            n.head = Some(head.clone());
+            n
+        };
+        for body in [
+            format!("Review request: hgl-ai#1696 at {head}"),
+            format!("[claude] Review request: hgl-ai#1696 head {head}"),
+            "\n  **Re-review request** for the new head".to_string(),
+            "## review REQUEST\nplease look again".to_string(),
+        ] {
+            let n = note(Kind::Note, &body);
+            n.validate().unwrap();
+            let err = n.check_send().unwrap_err().to_string();
+            assert!(err.contains("--kind review"), "{body:?}: {err}");
+        }
+        for body in [
+            "Shadow review of hgl-ai#1696; no receipt",
+            "Receipt: hgl-ai#1696 clean",
+            "FYI\nReview request: on a later line",
+            "[codex] Ready: hgl-ai#1696",
+        ] {
+            note(Kind::Note, body).check_send().unwrap();
+        }
+        note(Kind::Review, &format!("Review request: hgl-ai#1696 at {head}"))
+            .check_send()
+            .unwrap();
     }
 }

@@ -216,7 +216,7 @@ in numeric order.
 | `ready` | implementor → controller or coordinator | Pull request at `head` passes the author's checks. From an implementor tree, `ready_authors` stamps the tree's task and `task.json` families read at send time. |
 | `blocked` | any → controller | Cannot proceed; states the question or dependency. |
 | `question` / `answer` | any ↔ any | Clarification; no GitHub comment unless it settles something. |
-| `review` | controller or coordinator → reviewer | Review `repo#issue` at `head`. The bridge creates a review worktree. |
+| `review` | controller or coordinator → reviewer | Review `repo#issue` at `head`. The bridge creates a review worktree. A review request is only a `review`: a `note` whose first line opens with `Review request` (after an optional `[runtime]` tag) is refused at send, since it leaves the reviewer's task at its earlier head (hgl-ai#1709). |
 | `receipt` | reviewer or desk → controller, reviewer → coordinator | Gate result at `head` (§7). |
 | `sendback` | controller or coordinator → implementor | Findings at `head`; fix with new commits. The controller may set `class` to move the task up (ROLE-15). |
 | `approved` | controller → implementor | Sign-off for `head` on a verified `main`. |
