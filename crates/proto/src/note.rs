@@ -339,7 +339,7 @@ impl Note {
     }
 }
 
-/// Whether a body's first non-blank line asks for a review: `Review request` or
+/// Whether a body's first non-blank line asks for a review: the words `Review request` or
 /// `Re-review request`, in any case, after Markdown emphasis or heading marks and an
 /// optional `[runtime]` tag (`[codex] Review request: ...`).
 fn is_review_request(body: &str) -> bool {
@@ -357,9 +357,12 @@ fn is_review_request(body: &str) -> bool {
         line = marks(&rest[end + 1..]);
     }
     let line = line.to_lowercase();
-    ["review request", "re-review request"]
-        .iter()
-        .any(|ask| line.starts_with(ask))
+    // The phrase ends at a word boundary: `Review requested by ...` and `Review requests
+    // are queued` are status, not a request (hgl-ai#1713 r24).
+    ["review request", "re-review request"].iter().any(|ask| {
+        line.strip_prefix(ask)
+            .is_some_and(|rest| !rest.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
+    })
 }
 
 /// A bounded, unambiguous Git branch name. Never echo the input on failure.
@@ -452,6 +455,8 @@ mod tests {
             format!("[claude] Review request: hgl-ai#1696 head {head}"),
             "\n  **Re-review request** for the new head".to_string(),
             "## review REQUEST\nplease look again".to_string(),
+            "Review request".to_string(),
+            "Re-review request - hgl-ai#1696".to_string(),
         ] {
             let n = note(Kind::Note, &body);
             n.validate().unwrap();
@@ -463,6 +468,10 @@ mod tests {
             "Receipt: hgl-ai#1696 clean",
             "FYI\nReview request: on a later line",
             "[codex] Ready: hgl-ai#1696",
+            "[codex] Review requested by the controller; awaiting a reviewer",
+            "Review requests are queued",
+            "Re-review requested at the new head",
+            "Review requester: r5",
         ] {
             note(Kind::Note, body).check_send().unwrap();
         }
