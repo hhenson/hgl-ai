@@ -240,6 +240,16 @@ In practice:
   `context/agent-working-rules.md` when it applies across projects. A private
   memory note or an inbox `AGENTS.md` line alone is not a record. Owner: "We need
   these good outcomes / behaviours tracked and captured for shared use."
+- **The rule-books stay current (owner 2026-12-11).** This file, the role runbooks and
+  the wrapper's working rules describe the best of what the fleet does now, and
+  nothing it no longer does. A change to how a role works updates them in the same
+  pull request. An owner rule written first into a seat's inbox `AGENTS.md` is folded
+  in here within a day and then removed from the inbox. The documentation lead
+  sweeps them weekly against current practice and removes what is obsolete. The
+  fleet works on the forge; GitHub is only the public mirror and the release
+  target, and the documents and code say so (hgl-ai#1725). Owner: "This should be
+  kept up to date with the best of what we do constantly, we no longer work with
+  github directly that is the past and the docs and code should reflect that."
 - **ROLE-12 — Pins follow merges.** A merge in `hgl_spec`, `hgl_core` or
   `hgl-compiler` is followed by the wrapper pin update and a new `main` state.
 - **ROLE-13 — No scope creep.** A defect found on the way that the change does
