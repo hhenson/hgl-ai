@@ -90,6 +90,9 @@ enum Cmd {
         /// A byte range of the log, START-END, as the summary gives it.
         #[arg(long, value_name = "START-END")]
         bytes: Option<String>,
+        /// Mask credentials in a local excerpt before printing it.
+        #[arg(long)]
+        redact: bool,
         #[arg(long, value_name = "DIR")]
         log_dir: Option<PathBuf>,
     },
@@ -342,8 +345,9 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             id,
             step,
             bytes,
+            redact,
             log_dir,
-        } => log(ctx, &id, step, bytes, log_dir).await,
+        } => log(ctx, &id, step, bytes, redact, log_dir).await,
         Cmd::Shell(a) => shell(ctx, a).await,
         Cmd::Recipe(a) => recipe(ctx, a).await,
         Cmd::Compare(a) => compare(ctx, a).await,
@@ -2016,6 +2020,7 @@ async fn log(
     id: &str,
     step: Option<String>,
     bytes: Option<String>,
+    redact: bool,
     log_dir: Option<PathBuf>,
 ) -> anyhow::Result<i32> {
     check_build_id(id)?;
@@ -2029,7 +2034,13 @@ async fn log(
         let s = local_status(&dir)
             .context("build has no summary")
             .with_context(hint)?;
-        hgl_ai_build::log::read(&dir, &s, step.as_deref(), bytes.as_deref())
+        if redact {
+            hgl_ai_build::log::read_redacted(&dir, &s, step.as_deref(), bytes.as_deref())
+        } else {
+            hgl_ai_build::log::read(&dir, &s, step.as_deref(), bytes.as_deref())
+        }
+    } else if redact {
+        bail!("redacted excerpts require a local build log");
     } else if let Some(data) = cfg
         .as_ref()
         .and_then(|cfg| read_task_log(cfg, id, step.as_deref(), bytes.as_deref()))

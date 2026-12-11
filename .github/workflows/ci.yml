@@ -251,7 +251,7 @@ jobs:
             id=${run_dir##*/}
             while IFS=$'\t' read -r step source range; do
               printf '\n%s %s [%s %s]\n' "$id" "$step" "$source" "$range"
-              target/debug/hgl-ai build log --log-dir "$log_dir" --bytes "$range" -- "$id" "$source" || true
+              target/debug/hgl-ai build log --redact --log-dir "$log_dir" --bytes "$range" -- "$id" "$source" || true
             done < <(jq -r '
               . as $run | .steps[] | select(.status == "fail") as $step |
               (limit(4; ($run.tests.failures[]?, $run.errors[]?) |

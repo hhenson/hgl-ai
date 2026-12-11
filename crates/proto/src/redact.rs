@@ -1,6 +1,7 @@
 //! Redaction for diagnostics and model evidence.
 
 use regex::Regex;
+use std::ops::Range;
 use std::sync::LazyLock;
 
 static SENSITIVE: LazyLock<Regex> = LazyLock::new(|| {
@@ -21,6 +22,27 @@ static SENSITIVE: LazyLock<Regex> = LazyLock::new(|| {
 /// Mask known credential shapes and local home paths.
 pub fn redact(s: &str) -> String {
     SENSITIVE.replace_all(s, "[redacted]").into_owned()
+}
+
+/// Render a byte range of the original text, masking any credential it overlaps.
+/// Match against the entire text so a slice through a match reveals none of it.
+pub fn redact_range(s: &str, range: Range<usize>) -> Vec<u8> {
+    let source = s.as_bytes();
+    let mut out = Vec::with_capacity(range.len());
+    if range.is_empty() {
+        return out;
+    }
+    let mut start = range.start;
+    for m in SENSITIVE.find_iter(s).take_while(|m| m.start() < range.end) {
+        if m.end() <= start {
+            continue;
+        }
+        out.extend_from_slice(&source[start..m.start().max(start)]);
+        out.extend_from_slice(b"[redacted]");
+        start = m.end().min(range.end);
+    }
+    out.extend_from_slice(&source[start..range.end]);
+    out
 }
 
 pub fn redact_patch(patch: &str) -> String {

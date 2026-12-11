@@ -5,10 +5,13 @@ use hgl_ai_proto::build::{Summary, check_build_id, new_build_id, reply_seat};
 use hgl_ai_proto::{Kind, Note, Seat};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Seek, SeekFrom};
+use std::ops::Range;
 use std::path::{Component, Path};
 use std::time::Duration;
 
 pub const MAX: u64 = 64 << 10;
+// Redaction needs the complete source, including the start of a multiline match.
+const MAX_REDACTION_SOURCE: u64 = 64 << 20;
 const MAX_STATUS: u64 = 4 << 20;
 #[derive(Serialize, Deserialize)]
 struct Request {
@@ -34,7 +37,18 @@ pub fn read(
     bytes: Option<&str>,
 ) -> Result<Vec<u8>, String> {
     let dir = open_dir(dir).map_err(|e| e.to_string())?;
-    read_in(&dir, summary, step, bytes)
+    read_in(&dir, summary, step, bytes, false)
+}
+
+/// Read a local excerpt for a shared transcript. The original files stay intact.
+pub fn read_redacted(
+    dir: &Path,
+    summary: &Summary,
+    step: Option<&str>,
+    bytes: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    let dir = open_dir(dir).map_err(|e| e.to_string())?;
+    read_in(&dir, summary, step, bytes, true)
 }
 
 /// Read a run under a trusted local root, without following symlinks in the run path.
@@ -58,7 +72,7 @@ fn read_saved(
     bytes: Option<&str>,
 ) -> Option<Result<Vec<u8>, String>> {
     let s = read_status(dir).filter(|s| s.id == id && s.host == host)?;
-    Some(read_in(dir, &s, step, bytes))
+    Some(read_in(dir, &s, step, bytes, false))
 }
 
 /// The PID file of a legacy foreground build, only if its local status identifies
@@ -93,6 +107,7 @@ fn read_in(
     summary: &Summary,
     step: Option<&str>,
     bytes: Option<&str>,
+    redact: bool,
 ) -> Result<Vec<u8>, String> {
     let step = match step {
         Some(s) => s,
@@ -140,6 +155,35 @@ fn read_in(
         return Err("log is not a regular file".into());
     }
     let len = metadata.len();
+    let range = byte_range(bytes, len)?;
+    if redact {
+        if len > MAX_REDACTION_SOURCE {
+            return Err("log exceeds the redaction source limit".into());
+        }
+        let mut source = Vec::new();
+        (&mut f)
+            .take(len)
+            .read_to_end(&mut source)
+            .map_err(|e| e.to_string())?;
+        if source.len() as u64 != len || f.metadata().map_err(|e| e.to_string())?.len() != len {
+            return Err("log size changed during redaction".into());
+        }
+        let source = std::str::from_utf8(&source).map_err(|_| "log is not UTF-8")?;
+        return Ok(hgl_ai_proto::redact::redact_range(
+            source,
+            range.start as usize..range.end as usize,
+        ));
+    }
+    f.seek(SeekFrom::Start(range.start))
+        .map_err(|e| e.to_string())?;
+    let mut data = Vec::new();
+    f.take(range.end - range.start)
+        .read_to_end(&mut data)
+        .map_err(|e| e.to_string())?;
+    Ok(data)
+}
+
+fn byte_range(bytes: Option<&str>, len: u64) -> Result<Range<u64>, String> {
     let (start, end) = if let Some(r) = bytes {
         let (a, b) = r.split_once('-').ok_or("--bytes START-END")?;
         let a: u64 = a.parse().map_err(|_| "--bytes START-END")?;
@@ -148,13 +192,7 @@ fn read_in(
     } else {
         (len.saturating_sub(MAX), len)
     };
-    let end = end.min(start.saturating_add(MAX));
-    f.seek(SeekFrom::Start(start)).map_err(|e| e.to_string())?;
-    let mut data = Vec::new();
-    f.take(end - start)
-        .read_to_end(&mut data)
-        .map_err(|e| e.to_string())?;
-    Ok(data)
+    Ok(start..end.min(start.saturating_add(MAX)))
 }
 
 fn is_dependency_log(name: &str) -> bool {
@@ -401,6 +439,48 @@ mod tests {
         assert!(read(dir.path(), &s, Some("artifacts/other/report"), None).is_err());
         s.steps[0].name = "nested/step".into();
         assert!(read(dir.path(), &s, Some("nested/step"), None).is_err());
+    }
+
+    #[test]
+    fn redacted_report_range_masks_secrets_at_both_slice_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "artifacts/check/report.xml";
+        std::fs::create_dir_all(dir.path().join("artifacts/check")).unwrap();
+        let report = concat!(
+            "<testsuite><testcase name=\"check\"><failure>",
+            "password=HEAD_SENTINEL assertion failed token=END_SENTINEL",
+            "</failure></testcase></testsuite>"
+        );
+        std::fs::write(dir.path().join(name), report).unwrap();
+        let mut s = summary();
+        let mut step = StepSummary::new("check", StepStatus::Fail);
+        step.artifacts.push(name.into());
+        s.steps.push(step);
+        let start = report.find("HEAD_SENTINEL").unwrap() + 5;
+        let end = report.find("END_SENTINEL").unwrap() + 5;
+        let range = format!("{start}-{end}");
+        let excerpt = read_redacted(dir.path(), &s, Some(name), Some(&range)).unwrap();
+        assert_eq!(excerpt, b"[redacted] assertion failed [redacted]");
+        let raw = read(dir.path(), &s, Some(name), Some(&range)).unwrap();
+        assert_eq!(raw, report.as_bytes()[start..end]);
+    }
+
+    #[test]
+    fn redacted_step_tail_masks_private_key_continued_from_before_the_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = format!(
+            "-----BEGIN PRIVATE KEY-----\n{}-----END PRIVATE KEY-----\nassertion failed password=TAIL_SENTINEL\n",
+            "PRIVATE_KEY_SENTINEL\n".repeat(500)
+        );
+        std::fs::write(dir.path().join("check.log"), &log).unwrap();
+        let mut s = summary();
+        let mut step = StepSummary::new("check", StepStatus::Fail);
+        step.log = Some("check.log".into());
+        s.steps.push(step);
+        // CI asks for the last 8 KiB, starting inside the private key block.
+        let range = format!("{}-{}", log.len() - 8192, log.len());
+        let excerpt = read_redacted(dir.path(), &s, Some("check"), Some(&range)).unwrap();
+        assert_eq!(excerpt, b"[redacted]\nassertion failed [redacted]\n");
     }
 
     /// hgl-ai#611: a build the fetch stopped has no step; its error names the fetch log.
