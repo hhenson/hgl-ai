@@ -71,8 +71,20 @@ async fn call(http: &Client, dry: bool, req: Req) -> Result<Reply> {
         .map_err(|e| other(format!("{line}: {e}")))
 }
 
+#[derive(Clone, Debug)]
+pub(crate) enum Postcondition {
+    Repository { repo: String },
+    Teams,
+    RepositoryTeams { repo: String },
+    Labels { repo: String },
+    User { user: String },
+    Token { user: String },
+    CodeOwner { repo: String },
+    Protection { repo: String },
+}
+
 pub(crate) trait ChangeObserver {
-    fn intend(&mut self, line: &str) -> Result<()>;
+    fn intend(&mut self, line: &str, postcondition: &Postcondition) -> Result<()>;
     fn complete(&mut self, line: &str) -> Result<()>;
 }
 
@@ -88,9 +100,9 @@ impl Log<'_> {
         self.lines.push(line);
     }
 
-    fn intend(&mut self, line: &str) -> Result<()> {
+    fn intend(&mut self, line: &str, postcondition: &Postcondition) -> Result<()> {
         if let Some(observer) = self.observer.as_deref_mut() {
-            observer.intend(line)?;
+            observer.intend(line, postcondition)?;
         }
         Ok(())
     }
@@ -246,7 +258,7 @@ async fn provision_inner(
         let mut r = call(http, dry, Req::get(&path, &admin)).await?;
         if r.status == 404 && configured.is_some_and(|r| r.make) {
             let change = format!("repo {repo}: created");
-            out.intend(&change)?;
+            out.intend(&change, &Postcondition::Repository { repo: repo.clone() })?;
             create_repository(http, dry, &admin, f.owner(), repo, &f.main_branch).await?;
             out.change(&change)?;
             if dry {
@@ -268,7 +280,20 @@ async fn provision_inner(
         }
         for u in &f.users {
             if let Some(perm) = row(u.role).permission {
-                set_permission(http, dry, &admin, f.owner(), repo, &u.name, perm, out).await?;
+                set_permission(
+                    http,
+                    dry,
+                    &admin,
+                    f.owner(),
+                    repo,
+                    &u.name,
+                    perm,
+                    Postcondition::User {
+                        user: u.name.clone(),
+                    },
+                    out,
+                )
+                .await?;
             }
         }
         if let Some(owner) = f.code_owner.as_deref() {
@@ -540,7 +565,7 @@ async fn ensure_teams(
                     let path = format!("/teams/{team_id}");
                     let body = team_body(name, team.permission, false).to_string();
                     let change = format!("team {name}: permission updated");
-                    out.intend(&change)?;
+                    out.intend(&change, &Postcondition::Teams)?;
                     let r = call(http, dry, Req::with("PATCH", &path, admin, &body)).await?;
                     if !r.ok() {
                         return Err(refused(&format!("PATCH {path}"), &r));
@@ -552,7 +577,7 @@ async fn ensure_teams(
             None => {
                 let body = team_body(name, team.permission, true).to_string();
                 let change = format!("team {name}: created");
-                out.intend(&change)?;
+                out.intend(&change, &Postcondition::Teams)?;
                 let r = call(http, dry, Req::with("POST", &base, admin, &body)).await?;
                 if !r.ok() {
                     return Err(refused(&format!("POST {base}"), &r));
@@ -596,7 +621,7 @@ async fn ensure_team_members(
     for member in wanted.difference(&current) {
         let path = format!("{base}/{}", segment(member));
         let change = format!("team {name}: member {member} added");
-        out.intend(&change)?;
+        out.intend(&change, &Postcondition::Teams)?;
         let r = call(http, dry, Req::with("PUT", &path, admin, "{}")).await?;
         if !r.ok() {
             return Err(refused(&format!("PUT {path}"), &r));
@@ -606,7 +631,7 @@ async fn ensure_team_members(
     for member in current.difference(&wanted) {
         let path = format!("{base}/{}", segment(member));
         let change = format!("team {name}: member {member} removed");
-        out.intend(&change)?;
+        out.intend(&change, &Postcondition::Teams)?;
         let r = call(http, dry, Req::with("DELETE", &path, admin, "{}")).await?;
         if !r.ok() {
             return Err(refused(&format!("DELETE {path}"), &r));
@@ -648,7 +673,10 @@ async fn ensure_repository_teams(
         let remote_name = teams.get(name).map(String::as_str).unwrap_or(name);
         let path = format!("{base}/{}", segment(remote_name));
         let change = format!("repo {repo}: team {name} added");
-        out.intend(&change)?;
+        out.intend(
+            &change,
+            &Postcondition::RepositoryTeams { repo: repo.into() },
+        )?;
         let r = call(http, dry, Req::with("PUT", &path, admin, "{}")).await?;
         if !r.ok() {
             return Err(refused(&format!("PUT {path}"), &r));
@@ -658,7 +686,10 @@ async fn ensure_repository_teams(
     for name in &detached {
         let path = format!("{base}/{}", segment(name));
         let change = format!("repo {repo}: team {name} removed");
-        out.intend(&change)?;
+        out.intend(
+            &change,
+            &Postcondition::RepositoryTeams { repo: repo.into() },
+        )?;
         let r = call(http, dry, Req::with("DELETE", &path, admin, "{}")).await?;
         if !r.ok() {
             return Err(refused(&format!("DELETE {path}"), &r));
@@ -713,7 +744,7 @@ async fn ensure_labels(
                 let path = format!("{base}/{}", id(v, "label")?);
                 let body = label_body(name, label);
                 let change = format!("repo {repo}: label {name} updated");
-                out.intend(&change)?;
+                out.intend(&change, &Postcondition::Labels { repo: repo.into() })?;
                 let r = call(http, dry, Req::with("PATCH", &path, admin, &body)).await?;
                 if !r.ok() {
                     return Err(refused(&format!("PATCH {path}"), &r));
@@ -723,7 +754,7 @@ async fn ensure_labels(
             None => {
                 let body = label_body(name, label);
                 let change = format!("repo {repo}: label {name} created");
-                out.intend(&change)?;
+                out.intend(&change, &Postcondition::Labels { repo: repo.into() })?;
                 let r = call(http, dry, Req::with("POST", &base, admin, &body)).await?;
                 if !r.ok() {
                     return Err(refused(&format!("POST {base}"), &r));
@@ -753,7 +784,12 @@ async fn ensure_user(
         200 => out.status(format!("user {name} ({role}): present")),
         404 => {
             let change = format!("user {name} ({role}): created");
-            out.intend(&change)?;
+            out.intend(
+                &change,
+                &Postcondition::User {
+                    user: name.to_string(),
+                },
+            )?;
             run_ok(
                 sys,
                 &product_cmd(
@@ -794,7 +830,12 @@ async fn ensure_user(
         "token {name}: issued with {scopes}, held at {}",
         file.display()
     );
-    out.intend(&change)?;
+    out.intend(
+        &change,
+        &Postcondition::Token {
+            user: name.to_string(),
+        },
+    )?;
     let made = run_ok(
         sys,
         &product_cmd(
@@ -917,7 +958,12 @@ fn reconcile_attestation(
                 scopes.join(","),
                 attest.display()
             );
-            out.intend(&change)?;
+            out.intend(
+                &change,
+                &Postcondition::Token {
+                    user: name.to_string(),
+                },
+            )?;
             sys.write(&attest, text.as_bytes(), 0o644)
                 .map_err(io_at(&attest))?;
             out.change(&change)?;
@@ -955,7 +1001,18 @@ async fn code_owner(
         return Err(refused(&format!("GET /users/{code_owner}"), &r));
     }
     if code_owner != owner {
-        set_permission(http, dry, admin, owner, repo, code_owner, "admin", out).await?;
+        set_permission(
+            http,
+            dry,
+            admin,
+            owner,
+            repo,
+            code_owner,
+            "admin",
+            Postcondition::CodeOwner { repo: repo.into() },
+            out,
+        )
+        .await?;
     }
     out.status(format!(
         "repo {repo}: code owner {code_owner} administers it"
@@ -972,6 +1029,7 @@ async fn set_permission(
     repo: &str,
     user: &str,
     permission: &str,
+    postcondition: Postcondition,
     out: &mut Log<'_>,
 ) -> Result<()> {
     let path = format!("/repos/{owner}/{repo}/collaborators/{user}");
@@ -990,7 +1048,7 @@ async fn set_permission(
     }
     let body = json!({ "permission": permission }).to_string();
     let change = format!("repo {repo}: collaborator {user} permission set to {permission}");
-    out.intend(&change)?;
+    out.intend(&change, &postcondition)?;
     let r = call(http, dry, Req::with("PUT", path.clone(), admin, &body)).await?;
     if !r.ok() {
         return Err(refused(&format!("PUT {path}"), &r));
@@ -1076,7 +1134,7 @@ async fn protect_configured(
             "; required status names recorded, not enforced"
         }
     );
-    out.intend(&change)?;
+    out.intend(&change, &Postcondition::Protection { repo: repo.into() })?;
     let r = call(http, dry, Req::with(method, &path, admin, &body)).await?;
     if !r.ok() {
         return Err(refused(&format!("{method} {path}"), &r));
@@ -1124,7 +1182,7 @@ async fn protect(
         _ => return Err(refused(&format!("GET {base}/{branch}"), &existing)),
     };
     let change = format!("repo {repo}: {branch} protection {verb}: only {lander} pushes or merges");
-    out.intend(&change)?;
+    out.intend(&change, &Postcondition::Protection { repo: repo.into() })?;
     let r = call(http, dry, Req::with(method, path.clone(), admin, &body)).await?;
     if !r.ok() {
         return Err(refused(&format!("{method} {path}"), &r));

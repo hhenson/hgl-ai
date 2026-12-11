@@ -1461,9 +1461,10 @@ off_host_dir = "<backup-user>@<backup-host>:<dumps-dir>"
    restores only the findings owned by provisioning. It prints each finding and restoration,
    then appends one JSON record per actual change to `HGL_STATE/forge.fixes.log`; a clean pass
    appends nothing. Each mutation is written as an intent in an atomic local pending file before
-   it runs, then marked complete; after interruption, idempotent provisioning and the recheck
-   reconcile uncertain outcomes before publication. A stable change ID and idempotent append make
-   a retry after a lost hub response a no-op. The initial findings do not fail a successful repair:
+   it runs, then marked complete; after interruption, idempotent provisioning and each intent's
+   own passing doctor check reconcile uncertain outcomes before publication. A missing or failed
+   check retains the intent. A stable change ID and idempotent append make a retry after a lost
+   hub response a no-op. The initial findings do not fail a successful repair:
    the recheck and repair or recording errors determine the exit.
    For the scheduled pass, run `hgl-ai doctor --fix --watch` with a hub
    credential that can consume `forge-doctor` ticks and append that log (the `forge-backup`

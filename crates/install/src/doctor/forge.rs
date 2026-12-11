@@ -86,6 +86,7 @@ enum IntentState {
 struct PendingFix {
     run: String,
     state: IntentState,
+    postcondition: String,
     record: FixRecord,
 }
 
@@ -98,6 +99,20 @@ fn new_fix_run() -> String {
     hash.update(COUNTER.fetch_add(1, Ordering::Relaxed).to_be_bytes());
     hash.update(format!("{:?}", std::thread::current().id()).as_bytes());
     format!("{}-{}", stamp, &hex::encode(hash.finalize())[..12])
+}
+
+fn postcondition_name(postcondition: &crate::forge::provision::Postcondition) -> String {
+    use crate::forge::provision::Postcondition;
+    match postcondition {
+        Postcondition::Repository { repo } => format!("forge repository {repo}"),
+        Postcondition::Teams => "forge teams".into(),
+        Postcondition::RepositoryTeams { repo } => format!("forge teams {repo}"),
+        Postcondition::Labels { repo } => format!("forge labels {repo}"),
+        Postcondition::User { user } => format!("forge user {user}"),
+        Postcondition::Token { user } => format!("forge token {user}"),
+        Postcondition::CodeOwner { repo } => format!("forge code owner {repo}"),
+        Postcondition::Protection { repo } => format!("forge protection {repo}"),
+    }
 }
 
 struct FixJournal<'a> {
@@ -119,11 +134,19 @@ impl FixJournal<'_> {
 }
 
 impl crate::forge::provision::ChangeObserver for FixJournal<'_> {
-    fn intend(&mut self, change: &str) -> crate::Result<()> {
-        if self.index(change).is_none() {
+    fn intend(
+        &mut self,
+        change: &str,
+        postcondition: &crate::forge::provision::Postcondition,
+    ) -> crate::Result<()> {
+        let postcondition = postcondition_name(postcondition);
+        if let Some(index) = self.index(change) {
+            self.records[index].postcondition = postcondition;
+        } else {
             self.records.push(PendingFix {
                 run: self.run.to_string(),
                 state: IntentState::Intended,
+                postcondition,
                 record: FixRecord::new(
                     self.run,
                     self.source,
@@ -191,6 +214,14 @@ async fn publish_pending(
     let mut out = Vec::new();
     while let Some(pending) = records.first() {
         if pending.state == IntentState::Intended {
+            out.push(Check::fail(
+                "forge fix record",
+                format!(
+                    "put back is not confirmed by {}: pending intent retained",
+                    pending.postcondition
+                ),
+                "rerun `hgl-ai doctor --fix` when the forge and its doctor checks are available",
+            ));
             return (out, false);
         }
         let record = &pending.record;
@@ -222,6 +253,20 @@ async fn publish_pending(
         ));
     }
     (out, true)
+}
+
+fn confirm_intents(records: &mut [PendingFix], run: &str, after: &[Check]) {
+    for pending in records
+        .iter_mut()
+        .filter(|pending| pending.run == run && pending.state == IntentState::Intended)
+    {
+        if after
+            .iter()
+            .any(|check| check.name == pending.postcondition && check.level == super::Level::Ok)
+        {
+            pending.state = IntentState::Completed;
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -344,20 +389,13 @@ pub(super) async fn fix(
         inventory,
     )
     .await;
-    if !after.iter().any(fixable) {
-        for pending in records
-            .iter_mut()
-            .filter(|pending| pending.run == run && pending.state == IntentState::Intended)
-        {
-            pending.state = IntentState::Completed;
-        }
-        if let Err(e) = save_pending(sys, &path, &records) {
-            out.push(Check::fail(
-                "forge fix record",
-                format!("cannot confirm the pending repairs: {e}"),
-                "restore local state write access, then rerun `hgl-ai doctor --fix`",
-            ));
-        }
+    confirm_intents(&mut records, &run, &after);
+    if let Err(e) = save_pending(sys, &path, &records) {
+        out.push(Check::fail(
+            "forge fix record",
+            format!("cannot confirm the pending repairs: {e}"),
+            "restore local state write access, then rerun `hgl-ai doctor --fix`",
+        ));
     }
     let (published, _) = publish_pending(sys, hub, cfg, &path, records).await;
     out.extend(published);
@@ -1531,6 +1569,7 @@ role = "builder"
         version: &'static str,
         latest: &'static str,
         protection: Arc<Mutex<Value>>,
+        protection_patch: u16,
         /// (token, scope) pairs whose probe is answered against the row.
         flip: Mutex<Vec<(&'static str, &'static str)>>,
         owner_of: fn(&str) -> (&'static str, ForgeRole),
@@ -1564,6 +1603,7 @@ role = "builder"
                 version: self.version,
                 latest: self.latest,
                 protection: self.protection.clone(),
+                protection_patch: self.protection_patch,
                 flip: Mutex::new(self.flip.lock().unwrap().clone()),
                 owner_of: self.owner_of,
                 repo: self.repo,
@@ -1581,6 +1621,7 @@ role = "builder"
             version: "15.0.12+gitea-1.22.0",
             latest: "v15.0.12",
             protection: Arc::new(Mutex::new(protection_body("main", "lander"))),
+            protection_patch: 200,
             flip: Mutex::new(Vec::new()),
             owner_of,
             repo: 200,
@@ -1620,6 +1661,12 @@ role = "builder"
                         p if p.contains("/permission") => reply(200, r#"{"permission":"write"}"#),
                         p if p.contains("branch_protections") && r.method == Method::Get => {
                             reply(200, &w.protection.lock().unwrap().to_string())
+                        }
+                        p if p.contains("branch_protections")
+                            && r.method == Method::Patch
+                            && w.protection_patch != 200 =>
+                        {
+                            reply(w.protection_patch, "")
                         }
                         p if p.contains("branch_protections") && r.method == Method::Patch => {
                             let body = r.body.as_ref().unwrap();
@@ -2068,6 +2115,7 @@ required_approvals = 1
             PendingFix {
                 run: "run".into(),
                 state: IntentState::Completed,
+                postcondition: "test".into(),
                 record: FixRecord::new(
                     "run",
                     FixSource::Scheduled { seq: 3 },
@@ -2078,6 +2126,7 @@ required_approvals = 1
             PendingFix {
                 run: "run".into(),
                 state: IntentState::Completed,
+                postcondition: "test".into(),
                 record: FixRecord::new(
                     "run",
                     FixSource::Scheduled { seq: 3 },
@@ -2113,6 +2162,7 @@ required_approvals = 1
         let records = vec![PendingFix {
             run: "stable-run".into(),
             state: IntentState::Completed,
+            postcondition: "test".into(),
             record: FixRecord::new(
                 "stable-run",
                 FixSource::Scheduled { seq: 4 },
@@ -2140,11 +2190,126 @@ required_approvals = 1
     }
 
     #[tokio::test]
+    async fn an_outage_before_the_mutation_keeps_the_intent_for_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let sys = setup(dir.path());
+        let issuer = crate::forge::attest::test_key();
+        sys.write(
+            &dir.path().join("attest.seed"),
+            format!("{}\n", issuer.seed().unwrap()).as_bytes(),
+            0o600,
+        )
+        .unwrap();
+        sys.write(
+            &dir.path().join("attest.pub"),
+            format!("{}\n", issuer.public_key()).as_bytes(),
+            0o644,
+        )
+        .unwrap();
+        let f = forge(dir.path());
+        let cfg: Config = toml::from_str("host = \"test\"\n").unwrap();
+        let mut w = provisioned();
+        w.protection.lock().unwrap()["merge_whitelist_usernames"] = json!(["lander", "bridge-a"]);
+        w.protection_patch = 503;
+        let (http, _) = w.http_with_log();
+        let before = checks_with_inventory(&sys, &f, &inventory(), &http).await;
+        let hub = crate::hub::fake::FakeHub::up();
+        let failed = fix(
+            &sys,
+            &hub,
+            &cfg,
+            &f,
+            Some(&inventory()),
+            &http,
+            None,
+            before,
+            FixSource::Scheduled { seq: 11 },
+        )
+        .await;
+        assert!(crate::doctor::any_fail(&failed));
+        assert!(hub.forge_fixes.borrow().is_empty());
+        let path = pending_path(&sys, &f);
+        let pending = load_pending(&sys, &path).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].state, IntentState::Intended);
+        assert_eq!(pending[0].postcondition, "forge protection one");
+
+        w.protection_patch = 200;
+        let (http, _) = w.http_with_log();
+        let before = checks_with_inventory(&sys, &f, &inventory(), &http).await;
+        let repaired = fix(
+            &sys,
+            &hub,
+            &cfg,
+            &f,
+            Some(&inventory()),
+            &http,
+            None,
+            before,
+            FixSource::Scheduled { seq: 12 },
+        )
+        .await;
+        assert!(!crate::doctor::any_fail(&repaired), "{repaired:#?}");
+        assert_eq!(hub.forge_fixes.borrow().len(), 1);
+        assert!(!sys.exists(&path));
+    }
+
+    #[tokio::test]
+    async fn a_recheck_outage_retains_the_intent_until_its_own_check_passes() {
+        let dir = tempfile::tempdir().unwrap();
+        let sys = setup(dir.path());
+        let f = forge(dir.path());
+        let cfg: Config = toml::from_str("host = \"test\"\n").unwrap();
+        let path = pending_path(&sys, &f);
+        let mut records = vec![PendingFix {
+            run: "outage-run".into(),
+            state: IntentState::Intended,
+            postcondition: "forge protection one".into(),
+            record: FixRecord::new(
+                "outage-run",
+                FixSource::Scheduled { seq: 13 },
+                Vec::new(),
+                "repo one: protection updated".into(),
+            ),
+        }];
+        save_pending(&sys, &path, &records).unwrap();
+        let (down, _) = scripted(|_| Err("connection failed".into()));
+        let outage = checks_with_inventory(&sys, &f, &inventory(), &down).await;
+        assert_eq!(by_name(&outage, "forge service").level, Level::Fail);
+        assert!(
+            !outage
+                .iter()
+                .any(|check| check.name == "forge protection one")
+        );
+        confirm_intents(&mut records, "outage-run", &outage);
+        assert_eq!(records[0].state, IntentState::Intended);
+        let hub = crate::hub::fake::FakeHub::up();
+        let (failed, complete) = publish_pending(&sys, &hub, &cfg, &path, records.clone()).await;
+        assert!(!complete);
+        assert_eq!(by_name(&failed, "forge fix record").level, Level::Fail);
+        assert!(hub.forge_fixes.borrow().is_empty());
+        assert_eq!(load_pending(&sys, &path).unwrap().len(), 1);
+
+        let available = checks_with_inventory(&sys, &f, &inventory(), &provisioned().http()).await;
+        confirm_intents(&mut records, "outage-run", &available);
+        assert_eq!(records[0].state, IntentState::Completed);
+        save_pending(&sys, &path, &records).unwrap();
+        let (_, complete) = publish_pending(&sys, &hub, &cfg, &path, records).await;
+        assert!(complete);
+        assert_eq!(hub.forge_fixes.borrow().len(), 1);
+        assert!(!sys.exists(&path));
+    }
+
+    #[tokio::test]
     async fn interruption_after_remote_success_reconciles_the_intent_before_publishing() {
         struct Interrupt<'a>(FixJournal<'a>);
         impl crate::forge::provision::ChangeObserver for Interrupt<'_> {
-            fn intend(&mut self, line: &str) -> crate::Result<()> {
-                crate::forge::provision::ChangeObserver::intend(&mut self.0, line)
+            fn intend(
+                &mut self,
+                line: &str,
+                postcondition: &crate::forge::provision::Postcondition,
+            ) -> crate::Result<()> {
+                crate::forge::provision::ChangeObserver::intend(&mut self.0, line, postcondition)
             }
             fn complete(&mut self, _: &str) -> crate::Result<()> {
                 Err(other("interrupted after remote success"))
