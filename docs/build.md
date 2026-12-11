@@ -86,6 +86,14 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   new binary is deployed everywhere; once upgraded, retry `hgl-ai gh land` or run
   `hgl-ai build recipe activate <SOURCE_REPO> <MERGE_SHA>` and confirm with
   `hgl-ai build recipe check`.
+- A recipe may declare generated files and the step that checks them, next to the
+  steps: `[[generated]]` with `step = "conformance-map"` and
+  `paths = ["tests/conformance/rule-map.json"]` (exact repository-relative files, no
+  patterns). A declaration that names no step of the recipe is refused when the recipe
+  is parsed (import, activation, `build run`). The gate carries a clean review over a
+  change in those files alone when that step passed in a gate build of the exact tree
+  that lands (ROLE-11, hgl-ai#1750). Deploy a binary that reads `[[generated]]`
+  before activating a recipe that has one.
 - A step may set `paths = ["crates/bridge/**", "Cargo.lock"]`. Any match selects it.
   Patterns are relative to the repository root. Git matches case by default.
   `GIT_ICASE_PATHSPECS=1` allows case-insensitive matches. `*` and `?` match within one

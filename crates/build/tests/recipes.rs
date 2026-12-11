@@ -1456,6 +1456,11 @@ fn hgl_core_conformance_map_step_and_selection() {
     let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../recipes/hgl_core.toml");
     let r = Recipe::parse(&std::fs::read_to_string(p).unwrap()).unwrap();
 
+    // hgl-ai#1750: the generated map and the step that checks it.
+    assert_eq!(r.generated.len(), 1);
+    assert_eq!(r.generated[0].step, "conformance-map");
+    assert_eq!(r.generated[0].paths, ["tests/conformance/rule-map.json"]);
+
     let step = step_of(&r, "conformance-map");
     assert_eq!(step.platforms.as_deref(), Some(&[Platform::Linux][..]));
     assert_eq!(step.memcap_gb, Some(2));
