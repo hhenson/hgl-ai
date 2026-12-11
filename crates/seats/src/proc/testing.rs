@@ -28,7 +28,7 @@ pub fn sh(script: &str, cwd: &std::path::Path) -> CmdSpec {
 pub fn limits(timeout_ms: u64, method: Method) -> Limits {
     Limits {
         mem_bytes: 4 << 30,
-        timeout: Duration::from_millis(timeout_ms),
+        deadline: tokio::time::Instant::now() + Duration::from_millis(timeout_ms),
         kill_grace: Duration::from_millis(500),
         max_line: 1024,
         method: Some(method),
