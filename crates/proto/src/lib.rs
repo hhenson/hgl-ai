@@ -28,7 +28,8 @@ pub use events::{
     STREAM_EVENTS, TickEvent, check_publisher, responder_consumer,
 };
 pub use soft_limit::{
-    SOFT_LIMIT_ANSWER_VERSION, SOFT_LIMIT_REASON_MAX, SoftLimitAnswer, SoftLimitDecision,
+    SOFT_LIMIT_ANSWER_MARKER, SOFT_LIMIT_ANSWER_VERSION, SOFT_LIMIT_REASON_MAX, SoftLimitAnswer,
+    SoftLimitDecision,
 };
 pub use usage::{
     KV_USAGE, ProviderTurnUsage, QuotaRefusal, STREAM_USAGE, USAGE_PREFIX, UsageBucket, UsageLabel,

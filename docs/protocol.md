@@ -1465,10 +1465,15 @@ one build event.
 
   The configured controller reads warnings through its cursor-based exception batch
   (`HGL_STATE/soft-limit.seen.<controller>`), alongside the failed-event batch. It records
-  its decision and reason, then sends an authenticated `answer` note to the event's seat.
-  The note body is this versioned JSON, with the exact `turn` and `warning` event id:
+  the warning id and complete marked answer body, including its reason, as one decision line,
+  then sends an authenticated `answer` note to the event's seat.
+  The note body starts with `soft-limit-answer:` on its own line, followed by this versioned
+  JSON with the exact `turn` and `warning` event id. The marker is recognized before JSON
+  decoding, so malformed or schema-invalid control bodies are consumed rather than dispatched
+  as ordinary work:
 
-  ```json
+  ```text
+  soft-limit-answer:
   {
     "v": 1,
     "turn": "20261211T000000Z-host-w1-123-1",
@@ -1479,13 +1484,17 @@ one build event.
   ```
 
   `end` instead carries `decision: {"action":"end"}`. The reason is nonempty and at most
-  512 bytes. Go-on sets the next soft deadline `after_secs` after the live turn applies it;
+  512 bytes. A decision record is not proof that its answer was sent. If an interrupted
+  controller turn replays the warning, the controller reads and sends exactly the recorded
+  decision again; the receiver's exact-turn/warning deduplication makes that recovery safe.
+  Go-on sets the next soft deadline `after_secs` after the live turn applies it;
   zero, overflow, an already passed deadline, or one reaching or exceeding the original
   hard deadline is rejected. That renewal changes neither the process nor the hard limit.
   The next warning has refreshed progress and a new logical id. End drives the normal
   TERM/KILL and process-reap cleanup and publishes one final `failed` event with
-  `ending: {"kind":"controller-ended","reason":"..."}`; it neither retries nor starts
-  another turn. A turn that finishes first keeps its own outcome, and the hard limit wins
+  `ending: {"kind":"controller-ended","reason":"..."}`. That failure is settled: a later
+  controller batch records no reassignment, retry or block for it, and no replacement turn
+  starts. A turn that finishes first keeps its own outcome, and the hard limit wins
   a race with an answer.
 
   The receiving bridge authenticates the configured controller from the note sender and

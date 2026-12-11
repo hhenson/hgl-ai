@@ -151,9 +151,11 @@ pub fn batch_lines(events: &[(u64, DateTime<Utc>, Event)], max: usize) -> String
         return String::new();
     }
     let mut s = String::from(
-        "\nFailed runs since your last batch. Answer each task: run it again (a new note), \
-         move it to another seat, or block it. An event marked `retrying` needs no answer \
-         unless it later fails finally; skip an event id you have already answered.\n",
+        "\nFailed runs since your last batch. A `controller-ended` outcome is settled: do not \
+         assign, move, retry or block its task again. For every other final failure, answer its \
+         task: run it again (a new note), move it to another seat, or block it. An event marked \
+         `retrying` needs no answer unless it later fails finally; skip an event id you have \
+         already answered.\n",
     );
     if events.len() >= max {
         let _ = writeln!(
@@ -208,7 +210,7 @@ pub fn soft_limit_batch_lines(events: &[(u64, DateTime<Utc>, Event)], max: usize
         return String::new();
     }
     let mut s = String::from(
-        "\nSoft-limit warnings since your last batch. Skip a warning id already answered. For each other warning, record the decision and reason with `hgl-ai decision add`, then send one authenticated `answer` note to the named seat. Use a JSON body `{\"v\":1,\"turn\":\"TURN\",\"warning\":\"WARNING\",\"decision\":{\"action\":\"go-on\",\"after_secs\":SECONDS},\"reason\":\"REASON\"}` to continue, or replace the decision with `{\"action\":\"end\"}` to end the turn. The turn and warning strings below are the exact values to use. A go-on extension must be nonzero and its new deadline must be strictly before the original hard deadline; the worker rejects a past, hard-limit, stale or duplicate answer. No answer leaves the original hard limit in force. Send with `hgl-ai note send --to SEAT --kind answer [--repo REPO --issue TASK] --body-file FILE`.\n",
+        "\nSoft-limit warnings since your last batch. For each warning, record its id and the complete marked answer body as one `hgl-ai decision add` line, then send one authenticated `answer` note to the named seat. Start the body with `soft-limit-answer:` on its own line, then JSON `{\"v\":1,\"turn\":\"TURN\",\"warning\":\"WARNING\",\"decision\":{\"action\":\"go-on\",\"after_secs\":SECONDS},\"reason\":\"REASON\"}` to continue, or replace the decision with `{\"action\":\"end\"}` to end the turn. The turn and warning strings below are the exact values to use. If a warning reappears after an interrupted controller turn, read its recorded decision and send exactly that answer again: a decision record is not proof that the note was sent, and the receiver deduplicates duplicates and stale answers. A go-on extension must be nonzero and its new deadline must be strictly before the original hard deadline; the worker rejects a past, hard-limit, stale or duplicate answer. No answer leaves the original hard limit in force. Send with `hgl-ai note send --to SEAT --kind answer [--repo REPO --issue TASK] --body-file FILE`.\n",
     );
     if events.len() >= max {
         let _ = writeln!(

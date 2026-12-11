@@ -29,14 +29,18 @@ fn answer(
     turn: &str,
     decision: hgl_ai_proto::SoftLimitDecision,
 ) -> Note {
-    let body = serde_json::to_string(&hgl_ai_proto::SoftLimitAnswer {
-        v: hgl_ai_proto::SOFT_LIMIT_ANSWER_VERSION,
-        turn: turn.into(),
-        warning: warning.id.clone(),
-        decision,
-        reason: "controller test decision".into(),
-    })
-    .unwrap();
+    let body = format!(
+        "{}\n{}",
+        hgl_ai_proto::SOFT_LIMIT_ANSWER_MARKER,
+        serde_json::to_string(&hgl_ai_proto::SoftLimitAnswer {
+            v: hgl_ai_proto::SOFT_LIMIT_ANSWER_VERSION,
+            turn: turn.into(),
+            warning: warning.id.clone(),
+            decision,
+            reason: "controller test decision".into(),
+        })
+        .unwrap()
+    );
     let mut note = Note::new(seat(from), seat(&warning.by), Kind::Answer, body);
     if let Some(task) = &warning.task {
         note.repo = Some(task.repo.clone());
@@ -69,8 +73,11 @@ async fn first_warning(h: &H, issue: u64) -> (u64, hgl_ai_proto::Event) {
     );
     let started = h.calls.join("started");
     let advanced = paused_until("the turn running", || started.exists()).await;
-    settle(SOFT - advanced + Duration::from_secs(1)).await;
-    (a, soft_events(h)[0].clone())
+    settle(SOFT.saturating_sub(advanced)).await;
+    paused_until("the first soft-limit warning", || !soft_events(h).is_empty()).await;
+    let events = soft_events(h);
+    assert_eq!(events.len(), 1, "{events:?}");
+    (a, events[0].clone())
 }
 
 #[tokio::test(start_paused = true)]
@@ -157,6 +164,22 @@ async fn go_on_applies_to_the_live_turn_and_rejects_foreign_stale_and_duplicate_
             hgl_ai_proto::SoftLimitDecision::End,
         ),
     ));
+    for body in [
+        format!("{}\n{{not json", hgl_ai_proto::SOFT_LIMIT_ANSWER_MARKER),
+        format!(
+            "{}\n{{\"v\":1,\"turn\":\"{}\",\"warning\":\"{}\",\"decision\":{{\"action\":\"unknown\"}},\"reason\":\"bad\"}}",
+            hgl_ai_proto::SOFT_LIMIT_ANSWER_MARKER,
+            first.turn.as_deref().unwrap(),
+            first.id
+        ),
+        format!(
+            "{}\n{{\"v\":1,\"turn\":\"{}\"}}",
+            hgl_ai_proto::SOFT_LIMIT_ANSWER_MARKER,
+            first.turn.as_deref().unwrap()
+        ),
+    ] {
+        delivered.push(h.bus.push("w1", note(Kind::Answer, "w1", 10, &body)));
+    }
     let go_on = answer(
         &first,
         "claude",
@@ -259,6 +282,168 @@ async fn end_stops_the_live_turn_once_with_controller_ended_and_no_retry() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn controller_ended_failure_is_settled_in_the_next_controller_batch() {
+    let mut h = soft_harness();
+    let mut controller = h.cfg.seats[1].clone();
+    controller.name = seat("claude");
+    controller.role = Role::Controller;
+    controller.headless = true;
+    h.cfg.seats.push(controller);
+    h.cfg.validate().unwrap();
+    hold_script(&h);
+    h.script("claude", &format!("cat '{}'", fixture("claude-ok.jsonl")));
+    let (tx, j) = h.start(&["w1", "claude"]);
+    let (a, warning) = first_warning(&h, 12).await;
+    let answer_seq = h.bus.push(
+        "w1",
+        answer(
+            &warning,
+            "claude",
+            warning.turn.as_deref().unwrap(),
+            hgl_ai_proto::SoftLimitDecision::End,
+        ),
+    );
+    paused_until("the worker ended", || {
+        h.bus.events(a) == [Ev::Ack]
+            && h.bus.events(answer_seq) == [Ev::Ack]
+            && h.bus.failed_events().len() == 1
+    })
+    .await;
+    let ended = h.bus.failed_events()[0].clone();
+    let q = h.bus.push(
+        "claude",
+        note(
+            Kind::Question,
+            "claude",
+            6,
+            "[claude] Question: settled failures",
+        ),
+    );
+    paused_until("the settled failure reached the controller", || {
+        h.bus.events(q) == [Ev::Ack]
+    })
+    .await;
+    let controller_calls = h.calls("claude");
+    let prompt = &controller_calls.last().expect("the controller batch").stdin;
+    for part in [
+        &ended.id,
+        "controller ended: controller test decision",
+        "`controller-ended` outcome is settled",
+        "do not assign, move, retry or block",
+    ] {
+        assert!(prompt.contains(part), "{part}: {prompt}");
+    }
+    settle(SOFT).await;
+    assert_eq!(
+        h.calls("codex")
+            .iter()
+            .filter(|call| call.env.get("HGL_AI_SEAT").map(String::as_str) == Some("w1"))
+            .count(),
+        1,
+        "the settled failure starts no replacement"
+    );
+    assert_eq!(h.bus.failed_events().len(), 1);
+    stop_paused(tx, j).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_decision_recorded_before_a_controller_crash_is_resent_on_replay() {
+    let mut h = soft_harness();
+    let mut controller = h.cfg.seats[1].clone();
+    controller.name = seat("claude");
+    controller.role = Role::Controller;
+    controller.headless = true;
+    h.cfg.seats.push(controller);
+    h.cfg.validate().unwrap();
+    hold_script(&h);
+    let (tx, j) = h.start(&["w1", "claude"]);
+    let (a, warning) = first_warning(&h, 13).await;
+    let planned = answer(
+        &warning,
+        "claude",
+        warning.turn.as_deref().unwrap(),
+        hgl_ai_proto::SoftLimitDecision::End,
+    );
+    let planned_path = h.calls.join("planned-answer");
+    let recorded_path = h.calls.join("recorded-decision");
+    let crashed_path = h.calls.join("controller-crashed");
+    let sent_path = h.calls.join("recovered-answer");
+    std::fs::write(&planned_path, &planned.body).unwrap();
+    // The first controller turn commits its decision, then dies before sending. The replay
+    // reads that exact record and sends it; no decision is inferred from a clean-looking log.
+    h.script(
+        "claude",
+        &format!(
+            "if [ ! -f '{crashed}' ]; then\n\
+             cp '{planned}' '{recorded}'\n\
+             : > '{crashed}'\n\
+             exit 2\n\
+             fi\n\
+             cp '{recorded}' '{sent}'\n\
+             cat '{ok}'",
+            crashed = crashed_path.display(),
+            planned = planned_path.display(),
+            recorded = recorded_path.display(),
+            sent = sent_path.display(),
+            ok = fixture("claude-ok.jsonl"),
+        ),
+    );
+    let q1 = h.bus.push(
+        "claude",
+        note(Kind::Question, "claude", 6, "[claude] Question: decide"),
+    );
+    paused_until("the decision was recorded before the crash", || {
+        recorded_path.exists()
+            && crashed_path.exists()
+            && h.bus.events(q1) == [Ev::Ack]
+            && h.bus.failed_events().len() == 1
+    })
+    .await;
+    assert!(h.bus.state("soft-limit.seen.claude").is_none());
+    assert!(
+        h.bus.events(a).is_empty(),
+        "no answer was sent before the crash"
+    );
+
+    let q2 = h.bus.push(
+        "claude",
+        note(Kind::Question, "claude", 6, "[claude] Question: replay"),
+    );
+    paused_until("the replay recovered the recorded answer", || {
+        sent_path.exists() && h.bus.events(q2) == [Ev::Ack] && h.calls("claude").len() == 2
+    })
+    .await;
+    let replay = &h.calls("claude")[1].stdin;
+    assert!(replay.contains(&warning.id), "{replay}");
+    assert!(replay.contains("decision record is not proof"), "{replay}");
+    assert!(replay.contains(hgl_ai_proto::SOFT_LIMIT_ANSWER_MARKER));
+
+    // Deliver the exact recovered body through the normal authenticated-note path.
+    let mut recovered = Note::new(
+        seat("claude"),
+        seat("w1"),
+        Kind::Answer,
+        std::fs::read_to_string(sent_path).unwrap(),
+    );
+    recovered.repo = Some("demo".into());
+    recovered.issue = 13;
+    let answer_seq = h.bus.push("w1", recovered);
+    paused_until("the recovered end settled the worker", || {
+        h.bus.events(a) == [Ev::Ack]
+            && h.bus.events(answer_seq) == [Ev::Ack]
+            && h.bus.failed_events().iter().any(|event| {
+                event.ending
+                    == Some(hgl_ai_proto::EventEnding::ControllerEnded {
+                        reason: "controller test decision".into(),
+                    })
+            })
+    })
+    .await;
+    assert_eq!(h.calls("codex").len(), 1);
+    stop_paused(tx, j).await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn legacy_configuration_consumes_an_answer_without_starting_a_turn() {
     let h = harness();
     let warning = hgl_ai_proto::Event::for_soft_limit(
@@ -291,6 +476,19 @@ async fn legacy_configuration_consumes_an_answer_without_starting_a_turn() {
     );
     paused_until("the invalid answer acknowledged without work", || {
         h.bus.events(invalid) == [Ev::Ack]
+    })
+    .await;
+    let malformed = h.bus.push(
+        "w1",
+        note(
+            Kind::Answer,
+            "w1",
+            0,
+            &format!("{}\n{{not json", hgl_ai_proto::SOFT_LIMIT_ANSWER_MARKER),
+        ),
+    );
+    paused_until("malformed control is acknowledged without work", || {
+        h.bus.events(malformed) == [Ev::Ack]
     })
     .await;
     settle(SOFT).await;
@@ -361,6 +559,8 @@ async fn controller_intake_carries_one_answerable_warning_and_advances_its_curso
         "\"action\":\"go-on\"",
         "\"action\":\"end\"",
         "hgl-ai decision add",
+        hgl_ai_proto::SOFT_LIMIT_ANSWER_MARKER,
+        "decision record is not proof",
     ] {
         assert!(prompt.contains(part), "{part}: {prompt}");
     }

@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::{EVENT_ID_MAX, ProtoError};
 
 pub const SOFT_LIMIT_ANSWER_VERSION: u32 = 1;
+pub const SOFT_LIMIT_ANSWER_MARKER: &str = "soft-limit-answer:";
 pub const SOFT_LIMIT_REASON_MAX: usize = 512;
 const TURN_ID_MAX: usize = 256;
 
@@ -31,8 +32,18 @@ pub enum SoftLimitDecision {
 }
 
 impl SoftLimitAnswer {
+    /// Recognize control traffic before trying to decode it. In particular, malformed JSON,
+    /// a missing field and an unknown action must never become an ordinary agent turn.
+    pub fn is_envelope(body: &str) -> bool {
+        body.trim_start().starts_with(SOFT_LIMIT_ANSWER_MARKER)
+    }
+
     pub fn parse(body: &str) -> Result<Self, ProtoError> {
-        let answer: Self = serde_json::from_str(body.trim())
+        let json = body
+            .trim_start()
+            .strip_prefix(SOFT_LIMIT_ANSWER_MARKER)
+            .ok_or_else(|| ProtoError::Note("soft-limit answer marker is missing".into()))?;
+        let answer: Self = serde_json::from_str(json.trim())
             .map_err(|e| ProtoError::Note(format!("soft-limit answer: {e}")))?;
         answer.check()?;
         Ok(answer)
@@ -87,6 +98,10 @@ impl SoftLimitAnswer {
 mod tests {
     use super::*;
 
+    fn prefixed(json: &str) -> String {
+        format!("{SOFT_LIMIT_ANSWER_MARKER}\n{json}")
+    }
+
     #[test]
     fn answers_round_trip_and_reject_empty_or_unbounded_decisions() {
         for decision in [
@@ -100,24 +115,27 @@ mod tests {
                 decision,
                 reason: "making progress".into(),
             };
-            let wire = serde_json::to_string(&answer).unwrap();
+            let wire = prefixed(&serde_json::to_string(&answer).unwrap());
             assert_eq!(SoftLimitAnswer::parse(&wire).unwrap(), answer);
         }
-        let mut bad = SoftLimitAnswer::parse(
+        let mut bad = SoftLimitAnswer::parse(&prefixed(
             r#"{"v":1,"turn":"turn-1","warning":"soft-limit-a","decision":{"action":"go-on","after_secs":0},"reason":"bad"}"#,
-        )
+        ))
         .unwrap_err();
         assert!(bad.to_string().contains("greater than zero"));
-        bad = SoftLimitAnswer::parse(
+        bad = SoftLimitAnswer::parse(&prefixed(
             r#"{"v":1,"turn":"turn-1","warning":"soft-limit-a","decision":{"action":"end"},"reason":" "}"#,
-        )
+        ))
         .unwrap_err();
         assert!(bad.to_string().contains("reason"));
         assert!(
-            SoftLimitAnswer::parse(
+            SoftLimitAnswer::parse(&prefixed(
                 r#"{"v":1,"turn":"turn-1","warning":"soft-limit-a","decision":{"action":"end"},"reason":"x","extra":true}"#,
-            )
+            ))
             .is_err()
         );
+        assert!(SoftLimitAnswer::is_envelope(&prefixed("{not json")));
+        assert!(SoftLimitAnswer::parse(&prefixed("{not json")).is_err());
+        assert!(!SoftLimitAnswer::is_envelope(r#"{"v":1,"turn":"turn-1"}"#));
     }
 }

@@ -144,9 +144,9 @@ impl<B: BusApi> Bridge<B> {
         }
         tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), seq, kind = %d.note().kind, from = %d.note().sender, "note");
         if d.note().kind == Kind::Answer
-            && let Ok(answer) =
-                serde_json::from_str::<hgl_ai_proto::SoftLimitAnswer>(&d.note().body)
+            && hgl_ai_proto::SoftLimitAnswer::is_envelope(&d.note().body)
         {
+            let answer = hgl_ai_proto::SoftLimitAnswer::parse(&d.note().body).ok();
             self.answer_soft_limit(seat, d, st, answer).await;
             return;
         }
@@ -303,23 +303,24 @@ impl<B: BusApi> Bridge<B> {
         }
     }
 
-    /// Apply a soft-limit answer only through the exact running turn it names. A validly
-    /// shaped answer is control traffic, never a new turn: wrong senders, wrong turns and
-    /// late or duplicate deliveries are acknowledged without queueing it.
+    /// Apply a soft-limit answer only through the exact running turn it names. A marked
+    /// answer is control traffic, valid or malformed, never a new turn: wrong senders,
+    /// wrong turns and late or duplicate deliveries are acknowledged without queueing it.
     async fn answer_soft_limit(
         &self,
         seat: &Arc<SeatRt>,
         d: Arc<B::Delivery>,
         st: &mut SeatState<B::Delivery>,
-        answer: hgl_ai_proto::SoftLimitAnswer,
+        answer: Option<hgl_ai_proto::SoftLimitAnswer>,
     ) {
         let authenticated = self.cfg.controller().is_ok_and(|c| c == d.note().sender);
-        let valid = answer.check().is_ok();
-        let running = st
-            .running
-            .as_ref()
-            .filter(|running| authenticated && valid && running.turn_id == answer.turn);
-        if let Some(running) = running {
+        let valid = answer.is_some();
+        let running = answer.as_ref().and_then(|answer| {
+            st.running
+                .as_ref()
+                .filter(|running| authenticated && running.turn_id == answer.turn)
+        });
+        if let (Some(running), Some(answer)) = (running, answer) {
             // The role checks the warning, its freshness, deadline and duplicates. A closed
             // receiver means the turn finished first and keeps its own outcome.
             let _ = running.soft_limit_replies.send(answer);
