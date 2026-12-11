@@ -92,13 +92,16 @@ impl Bus {
         for responder in hgl_ai_proto::EVENT_RESPONDERS {
             let release_back = responder == hgl_ai_proto::timer::SCHEDULE_RELEASE_BACK;
             let fleet_health = responder == hgl_ai_proto::timer::SCHEDULE_FLEET_HEALTH;
-            let filter =
-                if responder == hgl_ai_proto::FORGE_BACKUP_SCHEDULE || release_back || fleet_health
-                {
-                    hgl_ai_proto::EventKind::Tick.subject()
-                } else {
-                    format!("{}.>", hgl_ai_proto::EVENTS_PREFIX)
-                };
+            let forge_doctor = responder == hgl_ai_proto::timer::SCHEDULE_FORGE_DOCTOR;
+            let filter = if responder == hgl_ai_proto::FORGE_BACKUP_SCHEDULE
+                || release_back
+                || fleet_health
+                || forge_doctor
+            {
+                hgl_ai_proto::EventKind::Tick.subject()
+            } else {
+                format!("{}.>", hgl_ai_proto::EVENTS_PREFIX)
+            };
             events
                 .create_consumer(pull::Config {
                     durable_name: Some(hgl_ai_proto::responder_consumer(responder)),

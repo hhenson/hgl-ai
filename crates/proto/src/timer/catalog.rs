@@ -13,6 +13,8 @@ pub const SCHEDULE_BUILDER_SWEEP: &str = "builder-sweep";
 pub const SCHEDULE_BUILDER_PROBE: &str = "builder-probe";
 /// Forge and hub off-host backup (`crates/install`, S4c #1398).
 pub const SCHEDULE_FORGE_BACKUP: &str = "forge-backup";
+/// Forge inventory drift repair (`crates/install`, I1d #1062).
+pub const SCHEDULE_FORGE_DOCTOR: &str = "forge-doctor";
 /// Daily release back (`crates/release`, S4d #923).
 pub const SCHEDULE_RELEASE_BACK: &str = "release-back";
 /// Bridge periodic usage poll (`crates/bridge`, S4e #1399).
