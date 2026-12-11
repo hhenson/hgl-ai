@@ -1,6 +1,7 @@
 //! Redaction for diagnostics and model evidence.
 
 use regex::Regex;
+use std::ops::Range;
 use std::sync::LazyLock;
 
 static SENSITIVE: LazyLock<Regex> = LazyLock::new(|| {
@@ -21,6 +22,42 @@ static SENSITIVE: LazyLock<Regex> = LazyLock::new(|| {
 /// Mask known credential shapes and local home paths.
 pub fn redact(s: &str) -> String {
     SENSITIVE.replace_all(s, "[redacted]").into_owned()
+}
+
+/// Byte ranges of known credentials and local home paths in the original text.
+pub fn sensitive_ranges(s: &str) -> impl Iterator<Item = Range<usize>> + '_ {
+    SENSITIVE.find_iter(s).map(|m| m.range())
+}
+
+/// Render a byte range, masking overlapping credentials and any additional spans
+/// mapped back to original offsets by a caller with a decoded view of the text.
+pub fn redact_range(
+    s: &str,
+    range: Range<usize>,
+    additional: impl Iterator<Item = Range<usize>>,
+) -> Vec<u8> {
+    let source = s.as_bytes();
+    let mut out = Vec::with_capacity(range.len());
+    if range.is_empty() {
+        return out;
+    }
+    let mut masks: Vec<_> = sensitive_ranges(s)
+        .take_while(|m| m.start < range.end)
+        .chain(additional)
+        .filter(|m| m.start < range.end && m.end > range.start)
+        .collect();
+    masks.sort_unstable_by_key(|m| m.start);
+    let mut start = range.start;
+    for m in masks {
+        let mask_start = m.start.max(range.start);
+        if mask_start >= start {
+            out.extend_from_slice(&source[start..mask_start]);
+            out.extend_from_slice(b"[redacted]");
+        }
+        start = start.max(m.end.min(range.end));
+    }
+    out.extend_from_slice(&source[start..range.end]);
+    out
 }
 
 pub fn redact_patch(patch: &str) -> String {

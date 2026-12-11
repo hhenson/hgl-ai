@@ -181,7 +181,7 @@ python -c 'import pyarrow; print("pyarrow", pyarrow.__version__)'
 python tools/shared_artifacts.py
 '''
 platforms = ["linux"]
-memcap_gb = 8
+memcap_gb = 4
 time = "40m"
 parser = "lines"
 patterns = { error = ['^deps: (?P<message>.+)', '^(?P<message>error: .+)', '^(?P<message>.+: FAILED)$'] }
@@ -211,7 +211,7 @@ run = '''
   -DHGRAPH_BUILD_PERSISTENCE_EXTENSION=ON -DHGRAPH_BUILD_FABRIC_EXTENSION=ON
 '''
 platforms = ["linux"]
-memcap_gb = 8
+memcap_gb = 4
 time = "30m"
 parser = "gcc"
 needs = ["step:deps"]
@@ -221,7 +221,7 @@ name = "asan-build"
 run = '. "$HGL_AI_BUILD_DIR/hgraph-deps.env" && cmake --build "$HGL_AI_BUILD_DIR/hgraph-asan"'
 platforms = ["linux"]
 address_limit = false
-memcap_gb = 64
+memcap_gb = 68
 time = "120m"
 parser = "gcc"
 needs = ["step:asan-configure"]
@@ -234,7 +234,7 @@ platforms = ["linux"]
 # a separate, dedicated run.
 env = { ASAN_OPTIONS = "detect_leaks=0:halt_on_error=1:abort_on_error=1" }
 address_limit = false
-memcap_gb = 64
+memcap_gb = 8
 time = "60m"
 parser = "ctest"
 needs = ["step:asan-build"]
@@ -250,7 +250,7 @@ python -m build --wheel --no-isolation --skip-dependency-check \
   "-Cbuild-dir=$HGL_AI_BUILD_DIR/wheel-build" --outdir "$HGL_AI_BUILD_DIR/dist" .
 '''
 platforms = ["linux"]
-memcap_gb = 64
+memcap_gb = 28
 time = "90m"
 parser = "gcc"
 needs = ["step:deps"]
@@ -272,9 +272,9 @@ uv run --no-sync --no-build python tests/install_consumer/check.py
 '''
 platforms = ["linux"]
 # Bound Rust/Arrow worker pools (deltalake/tokio, polars/rayon) on many-CPU hosts
-# under the 32 GiB cap so DeltaTable.__init__ does not abort (hgl-ai#862).
+# under the memory cap so DeltaTable.__init__ does not abort (hgl-ai#862).
 env = { TOKIO_WORKER_THREADS = "2", RAYON_NUM_THREADS = "2" }
-memcap_gb = 32
+memcap_gb = 16
 time = "60m"
 parser = "junit"
 artifacts = ["$HGL_AI_BUILD_DIR/pytest.xml"]
@@ -329,7 +329,7 @@ site=$("$vpy" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
 } > "$b/hgraph-ext.env"
 '''
 platforms = ["linux"]
-memcap_gb = 16
+memcap_gb = 4
 time = "60m"
 parser = "lines"
 paths = ["CMakeLists.txt", "pyproject.toml", "uv.lock", "cmake/**", "include/**", "src/**", "python/**", "external/**", "tools/**", "extensions/**"]
@@ -357,7 +357,7 @@ set -- "$b/$p-dist"/hgraph_$p-*.whl
 uv pip install --python "$vpy" --no-deps --force-reinstall "$1"
 '''
 platforms = ["linux"]
-memcap_gb = 64
+memcap_gb = 8
 time = "90m"
 parser = "gcc"
 paths = ["CMakeLists.txt", "pyproject.toml", "uv.lock", "cmake/**", "include/**", "src/**", "python/**", "external/**", "tools/**", "extensions/kafka/**"]
@@ -385,7 +385,7 @@ set -- "$b/$p-dist"/hgraph_$p-*.whl
 uv pip install --python "$vpy" --no-deps --force-reinstall "$1"
 '''
 platforms = ["linux"]
-memcap_gb = 64
+memcap_gb = 16
 time = "90m"
 parser = "gcc"
 paths = ["CMakeLists.txt", "pyproject.toml", "uv.lock", "cmake/**", "include/**", "src/**", "python/**", "external/**", "tools/**", "extensions/analytics/**"]
@@ -432,7 +432,7 @@ set -- "$b/$p-dist"/hgraph_$p-*.whl
 uv pip install --python "$vpy" --no-deps --force-reinstall "$1"
 '''
 platforms = ["linux"]
-memcap_gb = 64
+memcap_gb = 12
 time = "90m"
 parser = "gcc"
 paths = ["CMakeLists.txt", "pyproject.toml", "uv.lock", "cmake/**", "include/**", "src/**", "python/**", "external/**", "tools/**", "extensions/web/**"]
@@ -460,7 +460,7 @@ set -- "$b/$p-dist"/hgraph_$p-*.whl
 uv pip install --python "$vpy" --no-deps --force-reinstall "$1"
 '''
 platforms = ["linux"]
-memcap_gb = 64
+memcap_gb = 8
 time = "90m"
 parser = "gcc"
 paths = ["CMakeLists.txt", "pyproject.toml", "uv.lock", "cmake/**", "include/**", "src/**", "python/**", "external/**", "tools/**", "extensions/persistence/**"]
@@ -488,7 +488,7 @@ set -- "$b/$p-dist"/hgraph_$p-*.whl
 uv pip install --python "$vpy" --no-deps --force-reinstall "$1"
 '''
 platforms = ["linux"]
-memcap_gb = 64
+memcap_gb = 12
 time = "90m"
 parser = "gcc"
 paths = ["CMakeLists.txt", "pyproject.toml", "uv.lock", "cmake/**", "include/**", "src/**", "python/**", "external/**", "tools/**", "extensions/fabric/**", "extensions/persistence/**"]
@@ -509,7 +509,7 @@ python -m pytest extensions/kafka/python/tests -q -m integration \
   --junitxml="$b/pytest-kafka-integration.xml"
 '''
 platforms = ["linux"]
-memcap_gb = 32
+memcap_gb = 2
 time = "60m"
 parser = "junit"
 artifacts = ["$HGL_AI_BUILD_DIR/pytest-kafka.xml", "$HGL_AI_BUILD_DIR/pytest-kafka-integration.xml"]
@@ -528,7 +528,7 @@ python -m pytest extensions/analytics/python/tests -q -m "not wip and not integr
   --junitxml="$b/pytest-analytics.xml"
 '''
 platforms = ["linux"]
-memcap_gb = 32
+memcap_gb = 2
 time = "60m"
 parser = "junit"
 artifacts = ["$HGL_AI_BUILD_DIR/pytest-analytics.xml"]
@@ -547,7 +547,7 @@ python -m pytest extensions/web/python/tests -q -m "not wip and not integration"
   --junitxml="$b/pytest-web.xml"
 '''
 platforms = ["linux"]
-memcap_gb = 32
+memcap_gb = 2
 time = "60m"
 parser = "junit"
 artifacts = ["$HGL_AI_BUILD_DIR/pytest-web.xml"]
@@ -566,7 +566,7 @@ python -m pytest extensions/persistence/python/tests -q -m "not wip and not inte
   --junitxml="$b/pytest-persistence.xml"
 '''
 platforms = ["linux"]
-memcap_gb = 32
+memcap_gb = 2
 time = "60m"
 parser = "junit"
 artifacts = ["$HGL_AI_BUILD_DIR/pytest-persistence.xml"]
@@ -587,7 +587,7 @@ python -m pytest extensions/fabric/python/tests -q -m "not wip and not integrati
 python extensions/fabric/test_package/check.py
 '''
 platforms = ["linux"]
-memcap_gb = 32
+memcap_gb = 2
 time = "60m"
 parser = "junit"
 artifacts = ["$HGL_AI_BUILD_DIR/pytest-fabric.xml"]
@@ -623,7 +623,7 @@ case "$1" in *-macosx_26_0_arm64.whl) ;; *) echo "wheel-macos: not a macosx_26_0
 "$HGL_SDK_HGRAPH_PYTHON/bin/abi3audit" --strict "$1"
 '''
 platforms = ["macos"]
-memcap_gb = 64
+memcap_gb = 16
 time = "90m"
 parser = "clang"
 needs = ["sdk:hgraph-python", "tool:cmake", "tool:ninja", "source:date", "source:fmt", "source:spdlog", "source:simdjson"]
@@ -650,7 +650,7 @@ export CC=/usr/bin/clang CXX=/usr/bin/clang++ MACOSX_DEPLOYMENT_TARGET=26.0 PATH
 "$py" tests/install_consumer/check.py
 '''
 platforms = ["macos"]
-memcap_gb = 32
+memcap_gb = 4
 time = "60m"
 parser = "junit"
 artifacts = ["$HGL_AI_BUILD_DIR/pytest.xml"]
@@ -694,7 +694,7 @@ PY
 } > "$b/hgraph-ext.env"
 '''
 platforms = ["macos"]
-memcap_gb = 16
+memcap_gb = 4
 time = "30m"
 parser = "lines"
 paths = ["CMakeLists.txt", "pyproject.toml", "uv.lock", "cmake/**", "include/**", "src/**", "python/**", "external/**", "tools/**", "extensions/**"]
@@ -720,7 +720,7 @@ set -- "$b/$p-dist"/hgraph_$p-*.whl
 "$vpy" -m zipfile -e "$1" "$HGRAPH_EXT_SITE"
 '''
 platforms = ["macos"]
-memcap_gb = 64
+memcap_gb = 8
 time = "90m"
 parser = "clang"
 paths = ["CMakeLists.txt", "pyproject.toml", "uv.lock", "cmake/**", "include/**", "src/**", "python/**", "external/**", "tools/**", "extensions/kafka/**"]
@@ -746,7 +746,7 @@ set -- "$b/$p-dist"/hgraph_$p-*.whl
 "$vpy" -m zipfile -e "$1" "$HGRAPH_EXT_SITE"
 '''
 platforms = ["macos"]
-memcap_gb = 64
+memcap_gb = 12
 time = "90m"
 parser = "clang"
 paths = ["CMakeLists.txt", "pyproject.toml", "uv.lock", "cmake/**", "include/**", "src/**", "python/**", "external/**", "tools/**", "extensions/analytics/**"]
@@ -772,7 +772,7 @@ set -- "$b/$p-dist"/hgraph_$p-*.whl
 "$vpy" -m zipfile -e "$1" "$HGRAPH_EXT_SITE"
 '''
 platforms = ["macos"]
-memcap_gb = 64
+memcap_gb = 8
 time = "90m"
 parser = "clang"
 paths = ["CMakeLists.txt", "pyproject.toml", "uv.lock", "cmake/**", "include/**", "src/**", "python/**", "external/**", "tools/**", "extensions/web/**"]
@@ -798,7 +798,7 @@ set -- "$b/$p-dist"/hgraph_$p-*.whl
 "$vpy" -m zipfile -e "$1" "$HGRAPH_EXT_SITE"
 '''
 platforms = ["macos"]
-memcap_gb = 64
+memcap_gb = 4
 time = "90m"
 parser = "clang"
 paths = ["CMakeLists.txt", "pyproject.toml", "uv.lock", "cmake/**", "include/**", "src/**", "python/**", "external/**", "tools/**", "extensions/persistence/**"]
@@ -824,7 +824,7 @@ set -- "$b/$p-dist"/hgraph_$p-*.whl
 "$vpy" -m zipfile -e "$1" "$HGRAPH_EXT_SITE"
 '''
 platforms = ["macos"]
-memcap_gb = 64
+memcap_gb = 8
 time = "90m"
 parser = "clang"
 paths = ["CMakeLists.txt", "pyproject.toml", "uv.lock", "cmake/**", "include/**", "src/**", "python/**", "external/**", "tools/**", "extensions/fabric/**", "extensions/persistence/**"]

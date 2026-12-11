@@ -1,8 +1,9 @@
 //! `junit`, `catch2`: JUnit XML (`<testcase>` with `<failure>`, `<error>` or `<skipped>`),
 //! as CTest's `--output-junit`, Catch2's `--reporter junit` and GoogleTest's
 //! `--gtest_output=xml` write it. A small reader of its own: elements, attributes, text,
-//! CDATA, comments and the five entities; anything else is skipped.
+//! CDATA, comments and entity references; anything else is skipped.
 
+use super::xml::unescape;
 use super::{Found, Outcome, Parsed, Severity, TestCase, clip};
 
 pub fn parse(xml: &[u8], source: Option<&str>) -> Parsed {
@@ -231,7 +232,7 @@ impl Reader<'_> {
                 });
             }
             let e = find(rest, b"<").map_or(self.b.len(), |i| self.pos + i);
-            let t = unescape(&String::from_utf8_lossy(&self.b[self.pos..e]));
+            let t = unescape(&String::from_utf8_lossy(&self.b[self.pos..e])).into_owned();
             self.pos = e;
             return Some(Tok::Text(t));
         }
@@ -274,50 +275,8 @@ fn parse_tag(t: &str) -> (String, Vec<(String, String)>) {
         };
         let body = &after[1..];
         let Some(close) = body.find(q) else { break };
-        attrs.push((key, unescape(&body[..close])));
+        attrs.push((key, unescape(&body[..close]).into_owned()));
         rest = &body[close + 1..];
     }
     (name.to_string(), attrs)
-}
-
-fn unescape(s: &str) -> String {
-    if !s.contains('&') {
-        return s.to_string();
-    }
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    while let Some(i) = rest.find('&') {
-        out.push_str(&rest[..i]);
-        rest = &rest[i..];
-        let Some(semi) = rest.find(';').filter(|n| *n <= 10) else {
-            out.push('&');
-            rest = &rest[1..];
-            continue;
-        };
-        let ent = &rest[1..semi];
-        let ch = match ent {
-            "lt" => Some('<'),
-            "gt" => Some('>'),
-            "amp" => Some('&'),
-            "quot" => Some('"'),
-            "apos" => Some('\''),
-            _ if ent.starts_with("#x") => u32::from_str_radix(&ent[2..], 16)
-                .ok()
-                .and_then(char::from_u32),
-            _ if ent.starts_with('#') => ent[1..].parse().ok().and_then(char::from_u32),
-            _ => None,
-        };
-        match ch {
-            Some(c) => {
-                out.push(c);
-                rest = &rest[semi + 1..];
-            }
-            None => {
-                out.push('&');
-                rest = &rest[1..];
-            }
-        }
-    }
-    out.push_str(rest);
-    out
 }

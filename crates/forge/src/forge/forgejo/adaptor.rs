@@ -1,4 +1,4 @@
-//! Loopback ingress for signed Forgejo merge deliveries (A1c).
+//! Loopback ingress for signed Forgejo deliveries.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -24,10 +24,15 @@ use super::ForgejoForge;
 use crate::forge::{ResolvedRepo, RoleCredential, private_text};
 use crate::{Result, invalid, io_err};
 
+mod normalize;
+mod review;
+mod sync;
+use normalize::Delivery;
+
 pub const ROLE: &str = "forge-adaptor";
 const SIGNATURE: &str = "x-forgejo-signature";
 const EVENT: &str = "x-forgejo-event";
-const PULL_REQUEST: &str = "pull_request";
+const EVENT_TYPE: &str = "x-forgejo-event-type";
 const MAX_BODY: usize = 4 * 1024 * 1024;
 const BODY_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -35,6 +40,8 @@ struct Ingress {
     path: String,
     key: Hmac<Sha256>,
     main_branch: String,
+    subscriptions: Vec<String>,
+    review_bot: String,
     repos: BTreeMap<String, ForgejoForge<'static>>,
     bus: Bus,
     stats: Arc<Stats>,
@@ -67,7 +74,7 @@ pub struct Receiver {
 }
 
 impl Receiver {
-    /// Bind to a named merge webhook's HTTP URL and admit active Forgejo
+    /// Bind to a named webhook's HTTP URL and admit active Forgejo
     /// repositories provisioned for that hook.
     pub async fn bind(cfg: &Config, hook: &str, bus: Bus) -> Result<Self> {
         if bus.credential_role() != Some(ROLE) {
@@ -83,9 +90,13 @@ impl Receiver {
             .webhooks
             .get(hook)
             .ok_or_else(|| invalid("no such configured forge webhook"))?;
-        if !webhook.events.iter().any(|event| event == PULL_REQUEST) {
+        if !webhook
+            .events
+            .iter()
+            .any(|event| Delivery::supports_subscription(event))
+        {
             return Err(invalid(
-                "the selected Forgejo webhook must subscribe to pull_request",
+                "the selected Forgejo webhook has no supported subscriptions",
             ));
         }
         let (addr, path) = endpoint(&webhook.url)?;
@@ -113,10 +124,17 @@ impl Receiver {
                 ..RoleCredential::default()
             };
             let resolved = ResolvedRepo::from_config(resolved);
-            repos.insert(
-                resolved.full_name().to_ascii_lowercase(),
-                ForgejoForge::from_resolved(resolved, credential)?,
-            );
+            if repos
+                .insert(
+                    resolved.full_name().to_ascii_lowercase(),
+                    ForgejoForge::from_resolved(resolved, credential)?,
+                )
+                .is_some()
+            {
+                return Err(invalid(
+                    "the selected Forgejo webhook has ambiguous repository names",
+                ));
+            }
         }
         if repos.is_empty() {
             return Err(invalid(
@@ -137,6 +155,8 @@ impl Receiver {
                 path,
                 key,
                 main_branch,
+                subscriptions: webhook.events.clone(),
+                review_bot: cfg.github.review_bot.clone(),
                 repos,
                 bus,
                 stats: Arc::default(),
@@ -247,22 +267,41 @@ async fn delivery(ingress: &Ingress, request: Request) -> std::result::Result<()
         .and_then(|value| value.to_str().ok())
         .filter(|value| !value.is_empty())
         .ok_or(StatusCode::BAD_REQUEST)?;
-    if event != PULL_REQUEST {
+    if !Delivery::supports_header(event) {
         return Ok(());
     }
     let payload: Value = serde_json::from_slice(&bytes).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let Some(delivery) = Delivery::route(event, &payload) else {
+        return Ok(());
+    };
+    let event_type = parts
+        .headers
+        .contains_key(EVENT_TYPE)
+        .then(|| {
+            single_header(&parts.headers, EVENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .ok_or(StatusCode::BAD_REQUEST)
+        })
+        .transpose()?;
+    if !delivery.in_scope(event_type, &ingress.subscriptions) {
+        return Ok(());
+    }
     let full_name = payload["repository"]["full_name"]
         .as_str()
         .ok_or(StatusCode::BAD_REQUEST)?;
     let Some(repo) = ingress.repos.get(&full_name.to_ascii_lowercase()) else {
         return Ok(());
     };
-    if let Some(fact) = repo
-        .merge_from_delivery(&ingress.main_branch, &payload)
-        .await
-        .map_err(|_| StatusCode::BAD_GATEWAY)?
+    for event in delivery
+        .normalize(
+            repo,
+            &ingress.main_branch,
+            &ingress.review_bot,
+            &payload,
+            hgl_ai_proto::utc_now_stamp(),
+        )
+        .await?
     {
-        let event = fact.into_event(hgl_ai_proto::utc_now_stamp(), ROLE.into());
         ingress
             .bus
             .publish_hub_event(&event)

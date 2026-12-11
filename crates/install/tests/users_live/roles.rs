@@ -2,6 +2,7 @@ use super::*;
 
 #[tokio::test]
 async fn forge_adaptor_grants_survive_reprovisioning() {
+    use hgl_ai_proto::events::forge::ForgeFact;
     use hgl_ai_proto::{Event, EventKind, MergeFact, STREAM_EVENTS, responder_consumer};
 
     for accounts in [false, true] {
@@ -62,6 +63,19 @@ async fn forge_adaptor_grants_survive_reprovisioning() {
             assert!(!adaptor.publish_hub_event(&event).await.unwrap().duplicate);
             assert_eq!(admin.event_find(&event.id).await.unwrap(), Some(event));
         }
+        let opened = ForgeFact::PullRequestOpened
+            .into_event(
+                "demo",
+                Some(7),
+                Some(&head),
+                at.into(),
+                "forge-adaptor".into(),
+            )
+            .unwrap();
+        denied(seat.publish_hub_event(&opened).await);
+        denied(lander.publish_hub_event(&opened).await);
+        assert!(!adaptor.publish_hub_event(&opened).await.unwrap().duplicate);
+        assert_eq!(admin.event_find(&opened.id).await.unwrap(), Some(opened));
         let gate = Event {
             repo: Some("demo".into()),
             commit: Some(head),

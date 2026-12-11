@@ -507,6 +507,7 @@ impl Local {
             log,
             &self.seatbelt_roots(&home),
             self.proxy_port,
+            step.macos_debug,
         )?;
         self.grant_step_paths(ws, step.cargo.as_ref(), |path, write| {
             run.grant(path, write).map(drop)
@@ -1312,6 +1313,7 @@ cargo fetch --offline --locked --target "$host""#;
             mem_bytes: 1 << 30,
             time: Duration::from_secs(120),
             address_limit: false,
+            macos_debug: false,
         };
         let cap = CapSpec::new(step.mem_bytes)
             .with_time(step.time)
@@ -2240,6 +2242,7 @@ touch "$TMPDIR/proof""#
             mem_bytes: 1 << 30,
             time: Duration::from_secs(10),
             address_limit: true,
+            macos_debug: false,
             cargo: None,
         };
         // The recorded command's nonce reaches the step through `env -i` (BUILD-19).
@@ -2309,6 +2312,7 @@ touch "$TMPDIR/proof""#
             mem_bytes: 1 << 30,
             time: Duration::from_secs(10),
             address_limit: true,
+            macos_debug: false,
         };
         for mode in [
             MacStepMode::MultiUser,

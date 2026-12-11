@@ -778,6 +778,7 @@ mod tests {
             commit: None,
             pr: None,
             merge: None,
+            forge: None,
             task: None,
             note: None,
             turn: None,
