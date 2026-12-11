@@ -132,9 +132,15 @@ Use the JSON body below for `receipt`.
 - `ready` notes and receipts name your model family and model.
 - Build and test with `hgl-ai build run` (each step is capped; exit 0 pass, 1 fail, 3 not
   run). Read its summary, not the log; open the log by byte range only when the summary
-  is not enough. Run local builds in the foreground, never background them in the shell;
-  wait for and report their summaries before ending the turn. A long or other-platform build: `--platform P --detach` (a builder runs
-  it, so it outlives your turn), then `build wait ID`.
+  is not enough. Your turn's prompt says which case holds on your host (hgl-ai#1797).
+  With `[builder] worktree = true`, `hgl-ai build run` sends the worktree to the host's
+  builder and returns: end the turn after it; the build's receipt starts your next turn
+  with the summary. Do not wait in the turn and do not run `build wait`. Without it, run
+  local builds in the foreground, never background them in the shell; wait for and report
+  their summaries before ending the turn. An other-platform build in a turn:
+  `--platform P` (a builder runs it, so it outlives your turn); it returns once the
+  builder records the job, and its receipt starts your next turn. Outside a turn,
+  `--platform P --detach`, then `build wait ID`.
   Not run (a missing SDK, tool or recipe) goes to the controller as `blocked`; never work
   around it. A recipe change is a pull request to the repository's `recipes/`.
 - Use scripted or virtual time in unit tests. Put real-time and real-process tests
@@ -215,7 +221,9 @@ implementation seat, then recheck availability before assigning. Write no code.
 **Implementor.** One issue at a time in `$HGL_AI_TASK_DIR/src`, on the branch
 the bridge made. Format, lint and test under `cap`, push, then send `ready`;
 the bridge refuses a dirty tree or a head that is not the pushed branch head.
-Run local builds in the foreground. When resolving merge
+Build as the Rules say: with `[builder] worktree = true` end the turn after
+`build run` and let its receipt resume you; without it run local builds in the
+foreground. When resolving merge
 conflicts, keep the merge commit separate from other fixes. Answer `sendback`
 with new commits; never force-push reviewed history unless told.
 

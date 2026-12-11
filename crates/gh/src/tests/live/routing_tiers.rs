@@ -82,6 +82,7 @@ async fn setup(b: &Bus) -> (crate::Settings, Seat, Seat, Seat) {
         updated_at: utc_now_stamp(),
         bridge: None,
         accounts_capable: false,
+        seat_builds: None,
     })
     .await
     .unwrap();

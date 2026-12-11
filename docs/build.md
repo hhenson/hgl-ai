@@ -333,7 +333,17 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   summary says `worktree` (text `+worktree`). Worktree jobs carry job format version 3.
   With `[builder] worktree = true` on a seat host, `build run` without `--platform` uses this
   path through the host builder whose label is exactly `cfg.host`; false preserves the
-  in-process default. Production submission uses a temporary index for `read-tree`, `add -A`,
+  in-process default. The implementor's prompt follows the setting (hgl-ai#1797): with
+  it, `build run` returns once the job is sent and the turn ends after it, the receipt
+  starting the next turn with the summary (no `build wait` in the turn); without it, the
+  build runs in the turn's processes and the seat waits for its summary before the turn
+  ends. Each bridge reports the setting in its host record (`seat_builds`: `builder` or
+  `foreground`), and a controller turn's prompt carries `Seat builds: HOST MODE, ...` for
+  every host with seats (`unreported` from an older bridge). A foreground `build run` of a
+  whole recipe (no `--steps`) in an implementor's turn, on a host with a registered builder
+  labelled `cfg.host`, prints `this build holds the turn; [builder] worktree = true sends it
+  to the builder` before it starts, and still runs. Turning the setting on is the
+  operator's deployment step on each seat host. Production submission uses a temporary index for `read-tree`, `add -A`,
   `write-tree` and `commit-tree -p HEAD`, then exports through a temporary repository into
   `<work_root>/snapshots/<build-id>.bundle`. It changes no worktree file, real index or ref.
   Every newly created staging parent, including an absent work root, is made mode 0755;

@@ -111,6 +111,7 @@ async fn coordinator_routes_first_findings_and_keeps_escalation_with_controller(
         updated_at: utc_now_stamp(),
         bridge: None,
         accounts_capable: false,
+        seat_builds: None,
     };
     b.host_put(&h).await.unwrap();
 
@@ -599,6 +600,7 @@ async fn routing_replans_unsent_reviews_on_recovery() {
         updated_at: utc_now_stamp(),
         bridge: None,
         accounts_capable: false,
+        seat_builds: None,
     })
     .await
     .unwrap();
@@ -747,6 +749,7 @@ impl Parked {
             updated_at: utc_now_stamp(),
             bridge: None,
             accounts_capable: false,
+            seat_builds: None,
         })
         .await
         .unwrap();
@@ -1264,6 +1267,7 @@ async fn a_reviewers_ready_on_its_reviewed_pr_is_review_done_not_an_escalation()
         updated_at: utc_now_stamp(),
         bridge: None,
         accounts_capable: false,
+        seat_builds: None,
     })
     .await
     .unwrap();
