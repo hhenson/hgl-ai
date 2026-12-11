@@ -249,6 +249,7 @@ mod tests {
                 min_free_gb: None,
                 free_measured: false,
                 bridge: None,
+                seat_builds: None,
                 accounts_capable: false,
                 updated_at: hgl_ai_proto::utc_now_stamp(),
             }];
