@@ -2391,24 +2391,24 @@ async fn execute_job(
             }
         };
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Summary>();
+        // The hub writes after a cancellation share one budget, from the cancellation.
+        let budget = StopBudget::new(cancel);
         let fwd = {
             let job = job.clone();
-            let (bus, dir, lane, cancel) =
-                (bus.clone(), log_dir.clone(), lane.clone(), cancel.clone());
+            let (bus, dir, lane, budget) =
+                (bus.clone(), log_dir.clone(), lane.clone(), budget.clone());
             tokio::spawn(async move {
                 while let Some(s) = rx.recv().await {
                     let _ = store::write_status(&dir, &s);
-                    if lane.awake(&bus).await {
-                        // Bounded once cancelled: a lane stopping for a partition must not
-                        // wait out the hub's request timeout for each last update.
-                        if let Some(Err(e)) = bounded_when_cancelled(
-                            &cancel,
-                            store::run_put_claimed(&bus, &s, &job, seq),
-                        )
-                        .await
-                        {
-                            tracing::warn!("writing run {}: {e}", s.id);
+                    let put = budget.run(async {
+                        if lane.awake(&bus).await {
+                            store::run_put_claimed(&bus, &s, &job, seq).await.err()
+                        } else {
+                            None
                         }
+                    });
+                    if let Some(Some(e)) = put.await {
+                        tracing::warn!("writing run {}: {e}", s.id);
                     }
                 }
             })
@@ -2557,10 +2557,13 @@ async fn execute_job(
             s.status = BuildStatus::Queued;
             s.ended_at = None;
             s.reason = Some(store::SHUTDOWN_REQUEUE.into());
-            if lane.awake(bus).await {
-                let _ =
-                    bounded_when_cancelled(cancel, store::run_put_claimed(bus, &s, job, seq)).await;
-            }
+            let _ = budget
+                .run(async {
+                    if lane.awake(bus).await {
+                        let _ = store::run_put_claimed(bus, &s, job, seq).await;
+                    }
+                })
+                .await;
             return None;
         }
         return Some(driven.summary);
@@ -2655,17 +2658,54 @@ const HELD_MAX: usize = 64;
 /// The longest a lane spends signalling the hub about all the jobs it holds at once.
 const HUB_SIGNALS: Duration = Duration::from_secs(5);
 
-/// `fut`, given at most [`HUB_SIGNALS`] once `cancel` is set (`None` when it ran out): a
-/// lane stopping for a partition or a lost lease must not wait on the hub's request
-/// timeout for each write. Uncancelled, `fut` runs as it is.
-async fn bounded_when_cancelled<T>(
-    cancel: &Cancel,
-    fut: impl std::future::Future<Output = T>,
-) -> Option<T> {
-    if !cancel.is_cancelled() {
-        return Some(fut.await);
+/// The hub writes of one job after it is cancelled: they share [`HUB_SIGNALS`] from the
+/// moment of cancellation, a write already waiting on the hub included, so a lane stopping
+/// for a partition or a lost lease waits that long once, not the hub's request timeout for
+/// each write. Before cancellation a write runs as it is. A clone shares the deadline.
+#[derive(Clone)]
+struct StopBudget {
+    at: Arc<std::sync::OnceLock<tokio::time::Instant>>,
+    cancelled: watch::Receiver<bool>,
+    _hook: Arc<crate::exec::Hook>,
+}
+
+impl StopBudget {
+    fn new(cancel: &Cancel) -> StopBudget {
+        let at = Arc::new(std::sync::OnceLock::new());
+        let (tx, cancelled) = watch::channel(false);
+        let hook = {
+            let at = at.clone();
+            cancel.hook(move || {
+                let _ = at.set(tokio::time::Instant::now() + HUB_SIGNALS);
+                tx.send_replace(true);
+            })
+        };
+        StopBudget {
+            at,
+            cancelled,
+            _hook: Arc::new(hook),
+        }
     }
-    tokio::time::timeout(HUB_SIGNALS, fut).await.ok()
+
+    /// `fut`, or `None` once the budget since cancellation is spent.
+    async fn run<T>(&self, fut: impl std::future::Future<Output = T>) -> Option<T> {
+        let mut cancelled = self.cancelled.clone();
+        tokio::pin!(fut);
+        let at = match self.at.get() {
+            Some(at) => *at,
+            None => {
+                tokio::select! {
+                    r = &mut fut => return Some(r),
+                    _ = cancelled.wait_for(|c| *c) => {}
+                }
+                self.at
+                    .get()
+                    .copied()
+                    .unwrap_or_else(|| tokio::time::Instant::now() + HUB_SIGNALS)
+            }
+        };
+        tokio::time::timeout_at(at, fut).await.ok()
+    }
 }
 
 /// How long a job handed back at the held limit stays away: pulls in between can bring
@@ -3742,5 +3782,65 @@ mod tests {
         assert_eq!(queued_ms("20261207T101600Z", now), Some(0));
         assert_eq!(queued_ms("yesterday", now), None);
         assert_eq!(queued_ms("", now), None);
+    }
+
+    /// hgl-ai#1699: a hub write already waiting when the job is cancelled gets
+    /// `HUB_SIGNALS` from the cancellation, not the hub's whole request timeout; until
+    /// then it is not bounded at all.
+    #[tokio::test(start_paused = true)]
+    async fn a_write_in_flight_at_cancellation_gets_the_budget_from_then() {
+        use tokio::time::advance;
+
+        let cancel = Cancel::default();
+        let budget = StopBudget::new(&cancel);
+        let write = tokio::spawn(async move { budget.run(std::future::pending::<()>()).await });
+        tokio::task::yield_now().await;
+        advance(Duration::from_secs(3600)).await;
+        assert!(!write.is_finished(), "bounded before any cancellation");
+        cancel.cancel();
+        tokio::task::yield_now().await;
+        advance(HUB_SIGNALS - Duration::from_millis(1)).await;
+        assert!(!write.is_finished(), "ended before the budget");
+        advance(Duration::from_millis(1)).await;
+        assert_eq!(write.await.unwrap(), None);
+    }
+
+    /// hgl-ai#1699: several buffered updates share one budget, so the lane waits
+    /// `HUB_SIGNALS` in all after the cancellation, and a write that answers in time still
+    /// completes.
+    #[tokio::test(start_paused = true)]
+    async fn buffered_writes_share_one_budget_from_the_cancellation() {
+        use tokio::time::{Instant, advance};
+
+        let cancel = Cancel::default();
+        let budget = StopBudget::new(&cancel);
+        assert_eq!(budget.run(async { 7 }).await, Some(7));
+        let writes = tokio::spawn(async move {
+            let mut ended = Vec::new();
+            for _ in 0..3 {
+                ended.push(budget.run(std::future::pending::<()>()).await);
+            }
+            (ended, Instant::now())
+        });
+        tokio::task::yield_now().await;
+        advance(Duration::from_secs(2)).await;
+        let cancelled_at = Instant::now();
+        cancel.cancel();
+        let (ended, at) = writes.await.unwrap();
+        assert_eq!(ended, vec![None, None, None]);
+        assert_eq!(at - cancelled_at, HUB_SIGNALS);
+    }
+
+    /// A job cancelled before its budget exists still gets the budget, from that moment.
+    #[tokio::test(start_paused = true)]
+    async fn a_budget_made_after_cancellation_starts_at_once() {
+        use tokio::time::Instant;
+
+        let cancel = Cancel::default();
+        cancel.cancel();
+        let budget = StopBudget::new(&cancel);
+        let start = Instant::now();
+        assert_eq!(budget.run(std::future::pending::<()>()).await, None);
+        assert_eq!(Instant::now() - start, HUB_SIGNALS);
     }
 }
