@@ -909,3 +909,106 @@ fn every_identity_stays_on_its_lane() {
     assert_ne!(of(&remote("mac1")), of(&remote("mac2")));
     assert_eq!(of(&remote("mac1")), of(&remote("mac1")));
 }
+
+/// r6 (review on 80831a20): attach-only. B attaches to A and goes back to the inbox; A
+/// passes; C runs the same identity and fails. The redelivered B, restoring A, must not
+/// answer with A's pass: a later judged run exists, so B is admitted afresh and runs.
+/// With C still running instead, A's pass still answers B.
+#[tokio::test(start_paused = true)]
+async fn a_restored_leaders_pass_never_answers_after_a_later_judged_run() {
+    let attach_only = Policy {
+        reuse_pass: None,
+        ..POLICY
+    };
+    for c_ends in [true, false] {
+        let hub = Fake::new();
+        let j = job("a");
+        let key = ident(&j).key();
+        let id = ident(&j);
+        admit(
+            &mut hub.clone(),
+            &me("a", "lab1"),
+            &id,
+            &attach_only,
+            None,
+            || false,
+        )
+        .await
+        .unwrap();
+        // B attaches, then a read fails: back to the inbox, its leader kept on disk.
+        let dir = tempfile::tempdir().unwrap();
+        let first = {
+            let (mut hub, id, path) = (hub.clone(), ident(&j), dir.path().to_path_buf());
+            async move {
+                let mut saving = Saving {
+                    hub: &mut hub,
+                    dir: &path,
+                    key: id.key(),
+                };
+                admit(
+                    &mut saving,
+                    &me("b", "lab1"),
+                    &id,
+                    &attach_only,
+                    None,
+                    || false,
+                )
+                .await
+            }
+        };
+        let fail = {
+            let hub = hub.clone();
+            async move {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                hub.world.borrow_mut().fail_reads = 1;
+            }
+        };
+        let (first, ()) = tokio::join!(first, fail);
+        assert!(first.is_err());
+        // A passes; C leads (attach-only: no pass reuse) and, in the first case, fails.
+        let mut other = hub.clone();
+        let a = summary("a", "lab1", BuildStatus::Pass, other.now());
+        conclude(&mut other, &key, &a).await.unwrap();
+        let c = admit(
+            &mut other,
+            &me("c", "lab1"),
+            &id,
+            &attach_only,
+            None,
+            || false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(c, Some(Outcome::Run(Some(key.clone()))));
+        if c_ends {
+            let c = summary("c", "lab1", BuildStatus::Fail, other.now());
+            conclude(&mut other, &key, &c).await.unwrap();
+        }
+        let restored = restore_attached(dir.path(), &key);
+        assert_eq!(restored.as_deref(), Some("a"));
+        let again = admit(
+            &mut hub.clone(),
+            &me("b", "lab1"),
+            &id,
+            &attach_only,
+            restored,
+            || false,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        if c_ends {
+            assert_eq!(
+                again,
+                Outcome::Run(Some(key.clone())),
+                "admitted afresh: it runs"
+            );
+            assert_eq!(hub.record(&key).unwrap().leader, "b");
+        } else {
+            assert!(
+                matches!(&again, Outcome::Answer(s, ReuseKind::Attached) if s.id == "a"),
+                "{again:?}"
+            );
+        }
+    }
+}

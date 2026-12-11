@@ -263,12 +263,22 @@ pub async fn admit<H: Hub>(
         let read = hub.read(&key).await?;
         // The leader it attached to is no longer the record's (it ended and another
         // job leads now, or the record was swept): its own result decides, if judged.
-        if let Some(leader) = followed.as_deref()
+        // A pass of it never answers once a later run of the identity is judged (no stale
+        // pass, BUILD-26): the job is then admitted afresh, as a new job would be.
+        if let Some(leader) = followed.clone()
             && read.as_ref().is_none_or(|(a, _)| a.leader != leader)
-            && let Some(s) = hub.result(&result_key(&key, leader)).await?
+            && let Some(s) = hub.result(&result_key(&key, &leader)).await?
             && judged(&s)
         {
-            return Ok(Some(Outcome::Answer(Box::new(s), ReuseKind::Attached)));
+            let superseded = s.status == BuildStatus::Pass
+                && read
+                    .as_ref()
+                    .and_then(|(a, _)| a.ended.as_deref())
+                    .is_some_and(judged);
+            if !superseded {
+                return Ok(Some(Outcome::Answer(Box::new(s), ReuseKind::Attached)));
+            }
+            followed = None;
         }
         let now = hub.now();
         let (step, revision) = match &read {
