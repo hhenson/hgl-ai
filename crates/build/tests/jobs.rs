@@ -3722,11 +3722,15 @@ async fn a_promotion_waiting_for_an_adopted_build_keeps_the_remote_registered() 
     until(
         "the promotion did not wait for the adopted build",
         || async {
+            // The record says so explicitly: an outgoing builder gone from it alone may be
+            // seen a heartbeat before the promotion starts, with a slot still free.
             win1().await.is_some_and(|b| {
-                b.outgoing.is_none()
+                b.takeover_pending
+                    && b.outgoing.is_none()
                     && b.waiting.is_none()
                     && b.busy == 1
                     && b.reachable
+                    && !b.ready()
                     && b.reason.is_none()
             })
         },
@@ -3754,8 +3758,8 @@ async fn a_promotion_waiting_for_an_adopted_build_keeps_the_remote_registered() 
     .await;
     let b = win1().await.expect("the remote left the hub");
     assert_eq!(
-        (b.state.as_str(), b.busy, b.reachable),
-        ("active", 1, true),
+        (b.state.as_str(), b.busy, b.reachable, b.takeover_pending),
+        ("active", 1, true, true),
         "{b:?}"
     );
     assert!(

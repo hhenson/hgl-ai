@@ -487,10 +487,10 @@ impl Lane {
         // Another outage within the same window can be a second restart.
         let restart_window = self.restart_window(remote_boot.filter(|_| connected));
         // A promotion waiting for the builds it runs under the adopted marker leaves the
-        // lane reachable and busy, not down (hgl-ai#1712).
+        // lane reachable and busy, not down, and not ready for a new job (hgl-ai#1712).
+        let promoting = self.promoting.load(Ordering::SeqCst);
         let ready = self.conn.is_none()
-            || (self.swept.load(Ordering::SeqCst)
-                && (!self.promoting.load(Ordering::SeqCst) || self.busy() > 0));
+            || (self.swept.load(Ordering::SeqCst) && (!promoting || self.busy() > 0));
         BuilderRecord {
             projected_bases: true,
             power: Default::default(),
@@ -547,6 +547,7 @@ impl Lane {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone(),
+            takeover_pending: promoting,
         }
     }
 }

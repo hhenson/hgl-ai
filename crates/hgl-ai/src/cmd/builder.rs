@@ -573,6 +573,12 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
                     .as_ref()
                     .map(|o| format!(" handover: outgoing PID {} has {} jobs left", o.pid, o.jobs))
                     .unwrap_or_default();
+                // Taking the remote over (hgl-ai#1712): its running builds finish first.
+                let handover = if b.takeover_pending {
+                    format!("{handover} remote takeover pending")
+                } else {
+                    handover
+                };
                 let waiting = b
                     .waiting
                     .as_ref()

@@ -362,6 +362,7 @@ async fn a_lost_running_with_a_queued_replacement_is_asked_once() {
         restarts: None,
         outgoing: None,
         waiting: None,
+        takeover_pending: false,
         remote_boot: None,
         restart_window: None,
     };

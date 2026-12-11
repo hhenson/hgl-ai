@@ -621,6 +621,11 @@ pub struct BuilderRecord {
     /// Jobs it accepted and has not started (hgl-ai#1530), and why they wait.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting: Option<WaitingJobs>,
+    /// A remote lane taking the remote over from the outgoing builder of a handover: it
+    /// starts no job until the builds it runs under that builder's marker finish
+    /// (hgl-ai#1712). Not [`Self::ready`], though reachable: a job sent to it waits.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub takeover_pending: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -741,9 +746,13 @@ pub fn change_key(issue: u64, head: &str) -> String {
 }
 
 impl BuilderRecord {
-    /// Takes new jobs now: active, reachable, and a slot free.
+    /// Takes new jobs now: active, reachable, no remote takeover pending, and a slot free.
     pub fn ready(&self) -> bool {
-        self.power.awake() && self.state == "active" && self.reachable && self.busy < self.slots
+        self.power.awake()
+            && self.state == "active"
+            && self.reachable
+            && !self.takeover_pending
+            && self.busy < self.slots
     }
 }
 
