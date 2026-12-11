@@ -353,9 +353,9 @@ impl<B: BusApi> Execution<'_, B> {
         })
     }
 
-    pub(crate) async fn turn(&self, job: Job) -> TurnOut {
+    pub(crate) async fn turn(&self, mut job: Job) -> TurnOut {
         let binding_idx = job.binding_idx;
-        let turn_id = self.host.next_turn_id(job.seat.name());
+        let turn_id = job.turn_id.clone();
         let mut draft = Draft::new(
             self.cfg,
             job.seat.config(),
@@ -363,7 +363,7 @@ impl<B: BusApi> Execution<'_, B> {
             &job.notes,
             turn_id.clone(),
         );
-        let outcome = self.turn_inner(&job, &turn_id, &mut draft).await;
+        let outcome = self.turn_inner(&mut job, &turn_id, &mut draft).await;
         // A busy attempt ran no turn: the bridge retries it, and it is not a record.
         if draft.capture && !matches!(outcome, Outcome::Busy(_)) {
             draft.finish(&outcome);
@@ -373,12 +373,17 @@ impl<B: BusApi> Execution<'_, B> {
         }
         // The controller carried these failed events; only a clean turn has answered
         // them, so a failed one leaves them for the next batch (hgl-ai#1023).
-        if matches!(outcome, Outcome::Clean)
-            && let Some((seq, at)) = draft.failed_cursor.take()
-        {
-            self.host
-                .record_failed_cursor(job.seat.name(), seq, at)
-                .await;
+        if matches!(outcome, Outcome::Clean) {
+            if let Some((seq, at)) = draft.failed_cursor.take() {
+                self.host
+                    .record_failed_cursor(job.seat.name(), seq, at)
+                    .await;
+            }
+            if let Some((seq, at)) = draft.soft_limit_cursor.take() {
+                self.host
+                    .record_soft_limit_cursor(job.seat.name(), seq, at)
+                    .await;
+            }
         }
         TurnOut {
             outcome,
@@ -386,7 +391,7 @@ impl<B: BusApi> Execution<'_, B> {
         }
     }
 
-    async fn turn_inner(&self, job: &Job, turn_id: &str, draft: &mut Draft) -> Outcome {
+    async fn turn_inner(&self, job: &mut Job, turn_id: &str, draft: &mut Draft) -> Outcome {
         let seat = &job.seat;
         let name = seat.name().clone();
         let pr_verdict = matches!(job.create, Some((_, Create::PullRequest { .. })));
@@ -635,8 +640,19 @@ impl<B: BusApi> Execution<'_, B> {
         };
         // The turn's directory, for the audit file and the record's `$TASK` redaction.
         draft.set_task_dir(&dir);
-        match *job.stop.borrow() {
+        match job.stop.borrow().clone() {
             Stop::Now => return Outcome::Stopped,
+            Stop::SoftLimitEnd(reason) => {
+                return Outcome::Failed(Box::new(Failure {
+                    why: format!("controller ended: {reason}"),
+                    ending: Ending::ControllerEnded { reason },
+                    cause: None,
+                    progress: String::new(),
+                    note: None,
+                    task: job.target.task().cloned(),
+                    turn_id: turn_id.into(),
+                }));
+            }
             Stop::Graceful(_) => return Outcome::Shutdown,
             Stop::None => {}
         }
@@ -805,6 +821,14 @@ impl<B: BusApi> Execution<'_, B> {
         if let Some((seq, at, _)) = failed_events.last() {
             draft.failed_cursor = Some((*seq, *at));
         }
+        let soft_limit_events = if seat.config().role == Role::Controller {
+            self.host.controller_soft_limit_events(&name).await
+        } else {
+            Vec::new()
+        };
+        if let Some((seq, at, _)) = soft_limit_events.last() {
+            draft.soft_limit_cursor = Some((*seq, *at));
+        }
         let text = prompt::build(
             &prompt::Context {
                 deferred: &tick_items,
@@ -827,6 +851,7 @@ impl<B: BusApi> Execution<'_, B> {
                 controller_runbook: runbook.as_ref().map(|r| r.text.as_str()),
                 status_post_secs: runbook.as_ref().and_then(|r| r.status_post_secs),
                 failed_events: &failed_events,
+                soft_limit_events: &soft_limit_events,
                 controller_failed_max: self.opts.controller_failed_max,
                 resolved_receipts: &job.resolved_receipts,
             },
@@ -989,17 +1014,40 @@ impl<B: BusApi> Execution<'_, B> {
             );
             // The soft limit counts from the same start as the hard one (hgl-ai#1572).
             let soft = self.opts.turn_soft_timeout;
-            let run = soft_limit::beside(run, self.bus, soft, self.opts.hub_retry, || {
-                let progress = soft_limit::progress(
-                    soft.unwrap_or_default(),
-                    self.opts.turn_timeout,
-                    file.as_ref(),
-                    &live.so_far(),
-                    &record::read_audit(&dir),
-                    Some(&dir.to_string_lossy()),
-                );
-                soft_limit::event(&name, turn_id, task.as_ref(), note.as_ref(), progress)
-            });
+            let control = soft_limit::Control {
+                turn_id: turn_id.into(),
+                hard: self.opts.turn_timeout,
+                stop: job.stop_control.clone(),
+                replies: job
+                    .soft_limit_replies
+                    .take()
+                    .expect("one live-turn reply receiver"),
+            };
+            let run = soft_limit::beside(
+                run,
+                self.bus,
+                soft,
+                self.opts.hub_retry,
+                control,
+                |warning, current_soft| {
+                    let progress = soft_limit::progress(
+                        current_soft,
+                        self.opts.turn_timeout,
+                        file.as_ref(),
+                        &live.so_far(),
+                        &record::read_audit(&dir),
+                        Some(&dir.to_string_lossy()),
+                    );
+                    soft_limit::event(
+                        &name,
+                        turn_id,
+                        warning,
+                        task.as_ref(),
+                        note.as_ref(),
+                        progress,
+                    )
+                },
+            );
             tokio::pin!(run);
             let (send_stop, send_stopped) = watch::channel(false);
             let handler = crate::note_send::TurnHandler {
@@ -1230,6 +1278,11 @@ impl<B: BusApi> Execution<'_, B> {
         };
         match run.ended {
             Ended::Stopped => Outcome::Stopped,
+            Ended::ControllerEnded(reason) => fail(
+                format!("controller ended: {reason}"),
+                Ending::ControllerEnded { reason },
+                None,
+            ),
             Ended::ShutdownKilled => Outcome::Shutdown,
             Ended::TimedOut => fail(
                 format!("time limit {:?}", self.opts.turn_timeout),

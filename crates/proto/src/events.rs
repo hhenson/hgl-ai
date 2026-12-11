@@ -191,6 +191,8 @@ pub enum EventEnding {
     Limit { limit: EventLimit },
     /// The runtime could not be started this time, and this was the last attempt.
     StartFailed { why: String },
+    /// The authenticated controller answered a soft-limit warning with `end`.
+    ControllerEnded { reason: String },
     /// The vendor refused the run because the account's allowance is spent.
     AllowanceSpent,
 }
@@ -202,7 +204,8 @@ impl EventEnding {
             EventEnding::AllowanceSpent => EventKind::AllowanceSpent,
             EventEnding::Crashed { .. }
             | EventEnding::Limit { .. }
-            | EventEnding::StartFailed { .. } => EventKind::Failed,
+            | EventEnding::StartFailed { .. }
+            | EventEnding::ControllerEnded { .. } => EventKind::Failed,
         }
     }
 }
@@ -319,6 +322,10 @@ pub struct Event {
     pub task: Option<EventTask>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<EventNoteRef>,
+    /// The exact running turn a soft-limit warning belongs to. Warnings written by R3a
+    /// omit it and remain readable, but cannot be answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ending: Option<EventEnding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -394,6 +401,7 @@ impl Event {
             merge: None,
             task: None,
             note: None,
+            turn: None,
             ending: None,
             progress: None,
             retry: None,
@@ -480,17 +488,30 @@ impl Event {
         event
     }
 
-    /// A running turn that passed its soft time limit (seats.md 5). The id is the turn's,
-    /// so a repeated publication is one event. The publisher adds the role's task, the
-    /// triggering note and the progress so far; there is no ending, as the run goes on.
+    /// A running turn that passed its soft time limit (seats.md 5). R3a's first-warning
+    /// id remains the turn's, so a repeated publication is one event. A renewed warning
+    /// adds its sequence to the hash. The publisher adds the role's task, triggering note
+    /// and progress; there is no ending, as the run goes on.
     pub fn for_soft_limit(turn_id: &str, at: String, by: String) -> Event {
-        let digest = hex::encode(Sha256::digest(turn_id.as_bytes()));
-        Event::new(
+        Self::for_soft_limit_warning(turn_id, 1, at, by)
+    }
+
+    pub fn for_soft_limit_warning(turn_id: &str, warning: u64, at: String, by: String) -> Event {
+        assert!(warning > 0, "soft-limit warning sequence starts at one");
+        let key = if warning == 1 {
+            turn_id.to_string()
+        } else {
+            format!("{turn_id}\0{warning}")
+        };
+        let digest = hex::encode(Sha256::digest(key.as_bytes()));
+        let mut event = Event::new(
             format!("soft-limit-{}", &digest[..24]),
             at,
             by,
             EventKind::SoftLimit,
-        )
+        );
+        event.turn = Some(turn_id.to_string());
+        event
     }
 
     /// Validate the envelope before it is published or after it is read.
@@ -601,6 +622,18 @@ impl Event {
                 "an event note names a stream sequence".into(),
             ));
         }
+        if let Some(turn) = &self.turn {
+            let valid = self.kind == EventKind::SoftLimit
+                && (1..=256).contains(&turn.len())
+                && turn
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".-_@".contains(&b));
+            if !valid {
+                return Err(ProtoError::Note(
+                    "only a soft-limit event names its valid running turn".into(),
+                ));
+            }
+        }
         if let Some(progress) = &self.progress {
             if progress.len() > EVENT_PROGRESS_MAX {
                 return Err(ProtoError::Note(format!(
@@ -628,6 +661,16 @@ impl Event {
                 {
                     return Err(ProtoError::Note(format!(
                         "a start failure names 1 to {EVENT_WHY_MAX} bytes of why"
+                    )));
+                }
+                if let EventEnding::ControllerEnded { reason } = ending
+                    && (reason.trim().is_empty()
+                        || reason.len() > crate::soft_limit::SOFT_LIMIT_REASON_MAX
+                        || reason.contains('\0'))
+                {
+                    return Err(ProtoError::Note(format!(
+                        "a controller-ended run names 1 to {} bytes of reason without NUL",
+                        crate::soft_limit::SOFT_LIMIT_REASON_MAX
                     )));
                 }
             }
@@ -692,6 +735,7 @@ mod tests {
             merge: None,
             task: None,
             note: None,
+            turn: None,
             ending,
             progress: None,
             retry: None,

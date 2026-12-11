@@ -87,6 +87,7 @@ mod tests {
                 merge: None,
                 task: None,
                 note: None,
+                turn: None,
                 ending: None,
                 progress: None,
                 retry: None,

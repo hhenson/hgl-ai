@@ -148,11 +148,13 @@ fn launch_masker(policy: AgentEnv, spec: &CmdSpec) -> Masker {
 }
 
 /// A request to stop a running turn.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Stop {
     None,
     /// The task ended (`landed`, `closed`): stop now.
     Now,
+    /// The controller answered the current soft-limit warning with `end`.
+    SoftLimitEnd(String),
     /// Shutdown: let it finish within the grace, then stop it.
     Graceful(Duration),
 }
@@ -166,6 +168,8 @@ pub enum Ended {
     MemoryCap,
     /// Stopped because its task ended.
     Stopped,
+    /// Stopped through the normal process cleanup after the controller's `end` answer.
+    ControllerEnded(String),
     /// Still running when the shutdown grace ran out.
     ShutdownKilled,
     /// Not started this time; a retry may start it.
@@ -686,10 +690,14 @@ async fn run_with_env(
                     stop_open = false;
                     continue;
                 }
-                let s = *stop.borrow_and_update();
+                let s = stop.borrow_and_update().clone();
                 match s {
                     Stop::Now if reason.is_none() => {
                         reason = Some(Ended::Stopped);
+                        stopper.stop();
+                    }
+                    Stop::SoftLimitEnd(why) if reason.is_none() => {
+                        reason = Some(Ended::ControllerEnded(why));
                         stopper.stop();
                     }
                     Stop::Graceful(g) if grace.is_none() => grace = Some(Instant::now() + g),

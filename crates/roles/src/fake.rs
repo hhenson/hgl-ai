@@ -161,6 +161,8 @@ struct Inner {
     trees: Mutex<BTreeMap<String, TreeRecord>>,
     tree_put_down: AtomicBool,
     state_down: AtomicBool,
+    /// Remaining `state_get` failures by key.
+    state_get_failures: Mutex<HashMap<String, u64>>,
     /// While set, each `tree_merge` waits for a permit ([`FakeBus::hold_tree_merges`]).
     merge_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
     /// `tree_merge` calls waiting at the gate.
@@ -259,6 +261,14 @@ impl FakeBus {
         let seq = self.0.event_seq.fetch_add(1, Ordering::SeqCst) + 1;
         g(&self.0.published_ids).insert(event.id.clone());
         g(&self.0.events_published).push((seq, chrono::Utc::now(), event));
+    }
+    /// Move a stored event's publication time, for recovery beyond a later bootstrap window.
+    pub fn shift_event_time(&self, id: &str, by: chrono::TimeDelta) {
+        let mut events = g(&self.0.events_published);
+        let mut matching = events.iter_mut().filter(|(_, _, event)| event.id == id);
+        let (_, at, _) = matching.next().expect("the stored event");
+        *at += by;
+        assert!(matching.next().is_none(), "one stable event id");
     }
     /// Every held set recorded for `seat`, oldest first, with the sequences acked then.
     pub fn held_records(&self, seat: &str) -> Vec<HeldRecord> {
@@ -759,6 +769,11 @@ impl FakeBus {
     /// Every `state_get` fails while `down`.
     pub fn set_state_down(&self, down: bool) {
         self.0.state_down.store(down, Ordering::SeqCst);
+    }
+
+    /// Fail the next `count` reads of `key`, leaving later reads healthy.
+    pub fn fail_state_get(&self, key: &str, count: u64) {
+        g(&self.0.state_get_failures).insert(key.into(), count);
     }
 
     pub fn trees(&self) -> BTreeMap<String, TreeRecord> {
@@ -1397,6 +1412,14 @@ impl BusApi for FakeBus {
         if self.0.state_down.load(Ordering::SeqCst) {
             return Err(no_responders());
         }
+        let mut failures = g(&self.0.state_get_failures);
+        if let Some(remaining) = failures.get_mut(key)
+            && *remaining > 0
+        {
+            *remaining -= 1;
+            return Err(no_responders());
+        }
+        drop(failures);
         Ok(g(&self.0.state).get(key).cloned())
     }
     async fn state_put(&self, key: &str, value: &str) -> Result<()> {
