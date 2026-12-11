@@ -3942,6 +3942,7 @@ async fn a_job_a_former_process_took_runs_before_a_later_one() {
 
     let lanes = service::lanes(&r.cfg, PathBuf::from("ssh")).unwrap();
     lanes[0].set_held_max(3);
+    let lane = lanes[0].clone();
     let (tx, rx) = tokio::sync::watch::channel(false);
     let next = tokio::spawn(service::serve(r.bus.clone(), lanes, r.settings.clone(), rx));
     let later: Vec<BuildJob> = ["bbbbbb", "cccccc", "dddddd", "eeeeee"]
@@ -3960,9 +3961,21 @@ async fn a_job_a_former_process_took_runs_before_a_later_one() {
         places == [1, 2, 3].map(|n| Some((n, why.to_string())))
     })
     .await;
-    // While A stays away, the pulls for it (one each half second) take E and hand it
-    // back: the queue holds 3, never more, and E is not counted as an older job
-    // elsewhere (r23 7724). The window only gives an unbounded queue time to show.
+    // The builder record is the heartbeat's, written apart from the run records: a
+    // heartbeat still probing tools has not written the count yet (hgl-ai#1708).
+    until(
+        "the builder record does not count the held jobs",
+        || async { waiting(&r).await == Some((3, why.to_string())) },
+    )
+    .await;
+    // While A stays away, the pulls for it take E and hand it back: the queue holds 3,
+    // never more.
+    until("E was not pulled and handed back", || async {
+        lane.queue_high_water() == (3, 1)
+    })
+    .await;
+    // E is not counted as an older job elsewhere (r23 7724). The window only gives the
+    // passes after its return time to show that it is.
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert_eq!(waiting(&r).await, Some((3, why.to_string())));
     assert_eq!(store::run_get(&r.bus, &later[3].id).await.unwrap(), None);
