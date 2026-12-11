@@ -550,7 +550,9 @@ mod tests {
         // SAFETY: getpgrp has no preconditions.
         assert_eq!(i64::from(mine.pgid), i64::from(unsafe { libc::getpgrp() }));
         assert!(!mine.zombie);
-        assert!(mine.rss > 0);
+        // No `rss` check: Linux documents the `/proc/<pid>/stat` value as inaccurate, and
+        // a thread's recent page faults are not counted in it until they are folded in,
+        // so it can read 0 for a live process (hgl-ai#1414).
         assert_eq!(get(me).map(|p| p.ppid), Some(ppid));
         let id = Process::open(me).unwrap().identity().unwrap();
         assert_eq!(
