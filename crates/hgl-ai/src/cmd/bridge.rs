@@ -795,10 +795,7 @@ impl GhTitle {
         // A repository another forge serves is read through that forge's port with its own
         // credential: GitHub's token file and sign-in play no part, and `gh` is never run
         // for it (hgl-ai#1262, #1220).
-        let no_github = GhCli {
-            launch: GhLaunch::NoGithub,
-            ..GhCli::default()
-        };
+        let no_github = GhCli::no_github();
         let gh = if settings.github_serves(repo) {
             self.gh.as_ref().map_err(Clone::clone)?
         } else {

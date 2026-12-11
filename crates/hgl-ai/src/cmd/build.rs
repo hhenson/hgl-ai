@@ -1761,7 +1761,7 @@ async fn gate(
     use hgl_ai_gh::gate::VerdictState;
     let (cfg, bus) = connect(ctx).await?;
     let s = hgl_ai_gh::Settings::from_config(&cfg)?;
-    let gh = super::gh::gh_client(&cfg, GhLaunch::Operator).await?;
+    let gh = super::gh::repo_gh_checked(&cfg, &s, repo, GhLaunch::Operator).await?;
     let builds = super::gh::gate_builds(&cfg)?;
     // A lost build (its builder gone, past its bound) is asked again on a live builder by
     // each round, as `gh land` does.

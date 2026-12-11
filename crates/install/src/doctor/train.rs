@@ -53,7 +53,9 @@ pub(super) async fn train_checks(sys: &dyn System, hub: &impl Hub, cfg: &Config)
             ));
         }
     }
-    if !timed.is_empty() {
+    // The train's writes are GitHub's only where GitHub serves a timed repository; a
+    // forge-served one needs no `gh` and no GitHub identity (hgl-ai#1738).
+    if timed.iter().any(|repo| github_serves(cfg, repo).is_some()) {
         out.push(identity(sys, cfg));
     }
     out
@@ -294,6 +296,45 @@ mod tests {
         assert!(cs.iter().all(|c| c.level == Level::Fail), "{cs:?}");
         assert_eq!(cs[1].detail, "failed: exit-code, exit 10");
         assert!(cs[2].detail.contains("repository owner"), "{cs:?}");
+    }
+
+    /// hgl-ai#1738: a train on a repository the forge serves writes through the forge, so
+    /// the doctor asks for no `gh` and no GitHub identity; a GitHub-served one still does.
+    #[tokio::test]
+    async fn a_forge_served_train_needs_no_github_identity() {
+        use hgl_ai_config::{Forge, ForgeProfile, ForgeProvider};
+        let d = tempfile::tempdir().unwrap();
+        let f = host(d.path(), "fleet-bot", "active", OK_RUN);
+        f.tools.borrow_mut().remove("gh");
+        let mut cfg = cfg();
+        // A `[forge]` fleet names no legacy GitHub owner.
+        cfg.github.owner = hgl_ai_config::default_legacy_owner();
+        cfg.github.legacy_presence = Default::default();
+        let profile = |provider| ForgeProfile {
+            provider,
+            owner: "o".into(),
+            web_base: "https://forge.test".into(),
+            api_base: "https://forge.test/api/v1".into(),
+            clone_url: "https://forge.test/{owner}/{repo}.git".into(),
+        };
+        cfg.forge = Some(Forge {
+            default_profile: Some("forge".into()),
+            profiles: std::collections::BTreeMap::from([(
+                "forge".into(),
+                profile(ForgeProvider::Forgejo),
+            )]),
+            ..Default::default()
+        });
+        let out = lines(&f, &FakeHub::up(), &cfg).await;
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert!(out.iter().all(|l| !l.contains("identity")), "{out:?}");
+        // The same repository on GitHub is asked, and `gh` missing fails it.
+        cfg.forge = None;
+        let out = lines(&f, &FakeHub::up(), &cfg).await;
+        assert!(
+            out.iter().any(|l| l.starts_with("FAIL train identity")),
+            "{out:?}"
+        );
     }
 
     #[tokio::test]

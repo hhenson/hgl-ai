@@ -1557,16 +1557,29 @@ fn github_host(cfg: Option<&Config>) -> Option<String> {
     let Some(cfg) = cfg.filter(|cfg| !cfg.github.repos.is_empty()) else {
         return Some(hgl_ai_forge::exec::GITHUB_HOST.into());
     };
-    cfg.github.repos.iter().find_map(|repo| {
-        let resolved =
-            hgl_ai_forge::forge::ResolvedRepo::from_config(cfg.resolve_forge_repo(repo).ok()?);
-        if !resolved.provider.is_github() {
-            return None;
-        }
-        hgl_ai_forge::exec::host_for_resolved(&resolved)
-            .ok()
-            .map(str::to_owned)
-    })
+    cfg.github
+        .repos
+        .iter()
+        .find_map(|repo| github_serves(cfg, repo))
+        // A configured release target reaches GitHub through `gh` whatever serves the
+        // repositories (hgl-ai#1738).
+        .or_else(|| {
+            cfg.release
+                .is_some()
+                .then(|| hgl_ai_forge::exec::GITHUB_HOST.to_owned())
+        })
+}
+
+/// The host `gh` asks for `repo` when GitHub serves it; `None` for another forge's.
+fn github_serves(cfg: &Config, repo: &str) -> Option<String> {
+    let resolved =
+        hgl_ai_forge::forge::ResolvedRepo::from_config(cfg.resolve_forge_repo(repo).ok()?);
+    if !resolved.provider.is_github() {
+        return None;
+    }
+    hgl_ai_forge::exec::host_for_resolved(&resolved)
+        .ok()
+        .map(str::to_owned)
 }
 
 /// Checks `gh` on PATH and its authentication; the path when it is ready for unattended use.
@@ -4732,6 +4745,15 @@ base = "https://api.kimi.example.test/coding/v1"
         assert!(
             github_host(Some(&cfg)).is_some(),
             "one repository on GitHub"
+        );
+        // Every repository on the forge, but a release target configured (hgl-ai#1738).
+        cfg.forge.as_mut().unwrap().repos.clear();
+        assert!(github_host(Some(&cfg)).is_none());
+        cfg.release = Some(Default::default());
+        assert_eq!(
+            github_host(Some(&cfg)).as_deref(),
+            Some(hgl_ai_forge::exec::GITHUB_HOST),
+            "the release commands keep `gh`"
         );
     }
 

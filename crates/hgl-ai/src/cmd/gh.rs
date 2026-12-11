@@ -625,6 +625,24 @@ pub(crate) async fn gh_client(
     Ok(gh)
 }
 
+/// [`repo_gh`], and for a GitHub-served repository checked signed in on its host: the
+/// sign-in is asked only where GitHub is (hgl-ai#1220, #1738).
+pub(crate) async fn repo_gh_checked(
+    cfg: &hgl_ai_config::Config,
+    s: &Settings,
+    repo: &str,
+    launch: GhLaunch,
+) -> anyhow::Result<GhCli> {
+    let gh = repo_gh(cfg, s, repo, launch)?;
+    if s.github_serves(repo) {
+        let host = github_host(s, repo)?;
+        hgl_ai_gh::exec::check_auth_on(&gh, &host)
+            .await
+            .map_err(lift)?;
+    }
+    Ok(gh)
+}
+
 pub(super) fn configured_gh(
     cfg: &hgl_ai_config::Config,
     launch: GhLaunch,
@@ -654,10 +672,7 @@ pub(super) fn repo_gh(
     launch: GhLaunch,
 ) -> anyhow::Result<GhCli> {
     if !s.github_serves(repo) {
-        return Ok(GhCli {
-            launch: GhLaunch::NoGithub,
-            ..GhCli::default()
-        });
+        return Ok(GhCli::no_github());
     }
     let host = github_host(s, repo)?;
     let gh = GhCli {
@@ -1228,16 +1243,7 @@ async fn run_github_inner(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         // The repository's own credential; the GitHub sign-in is checked only where GitHub
         // is asked (hgl-ai#1220).
         cmd => match cmd.repo() {
-            Some(repo) => {
-                let gh = repo_gh(&cfg, &s, repo, GhLaunch::Operator)?;
-                if s.github_serves(repo) {
-                    let host = github_host(&s, repo)?;
-                    hgl_ai_gh::exec::check_auth_on(&gh, &host)
-                        .await
-                        .map_err(lift)?;
-                }
-                gh
-            }
+            Some(repo) => repo_gh_checked(&cfg, &s, repo, GhLaunch::Operator).await?,
             None => gh_client(&cfg, GhLaunch::Operator).await?,
         },
     };
