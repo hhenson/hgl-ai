@@ -73,7 +73,16 @@ and the configured controller recipient. Screen notes use the screen key.
   Host labels are unique in a fleet; a machine that shares a label by mistake
   has another host id, so its leases are never taken.
   `note peek` reads the stream after the inbox's acknowledged floor and spends
-  no delivery.
+  no delivery. `note inbox-info [SEAT]` only reads consumer information: it
+  creates or updates nothing, takes no lock or lease, and spends no delivery.
+  It prints the durable's filters, acknowledgement floor, delivery limit and
+  shadow start, and whether both B2c protected subjects are present. Screen
+  readiness uses the worker's ordinary, owner and protected filters, serial
+  delivery limit and shadow cursor. A named seat checks one durable; with no
+  seat it checks the host's configured seats and configured screen. A missing
+  durable is reported with `missing=true` and null state. Any missing durable,
+  B2c filter or screen readiness condition exits with status 3 after all
+  configured targets have been reported.
 
 ```sh
 hgl-ai note send --to controller --issue 980 --kind ready --body-file ready.md
