@@ -627,6 +627,14 @@ Register the printed public key as the hub's server user with
 `hgl-ai server user add controller-rules --role screen-rules --nkey U...`.
 Rerun `hgl-ai server install` on an existing hub to load the updated grants.
 
+After re-provisioning B2c readers, verify their durable consumers with
+`hgl-ai note inbox-info` under the existing host/operator credential, or an
+admin credential through `HGL_AI_HUB_CREDENTIAL`. With no seat it checks the
+host's configured seats and screen; `hgl-ai note inbox-info SEAT` checks one.
+The read-only report includes every filter, the acknowledgement floor and the
+screen's shadow start. A missing B2c filter or shadow cursor exits with status
+3; it never creates, updates, pulls or acknowledges a consumer delivery.
+
 Use that key as `HGL_AI_HUB_CREDENTIAL` with `hgl-ai screen rule add FILE`,
 `rule retire ID`, `rule list`, `rule show ID` and `screen log [--since SEQ]`.
 

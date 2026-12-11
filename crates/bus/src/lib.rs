@@ -229,6 +229,15 @@ const READ_BATCH: usize = 256;
 /// How long an ephemeral reader outlives its last use, should it not be deleted.
 const READER_IDLE: Duration = Duration::from_secs(30);
 
+/// A read-only snapshot of a durable inbox consumer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InboxInfo {
+    pub consumer: String,
+    pub filter_subjects: Vec<String>,
+    pub ack_floor: u64,
+    pub shadow_start: Option<u64>,
+}
+
 /// A note read from the stream without an inbox delivery ([`Bus::read_notes`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamNote {
@@ -771,10 +780,15 @@ impl Bus {
             .get_stream(STREAM_NOTES)
             .await
             .map_err(|e| missing(&format!("stream {STREAM_NOTES}"), e))?;
+        let previous = match stream.consumer_info(seat.consumer()).await {
+            Ok(info) => Some(info),
+            Err(e) if e.kind() == jetstream::context::ConsumerInfoErrorKind::NotFound => None,
+            Err(e) => return Err(nats(&format!("reading the inbox of {seat}"), e)),
+        };
         let mut metadata = std::collections::HashMap::new();
         if let Some(controller) = controller {
-            let previous = match stream.consumer_info(seat.consumer()).await {
-                Ok(info)
+            let previous_start = match &previous {
+                Some(info)
                     if info.config.filter_subjects.contains(&controller.subject())
                         && info
                             .config
@@ -783,27 +797,23 @@ impl Bus {
                 {
                     shadow_start(&info.config)
                 }
-                Ok(_) => None,
-                Err(e) if e.kind() == jetstream::context::ConsumerInfoErrorKind::NotFound => None,
-                Err(e) => return Err(nats("reading the shadow intake cursor", e)),
+                _ => None,
             };
             // JetStream keeps the existing delivery policy when a durable is updated.
             // Store the activation sequence with its filters so re-provisioning and
             // restarts retain the same floor.
-            let start = previous.unwrap_or(stream.cached_info().state.last_sequence);
+            let start = previous_start.unwrap_or(stream.cached_info().state.last_sequence);
             metadata.insert(SHADOW_START.to_owned(), start.to_string());
         }
         let max_ack_pending = match (controller, opts.max_ack_pending) {
             (Some(_), _) => 1,
             (None, Some(cap)) => cap,
             // Updated in place: the durable keeps its pending deliveries and ack floor.
-            (None, None) => match stream.consumer_info(seat.consumer()).await {
-                Ok(info) => info.config.max_ack_pending,
-                Err(e) if e.kind() == jetstream::context::ConsumerInfoErrorKind::NotFound => -1,
-                Err(e) => return Err(nats(&format!("reading the inbox of {seat}"), e)),
-            },
+            (None, None) => previous
+                .as_ref()
+                .map_or(-1, |info| info.config.max_ack_pending),
         };
-        stream
+        let consumer = stream
             .create_consumer(pull::Config {
                 durable_name: Some(seat.consumer()),
                 description: Some(format!("inbox of seat {seat}")),
@@ -819,7 +829,19 @@ impl Bus {
                 ..Default::default()
             })
             .await
-            .map_err(|e| nats(&format!("opening the inbox of {seat}"), e))
+            .map_err(|e| nats(&format!("opening the inbox of {seat}"), e))?;
+        if previous.is_some() {
+            let info = consumer.cached_info();
+            tracing::info!(
+                target: "hgl_ai_bus::inbox",
+                consumer = %seat.consumer(),
+                ack_floor = info.ack_floor.stream_sequence,
+                shadow_start = ?shadow_start(&info.config),
+                filter_subjects = ?info.config.filter_subjects,
+                "updated durable consumer in place"
+            );
+        }
+        Ok(consumer)
     }
 
     async fn read(

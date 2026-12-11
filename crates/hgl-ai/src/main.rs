@@ -231,13 +231,14 @@ fn main() {
 #[tokio::main]
 async fn run(cli: Cli, notify_socket: Option<std::ffi::OsString>) {
     // Logs go to stderr; `HGL_AI_LOG` sets the filter. The defaults include GraphQL
-    // usage, remote builder connections and takeover timings.
+    // usage, durable consumer updates, remote builder connections and takeover timings.
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_env("HGL_AI_LOG").unwrap_or_else(|_| {
                 tracing_subscriber::EnvFilter::new(concat!(
                     "warn,hgl_ai_gh::budget=info,hgl_ai_gh::meter=info,",
+                    "hgl_ai_bus::inbox=info,",
                     "hgl_ai_build::exec::route=info,hgl_ai_build::takeover=info"
                 ))
             }),

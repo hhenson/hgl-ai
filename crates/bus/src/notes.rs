@@ -91,6 +91,28 @@ impl Bus {
         .await
     }
 
+    /// Read a durable inbox without creating or updating it, spending a delivery,
+    /// acknowledging a note, or taking the seat's lease.
+    pub async fn inbox_info(&self, seat: &Seat) -> Result<InboxInfo> {
+        check_inbox_seat(seat)?;
+        let stream = self
+            .js
+            .get_stream_no_info(STREAM_NOTES)
+            .await
+            .map_err(|e| missing(&format!("stream {STREAM_NOTES}"), e))?;
+        let info = stream
+            .consumer_info(seat.consumer())
+            .await
+            .map_err(|e| nats(&format!("reading the inbox of {seat}"), e))?;
+        let shadow_start = shadow_start(&info.config);
+        Ok(InboxInfo {
+            consumer: seat.consumer(),
+            filter_subjects: info.config.filter_subjects,
+            ack_floor: info.ack_floor.stream_sequence,
+            shadow_start,
+        })
+    }
+
     /// The durable inbox of `seat`, created on first use (at provisioning for the screen).
     /// Only broadcasts published from its creation onward are delivered.
     pub async fn inbox(&self, seat: &Seat) -> Result<Inbox> {
