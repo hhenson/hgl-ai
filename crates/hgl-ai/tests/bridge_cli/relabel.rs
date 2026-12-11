@@ -74,6 +74,7 @@ fn relabel_keeps_existing_checkouts_and_refuses_busy_clients() {
         free_measured: true,
         updated_at: utc_now_stamp(),
         accounts_capable: true,
+        seat_builds: None,
     };
     let records: Vec<_> = work
         .iter()

@@ -218,6 +218,63 @@ pub struct HostRecord {
     /// This bridge's client supports role accounts. Older heartbeats lack the field.
     #[serde(default)]
     pub accounts_capable: bool,
+    /// How `hgl-ai build run` in this host's seat turns builds (`[builder] worktree`,
+    /// hgl-ai#1797); absent from older bridges and monitor records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seat_builds: Option<SeatBuilds>,
+}
+
+/// Where a seat's `hgl-ai build run` goes inside a turn (hgl-ai#1797).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SeatBuilds {
+    /// `[builder] worktree = true`: the worktree goes to the host's builder and the
+    /// turn ends; the receipt starts the next turn.
+    Builder,
+    /// The build runs in the turn's own processes and holds the turn.
+    Foreground,
+}
+
+impl SeatBuilds {
+    pub fn from_worktree(worktree: bool) -> Self {
+        if worktree {
+            Self::Builder
+        } else {
+            Self::Foreground
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Builder => "builder",
+            Self::Foreground => "foreground",
+        }
+    }
+}
+
+/// The controller's policy line naming how each host's seats build (hgl-ai#1797), from
+/// the live host records: one entry per host with seats, by host label; of a host's
+/// several records the newest names its mode, and a record without the field reads
+/// `unreported`. `None` when no host has seats.
+pub fn seat_builds_line(hosts: &[HostRecord]) -> Option<String> {
+    let mut newest: std::collections::BTreeMap<&str, &HostRecord> = Default::default();
+    for h in hosts.iter().filter(|h| !h.seats.is_empty()) {
+        let e = newest.entry(h.host.as_str()).or_insert(h);
+        if h.updated_at > e.updated_at {
+            *e = h;
+        }
+    }
+    if newest.is_empty() {
+        return None;
+    }
+    let parts: Vec<String> = newest
+        .iter()
+        .map(|(host, h)| {
+            let mode = h.seat_builds.map_or("unreported", SeatBuilds::as_str);
+            format!("{} {mode}", crate::redact::single_line(host, 128))
+        })
+        .collect();
+    Some(format!("Seat builds: {}", parts.join(", ")))
 }
 
 impl HostRecord {

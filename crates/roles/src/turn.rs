@@ -808,6 +808,18 @@ impl<B: BusApi> Execution<'_, B> {
         } else {
             None
         };
+        // How each host's seats build, from the live host records (hgl-ai#1797).
+        let seat_builds = if seat.config().role == Role::Controller {
+            match self.bus.hosts().await {
+                Ok(hosts) => hgl_ai_proto::seat_builds_line(&hosts),
+                Err(e) => {
+                    tracing::warn!(seat = %name, error = %single_line(&e.to_string(), 256), "could not read the host records for the seat builds line");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         if let Some(runbook) = &runbook {
             // The revision the prompt was built under; a later publish never relabels it.
             draft.set_runbook(runbook.revision);
@@ -855,6 +867,8 @@ impl<B: BusApi> Execution<'_, B> {
                 soft_limit_events: &soft_limit_events,
                 controller_failed_max: self.opts.controller_failed_max,
                 resolved_receipts: &job.resolved_receipts,
+                builder_worktree: self.cfg.builder.worktree,
+                seat_builds: seat_builds.as_deref(),
             },
             &items,
         );

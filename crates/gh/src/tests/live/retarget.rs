@@ -50,6 +50,7 @@ async fn coordinator_drops_superseded_heads_and_retargets_reviews() {
         bridge: None,
         accounts_capable: false,
         updated_at: utc_now_stamp(),
+        seat_builds: None,
     };
     b.host_put(&reviewers).await.unwrap();
     for repo in ["alpha", "hgl_core", "beta"] {

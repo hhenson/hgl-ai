@@ -3326,6 +3326,7 @@ mod tests {
             bridge: None,
             accounts_capable: false,
             updated_at: utc_now_stamp(),
+            seat_builds: None,
         }];
         let trees = trees
             .iter()

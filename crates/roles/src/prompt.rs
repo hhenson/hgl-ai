@@ -71,7 +71,23 @@ pub struct Context<'a> {
     pub work: Option<Work<'a>>,
     /// Resolved build summaries for protected build receipts and coordinator recovery notices.
     pub resolved_receipts: &'a std::collections::HashMap<u64, hgl_ai_proto::build::Summary>,
+    /// This host's `[builder] worktree`: an implementor's `hgl-ai build run` goes to the
+    /// host's builder and returns (hgl-ai#1797).
+    pub builder_worktree: bool,
+    /// A controller turn's `Seat builds: ...` line from the live host records
+    /// ([`hgl_ai_proto::seat_builds_line`], hgl-ai#1797).
+    pub seat_builds: Option<&'a str>,
 }
+
+/// An implementor's build line with `[builder] worktree = true` (hgl-ai#1797): the build
+/// lives in the builder, so ending the turn loses nothing.
+pub const BUILDS_TO_BUILDER: &str = "`hgl-ai build run` sends this worktree to the builder and \
+     returns. End the turn after it; the build's receipt starts your next turn with the summary. \
+     Do not wait in the turn and do not run `build wait`.";
+
+/// An implementor's build line without it: the build lives in the turn's own processes.
+pub const BUILDS_IN_TURN: &str = "Run local builds in the foreground, never background them in \
+     the shell; wait for and report their summaries before ending the turn.";
 
 /// The built-in runbook, the fallback when the hub holds no readable `controller.runbook`
 /// (OWN-7). `hgl-ai runbook publish` publishes the same source with the fleet policy.
@@ -460,6 +476,9 @@ pub fn build(c: &Context, notes: &[Item]) -> String {
             if let Some(runbook) = c.controller_runbook {
                 s.push_str(runbook);
             }
+            if let Some(line) = c.seat_builds {
+                let _ = writeln!(s, "{}", single_line(line, 2048));
+            }
             s.push_str(&hgl_ai_bridge::failure::batch_lines(
                 c.failed_events,
                 c.controller_failed_max,
@@ -474,9 +493,13 @@ pub fn build(c: &Context, notes: &[Item]) -> String {
             "Read the repository’s work labels with `hgl-ai gh labels show REPO`. Write the names it reports. Assign claimable or priority issues only. The PR-ready label belongs on a pull request at its Ready head.\n",
         ),
         Role::Implementor => {
+            s.push_str(if c.builder_worktree {
+                BUILDS_TO_BUILDER
+            } else {
+                BUILDS_IN_TURN
+            });
             s.push_str(
-                "Run local builds in the foreground, never background them in the shell; wait for and report their summaries before ending the turn. When resolving merge conflicts, \
-                 keep the merge commit separate from other fixes.\n",
+                " When resolving merge conflicts, keep the merge commit separate from other fixes.\n",
             );
             s.push_str(
                 "The bridge sets the sender, the task and the head of your notes; `hgl-ai note send` prints the stamped header to use in the Ready comment. A note about another issue names it in the body.\n",
@@ -723,6 +746,8 @@ mod tests {
             soft_limit_events: &[],
             controller_failed_max: hgl_ai_bridge::failure::CONTROLLER_BATCH_MAX,
             resolved_receipts: empty_receipts(),
+            builder_worktree: false,
+            seat_builds: None,
         }
     }
 
@@ -970,6 +995,60 @@ mod tests {
             "{p}"
         );
         assert!(!build(&ctx(None, &s), &[(1, 1, &n)]).contains("headless controller"));
+    }
+
+    /// hgl-ai#1797: the implementor's build line follows `[builder] worktree`.
+    #[test]
+    fn the_implementor_build_line_follows_the_builder_setting() {
+        let s = seat("w1");
+        let t = task(false);
+        let n = Note::new(seat("boss"), seat("w1"), Kind::Assign, "Take it.");
+        let mut c = ctx(Some(&t), &s);
+        let p = build(&c, &[(1, 1, &n)]);
+        assert!(
+            p.contains(
+                "Run local builds in the foreground, never background them in the shell; wait for \
+             and report their summaries before ending the turn. When resolving merge conflicts, \
+             keep the merge commit separate from other fixes."
+            ),
+            "{p}"
+        );
+        assert!(!p.contains("sends this worktree to the builder"), "{p}");
+        c.builder_worktree = true;
+        let p = build(&c, &[(1, 1, &n)]);
+        assert!(
+            p.contains(
+                "`hgl-ai build run` sends this worktree to the builder and returns. End the turn \
+             after it; the build's receipt starts your next turn with the summary. Do not wait \
+             in the turn and do not run `build wait`. When resolving merge conflicts, keep the \
+             merge commit separate from other fixes."
+            ),
+            "{p}"
+        );
+        // Never both: ending the turn after a build in the turn's own processes loses it.
+        assert!(!p.contains("Run local builds in the foreground"), "{p}");
+        assert!(!p.contains("before ending the turn"), "{p}");
+        // Other roles carry neither line.
+        c.role = Role::Reviewer;
+        let p = build(&c, &[(1, 1, &n)]);
+        assert!(!p.contains("sends this worktree to the builder"), "{p}");
+    }
+
+    /// hgl-ai#1797: a controller turn shows how each host's seats build.
+    #[test]
+    fn a_controller_turn_shows_how_each_hosts_seats_build() {
+        let s = seat("claude");
+        let n = Note::new(seat("w1"), seat("claude"), Kind::Note, "x");
+        let mut c = ctx(None, &s);
+        c.role = Role::Controller;
+        let line = "Seat builds: host-a builder, host-b foreground";
+        c.seat_builds = Some(line);
+        assert!(build(&c, &[(1, 1, &n)]).contains(&format!("{line}\n")));
+        c.seat_builds = None;
+        assert!(!build(&c, &[(1, 1, &n)]).contains("Seat builds:"));
+        let mut w = ctx(None, &s);
+        w.seat_builds = Some(line);
+        assert!(!build(&w, &[(1, 1, &n)]).contains("Seat builds:"));
     }
 
     fn policy_config() -> hgl_ai_config::Config {
