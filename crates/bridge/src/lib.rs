@@ -503,12 +503,14 @@ struct FailedReport<D> {
 /// A turn in flight in a seat loop.
 struct Running<D> {
     tick_seqs: Vec<u64>,
+    turn_id: String,
     target: Target,
     /// The stream sequence of the note that made the tree the turn runs in (`task.json`
     /// `seq`, or this turn's creating note); `None` when unknown.
     start: Option<u64>,
     deliveries: Arc<Mutex<Vec<Arc<D>>>>,
     stop: watch::Sender<Stop>,
+    soft_limit_replies: mpsc::UnboundedSender<hgl_ai_proto::SoftLimitAnswer>,
     handle: JoinHandle<TurnOut>,
     slot: TreeSlot,
 }

@@ -143,6 +143,13 @@ impl<B: BusApi> Bridge<B> {
             return;
         }
         tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), seq, kind = %d.note().kind, from = %d.note().sender, "note");
+        if d.note().kind == Kind::Answer
+            && hgl_ai_proto::SoftLimitAnswer::is_envelope(&d.note().body)
+        {
+            let answer = hgl_ai_proto::SoftLimitAnswer::parse(&d.note().body).ok();
+            self.answer_soft_limit(seat, d, st, answer).await;
+            return;
+        }
         if (d.note().kind.ends_task() || d.note().branch.is_some() || d.note().pr.is_some())
             && !self.cfg.controller().is_ok_and(|s| d.note().sender == s)
             && d.note().sender.as_str() != self.cfg.github.coord_seat
@@ -294,6 +301,40 @@ impl<B: BusApi> Bridge<B> {
             }
             st.pending.push(d);
         }
+    }
+
+    /// Apply a soft-limit answer only through the exact running turn it names. A marked
+    /// answer is control traffic, valid or malformed, never a new turn: wrong senders,
+    /// wrong turns and late or duplicate deliveries are acknowledged without queueing it.
+    async fn answer_soft_limit(
+        &self,
+        seat: &Arc<SeatRt>,
+        d: Arc<B::Delivery>,
+        st: &mut SeatState<B::Delivery>,
+        answer: Option<hgl_ai_proto::SoftLimitAnswer>,
+    ) {
+        let authenticated = self.cfg.controller().is_ok_and(|c| c == d.note().sender);
+        let valid = answer.is_some();
+        let running = answer.as_ref().and_then(|answer| {
+            st.running
+                .as_ref()
+                .filter(|running| authenticated && running.turn_id == answer.turn)
+        });
+        if let (Some(running), Some(answer)) = (running, answer) {
+            // The role checks the warning, its freshness, deadline and duplicates. A closed
+            // receiver means the turn finished first and keeps its own outcome.
+            let _ = running.soft_limit_replies.send(answer);
+        } else {
+            tracing::info!(
+                target: "hgl_ai_bridge",
+                seat = %seat.name(),
+                seq = d.seq(),
+                authenticated,
+                valid,
+                "soft-limit answer is invalid or does not name the authenticated controller's live turn; ignored"
+            );
+        }
+        self.ack_direct(seat, st, &d).await;
     }
 
     /// Deduplicate direct builder delivery (`hgl.notes.builder.<seat>`) and coordinator

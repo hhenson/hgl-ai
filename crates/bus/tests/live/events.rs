@@ -30,6 +30,7 @@ fn event(id: &str, kind: EventKind) -> Event {
         forge: None,
         task: None,
         note: None,
+        turn: None,
         ending,
         progress: None,
         retry: None,
