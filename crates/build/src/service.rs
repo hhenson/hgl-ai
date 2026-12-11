@@ -177,6 +177,8 @@ pub struct Lane {
     /// The most jobs it has held and handed back at once (hgl-ai#1530): what its bound
     /// is checked against.
     high_water: Mutex<(usize, usize)>,
+    /// Identical jobs share one execution (BUILD-26, hgl-ai#1662).
+    admission: crate::admit::Policy,
 }
 
 impl Lane {
@@ -231,9 +233,16 @@ impl Lane {
             held_max: std::sync::atomic::AtomicUsize::new(HELD_MAX),
             return_delay: Mutex::new(RETURN_DELAY),
             high_water: Mutex::new((0, 0)),
+            admission: crate::admit::Policy::default(),
             logs,
             snapshot_root: None,
         }
+    }
+
+    /// Admission settings (BUILD-26); [`Lane::new`] takes the `[builder]` defaults.
+    pub fn with_admission(mut self, policy: crate::admit::Policy) -> Self {
+        self.admission = policy;
+        self
     }
 
     pub fn with_snapshots(mut self, root: PathBuf) -> Self {
@@ -786,6 +795,12 @@ async fn dispatch_ticks(
                     Ok(0) => {}
                     Ok(n) => tracing::info!("{n} gate build keys swept"),
                     Err(e) => tracing::warn!("sweeping gate build keys: {e}"),
+                }
+                let keep = crate::admit::ADMISSION_KEEP;
+                match crate::admit::sweep(bus, UtcClock.now_secs(), keep).await {
+                    Ok(0) => {}
+                    Ok(n) => tracing::info!("{n} admission records swept"),
+                    Err(e) => tracing::warn!("sweeping admission records: {e}"),
                 }
             }
         }
@@ -2367,6 +2382,12 @@ async fn execute_job(
             };
         }
     }
+    // BUILD-26: an identical job running or recently passed answers this one.
+    match admit(bus, lane, settings, job, &stored, &s0, cancel, seq).await {
+        Admitted::Run => {}
+        Admitted::Answer(s) => return Some(*s),
+        Admitted::Retry => return None,
+    }
     let meta = Meta {
         recipe_rev: Some(stored.revision),
         ..meta
@@ -2638,6 +2659,150 @@ async fn execute_job(
             return None;
         }
         return Some(driven.summary);
+    }
+}
+
+/// What admission (BUILD-26) made of a claimed job.
+enum Admitted {
+    Run,
+    Answer(Box<Summary>),
+    /// Back to the inbox: its builder stops, or the hub did not answer.
+    Retry,
+}
+
+/// Admit a claimed non-gate job (BUILD-26, hgl-ai#1662): lead its identity's record
+/// (naming it in the job's log directory, for [`finish`]), follow the identical build
+/// running, or answer from its recent pass.
+#[allow(clippy::too_many_arguments)]
+async fn admit(
+    bus: &Bus,
+    lane: &Lane,
+    settings: &Settings,
+    job: &BuildJob,
+    stored: &store::Stored,
+    s0: &Summary,
+    cancel: &Cancel,
+    seq: u64,
+) -> Admitted {
+    use crate::admit::{self, Outcome};
+    let dir = lane.logs.join(&job.id);
+    // Whatever an earlier attempt led does not describe this one (hgl-ai#1710 r6).
+    if let Err(e) = admit::begin_attempt(&dir) {
+        tracing::warn!(builder = %lane.label, "{}: clearing its admission: {e}; retrying", job.id);
+        return Admitted::Retry;
+    }
+    if !lane.admission.dedupe {
+        return Admitted::Run;
+    }
+    let Ok(plan) = stored
+        .recipe
+        .plan(lane.exec.platform(), job.steps.as_deref())
+    else {
+        return Admitted::Run;
+    };
+    let names: Vec<&str> = plan.iter().map(|st| st.name.as_str()).collect();
+    let needs: Vec<crate::recipe::Need> = plan.iter().flat_map(|st| st.needs()).collect();
+    let r = lane.record();
+    // The configured tools (probed with their versions) and the tools the plan needs: not
+    // every recipe's tools, which change as other repositories' recipes are activated.
+    // Before the configured tools are probed, the lane's tools are unknown: not admitted.
+    let needed: BTreeSet<&str> = needs
+        .iter()
+        .filter_map(|n| match n {
+            crate::recipe::Need::Tool(t) => Some(t.as_str()),
+            _ => None,
+        })
+        .collect();
+    if !settings
+        .toolchains
+        .iter()
+        .all(|t| r.toolchains.contains_key(t) || r.missing_toolchains.contains(t))
+    {
+        return Admitted::Run;
+    }
+    let mut toolchains: std::collections::BTreeMap<String, String> = r
+        .toolchains
+        .into_iter()
+        .filter(|(t, _)| settings.toolchains.contains(t) || needed.contains(t.as_str()))
+        .collect();
+    for t in &settings.toolchains {
+        if r.missing_toolchains.contains(t) {
+            toolchains.insert(t.clone(), "missing".into());
+        }
+    }
+    let facts = admit::LaneFacts {
+        label: lane.label.clone(),
+        sdks: lane
+            .exec
+            .sdk_names()
+            .into_iter()
+            .map(|n| {
+                let prefix = lane.exec.sdk(&n).unwrap_or_default();
+                (n, prefix)
+            })
+            .collect(),
+        platform: r.platform.as_str().to_string(),
+        arch: r.arch,
+        executor: r.executor,
+        image_digest: r.image_digest,
+        toolchains,
+    };
+    let Some(identity) = admit::Identity::of(job, stored.revision, &names, &facts) else {
+        return Admitted::Run;
+    };
+    let key = identity.key();
+    let me = admit::Me {
+        id: job.id.clone(),
+        label: lane.label.clone(),
+        budget: plan.iter().map(|st| st.time_limit()).sum::<Duration>() + RUNNING_MARGIN,
+    };
+    let mut hub = admit::BusHub {
+        bus,
+        show: |a: hgl_ai_proto::build::Admission| {
+            // Kept for a later attempt: its leader's result decides this job.
+            if let Err(e) = admit::save_attached(&dir, &key, &a.leader) {
+                tracing::warn!("{}: recording its attachment: {e}", job.id);
+            }
+            let mut s = s0.clone();
+            s.reason = Some(format!("attached to build {} on {}", a.leader, a.label));
+            async move {
+                if let Err(e) = store::run_put_claimed(bus, &s, job, seq).await {
+                    tracing::warn!("writing run {}: {e}", s.id);
+                }
+            }
+        },
+    };
+    let attached = admit::restore_attached(&dir, &key);
+    let admitted = admit::admit(&mut hub, &me, &identity, &lane.admission, attached, || {
+        cancel.is_cancelled()
+    })
+    .await;
+    match admitted {
+        Ok(Some(Outcome::Run(Some(led)))) => {
+            if let Err(e) = admit::save_lead(&dir, &led, stored.revision) {
+                tracing::warn!("{}: recording its admission: {e}", job.id);
+            }
+            Admitted::Run
+        }
+        Ok(Some(Outcome::Run(None))) => Admitted::Run,
+        Ok(Some(Outcome::Answer(leader, how))) => {
+            tracing::info!(builder = %lane.label, "{}: {} build {}", job.id, how.as_str(), leader.id);
+            Admitted::Answer(Box::new(admit::answer(
+                s0.clone(),
+                &leader,
+                how,
+                chrono::Utc::now(),
+            )))
+        }
+        Ok(None) => Admitted::Retry,
+        Err(e) if transient(&e) => {
+            tracing::warn!(builder = %lane.label, "admitting {}: {e}; retrying", job.id);
+            Admitted::Retry
+        }
+        Err(e) => {
+            tracing::warn!(builder = %lane.label, "admitting {}: {e}; running unrecorded", job.id);
+            Admitted::Run
+        }
     }
 }
 
@@ -3156,6 +3321,10 @@ async fn finish(
     // and timestamps when acknowledging a subsequent delivery.
     let mut run_kept = store::recorded_refusal(s).is_some();
     let mut verdict_kept = job.verdict.is_none();
+    // The record this job leads (BUILD-26) gets its result before anyone is told.
+    // Only the record the execution that produced `s` led (hgl-ai#1710 r6).
+    let admission = crate::admit::bound_lead(&dir, s);
+    let mut concluded = admission.is_none();
     let mut to = vec![job.reply_to.clone()];
     to.extend(job.notify.clone());
     let mut pause = Duration::from_secs(1);
@@ -3164,6 +3333,22 @@ async fn finish(
         // verdict written (or refused).
         if !lane.await_wake(bus, cancel).await {
             return false;
+        }
+        if let Some(key) = admission.as_deref().filter(|_| !concluded) {
+            let mut hub = crate::admit::BusHub {
+                bus,
+                show: |_| async {},
+            };
+            match crate::admit::conclude(&mut hub, key, s).await {
+                Ok(()) => concluded = true,
+                Err(e) if transient(&e) => {
+                    tracing::warn!("recording the admission of {}: {e}; retrying", s.id)
+                }
+                Err(e) => {
+                    tracing::warn!("recording the admission of {}: {e}; not retried", s.id);
+                    concluded = true;
+                }
+            }
         }
         if !verdict_kept {
             match store::verdict_put_claimed(bus, job, s, None, seq).await {
@@ -3193,7 +3378,7 @@ async fn finish(
                 }
             }
         }
-        if run_kept && verdict_kept {
+        if run_kept && verdict_kept && concluded {
             let mut left = Vec::new();
             for seat in to {
                 if !crate::request::owns_delivery(bus, job, &lane.label, seq)
@@ -3343,7 +3528,8 @@ where
         .with_power(sleep_grace, cfg)
         .with_host_id(host_id.clone())
         .with_cargo_cache(&cache_index, cfg.builder.cargo_cache_gib)
-        .with_snapshots(work_root.join("snapshots"));
+        .with_snapshots(work_root.join("snapshots"))
+        .with_admission(crate::admit::Policy::from_config(&cfg.builder));
         if let Some(gib) = cfg.builder.step_memory_gib {
             let pool = driver::admission::Host::native(
                 gib,
@@ -3394,7 +3580,8 @@ where
         .remote(&cfg.host, conn, kick)
         .with_power(sleep_grace, cfg)
         .with_host_id(host_id.clone())
-        .with_cargo_cache(&cache_index, r.cargo_cache_gib);
+        .with_cargo_cache(&cache_index, r.cargo_cache_gib)
+        .with_admission(crate::admit::Policy::from_config(&cfg.builder));
         lane.restart_schedule = r
             .restart_window
             .as_ref()

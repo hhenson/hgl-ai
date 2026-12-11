@@ -538,6 +538,7 @@ mod tests {
 
     fn base_summary(id: &str) -> Summary {
         Summary {
+            reused: None,
             builder_job: true,
             slot: None,
             worktree: false,

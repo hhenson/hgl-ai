@@ -368,6 +368,7 @@ mod build_protected {
 
     fn sample_summary(job: &BuildJob, host: &str, status: BuildStatus) -> Summary {
         Summary {
+            reused: None,
             builder_job: true,
             slot: None,
             worktree: job.worktree,

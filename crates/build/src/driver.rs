@@ -82,6 +82,7 @@ pub fn git_urls(recipe: &Recipe, resolve: impl Fn(&str) -> String) -> BTreeMap<S
 /// A summary with no steps yet.
 pub fn start(meta: &Meta, exec: &dyn Executor, log_dir: &Path, status: BuildStatus) -> Summary {
     Summary {
+        reused: None,
         builder_job: meta.builder_job,
         slot: meta.slot,
         worktree: meta.worktree,

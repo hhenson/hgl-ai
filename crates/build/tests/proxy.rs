@@ -1097,6 +1097,8 @@ time = "5m"
     cfg.paths.work_root = w.root.join("work").display().to_string();
     cfg.paths.data_dir = w.root.join("data").display().to_string();
     cfg.builder.local = false;
+    // These tests count executions: identical jobs each run (BUILD-26 off).
+    cfg.builder.dedupe = false;
     cfg.builder.remote.push(
         toml::from_str(&format!(
             r#"platform = "windows"
@@ -1300,6 +1302,8 @@ time = "2m"
     cfg.paths.work_root = w.root.join("work").display().to_string();
     cfg.paths.data_dir = w.root.join("data").display().to_string();
     cfg.builder.local = false;
+    // These tests count executions: identical jobs each run (BUILD-26 off).
+    cfg.builder.dedupe = false;
     cfg.builder.remote.push(
         toml::from_str(&format!(
             "platform = \"windows\"\nssh = \"{}\"\nwork_dir = \"{}\"\nshell = \"sh\"\nlabel = \"win1\"\n",
@@ -1670,6 +1674,8 @@ async fn leftovers_that_cannot_be_removed_hold_no_job() {
     cfg.paths.work_root = w.root.join("work").display().to_string();
     cfg.paths.data_dir = w.root.join("data").display().to_string();
     cfg.builder.local = false;
+    // These tests count executions: identical jobs each run (BUILD-26 off).
+    cfg.builder.dedupe = false;
     // No cache slots: each build checks out under `jobs/`, beside the leftover.
     cfg.builder.remote.push(
         toml::from_str(&format!(
@@ -3346,6 +3352,8 @@ time = "2m"
         cfg.paths.work_root = w.root.join("work-b").display().to_string();
         cfg.paths.data_dir = w.root.join("data-b").display().to_string();
         cfg.builder.local = false;
+        // These tests count executions: identical jobs each run (BUILD-26 off).
+        cfg.builder.dedupe = false;
         cfg.builder.remote.push(
             toml::from_str(&format!(
                 "platform = \"windows\"\nssh = \"{}\"\nwork_dir = \"{}\"\nshell = \"sh\"\nlabel = \"win1\"\n",
