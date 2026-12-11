@@ -2924,9 +2924,21 @@ async fn a_requeued_build_is_run_again_after_a_restart() {
     r.stop().await;
 }
 
-/// hgl-ai#1699: a sweep that comes before the delayed redelivery (a lost NAK: the inbox's
-/// `ack_wait`) leaves an overdue requeued build alone too, unlike an overdue run with no
-/// marker; the redelivery then claims and runs it.
+/// Set the age of `path`'s modification time.
+fn age_file(path: &Path, age: Duration) {
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - age)
+        .unwrap();
+}
+
+/// hgl-ai#1699: a sweep that comes before the delayed redelivery leaves an overdue
+/// requeued build alone, however long the delivery waits (a lost NAK, a busy slot: here
+/// an hour past the marker), unlike an overdue run with no marker; the redelivery then
+/// claims and runs it. Once the stream has dropped the job's note (14 days) its marker
+/// no longer holds the sweep off.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_sweep_before_the_redelivery_leaves_a_requeued_build() {
     use hgl_ai_proto::timer::{PendingTick, SCHEDULE_BUILDER_SWEEP, TimerName, tick_event_id};
@@ -2954,14 +2966,25 @@ async fn a_sweep_before_the_redelivery_leaves_a_requeued_build() {
     marked_run.started_at = old.clone();
     let mut unmarked_run = hgl_ai_build::request::queued(&unmarked, &builder);
     unmarked_run.status = BuildStatus::Running;
-    unmarked_run.started_at = old;
-    for run in [&marked_run, &unmarked_run] {
+    unmarked_run.started_at = old.clone();
+    let gone = r.job("20261127-150000-000002", &r.heads[0]);
+    let mut gone_run = hgl_ai_build::request::queued(&gone, &builder);
+    gone_run.status = BuildStatus::Running;
+    gone_run.started_at = old;
+    for run in [&marked_run, &unmarked_run, &gone_run] {
         store::run_put(&r.bus, run).await.unwrap();
     }
-    let dir = r.root.join("work/builder/logs/lab1").join(&job.id);
+    let logs = r.root.join("work/builder/logs/lab1");
+    let dir = logs.join(&job.id);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("request.json"), serde_json::to_vec(&job).unwrap()).unwrap();
     std::fs::write(dir.join("requeued"), b"").unwrap();
+    age_file(&dir.join("requeued"), Duration::from_secs(3600));
+    // Its note is older than the stream keeps: no delivery can come.
+    let gone_dir = logs.join(&gone.id);
+    std::fs::create_dir_all(&gone_dir).unwrap();
+    std::fs::write(gone_dir.join("requeued"), b"").unwrap();
+    age_file(&gone_dir.join("requeued"), Duration::from_secs(15 * 86_400));
     let schedule = TimerName::new(SCHEDULE_BUILDER_SWEEP).unwrap();
     let tick = PendingTick {
         id: tick_event_id(&schedule, i128::from(now), 1, 1),
@@ -2975,13 +2998,16 @@ async fn a_sweep_before_the_redelivery_leaves_a_requeued_build() {
         .publish_hub_event(&tick.to_event(&schedule, "scheduler"))
         .await
         .unwrap();
-    until("orphan sweep", || async {
-        store::run_get(&r.bus, &unmarked.id)
-            .await
-            .unwrap()
-            .is_some_and(|s| s.status == BuildStatus::Stopped)
-    })
-    .await;
+    // Both stopped, and the marked one is read before either: ids sort by key.
+    for id in [&unmarked.id, &gone.id] {
+        until("orphan sweep", || async {
+            store::run_get(&r.bus, id)
+                .await
+                .unwrap()
+                .is_some_and(|s| s.status == BuildStatus::Stopped)
+        })
+        .await;
+    }
     let kept = store::run_get(&r.bus, &job.id).await.unwrap().unwrap();
     assert_eq!(kept.status, BuildStatus::Running, "{:?}", kept.reason);
     r.send(&job).await;

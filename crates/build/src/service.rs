@@ -1864,8 +1864,6 @@ async fn reconcile_runs(
         if !orphan::active(s.status)
             || record.completion.is_some()
             || timeout.is_some_and(|age| !orphan::overdue(s, now, age))
-            // A build stopped to run again, whose redelivery claims it.
-            || requeued(&lane.logs.join(id), timeout.is_some())
         {
             continue;
         }
@@ -1874,6 +1872,11 @@ async fn reconcile_runs(
         else {
             continue;
         };
+        // A build stopped to run again, whose redelivery claims it: checked under the run's
+        // guard, which its job releases only after it has marked it.
+        if requeued(&lane.logs.join(id), &idle) {
+            continue;
+        }
         let _cleanup = if let Some((conn, generation)) = remote
             && matches!(idle, orphan::Idle::Builder { .. })
         {
@@ -2670,8 +2673,8 @@ const HUB_SIGNALS: Duration = Duration::from_secs(5);
 /// In a job's log directory: the builder stopped it to run it again, and the hub's record
 /// may still show it running (the queued write may not land). A start of the builder
 /// leaves that record for the redelivery to claim, where it would stop it as `owner
-/// restarted`; a sweep does the same for [`REQUEUE_GRACE`], after which the delivery is
-/// taken as gone (hgl-ai#1699). Cleared when the job is claimed again.
+/// restarted`, and a sweep as stale, for [`REQUEUE_GRACE`], after which the delivery is
+/// gone (hgl-ai#1699). Cleared when the job is claimed again.
 const REQUEUED_MARKER: &str = "requeued";
 
 fn mark_requeued(log_dir: &Path) {
@@ -2681,22 +2684,22 @@ fn mark_requeued(log_dir: &Path) {
     }
 }
 
-/// How long after the marker a sweep still leaves the run to its redelivery: the inbox's
-/// `ack_wait` (a lost NAK) twice over.
-const REQUEUE_GRACE: Duration = Duration::from_secs(2 * hgl_ai_bus::INBOX_ACK_WAIT.as_secs());
+/// How long after the marker the redelivery can still come: a lost NAK, a delivery
+/// waiting behind a busy slot or a held queue, however long, until the hub's stream has
+/// dropped the job's note.
+const REQUEUE_GRACE: Duration = hgl_ai_bus::NOTES_MAX_AGE;
 
-/// Whether recovery leaves the run to its redelivery: at a start (`sweep` false) whatever
-/// the marker's age, in a sweep while it is within [`REQUEUE_GRACE`].
-fn requeued(log_dir: &Path, sweep: bool) -> bool {
+/// Whether recovery (a start or a sweep) leaves the run to its redelivery. Takes the run's
+/// idle guard: the job writes its marker before it releases the guard, so a check made
+/// while holding it cannot miss a marker that is on its way.
+fn requeued(log_dir: &Path, _idle: &orphan::Idle) -> bool {
     let Ok(meta) = std::fs::metadata(log_dir.join(REQUEUED_MARKER)) else {
         return false;
     };
-    !sweep
-        || meta
-            .modified()
-            .ok()
-            .and_then(|at| at.elapsed().ok())
-            .is_none_or(|age| age < REQUEUE_GRACE)
+    meta.modified()
+        .ok()
+        .and_then(|at| at.elapsed().ok())
+        .is_none_or(|age| age < REQUEUE_GRACE)
 }
 
 /// The hub writes of one job after it is cancelled: they share [`HUB_SIGNALS`] from the
