@@ -138,14 +138,148 @@ fn compare(
     }
 }
 
+/// The step environment key by which a recipe step asks for its changed paths
+/// (hgl-ai#1698). An existing recipe field, so builders without this support still
+/// parse the recipe and run the step in full.
+pub const SELECT_ENV: &str = "HGL_AI_TEST_SELECT";
+/// The only [`SELECT_ENV`] value understood.
+pub const SELECT_CHANGED: &str = "changed-paths";
+/// The changed paths an iteration step may choose its tests from: those under its own
+/// path filter, repository-relative, separated by single spaces.
+pub const CHANGED_ENV: &str = "HGL_AI_CHANGED_PATHS";
+/// Every changed path, in the same form: a shared input outside the step's filter (a
+/// toolchain file, say) still widens its choice to the full suite.
+pub const CHANGED_ALL_ENV: &str = "HGL_AI_CHANGED_ALL";
+
+/// The changed paths an asking step gets (hgl-ai#1698).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Offer {
+    /// How many paths are under the step's filter.
+    pub count: u32,
+    /// The paths under the step's filter.
+    pub under: String,
+    /// Every changed path.
+    pub all: String,
+}
+const CHANGED_MAX: usize = 2_000;
+const CHANGED_MAX_BYTES: usize = 64 * 1024;
+
+/// The changed paths given to each selected step that asks for them, by plan index.
+///
+/// Only an iteration build gets them: the caller never asks on a gate build, so a gate
+/// step always runs its whole suite. A step gets them only when its own path filter
+/// matched against the exact base (BUILD-15); a step run for any other reason (full,
+/// required, unavailable comparison) runs in full. It gets every changed path too, so a
+/// shared input its filter leaves out still widens the choice. A path list that is too
+/// long or holds a name outside `[A-Za-z0-9._/@+-]` is not given, so the step runs in
+/// full.
+pub(crate) fn changed_paths(
+    exec: &dyn Executor,
+    ws: &Workspace,
+    planned: &[(&Step, StepPlan)],
+    trigger: &Trigger,
+) -> std::collections::BTreeMap<usize, Offer> {
+    let mut offered = std::collections::BTreeMap::new();
+    let Trigger::PullRequest {
+        base: Some(base),
+        full: false,
+    } = trigger
+    else {
+        return offered;
+    };
+    let asks = |step: &Step, plan: &StepPlan| {
+        plan.selection == Some(Selection::Matched)
+            && step.env.get(SELECT_ENV).map(String::as_str) == Some(SELECT_CHANGED)
+            && step.paths.is_some()
+    };
+    if !planned.iter().any(|(step, plan)| asks(step, plan)) {
+        return offered;
+    }
+    let Some(head) = comparison_head(exec, ws, base) else {
+        return offered;
+    };
+    let Some((_, all)) = names(exec, ws, base, &head, &[]) else {
+        return offered;
+    };
+    for (index, (step, plan)) in planned.iter().enumerate() {
+        if !asks(step, plan) {
+            continue;
+        }
+        let paths = step.paths.as_deref().unwrap_or_default();
+        if let Some((count, under)) = names(exec, ws, base, &head, paths) {
+            offered.insert(
+                index,
+                Offer {
+                    count,
+                    under,
+                    all: all.clone(),
+                },
+            );
+        }
+    }
+    offered
+}
+
+fn names(
+    exec: &dyn Executor,
+    ws: &Workspace,
+    base: &str,
+    head: &str,
+    paths: &[String],
+) -> Option<(u32, String)> {
+    // No filter: every changed path.
+    let specs: Vec<_> = paths.iter().map(|p| format!(":(top,glob){p}")).collect();
+    let mut args = vec![
+        "--no-replace-objects",
+        "--no-literal-pathspecs",
+        "diff",
+        "--name-only",
+        "-z",
+        "--no-ext-diff",
+        "--no-renames",
+        "--no-relative",
+        "--ignore-submodules=none",
+        base,
+        head,
+        "--",
+    ];
+    args.extend(specs.iter().map(String::as_str));
+    let out = exec.git(&ws.src, &args).ok()?;
+    if !out.ok || out.code != Some(0) || !out.stderr.is_empty() {
+        return None;
+    }
+    changed_list(&out.stdout)
+}
+
+/// Check and join NUL-separated `git diff --name-only -z` output.
+fn changed_list(stdout: &str) -> Option<(u32, String)> {
+    let safe = |name: &str| {
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._/@+-".contains(&b))
+    };
+    let names: Vec<_> = stdout.split('\0').filter(|n| !n.is_empty()).collect();
+    if names.is_empty() || names.len() > CHANGED_MAX || !names.iter().all(|n| safe(n)) {
+        return None;
+    }
+    let list = names.join(" ");
+    if list.len() > CHANGED_MAX_BYTES {
+        return None;
+    }
+    Some((u32::try_from(names.len()).ok()?, list))
+}
+
 /// The trigger a builder gives a remote job (hgl-ai#1385): a pull request (`verdict`,
-/// `issue > 0` or `base`) or `main`. Only a gate build that is not a full verdict filters
-/// its steps by path; `base` is the prepared checkout's base commit.
+/// `issue > 0` or `base`) or `main`. A gate build that is not a full verdict filters its
+/// steps by path, and so does an iteration build (no verdict) naming no steps, whose
+/// asking steps may then choose their tests from the changed paths (hgl-ai#1698); named
+/// steps all run. `base` is the prepared checkout's base commit.
 pub(crate) fn job_trigger(job: &hgl_ai_proto::build::BuildJob, base: Option<String>) -> Trigger {
     if job.verdict.is_some() || job.issue > 0 || job.base.is_some() {
         Trigger::PullRequest {
             base,
-            full: job.verdict.is_none() || job.full,
+            full: job.full || (job.verdict.is_none() && job.steps.is_some()),
         }
     } else {
         Trigger::Full
@@ -299,6 +433,21 @@ mod tests {
                     ok: true,
                     code: Some(0),
                     stdout: String::new(),
+                    stderr: String::new(),
+                });
+            }
+            if args.contains(&"--name-only") {
+                // Without a filter, a shared input the filters leave out changed too.
+                let all = args.last() == Some(&"--");
+                return Ok(Out {
+                    ok: true,
+                    code: Some(0),
+                    stdout: if all {
+                        "crates/a/src/lib.rs\0crates/a/Cargo.toml\0rust-toolchain.toml\0"
+                    } else {
+                        "crates/a/src/lib.rs\0crates/a/Cargo.toml\0"
+                    }
+                    .into(),
                     stderr: String::new(),
                 });
             }
@@ -489,5 +638,104 @@ needs = ["step:musl"]
             }
         );
         assert_eq!(planned[2].1, StepPlan::default());
+    }
+
+    /// hgl-ai#1698: only a matched step that asks, on a pull request comparison that is
+    /// not full, gets its changed paths; a plain list is all it gets.
+    #[test]
+    fn changed_paths_go_only_to_a_matched_step_that_asks() {
+        let recipe = Recipe::parse(
+            r#"
+repo = "demo"
+[[step]]
+name = "asks"
+run = "true"
+paths = ["crates/**"]
+env = { HGL_AI_TEST_SELECT = "changed-paths" }
+[[step]]
+name = "plain"
+run = "true"
+paths = ["crates/**"]
+[[step]]
+name = "other-value"
+run = "true"
+paths = ["crates/**"]
+env = { HGL_AI_TEST_SELECT = "all" }
+[[step]]
+name = "no-paths"
+run = "true"
+env = { HGL_AI_TEST_SELECT = "changed-paths" }
+"#,
+        )
+        .unwrap();
+        let steps = recipe.plan(Platform::Linux, None).unwrap();
+        let exec = FakeExec { diff_changed: true };
+        let base = "a".repeat(40);
+        let pr = |full| Trigger::PullRequest {
+            base: Some(base.clone()),
+            full,
+        };
+        let planned = plan(&exec, &ws(), steps.clone(), &pr(false));
+        let offered = changed_paths(&exec, &ws(), &planned, &pr(false));
+        // The step also gets every changed path, so the toolchain file its filter leaves
+        // out still widens its choice (r25).
+        assert_eq!(
+            offered,
+            [(
+                0,
+                Offer {
+                    count: 2,
+                    under: "crates/a/src/lib.rs crates/a/Cargo.toml".into(),
+                    all: "crates/a/src/lib.rs crates/a/Cargo.toml rust-toolchain.toml".into(),
+                }
+            )]
+            .into()
+        );
+        for trigger in [
+            pr(true),
+            Trigger::PullRequest {
+                base: None,
+                full: false,
+            },
+            Trigger::Full,
+            Trigger::Nightly,
+        ] {
+            let planned = plan(&exec, &ws(), steps.clone(), &trigger);
+            assert!(
+                changed_paths(&exec, &ws(), &planned, &trigger).is_empty(),
+                "{trigger:?}"
+            );
+        }
+        // Nothing changed under the filter: the step is omitted, and gets nothing.
+        let same = FakeExec {
+            diff_changed: false,
+        };
+        let planned = plan(&same, &ws(), steps, &pr(false));
+        assert!(changed_paths(&same, &ws(), &planned, &pr(false)).is_empty());
+    }
+
+    #[test]
+    fn a_changed_list_holds_only_plain_names_within_bounds() {
+        assert_eq!(
+            changed_list("a/b.rs\0c-d_e@1+2.txt\0"),
+            Some((2, "a/b.rs c-d_e@1+2.txt".into()))
+        );
+        for bad in [
+            "",
+            "\0",
+            "a b.rs\0",
+            "a\nb\0",
+            "a$(x)\0",
+            "caf\u{e9}.rs\0",
+            "a;b\0",
+        ] {
+            assert_eq!(changed_list(bad), None, "{bad:?}");
+        }
+        let many = "a.rs\0".repeat(CHANGED_MAX + 1);
+        assert_eq!(changed_list(&many), None);
+        let long = format!("{}\0", "a".repeat(CHANGED_MAX_BYTES + 1));
+        assert_eq!(changed_list(&long), None);
+        let most = "a.rs\0".repeat(CHANGED_MAX);
+        assert_eq!(changed_list(&most).map(|(n, _)| n), Some(2_000));
     }
 }
