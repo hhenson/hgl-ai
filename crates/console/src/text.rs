@@ -14,7 +14,14 @@ pub fn clean(text: &str, max_bytes: usize) -> String {
 
 /// Redact and bound a multi-line document, leaving its Markdown for the renderer.
 pub fn clean_doc(text: &str, max_bytes: usize) -> String {
-    clip(redact(text), max_bytes)
+    clean_doc_clipped(text, max_bytes).0
+}
+
+/// [`clean_doc`], and whether bounding removed text from the redacted document.
+pub fn clean_doc_clipped(text: &str, max_bytes: usize) -> (String, bool) {
+    let text = redact(text);
+    let clipped = text.len() > max_bytes;
+    (clip(text, max_bytes), clipped)
 }
 
 fn clip(mut text: String, max_bytes: usize) -> String {
@@ -69,5 +76,19 @@ mod tests {
         let out = clean_doc(&"x".repeat(50), 20);
         assert_eq!(out.len(), 20);
         assert!(out.ends_with('…'));
+    }
+
+    #[test]
+    fn the_clipped_flag_follows_the_redacted_text() {
+        // Redaction shortens this below the bound: nothing was removed.
+        let raw = format!("a token={}", "x".repeat(100));
+        let redacted = clean_doc(&raw, 4096);
+        assert!(redacted.len() < 40, "{redacted}");
+        let (out, clipped) = clean_doc_clipped(&raw, 40);
+        assert_eq!(out, redacted);
+        assert!(!clipped);
+        let (out, clipped) = clean_doc_clipped(&"y".repeat(50), 40);
+        assert!(clipped && out.len() == 40, "{out}");
+        assert!(!clean_doc_clipped(&"y".repeat(40), 40).1);
     }
 }

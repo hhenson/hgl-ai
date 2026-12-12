@@ -164,8 +164,8 @@ hgl-ai backtest score CORPUS ANSWERS                 # markdown tables; --json f
 
 - `archive` keeps every note subject (seat, owner and screen notes) and every turn record.
   `archive` only reads the hub and `corpus` only reads the forge. Each output file is replaced
-  whole, and a rerun adds only what is new. Reading `HGL_TURNS` needs the controller's or the
-  console's credential. With a seat credential, `notes.jsonl` is written and the command then
+  whole, and a rerun adds only what is new. Reading `HGL_TURNS` needs the controller's,
+  coordinator's or console's credential (`HGL_AI_HUB_CREDENTIAL`). With a seat credential, `notes.jsonl` is written and the command then
   fails on turns.
 - `run` uses the pre-check model runner: a fresh empty directory, no tools and no shell. `B` is
   a seat or a `[precheck.bindings]` name. A binding that no local seat runs goes through the

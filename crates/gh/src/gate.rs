@@ -3145,6 +3145,9 @@ async fn merge_step<F: Forge>(
     )
 }
 
+#[cfg(all(test, feature = "integration-tests"))]
+pub(crate) use owner_questions::check as check_owner_questions;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3214,16 +3217,21 @@ mod tests {
         tree: &str,
         files: (&str, &str),
     ) -> bool {
-        let mut s = settings();
-        s.clone_url = path.to_str().unwrap().into();
-        let meta = serde_json::json!({
-            "sha": head, "tree": {"sha": tree}, "parents": [{"sha": parent}, {"sha": main}]
+        let fx = crate::testutil::forgejo::Fixture::with_clone_url(REPO, path.to_str().unwrap());
+        fx.api.set(|r| {
+            r.main = main.into();
+            r.parents
+                .insert(head.into(), vec![parent.into(), main.into()]);
+            r.root_from_git(path, head, tree);
         });
-        let gh = FakeGh::default().on("git/commits/", &meta.to_string());
-        let forge = crate::forge::for_repo(&gh, &s, REPO).unwrap();
-        let automatic = matches_branch_update(&forge, &s, REPO, parent, main, head)
-            .await
-            .unwrap();
+        let automatic = fx
+            .run(async {
+                let forge = crate::forge::for_repo(&fx.gh, &fx.s, REPO).unwrap();
+                matches_branch_update(&forge, &fx.s, REPO, parent, main, head)
+                    .await
+                    .unwrap()
+            })
+            .await;
         let mut f = allowed();
         f.main = Some(main.into());
         f.pr.head = head.into();

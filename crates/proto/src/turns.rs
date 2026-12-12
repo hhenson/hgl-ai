@@ -27,6 +27,9 @@ pub const TURNS_MAX_BYTES: i64 = 256 * 1024 * 1024;
 pub const TURNS_DUPLICATE_WINDOW: Duration = Duration::from_secs(86_400);
 
 pub const RECORD_VERSION: u32 = 1;
+/// The file in a turn's directory saying the turn left a build or an owner question that
+/// starts another turn (hgl-ai#1864).
+pub const PENDING_FILE: &str = "turn-pending";
 /// Longest accepted turn id (a NATS subject token).
 pub const ID_MAX: usize = 160;
 /// Trigger notes kept in one record.
