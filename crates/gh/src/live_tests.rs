@@ -278,6 +278,7 @@ async fn register_pr_author(b: &Bus, repo: &str) {
         seq: None,
         handoff_seq: None,
         assign_done_seq: None,
+        sequence_start: None,
     };
     b.tree_put(&tree).await.unwrap();
 }

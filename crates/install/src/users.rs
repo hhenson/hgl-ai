@@ -1204,6 +1204,7 @@ mod tests {
             [
                 "$KV.HGL_CAPS.>",
                 "$KV.HGL_CONSOLE.>",
+                "$KV.HGL_LOCKS.sequence-start.*",
                 "$KV.HGL_STATE.decisions.log",
                 "$KV.HGL_STATE.schedule.>",
                 "$KV.HGL_STATE.sequence.>",

@@ -394,6 +394,17 @@ impl Lease {
         }
     }
 
+    /// Refresh and read the broker timestamp of this exact write. A caller can
+    /// compare it with another hub timestamp without using either client's clock.
+    pub async fn refresh_timestamp(&mut self) -> Result<i64> {
+        self.refresh().await?;
+        let entry = live_entry_at(&self.store, &self.url, &self.name)
+            .await?
+            .filter(|e| e.revision == self.revision && e.value == self.value)
+            .ok_or_else(|| self.lost())?;
+        Ok(entry.created.unix_timestamp())
+    }
+
     /// The key's latest revision when it is later than ours and still holds our record
     /// (a write of ours whose answer we never saw).
     async fn own_later_revision(&self) -> Result<Option<u64>> {

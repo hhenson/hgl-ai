@@ -300,6 +300,22 @@ impl<B: BusApi> Bridge<B> {
         let (soft_limit_tx, soft_limit_rx) = mpsc::unbounded_channel();
         let turn_id = self.next_turn_id(seat.name());
         let slot = TreeSlot::default();
+        // Preserve the delivered header across note expiry. A broker sequence
+        // alone cannot distinguish a start from a competing assignment.
+        let sequence_start = group.iter().rev().find_map(|delivery| {
+            let id = delivery.msg_id()?;
+            (id.starts_with("sequence-start/")
+                && id.len() <= 256
+                && matches!(delivery.note().kind, Kind::Assign | Kind::Note)
+                && delivery.note().recipient == *seat.name()
+                && delivery.note().task().as_ref() == target.task())
+            .then(|| {
+                Box::new(hgl_ai_proto::SequenceAdmission {
+                    seq: delivery.seq(),
+                    message_id: id.into(),
+                })
+            })
+        });
         let job = turn::Job {
             seat: seat.clone(),
             turn_id: turn_id.clone(),
@@ -307,6 +323,7 @@ impl<B: BusApi> Bridge<B> {
             create,
             set_trees,
             notes,
+            sequence_start,
             tick_notes,
             resolved_receipts,
             hold,

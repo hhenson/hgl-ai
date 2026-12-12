@@ -331,6 +331,10 @@ pub fn permissions(role: Role) -> Option<Permissions> {
             // (hgl-ai#1069).
             allow.push(format!("$KV.{KV_CAPS}.>"));
             // Dynamic schedules, manual trigger requests and ordered task plans.
+            allow.push(format!(
+                "$KV.{KV_LOCKS}.{}",
+                hgl_ai_proto::SEQUENCE_LEASE_KEYS
+            ));
             allow.extend(
                 [
                     hgl_ai_proto::SCHEDULE_STATE_KEYS,
