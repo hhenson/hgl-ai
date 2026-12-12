@@ -310,35 +310,38 @@ fn remote_checkout_refuses_failed_or_empty_fetches() {
 }
 
 /// A directory `dir` in `w` of symlinks `names` to the checked-in `tests/support/<script>`.
-/// Run from the fake ssh's `path` file, each shim finds its test's files beside its link.
-/// A symlink holds no writable descriptor, so a concurrent test's fork cannot make a later
-/// run of it fail with "text file busy" (Linux; hgl-ai#1718, hgl-ai#1811).
+/// Each shim finds its test's files beside its link. A symlink holds no writable
+/// descriptor, so a concurrent test's fork cannot make a later run of it fail with "text
+/// file busy" (Linux; hgl-ai#1718, hgl-ai#1811, hgl-ai#1815).
 fn shim_dir(w: &World, dir: &str, script: &str, names: &[&str]) -> PathBuf {
     let dir = w.root.join(dir);
-    std::fs::create_dir(&dir).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
     for name in names {
         std::os::unix::fs::symlink(fake_ssh().with_file_name(script), dir.join(name)).unwrap();
     }
     dir
 }
 
-/// A `sh` shim in `w` that runs the Windows stand-in (`support/fake-windows.rs`) as `name`.
+/// The checked-in `sh` shim (`support/windows-shim`) symlinked in `w` as `name`, running
+/// the Windows stand-in (`support/fake-windows.rs`) with `mode` and `state`, one argument
+/// per line, from files beside the link. No executable is written by the test: a script
+/// written and then run can fail to start with "text file busy" when a concurrent test's
+/// fork holds its write descriptor (Linux; hgl-ai#1815). The `ssh` and `scp` links share
+/// a directory because `copy_bundle` finds `scp` beside the ssh program.
 fn windows_fake(w: &World, name: &str, mode: &str, state: &[&Path]) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    let state: String = state
-        .iter()
-        .map(|path| format!(" '{}'", path.display()))
-        .collect();
-    let shim = w.root.join(name);
-    let program = env!("CARGO_BIN_EXE_hgl-ai-fake-windows");
+    let dir = shim_dir(w, "windows-fakes", "windows-shim", &[name]);
     std::fs::write(
-        &shim,
-        format!("#!/bin/sh\nexec '{program}' {mode}{state} \"$@\"\n"),
+        dir.join(format!("{name}.program")),
+        env!("CARGO_BIN_EXE_hgl-ai-fake-windows"),
     )
     .unwrap();
-    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
-    shim
+    std::fs::write(dir.join(format!("{name}.mode")), mode).unwrap();
+    let state: String = state
+        .iter()
+        .map(|path| format!("{}\n", path.display()))
+        .collect();
+    std::fs::write(dir.join(format!("{name}.state")), state).unwrap();
+    dir.join(name)
 }
 
 #[test]
