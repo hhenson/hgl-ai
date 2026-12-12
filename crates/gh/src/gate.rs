@@ -25,10 +25,11 @@
 //! The decision is [`decide`], a pure function over [`Facts`] that names the next fact it
 //! needs; [`evaluate`] fetches facts until it decides, and acts unless it is a dry run.
 
-mod carry;
+pub(crate) mod carry;
+pub(crate) mod clean;
 pub(crate) mod generated;
-mod owner_questions;
-mod signoff;
+pub(crate) mod owner_questions;
+pub(crate) mod signoff;
 pub(crate) mod stack;
 
 use std::collections::BTreeMap;
@@ -136,10 +137,20 @@ pub(crate) async fn skip_local_verdicts_with_forge<F: Forge>(
         Err(Error::IncompleteComparison(_)) => return Ok(false),
         Err(e) => return Err(e),
     };
+    Ok(every_path_matches(&files, patterns))
+}
+
+/// Whether every changed path, and each rename's or copy's old one, matches a pattern;
+/// none changed is not.
+pub(crate) fn every_path_matches(
+    files: &[crate::forge::ChangedPath],
+    patterns: &[regex::Regex],
+) -> bool {
     let matches = |name: Option<&str>| {
         name.is_some_and(|s| !s.is_empty() && patterns.iter().any(|pattern| pattern.is_match(s)))
     };
-    Ok(!files.is_empty()
+    !patterns.is_empty()
+        && !files.is_empty()
         && files.iter().all(|f| {
             matches(Some(&f.path))
                 && match f.status.as_str() {
@@ -149,7 +160,7 @@ pub(crate) async fn skip_local_verdicts_with_forge<F: Forge>(
                     }
                     _ => false,
                 }
-        }))
+        })
 }
 
 /// Added lines of a unified diff that match any pattern.
@@ -200,6 +211,9 @@ pub struct Facts {
     /// Receipts for this PR, with clean delta receipts restricted to bases on actual main.
     pub receipts: Option<std::result::Result<Vec<SeenReceipt>, String>>,
     pub(crate) signoff: Option<signoff::Signoff>,
+    /// The files the head changes against its merge base with `main`, read with Git, for
+    /// `signoff_paths` ([`signoff::needed`]); `Err`: why they were not read.
+    pub signoff_files: Option<std::result::Result<Vec<forge::ChangedPath>, String>>,
     pub(crate) owner_question: Option<Option<owner_questions::OwnerQuestion>>,
     /// The model families of the task's authors, or why they could not be read.
     pub authors: Option<std::result::Result<Vec<Family>, String>>,
@@ -236,6 +250,7 @@ pub enum Need {
     UpdateFiles,
     Receipts,
     Signoff,
+    SignoffFiles,
     OwnerQuestion,
     Authors,
     ReceiptCarry,
@@ -784,25 +799,41 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
                 true,
             );
         }
-        match need!(f.signoff, Need::Signoff) {
-            signoff::Signoff::Missing => {
-                return done(
-                    Kind::Blocked,
-                    format!(
-                        "{line} needs architect sign-off or owner approval at the head BLOCKED"
-                    ),
-                    true,
-                );
+        let need = if rules.signoff_paths.is_empty() {
+            signoff::SignoffNeed::Every
+        } else {
+            let files = need!(f.signoff_files, Need::SignoffFiles);
+            signoff::needed(
+                true,
+                &rules.signoff_paths,
+                files.as_deref().map_err(String::as_str),
+            )
+        };
+        if !need.required() {
+            line.push_str(" sign-off not needed (no file under signoff_paths)");
+        } else {
+            match need!(f.signoff, Need::Signoff) {
+                signoff::Signoff::Missing => {
+                    return done(
+                        Kind::Blocked,
+                        format!(
+                            "{line} needs architect sign-off or owner approval at the head BLOCKED"
+                        ),
+                        true,
+                    );
+                }
+                signoff::Signoff::Unverified(e) => {
+                    return done(
+                        Kind::Blocked,
+                        format!(
+                            "{line} architect sign-off carry could not be checked ({e}) BLOCKED"
+                        ),
+                        true,
+                    );
+                }
+                signoff::Signoff::Owner => line.push_str(" owner sign-off"),
+                signoff::Signoff::Architect(_) => line.push_str(" architect sign-off"),
             }
-            signoff::Signoff::Unverified(e) => {
-                return done(
-                    Kind::Blocked,
-                    format!("{line} architect sign-off carry could not be checked ({e}) BLOCKED"),
-                    true,
-                );
-            }
-            signoff::Signoff::Owner => line.push_str(" owner sign-off"),
-            signoff::Signoff::Architect(_) => line.push_str(" architect sign-off"),
         }
     }
     if opts.train {
@@ -1276,6 +1307,15 @@ fn moved_in(mine: &FileList, theirs: &FileList, global_paths: &[String]) -> Opti
     }
     let w = format!("{overlap}{global}");
     (!w.is_empty()).then(|| w.trim_end().to_string())
+}
+
+/// A `receipt` note's PROTO-19 body bound to its note as the gate binds receipts.
+pub(crate) fn bound_receipt(
+    owner: &str,
+    note: &hgl_ai_proto::Note,
+    to_controller: bool,
+) -> Option<ReviewReceipt> {
+    state::bound_receipt(owner, note, to_controller)
 }
 
 pub(crate) fn independent_clean(r: &SeenReceipt, authors: &[Family]) -> bool {
@@ -1929,6 +1969,19 @@ async fn fill<F: Forge>(
         Need::Signoff => {
             f.signoff = Some(Box::pin(signoff::check(forge, s, bus, repo, f, rules)).await?);
         }
+        Need::SignoffFiles => {
+            // An unread list is kept as its reason: the sign-off is then needed.
+            let read = async {
+                let auth = forge::fetch_auth(forge.git_read_token(), s, repo)?;
+                signoff::read_changes(&s.clone_url_for(repo), main, &head, auth.git_read()).await
+            };
+            f.signoff_files = Some(Box::pin(read).await.map_err(|e| {
+                crate::precheck::redact(&e.to_string())
+                    .chars()
+                    .take(200)
+                    .collect()
+            }));
+        }
         Need::OwnerQuestion => {
             f.owner_question = Some(
                 Box::pin(owner_questions::check(
@@ -2346,6 +2399,30 @@ async fn matches_branch_update<F: Forge>(
     let Some(commit) = forge.commit_meta(repo, observed).await? else {
         return Err(Error::BoundedReadNotFound);
     };
+    matches_update(
+        &commit,
+        asked,
+        main,
+        observed,
+        crate::train::history::predict_with_token(
+            &s.clone_url_for(repo),
+            asked,
+            main,
+            forge.git_read_token(),
+        ),
+    )
+    .await
+}
+
+/// The same exact parents and automatic tree are required for a forge update
+/// and for a merge observed in the scratch repository of `land check`.
+async fn matches_update(
+    commit: &forge::CommitMeta,
+    asked: &str,
+    main: &str,
+    observed: &str,
+    prediction: impl Future<Output = Result<crate::train::history::Prediction>>,
+) -> Result<bool> {
     if commit.sha != observed
         || commit.parents.len() != 2
         || !commit
@@ -2357,13 +2434,7 @@ async fn matches_branch_update<F: Forge>(
     {
         return Ok(false);
     }
-    let expected = crate::train::history::predict_with_token(
-        &s.clone_url_for(repo),
-        asked,
-        main,
-        forge.git_read_token(),
-    )
-    .await?;
+    let expected = prediction.await?;
     Ok(
         matches!(expected, crate::train::history::Prediction::Clean(tree) if commit.tree.as_deref() == Some(tree.as_str())),
     )
@@ -3048,6 +3119,7 @@ mod tests {
             update_files: None,
             receipts: Some(Ok(vec![seen("r1", receipt())])),
             signoff: None,
+            signoff_files: None,
             owner_question: None,
             authors: Some(Ok(vec![Family::Gpt])),
             receipt_carry: None,
@@ -3074,6 +3146,46 @@ mod tests {
 
     fn rules() -> GateRules {
         settings().gate_rules(REPO)
+    }
+
+    /// Compare the scratch proof with the landing decision for a review at the parent.
+    #[cfg(feature = "integration-tests")]
+    pub(super) async fn gate_carries(
+        path: &std::path::Path,
+        parent: &str,
+        main: &str,
+        head: &str,
+        tree: &str,
+        files: (&str, &str),
+    ) -> bool {
+        let mut s = settings();
+        s.clone_url = path.to_str().unwrap().into();
+        let meta = serde_json::json!({
+            "sha": head, "tree": {"sha": tree}, "parents": [{"sha": parent}, {"sha": main}]
+        });
+        let gh = FakeGh::default().on("git/commits/", &meta.to_string());
+        let forge = crate::forge::for_repo(&gh, &s, REPO).unwrap();
+        let automatic = matches_branch_update(&forge, &s, REPO, parent, main, head)
+            .await
+            .unwrap();
+        let mut f = allowed();
+        f.main = Some(main.into());
+        f.pr.head = head.into();
+        f.parents = Some(vec![parent.into(), main.into()]);
+        let mut review = receipt();
+        review.head = parent.into();
+        f.receipts = Some(Ok(vec![seen("r1", review)]));
+        let list = |file: &str| FileList {
+            files: vec![file.into()],
+            whole: true,
+        };
+        f.update_files = Some((list(files.0), list(files.1)));
+        f.receipt_carry = Some(Ok(automatic.then(|| vec![parent.into()])));
+        match decide(&f, REPO, head, &rules(), &Opts::default()) {
+            Step::Merge(line) => line.contains("reviewed parent"),
+            Step::Done(o) if o.line.contains("reviewed no") => false,
+            other => panic!("unexpected gate decision: {other:?}"),
+        }
     }
 
     fn outcome(f: &Facts, rules: &GateRules, opts: &Opts) -> Outcome {
@@ -5473,6 +5585,59 @@ mod tests {
             decide(&f, repo, HEAD, &rules, &opts),
             Step::Need(Need::Signoff)
         ));
+    }
+
+    /// Owner ruling 2026-12-11 (hgl-ai#1751): with `signoff_paths`, the gate reads the head's
+    /// files and waits for the sign-off only when one is under a prefix, or the list is unread.
+    #[test]
+    fn signoff_paths_decide_whether_the_gate_waits_for_the_sign_off() {
+        let repo = tier::LANDING_REPO;
+        let mut rules = settings().gate_rules(repo);
+        rules.required_checks.clear();
+        rules.verdicts.clear();
+        rules.owner_bar = true;
+        rules.signoff_paths = vec!["spec/".into(), "hgl/".into()];
+        let opts = Opts {
+            train: true,
+            ..Opts::default()
+        };
+        let mut f = allowed();
+        f.tier = Some(LandingTier::Labeled(1));
+        f.owner_question = Some(None);
+        f.signoff = None;
+        f.signoff_files = None;
+        assert!(matches!(
+            decide(&f, repo, HEAD, &rules, &opts),
+            Step::Need(Need::SignoffFiles)
+        ));
+        let change = |path: &str, previous: Option<&str>| forge::ChangedPath {
+            path: path.into(),
+            previous_path: previous.map(str::to_owned),
+            status: "modified".into(),
+        };
+        for files in [
+            Err("git fetch failed".to_string()),
+            Ok(vec![change("tests/a.hgl", None), change("hgl/b.hgl", None)]),
+            Ok(vec![change("tests/a.md", Some("spec/a.md"))]),
+        ] {
+            f.signoff_files = Some(files.clone());
+            assert!(
+                matches!(
+                    decide(&f, repo, HEAD, &rules, &opts),
+                    Step::Need(Need::Signoff)
+                ),
+                "{files:?}"
+            );
+        }
+        f.signoff_files = Some(Ok(vec![change("tests/a.hgl", None)]));
+        let step = decide(&f, repo, HEAD, &rules, &opts);
+        assert!(
+            !matches!(step, Step::Need(Need::Signoff)),
+            "a tests-only change is not held for a sign-off: {step:?}"
+        );
+        if let Step::Done(o) = &step {
+            assert!(!o.line.contains("needs architect sign-off"), "{}", o.line);
+        }
     }
 
     #[tokio::test]

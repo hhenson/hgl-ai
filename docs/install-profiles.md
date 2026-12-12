@@ -135,10 +135,20 @@ the Ready head, timestamp and failure reason. The coordinator retries on later r
    configuration at `/etc/hgl-ai/landing.toml`, root-owned and readable by
    the lander. Keep its parent directory writable only by root. In
    `[github] repos`, list the repositories this helper may land. Match their
-   gate, tier and review settings to the controller. Set `[github] token_file`
-   to a **fleet bot** token for ordinary GitHub calls. Create an empty root-owned
-   `/etc/hgl-ai/gh-empty` for the privileged GitHub CLI's configuration.
-3. In the owner's GitHub developer settings, create a fine-grained PAT with
+   gate, tier and review settings to the controller. Leave `landing_via_sudo`
+   off in the helper's configuration.
+3. For Forgejo, select the repository's profile in `[forge_install] profile`.
+   Give it its ordinary token in `[github.profile_tokens]`. Set
+   `[forge_install.credential]` to the dedicated lander's `user`, `role = "lander"`
+   and private mode-0600 token `file`. Configure the staging mirror in
+   `[forge_install.backup]`. A Forgejo-only helper needs no GitHub credentials.
+   If the helper also raises pins, include the wrapper in the helper's allowlist
+   and configure it for landing too. The helper checks both targets before merging.
+
+   For GitHub, set the profile token or `[github] token_file` to a **fleet bot**
+   token for ordinary calls. Create an empty root-owned `/etc/hgl-ai/gh-empty`
+   for the privileged GitHub CLI's configuration.
+   In the owner's GitHub developer settings, create a fine-grained PAT with
    **Only select repositories**, select the repositories the lander may land,
    and grant **Contents: read and write** and **Pull requests: read and write**.
    Provision it with the secret manager directly into the lander's private
@@ -247,6 +257,7 @@ verdicts = []
 
 [github.gate.hgl_core]
 owner_bar = true
+signoff_paths = ["spec/", "hgl/"]
 review_receipt = true
 train = true
 checks = []
@@ -506,9 +517,9 @@ hgl-ai server user ...`).
 | `seat` | `hgl.notes.<seat>`, `hgl.console.>`, `hgl.turns.record.>`, `HGL_STATE`, `HGL_HOSTS`, `HGL_TREES`, `HGL_LOCKS`, `HGL_ENDED`, `HGL_SCREEN/intake.>`, `HGL_BUILD/run.*`, `HGL_USAGE`, `hgl.usage.>`; never `hgl.owner.>`, `hgl.notes.owner.>`, `HGL_THREADS`, recipes (`HGL_BUILD/recipe.*`), verdicts (`HGL_STATE/verdict.*`, `HGL_VERDICTS`), stream changes |
 | `lander` | a seat's, the active `HGL_BUILD/recipe.*` and `release.*`, review imports `HGL_BUILD/review-recipe.*`, release records `HGL_BUILD/release-back.*` and `release-back-epoch.*`, and the controller's runbook |
 | `forge-adaptor` | `hgl.events.issue`, `hgl.events.comment`, `hgl.events.review`, `hgl.events.push`, `hgl.events.pull-request` and `hgl.events.merged` |
-| `controller` | a seat's, the review imports `HGL_BUILD/review-recipe.*`, the capability table `HGL_CAPS` and ordered task plans; never the active `recipe.*`, release decisions or the runbook |
+| `controller` | a seat's, the review imports `HGL_BUILD/review-recipe.*`, the capability table `HGL_CAPS` and ordered task plans; never the active `recipe.*`, release decisions or the runbook. Reads `HGL_TURNS`. |
 | `review-recipe` | `HGL_BUILD/review-recipe.*` on the role-account layout, for supervised macOS bridges |
-| `coord` | a seat's, `HGL_METRICS`, `HGL_PRECHECK/counter.>`, judgement requests in `HGL_PRECHECK_REQUESTS`, and `hgl.notes.build-recovery.*` |
+| `coord` | a seat's, `HGL_METRICS`, `HGL_PRECHECK/counter.>`, judgement requests in `HGL_PRECHECK_REQUESTS`, and `hgl.notes.build-recovery.*`. Reads `HGL_TURNS` (the operator's credential). |
 | `builder` | a seat's, the local build verdicts `HGL_STATE/verdict.*` and `HGL_VERDICTS` (BUILD-15), `hgl.notes.builder.*`, and `HGL_BUILD/completion.>`; a builder starts only as this role (BUILD-16) |
 | `console` | `hgl.owner.thread.<id>`, `hgl.owner.digest.<team>.<channel>`, `hgl.notes.owner.<seat>`, `tick` notes, `HGL_THREADS`, `decisions.log`, the capability table `HGL_CAPS` and ordered task plans. Reads `HGL_TURNS`. |
 | `slack` | `hgl.owner.thread.<id>.slack.<team>.<channel>.<source>`, `HGL_SLACK`, and `HGL_STATE/slack.startup` |
@@ -590,6 +601,10 @@ threads, notes); the `viewer`'s is `_INBOX_VIEWER`. A client before this used th
 older hub too), then rerun `hgl-ai server install`; until then `doctor` on the hub warns
 `hub inboxes`. Rerun `hgl-ai client install` to replace the running bridge and
 builder processes, which keep using the shared inbox until replaced.
+
+A change to a role's grants (hgl-ai#1861 adds `HGL_TURNS` reads for two roles of
+the table below) takes effect when the upgraded binary rewrites `nats.conf`: rerun `hgl-ai
+server install` on the hub.
 
 `doctor` checks the role boundaries (hgl-ai#141):
 
@@ -1573,8 +1588,9 @@ off_host_dir = "<backup-user>@<backup-host>:<dumps-dir>"
    - Landing (the Forgejo provider, hgl-ai#834) makes the merge commit itself. It stages the
      commit on the second host (`mirror_url`) as `refs/landing/<pr>`. It then moves the
      forge's `main` from the exact base the gate passed, with the lander's token
-     (`merge_token_file`). It moves the second host's `main` and marks the pull request
-     merged by that commit (`manually-merged`, which each repository must allow). It deletes
+     (`[forge_install.credential] file`, `role = "lander"`). It moves the second host's
+     `main` and uses the same lander token to mark the pull request merged by that
+     commit (`manually-merged`, which each repository must allow). It deletes
      `refs/landing/<pr>`, since both `main`s now hold the commit. Only then does it
      acknowledge (`landed.log`, `landed`). A landing stopped after the forge's `main` moved
      is finished by the next `gh land` of that head. Without `[forge_install.backup]`

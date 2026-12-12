@@ -1072,11 +1072,19 @@ fn selected(r: &Recipe, p: hgl_ai_proto::build::Platform, changed: &[&str]) -> V
     }
     git(&["add", "."]);
     git(&["commit", "-q", "-m", "head"]);
+    // hgl-ai#1742: with an `inert` list, a change nothing names runs every step.
+    let unnamed = r.named_patterns().is_some() && {
+        let specs = hgl_ai_build::recipe::unnamed_pathspecs(&r.every_named_pattern());
+        let mut args = vec!["diff", "--quiet", "--no-renames", "HEAD~1", "HEAD", "--"];
+        args.extend(specs.iter().map(String::as_str));
+        git(&args) == 1
+    };
     let mut needed = std::collections::BTreeSet::new();
     let mut picked = Vec::new();
     for s in r.plan(p, None).unwrap().into_iter().rev() {
         let on = match &s.paths {
             None => true,
+            Some(_) if unnamed => true,
             Some(paths) => {
                 let specs: Vec<_> = paths.iter().map(|x| format!(":(top,glob){x}")).collect();
                 let mut args = vec!["diff", "--quiet", "--no-renames", "HEAD~1", "HEAD", "--"];
@@ -1298,7 +1306,7 @@ fn hgl_core_recipe_pins_compiler_and_filters_doc_changes() {
             (
                 "compiler",
                 "hgl-compiler",
-                "272b26838db76e7602dba8117adf488c49656084",
+                "480102a3367ea6571e01cf2f44638ab769ae3036",
                 true
             ),
             (
@@ -1442,6 +1450,87 @@ fn hgl_core_recipe_pins_compiler_and_filters_doc_changes() {
             "conformance-cpp",
             "core-conformance-cpp",
         ]
+    );
+}
+
+/// hgl-ai#1771: hgl_std runs `hgl test hgl tests --target hgraph` on Linux with
+/// Core's compiler pin and Core's compiler step (so one cached release build
+/// serves both recipes), and takes the SDK and deps from the builder's sdk
+/// table.
+#[test]
+fn hgl_std_recipe_shares_core_compiler_and_runs_hgraph_tests() {
+    use hgl_ai_build::recipe::Need;
+    use hgl_ai_proto::build::Platform;
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../recipes");
+    let load = |f: &str| Recipe::parse(&std::fs::read_to_string(dir.join(f)).unwrap()).unwrap();
+    let (core, std) = (load("hgl_core.toml"), load("hgl_std.toml"));
+    assert_eq!(std.repo, "hgl_std");
+
+    let pins = |r: &Recipe| {
+        r.git_dependencies
+            .iter()
+            .map(|d| (d.name.clone(), d.repo.clone(), d.rev.clone(), d.cargo))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(pins(&std), pins(&core), "one compiler pin for Core and std");
+
+    // The same script, so the cache directory, lock and layout are Core's: a
+    // build by either recipe satisfies the other.
+    let (core_compiler, std_compiler) = (step_of(&core, "compiler"), step_of(&std, "compiler"));
+    assert_eq!(
+        std_compiler.run_for(Platform::Linux),
+        core_compiler.run_for(Platform::Linux),
+        "hgl_std's compiler step is hgl_core's"
+    );
+    assert_eq!(std_compiler.needs, core_compiler.needs);
+    assert_eq!(std_compiler.env, core_compiler.env);
+    assert_eq!(std_compiler.cargo_group, core_compiler.cargo_group);
+    assert_eq!(std_compiler.memcap_gb, core_compiler.memcap_gb);
+    assert_eq!(std_compiler.time, core_compiler.time);
+    assert_eq!(std_compiler.parser, core_compiler.parser);
+    assert_eq!(std_compiler.platforms, Some(vec![Platform::Linux]));
+
+    let names = |r: &Recipe, p| {
+        r.plan(p, None)
+            .unwrap()
+            .iter()
+            .map(|s| s.name.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(&std, Platform::Linux), ["compiler", "tests-cpp"]);
+    assert!(names(&std, Platform::Macos).is_empty());
+    assert!(names(&std, Platform::Windows).is_empty());
+
+    let tests = step_of(&std, "tests-cpp");
+    let run = tests.run_for(Platform::Linux).unwrap();
+    assert!(
+        run.contains("\"$hgl\" test hgl tests --target hgraph\n")
+            && run.contains("sed -n 's/^HGL_HGRAPH_SDK=//p'")
+            && run.contains("export HGL_HGRAPH_SDK=\"$sdk\""),
+        "{run}"
+    );
+    assert_eq!(
+        tests.env.get("HGL_HGRAPH_DEPS").map(String::as_str),
+        Some("$HGL_SDK_HGRAPH_DEPS")
+    );
+    assert!(tests.needs().contains(&Need::Step("compiler".into())));
+    assert!(tests.needs().contains(&Need::Sdk("hgraph-deps".into())));
+    assert_eq!(tests.parser, hgl_ai_build::recipe::ParserKind::HglTest);
+
+    assert!(selected(&std, Platform::Linux, &["README.md"]).is_empty());
+    assert!(selected(&std, Platform::Linux, &["spec/modules.md"]).is_empty());
+    // hgl-ai#1742: a path no step and no inert pattern names runs every step.
+    assert_eq!(
+        selected(&std, Platform::Linux, &["native/std/stream.cpp"]),
+        ["compiler", "tests-cpp"]
+    );
+    assert_eq!(
+        selected(&std, Platform::Linux, &["tests/stream.hgl"]),
+        ["compiler", "tests-cpp"]
+    );
+    assert_eq!(
+        selected(&std, Platform::Linux, &["hgl/std/collection.hgl"]),
+        ["compiler", "tests-cpp"]
     );
 }
 

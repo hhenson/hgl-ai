@@ -101,6 +101,12 @@ struct Writes {
 }
 
 #[cfg(feature = "integration-tests")]
+enum ReceiptAt {
+    Check(usize),
+    DraftPost,
+}
+
+#[cfg(feature = "integration-tests")]
 struct Github<'a> {
     git: &'a Repo,
     settings: &'a Settings,
@@ -108,6 +114,7 @@ struct Github<'a> {
     moved: AtomicBool,
     green_tip: AtomicBool,
     foreign_writer: AtomicBool,
+    receipt: Option<(ReceiptAt, &'a Bus, Note)>,
 }
 
 #[cfg(feature = "integration-tests")]
@@ -120,6 +127,7 @@ impl<'a> Github<'a> {
             moved: false.into(),
             green_tip: false.into(),
             foreign_writer: false.into(),
+            receipt: None,
         }
     }
 
@@ -147,11 +155,25 @@ impl Gh for Github<'_> {
     }
 
     async fn exec(&self, args: Vec<String>, stdin: Option<Vec<u8>>) -> Result<Output> {
-        let mut writes = self.writes.lock().unwrap();
         let method = args
             .iter()
             .position(|a| a == "-X")
             .map(|i| args[i + 1].as_str());
+        if let Some((at, bus, note)) = &self.receipt {
+            let send = match at {
+                ReceiptAt::Check(read) => {
+                    args.iter().any(|arg| arg.contains("/check-runs"))
+                        && self.writes.lock().unwrap().check_reads + 1 == *read
+                }
+                ReceiptAt::DraftPost => {
+                    method == Some("POST") && args.iter().any(|arg| arg.ends_with("/pulls"))
+                }
+            };
+            if send {
+                bus.send(note).await.unwrap();
+            }
+        }
+        let mut writes = self.writes.lock().unwrap();
         // A second GitHub profile's calls (#920) name its host (REST under its API, GraphQL
         // beside it); they are counted and served as the default API's are.
         let profile = format!("{}/", crate::testutil::PROFILE_API);
@@ -351,6 +373,7 @@ async fn register(bus: &Bus, repo: &Repo) {
             seq: None,
             handoff_seq: None,
             assign_done_seq: None,
+            sequence_start: None,
         })
         .await
         .unwrap();
@@ -440,7 +463,7 @@ async fn batch_on_a_second_github_profile_writes_through_its_provider() {
         .unwrap()
         .clone_url = repo.url().into();
     let gh = Github::new(&repo, &s);
-    let batch = open(&gh, &s, &bus, REPO, repo.members.clone(), false)
+    let batch = open(&gh, &s, &bus, REPO, repo.members.clone(), None, false)
         .await
         .unwrap();
     assert_eq!(batch.draft_pr, Some(DRAFT));
@@ -473,7 +496,9 @@ async fn batch_hold_preserves_until_before_github_access() {
             head: format!("{pr:040x}"),
         })
         .collect();
-    let err = open(&gh, &s, &bus, REPO, members, true).await.unwrap_err();
+    let err = open(&gh, &s, &bus, REPO, members, None, true)
+        .await
+        .unwrap_err();
     assert!(
         matches!(err, Error::Held { until: ref actual, .. } if actual == &until),
         "{err}"
@@ -538,7 +563,7 @@ async fn batch_restarts_and_carries_only_with_green_ci() {
 
     let mut reversed = repo.members.clone();
     reversed.reverse();
-    let open_batch = || open(&gh, &s, &bus, REPO, reversed.clone(), false);
+    let open_batch = || open(&gh, &s, &bus, REPO, reversed.clone(), None, false);
     gh.foreign_writer.store(true, Ordering::SeqCst);
     let err = open_batch().await.unwrap_err().to_string();
     assert!(err.contains("authenticated"));
@@ -566,6 +591,12 @@ async fn batch_restarts_and_carries_only_with_green_ci() {
     assert_eq!(batch.draft_pr, Some(DRAFT));
     assert_eq!(batch.title(), "Batch 1: #1 #2 #3");
     assert_eq!(gh.writes.lock().unwrap().creates, 1);
+    // Each member changes one line of its own file: two changed lines, small. A repeated
+    // open of the recorded draft reports them as the first did (the list is not recorded).
+    let mut small = batch.small.clone();
+    small.sort_unstable();
+    assert_eq!(small, [(1, 2), (2, 2), (3, 2)]);
+    assert_eq!(open_batch().await.unwrap().small, batch.small);
     let good = receipt(&s, &batch, &[1]);
     let mut foreign = good.clone();
     foreign.sender = Seat::new("w1").unwrap();
@@ -703,6 +734,156 @@ async fn batch_restarts_and_carries_only_with_green_ci() {
 }
 
 #[cfg(feature = "integration-tests")]
+fn clean_receipt(repo: &Repo, s: &Settings) -> Note {
+    let head = &repo.members[0].head;
+    let body = json!({"repo":REPO, "pr":1, "head":head,"main":repo.main,"reviewer":"r1",
+        "family":"claude","model":"test","verdict":"clean","evidence":"checked","limitations":""});
+    let mut note = Note::new(
+        Seat::new("r1").unwrap(),
+        s.controller.clone(),
+        Kind::Receipt,
+        body.to_string(),
+    );
+    note.repo = Some(REPO.into());
+    note.issue = 1;
+    note.head = Some(head.clone());
+    note
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn clean_member_arriving_during_publication_prevents_opening_the_batch() {
+    // Three admission checks, then three before pushing and three before opening the draft.
+    for (at, pushed, created) in [
+        (ReceiptAt::Check(6), false, 0),
+        (ReceiptAt::Check(9), true, 0),
+        // The draft request is in flight, after the last pre-publication snapshot.
+        (ReceiptAt::DraftPost, true, 1),
+    ] {
+        let Some(hub) = hub() else { return };
+        let bus = bus(&hub).await;
+        let repo = Repo::new(&["one", "two", "three"]);
+        register(&bus, &repo).await;
+        let mut s = crate::testutil::settings();
+        s.repos.push(REPO.into());
+        s.clone_url = repo.url().into();
+        let mut gh = Github::new(&repo, &s);
+        gh.receipt = Some((at, &bus, clean_receipt(&repo, &s)));
+        let err = open(&gh, &s, &bus, REPO, repo.members.clone(), None, false)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("#1 is clean at"), "{err}");
+        assert_eq!(repo.head("codex/batch-hgl-ai-1").is_some(), pushed);
+        assert_eq!(gh.writes.lock().unwrap().creates, created);
+        assert!(read(&bus, REPO, 1).await.unwrap().draft_pr.is_none());
+        assert!(bus.state_get("decisions.log").await.unwrap().is_none());
+        let batch = open(
+            &gh,
+            &s,
+            &bus,
+            REPO,
+            repo.members.clone(),
+            Some("coupled"),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(batch.draft_pr, Some(DRAFT));
+        assert_eq!(gh.writes.lock().unwrap().creates, 1);
+        assert_eq!(read(&bus, REPO, 1).await.unwrap().draft_pr, Some(DRAFT));
+        assert!(
+            bus.state_get("decisions.log")
+                .await
+                .unwrap()
+                .unwrap()
+                .value
+                .contains("coupled")
+        );
+    }
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn clean_member_needs_a_known_author_family() {
+    let Some(hub) = hub() else { return };
+    let bus = bus(&hub).await;
+    let repo = Repo::new(&["one", "two", "three"]);
+    register(&bus, &repo).await;
+    let mut tree = bus
+        .trees()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|t| t.task.issue == 1)
+        .unwrap();
+    tree.families.clear();
+    bus.tree_put(&tree).await.unwrap();
+    let mut s = crate::testutil::settings();
+    s.repos.push(REPO.into());
+    s.clone_url = repo.url().into();
+    let gh = Github::new(&repo, &s);
+    bus.send(&clean_receipt(&repo, &s)).await.unwrap();
+    let service = Service {
+        gh: &gh,
+        settings: &s,
+        bus: &bus,
+        repo: REPO,
+    };
+    let member = Member {
+        at: repo.members[0].clone(),
+        task: 1,
+    };
+    let pr = service.current_member(&member).await.unwrap();
+    let reviews = crate::gate::clean::Reviews::read(&bus, &s, REPO)
+        .await
+        .unwrap();
+    let err = reviews
+        .clean(repo.dir.path(), &repo.main, &pr)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("no author family recorded for #1"),
+        "{err}"
+    );
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn clean_member_requires_an_exception_before_publication() {
+    let Some(hub) = hub() else { return };
+    let bus = bus(&hub).await;
+    let repo = Repo::new(&["one", "two", "three"]);
+    register(&bus, &repo).await;
+    let mut s = crate::testutil::settings();
+    s.repos.push(REPO.into());
+    s.clone_url = repo.url().into();
+    let gh = Github::new(&repo, &s);
+    let head = &repo.members[0].head;
+    bus.send(&clean_receipt(&repo, &s)).await.unwrap();
+    let attempt = |reason, dry| open(&gh, &s, &bus, REPO, repo.members.clone(), reason, dry);
+    let err = attempt(None, false).await.unwrap_err();
+    assert!(
+        err.to_string().contains(&format!("#1 is clean at {head}")),
+        "{err}"
+    );
+    assert!(repo.head("codex/batch-hgl-ai-1").is_none());
+    attempt(Some("coupled"), true).await.unwrap();
+    assert!(bus.state_get("decisions.log").await.unwrap().is_none());
+    for _ in 0..2 {
+        let batch = attempt(Some("coupled"), false).await.unwrap();
+        assert_eq!(batch.draft_pr, Some(DRAFT));
+    }
+    let log = bus.state_get("decisions.log").await.unwrap().unwrap().value;
+    assert_eq!(log.lines().count(), 1);
+    assert!(log.contains(&format!("#1@{head}: coupled")));
+    let mut s = s.clone();
+    s.gates.entry(REPO.into()).or_default().batch_landing = true;
+    open(&gh, &s, &bus, REPO, repo.members.clone(), None, true)
+        .await
+        .unwrap();
+}
+
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn batch_refuses_push_between_member_checks_and_publication() {
     let Some(hub) = hub() else { return };
@@ -714,7 +895,7 @@ async fn batch_refuses_push_between_member_checks_and_publication() {
     s.clone_url = repo.url().into();
     let gh = Github::new(&repo, &s);
     gh.fail_at("member-pushed");
-    let err = open(&gh, &s, &bus, REPO, repo.members.clone(), false)
+    let err = open(&gh, &s, &bus, REPO, repo.members.clone(), None, false)
         .await
         .unwrap_err();
     assert!(err.to_string().contains("#1 changed head"), "{err}");
@@ -776,7 +957,7 @@ async fn batch_can_drop_several_findings_and_review_an_undrafted_tip() {
     s.repos.push(REPO.into());
     s.clone_url = repo.url().into();
     let gh = Github::new(&repo, &s);
-    let batch = open(&gh, &s, &bus, REPO, repo.members.clone(), false)
+    let batch = open(&gh, &s, &bus, REPO, repo.members.clone(), None, false)
         .await
         .unwrap();
     bus.send(&receipt(&s, &batch, &[1, 2])).await.unwrap();
@@ -834,7 +1015,7 @@ async fn batch_replays_a_commented_drop_after_member_moves_and_old_head_is_prune
     s.repos.push(REPO.into());
     s.clone_url = repo.url().into();
     let gh = Github::new(&repo, &s);
-    let batch = open(&gh, &s, &bus, REPO, repo.members.clone(), false)
+    let batch = open(&gh, &s, &bus, REPO, repo.members.clone(), None, false)
         .await
         .unwrap();
     bus.send(&receipt(&s, &batch, &[1])).await.unwrap();
@@ -1003,4 +1184,133 @@ async fn batch_checks_the_account_that_writes() {
     let gh = user(&writer);
     unsupported(preflight(&forgejo, &gh).await);
     assert!(gh.calls().is_empty(), "{:?}", gh.calls());
+}
+
+#[cfg(feature = "integration-tests")]
+/// A repository whose member `n` adds `lines[n - 1]` lines in a file of its own.
+fn sized_repo(lines: &[usize]) -> Repo {
+    let dir = tempfile::tempdir().unwrap();
+    git(dir.path(), &["init", "-qb", "main"]);
+    std::fs::write(dir.path().join("base"), "base\n").unwrap();
+    git(dir.path(), &["add", "."]);
+    git(dir.path(), &["commit", "-qm", "base"]);
+    let main = git(dir.path(), &["rev-parse", "HEAD"]);
+    let mut members = Vec::new();
+    for (i, n) in lines.iter().enumerate() {
+        let pr = i as u64 + 1;
+        git(dir.path(), &["switch", "-qC", &format!("pr-{pr}"), &main]);
+        std::fs::write(dir.path().join(format!("m{pr}")), "x\n".repeat(*n)).unwrap();
+        git(dir.path(), &["add", "."]);
+        git(dir.path(), &["commit", "-qm", "member"]);
+        members.push(MemberHead {
+            pr,
+            head: git(dir.path(), &["rev-parse", "HEAD"]),
+        });
+    }
+    git(dir.path(), &["switch", "-q", "main"]);
+    Repo { dir, main, members }
+}
+
+#[cfg(feature = "integration-tests")]
+async fn small_of(repo: &Repo, limit: u64) -> Vec<(u64, u64)> {
+    let members: Vec<_> = repo
+        .members
+        .iter()
+        .cloned()
+        .map(|at| Member { task: at.pr, at })
+        .collect();
+    let git = Git::fetch(repo.url(), &repo.main, &members, None)
+        .await
+        .unwrap();
+    small_members(&git, &repo.main, &members, limit)
+        .await
+        .unwrap()
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn batch_open_names_each_small_member_and_keeps_it() {
+    let repo = sized_repo(&[40, 41, 3]);
+    assert_eq!(small_of(&repo, 40).await, [(1, 40), (3, 3)]);
+    // A per-repository limit, and 0 turns smallness off: today's behaviour.
+    assert_eq!(small_of(&repo, 3).await, [(3, 3)]);
+    assert!(small_of(&repo, 0).await.is_empty());
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn batch_small_count_follows_a_moved_head() {
+    let repo = sized_repo(&[40]);
+    assert_eq!(small_of(&repo, 40).await, [(1, 40)]);
+    // The member grows by one line: the new head, counted again, is not small.
+    git(repo.dir.path(), &["switch", "-q", "pr-1"]);
+    std::fs::write(repo.dir.path().join("m1"), "x\n".repeat(41)).unwrap();
+    git(repo.dir.path(), &["commit", "-qam", "grow"]);
+    let head = git(repo.dir.path(), &["rev-parse", "HEAD"]);
+    let moved = Repo {
+        members: vec![MemberHead { pr: 1, head }],
+        ..repo
+    };
+    assert!(small_of(&moved, 40).await.is_empty());
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn batch_counts_deleted_lines_too() {
+    let repo = sized_repo(&[]);
+    let dir = repo.dir.path();
+    std::fs::write(dir.join("big"), "y\n".repeat(30)).unwrap();
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "-qm", "big on main"]);
+    let main = git(dir, &["rev-parse", "HEAD"]);
+    git(dir, &["switch", "-qC", "pr-2", &main]);
+    std::fs::write(dir.join("big"), "z\n".repeat(11)).unwrap();
+    git(dir, &["commit", "-qam", "shrink"]);
+    let head = git(dir, &["rev-parse", "HEAD"]);
+    git(dir, &["switch", "-q", "main"]);
+    let repo = Repo {
+        main,
+        members: vec![MemberHead { pr: 2, head }],
+        ..repo
+    };
+    // 11 added and 30 deleted: 41 lines, not small; at 41 it is.
+    assert!(small_of(&repo, 40).await.is_empty());
+    assert_eq!(small_of(&repo, 41).await, [(2, 41)]);
+}
+
+/// The unit-tier boundary cases take counts, not a Git repository (hgl-ai#305).
+#[test]
+fn small_among_applies_the_limit_to_additions_plus_deletions() {
+    let counts = [(1, 40, 0), (2, 41, 0), (3, 25, 15), (4, 25, 16), (5, 0, 0)];
+    assert_eq!(small_among(&counts, 40), [(1, 40), (3, 40), (5, 0)]);
+    // A per-repository limit; 0 turns smallness off, so every batch is as it was.
+    assert_eq!(small_among(&counts, 25), [(5, 0)]);
+    assert!(small_among(&counts, 0).is_empty());
+}
+
+#[test]
+fn small_notes_name_the_member_and_its_lines() {
+    let mut batch = Batch {
+        id: 1,
+        main: "m".into(),
+        tip: "t".into(),
+        members: Vec::new(),
+        omitted: Vec::new(),
+        draft_pr: None,
+        dropped: Vec::new(),
+        reviewer_families: Vec::new(),
+        requested: Vec::new(),
+        drop_source: None,
+        pending: None,
+        small: vec![(7, 12)],
+    };
+    assert_eq!(
+        batch.small_notes(),
+        ["#7 is small (12 lines): it does not have to wait for this batch"]
+    );
+    // The count is not recorded: the batch round-trips without it.
+    let again: Batch = serde_json::from_str(&serde_json::to_string(&batch).unwrap()).unwrap();
+    assert!(again.small.is_empty());
+    batch.small.clear();
+    assert!(batch.small_notes().is_empty());
 }

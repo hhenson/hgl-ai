@@ -108,6 +108,16 @@ impl ScriptedVersion {
 }
 
 impl VersionPublicPort for ScriptedVersion {
+    fn preflight_tag<'a>(
+        &'a self,
+        _repo: &'a str,
+        record: &'a VersionRecord,
+        commit: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        assert_eq!(record.release_commit.as_deref(), Some(commit));
+        Box::pin(async { Ok(()) })
+    }
+
     fn login(&self) -> BoxFuture<'_, Result<String>> {
         Box::pin(async move { Ok(self.login.lock().unwrap().clone()) })
     }
@@ -198,15 +208,34 @@ impl VersionPublicPort for ScriptedVersion {
         })
     }
 
+    fn preflight<'a>(&'a self, _: &'a str, record: &'a VersionRecord) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            if record.rest.contains_key("missing_tap_grant") {
+                return Err(invalid("missing tap grant"));
+            }
+            Ok(())
+        })
+    }
+
     fn verify_publication<'a>(
         &'a self,
         _repo: &'a str,
-        version: &'a str,
-        tag: &'a str,
+        record: &'a VersionRecord,
         commit: &'a str,
+        journal: &'a mut dyn crate::release_back::version::TapJournal,
     ) -> BoxFuture<'a, Result<PublicationProof>> {
         Box::pin(async move {
+            let (version, tag) = (&record.next, &record.tag);
             self.verified.lock().unwrap().push(commit.into());
+            if !record.rest.contains_key("tap_progress.tap") {
+                journal
+                    .save_tap(
+                        "tap_progress.tap".into(),
+                        serde_json::json!({"confirmed":true}),
+                    )
+                    .await
+                    .map_err(|_| crate::Error::LandingStopped("incomplete tap landing".into()))?;
+            }
             Ok(PublicationProof {
                 assets: vec![format!("hgl-ai-{version}.tar.gz at {tag}")],
                 taps: vec![format!("tap pull request for {version}")],
@@ -216,7 +245,7 @@ impl VersionPublicPort for ScriptedVersion {
 }
 
 /// A version release of `next` whose change landed on the fork as `m`.
-fn version(next: &str, m: &str) -> VersionRecord {
+pub(super) fn version(next: &str, m: &str) -> VersionRecord {
     let mut rest = Map::new();
     // A field the bump journal keeps for itself survives every write.
     rest.insert("pr".into(), serde_json::json!(41));
@@ -313,6 +342,104 @@ impl Fixture {
     }
 }
 
+#[tokio::test]
+async fn release_pass_honours_the_reservation_and_rechecks_the_requested_version() {
+    let f = Fixture::new();
+    let m = &f.h.m;
+    let mut bump = version("2026.12.1", m);
+    let mut redirected = bump.clone();
+    redirected.rest.insert(
+        "public_target".into(),
+        serde_json::json!({"git_digest":"another-destination"}),
+    );
+    f.record_version(&redirected).await;
+    assert!(
+        f.h.pass()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("Git destinations")
+    );
+    assert!(f.h.record().await.attempt.is_none());
+    bump.landed = None;
+    f.record_version(&bump).await;
+    assert!(
+        f.h.pass()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("reserved")
+    );
+    assert!(f.h.record().await.attempt.is_none());
+    bump.landed = Some(m.clone());
+    f.record_version(&bump).await;
+    assert!(matches!(
+        f.publish().await.unwrap(),
+        VersionOutcome::NeedsReleaseBack(_)
+    ));
+    let mut opts = f.h.pass_opts("bound");
+    opts.expected = Some((m, &bump.tag));
+    let pass = || {
+        super::release_pass(
+            &f.h.fork_port,
+            &f.h.public_port,
+            &f.h.api,
+            &f.h.store,
+            &f.h.alerts,
+            &opts,
+        )
+    };
+    f.supersede(&bump.next).await.unwrap();
+    assert!(pass().await.unwrap_err().to_string().contains("changed"));
+    let replacement = version("2026.12.2", m);
+    f.record_version(&replacement).await;
+    assert!(pass().await.unwrap_err().to_string().contains("changed"));
+    assert!(f.h.record().await.attempt.is_none());
+    assert!(matches!(f.h.pass().await.unwrap(), PassOutcome::Waiting(_)));
+    f.record_version(&bump).await;
+    assert!(
+        pass()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("different bump")
+    );
+}
+
+#[tokio::test]
+async fn supersession_requires_both_current_lease_and_version_revision() {
+    use super::super::super::store::MemoryReleaseStore;
+    let store = MemoryReleaseStore::new();
+    let mut rec = version("2026.12.1", &"a".repeat(40));
+    let rev = store.save_version("alpha", &rec, 0).await.unwrap();
+    let old = store
+        .acquire_release_lease("alpha", "old", None)
+        .await
+        .unwrap();
+    old.confirm("superseding the version").await.unwrap();
+    let current = store
+        .take_over_release_lease("alpha", "new", "old", None)
+        .await
+        .unwrap();
+    rec.done = true;
+    rec.superseded = true;
+    assert!(matches!(
+        store.save_version_fenced("alpha", &rec, rev, &old).await,
+        Err(crate::Error::LeaseLost(_))
+    ));
+    store
+        .save_version_fenced("alpha", &rec, rev, &current)
+        .await
+        .unwrap();
+    assert!(matches!(
+        store
+            .save_version_fenced("alpha", &rec, rev, &current)
+            .await,
+        Err(crate::Error::Bus(hgl_ai_bus::BusError::Conflict { .. }))
+    ));
+    current.release().await.unwrap();
+}
+
 /// FORGE-17: a change landed after the version change and before its release, in both
 /// histories: the tag's tree is the version commit's, and the runs and assets are verified
 /// at the release commit.
@@ -322,6 +449,17 @@ async fn a_version_release_tags_r_with_m_tree_in_both_histories() {
         let f = Fixture::new();
         *f.h.history.lock().unwrap() = history;
         let m = f.h.m.clone();
+        let mut missing = version("2026.12.1", &m);
+        missing.rest.insert("missing_tap_grant".into(), true.into());
+        f.record_version(&missing).await;
+        assert!(
+            f.publish()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("missing tap grant")
+        );
+        assert_eq!(f.version().await, missing);
         f.record_version(&version("2026.12.1", &m)).await;
         let (after, _) = f.h.fork.merge_feature(
             "after-version",
@@ -397,6 +535,7 @@ async fn a_version_release_tags_r_with_m_tree_in_both_histories() {
         );
         let rec = f.version().await;
         assert!(rec.done);
+        assert_eq!(rec.rest["tap_progress.tap"]["confirmed"], true);
         assert_eq!(rec.publication.unwrap().runs, [1]);
         assert!(matches!(
             f.publish().await.unwrap(),

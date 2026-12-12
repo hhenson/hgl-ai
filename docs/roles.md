@@ -88,7 +88,13 @@ In practice:
   (quiet windows on hot files). Does not approve or merge; implements only a spike that
   proves a design, never on `main` directly (HPH, 2026-11-27).
   Records that an owner-bar PR matches the agreed design with
-  `hgl-ai gh signoff REPO PR HEAD --body-file FILE`.
+  `hgl-ai gh signoff REPO PR HEAD --body-file FILE`. Under
+  `[github.gate.<repo>] signoff_paths`, only a pull request that changes a file under
+  one of its prefixes, by the old or the new name, against its merge base with `main`,
+  needs the sign-off: a change to rule text, not one to tests, conformance cases or
+  scripts alone, which needs a clean receipt from another family and the gate. A file
+  list that cannot be read counts as needing it. Owner ruling 2026-12-11, relayed by the
+  operator (note 66308, quoted on hgl-ai#1751).
 - **ROLE-5 — Implementor** (`w1`..`wN`). One bounded issue at a time in the
   worktree its bridge made. Runs formatting, lints and tests under the memory
   cap before `ready` with the exact head. Answers a `sendback` with new
@@ -240,15 +246,15 @@ In practice:
   deletions, every file counted (`[github.gate.<repo>] small_lines`, default 40; 0
   makes none small; `is_small` is the one place that decides it). A small pull
   request goes to one reviewer when it is Ready: it joins no review set and waits
-  for no batch review. Size changes the waiting and nothing else: the receipt from
+  for no batch review or landing batch. The trial extends single landing to every
+  clean pull request. Size changes the waiting and nothing else: the receipt from
   another family at the exact head, the gate on the exact merged tree and a
   sign-off where the paths need one are still required. The controller and the
   operator may put a small pull request in a batch that is going out anyway, and
   say so on the pull request. HPH, 2026-12-11 (q-a05e2c7e, hgl-ai#1721): "accept
   a: Both."
-- **Review sets (every routed repository; hgl-ai#1769).** Reviews are batched like
-  landings: the coordinator holds each repository's round 1 Readys (no review of the
-  pull request yet) in one set, from the set's first Ready for
+- **Review sets (every routed repository; hgl-ai#1769).** The coordinator holds
+  each repository's round 1 Readys (no review of the pull request yet) in one set, from the set's first Ready for
   `[github.review_pools.<repo>] review_window_minutes` (default 10; 0 sends each
   Ready at once) or until it holds `review_set_max` (default 5, at most 16). It
   then sends the set to one reviewer the pool allows for every member (never a
@@ -266,12 +272,17 @@ In practice:
   charged to the one whose diff holds it. Owner, 2026-12-11, relayed on
   hgl-ai#1751 (note 66310): several pull requests that need review in one
   repository go to one reviewer in one request, with one receipt for each.
-- **Batch landing (every repository; owner 2026-12-11).** Land reviewed pull
-  requests together. When two or more pull requests in one repository are each
-  ready to land on their own (clean receipt or sign-off at the exact head, no open
-  findings), the controller merges them into one batch pull request from current
-  `main`, each member at its reviewed head, and sends one Land ask. Owner: "This was
-  something I had been asking for and it is doing it!"
+- **Batch landing (every repository).** Owner trial, 2026-12-11 (hgl-ai#1794,
+  comment 58008, D) "Do not batch PRs that are already clean". With
+  `[github.gate.<repo>] batch_landing = false` (default), ask singly in clean
+  receipt order. The controller or operator can make an exception with
+  `gh batch open REPO PR@HEAD ... --with-clean REASON`, which records the clean
+  heads and reason in `decisions.log`. Unreviewed tier 2 batches are unchanged.
+  With `batch_landing = true` the earlier owner rule of 2026-12-11 applies
+  ("This was something I had been asking for and it is doing it!"). When two
+  or more pull requests in one repository are ready, merge them into one
+  batch pull request from current `main` and send one Land ask. For either
+  kind of landing batch, the following rules apply.
   - A member enters at its reviewed head. A head that moved only by merging `main`
     keeps its review only under ROLE-10 and ROLE-11: what `main` changed since the
     reviewed merge base touches no file the member changes (documentation
@@ -282,6 +293,8 @@ In practice:
     its receipt.
   - One full gate runs on the batch head against current `main`, on every platform
     the repository requires, and must have built the exact merge tree.
+  - `hgl-ai land check REPO PR [HEAD]` reads the Land prerequisites of one pull
+    request and names the others in its repository that are ready too (hgl-ai#1761).
   - The Land ask lists every member, its reviewed head, and the issues each closes.
     After landing, the operator closes every member pull request and the issues
     they close; issues a member is only part of stay open.

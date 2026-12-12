@@ -23,6 +23,9 @@ hgl-ai note send --to SEAT --kind KIND [--class C] --body-file F   the bridge se
 hgl-ai note wait SEAT [--timeout DUR]   interactive controller only: block, print, ack
 hgl-ai state get KEY                    main, prs, landed.log, hold, mode
 hgl-ai land pending                     open operator Land asks, oldest first, with age
+hgl-ai land check REPO PR [HEAD]        the Land prerequisites at HEAD, each holds|missing|fails;
+                                        reads only; exit 0 ready, 3 missing or batch required,
+                                        1 fails, 10 unreadable
 hgl-ai gh pr timeline REPO PR           stage times and their records; --day DATE: the day's table
 hgl-ai hosts                            live hosts and their seats
 hgl-ai gh labels show REPO              print the configured work label names to write
@@ -81,8 +84,12 @@ hgl-ai build run REPO --platform P --head SHA --base main --issue PR [--detach]
                                         a gate build of the head merged onto forge main;
                                         stands in for a verdict only under docs/build.md
                                         BUILD-15 (`build gate` needs `gh`, hgl-ai#1738)
+hgl-ai build gate REPO --ahead PR... [--wait]
+                                        gate each PR or PR@HEAD on the clean merges before it
 hgl-ai build recipe history|export REPO the recipe revisions; the newest one's text
-hgl-ai land pending                     the open Land asks to the operator
+hgl-ai gh batch open REPO PR@HEAD ... --with-clean REASON
+                                        a landing batch of clean PRs; records the exception
+                                        to single landing (docs/roles.md, Batch landing)
 hgl-ai gh release watch SHA             every GitHub workflow run on a release SHA
 hgl-ai gh tap release VERSION           the Homebrew bottle flow (GitHub release target)
 ```

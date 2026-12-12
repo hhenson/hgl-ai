@@ -1,0 +1,17 @@
+#!/bin/sh
+# Run the Windows remote stand-in (`support/fake-windows.rs`) as the `ssh` or `scp` a proxy
+# invokes. It is checked in, and run through a symlink in a per-test directory, so no test
+# writes an executable while other test threads fork (Linux "text file busy"; hgl-ai#1815).
+# Its files sit beside the link, named after it: `NAME.program` (the built stand-in),
+# `NAME.mode` and `NAME.state` (one argument per line).
+set -f
+d=$(dirname "$0")
+name=$(basename "$0")
+program=$(cat "$d/$name.program")
+mode=$(cat "$d/$name.mode")
+state=$(cat "$d/$name.state")
+# Split the state arguments on newlines only: a path may hold spaces.
+IFS='
+'
+set -- "$mode" $state "$@"
+exec "$program" "$@"
