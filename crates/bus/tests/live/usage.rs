@@ -436,10 +436,161 @@ async fn usage_supersedes_a_hosts_other_logins_and_forgets(layout: Layout) {
     ));
 }
 
+/// hgl-ai#1586: a record the KV holds but the history missed (a stop between the two
+/// writes) reaches the history, in order, before a newer observation replaces it.
+async fn usage_history_keeps_a_record_a_newer_observation_replaces(layout: Layout) {
+    use hgl_ai_bus::UsagePut;
+    let Some(hub) = Hub::start(layout) else {
+        return;
+    };
+    let bus = hub.ready().await;
+    let first = usage("host-1", "20261127T100000Z");
+    bus.usage_put(&first).await.unwrap();
+    // The KV written, the history not.
+    let js = hub.raw().await;
+    let kv = js.get_key_value(hgl_ai_proto::KV_USAGE).await.unwrap();
+    let stranded = usage("host-1", "20261127T110000Z");
+    kv.put(
+        stranded.key(),
+        serde_json::to_vec(&stranded).unwrap().into(),
+    )
+    .await
+    .unwrap();
+    // A newer observation comes before any recovery of the same one.
+    let newer = usage("host-2", "20261127T120000Z");
+    assert!(matches!(
+        bus.usage_put(&newer).await.unwrap(),
+        UsagePut::Written { history_seq: 3, .. }
+    ));
+    let history = bus
+        .history(
+            hgl_ai_proto::STREAM_USAGE,
+            &first.subject(),
+            chrono::DateTime::UNIX_EPOCH,
+            100,
+        )
+        .await
+        .unwrap();
+    let want = [&first, &stranded, &newer].map(|r| r.observed_at.clone());
+    let observed = history
+        .iter()
+        .map(|m| {
+            serde_json::from_slice::<hgl_ai_proto::UsageRecord>(&m.payload)
+                .unwrap()
+                .observed_at
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(observed, want);
+    let events = bus
+        .history(
+            hgl_ai_proto::STREAM_EVENTS,
+            &hgl_ai_proto::EventKind::Usage.subject(),
+            chrono::DateTime::UNIX_EPOCH,
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(events.len(), 3, "the repaired record has its event too");
+    // Nothing more to repair: a newer observation adds only itself.
+    assert!(matches!(
+        bus.usage_put(&usage("host-1", "20261127T130000Z"))
+            .await
+            .unwrap(),
+        UsagePut::Written { history_seq: 4, .. }
+    ));
+}
+
+/// hgl-ai#1585: a host's report marks only its logins it observed strictly before it, so
+/// a late, stale or same-second report never hides the login the host reported last,
+/// whatever order the reports complete in.
+async fn usage_late_logins_never_supersede_the_current_one(layout: Layout) {
+    use hgl_ai_bus::UsagePut;
+    let Some(hub) = Hub::start(layout) else {
+        return;
+    };
+    let bus = hub.ready().await;
+    let login = |host: &str, id: &str, at: &str| {
+        let mut r = usage(host, at);
+        r.account = hgl_ai_proto::account_fingerprint(id);
+        r
+    };
+    let marks = |all: Vec<hgl_ai_proto::UsageRecord>| {
+        all.into_iter()
+            .map(|r| (r.key(), r.replaced_by))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let report = async |r: &hgl_ai_proto::UsageRecord| {
+        let put = bus.usage_put(r).await.unwrap();
+        (put, bus.usage_supersede(r).await.unwrap())
+    };
+
+    // Out of order: the host saw `a` at 10:00 and `b` at 11:00; `b`'s report lands first.
+    let a = login("host-1", "a", "20261127T100000Z");
+    let b = login("host-1", "b", "20261127T110000Z");
+    assert!(report(&b).await.1.is_empty());
+    assert!(report(&a).await.1.is_empty(), "a late report marks nothing");
+    let all = marks(bus.usage().await.unwrap());
+    assert_eq!(all[&b.key()], None, "the current login stays current");
+
+    // Stale: another host holds a newer observation of `a`; host-1's late report of it
+    // still marks nothing it observed later.
+    let a_elsewhere = login("host-2", "a", "20261127T120000Z");
+    report(&a_elsewhere).await;
+    let late = login("host-1", "a", "20261127T103000Z");
+    let (put, marked) = report(&late).await;
+    assert!(matches!(put, UsagePut::Stale { .. }));
+    assert!(marked.is_empty());
+    assert_eq!(marks(bus.usage().await.unwrap())[&b.key()], None);
+
+    // In order, the later report still marks the earlier one.
+    let c = login("host-1", "c", "20261127T130000Z");
+    assert_eq!(report(&c).await.1, [b.key()]);
+
+    // The same second: neither report can tell which is current, so neither marks.
+    let d = login("host-3", "d", "20261127T140000Z");
+    let e = login("host-3", "e", "20261127T140000Z");
+    assert!(report(&d).await.1.is_empty());
+    assert!(report(&e).await.1.is_empty());
+    assert!(report(&d).await.1.is_empty());
+    let all = marks(bus.usage().await.unwrap());
+    assert_eq!((&all[&d.key()], &all[&e.key()]), (&None, &None));
+
+    // Concurrent: an earlier and a later report race, each its put then its supersede;
+    // whatever the interleaving, the later login is never marked.
+    for round in 0..8u32 {
+        let host = format!("race-{round}");
+        let earlier = login(&host, &format!("early-{round}"), "20261127T150000Z");
+        let later = login(&host, &format!("late-{round}"), "20261127T160000Z");
+        // The earlier login is already held, from before both reports.
+        let mut held = earlier.clone();
+        held.observed_at = "20261127T090000Z".into();
+        held.collected_at = held.observed_at.clone();
+        bus.usage_put(&held).await.unwrap();
+        let mut set = tokio::task::JoinSet::new();
+        for r in [earlier.clone(), later.clone()] {
+            let b = hub.bus().await;
+            set.spawn(async move {
+                b.usage_put(&r).await.unwrap();
+                b.usage_supersede(&r).await.unwrap()
+            });
+        }
+        for marked in set.join_all().await {
+            assert!(!marked.contains(&later.key()), "round {round}: {marked:?}");
+        }
+        assert_eq!(
+            marks(bus.usage().await.unwrap())[&later.key()],
+            None,
+            "round {round}"
+        );
+    }
+}
+
 live_cases! { shared_token: Token, single_account: Users, role_accounts: Accounts; {
     usage_keeps_the_newest_observation,
     usage_labels_come_off_and_history_catches_up,
     usage_quota_refusal_deduplicates_a_turn,
     usage_history_never_repeats_an_observation,
     usage_supersedes_a_hosts_other_logins_and_forgets,
+    usage_history_keeps_a_record_a_newer_observation_replaces,
+    usage_late_logins_never_supersede_the_current_one,
 } }

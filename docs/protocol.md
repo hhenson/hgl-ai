@@ -1492,7 +1492,8 @@ one build event.
   `decision-owner`, `gate`, and the forge's own `issue`, `comment`, `review`, `push`.
 - The `id` is the message id: a retry or a redelivery within the dedup window is
   dropped. The `at` stamp and the `by` publisher (a seat or a service, 1 to 63
-  lowercase letters, digits or `._-`, starting with a letter) are validated. An event
+  lowercase letters, digits or `._-`, starting with a letter or digit, as seat names
+  and host labels may) are validated. An event
   about code names the repository and the exact 40-character `commit`; a commit never
   travels without its repository, and a code-scoped kind (`ready`, `receipt`,
   `verdict`, `not-run`, `merged`, `escaped`, `gate`, and the forge's `review` and

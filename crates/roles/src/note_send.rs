@@ -443,6 +443,36 @@ mod tests {
         assert_eq!(sent.main, None);
     }
 
+    /// hgl-ai#1587: a seat name may start with a digit, and its Ready keeps its event.
+    #[tokio::test]
+    async fn a_digit_leading_seat_ready_publishes_its_event() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bus = FakeBus::default();
+        let ctx = TurnContext {
+            seat: seat("9w"),
+            task: None,
+            set: Vec::new(),
+            checkout: tmp.path().to_path_buf(),
+            git: Git::default(),
+            family: "claude".into(),
+            model: "claude-opus-5-5".into(),
+            runtime: "claude".into(),
+            controller: seat("controller"),
+            triage: false,
+            handed_on: AtomicBool::default(),
+        };
+        let draft = Draft {
+            repo: Some("alpha".into()),
+            issue: Some(9),
+            ..ready_draft()
+        };
+        let sent = ctx.send(&bus, draft).await.unwrap();
+        assert_eq!(sent.note.sender, seat("9w"));
+        let events = bus.events_published();
+        assert_eq!(events, [hgl_ai_proto::Event::for_note(&sent.note).unwrap()]);
+        assert_eq!(events[0].by, "9w");
+    }
+
     /// hgl-ai#1709 (hgl_std#9, hgl-ai#1696): a re-review asked for in a prose note left
     /// the reviewer's task at the earlier head, so the typed receipt at the new head was
     /// refused. The bridge refuses that note, names `--kind review`, and publishes nothing.

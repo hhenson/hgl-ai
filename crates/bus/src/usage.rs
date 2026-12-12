@@ -70,20 +70,20 @@ impl Bus {
             let previous = held
                 .as_ref()
                 .and_then(|entry| serde_json::from_slice::<UsageRecord>(&entry.value).ok());
-            if let Some((entry, old)) = held.as_ref().zip(previous.as_ref())
-                && let Some(old_at) = parse_stamp(&old.observed_at)
-                && Some(old_at) >= new_at
-            {
-                if Some(old_at) == new_at && !self.usage_in_history(old).await? {
-                    // A stop between the two writes can leave the held record out of history.
-                    self.usage_history(old, entry.value.to_vec()).await?;
-                    self.publish_hub_event_best_effort(&hgl_ai_proto::Event::for_usage(old))
-                        .await;
+            if let Some((entry, old)) = held.as_ref().zip(previous.as_ref()) {
+                let old_at = parse_stamp(&old.observed_at);
+                if old_at.is_some() && old_at >= new_at {
+                    if old_at == new_at {
+                        self.usage_history_repair(old, &entry.value).await?;
+                    }
+                    return Ok(UsagePut::Stale {
+                        host: old.host.clone(),
+                        observed_at: old.observed_at.clone(),
+                    });
                 }
-                return Ok(UsagePut::Stale {
-                    host: old.host.clone(),
-                    observed_at: old.observed_at.clone(),
-                });
+                // The held record leaves the KV with this write: the history gets it first,
+                // so a newer observation never strands it (PROTO-24, hgl-ai#1586).
+                self.usage_history_repair(old, &entry.value).await?;
             }
             let expected = held.as_ref().map_or(0, |entry| entry.revision);
             let mut observed = rec.clone();
@@ -139,8 +139,10 @@ impl Bus {
     /// records of the same runtime that this host last reported (no profile) as replaced
     /// by it, so a login the host signed out of stops looking current. A newer
     /// observation of such a login from any host replaces the record and clears the mark.
-    /// Returns the keys marked. A record with a profile is one of several logins the host
-    /// holds at once and replaces nothing.
+    /// Only a record the host observed strictly before `rec` is marked: a late or stale
+    /// report, or one in the same second, never hides a login the host reported later
+    /// (hgl-ai#1585). Returns the keys marked. A record with a profile is one of several
+    /// logins the host holds at once and replaces nothing.
     pub async fn usage_supersede(&self, rec: &UsageRecord) -> Result<Vec<String>> {
         rec.validate()?;
         let mut marked = Vec::new();
@@ -160,11 +162,14 @@ impl Bus {
                 let Ok(mut old) = serde_json::from_slice::<UsageRecord>(&e.value) else {
                     break;
                 };
+                // Checked again on every retry: a write between the read and the update
+                // can make the record newer than `rec`.
                 if old.host != rec.host
                     || old.profile.is_some()
                     || old.runtime != rec.runtime
                     || old.account == rec.account
                     || old.replaced_by.as_deref() == Some(rec.account.as_str())
+                    || !observed_before(&old, rec)
                 {
                     break;
                 }
@@ -293,6 +298,18 @@ impl Bus {
             .get_stream(STREAM_USAGE)
             .await
             .map_err(|e| missing(&format!("stream {STREAM_USAGE}"), e))
+    }
+
+    /// A stop between the KV write and the history publish leaves the held record out of
+    /// the history: publish it (`value` is its encoding in the KV) and its event, unless
+    /// the history already has it.
+    async fn usage_history_repair(&self, held: &UsageRecord, value: &[u8]) -> Result<()> {
+        if !self.usage_in_history(held).await? {
+            self.usage_history(held, value.to_vec()).await?;
+            self.publish_hub_event_best_effort(&hgl_ai_proto::Event::for_usage(held))
+                .await;
+        }
+        Ok(())
     }
 
     /// Whether the latest retained observation for the key is this one, even when quota
@@ -452,6 +469,15 @@ fn observation_sequence(m: &StreamMessage) -> u64 {
     m.headers
         .get(OBSERVATION_SEQUENCE)
         .map_or(m.sequence, |h| h.as_str().parse().unwrap_or(0))
+}
+
+/// Whether `old` was observed strictly before `rec`, by the reporting host's clock; an
+/// unreadable stamp is never before.
+fn observed_before(old: &UsageRecord, rec: &UsageRecord) -> bool {
+    match (parse_stamp(&old.observed_at), parse_stamp(&rec.observed_at)) {
+        (Some(old_at), Some(new_at)) => old_at < new_at,
+        _ => false,
+    }
 }
 
 fn conflict(key: &str, expected: u64) -> BusError {
