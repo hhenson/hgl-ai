@@ -370,19 +370,17 @@ async fn a_failed_cancellation_is_retried_and_a_started_build_is_let_go() {
     t.ready(&h1, "[codex] Ready").await;
     t.look(&t.forge(&h1, &m1)).await;
     let h2 = commit_on(&t.r.seed, "feature", &m1, "g.txt", "two\n");
-    // A look tries three times: at the claim, after its ask, and at its end.
-    t.cancel_fails.store(3, Ordering::SeqCst);
+    // The look cancels once; the hub does not answer.
+    t.cancel_fails.store(1, Ordering::SeqCst);
     t.ready(&h2, "[codex] Ready two").await;
     t.look(&t.forge(&h2, &m1)).await;
     let jobs = t.jobs().await;
     assert_eq!(jobs.len(), 2);
     assert!(queued(&jobs[0].1), "the obsolete build is still queued");
-    assert!(t.ledger().await.contains("\"stopping\":[{"));
     t.look(&t.forge(&h2, &m1)).await;
     let jobs = t.jobs().await;
     assert_eq!(jobs[0].1.as_ref().unwrap().status, BuildStatus::NotRun);
     assert!(queued(&jobs[1].1));
-    assert!(t.ledger().await.contains("\"stopping\":[]"));
     // A third head, whose predecessor a builder has started: not cancellable, so settled.
     let h3 = commit_on(&t.r.seed, "feature", &m1, "g.txt", "three\n");
     let mut run = jobs[1].1.clone().unwrap();
@@ -393,7 +391,6 @@ async fn a_failed_cancellation_is_retried_and_a_started_build_is_let_go() {
     let jobs = t.jobs().await;
     assert_eq!(jobs.len(), 3);
     assert_eq!(jobs[1].1.as_ref().unwrap().status, BuildStatus::Running);
-    assert!(t.ledger().await.contains("\"stopping\":[]"));
     t.r.stop().await;
 }
 
@@ -527,9 +524,9 @@ async fn a_repository_may_turn_it_off_and_an_old_ready_is_left_alone() {
 }
 
 /// Two repositories with a pull request of the same number at the same head: a newer Ready
-/// in one stops only its own build.
+/// in one cancels only its own build.
 #[tokio::test]
-async fn a_stop_never_reaches_another_repositorys_build_at_the_same_number_and_head() {
+async fn an_obsolete_cancel_never_reaches_another_repositorys_build_at_the_same_number_and_head() {
     let Some(t) = Rig::start().await else { return };
     let (h1, m1) = (t.r.head.clone(), t.r.m1.clone());
     t.ready(&h1, "[codex] Ready").await;
@@ -554,7 +551,18 @@ async fn a_stop_never_reaches_another_repositorys_build_at_the_same_number_and_h
     hgl_ai_build::store::run_put(&t.r.b, &other).await.unwrap();
     let h2 = commit_on(&t.r.seed, "feature", &m1, "g.txt", "two\n");
     t.ready(&h2, "[codex] Ready two").await;
-    t.look(&t.forge(&h2, &m1)).await;
+    // The other repository's pull request is read as its own: still open at that head.
+    let forge = FakeGh::default()
+        .on(
+            "/other/pulls/7",
+            &fixture("pr-open.json").replace(HEAD, &h1),
+        )
+        .on("pulls/7", &fixture("pr-open.json").replace(HEAD, &h2))
+        .on(
+            "git/ref/heads/main",
+            &format!("{{\"object\":{{\"sha\":\"{m1}\"}}}}"),
+        );
+    t.look(&forge).await;
     let jobs = t.jobs().await;
     assert_eq!(jobs[0].1.as_ref().unwrap().status, BuildStatus::NotRun);
     let theirs = hgl_ai_build::store::run_get(&t.r.b, &job.id)
@@ -565,30 +573,52 @@ async fn a_stop_never_reaches_another_repositorys_build_at_the_same_number_and_h
     t.r.stop().await;
 }
 
-/// A newer Ready overtakes an ask that is still in the gate: its stop is kept past an
-/// empty scan, and cancels the build that appears late; with nothing by the grace's end
-/// it goes.
+/// The gate as a process that sends its build and then fails to return: the hub or the
+/// process went away after the send.
+struct ErrAfterSend<'a>(TestPorts<'a>);
+
+impl Ports for ErrAfterSend<'_> {
+    async fn pull(&self, repo: &str, pr: u64) -> crate::Result<Pull> {
+        self.0.pull(repo, pr).await
+    }
+
+    async fn gate(
+        &self,
+        bus: &Bus,
+        builds: &GateBuilds,
+        repo: &str,
+        pr: u64,
+        head: &str,
+    ) -> crate::Result<(String, Vec<(String, VerdictState)>)> {
+        self.0.gate(bus, builds, repo, pr, head).await?;
+        Err(crate::Error::Invalid("the hub went away".into()))
+    }
+
+    async fn cancel(&self, bus: &Bus, id: &str) -> crate::Result<()> {
+        self.0.cancel(bus, id).await
+    }
+}
+
+/// hgl-ai#1809, review 8708: the older ask sends its build after the newer Ready's claim,
+/// long after any stop would have gone, and its process ends before it writes anything
+/// more. A look by another coordinator cancels that build and leaves the newer head's.
 #[tokio::test]
-async fn a_stop_is_kept_while_the_older_ask_may_still_send_a_build() {
+async fn an_older_ask_that_sends_and_stops_is_cancelled_by_another_coordinators_look() {
     let Some(t) = Rig::start().await else { return };
     let (h1, m1) = (t.r.head.clone(), t.r.m1.clone());
+    let h2 = commit_on(&t.r.seed, "feature", &m1, "g.txt", "two\n");
     let at = hgl_ai_proto::utc_stamp(t.clock.now());
-    // The older claim, its ask not finished and no dispatch yet.
     t.put_ledger(serde_json::json!({
         "cursor": 1,
         "prs": {"demo#7": {"head": h1, "author": "w1", "at": at}},
     }))
     .await;
-    let h2 = commit_on(&t.r.seed, "feature", &m1, "g.txt", "two\n");
+    // The newer Ready claims and asks while the older ask is in the gate.
     t.ready(&h2, "[codex] Ready two").await;
     t.look(&t.forge(&h2, &m1)).await;
     assert_eq!(t.jobs().await.len(), 1, "only the newer head's build");
-    assert!(
-        t.ledger().await.contains("\"open\":true"),
-        "an empty scan is not the end of the stop: {}",
-        t.ledger().await
-    );
-    // The older ask comes out of the gate late and sends its build.
+    t.clock.advance(TimeDelta::minutes(30));
+    // The older ask comes out of the gate and sends; its process ends with nothing written.
     let late = t.forge(&h1, &m1);
     let ports = TestPorts {
         gh: &late,
@@ -598,23 +628,26 @@ async fn a_stop_is_kept_while_the_older_ask_may_still_send_a_build() {
     };
     let builds = GateBuilds::at_ready(t.s.coord_seat.clone(), "late");
     ports.gate(&t.r.b, &builds, "demo", 7, &h1).await.unwrap();
-    assert_eq!(t.jobs().await.len(), 2);
-    t.look(&t.forge(&h2, &m1)).await;
     let jobs = t.jobs().await;
-    assert_eq!(jobs[1].1.as_ref().unwrap().status, BuildStatus::NotRun);
-    assert!(queued(&jobs[0].1));
-    // Still open until the grace passes; then it is let go.
-    assert!(t.ledger().await.contains("\"open\":true"));
-    t.clock.advance(TimeDelta::minutes(11));
-    t.look(&t.forge(&h2, &m1)).await;
-    assert!(t.ledger().await.contains("\"stopping\":[]"));
+    assert_eq!(jobs.len(), 2);
+    assert!(jobs.iter().all(|(_, run)| queued(run)));
+    // Another coordinator's look.
+    let gh = t.forge(&h2, &m1);
+    t.look(&gh).await;
+    let jobs = t.jobs().await;
+    let by_head = |h: &str| jobs.iter().find(|(j, _)| j.head == h).unwrap();
+    assert_eq!(by_head(&h1).1.as_ref().unwrap().status, BuildStatus::NotRun);
+    assert!(
+        queued(&by_head(&h2).1),
+        "the newer head's build stays queued"
+    );
     t.r.stop().await;
 }
 
-/// An ask is in the gate while a newer Ready claims, its stop passes its grace and goes:
-/// the ask, coming out, finds its claim gone and cancels what it sent.
+/// The same when the gate returns an error after the send; a cancellation the hub does not
+/// answer is left for the next look.
 #[tokio::test]
-async fn a_late_ask_cancels_its_own_build_after_its_stop_is_gone() {
+async fn an_older_ask_whose_gate_fails_after_the_send_is_cancelled_by_a_look() {
     let Some(t) = Rig::start().await else { return };
     let (h1, m1) = (t.r.head.clone(), t.r.m1.clone());
     let h2 = commit_on(&t.r.seed, "feature", &m1, "g.txt", "two\n");
@@ -625,39 +658,34 @@ async fn a_late_ask_cancels_its_own_build_after_its_stop_is_gone() {
     .await;
     t.clock.advance(TimeDelta::seconds(61));
     let (old, new) = (t.forge(&h1, &m1), t.forge(&h2, &m1));
-    let h2_built = h2.clone();
     let newer = TestPorts {
         gh: &new,
         s: &t.s,
         cancel_fails: &t.cancel_fails,
         before: Mutex::new(None),
     };
-    let older = TestPorts {
+    let older = ErrAfterSend(TestPorts {
         gh: &old,
         s: &t.s,
         cancel_fails: &t.cancel_fails,
         before: Mutex::new(None),
-    };
+    });
     let (t_ref, newer_ref) = (&t, &newer);
-    *older.before.lock().unwrap() = Some(Box::new(move || {
+    let h2_ready = h2.clone();
+    *older.0.before.lock().unwrap() = Some(Box::new(move || {
         Box::pin(async move {
-            // While the older ask waits in the gate: the newer Ready claims and orders
-            // the stop, the grace passes with nothing to find, and the stop goes.
-            t_ref.ready(&h2, "[codex] Ready two").await;
-            let look = || {
-                at_ready::look(
-                    newer_ref,
-                    &t_ref.r.b,
-                    &t_ref.s,
-                    &t_ref.s.coord_seat,
-                    &t_ref.clock,
-                )
-            };
-            look().await.unwrap();
-            assert!(t_ref.ledger().await.contains("\"open\":true"));
-            t_ref.clock.advance(TimeDelta::minutes(11));
-            look().await.unwrap();
-            assert!(t_ref.ledger().await.contains("\"stopping\":[]"));
+            // While the older ask waits in the gate, the newer Ready claims and asks.
+            t_ref.ready(&h2_ready, "[codex] Ready two").await;
+            at_ready::look(
+                newer_ref,
+                &t_ref.r.b,
+                &t_ref.s,
+                &t_ref.s.coord_seat,
+                &t_ref.clock,
+            )
+            .await
+            .unwrap();
+            t_ref.clock.advance(TimeDelta::minutes(30));
         })
     }));
     at_ready::look(&older, &t.r.b, &t.s, &t.s.coord_seat, &t.clock)
@@ -666,12 +694,92 @@ async fn a_late_ask_cancels_its_own_build_after_its_stop_is_gone() {
     let jobs = t.jobs().await;
     assert_eq!(jobs.len(), 2, "{jobs:?}");
     let by_head = |h: &str| jobs.iter().find(|(j, _)| j.head == h).unwrap();
-    assert_eq!(
-        by_head(&t.r.head).1.as_ref().unwrap().status,
-        BuildStatus::NotRun
-    );
-    assert!(queued(&by_head(&h2_built).1));
+    // The older process still sees the pull request at its head: it leaves the build.
+    assert!(queued(&by_head(&h1).1));
+    assert!(queued(&by_head(&h2).1));
+    // A look that sees the pull request at H2 cancels it, and one whose cancellation the
+    // hub does not answer leaves it for the next.
+    t.cancel_fails.store(1, Ordering::SeqCst);
+    t.look(&t.forge(&h2, &m1)).await;
+    assert!(queued(&t.jobs().await[0].1));
+    t.look(&t.forge(&h2, &m1)).await;
+    let jobs = t.jobs().await;
+    let by_head = |h: &str| jobs.iter().find(|(j, _)| j.head == h).unwrap();
+    assert_eq!(by_head(&h1).1.as_ref().unwrap().status, BuildStatus::NotRun);
+    assert!(queued(&by_head(&h2).1));
     drop(older);
     drop(newer);
+    t.r.stop().await;
+}
+
+/// What a look reads, and what it leaves: a pull request that is open at an older head
+/// keeps that head's build, a closed one loses it, and a queued build at its claim's head
+/// costs no forge read.
+#[tokio::test]
+async fn a_look_reads_the_forge_only_for_a_build_off_its_claim_and_leaves_an_open_head() {
+    let Some(t) = Rig::start().await else { return };
+    let (h1, m1) = (t.r.head.clone(), t.r.m1.clone());
+    t.ready(&h1, "[codex] Ready").await;
+    let at_claim = t.forge(&h1, &m1);
+    t.look(&at_claim).await;
+    let reads = |gh: &FakeGh| {
+        gh.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.contains("pulls/7"))
+            .count()
+    };
+    let quiet = t.forge(&h1, &m1);
+    t.look(&quiet).await;
+    assert_eq!(reads(&quiet), 0, "the build is at its claim's head");
+    // The claim moves to a head the pull request does not have; the pull request is at
+    // H1 again: H1's build is kept.
+    let h2 = "2".repeat(40);
+    t.put_ledger(serde_json::json!({
+        "cursor": 1_000_000,
+        "prs": {"demo#7": {"head": h2, "author": "w1", "at": hgl_ai_proto::utc_stamp(t.clock.now()), "asked": true}},
+    }))
+    .await;
+    let back = t.forge(&h1, &m1);
+    t.look(&back).await;
+    assert_eq!(reads(&back), 1);
+    assert!(queued(&t.jobs().await[0].1));
+    // The pull request is closed: the build goes.
+    let closed = FakeGh::default().on(
+        "pulls/7",
+        &fixture("pr-open.json")
+            .replace(HEAD, &h1)
+            .replace("\"state\": \"open\"", "\"state\": \"closed\""),
+    );
+    t.look(&closed).await;
+    assert_eq!(reads(&closed), 1);
+    assert_eq!(
+        t.jobs().await[0].1.as_ref().unwrap().status,
+        BuildStatus::NotRun
+    );
+    // Nothing queued is left: no read.
+    let after = t.forge(&h1, &m1);
+    t.look(&after).await;
+    assert_eq!(reads(&after), 0);
+    t.r.stop().await;
+}
+
+/// A ledger an earlier release wrote, with its stop list, loads and is not written back.
+#[tokio::test]
+async fn a_ledger_with_a_stopping_list_loads() {
+    let Some(t) = Rig::start().await else { return };
+    let (h1, m1) = (t.r.head.clone(), t.r.m1.clone());
+    t.put_ledger(serde_json::json!({
+        "cursor": 1,
+        "prs": {},
+        "stopping": [{"key": "demo#7", "head": h1, "at": "20261211T110000Z", "open": true}],
+    }))
+    .await;
+    t.ready(&h1, "[codex] Ready").await;
+    t.look(&t.forge(&h1, &m1)).await;
+    assert_eq!(t.jobs().await.len(), 1);
+    assert!(queued(&t.jobs().await[0].1));
+    assert!(!t.ledger().await.contains("stopping"));
     t.r.stop().await;
 }

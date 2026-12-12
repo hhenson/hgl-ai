@@ -13,10 +13,13 @@
 //!   attaches to one build. A claim whose ask is not finished after [`RESUME`] is asked
 //!   again by whichever coordinator looks next, whatever the Ready cursor says. A Ready at
 //!   a head the pull request no longer has asks for nothing (PC-1).
-//! - **A newer Ready stops the older head's builds** this rule asked for while they are
-//!   still queued. The builds are found by their dispatch intents (marked `at_ready`), not
-//!   by what a process remembers, and a cancellation that failed is kept and retried. It
-//!   never stops a build a landing asked for, and none that has started: a builder cannot
+//! - **A build the pull request has left is cancelled by a look, not by a record.** Each
+//!   look reads the dispatch intents marked `at_ready` whose run is still queued: one at the
+//!   head `coord.atready` holds for its pull request is left; for any other the pull request
+//!   is read, and a build of a head it has left (closed, or at another head) is cancelled.
+//!   The intent is written before the build is sent, so a build is found whoever sent it and
+//!   whenever its sender stopped. A cancellation that failed is tried again by the next look.
+//!   It never stops a build a landing asked for, and none that has started: a builder cannot
 //!   yet be told to stop a running build (a limit, hgl-ai#1806).
 //! - **A failed build goes to the author** as one note with its summary, whatever the
 //!   review says: the verdict is read by its key, so a build another command asked for
@@ -47,10 +50,6 @@ const LOOK: Duration = Duration::from_secs(10);
 const FRESH: TimeDelta = TimeDelta::hours(6);
 /// A pull request's record is dropped this long after its ask, built or not.
 const KEEP: TimeDelta = TimeDelta::hours(48);
-/// An unfinished ask that a newer Ready overtook may still send a build; its stop is kept
-/// this long, to find one a process sent and stopped on. An ask still in the gate cancels
-/// what it sent when it finishes, whatever has become of the stop ([`ask`]).
-const GRACE: TimeDelta = TimeDelta::minutes(10);
 /// A claim not asked after this long is asked again by the next look.
 const RESUME: TimeDelta = TimeDelta::seconds(60);
 const PAGE: usize = 256;
@@ -113,24 +112,11 @@ struct Ledger {
     /// `<repo>#<pr>` to what it was last asked at.
     #[serde(default)]
     prs: BTreeMap<String, Entry>,
-    /// Heads whose queued builds a newer Ready ordered stopped, until every one is
-    /// confirmed stopped, started or ended.
-    #[serde(default)]
-    stopping: Vec<Stop>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Stop {
-    /// `<repo>#<pr>`.
-    key: String,
-    head: String,
-    /// When it was ordered (a note stamp).
-    at: String,
-    /// The older claim had not finished its ask: a build of it may still appear, so the
-    /// stop is kept, whatever the scan finds, until [`GRACE`] has passed.
-    #[serde(default)]
-    open: bool,
+    /// Stop orders of an earlier release, read and dropped: a look finds obsolete builds by
+    /// what the hub and the forge show.
+    #[serde(default, skip_serializing)]
+    #[allow(dead_code)]
+    stopping: Vec<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -239,8 +225,8 @@ pub async fn watch(ports: &impl Ports, bus: &Bus, s: &Settings, sender: &Seat) {
     }
 }
 
-/// One look: the Ready notes since the cursor, the claims left unfinished, the stops owed,
-/// then the builds asked. Two coordinators may look at once: a Ready is claimed by
+/// One look: the Ready notes since the cursor, the claims left unfinished, the
+/// obsolete builds, then the builds asked. Two coordinators may look at once: a Ready is claimed by
 /// compare-and-set before it is asked.
 pub async fn look(
     ports: &impl Ports,
@@ -316,7 +302,7 @@ async fn serve(
     // Claims whose ask was not finished, whatever the cursor says: the coordinator that
     // made one may have stopped, and the Ready that made it is already behind the cursor.
     resume(&at, s, &mut ledger, &mut revision).await?;
-    drain_stops(&at, &mut ledger, &mut revision).await?;
+    cancel_obsolete(&at, &ledger).await?;
     check(bus, s, clock, &mut ledger, &mut revision).await
 }
 
@@ -365,9 +351,8 @@ async fn handle<P: Ports>(
     if !pr.open || pr.head != ready.head {
         return Ok(());
     }
-    // The claim comes before the ask, and carries the order to stop the older head's
-    // builds, so neither is made without the other. A second coordinator loses this write
-    // and finds the claim.
+    // The claim comes before the ask. A second coordinator loses this write and finds the
+    // claim. The older head's builds are found by the next look, not by this write.
     let now = utc_stamp(at.clock.now());
     let claim = Entry {
         head: ready.head.clone(),
@@ -379,14 +364,7 @@ async fn handle<P: Ports>(
         settled: Vec::new(),
     };
     let mut next = ledger.clone();
-    if let Some(old) = next.prs.insert(name.clone(), claim) {
-        next.stopping.push(Stop {
-            key: name.clone(),
-            head: old.head,
-            at: now,
-            open: !old.asked,
-        });
-    }
+    next.prs.insert(name.clone(), claim);
     match save(at.bus, &next, *revision).await {
         Ok(r) => {
             *ledger = next;
@@ -400,7 +378,6 @@ async fn handle<P: Ports>(
         }
         Err(e) => return Err(e),
     }
-    drain_stops(at, ledger, revision).await?;
     ask(at, ledger, revision, &name).await
 }
 
@@ -440,30 +417,7 @@ async fn ask<P: Ports>(
             e.names.clone_from(&names);
         }
     })
-    .await?;
-    // A newer Ready may have overtaken this ask while it was in the gate, however long
-    // that took and whatever became of the stop that Ready ordered: the claim is then no
-    // longer the pull request's, and what the ask sent is cancelled here, with a stop of
-    // its own to retry until each build is cancelled, started or ended.
-    if ledger.prs.get(name).is_none_or(|e| e.head != claim.head) {
-        let stop = Stop {
-            key: name.to_string(),
-            head: claim.head.clone(),
-            at: utc_stamp(at.clock.now()),
-            open: false,
-        };
-        commit(at.bus, ledger, revision, |l| {
-            if !l
-                .stopping
-                .iter()
-                .any(|s| s.key == stop.key && s.head == stop.head && !s.open)
-            {
-                l.stopping.push(stop.clone());
-            }
-        })
-        .await?;
-    }
-    drain_stops(at, ledger, revision).await
+    .await
 }
 
 /// Ask again for each claim not asked [`RESUME`] after it was made: its coordinator
@@ -495,72 +449,63 @@ async fn resume<P: Ports>(
     Ok(())
 }
 
-/// The dispatch intents of builds sent for `pr` at `head` and marked asked at Ready, and
-/// so not taken over by a landing: read from the hub, never from what a process
-/// remembers, so a build sent just before a restart is found.
-async fn sent(bus: &Bus, repo: &str, pr: u64, head: &str) -> Result<Vec<String>> {
-    let mut ids = Vec::new();
-    for key in bus.state_keys("gate.build.").await? {
-        let Some(e) = bus.state_get(&key).await? else {
+/// Cancel the queued builds asked at Ready for a head their pull request has left. Found
+/// by what the hub and the forge show now, not by a record of an event, so a build is
+/// stopped whoever sent it and whenever its sender stopped (its dispatch intent is written
+/// before the send). Per look: one listing of `gate.build.`, one run read per at-Ready
+/// dispatch not at its claim's head, one forge read per pull request with such a build still
+/// queued; none when every queued at-Ready build is at its claim's head. A cancellation that
+/// failed is left for the next look; a build started, ended or not yet made is left.
+async fn cancel_obsolete<P: Ports>(at: &Look<'_, P>, ledger: &Ledger) -> Result<()> {
+    // `<repo>#<pr>` to the (head, build id) queued and not at the head its claim holds.
+    let mut owed: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    for dispatch_key in at.bus.state_keys("gate.build.").await? {
+        let Some(e) = at.bus.state_get(&dispatch_key).await? else {
             continue;
         };
-        if let Ok(d) = serde_json::from_str::<Dispatch>(&e.value)
-            && d.at_ready
-            && d.repo.as_deref() == Some(repo)
-            && d.pr == Some(pr)
-            && d.asked.head == head
+        let Ok(d) = serde_json::from_str::<Dispatch>(&e.value) else {
+            continue;
+        };
+        let (true, Some(repo), Some(pr)) = (d.at_ready, d.repo.as_deref(), d.pr) else {
+            continue;
+        };
+        let name = key(repo, pr);
+        if ledger
+            .prs
+            .get(&name)
+            .is_some_and(|c| c.head == d.asked.head)
         {
-            ids.push(d.asked.id);
+            continue;
+        }
+        if let Ok(Some(run)) = store::run_get(at.bus, &d.asked.id).await
+            && run.status == BuildStatus::Queued
+        {
+            let build = (d.asked.head, d.asked.id);
+            let list = owed.entry(name).or_default();
+            if !list.contains(&build) {
+                list.push(build);
+            }
         }
     }
-    ids.sort();
-    ids.dedup();
-    Ok(ids)
-}
-
-/// Cancel the queued builds of each stop owed, and drop the stops settled: every build
-/// cancelled, started, ended or never sent. One whose cancellation failed and is still
-/// queued is kept, and tried again by the next look.
-async fn drain_stops<P: Ports>(
-    at: &Look<'_, P>,
-    ledger: &mut Ledger,
-    revision: &mut u64,
-) -> Result<()> {
-    let now = at.clock.now();
-    let mut settled = Vec::new();
-    for stop in ledger.stopping.clone() {
-        let (repo, pr) = split(&stop.key)?;
-        let waited = parse_stamp(&stop.at).map(|t| now - t);
-        let mut done = true;
-        for id in sent(at.bus, repo, pr, &stop.head).await? {
-            if at.ports.cancel(at.bus, &id).await.is_ok() {
+    for (name, builds) in owed {
+        let (repo, pr) = split(&name)?;
+        let pull = match at.ports.pull(repo, pr).await {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::info!(repo, pr, "gate builds at Ready not looked at: {e}");
                 continue;
             }
-            // Not cancelled: started or ended is settled. Still queued, unreadable, or
-            // with no run yet (its ask is between the dispatch and the run) is not,
-            // while the older ask may be in flight.
-            let resolved = match store::run_get(at.bus, &id).await {
-                Ok(Some(run)) => run.status != BuildStatus::Queued,
-                Ok(None) => !stop.open,
-                Err(_) => false,
-            };
-            done &= resolved;
-        }
-        // An older ask still in flight sends nothing more once the grace has passed, and
-        // finishing late it cancels its own build against this stop.
-        done &= !stop.open || waited.is_none_or(|w| w >= GRACE);
-        let aged = waited.is_none_or(|w| w > KEEP);
-        if done || aged {
-            settled.push(stop);
+        };
+        for (head, id) in builds {
+            if pull.open && pull.head == head {
+                continue;
+            }
+            if let Err(e) = at.ports.cancel(at.bus, &id).await {
+                tracing::info!(repo, pr, id, "obsolete gate build not cancelled: {e}");
+            }
         }
     }
-    if settled.is_empty() {
-        return Ok(());
-    }
-    commit(at.bus, ledger, revision, |l| {
-        l.stopping.retain(|s| !settled.contains(s));
-    })
-    .await
+    Ok(())
 }
 
 /// Read each build asked, and tell its author of one that failed, once.
@@ -769,5 +714,10 @@ mod tests {
         let text = serde_json::to_string(&ledger).unwrap();
         assert_eq!(serde_json::from_str::<Ledger>(&text).unwrap(), ledger);
         assert!(serde_json::from_str::<Ledger>(r#"{"cursor":1,"other":2}"#).is_err());
+        // An earlier release's stop list is read and not written again.
+        let old = r#"{"cursor":1,"stopping":[{"key":"demo#7","head":"1","at":"x","open":true}]}"#;
+        let read = serde_json::from_str::<Ledger>(old).unwrap();
+        assert_eq!(read.cursor, 1);
+        assert!(!serde_json::to_string(&read).unwrap().contains("stopping"));
     }
 }

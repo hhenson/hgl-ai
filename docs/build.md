@@ -601,11 +601,13 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     `build gate` does, for the head the pull request still has (PC-1), marking each job
     `at_ready`. `HGL_STATE/coord.atready` claims the head by compare-and-set before the
     ask, so a redelivered Ready, two coordinators or a restart start one build (PC-10,
-    PC-11). A Ready older than 6 h is left to the controller. A Ready at a newer head
-    cancels the older head's builds this rule sent while they are queued (found by their
-    dispatch intents, which name the repository; a cancellation that failed is kept and
-    retried, and the stop is kept 10 min past an older ask that had not finished, which
-    cancels its own build when it comes out of the gate); it stops none a
+    PC-11). A Ready older than 6 h is left to the controller. Each look cancels a queued
+    `at_ready` build of a head its pull request has left (closed, or at another head): the
+    builds are found by their dispatch intents, which name the repository and are written
+    before the send, so one is cancelled whoever sent it and whenever its sender stopped. A
+    build at the head `coord.atready` holds is left; for any other the pull request is read
+    once per look (a look with every queued build at its claim's head reads none). A failed
+    cancellation is tried again by the next look. It stops none a
     landing asked for, and none that a builder has started (a running build is not yet
     stopped: hgl-ai#1806). A builder starts the jobs it holds that are not `at_ready`
     first, so a landing's build is never behind one asked at Ready; a landing that finds
