@@ -365,16 +365,13 @@ impl Default for ReleaseWatch {
     }
 }
 
-/// `[github.tap]`: the Homebrew tap and the bottle flow of `gh tap release`.
+/// `[github.tap]`: Homebrew publication and formula verification.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Tap {
     pub repo: String,
     /// Formula that gets the bottle stanza (`Formula/<formula>.rb`).
     pub formula: String,
-    /// Repository whose release holds the bottle and which runs the bottle workflow.
-    pub source_repo: String,
-    pub bottle_workflow: String,
     pub bottle_tag: String,
     /// The formula text the stanza is placed after; it must occur exactly once.
     pub anchor: String,
@@ -403,8 +400,6 @@ impl Default for Tap {
         Tap {
             repo: "homebrew-hgraph".into(),
             formula: "hgl".into(),
-            source_repo: "hgl-compiler".into(),
-            bottle_workflow: "homebrew-bottle.yml".into(),
             bottle_tag: "arm64_tahoe".into(),
             anchor: "  license \"MIT\"\n\n".into(),
             pr_author: None,
@@ -601,7 +596,6 @@ fn default_gates() -> BTreeMap<String, RepoGate> {
         // Judge the hosted runs on the head while hgraph's builders are being provisioned.
         ("hgraph".to_string(), RepoGate::default()),
         ("hgl-runtime".to_string(), RepoGate::default()),
-        ("homebrew-hgraph".to_string(), checks(&["linux-formula"])),
     ])
 }
 
@@ -800,7 +794,7 @@ tier3 = []"#,
         );
         assert!(all["hgl-ai"].train);
         assert_eq!(of("hgl-project"), ["docs/readthedocs.org:hgl-project"]);
-        assert_eq!(of("homebrew-hgraph"), ["linux-formula"]);
+        assert!(!all.contains_key(&Tap::default().repo));
         for repo in ["hgl_spec", "hgl_core", "hgl_std", "hgl-runtime", "hgraph"] {
             let rules = &all[repo];
             assert!(rules.review_receipt, "{repo}");

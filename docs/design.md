@@ -31,7 +31,7 @@ no GitHub or git library.
 | `roles` | Task and prompt preparation, turn completion, worktree checks and cleanup, controller-inbox screen, and pre-check worker. | `bridge`, `tree`, `seats`, `watchers`, `proto`, `config`, `bus`, `seatbelt`, `usage` |
 | `install` | Hub and client installers, user services, `nats-server` provisioning, skill installation, agent launch. | `config`, `bus`, `forge` |
 | `forge` | Forge port (`Forge`, `ForgeWrite`, release-back ports), shared HTTP and paging layer (`http`), GitHub and Forgejo providers, `gh` runner (`exec`), request ledger (`meter`), landing guard (`guard`), shared `Settings` and `Error`. | `proto`, `config`, `bus`, `usage` |
-| `release` | Release watch, release-back promotion and version publication, bump planning and execution, Homebrew tap formula and bottle flows. | `proto`, `config`, `bus`, `forge`, `owner` |
+| `release` | Release watch, release-back promotion and version publication, bump planning and execution, Homebrew formula rendering and verification. | `proto`, `config`, `bus`, `forge`, `owner` |
 | `gh` | Coordinator service, merge gate, landing, pin sync; `backlog` and `HGL_METRICS`. Landing and release watch hold the hub lease `HGL_LOCKS/lock.land.<repo>`, so they exclude each other across hosts. | `proto`, `config`, `bus`, `forge`, `release`, `build`, `owner` |
 | `owner` | Owner channel: thread records, events, the console's fold, status reports, `decisions.log`. | `proto`, `bus` |
 | `notify` | Owner notifications: ntfy, Slack webhook, SMTP; first channel that accepts. | `config` |
@@ -117,7 +117,8 @@ hgl-ai gh merge-if-clean REPO PR HEAD     one gate attempt under the landing loc
 hgl-ai gh land REPO PR HEAD               the gate until it decides, then the steps after the merge
 hgl-ai gh pins sync
 hgl-ai gh release watch SHA
-hgl-ai gh tap release VERSION | tap formula --version V --checksums DIR
+hgl-ai gh tap formula --version V --checksums DIR
+hgl-ai gh tap check --rendered FILE --found FILE [--bottle FILE]
 
 hgl-ai console run                        the owner's console (its user service runs this)
 hgl-ai ask --title T --priority P [--issue R#N] [--context-file F] --question Q [--option L:LINE ...] [--suggest L]
@@ -221,7 +222,7 @@ owner = "hhenson"
 # A forge profile's own read token, mode 0600, goes in `[github.profile_tokens]`:
 # `main = "<mode-0600-token-file>"`. A Forgejo profile serving a repository
 # needs one; a GitHub profile without one uses token_file (hgl-ai#1220).
-repos = ["hgl-compiler", "hgl_spec", "hgl_core", "hgl-project", "homebrew-hgraph"]
+repos = ["hgl-compiler", "hgl_spec", "hgl_core", "hgl-project"]
 branch_prefix = "codex/"
 wrapper = "hgl-project"
 # Submodule pin automation is empty by default. This wrapper tracks main in projects.toml,
@@ -297,9 +298,6 @@ hosted = "required"                   # require hosted checks on the head while 
 
 [github.gate.hgl-runtime]
 review_receipt = true
-
-[github.gate.homebrew-hgraph]
-checks = ["linux-formula"]
 
 [models.claude]
 frontier = "claude-opus-5-5"
@@ -546,7 +544,9 @@ the owner's authenticated GitHub login authorise a create-only tag push.
 For tag-triggered releases, the monitor checks each named workflow on the tag
 and merge SHA. The GitHub release target verifies uploaded asset and sidecar
 digests. A workflow-created tap PR must contain the exact rendered formula
-from the tagged repository's `packaging/<formula>.rb.tmpl`. The default tap
+from the tagged repository's `packaging/<formula>.rb.tmpl`, optionally with
+a verified bottle stanza from the release workflow. A target declaring a
+bottle requires that stanza. The default tap
 branch is `<branch_prefix><formula>-<version>`. A target can override
 `template` and `branch` (with one `{version}` placeholder). Status publication
 uses a stream checkpoint so retries report each release once.
@@ -2074,7 +2074,7 @@ duplicate pushes.
   names. In a turn they go to the endpoint, and the controller's bridge runs them
   in its own process, with its credential, its clone and the locks each takes
   today: `approve`, `sendback`, `rerun`, `close`, `label`, `batch`, `pins`, `release
-  watch`, `tap release`, `bump --dry-run`, the train's edits and `train status`,
+  watch`, `bump --dry-run`, the train's edits and `train status`,
   and `land` and `merge-if-clean` through the lander's helper.
   - The controller's process then holds no token. The bridge refuses these verbs
     to a turn whose seat it has not configured as controller (ACCESS-5 says what
@@ -2417,7 +2417,7 @@ duplicate pushes.
   | Sign-off at a head | `gh signoff` (exists) | architect | |
   | Approve, sendback: comment, draft, label, then the note | `gh approve`, `gh sendback` (exist) | controller | |
   | Re-run checks at a head; close a pull request | `gh rerun REPO PR HEAD [CHECK]`, `gh close REPO PR` | controller | |
-  | Batch open and drop, pins, release watch, tap, the dry run of a bump | `gh batch`, `gh pins`, `gh release`, `gh tap`, `gh bump --dry-run` (exist) | controller | |
+  | Batch open and drop, pins, release watch, the dry run of a bump | `gh batch`, `gh pins`, `gh release`, `gh bump --dry-run` (exist) | controller | |
   | Land, merge-if-clean, the train's edits | `gh land`, `gh merge-if-clean`, `gh train` (exist) | controller | its bridge, through the lander's helper |
   | A train step on a timer; the merge handoff | (a train pass) | — | train runner (§10.6); the coordinator where the repository has `coordinator_lands` |
   | Bot request | `gh bot request` (exists) | controller | owner bot worker (unchanged) |

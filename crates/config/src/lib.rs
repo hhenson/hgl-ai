@@ -715,6 +715,9 @@ impl Github {
             }
             Ok(())
         }
+        let tap = &self.tap.repo;
+        let publication_only =
+            |key: &str| format!("github.{key}: the tap is a publication target only");
         for (field, names) in [
             ("repos", &self.repos),
             ("queue_priority", &self.queue_priority),
@@ -723,6 +726,9 @@ impl Github {
             let mut seen = std::collections::BTreeSet::new();
             for repo in names {
                 check(field, repo)?;
+                if repo == tap {
+                    return Err(publication_only(field));
+                }
                 if !seen.insert(repo) {
                     return Err(format!("github.{field}: duplicate repository name"));
                 }
@@ -739,6 +745,9 @@ impl Github {
         }
         for (repo, pool) in &self.review_pools {
             check("review_pools", repo)?;
+            if repo == tap {
+                return Err(publication_only(&format!("review_pools.{repo}")));
+            }
             if !(1..=github::REVIEW_SET_LIMIT).contains(&pool.review_set_max) {
                 return Err(format!(
                     "github.review_pools.{repo}.review_set_max must be 1 to {}",
@@ -748,12 +757,25 @@ impl Github {
         }
         for repo in self.gate.keys() {
             check("gate", repo)?;
+            if repo == tap {
+                return Err(publication_only(&format!("gate.{repo}")));
+            }
         }
         for repo in self.pins.iter().filter_map(|p| p.repo.as_deref()) {
             check("pins.repo", repo)?;
+            if repo == tap {
+                return Err(publication_only("pins.repo"));
+            }
         }
-        check("wrapper", &self.wrapper)?;
-        check("release.repo", &self.release.repo)?;
+        for (field, repo) in [
+            ("wrapper", &self.wrapper),
+            ("release.repo", &self.release.repo),
+        ] {
+            check(field, repo)?;
+            if repo == tap {
+                return Err(publication_only(field));
+            }
+        }
         check("tap.repo", &self.tap.repo)?;
         if let Some(login) = &self.tap.pr_author {
             let name = login.strip_suffix("[bot]").unwrap_or(login);
@@ -767,7 +789,7 @@ impl Github {
                 );
             }
         }
-        check("tap.source_repo", &self.tap.source_repo)
+        Ok(())
     }
 
     /// Repositories whose ordinary ready and receipt notes go to the coordinator.
@@ -799,15 +821,9 @@ impl Default for Github {
     fn default() -> Self {
         Github {
             owner: default_legacy_owner(),
-            repos: [
-                "hgl-compiler",
-                "hgl_spec",
-                "hgl_core",
-                "hgl-project",
-                "homebrew-hgraph",
-            ]
-            .map(String::from)
-            .to_vec(),
+            repos: ["hgl-compiler", "hgl_spec", "hgl_core", "hgl-project"]
+                .map(String::from)
+                .to_vec(),
             branch_prefix: "codex/".into(),
             wrapper: "hgl-project".into(),
             review_bot: github::review_bot(),
@@ -1435,6 +1451,12 @@ impl Config {
         self.fleet.validate().map_err(ConfigError::Invalid)?;
         if let Some(release) = &self.release {
             release.validate().map_err(ConfigError::Invalid)?;
+            let tap = &self.github.tap.repo;
+            if release.repos.contains_key(tap) {
+                return Err(ConfigError::Invalid(format!(
+                    "release.repos.{tap}: the tap is a publication target only"
+                )));
+            }
             if let Some(profile_id) = &release.profile {
                 let exists = self
                     .forge
@@ -2675,7 +2697,6 @@ model = "gpt-6.2-sol"
             },
             |g| g.release.repo = "Alpha".into(),
             |g| g.tap.repo = "Alpha".into(),
-            |g| g.tap.source_repo = "Alpha".into(),
         ];
         for change in cases {
             let mut cfg = Config::new("test");
@@ -2756,8 +2777,6 @@ pins = [{ path = "a", repo = "a" }, { path = "s", from = "a", submodule = "spec/
 [github.tap]
 repo = "tap"
 formula = "f"
-source_repo = "a"
-bottle_workflow = "b.yml"
 bottle_tag = "arm64_tahoe"
 anchor = "x"
 "#;
@@ -2810,7 +2829,6 @@ anchor = "x"
                 "hgl_spec",
                 "hgl_core",
                 "hgl-project",
-                "homebrew-hgraph",
                 "hgraph",
                 "hgraph_spec",
                 "hgl-ai",

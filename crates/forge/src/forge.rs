@@ -1586,6 +1586,10 @@ pub fn for_repo<'a, G: Gh>(
     settings: &'a Settings,
     repo: &str,
 ) -> Result<Adapter<'a, G>> {
+    // Explicit gate and land requests must not reach the legacy fallback for the tap.
+    if repo.eq_ignore_ascii_case(&settings.tap.repo) {
+        return Err(crate::invalid("the tap is a publication target only"));
+    }
     let adapter = for_resolved(
         Some(gh),
         settings.resolved_repo(repo),

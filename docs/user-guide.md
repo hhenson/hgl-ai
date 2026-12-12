@@ -412,7 +412,9 @@ git tag YEAR.MONTH.COUNT origin/main && git push origin YEAR.MONTH.COUNT
 ```
 
 3. GitHub Actions builds, publishes the release and opens the Homebrew formula
-   pull request in the tap. Merge that for `brew` to see the version.
+   pull request in the public tap. The release command verifies and reports
+   that PR. With tap landing enabled it also lands the verified head after
+   checks pass. Otherwise the owner merges the PR for `brew` to see the version.
 
 Never run `gh release create` by hand. If a run fails, see
 [cut a release](install.md#cut-a-release).

@@ -10,7 +10,7 @@ use hgl_ai_gh::exec::{GhCli, GhLaunch, ReadOnly};
 use hgl_ai_gh::gate::GateBuilds;
 use hgl_ai_gh::gate::{Kind, Opts};
 use hgl_ai_gh::land::{LandOpts, Landing};
-use hgl_ai_gh::{Settings, batch, bot, coord, land, lock, pins, release, tap, tier, verdict};
+use hgl_ai_gh::{Settings, batch, coord, land, lock, pins, release, tap, tier, verdict};
 use hgl_ai_proto::Seat;
 
 use super::{Ctx, EXIT_OK, NotReady};
@@ -559,22 +559,6 @@ enum ReleaseCmd {
 
 #[derive(clap::Subcommand)]
 enum TapCmd {
-    /// The bottle flow: after the tap pull request is reviewed clean, build and check the bottle and add its stanza.
-    Release {
-        version: String,
-        /// The tap pull request (default: the open one from `<branch_prefix><formula>-VERSION`).
-        #[arg(long)]
-        pr: Option<u64>,
-        /// The reviewed tap commit (default: the pull request's head).
-        #[arg(long)]
-        sha: Option<String>,
-        #[arg(long)]
-        skip_review_wait: bool,
-        #[arg(long)]
-        trailer: Option<String>,
-        #[arg(long)]
-        dry_run: bool,
-    },
     /// Render `Formula/hgl-ai.rb` for a release from its `.sha256` files (needs no configuration).
     Formula {
         #[arg(long)]
@@ -681,6 +665,10 @@ pub(super) fn repo_gh(
     repo: &str,
     launch: GhLaunch,
 ) -> anyhow::Result<GhCli> {
+    anyhow::ensure!(
+        !repo.eq_ignore_ascii_case(&s.tap.repo),
+        "the tap is a publication target only"
+    );
     if !s.github_serves(repo) {
         return Ok(GhCli::no_github());
     }
@@ -925,9 +913,6 @@ fn audit_gh(cmd: &Cmd) -> Option<GhAudit> {
         } => a("pins", "", 0, None),
         // Bump and release import are dispatched before `run_github`; their audit happens
         // where they run (see `run`).
-        Cmd::Tap {
-            cmd: TapCmd::Release { dry_run, .. },
-        } if !*dry_run => a("tap", "", 0, None),
         _ => None,
     }
 }
@@ -1760,42 +1745,7 @@ async fn run_github_inner(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 Err(NotReady(release::verdict_line(false, &sha)).into())
             }
         }
-        Cmd::Tap {
-            cmd:
-                TapCmd::Release {
-                    version,
-                    pr,
-                    sha,
-                    skip_review_wait,
-                    trailer,
-                    dry_run,
-                },
-        } => {
-            let o = tap::TapOpts {
-                pr,
-                sha,
-                skip_review_wait,
-                trailer,
-                dry_run,
-                ..tap::TapOpts::default()
-            };
-            let r = if dry_run {
-                tap::release(&ReadOnly(gh), &s, &bot::CodexBot, &version, &o).await
-            } else {
-                tap::release(&gh, &s, &bot::CodexBot, &version, &o).await
-            }
-            .map_err(lift)?;
-            match r {
-                tap::TapOutcome::Pushed(l) | tap::TapOutcome::Would(l) => {
-                    println!("{l}");
-                    Ok(EXIT_OK)
-                }
-                tap::TapOutcome::Stop(l) => Err(NotReady(l).into()),
-            }
-        }
-        Cmd::Tap {
-            cmd: TapCmd::Formula { .. } | TapCmd::Check { .. },
-        } => unreachable!("handled before the configuration is read"),
+        Cmd::Tap { .. } => unreachable!("handled before the configuration is read"),
         Cmd::Approve(a) => verdict(&cfg, &s, gh, a, hgl_ai_proto::Kind::Approved).await,
         Cmd::Sendback(a) => verdict(&cfg, &s, gh, a, hgl_ai_proto::Kind::Sendback).await,
         Cmd::Signoff(a) => signoff(&cfg, &s, gh, a).await,
@@ -2041,6 +1991,7 @@ local = "/nonexistent/local.token"
         let s = Settings::from_config(&cfg).unwrap();
         let beta = repo_gh(&cfg, &s, "beta", GhLaunch::Operator).unwrap();
         assert_eq!(beta.token.as_deref(), Some("fleet-gh"));
+        assert!(repo_gh(&cfg, &s, &s.tap.repo, GhLaunch::Operator).is_err());
         let own = secret(dir.path(), "own.token", "profile-gh");
         let cfg = mixed_fleet(&fleet, Some(&own));
         let s = Settings::from_config(&cfg).unwrap();
@@ -2354,18 +2305,6 @@ wrapper = "beta"
         assert!(!recorded(&Ok(EXIT_OK), true), "a dry run");
         assert!(!recorded(&Ok(4), false), "a failed gate");
         assert!(!recorded(&Err(anyhow::anyhow!("failed")), false));
-        let tap = |dry_run| Cmd::Tap {
-            cmd: TapCmd::Release {
-                version: "1.0.0".into(),
-                pr: None,
-                sha: None,
-                skip_review_wait: false,
-                trailer: None,
-                dry_run,
-            },
-        };
-        assert!(audit_gh(&tap(true)).is_none(), "tap release --dry-run");
-        assert_eq!(audit_gh(&tap(false)).map(|a| a.op), Some("tap"));
         // Bump and import are dispatched before `run_github`; their audit is there, so
         // this second one must not record them again.
         assert!(audit_gh(&Cmd::Bump(bump::Args::for_test(false))).is_none());
@@ -2423,6 +2362,21 @@ wrapper = "beta"
         assert_eq!(field(socket, "SocketUser="), field(watch, "User="));
         assert_eq!(field(socket, "SocketMode="), "0600");
         assert_eq!(field(fleet, "StandardInput="), "socket");
+    }
+
+    #[test]
+    fn tap_only_renders_and_checks_local_files() {
+        use clap::Parser;
+        let parse = |args: &[&str]| {
+            crate::Cli::try_parse_from(
+                ["hgl-ai", "gh", "tap"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )
+        };
+        assert!(parse(&["release", "1.2.3"]).is_err());
+        assert!(parse(&["formula", "--version", "2026.12.1", "--checksums", "sums"]).is_ok());
+        assert!(parse(&["check", "--rendered", "expected", "--found", "actual"]).is_ok());
     }
 
     #[test]

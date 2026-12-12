@@ -3814,9 +3814,8 @@ flow="workflow-pr"
         ),
     ] {
         let mut s_tap = s.clone();
-        s_tap
-            .resolved_repos
-            .insert("tap-other".into(), tap_resolved);
+        s_tap.tap.repo = "tap-other".into();
+        s_tap.release_profile = Some(tap_profile(&tap_resolved));
         std::fs::write(&log_path, "").unwrap();
         let err = run_bump(
             &ent_owner_gh,
@@ -3847,6 +3846,20 @@ flow="workflow-pr"
             !preflight_log.contains("-X POST"),
             "{label} must fail before any write:\n{preflight_log}"
         );
+    }
+}
+
+// A change of the public profile affects the tap without a working entry.
+#[cfg(feature = "integration-tests")]
+fn tap_profile(target: &ResolvedRepo) -> hgl_ai_config::ResolvedProfile {
+    hgl_ai_config::ResolvedProfile {
+        profile_id: "public".into(),
+        provider: target.provider,
+        owner: target.owner.clone(),
+        web_base: target.web_base.clone(),
+        api_base: target.api_base.clone(),
+        clone_url: target.clone_url.replace("tap-other", "{repo}"),
+        legacy_github: target.legacy_github,
     }
 }
 
@@ -4093,7 +4106,7 @@ esac
     s.owner = "ent-owner".into();
     s.note_authors = vec!["fleet-bot".into()];
     s.review_bot = String::new();
-    s.repos = vec!["beta".into(), "tap-other".into()];
+    s.repos = vec!["beta".into()];
     let ent_source = ResolvedRepo::new(
         "beta",
         ForgeProvider::Github,
@@ -4111,7 +4124,7 @@ esac
         "https://forge-ent.example.test/service/ent-owner/tap-other.git",
     );
     s.resolved_repos.insert("beta".into(), ent_source);
-    s.resolved_repos.insert("tap-other".into(), ent_tap.clone());
+    s.release_profile = Some(tap_profile(&ent_tap));
     s.tap.repo = "tap-other".into();
     let tap_api = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(tap_api.path(), "fixture-tap-fleet").unwrap();
@@ -4224,9 +4237,7 @@ esac
 
     for (label, tap_resolved, expect_unsupported) in &bad_taps {
         let mut s_mut = s.clone();
-        s_mut
-            .resolved_repos
-            .insert("tap-other".into(), tap_resolved.clone());
+        s_mut.release_profile = Some(tap_profile(tap_resolved));
         std::fs::write(&log_path, "").unwrap();
         let land_calls = AtomicUsize::new(0);
         let err = run_bump(
@@ -4387,9 +4398,7 @@ branch="{ok_branch}"
 
     for (label, tap_resolved, expect_unsupported) in &bad_taps {
         let mut s_mut = s.clone();
-        s_mut
-            .resolved_repos
-            .insert("tap-other".into(), tap_resolved.clone());
+        s_mut.release_profile = Some(tap_profile(tap_resolved));
         std::fs::write(&log_path, "").unwrap();
         let err = run_bump(
             &ent_owner_gh,

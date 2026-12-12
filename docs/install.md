@@ -147,6 +147,14 @@ The release preflight in `hgl-ai gh bump`, and in `doctor` on the release host,
 refuses to tag while a variable or secret the tag workflows read is missing,
 naming each missing one and the owner step that provides it.
 
+The tap is a publication target on the releasing repository's public profile.
+Match the `homebrew-tap` target's `repo` in `release.toml` to `[github.tap] repo`.
+Before upgrading, remove the tap from `github.repos`, `github.gate`, `forge.repos`
+and `forge.repositories`. Remove `source_repo` and `bottle_workflow` from
+`[github.tap]` and run `hgl-ai config check FILE`. The release workflow builds
+any bottle and adds its stanza to the formula branch. The release command
+checks the rendered formula and any stanza against the published digests.
+
 ### Tap App checklist
 
 Once, before the first release:

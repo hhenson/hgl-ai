@@ -536,11 +536,6 @@ const ALLOWED_WAITS: &[(&str, &str, &str)] = &[
         "CLI release workflow run poll",
     ),
     (
-        "crates/release/src/tap.rs",
-        "release",
-        "CLI Homebrew tap review/bottle workflow poll",
-    ),
-    (
         "crates/seatbelt/src/fetch_env.rs",
         "wait_bounded",
         "fetch sandbox pipe drain poll",
