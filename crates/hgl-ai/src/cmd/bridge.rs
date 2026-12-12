@@ -336,9 +336,6 @@ async fn serve_seats(
     };
     let mut ready_file = a.ready_file;
     let mut logged_idle = false;
-    let mut was_idle = false;
-    // Whether SIGHUP means "reload" to an idle bridge; an A/B slot drains on it.
-    let hup_reloads = || !a.systemd_notify && a.launchd_slot.is_none() && !legacy_retired();
     loop {
         let config_id = hgl_ai_bus::upgrade::BinaryId::of(&config_path).ok();
         let cfg = ctx.load_config()?;
@@ -379,7 +376,7 @@ async fn serve_seats(
                     &config_path,
                     config_id,
                     CONFIG_POLL,
-                    hup_reloads,
+                    || !a.systemd_notify && a.launchd_slot.is_none() && !legacy_retired(),
                     |path| config_has_work(path, &only),
                     &mut hup,
                     &mut replaced,
@@ -388,15 +385,9 @@ async fn serve_seats(
                 ))
                 .await?
             {
-                IdleOutcome::Reload => {
-                    was_idle = true;
-                    continue;
-                }
+                IdleOutcome::Reload => continue,
                 IdleOutcome::Exit(code) => return Ok(code),
             }
-        }
-        if was_idle && hup_reloads() {
-            absorb_hup(&mut hup).await;
         }
         let timeout = a.handover_timeout.unwrap_or_else(|| cfg.turn_timeout());
         // A pre-A/B LaunchDaemon is still restarted by launchd after a drain.
@@ -568,9 +559,7 @@ impl<S: HupSource> HupSource for BridgeHup<S> {
     }
 }
 
-/// Take a SIGHUP that has already arrived, without waiting for one. One received before a
-/// bridge out of idle serves asked for the reload it has had (the config poll may have got
-/// there first); left pending, it would drain the new seats (hgl-ai#1591).
+/// Take a SIGHUP that has already arrived, without waiting for one.
 async fn absorb_hup(hup: &mut impl HupSource) {
     tokio::select! {
         biased;
@@ -617,7 +606,14 @@ async fn wait_for_seats(
         if now != last_id {
             last_id = now;
             match load_has_work(config_path) {
-                Ok(true) => return IdleOutcome::Reload,
+                Ok(true) => {
+                    // A SIGHUP already here asked for this reload; left pending it would
+                    // drain the reloaded bridge (hgl-ai#1591). A later one is a handover.
+                    if hup_reloads() {
+                        absorb_hup(hup).await;
+                    }
+                    return IdleOutcome::Reload;
+                }
                 Ok(false) => {}
                 Err(e) => {
                     tracing::warn!(error = %e, "ignoring invalid configuration while idle");
@@ -1823,37 +1819,45 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_sighup_the_config_poll_overtook_does_not_drain_the_reloaded_bridge() {
+    async fn an_idle_reload_takes_only_the_sighup_that_asked_for_it() {
         let d = tempfile::tempdir().unwrap();
         let cfg_path = d.path().join("config.toml");
         let mut cfg = Config::new("h");
         cfg.save(&cfg_path).unwrap();
-        let initial_id = hgl_ai_bus::upgrade::BinaryId::of(&cfg_path).ok();
-        let (hup_tx, mut hup_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
-        let (_rep_tx, mut rep_rx) = watch::channel(false);
-        // Both are there before the idle wait runs: it sees the config first.
+        let before = hgl_ai_bus::upgrade::BinaryId::of(&cfg_path).ok();
         cfg.seats.push(seat_named("w1"));
         cfg.save(&cfg_path).unwrap();
-        hup_tx.send(()).unwrap();
-        let outcome = wait_for_seats(
-            &cfg_path,
-            initial_id,
-            Duration::from_secs(3600),
-            || true,
-            |p| config_has_work(p, &[]),
-            &mut hup_rx,
-            &mut rep_rx,
-            std::future::pending(),
-            &mut None,
-        )
-        .await;
-        assert_eq!(outcome, IdleOutcome::Reload);
-        absorb_hup(&mut hup_rx).await;
-        assert!(hup_rx.try_recv().is_err(), "the SIGHUP is left to drain");
-        // Nothing pending: it returns at once, and a later SIGHUP is still delivered.
-        absorb_hup(&mut hup_rx).await;
-        hup_tx.send(()).unwrap();
-        assert!(hup_rx.try_recv().is_ok());
+        let after = hgl_ai_bus::upgrade::BinaryId::of(&cfg_path).ok();
+
+        // (config seen as changed, SIGHUP reloads, SIGHUPs queued, SIGHUPs left)
+        for (changed, reloads, queued, left) in [
+            // The config poll wins over the SIGHUP that asked for the reload.
+            (true, true, 1, 0),
+            // The SIGHUP triggers the reload: the next one is a handover.
+            (false, true, 2, 1),
+            // An A/B slot drains on it.
+            (true, false, 1, 1),
+        ] {
+            let (hup_tx, mut hup_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+            let (_rep_tx, mut rep_rx) = watch::channel(false);
+            for _ in 0..queued {
+                hup_tx.send(()).unwrap();
+            }
+            let outcome = wait_for_seats(
+                &cfg_path,
+                if changed { before } else { after },
+                Duration::from_secs(3600),
+                || reloads,
+                |p| config_has_work(p, &[]),
+                &mut hup_rx,
+                &mut rep_rx,
+                std::future::pending(),
+                &mut None,
+            )
+            .await;
+            assert_eq!(outcome, IdleOutcome::Reload);
+            assert_eq!(hup_rx.len(), left, "changed={changed} reloads={reloads}");
+        }
     }
 
     #[tokio::test(start_paused = true)]

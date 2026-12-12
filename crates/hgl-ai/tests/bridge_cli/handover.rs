@@ -865,7 +865,6 @@ fn daemon_without_seats_logs_once_stays_idle_and_reloads_when_seats_are_added() 
     stop_bridge(daemon, &logs);
 
     // SIGHUP while idle reloads immediately when seats were added.
-    use std::os::unix::fs::PermissionsExt as _;
     let mut conf = Config::load(&cfg).unwrap();
     let seat = conf.seats.pop().unwrap();
     conf.save(&cfg).unwrap();
@@ -887,18 +886,27 @@ fn daemon_without_seats_logs_once_stays_idle_and_reloads_when_seats_are_added() 
     conf.seats.push(seat);
     // The config poll must not load the seats first: it would reload without the signal,
     // which would then drain the serving bridge (hgl-ai#1591). So the new file arrives
-    // unreadable, and becoming readable is no change the poll sees.
+    // broken and, once the poll has rejected it, is repaired where the poll cannot tell.
     let next = cfg.with_extension("next");
     conf.save(&next).unwrap();
-    let mode = |p: &Path, mode| {
-        std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
-    };
-    mode(&next, 0o000);
+    let valid = std::fs::read(&next).unwrap();
+    let mut broken = valid.clone();
+    broken[0] = b'=';
+    std::fs::write(&next, broken).unwrap();
     std::fs::rename(&next, &cfg).unwrap();
     until("the config poll rejects the new file", 15, &logs, || {
         logs().contains("ignoring invalid configuration while idle")
     });
-    mode(&cfg, 0o600);
+    let id = hgl_ai_bus::upgrade::BinaryId::of(&cfg).unwrap();
+    let mtime = std::fs::metadata(&cfg).unwrap().modified().unwrap();
+    // Stopped, so that no poll sees the file between the write and its old mtime.
+    signal(&daemon, "-STOP");
+    let mut file = std::fs::File::options().write(true).open(&cfg).unwrap();
+    std::io::Write::write_all(&mut file, &valid[..1]).unwrap();
+    file.set_modified(mtime).unwrap();
+    drop(file);
+    assert_eq!(hgl_ai_bus::upgrade::BinaryId::of(&cfg).unwrap(), id);
+    signal(&daemon, "-CONT");
     signal(&daemon, "-HUP");
     until(
         "daemon reloads on SIGHUP and serves seat",
