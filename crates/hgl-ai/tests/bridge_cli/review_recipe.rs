@@ -95,6 +95,7 @@ fn seat_imports_only_its_current_forge_recipe_and_runs_the_review_step() {
     let (assigner, _) = cred(&mut registry, "assigner", users::Role::Controller);
     let (seat_credential, seat_cred) = cred(&mut registry, "seat", users::Role::Seat);
     let (writer, _) = cred(&mut registry, "review-writer", users::Role::ReviewRecipe);
+    let (_, builder_cred) = cred(&mut registry, "builder", users::Role::Builder);
     let store = d.0.join("jetstream");
     std::fs::create_dir(&store).unwrap();
     let hub = hgl_ai_test_hub::HubOptions::conf(nats::render_conf(
@@ -197,6 +198,7 @@ fn seat_imports_only_its_current_forge_recipe_and_runs_the_review_step() {
         "seq": assignment,
     }))
     .unwrap();
+    hgl_ai_tree::write_task(&task_dir, &task).unwrap();
     let task = Arc::new(Mutex::new(task));
     let handler = Turn {
         notes,
@@ -285,6 +287,33 @@ fn seat_imports_only_its_current_forge_recipe_and_runs_the_review_step() {
         .trim()
         .strip_prefix("review-recipe.demo revision ")
         .unwrap();
+    // A turn runs the pinned revision through admission even in foreground
+    // mode. Give the builder its own account and leave the seat's grants alone.
+    let mut builder = cfg.clone();
+    builder.builder.credential = Some(builder_cred.display().to_string());
+    builder.builder.rust = false;
+    builder.builder.toolchains = vec!["git".into()];
+    let builder_config = d.0.join("builder.toml");
+    builder.save(&builder_config).unwrap();
+    let log = d.0.join("builder.log");
+    let _builder = Daemon(
+        hgl(&builder_config, &["builder", "run"])
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    until(
+        "the host builder to register",
+        60,
+        &|| std::fs::read_to_string(&log).unwrap_or_default(),
+        || {
+            rt.block_on(admin.builders())
+                .unwrap()
+                .iter()
+                .any(|b| b.label == cfg.host && b.ready())
+        },
+    );
     let result = command(
         &[
             "--json",
@@ -306,7 +335,20 @@ fn seat_imports_only_its_current_forge_recipe_and_runs_the_review_step() {
     );
     let summary: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(summary["status"], "pass", "{summary}");
-    assert_eq!(summary["head"], head, "{summary}");
+    assert_eq!(summary["builder_job"], true, "{summary}");
+    assert_eq!(summary["source_head"], head, "{summary}");
+    assert_eq!(
+        summary["tree"],
+        g.run(
+            &checkout,
+            [
+                "rev-parse",
+                &format!("{}^{{tree}}", summary["head"].as_str().unwrap())
+            ]
+        )
+        .unwrap()
+        .trim()
+    );
     assert_eq!(summary["steps"][0]["name"], "review-step", "{summary}");
     rt.block_on(async {
         let review = admin

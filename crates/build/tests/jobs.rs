@@ -4439,6 +4439,14 @@ async fn admission_precedes_queue_rank_and_slot_selection() {
     r.send(&hit).await;
     assert_eq!(r.receipt(&hit.id).await.reused.unwrap().from, first.id);
 
+    // A gate requested at Ready yields its place to later ordinary work.
+    let mut ready = gate_job(&r, "20261211-120006-111111", &r.heads[1], mine());
+    ready.at_ready = true;
+    send_pr(&r, &ready).await;
+    until("the gate did not queue", || async {
+        queued(&r, &ready.id).await.is_some_and(|p| p.0 == 1)
+    })
+    .await;
     let mut leader = step_job(&r, "20261211-120003-dddddd", "quick");
     leader.keep_going = true;
     let mut follower = step_job(&r, "20261211-120004-eeeeee", "quick");
@@ -4449,15 +4457,25 @@ async fn admission_precedes_queue_rank_and_slot_selection() {
     for job in [&leader, &follower, &other] {
         r.send(job).await;
     }
-    until("the repeat took a queue place", || async {
-        queued(&r, &leader.id).await.is_some_and(|p| p.0 == 1)
+    let ranked = async |handover: bool| {
+        queued(&r, &leader.id)
+            .await
+            .is_some_and(|p| p.0 == 1 && (!handover || p.1.contains("outgoing PID")))
             && queued(&r, &follower.id)
                 .await
                 .is_some_and(|p| p.0 == 1 && p.1.contains(&leader.id))
             && queued(&r, &other.id).await.is_some_and(|p| p.0 == 2)
-            && waiting(&r).await.is_some_and(|w| w.0 == 2)
+            && queued(&r, &ready.id).await.is_some_and(|p| p.0 == 3)
+            && waiting(&r).await.is_some_and(|w| w.0 == 3)
+    };
+    until("the repeat took a queue place", || ranked(false)).await;
+    let (in_stop, _in_hup, incoming) = r.incoming(&r.cfg, None);
+    let _ = r.hup.send(true);
+    until("the incoming builder did not restore the queue", || {
+        ranked(true)
     })
     .await;
+    store::cancel_queued(&r.bus, &ready.id).await.unwrap();
     std::fs::write(go, "").unwrap();
     for j in [&busy, &leader, &other] {
         let s = r.receipt(&j.id).await;
@@ -4472,6 +4490,13 @@ async fn admission_precedes_queue_rank_and_slot_selection() {
         5,
         "one long start/end and three quick runs"
     );
+    assert_eq!(r.receipt(&ready.id).await.status, BuildStatus::NotRun);
+    let _ = in_stop.send(true);
+    tokio::time::timeout(Duration::from_secs(60), incoming)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
     r.stop().await;
 }
 

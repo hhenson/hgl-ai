@@ -1425,6 +1425,7 @@ async fn lane_loop(
     let mut held = std::collections::BTreeMap::<u64, Held>::new();
     // Bridge only the gap from dispatch to the claim's admission CAS.
     let mut starting = Starting::new();
+    let mut awaiting_probe = lane.admission.dedupe && !settings.toolchains.is_empty();
     // Jobs handed back at the held limit, by stream sequence, until pulled again or aged
     // out of the stream: still this lane's to account for, not older jobs elsewhere
     // (hgl-ai#1530 r23). Each is one the hub counts as handed out, so there are never more
@@ -1474,6 +1475,14 @@ async fn lane_loop(
             older_elsewhere = waiting.is_some();
         }
         let held_max = lane.held_max.load(Ordering::SeqCst);
+        // An incoming builder can pull the old queue before its first tool
+        // probe. Reconsider those deliveries once the lane is identifiable.
+        if awaiting_probe && tools_known(&lane.record(), &settings) {
+            awaiting_probe = false;
+            for h in held.values_mut().filter(|h| h.submission.key.is_none()) {
+                h.submission = submit(&bus, &lane, &settings, &h.job, &starting).await;
+            }
+        }
         let order = held_order(&held);
         let places = places(&held, &order);
         lane.set_waiting(
@@ -2734,6 +2743,13 @@ async fn execute_job(
     }
 }
 
+fn tools_known(r: &BuilderRecord, settings: &Settings) -> bool {
+    settings
+        .toolchains
+        .iter()
+        .all(|t| r.toolchains.contains_key(t) || r.missing_toolchains.contains(t))
+}
+
 /// Resolve the same inputs at inbox acceptance and again at claim. The
 /// submission decision governs queue order only. The claim governs evidence.
 fn identity(
@@ -2765,11 +2781,7 @@ fn identity(
             _ => None,
         })
         .collect();
-    if !settings
-        .toolchains
-        .iter()
-        .all(|t| r.toolchains.contains_key(t) || r.missing_toolchains.contains(t))
-    {
+    if !tools_known(&r, settings) {
         return None;
     }
     let mut toolchains: std::collections::BTreeMap<String, String> = r
