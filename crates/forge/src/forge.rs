@@ -26,7 +26,7 @@ pub mod write;
 
 pub use types::{
     Asked, Checks, Comment, FAILED, FileList, Merge, RateLimit, Review, Stop, Submission,
-    hold_active, label_tier, landing_read_error, parse_time,
+    hold_active, label_tier, landing_read_error, parse_land_pull, parse_time,
 };
 pub use write::{
     BranchMerge, BranchMergeOutcome, CommentOutcome, CreatedIssue, Fence, ForgeWrite, Gitlink,
@@ -734,6 +734,30 @@ pub struct PullIdentity {
     pub base_repo: Option<String>,
 }
 
+/// A pull request as `land check` reads it (hgl-ai#1761): the fields both a GitHub-shaped API
+/// and Forgejo send, none of GitHub's merge-state fields. Mergeability is Git's answer, not
+/// the forge's.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LandPull {
+    pub number: u64,
+    /// `open` or `closed`.
+    pub state: String,
+    pub merged: bool,
+    pub draft: bool,
+    /// The branch it merges into.
+    pub base: String,
+    /// The full head commit.
+    pub head: String,
+    /// The head branch.
+    pub branch: String,
+    /// `owner/repo` of the head branch; `None` when the forge does not say.
+    pub head_repo: Option<String>,
+    /// Who opened it; `None` when the forge does not say.
+    pub author: Option<String>,
+    /// Its label names, complete.
+    pub labels: Vec<String>,
+}
+
 /// The fleet-wide reads of the coordinator, the backlog and intake (FORGE-2, 2b). A provider
 /// owns its batching, paging and allowance; each answer is complete or an error.
 pub trait FleetReads: Sync {
@@ -1420,6 +1444,20 @@ pub trait Forge: Sync {
         number: u64,
     ) -> impl Future<Output = Result<PullIdentity>> + Send;
 
+    /// Pull request `number` as `land check` reads it ([`LandPull`]). A provider without
+    /// this read refuses.
+    fn land_pull(
+        &self,
+        _repo: &str,
+        _number: u64,
+    ) -> impl Future<Output = Result<LandPull>> + Send {
+        async {
+            Err(Error::Invalid(
+                "this forge has no land check pull request read".into(),
+            ))
+        }
+    }
+
     // Slice 2d (#920): the pin reads.
 
     /// The commit the submodule at `path` pins at `rev` (a commit or a branch) of `repo`, or
@@ -1579,6 +1617,42 @@ pub fn git_read_header(settings: &Settings, repo: &str) -> Result<String> {
     let token = read_token(settings, repo)?;
     let basic = base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{token}"));
     Ok(format!("Basic {basic}"))
+}
+
+/// The credential of a repository's Git read (hgl-ai#1220).
+#[derive(Debug, PartialEq, Eq)]
+pub enum FetchAuth {
+    /// GitHub, through `gh`'s credential helper, with this token if any.
+    Github(Option<String>),
+    /// Another forge: this `Authorization` header, never through `gh`.
+    Header(String),
+}
+
+impl FetchAuth {
+    pub fn git_read(&self) -> git::GitRead<'_> {
+        match self {
+            FetchAuth::Github(token) => git::GitRead::Github(token.as_deref()),
+            FetchAuth::Header(header) => git::GitRead::Header(header),
+        }
+    }
+}
+
+/// The same credential as the repository's API read: another forge's profile token, never
+/// GitHub's; a GitHub repository's own profile token when it has one, else `fleet` (the
+/// token `gh` runs with). A token that cannot be read is refused for this repository only.
+pub fn fetch_auth(fleet: Option<&str>, settings: &Settings, repo: &str) -> Result<FetchAuth> {
+    let unreadable = |_| Error::Invalid("the repository's profile token cannot be read".into());
+    if !settings.github_serves(repo) {
+        return git_read_header(settings, repo)
+            .map(FetchAuth::Header)
+            .map_err(unreadable);
+    }
+    if settings.has_own_credential(repo) {
+        return read_token(settings, repo)
+            .map(|token| FetchAuth::Github(Some(token)))
+            .map_err(unreadable);
+    }
+    Ok(FetchAuth::Github(fleet.map(str::to_owned)))
 }
 
 /// Resolve `repo` from [`Settings`] and construct its configured forge adapter.
@@ -1823,6 +1897,13 @@ impl<G: Gh> Forge for Adapter<'_, G> {
         match self {
             Self::Github(f) => f.pull_source(repo, number).await,
             Self::Forgejo(f) => f.pull_source(repo, number).await,
+        }
+    }
+
+    async fn land_pull(&self, repo: &str, number: u64) -> Result<LandPull> {
+        match self {
+            Self::Github(f) => f.land_pull(repo, number).await,
+            Self::Forgejo(f) => f.land_pull(repo, number).await,
         }
     }
 
@@ -2297,6 +2378,11 @@ impl<F: Forge> Forge for Guarded<'_, F> {
     async fn pull_source(&self, repo: &str, number: u64) -> Result<PullSource> {
         self.guard.check("reading pull request").await?;
         self.forge.pull_source(repo, number).await
+    }
+
+    async fn land_pull(&self, repo: &str, number: u64) -> Result<LandPull> {
+        self.guard.check("reading pull request").await?;
+        self.forge.land_pull(repo, number).await
     }
 
     async fn pull_times(&self, repo: &str, number: u64) -> Result<PullTimes> {

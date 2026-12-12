@@ -831,11 +831,23 @@ async fn live_signed_issue_comment_review_push_and_pull_request_deliveries() {
     )
     .await;
     assert_eq!(stats.rejected(), 2);
-    let timeline = forge.get(&timeline_path).await;
-    let omitted = timeline.as_array().unwrap().iter().filter(|row| {
-        row["type"] == "pull_push"
-            && serde_json::from_str::<Value>(row["body"].as_str().unwrap()).unwrap()["commit_ids"] == json!([])
-    }).collect::<Vec<_>>();
+    // A rejected delivery can arrive before Forgejo records its timeline row.
+    let omitted = wait_for("both omitted pushes on the PR timeline", async || {
+        let timeline = forge.get(&timeline_path).await;
+        let omitted = timeline
+            .as_array()?
+            .iter()
+            .filter(|row| {
+                row["type"] == "pull_push"
+                    && serde_json::from_str::<Value>(row["body"].as_str().unwrap()).unwrap()
+                        ["commit_ids"]
+                        == json!([])
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        (omitted.len() >= 2).then_some(omitted)
+    })
+    .await;
     assert_eq!(omitted.len(), 2);
     let snapshot = forge.get(&even_path).await;
     assert_eq!(snapshot["head"]["sha"], base_c);

@@ -287,6 +287,7 @@ review_receipt = true                 # also hgl_core and hgl_std; no named chec
 
 [github.gate.hgl_core]
 owner_bar = true
+signoff_paths = ["spec/", "hgl/"]     # the sign-off only for a change to rule text (owner, 2026-12-11)
 review_receipt = true
 
 [github.gate.hgl_std]

@@ -473,6 +473,7 @@ mod tests {
             seq: Some(3),
             handoff_seq: Some(3),
             assign_done_seq: None,
+            sequence_start: None,
         };
         let mut held = listed.clone();
         held.families = vec![Family::Claude, Family::Gpt];
@@ -480,6 +481,10 @@ mod tests {
         held.class_seq = Some(9);
         held.handoff_seq = Some(9);
         held.assign_done_seq = Some(3);
+        held.sequence_start = Some(Box::new(SequenceAdmission {
+            seq: 9,
+            message_id: "sequence-start/fixture/g1/B/w1".into(),
+        }));
         held.size_bytes = 1;
 
         let mut m = listed.clone();
@@ -488,6 +493,7 @@ mod tests {
         assert_eq!((m.class, m.class_seq), (Some(TaskClass::Standard), Some(9)));
         assert_eq!(m.handoff_seq, Some(9));
         assert_eq!(m.assign_done_seq, Some(3));
+        assert_eq!(m.sequence_start, held.sequence_start);
         assert_eq!(m.size_bytes, 7, "the listing measures the size");
 
         // A fresher listing is kept whole.

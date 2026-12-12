@@ -28,6 +28,7 @@ async fn a_recreated_tree_keeps_the_class_from_its_record() {
             seq: None,
             handoff_seq: None,
             assign_done_seq: None,
+            sequence_start: None,
         };
     // The task was moved from w2, where a sendback made it complex (seq 50), to w1 on
     // another host, where a later-made tree still says simple from its assign (seq 10).
