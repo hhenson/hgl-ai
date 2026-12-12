@@ -31,6 +31,20 @@ pub struct ScreenRuleEntry {
     pub decision_at: Option<String>,
 }
 
+/// The decision-log records counted so far and their totals per rule, kept by a caller
+/// that refreshes them ([`Bus::screen_rule_tally`]).
+#[derive(Default)]
+pub struct RuleTally {
+    seen: std::collections::BTreeSet<u64>,
+    counts: BTreeMap<String, RuleCounts>,
+}
+
+impl RuleTally {
+    pub fn counts(&self) -> &BTreeMap<String, RuleCounts> {
+        &self.counts
+    }
+}
+
 pub struct ScreenAnswer {
     pub seq: u64,
     pub answered_at: chrono::DateTime<chrono::Utc>,
@@ -335,12 +349,23 @@ impl Bus {
     /// What the model's log holds for each rule: decisions, those made in shadow, and
     /// when the first of those was logged. Delivery-stage records name no rule.
     pub async fn screen_rule_counts(&self) -> Result<BTreeMap<String, RuleCounts>> {
+        let mut tally = RuleTally::default();
+        self.screen_rule_tally(&mut tally).await?;
+        Ok(tally.counts)
+    }
+
+    /// Bring `tally` up to date: one key listing, then one read for each log record it
+    /// has not counted. Records are written once (`screen_log_put` creates only), so a
+    /// counted sequence is never read again and the work of a refresh follows the new
+    /// records, not the retained log. A failed read leaves `tally` as it was.
+    pub async fn screen_rule_tally(&self, tally: &mut RuleTally) -> Result<()> {
         let kv = self.screen_kv().await?;
         let seqs: Vec<u64> = kv
             .keys("log.")
             .await?
             .iter()
             .filter_map(|key| key.parse().ok())
+            .filter(|seq| !tally.seen.contains(seq))
             .collect();
         let kv = &kv;
         let entries: Vec<Option<(ScreenLog, chrono::DateTime<chrono::Utc>)>> =
@@ -360,17 +385,17 @@ impl Bus {
                 .buffer_unordered(16)
                 .try_collect()
                 .await?;
-        let mut counts: BTreeMap<String, RuleCounts> = BTreeMap::new();
         for (entry, at) in entries.into_iter().flatten() {
+            tally.seen.insert(entry.seq);
             let Some(rule) = entry.rule else { continue };
-            let counts = counts.entry(rule).or_default();
+            let counts = tally.counts.entry(rule).or_default();
             counts.decisions += 1;
             if entry.mode == ScreenMode::Shadow {
                 counts.shadow += 1;
                 counts.first_shadow = Some(counts.first_shadow.map_or(at, |first| first.min(at)));
             }
         }
-        Ok(counts)
+        Ok(())
     }
 
     /// The decision log can be read by a role with access to that key alone.

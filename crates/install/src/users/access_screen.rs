@@ -43,6 +43,9 @@ pub(super) fn rows() -> Vec<Row> {
             Target::StreamInfo(kv(KV_PRECHECK_REQUESTS)),
             [No, No, No, No, No, No, No, No, R],
         ),
+        // The console's stream info lists every key of the bucket, intake key names (a
+        // note's kind and sequence) included, to count the log; it reads no intake
+        // value (hgl-ai#1786, documented in docs/install-profiles.md).
         row(
             Target::StreamInfo(kv(KV_SCREEN)),
             [No, No, No, R, No, No, R, No, No],

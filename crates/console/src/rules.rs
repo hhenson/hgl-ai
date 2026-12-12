@@ -11,7 +11,7 @@ use serde_json::json;
 use crate::{
     App,
     api::ApiError,
-    text::clean_doc,
+    text::clean_doc_clipped,
     threads::{reader, unavailable},
 };
 
@@ -25,12 +25,19 @@ pub async fn list(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let bus = reader(&app, &h)?;
     let rules = bus.screen_rules().await.map_err(|_| unavailable())?;
-    let counts = bus.screen_rule_counts().await.map_err(|_| unavailable())?;
+    // All-time totals, kept: each refresh reads only the log records after those counted.
+    let text = {
+        let mut tally = app.rule_tally.lock().await;
+        bus.screen_rule_tally(&mut tally)
+            .await
+            .map_err(|_| unavailable())?;
+        listing::markdown(&rules, tally.counts(), chrono::Utc::now())
+    };
+    let (text, truncated) = clean_doc_clipped(&text, MAX_TEXT);
     let now = chrono::Utc::now();
-    let text = listing::markdown(&rules, &counts, now);
     Ok(Json(json!({
-        "text": clean_doc(&text, MAX_TEXT),
-        "truncated": text.len() > MAX_TEXT,
+        "text": text,
+        "truncated": truncated,
         "rules": rules.len(),
         "at": hgl_ai_proto::utc_stamp(now),
     })))

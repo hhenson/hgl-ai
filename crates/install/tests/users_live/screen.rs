@@ -398,13 +398,77 @@ async fn console_reads_rules_and_counts_but_not_intake_or_writes_on_both_layouts
             })
             .await
             .unwrap();
+        // Intake is the screen's: written by seats, read by the screen alone.
+        let js = hub.admin_js().await;
+        js.publish("$KV.HGL_SCREEN.intake.note-9".to_owned(), "intake".into())
+            .await
+            .unwrap()
+            .await
+            .unwrap();
         let console = hub.bus("console").await;
+        let raw = hub.raw("console").await;
+        let api = if accounts {
+            hgl_ai_proto::HUB_API_PREFIX
+        } else {
+            "$JS.API"
+        };
+        // The same direct get answers for a rule and not for an intake record, nor for
+        // the bucket's records by subject filter.
+        assert!(
+            ask(
+                &raw,
+                &format!("{api}.DIRECT.GET.KV_HGL_SCREEN.$KV.HGL_SCREEN.rule.progress"),
+                serde_json::json!({}),
+            )
+            .await
+            .is_some_and(|rule| rule.contains("progress")),
+            "accounts: {accounts}"
+        );
+        unanswered(
+            &raw,
+            vec![
+                (
+                    format!("{api}.DIRECT.GET.KV_HGL_SCREEN.$KV.HGL_SCREEN.intake.note-9"),
+                    serde_json::json!({}),
+                ),
+                (
+                    format!("{api}.DIRECT.GET.KV_HGL_SCREEN"),
+                    serde_json::json!({"last_by_subj": "$KV.HGL_SCREEN.intake.note-9"}),
+                ),
+                (
+                    format!("{api}.STREAM.MSG.GET.KV_HGL_SCREEN"),
+                    serde_json::json!({"last_by_subj": "$KV.HGL_SCREEN.intake.note-9"}),
+                ),
+            ],
+        )
+        .await;
         assert_eq!(
             console.screen_rules().await.unwrap(),
             std::slice::from_ref(&rule)
         );
         let counts = console.screen_rule_counts().await.unwrap();
         assert_eq!(counts["progress"].decisions, 1);
+        // A kept tally takes only the records written after it.
+        let mut tally = hgl_ai_bus::RuleTally::default();
+        console.screen_rule_tally(&mut tally).await.unwrap();
+        assert_eq!(tally.counts(), &counts);
+        hub.bus("screen")
+            .await
+            .screen_log_put(&hgl_ai_proto::screen::ScreenLog {
+                seq: 9,
+                rule: Some("progress".into()),
+                action: hgl_ai_proto::screen::ScreenAction::Close,
+                reply: String::new(),
+                mode: hgl_ai_proto::screen::ScreenMode::Shadow,
+                model: "none".into(),
+            })
+            .await
+            .unwrap();
+        console.screen_rule_tally(&mut tally).await.unwrap();
+        assert_eq!(tally.counts()["progress"].decisions, 2);
+        assert_eq!(tally.counts()["progress"].shadow, 2);
+        console.screen_rule_tally(&mut tally).await.unwrap();
+        assert_eq!(tally.counts()["progress"].decisions, 2);
         assert!(console.screen_rule_update(&rule, 1, None).await.is_err());
         assert!(
             console

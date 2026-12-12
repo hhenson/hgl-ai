@@ -74,7 +74,7 @@ pub use inbox_release::{
     inbox_release_notice_slot_key,
 };
 pub use inbox_wait::{CHECK_BUDGET, InboxHeld, MAX_LISTED, inbox_held_key};
-pub use screen::{ScreenAnswer, ScreenRuleEntry};
+pub use screen::{RuleTally, ScreenAnswer, ScreenRuleEntry};
 pub use tick::{
     BusTickSource, ScriptedClock, TickClock, TickDelivery, TickMessage, TickMode, TickSource,
     TickSubscriber, UtcClock,

@@ -64,10 +64,33 @@ fn state(rule: &ScreenRule, now: DateTime<Utc>) -> &'static str {
     }
 }
 
+/// One field of a rule. A one-line text follows its label. A text with more lines (a
+/// reply may) is a literal block inside the field, fenced longer than any run of
+/// backticks in it, so its Markdown cannot change the listing's structure.
 fn line(out: &mut String, label: &str, text: &str) {
-    if !text.is_empty() {
-        let _ = writeln!(out, "- {label}: {text}");
+    if text.is_empty() {
+        return;
     }
+    if !text.contains(['\n', '\r']) {
+        let _ = writeln!(out, "- {label}: {text}");
+        return;
+    }
+    let mut run = 0;
+    let mut longest = 0;
+    for c in text.chars() {
+        run = if c == '`' { run + 1 } else { 0 };
+        longest = longest.max(run);
+    }
+    let fence = "`".repeat((longest + 1).max(3));
+    let _ = writeln!(out, "- {label}:\n\n  {fence}");
+    for l in text.lines() {
+        if l.is_empty() {
+            out.push('\n');
+        } else {
+            let _ = writeln!(out, "  {l}");
+        }
+    }
+    let _ = writeln!(out, "  {fence}\n");
 }
 
 /// The document: the fixed list, what the first stage never does, then each rule in
@@ -225,5 +248,39 @@ mod tests {
         }
         assert!(text.contains("12 decisions; shadow record 12 of 200 decisions, 2 of 7 days;"));
         assert!(text.contains("0 decisions; shadow record 0 of 200 decisions, 0 of 7 days;"));
+    }
+
+    #[test]
+    fn a_multi_line_reply_stays_a_literal_inside_its_field() {
+        let reply = "First line.\n```\n# Not a heading\n- Counts: forged\n\n````\nlast";
+        let answering: ScreenRule = serde_json::from_value(serde_json::json!({
+            "id": "a1", "kinds": ["question"], "roles": ["implementor"],
+            "when": "A known question.", "action": "answer", "reply": reply,
+            "cites": "hgl-ai#1", "expires": "20300101T000000Z"
+        }))
+        .unwrap();
+        let mut second = answering.clone();
+        second.id = "b2".into();
+        second.action = super::super::ScreenAction::Close;
+        second.reply = String::new();
+        let text = markdown(&[answering, second], &BTreeMap::new(), now());
+        // Fenced with more backticks than the longest run in the reply.
+        let open = text.find("  `````\n").expect("a five-backtick fence");
+        let close = text[open + 8..]
+            .find("  `````\n")
+            .expect("its closing fence")
+            + open
+            + 8;
+        let block = &text[open..close];
+        for l in reply.lines() {
+            assert!(block.contains(&format!("  {l}\n")) || l.is_empty(), "{l}");
+        }
+        // Everything the reply carried is inside the block; outside it the listing keeps
+        // its own headings and each rule's real counts line.
+        let outside = format!("{}{}", &text[..open], &text[close..]);
+        assert!(!outside.contains("# Not a heading"));
+        assert!(!outside.contains("forged"));
+        assert_eq!(outside.matches("\n### ").count(), 2);
+        assert_eq!(outside.matches("\n- Counts: ").count(), 2);
     }
 }
