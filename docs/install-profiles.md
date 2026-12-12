@@ -1236,7 +1236,11 @@ under that account. Doctor checks the system service or the named user's service
 when its service manager is accessible. Remove any old client-user builder
 service when moving it to the separate account.
 
-For the one-host-first worktree-builder trial, set `worktree = true` in that host's seat
+Leave `[builder] worktree = false` on hosts with separate work roots. The seat runs
+local builds in the turn and needs no shared directory or change to home permissions.
+Explicit `--platform` builds still use the builder queue.
+
+For the one-host worktree-builder trial, set `worktree = true` in that host's seat
 configuration's `[builder]`, and use the same absolute `paths.work_root` in the seat and
 builder configurations so both name `<work_root>/snapshots`. Leave it false on every other
 host. On an opted-in host with seats, seat-side doctor fails unless the builder's effective UID
