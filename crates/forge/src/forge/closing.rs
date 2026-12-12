@@ -292,16 +292,19 @@ pub fn find_closing_matches(full_repo: &str, text: &str) -> Vec<ClosingMatch> {
     matches
 }
 
-/// `#N` for this repository, `owner/repo#N` for another: the form Forgejo acts on.
+/// `#N` for this repository, `owner/repo#N` for another: the form Forgejo acts on. The repository
+/// segment comes from the PR text, so it is redacted and bounded like every quoted span.
 fn linked_ref(full_repo: &str, issue: &IssueRef) -> String {
     if issue.full_repo == full_repo {
         format!("#{}", issue.number)
     } else {
-        format!("{}#{}", issue.full_repo, issue.number)
+        clean_quote(&format!("{}#{}", issue.full_repo, issue.number))
     }
 }
 
 fn format_violation(source: &str, m: &ClosingMatch) -> String {
+    // The repository segment is PR text: redact and bound it like the quoted phrase.
+    let repo = clean_quote(&m.issue.full_repo);
     let (action, noun, outcome) = match m.kind {
         ClosingKind::Close => ("close", "closing keyword", "close"),
         ClosingKind::Reopen => ("reopen", "reopen keyword", "reopen"),
@@ -310,23 +313,23 @@ fn format_violation(source: &str, m: &ClosingMatch) -> String {
         if m.context != m.phrase && m.context.contains(&m.phrase) {
             format!(
                 "{source} has negated {noun} \"{}\" (matches \"{}\" for {}#{}); Forgejo would {outcome} it on merge — reword (\"for\", \"see\", \"part of\")",
-                m.context, m.phrase, m.issue.full_repo, m.issue.number
+                m.context, m.phrase, repo, m.issue.number
             )
         } else {
             format!(
                 "{source} has negated {noun} \"{}\" for {}#{}; Forgejo would {outcome} it on merge — reword (\"for\", \"see\", \"part of\")",
-                m.phrase, m.issue.full_repo, m.issue.number
+                m.phrase, repo, m.issue.number
             )
         }
     } else if m.kind == ClosingKind::Reopen {
         format!(
             "{source} would {action} issue {}#{} via \"{}\"; Forgejo would {outcome} it on merge — reword (\"for\", \"see\", \"part of\")",
-            m.issue.full_repo, m.issue.number, m.phrase
+            repo, m.issue.number, m.phrase
         )
     } else {
         format!(
             "{source} would close undeclared issue {}#{} via \"{}\"; declare it with `Closes-task:` or reword (\"for\", \"see\", \"part of\")",
-            m.issue.full_repo, m.issue.number, m.phrase
+            repo, m.issue.number, m.phrase
         )
     }
 }
@@ -642,6 +645,33 @@ mod tests {
         assert_eq!(refusal(repo, "Reopens hgl_std#16", None, &[]), None);
         let warn = warnings(repo, "Reopens hgl_std#16", &[]).unwrap();
         assert!(warn.contains("Forgejo will not reopen it"), "{warn}");
+    }
+
+    /// A repository segment that looks like a credential must not reach the warning or refusal
+    /// text, in the suggested target or the quoted phrase (review finding on hgl-ai#1846).
+    #[test]
+    fn credential_shaped_repository_segment_is_redacted_in_warning_and_refusal() {
+        let token = "ghp_1234567890abcdef1234567890abcdef";
+
+        // Short `repo#N` (non-acting): the suggested `owner/repo#N` target is redacted.
+        let body = format!("Closes {token}#7");
+        let warn = warnings(FULL, &body, &[]).unwrap();
+        assert!(!warn.contains(token), "{warn}");
+        assert!(warn.contains("[redacted]"), "{warn}");
+        assert!(warn.contains("write `hhenson/[redacted]#7`"), "{warn}");
+        let write = pr_write_warning(FULL, "codex/q1-x", "codex/", &body, "Title").unwrap();
+        assert!(!write.contains(token), "{write}");
+
+        // Owner/repo form that acts, undeclared: the refusal names the repository redacted.
+        let owner_token = format!("{token}/repo#7");
+        let err = refusal(FULL, &format!("Fixes {owner_token}"), None, &[]).unwrap();
+        assert!(!err.contains(token), "{err}");
+        assert!(err.contains("[redacted]"), "{err}");
+
+        // Bounded: a long valid repository segment cannot blow up the warning.
+        let long = format!("Closes {}#7", "a".repeat(100));
+        let long_warn = warnings(FULL, &long, &[]).unwrap();
+        assert!(long_warn.len() < 400, "{long_warn}");
     }
 
     #[test]
