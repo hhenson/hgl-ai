@@ -809,11 +809,37 @@ impl Trees {
     /// caller has seen the recorded branch's PR merged. Only a branch named for this task and
     /// pushed to origin, with a clean checkout that fast-forwards to the push, is followed.
     pub fn follow_branch(&self, dir: &Path, file: &mut TaskFile, branch: &str) -> Result<bool> {
-        let [a, b] = slug::branch_starts(&self.github.branch_prefix, file.issue);
-        if !branch.starts_with(&a) && !branch.starts_with(&b) {
+        if !self.names_task(branch, file.issue) {
             return Ok(false);
         }
         self.adopt(dir, file, branch, None)
+    }
+
+    /// Turn end (hgl-ai#1859): register the branch the turn moved to, with no PR proof.
+    /// Only a branch named for this task, checked out clean at exactly its pushed head;
+    /// `None` when the checkout is on no such branch. Another branch stays for
+    /// `set-branch`: a branch a turn only looked at must not become its push target.
+    pub fn register_pushed_branch(
+        &self,
+        dir: &Path,
+        file: &mut TaskFile,
+    ) -> Result<Option<String>> {
+        let Some(branch) = self.adoption_candidate(dir, file)? else {
+            return Ok(None);
+        };
+        if !self.names_task(&branch, file.issue) {
+            return Ok(None);
+        }
+        let head = self.rev(&dir.join("src"), "HEAD")?;
+        Ok(self
+            .adopt(dir, file, &branch, Some(&head))?
+            .then_some(branch))
+    }
+
+    fn names_task(&self, branch: &str, issue: u64) -> bool {
+        slug::branch_starts(&self.github.branch_prefix, issue)
+            .iter()
+            .any(|start| branch.starts_with(start))
     }
 
     /// `hgl-ai tree set-branch`: the operator names the branch the checkout is on. No PR

@@ -1311,6 +1311,7 @@ async fn run_worktree(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     }
     // The snapshot stays: the job is in the builder's inbox and may still run.
     await_record(&bus, &id, &b.label).await?;
+    super::audit::pending("build");
     if ctx.json {
         println!(
             "{}",
@@ -1426,6 +1427,7 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     hgl_ai_build::request::send(&bus, sender(&cfg)?, &b, &job).await?;
     if a.detach || turn {
         await_record(&bus, &id, &b.label).await?;
+        super::audit::pending("build");
         if ctx.json {
             println!("{}", serde_json::json!({ "id": id, "builder": b.label }));
         } else {

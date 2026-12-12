@@ -6,10 +6,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use hgl_ai_config::RetryCause;
-#[cfg(test)]
-use hgl_ai_proto::Runtime;
 use hgl_ai_proto::redact::single_line;
-use hgl_ai_proto::{Kind, Note, Role, Seat, TaskClass, TaskKey, TreeRecord};
+use hgl_ai_proto::{Kind, Note, Role, Runtime, Seat, TaskClass, TaskKey, TreeRecord};
 use hgl_ai_tree::{Create, Refresh, TASK_FILE};
 
 use crate::record::{self, Draft};
@@ -1196,7 +1194,9 @@ impl<B: BusApi> Execution<'_, B> {
         };
         drop(endpoint);
         draft.set_captured(captured);
-        draft.add_audit(record::read_audit(&dir));
+        let audit = record::read_audit(&dir);
+        let handed_off = record::handed_off(&dir, &audit);
+        draft.add_audit(audit);
         if seat.config().headless
             && !matches!(run.ended, Ended::CannotStart(_) | Ended::SpawnFailed(_))
         {
@@ -1249,10 +1249,10 @@ impl<B: BusApi> Execution<'_, B> {
                 }
             }
         }
-        // Only a verified task PR may replace the recorded branch. The common case
-        // does not acquire registry locks, so a report cannot delay a finished turn.
+        // A verified task PR may replace the recorded branch, and so may the task's own
+        // pushed branch (hgl-ai#1859). The common case does not acquire registry locks, so
+        // a report cannot delay a finished turn.
         if run.reaped
-            && job.hold.is_none()
             && let (
                 Some(f),
                 Target::Tree {
@@ -1262,49 +1262,65 @@ impl<B: BusApi> Execution<'_, B> {
             ) = (file.as_mut(), &job.target)
             && let Ok(Some(branch)) = self.trees.adoption_candidate(&dir, f)
         {
-            let lookup = self.deps.title.clone();
-            let repo = task.repo.clone();
-            let candidate = branch.clone();
-            let task_issue = task.issue;
-            let prs = named_prs(&job.notes, &repo);
-            let registered = f.branch.clone();
-            let proof = tokio::task::spawn_blocking(move || {
-                adoption_proof(
-                    lookup.as_ref(),
-                    &repo,
-                    task_issue,
-                    &candidate,
-                    &prs,
-                    registered.as_deref(),
-                )
-            })
-            .await;
-            if let Ok(Some(proof)) = proof {
-                let key = self.trees.record(&dir, f, 0).key();
-                let size_dir = dir.clone();
-                let size = tokio::task::spawn_blocking(move || hgl_ai_tree::dir_size(&size_dir))
-                    .await
-                    .unwrap_or(0);
-                let _local = self.host.registry_lock(&key).await;
-                if let Ok(_shared) = FileLock::registry(self.trees.layout().root(), &key).await {
-                    let (trees, d, mut updated) = (self.trees.clone(), dir.clone(), f.clone());
-                    if let Ok(Ok((true, adopted))) = tokio::task::spawn_blocking(move || {
-                        match proof {
-                            Adoption::Pr(head) => {
-                                trees.adopt_branch(&d, &mut updated, &branch, &head)
-                            }
-                            Adoption::Merged => trees.follow_branch(&d, &mut updated, &branch),
+            // The dispatch hold defers forge lookups; the pushed branch needs none.
+            let proof = if job.hold.is_none() {
+                let lookup = self.deps.title.clone();
+                let repo = task.repo.clone();
+                let candidate = branch.clone();
+                let task_issue = task.issue;
+                let prs = named_prs(&job.notes, &repo);
+                let registered = f.branch.clone();
+                tokio::task::spawn_blocking(move || {
+                    adoption_proof(
+                        lookup.as_ref(),
+                        &repo,
+                        task_issue,
+                        &candidate,
+                        &prs,
+                        registered.as_deref(),
+                    )
+                })
+                .await
+                .ok()
+                .flatten()
+            } else {
+                None
+            };
+            let key = self.trees.record(&dir, f, 0).key();
+            let size_dir = dir.clone();
+            let size = tokio::task::spawn_blocking(move || hgl_ai_tree::dir_size(&size_dir))
+                .await
+                .unwrap_or(0);
+            let _local = self.host.registry_lock(&key).await;
+            if let Ok(_shared) = FileLock::registry(self.trees.layout().root(), &key).await {
+                let (trees, d, mut updated) = (self.trees.clone(), dir.clone(), f.clone());
+                let registered = tokio::task::spawn_blocking(move || {
+                    match proof {
+                        Some(Adoption::Pr(head)) => {
+                            trees.adopt_branch(&d, &mut updated, &branch, &head)
                         }
-                        .map(|adopted| (adopted, updated))
-                    })
-                    .await
-                    {
+                        Some(Adoption::Merged) => trees.follow_branch(&d, &mut updated, &branch),
+                        None => trees
+                            .register_pushed_branch(&d, &mut updated)
+                            .map(|branch| branch.is_some()),
+                    }
+                    .map(|adopted| (adopted, updated))
+                })
+                .await;
+                match registered {
+                    Ok(Ok((true, adopted))) => {
                         *f = adopted;
+                        tracing::info!(seat = %name, task = %f.task(), branch = ?f.branch, "turn end: registered the tree's new branch");
                         let rec = self.trees.record(&dir, f, size);
                         if let Err(e) = self.bus.tree_put(&rec).await {
                             tracing::warn!("registering the adopted branch: {e}");
                         }
                     }
+                    Ok(Ok((false, _))) => {}
+                    Ok(Err(e)) => {
+                        tracing::warn!(seat = %name, "turn end: the new branch is not registered: {}", single_line(&e.to_string(), 512));
+                    }
+                    Err(e) => tracing::warn!(seat = %name, "turn end: registering the branch: {e}"),
                 }
             }
         }
@@ -1390,6 +1406,17 @@ impl<B: BusApi> Execution<'_, B> {
                 turn_id: turn_id.to_string(),
             }))
         };
+        // A Claude turn that ends well can still leave its task with nobody (hgl-ai#1864).
+        let owes = seat.config().role == Role::Implementor
+            && matches!(job.target, Target::Tree { review: false, .. })
+            && (!job.resolved_receipts.is_empty()
+                || job
+                    .notes
+                    .iter()
+                    .any(|(_, _, n)| matches!(n.kind, Kind::Assign | Kind::Sendback)));
+        let silent = (r.runtime == Runtime::Claude && !handed_off)
+            .then(|| silent_ending(owes, &run.stderr_tail))
+            .flatten();
         match run.ended {
             Ended::Stopped => Outcome::Stopped,
             Ended::ControllerEnded(reason) => fail(
@@ -1417,7 +1444,10 @@ impl<B: BusApi> Execution<'_, B> {
             Ended::Exited(_) if rollback_error.is_some() => {
                 Outcome::PrepFailed(rollback_error.unwrap())
             }
-            Ended::Exited(_) if parsed.success(exited_ok) => Outcome::Clean,
+            Ended::Exited(_) if parsed.success(exited_ok) => match silent {
+                Some(why) => fail(why.into(), Ending::NoHandoff { why: why.into() }, None),
+                None => Outcome::Clean,
+            },
             Ended::Exited(code) if quota => {
                 // A vendor rate limit is a passing cause when a written rule says so;
                 // otherwise the refusal keeps today's fallback path (until hgl-ai#1028).
@@ -1466,6 +1496,19 @@ impl<B: BusApi> Execution<'_, B> {
     /// (hgl-ai#1023, seats.md 6).
     fn retry_rule(&self, cause: RetryCause) -> Option<&hgl_ai_config::RetryRule> {
         self.opts.retry.iter().find(|rule| rule.cause == cause)
+    }
+}
+
+/// Why a turn that ended well with no handoff is still a failure: the runtime stopped
+/// background tasks it left running, or it `owes` its task an answer.
+fn silent_ending(owes: bool, stderr_tail: &str) -> Option<&'static str> {
+    let stopped = stderr_tail
+        .lines()
+        .any(|l| l.contains("Background tasks still running") && l.contains("stopping them"));
+    if stopped {
+        Some("no handoff: the runtime stopped background tasks the turn left running")
+    } else {
+        owes.then_some("no handoff: the turn ended with no note, owner question or pending build")
     }
 }
 
@@ -1635,6 +1678,17 @@ fn prune(dir: &Path, keep: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// hgl-ai#1864: what a turn that ends well with no handoff still fails on.
+    #[test]
+    fn a_silent_ending_fails_on_stopped_tasks_or_an_owed_answer() {
+        let stopped = "note\nBackground tasks still running 10m after the last turn: a, b; \
+                       stopping them. Set CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0\n";
+        assert!(silent_ending(false, stopped).is_some_and(|w| w.contains("background tasks")));
+        assert!(silent_ending(true, "").is_some_and(|w| w.contains("no note")));
+        assert_eq!(silent_ending(false, "Background tasks still running"), None);
+        assert_eq!(silent_ending(false, ""), None);
+    }
 
     /// hgl-ai#1215: the prep-failed note carries the step and its error.
     #[test]

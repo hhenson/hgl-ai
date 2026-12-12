@@ -14,8 +14,8 @@ use std::time::Instant;
 use hgl_ai_config::{Config, Resolved, SeatConfig, native_family};
 use hgl_ai_proto::Note;
 use hgl_ai_proto::turns::{
-    ACTION_MAX, RECORD_VERSION, TRIGGER_MAX, TurnAction, TurnRecord, TurnRunbook, TurnTarget,
-    TurnThinking, TurnTrigger,
+    ACTION_MAX, PENDING_FILE, RECORD_VERSION, TRIGGER_MAX, TurnAction, TurnRecord, TurnRunbook,
+    TurnTarget, TurnThinking, TurnTrigger,
 };
 
 use hgl_ai_bridge::adapter::capture::Captured;
@@ -245,6 +245,13 @@ fn audited(argv: &str, audit: &[TurnAction]) -> bool {
 /// otherwise be read as this turn's action.
 pub fn reset_audit(dir: &Path) {
     let _ = std::fs::remove_file(dir.join("turn-audit.jsonl"));
+    let _ = std::fs::remove_file(dir.join(PENDING_FILE));
+}
+
+/// Whether the turn handed its task on: it sent a note, or left a build or an owner
+/// question that starts another turn (hgl-ai#1864).
+pub fn handed_off(dir: &Path, audit: &[TurnAction]) -> bool {
+    dir.join(PENDING_FILE).exists() || audit.iter().any(|a| matches!(a, TurnAction::Note { .. }))
 }
 
 /// Read the CLI actions this turn appended, bounded in bytes, line length and count.
