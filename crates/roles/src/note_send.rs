@@ -412,7 +412,7 @@ mod tests {
         draft.to = seat("operator");
         draft.repo = Some("demo".into());
         draft.issue = Some(7);
-        draft.body = format!("Land: demo#7 head {}, build 2333a1", "f".repeat(40));
+        draft.body = format!("Land: demo#7 head {}\nBuilds: 2333a1", "f".repeat(40));
         let bus = FakeBus::default();
         assert_eq!(
             ctx.send(&bus, draft).await.unwrap_err(),

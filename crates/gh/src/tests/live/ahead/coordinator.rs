@@ -421,6 +421,7 @@ async fn land_citations_require_the_live_merge_tree_and_accept_a_projected_base(
     let bus = &t.r.b;
     runs::run_put(bus, &run).await.unwrap();
     let good = run.id.clone();
+    let projected = run.clone();
     let head_only = git(&t.r.seed, &["rev-parse", &format!("{}^{{tree}}", t.b)]);
     run.id = "20261212-100000-2333a1".into();
     run.tree = Some(head_only.clone());
@@ -436,6 +437,20 @@ async fn land_citations_require_the_live_merge_tree_and_accept_a_projected_base(
     assert_ne!(t.main, pos.base);
     let gh = t.queue_forge(true);
     let forge = crate::forge::for_repo(&gh, &t.s, "demo").unwrap();
+    let empty = verify(&forge, &t.s, bus, "demo", 8, &t.b, &Default::default())
+        .await
+        .unwrap();
+    assert_eq!(empty.tree, pos.tree);
+    assert!(empty.builds.is_empty());
+    let untrusted = [good.clone()].into_iter().collect();
+    let err = verify(&forge, &t.s, bus, "demo", 8, &t.b, &untrusted)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("no matching builder verdict"), "{err}");
+    runs::verdict_put(bus, &jobs[1], &projected, None)
+        .await
+        .unwrap();
     let ids = [good.clone(), "2333a1".into(), run.id.clone()]
         .into_iter()
         .collect();

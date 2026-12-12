@@ -7,7 +7,10 @@ use hgl_ai_build::store;
 use hgl_ai_bus::Bus;
 use hgl_ai_proto::{
     Kind, Note, Seat,
-    build::{BuildStatus, check_build_id},
+    build::{
+        BuildStatus, Platform, Summary, VerdictWord, check_build_id, cold_full_verdict_key,
+        cold_verdict_key, full_verdict_key, verdict_key,
+    },
     check_head,
 };
 use regex::Regex;
@@ -18,8 +21,8 @@ use crate::forge::{self, Forge};
 use crate::train::history::{self, Prediction};
 use crate::{Result, Settings, invalid};
 
-/// Full build IDs anywhere in the ask. Also accept the operator's six-hex
-/// shorthand. A bare decimal number outside a build line can be a note sequence.
+/// Short hashes in prose can be commits or note sequences. Only the
+/// Builds field accepts abbreviated IDs. Full IDs count anywhere.
 pub fn citations(body: &str) -> BTreeSet<String> {
     static ID: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)\b(?:[0-9]{8}-[0-9]{6}-[0-9a-f]{6}|[0-9a-f]{6})\b").unwrap()
@@ -27,26 +30,13 @@ pub fn citations(body: &str) -> BTreeSet<String> {
     let mut ids = BTreeSet::new();
     for line in body.lines() {
         let lower = line.to_ascii_lowercase();
-        let mut builds = false;
-        let mut from = 0;
+        let builds = lower
+            .trim_start()
+            .strip_prefix("builds")
+            .is_some_and(|rest| rest.trim_start().starts_with(':'));
         for m in ID.find_iter(&lower) {
-            let before = &lower[from..m.start()];
-            from = m.end();
-            builds |= ["build", "gate", "linux", "mac", "windows"]
-                .iter()
-                .any(|w| before.contains(w));
             let id = m.as_str();
-            if id.len() == 6
-                && id.bytes().all(|b| b.is_ascii_digit())
-                && (before.ends_with('#') || before.trim_end().ends_with("seq"))
-            {
-                continue;
-            }
-            if id.len() == 22
-                || builds
-                || (id.bytes().any(|b| b.is_ascii_alphabetic())
-                    && id.bytes().any(|b| b.is_ascii_digit()))
-            {
+            if id.len() == 22 || builds {
                 ids.insert(id.to_owned());
             }
         }
@@ -111,6 +101,40 @@ fn sha(value: Option<&str>) -> &str {
     value.filter(|v| check_head(v).is_ok()).unwrap_or("missing")
 }
 
+/// A seat may write run summaries. Use the summary to find the builder's
+/// protected verdict and bind the pass, tree and build ID to that evidence.
+/// The job can originate on another PR or a projected base.
+async fn confirmed(bus: &Bus, run: &Summary) -> Result<bool> {
+    let (Some(pr), Some(head), Some(base), Some(recipe)) =
+        (run.issue, &run.head, &run.base, run.recipe_rev)
+    else {
+        return Ok(false);
+    };
+    let alias = (run.platform == Platform::Macos).then_some("mac");
+    for name in std::iter::once(run.platform.as_str()).chain(alias) {
+        for key_for in [
+            verdict_key,
+            full_verdict_key,
+            cold_verdict_key,
+            cold_full_verdict_key,
+        ] {
+            let key = key_for(&run.repo, pr, name, head, base, recipe);
+            if let Some(v) = Box::pin(store::recorded_verdict(bus, &key, head, base))
+                .await
+                .map_err(|_| invalid(format!("cannot read verdict for {}", run.id)))?
+                && v.word == VerdictWord::Pass
+                && v.id.as_ref() == Some(&run.id)
+                && v.builder.as_ref() == Some(&run.host)
+                && v.recipe == Some(recipe)
+                && v.tree == run.tree
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 pub async fn verify(
     forge: &impl Forge,
     s: &Settings,
@@ -121,8 +145,8 @@ pub async fn verify(
     ids: &BTreeSet<String>,
 ) -> Result<Verified> {
     check_head(head).map_err(|_| invalid("give a full 40-hex head"))?;
-    if pr == 0 || ids.is_empty() {
-        return Err(invalid("give the PR number and cited build IDs"));
+    if pr == 0 {
+        return Err(invalid("give the PR number"));
     }
     let main = forge.main_head(repo).await?;
     let auth = forge::fetch_auth(forge.git_read_token(), s, repo)?;
@@ -166,6 +190,8 @@ pub async fn verify(
             || run.dirty
         {
             errors.push(detail);
+        } else if !Box::pin(confirmed(bus, &run)).await? {
+            errors.push(format!("{detail} no matching builder verdict"));
         } else {
             builds.push(detail);
         }
@@ -204,7 +230,7 @@ mod tests {
             Seat::new("operator").unwrap(),
             Kind::Note,
             format!(
-                "Land: demo#7 head {HEAD}, receipt seq 123456\nBuilds: mac `{ID}`, linux 02e064 and 20261212-160000-1c9cff.\n"
+                "Land: demo#7 head {HEAD}, receipt seq 123456\nValidated main 09a803\nGate build on mac 42ffff\nEvidence {ID}\nBuilds: mac 654321, linux 02e064 and 20261212-160000-1c9cff.\n"
             ),
         );
         note.repo = Some("demo".into());
@@ -213,7 +239,12 @@ mod tests {
         assert_eq!(ask.head, HEAD);
         assert_eq!(
             ids,
-            BTreeSet::from([ID.into(), "02e064".into(), "20261212-160000-1c9cff".into()])
+            BTreeSet::from([
+                ID.into(),
+                "654321".into(),
+                "02e064".into(),
+                "20261212-160000-1c9cff".into()
+            ])
         );
         note.issue = 8;
         assert!(from_note(&note, &controller).is_err());

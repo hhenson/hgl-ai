@@ -229,11 +229,11 @@ in numeric order.
 
 A controller's `note` to `operator` beginning `Land: REPO#PR head SHA` is a landing request;
 its body carries the receipts and other evidence. Cite full build IDs, or unique six-hex
-suffixes on a `Builds` line. Before publication the bridge or CLI checks every cited pass
-against the Git tree of the head merged onto live main. The operator repeats
+suffixes on a `Builds:` line. Before publication the bridge or CLI checks every cited pass
+against a builder verdict and the Git tree of the head merged onto live main. The operator repeats
 `hgl-ai land verify-builds REPO PR HEAD BUILD...` before a hand landing. It reports
 each `base_sha` for diagnosis. With `--tree TREE` in place of build IDs it reads
-the open ask at that head and also requires the validated tree. A projected base is valid when the trees match (BUILD-15).
+the open ask at that head and requires the validated tree even for an ask with no builds. A projected base is valid when the trees match (BUILD-15).
 `hgl-ai land pending` folds these retained
 notes oldest first, without consuming the operator's inbox. Exact duplicates keep their first
 ask time, a different head replaces the prior ask, and a controller `Land update:` naming the
