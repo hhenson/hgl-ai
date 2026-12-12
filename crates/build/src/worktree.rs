@@ -154,19 +154,52 @@ pub fn stage(src: &Path, work_root: &Path, id: &str) -> Result<Snapshot, String>
     })
 }
 
-/// A queued record can outlive its delivery. Protect the lane's held and
-/// running jobs, the stream's pending and outstanding deliveries, and any
-/// run still active on the hub. On uncertainty leave the bundle in place.
-pub(crate) async fn sweep(
-    bus: &hgl_ai_bus::Bus,
-    root: &Path,
-    inbox: &hgl_ai_proto::Seat,
-    mut keep: std::collections::BTreeSet<String>,
+/// A scan reads only as far as the inbox tail it captured. Let it finish
+/// across pulls and maintenance ticks even when that takes many hub reads.
+/// Dropping the lane cancels its scan. Only the lane removes files.
+#[derive(Default)]
+pub(crate) struct Sweep(tokio::task::JoinSet<Vec<Expired>>);
+
+impl Sweep {
+    pub fn start(&mut self, scan: impl Future<Output = Vec<Expired>> + Send + 'static) {
+        if self.0.is_empty() {
+            self.0.spawn(scan);
+        }
+    }
+
+    pub fn completed(&mut self) -> Option<Vec<Expired>> {
+        self.0.try_join_next()?.ok()
+    }
+}
+
+pub(crate) struct Expired {
+    id: String,
+    path: PathBuf,
+    modified: std::time::SystemTime,
+}
+
+impl Expired {
+    pub fn remove_unclaimed(self, keep: &std::collections::BTreeSet<String>) {
+        if !keep.contains(&self.id)
+            && std::fs::symlink_metadata(&self.path)
+                .is_ok_and(|m| m.is_file() && m.modified().ok() == Some(self.modified))
+        {
+            drop(ConsumedSnapshot(Some(self.path)));
+        }
+    }
+}
+
+/// A queued record can outlive its delivery. Protect pending and outstanding
+/// deliveries and any run still active on the hub. On uncertainty keep it.
+pub(crate) async fn expired(
+    bus: hgl_ai_bus::Bus,
+    root: PathBuf,
+    inbox: hgl_ai_proto::Seat,
     now: std::time::SystemTime,
-) {
-    let mut checked_inbox = false;
+) -> Vec<Expired> {
+    let mut expired = Vec::new();
     let Ok(entries) = std::fs::read_dir(root) else {
-        return;
+        return expired;
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
@@ -182,25 +215,30 @@ pub(crate) async fn sweep(
         if now.duration_since(modified).unwrap_or_default() < hgl_ai_bus::ENDED_MAX_AGE {
             continue;
         }
-        if !checked_inbox {
-            let Ok(ids) = bus.builder_snapshot_ids(inbox).await else {
-                return;
-            };
-            keep.extend(ids);
-            checked_inbox = true;
-        }
-        if keep.contains(id) {
+        expired.push(Expired {
+            id: id.to_owned(),
+            path: entry.path(),
+            modified,
+        });
+    }
+    if expired.is_empty() {
+        return expired;
+    }
+    let Ok(keep) = bus.builder_snapshot_ids(&inbox).await else {
+        return Vec::new();
+    };
+    let mut unclaimed = Vec::new();
+    for bundle in expired {
+        if keep.contains(&bundle.id) {
             continue;
         }
-        match crate::store::run_get(bus, id).await {
+        match crate::store::run_get(&bus, &bundle.id).await {
             Ok(Some(s)) if crate::orphan::active(s.status) => continue,
-            Err(_) => return,
-            _ => {}
-        }
-        if let Err(e) = std::fs::remove_file(entry.path()) {
-            tracing::warn!("removing expired worktree bundle for {id}: {e}");
+            Err(_) => break,
+            _ => unclaimed.push(bundle),
         }
     }
+    unclaimed
 }
 
 /// A published job removes only the exact bundle this submission path staged for its id.
@@ -245,6 +283,48 @@ impl Drop for ConsumedSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_inbox_scan_survives_pulls_and_the_next_sweep_tick() {
+        let mut sweep = Sweep::default();
+        let (finish, scan) = tokio::sync::oneshot::channel();
+        let (done, completed) = tokio::sync::oneshot::channel();
+        sweep.start(async move {
+            let files = scan.await.unwrap();
+            done.send(()).unwrap();
+            files
+        });
+        for _ in 0..3 {
+            tokio::time::advance(std::time::Duration::from_secs(5)).await;
+            assert!(sweep.completed().is_none());
+            sweep.start(std::future::pending());
+        }
+        assert!(finish.send(Vec::new()).is_ok());
+        completed.await.unwrap();
+        assert!(sweep.completed().is_some());
+        assert!(sweep.0.is_empty());
+    }
+
+    #[test]
+    fn cleanup_rechecks_local_ownership_and_replacement_after_the_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snapshot.bundle");
+        std::fs::write(&path, "original").unwrap();
+        let modified = path.metadata().unwrap().modified().unwrap();
+        let bundle = || Expired {
+            id: "snapshot".into(),
+            path: path.clone(),
+            modified,
+        };
+        bundle().remove_unclaimed(&["snapshot".to_string()].into());
+        assert!(path.exists());
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+        bundle().remove_unclaimed(&Default::default());
+        assert!(path.exists());
+    }
 
     #[test]
     fn terminal_cleanup_removes_only_the_jobs_own_staged_bundle() {

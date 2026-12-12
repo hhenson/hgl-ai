@@ -1446,13 +1446,25 @@ async fn lane_loop(
     }));
     let mut returned = std::collections::BTreeSet::<u64>::new();
     let mut kept_at = tokio::time::Instant::now();
+    let mut sweep = crate::worktree::Sweep::default();
     while let Some(inbox) = inbox.as_mut() {
         if *shutdown.borrow() || *drain.borrow() {
             break;
         }
         while jobs.try_join_next().is_some() {}
         if snapshot_sweeps.try_recv().is_ok()
-            && let Some(root) = lane.snapshot_root.as_deref()
+            && let Some(root) = &lane.snapshot_root
+        {
+            sweep.start(crate::worktree::expired(
+                bus.clone(),
+                root.clone(),
+                lane.inbox.clone(),
+                std::time::SystemTime::now(),
+            ));
+        }
+        // A delivery may have become local while the scan was in flight.
+        if let Some(expired) = sweep.completed()
+            && !expired.is_empty()
             && let Ok(other) = lane.runs.others()
         {
             let mut keep: BTreeSet<_> = other.runs.into_keys().collect();
@@ -1464,10 +1476,9 @@ async fn lane_loop(
                     .keys()
                     .cloned(),
             );
-            let sweep =
-                crate::worktree::sweep(&bus, root, &lane.inbox, keep, std::time::SystemTime::now());
-            // An unavailable hub leaves cleanup for the next maintenance tick.
-            let _ = tokio::time::timeout(HUB_SIGNALS, sweep).await;
+            for bundle in expired {
+                bundle.remove_unclaimed(&keep);
+            }
         }
         lane.refresh_outgoing(false);
         // With the outgoing builder's running builds: `concurrency` for both processes. The
@@ -1791,6 +1802,7 @@ async fn lane_loop(
             idle.notify_one();
         });
     }
+    drop(sweep);
     // Jobs accepted and not started go back to the inbox, for the incoming builder of a
     // handover or this one when it runs again.
     release(&mut held).await;

@@ -365,6 +365,46 @@ async fn the_claim_observes_a_leader_that_started_and_ended_between_polls() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_handover_attachment_cannot_inherit_a_replacements_failure() {
+    let policy = Policy {
+        reuse_pass: None,
+        ..POLICY
+    };
+    for supplied in [false, true] {
+        let mut hub = Fake::new();
+        let id = ident(&job("a"));
+        let key = id.key();
+        let mut repeat = me("b", "lab1");
+        repeat.handover = Some(HandoverCheck { previous: None });
+        run(&mut hub, "a", "lab1", &job("a")).await;
+        let mut writer = hub.clone();
+        let replace = async {
+            let a = summary("a", "lab1", BuildStatus::Pass, writer.now());
+            conclude(&mut writer, &key, &a).await.unwrap();
+            let c = admit(&mut writer, &me("c", "lab1"), &id, &policy, None, || false)
+                .await
+                .unwrap();
+            assert_eq!(c, Some(Outcome::Run(Some(key.clone()))));
+            let c = summary("c", "lab1", BuildStatus::Fail, writer.now());
+            conclude(&mut writer, &key, &c).await.unwrap();
+        };
+        let attached = supplied.then(|| "a".to_string());
+        let claim = admit(&mut hub, &repeat, &id, &policy, attached, || false);
+        let outcome = if supplied {
+            // The queue already attached B to A before the first claim read.
+            replace.await;
+            claim.await
+        } else {
+            // Poll B first so it follows A, then replace A before B wakes.
+            let (answer, ()) = tokio::join!(biased; claim, replace);
+            assert_eq!(*hub.followed.borrow(), ["a"]);
+            answer
+        };
+        assert_eq!(outcome.unwrap(), Some(Outcome::Run(Some(key))));
+    }
+}
+
 #[test]
 fn a_foreground_trigger_is_part_of_the_snapshot_identity() {
     use hgl_ai_proto::build::Trigger;

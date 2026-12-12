@@ -216,7 +216,7 @@ fn decide(
     me: &Me,
     policy: &Policy,
     now: DateTime<Utc>,
-    followed: Option<&str>,
+    attached: bool,
     gone: bool,
 ) -> Step {
     if a.leader == me.id {
@@ -239,10 +239,7 @@ fn decide(
         {
             return Step::Lead;
         }
-        // Even a leader that started and ended between queue polls decides
-        // its subscriber. Check on the same read that fences a new claim.
-        let late = me.handover.as_ref().is_some_and(|h| h.newer(&a.leader));
-        if judged(s) && (followed == Some(a.leader.as_str()) || late) {
+        if judged(s) && attached {
             return Step::Answer(ReuseKind::Attached);
         }
         let ended = s.ended_at.as_deref().and_then(hgl_ai_proto::parse_stamp);
@@ -288,7 +285,7 @@ pub(crate) async fn matching<H: Hub>(
     if a.identity != identity.as_str() || a.v != ADMISSION_VERSION {
         return Ok(Match::Miss(Some(a.leader)));
     }
-    Ok(match decide(&a, me, policy, hub.now(), None, false) {
+    Ok(match decide(&a, me, policy, hub.now(), false, false) {
         Step::Lead => Match::Miss(Some(a.leader)),
         Step::Follow => Match::Hit(a.leader, ReuseKind::Attached),
         Step::Answer(how) => Match::Hit(a.leader, how),
@@ -325,9 +322,16 @@ pub async fn admit<H: Hub>(
     // The leader followed, whether this attempt showed it, and how many reads in a row
     // its builder was missing.
     let mut followed: Option<String> = attached;
+    let mut handover = me.handover.as_ref();
     let mut shown = false;
     let mut absent = 0;
     loop {
+        // Following a leader consumes the intake observation, including
+        // when the attachment came from the queue or a previous attempt.
+        // Losing that leader must admit us afresh under BUILD-26.
+        if followed.is_some() {
+            handover = None;
+        }
         let read = hub.read(&key).await?;
         // The leader it attached to is no longer the record's (it ended and another job
         // leads now, or the record was swept). Its failure still answers the job. Its
@@ -352,12 +356,16 @@ pub async fn admit<H: Hub>(
                 return Ok(Some(Outcome::Run(None)));
             }
             Some((a, revision)) => {
-                if followed.as_deref() != Some(a.leader.as_str()) {
+                let following = followed.as_ref() == Some(&a.leader);
+                if !following {
                     absent = 0;
                 }
                 let gone = absent >= ABSENT_READS;
+                // Before the first attachment, catch a leader that started
+                // and ended between queue polls on the read fencing the CAS.
+                let late = handover.is_some_and(|h| h.newer(&a.leader));
                 (
-                    decide(a, me, policy, now, followed.as_deref(), gone),
+                    decide(a, me, policy, now, following || late, gone),
                     *revision,
                 )
             }
