@@ -3282,6 +3282,66 @@ fn landing_operation(repo: &str, head: &str, timeout: u64, once: bool) -> serde_
 }
 
 #[cfg(feature = "integration-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delegated_forgejo_landing_reaches_the_gate_without_github() {
+    let hub = Hub::start("helper-forgejo").unwrap();
+    ok(&hub.run(&["init"]));
+    let head = "1".repeat(40);
+    let main = "2".repeat(40);
+    let fixture = std::sync::Arc::new(sequence::Fixture::default());
+    // The forge reports a merge at a different head. Only a real pull read can
+    // give this refusal. The helper's PATH contains no gh executable.
+    fixture.pull_into("main", 7, &"3".repeat(40), Some(&"4".repeat(40)));
+    sequence::configure_forge(&hub, &sequence::serve(fixture).await);
+    let mut cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
+    assert!(cfg.github.token_file.is_none() && cfg.github.merge_token_file.is_none());
+    cfg.forge_install.as_mut().unwrap().credential =
+        Some(hgl_ai_config::forge_install::ForgeCredential {
+            user: "lander".into(),
+            role: hgl_ai_config::forge_install::ForgeRole::Lander,
+            file: hub.dir.0.join("unused-lander.token").display().to_string(),
+        });
+    cfg.save(&hub.config).unwrap();
+    let helper = |repo, op: &serde_json::Value| {
+        hub.start_landing_helper(repo, &head, &main, op)
+            .wait_with_output()
+            .unwrap()
+    };
+    for once in [false, true] {
+        let op = landing_operation("alpha", &head, 60, once);
+        let denied = helper("alpha", &op);
+        assert_eq!(denied.status.code(), Some(3), "{}", err(&denied));
+        assert!(
+            err(&denied).contains("merged at 33333333"),
+            "{}",
+            err(&denied)
+        );
+        let mismatch = helper("alpha", &landing_operation("beta", &head, 60, once));
+        assert!(
+            err(&mismatch).contains("landing target mismatch"),
+            "{}",
+            err(&mismatch)
+        );
+    }
+    // A missing default GitHub token file must not even be opened, including
+    // for a name outside the installed allowlist that would default to GitHub.
+    cfg.github.token_file = Some(hub.dir.0.join("missing").display().to_string());
+    cfg.save(&hub.config).unwrap();
+    let refused = hub.run(&["gh", "approve-and-merge", "beta", "7", &head, &main]);
+    assert!(
+        err(&refused).contains("invalid landing helper target"),
+        "{}",
+        err(&refused)
+    );
+    let denied = helper("alpha", &landing_operation("alpha", &head, 60, false));
+    assert!(
+        err(&denied).contains("merged at 33333333"),
+        "{}",
+        err(&denied)
+    );
+}
+
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn terminated_landing_helper_releases_its_lease_before_exit() {
     let Some(hub) = Hub::start("helper-stop") else {

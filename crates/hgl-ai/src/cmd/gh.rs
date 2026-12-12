@@ -133,9 +133,15 @@ enum Cmd {
         /// Check all working-fork candidate mappings and both App grants, then exit before subscribing.
         #[arg(long, requires = "apps")]
         verify_credentials: bool,
+        /// Refresh source and separate tap grants for manual publication, then exit.
+        #[arg(long, requires = "apps", conflicts_with = "verify_credentials")]
+        refresh_tap: bool,
     },
     /// Serve one release-scoped fleet token on the connected systemd socket.
     ReleaseBackFleetToken {
+        /// Install a single-repository publication grant instead of serving the watcher socket.
+        #[arg(long, value_name = "REPO", value_parser = crate::cmd::repo_arg)]
+        publication: Option<String>,
         #[arg(long, value_name = "FILE")]
         apps: std::path::PathBuf,
     },
@@ -228,6 +234,9 @@ enum BatchCmd {
         repo: String,
         #[arg(required = true, value_name = "PR@HEAD", num_args = 3..=5)]
         members: Vec<batch::MemberHead>,
+        /// Include clean heads by exception and record the reason in decisions.log.
+        #[arg(long, value_name = "REASON")]
+        with_clean: Option<String>,
     },
     /// Send back a member with findings at its exact head and rebuild the draft.
     Drop {
@@ -247,8 +256,12 @@ impl BatchCmd {
         dry_run: bool,
     ) -> anyhow::Result<(String, batch::Batch)> {
         match self {
-            Self::Open { repo, members } => {
-                let batch = batch::open(gh, s, bus, &repo, members, dry_run)
+            Self::Open {
+                repo,
+                members,
+                with_clean,
+            } => {
+                let batch = batch::open(gh, s, bus, &repo, members, with_clean.as_deref(), dry_run)
                     .await
                     .map_err(batch_error)?;
                 Ok((repo, batch))
@@ -1016,8 +1029,16 @@ pub fn run(
         Cmd::ReleaseBackWatch {
             apps,
             verify_credentials,
-        } => Box::pin(release_back::watch(ctx, apps, verify_credentials)),
-        Cmd::ReleaseBackFleetToken { apps } => Box::pin(release_back::fleet_token(ctx, apps)),
+            refresh_tap,
+        } => Box::pin(release_back::watch(
+            ctx,
+            apps,
+            verify_credentials,
+            refresh_tap,
+        )),
+        Cmd::ReleaseBackFleetToken { apps, publication } => {
+            Box::pin(release_back::fleet_token(ctx, apps, publication))
+        }
         _ => Box::pin(run_github(ctx, args)),
     }
 }
@@ -1114,20 +1135,10 @@ async fn run_landing(ctx: &Ctx, cmd: Cmd) -> anyhow::Result<i32> {
     if takes_lock {
         s.landing_host_id = Some(crossing::landing_host_id(&cfg)?);
     }
-    // Preflight precedes GitHub authentication on the landing path.
-    let launch = if matches!(cmd, Cmd::ApproveAndMerge { .. }) {
-        GhLaunch::Unattended
-    } else {
-        GhLaunch::Operator
-    };
-    let gh = match &cmd {
-        Cmd::MergeIfClean(g) => repo_gh(&cfg, &s, &g.repo, launch)?,
-        Cmd::Land(a) => repo_gh(&cfg, &s, &a.gate.repo, launch)?,
-        _ => configured_gh(&cfg, launch)?,
-    };
     let audit = audit_gh(&cmd);
     let result = match cmd {
         Cmd::MergeIfClean(a) => {
+            let gh = repo_gh(&cfg, &s, &a.repo, GhLaunch::Operator)?;
             Box::pin(crossing::run(
                 ctx,
                 &cfg,
@@ -1138,6 +1149,7 @@ async fn run_landing(ctx: &Ctx, cmd: Cmd) -> anyhow::Result<i32> {
             .await
         }
         Cmd::Land(a) => {
+            let gh = repo_gh(&cfg, &s, &a.gate.repo, GhLaunch::Operator)?;
             Box::pin(crossing::run(
                 ctx,
                 &cfg,
@@ -1152,7 +1164,7 @@ async fn run_landing(ctx: &Ctx, cmd: Cmd) -> anyhow::Result<i32> {
             pr,
             head,
             main,
-        } => match Box::pin(crossing::receive(&cfg, &s, &gh, &repo, pr, &head, &main)).await {
+        } => match Box::pin(crossing::receive(&cfg, &mut s, &repo, pr, &head, &main)).await {
             Ok(code) => Ok(code),
             Err(e) => {
                 eprintln!("{}", land::status_line(&e.to_string()));
@@ -2403,11 +2415,16 @@ wrapper = "beta"
         let Cmd::ReleaseBackWatch {
             apps: Some(watch_apps),
             verify_credentials: false,
+            refresh_tap: false,
         } = command(watch)
         else {
             panic!("watcher must mint on delivery");
         };
-        let Cmd::ReleaseBackFleetToken { apps: fleet_apps } = command(fleet) else {
+        let Cmd::ReleaseBackFleetToken {
+            apps: fleet_apps,
+            publication: None,
+        } = command(fleet)
+        else {
             panic!("signer must serve the scoped fleet token");
         };
         assert_eq!(watch_apps, fleet_apps);
@@ -2429,9 +2446,24 @@ wrapper = "beta"
             *args.cmd,
             Cmd::ReleaseBackWatch {
                 apps: None,
-                verify_credentials: false
+                verify_credentials: false,
+                refresh_tap: false
             }
         ));
+
+        let refresh = ["hgl-ai", "gh", "release-back-watch", "--refresh-tap"];
+        assert!(crate::Cli::try_parse_from(refresh).is_err());
+        assert!(
+            crate::Cli::try_parse_from(refresh.into_iter().chain(["--apps", "apps.toml"])).is_ok()
+        );
+        assert!(
+            crate::Cli::try_parse_from(refresh.into_iter().chain([
+                "--apps",
+                "apps.toml",
+                "--verify-credentials"
+            ]))
+            .is_err()
+        );
 
         for (argv, expected_history, expected_dry_run) in [
             (

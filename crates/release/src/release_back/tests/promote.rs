@@ -352,6 +352,17 @@ impl ReleaseStore for CrashStore {
         self.inner.load_version(repo)
     }
 
+    fn save_version_fenced<'a>(
+        &'a self,
+        repo: &'a str,
+        record: &'a VersionRecord,
+        expected_revision: u64,
+        lease: &'a ReleaseLease,
+    ) -> BoxFuture<'a, Result<u64>> {
+        self.inner
+            .save_version_fenced(repo, record, expected_revision, lease)
+    }
+
     /// Version writes crash at `version_crash_at`, before or (with `after`) after the write.
     fn save_version<'a>(
         &'a self,
@@ -463,6 +474,7 @@ impl Harness {
     fn pass_opts<'a>(&'a self, holder: &'a str) -> PassOpts<'a> {
         let now = *self.now.lock().unwrap();
         PassOpts {
+            expected: None,
             prepare: PrepareOpts {
                 repo: "alpha",
                 history: *self.history.lock().unwrap(),
@@ -1507,6 +1519,116 @@ async fn a_reclosed_item_waits_a_day_from_its_latest_closure() {
 /// found among the retained notes and not sent again. Real time; a missing server fails.
 #[cfg(feature = "integration-tests")]
 #[tokio::test]
+async fn live_watcher_releases_only_a_verified_closed_unmerged_reservation() {
+    use super::super::store::BusReleaseStore;
+    use hgl_ai_bus::{Bus, parse_credential};
+    use hgl_ai_install::nats::{Auth, render_conf};
+    use hgl_ai_install::users::{Registry, Role};
+    use hgl_ai_test_hub::HubOptions;
+
+    let mut registry = Registry::default();
+    let mut issue = |name, role| {
+        parse_credential(&registry.issue(name, role, false).unwrap())
+            .unwrap()
+            .unwrap()
+    };
+    let admin = issue("fixture-admin", Role::Admin);
+    let watcher = issue("release-watch", Role::Lander);
+    let dir = tempfile::tempdir().unwrap();
+    let hub = HubOptions::conf(render_conf(
+        "127.0.0.1",
+        0,
+        dir.path(),
+        &Auth::Users(&registry),
+    ))
+    .start();
+    let admin = Bus::connect_with(hub.url(), Some(admin)).await.unwrap();
+    admin.provision().await.unwrap();
+    let watcher = Bus::connect_with(hub.url(), Some(watcher)).await.unwrap();
+    let owner = BusReleaseStore::new(&admin);
+    let store = BusReleaseStore::new(&watcher);
+    let h = Harness::new();
+    owner
+        .save_record("alpha", &h.record().await, 0)
+        .await
+        .unwrap();
+    let mut pending = version::version("2026.12.1", &h.m);
+    pending.landed = None;
+    pending.rest.insert("name".into(), "alpha".into());
+    pending.rest.insert("base".into(), h.m.clone().into());
+    pending.rest.insert("head".into(), h.p.clone().into());
+    let rev = owner.save_version("alpha", &pending, 0).await.unwrap();
+    let opts = h.pass_opts("release-watch");
+    let pass = || {
+        release_pass(
+            &h.fork_port,
+            &h.public_port,
+            &h.api,
+            &store,
+            &h.alerts,
+            &opts,
+        )
+    };
+    let branch = format!("release-bump/alpha/2026.12.1/{}", h.m);
+    *h.fork_port.closed_version.lock().unwrap() = Some((41, branch.clone(), h.m.clone()));
+    assert!(pass().await.unwrap_err().to_string().contains("reserved"));
+    *h.fork_port.closed_version.lock().unwrap() = Some((41, branch, h.p.clone()));
+    assert!(matches!(pass().await.unwrap(), PassOutcome::Waiting(_)));
+    assert_eq!(
+        owner.load_version("alpha").await.unwrap(),
+        Some((pending, rev))
+    );
+    let (record, _) = owner.load_record("alpha").await.unwrap().unwrap();
+    assert_eq!(record.attempt.unwrap().tag, None);
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn live_green_version_waits_for_working_blockers_on_scheduled_and_manual_promotion() {
+    use super::super::{promote::pass_with_tick, schedule::ScheduledTick};
+    let h = Harness::new();
+    h.store
+        .save_version("alpha", &version::version("2026.12.1", &h.m), 0)
+        .await
+        .unwrap();
+    assert!(matches!(h.pass().await.unwrap(), PassOutcome::Waiting(_)));
+    let (id, r, _) = h.attempt().await;
+    *h.fork_port.version_blocked.lock().unwrap() = true;
+    h.api.green(&id, &r);
+    let now = h.advance(1);
+    let clock = hgl_ai_bus::ScriptedClock::new(now.timestamp());
+    let tick = ScheduledTick::scripted("version-blocker", now, &clock);
+    let err = pass_with_tick(
+        &h.fork_port,
+        &h.public_port,
+        &h.api,
+        &h.store,
+        &h.alerts,
+        &h.pass_opts("scheduled"),
+        Some(tick),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("release-blocker"), "{err}");
+    assert_eq!(h.public_main(), h.p);
+    assert!(
+        h.pass()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("release-blocker")
+    );
+    assert_eq!(h.public_main(), h.p);
+    *h.fork_port.version_blocked.lock().unwrap() = false;
+    assert!(matches!(
+        h.pass().await.unwrap(),
+        PassOutcome::Released { .. }
+    ));
+    assert_eq!(h.public_main(), r);
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
 async fn live_alert_replay_after_the_duplicate_window_sends_one_note() {
     use super::super::promote::BusAlerts;
     let Some(hub) = crate::live_tests::hub() else {
@@ -1684,6 +1806,12 @@ async fn live_daily_release_tick_and_manual_trigger_recover_without_repeating_a_
         .fork
         .commit_file("next.txt", "later\n", "after the bound version");
     let bump = BumpBinding {
+        name: None,
+        base: None,
+        head: None,
+        pr: None,
+        target: None,
+        public_target: None,
         next: "1.2.3".into(),
         tag: "v1.2.3".into(),
         landed: Some(h.m.clone()),
