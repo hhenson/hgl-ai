@@ -280,7 +280,7 @@ async fn publication_judges_a_refreshed_heartbeat_at_read_completion() {
     let Some(hub) = hub() else { return };
     let bus = bus(&hub).await;
     let settings = crate::testutil::settings();
-    let gh = crate::exec::fake::FakeGh::default();
+    let gh = crate::testutil::forgejo::NoGh::default();
     let forge = crate::forge::for_repo(&gh, &settings, "demo").unwrap();
     let task = TaskKey {
         repo: "demo".into(),
@@ -313,4 +313,5 @@ async fn publication_judges_a_refreshed_heartbeat_at_read_completion() {
     let stale = sequence.publication_blocks(&settings, &seat, now).await;
     assert_eq!(stale.len(), 1);
     assert_eq!(stale[0].code, "record_unavailable");
+    assert!(gh.runs().is_empty());
 }
