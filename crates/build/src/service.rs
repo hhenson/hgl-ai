@@ -1423,6 +1423,8 @@ async fn lane_loop(
     // The jobs accepted and not started, by stream sequence: the lane starts the oldest
     // first, and each shows on the hub as queued with its place (hgl-ai#1530).
     let mut held = std::collections::BTreeMap::<u64, Held>::new();
+    // Bridge only the gap from dispatch to the claim's admission CAS.
+    let mut starting = Starting::new();
     // Jobs handed back at the held limit, by stream sequence, until pulled again or aged
     // out of the stream: still this lane's to account for, not older jobs elsewhere
     // (hgl-ai#1530 r23). Each is one the hub counts as handed out, so there are never more
@@ -1472,15 +1474,26 @@ async fn lane_loop(
             older_elsewhere = waiting.is_some();
         }
         let held_max = lane.held_max.load(Ordering::SeqCst);
-        lane.set_waiting(held.len(), waiting.as_deref());
-        let next = if waiting.is_none() {
-            take_next(&mut held)
-        } else {
-            None
-        };
-        let Some(Held { d, job, .. }) = next else {
+        let order = held_order(&held);
+        let places = places(&held, &order);
+        lane.set_waiting(
+            places.iter().map(|p| p.1).max().unwrap_or_default() as usize,
+            waiting.as_deref(),
+        );
+        let next = order
+            .iter()
+            .find(|&&seq| held[&seq].submission.share.is_some())
+            .or_else(|| order.first().filter(|_| waiting.is_none()))
+            .and_then(|seq| held.remove(seq));
+        let Some(Held {
+            d,
+            job,
+            mut submission,
+            ..
+        }) = next
+        else {
             if let Some(why) = &waiting {
-                record_queued(&bus, &lane, &mut held, why).await;
+                record_queued(&bus, &lane, &mut held, &places, why).await;
             }
             if !held.is_empty() && kept_at.elapsed() >= KEEPALIVE {
                 let by = tokio::time::Instant::now() + HUB_SIGNALS;
@@ -1521,12 +1534,14 @@ async fn lane_loop(
             for d in deliveries {
                 returned.remove(&d.seq);
                 if let Some(job) = accept(&bus, &lane, &settings, &d).await {
+                    let submission = submit(&bus, &lane, &settings, &job, &starting).await;
                     // A redelivery of a held job replaces it: the newer delivery is live.
                     held.insert(
                         d.seq,
                         Held {
                             d,
                             job,
+                            submission,
                             shown: None,
                         },
                     );
@@ -1586,7 +1601,10 @@ async fn lane_loop(
             continue;
         }
         // Held on this host's disk while it runs: an incoming builder leaves it alone.
-        let run = match lane.runs.register(&job.id, d.seq) {
+        let run = match lane
+            .runs
+            .register_job(&job.id, d.seq, submission.share.is_some())
+        {
             Ok(r) => Arc::new(Mutex::new(r)),
             Err(e) => {
                 tracing::warn!(builder = %lane.label, "registering build {}: {e}", job.id);
@@ -1620,7 +1638,21 @@ async fn lane_loop(
                 continue;
             }
         }
-        lane.busy.fetch_add(1, Ordering::SeqCst);
+        let uses_slot = submission.share.is_none();
+        if uses_slot {
+            lane.busy.fetch_add(1, Ordering::SeqCst);
+            if let Some(key) = &submission.key {
+                starting.retain(|_, (_, rx)| rx.has_changed().is_ok());
+                let (tx, rx) = watch::channel(());
+                submission.starting = Some(tx);
+                for h in held.values_mut() {
+                    if h.submission.key.as_ref() == Some(key) && h.submission.share.is_none() {
+                        h.submission.share = Some(Share::Starting(job.id.clone(), rx.clone()));
+                    }
+                }
+                starting.insert(key.clone(), (job.id.clone(), rx));
+            }
+        }
         let (bus, lane, settings, running, idle) = (
             bus.clone(),
             lane.clone(),
@@ -1657,7 +1689,16 @@ async fn lane_loop(
                     } else {
                         let at = d.note.created_at.clone();
                         Box::pin(run_job(
-                            &bus, &lane, &settings, &job, &cancel, &budget, d.seq, &run, &at,
+                            &bus,
+                            &lane,
+                            &settings,
+                            &job,
+                            &cancel,
+                            &budget,
+                            d.seq,
+                            &run,
+                            &at,
+                            &mut submission,
                         ))
                         .await
                     }
@@ -1700,7 +1741,9 @@ async fn lane_loop(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .retain(|j| j.seq != d.seq);
-            lane.busy.fetch_sub(1, Ordering::SeqCst);
+            if uses_slot {
+                lane.busy.fetch_sub(1, Ordering::SeqCst);
+            }
             idle.notify_one();
         });
     }
@@ -2213,6 +2256,7 @@ async fn run_job(
     seq: u64,
     run: &Arc<Mutex<live::Run>>,
     enqueued: &str,
+    submission: &mut Submission,
 ) -> JobOutcome {
     let meta = Meta {
         builder_job: true,
@@ -2309,11 +2353,13 @@ async fn run_job(
     }
     // Claimed again: the hub's record is this run's now.
     let _ = std::fs::remove_file(lane.logs.join(&job.id).join(REQUEUED_MARKER));
-    if let Some(ms) = meta.queued_ms {
+    if submission.share.is_none()
+        && let Some(ms) = meta.queued_ms
+    {
         lane.note_queue(ms);
     }
     match Box::pin(execute_job(
-        bus, lane, settings, job, cancel, budget, meta, s0, seq, run,
+        bus, lane, settings, job, cancel, budget, meta, s0, seq, run, submission,
     ))
     .await
     {
@@ -2325,6 +2371,13 @@ async fn run_job(
             // stop it as `owner restarted`. Under the run's guard, which the caller
             // holds until the delivery is settled.
             mark_requeued(&log_dir);
+            if submission.share.is_some() {
+                let mut queued = crate::request::queued(job, &lane.record());
+                queued.reason = Some("waiting for readmission".into());
+                let _ = budget
+                    .run(store::run_put_claimed(bus, &queued, job, seq))
+                    .await;
+            }
             JobOutcome::Retry
         }
     }
@@ -2343,6 +2396,7 @@ async fn execute_job(
     mut s0: Summary,
     seq: u64,
     run: &Arc<Mutex<live::Run>>,
+    submission: &mut Submission,
 ) -> Option<Summary> {
     let log_dir = lane.logs.join(&job.id);
     // A worktree build never gives a verdict (hgl-ai#1321), whatever the job says.
@@ -2383,7 +2437,25 @@ async fn execute_job(
         }
     }
     // BUILD-26: an identical job running or recently passed answers this one.
-    match admit(bus, lane, settings, job, &stored, &s0, cancel, seq).await {
+    if let Some(Share::Starting(_, rx)) = &mut submission.share {
+        // The sender is dropped after the claim decides, including on errors.
+        // If it stalls, redeliver instead of claiming leadership without a slot.
+        if tokio::time::timeout(HUB_SIGNALS, rx.changed())
+            .await
+            .is_err()
+        {
+            return None;
+        }
+    }
+    let decision = admit(
+        bus, lane, settings, job, &stored, &s0, cancel, seq, submission,
+    )
+    .await;
+    submission.starting.take();
+    match decision {
+        // A changed plan, expired pass or missing leader needs a fresh queue
+        // decision. Never let a subscriber start work outside the slot limit.
+        Admitted::Run if submission.share.is_some() => return None,
         Admitted::Run => {}
         Admitted::Answer(s) => return Some(*s),
         Admitted::Retry => return None,
@@ -2662,43 +2734,23 @@ async fn execute_job(
     }
 }
 
-/// What admission (BUILD-26) made of a claimed job.
-enum Admitted {
-    Run,
-    Answer(Box<Summary>),
-    /// Back to the inbox: its builder stops, or the hub did not answer.
-    Retry,
-}
-
-/// Admit a claimed non-gate job (BUILD-26, hgl-ai#1662): lead its identity's record
-/// (naming it in the job's log directory, for [`finish`]), follow the identical build
-/// running, or answer from its recent pass.
-#[allow(clippy::too_many_arguments)]
-async fn admit(
-    bus: &Bus,
+/// Resolve the same inputs at inbox acceptance and again at claim. The
+/// submission decision governs queue order only. The claim governs evidence.
+fn identity(
     lane: &Lane,
     settings: &Settings,
     job: &BuildJob,
     stored: &store::Stored,
-    s0: &Summary,
-    cancel: &Cancel,
-    seq: u64,
-) -> Admitted {
-    use crate::admit::{self, Outcome};
-    let dir = lane.logs.join(&job.id);
-    // Whatever an earlier attempt led does not describe this one (hgl-ai#1710 r6).
-    if let Err(e) = admit::begin_attempt(&dir) {
-        tracing::warn!(builder = %lane.label, "{}: clearing its admission: {e}; retrying", job.id);
-        return Admitted::Retry;
-    }
+) -> Option<(crate::admit::Identity, crate::admit::Me)> {
+    use crate::admit;
     if !lane.admission.dedupe {
-        return Admitted::Run;
+        return None;
     }
     let Ok(plan) = stored
         .recipe
         .plan(lane.exec.platform(), job.steps.as_deref())
     else {
-        return Admitted::Run;
+        return None;
     };
     let names: Vec<&str> = plan.iter().map(|st| st.name.as_str()).collect();
     let needs: Vec<crate::recipe::Need> = plan.iter().flat_map(|st| st.needs()).collect();
@@ -2718,7 +2770,7 @@ async fn admit(
         .iter()
         .all(|t| r.toolchains.contains_key(t) || r.missing_toolchains.contains(t))
     {
-        return Admitted::Run;
+        return None;
     }
     let mut toolchains: std::collections::BTreeMap<String, String> = r
         .toolchains
@@ -2747,15 +2799,54 @@ async fn admit(
         image_digest: r.image_digest,
         toolchains,
     };
-    let Some(identity) = admit::Identity::of(job, stored.revision, &names, &facts) else {
-        return Admitted::Run;
-    };
-    let key = identity.key();
+    let identity = admit::Identity::of(job, stored.revision, &names, &facts)?;
     let me = admit::Me {
+        has_slot: true,
         id: job.id.clone(),
         label: lane.label.clone(),
         budget: plan.iter().map(|st| st.time_limit()).sum::<Duration>() + RUNNING_MARGIN,
     };
+    Some((identity, me))
+}
+
+/// What admission (BUILD-26) made of a claimed job.
+enum Admitted {
+    Run,
+    Answer(Box<Summary>),
+    /// Back to the inbox: its builder stops, or the hub did not answer.
+    Retry,
+}
+
+/// Admit a claimed non-gate job (BUILD-26, hgl-ai#1662): lead its identity's record
+/// (naming it in the job's log directory, for [`finish`]), follow the identical build
+/// running, or answer from its recent pass.
+#[allow(clippy::too_many_arguments)]
+async fn admit(
+    bus: &Bus,
+    lane: &Lane,
+    settings: &Settings,
+    job: &BuildJob,
+    stored: &store::Stored,
+    s0: &Summary,
+    cancel: &Cancel,
+    seq: u64,
+    submission: &Submission,
+) -> Admitted {
+    use crate::admit::{self, Outcome};
+    let dir = lane.logs.join(&job.id);
+    // Whatever an earlier attempt led does not describe this one (hgl-ai#1710 r6).
+    if let Err(e) = admit::begin_attempt(&dir) {
+        tracing::warn!(builder = %lane.label, "{}: clearing its admission: {e}; retrying", job.id);
+        return Admitted::Retry;
+    }
+    let Some((identity, mut me)) = identity(lane, settings, job, stored) else {
+        return Admitted::Run;
+    };
+    let key = identity.key();
+    me.has_slot = submission.share.is_none();
+    if !me.has_slot && submission.key.as_deref() != Some(key.as_str()) {
+        return Admitted::Retry;
+    }
     let mut hub = admit::BusHub {
         bus,
         show: |a: hgl_ai_proto::build::Admission| {
@@ -2772,7 +2863,10 @@ async fn admit(
             }
         },
     };
-    let attached = admit::restore_attached(&dir, &key);
+    let attached = match &submission.share {
+        Some(Share::Attached(id) | Share::Starting(id, _)) => Some(id.clone()),
+        _ => admit::restore_attached(&dir, &key),
+    };
     let admitted = admit::admit(&mut hub, &me, &identity, &lane.admission, attached, || {
         cancel.is_cancelled()
     })
@@ -3002,16 +3096,97 @@ fn held_order(held: &std::collections::BTreeMap<u64, Held>) -> Vec<u64> {
     start_order(held.iter().map(|(seq, h)| (*seq, h.job.at_ready)))
 }
 
-/// The job to start next, by [`start_order`].
-fn take_next(held: &mut std::collections::BTreeMap<u64, Held>) -> Option<Held> {
-    let seq = *held_order(held).first()?;
-    held.remove(&seq)
+type Starting = std::collections::BTreeMap<String, (String, watch::Receiver<()>)>;
+
+enum Share {
+    Starting(String, watch::Receiver<()>),
+    Attached(String),
+    Pass,
+}
+
+#[derive(Default)]
+struct Submission {
+    key: Option<String>,
+    revision: Option<u64>,
+    share: Option<Share>,
+    starting: Option<watch::Sender<()>>,
+}
+
+/// The inbox delivery is durable until publication, including through handover.
+/// Reconstruct this decision from that envelope on every delivery. Do not give
+/// seats a write grant on the run or admission records.
+async fn submit(
+    bus: &Bus,
+    lane: &Lane,
+    settings: &Settings,
+    job: &BuildJob,
+    starting: &Starting,
+) -> Submission {
+    use crate::admit;
+    if !lane.admission.dedupe || job.verdict.is_some() || job.full {
+        return Submission::default();
+    }
+    let Ok(Some(stored)) = store::recipe_get(bus, &job.repo, job.recipe_rev).await else {
+        return Submission::default();
+    };
+    let Some((identity, me)) = identity(lane, settings, job, &stored) else {
+        return Submission::default();
+    };
+    let key = identity.key();
+    let mut hub = admit::BusHub {
+        bus,
+        show: |_| async {},
+    };
+    let share = if let Some((leader, rx)) = starting.get(&key)
+        && leader != &job.id
+        && rx.has_changed().is_ok()
+    {
+        Some(Share::Starting(leader.clone(), rx.clone()))
+    } else {
+        match admit::matching(&mut hub, &me, &identity, &lane.admission).await {
+            Ok(Some((id, hgl_ai_proto::build::ReuseKind::Attached))) => Some(Share::Attached(id)),
+            Ok(Some(_)) => Some(Share::Pass),
+            Ok(None) | Err(_) => None,
+        }
+    };
+    Submission {
+        key: Some(key),
+        revision: Some(stored.revision),
+        share,
+        starting: None,
+    }
+}
+
+/// Rank the actual start order, one place per eligible identity. Subscribers
+/// of running or completed work have no queue place.
+fn places(held: &std::collections::BTreeMap<u64, Held>, order: &[u64]) -> Vec<(u64, u32, u64)> {
+    let mut leaders = std::collections::BTreeMap::new();
+    let mut n = 0;
+    let mut places = Vec::new();
+    for &seq in order {
+        let sub = &held[&seq].submission;
+        if sub.share.is_some() {
+            continue;
+        }
+        let (place, leader) = if let Some(key) = &sub.key {
+            *leaders.entry(key).or_insert_with(|| {
+                n += 1;
+                (n, seq)
+            })
+        } else {
+            n += 1;
+            (n, seq)
+        };
+        places.push((seq, place, leader));
+    }
+    places
 }
 
 /// A job a lane accepted from its inbox and has not started (hgl-ai#1530).
 struct Held {
     d: Delivery,
     job: BuildJob,
+    submission: Submission,
     /// The place and reason its hub record shows; `None` until written.
     shown: Option<(u32, String)>,
 }
@@ -3247,18 +3422,27 @@ async fn record_queued(
     bus: &Bus,
     lane: &Lane,
     held: &mut std::collections::BTreeMap<u64, Held>,
+    places: &[(u64, u32, u64)],
     why: &str,
 ) {
     let mut builder = None;
-    let order = held_order(held);
-    for (n, seq) in order.into_iter().enumerate() {
+    for &(seq, n, leader) in places {
+        let reason = if leader == seq {
+            why.to_owned()
+        } else {
+            format!(
+                "attached to build {} on {}: {why}",
+                held[&leader].job.id, lane.label
+            )
+        };
         let h = held.get_mut(&seq).expect("a held job");
-        let place = (u32::try_from(n + 1).unwrap_or(u32::MAX), why.to_owned());
+        let place = (n, reason);
         if h.shown.as_ref() == Some(&place) {
             continue;
         }
         let b = builder.get_or_insert_with(|| lane.record());
         let mut s = crate::request::queued(&h.job, b);
+        s.recipe_rev = h.submission.revision;
         s.queue_position = Some(place.0);
         s.reason = Some(place.1.clone());
         let put = store::run_put_queued(bus, &s, &h.job, seq);

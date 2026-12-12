@@ -148,6 +148,7 @@ fn ident(j: &BuildJob) -> Identity {
 
 fn me(id: &str, label: &str) -> Me {
     Me {
+        has_slot: true,
         id: id.into(),
         label: label.into(),
         budget: Duration::from_secs(3600),
@@ -165,6 +166,7 @@ fn summary(id: &str, host: &str, status: BuildStatus, ended: DateTime<Utc>) -> S
         id: id.into(),
         repo: "demo".into(),
         head: Some(HEAD.into()),
+        source_head: None,
         checkout_sha: Some(HEAD.into()),
         tree: Some("3".repeat(40)),
         base: None,
@@ -261,6 +263,67 @@ async fn identical_jobs_attach_to_the_one_running_build() {
     assert_eq!(hub.followed.borrow().len(), 3);
     // One record write for the leader and one for its end: no follower wrote.
     assert_eq!(hub.world.borrow().writes, 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn submission_hits_are_rechecked_and_cannot_take_a_slot() {
+    let mut hub = Fake::new();
+    let j = job("a");
+    let identity = ident(&j);
+    let mut sub = me("b", "lab1");
+    sub.has_slot = false;
+    run(&mut hub, "a", "lab1", &j).await;
+    assert_eq!(
+        matching(&mut hub, &sub, &identity, &POLICY).await.unwrap(),
+        Some(("a".into(), ReuseKind::Attached))
+    );
+    let disabled = Policy {
+        dedupe: false,
+        ..POLICY
+    };
+    assert_eq!(
+        matching(&mut hub, &sub, &identity, &disabled)
+            .await
+            .unwrap(),
+        None
+    );
+    let mut s = summary("a", "lab1", BuildStatus::Pass, hub.now());
+    conclude(&mut hub, &identity.key(), &s).await.unwrap();
+    assert_eq!(
+        matching(&mut hub, &sub, &identity, &POLICY).await.unwrap(),
+        Some(("a".into(), ReuseKind::Pass))
+    );
+    tokio::time::advance(POLICY.reuse_pass.unwrap()).await;
+    assert_eq!(
+        admit(&mut hub, &sub, &identity, &POLICY, None, || false)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(hub.record(&identity.key()).unwrap().leader, "a");
+
+    // A legacy result naming only HEAD cannot be evidence.
+    let mut hub = Fake::new();
+    run(&mut hub, "a", "lab1", &j).await;
+    s.tree = None;
+    conclude(&mut hub, &identity.key(), &s).await.unwrap();
+    assert_eq!(
+        matching(&mut hub, &sub, &identity, &POLICY).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        run(&mut hub, "b", "lab1", &job("b")).await,
+        Outcome::Run(Some(identity.key()))
+    );
+}
+
+#[test]
+fn naming_every_step_bypasses_base_path_selection() {
+    let mut j = job("a");
+    j.base = Some(BASE.into());
+    let filtered = ident(&j);
+    j.steps = Some(vec!["fmt".into(), "test".into()]);
+    assert_ne!(filtered, ident(&j));
 }
 
 #[tokio::test(start_paused = true)]

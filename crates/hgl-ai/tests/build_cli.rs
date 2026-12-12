@@ -1428,6 +1428,7 @@ fn worktree_submission_and_turn_platform_run_return_for_a_session_receipt() {
     assert!(o.status.success(), "{}", text(&o));
     let mut cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
     cfg.builder.worktree = true;
+    cfg.builder.dedupe = true;
     cfg.save(&hub.config).unwrap();
 
     let remotes = hub.dir.0.join("remotes");
@@ -1548,6 +1549,32 @@ fn worktree_submission_and_turn_platform_run_return_for_a_session_receipt() {
     assert_eq!(summary["status"], "pass", "{summary}");
     assert_eq!(summary["worktree"], true);
     assert_eq!(summary["head"], snapshot);
+    assert_eq!(summary["source_head"], pushed);
+    assert_eq!(
+        summary["tree"],
+        git(&src, &["rev-parse", &format!("{snapshot}^{{tree}}")])
+    );
+    assert_eq!(submitted["tree"], summary["tree"]);
+    // The foreground mode in a managed turn must go through that same lane.
+    cfg.builder.worktree = false;
+    cfg.save(&hub.config).unwrap();
+    let foreground = hub
+        .cmd(&[
+            "--json", "build", "run", "demo", "--steps", "snapshot", "--dir",
+        ])
+        .arg(&src)
+        .env("HGL_AI_TASK_DIR", &task)
+        .env("HGL_AI_SEAT", "w1")
+        .env("HGL_AI_TURN", "foreground")
+        .output()
+        .unwrap();
+    assert!(foreground.status.success(), "{}", text(&foreground));
+    let result: serde_json::Value = serde_json::from_slice(&foreground.stdout).unwrap();
+    assert_eq!(result["builder_job"], true);
+    assert_eq!(result["tree"], summary["tree"]);
+    assert_eq!(result["status"], "pass");
+    cfg.builder.worktree = true;
+    cfg.save(&hub.config).unwrap();
     let staged = hub
         .dir
         .0

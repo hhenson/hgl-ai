@@ -9,6 +9,8 @@ use hgl_ai_tree::Git;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snapshot {
     pub head: String,
+    pub source_head: String,
+    pub tree: String,
     pub source: PathBuf,
 }
 
@@ -57,6 +59,29 @@ pub fn stage(src: &Path, work_root: &Path, id: &str) -> Result<Snapshot, String>
     };
     run_index(&["read-tree", &head])?;
     run_index(&["add", "-A"])?;
+    // Git stores only the gitlink. A different pin may be local to the seat, and
+    // even an unchanged pin can hide dirty or untracked files. Check the private
+    // index (including newly added gitlinks), overriding any ignore setting.
+    let changed_link = |raw: String| {
+        raw.lines()
+            .any(|line| line.split_ascii_whitespace().nth(1) == Some("160000"))
+    };
+    if changed_link(run_index(&[
+        "diff-index",
+        "--cached",
+        "--raw",
+        "--no-renames",
+        "--ignore-submodules=none",
+        &head,
+        "--",
+    ])?) || changed_link(run_index(&[
+        "diff-files",
+        "--raw",
+        "--ignore-submodules=none",
+        "--",
+    ])?) {
+        return Err("cannot snapshot a changed or dirty submodule; commit and push its pin and clean its checkout first".into());
+    }
     let tree = run_index(&["write-tree"])?;
     // The same tree on the same HEAD is the same commit, whoever stages it and when:
     // a builder admits identical snapshots as one build (BUILD-26, hgl-ai#1662).
@@ -117,10 +142,13 @@ pub fn stage(src: &Path, work_root: &Path, id: &str) -> Result<Snapshot, String>
     .map_err(|e| format!("exporting the worktree snapshot: {e}"))?;
     std::fs::set_permissions(&bundle, std::fs::Permissions::from_mode(0o444))
         .map_err(|e| format!("making the worktree snapshot read-only: {e}"))?;
-    std::fs::rename(&bundle, &source)
+    // Never replace an earlier submission still waiting for this path.
+    std::fs::hard_link(&bundle, &source)
         .map_err(|e| format!("publishing worktree snapshot {}: {e}", source.display()))?;
     Ok(Snapshot {
         head: snapshot,
+        source_head: head,
+        tree,
         source,
     })
 }

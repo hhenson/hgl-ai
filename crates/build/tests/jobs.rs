@@ -2253,6 +2253,11 @@ async fn a_worktree_build_runs_an_unpushed_snapshot_and_gives_no_verdict() {
     assert_eq!(s.status, BuildStatus::Pass, "{:?} {s:?}", s.reason);
     assert!(s.worktree && s.dirty, "{s:?}");
     assert_eq!(s.head.as_deref(), Some(snap.as_str()));
+    assert_eq!(s.source_head, Some(git(&seat, &["rev-parse", "HEAD"])));
+    assert_eq!(
+        s.tree,
+        Some(git(&seat, &["rev-parse", &format!("{snap}^{{tree}}")]))
+    );
     assert!(s.queued_ms.is_some(), "queue time is measured: {s:?}");
     assert!(hgl_ai_build::summary::render(&s).contains("+worktree"));
     // The snapshot that drops the file the step needs fails: its tree is what was built.
@@ -2344,7 +2349,7 @@ async fn a_worktree_build_runs_an_unpushed_snapshot_and_gives_no_verdict() {
 async fn identical_jobs_share_one_execution() {
     let Some(r) = Rig::start_with(Opts {
         dedupe: true,
-        concurrency: Some(3),
+        concurrency: Some(1),
         ..Opts::default()
     })
     .await
@@ -2398,6 +2403,8 @@ async fn identical_jobs_share_one_execution() {
         })
         .await;
     }
+    assert_eq!(r.lane.record().busy, 1, "subscribers take no slots");
+    assert_eq!(r.lane.record().waiting, None);
     std::fs::write(&go, "").unwrap();
     assert_eq!(r.receipt(&leader.id).await.status, BuildStatus::Pass);
     for j in &again {
@@ -4398,6 +4405,74 @@ async fn waiting(r: &Rig) -> Option<(u32, String)> {
         .find(|b| b.label == "lab1")
         .and_then(|b| b.waiting)
         .map(|w| (w.jobs, w.reason))
+}
+
+/// A pass answers even while a different build fills the lane. Two fresh
+/// requests for the same queued work get one place and one execution.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn admission_precedes_queue_rank_and_slot_selection() {
+    let Some(r) = Rig::start_with(Opts {
+        dedupe: true,
+        concurrency: Some(1),
+        ..Opts::default()
+    })
+    .await
+    else {
+        return;
+    };
+    let go = r.root.join("go");
+    let _release = GoOnDrop(go.clone());
+    store::recipe_put(&r.bus, &queue_recipe(&r.root), None)
+        .await
+        .unwrap();
+    until("the lane did not probe git", || async {
+        r.lane.record().toolchains.contains_key("git")
+    })
+    .await;
+    let first = step_job(&r, "20261211-120000-aaaaaa", "quick");
+    r.send(&first).await;
+    assert_eq!(r.receipt(&first.id).await.status, BuildStatus::Pass);
+    let busy = step_job(&r, "20261211-120001-bbbbbb", "long");
+    r.send(&busy).await;
+    until("the slot was not filled", || async { marks(&r).len() == 2 }).await;
+    let hit = step_job(&r, "20261211-120002-cccccc", "quick");
+    r.send(&hit).await;
+    assert_eq!(r.receipt(&hit.id).await.reused.unwrap().from, first.id);
+
+    let mut leader = step_job(&r, "20261211-120003-dddddd", "quick");
+    leader.keep_going = true;
+    let mut follower = step_job(&r, "20261211-120004-eeeeee", "quick");
+    follower.keep_going = true;
+    follower.requester = "w2".into();
+    let mut other = step_job(&r, "20261211-120005-ffffff", "quick");
+    other.head = r.heads[0].clone();
+    for job in [&leader, &follower, &other] {
+        r.send(job).await;
+    }
+    until("the repeat took a queue place", || async {
+        queued(&r, &leader.id).await.is_some_and(|p| p.0 == 1)
+            && queued(&r, &follower.id)
+                .await
+                .is_some_and(|p| p.0 == 1 && p.1.contains(&leader.id))
+            && queued(&r, &other.id).await.is_some_and(|p| p.0 == 2)
+            && waiting(&r).await.is_some_and(|w| w.0 == 2)
+    })
+    .await;
+    std::fs::write(go, "").unwrap();
+    for j in [&busy, &leader, &other] {
+        let s = r.receipt(&j.id).await;
+        assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+        assert_eq!(s.queue_position, None);
+    }
+    let s = r.receipt(&follower.id).await;
+    assert_eq!(s.id, follower.id);
+    assert_eq!(s.reused.unwrap().from, leader.id);
+    assert_eq!(
+        marks(&r).len(),
+        5,
+        "one long start/end and three quick runs"
+    );
+    r.stop().await;
 }
 
 /// hgl-ai#1530: jobs sent to a full lane show on the hub as queued, each with its place

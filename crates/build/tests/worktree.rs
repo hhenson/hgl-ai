@@ -601,6 +601,62 @@ fn identical_worktrees_stage_as_one_commit() {
     }
 }
 
+#[test]
+fn a_submitted_snapshot_survives_later_edits_and_cannot_be_replaced() {
+    let rig = Rig::new();
+    let work = rig.root.join("work");
+    let id = "20261211-100000-aaaaaa";
+    std::fs::remove_file(rig.seat.join("keep.txt")).unwrap();
+    let staged = hgl_ai_build::worktree::stage(&rig.seat, &work, id).unwrap();
+    assert_eq!(staged.source_head, git(&rig.seat, &["rev-parse", "HEAD"]));
+    std::fs::write(rig.seat.join("new.txt"), "edited after submission").unwrap();
+    assert!(hgl_ai_build::worktree::stage(&rig.seat, &work, id).is_err());
+    let ws = rig
+        .ex
+        .prepare(&rig.checkout(&staged.head, Some(&staged.source)))
+        .unwrap();
+    let src = Path::new(&ws.src);
+    assert_eq!(git(src, &["write-tree"]), staged.tree);
+    assert!(!src.join("keep.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(src.join("new.txt")).unwrap(),
+        "new, untracked\n"
+    );
+    rig.ex.cleanup(&ws).unwrap();
+}
+
+#[test]
+fn a_dirty_or_locally_advanced_submodule_is_refused() {
+    let rig = Rig::new();
+    let work = rig.root.join("work");
+    let stage =
+        || hgl_ai_build::worktree::stage(&rig.seat, &work, &hgl_ai_proto::build::new_build_id());
+    git(
+        &rig.seat,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "--quiet",
+            rig.origin.to_str().unwrap(),
+            "dep",
+        ],
+    );
+    git(
+        &rig.seat,
+        &["commit", "--quiet", "-m", "a pinned submodule"],
+    );
+    stage().unwrap();
+    let dep = rig.seat.join("dep");
+    git(&rig.seat, &["config", "submodule.dep.ignore", "all"]);
+    std::fs::write(dep.join("extra"), "untracked").unwrap();
+    assert!(stage().unwrap_err().contains("submodule"));
+    git(&dep, &["add", "extra"]);
+    git(&dep, &["commit", "--quiet", "-m", "unpublished pin"]);
+    assert!(stage().unwrap_err().contains("submodule"));
+}
+
 /// The required two-effective-UID acceptance (hgl-ai#1322), in the user namespace made by
 /// `two_uid_namespace.rs`: seat 1000 stages under umask 077, builder 1001 fetches read-only,
 /// and the still-running seat then proves its HEAD, refs, index and files are unchanged.

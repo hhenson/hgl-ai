@@ -409,6 +409,7 @@ async fn telemetry_builders_reads_bus_builders_and_build_records() {
         worktree: false,
         queued_ms: None,
         queue_position: None,
+        source_head: None,
         checkout_sha: None,
         tree: None,
         v: BUILD_VERSION,

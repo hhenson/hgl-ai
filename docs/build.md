@@ -362,29 +362,24 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   `upload-pack` applies no `safe.directory` check). It builds in the change's slot like any job, and never gives
   a verdict: `verdict` and `full` are refused, no `HGL_VERDICTS` key is written, and the
   summary says `worktree` (text `+worktree`). Worktree jobs carry job format version 3.
-  With `[builder] worktree = true` on a seat host, `build run` without `--platform` uses this
-  path through the host builder whose label is exactly `cfg.host`; false preserves the
-  in-process default. The implementor's prompt follows the setting (hgl-ai#1797): with
-  it, `build run` returns once the job is sent and the turn ends after it, the receipt
-  starting the next turn with the summary (no `build wait` in the turn); without it, the
-  build runs in the turn's processes and the seat waits for its summary before the turn
-  ends. Each bridge reports the setting in its host record (`seat_builds`: `builder` or
-  `foreground`), and a controller turn's prompt carries `Seat builds: HOST MODE, ...` for
-  every host with seats (`unreported` from an older bridge). A foreground `build run` of a
-  whole recipe (no `--steps`) in an implementor's turn, on a host with a registered builder
-  labelled `cfg.host`, prints `this build holds the turn; [builder] worktree = true sends it
-  to the builder` before it starts, and still runs. Turning the setting on is the
-  operator's deployment step on each seat host. Production submission uses a temporary index for `read-tree`, `add -A`,
+  In a bridge turn, `build run` without `--platform` submits this snapshot to the
+  builder labelled `cfg.host`. Without that builder or a task the managed path refuses
+  the request. With `[builder] worktree = true` or `--detach` it returns the recorded
+  id and the receipt resumes the task. Otherwise it waits in the foreground for the
+  same builder's summary. Standalone local builds outside turns supply no admission
+  evidence. A dirty local checkout has no verified tested tree.
+  Production submission uses a temporary index for `read-tree`, `add -A`,
   `write-tree` and `commit-tree -p HEAD`, then exports through a temporary repository into
   `<work_root>/snapshots/<build-id>.bundle`. It changes no worktree file, real index or ref.
   Every newly created staging parent, including an absent work root, is made mode 0755;
   the staging directory is traversable and the published bundle mode 0444 regardless of the
   seat's umask. The builder fetches it read-only and removes that exact bundle on a terminal
-  outcome, retaining it across retries. Submission returns immediately and notifies the
-  current seat. Ordinary `request::send` does not write `HGL_BUILD/run.<id>`; the builder
+  outcome, retaining it across retries. Changed gitlinks and dirty submodules are
+  refused because the bundle contains only the pinned submodule commits. Ordinary `request::send` does not write `HGL_BUILD/run.<id>`; the builder
   does (hgl-ai#1530). It takes the jobs in its inbox as they arrive, up to 64 beyond its
-  running builds, and starts them in the order they were sent (stream sequence), whether or
-  not a slot is free. Each waiting job shows as `queued` with `queue_position` (1 next) and
+  running builds. It ranks manual and landing jobs before at-Ready jobs, then by stream
+  sequence within each class. Identical waiting jobs share one place (BUILD-26).
+  Each waiting job shows as `queued` with `queue_position` (1 next) and
   why it waits in `reason`, e.g. `3/3 slots busy` or, during a handover, `3/3 slots
   busy, 2 by outgoing PID N`; `build status` and `build list` show it, and the builder record's `waiting`
   (`builder list`: `queued N (why)`) counts them. A builder that stops, drains, hands over
@@ -642,14 +637,27 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     credential and write a verdict. Keep that file readable only by an OS user no agent
     runs as. Separate OS accounts, and verdicts signed by the builder's key, are
     hgl-ai#16. On a hub with one shared token, any client can write a verdict.
-- **BUILD-26 — Admission (hgl-ai#1662, slice 1).** Identical non-gate builder jobs on
-  one lane share one execution, whatever client sent them. When a lane claims a job,
-  before checkout, it computes the job's identity: the lane's label, repository, head,
+- **BUILD-26 — Admission (hgl-ai#1662).** Identical non-gate builder jobs on
+  one lane share one execution, whatever client sent them. At inbox acceptance and
+  again at claim, before checkout, the lane computes the job's identity from the lane's label, repository, head,
   `base` commit, PR or main trigger, recipe revision, the effective step plan,
   `keep_going`, `cold`, worktree, and the lane's platform, arch, executor, image, SDK
   prefixes and the versions of its configured tools and of the tools the plan needs. A
   lane admits nothing before it has probed its configured tools. Requester, seat, issue
-  number, build id and note time are not part of it. The lane then reads
+  number, build id and note time are not part of it. An explicit selection bypassing
+  the base path filter stays distinct. The CLI pins the recipe revision it planned.
+
+  Admission uses the lane's held deliveries and start order. Each delivery keeps
+  its id and receipt through requeue and handover. Queued repeats show the leader's
+  rank and id. A subscriber to running work or a recent pass needs no slot. Until
+  the leader's claim resolves, its subscribers wait for that decision. The durable
+  inbox retains every delivery until publication, so a restart repeats admission.
+  A subscriber that needs to run returns to the inbox for a slot.
+
+  The builder checks the requested snapshot commit or prepared merge tree, the
+  checked-out index and the worktree before steps run. A snapshot summary records
+  the parent as `source_head`, the snapshot as `head` and the tested root as `tree`.
+  Legacy head-only summaries cannot answer a request. The lane reads
   `HGL_BUILD/completion.admit.<digest>` (builder-written only) and, by compare-and-set
   on the revision read, **leads** (no record, its own record, the leader ended without
   a pass in the window, or the leader is gone), **follows** the running leader (its run
@@ -684,9 +692,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
      admission off.
 
   Limits: one lane only (sharing across lanes, and a tool known only as "on PATH" that
-  is upgraded on the lane inside the window, are hgl-ai#1747); admission happens at
-  claim, so a repeat still takes a queue place; a follower holds its build slot while it
-  waits, doing no work; after a leader is retried under another recipe revision, its old
+  is upgraded on the lane inside the window, are hgl-ai#1747). Each subscriber still uses one
+  unacknowledged delivery within the inbox limit. After a leader is retried under another recipe revision, its old
   record stays running until its budget ends (hgl-ai#1748). Worktree snapshots are
   deterministic (fixed author, date and message), so the same worktree on the same HEAD
   is one commit and one identity. The builder sweep removes records and results 48 hours

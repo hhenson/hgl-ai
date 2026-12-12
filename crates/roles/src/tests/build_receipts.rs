@@ -45,6 +45,7 @@ fn sample_summary(job: &BuildJob, host: &str, status: BuildStatus) -> Summary {
         worktree: job.worktree,
         queued_ms: None,
         queue_position: None,
+        source_head: None,
         checkout_sha: None,
         tree: None,
         v: BUILD_VERSION,

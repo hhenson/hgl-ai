@@ -362,6 +362,10 @@ pub struct Summary {
     pub repo: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
+    /// For a worktree snapshot, the commit it was made from (`head` is the
+    /// immutable snapshot commit). Other builds use `head` directly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_head: Option<String>,
     /// The prepared checkout, including any local merge made by a builder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkout_sha: Option<String>,
@@ -2384,6 +2388,7 @@ mod tests {
             worktree: false,
             queued_ms: None,
             queue_position: None,
+            source_head: None,
             checkout_sha: None,
             tree: None,
             v: BUILD_VERSION,
@@ -2503,6 +2508,7 @@ mod tests {
             worktree: false,
             queued_ms: None,
             queue_position: None,
+            source_head: None,
             checkout_sha: None,
             tree: None,
             v: BUILD_VERSION,
@@ -2601,6 +2607,7 @@ mod tests {
             worktree: job.worktree,
             queued_ms: None,
             queue_position: None,
+            source_head: None,
             checkout_sha: None,
             tree: None,
             v: BUILD_VERSION,

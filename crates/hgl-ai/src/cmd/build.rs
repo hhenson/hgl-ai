@@ -310,7 +310,9 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         Cmd::Run(a) => {
             if a.platform.is_some() {
                 run_remote(ctx, *a).await
-            } else if worktree_enabled(ctx)? {
+            } else if worktree_enabled(ctx)?
+                || (in_turn() && (task_dir().is_some() || ctx.config_path()?.try_exists()?))
+            {
                 run_worktree(ctx, *a).await
             } else {
                 run_local(ctx, *a).await
@@ -994,16 +996,6 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         }
         return Ok(EXIT_OK);
     }
-    let role = std::env::var("HGL_AI_ROLE").ok();
-    if holds_turn_applies(in_turn, role.as_deref(), &a)
-        && let (Some(c), Some(b)) = (&cfg, &bus)
-    {
-        // hgl-ai#1797: tell the seat the build holds its turn; it still runs.
-        let builders = b.builders().await.unwrap_or_default();
-        if let Some(line) = holds_turn_line(&builders, &c.host) {
-            eprintln!("{line}");
-        }
-    }
     std::fs::create_dir_all(&run_dir)?;
     let foreground = if let Some(config) = cfg.as_ref().filter(|_| bus.is_some()) {
         match hgl_ai_build::orphan::ForegroundRun::register(config, &id) {
@@ -1192,7 +1184,7 @@ use hgl_ai_build::request::choose;
 /// What a foreground build of a whole recipe in an implementor's turn prints when this
 /// host has a registered builder (hgl-ai#1797).
 const HOLDS_TURN: &str =
-    "hgl-ai: this build holds the turn; `[builder] worktree = true` sends it to the builder";
+    "hgl-ai: this build holds the turn; `[builder] worktree = true` returns after submission";
 
 /// A foreground build of a whole recipe (no `--steps`; not a detached child's `--id`) in
 /// an implementor's turn: the build [`HOLDS_TURN`] is for.
@@ -1212,6 +1204,7 @@ pub use hgl_ai_build::request::choose_serving;
 
 async fn run_worktree(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     for (given, what) in [
+        (a.id.is_some(), "--id"),
         (a.recipe.is_some(), "--recipe"),
         (a.head.is_some(), "--head"),
         (a.base.is_some(), "--base"),
@@ -1255,13 +1248,15 @@ async fn run_worktree(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         &stored.recipe,
         Some(platform),
     )?;
-    let id = match &a.id {
-        Some(id) => {
-            check_build_id(id)?;
-            id.clone()
-        }
-        None => new_build_id(),
-    };
+    let id = new_build_id();
+    let foreground = !cfg.builder.worktree && !a.detach;
+    let role = std::env::var("HGL_AI_ROLE").ok();
+    if foreground
+        && holds_turn_applies(in_turn(), role.as_deref(), &a)
+        && let Some(line) = holds_turn_line(&builders, &cfg.host)
+    {
+        eprintln!("{line}");
+    }
     // Staged once a builder is chosen; `head` and `source` are the snapshot's.
     let mut job = BuildJob {
         at_ready: false,
@@ -1273,7 +1268,7 @@ async fn run_worktree(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         base: None,
         issue,
         steps,
-        recipe_rev: a.recipe_rev,
+        recipe_rev: Some(stored.revision),
         keep_going: a.keep_going,
         cold: false,
         worktree: true,
@@ -1281,7 +1276,11 @@ async fn run_worktree(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         verdict: None,
         full: false,
         reply_to: reply_seat(&id)?,
-        notify: Some(seat.clone()),
+        notify: if foreground {
+            a.notify.clone()
+        } else {
+            Some(seat.clone())
+        },
         requester: seat.to_string(),
     };
     let needs = hgl_ai_build::request::sdk_needs(&stored.recipe, platform, &job);
@@ -1305,12 +1304,17 @@ async fn run_worktree(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         hgl_ai_build::worktree::stage(&src, &cfg.work_root()?, &id).map_err(anyhow::Error::msg)?;
     job.head = snapshot.head.clone();
     job.source = Some(snapshot.source.display().to_string());
-    if let Err(e) = hgl_ai_build::request::send(&bus, seat, &b, &job).await {
-        let _ = std::fs::remove_file(&snapshot.source);
-        return Err(e.into());
+    // A failed publish can be a lost acknowledgement. Only terminal builder
+    // cleanup may retire the bundle once publication has been attempted.
+    hgl_ai_build::request::send(&bus, seat, &b, &job).await?;
+    await_record(&bus, &job, &b.label).await?;
+    if foreground {
+        let Some(s) = wait_remote(&bus, &id, None, None).await? else {
+            bail!("build {id} has not ended");
+        };
+        print_summary(ctx, &s);
+        return Ok(s.status.exit_code());
     }
-    // The snapshot stays: the job is in the builder's inbox and may still run.
-    await_record(&bus, &id, &b.label).await?;
     if ctx.json {
         println!(
             "{}",
@@ -1318,6 +1322,8 @@ async fn run_worktree(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
                 "id": id,
                 "builder": b.label,
                 "head": snapshot.head,
+                "source_head": snapshot.source_head,
+                "tree": snapshot.tree,
                 "worktree": true,
             })
         );
@@ -1391,7 +1397,7 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         base: a.base.clone(),
         issue,
         steps,
-        recipe_rev: a.recipe_rev,
+        recipe_rev: Some(stored.revision),
         keep_going: a.keep_going,
         cold: a.cold,
         worktree: false,
@@ -1425,7 +1431,7 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     }
     hgl_ai_build::request::send(&bus, sender(&cfg)?, &b, &job).await?;
     if a.detach || turn {
-        await_record(&bus, &id, &b.label).await?;
+        await_record(&bus, &job, &b.label).await?;
         if ctx.json {
             println!("{}", serde_json::json!({ "id": id, "builder": b.label }));
         } else {
@@ -1499,9 +1505,22 @@ const RECORD_POLL: Duration = Duration::from_millis(500);
 
 /// Return once the hub records build `id`, queued or started; fail when no builder has
 /// recorded it within [`RECORD_WAIT`], rather than report it sent.
-async fn await_record(bus: &Bus, id: &str, builder: &str) -> anyhow::Result<()> {
-    recorded_within(id, builder, || async {
-        Ok(store::run_get(bus, id).await?.is_some())
+async fn await_record(bus: &Bus, job: &BuildJob, builder: &str) -> anyhow::Result<()> {
+    recorded_within(&job.id, builder, || async {
+        let Some(s) = store::run_get(bus, &job.id).await? else {
+            return Ok(false);
+        };
+        anyhow::ensure!(
+            s.builder_job
+                && s.id == job.id
+                && s.repo == job.repo
+                && s.head.as_ref() == Some(&job.head)
+                && s.base == job.base
+                && s.worktree == job.worktree
+                && s.requester.as_ref() == Some(&job.requester),
+            "the recorded build belongs to another request"
+        );
+        Ok(s.status != BuildStatus::Queued || s.queue_position.is_some())
     })
     .await
 }
@@ -1553,7 +1572,26 @@ async fn wait_remote(
     let mut gone = 0;
     let mut last_generation = 0;
     let mut seen = 0;
+    let mut shown = None;
     loop {
+        if let Some(s) = store::run_get(bus, id).await?
+            && !s.status.is_final()
+        {
+            let state = (s.host, s.status, s.queue_position, s.reason);
+            if shown.as_ref() != Some(&state) {
+                let place = state
+                    .2
+                    .map(|n| format!(", position {n}"))
+                    .unwrap_or_default();
+                let why = state
+                    .3
+                    .as_deref()
+                    .map(|s| format!(" ({})", hgl_ai_proto::redact::single_line(s, 240)))
+                    .unwrap_or_default();
+                eprintln!("build {id} on {}: {}{place}{why}", state.0, state.1);
+                shown = Some(state);
+            }
+        }
         let left = deadline.map(|d| d.saturating_duration_since(Instant::now()));
         if left.is_some_and(|l| l.is_zero()) {
             return Ok(None);
@@ -1974,9 +2012,7 @@ async fn status(ctx: &Ctx, id: &str, log_dir: Option<PathBuf>) -> anyhow::Result
     check_build_id(id)?;
     let cfg = ctx.load_config().ok();
     // A builder writes its local final before confirming wake and committing the run.
-    if let Some(d) = find_local(id, log_dir, cfg.as_ref())
-        .filter(|d| local_run(d) || cfg.as_ref().is_some_and(|c| !c.power.can_sleep))
-    {
+    if let Some(d) = find_local(id, log_dir, cfg.as_ref()).filter(|d| local_run(d)) {
         if let Some(local) = store::read_status(&d).filter(|s| !s.status.is_final())
             && let Some(cfg) = &cfg
             && let Ok(bus) = Bus::connect(cfg).await
@@ -2093,8 +2129,23 @@ async fn list(ctx: &Ctx, repo: Option<String>, failed: bool, limit: usize) -> an
             .filter(|_| s.status == BuildStatus::Queued)
             .map(|n| format!(" #{n}"))
             .unwrap_or_default();
+        let source = s
+            .source_head
+            .as_deref()
+            .map(|h| format!(" source {h}"))
+            .unwrap_or_default();
+        let tree = s
+            .tree
+            .as_deref()
+            .map(|t| format!(" tree {t}"))
+            .unwrap_or_default();
+        let reused = s
+            .reused
+            .as_ref()
+            .map(|u| format!(" reused {}", u.from))
+            .unwrap_or_default();
         println!(
-            "{} {} {head} {}/{} {}{place} {} errors {} failed {}",
+            "{} {} {head} {}/{} {}{place} {} errors {} failed {}{source}{tree}{reused}",
             s.id,
             s.repo,
             s.host,
@@ -2928,8 +2979,7 @@ mod tests {
         assert_eq!(
             line,
             Some(
-                "hgl-ai: this build holds the turn; `[builder] worktree = true` sends it to \
-                 the builder"
+                "hgl-ai: this build holds the turn; `[builder] worktree = true` returns after submission"
             )
         );
         assert_eq!(holds_turn_line(&[], "host-a"), None);

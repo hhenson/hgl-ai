@@ -1,5 +1,5 @@
 //! Builder admission (docs/build.md BUILD-26, hgl-ai#1662): identical non-gate jobs share
-//! one execution. Before a claimed job checks out, its builder reads the admission record
+//! one execution. At inbox acceptance and again at claim, the lane reads the record
 //! of the job's identity (`HGL_BUILD/completion.admit.<digest>`, builder-written only):
 //! it runs as the leader, follows the leader still running, or answers from the leader's
 //! recent pass. Every change of a record is a compare-and-set on the revision read, so
@@ -109,7 +109,10 @@ impl Identity {
             .map(|(k, v)| format!("{k}={v}"))
             .collect();
         let text = serde_json::json!({
-            "v": 1,
+            // Earlier records did not verify the prepared tree.
+            "v": 2,
+            // Naming every step bypasses path filtering on a base build.
+            "unfiltered": job.base.is_some() && job.steps.is_some(),
             "repo": job.repo,
             "head": job.head,
             "base": job.base,
@@ -147,6 +150,8 @@ pub struct Me {
     pub label: String,
     /// How long its execution may take: its steps' time limits and a margin.
     pub budget: Duration,
+    /// Only a job selected for execution may reserve or take over a record.
+    pub has_slot: bool,
 }
 
 /// What the claiming builder does with the job.
@@ -205,6 +210,22 @@ fn decide(
         return Step::Lead;
     }
     if let Some(s) = &a.ended {
+        if !s.builder_job
+            || s.reused.is_some()
+            || s.id != a.leader
+            || !s
+                .tree
+                .as_deref()
+                .is_some_and(|t| hgl_ai_proto::check_head(t).is_ok())
+            || !s
+                .checkout_sha
+                .as_deref()
+                .is_some_and(|t| hgl_ai_proto::check_head(t).is_ok())
+            || (s.base.is_none() && s.checkout_sha != s.head)
+            || (s.worktree && s.source_head.is_none())
+        {
+            return Step::Lead;
+        }
         // The run it attached to decides it, pass or fail.
         if judged(s) && followed == Some(a.leader.as_str()) {
             return Step::Answer(ReuseKind::Attached);
@@ -228,6 +249,30 @@ fn decide(
     }
 }
 
+/// Check a new delivery before assigning it a place in the lane. This read
+/// grants no permission to run or publish. Admission checks again at claim.
+pub(crate) async fn matching<H: Hub>(
+    hub: &mut H,
+    me: &Me,
+    identity: &Identity,
+    policy: &Policy,
+) -> Result<Option<(String, ReuseKind)>, StoreError> {
+    if !policy.dedupe {
+        return Ok(None);
+    }
+    let Some((a, _)) = hub.read(&identity.key()).await? else {
+        return Ok(None);
+    };
+    if a.identity != identity.as_str() || a.v != ADMISSION_VERSION {
+        return Ok(None);
+    }
+    Ok(match decide(&a, me, policy, hub.now(), None, false) {
+        Step::Lead => None,
+        Step::Follow => Some((a.leader, ReuseKind::Attached)),
+        Step::Answer(how) => Some((a.leader, how)),
+    })
+}
+
 fn lead(identity: &Identity, me: &Me, now: DateTime<Utc>) -> Admission {
     let until = now + chrono::Duration::from_std(me.budget).unwrap_or(chrono::Duration::days(1));
     Admission {
@@ -241,7 +286,8 @@ fn lead(identity: &Identity, me: &Me, now: DateTime<Utc>) -> Admission {
     }
 }
 
-/// Admit `me` under `identity`. `Ok(None)`: `cancelled` turned true while it followed.
+/// Admit `me` under `identity`. `Ok(None)` means cancellation or a subscriber
+/// that now needs an execution slot. Its delivery must return to the inbox.
 /// `attached`: the leader an earlier attempt of this job attached to
 /// ([`restore_attached`]); its result still decides the job.
 pub async fn admit<H: Hub>(
@@ -295,6 +341,7 @@ pub async fn admit<H: Hub>(
             }
         };
         match step {
+            Step::Lead if !me.has_slot => return Ok(None),
             Step::Lead => {
                 if hub.write(&key, &lead(identity, me, now), revision).await? {
                     return Ok(Some(Outcome::Run(Some(key))));
@@ -365,6 +412,7 @@ pub fn answer(mut own: Summary, leader: &Summary, how: ReuseKind, now: DateTime<
     own.recipe_rev = leader.recipe_rev;
     own.checkout_sha = leader.checkout_sha.clone();
     own.tree = leader.tree.clone();
+    own.source_head = leader.source_head.clone();
     own.base_sha = leader.base_sha.clone();
     own.slot = leader.slot;
     own.log_dir = leader.log_dir.clone();
