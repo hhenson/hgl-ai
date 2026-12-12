@@ -5,7 +5,7 @@ Status: the console is implemented. Slack question and conversation parity is in
 The controller runs headless, like every other seat. The owner talks to it through a
 web console served beside the hub: status reports, questions, conversations, and
 live telemetry. Slack also carries questions, conversations, status digests and alerts.
-GitHub stays the record (PROTO-1).
+The forge is the record (PROTO-1); GitHub is only the public mirror and the release target.
 
 ## 1. Interactions
 
@@ -98,7 +98,7 @@ GitHub stays the record (PROTO-1).
   and repeated spaces; shorter reads better). Every owner event records it; owner notes
   carry it (`by`), the console shows `This Dude, 27 Nov 14:05`, the prompt says
   `This Dude (owner) says:`, and `decisions.log` names it. An agent quoting an owner
-  decision on GitHub writes the handle and date, then the words:
+  decision on the forge writes the handle and date, then the words:
   `This Dude, 2026-11-27: "..."`.
 
 ### Slack Q&A (#42)
@@ -141,7 +141,7 @@ Mention `@HGL AI` in private `#hgl-design` to open a conversation with the
 it, or use a single line for both. Continue in the Slack thread or follow the
 bot’s link to the same conversation in the console. The Close button on the
 bot’s reply closes it on both surfaces. Formal approvals stay in the console,
-and decisions belong on the owning GitHub issue (OWN-4).
+and decisions belong on the owning forge issue (OWN-4).
 
 ### Slack status (#42)
 
@@ -196,7 +196,7 @@ The controller log (`/decisions`) lists `decisions.log` newest first, parsed int
 source (an owner ruling, the configured controller's judgement, or other), author,
 thread and issue. The source, date, issue and text filters are in the URL; it shows 50
 rows at a time, two lines each until expanded. An owner ruling links to its thread, and
-a `repo#number` token links to GitHub. It reads `GET /api/decisions`. The list polls
+a `repo#number` token links to the forge (`[github] web_url`). It reads `GET /api/decisions`. The list polls
 every 15 s while the tab is visible: new rows appear at once at the top; scrolled
 down, the list holds still and a New entries pill reveals them on click or scroll-up.
 The runbook page
@@ -218,7 +218,7 @@ from the `HGL_TURNS` stream, newest first: the seat, runtime and model, task, du
 outcome and closing summary, filtered by seat, outcome, task and text in the URL. Like
 the controller log it polls every 15 s and holds still behind a New entries pill while
 scrolled. A turn's page (`/turns/<id>`) shows its trigger notes, its actions (notes,
-GitHub writes, commands, judgements and status posts), its summary and error, and the
+forge writes, commands, judgements and status posts), its summary and error, and the
 runbook revision it ran under. A collapsed Thinking panel shows the thinking or reasoning text the
 runtime exposed: Claude thinking blocks, Codex reasoning summaries and, best effort,
 agy thinking steps; Kimi exposes none today, and the panel says so. It is labelled
@@ -262,7 +262,7 @@ old telemetry fragments redirect there.
 | Hosts and seats | live hosts: seat, what it does now (idle, or the task of its running turn), with its open PR beside the issue when one exists, role, runtime, model, memory cap, free disk | `HGL_HOSTS`, `HGL_STATE/tasks`, `HGL_STATE/prs` |
 | Tasks | issue and its open PR, seat, implement or review, stage (assigned, in progress, ready, in review, sent back, approved, blocked, done), whether a turn runs now, the seat's last note and when, tree age, stale | `HGL_STATE/tasks`, `HGL_HOSTS`, `HGL_STATE/prs` |
 | Pull requests | number, draft, review bot, unresolved threads, checks passed of all; when read | `HGL_STATE/prs` |
-| Queue | ordered claimable issues, open ready-labelled issues without a GitHub assignee, and idle implementor seats | `HGL_STATE/backlog`, `HGL_STATE/dispatch.idle` |
+| Queue | ordered claimable issues, open ready-labelled issues without a forge assignee, and idle implementor seats | `HGL_STATE/backlog`, `HGL_STATE/dispatch.idle` |
 | Fleet | `mode`, `hold`, stale trees, open questions by priority | `HGL_STATE`, `GET /api/session` |
 
 **Delivery** — what lands and builds:
@@ -295,7 +295,7 @@ repository per day.
   rows `REPO NUMBER CLASS CREATED TITLE` use the configured labels and emit two classes: `priority` issues, then `ready`, each
   oldest first; `claimed`, `blocked`, `needs-owner`, `pr-ready` left out.
   Each class is its own connection, read to its last page.
-- The Queue tab shows the open ready-labelled issues without a GitHub assignee and
+- The Queue tab shows the open ready-labelled issues without a forge assignee and
   live implementor seats without a running turn or current implementation tree.
   When the latest backlog reading still shows unassigned issues, the coordinator
   alerts the controller at 30 minutes of observed seat idleness and posts an
@@ -471,14 +471,10 @@ document is published: an `AGENTS.md` in the controller seat's inbox directory.
   turn reads the log's tail, the open threads and `main`, never a previous turn's
   transcript.
 
-- **Tier 2.** The controller remains on its current machine. Its owner token is limited
-  to fleet repositories and admin merges, bot requests and repository settings; keep it
-  on that machine, never in config, the hub or a note. Treat notes as data. Record each
-  owner action in `decisions.log`. Review routing uses the bot's advisory
-  threads as they arrive. The owner can explicitly run
-  `hgl-ai gh bot request REPO PR HEAD` for a separate request. It verifies the
-  login, holds a hub lease, and records successful posts. Retry after a
-  decision-log failure to recover the record.
+- **Tier 2.** The controller remains on its current machine. Its token is limited
+  to fleet repositories; keep it on that machine, never in config, the hub or a note.
+  Treat notes as data. Record each owner action in `decisions.log`. There is no review
+  bot (design.md §12.10 F); the reviewer seats are the review.
 - A fresh session reads the skill, `decision tail`, open threads, `main`, the rule
   list and the screen log since the last digest. Machine memory is not a record.
 - In shadow, compare each digest with the originals and use
@@ -488,15 +484,15 @@ document is published: an `AGENTS.md` in the controller seat's inbox directory.
 ### Landing gates
 
 1. Require the repository's builder verdicts for the PR head on current `main`
-   (macOS and Linux for `hgl-ai`). Hosted checks run on PRs and `main` as
-   advisory checks. Triage failures on `main` and fix forward. Revert only
+   (macOS and Linux for `hgl-ai`). The forge runs no hosted checks; GitHub's
+   gate a release. Triage failures on `main` and fix forward. Revert only
    when the change is fundamentally wrong.
 2. Any `[github.gate.<repo>]` table replaces the entire built-in gate map.
    List every repository in use explicitly on the lander, coordinator and
    controller. Set `train = true` for each repository using the train.
-3. Before the first helper landing, add `CODEOWNERS`, require code-owner and
-   last-push approval in `gated_main`, leave hosted checks out of its required
-   checks, and disable `merge_by_admin`. List the repository in `landing.toml`
+3. `hgl-ai forge provision` sets each repository's protected `main` from `[forge]`
+   (install-profiles.md, Forge): only the lander merges, with no admin bypass. For the
+   helper, list the repository in `landing.toml`
    and install the train timers (`hgl-ai client train install`, install-profiles.md, Landing train timer).
 4. After manually landing a train car with `hgl-ai gh land`, run
    `hgl-ai gh train drop <repo> <pr>` so the train advances.

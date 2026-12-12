@@ -57,14 +57,15 @@ preserve label history. If both names exist, resolve the collision before applyi
    fixing its race without widening the timeout (HPH, 2026-11-29, "I dislike realtime
    tests in unit testing ... split these kinds of tests into an integration test
    that we can run when we explicitly touch that code", hgl-ai#342).
-6. Open the pull request: what changed, the rule ids, the checks with counts, and
+6. Push the branch and open the pull request on the forge. Include what changed,
+   the rule ids, the checks with counts, and
    `Closes #N` for this repository's issues, one keyword per issue. Forgejo acts only on
    the first `#N` or `owner/repo#N` after a keyword (`Fixes #1, #2` closes `#1` alone);
    `repo#N` and full URLs close nothing. In another repository write
    `Part of hhenson/hgl-compiler#N`. Where Core and
    the compiler both change, Core's pull request comes first and the compiler pins it.
-7. Address open P0 and P1 bot threads at the current head or along its receipt-carry chain.
-   Fix defects in the change or link a follow-up issue and resolve the thread.
+7. Answer each open P0 and P1 review finding at the current head: fix it in the change
+   or link a follow-up issue. There is no review bot (design.md §12.10 F).
 8. Take it out of draft, comment `[…] Ready:` with the links, the exact head and the
    check counts, add `pr-ready`, and send a `ready` note with the head. Do not merge.
    A `sendback` makes the task yours again; answer it with new commits.
@@ -79,7 +80,8 @@ findings, and a `done` note.
   each with its own worktree, branch and pull request.
 - **WORK-6 — Landing order.** Ready pull requests land one at a time in Ready order,
   each after its gates on the `main` it merges onto (ROLE-10); ones that merge cleanly
-  together may land as one batch. When `main` moves, merge it into each open branch it
+  together may land as one batch. On the forge the operator lands each one on the
+  controller's Land ask (ROLE-2). When `main` moves, merge it into each open branch it
   now conflicts with and rerun the checks; a pull request that conflicts is not Ready.
   Ready order is the time of the `Ready` comment declaring the pull request's head
   (`at <hex>`, 8 to 40 characters), unless a later `Sent back`, `Blocked`, `Landed`, or an
@@ -106,15 +108,14 @@ findings, and a `done` note.
   build of the tree that lands (ROLE-11, hgl-ai#1750).
   On hgl-ai approved pull requests land as a train (HPH 2026-11-29). The first one is
   gated on `main` as usual (ROLE-10). In Ready order, each later car merges the exact
-  Ready head of the car ahead. Keep the PR base on `main`, since `gh land` merges
+  Ready head of the car ahead. Keep the PR base on `main`, since a landing merges
   into the base branch. Write `Stacked on #N; lands after it` in the PR body and
   review only the delta over the car ahead (HPH, 2026-11-30, "Since you intend to
   merge 329 next you may as well start the stack onto 327", hgl-ai#342).
   In every repository the gate blocks a PR that would land commits from another
   open PR. The train skips the dependent until its predecessor is ahead. A stack
   delta receipt counts once its exact `review_base` is reachable from `main`.
-  The author seat pushes every merge into its PR branch using the fleet bot account
-  (gated_main requires approval of the last push; hgl-ai#323).
+  The author seat pushes every merge into its PR branch (hgl-ai#323).
   A code conflict goes to the author. For a new front-car conflict with a busy
   author, the coordinator can hand off the merge to an idle implementor and
   tell the author to stand down. The controller may prepare the resolution if
@@ -152,7 +153,8 @@ findings, and a `done` note.
   In `hosted = "advisory"` mode, a train can request local builds while hosted
   checks are failing. The front still needs every configured verdict for its head
   on current `main` before it can land (ROLE-20).
-  If GitHub reports an asynchronous merge failure, read `last_failure.why` with
+  If a provider reports an asynchronous merge failure (GitHub; a Forgejo merge answers
+  at once), read `last_failure.why` with
   `hgl-ai state get landing.<repo>.<pr>` before the next landing attempt.
   The next car advances once the exact front landing is confirmed and complete.
 - **WORK-7 — One conflict once.** Two tasks that turn out to touch the same code: finish

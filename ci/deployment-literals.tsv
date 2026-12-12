@@ -182,11 +182,9 @@ crates/slack/src/lib.rs	architect	1	deployment	Configured architect recipient/se
 crates/test-hub/src/lib.rs	127.0.0.1	5	protocol	Loopback address of the shared local test-hub fixture (`nats-server` on loopback); a local test fixture, not a deployment host
 crates/tree/src/slug.rs	hgl-compiler	1	deployment	Install/service/network deployment value moves to the shared install or operation profile (#851/#853/#854)
 docs/build.md	controller	1	protocol	controller is a protocol role or documentation label in docs/build.md; only routing identities are deployment settings
-docs/build.md	github.com	1	deployment	Historical first-party issue link must become a relative repository reference (#856)
 docs/build.md	hgl-ai	1	deployment	Fleet repository, landing target or branch policy moves to the resolved fleet/release configuration (#442/#847/#835)
 docs/build.md	hgl-compiler	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 docs/build.md	hgraph	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
-docs/build.md	hhenson	1	deployment	Historical first-party issue link must become a relative repository reference (#856)
 docs/build.md	mac1	1	protocol	mac1 is an existing quoted protocol/documentation example in docs/build.md, not a deployment route
 docs/build.md	win1	1	protocol	win1 is an existing quoted protocol/documentation example in docs/build.md, not a deployment route
 docs/calibration.md	claude-opus-5-5	2	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
@@ -251,8 +249,6 @@ docs/design.md	~/hgl-ai/work	1	deployment	Operator guidance embeds a deployment 
 docs/design.md	~/sdk/hgraph	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 docs/fleet.md	controller	1	protocol	controller is a protocol role or documentation label in docs/fleet.md; only routing identities are deployment settings
 docs/fleet.md	triage	2	protocol	triage is a protocol role or documentation label in docs/fleet.md; only routing identities are deployment settings
-docs/github-quota.md	github.com	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
-docs/how-it-works.md	github.com	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 docs/how-it-works.md	hgl-compiler	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 docs/how-it-works.md	hgl-project	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 docs/how-it-works.md	hgl-runtime	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
@@ -260,7 +256,6 @@ docs/how-it-works.md	hgl_core	3	deployment	Operator guidance embeds a deployment
 docs/how-it-works.md	hgl_spec	3	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 docs/how-it-works.md	hgl_std	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 docs/how-it-works.md	hgraph	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
-docs/how-it-works.md	hhenson	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 docs/install-profiles.md	.cache/hgl-ai	2	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 docs/install-profiles.md	.config/hgl-ai	12	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 docs/install-profiles.md	.local/share/hgl-ai	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
@@ -344,7 +339,6 @@ docs/roles.md	controller	1	protocol	controller is a protocol role or documentati
 docs/roles.md	gemini-3.8-flash	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 docs/roles.md	gemini-4-hydrogen	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 docs/roles.md	gemini-4-neon	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
-docs/roles.md	github.com	2	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 docs/roles.md	gpt-6-luna	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 docs/roles.md	gpt-6.2-astra	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 docs/roles.md	gpt-6.2-sol	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
@@ -352,7 +346,6 @@ docs/roles.md	hgl-compiler	3	deployment	Operator guidance embeds a deployment va
 docs/roles.md	hgl_core	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 docs/roles.md	hgl_spec	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 docs/roles.md	hgraph	2	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
-docs/roles.md	hhenson	2	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 docs/roles.md	r1	1	protocol	r1 is an existing quoted protocol/documentation example in docs/roles.md, not a deployment route
 docs/roles.md	triage	1	protocol	triage is a protocol role or documentation label in docs/roles.md; only routing identities are deployment settings
 docs/roles.md	w1	1	protocol	w1 is an existing quoted protocol/documentation example in docs/roles.md, not a deployment route
@@ -361,13 +354,13 @@ docs/user-guide.md	/var/lib/hgl-ai	1	deployment	Operator guidance embeds a deplo
 docs/user-guide.md	4222	2	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 docs/user-guide.md	architect	2	protocol	architect is a protocol role or documentation label in docs/user-guide.md; only routing identities are deployment settings
 docs/user-guide.md	controller	1	protocol	controller is a protocol role or documentation label in docs/user-guide.md; only routing identities are deployment settings
-docs/user-guide.md	github.com	2	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
-docs/user-guide.md	hgl-compiler	2	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
+docs/user-guide.md	github.com	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
+docs/user-guide.md	hgl-compiler	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 docs/user-guide.md	hgl_core	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 docs/user-guide.md	hgl_spec	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 docs/user-guide.md	hgl_std	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
-docs/user-guide.md	hgraph	5	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
-docs/user-guide.md	hhenson	3	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
+docs/user-guide.md	hgraph	3	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
+docs/user-guide.md	hhenson	2	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 docs/user-guide.md	homebrew-hgraph	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 docs/user-guide.md	r1	1	protocol	r1 is an existing quoted protocol/documentation example in docs/user-guide.md, not a deployment route
 docs/user-guide.md	triage	1	protocol	triage is a protocol role or documentation label in docs/user-guide.md; only routing identities are deployment settings
@@ -408,8 +401,7 @@ recipes/hgraph.toml	openssl	1	provenance	Upstream owner of the OpenSSL 3.5.9 rel
 recipes/hgraph.toml	simdjson	1	provenance	Upstream owner of the simdjson v4.6.4 source archive (codeload tarball), pinned by its sha256 in the [[source]] entry; the macOS wheel stages it (#1101)
 recipes/hgraph.toml	~/sdk/hgraph-python	1	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
 release.toml	homebrew-hgraph	1	deployment	Release destination, package target or repository policy moves to the selected public profile (#825/#835/#836)
-skill/SKILL.md	@codex review	1	protocol	Legacy advisory bot command is a provider protocol constant; the owner policy forbids new review requests
-skill/SKILL.md	GitHub	7	deployment	Operational guidance still names the old forge provider; generate provider-neutral instructions (#856)
+skill/SKILL.md	GitHub	4	deployment	Operational guidance still names the old forge provider; generate provider-neutral instructions (#856)
 skill/SKILL.md	claude-opus-5-5	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 skill/SKILL.md	controller	2	protocol	controller is a protocol role or documentation label in skill/SKILL.md; only routing identities are deployment settings
 skill/SKILL.md	gemini-4-neon	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
@@ -420,6 +412,6 @@ skill/SKILL.md	hgl_core	1	deployment	Operator guidance embeds a deployment value
 skill/SKILL.md	hgl_spec	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 skill/SKILL.md	kimi-code/k3.1-pro	3	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 skill/SKILL.md	r9	2	protocol	r9 is an existing quoted protocol/documentation example in skill/SKILL.md, not a deployment route
-skill/controller-runbook.md	GitHub	2	deployment	Operational guidance still names the old forge provider; generate provider-neutral instructions (#856)
+skill/controller-runbook.md	GitHub	1	deployment	Operational guidance still names the old forge provider; generate provider-neutral instructions (#856)
 docs/install-profiles.md	slack.com	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 docs/install-profiles.md	.slack.com	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
