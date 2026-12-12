@@ -460,6 +460,14 @@ impl<B: BusApi> Bridge<B> {
         if let Some(held) = st.finishing_assigns.get(task)
             && live(Some(*held))
         {
+            // A scoped landing may already have removed the old tree while
+            // its completion receipt is still owed. Recheck newer intent
+            // after repair, when the remaining trees can decide admission.
+            if seq > *held {
+                return Err(BridgeError::Invalid(format!(
+                    "waiting for completion of assign seq {held}"
+                )));
+            }
             return Ok(Some(format!(
                 "seat {} is completing assign seq {held}",
                 seat.name()
@@ -501,15 +509,7 @@ impl<B: BusApi> Bridge<B> {
         let shared = self.bus.assign_done_get(seat.name(), task).await?;
         // A task file that exists but cannot be read may need its own
         // marker repaired. Don't turn a failed read into a foreign replay.
-        let file = self
-            .roles
-            .existing(seat.name(), task, false)
-            .map(|dir| {
-                self.roles
-                    .read_task(&dir)
-                    .ok_or_else(|| BridgeError::Invalid("cannot read the assignment tree".into()))
-            })
-            .transpose()?;
+        let file = self.roles.assignment_file(seat.name(), task)?;
         if shared == Some(seq) {
             // The former host completed the turn but may have handed the
             // seat over before registering it. Repair only a matching tree.

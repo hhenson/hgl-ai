@@ -160,6 +160,7 @@ struct Inner {
     deleted_hosts: Mutex<Vec<String>>,
     trees: Mutex<BTreeMap<String, TreeRecord>>,
     tree_scans: AtomicU64,
+    tree_read_down: AtomicBool,
     tree_put_down: AtomicBool,
     state_down: AtomicBool,
     /// Remaining `state_get` failures by key.
@@ -782,6 +783,11 @@ impl FakeBus {
         g(&self.0.ended)
             .get(&format!("{}.assign", ended_key(seat, task)))
             .copied()
+    }
+
+    #[cfg(feature = "integration-tests")]
+    pub fn set_tree_read_down(&self, down: bool) {
+        self.0.tree_read_down.store(down, Ordering::SeqCst);
     }
 
     pub fn set_tree_put_down(&self, down: bool) {
@@ -1581,6 +1587,9 @@ impl BusApi for FakeBus {
         self.take_lease(name, holder, Some(stale))
     }
     async fn tree_record(&self, key: &str) -> Result<Option<TreeRecord>> {
+        if self.0.tree_read_down.load(Ordering::SeqCst) {
+            return Err(no_responders());
+        }
         Ok(g(&self.0.trees).get(key).cloned())
     }
     async fn repair_tree_assignment(&self, observed: &TreeRecord, seq: u64) -> Result<()> {

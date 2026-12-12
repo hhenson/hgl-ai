@@ -1,11 +1,12 @@
 use super::*;
 
 /// A CLI that wins the shared lock can deregister the tree before
-/// completion. The blocked writer must check again under that lock.
+/// completion. The seat keeps serving and checks again under that lock.
 #[tokio::test(start_paused = true)]
 async fn assignment_completion_waits_for_cli_removal_without_restoring_its_record() {
     use hgl_ai_tree::Registry;
-    let h = harness();
+    let mut h = harness();
+    h.opts.hub_retry = Duration::from_millis(200);
     let flag = h.root.join("release-clean");
     h.script(
         "codex",
@@ -32,7 +33,14 @@ async fn assignment_completion_waits_for_cli_removal_without_restoring_its_recor
         h.bus.completed_assignment(&seat("w1"), &task) == Some(seq)
     })
     .await;
-    settle(Duration::from_millis(200)).await;
+    let other = h
+        .bus
+        .push("w1", note(Kind::Closed, "w1", 988, "Unrelated close"));
+    paused_until("inbox served while CLI holds lock", || {
+        h.bus.events(other) == [Ev::Ack]
+    })
+    .await;
+    settle(h.opts.hub_retry * 2).await;
     assert_eq!(h.bus.trees()[key].assign_done_seq, None);
     assert!(h.bus.events(seq).is_empty());
     trees.remove(&seat("w1"), &task, false).unwrap().unwrap();

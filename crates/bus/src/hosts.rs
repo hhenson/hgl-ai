@@ -165,11 +165,30 @@ impl Bus {
             .map(|h| h.host))
     }
 
-    /// Read and decode one exact `HGL_TREES` key, without scanning other records.
-    pub async fn tree_entry(&self, key: &str) -> Result<Option<TreeEntry>> {
+    async fn tree_value(&self, key: &str) -> Result<Option<kv::Entry>> {
         check_kv_key(key)?;
         let store = self.store(&self.trees, KV_TREES).await?;
-        let Some(entry) = live_entry(store, key).await? else {
+        live_entry(store, key).await
+    }
+
+    /// A turn can replace malformed local data from its task file. A failed
+    /// read must still defer the turn to preserve a registry-only completion.
+    pub async fn tree_for_republish(&self, key: &str) -> Result<Option<TreeRecord>> {
+        let Some(entry) = self.tree_value(key).await? else {
+            return Ok(None);
+        };
+        match serde_json::from_slice(&entry.value) {
+            Ok(record) => Ok(Some(record)),
+            Err(e) => {
+                tracing::warn!(key, "skipping an unreadable tree before republishing: {e}");
+                Ok(None)
+            }
+        }
+    }
+
+    /// Read and decode one exact `HGL_TREES` key, without scanning other records.
+    pub async fn tree_entry(&self, key: &str) -> Result<Option<TreeEntry>> {
+        let Some(entry) = self.tree_value(key).await? else {
             return Ok(None);
         };
         let record = serde_json::from_slice(&entry.value)

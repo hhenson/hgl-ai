@@ -209,6 +209,21 @@ async fn hosts_and_trees_round_trip(layout: Layout) {
         .await
         .unwrap();
     assert!(bus.tree_entry(&key).await.unwrap().is_none());
+
+    // Local republishing can heal malformed data. Exact reads for CAS
+    // and manual deregistration still reject it.
+    hub.raw()
+        .await
+        .get_key_value(hgl_ai_proto::KV_TREES)
+        .await
+        .unwrap()
+        .put(&key, b"{".as_slice().into())
+        .await
+        .unwrap();
+    assert!(bus.tree_entry(&key).await.is_err());
+    assert_eq!(bus.tree_for_republish(&key).await.unwrap(), None);
+    bus.tree_put(&a).await.unwrap();
+    assert_eq!(bus.tree_for_republish(&key).await.unwrap(), Some(a));
 }
 
 async fn compare_and_set(layout: Layout) {

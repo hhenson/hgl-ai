@@ -19,6 +19,8 @@ pub trait RoleService<B: BusApi>: Send + Sync + 'static {
     fn work_root(&self) -> &Path;
     fn task_dir(&self, seat: &Seat, task: &TaskKey, review: bool) -> Option<PathBuf>;
     fn existing(&self, seat: &Seat, task: &TaskKey, review: bool) -> Option<PathBuf>;
+    /// Only a missing task file counts as absent during assignment replay.
+    fn assignment_file(&self, seat: &Seat, task: &TaskKey) -> crate::Result<Option<TaskFile>>;
     fn read_task(&self, dir: &Path) -> Option<TaskFile>;
     fn read_removal(&self, dir: &Path) -> Option<TaskFile>;
     fn task_dir_name(&self, task: &TaskKey, review: bool) -> String;

@@ -257,6 +257,7 @@ pub trait BusApi: Registry + Send + Sync + 'static {
         holder: &str,
         stale: &str,
     ) -> impl Future<Output = Result<Self::Lease>> + Send;
+    /// Before republishing a local tree, skip malformed data but propagate read failures.
     fn tree_record(&self, key: &str) -> impl Future<Output = Result<Option<TreeRecord>>> + Send;
     fn repair_tree_assignment(
         &self,
@@ -627,7 +628,7 @@ impl BusApi for hgl_ai_bus::Bus {
         hgl_ai_bus::Bus::lock_take_over(self, name, holder, stale).await
     }
     async fn tree_record(&self, key: &str) -> Result<Option<TreeRecord>> {
-        Ok(self.tree_entry(key).await?.map(|e| e.record))
+        self.tree_for_republish(key).await
     }
     async fn repair_tree_assignment(&self, rec: &TreeRecord, seq: u64) -> Result<()> {
         hgl_ai_bus::Bus::repair_tree_assignment(self, rec, seq).await

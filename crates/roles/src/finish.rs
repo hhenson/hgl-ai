@@ -28,11 +28,14 @@ impl Service {
             .task_dir(seat, task, false)
             .map_err(tree_error)?;
         let key = hgl_ai_proto::tree_key(self.trees.host(), seat, task, false);
-        let _reg = host.registry_lock(&key).await;
-        let _shared = hgl_ai_bridge::lock::FileLock::registry(self.trees.layout().root(), &key)
-            .await
-            .map_err(|e| BridgeError::Tree(Box::new(e)))?;
-        // The CLI may have removed this generation while we waited.
+        // The seat loop owns keepalives and handover. Defer on either
+        // lock, including a report itself waiting for the CLI's file lock.
+        let busy = || BridgeError::Invalid(format!("registry lock busy for {key}"));
+        let _reg = host.try_registry_lock(&key).ok_or_else(busy)?;
+        let _shared = hgl_ai_bridge::lock::FileLock::try_registry(self.trees.layout().root(), &key)
+            .map_err(|e| BridgeError::Tree(Box::new(e)))?
+            .ok_or_else(busy)?;
+        // The CLI may have removed this generation before our retry.
         if !dir
             .try_exists()
             .map_err(|e| BridgeError::Tree(Box::new(e)))?

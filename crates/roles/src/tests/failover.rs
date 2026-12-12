@@ -566,8 +566,18 @@ async fn a_followup_before_redelivery_preserves_registry_only_completion() {
     file.assign_done_seq = None;
     hgl_ai_tree::write_task(&dir, &file).unwrap();
     let scans = h.bus.tree_scans();
+    h.bus.set_tree_read_down(true);
     let (tx, j) = h.start(&["w1"]);
     let followup = h.bus.push("w1", note(Kind::Note, "w1", 985, "Follow-up"));
+    paused_until("read failure defers follow-up", || {
+        !h.bus
+            .sent_containing("checking assignment completion")
+            .is_empty()
+    })
+    .await;
+    assert!(h.bus.events(followup).is_empty());
+    assert_eq!(h.calls("codex").len(), 1);
+    h.bus.set_tree_read_down(false);
     paused_until("follow-up", || h.bus.events(followup) == [Ev::Ack]).await;
     assert_eq!(h.bus.tree_scans(), scans, "only the local key is needed");
     assert_eq!(
@@ -608,6 +618,21 @@ async fn unreadable_task_file_keeps_the_assignment_pending_until_repaired() {
     })
     .await;
     assert_eq!(h.bus.events(seq), [Ev::Ack]);
+    #[cfg(unix)]
+    {
+        // A loop makes stat fail even for a privileged test runner.
+        let path = dir.join(hgl_ai_tree::TASK_FILE);
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(hgl_ai_tree::TASK_FILE, &path).unwrap();
+        assert!(path.metadata().is_err());
+        let scans = h.bus.tree_scans();
+        paused_until("metadata failure also defers replay", || {
+            h.bus.tree_scans() >= scans + 2
+        })
+        .await;
+        assert_eq!(h.bus.events(seq), [Ev::Ack]);
+        std::fs::remove_file(path).unwrap();
+    }
     hgl_ai_tree::write_task(&dir, &file).unwrap();
     paused_until("repaired before ACK", || {
         h.bus.events(seq) == [Ev::Ack, Ev::Ack]
@@ -626,6 +651,7 @@ enum Recovery {
     Restart,
     Handover,
     ScopedLanding,
+    ScopedOutage,
 }
 
 #[tokio::test(start_paused = true)]
@@ -642,6 +668,11 @@ async fn handover_before_registry_repair_never_repeats_the_assignment() {
 #[tokio::test(start_paused = true)]
 async fn scoped_landing_retires_the_pending_repair_and_allows_reassignment() {
     check_assignment_repair(true, Recovery::ScopedLanding).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn scoped_landing_holds_reassignment_until_the_receipt_can_be_written() {
+    check_assignment_repair(true, Recovery::ScopedOutage).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -675,6 +706,10 @@ async fn check_assignment_repair(disk_failure: bool, recovery: Recovery) {
     let (tx, j) = h.start(&["w1"]);
     let seq = h.bus.push("w1", assign.clone());
     paused_until("started", || !h.calls("codex").is_empty()).await;
+    let outage = matches!(recovery, Recovery::ScopedOutage);
+    if outage {
+        h.bus.ended_down(false, true);
+    }
     if disk_failure {
         std::fs::create_dir(&tmp).unwrap();
     } else {
@@ -687,7 +722,7 @@ async fn check_assignment_repair(disk_failure: bool, recovery: Recovery) {
         local() == Some(seq) || registered() == Some(seq)
     })
     .await;
-    if matches!(recovery, Recovery::ScopedLanding) {
+    if matches!(recovery, Recovery::ScopedLanding) || outage {
         let review = h.work().join("w1/demo-984-review");
         std::fs::create_dir(&review).unwrap();
         let mut file = hgl_ai_tree::read_task(&dir).unwrap();
@@ -698,9 +733,19 @@ async fn check_assignment_repair(disk_failure: bool, recovery: Recovery) {
         paused_until("scoped landing", || h.bus.events(landed) == [Ev::Ack]).await;
         assert!(review.exists() && !dir.exists());
         assert_eq!(h.bus.ended("w1", "demo", 984), None);
-        assert_eq!(h.bus.events(seq), [Ev::Ack]);
+        if !outage {
+            assert_eq!(h.bus.events(seq), [Ev::Ack]);
+        }
         let again = h.bus.push("w1", assign);
+        if outage {
+            paused_until("new intent kept alive", || h.bus.progressed(again)).await;
+            assert!(h.bus.events(seq).is_empty());
+            assert!(h.bus.events(again).is_empty());
+            assert_eq!(h.calls("codex").len(), 1);
+            h.bus.ended_down(false, false);
+        }
         paused_until("new assignment", || h.bus.events(again) == [Ev::Ack]).await;
+        assert_eq!(h.bus.events(seq), [Ev::Ack]);
         assert_eq!(local(), Some(again));
         assert_eq!(h.calls("codex").len(), 2);
         stop_paused(tx, j).await;
