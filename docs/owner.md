@@ -207,6 +207,12 @@ with a diff from the one before it; it reads `GET /api/runbook` and
 field is redacted and bounded before display. The lander writes the runbook with
 `hgl-ai runbook publish` (hgl-ai#721); the page never edits it.
 
+The Screen rules page (`/screen-rules`), beside the runbook, shows the first-stage
+controller's fixed list and each rule with its counts: the text of
+`hgl-ai screen rule list --markdown`, generated from the hub's rules and log by
+`GET /api/screen-rules` (hgl-ai#1786). It is read-only and redacted like the others.
+Read it before any rule goes live.
+
 Agent activity (`/turns`) lists the completed controller, architect and triage turns
 from the `HGL_TURNS` stream, newest first: the seat, runtime and model, task, duration,
 outcome and closing summary, filtered by seat, outcome, task and text in the URL. Like

@@ -119,7 +119,8 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                         if bucket != hgl_ai_proto::KV_PRECHECK || role == Role::PrecheckRules {
                             assert_eq!(get(private).await, None, "{what}");
                         }
-                        let stream_info = (role != Role::ScreenRules || bucket != KV_SCREEN)
+                        let stream_info = (!matches!(role, Role::ScreenRules | Role::Console)
+                            || bucket != KV_SCREEN)
                             && role != Role::ForgeBackup
                             && (role != Role::Scheduler
                                 || (bucket != hgl_ai_proto::KV_LOCKS

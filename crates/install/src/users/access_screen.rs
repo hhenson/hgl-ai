@@ -16,11 +16,11 @@ pub(super) fn rows() -> Vec<Row> {
         ),
         row(
             keys(KV_SCREEN, SCREEN_RULE_KEYS),
-            [No, No, No, No, No, R, RW, No, No],
+            [No, No, No, R, No, R, RW, No, No],
         ),
         row(
             keys(KV_SCREEN, SCREEN_LOG_KEYS),
-            [No, No, No, No, No, RW, R, No, No],
+            [No, No, No, R, No, RW, R, No, No],
         ),
         row(keys(KV_PRECHECK, "rules"), [R, R, R, No, No, R, No, RW, No]),
         row(
@@ -45,7 +45,7 @@ pub(super) fn rows() -> Vec<Row> {
         ),
         row(
             Target::StreamInfo(kv(KV_SCREEN)),
-            [No, No, No, No, No, No, R, No, No],
+            [No, No, No, R, No, No, R, No, No],
         ),
     ]
 }

@@ -365,3 +365,59 @@ async fn restricted_controller_reads_digests_and_answers_signed_by_the_screen() 
         d.ack().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn console_reads_rules_and_counts_but_not_intake_or_writes_on_both_layouts() {
+    for accounts in [false, true] {
+        let Some(hub) = Hub::start_layout(accounts, &[], |_, conf| conf) else {
+            return;
+        };
+        hub.bus("hub-admin").await.provision().await.unwrap();
+        let rule: hgl_ai_proto::screen::ScreenRule = serde_json::from_str(
+            r#"{
+            "id":"progress", "kinds":["note"], "roles":["implementor"],
+            "when":"The note reports routine progress.", "action":"close",
+            "cites":"hgl-ai#185", "expires":"20300101T000000Z"
+        }"#,
+        )
+        .unwrap();
+        hub.bus("screen-rules")
+            .await
+            .screen_rule_update(&rule, 0, None)
+            .await
+            .unwrap();
+        hub.bus("screen")
+            .await
+            .screen_log_put(&hgl_ai_proto::screen::ScreenLog {
+                seq: 7,
+                rule: Some("progress".into()),
+                action: hgl_ai_proto::screen::ScreenAction::Close,
+                reply: String::new(),
+                mode: hgl_ai_proto::screen::ScreenMode::Shadow,
+                model: "none".into(),
+            })
+            .await
+            .unwrap();
+        let console = hub.bus("console").await;
+        assert_eq!(
+            console.screen_rules().await.unwrap(),
+            std::slice::from_ref(&rule)
+        );
+        let counts = console.screen_rule_counts().await.unwrap();
+        assert_eq!(counts["progress"].decisions, 1);
+        assert!(console.screen_rule_update(&rule, 1, None).await.is_err());
+        assert!(
+            console
+                .screen_log_put(&hgl_ai_proto::screen::ScreenLog {
+                    seq: 8,
+                    rule: None,
+                    action: hgl_ai_proto::screen::ScreenAction::Wake,
+                    reply: String::new(),
+                    mode: hgl_ai_proto::screen::ScreenMode::Shadow,
+                    model: "none".into(),
+                })
+                .await
+                .is_err()
+        );
+    }
+}
