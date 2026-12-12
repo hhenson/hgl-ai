@@ -1291,6 +1291,10 @@ struct Checkpoint {
     /// digest already used `after`'s ID, so this one needs its own (hgl-ai#688).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     undraft_digest: Option<u64>,
+    /// A review set member whose send the next digest reports: a set goes out in a round
+    /// that may read no note, whose `after` an earlier digest already used (hgl-ai#1769).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    set_digest: Option<u64>,
     /// Round 1 Readys waiting for their repository's review set, by repository
     /// (hgl-ai#1769).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1350,10 +1354,11 @@ impl Checkpoint {
         retry: bool,
     ) -> Result<()> {
         if !self.digest.is_empty() {
-            let id = match (self.checked_digest, self.undraft_digest) {
-                (Some(seq), _) => format!("coord-routing-digest-checked-{seq}"),
-                (None, Some(seq)) => format!("coord-routing-digest-undraft-{seq}"),
-                (None, None) => format!("coord-routing-digest-{}", self.after),
+            let id = match (self.checked_digest, self.undraft_digest, self.set_digest) {
+                (Some(seq), _, _) => format!("coord-routing-digest-checked-{seq}"),
+                (None, Some(seq), _) => format!("coord-routing-digest-undraft-{seq}"),
+                (None, None, Some(seq)) => format!("coord-routing-digest-set-{seq}"),
+                (None, None, None) => format!("coord-routing-digest-{}", self.after),
             };
             if !retry
                 || bus
@@ -1382,6 +1387,7 @@ impl Checkpoint {
             self.digest.clear();
             self.checked_digest = None;
             self.undraft_digest = None;
+            self.set_digest = None;
             self.save(bus, lease, revision).await?;
         }
         Ok(())
@@ -2060,6 +2066,7 @@ impl<'r, G: Gh> Route<'r, G> {
             if let Some(sending) = &mut c.sending {
                 sending.left.retain(|(left, _)| left.seq != m.seq);
             }
+            c.set_digest = Some(m.seq);
             c.save(self.bus, self.lease, revision).await?;
         }
         Ok(())

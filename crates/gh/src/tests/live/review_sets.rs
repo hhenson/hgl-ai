@@ -253,6 +253,20 @@ async fn a_set_of_one_waits_for_its_window_then_goes_as_an_ordinary_review() {
     assert!(stamp.set.is_none(), "a set of one is an ordinary request");
     let c = f.checkpoint().await;
     assert!(c.get("sets").is_none() && c.get("sending").is_none(), "{c}");
+    // The round that sent it read no note: its digest still goes out, under its own id.
+    let digests: Vec<String> = f
+        .sent()
+        .await
+        .into_iter()
+        .map(|n| n.note.body)
+        .filter(|b| b.starts_with("[coord] Review routing"))
+        .collect();
+    assert!(
+        digests
+            .iter()
+            .any(|d| d.contains("alpha#7") && d.contains("→ review by")),
+        "{digests:?}"
+    );
     f.round(&gh, 20).await;
     assert_eq!(f.reviews().await.len(), 1);
     // The digest says the Ready waited and where it went.
