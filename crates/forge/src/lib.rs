@@ -151,6 +151,9 @@ pub struct GateRules {
     /// A clean review receipt from another family is required (ROLE-11).
     pub receipt: bool,
     pub owner_bar: bool,
+    /// Under `owner_bar`, the path prefixes whose change needs the sign-off; empty: every
+    /// change ([`hgl_ai_config::github::RepoGate::signoff_paths`]).
+    pub signoff_paths: Vec<String>,
     pub owner_question_labels: Vec<String>,
     pub global_paths: Vec<String>,
     pub tier3_paths: Vec<String>,
@@ -468,6 +471,7 @@ impl Settings {
         GateRules {
             receipt: r.review_receipt,
             owner_bar: r.owner_bar,
+            signoff_paths: r.signoff_paths,
             owner_question_labels: r.owner_question_labels,
             global_paths,
             tier3_paths: r
@@ -516,6 +520,14 @@ impl Settings {
     /// Whether the train is allowed to operate on this configured repository.
     pub fn train_allowed(&self, repo: &str) -> bool {
         self.repos.iter().any(|r| r == repo) && self.gates.get(repo).is_some_and(|g| g.train)
+    }
+
+    /// `[github.gate.<repo>] small_lines`: the largest diff, in changed lines, that is small
+    /// (default 40; 0 means none is). Pass it to [`hgl_ai_config::github::is_small`].
+    pub fn small_lines(&self, repo: &str) -> u64 {
+        self.gates
+            .get(&self.repo_name(repo))
+            .map_or_else(|| RepoGate::default().small_lines, |gate| gate.small_lines)
     }
 
     pub fn train_wait_minutes(&self, repo: &str) -> u32 {

@@ -1742,6 +1742,7 @@ max_dump_age_secs = 7200
         seq: Some(100),
         handoff_seq: Some(100),
         assign_done_seq: None,
+        sequence_start: None,
     })
     .await
     .unwrap();
