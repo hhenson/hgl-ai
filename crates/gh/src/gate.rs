@@ -25,7 +25,8 @@
 //! The decision is [`decide`], a pure function over [`Facts`] that names the next fact it
 //! needs; [`evaluate`] fetches facts until it decides, and acts unless it is a dry run.
 
-mod carry;
+pub(crate) mod carry;
+pub(crate) mod clean;
 pub(crate) mod generated;
 pub(crate) mod owner_questions;
 pub(crate) mod signoff;
@@ -2398,6 +2399,30 @@ async fn matches_branch_update<F: Forge>(
     let Some(commit) = forge.commit_meta(repo, observed).await? else {
         return Err(Error::BoundedReadNotFound);
     };
+    matches_update(
+        &commit,
+        asked,
+        main,
+        observed,
+        crate::train::history::predict_with_token(
+            &s.clone_url_for(repo),
+            asked,
+            main,
+            forge.git_read_token(),
+        ),
+    )
+    .await
+}
+
+/// The same exact parents and automatic tree are required for a forge update
+/// and for a merge observed in the scratch repository of `land check`.
+async fn matches_update(
+    commit: &forge::CommitMeta,
+    asked: &str,
+    main: &str,
+    observed: &str,
+    prediction: impl Future<Output = Result<crate::train::history::Prediction>>,
+) -> Result<bool> {
     if commit.sha != observed
         || commit.parents.len() != 2
         || !commit
@@ -2409,13 +2434,7 @@ async fn matches_branch_update<F: Forge>(
     {
         return Ok(false);
     }
-    let expected = crate::train::history::predict_with_token(
-        &s.clone_url_for(repo),
-        asked,
-        main,
-        forge.git_read_token(),
-    )
-    .await?;
+    let expected = prediction.await?;
     Ok(
         matches!(expected, crate::train::history::Prediction::Clean(tree) if commit.tree.as_deref() == Some(tree.as_str())),
     )
@@ -3127,6 +3146,46 @@ mod tests {
 
     fn rules() -> GateRules {
         settings().gate_rules(REPO)
+    }
+
+    /// Compare the scratch proof with the landing decision for a review at the parent.
+    #[cfg(feature = "integration-tests")]
+    pub(super) async fn gate_carries(
+        path: &std::path::Path,
+        parent: &str,
+        main: &str,
+        head: &str,
+        tree: &str,
+        files: (&str, &str),
+    ) -> bool {
+        let mut s = settings();
+        s.clone_url = path.to_str().unwrap().into();
+        let meta = serde_json::json!({
+            "sha": head, "tree": {"sha": tree}, "parents": [{"sha": parent}, {"sha": main}]
+        });
+        let gh = FakeGh::default().on("git/commits/", &meta.to_string());
+        let forge = crate::forge::for_repo(&gh, &s, REPO).unwrap();
+        let automatic = matches_branch_update(&forge, &s, REPO, parent, main, head)
+            .await
+            .unwrap();
+        let mut f = allowed();
+        f.main = Some(main.into());
+        f.pr.head = head.into();
+        f.parents = Some(vec![parent.into(), main.into()]);
+        let mut review = receipt();
+        review.head = parent.into();
+        f.receipts = Some(Ok(vec![seen("r1", review)]));
+        let list = |file: &str| FileList {
+            files: vec![file.into()],
+            whole: true,
+        };
+        f.update_files = Some((list(files.0), list(files.1)));
+        f.receipt_carry = Some(Ok(automatic.then(|| vec![parent.into()])));
+        match decide(&f, REPO, head, &rules(), &Opts::default()) {
+            Step::Merge(line) => line.contains("reviewed parent"),
+            Step::Done(o) if o.line.contains("reviewed no") => false,
+            other => panic!("unexpected gate decision: {other:?}"),
+        }
     }
 
     fn outcome(f: &Facts, rules: &GateRules, opts: &Opts) -> Outcome {
