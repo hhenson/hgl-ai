@@ -55,6 +55,8 @@ impl Checkpoint<'_> {
 
 pub(super) struct Tap<'a> {
     pub target: &'a BumpRepo,
+    /// Original release.toml spelling for recovery of legacy checkpoints.
+    pub configured_repo: &'a str,
     pub branch: &'a str,
     pub formula: &'a str,
     pub expected: &'a str,
@@ -83,10 +85,10 @@ impl Tap<'_> {
         let path = format!("Formula/{}.rb", self.formula);
         // Bind recovery to the destination and verified contents. A profile
         // name is a local alias and can change when the working entry goes.
-        let fingerprint = |profile_id: &str| {
+        let fingerprint = |profile_id: &str, repo: &str| {
             let mut identity = self.target.identity();
             identity.profile_id = profile_id.to_owned();
-            identity.repo.make_ascii_lowercase();
+            identity.repo = repo.to_owned();
             crate::tap::sha256_hex(
                 json!([
                     identity,
@@ -102,7 +104,8 @@ impl Tap<'_> {
                 .as_bytes(),
             )
         };
-        let target = fingerprint("");
+        let canonical = self.target.resolved.repo.as_str();
+        let target = fingerprint("", canonical);
         // Only a prior, fully verified pair can explain an already-landed head.
         // Once confirmed, even a later main advance or branch deletion is harmless.
         let recovery = if self.land
@@ -112,16 +115,19 @@ impl Tap<'_> {
                 .map_err(|_| invalid("invalid tap landing progress"))?;
             hgl_ai_proto::check_head(&previous.base)?;
             hgl_ai_proto::check_head(&previous.head)?;
-            // #1849 included the working profile id. Try its legacy or
-            // configured aliases without relaxing any destination field.
+            // #1849 hashed the profile id and inventory key. Outside the
+            // inventory its legacy fallback kept the release.toml spelling.
             let matches = previous.target == target
+                || (self.configured_repo != canonical
+                    && self.configured_repo.eq_ignore_ascii_case(canonical)
+                    && previous.target == fingerprint("legacy", self.configured_repo))
                 || std::iter::once("legacy")
                     .chain(
                         s.forge
                             .iter()
                             .flat_map(|f| f.profiles.keys().map(String::as_str)),
                     )
-                    .any(|id| previous.target == fingerprint(id));
+                    .any(|id| previous.target == fingerprint(id, canonical));
             if !matches || previous.base == previous.head || previous.number == 0 {
                 return Err(invalid(
                     "tap landing progress differs from the verified target",

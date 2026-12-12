@@ -116,7 +116,8 @@ impl Remote {
         s.tap.push_token_file = Some(push.path().display().to_string());
         *self.files.lock().unwrap() = Some((api.path().into(), push.path().into()));
         let source = BumpRepo::resolve(&s, "tool")?;
-        let target = super::super::resolve_authorized_tap(self, &source, &s, "Packages")?;
+        let configured_repo = "Packages";
+        let target = super::super::resolve_authorized_tap(self, &source, &s, configured_repo)?;
         let bottle = matches!(self.case, Case::NoStanza | Case::Bottle).then(|| {
             serde_json::from_value(json!({
                 "workflow":"bottle.yml", "tag":"arm64", "anchor":"  license \"MIT\"\n\n"
@@ -125,6 +126,7 @@ impl Remote {
         });
         let tap = Tap {
             target: &target,
+            configured_repo,
             branch: "release/tool",
             formula: "tool",
             expected: FORMULA,
@@ -412,15 +414,45 @@ async fn owner_advances_base_with_fixed_head_then_rerun_refreshes_and_rechecks_o
 
 #[tokio::test(start_paused = true)]
 async fn tap_checkpoint_survives_a_profile_alias_change_but_not_a_changed_destination() {
-    let remote = Remote::new(Case::LostReadback);
-    assert!(matches!(remote.run().await, Err(Error::LandingStopped(_))));
-    let (mut record, rev) = remote.version().await;
-    // Reproduce #1849's hash with the old working profile and canonical slug.
     let mut s = settings();
     let mut old = BumpRepo::from_resolved(s.resolved_repo("packages"))
         .unwrap()
         .identity();
     old.profile_id = "old-public".into();
+    let mut forge = hgl_ai_config::Forge::default();
+    forge.profiles.insert(
+        old.profile_id.clone(),
+        hgl_ai_config::ForgeProfile {
+            provider: old.provider,
+            owner: old.owner.clone(),
+            api_base: old.api_base.clone(),
+            web_base: old.web_base.clone(),
+            clone_url: format!("{}/{{owner}}/{{repo}}.git", old.web_base),
+        },
+    );
+    s.forge = Some(forge);
+    check_checkpoint_recovery(s, old).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn legacy_checkpoint_preserves_the_release_target_spelling_outside_the_inventory() {
+    let s = settings();
+    assert!(!s.resolved_repos.contains_key("packages"));
+    for repo in ["packages", "Packages"] {
+        let old = BumpRepo::from_resolved(s.resolved_repo(repo))
+            .unwrap()
+            .identity();
+        assert_eq!(old.profile_id, "legacy");
+        assert_eq!(old.repo, repo);
+        check_checkpoint_recovery(s.clone(), old).await;
+    }
+}
+
+async fn check_checkpoint_recovery(s: Settings, old: crate::bump::TargetIdentity) {
+    let remote = Remote::new(Case::LostReadback);
+    assert!(matches!(remote.run().await, Err(Error::LandingStopped(_))));
+    let (mut record, rev) = remote.version().await;
+    // Reproduce #1849's hash independently of the current verifier.
     let fingerprint = |identity: &crate::bump::TargetIdentity| {
         crate::tap::sha256_hex(
             json!([
@@ -437,18 +469,10 @@ async fn tap_checkpoint_survives_a_profile_alias_change_but_not_a_changed_destin
             .as_bytes(),
         )
     };
-    let mut forge = hgl_ai_config::Forge::default();
-    forge.profiles.insert(
-        old.profile_id.clone(),
-        hgl_ai_config::ForgeProfile {
-            provider: old.provider,
-            owner: old.owner.clone(),
-            api_base: old.api_base.clone(),
-            web_base: old.web_base.clone(),
-            clone_url: format!("{}/{{owner}}/{{repo}}.git", old.web_base),
-        },
-    );
-    s.forge = Some(forge);
+    let mut canonical = old.clone();
+    canonical.profile_id.clear();
+    canonical.repo.make_ascii_lowercase();
+    assert_eq!(record.rest["tap"]["target"], fingerprint(&canonical));
     let mut other = old.clone();
     other.owner = "elsewhere".into();
     record.rest["tap"]["target"] = fingerprint(&other).into();
@@ -476,6 +500,9 @@ async fn tap_checkpoint_survives_a_profile_alias_change_but_not_a_changed_destin
         remote.verify_with_settings(true, s.clone()).await.unwrap(),
         8
     );
+    let (confirmed, _) = remote.version().await;
+    assert_eq!(confirmed.rest["tap"]["confirmed"], true);
+    assert_eq!(confirmed.rest["tap"]["target"], fingerprint(&old));
     remote.state.lock().unwrap().main = OWNER;
     assert_eq!(remote.verify_with_settings(true, s).await.unwrap(), 8);
     assert_eq!(remote.state.lock().unwrap().pushes, 1);

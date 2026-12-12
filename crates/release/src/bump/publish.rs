@@ -486,6 +486,7 @@ pub(super) async fn verify<G: Gh>(
                     .and_then(|files| checksum(files, &bottle_asset).ok());
                 let tap = tap::Tap {
                     target: &tap_target,
+                    configured_repo: repo,
                     branch: &branch,
                     formula: formula_name,
                     expected: &expected,
@@ -886,6 +887,7 @@ flow="workflow-pr"
             let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
             let tap = tap::Tap {
                 target: &target,
+                configured_repo: "homebrew-hgraph",
                 branch: "codex/hgl-ai-2026.12.1",
                 formula: "hgl-ai",
                 expected: formula,
