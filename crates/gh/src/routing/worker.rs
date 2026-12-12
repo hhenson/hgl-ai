@@ -983,103 +983,100 @@ mod tests {
 
     #[tokio::test]
     async fn only_standing_trusted_ready_at_snapshot_head_frees_review_load() {
-        use crate::exec::fake::FakeGh;
+        use crate::forge::http::Method;
+        use crate::testutil::forgejo::{Fixture, Hook};
 
         let (mut cfg, hosts) = fixtures();
-        cfg.github.owner = "owner".into();
-        cfg.github.repos = vec!["demo".into()];
-        cfg.github.note_authors = vec!["fleet".into()];
-        let settings = Settings::from_config(&cfg).unwrap();
         let trees = [tree(1)];
         let head = "1".repeat(40);
         let pushed = "2".repeat(40);
-        let pull = |sha: &str| {
-            json!({"state":"open", "draft":false, "number":7, "merged":false, "merge_commit_sha":null,
-            "mergeable":null, "mergeable_state":"unknown",
-            "head":{"ref":"work/issue-1", "sha":sha, "repo":{"full_name":"owner/demo"}},
-            "base":{"ref":"main"}})
-        };
         let ready = |login: &str| {
             json!({"id":1, "user":{"login":login},
             "body":format!("[codex] Ready: demo#7 at {head}"), "created_at":"2026-01-01T00:00:00Z"})
         };
-        let sendback = json!({"id":2, "user":{"login":"owner"},
-            "body":"[codex] Sent back", "created_at":"2026-01-02T00:00:00Z"});
-        let pull_path = "repos/owner/demo/pulls?state=open";
-        let comments_path = "repos/owner/demo/issues/7/comments";
 
-        for (listed, current, comments, counts_review, expected, calls) in [
-            (&head, &head, json!([ready("fleet")]), false, "balanced", 3),
-            (&head, &head, json!([ready("fleet")]), true, "frontier", 0),
-            (
-                &head,
-                &head,
-                json!([ready("stranger")]),
-                false,
-                "frontier",
-                2,
-            ),
-            (
-                &head,
-                &head,
-                json!([ready("fleet"), sendback]),
-                false,
-                "frontier",
-                2,
-            ),
-            (
-                &pushed,
-                &pushed,
-                json!([ready("fleet")]),
-                false,
-                "frontier",
-                2,
-            ),
-            (
-                &head,
-                &pushed,
-                json!([ready("fleet")]),
-                false,
-                "frontier",
-                3,
-            ),
+        for (listed, current, trusted, sent_back, counts_review, expected, calls) in [
+            (&head, &head, "fleet", false, false, "balanced", 3),
+            (&head, &head, "fleet", false, true, "frontier", 0),
+            (&head, &head, "stranger", false, false, "frontier", 2),
+            (&head, &head, "fleet", true, false, "frontier", 2),
+            (&pushed, &pushed, "fleet", false, false, "frontier", 2),
+            (&head, &pushed, "fleet", false, false, "frontier", 3),
         ] {
+            let mut fx = Fixture::new(&["demo"]);
+            fx.s.note_authors = vec!["fleet".into(), fx.s.owner.clone()];
+            let owner = fx.s.owner.clone();
+            fx.api.set(|r| {
+                r.pull(7, listed).branch = Some("work/issue-1".into());
+                let comments = &mut r.issue(7).comments;
+                comments.push(ready(trusted));
+                if sent_back {
+                    comments.push(json!({"id":2, "user":{"login":owner},
+                        "body":"[codex] Sent back", "created_at":"2026-01-02T00:00:00Z"}));
+                }
+            });
+            // A push between the listing and the pull request's own read.
+            let api = fx.api.clone();
+            let moved = current.clone();
+            fx.api.on(
+                Method::Get,
+                "pulls/7",
+                1,
+                Hook::Before(Box::new(move || {
+                    api.set(|r| r.pulls.get_mut(&7).unwrap().head = moved)
+                })),
+            );
             cfg.github.implementor_pool.max_active = 1;
             cfg.github.implementor_pool.count_in_review = counts_review;
             let pool = &cfg.github.implementor_pool;
             let candidates = inspect(pool, &hosts, &trees);
-            let gh = FakeGh::default()
-                .on(pull_path, &json!([pull(listed)]).to_string())
-                .on(comments_path, &comments.to_string())
-                .on("repos/owner/demo/pulls/7", &pull(current).to_string());
-            let waiting = waiting_on_review(&gh, &settings, pool, &candidates)
+            let waiting = fx
+                .run(waiting_on_review(&fx.gh, &fx.s, pool, &candidates))
                 .await
                 .unwrap();
             let result = pick(&[], &[], &candidates, &waiting, pool, &cfg.models);
             assert_eq!(result.seat.unwrap().as_str(), expected);
-            assert_eq!(gh.calls().len(), calls);
+            let full = fx.s.full("demo");
+            let paths: Vec<_> = fx.api.calls().into_iter().map(|c| c.path).collect();
+            let order = [
+                format!("repos/{full}/pulls"),
+                format!("repos/{full}/issues/7/comments"),
+                format!("repos/{full}/pulls/7"),
+            ];
+            assert_eq!(paths, order[..calls], "{expected} {trusted} {sent_back}");
         }
     }
 
     #[tokio::test]
     async fn review_lookup_errors_omit_response_and_diagnostics() {
-        use crate::exec::fake::FakeGh;
+        use crate::forge::http::{Method, Reply};
+        use crate::testutil::forgejo::{Fixture, Hook};
 
-        let gh = FakeGh::default()
-            .fail("/pulls", "\x1b[31m private error and token")
-            .on(
-                "/comments",
+        let fx = Fixture::new(&["demo"]);
+        fx.api.on(
+            Method::Get,
+            "pulls",
+            1,
+            Hook::Fail(Reply::new(500, "\x1b[31m private error and token")),
+        );
+        fx.api.on(
+            Method::Get,
+            "issues/7/comments",
+            1,
+            Hook::Fail(Reply::new(
+                200,
                 r#"{"title":"private title","body":"private body"}"#,
-            );
-        let (mut cfg, _) = fixtures();
-        cfg.github.owner = "owner".into();
-        cfg.github.repos = vec!["demo".into()];
-        let settings = Settings::from_config(&cfg).unwrap();
-        let forge = crate::forge::for_repo(&gh, &settings, "demo").unwrap();
-        let errors = [
-            forge.open_pulls("demo").await.map(|_| ()),
-            forge.comment_records("demo", 7).await.map(|_| ()),
-        ];
+            )),
+        );
+        let errors = fx
+            .run(async {
+                let forge = crate::forge::for_repo(&fx.gh, &fx.s, "demo").unwrap();
+                [
+                    forge.open_pulls("demo").await.map(|_| ()),
+                    forge.comment_records("demo", 7).await.map(|_| ()),
+                ]
+            })
+            .await;
         for error in errors {
             let error = error
                 .map_err(redacted_gh_error(LIST_ERROR))
