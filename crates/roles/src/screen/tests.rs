@@ -846,6 +846,7 @@ fn overlapping_bridge_snapshots_do_not_make_the_same_sender_ambiguous() {
         free_measured: false,
         updated_at: utc_now_stamp(),
         accounts_capable: true,
+        seat_builds: None,
     };
     let mut other = claim.clone();
     assert_eq!(

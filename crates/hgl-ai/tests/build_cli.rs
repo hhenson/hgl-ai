@@ -164,6 +164,8 @@ impl Hub {
         cfg.paths.data_dir = dir.0.join("data").display().to_string();
         cfg.github.clone_url = format!("{}/remotes/{{repo}}.git", dir.0.display());
         cfg.builder.toolchains = vec!["git".into()];
+        // These tests count executions: identical jobs each run (BUILD-26 off).
+        cfg.builder.dedupe = false;
         // The hub's builder builds no Rust: a macOS session lane seeds no toolchain
         // (hgl-ai#778).
         cfg.builder.rust = false;
@@ -1494,6 +1496,8 @@ fn worktree_submission_and_turn_platform_run_return_for_a_session_receipt() {
             start: pushed.clone(),
             created_at: "20261207T000000Z".into(),
             conflicts: Vec::new(),
+            stamp: None,
+            earlier_fetched: false,
             sessions: Default::default(),
             seq: None,
             handoff_seq: None,
@@ -1840,6 +1844,84 @@ fn turn_term_build(
         assert_eq!(summary["reason"], "turn ended");
         assert_eq!(summary["steps"][0]["status"], "stopped");
     }
+}
+
+/// hgl-ai#1742: `build recipe check --tracked` lists the tracked files no step's `paths`
+/// and no `inert` pattern names, with no hub; `--strict` fails while there is one.
+#[test]
+fn recipe_check_tracked_lists_unnamed_files_and_strict_fails_on_them() {
+    let dir = Scratch::new("unnamed");
+    let src = dir.0.join("src");
+    std::fs::create_dir_all(src.join("docs")).unwrap();
+    git(&src, &["init", "--quiet"]);
+    for f in ["a.rs", "docs/n.md", "README.md"] {
+        std::fs::write(src.join(f), f).unwrap();
+    }
+    git(&src, &["add", "."]);
+    git(&src, &["commit", "--quiet", "-m", "initial"]);
+    // Untracked files are not the recipe's concern.
+    std::fs::write(src.join("scratch.txt"), "x").unwrap();
+    let recipe = dir.0.join("r.toml");
+    let write = |inert: &str| {
+        std::fs::write(
+            &recipe,
+            format!(
+                "repo = \"demo\"\n{inert}\n[[step]]\nname = \"a\"\nrun = \"true\"\npaths = [\"*.rs\"]\n"
+            ),
+        )
+        .unwrap();
+    };
+    let check = |global: &[&str], extra: &[&str]| {
+        hgl_ai()
+            .args(global)
+            .args(["build", "recipe", "check", "--tracked"])
+            .arg(&src)
+            .arg("--recipe")
+            .arg(&recipe)
+            .args(extra)
+            .env("HGL_AI_CONFIG", dir.0.join("none.toml"))
+            .env_remove("HGL_AI_TASK_DIR")
+            .env_remove("HGL_AI_TURN")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    write("inert = [\"README.md\"]");
+    let o = check(&[], &[]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "docs/n.md\n");
+    let o = check(&[], &["--strict"]);
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+    let o = check(&["--json"], &["--strict"]);
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+    let j: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(j["ok"], false);
+    assert_eq!(j["enforced"], true);
+    assert_eq!(j["unnamed"], serde_json::json!(["docs/n.md"]));
+    // GIT_LITERAL_PATHSPECS in the environment does not hide the unnamed files.
+    let o = hgl_ai()
+        .args(["build", "recipe", "check", "--strict", "--tracked"])
+        .arg(&src)
+        .arg("--recipe")
+        .arg(&recipe)
+        .env("GIT_LITERAL_PATHSPECS", "1")
+        .env("HGL_AI_CONFIG", dir.0.join("none.toml"))
+        .env_remove("HGL_AI_TASK_DIR")
+        .env_remove("HGL_AI_TURN")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "docs/n.md\n");
+    write("inert = [\"README.md\", \"docs/**\"]");
+    let o = check(&[], &["--strict"]);
+    assert!(o.status.success(), "{}", text(&o));
+    // A recipe without `inert` lists the same files and says it selects nothing by them.
+    write("");
+    let o = check(&[], &[]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "README.md\ndocs/n.md\n");
+    assert!(String::from_utf8_lossy(&o.stderr).contains("no `inert` list"));
 }
 
 #[test]
@@ -3730,13 +3812,18 @@ cat "$dir/$reply"
         assert!(o.status.success(), "{}", text(&o));
         let o = hub.run(&["build", "recipe", "import", beta_file.to_str().unwrap()]);
         assert!(o.status.success(), "{}", text(&o));
-        configure_legacy_gh(&hub, beta_v1);
-        let o = recipe_command(&hub, None, &["--json", "build", "recipe", "check", "beta"]);
-        assert!(o.status.success(), "{}", text(&o));
-        let parsed: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
-        assert_eq!(parsed["recipes"][0]["sources"][0]["head"], LEGACY_HEAD);
+        // With no source configuration the check reads through its own config. A host's
+        // default recipe source (#1802) takes precedence, so only a host without one
+        // can show that; the unit tests cover the default's selection.
         let legacy_reads = hub.dir.0.join("legacy-reads");
-        std::fs::remove_file(&legacy_reads).unwrap();
+        if !Path::new("/etc/hgl-ai/recipe-source.toml").exists() {
+            configure_legacy_gh(&hub, beta_v1);
+            let o = recipe_command(&hub, None, &["--json", "build", "recipe", "check", "beta"]);
+            assert!(o.status.success(), "{}", text(&o));
+            let parsed: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+            assert_eq!(parsed["recipes"][0]["sources"][0]["head"], LEGACY_HEAD);
+            std::fs::remove_file(&legacy_reads).unwrap();
+        }
 
         let parent_sha = "1".repeat(40);
         let merge_sha = "2222222233333333444444445555555566666666";

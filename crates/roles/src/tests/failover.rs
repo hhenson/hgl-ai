@@ -39,6 +39,7 @@ async fn quota_refusal_naks_fails_over_and_tells_the_controller() {
         updated_at: hgl_ai_proto::utc_now_stamp(),
         bridge: None,
         accounts_capable: false,
+        seat_builds: None,
     });
     let (tx, j) = h.start(&["w1"]);
     let a = h.bus.push(
@@ -477,6 +478,7 @@ async fn a_failover_that_breaks_role_9_is_not_taken() {
         updated_at: hgl_ai_proto::utc_now_stamp(),
         bridge: None,
         accounts_capable: false,
+        seat_builds: None,
     });
     let (tx, j) = h.start(&["w1"]);
     let a = h.bus.push(
@@ -644,6 +646,7 @@ async fn same_family_fallback_after_refusal_still_checks_reviewers() {
         updated_at: hgl_ai_proto::utc_now_stamp(),
         bridge: None,
         accounts_capable: false,
+        seat_builds: None,
     });
     let (tx, j) = h.start(&["w1"]);
     let seq = h.bus.push(
@@ -714,6 +717,7 @@ async fn recorded_authors_are_checked_for_failover() {
         updated_at: hgl_ai_proto::utc_now_stamp(),
         bridge: None,
         accounts_capable: false,
+        seat_builds: None,
     });
     let (tx, j) = h.start(&["w1"]);
     let seq = h.bus.push(

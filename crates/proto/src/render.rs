@@ -142,6 +142,17 @@ fn render_at(s: &Summary, width: usize, shown: usize) -> String {
             "  worktree build: the role's tree as it stands, not a pushed commit; no verdict\n",
         );
     }
+    if let Some(r) = &s.reused {
+        let how = match r.how {
+            crate::build::ReuseKind::Attached => "attached to the identical build",
+            crate::build::ReuseKind::Pass => "answered by the recent pass of the identical build",
+        };
+        let _ = writeln!(
+            o,
+            "  reused: {how} {} on {}; nothing ran again (logs: `hgl-ai build log {} STEP`)",
+            r.from, r.host, r.from
+        );
+    }
     if let Some(q) = s.queued_ms {
         let _ = writeln!(o, "  queued {} before it started", ms(q));
     }
@@ -201,6 +212,9 @@ fn render_at(s: &Summary, width: usize, shown: usize) -> String {
             let _ = write!(line, " ({})", skip.reason());
         } else if let Some(selection) = st.selection {
             let _ = write!(line, " ({})", selection.reason());
+        }
+        if let Some(n) = st.changed_paths {
+            let _ = write!(line, " (tests chosen from {n} changed paths)");
         }
         if let Some(r) = &st.reason {
             let _ = write!(line, ": {}", cut(r, width));

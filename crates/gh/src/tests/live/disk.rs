@@ -31,6 +31,7 @@ async fn beat(b: &Bus, free: u64, at: DateTime<Utc>) {
         free_measured: true,
         updated_at: utc_stamp(at),
         accounts_capable: true,
+        seat_builds: None,
     })
     .await
     .unwrap();

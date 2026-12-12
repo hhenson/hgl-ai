@@ -14,7 +14,15 @@ GitHub stays the record (PROTO-1).
   2 h; tick step 7 of the runbook revision decides) and after a notable event (a landing, a
   release, a blocked seat, a gate failing twice). A report is terse Markdown: what
   landed, what is in flight, what is blocked, what changed in the backlog. Reports
-  are kept; the console shows the newest first.
+  are kept; the console shows the newest first. `hgl-ai status post` adds to the
+  controller's first report of each day (`[owner] timezone`) the landing times of the
+  day before (hgl-ai#1740): for the pull requests merged then, the median and 90th
+  percentile of each stage's gap, changes of 40 lines or fewer apart from the rest, and
+  the three slowest. `hgl-ai gh pr timeline` prints the same (`--day DATE`), or one pull
+  request's stage times (`REPO PR`), each with the record it came from (notes, turn and
+  build records, the forge); a stage with no record is `unknown`. It writes nothing. A
+  table that cannot be read in full (any pull request of the day) leaves the report as it
+  is, and the next one tries again; `--day` prints what it can and names the rest.
 - **OWN-2 — Questions.** A question from the controller or triage carries:
   - `id` (the thread), `title` (a short description), `priority` (`p1` blocks work
     now, `p2` blocks work soon, `p3` whenever), and the issue it concerns

@@ -154,6 +154,9 @@ impl<B: BusApi> Bridge<B> {
             free_measured: free.is_some(),
             updated_at,
             accounts_capable: true,
+            seat_builds: Some(hgl_ai_proto::SeatBuilds::from_worktree(
+                self.cfg.builder.worktree,
+            )),
         };
         let publish = async {
             if !self.cfg.power.can_sleep {
