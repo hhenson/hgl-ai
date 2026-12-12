@@ -48,11 +48,21 @@ impl Fixture {
     /// The first repository is the default for `api.set` and relative route hooks.
     /// Use `api.repo(&s.full(name))` for cross-repository evidence.
     pub fn new(names: &[&str]) -> Self {
+        Self::with_settings(settings(), names)
+    }
+
+    pub fn with_settings(mut s: Settings, names: &[&str]) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let mut s = settings();
         s.repos = names.iter().map(|n| n.to_string()).collect();
         for name in names {
+            let url = s.clone_url_for(name);
             on_forgejo(&mut s, name, dir.path());
+            if std::path::Path::new(&url).is_absolute() {
+                s.resolved_repos
+                    .get_mut(&s.repo_name(name))
+                    .unwrap()
+                    .clone_url = url;
+            }
         }
         assert!(!s.github_serves_any());
         let api = Fake::memory(
@@ -111,7 +121,7 @@ impl Fixture {
 pub(crate) struct Repo {
     full: String,
     pub main: String,
-    local: Option<Arc<Repos>>,
+    pub local: Option<Arc<Repos>>,
     pub archived: bool,
     pub pulls: BTreeMap<u64, pulls::Pull>,
     pub issues: BTreeMap<u64, issues::Issue>,
@@ -200,6 +210,8 @@ pub(crate) struct Call {
 }
 
 pub(crate) enum Hook {
+    #[cfg(feature = "integration-tests")]
+    BeforeAsync(std::pin::Pin<Box<dyn Future<Output = ()> + Send>>),
     Before(Box<dyn FnOnce() + Send>),
     After(Box<dyn FnOnce(Reply) -> Result<Reply> + Send>),
     Fail(Reply),
@@ -370,6 +382,11 @@ impl Transport for Fake {
             let after = match self.record(req, path) {
                 Some(Hook::Fail(reply)) => return Ok(reply),
                 Some(Hook::After(f)) => Some(f),
+                #[cfg(feature = "integration-tests")]
+                Some(Hook::BeforeAsync(f)) => {
+                    f.await;
+                    None
+                }
                 Some(Hook::Before(f)) => {
                     f();
                     None
