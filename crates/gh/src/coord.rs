@@ -1145,7 +1145,7 @@ mod tests {
                 for n in [30, 31, 32] {
                     let issue = r.issue(n);
                     issue.created = Some("2026-01-04T15:00:00Z".into());
-                    issue.closed = Some(format!("{today}T00:00:00Z"));
+                    issue.closed_at = Some(format!("{today}T00:00:00Z"));
                 }
             }
         }

@@ -84,10 +84,7 @@ async fn check_repo(
         .filter(|head| !cache.heads.contains_key(*head))
         .collect();
     let auth = fetch_auth(gh.git_read_token(), settings, repo)?;
-    let auth = match &auth {
-        FetchAuth::Github(token) => history::GitRead::Github(token.as_deref()),
-        FetchAuth::Header(header) => history::GitRead::Header(header),
-    };
+    let auth = auth.git_read();
     let conflicts = tokio::time::timeout(
         std::time::Duration::from_secs(90),
         history::conflicting_heads(&settings.clone_url_for(repo), main, &missing, auth),
@@ -105,33 +102,10 @@ async fn check_repo(
     ))
 }
 
-/// The credential of a repository's conflict fetch (hgl-ai#1220).
-#[derive(Debug, PartialEq, Eq)]
-enum FetchAuth {
-    /// GitHub, through `gh`'s credential helper, with this token if any.
-    Github(Option<String>),
-    /// Another forge: this `Authorization` header, never through `gh`.
-    Header(String),
-}
-
-/// The same credential as the repository's API read: another forge's profile token, never
-/// GitHub's; a GitHub repository's own profile token when it has one, else `fleet` (the
-/// token `gh` runs with). A token that cannot be read skips this repository only: it is
-/// not the GitHub sign-in the survey stops for.
-fn fetch_auth(fleet: Option<&str>, settings: &Settings, repo: &str) -> Result<FetchAuth> {
-    let unreadable = |_| invalid("the repository's profile token cannot be read");
-    if !settings.github_serves(repo) {
-        return forge::git_read_header(settings, repo)
-            .map(FetchAuth::Header)
-            .map_err(unreadable);
-    }
-    if settings.has_own_credential(repo) {
-        return forge::read_token(settings, repo)
-            .map(|token| FetchAuth::Github(Some(token)))
-            .map_err(unreadable);
-    }
-    Ok(FetchAuth::Github(fleet.map(str::to_owned)))
-}
+#[cfg(test)]
+use forge::FetchAuth;
+/// The credential of a repository's conflict fetch (hgl-ai#1220): [`forge::fetch_auth`].
+use forge::fetch_auth;
 
 fn add_heads(prs: &mut std::collections::BTreeMap<u64, String>, reading: &RepoRound) -> Result<()> {
     let pulls = reading

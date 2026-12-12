@@ -34,4 +34,5 @@ kind = "homebrew-tap"
 repo = "homebrew-hgraph"
 formula = "hgl-ai"
 flow = "workflow-pr"
+checks = ["linux-formula"]
 merge = false

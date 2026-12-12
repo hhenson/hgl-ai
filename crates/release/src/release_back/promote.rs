@@ -159,6 +159,8 @@ impl ReleaseAlerts for BusAlerts<'_> {
 
 /// Inputs of one release pass.
 pub struct PassOpts<'a> {
+    /// A publication pass may only release its own version commit and tag.
+    pub expected: Option<(&'a str, &'a str)>,
     pub prepare: PrepareOpts<'a>,
     /// FORGE-9: `[release.repos.<repo>] checks`.
     pub checks: &'a [ReleaseCheck],
@@ -175,6 +177,7 @@ impl<'a> PassOpts<'a> {
     ) -> Self {
         let config = settings.release_config.as_ref();
         Self {
+            expected: None,
             checks: config
                 .and_then(|c| c.repos.get(&hgl_ai_proto::repo_key(prepare.repo)))
                 .map_or(&[], |r| &r.checks),
@@ -516,6 +519,9 @@ pub(super) async fn pass_with_tick(
     let repo = repo_key(opts.prepare.repo);
     // Taking the lease fences the hub record and the fork before ownership takes effect (#857).
     let fork_ep = fork_port.git_endpoint(&repo)?;
+    if let Some(bump) = store.load_bump(&repo).await? {
+        bump.check_git(&fork_ep, &public_port.git_endpoint(&repo)?)?;
+    }
     let lease =
         acquire_release_lease_waiting(store, &repo, opts.holder, Some(&fork_ep), LEASE_WAIT)
             .await?;
@@ -552,6 +558,33 @@ async fn pass_held(
     }
     let now = opts.prepare.now;
     let (rec, rev) = store.load_record(repo).await?.unwrap_or_default();
+    if let Some((m, tag)) = opts.expected {
+        let bump = store.load_bump(repo).await?;
+        if !bump.is_some_and(|b| {
+            !b.done && !b.superseded && b.landed.as_deref() == Some(m) && b.tag == tag
+        }) {
+            return Err(invalid("the recorded bump changed before release-back"));
+        }
+        if let Some(handoff) = rec
+            .tag_handoffs
+            .iter()
+            .find(|h| h.fork_commit == m && h.tag == tag)
+        {
+            return Ok(PassOutcome::Released {
+                attempt: handoff.attempt.clone(),
+                release_commit: handoff.release_commit.clone(),
+            });
+        }
+        if rec
+            .attempt
+            .as_ref()
+            .is_some_and(|a| a.fork_commit != m || a.tag.as_deref() != Some(tag))
+        {
+            return Err(invalid(
+                "active release attempt belongs to a different bump",
+            ));
+        }
+    }
     if let Some(tick) = tick
         && rec
             .scheduled_pass
@@ -586,11 +619,11 @@ async fn pass_held(
             pass.save("recording the scheduled pass on the active attempt")
                 .await?;
         }
-        drive(&mut pass, &mut remotes, public_api, now).await?
+        drive(&mut pass, &mut remotes, fork_port, public_api, now).await?
     } else {
         match start_attempt(&mut pass, &mut remotes, fork_port, public_port, opts).await? {
             Some(stop) => stop,
-            None => drive(&mut pass, &mut remotes, public_api, now).await?,
+            None => drive(&mut pass, &mut remotes, fork_port, public_api, now).await?,
         }
     };
     if !matches!(outcome, PassOutcome::Stopped(_)) {
@@ -697,6 +730,11 @@ async fn start_attempt(
         Preparation::RepairRequired(reason) => return Ok(Some(PassOutcome::Stopped(reason))),
     };
     let plan = &prepared.plan;
+    if let Some((m, tag)) = opts.expected
+        && (plan.fork_commit != m || plan.version.as_ref().map(|v| v.tag.as_str()) != Some(tag))
+    {
+        return Err(invalid("prepared release differs from the requested bump"));
+    }
     if !plan.manifest.fixes_public_issues.is_empty() && opts.reply_author.is_none() {
         return Err(invalid(
             "FORGE-11: configure [release] reply_author before a release that closes public issues",
@@ -733,6 +771,7 @@ async fn start_attempt(
 async fn drive(
     pass: &mut Pass<'_>,
     remotes: &mut Remotes<'_>,
+    fork_port: &dyn ReleaseForgePort,
     public_api: &dyn ReleasePublicPort,
     now: DateTime<Utc>,
 ) -> Result<PassOutcome> {
@@ -860,6 +899,9 @@ async fn drive(
                 if main.as_deref() == Some(p.as_str()) {
                     // The update did not arrive: send the same conditional update again.
                     remotes.ensure_release_commit(&a).await?;
+                    if a.tag.is_some() {
+                        fork_port.check_version_blockers(&pass.repo).await?;
+                    }
                     pass.lease.confirm("updating the public main").await?;
                     let public = remotes.public.clone();
                     let target = format!("refs/heads/{}", remotes.opts.prepare.branch);

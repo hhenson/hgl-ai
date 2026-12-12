@@ -68,6 +68,15 @@ impl Fixture {
         }
     }
 
+    /// Serve API calls in memory while the code under test fetches real Git objects.
+    #[cfg(feature = "integration-tests")]
+    pub fn with_clone_url(repo: &str, url: &str) -> Self {
+        let mut fx = Self::new(&[repo]);
+        let key = fx.s.repo_name(repo);
+        fx.s.resolved_repos.get_mut(&key).unwrap().clone_url = url.into();
+        fx
+    }
+
     /// Keep task-local provider construction and the no-gh assertion together.
     pub async fn run<F: Future>(&self, f: F) -> F::Output {
         let result = forge::test_transport::CURRENT
@@ -279,6 +288,22 @@ impl Fake {
                 .hooks
                 .insert((method.as_str().into(), path, n), hook)
                 .is_none()
+        );
+    }
+
+    #[cfg(feature = "integration-tests")]
+    pub fn change_on_read(
+        self: &Arc<Self>,
+        path: &str,
+        n: usize,
+        change: impl FnOnce(&mut Repo) + Send + 'static,
+    ) {
+        let api = Arc::downgrade(self);
+        self.on(
+            Method::Get,
+            path,
+            n,
+            Hook::Before(Box::new(move || api.upgrade().unwrap().set(change))),
         );
     }
 

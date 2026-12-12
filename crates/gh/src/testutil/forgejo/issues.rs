@@ -3,14 +3,15 @@ use super::*;
 #[derive(Default)]
 pub(crate) struct Issue {
     pub title: String,
+    pub closed: bool,
     pub labels: Vec<u64>,
     pub comments: Vec<Value>,
     pub timeline: Vec<Value>,
     /// RFC 3339 times; the defaults stand for an issue opened and last changed long ago.
     pub created: Option<String>,
     pub updated: Option<String>,
-    /// Closed at this time; open while `None`.
-    pub closed: Option<String>,
+    /// Closed at this time (also closed when `closed` is set).
+    pub closed_at: Option<String>,
 }
 
 const LONG_AGO: &str = "2026-12-06T09:00:00Z";
@@ -28,18 +29,19 @@ impl Repo {
             .collect()
     }
 
-    fn issue_open(&self, n: u64) -> bool {
-        self.issues[&n].closed.is_none() && self.pulls.get(&n).is_none_or(|p| p.merged.is_none())
+    pub(super) fn closed(&self, n: u64) -> bool {
+        let i = &self.issues[&n];
+        i.closed || i.closed_at.is_some() || self.pulls.get(&n).is_some_and(|p| p.merged.is_some())
     }
 
     fn issue_json(&self, n: u64) -> Value {
         let pull = self.pulls.contains_key(&n);
         let i = &self.issues[&n];
         let created = i.created.as_deref().unwrap_or(LONG_AGO);
-        json!({"id":n, "number":n, "state":if self.issue_open(n) {"open"} else {"closed"},
+        json!({"id":n, "number":n, "state":if self.closed(n) {"closed"} else {"open"},
             "title":i.title, "created_at":created,
-            "updated_at":i.updated.as_deref().or(i.closed.as_deref()).unwrap_or(created),
-            "closed_at":i.closed, "assignees":[],
+            "updated_at":i.updated.as_deref().or(i.closed_at.as_deref()).unwrap_or(created),
+            "closed_at":i.closed_at, "assignees":[],
             "body":"", "labels": self.issue_labels(n), "user":{"login":"octo"},
             "pull_request":pull.then(|| json!({})), "repository":{"full_name":self.full},
             "html_url":format!("https://forge.example.test/{}/issues/{n}",self.full)})
@@ -70,8 +72,8 @@ impl Repo {
                         self.pulls.contains_key(n) == (query(req.url, "type") == Some("pulls"))
                     })
                     .filter(|n| match query(req.url, "state").unwrap_or("open") {
-                        "open" => self.issue_open(**n),
-                        "closed" => !self.issue_open(**n),
+                        "open" => !self.closed(**n),
+                        "closed" => self.closed(**n),
                         "all" => true,
                         state => panic!("unexpected issue state {state}"),
                     })

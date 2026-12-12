@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use super::*;
 use crate::forge::forgejo::ForgejoForge;
-use crate::forge::http::{Method, Reply};
+use crate::forge::http::{Boxed, Method, Reply, Request, Transport};
 #[cfg(feature = "integration-tests")]
 use crate::forge::{
     BranchPull, BranchPulls, CommentRecord, HeadCommit, IssueSummary, OpenPull, OpenPullEvidence,
@@ -25,7 +25,21 @@ use crate::testutil::forgejo::{
 const WEB: &str = "https://forge.example.test/forge";
 const API: &str = "https://forge.example.test/forge/api/v1";
 const TOKEN: &str = "tok-forgejo-lander";
+const PROFILE: &str = "tok-forgejo-profile";
 const OWNER_LOGIN: &str = "org-alpha";
+
+struct LandingTransport(Arc<Fake>);
+
+impl Transport for LandingTransport {
+    fn send<'a>(&'a self, request: Request<'a>) -> Boxed<'a, Result<Reply>> {
+        // Only the lander may acknowledge a merge, including on restart.
+        // Every other request, including the read-back, uses the profile.
+        let mark = request.method == Method::Post && request.url.ends_with("/merge");
+        let expected = if mark { TOKEN } else { PROFILE };
+        assert!(request.authorization == Some(format!("token {expected}").as_str()));
+        self.0.send(request)
+    }
+}
 
 struct Fx {
     repos: Arc<Repos>,
@@ -33,6 +47,7 @@ struct Fx {
     owner: String,
     _dir: tempfile::TempDir,
     tok: PathBuf,
+    profile: PathBuf,
 }
 
 impl Fx {
@@ -44,12 +59,14 @@ impl Fx {
         let repos = Arc::new(Repos::new());
         let dir = tempfile::tempdir().unwrap();
         let tok = write_secret_file(dir.path(), "lander.tok", TOKEN);
+        let profile = write_secret_file(dir.path(), "profile.tok", PROFILE);
         Self {
             fake: Fake::landing(repos.clone(), owner, API),
             repos,
             owner: owner.into(),
             _dir: dir,
             tok,
+            profile,
         }
     }
 
@@ -60,7 +77,7 @@ impl Fx {
 
     fn forge_with(&self, mirror: bool) -> ForgejoForge<'static> {
         let f = ForgejoForge::with_transport(
-            self.fake.clone(),
+            Arc::new(LandingTransport(self.fake.clone())),
             ResolvedRepo::new(
                 "alpha",
                 ForgeProvider::Forgejo,
@@ -71,7 +88,7 @@ impl Fx {
             ),
             RoleCredential {
                 role: Some("lander".into()),
-                token_file: Some(self.tok.clone()),
+                token_file: Some(self.profile.clone()),
                 landing_token_file: Some(self.tok.clone()),
             },
         )
@@ -758,10 +775,10 @@ async fn landing_errors_carry_no_credential() {
         .unwrap_err();
     assert!(!err.to_string().contains(TOKEN));
     let no_cred = ForgejoForge::with_transport(
-        fx.fake.clone(),
+        Arc::new(LandingTransport(fx.fake.clone())),
         fx.forge().resolved().clone(),
         RoleCredential {
-            token_file: Some(fx.tok.clone()),
+            token_file: Some(fx.profile.clone()),
             ..RoleCredential::default()
         },
     )

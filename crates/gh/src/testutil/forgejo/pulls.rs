@@ -3,8 +3,8 @@ use super::*;
 #[derive(Default)]
 pub(crate) struct Pull {
     pub head: String,
-    pub merged: Option<String>,
     pub draft: bool,
+    pub merged: Option<String>,
     pub title: String,
     pub body: Option<String>,
     pub branch: Option<String>,
@@ -61,7 +61,7 @@ impl Repo {
             FORGEJO_API.trim_end_matches("/api/v1")
         };
         json!({
-            "id": n, "number": n, "state": if merged.is_some() { "closed" } else { "open" },
+            "id": n, "number": n, "state": if self.closed(n) { "closed" } else { "open" },
             // Forgejo marks a pull request whose title has the WIP prefix as a draft.
             "merged": merged.is_some(), "mergeable": true, "draft": p.draft || p.title.starts_with("WIP: "),
             "merge_commit_sha": merged, "title": p.title, "body": p.body.as_deref().unwrap_or("A change."),
@@ -87,9 +87,9 @@ impl Repo {
                 self.pulls
                     .iter()
                     .rev()
-                    .filter(|(_, p)| match state {
-                        "open" => p.merged.is_none(),
-                        "closed" => p.merged.is_some(),
+                    .filter(|(n, _)| match state {
+                        "open" => !self.closed(**n),
+                        "closed" => self.closed(**n),
                         "all" => true,
                         _ => panic!("unexpected pull state {state}"),
                     })
