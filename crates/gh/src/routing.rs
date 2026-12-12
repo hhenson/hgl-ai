@@ -3770,6 +3770,7 @@ mod tests {
                 seq: Some(1),
                 handoff_seq: Some(1),
                 assign_done_seq: None,
+                sequence_start: None,
             })
             .collect();
         Facts {

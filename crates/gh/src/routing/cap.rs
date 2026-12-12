@@ -753,7 +753,7 @@ impl Dispatch<'_> {
             second_task,
             std::convert::identity,
             (std::future::ready(Ok(None)), std::future::ready(Ok(None))),
-            publish,
+            async { Ok(publish.await?) },
         )
         .await
     }
@@ -770,7 +770,7 @@ impl Dispatch<'_> {
             impl Future<Output = Result<Option<R>>>,
             impl Future<Output = Result<Option<R>>>,
         ),
-        publish: impl Future<Output = hgl_ai_bus::Result<hgl_ai_bus::SendReceipt>>,
+        publish: impl Future<Output = Result<hgl_ai_bus::SendReceipt>>,
     ) -> Result<Admission<R>> {
         if note.kind != Kind::Assign {
             return Err(crate::invalid("dispatch requires an assignment"));

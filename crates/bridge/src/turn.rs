@@ -63,6 +63,7 @@ pub struct Job {
     pub set_trees: Vec<(u64, TaskKey, Create)>,
     /// (seq, delivery count, note)
     pub notes: Vec<(u64, u64, Note)>,
+    pub sequence_start: Option<Box<hgl_ai_proto::SequenceAdmission>>,
     pub tick_notes: Vec<(u64, u64, Note)>,
     /// Resolved build summaries for protected build receipts and coordinator recovery notices.
     pub resolved_receipts: std::collections::HashMap<u64, hgl_ai_proto::build::Summary>,

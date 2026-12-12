@@ -395,6 +395,7 @@ async fn tree_remove_deregisters_missing_and_forget_is_admin_scoped() {
             seq: Some(3),
             handoff_seq: Some(3),
             assign_done_seq: Some(3),
+            sequence_start: None,
         };
         for rec in [
             retired("retired-host"),
@@ -3973,6 +3974,7 @@ async fn assign_and_pick_worker_refuse_held_task_naming_seat_and_allow_after_end
         seq: Some(10),
         handoff_seq: Some(10),
         assign_done_seq: Some(10),
+        sequence_start: None,
     })
     .await
     .unwrap();

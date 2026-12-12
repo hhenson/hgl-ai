@@ -243,8 +243,13 @@ impl Bus {
         {
             return Ok(());
         }
-        self.publish_note(note, id, Some(latest.map_or(0, |m| m.sequence)), None)
-            .await?;
+        self.publish_note(
+            note,
+            id,
+            Some(crate::NoteFence::Subject(latest.map_or(0, |m| m.sequence))),
+            None,
+        )
+        .await?;
         Ok(())
     }
 
