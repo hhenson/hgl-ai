@@ -496,6 +496,13 @@ pub trait LandingChecks: Sync {
         async { Ok(None) }
     }
 
+    /// Persist the start of a potentially successful submission. Call after
+    /// preflight, immediately before the merge request or push to main.
+    /// An error here must prevent that write.
+    fn before_dispatch(&self) -> impl Future<Output = Result<()>> + Send {
+        async { Ok(()) }
+    }
+
     /// Task issues the pull request is declared to close (from `--closes`, PR/task
     /// ledgers, registered trees, or configured branch prefix), in addition to any
     /// `Closes-task:` field in the pull request body.

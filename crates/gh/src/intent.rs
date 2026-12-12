@@ -311,9 +311,9 @@ pub fn begin(
             let mut n = p.clone();
             n.by = by;
             n.pins |= pins;
-            // On restart the qualifying receipt may have changed. Record this
-            // attempt's proof before submission, preserving any sent request.
-            if !p.sent {
+            // A crash can leave sent=false after the forge accepted a request.
+            // Only replace the evidence while dispatch is known not to have begun.
+            if p.pre_dispatch && !p.sent {
                 n.same_patch = same_patch;
             }
             if n == *p {
@@ -327,6 +327,18 @@ pub fn begin(
         // Not after a MERGE verdict (rules 1, 6); never rewritten (row 18).
         (s, _) => Err(format!("its landing record is {s:?}; left as it is")),
     }
+}
+
+/// Fence the last point before submission. Once this write succeeds, even
+/// losing the acknowledgement cannot let a retry change the carry marker.
+pub(crate) fn dispatch(p: &Progress) -> Change {
+    if !p.pre_dispatch || p.sent {
+        return Change::Keep;
+    }
+    let mut p = p.clone();
+    p.pre_dispatch = false;
+    p.updated_at = hgl_ai_proto::utc_now_stamp();
+    Change::Write(Box::new(p))
 }
 
 /// A bare failed status can complete an earlier answer for the same request.
@@ -366,6 +378,7 @@ pub fn sent(p: &Progress, res: &Merge, fresh: bool, failure: Option<&mut String>
     }
     let mut p = p.clone();
     p.sent = true;
+    p.pre_dispatch = false;
     p.uuid = uuid;
     if let Some(why) = failure {
         p.record_failure(res.uuid(), why);
@@ -707,6 +720,14 @@ mod tests {
                 panic!("retry must persist the changed proof")
             };
             assert_eq!(updated.same_patch, !carried);
+            // Dispatch accepted, acknowledgement write interrupted. The
+            // durable record still has sent=false, as do legacy intents.
+            let Change::Write(in_flight) = dispatch(&prior) else {
+                panic!("dispatch must be durable before submission")
+            };
+            assert!(!in_flight.sent && !in_flight.pre_dispatch);
+            assert_eq!(retry(&in_flight).change, Change::Keep);
+            assert_eq!(in_flight.same_patch, carried);
             prior.sent = true;
             assert_eq!(retry(&prior).change, Change::Keep);
         }

@@ -3979,14 +3979,12 @@ async fn land_reuses_approval_after_interruption_before_put() {
     assert!(!error.to_string().contains("private"));
     assert_eq!(posts(&gh, "/reviews"), 1);
     assert_eq!(posts(&gh, "/merge-async"), 0);
-    assert_eq!(
-        crate::progress::read(&b, "alpha", 7)
-            .await
-            .unwrap()
-            .unwrap()
-            .head,
-        HEAD
-    );
+    let pending = crate::progress::read(&b, "alpha", 7)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending.head, HEAD);
+    assert!(pending.pre_dispatch && !pending.same_patch);
 
     let gh = landing_gh(|g| g);
     let resumed = land::land(&gh, &s, &bus(&h).await, "alpha", 7, HEAD, &opts)

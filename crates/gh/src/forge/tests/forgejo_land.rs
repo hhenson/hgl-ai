@@ -339,6 +339,31 @@ async fn two_landers_race_one_tip_and_one_lands() {
     assert_eq!(fx.fake.merged(15 - winner), None);
 }
 
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn failed_dispatch_record_stops_the_forgejo_push_to_main() {
+    struct Stop;
+    impl LandingChecks for Stop {
+        async fn before_dispatch(&self) -> Result<()> {
+            Err(crate::invalid("could not record dispatch"))
+        }
+    }
+    let fx = Fx::new();
+    let base = fx.repos.base.clone();
+    let err = fx
+        .forge()
+        .merge_at_head(&fx.target(7), &base, Guard::new(None, None), &Stop)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("could not record dispatch"),
+        "{err}"
+    );
+    assert!(fx.repos.staged(7).is_some());
+    assert_eq!(fx.repos.main(), base);
+    assert_eq!(fx.fake.merged(7), None);
+}
+
 /// PC-10, stopped after the merge was staged and before `main` moved: the restart lands the
 /// same staged merge once.
 #[tokio::test]

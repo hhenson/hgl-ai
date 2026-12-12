@@ -3009,6 +3009,7 @@ async fn merge_step<F: Forge>(
         main,
         bus,
         lock,
+        rec.as_ref(),
         (opts.by == Lander::Coordinator).then_some((s, repo, opts.closes)),
         &s.review_bot,
         same_patch.map_or(&[][..], |p| p.ancestors.as_slice()),
