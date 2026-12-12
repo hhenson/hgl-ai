@@ -28,6 +28,7 @@ async fn intake_suppresses_handled_items_and_only_announces_a_later_reopen() {
         seq: None,
         handoff_seq: None,
         assign_done_seq: None,
+        sequence_start: None,
     })
     .await
     .unwrap();

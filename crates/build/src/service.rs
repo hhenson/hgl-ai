@@ -898,6 +898,14 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
         .expect("a blocking task panicked")
 }
 
+/// How often a lane confirms its lease, and how long a refresh may go unconfirmed before
+/// the lane stops: half the bucket's `max_age`. A builder that stops after half of it is
+/// gone before the lease can expire and another take the label (PROTO-6).
+fn lease_refresh(heartbeat: Duration, max_age: Duration) -> (Duration, Duration) {
+    let every = heartbeat.min(max_age / 6).max(Duration::from_millis(50));
+    (every, max_age / 2)
+}
+
 async fn lane_loop(
     bus: Arc<Bus>,
     lane: Arc<Lane>,
@@ -1012,11 +1020,7 @@ async fn lane_loop(
         .locks_max_age()
         .await
         .unwrap_or(hgl_ai_bus::LOCKS_MAX_AGE);
-    let every = settings
-        .heartbeat
-        .min(max_age / 6)
-        .max(Duration::from_millis(50));
-    let deadline = max_age / 2;
+    let (every, deadline) = lease_refresh(settings.heartbeat, max_age);
     let lease = Arc::new(tokio::sync::Mutex::new(Some(lease)));
     let lost: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     // Stops this lane taking jobs: the service's shutdown, a handover, or the lease lost.
@@ -3677,6 +3681,31 @@ mod tests {
     use hgl_ai_proto::build::StepSummary;
 
     use super::*;
+
+    /// hgl-ai#1582: a lane stops a lease unconfirmed for half its `max_age` — before the
+    /// bucket can expire it and another builder take the label — whatever the heartbeat.
+    /// The test holds the deadline arithmetically, so it covers the upper bound a live
+    /// run cannot assert without a loaded host stretching it.
+    #[test]
+    fn a_lease_unconfirmed_for_half_its_max_age_stops_the_lane() {
+        let max_age = Duration::from_secs(4);
+        let (every, deadline) = lease_refresh(Duration::from_millis(300), max_age);
+        assert_eq!(every, Duration::from_millis(300));
+        assert_eq!(deadline, Duration::from_secs(2));
+        assert!(deadline < max_age);
+
+        // A heartbeat slower than the lease allows is capped by it; the deadline is
+        // still half the max age.
+        let (every, deadline) = lease_refresh(Duration::from_secs(30), max_age);
+        assert_eq!(every, max_age / 6);
+        assert_eq!(deadline, max_age / 2);
+
+        // A tiny max age keeps the refresh floor, and the deadline scales with it.
+        let (every, deadline) =
+            lease_refresh(Duration::from_millis(300), Duration::from_millis(60));
+        assert_eq!(every, Duration::from_millis(50));
+        assert_eq!(deadline, Duration::from_millis(30));
+    }
 
     /// hgl-ai#1741: a landing's build starts before every build asked at Ready, whatever
     /// their order in the inbox; each kind keeps its own order.

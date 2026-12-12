@@ -1131,20 +1131,10 @@ async fn run_landing(ctx: &Ctx, cmd: Cmd) -> anyhow::Result<i32> {
     if takes_lock {
         s.landing_host_id = Some(crossing::landing_host_id(&cfg)?);
     }
-    // Preflight precedes GitHub authentication on the landing path.
-    let launch = if matches!(cmd, Cmd::ApproveAndMerge { .. }) {
-        GhLaunch::Unattended
-    } else {
-        GhLaunch::Operator
-    };
-    let gh = match &cmd {
-        Cmd::MergeIfClean(g) => repo_gh(&cfg, &s, &g.repo, launch)?,
-        Cmd::Land(a) => repo_gh(&cfg, &s, &a.gate.repo, launch)?,
-        _ => configured_gh(&cfg, launch)?,
-    };
     let audit = audit_gh(&cmd);
     let result = match cmd {
         Cmd::MergeIfClean(a) => {
+            let gh = repo_gh(&cfg, &s, &a.repo, GhLaunch::Operator)?;
             Box::pin(crossing::run(
                 ctx,
                 &cfg,
@@ -1155,6 +1145,7 @@ async fn run_landing(ctx: &Ctx, cmd: Cmd) -> anyhow::Result<i32> {
             .await
         }
         Cmd::Land(a) => {
+            let gh = repo_gh(&cfg, &s, &a.gate.repo, GhLaunch::Operator)?;
             Box::pin(crossing::run(
                 ctx,
                 &cfg,
@@ -1169,7 +1160,7 @@ async fn run_landing(ctx: &Ctx, cmd: Cmd) -> anyhow::Result<i32> {
             pr,
             head,
             main,
-        } => match Box::pin(crossing::receive(&cfg, &s, &gh, &repo, pr, &head, &main)).await {
+        } => match Box::pin(crossing::receive(&cfg, &mut s, &repo, pr, &head, &main)).await {
             Ok(code) => Ok(code),
             Err(e) => {
                 eprintln!("{}", land::status_line(&e.to_string()));
@@ -1522,6 +1513,7 @@ async fn run_github_inner(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                         "draft_pr": batch.draft_pr, "omitted": batch.omitted,
                         "carry_candidate": batch.carry_candidate(),
                         "reviewer_families": batch.reviewer_families,
+                        "small": batch.small.iter().map(|(pr, lines)| serde_json::json!({"pr": pr, "lines": lines})).collect::<Vec<_>>(),
                     })
                 );
             } else {
@@ -1552,6 +1544,9 @@ async fn run_github_inner(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                     .map(|f| f.as_str())
                     .collect::<Vec<_>>();
                 println!("independent reviewer families {}", families.join(", "));
+                for line in batch.small_notes() {
+                    println!("{line}");
+                }
             }
             Ok(EXIT_OK)
         }

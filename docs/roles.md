@@ -85,7 +85,13 @@ In practice:
   (quiet windows on hot files). Does not approve or merge; implements only a spike that
   proves a design, never on `main` directly (HPH, 2026-11-27).
   Records that an owner-bar PR matches the agreed design with
-  `hgl-ai gh signoff REPO PR HEAD --body-file FILE`.
+  `hgl-ai gh signoff REPO PR HEAD --body-file FILE`. Under
+  `[github.gate.<repo>] signoff_paths`, only a pull request that changes a file under
+  one of its prefixes, by the old or the new name, against its merge base with `main`,
+  needs the sign-off: a change to rule text, not one to tests, conformance cases or
+  scripts alone, which needs a clean receipt from another family and the gate. A file
+  list that cannot be read counts as needing it. Owner ruling 2026-12-11, relayed by the
+  operator (note 66308, quoted on hgl-ai#1751).
 - **ROLE-5 — Implementor** (`w1`..`wN`). One bounded issue at a time in the
   worktree its bridge made. Under the designer-slowness trial (owner 2026-12-11
   ~23:05 GST, hgl-ai#1794, item B) a seat holds one task until its pull request
@@ -292,11 +298,12 @@ In practice:
   hgl-ai#1704, #1710, #1749 and #1753 singly and first." A clean pull request
   lands singly, in the order of its clean receipt; the gate's builds start at
   Ready (ROLE-10); a review at the exact head, the gate on the exact merged tree
-  and a sign-off where the paths need one are unchanged. No configuration setting
-  and no controller or operator reason is an exception. The 2026-12-11 morning
-  rule that landed reviewed pull requests together, with its batch review
-  (hgl-ai#195) and batch landing (hgl-ai#201) mechanics, is replaced by this
-  trial.
+  and a sign-off where the paths need one are unchanged. `hgl-ai land check REPO
+  PR [HEAD]` reads the Land prerequisites of one pull request and names the others
+  in its repository that are ready too (hgl-ai#1761). No configuration setting and
+  no controller or operator reason is an exception. The 2026-12-11 morning rule
+  that landed reviewed pull requests together, with its batch review (hgl-ai#195)
+  and batch landing (hgl-ai#201) mechanics, is replaced by this trial.
 - **Endorsed behaviour is recorded (owner 2026-12-11).** When the owner approves of
   something a role did, as well as when he corrects one, the seat that hears it
   records it for every role: a rule in this file (or the role's runbook) with the

@@ -2,7 +2,7 @@
 
 #![cfg(all(unix, feature = "integration-tests"))]
 
-use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+use std::os::fd::{FromRawFd as _, OwnedFd};
 use std::process::{Command, Stdio};
 
 fn closed_pipe() -> OwnedFd {
@@ -67,10 +67,11 @@ fn invalid_option_preserves_the_parse_exit_status() {
 
 #[test]
 fn a_closed_non_stdout_writer_returns_broken_pipe() {
-    let writer = closed_pipe();
+    // The probe closes the read end of a pipe it creates itself: passing a write fd
+    // from this process let a concurrent test thread's fork inherit the read end and
+    // keep it open, so the write sometimes succeeded (hgl-ai#1772).
     let output = Command::new(env!("CARGO_BIN_EXE_hgl-ai"))
         .arg("__test-closed-writer")
-        .arg(writer.as_raw_fd().to_string())
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");

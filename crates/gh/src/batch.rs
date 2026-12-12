@@ -81,6 +81,10 @@ pub struct Batch {
     #[serde(default, alias = "carry")]
     drop_source: Option<DropSource>,
     pending: Option<Drop>,
+    /// The members that are small at their heads (PR, changed lines), as `open` counted
+    /// them; not recorded.
+    #[serde(skip)]
+    pub small: Vec<(u64, u64)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,6 +134,17 @@ impl Batch {
                     .iter()
                     .all(|m| !source.overlaps.contains(&m.pr))
         })
+    }
+
+    /// One line for each small member: it never has to wait for a batch, and its place here
+    /// is the controller's exception (docs/roles.md).
+    pub fn small_notes(&self) -> Vec<String> {
+        self.small
+            .iter()
+            .map(|(pr, lines)| {
+                format!("#{pr} is small ({lines} lines): it does not have to wait for this batch")
+            })
+            .collect()
     }
 
     fn draft(&self) -> Result<u64> {
@@ -218,7 +233,19 @@ impl<G: Gh> Service<'_, G> {
             }
             self.verify_draft(b, &[&b.tip]).await?;
             self.verify_members(&main, &b.members, false).await?;
-            return Ok(b.clone());
+            // `small` is not recorded: count the recorded heads again, so a repeated open
+            // reports the same small members as the first.
+            let url = self.settings.clone_url_for(self.repo);
+            let git = Git::fetch(&url, &main, &b.members, self.gh.git_read_token()).await?;
+            let mut batch = b.clone();
+            batch.small = small_members(
+                &git,
+                &main,
+                &batch.members,
+                self.settings.small_lines(self.repo),
+            )
+            .await?;
+            return Ok(batch);
         }
         let trees = self.bus.trees().await?;
         let input = if let Some(b) = &existing {
@@ -265,8 +292,16 @@ impl<G: Gh> Service<'_, G> {
                 dropped: Vec::new(),
                 pending: None,
                 drop_source: None,
+                small: Vec::new(),
             }
         };
+        batch.small = small_members(
+            &git,
+            &batch.main,
+            &batch.members,
+            self.settings.small_lines(self.repo),
+        )
+        .await?;
         let Some(lock) = lock else {
             self.verify_members(&batch.main, &batch.members, true)
                 .await?;
@@ -489,6 +524,34 @@ impl<G: Gh> Service<'_, G> {
             .paths
             .is_subset(&dropped))
     }
+}
+
+/// The members whose diff at their head is small ([`hgl_ai_config::github::is_small`] under
+/// `limit`), with their changed lines: counted from Git for the exact head, so a head that
+/// moved is counted again by the next `open`. Never refuses a member.
+async fn small_members(
+    git: &Git,
+    main: &str,
+    members: &[Member],
+    limit: u64,
+) -> Result<Vec<(u64, u64)>> {
+    let mut counts = Vec::with_capacity(members.len());
+    for member in members {
+        let changes = git.member_changes(main, member).await?;
+        counts.push((member.pr, changes.additions, changes.deletions));
+    }
+    Ok(small_among(&counts, limit))
+}
+
+/// The `(pr, additions, deletions)` rows that are small under `limit`, as (pr, changed lines).
+fn small_among(counts: &[(u64, u64, u64)], limit: u64) -> Vec<(u64, u64)> {
+    counts
+        .iter()
+        .filter(|(_, additions, deletions)| {
+            hgl_ai_config::github::is_small(*additions, *deletions, limit)
+        })
+        .map(|(pr, additions, deletions)| (*pr, additions.saturating_add(*deletions)))
+        .collect()
 }
 
 fn prefix(repo: &str) -> String {

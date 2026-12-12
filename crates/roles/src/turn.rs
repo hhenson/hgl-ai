@@ -812,13 +812,17 @@ impl<B: BusApi> Execution<'_, B> {
             if let Some(n) = handoff {
                 f.handoff_seq = Some(n);
             }
+            let admitted = implementor && job.sequence_start.is_some();
+            if admitted {
+                f.sequence_start.clone_from(&job.sequence_start);
+            }
             let reclassed = (f.class, f.class_seq) != (class, class_seq);
             if reclassed {
                 tracing::info!(seat = %name, target = %job.target, from = ?f.class, to = ?class, ?class_seq, "task class");
                 f.class = class;
                 f.class_seq = class_seq;
             }
-            if (added_author || reclassed || handoff.is_some())
+            if (added_author || reclassed || handoff.is_some() || admitted)
                 && let Err(e) = hgl_ai_tree::write_task(&dir, f)
             {
                 return Outcome::PrepFailed(format!("recording the family and class: {e}"));
@@ -1688,6 +1692,7 @@ mod tests {
             class_seq: None,
             handoff_seq: None,
             assign_done_seq: None,
+            sequence_start: None,
             local_branch: None,
         };
         hgl_ai_tree::write_task(dir.path(), &task).unwrap();
@@ -1764,6 +1769,7 @@ mod tests {
             seq: handoff_seq,
             handoff_seq,
             assign_done_seq: None,
+            sequence_start: None,
         };
         let w1 = rec("w1", Some(Simple), Some(3), Some(3));
         let w2 = rec("w2", Some(Complex), Some(7), Some(7));
