@@ -3822,29 +3822,48 @@ mod tests {
                 }]}}]
             }}}}});
             let gh = FakeGh::default().on("reviewThreads", &response.to_string());
-            let mut f = allowed();
-            assert_eq!(
-                blocking_threads(&gh, &s, REPO, &f.pr).await.unwrap(),
-                blocked
-            );
-            let threads = forge::for_repo(&gh, &s, REPO)
-                .unwrap()
-                .review_threads(REPO, f.pr.number)
-                .await
-                .unwrap();
-            f.threads = Some(unresolved_threads(&threads, &s.review_bot));
-            for train in [false, true] {
-                let opts = Opts {
-                    train,
-                    ..Opts::default()
-                };
-                match decide(&f, REPO, HEAD, &rules(), &opts) {
-                    Step::Merge(_) if blocked == 0 => {}
-                    Step::Done(o) if blocked == 1 && o.kind == Kind::Blocked => {
-                        assert!(o.line.contains("unresolved threads") && !o.approved());
-                    }
-                    other => panic!("{other:?}"),
+            check_thread(&gh, &s, blocked).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn human_findings_block_even_at_the_bot_login_or_with_the_bot_disabled() {
+        for disabled in [false, true] {
+            let mut fx = gate_fixture(REPO);
+            let login = if disabled {
+                fx.s.review_bot.clear();
+                "reviewer"
+            } else {
+                assert!(!fx.s.review_bot.is_empty());
+                &fx.s.review_bot
+            };
+            fx.api.thread(7, login);
+            fx.api.state().reviews[0].2["body"] = "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-orange?style=flat)</sub></sub> A finding**".into();
+            fx.run(check_thread(&fx.gh, &fx.s, 1)).await;
+            fx.api.assert_read_only();
+        }
+    }
+
+    async fn check_thread(gh: &impl Gh, s: &Settings, blocked: u64) {
+        let mut f = allowed();
+        assert_eq!(blocking_threads(gh, s, REPO, &f.pr).await.unwrap(), blocked);
+        let threads = forge::for_repo(gh, s, REPO)
+            .unwrap()
+            .review_threads(REPO, f.pr.number)
+            .await
+            .unwrap();
+        f.threads = Some(unresolved_threads(&threads, &s.review_bot));
+        for train in [false, true] {
+            let opts = Opts {
+                train,
+                ..Opts::default()
+            };
+            match decide(&f, REPO, HEAD, &rules(), &opts) {
+                Step::Merge(_) if blocked == 0 => {}
+                Step::Done(o) if blocked == 1 && o.kind == Kind::Blocked => {
+                    assert!(o.line.contains("unresolved threads") && !o.approved());
                 }
+                other => panic!("{other:?}"),
             }
         }
     }
@@ -5112,6 +5131,93 @@ mod tests {
         assert_update(&fx);
     }
 
+    #[tokio::test]
+    async fn a_lagging_pr_base_refuses_tier_counts_for_a_different_merge_base() {
+        let repo = tier::LANDING_REPO;
+        let mut fx = tier_fixture("docs/help.md", &["tier-1"], false);
+        fx.s = without_receipts(fx.s, &[repo]);
+        fx.s.gates.get_mut(repo).unwrap().verdicts.clear();
+        // HEAD already contains MAIN. The advertised diff still starts at its parent.
+        fx.api.set(|r| {
+            let cached = "b".repeat(40);
+            r.commit(MAIN, &cached);
+            r.pulls.get_mut(&7).unwrap().base = Some(cached);
+        });
+        let err = check_gate(&fx, None, repo, HEAD, &Opts::default(), true)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("could not verify the landing tier"),
+            "{err}"
+        );
+        fx.api.assert_read_only();
+        assert!(
+            !fx.api
+                .calls()
+                .iter()
+                .any(|c| c.path.ends_with("/pulls/7/files"))
+        );
+    }
+
+    // GitHub can count a live comparison independently and pin the update PUT (#1782).
+    #[cfg(feature = "integration-tests")]
+    #[tokio::test]
+    async fn github_lagging_base_compares_one_live_file_and_pins_the_update() {
+        let Some(hub) = crate::live_tests::hub() else {
+            return;
+        };
+        let bus = crate::live_tests::bus(&hub).await;
+        let mut s = without_receipts(settings(), &[tier::LANDING_REPO]);
+        let repo = tier::LANDING_REPO;
+        s.gates.get_mut(repo).unwrap().verdicts.clear();
+        let mut pr = crate::testutil::tiered_pr(&s, HEAD, &"b".repeat(40), &["tier-1"]);
+        pr["changed_files"] = 2.into();
+        let full = s.full(repo);
+        let gh = FakeGh::default()
+            .on(&format!("compare/{MAIN}...{HEAD}"), r#"{"files":[{"filename":"docs/help.md","status":"modified","additions":1,"deletions":0}]}"#)
+            .on(&format!("compare/{HEAD}...{MAIN}"), r#"{"ahead_by":1,"files":[{"filename":"docs/help.md"}]}"#)
+            .on("update-branch", "{}")
+            .on("closingIssuesReferences", &serde_json::json!({"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"pageInfo":{"hasNextPage":false},"nodes":[{"number":980,"repository":{"nameWithOwner":full}}]}}}}}).to_string())
+            .on("/events?per_page=100", "[]")
+            .on("issues/7/comments", &fixture("comments-clean.json"))
+            .on("issues/7", &serde_json::json!({"number": 7, "labels": [], "pull_request": {}, "repository_url": format!("https://api.github.com/repos/{full}")}).to_string())
+            .on("issues/980", &serde_json::json!({"number": 980, "labels": [], "repository_url": format!("https://api.github.com/repos/{full}")}).to_string());
+        gh.rules
+            .lock()
+            .unwrap()
+            .extend(fake().rules.into_inner().unwrap());
+        let gh = gh.on("pulls/7", &pr.to_string());
+        let out = read_then_evaluate(
+            &gh,
+            &s,
+            Some(&bus),
+            repo,
+            7,
+            HEAD,
+            &Opts::default(),
+            true,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.kind(), Kind::Updated, "{}", out.line);
+        let calls = gh.calls();
+        let tier_compare = format!("compare/{MAIN}...{HEAD}?per_page=1");
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|call| call.contains(&tier_compare))
+                .count(),
+            2
+        );
+        let expected_head = format!("expected_head_sha={HEAD}");
+        assert!(calls.iter().any(|call| call.contains("-X PUT")
+            && call.contains("update-branch")
+            && call.contains(&expected_head)));
+    }
+
     #[test]
     fn tier_one_requires_an_independent_receipt_and_blocks_findings_at_the_head() {
         let repo = tier::LANDING_REPO;
@@ -5380,8 +5486,7 @@ mod tests {
         assert!(o.line.contains("asynchronous merge failed: conflict"));
     }
 
-    #[tokio::test]
-    async fn evaluate_brings_up_to_date() {
+    fn behind_main_fixture() -> Fixture {
         let mut fx = gate_fixture(REPO);
         fx.s = without_receipts(fx.s, &[REPO]);
         fx.api.set(|r| {
@@ -5391,12 +5496,105 @@ mod tests {
             r.file(MAIN, "crates/x/src/lib.rs", "main");
             r.file(HEAD, "crates/x/src/lib.rs", "head");
         });
+        fx
+    }
+
+    #[tokio::test]
+    async fn evaluate_brings_up_to_date() {
+        let fx = behind_main_fixture();
         let o = check_gate(&fx, None, REPO, HEAD, &Opts::default(), true)
             .await
             .unwrap();
         assert_eq!(o.kind, Kind::Updated, "{}", o.line);
         assert!(o.retry);
         assert_update(&fx);
+    }
+
+    #[tokio::test]
+    async fn forgejo_refuses_a_push_at_the_last_read_before_update() {
+        let fx = behind_main_fixture();
+        // Replay the successful path up to its last pull read, immediately before POST.
+        let out = check_gate(&fx, None, REPO, HEAD, &Opts::default(), true)
+            .await
+            .unwrap();
+        assert_eq!(out.kind(), Kind::Updated, "{}", out.line);
+        assert_update(&fx);
+        let reads = fx
+            .api
+            .calls()
+            .iter()
+            .take_while(|c| c.method == Method::Get)
+            .filter(|c| c.path.ends_with("/pulls/7"))
+            .count();
+        let fx = behind_main_fixture();
+        fx.api.change_on_read("pulls/7", reads, |r| {
+            let new = "d".repeat(40);
+            r.commit(&new, HEAD);
+            r.pulls.get_mut(&7).unwrap().head = new;
+        });
+        let out = check_gate(&fx, None, REPO, HEAD, &Opts::default(), true)
+            .await
+            .unwrap();
+        assert_eq!(out.kind(), Kind::Blocked, "{}", out.line);
+        assert!(
+            out.line.contains("head moved before its update"),
+            "{}",
+            out.line
+        );
+        fx.api.assert_read_only();
+    }
+
+    // The Forgejo update POST has no expected_head_sha (#1862). Keep GitHub's pin for #1782.
+    #[tokio::test]
+    async fn github_update_pins_the_head_and_does_not_merge() {
+        let s = without_receipts(settings(), &[REPO]);
+        let gh = FakeGh::default()
+            .on(
+                "update-branch",
+                "{\"message\":\"Updating pull request branch.\"}",
+            )
+            .on("pulls/7", &fixture("pr-open.json"))
+            .on("issues/7/comments", &fixture("comments-clean.json"))
+            .on(
+                &format!("compare/{HEAD}...{MAIN}"),
+                &fixture("compare.json"),
+            )
+            .on(
+                &format!("compare/{MAIN}...{HEAD}"),
+                &fixture("compare.json"),
+            )
+            .on(
+                "git/ref/heads/main",
+                &format!("{{\"object\":{{\"sha\":\"{MAIN}\"}}}}"),
+            )
+            .on(
+                "graphql",
+                &fixture("threads-page2.json")
+                    .replace("\"isResolved\": false", "\"isResolved\": true"),
+            );
+        let o = read_then_evaluate(
+            &gh,
+            &s,
+            None,
+            REPO,
+            7,
+            HEAD,
+            &Opts::default(),
+            true,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(o.kind, Kind::Updated, "{}", o.line);
+        assert!(o.retry);
+        let up = gh
+            .calls()
+            .into_iter()
+            .find(|c| c.contains("update-branch"))
+            .unwrap();
+        assert!(up.contains(&format!("expected_head_sha={HEAD}")));
+        assert!(!gh.calls().iter().any(|c| c.contains("/merge")));
     }
 
     fn assert_update(fx: &Fixture) {
@@ -5413,7 +5611,7 @@ mod tests {
         assert_eq!(update.method, Method::Post);
         assert!(update.url.ends_with("/pulls/7/update?style=merge"));
         assert!(calls[i - 1].path.ends_with("/pulls/7"));
-        assert_eq!(fx.api.state().pulls[&7].head, HEAD);
+        assert_eq!(fx.api.state().updates, ["7"]);
     }
 
     #[test]

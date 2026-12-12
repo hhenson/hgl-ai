@@ -132,34 +132,78 @@ async fn landing_and_train_fixtures_expose_the_expected_revisions() {
     );
 }
 
+async fn land_at_gate(fx: &Fixture, head: &str) -> crate::gate::Outcome {
+    fx.run(async {
+        let pr = crate::gate::fetch_pr(&fx.gh, &fx.s, "alpha", 7)
+            .await
+            .unwrap();
+        assert_eq!(pr.head, head);
+        Box::pin(crate::gate::evaluate(
+            &fx.gh,
+            &fx.s,
+            None,
+            "alpha",
+            7,
+            head,
+            pr,
+            &Default::default(),
+            true,
+            None,
+            None,
+        ))
+        .await
+        .unwrap()
+    })
+    .await
+}
+
+#[tokio::test]
+async fn gate_rejects_another_merged_head_after_the_forge_confirmed_the_mark() {
+    let (mut fx, repos) = mergeable();
+    fx.s = without_receipts(fx.s, &["alpha"]);
+    let head = repos.head(7);
+    let other = repos.head(8);
+    let api = std::sync::Arc::downgrade(&fx.api);
+    fx.api.on(
+        Method::Post,
+        "pulls/7/merge",
+        1,
+        Hook::After(Box::new(move |reply| {
+            assert_eq!(reply.status, 200);
+            let api = api.upgrade().unwrap();
+            let reads = api
+                .calls()
+                .iter()
+                .filter(|c| c.method == Method::Get && c.path.ends_with("/pulls/7"))
+                .count();
+            // The provider confirms the mark on the next read. Only the gate sees the new head.
+            api.edit_reply("pulls/7", reads + 2, move |pr| {
+                assert_eq!(pr["merged"], true);
+                assert!(pr["merge_commit_sha"].is_string());
+                pr["head"]["sha"] = other.into();
+            });
+            Ok(reply)
+        })),
+    );
+    let result = land_at_gate(&fx, &head).await;
+    assert_eq!(fx.api.merged(7), Some(repos.main()));
+    assert_eq!(result.kind(), crate::gate::Kind::Blocked, "{}", result.line);
+    assert!(
+        result
+            .line
+            .contains(&format!("merged at {} into main", &repos.head(8)[..8])),
+        "{}",
+        result.line
+    );
+    assert!(result.landed_merge().is_none() && result.merge_commit().is_none());
+}
+
 #[tokio::test]
 async fn gate_lands_one_exact_head_through_the_two_bare_repositories() {
     let (mut fx, repos) = mergeable();
     fx.s = without_receipts(fx.s, &["alpha"]);
     let head = repos.head(7);
-    let result = fx
-        .run(async {
-            let pr = crate::gate::fetch_pr(&fx.gh, &fx.s, "alpha", 7)
-                .await
-                .unwrap();
-            assert_eq!(pr.head, head);
-            Box::pin(crate::gate::evaluate(
-                &fx.gh,
-                &fx.s,
-                None,
-                "alpha",
-                7,
-                &head,
-                pr,
-                &Default::default(),
-                true,
-                None,
-                None,
-            ))
-            .await
-            .unwrap()
-        })
-        .await;
+    let result = land_at_gate(&fx, &head).await;
     assert_eq!(result.kind(), crate::gate::Kind::Merged, "{}", result.line);
     let merge = repos.main();
     assert_eq!(result.merge_commit(), Some(merge.as_str()));

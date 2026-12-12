@@ -55,7 +55,7 @@ impl Repo {
     /// Give the pull a one-file diff and populate both sides of its comparison.
     pub fn change_file(&mut self, n: u64, path: &str, before: &str, after: &str) {
         let head = self.head(n);
-        let base = self.merge_base(&head).unwrap().to_owned();
+        let base = self.merge_base(&self.pull_base(n), &head).unwrap();
         self.file(&base, path, before);
         self.file(&head, path, after);
         self.pulls.get_mut(&n).unwrap().files = vec![json!({"filename":path,"status":"changed",
@@ -82,9 +82,13 @@ impl Repo {
             .map_or_else(|| self.pulls[&n].head.clone(), |r| r.head(n))
     }
 
+    fn pull_base(&self, n: u64) -> String {
+        self.pulls[&n].base.clone().unwrap_or_else(|| self.main())
+    }
+
     fn pull_json(&self, n: u64) -> Value {
         let p = &self.pulls[&n];
-        let main = self.main();
+        let base = self.pull_base(n);
         let head = self.head(n);
         let merged = &p.merged;
         let branch = p.branch.clone().unwrap_or_else(|| format!("codex/q{n}"));
@@ -105,11 +109,11 @@ impl Repo {
             "merge_commit_sha": merged, "title": p.title, "body": p.body.as_deref().unwrap_or("A change."),
             "html_url": format!("{web}/{}/pulls/{n}", self.full),
             "head": {"ref": branch, "sha": head, "repo": {"full_name": p.head_repo.as_ref().unwrap_or(&self.full)}},
-            "base": {"ref": "main", "sha": p.base.as_ref().unwrap_or(&main), "repo": {"full_name": self.full}},
+            "base": {"ref": "main", "sha": base, "repo": {"full_name": self.full}},
             "labels": self.issue_labels(n), "user": {"login": p.author.as_deref().unwrap_or(if self.local.is_some() {"hgl-bot"} else {"octo"})},
             "changed_files": p.files.len(), "additions": stats("additions"), "deletions": stats("deletions"),
             "merged_at": merged.as_ref().map(|_| "2026-12-04T10:00:00Z"),
-            "merge_base": self.merge_base(&head),
+            "merge_base": self.merge_base(&base, &head),
             "created_at": "2026-12-06T09:00:00Z", "updated_at":"2026-12-06T09:00:00Z",
         })
     }
@@ -192,6 +196,29 @@ async fn advancing_main_moves_the_base_tip_but_keeps_the_common_ancestor() {
         );
     })
     .await;
+}
+
+#[tokio::test]
+async fn a_cached_pull_advertises_the_merge_base_of_its_own_diff() {
+    use crate::forge::Forge;
+    let fx = Fixture::new(&["alpha"]);
+    let (head, main) = ("b".repeat(40), "c".repeat(40));
+    let cached = fx.api.set(|r| {
+        let cached = r.main.clone();
+        r.commit(&main, &cached);
+        r.main = main.clone();
+        r.pull(7, &head).base = Some(cached.clone());
+        assert_eq!(r.merge_base(&main, &head), Some(main.clone()));
+        cached
+    });
+    let pr: Value = serde_json::from_str(&fx.get("pulls/7").await.body).unwrap();
+    assert_eq!(pr["base"]["sha"], cached);
+    assert_eq!(pr["merge_base"], cached);
+    fx.run(async {
+        let forge = forge::for_repo(&fx.gh, &fx.s, "alpha").unwrap();
+        let err = forge.pull_diff_stats("alpha", 7, &main, &head).await.unwrap_err();
+        assert!(matches!(err, crate::Error::IncompleteComparison(ref why) if why.contains("no line counts")), "{err}");
+    }).await;
 }
 
 #[tokio::test]

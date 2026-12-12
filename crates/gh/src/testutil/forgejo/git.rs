@@ -295,23 +295,24 @@ impl Repo {
             || self.parents.values().flatten().any(|p| p == sha)
     }
 
-    pub(super) fn merge_base<'a>(&'a self, head: &'a str) -> Option<&'a str> {
+    pub(super) fn merge_base(&self, base: &str, head: &str) -> Option<String> {
         if let Some(local) = &self.local {
-            return Some(&local.base);
+            let bases = git(&local.forge, &["merge-base", "--all", base, head]);
+            return (bases.lines().count() == 1).then_some(bases);
         }
-        let main: BTreeSet<_> = self.history(&self.main).into_iter().collect();
+        let base: BTreeSet<_> = self.history(base).into_iter().collect();
         let head: BTreeSet<_> = self.history(head).into_iter().collect();
-        let mut common: BTreeSet<_> = main.intersection(&head).copied().collect();
+        let mut common: BTreeSet<_> = base.intersection(&head).copied().collect();
         // Every ancestor of a common commit is common too. Remove all such parents
         // and report a base only if the graph has a unique best common ancestor.
-        for child in main.intersection(&head) {
+        for child in base.intersection(&head) {
             if let Some(parents) = self.parents.get(*child) {
                 for parent in parents {
                     common.remove(parent.as_str());
                 }
             }
         }
-        (common.len() == 1).then(|| common.pop_first().unwrap())
+        (common.len() == 1).then(|| common.pop_first().unwrap().to_owned())
     }
 
     fn commit_json(&self, sha: &str) -> Value {
