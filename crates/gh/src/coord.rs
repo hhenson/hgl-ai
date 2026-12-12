@@ -152,7 +152,7 @@ async fn publish(
     )
     .await?;
     let mut rendered = t.render();
-    rendered.push_str(&unread_ready::lines(infos));
+    rendered.push_str(&unread_ready::lines(&previous_table, infos, round));
     for (repo, issue, pr) in table::task_prs(&trees, infos) {
         rendered.push_str(&format!("# taskpr\t{repo}\t{issue}\t{pr}\n"));
     }

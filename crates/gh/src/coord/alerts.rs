@@ -33,6 +33,10 @@ pub(super) struct Entry {
     attempts: u8,
     #[serde(default)]
     report: bool,
+    /// A report's stable identity (hgl-ai#1905's unread Ready comments): its message ID, and
+    /// the key it is queued once under whenever it was observed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    identity: Option<String>,
 }
 
 impl Entry {
@@ -48,6 +52,7 @@ impl Entry {
             compared_revision: Some(compared_revision),
             attempts: 0,
             report: false,
+            identity: None,
         }
     }
 
@@ -79,25 +84,41 @@ impl Entry {
             compared_revision: None,
             attempts: 0,
             report: true,
+            identity: None,
         }
     }
 
     /// A report of `note` as it is (hgl-ai#1905's unread Ready comments).
-    pub(super) fn from_note(note: Note) -> Self {
+    /// `identity` stays the same for every observation of what it reports.
+    pub(super) fn from_note(note: Note, identity: String) -> Self {
         Self {
             note,
             finding: None,
             compared_revision: None,
             attempts: 0,
             report: true,
+            identity: Some(identity),
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn note_mut(&mut self) -> &mut Note {
+        &mut self.note
+    }
+
+    pub(super) fn identity(&self) -> Option<&str> {
+        self.identity.as_deref()
+    }
+
+    #[cfg(test)]
     pub(super) fn note(&self) -> &Note {
         &self.note
     }
 
     fn message_id(&self) -> String {
+        if let Some(identity) = &self.identity {
+            return identity.clone();
+        }
         let Some(revision) = self.compared_revision else {
             return self.note.msg_id();
         };
@@ -151,6 +172,7 @@ fn append(entries: &mut Vec<Entry>, new: impl IntoIterator<Item = Entry>) {
                     && queued.note.issue == entry.note.issue
                     && queued.note.head == entry.note.head
                     && queued.finding() == finding)
+                    || (entry.identity.is_some() && queued.identity == entry.identity)
                     || queued.note == entry.note)
         });
         if !exists {
@@ -390,5 +412,36 @@ mod tests {
         assert_eq!(kept.note, older.note);
         assert!(report.report);
         assert_eq!(report.note.issue, large.number);
+    }
+
+    /// hgl-ai#1905 review 9035: a report observed again before its table was written is
+    /// queued once, under its identity, whatever its note's time.
+    #[test]
+    fn a_report_with_an_identity_is_queued_once() {
+        let s = settings();
+        let note = |at: &str| {
+            let mut n = Note::new(s.coord_seat.clone(), s.controller.clone(), Kind::Note, "x");
+            n.created_at = at.into();
+            n
+        };
+        let id = "coord-unread-ready/[\"alpha\",7]";
+        let first = Entry::from_note(note("20261212T100000Z"), id.into());
+        let mut queue = vec![first.clone()];
+        append(
+            &mut queue,
+            [Entry::from_note(note("20261212T100059Z"), id.into())],
+        );
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].note, first.note);
+        assert_eq!(queue[0].message_id(), id);
+        // A queue saved with it reads back the same identity.
+        let saved: Vec<Entry> =
+            serde_json::from_str(&serde_json::to_string(&queue).unwrap()).unwrap();
+        assert_eq!(saved[0].message_id(), id);
+        append(
+            &mut queue,
+            [Entry::from_note(note("20261212T100100Z"), "other".into())],
+        );
+        assert_eq!(queue.len(), 2);
     }
 }
