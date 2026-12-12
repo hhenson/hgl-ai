@@ -145,11 +145,12 @@ pub struct Revoked {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Registry {
-    /// A system install's server step wrote this and its last step (`server user apply`,
-    /// after the hub starts and `init` provisions as its admin) has not run: user changes
-    /// wait for it, so none lands between them (hgl-ai#1624).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub installing: bool,
+    /// The handoff id of a system install whose server step wrote this and whose last
+    /// step (`server user apply --handoff ID`, after the hub starts and `init` provisions
+    /// as its admin) has not run: user changes wait for it, so none lands between them,
+    /// and only that step ends it (hgl-ai#1624).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installing: Option<String>,
     /// Keys removed here that the hub has not yet confirmed no longer serving: kept
     /// until a change it confirms, which finishes them (hgl-ai#1623). Each is bound to
     /// the key it revokes, so a later user of the same name is not touched.

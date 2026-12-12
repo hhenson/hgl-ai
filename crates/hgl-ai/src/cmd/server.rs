@@ -90,6 +90,9 @@ enum UserCmd {
     /// Make the hub serve the registry and finish removals it has not confirmed; changes
     /// no user.
     Apply {
+        /// A system installer's handoff id: this run ends that install's handoff.
+        #[arg(long, hide = true)]
+        handoff: Option<String>,
         #[arg(long)]
         dry_run: bool,
     },
@@ -177,6 +180,10 @@ struct InstallArgs {
     /// Return the public listener settings to the calling system installer.
     #[arg(long, hide = true, requires = "no_services")]
     report_network: bool,
+    /// The calling system installer's handoff id: user changes wait until its last
+    /// step, `server user apply --handoff ID`.
+    #[arg(long, hide = true, requires = "no_services")]
+    handoff: Option<String>,
     #[arg(long, hide = true)]
     no_brew: bool,
     #[arg(long, hide = true, value_name = "user|system")]
@@ -341,6 +348,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 github_token_file: a.github_token_file,
                 nats_server: a.nats_server,
                 artifact_lock: a.artifact_lock,
+                handoff: a.handoff,
                 ..server::ServerOpts::default()
             };
             let cfg = server::install(pick(a.dry_run), &BusHub, &o)
@@ -435,8 +443,8 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                     }
                 }
             }
-            UserCmd::Apply { dry_run } => {
-                server::user_apply(pick(dry_run)).map_err(lift)?;
+            UserCmd::Apply { handoff, dry_run } => {
+                server::user_apply(pick(dry_run), handoff.as_deref()).map_err(lift)?;
             }
             UserCmd::Remove { name, dry_run } => {
                 if !server::user_remove(pick(dry_run), &name).map_err(lift)? {

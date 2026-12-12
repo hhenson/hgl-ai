@@ -642,8 +642,9 @@ confirms finishes it and removes the old credential file; a token hub keeps it.
 `server user apply` does that without changing a user; a later user of the same
 name keeps its key, and the pending key itself is refused until then. The hub's
 own provisioning at start (`server run`) takes the lock too. A system install's
-server step marks the registry `installing`; user changes wait until its last
-step, `server user apply` after `init`, clears it. `server install` and
+server step marks the registry `installing` with the install's handoff id; user
+changes wait until its last step, `server user apply --handoff ID` after `init`,
+clears it. No other `apply` does, and the printed script stops at a failed `init`. `server install` and
 `server uninstall` also exclude each other through `hub-install.lock` until the
 last unit change. A users hub's writer
 refuses when `hub-users.toml` is missing rather than render an empty `nats.conf`.
