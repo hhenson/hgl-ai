@@ -236,6 +236,10 @@ pub trait System {
     }
     /// Permission bits (`0o777` mask).
     fn mode(&self, p: &Path) -> io::Result<u32>;
+    /// Owner, group and mode bits, following symlinks.
+    fn stat(&self, p: &Path) -> io::Result<hgl_ai_config::builder::Stat> {
+        hgl_ai_config::builder::Stat::of(p)
+    }
     /// Find an executable on the environment's `PATH`.
     fn which(&self, name: &str) -> Option<PathBuf>;
     /// Find an executable on another `PATH` (another user's).
@@ -545,6 +549,9 @@ impl System for DryRun<'_> {
     }
     fn mode(&self, p: &Path) -> io::Result<u32> {
         self.inner.mode(p)
+    }
+    fn stat(&self, p: &Path) -> io::Result<hgl_ai_config::builder::Stat> {
+        self.inner.stat(p)
     }
     fn which(&self, name: &str) -> Option<PathBuf> {
         self.inner.which(name)
@@ -1235,6 +1242,17 @@ pub(crate) mod fake {
         fn mode(&self, p: &Path) -> io::Result<u32> {
             self.guard(p);
             file_mode(p)
+        }
+        /// Outside the fake root, a root-owned 0755 directory: the host's own `/`, `/tmp`.
+        fn stat(&self, p: &Path) -> io::Result<hgl_ai_config::builder::Stat> {
+            if !p.starts_with(&self.root) {
+                return Ok(hgl_ai_config::builder::Stat {
+                    uid: 0,
+                    gid: 0,
+                    mode: 0o755,
+                });
+            }
+            hgl_ai_config::builder::Stat::of(p)
         }
         fn which(&self, name: &str) -> Option<PathBuf> {
             self.which_on(&self.env.path_var, name)

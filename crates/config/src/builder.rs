@@ -35,6 +35,12 @@ pub struct Builder {
     /// Route seat worktree builds through this host's own builder (one-host-first rollout).
     #[serde(default, skip_serializing_if = "is_no")]
     pub worktree: bool,
+    /// Where seats stage worktree snapshot bundles and the builder reads and removes them
+    /// (hgl-ai#1926): an absolute directory both users reach, the same in the seat and
+    /// builder configurations. Default `<work_root>/snapshots`, which a builder running as
+    /// another user cannot reach when `work_root` is under the seat user's private home.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_dir: Option<String>,
     /// Maximum retained Cargo intermediates on this builder, in GiB. Zero disables it.
     #[serde(default = "cache_gib", skip_serializing_if = "is_default_cache_gib")]
     pub cargo_cache_gib: u32,
@@ -91,6 +97,7 @@ impl Default for Builder {
             step_memory_gib: None,
             parallel_revisions: BTreeMap::new(),
             worktree: false,
+            snapshot_dir: None,
             cargo_cache_gib: cache_gib(),
             sdk: BTreeMap::new(),
             toolchains: default_toolchains(),
@@ -263,6 +270,90 @@ pub fn valid_digest(value: &str) -> bool {
     })
 }
 
+/// An OS account as permission bits see it: its uid and every group id it has.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Account {
+    pub uid: u32,
+    pub gids: Vec<u32>,
+}
+
+/// Owner, group and permission bits of one existing path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stat {
+    pub uid: u32,
+    pub gid: u32,
+    pub mode: u32,
+}
+
+impl Stat {
+    /// This file's owner, group and mode, following symlinks.
+    pub fn of(p: &std::path::Path) -> std::io::Result<Stat> {
+        use std::os::unix::fs::MetadataExt as _;
+        let m = std::fs::metadata(p)?;
+        Ok(Stat {
+            uid: m.uid(),
+            gid: m.gid(),
+            mode: m.mode() & 0o7777,
+        })
+    }
+
+    fn grants(&self, who: &Account, bits: u32) -> bool {
+        let shift = if who.uid == self.uid {
+            6
+        } else if who.gids.contains(&self.gid) {
+            3
+        } else {
+            0
+        };
+        (self.mode >> shift) & bits == bits
+    }
+}
+
+/// Why the builder account `who` cannot use the snapshot directory `dir` (hgl-ai#1926):
+/// it must search every existing directory down to `dir` and, when `dir` exists, write it
+/// (it removes consumed bundles). `dir` is made absent with traversable parents and a
+/// writable root by the seat that stages first, so a missing tail needs nothing more.
+/// `stat` gives a path's owner and mode; `NotFound` marks where the existing part ends.
+pub fn snapshot_dir_unreachable(
+    dir: &std::path::Path,
+    who: &Account,
+    stat: impl Fn(&std::path::Path) -> std::io::Result<Stat>,
+) -> Option<String> {
+    if !dir.is_absolute() {
+        return Some(format!("{} is not absolute", dir.display()));
+    }
+    if who.uid == 0 {
+        return None;
+    }
+    let mut path = std::path::PathBuf::new();
+    let mut components = dir.components().peekable();
+    while let Some(c) = components.next() {
+        path.push(c);
+        let st = match stat(&path) {
+            Ok(st) => st,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(e) => return Some(format!("cannot inspect {}: {e}", path.display())),
+        };
+        let last = components.peek().is_none();
+        let (bits, what) = if last {
+            (0o3, "search and write")
+        } else {
+            (0o1, "search")
+        };
+        if !st.grants(who, bits) {
+            return Some(format!(
+                "uid {} cannot {what} {} (owner {}, group {}, mode {:o})",
+                who.uid,
+                path.display(),
+                st.uid,
+                st.gid,
+                st.mode & 0o777
+            ));
+        }
+    }
+    None
+}
+
 /// Check `[builder]` for host `host`.
 pub fn validate(b: &Builder, host: &str) -> Result<(), String> {
     if let Some(digest) = &b.image_digest
@@ -278,6 +369,17 @@ pub fn validate(b: &Builder, host: &str) -> Result<(), String> {
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
     }) {
         return Err("builder.user must be an OS user name".into());
+    }
+    if b.snapshot_dir.as_deref().is_some_and(|d| {
+        !std::path::Path::new(d).is_absolute()
+            || std::path::Path::new(d).components().any(|c| {
+                !matches!(
+                    c,
+                    std::path::Component::RootDir | std::path::Component::Normal(_)
+                )
+            })
+    }) {
+        return Err("builder.snapshot_dir must be an absolute path without `.` or `..`".into());
     }
     if b.concurrency == 0 {
         return Err("builder.concurrency must be at least 1".into());
@@ -400,6 +502,85 @@ duration = "30m"
         config.duration = "1h".into();
         config.tz = Some("invalid zone".into());
         assert!(config.schedule().is_err());
+    }
+
+    #[test]
+    fn the_builder_must_reach_the_snapshot_dir() {
+        use std::collections::BTreeMap;
+        use std::path::Path;
+        let seat = 1000;
+        let builder = Account {
+            uid: 1001,
+            gids: vec![1001, 2000],
+        };
+        let fs = |entries: &[(&str, u32, u32, u32)]| {
+            entries
+                .iter()
+                .map(|&(p, uid, gid, mode)| (p.to_string(), Stat { uid, gid, mode }))
+                .collect::<BTreeMap<_, _>>()
+        };
+        let reach = |fs: &BTreeMap<String, Stat>, dir: &str| {
+            snapshot_dir_unreachable(Path::new(dir), &builder, |p| {
+                fs.get(p.to_str().unwrap())
+                    .copied()
+                    .ok_or_else(|| std::io::ErrorKind::NotFound.into())
+            })
+        };
+        let host = fs(&[
+            ("/", 0, 0, 0o755),
+            ("/home", 0, 0, 0o755),
+            ("/home/seat", seat, seat, 0o700),
+            ("/home/seat/work", seat, seat, 0o755),
+            ("/home/seat/work/snapshots", seat, seat, 0o777),
+            ("/srv", 0, 0, 0o755),
+            ("/srv/hgl", 0, 2000, 0o770),
+            ("/srv/hgl/snapshots", seat, 2000, 0o2770),
+            ("/srv/ro", 0, 0, 0o755),
+            ("/srv/ro/snapshots", seat, seat, 0o755),
+        ]);
+        let why = reach(&host, "/home/seat/work/snapshots").unwrap();
+        assert!(why.contains("search /home/seat "), "{why}");
+        assert_eq!(
+            reach(&host, "/srv/hgl/snapshots"),
+            None,
+            "through its group"
+        );
+        assert_eq!(
+            reach(&host, "/srv/hgl/new/snapshots"),
+            None,
+            "made by the seat"
+        );
+        assert!(reach(&host, "/srv/ro/snapshots").unwrap().contains("write"));
+        assert!(
+            reach(&host, "/home/seat/x").is_some(),
+            "the private home stops it"
+        );
+        let root = Account {
+            uid: 0,
+            gids: vec![0],
+        };
+        assert_eq!(
+            snapshot_dir_unreachable(Path::new("/home/seat/work/snapshots"), &root, |_| {
+                unreachable!()
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn snapshot_dir_is_absolute() {
+        for (dir, valid) in [
+            ("/srv/hgl-ai/snapshots", true),
+            ("~/snapshots", false),
+            ("snapshots", false),
+            ("/srv/../home/x", false),
+        ] {
+            let b = Builder {
+                snapshot_dir: Some(dir.into()),
+                ..Builder::default()
+            };
+            assert_eq!(validate(&b, "host").is_ok(), valid, "{dir}");
+        }
     }
 
     #[test]

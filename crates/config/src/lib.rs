@@ -1888,6 +1888,14 @@ impl Config {
     pub fn data_dir(&self) -> Result<PathBuf> {
         expand(&self.paths.data_dir)
     }
+    /// Where worktree snapshot bundles are staged: `[builder] snapshot_dir`, else
+    /// `<work_root>/snapshots` (hgl-ai#1926).
+    pub fn snapshot_dir(&self) -> Result<PathBuf> {
+        match &self.builder.snapshot_dir {
+            Some(dir) => Ok(PathBuf::from(dir)),
+            None => Ok(self.work_root()?.join("snapshots")),
+        }
+    }
     /// The hub credential this process connects with: `HGL_AI_HUB_CREDENTIAL` when set (the
     /// coordinator and console services each get their own hub user), else `hub.token_file`.
     pub fn token_file(&self) -> Result<PathBuf> {
