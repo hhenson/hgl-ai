@@ -41,7 +41,7 @@ fn a_read_only_tree_is_removed_and_a_refusal_is_reported() {
     std::fs::write(layer.join("file"), "").unwrap();
     std::os::unix::fs::symlink(&outside, layer.join("link")).unwrap();
     mode(&layer, 0o555);
-    mode(layer.parent().unwrap(), 0o000);
+    mode(layer.parent().unwrap(), 0o500);
 
     // Its parent is not the job's: the job directory itself stays, and is named.
     mode(&jobs, 0o555);
@@ -67,4 +67,43 @@ fn a_read_only_tree_is_removed_and_a_refusal_is_reported() {
     assert!(remove(&link).status.success());
     assert!(std::fs::symlink_metadata(&link).is_err());
     assert!(outside.join("kept").is_file());
+}
+
+/// r25 on #1851: a surviving job process puts a link to a directory outside where a
+/// directory was, just before the shell enters it. Nothing outside changes. The `cd`
+/// function stands in for that process.
+#[test]
+fn a_directory_swapped_for_a_link_changes_nothing_outside() {
+    let fixture = tempfile::tempdir().unwrap();
+    let outside = fixture.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    mode(&outside, 0o555);
+    let job = fixture.path().join("job");
+    let locked = job.join("locked");
+    std::fs::create_dir_all(locked.join("swap")).unwrap();
+    std::fs::write(locked.join("swap/file"), "").unwrap();
+    mode(&locked.join("swap"), 0o555);
+    mode(&locked, 0o555);
+
+    let swap = "cd() { case \"$3\" in ./swap) mv swap moved && ln -s \"$OUTSIDE\" swap;; esac; command cd \"$@\"; }\n";
+    let out = Command::new("sh")
+        .arg("-c")
+        .arg(format!(
+            "{swap}{}",
+            Dialect::Posix.remove(job.to_str().unwrap())
+        ))
+        .env("OUTSIDE", &outside)
+        .output()
+        .unwrap();
+    assert!(
+        std::fs::symlink_metadata(locked.join("moved")).is_ok(),
+        "the swap happened: {out:?}"
+    );
+    assert_eq!(mode_of(&outside), 0o555, "{out:?}");
+
+    // The next pass, unhindered, removes what the swap left.
+    assert!(remove(&job).status.success());
+    assert!(!job.exists());
+    assert_eq!(mode_of(&outside), 0o555);
+    mode(&outside, 0o755);
 }

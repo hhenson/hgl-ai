@@ -1040,9 +1040,15 @@ fn remove_dir(path: &Path) -> Result<(), HostError> {
     };
     let dir = std::fs::File::open(parent).map_err(|e| failed(&e))?;
     let name = std::ffi::CString::new(name.as_bytes()).map_err(|e| failed(&e))?;
-    match hgl_ai_seatbelt::remove_at_detailed(&dir, &name) {
+    removal(path, hgl_ai_seatbelt::remove_at_detailed(&dir, &name))
+}
+
+/// The outcome of removing `path`. `ENOENT` also means an entry that went during the walk,
+/// which leaves the rest: it is success only where `path` itself is gone.
+fn removal(path: &Path, done: Result<(), hgl_ai_seatbelt::RemoveError>) -> Result<(), HostError> {
+    match done {
         Ok(()) => Ok(()),
-        Err(e) if e.errno == rustix::io::Errno::NOENT => Ok(()),
+        Err(e) if e.errno == rustix::io::Errno::NOENT && gone(path) => Ok(()),
         Err(e) => {
             let at = if e.parent {
                 Path::new("..")
@@ -1051,14 +1057,19 @@ fn remove_dir(path: &Path) -> Result<(), HostError> {
             } else {
                 &e.path
             };
-            Err(failed(&format!(
-                "{} at {} (uid {})",
+            Err(HostError::Failed(format!(
+                "removing {}: {} at {} (uid {})",
+                path.display(),
                 std::io::Error::from(e.errno),
                 at.display(),
                 e.uid
             )))
         }
     }
+}
+
+fn gone(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// Largest bundle a worktree job may name.
@@ -1577,12 +1588,26 @@ cargo fetch --offline --locked --target "$host""#;
                 old_roots.push(name);
             }
         }
-        // A directory that cannot be removed stops none of the others; all are reported.
+        // What cannot be listed or removed stops none of the rest; all are reported.
         let mut unremoved = Unremoved::default();
         let mut kept_old = false;
         for jobs in &jobs_dirs {
-            let Ok(rd) = std::fs::read_dir(jobs) else {
-                continue;
+            let rd = match std::fs::read_dir(jobs) {
+                Ok(rd) => rd,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    let why = format!("listing {}: {e}", jobs.display());
+                    unremoved.note(Err(HostError::Failed(why)))?;
+                    // With nothing to keep, an older one goes whole.
+                    if *jobs != current {
+                        if keep.is_empty() {
+                            unremoved.note(self.remove(&jobs.display().to_string()))?;
+                        } else {
+                            kept_old = true;
+                        }
+                    }
+                    continue;
+                }
             };
             let (mut kept, mut stuck) = (false, false);
             for e in rd.flatten() {
@@ -1623,7 +1648,7 @@ cargo fetch --offline --locked --target "$host""#;
                 .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
             {
                 let clone = e.path().display().to_string();
-                if let Some(_guard) = self.try_lock_clone(&clone)? {
+                if let Some(_guard) = unremoved.take(self.try_lock_clone(&clone))?.flatten() {
                     let _ = self.git(&clone, &["worktree", "prune"]);
                 }
             }
@@ -1777,9 +1802,10 @@ fn remove_root(root: &Path, name: &str) -> Result<(), HostError> {
         Mode::empty(),
     )
     .map_err(|e| failed(&e))?;
-    let name = std::ffi::CString::new(name).map_err(|e| failed(&e))?;
-    match hgl_ai_seatbelt::remove_at(&dir, &name) {
-        Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(()),
+    let entry = std::ffi::CString::new(name).map_err(|e| failed(&e))?;
+    match hgl_ai_seatbelt::remove_at(&dir, &entry) {
+        Ok(()) => Ok(()),
+        Err(rustix::io::Errno::NOENT) if gone(&root.join(name)) => Ok(()),
         Err(e) => Err(failed(&e)),
     }
 }
@@ -1927,7 +1953,7 @@ mod tests {
         let HostError::Failed(why) = err else {
             panic!("{err:?}")
         };
-        assert!(why.starts_with("2 not removed: "), "{why}");
+        assert_eq!(why.lines().count(), 2, "{why}");
         for job in ["a", "b"] {
             let path = current.join(job);
             assert!(
@@ -1941,6 +1967,26 @@ mod tests {
         );
         local.clean_all(&Default::default()).unwrap();
         assert_eq!(std::fs::read_dir(&current).unwrap().count(), 0);
+    }
+
+    /// r25 on #1851: an entry gone during the walk leaves the rest of the directory.
+    #[test]
+    fn a_vanished_entry_is_not_a_removed_directory() {
+        let fixture = tempfile::tempdir().unwrap();
+        let vanished = |path: &Path| {
+            let error = hgl_ai_seatbelt::RemoveError {
+                errno: rustix::io::Errno::NOENT,
+                path: "inner".into(),
+                uid: 0,
+                parent: false,
+            };
+            removal(path, Err(error))
+        };
+        assert!(matches!(
+            vanished(fixture.path()),
+            Err(HostError::Failed(_))
+        ));
+        vanished(&fixture.path().join("absent")).unwrap();
     }
 
     fn record(nonce: &str, roots: &[&Path]) -> crate::exec::record::Record {

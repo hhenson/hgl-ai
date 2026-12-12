@@ -223,32 +223,34 @@ pub enum HostError {
     Failed(String),
 }
 
-/// The removals one cleanup pass could not do: each is tried, then all are reported.
+/// What one cleanup pass could not do: each step is tried, then all are reported, one
+/// failure a line.
 #[derive(Default)]
 pub(crate) struct Unremoved(Vec<String>);
 
 impl Unremoved {
-    /// Keep a failed removal: `false` then. An unreachable host ends the pass.
-    pub(crate) fn note(&mut self, removed: Result<(), HostError>) -> Result<bool, HostError> {
-        match removed {
-            Ok(()) => Ok(true),
+    /// Keep a failed step's reason: `None` then. An unreachable host ends the pass.
+    pub(crate) fn take<T>(&mut self, done: Result<T, HostError>) -> Result<Option<T>, HostError> {
+        match done {
+            Ok(v) => Ok(Some(v)),
             Err(HostError::Failed(why)) => {
                 self.0.push(why);
-                Ok(false)
+                Ok(None)
             }
             Err(e) => Err(e),
         }
     }
 
-    /// The count leads, so it survives a shortened report.
-    pub(crate) fn into_result(mut self) -> Result<(), HostError> {
-        match self.0.len() {
-            0 => Ok(()),
-            1 => Err(HostError::Failed(self.0.remove(0))),
-            n => Err(HostError::Failed(format!(
-                "{n} not removed: {}",
-                self.0.join("; ")
-            ))),
+    /// [`Self::take`] of a removal: `false` where it failed.
+    pub(crate) fn note(&mut self, removed: Result<(), HostError>) -> Result<bool, HostError> {
+        Ok(self.take(removed)?.is_some())
+    }
+
+    pub(crate) fn into_result(self) -> Result<(), HostError> {
+        if self.0.is_empty() {
+            Ok(())
+        } else {
+            Err(HostError::Failed(self.0.join("\n")))
         }
     }
 }
