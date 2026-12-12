@@ -191,6 +191,11 @@ pub enum EventEnding {
     Crashed {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         exit: Option<i32>,
+        /// What went wrong when the exit status does not say: a runtime that ended
+        /// well but left its task without a handoff (hgl-ai#1864). Older readers
+        /// ignore it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        why: Option<String>,
     },
     /// The hard limit of the run stopped it.
     Limit { limit: EventLimit },
@@ -679,6 +684,13 @@ impl Event {
                         "a start failure names 1 to {EVENT_WHY_MAX} bytes of why"
                     )));
                 }
+                if let EventEnding::Crashed { why: Some(why), .. } = ending
+                    && (why.trim().is_empty() || why.len() > EVENT_WHY_MAX)
+                {
+                    return Err(ProtoError::Note(format!(
+                        "a crash that says why names 1 to {EVENT_WHY_MAX} bytes"
+                    )));
+                }
                 if let EventEnding::ControllerEnded { reason } = ending
                     && (reason.trim().is_empty()
                         || reason.len() > crate::soft_limit::SOFT_LIMIT_REASON_MAX
@@ -735,7 +747,10 @@ mod tests {
 
     fn event(kind: EventKind) -> Event {
         let ending = match kind {
-            EventKind::Failed => Some(EventEnding::Crashed { exit: Some(2) }),
+            EventKind::Failed => Some(EventEnding::Crashed {
+                exit: Some(2),
+                why: None,
+            }),
             EventKind::AllowanceSpent => Some(EventEnding::AllowanceSpent),
             _ => None,
         };
@@ -919,7 +934,10 @@ mod tests {
                 kind: Kind::Assign,
                 from: Seat::new("claude").unwrap(),
             }),
-            ending: Some(EventEnding::Crashed { exit: Some(2) }),
+            ending: Some(EventEnding::Crashed {
+                exit: Some(2),
+                why: None,
+            }),
             progress: Some("turn 3: two files edited, nothing pushed".into()),
             retry: Some(EventRetry {
                 cause: "network".into(),

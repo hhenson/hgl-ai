@@ -21,6 +21,7 @@ async fn setup(tag: &str) -> (Hub, Bus, BuildJob) {
         .unwrap();
     let id = new_build_id();
     let job = BuildJob {
+        worktree_trigger: None,
         at_ready: false,
         train_base: Vec::new(),
         v: 1,
@@ -79,6 +80,58 @@ fn assert_cli(hub: &Hub, args: &[&str], code: i32, host: &str, status: BuildStat
     let result: Summary =
         serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {}", text(&out)));
     assert_eq!((result.host.as_str(), result.status), (host, status));
+}
+
+#[tokio::test]
+async fn detached_during_drain_returns_the_durable_id_beyond_the_held_limit() {
+    use std::time::Duration;
+    let (hub, bus, mut fixture) = setup("full-drain").await;
+    store::recipe_put(
+        &bus,
+        "repo='demo'\n[[step]]\nname='check'\nrun='true'\n",
+        None,
+    )
+    .await
+    .unwrap();
+    let lane = builder("lab1");
+    bus.builder_put(&lane).await.unwrap();
+    bus.state_put("mode", "drain").await.unwrap();
+    let mut inbox = bus.inbox(&lane.inbox).await.unwrap();
+    for _ in 0..64 {
+        fixture.id = new_build_id();
+        fixture.reply_to = reply_seat(&fixture.id).unwrap();
+        deliver(&bus, &fixture, &lane).await;
+    }
+    let mut held = Vec::new();
+    while held.len() < 64 {
+        let batch = inbox
+            .fetch(64 - held.len(), Duration::from_secs(60))
+            .await
+            .unwrap();
+        assert!(!batch.is_empty());
+        held.extend(batch);
+    }
+    let out = hub.run(&[
+        "--json",
+        "build",
+        "run",
+        "demo",
+        "--platform",
+        platform(),
+        "--head",
+        &fixture.head,
+        "--detach",
+    ]);
+    assert!(out.status.success(), "{}", text(&out));
+    let reply: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(reply["builder"], lane.label);
+    let pending = bus.builder_pending_jobs(&lane.inbox).await.unwrap();
+    assert_eq!(pending.len(), 1);
+    let job = &pending[0].0;
+    assert_eq!(reply["id"], job.id);
+    assert_eq!(job.head, fixture.head);
+    assert!(store::run_get(&bus, &job.id).await.unwrap().is_none());
+    assert_eq!(inbox.ack_pending().await.unwrap(), 64);
 }
 
 #[tokio::test]

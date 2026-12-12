@@ -67,6 +67,7 @@ pub(crate) struct BumpRepo {
 
 impl BumpRepo {
     pub(crate) fn resolve(s: &Settings, repo: &str) -> Result<Self> {
+        s.ensure_not_tap(repo)?;
         Self::from_resolved(s.resolved_repo(repo))
     }
 

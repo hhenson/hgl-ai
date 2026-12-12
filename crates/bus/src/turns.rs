@@ -1,6 +1,6 @@
 //! Turn records (hgl-ai#728 phase 3): bridges publish one immutable record per completed
 //! controller, architect or triage turn to `hgl.turns.record.<turn-id>` on `HGL_TURNS`;
-//! the console's hub user reads them. The record's contract is
+//! the console's, controller's and coordinator's hub users read them. The record's contract is
 //! [`hgl_ai_proto::turns`].
 
 use async_nats::jetstream::context::Publish;

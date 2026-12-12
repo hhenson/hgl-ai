@@ -1042,16 +1042,20 @@ mod tests {
             ex.platform()
         )));
         fs::create_dir_all(orphan.join("src")).unwrap();
-        let mode = |m| fs::set_permissions(&orphan, fs::Permissions::from_mode(m)).unwrap();
+        // The executor gives a slot's own directories their rights back (hgl-ai#1707),
+        // so the directory holding the slots is what refuses here.
+        let slots = orphan.parent().unwrap();
+        let mode = |m| fs::set_permissions(slots, fs::Permissions::from_mode(m)).unwrap();
         mode(0o500);
-        if fs::remove_dir(orphan.join("src")).is_ok() {
+        if fs::write(slots.join("probe"), "").is_ok() {
             // Permissions do not hold (root): nothing to test.
+            mode(0o755);
             return;
         }
 
         assert!(cache.clean(&ex).is_err());
         assert!(
-            !Path::new(&abandoned_path).exists(),
+            !Path::new(&abandoned_path).join("artifact").exists(),
             "the prune ran although the reconciliation failed"
         );
         assert!(cache.reserve("demo", "pr/1", &ex).unwrap().is_none());

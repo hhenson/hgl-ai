@@ -17,7 +17,11 @@ pub(crate) enum Signoff {
 
 impl Signoff {
     pub(super) fn add_families(&self, authors: &mut Vec<Family>) {
-        if let Self::Architect(signers) = self {
+        // Signers add review exclusions only after the implementation family is known.
+        // An empty set must stay empty for both receipt_check and carry_verdicts.
+        if !authors.is_empty()
+            && let Self::Architect(signers) = self
+        {
             authors.extend(signers);
             authors.sort();
             authors.dedup();

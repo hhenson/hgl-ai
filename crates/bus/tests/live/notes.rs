@@ -619,3 +619,60 @@ live_cases! { shared_token: Token, single_account: Users, role_accounts: Account
     peeks_spend_no_delivery_and_naks_never_drop,
     pages_go_on_past_a_malformed_message,
 } }
+
+/// HGL_NOTES with room for one consumer, as a hub whose readers hold every slot but one.
+async fn one_consumer_slot(hub: &Hub) -> jetstream::stream::Stream {
+    let js = hub.raw().await;
+    let mut config = js
+        .get_stream("HGL_NOTES")
+        .await
+        .unwrap()
+        .cached_info()
+        .config
+        .clone();
+    // The server refuses to change `max_consumers` in place.
+    js.delete_stream("HGL_NOTES").await.unwrap();
+    config.max_consumers = 1;
+    js.create_stream(config).await.unwrap()
+}
+
+#[tokio::test]
+async fn a_read_at_the_consumer_limit_waits_for_a_slot() {
+    let Some(hub) = Hub::start(Layout::Accounts) else {
+        return;
+    };
+    let bus = hub.ready().await;
+    let stream = one_consumer_slot(&hub).await;
+    bus.send(&note("w1", "w2", "review this")).await.unwrap();
+
+    let other = jetstream::consumer::pull::Config {
+        inactive_threshold: Duration::from_secs(2),
+        ..Default::default()
+    };
+    stream.create_consumer(other.clone()).await.unwrap();
+    let refused = stream.create_consumer(other).await.unwrap_err();
+    assert!(refused.to_string().contains("10026"), "{refused}");
+
+    let notes = bus
+        .read_notes(&[seat("w2")], 1, 10, Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(notes.len(), 1);
+}
+
+#[tokio::test]
+async fn a_reader_waiting_longer_than_its_idle_limit_still_reads() {
+    let Some(hub) = Hub::start(Layout::Accounts) else {
+        return;
+    };
+    let bus = hub.ready().await;
+    let seats = [seat("w2")];
+    let read = bus.read_notes(&seats, 1, 10, Duration::from_secs(20));
+    let send = async {
+        // Past the 5 s an unused reader lives.
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        bus.send(&note("w1", "w2", "late")).await.unwrap();
+    };
+    let (notes, ()) = tokio::join!(read, send);
+    assert_eq!(notes.unwrap().len(), 1);
+}

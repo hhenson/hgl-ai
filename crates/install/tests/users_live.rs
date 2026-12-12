@@ -176,8 +176,11 @@ impl Hub {
             ) + &ports_file_dir(&self.ports_dir),
         )
         .unwrap();
-        let env =
-            hgl_ai_install::Env::from_process(self.conf.with_file_name("config.toml")).unwrap();
+        let env = hgl_ai_install::Env::with_profile(
+            self.conf.with_file_name("config.toml"),
+            hgl_ai_config::install::InstallProfile::legacy().clone(),
+        )
+        .unwrap();
         let sys = hgl_ai_install::RealSystem::new(env);
         assert!(hgl_ai_install::service::reload_hub(&sys, &self.conf, &self.store).unwrap());
     }
@@ -435,6 +438,44 @@ async fn author_ledger_writes_require_the_coord() {
             admin.state_get(key).await.unwrap().unwrap().value,
             "family claude\nfamily gpt\n"
         );
+    }
+}
+
+/// hgl-ai#1861: the controller's and the coordinator's users read the turn records as the
+/// console's does, through the ordered consumer `backtest archive` uses; a seat's does not.
+#[tokio::test]
+async fn turn_records_are_read_by_the_controller_and_the_coord() {
+    for accounts in [false, true] {
+        let Some(hub) = Hub::start_layout(accounts, &[], |_, conf| conf) else {
+            return;
+        };
+        hub.bus("hub-admin").await.provision().await.unwrap();
+        let subject = format!("{}.t1", hgl_ai_proto::turns::TURNS_PREFIX);
+        hub.admin_js()
+            .await
+            .publish(subject.clone(), "{}".into())
+            .await
+            .unwrap()
+            .await
+            .unwrap();
+        for who in ["hub-controller", "hub-coord", "console", "build-1"] {
+            let found = hub
+                .bus(who)
+                .await
+                .history_find(
+                    hgl_ai_proto::STREAM_TURNS,
+                    &subject,
+                    chrono::DateTime::UNIX_EPOCH,
+                    |_| true,
+                )
+                .await;
+            let what = format!("accounts {accounts}: {who}");
+            if who == "build-1" {
+                assert!(found.is_err(), "{what}");
+            } else {
+                assert!(found.unwrap().is_some(), "{what}");
+            }
+        }
     }
 }
 
@@ -1086,6 +1127,25 @@ async fn ask(c: &async_nats::Client, subject: &str, body: serde_json::Value) -> 
         Ok(Ok(m)) => Some(String::from_utf8_lossy(&m.payload).into_owned()),
         _ => None,
     }
+}
+
+/// The payload a pull request on `subject` delivers within a second: `None` when nothing
+/// comes. A pulled message carries its stream subject, which `request` does not match, so
+/// this subscribes to the reply itself.
+async fn pull_once(c: &async_nats::Client, subject: &str) -> Option<String> {
+    let reply = c.new_inbox();
+    let mut replies = c.subscribe(reply.clone()).await.unwrap();
+    let body = serde_json::json!({"batch": 1, "no_wait": true}).to_string();
+    c.publish_with_reply(subject.to_string(), reply, body.into())
+        .await
+        .unwrap();
+    c.flush().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(1), replies.next())
+        .await
+        .ok()
+        .flatten()
+        .filter(|m| m.status.is_none())
+        .map(|m| String::from_utf8_lossy(&m.payload).into_owned())
 }
 
 /// Each request gets no answer (asked all at once).

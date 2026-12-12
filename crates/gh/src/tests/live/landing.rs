@@ -44,6 +44,45 @@ fn config_file(blob: char, text: &str) -> String {
 }
 
 #[tokio::test]
+async fn helper_reports_a_refused_purge_on_release_and_on_drop() {
+    use crate::lock::{LeaseRelease, drain_on_exit};
+    use std::sync::Arc;
+
+    let Some(h) = hub() else { return };
+    let b = Arc::new(bus(&h).await);
+    let js = async_nats::jetstream::new(async_nats::connect(&h.url).await.unwrap());
+    let stream = js
+        .get_stream(format!("KV_{}", hgl_ai_proto::KV_LOCKS))
+        .await
+        .unwrap();
+    let mut config = stream.cached_info().config.clone();
+    // Leave acquisition and identity checks intact, but refuse KV purges.
+    config.allow_rollup = false;
+    js.update_stream(config).await.unwrap();
+
+    for (repo, explicit) in [("alpha", true), ("beta", false)] {
+        let (landing, release) = drain_on_exit(b.clone(), Duration::from_secs(30), async {
+            let lock = LandLock::acquire(&b, repo, "helper", Duration::ZERO)
+                .await
+                .unwrap();
+            if explicit {
+                assert_eq!(lock.release().await, LeaseRelease::Unconfirmed);
+            }
+            "merged"
+        })
+        .await;
+        assert_eq!(landing, "merged");
+        assert_eq!(release, LeaseRelease::Unconfirmed);
+        assert!(
+            b.lock_get(&hgl_ai_proto::land_lock_key(repo))
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+}
+
+#[tokio::test]
 async fn landed_notes_publish_one_merge_event_with_the_real_task() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
@@ -1183,6 +1222,11 @@ async fn review_record_survives_a_landing_retry() {
             "issues/7/comments",
             "secret-in-untrusted-github-diagnostic\nforged row",
         );
+    let mut intent = crate::progress::Progress::intent(HEAD);
+    intent.same_patch = true;
+    crate::progress::put_for_test(&b, "alpha", 7, &intent)
+        .await
+        .unwrap();
     let stopped = land::land(&failed_read, &s, &b, "alpha", 7, HEAD, &opts)
         .await
         .unwrap();
@@ -1201,7 +1245,7 @@ async fn review_record_survives_a_landing_retry() {
     assert_eq!(
         record,
         serde_json::json!({
-            "tier": 2, "batch": null, "rounds": 1, "reviewer_turns": 1,
+            "tier": 2, "carried": "same-patch", "batch": null, "rounds": 1, "reviewer_turns": 1,
             "bot_rounds": 1, "ready_to_landed": 120, "dropped": false
         })
     );
@@ -3362,7 +3406,7 @@ async fn a_lease_lost_during_the_read_back_writes_nothing() {
         } else {
             assert_eq!(rec, None, "no record recreated over the finished landing");
         }
-        held.release().await;
+        assert_eq!(held.release().await, crate::lock::LeaseRelease::Superseded);
         if let Some(l) = gh.held.lock().await.take() {
             l.release().await;
         }
@@ -3933,6 +3977,13 @@ async fn a_refused_merged_write_after_a_replaced_intent_is_not_approved() {
 async fn land_reuses_approval_after_interruption_before_put() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
+    // An earlier gate stopped before submission. An exact review has
+    // since arrived, so the restarted landing no longer uses trial E.
+    let mut prior = crate::progress::Progress::intent(HEAD);
+    prior.same_patch = true;
+    crate::progress::put_for_test(&b, "alpha", 7, &prior)
+        .await
+        .unwrap();
     authored_and_reviewed(&b).await;
     let mut s = settings();
     s.repos = vec!["alpha".into()];
@@ -3967,14 +4018,12 @@ async fn land_reuses_approval_after_interruption_before_put() {
     assert!(!error.to_string().contains("private"));
     assert_eq!(posts(&gh, "/reviews"), 1);
     assert_eq!(posts(&gh, "/merge-async"), 0);
-    assert_eq!(
-        crate::progress::read(&b, "alpha", 7)
-            .await
-            .unwrap()
-            .unwrap()
-            .head,
-        HEAD
-    );
+    let pending = crate::progress::read(&b, "alpha", 7)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending.head, HEAD);
+    assert!(pending.pre_dispatch && !pending.same_patch);
 
     let gh = landing_gh(|g| g);
     let resumed = land::land(&gh, &s, &bus(&h).await, "alpha", 7, HEAD, &opts)
@@ -3985,16 +4034,9 @@ async fn land_reuses_approval_after_interruption_before_put() {
     assert_eq!(posts(&gh, "/reviews"), 0);
     assert_eq!(posts(&gh, "/merge-async"), 1);
     assert_eq!(posts(&gh, "issues/7/comments"), 1);
-    assert_eq!(
-        b.state_get(state::KEY_LANDED)
-            .await
-            .unwrap()
-            .unwrap()
-            .value
-            .lines()
-            .count(),
-        1
-    );
+    let log = b.state_get(state::KEY_LANDED).await.unwrap().unwrap().value;
+    assert_eq!(log.lines().count(), 1);
+    assert!(!log.contains("same-patch"), "{log}");
     assert!(
         crate::progress::read(&b, "alpha", 7)
             .await

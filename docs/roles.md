@@ -70,7 +70,8 @@ In practice:
   sign-offs and builder verdicts are not on it. A rule is in `act` only after
   its shadow record (200 decisions or 7 days) and an owner thread that names it
   (`screen rule act`); `screen rule list --markdown` prints what the owner
-  reads. Only the controller receives a digest.
+  reads, and the console shows it at `/screen-rules`, without the counts
+  (hgl-ai#1826). Only the controller receives a digest.
 - **ROLE-3 — Triage** (seat `triage`). Owns intake: labels and slices new
   issues, folds duplicates, keeps the claimable backlog ordered, and batches
   questions for the owner into one labelled list. Gives every task its class
@@ -179,7 +180,8 @@ In practice:
   GPT-written code when no Gemini reviewer is available; Sol rounds and the architect's
   final review for Astra-written compiler changes) replace the independent-family
   requirement for those cases only.
-  The sign-off family counts among the author families. When the optional review
+  The gate needs evidence of an implementation family before adding the signer's
+  family to the review exclusions, including for carried receipts. When the optional review
   bot is configured, its open P0 and P1 threads at the landing head or along the
   verified receipt-carry chain also block. Set `[github] review_bot = ""` to
   disable it. The coordinator sends the open threads at the current head to the
@@ -193,11 +195,26 @@ In practice:
   2026-11-28, hgl-ai#215). A merge carries only if main's changes since the merge base
   touch no file the pull request changed, documentation excepted: a conflict-free merge
   can still change what a reviewed edit means (hgl-ai#606), and such a merge needs a
-  merge-only review. Any other merge edit needs review. A conflict resolved in any other file (code, tests,
+  merge-only review unless trial E below applies. Any other merge edit needs review.
+  A conflict resolved in any other file (code, tests,
   `Cargo.lock`, configuration) needs a receipt for that merge covering the resolution
   only, and only when a clean receipt already covers the work before the merge; an
   intervening non-merge commit needs a fresh receipt. A findings receipt at any merge
   in the chain requires a clean other-family receipt at that commit to carry.
+  HPH, 2026-12-11 (hgl-ai#1794 E, trial): "ROLE-11: a merge-only review carries when
+  git merges every file by itself, the PR diff against main has the same `git patch-id`
+  before and after the merge, and the gate passes on the exact merged tree. A
+  hand-resolved merge or a changed patch-id keeps the merge-only review."
+  The gate and `land check` verify each first-parent merge against a single merge
+  base and a second parent reachable from `main`. They compare the whole PR patch
+  with three context lines and whitespace preserved (`--verbatim`). Shared global
+  paths rule out this carry. If `main` advances, the prospective landing must pass
+  the same base, patch and shared-path checks. Findings at a reviewed commit need
+  a later independent clean review there. Every required platform must pass on
+  the landing tree. Skipped or absent builds give no proof.
+  The review record in `landed.log` marks `"carried":"same-patch"`. Set
+  `[github.gate.<repo>] carry_same_patch = false` to end the trial for a repository.
+  Architect sign-off still requires identical objects for the signed changes.
   Generated files carry for every repository whose recipe declares them (hgl-ai#1721,
   hgl-ai#1750). HPH, 2026-12-11: "Owner ruling (HPH 2026-12-11): option a. When a
   reviewed PR's only difference since its review is in files the repository declares

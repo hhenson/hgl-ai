@@ -69,6 +69,7 @@ pub(super) async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     let (repo, name) = bump::parse_selector(&selector).map_err(lift)?;
     let cfg = ctx.load_config()?;
     let settings = Settings::from_config(&cfg)?;
+    settings.ensure_not_tap(&repo).map_err(lift)?;
     let bus = Bus::connect(&cfg).await?;
     let (file, revision) = release::load(&bus, &repo).await.map_err(lift)?;
     let publication_client = || {
@@ -278,6 +279,7 @@ pub(super) async fn import(ctx: &Ctx, args: ImportArgs) -> anyhow::Result<i32> {
     } else {
         let cfg = ctx.load_config()?;
         let settings = Settings::from_config(&cfg)?;
+        settings.ensure_not_tap(&repo).map_err(lift)?;
         let bus = Bus::connect(&cfg).await?;
         release::import_config(&bus, &settings, &HubLocks, &repo, &text, false)
             .await
