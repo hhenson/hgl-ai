@@ -1,5 +1,42 @@
 use super::*;
 
+#[tokio::test(start_paused = true)]
+async fn pinned_launch_and_recorded_author_use_the_same_family() {
+    let mut h = harness();
+    h.cfg.seats[0].binding = Binding {
+        runtime: Runtime::Agy,
+        profile: None,
+        family: Some(Family::Gemini),
+        model: Some("claude-test-frontier".into()),
+        tier: None,
+        effort: Some("high".into()),
+    };
+    assert!(h.cfg.validate().is_err());
+    h.cfg.seats[0].binding.family = Some(Family::Claude);
+    h.cfg.validate().unwrap();
+    h.script("agy", &format!("cat '{}'", fixture("agy-ok.jsonl")));
+    let (tx, j) = h.start(&["w1"]);
+    let seq = h
+        .bus
+        .push("w1", note(Kind::Assign, "w1", 14, "Pinned model"));
+    paused_until("assignment completed", || h.bus.events(seq) == [Ev::Ack]).await;
+    let calls = h.calls("agy");
+    assert_eq!(calls.len(), 1);
+    assert!(
+        calls[0]
+            .args
+            .windows(2)
+            .any(|a| a == ["--model", "claude-test-frontier-high"])
+    );
+    let file = hgl_ai_tree::read_task(&h.work().join("w1/demo-14")).unwrap();
+    assert_eq!(file.families, [Family::Claude]);
+    assert_eq!(
+        h.bus.trees()["build-1.w1.demo-14"].families,
+        [Family::Claude]
+    );
+    stop_paused(tx, j).await;
+}
+
 /// hgl-ai#728 phase 3/4: a captured seat's turn publishes one record with its trigger,
 /// the runtime's summary and thinking, the CLI audit's semantic action and the turn id as
 /// the processes' `HGL_AI_TURN` marker. The stream's guess at the same `hgl-ai` operation
