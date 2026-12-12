@@ -202,6 +202,15 @@ impl LandLock {
     ) -> Result<LandLock> {
         let repo = name.strip_prefix("lock.land.");
         if let Some(repo) = repo {
+            // Both acquisition paths must agree with the lowercase build
+            // epoch. Train and landing records also use the caller's spelling,
+            // so refuse an alias before taking a lease or moving either fence.
+            let canonical = hgl_ai_proto::repo_key(repo);
+            if repo != canonical {
+                return Err(crate::invalid(format!(
+                    "landing locks require a lowercase repository name. Use {canonical}"
+                )));
+            }
             // Every internal key fits before the lease is taken.
             check_state_key(&epoch_key(repo))?;
             check_state_key(&probe_key(repo))?;

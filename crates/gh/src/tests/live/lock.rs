@@ -1,5 +1,37 @@
 use super::*;
 
+#[tokio::test]
+async fn mixed_case_train_order_cannot_displace_a_bump() {
+    use crate::{release::ReleaseLock, train};
+
+    let Some(h) = hub() else { return };
+    let (a, b) = (bus(&h).await, bus(&h).await);
+    let bump = LandLock::acquire(&a, "tool", "bump", Duration::ZERO)
+        .await
+        .unwrap();
+    let epoch = a.build_revision("landing.tool").await.unwrap();
+    let edit = train::edit_order(
+        &FakeGh::default(),
+        &settings(),
+        &b,
+        "Tool",
+        train::OrderEdit::Set(vec![12]),
+    )
+    .await;
+    assert!(matches!(edit, Err(Error::Invalid(msg)) if msg.contains("Use tool")));
+    let alias = LandLock::acquire_named(&b, "lock.land.Tool", "other", Duration::ZERO).await;
+    assert!(matches!(alias, Err(Error::Invalid(_))));
+    assert_eq!(a.build_revision("landing.tool").await.unwrap(), epoch);
+    assert!(b.state_get("landing.Tool.e").await.unwrap().is_none());
+    bump.confirm("recording the release report").await.unwrap();
+    bump.build_fence()
+        .unwrap()
+        .update(&a, "bump.tool", b"checkpoint", 0)
+        .await
+        .unwrap();
+    bump.release().await;
+}
+
 /// The landing lock is the hub's, so two connections (two hosts) exclude each other; it is
 /// released after a landing however the landing ends.
 #[tokio::test]

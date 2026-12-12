@@ -992,7 +992,9 @@ key moved and the record, token included, still its own (a rewrite whose answer 
 never saw) takes that revision once, so only another record, or none, is a lost
 lease.
 `builder.<label>` is held by the one process serving that builder (`docs/build.md`).
-`lock.land.<repo>` is the landing lock: `gh land`,
+`lock.land.<repo>` requires the lowercase repository key. Other spellings are
+refused before lease acquisition so they cannot replace the same build epoch.
+`gh land`,
 `gh merge-if-clean` and `gh release watch` hold it from before the gate until
 the merge, `landed.log`, `main` and the `landed` notes are done.
 
