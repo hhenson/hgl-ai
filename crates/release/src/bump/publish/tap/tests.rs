@@ -99,7 +99,7 @@ impl Remote {
             self,
             &s,
             Guard::new(None, None),
-            Instant::now() + 4 * interval,
+            tokio::time::Instant::now() + 4 * interval,
             interval,
         )
         .await

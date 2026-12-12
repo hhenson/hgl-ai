@@ -201,8 +201,9 @@ hgl-ai gh release publish REPO [--history squash] [--once]
 It releases the version commit back, records R, stores the publication intent, pushes
 the tag at R with the owner's credential, adopts the tag's run or, with none after 10
 minutes, starts the workflow on the tag, and verifies the assets and the tap PR at R.
-Only the tag push uses the owner's credential; the reads, the workflow start and the
-verification use the fleet App's token from `[release] api_token_file`.
+Only the tag push uses the owner's credential. Source repository reads and the workflow
+start use the fleet App's token from `[release] api_token_file`. The tap uses the
+separate grants in the [tap App checklist](#tap-app-checklist).
 Exit 3 means waiting; run it again. A version whose candidate cannot pass is superseded
 by the owner alone, and is never tagged:
 
