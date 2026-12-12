@@ -212,6 +212,7 @@ impl GateBuilds {
 
     fn job(&self, w: &Want<'_>, id: &str) -> Result<BuildJob> {
         Ok(BuildJob {
+            worktree_trigger: None,
             at_ready: self.at_ready,
             train_base: self.ahead.clone().unwrap_or_default(),
             v: BUILD_VERSION,
@@ -334,15 +335,34 @@ fn taking(builders: &[BuilderRecord], label: &str) -> bool {
 /// (hgl-ai#600). One gate evaluation shares one across its verdict names.
 pub(crate) struct LandingTrees {
     url: String,
-    token: Option<String>,
+    /// `None`: the repository's credential cannot be read, so no tree is read.
+    auth: Option<crate::forge::FetchAuth>,
     seen: Mutex<BTreeMap<(String, String), Option<String>>>,
 }
 
 impl LandingTrees {
     pub(crate) fn new(url: String, token: Option<&str>) -> LandingTrees {
+        let auth = crate::forge::FetchAuth::Github(token.map(String::from));
         LandingTrees {
             url,
-            token: token.map(String::from),
+            auth: Some(auth),
+            seen: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// The trees read from `repo`'s own remote with its Git read credential: another
+    /// forge's profile header, never GitHub's `token` (hgl-ai#1894).
+    pub(crate) fn for_repo(s: &crate::Settings, repo: &str, token: Option<&str>) -> LandingTrees {
+        let auth = if s.github_serves(repo) {
+            Some(crate::forge::FetchAuth::Github(token.map(String::from)))
+        } else {
+            crate::forge::git_read_header(s, repo)
+                .ok()
+                .map(crate::forge::FetchAuth::Header)
+        };
+        LandingTrees {
+            url: s.clone_url_for(repo),
+            auth,
             seen: Mutex::new(BTreeMap::new()),
         }
     }
@@ -359,10 +379,15 @@ impl LandingTrees {
         {
             return t.clone();
         }
-        let tree = crate::train::history::merged_tree(&self.url, head, base, self.token.as_deref())
-            .await
-            .ok()
-            .flatten();
+        let tree = match &self.auth {
+            Some(auth) => {
+                crate::train::history::merged_tree_as(&self.url, head, base, auth.git_read())
+                    .await
+                    .ok()
+                    .flatten()
+            }
+            None => None,
+        };
         self.seen
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1496,7 +1521,7 @@ pub async fn gate<G: crate::exec::Gh>(
     {
         return Ok((p.head, main, out));
     }
-    let trees = LandingTrees::new(s.clone_url_for(repo), gh.git_read_token());
+    let trees = LandingTrees::for_repo(s, repo, gh.git_read_token());
     for name in rules.verdicts {
         let st = verdict_state_with(
             Some(bus),

@@ -61,7 +61,5 @@ process	crates/release/src/bump/publish.rs	1	the doctor-entry test launches a sc
 process	crates/release/src/release_back/tests.rs	4	release-back tests run scripted forge CLIs
 process	crates/release/src/release_back/tests/promote.rs	1	promote tests run a scripted forge CLI
 clock	crates/seatbelt/src/probe.rs	1	an inline probe test measures elapsed wall time
-process	crates/tree/src/lib.rs	1	an inline test runs a scripted child CLI
 process	crates/tree/src/tests.rs	4	tree tests launch children of the test binary
-process	crates/tree/src/work.rs	1	an inline test runs a scripted child CLI
 process	crates/tree/src/work/tests.rs	1	work tests launch a child of the test binary

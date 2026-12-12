@@ -207,6 +207,15 @@ fn isolate(c: &mut Command, dir: &Path) {
         .env("GIT_CONFIG_NOSYSTEM", "1");
 }
 
+#[cfg(feature = "integration-tests")]
+fn isolate_runtime(c: &mut Command, dir: &Path) {
+    // An empty runtime directory avoids shared host systemd-run / user.control contention
+    // across concurrent Linux integration builds (hgl-ai#1301).
+    let runtime = dir.join("runtime");
+    std::fs::create_dir_all(&runtime).unwrap();
+    c.env("XDG_RUNTIME_DIR", runtime);
+}
+
 #[test]
 fn seat_add_rejects_invalid_profiles_without_writing_config() {
     let d = Scratch::new("profile-seat");

@@ -206,7 +206,7 @@ needs = ["tool:cargo"]
 
 [[step]]
 name = "tree-integration"
-run = "cargo test -p hgl-ai-tree --locked --features integration-tests a_stale_index_lock_does_not_stop_the_removal"
+run = "cargo test -p hgl-ai-tree --locked --features integration-tests -- a_stale_index_lock_does_not_stop_the_removal a_turn_end_registers_only_the_tasks_clean_pushed_branch"
 platforms = ["linux", "macos"]
 paths = ["crates/tree/**", "crates/config/**", "crates/proto/**", "crates/bus/**", ".cargo/config.toml", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
 memcap_gb = 8

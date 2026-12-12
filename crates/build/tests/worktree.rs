@@ -601,6 +601,165 @@ fn identical_worktrees_stage_as_one_commit() {
     }
 }
 
+#[test]
+fn a_submitted_snapshot_survives_later_edits_and_cannot_be_replaced() {
+    let rig = Rig::new();
+    let work = rig.root.join("work");
+    let id = "20261211-100000-aaaaaa";
+    std::fs::remove_file(rig.seat.join("keep.txt")).unwrap();
+    let staged = hgl_ai_build::worktree::stage(&rig.seat, &work, id).unwrap();
+    assert_eq!(staged.source_head, git(&rig.seat, &["rev-parse", "HEAD"]));
+    std::fs::write(rig.seat.join("new.txt"), "edited after submission").unwrap();
+    assert!(hgl_ai_build::worktree::stage(&rig.seat, &work, id).is_err());
+    let ws = rig
+        .ex
+        .prepare(&rig.checkout(&staged.head, Some(&staged.source)))
+        .unwrap();
+    let src = Path::new(&ws.src);
+    assert_eq!(git(src, &["write-tree"]), staged.tree);
+    assert!(!src.join("keep.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(src.join("new.txt")).unwrap(),
+        "new, untracked\n"
+    );
+    rig.ex.cleanup(&ws).unwrap();
+}
+
+/// A clean index and worktree can still be missing the contents of a gitlink.
+#[test]
+fn a_skipped_nested_submodule_cannot_supply_a_tested_tree() {
+    use hgl_ai_build::{Recipe, driver, exec};
+    use hgl_ai_proto::build::BuildStatus;
+    let rig = Rig::new();
+    let add = |cwd: &Path, url: &Path| {
+        git(
+            cwd,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "--quiet",
+                url.to_str().unwrap(),
+                "dep",
+            ],
+        );
+    };
+    let middle = rig.root.join("middle");
+    git(
+        &rig.root,
+        &["clone", "--quiet", rig.origin.to_str().unwrap(), "middle"],
+    );
+    add(&middle, &rig.origin);
+    git(
+        &middle,
+        &[
+            "config",
+            "-f",
+            ".gitmodules",
+            "submodule.dep.update",
+            "none",
+        ],
+    );
+    git(
+        &middle,
+        &["commit", "--quiet", "-am", "skip nested dependency"],
+    );
+    add(&rig.seat, &middle);
+    git(&rig.seat, &["add", "-A"]);
+    git(&rig.seat, &["commit", "--quiet", "-m", "pinned dependency"]);
+    let src = rig.seat.display().to_string();
+    let ws = exec::Workspace {
+        src,
+        build: rig.root.join("build").display().to_string(),
+        tmp: rig.root.join("tmp").display().to_string(),
+        job: None,
+        clone: None,
+        base_sha: None,
+        slot: false,
+    };
+    let meta = driver::Meta {
+        repo: "demo".into(),
+        builder_job: true,
+        head: Some(git(&rig.seat, &["rev-parse", "HEAD"])),
+        ..Default::default()
+    };
+    let opts = driver::Options {
+        log_dir: rig.root.join("logs"),
+        ..Default::default()
+    };
+    let recipe = Recipe::parse("repo='demo'\n[[step]]\nname='check'\nrun='true'\n").unwrap();
+    let run = || {
+        driver::drive(
+            &rig.ex,
+            &ws,
+            &recipe,
+            &meta,
+            &opts,
+            &exec::Cancel::default(),
+            &mut |_| {},
+        )
+        .summary
+    };
+    assert!(
+        git(
+            &rig.seat,
+            &["status", "--porcelain", "--ignore-submodules=none"]
+        )
+        .is_empty()
+    );
+    assert!(
+        git(&rig.seat, &["submodule", "status", "--recursive"])
+            .lines()
+            .any(|l| l.starts_with('-'))
+    );
+    let missing = run();
+    assert_eq!(missing.status, BuildStatus::NotRun, "{missing:?}");
+    assert!(missing.tree.is_none());
+    assert!(
+        missing
+            .reason
+            .unwrap()
+            .contains("verify the prepared checkout")
+    );
+}
+
+#[test]
+fn a_dirty_or_locally_advanced_submodule_is_refused() {
+    let rig = Rig::new();
+    let work = rig.root.join("work");
+    let stage =
+        || hgl_ai_build::worktree::stage(&rig.seat, &work, &hgl_ai_proto::build::new_build_id());
+    git(
+        &rig.seat,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "--quiet",
+            rig.origin.to_str().unwrap(),
+            "dep",
+        ],
+    );
+    git(
+        &rig.seat,
+        &["commit", "--quiet", "-m", "a pinned submodule"],
+    );
+    stage().unwrap();
+    let dep = rig.seat.join("dep");
+    git(&rig.seat, &["config", "submodule.dep.ignore", "all"]);
+    std::fs::write(dep.join("extra"), "untracked").unwrap();
+    assert!(stage().unwrap_err().contains("submodule"));
+    git(&dep, &["add", "extra"]);
+    git(&dep, &["commit", "--quiet", "-m", "unpublished pin"]);
+    assert!(stage().unwrap_err().contains("submodule"));
+    std::fs::remove_dir_all(&dep).unwrap();
+    assert!(stage().unwrap_err().contains("submodule"));
+    std::fs::write(&dep, "a file instead").unwrap();
+    assert!(stage().unwrap_err().contains("submodule"));
+}
+
 /// The required two-effective-UID acceptance (hgl-ai#1322), in the user namespace made by
 /// `two_uid_namespace.rs`: seat 1000 stages under umask 077, builder 1001 fetches read-only,
 /// and the still-running seat then proves its HEAD, refs, index and files are unchanged.
