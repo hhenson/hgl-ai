@@ -331,16 +331,20 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   returns the summary as a `receipt`. The agent's own host need not have that platform.
   - Builders advertise in `HGL_HOSTS/builder.<label>` (platform, reachable, active,
     draining or retired, busy of slots, free disk, tool versions). The sender picks a ready
-    one, the one holding the change's build slot first, then the least busy
-    (`--builder LABEL` to choose); with none ready, the holder first, and an unreachable
-    one holds the job until it is back. A job no ready builder holds the slot of builds
-    cold, and its summary says so.
+    one (it can start the job now), the one holding the change's build slot first, then the
+    least busy (`--builder LABEL` to choose); with none ready, the job queues: the holder
+    first, and an unreachable one holds the job until it is back. A job no ready builder
+    holds the slot of builds cold, and its summary says so. A gate counts the jobs a builder
+    has been sent and not finished against its slots, as the heartbeat's busy counts only
+    running ones (hgl-ai#1928). The sender and the gate say why a builder was chosen:
+    explicit choice, free capacity or queue fallback, its load, and the slot holder.
     Builders also advertise their `[builder.sdk]` key names, not paths (hgl-ai#1690;
     `builder list` shows them). The sender, `build compare` and the gate place a job only
     on a builder whose keys cover the `sdk:` needs of the steps the builder will run: its
     step selection, its trigger's `on` exclusions and the steps a running step needs. A
     gate build's path-filtered steps may be skipped by the change, which the sender cannot
-    compare: their keys only prefer a builder, never refuse one. A builder that reports no
+    compare: their keys only prefer a builder, never refuse one, and a ready builder comes
+    before that preference. A builder that reports no
     keys (an older one) is taken only when none advertises them. With none, the request is
     refused at submit time naming the missing key. A build that
     still does not run for a missing SDK (on any step) is asked again once, on another
