@@ -538,7 +538,7 @@ pub async fn recommend(
     }
     let key = hgl_ai_proto::repo_key(repo);
     let hosts = bus.hosts().await?;
-    let forge_for = |repo: &str| crate::forge::for_repo(gh, settings, repo);
+    let forge_for = crate::forge::by_repo(gh, settings);
     let (snapshot, work) = crate::cap::refresh(&forge_for, bus, settings, &hosts, &key).await?;
     let cap = match crate::cap::check_limit(settings, &snapshot, &key) {
         Ok(cap) => cap,
@@ -552,7 +552,7 @@ pub async fn recommend(
             });
         }
     };
-    let item = crate::forge::for_repo(gh, settings, repo)?
+    let item = forge_for(repo)?
         .issue(repo, issue)
         .await?
         .ok_or_else(|| invalid("expected an open issue"))?;
@@ -702,7 +702,7 @@ pub(crate) async fn merge_worker(
                 .is_ok_and(|record| reviewers.iter().any(|family| *family != record.family))
         });
     }
-    let forge_for = |repo: &str| crate::forge::for_repo(gh, settings, repo);
+    let forge_for = crate::forge::by_repo(gh, settings);
     let (snapshot, work) =
         crate::cap::refresh(&forge_for, bus, settings, &hosts, &task.repo).await?;
     let mut waiting = waiting_on_review(
@@ -1281,7 +1281,7 @@ mod tests {
                 .on(comments_path, &comments.to_string())
                 .on("repos/owner/demo/pulls/7", &pull(current).to_string());
             let waiting = waiting_on_review(
-                &|repo| crate::forge::for_repo(&gh, &settings, repo),
+                &crate::forge::by_repo(&gh, &settings),
                 &settings,
                 pool,
                 candidates.iter().map(|c| &c.tasks),

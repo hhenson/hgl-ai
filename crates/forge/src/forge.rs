@@ -1654,6 +1654,14 @@ pub fn fetch_auth(fleet: Option<&str>, settings: &Settings, repo: &str) -> Resul
     Ok(FetchAuth::Github(fleet.map(str::to_owned)))
 }
 
+/// Adapter factory for operations spanning more than one configured repository.
+pub fn by_repo<'a, G: Gh>(
+    gh: &'a G,
+    settings: &'a Settings,
+) -> impl Fn(&str) -> Result<Adapter<'a, G>> {
+    move |repo| for_repo(gh, settings, repo)
+}
+
 /// Resolve `repo` from [`Settings`] and construct its configured forge adapter.
 pub fn for_repo<'a, G: Gh>(
     gh: &'a G,

@@ -174,6 +174,9 @@ impl Work {
                 queued.push(a.clone());
             }
         }
+        // Retire ended assignments from the cursor as well as this observation.
+        pending
+            .retain(|a| !implementor(s, hosts, &a.seat) || queued.iter().any(|q| q.seq == a.seq));
         for seat in hosts
             .iter()
             .flat_map(|h| &h.seats)
@@ -183,6 +186,10 @@ impl Work {
                 && let Some(task) = &turn.task
                 && !live.iter().any(|t| &t.task == task)
                 && !queued.iter().any(|a| &a.task == task)
+                && bus
+                    .ended_get(&seat.seat, task)
+                    .await?
+                    .is_none_or(|end| turn.through.is_none_or(|seq| seq > end.seq))
             {
                 queued.push(Assignment {
                     task: task.clone(),
@@ -278,7 +285,12 @@ impl History {
             observed,
             cadence_secs: cadence.as_secs(),
             through: self.through,
-            pending: self.pending.clone(),
+            pending: self
+                .pending
+                .iter()
+                .filter(|a| implementor(s, &hosts, &a.seat))
+                .cloned()
+                .collect(),
             repos: BTreeMap::new(),
         };
         let seats = check::Seats::from_hosts(&hosts);
@@ -372,11 +384,17 @@ pub(crate) async fn refresh<F: Forge>(
         .unwrap_or_default();
 
     let mut tail = Vec::new();
+    let mut ended = BTreeSet::new();
     while let (page, Some(last)) = bus
         .read_note_history_page(snapshot.through + 1, 1000)
         .await?
     {
         for n in page {
+            if n.note.kind.ends_task()
+                && let Some(task) = n.note.task()
+            {
+                ended.insert((repo_key(&task.repo), task.issue));
+            }
             fold(&mut snapshot.pending, n.seq, &n.note);
             if n.note.kind == Kind::Receipt && hgl_ai_proto::build::is_build_address(&n.note.sender)
             {
@@ -449,7 +467,11 @@ pub(crate) async fn refresh<F: Forge>(
         // An absent tree alone cannot withdraw a counted task between rounds.
         let prior = std::mem::take(&mut row.tasks);
         work.recount(s, hosts, name, row);
-        row.tasks.extend(prior);
+        row.tasks.extend(
+            prior
+                .into_iter()
+                .filter(|i| !ended.contains(&(name.clone(), *i))),
+        );
         row.tasks.sort_unstable();
         row.tasks.dedup();
         row.count = row.total();
@@ -499,6 +521,23 @@ pub(crate) fn check_limit(
         .transpose()
 }
 
+fn repo_refusal(
+    s: &Settings,
+    hosts: &[HostRecord],
+    snapshot: &Snapshot,
+    repo: &str,
+    note: &Note,
+    over_cap: Option<&str>,
+) -> Option<String> {
+    if note.kind != Kind::Assign
+        || over_cap.is_some()
+        || exempt(s, hosts, &note.recipient, note.class)
+    {
+        return None;
+    }
+    check_limit(s, snapshot, repo).err()
+}
+
 pub async fn assignment<F: Forge>(
     forge_for: &impl Fn(&str) -> Result<F>,
     bus: &Bus,
@@ -525,10 +564,7 @@ pub async fn assignment<F: Forge>(
         return Ok((a.seat != note.recipient)
             .then(|| format!("task {repo}#{} is already held by {}", task.issue, a.seat)));
     }
-    if over_cap.is_none()
-        && !exempt(s, hosts, &note.recipient, note.class)
-        && let Err(why) = check_limit(s, &snapshot, &repo)
-    {
+    if let Some(why) = repo_refusal(s, hosts, &snapshot, &repo, note, over_cap) {
         return Ok(Some(why));
     }
     if second_task.is_none()
@@ -593,6 +629,77 @@ mod tests {
         assert!(decision(&snapshot, "demo", 3).is_err());
         snapshot.repos.get_mut("demo").unwrap().tasks.push(1);
         assert!(Snapshot::read(&serde_json::to_string(&snapshot).unwrap(), 105).is_none());
+    }
+
+    #[test]
+    fn seven_pending_plus_a_draft_block_the_ninth_but_allow_followups_and_exceptions() {
+        let mut s = crate::testutil::settings();
+        s.open_pr_caps.insert("demo".into(), 8);
+        let mut snapshot = Snapshot::default();
+        let mut work = Work::default();
+        let mut row = Row {
+            cap: Some(8),
+            pulls: vec![Pull {
+                number: 101,
+                head: "a".repeat(40),
+                branch: Some("work".into()),
+                reason: "draft".into(),
+                ready: false,
+                clean: false,
+                exempt: false,
+            }],
+            ..Default::default()
+        };
+        let mut note = Note::new(
+            s.controller.clone(),
+            Seat::new("w8").unwrap(),
+            Kind::Assign,
+            "work",
+        );
+        note.repo = Some("demo".into());
+        for i in 1..=7 {
+            note.issue = i;
+            note.recipient = Seat::new(format!("w{i}")).unwrap();
+            fold(&mut work.pending, i, &note);
+        }
+        work.recount(&s, &[], "demo", &mut row);
+        assert_eq!(row.count, 8);
+        snapshot.repos.insert("demo".into(), row);
+        note.issue = 8;
+        note.recipient = Seat::new("w8").unwrap();
+        let refusal = |settings: &Settings, n: &Note, reason| {
+            repo_refusal(settings, &[], &snapshot, "demo", n, reason)
+        };
+        assert_eq!(
+            refusal(&s, &note, None),
+            check_limit(&s, &snapshot, "demo").err()
+        );
+        assert!(
+            refusal(&s, &note, None)
+                .unwrap()
+                .contains("cap reached: demo 8 of 8")
+        );
+        assert!(refusal(&s, &note, Some("expedite")).is_none());
+        note.kind = Kind::Sendback;
+        assert!(refusal(&s, &note, None).is_none());
+        note.kind = Kind::Assign;
+        s.preferences.push(hgl_ai_config::Preference {
+            seats: vec![note.recipient.clone()],
+            outside_cap: true,
+            ..Default::default()
+        });
+        assert!(refusal(&s, &note, None).is_none());
+        fold(&mut work.pending, 8, &note);
+        let row = snapshot.repos.get_mut("demo").unwrap();
+        work.recount(&s, &[], "demo", row);
+        assert_eq!(row.count, 8);
+        note.issue = 7;
+        note.recipient = Seat::new("w7").unwrap();
+        note.kind = Kind::Closed;
+        fold(&mut work.pending, 9, &note);
+        work.recount(&s, &[], "demo", row);
+        assert_eq!(row.count, 7);
+        assert!(row.available());
     }
 
     #[test]

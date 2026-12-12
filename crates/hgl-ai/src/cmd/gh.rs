@@ -1266,6 +1266,8 @@ async fn run_github_inner(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         return crossing::release_delegated(ctx, &cfg, repo, *dry_run).await;
     }
     let gh = match args.cmd.as_ref() {
+        // A full or unread repository must refuse before any forge request.
+        Cmd::PickWorker { repo, .. } => repo_gh(&cfg, &s, repo, GhLaunch::Operator)?,
         // Bot requests use the owner's gh login, including when polling the queue.
         Cmd::Bot { .. } => GhCli {
             launch: GhLaunch::Operator,

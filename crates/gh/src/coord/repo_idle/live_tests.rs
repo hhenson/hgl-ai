@@ -70,12 +70,22 @@ async fn repo_caps_blockers_skipped_seats_acknowledgement_and_recurrence() {
     s.controller = Seat::new("lead").unwrap();
     s.open_pr_caps = [("alpha".into(), 1), ("beta".into(), 3)].into();
     s.idle_intake_minutes = 10u32.try_into().unwrap();
-    let ids = ["available", "held", "family", "elsewhere", "busy"];
+    let ids = [
+        "available",
+        "held",
+        "family",
+        "elsewhere",
+        "busy",
+        "excluded",
+    ];
     let mut records: Vec<_> = ids.iter().map(|id| json!({"seat":id,"role":"implementor","runtime":"codex","family":"gpt","model":"test"})).collect();
     records[4]["turn"] = json!({"task":{"repo":"beta","issue":9},"started_at":"20260401T080000Z"});
     let host: HostRecord = serde_json::from_value(json!({"host":"test","seats":records,"memcap_gb":10,"work_root_free_gb":20,"updated_at":"20260401T080000Z"})).unwrap();
     bus.host_put(&host).await.unwrap();
     s.implementor_pool.seats = ids.map(|id| Seat::new(id).unwrap()).into();
+    s.implementor_pool
+        .exclude
+        .push(Seat::new("excluded").unwrap());
     s.intake_seats.insert(
         "beta".into(),
         ids[..3].iter().map(|id| Seat::new(*id).unwrap()).collect(),
@@ -120,7 +130,7 @@ async fn repo_caps_blockers_skipped_seats_acknowledgement_and_recurrence() {
     ] {
         assert!(body.contains(expected), "{expected} missing from {body}");
     }
-    for absent in ["alpha#", "beta#9:", "busy:"] {
+    for absent in ["alpha#", "beta#9:", "busy:", "excluded:"] {
         assert!(!body.contains(absent));
     }
 
@@ -160,4 +170,60 @@ async fn repo_caps_blockers_skipped_seats_acknowledgement_and_recurrence() {
             .body
             .contains("alpha#7")
     );
+}
+
+#[tokio::test]
+async fn capacity_round_includes_pending_assignments_recovers_and_drops_incomplete_lists() {
+    use crate::forge::{RateLimit, RepoRound, Round};
+    let Some(hub) = hub() else {
+        return;
+    };
+    let bus = bus(&hub).await;
+    let mut settings = crate::testutil::settings();
+    let worker = Seat::new("worker").unwrap();
+    settings.implementor_pool.seats.push(worker.clone());
+    settings.open_pr_caps.insert("demo".into(), 1);
+    let gh = crate::exec::fake::FakeGh::default();
+    let forge = crate::forge::by_repo(&gh, &settings);
+    let cadence = Duration::from_secs(60);
+    let mut history = crate::cap::History::default();
+    let mut round = Round {
+        repos: vec![RepoRound {
+            repo: "demo".into(),
+            complete: true,
+            pulls: Some(vec![]),
+            ..Default::default()
+        }],
+        missing: vec![],
+        allowance: RateLimit::unmetered(),
+    };
+    let mut note = Note::new(settings.controller.clone(), worker, Kind::Assign, "work");
+    note.repo = Some("demo".into());
+    note.issue = 99;
+    bus.send(&note).await.unwrap();
+    for _ in 0..2 {
+        let (snapshot, _) = history
+            .publish(&forge, &bus, &settings, &round, cadence)
+            .await
+            .unwrap();
+        assert_eq!(snapshot.repos["demo"].tasks, [99]);
+        let (read, work) = crate::cap::refresh(&forge, &bus, &settings, &[], "demo")
+            .await
+            .unwrap();
+        assert_eq!(work.pending.len(), 1);
+        assert!(!read.repos["demo"].available());
+        history = crate::cap::History::default();
+    }
+    note.kind = Kind::Closed;
+    bus.send(&note).await.unwrap();
+    let (read, _) = crate::cap::refresh(&forge, &bus, &settings, &[], "demo")
+        .await
+        .unwrap();
+    assert!(read.repos["demo"].available());
+    round.repos[0].complete = false;
+    let (incomplete, _) = history
+        .publish(&forge, &bus, &settings, &round, cadence)
+        .await
+        .unwrap();
+    assert!(crate::cap::check_limit(&settings, &incomplete, "demo").is_err());
 }
