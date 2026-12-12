@@ -17,7 +17,9 @@ pub(crate) struct GitHttp {
 
 impl GitHttp {
     pub async fn start(bare: PathBuf) -> Self {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
         let url = format!("http://{}/repo.git", listener.local_addr().unwrap());
         let advertise = bare.clone();
         let routes = Router::new()
