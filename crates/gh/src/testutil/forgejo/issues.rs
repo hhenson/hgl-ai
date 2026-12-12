@@ -4,11 +4,17 @@ use super::*;
 pub(crate) struct Issue {
     pub title: String,
     pub closed: bool,
-    pub updated: Option<String>,
     pub labels: Vec<u64>,
     pub comments: Vec<Value>,
     pub timeline: Vec<Value>,
+    /// RFC 3339 times; the defaults stand for an issue opened and last changed long ago.
+    pub created: Option<String>,
+    pub updated: Option<String>,
+    /// Closed at this time (also closed when `closed` is set).
+    pub closed_at: Option<String>,
 }
+
+const LONG_AGO: &str = "2026-12-06T09:00:00Z";
 
 impl Repo {
     pub fn issue(&mut self, n: u64) -> &mut Issue {
@@ -39,21 +45,27 @@ impl Repo {
     }
 
     pub(super) fn closed(&self, n: u64) -> bool {
-        self.issues[&n].closed || self.pulls.get(&n).is_some_and(|p| p.merged.is_some())
+        let i = &self.issues[&n];
+        i.closed || i.closed_at.is_some() || self.pulls.get(&n).is_some_and(|p| p.merged.is_some())
     }
 
     fn updated(&self, n: u64) -> &str {
-        self.issues[&n]
-            .updated
+        let i = &self.issues[&n];
+        i.updated
             .as_deref()
-            .unwrap_or("2026-12-06T09:00:00Z")
+            .or(i.closed_at.as_deref())
+            .or(i.created.as_deref())
+            .unwrap_or(LONG_AGO)
     }
 
     fn issue_json(&self, n: u64) -> Value {
         let pull = self.pulls.contains_key(&n);
-        json!({"id":n, "number":n, "state":if self.closed(n) {"closed"} else {"open"}, "title":self.issues[&n].title,
-            "created_at":"2026-12-06T09:00:00Z", "updated_at":self.updated(n),
-            "assignees":[],
+        let i = &self.issues[&n];
+        let created = i.created.as_deref().unwrap_or(LONG_AGO);
+        json!({"id":n, "number":n, "state":if self.closed(n) {"closed"} else {"open"},
+            "title":i.title, "created_at":created,
+            "updated_at":self.updated(n),
+            "closed_at":i.closed_at, "assignees":[],
             "body":"", "labels": self.issue_labels(n), "user":{"login":"octo"},
             "pull_request":pull.then(|| json!({})), "repository":{"full_name":self.full},
             "html_url":format!("https://forge.example.test/{}/issues/{n}",self.full)})
