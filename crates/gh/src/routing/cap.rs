@@ -10,7 +10,7 @@ use hgl_ai_proto::{
 };
 
 use crate::exec::{GhCli, GhLaunch, ReadOnly};
-use crate::forge::{Forge, LandPull, Round};
+use crate::forge::{Forge, LandPull, OpenPull, Round};
 use crate::gate::land_check::{self as check, Facts, Shared, Status};
 use crate::{Result, Settings, store};
 
@@ -496,8 +496,8 @@ pub(crate) async fn observe<F: Forge>(
                 unavailable.push(name.clone());
                 continue;
             };
-            if !checked.is_empty() {
-                releases.0.insert(name.clone(), checked);
+            for pull in checked.into_values() {
+                releases.add_clean(name, pull);
             }
         }
         // An absent tree alone cannot withdraw a counted task between rounds.
@@ -613,16 +613,79 @@ async fn refresh_inventory<F: Forge>(
 }
 
 #[derive(Default)]
-pub(crate) struct Releases(BTreeMap<String, BTreeMap<u64, LandPull>>);
+pub(crate) struct Releases(BTreeMap<String, BTreeMap<u64, Release>>);
+
+/// A PR can release repository capacity and a legacy Ready seat. When both
+/// depend on it, use the very same final read for both decisions.
+#[derive(Default)]
+struct Release {
+    clean: Option<LandPull>,
+    ready: Option<OpenPull>,
+}
+
+impl Release {
+    async fn check(
+        &self,
+        forge: &impl Forge,
+        repo: &str,
+        number: u64,
+    ) -> Result<(bool, Option<&str>)> {
+        let (clean, state, draft, branch, head, source) = if let Some(expected) = &self.clean {
+            let pr = forge.land_pull(repo, number).await?;
+            (
+                pr == *expected,
+                pr.state,
+                pr.draft,
+                pr.branch,
+                pr.head,
+                pr.head_repo,
+            )
+        } else {
+            let pr = forge.pull_identity(repo, number).await?.pr;
+            (false, pr.state, pr.draft, pr.branch, pr.head, pr.head_repo)
+        };
+        let ready = self.ready.as_ref().filter(|p| {
+            state == "open"
+                && !draft
+                && branch == p.branch
+                && head == p.head
+                && source
+                    .as_deref()
+                    .zip(p.head_repo.as_deref())
+                    .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+        });
+        Ok((clean, ready.map(|p| p.branch.as_str())))
+    }
+}
 
 impl Releases {
+    pub(super) fn add_clean(&mut self, repo: &str, pull: LandPull) {
+        let number = pull.number;
+        self.0
+            .entry(repo_key(repo))
+            .or_default()
+            .entry(number)
+            .or_default()
+            .clean = Some(pull);
+    }
+
+    pub(super) fn add_ready(&mut self, repo: &str, pull: &OpenPull) {
+        self.0
+            .entry(repo_key(repo))
+            .or_default()
+            .entry(pull.number)
+            .or_default()
+            .ready = Some(pull.clone());
+    }
+
     /// Finish all PR reads before checking any main, including when another
     /// repository has a slow PR. The forge has no atomic multi-ref snapshot.
     pub(crate) async fn confirm<F: Forge>(
-        self,
+        &self,
         forge_for: &impl Fn(&str) -> Result<F>,
         snapshot: &mut Snapshot,
-    ) {
+    ) -> Result<BTreeSet<(&str, &str)>> {
+        let mut ready = BTreeSet::new();
         let mut readers = Vec::new();
         for (repo, identities) in &self.0 {
             let Ok(forge) = forge_for(repo) else {
@@ -635,18 +698,37 @@ impl Releases {
         let mut mains = Vec::new();
         for &(repo, identities, ref forge) in &readers {
             for (&number, expected) in identities {
-                pulls.push(
-                    async move { (repo, number, expected, forge.land_pull(repo, number).await) },
-                );
+                pulls.push(async move {
+                    (
+                        repo,
+                        number,
+                        expected,
+                        expected.check(forge, repo, number).await,
+                    )
+                });
             }
-            mains.push(async move { (repo, forge.main_head(repo).await) });
+            if identities.values().any(|proof| proof.clean.is_some()) {
+                mains.push(async move { (repo, forge.main_head(repo).await) });
+            }
         }
         for (repo, number, expected, result) in futures::future::join_all(pulls).await {
-            let Ok(current) = result else {
-                snapshot.repos.remove(repo);
-                continue;
+            let (clean, branch) = match result {
+                Ok(confirmed) => confirmed,
+                Err(e) if expected.ready.is_some() => {
+                    return Err(crate::redacted_gh_error(
+                        "could not confirm the open pull request for the worker picker",
+                    )(e));
+                }
+                Err(_) => {
+                    snapshot.repos.remove(repo);
+                    continue;
+                }
             };
-            if &current != expected
+            if let Some(branch) = branch {
+                ready.insert((repo.as_str(), branch));
+            }
+            if expected.clean.is_some()
+                && !clean
                 && let Some(row) = snapshot.repos.get_mut(repo)
                 && let Some(p) = row.pulls.iter_mut().find(|p| p.number == number)
             {
@@ -670,6 +752,7 @@ impl Releases {
             }
             row.count = row.total();
         }
+        Ok(ready)
     }
 }
 
@@ -809,19 +892,19 @@ impl Dispatch<'_> {
                     work,
                     releases,
                 } = *check;
-                releases.confirm(&forge_for, &mut snapshot).await;
+                let ready = releases.confirm(&forge_for, &mut snapshot).await?;
                 if let Some(why) =
                     repo_refusal(self.settings, &hosts, &snapshot, &repo, note, over_cap)
                 {
                     return Ok(Admission::Refused(refused(why)));
                 }
-                if self.settings.implementor_pool.free_when != hgl_ai_config::FreeWhen::Ready
-                    && second_task.is_none()
-                    && let Some(why) = crate::routing::worker::round_limit(
+                if second_task.is_none()
+                    && let Some(why) = crate::routing::worker::assign_limit(
                         self.settings,
                         &note.recipient,
                         &snapshot,
                         &work,
+                        ready,
                     )
                 {
                     return Ok(Admission::Refused(refused(why)));
@@ -912,7 +995,7 @@ async fn assignment<F: Forge>(
     }
     let repo = repo_key(&task.repo);
 
-    let (snapshot, work, releases) = observe(forge_for, bus, s, hosts, &repo).await?;
+    let (snapshot, work, mut releases) = observe(forge_for, bus, s, hosts, &repo).await?;
     if let Some(a) = work
         .pending
         .iter()
@@ -930,14 +1013,16 @@ async fn assignment<F: Forge>(
     if let Some(why) = repo_refusal(s, hosts, &snapshot, &repo, note, over_cap) {
         return Ok(Preflight::Refused(why));
     }
-    let ready = s.implementor_pool.free_when == hgl_ai_config::FreeWhen::Ready;
-    if ready
-        && second_task.is_none()
-        && let Some(why) =
-            crate::routing::worker::assign_limit(forge_for, s, &note.recipient, &snapshot, &work)
-                .await?
-    {
-        return Ok(Preflight::Refused(why));
+    if second_task.is_none() {
+        let tasks = crate::routing::worker::assigned_tasks(&note.recipient, &work.trees);
+        crate::routing::worker::collect_ready(
+            forge_for,
+            s,
+            &s.implementor_pool,
+            [&tasks],
+            &mut releases,
+        )
+        .await?;
     }
     Ok(Preflight::Pending(Box::new(Pending {
         repo,

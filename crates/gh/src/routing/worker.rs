@@ -154,9 +154,10 @@ impl Waiting<'_> {
             let free = match pool.free_when {
                 FreeWhen::Closed => false,
                 FreeWhen::Clean => pull.is_some_and(|p| p.clean),
-                FreeWhen::Ready => {
-                    branch.is_some_and(|b| self.ready.contains(&(task.repo.as_str(), b)))
-                }
+                FreeWhen::Ready => branch.is_some_and(|b| {
+                    self.ready
+                        .contains(&(hgl_ai_proto::repo_key(&task.repo).as_str(), b))
+                }),
             };
             if free {
                 continue;
@@ -209,6 +210,16 @@ pub(crate) fn round_limit(
                 .filter_map(move |p| Some((repo.as_str(), p.branch.as_deref()?)))
         })
         .collect();
+    assign_limit(s, seat, snapshot, work, ready)
+}
+
+pub(super) fn assign_limit(
+    s: &Settings,
+    seat: &Seat,
+    snapshot: &Snapshot,
+    work: &crate::cap::Work,
+    ready: BTreeSet<(&str, &str)>,
+) -> Option<String> {
     Waiting {
         ready,
         snapshot: Some(snapshot),
@@ -219,20 +230,6 @@ pub(crate) fn round_limit(
         seat,
         &assigned_tasks(seat, &work.trees),
     )
-}
-
-pub(crate) async fn assign_limit<F: Forge>(
-    forge_for: &impl Fn(&str) -> Result<F>,
-    s: &Settings,
-    seat: &Seat,
-    snapshot: &Snapshot,
-    work: &crate::cap::Work,
-) -> Result<Option<String>> {
-    let tasks = assigned_tasks(seat, &work.trees);
-    let mut waiting = waiting_on_review(forge_for, s, &s.implementor_pool, [&tasks]).await?;
-    waiting.snapshot = Some(snapshot);
-    waiting.pending = &work.pending;
-    Ok(waiting.limit(&s.implementor_pool, seat, &tasks))
 }
 
 /// Pick in pool order, preferring a tier only when enabled.
@@ -442,36 +439,15 @@ fn matches_branch(pr: &OpenPull, full: &str, branch: &str) -> bool {
             .is_some_and(|r| r.eq_ignore_ascii_case(full))
 }
 
-async fn head_still_open(
-    forge: &impl Forge,
-    repo: &str,
-    full: &str,
-    number: u64,
-    branch: &str,
-    head: &str,
-) -> Result<bool> {
-    const ERROR: &str = "could not confirm the open pull request for the worker picker";
-    let pr = forge
-        .pull_identity(repo, number)
-        .await
-        .map_err(redacted_gh_error(ERROR))?
-        .pr;
-    Ok(pr.state == "open"
-        && !pr.draft
-        && pr.branch == branch
-        && pr.head_is_on(full)
-        && pr.head == head)
-}
-
-async fn waiting_on_review<'a: 'b, 'b, F: Forge>(
+pub(super) async fn collect_ready<'a: 'b, 'b, F: Forge>(
     forge_for: &impl Fn(&str) -> Result<F>,
     settings: &Settings,
     pool: &ImplementorPool,
     assignments: impl IntoIterator<Item = &'b Tasks<'a>>,
-) -> Result<Waiting<'a>> {
-    let mut waiting = Waiting::default();
+    releases: &mut crate::cap::Releases,
+) -> Result<()> {
     if pool.free_when != FreeWhen::Ready || pool.max_active == 0 {
-        return Ok(waiting);
+        return Ok(());
     }
     let mut by_repo = BTreeMap::<&str, BTreeSet<&str>>::new();
     for tasks in assignments {
@@ -513,14 +489,12 @@ async fn waiting_on_review<'a: 'b, 'b, F: Forge>(
                 .map(|record| record.comment)
                 .filter(|c| bot::is_note_author(&c.author, &settings.note_authors))
                 .collect();
-            if bot::ready_mark(&trusted, head).at.is_some()
-                && head_still_open(&forge, repo, &full, number, branch, head).await?
-            {
-                waiting.ready.insert((repo, branch));
+            if bot::ready_mark(&trusted, head).at.is_some() {
+                releases.add_ready(repo, pr);
             }
         }
     }
-    Ok(waiting)
+    Ok(())
 }
 
 /// Fetch a bounded issue snapshot and live fleet state; no writes or reservations.
@@ -557,7 +531,7 @@ pub async fn recommend_with<F: Forge>(
     }
     let key = hgl_ai_proto::repo_key(repo);
     let hosts = bus.hosts().await?;
-    let (mut snapshot, work, releases) =
+    let (mut snapshot, work, mut releases) =
         crate::cap::observe(forge_for, bus, settings, &hosts, &key).await?;
     let refused = |reason| Recommendation {
         cap: None,
@@ -618,20 +592,24 @@ pub async fn recommend_with<F: Forge>(
         Vec::new()
     };
     let availability = inspect(pool, &hosts, &trees);
-    let mut waiting = waiting_on_review(
+    collect_ready(
         forge_for,
         settings,
         pool,
         availability.iter().map(|c| &c.tasks),
+        &mut releases,
     )
     .await?;
-    releases.confirm(forge_for, &mut snapshot).await;
+    let ready = releases.confirm(forge_for, &mut snapshot).await?;
     let cap = match crate::cap::check_limit(settings, &snapshot, &key) {
         Ok(cap) => cap,
         Err(reason) => return Ok(refused(reason)),
     };
-    waiting.pending = &work.pending;
-    waiting.snapshot = Some(&snapshot);
+    let waiting = Waiting {
+        ready,
+        pending: &work.pending,
+        snapshot: Some(&snapshot),
+    };
     Ok(Recommendation {
         cap,
         ..pick(
@@ -726,18 +704,22 @@ pub(crate) async fn merge_worker(
         });
     }
     let forge_for = crate::forge::by_repo(gh, settings, bus);
-    let (mut snapshot, work, releases) =
+    let (mut snapshot, work, mut releases) =
         crate::cap::observe(&forge_for, bus, settings, &hosts, &task.repo).await?;
-    let mut waiting = waiting_on_review(
+    collect_ready(
         &forge_for,
         settings,
         pool,
         availability.iter().map(|c| &c.tasks),
+        &mut releases,
     )
     .await?;
-    releases.confirm(&forge_for, &mut snapshot).await;
-    waiting.pending = &work.pending;
-    waiting.snapshot = Some(&snapshot);
+    let ready = releases.confirm(&forge_for, &mut snapshot).await?;
+    let waiting = Waiting {
+        ready,
+        pending: &work.pending,
+        snapshot: Some(&snapshot),
+    };
     let labels = match state::current_implementor(trees, &task.repo, task.issue)
         .and_then(|tree| tree.class)
     {
@@ -1314,17 +1296,114 @@ mod tests {
                 .on(pull_path, &json!([pull(listed)]).to_string())
                 .on(comments_path, &comments.to_string())
                 .on("repos/owner/demo/pulls/7", &pull(current).to_string());
-            let waiting = waiting_on_review(
-                &|repo| crate::forge::for_repo(&gh, &settings, repo),
+            let mut releases = crate::cap::Releases::default();
+            let forge = |repo: &str| crate::forge::for_repo(&gh, &settings, repo);
+            collect_ready(
+                &forge,
                 &settings,
                 pool,
                 candidates.iter().map(|c| &c.tasks),
+                &mut releases,
             )
             .await
             .unwrap();
+            let waiting = Waiting {
+                ready: releases
+                    .confirm(&forge, &mut Snapshot::default())
+                    .await
+                    .unwrap(),
+                ..Default::default()
+            };
             let result = pick(&[], &[], &candidates, &waiting, pool, &cfg.models);
             assert_eq!(result.seat.unwrap().as_str(), expected);
             assert_eq!(gh.calls().len(), calls);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_ready_and_clean_pull_shares_one_final_identity_for_pick_and_assign() {
+        let (mut cfg, hosts) = fixtures();
+        cfg.github.owner = "owner".into();
+        cfg.github.repos = vec!["demo".into()];
+        cfg.github.note_authors = vec!["fleet".into()];
+        cfg.github.implementor_pool.free_when = FreeWhen::Ready;
+        cfg.github.implementor_pool.max_active = 1;
+        let settings = Settings::from_config(&cfg).unwrap();
+        let pool = &settings.implementor_pool;
+        let work = crate::cap::Work {
+            trees: vec![tree(1)],
+            ..Default::default()
+        };
+        let candidates = inspect(pool, &hosts, &work.trees);
+        let head = "1".repeat(40);
+        let main = "a".repeat(40);
+        let pull = |sha: &str| {
+            json!({
+                "number":7,"state":"open","merged":false,"draft":false,"labels":[],
+                "head":{"ref":"work/issue-1","sha":sha,"repo":{"full_name":"owner/demo"}},
+                "base":{"ref":"main"}
+            })
+        };
+        for (last, free) in [(head.clone(), true), ("2".repeat(40), false)] {
+            let gh = crate::exec::fake::FakeGh::default()
+                .on("pulls?state=open", &json!([pull(&head)]).to_string())
+                .on("issues/7/comments", &json!([{"id":1, "user":{"login":"fleet"},
+                    "body":format!("[codex] Ready: demo#7 at {head}"), "created_at":"2026-01-01T00:00:00Z"}]).to_string())
+                .on("pulls/7", &pull(&last).to_string())
+                .on("git/ref/heads/main", &json!({"object":{"sha":main}}).to_string());
+            let forge = |repo: &str| crate::forge::for_repo(&gh, &settings, repo);
+            let mut snapshot = Snapshot::default();
+            snapshot.repos.insert(
+                "demo".into(),
+                serde_json::from_value(json!({
+                    "cap":2,"main":main,"count":0,"tasks":[],"pulls":[{
+                        "number":7,"head":head,"branch":"work/issue-1","draft":false,
+                        "ready":true,"clean":true,"exempt":false,"reason":"clean"
+                    }]
+                }))
+                .unwrap(),
+            );
+            let mut releases = crate::cap::Releases::default();
+            releases.add_clean("demo", crate::forge::parse_land_pull(&pull(&head)).unwrap());
+            collect_ready(
+                &forge,
+                &settings,
+                pool,
+                candidates.iter().map(|c| &c.tasks),
+                &mut releases,
+            )
+            .await
+            .unwrap();
+            // The push happens after collecting Ready and before confirming capacity.
+            assert!(!gh.calls().iter().any(|path| path.contains("pulls/7")));
+            let ready = releases.confirm(&forge, &mut snapshot).await.unwrap();
+            assert_eq!(
+                gh.calls()
+                    .iter()
+                    .filter(|path| path.contains("pulls/7"))
+                    .count(),
+                1
+            );
+            assert!(snapshot.repos["demo"].available());
+            assert_eq!(snapshot.repos["demo"].pulls[0].clean, free);
+            let held = assign_limit(
+                &settings,
+                &Seat::new("balanced").unwrap(),
+                &snapshot,
+                &work,
+                ready.clone(),
+            );
+            assert_eq!(held.is_none(), free);
+            let waiting = Waiting {
+                ready,
+                snapshot: Some(&snapshot),
+                pending: &[],
+            };
+            let pick = pick(&[], &[], &candidates, &waiting, pool, &cfg.models);
+            assert_eq!(
+                pick.seat.unwrap().as_str(),
+                if free { "balanced" } else { "frontier" }
+            );
         }
     }
 

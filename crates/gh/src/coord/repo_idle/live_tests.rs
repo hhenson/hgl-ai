@@ -181,7 +181,7 @@ async fn refresh<F: crate::forge::Forge>(
 ) -> Result<(Snapshot, crate::cap::Work)> {
     let (mut snapshot, work, releases) =
         crate::cap::observe(forge_for, bus, settings, hosts, repo).await?;
-    releases.confirm(forge_for, &mut snapshot).await;
+    releases.confirm(forge_for, &mut snapshot).await?;
     Ok((snapshot, work))
 }
 
