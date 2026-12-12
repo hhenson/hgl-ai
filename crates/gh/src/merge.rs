@@ -265,11 +265,27 @@ impl PollSchedule {
                 if let Ok(next) = POLL_TICKS.try_with(|ticks| ticks.borrow_mut().next().is_some()) {
                     return next;
                 }
-                tokio::time::sleep((*every).min(*deadline - now)).await;
-                true
+                tokio::time::sleep_until(now + (*every).min(*deadline - now)).await;
+                Instant::now() < *deadline
             }
             #[cfg(test)]
             Self::Ticks(ticks) => ticks.next().is_some(),
+        }
+    }
+
+    /// The hold read and provider share the tick's remaining budget.
+    async fn within_budget<F: Future>(&self, call: F) -> Option<F::Output> {
+        match self {
+            Self::Until { deadline, .. } => {
+                if Instant::now() >= *deadline {
+                    return None;
+                }
+                let result = tokio::time::timeout_at(*deadline, call).await.ok()?;
+                // A ready reply can win the timeout race at the deadline.
+                (Instant::now() < *deadline).then_some(result)
+            }
+            #[cfg(test)]
+            Self::Ticks(_) => Some(call.await),
         }
     }
 }
@@ -291,7 +307,10 @@ pub(crate) async fn poll_on<F: Forge>(
     };
     while schedule.next().await {
         if let Some(b) = bus {
-            match crate::intent::hold_now(b).await {
+            let Some(hold) = schedule.within_budget(crate::intent::hold_now(b)).await else {
+                break;
+            };
+            match hold {
                 Ok(Some(until)) => {
                     return Merge::Held {
                         uuid: id.to_string(),
@@ -308,7 +327,13 @@ pub(crate) async fn poll_on<F: Forge>(
                 }
             }
         }
-        match forge.poll_merge(repo, number, id).await {
+        let Some(reply) = schedule
+            .within_budget(forge.poll_merge(repo, number, id))
+            .await
+        else {
+            break;
+        };
+        match reply {
             Ok(MergePoll::Done(done)) => return done,
             Ok(MergePoll::InProgress { status }) => last = status,
             Ok(MergePoll::Retryable { detail }) => last = detail,
@@ -1040,6 +1065,72 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn no_poll_at_or_after_the_deadline() {
+        for budget in [Duration::ZERO, POLL_EVERY / 2, POLL_EVERY] {
+            let gh = accepted().on(POLL, &answer("merged", "{}"));
+            let result = merge(&gh, "o/r", 7, HEAD, soon(budget), POLL_EVERY).await;
+            assert!(
+                matches!(result, Merge::Pending { uuid: Some(id), stop: None, .. } if id == "u-1")
+            );
+            assert_eq!(calls(&gh, POLL), 0);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reply_ready_at_the_deadline_is_too_late() {
+        let deadline = soon(POLL_EVERY);
+        let schedule = PollSchedule::Until {
+            deadline,
+            every: POLL_EVERY,
+        };
+        let reply = schedule
+            .within_budget(tokio::time::sleep_until(deadline))
+            .await;
+        assert_eq!(reply, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn in_flight_poll_is_cancelled_with_the_accepted_id_intact() {
+        use tokio::sync::{mpsc, oneshot};
+
+        struct Stalled(mpsc::UnboundedSender<oneshot::Sender<Output>>);
+        impl Gh for Stalled {
+            async fn exec(&self, args: Vec<String>, _: Option<Vec<u8>>) -> Result<Output> {
+                assert!(args.join(" ").contains(POLL));
+                let (send, reply) = oneshot::channel();
+                self.0.send(send).unwrap();
+                Ok(reply.await.unwrap())
+            }
+        }
+
+        let (send, mut calls) = mpsc::unbounded_channel();
+        let gh = Stalled(send);
+        let forge = GithubForge::new(&gh, "o");
+        let deadline = soon(POLL_EVERY + POLL_EVERY / 2);
+        let result = tokio::time::timeout(
+            POLL_LIMIT,
+            poll(
+                &forge,
+                None,
+                "r",
+                7,
+                "u-1",
+                "accepted".into(),
+                deadline,
+                POLL_EVERY,
+            ),
+        )
+        .await
+        .expect("the stalled call must be cancelled");
+        assert_eq!(Instant::now(), deadline);
+        assert!(calls.try_recv().unwrap().is_closed());
+        assert!(
+            matches!(result, Merge::Pending { uuid: Some(id), why, stop: None }
+            if id == "u-1" && why.contains("accepted at the deadline"))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn pending_at_the_deadline() {
         let gh = accepted().on(POLL, &pending());
         let start = Instant::now();
@@ -1049,8 +1140,8 @@ mod tests {
             matches!(&m, Merge::Pending { uuid: Some(_), why, .. } if why.contains("pending at the deadline")),
             "{m:?}"
         );
-        // Sleeps of 3, 3, 3, then 1 (clamped): four polls, ending at the deadline exactly.
-        assert_eq!(calls(&gh, POLL), 4);
+        // The final second reaches the deadline without scheduling a fourth poll.
+        assert_eq!(calls(&gh, POLL), 3);
         assert_eq!(Instant::now() - start, d);
         // A poll that keeps failing ends pending too, saying why.
         let gh = accepted().fail(POLL, "gh: Server Error (HTTP 502)");
