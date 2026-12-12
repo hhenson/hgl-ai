@@ -69,8 +69,7 @@ async fn a_forgejo_rebuild_does_not_rewrite_a_title_that_already_reads() {
                     pr,
                     head: TIP.into(),
                 },
-                family: Family::Claude,
-                branch: format!("pr-{pr}"),
+                task: pr,
             })
             .into(),
         omitted: Vec::new(),
