@@ -84,6 +84,7 @@ struct GateLandingChecks<'a, F> {
     automatic: Option<(&'a Settings, &'a str, Option<u64>)>,
     /// The review bot's login, for the gate's rule on which threads block.
     review_bot: &'a str,
+    carried: &'a [String],
     declared_closing: &'a [IssueRef],
 }
 
@@ -146,7 +147,13 @@ impl<F: Forge> LandingChecks for GateLandingChecks<'_, F> {
             .review_threads(&self.target.repo, self.target.number)
             .await?;
         let threads = crate::gate::unresolved_threads(&list, self.review_bot);
-        let open = threads.other + threads.bot_at(&self.target.head);
+        let open = threads.other
+            + threads.bot_at(&self.target.head)
+            + self
+                .carried
+                .iter()
+                .map(|sha| threads.bot_at(sha))
+                .sum::<u64>();
         Ok((open != 0).then(|| format!("{open} unresolved review finding(s) at landing")))
     }
 
@@ -166,7 +173,18 @@ pub(crate) async fn approved_request<F: Forge>(
     automatic: Option<(&Settings, &str, Option<u64>)>,
     review_bot: &str,
 ) -> Result<(Submission, LandingAttempt)> {
-    approved_request_with(forge, target, main, bus, lock, automatic, review_bot, &[]).await
+    approved_request_with(
+        forge,
+        target,
+        main,
+        bus,
+        lock,
+        automatic,
+        review_bot,
+        &[],
+        &[],
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -178,6 +196,7 @@ pub(crate) async fn approved_request_with<F: Forge>(
     lock: Option<&crate::lock::LandLock>,
     automatic: Option<(&Settings, &str, Option<u64>)>,
     review_bot: &str,
+    carried: &[String],
     declared_closing: &[IssueRef],
 ) -> Result<(Submission, LandingAttempt)> {
     let guard = Guard::new(bus, lock.map(|l| l as _));
@@ -188,6 +207,7 @@ pub(crate) async fn approved_request_with<F: Forge>(
         guard,
         automatic,
         review_bot,
+        carried,
         declared_closing,
     };
     Box::pin(forge.merge_at_head(target, main, guard, &checks)).await
@@ -673,6 +693,40 @@ mod tests {
             }
         );
         assert_eq!(calls(&gh, "-X"), 0);
+    }
+
+    #[tokio::test]
+    async fn same_patch_preflight_rechecks_bot_findings_on_carried_commits() {
+        let target = LandingTarget::from_full("o/r", 7, HEAD).unwrap();
+        let ancestor = "a".repeat(40);
+        let response = json!({"data":{"repository":{"pullRequest":{"reviewThreads":{
+            "pageInfo":{"hasNextPage":false},
+            "nodes":[{"id":"thread","isResolved":false,"comments":{"nodes":[{
+                "author":{"login":"reviewer","__typename":"Bot"},
+                "body":"![P1 Badge](badge) reopened",
+                "originalCommit":{"oid":ancestor},
+                "commit":{"oid":HEAD},
+            }]}}]
+        }}}}});
+        let gh = accepted().on("reviewThreads", &response.to_string());
+        let forge = GithubForge::new(&gh, "o");
+        let carried = [OTHER.to_owned(), ancestor];
+        let mut checks = GateLandingChecks {
+            forge: &forge,
+            target: &target,
+            main: OTHER,
+            guard: Guard::new(None, None),
+            automatic: None,
+            review_bot: "reviewer",
+            carried: &[],
+            declared_closing: &[],
+        };
+        assert_eq!(checks.check_findings().await.unwrap(), None);
+        checks.carried = &carried;
+        assert_eq!(
+            checks.check_findings().await.unwrap().as_deref(),
+            Some("1 unresolved review finding(s) at landing")
+        );
     }
 
     #[tokio::test]

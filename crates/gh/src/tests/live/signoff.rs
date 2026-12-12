@@ -145,16 +145,20 @@ async fn send_receipt(
     r.reviewer = Seat::new(reviewer).unwrap();
     r.head = head.into();
     r.family = family;
+    b.send(&receipt_note(s, from, &r)).await.unwrap();
+}
+
+fn receipt_note(s: &crate::Settings, from: &str, r: &hgl_ai_proto::ReviewReceipt) -> Note {
     let mut note = Note::new(
         Seat::new(from).unwrap(),
         s.controller.clone(),
         Kind::Receipt,
-        serde_json::to_string(&r).unwrap(),
+        serde_json::to_string(r).unwrap(),
     );
     note.repo = Some(r.repo.clone());
     note.issue = 7;
-    note.head = Some(head.into());
-    b.send(&note).await.unwrap();
+    note.head = Some(r.head.clone());
+    note
 }
 
 #[tokio::test]
@@ -536,6 +540,28 @@ async fn same_patch_carries_a_review_across_two_merges_only_after_a_fresh_signof
     assert!(allowed.line.contains(&format!(
         "receipt carried from {reviewed} over shared files rule: same patch"
     )));
+    // A newer finding revokes carry. The same reviewer may clear it by
+    // reissuing the identical independent clean receipt.
+    let mut review = gate::receipts(&b, &s, "alpha", 7)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap()
+        .receipt;
+    review.verdict = hgl_ai_proto::Verdict::Findings;
+    b.send(&receipt_note(&s, "r3", &review)).await.unwrap();
+    assert_eq!(
+        evaluate(&gh, &s, &b, &head).await.kind(),
+        gate::Kind::Blocked
+    );
+    review.verdict = hgl_ai_proto::Verdict::Clean;
+    b.send_with_id(&receipt_note(&s, "r3", &review), "new-clean-review")
+        .await
+        .unwrap();
+    assert_eq!(
+        evaluate(&gh, &s, &b, &head).await.kind(),
+        gate::Kind::WouldMerge
+    );
     s.gates.get_mut("alpha").unwrap().carry_same_patch = false;
     assert_eq!(
         evaluate(&gh, &s, &b, &head).await.kind(),

@@ -276,12 +276,14 @@ pub fn begin(
     head: &str,
     branch: &str,
     pins: bool,
+    same_patch: bool,
     record: Option<&Progress>,
 ) -> std::result::Result<Begun, String> {
     let fresh = |mut p: Progress| {
         // The branch, so a scan of records can tell a pin landing without GitHub.
         p.branch = Some(branch.to_string()).filter(|b| !b.is_empty());
         p.pins = pins;
+        p.same_patch = same_patch;
         Begun {
             change: Change::Write(Box::new(p)),
             fresh: true,
@@ -309,6 +311,11 @@ pub fn begin(
             let mut n = p.clone();
             n.by = by;
             n.pins |= pins;
+            // On restart the qualifying receipt may have changed. Record this
+            // attempt's proof before submission, preserving any sent request.
+            if !p.sent {
+                n.same_patch = same_patch;
+            }
             if n == *p {
                 return Ok(kept(Change::Keep));
             }
@@ -686,6 +693,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn same_patch_marker_follows_the_unsent_attempt_after_restart() {
+        for carried in [true, false] {
+            let mut prior = intent(C, false);
+            prior.same_patch = carried;
+            let retry = |record: &Progress| {
+                begin(C, HEAD, "codex/b", false, !carried, Some(record)).unwrap()
+            };
+            let begun = retry(&prior);
+            assert!(!begun.fresh);
+            let Change::Write(updated) = begun.change else {
+                panic!("retry must persist the changed proof")
+            };
+            assert_eq!(updated.same_patch, !carried);
+            prior.sent = true;
+            assert_eq!(retry(&prior).change, Change::Keep);
+        }
+    }
+
     /// Rows 1, 8 and 12 at the merge request.
     #[test]
     fn the_intent_written_before_the_request() {
@@ -697,22 +723,23 @@ mod tests {
         let fresh = |c: std::result::Result<Begun, String>| c.unwrap().fresh;
         // The pins a pin source owes, from configuration, in the fresh intent (the fencing
         // design, section 4).
-        match begin(C, HEAD, "codex/b", true, None).map(|b| b.change) {
+        match begin(C, HEAD, "codex/b", true, false, None).map(|b| b.change) {
             Ok(Change::Write(p)) => assert!(p.pins),
             c => panic!("{c:?}"),
         }
         // Row 1: written now, fresh.
         assert_eq!(
-            w(begin(C, HEAD, "codex/b", false, None)),
+            w(begin(C, HEAD, "codex/b", false, false, None)),
             Some((HEAD.into(), C, false, None))
         );
-        assert!(fresh(begin(C, HEAD, "codex/b", false, None)));
+        assert!(fresh(begin(C, HEAD, "codex/b", false, false, None)));
         // An intent found there, not sent: a previous attempt's, never fresh (finding 4 of
         // r5 on #241: its request may be in).
         assert!(!fresh(begin(
             C,
             HEAD,
             "codex/b",
+            false,
             false,
             Some(&intent(C, false))
         )));
@@ -721,23 +748,34 @@ mod tests {
             HEAD,
             "codex/b",
             false,
+            false,
             Some(&intent(K, false))
         )));
         // A record there, the owner's: kept as it is, `sent` and `uuid` with it.
         let mut sent = intent(K, true);
         sent.uuid = Some("u-1".into());
-        assert_eq!(w(begin(K, HEAD, "codex/b", false, Some(&sent))), None);
+        assert_eq!(
+            w(begin(K, HEAD, "codex/b", false, false, Some(&sent))),
+            None
+        );
         // Row 12: the controller rewrites `by` only.
         assert_eq!(
-            w(begin(C, HEAD, "codex/b", false, Some(&sent))),
+            w(begin(C, HEAD, "codex/b", false, false, Some(&sent))),
             Some((HEAD.into(), C, true, Some("u-1".into())))
         );
         // Never the reverse.
-        assert!(begin(K, HEAD, "codex/b", false, Some(&intent(C, false))).is_err());
+        assert!(begin(K, HEAD, "codex/b", false, false, Some(&intent(C, false))).is_err());
         // Row 8: at another head, a fresh intent.
         let other = "b".repeat(40);
         assert_eq!(
-            w(begin(K, &other, "codex/b", false, Some(&intent(C, true)))),
+            w(begin(
+                K,
+                &other,
+                "codex/b",
+                false,
+                false,
+                Some(&intent(C, true))
+            )),
             Some((other.clone(), K, false, None))
         );
         // Row 18: a merged or unreadable record is not rewritten.
@@ -747,11 +785,12 @@ mod tests {
                 HEAD,
                 "codex/b",
                 false,
+                false,
                 Some(&Progress::recorded(HEAD, Some(M)))
             )
             .is_err()
         );
-        assert!(begin(C, HEAD, "codex/b", false, Some(&Progress::default())).is_err());
+        assert!(begin(C, HEAD, "codex/b", false, false, Some(&Progress::default())).is_err());
     }
 
     #[test]

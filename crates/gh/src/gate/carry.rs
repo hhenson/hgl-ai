@@ -11,7 +11,7 @@ use crate::train::history::{fetch_commits, predict_in, run};
 type Proof<T> = Result<T, String>;
 
 mod patch;
-pub(crate) use patch::{SamePatch, same_patch};
+pub(crate) use patch::{SamePatch, latest_verdicts, same_patch};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Policy {
@@ -653,6 +653,70 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[cfg(feature = "integration-tests")]
+    #[tokio::test]
+    async fn land_check_same_patch_proves_the_landing_when_main_advances() {
+        let repo = History::new();
+        let original = (1..=40).map(|i| format!("line {i}\n")).collect::<String>();
+        repo.commit("code", &original);
+        repo.commit("Cargo.lock", &original);
+        repo.git(&["switch", "main"]);
+        repo.git(&["merge", "--ff-only", "pr"]);
+        repo.git(&["switch", "pr"]);
+        let edit = original.replace("line 10", "pr");
+        repo.commit("code", &edit);
+        let reviewed = repo.commit("Cargo.lock", &edit);
+        let far = original.replace("line 30", "main");
+        let main = repo.advance_main("code", &far);
+        repo.git(&["merge", "--no-edit", "main"]);
+        let head = repo.git(&["rev-parse", "HEAD"]);
+        let git = repo.0.path().join(".git");
+        let candidates = BTreeMap::from([(reviewed.as_str(), Verdict::Clean)]);
+        let global = ["Cargo.lock".into()];
+        let prove = async |tip: &str| {
+            same_patch(&git, &head, tip, &global, &candidates)
+                .await
+                .unwrap()
+        };
+
+        let safe = repo.advance_main("other", "safe");
+        let proof = prove(&safe).await.unwrap();
+        assert_eq!(
+            proof.tree,
+            repo.git(&["merge-tree", "--write-tree", "main", "pr"])
+        );
+        let crossed = repo.git(&[
+            "commit-tree",
+            "main^{tree}",
+            "-p",
+            &safe,
+            "-p",
+            &reviewed,
+            "-m",
+            "cross",
+        ]);
+        assert_eq!(
+            repo.git(&["merge-base", "--all", &head, &crossed])
+                .lines()
+                .count(),
+            2
+        );
+        assert!(prove(&crossed).await.is_none());
+
+        let context = repo.advance_main("code", &far.replace("line 12", "near"));
+        repo.git(&["merge-tree", "--write-tree", "main", "pr"]);
+        assert!(prove(&context).await.is_none());
+        repo.advance_main("code", &far);
+        let lock = repo.advance_main("Cargo.lock", &far);
+        let shared = same_patch(&git, &head, &lock, &[], &candidates)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(shared.shared, "Cargo.lock,code");
+        assert!(prove(&lock).await.is_none());
+        assert!(prove(&main).await.is_some());
     }
 
     #[cfg(feature = "integration-tests")]

@@ -688,6 +688,23 @@ macro_rules! need {
     };
 }
 
+/// A failure takes precedence over a terminal non-run, and both precede pending builds.
+fn build_failure(states: &[VerdictResult], train_conflict: bool) -> Option<(GateFailure, String)> {
+    for (name, state) in states {
+        if let VerdictState::Fail(detail) = state {
+            return Some((GateFailure::BuildFailed, format!("{name} {detail}")));
+        }
+    }
+    if !train_conflict {
+        for (name, state) in states {
+            if let VerdictState::NotRun(detail) = state {
+                return Some((GateFailure::BuildNotRun, format!("{name} {detail}")));
+            }
+        }
+    }
+    None
+}
+
 /// The gate's decision over what is known so far.
 pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts) -> Step {
     let pr = &f.pr;
@@ -843,22 +860,7 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
     if opts.train {
         if !rules.verdicts.is_empty() {
             let verdicts = need!(f.verdicts, Need::Verdicts);
-            // A failed build still needs a new Ready when another platform did not run.
-            let failure = if verdicts
-                .iter()
-                .any(|(_, v)| matches!(v, VerdictState::Fail(_)))
-            {
-                Some(GateFailure::BuildFailed)
-            } else if !f.train_conflict
-                && verdicts
-                    .iter()
-                    .any(|(_, v)| matches!(v, VerdictState::NotRun(_)))
-            {
-                Some(GateFailure::BuildNotRun)
-            } else {
-                None
-            };
-            if let Some(failure) = failure {
+            if let Some((failure, _)) = build_failure(verdicts, f.train_conflict) {
                 return blocked(
                     failure,
                     format!("{prefix} {} BLOCKED", failure.reason()),
@@ -1045,6 +1047,14 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
                                 );
                             }
                             let states = need!(f.verdicts, Need::Verdicts);
+                            if let Some((failure, detail)) = build_failure(states, f.train_conflict)
+                            {
+                                return blocked(
+                                    failure,
+                                    format!("{line} {}: {detail} BLOCKED", failure.reason()),
+                                    false,
+                                );
+                            }
                             if rules
                                 .verdicts
                                 .iter()
@@ -1393,22 +1403,28 @@ pub(crate) fn independent_clean(r: &SeenReceipt, authors: &[Family]) -> bool {
         && !authors.contains(&r.receipt.family)
 }
 
-/// An independent clean receipt clears findings at the same commit.
-fn carry_verdicts(f: &Facts) -> BTreeMap<&str, Verdict> {
-    let mut verdicts = BTreeMap::new();
-    let Some(Ok(receipts)) = &f.receipts else {
-        return verdicts;
-    };
+/// Findings and independent clean reviews, in note stream order.
+fn eligible_verdicts(f: &Facts) -> impl Iterator<Item = (&str, Verdict)> {
     let authors = f.authors.as_ref().and_then(|result| result.as_ref().ok());
-    for r in receipts {
+    let receipts = f.receipts.as_ref().and_then(|r| r.as_ref().ok());
+    receipts.into_iter().flatten().filter_map(move |r| {
         let head = r.receipt.head.as_str();
         if r.receipt.reviewer.as_str() != r.sender || hgl_ai_proto::check_head(head).is_err() {
-            continue;
+            return None;
         }
-        if authors.is_some_and(|authors| independent_clean(r, authors)) {
-            verdicts.insert(head, Verdict::Clean);
-        } else if r.receipt.verdict == Verdict::Findings {
-            verdicts.entry(head).or_insert(Verdict::Findings);
+        (r.receipt.verdict == Verdict::Findings || authors.is_some_and(|a| independent_clean(r, a)))
+            .then_some((head, r.receipt.verdict))
+    })
+}
+
+/// Ordinary carry accepts any independent clean receipt at the same commit.
+fn carry_verdicts(f: &Facts) -> BTreeMap<&str, Verdict> {
+    let mut verdicts = BTreeMap::new();
+    for (head, verdict) in eligible_verdicts(f) {
+        if verdict == Verdict::Clean {
+            verdicts.insert(head, verdict);
+        } else {
+            verdicts.entry(head).or_insert(verdict);
         }
     }
     verdicts
@@ -1878,9 +1894,10 @@ async fn read_receipts_for_owner(
                     sender: sn.note.sender.to_string(),
                     receipt: r,
                 };
-                if !out.contains(&seen) {
-                    out.push(seen);
-                }
+                // Preserve the latest sequence even if a reviewer reissues an
+                // identical clean receipt after intervening findings.
+                out.retain(|prior| prior != &seen);
+                out.push(seen);
             }
         }
     }
@@ -2132,7 +2149,7 @@ async fn fill<F: Forge>(
                     &head,
                     main,
                     &rules.global_paths,
-                    &carry_verdicts(f),
+                    &carry::latest_verdicts(eligible_verdicts(f)),
                 )
                 .await
             };
@@ -2806,7 +2823,10 @@ async fn evaluate_with<F: Forge>(
                     f.main.as_deref().expect("the gate read main"),
                     &line,
                     advisory.as_deref(),
-                    matches!(f.same_patch, Some(Ok(Some(_)))),
+                    f.same_patch
+                        .as_ref()
+                        .and_then(|p| p.as_ref().ok())
+                        .and_then(Option::as_ref),
                     opts,
                     lock,
                     f.declared_closing.as_deref().unwrap_or(&[]),
@@ -2845,7 +2865,7 @@ async fn merge_step<F: Forge>(
     main: &str,
     line: &str,
     advisory: Option<&str>,
-    same_patch: bool,
+    same_patch: Option<&carry::SamePatch>,
     opts: &Opts,
     lock: Option<&LandLock>,
     declared_closing: &[IssueRef],
@@ -2898,7 +2918,14 @@ async fn merge_step<F: Forge>(
     // The intent's rows 1, 8 and 12: the record this request is sent under. A pin source's
     // intent owes the pins from here on (the fencing design, section 4).
     let pins = s.pin_sources().contains(&repo);
-    let mut begun = match intent::begin(opts.by, head, &pr.branch, pins, record.as_ref()) {
+    let mut begun = match intent::begin(
+        opts.by,
+        head,
+        &pr.branch,
+        pins,
+        same_patch.is_some(),
+        record.as_ref(),
+    ) {
         Ok(b) => b,
         Err(why) => return Landing::Blocked(why).outcome(repo, number, head),
     };
@@ -2906,7 +2933,6 @@ async fn merge_step<F: Forge>(
         && let Change::Write(p) = &mut begun.change
     {
         p.hosted_advisory = advisory.map(str::to_owned);
-        p.same_patch = same_patch;
     }
     let mut rec = match &begun.change {
         Change::Write(p) => Some(p.as_ref().clone()),
@@ -2976,6 +3002,7 @@ async fn merge_step<F: Forge>(
         lock,
         (opts.by == Lander::Coordinator).then_some((s, repo, opts.closes)),
         &s.review_bot,
+        same_patch.map_or(&[][..], |p| p.ancestors.as_slice()),
         declared_closing,
     ))
     .await
@@ -3973,6 +4000,33 @@ mod tests {
         assert_eq!(step(&f, &rules), Step::Need(Need::Verdicts));
         let pass =
             |t: &str| VerdictState::Pass(format!("{head} {MAIN} pass build lab r1 tree={t}"));
+        for (terminal, failure) in [
+            (
+                VerdictState::Fail("failed".into()),
+                GateFailure::BuildFailed,
+            ),
+            (
+                VerdictState::NotRun("unavailable".into()),
+                GateFailure::BuildNotRun,
+            ),
+        ] {
+            for other in [
+                VerdictState::Building("pending".into()),
+                VerdictState::Missing(None),
+                pass(&tree),
+            ] {
+                f.verdicts = Some(vec![
+                    ("linux".into(), other),
+                    ("mac".into(), terminal.clone()),
+                ]);
+                let Step::Done(out) = step(&f, &rules) else {
+                    panic!("terminal verdict")
+                };
+                assert_eq!((out.kind(), out.failure), (Kind::Blocked, failure));
+                assert!(!out.retry && !out.approved() && !out.waiting_for_verdict);
+                assert!(out.line.contains(failure.reason()) && out.line.contains("mac"));
+            }
+        }
         for state in [
             VerdictState::Building("pending".into()),
             VerdictState::Missing(None),

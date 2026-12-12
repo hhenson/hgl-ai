@@ -45,6 +45,18 @@ impl SamePatch {
     }
 }
 
+/// Take eligible receipts in stream order. Only a later independent clean
+/// review can clear findings on the same commit.
+pub(crate) fn latest_verdicts<'a>(
+    ordered: impl IntoIterator<Item = (&'a str, Verdict)>,
+) -> BTreeMap<&'a str, Verdict> {
+    let mut latest = BTreeMap::new();
+    for (head, verdict) in ordered {
+        latest.insert(head, verdict);
+    }
+    latest
+}
+
 async fn patch_id(git: &Path, from: &str, to: &str) -> Proof<String> {
     let diff = output(
         git,
@@ -69,6 +81,31 @@ async fn patch_id(git: &Path, from: &str, to: &str) -> Proof<String> {
         .map_err(|e| e.to_string())
 }
 
+/// Compare the full change before and after a merge, including a prospective
+/// landing on a main newer than the PR's last update.
+async fn preserves_patch(
+    git: &Path,
+    parent: &str,
+    merged: &str,
+    tree: &str,
+    global: &[String],
+    shared: &mut BTreeSet<Vec<u8>>,
+) -> Proof<bool> {
+    let bases = success(git, &["merge-base", "--all", parent, merged]).await?;
+    let [base] = bases.split_whitespace().collect::<Vec<_>>()[..] else {
+        return Ok(false);
+    };
+    let mine = changed_paths(git, base, parent).await?;
+    let theirs = changed_paths(git, base, merged).await?;
+    for path in mine.intersection(&theirs) {
+        if global.iter().any(|p| path.starts_with(p.as_bytes())) {
+            return Ok(false);
+        }
+        shared.insert(path.clone());
+    }
+    Ok(patch_id(git, base, parent).await? == patch_id(git, merged, tree).await?)
+}
+
 /// Walk only first-parent merges of commits reachable from current main. Stop at
 /// the nearest independent review or findings. Check the whole PR diff, including
 /// context in files outside the intersection.
@@ -88,6 +125,7 @@ pub(crate) async fn same_patch(
     let mut shared = BTreeSet::new();
     let mut ancestors = Vec::new();
     let mut commit = head.to_owned();
+    let mut includes_main = false;
     loop {
         let info = success(
             git,
@@ -105,10 +143,7 @@ pub(crate) async fn same_patch(
                 return Ok(None);
             }
         }
-        let bases = success(git, &["merge-base", "--all", parent, merged]).await?;
-        let [base] = bases.split_whitespace().collect::<Vec<_>>()[..] else {
-            return Ok(None);
-        };
+        includes_main |= merged == main;
         if merge_tree(git, parent, merged)
             .await
             .map_err(|e| e.to_string())?
@@ -116,15 +151,7 @@ pub(crate) async fn same_patch(
         {
             return Ok(None);
         }
-        let mine = changed_paths(git, base, parent).await?;
-        let theirs = changed_paths(git, base, merged).await?;
-        for path in mine.intersection(&theirs) {
-            if global.iter().any(|p| path.starts_with(p.as_bytes())) {
-                return Ok(None);
-            }
-            shared.insert(path.clone());
-        }
-        if patch_id(git, base, parent).await? != patch_id(git, merged, &commit).await? {
+        if !preserves_patch(git, parent, merged, tree, global, &mut shared).await? {
             return Ok(None);
         }
         ancestors.push(parent.to_owned());
@@ -144,6 +171,9 @@ pub(crate) async fn same_patch(
     else {
         return Ok(None);
     };
+    if !includes_main && !preserves_patch(git, head, main, &tree, global, &mut shared).await? {
+        return Ok(None);
+    }
     let files = shared
         .iter()
         .take(16)

@@ -3938,6 +3938,13 @@ async fn a_refused_merged_write_after_a_replaced_intent_is_not_approved() {
 async fn land_reuses_approval_after_interruption_before_put() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
+    // An earlier gate stopped before submission. An exact review has
+    // since arrived, so the restarted landing no longer uses trial E.
+    let mut prior = crate::progress::Progress::intent(HEAD);
+    prior.same_patch = true;
+    crate::progress::put_for_test(&b, "alpha", 7, &prior)
+        .await
+        .unwrap();
     authored_and_reviewed(&b).await;
     let mut s = settings();
     s.repos = vec!["alpha".into()];
@@ -3990,16 +3997,9 @@ async fn land_reuses_approval_after_interruption_before_put() {
     assert_eq!(posts(&gh, "/reviews"), 0);
     assert_eq!(posts(&gh, "/merge-async"), 1);
     assert_eq!(posts(&gh, "issues/7/comments"), 1);
-    assert_eq!(
-        b.state_get(state::KEY_LANDED)
-            .await
-            .unwrap()
-            .unwrap()
-            .value
-            .lines()
-            .count(),
-        1
-    );
+    let log = b.state_get(state::KEY_LANDED).await.unwrap().unwrap().value;
+    assert_eq!(log.lines().count(), 1);
+    assert!(!log.contains("same-patch"), "{log}");
     assert!(
         crate::progress::read(&b, "alpha", 7)
             .await

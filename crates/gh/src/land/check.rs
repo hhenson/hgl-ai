@@ -1494,19 +1494,22 @@ impl<F: Forge> Gather<'_, F> {
                         .map(|s| s.family),
                     );
                 }
-                let mut candidates = BTreeMap::new();
-                for r in &evidence.reviews {
+                let mut reviews: Vec<_> = evidence.reviews.iter().collect();
+                reviews.sort_by_key(|r| r.seq);
+                let candidates = carry::latest_verdicts(reviews.into_iter().filter_map(|r| {
                     let at = r.head.as_str();
                     if !r.clean {
-                        candidates.entry(at).or_insert(Verdict::Findings);
+                        Some((at, Verdict::Findings))
                     } else if !excluded.contains(&r.family)
                         && r.review_base
                             .as_ref()
                             .is_none_or(|b| bases_on_main.contains(b))
                     {
-                        candidates.insert(at, Verdict::Clean);
+                        Some((at, Verdict::Clean))
+                    } else {
+                        None
                     }
-                }
+                }));
                 if parent.is_some_and(|p| candidates.get(p) == Some(&Verdict::Clean)) {
                     Ok(None)
                 } else {

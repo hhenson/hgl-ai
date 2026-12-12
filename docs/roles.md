@@ -208,8 +208,10 @@ In practice:
   The gate and `land check` verify each first-parent merge against a single merge
   base and a second parent reachable from `main`. They compare the whole PR patch
   with three context lines and whitespace preserved (`--verbatim`). Shared global
-  paths rule out this carry. Every required platform must pass on the tree of the
-  current head merged onto current `main`. Skipped or absent builds give no proof.
+  paths rule out this carry. If `main` advances, the prospective landing must pass
+  the same base, patch and shared-path checks. Findings at a reviewed commit need
+  a later independent clean review there. Every required platform must pass on
+  the landing tree. Skipped or absent builds give no proof.
   The review record in `landed.log` marks `"carried":"same-patch"`. Set
   `[github.gate.<repo>] carry_same_patch = false` to end the trial for a repository.
   Architect sign-off still requires identical objects for the signed changes.
