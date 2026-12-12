@@ -70,7 +70,7 @@ pub(crate) async fn fetch_commits_as(
     Ok(dir)
 }
 
-async fn merge_tree(path: &Path, head: &str, ahead: &str) -> Result<Prediction> {
+pub(crate) async fn merge_tree(path: &Path, head: &str, ahead: &str) -> Result<Prediction> {
     let merged = run(
         path,
         &[

@@ -1,11 +1,13 @@
-//! `hgl-ai land`: the operator's open landing requests.
+//! `hgl-ai land`: the operator's open landing requests, and the Land prerequisites of one
+//! pull request (`land check`, hgl-ai#1761).
 
 use hgl_ai_bus::Bus;
 use hgl_ai_gh::Settings;
 use hgl_ai_gh::exec::GhLaunch;
+use hgl_ai_gh::land::check as land_check;
 use hgl_ai_gh::land::queue as land_queue;
 
-use super::{Ctx, EXIT_OK};
+use super::{Ctx, EXIT_OK, EXIT_UNREACHABLE};
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -17,10 +19,63 @@ pub struct Args {
 enum Cmd {
     /// List open Land asks, oldest first, with their age at the current head.
     Pending,
+    /// Check the Land prerequisites of REPO#PR at HEAD (default: its present head) and print
+    /// one line for each: `holds`, `missing` or `fails`, with the record read. Reads only.
+    /// Exit 0: all hold and it is the only one ready; 3: something is missing or another is
+    /// ready too; 1: something fails; 10: the hub or the forge could not be read.
+    Check {
+        #[arg(value_parser = crate::cmd::repo_arg)]
+        repo: String,
+        pr: u64,
+        /// The full 40-hex head to check.
+        head: Option<String>,
+    },
 }
 
 pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     match args.cmd {
+        Cmd::Check { repo, pr, head } => {
+            if let Some(head) = &head {
+                hgl_ai_proto::check_head(head)
+                    .map_err(|_| anyhow::anyhow!("HEAD must be a full 40-hex commit"))?;
+            }
+            anyhow::ensure!(pr > 0, "PR must be a pull request number");
+            let cfg = ctx.load_config()?;
+            let settings = Settings::from_config(&cfg)?;
+            let bus = Bus::connect(&cfg).await?;
+            let gh = super::gh::configured_gh(&cfg, GhLaunch::Operator)?;
+            let forge =
+                hgl_ai_gh::forge::for_repo(&gh, &settings, &repo).map_err(super::gh::lift)?;
+            let forge = hgl_ai_gh::forge::Guarded::new(
+                &forge,
+                hgl_ai_gh::guard::Guard::new(Some(&bus), None),
+            );
+            let report = match land_check::check(
+                &forge,
+                &settings,
+                &bus,
+                &repo,
+                pr,
+                head.as_deref(),
+            )
+            .await
+            {
+                Ok(report) => report,
+                Err(e) => {
+                    eprintln!(
+                        "hgl-ai: land check {repo}#{pr}: could not read: {}",
+                        hgl_ai_gh::land::status_line(&e.to_string())
+                    );
+                    return Ok(EXIT_UNREACHABLE);
+                }
+            };
+            if ctx.json {
+                println!("{}", serde_json::to_string(&report)?);
+            } else {
+                println!("{}", report.text());
+            }
+            Ok(report.outcome.exit_code())
+        }
         Cmd::Pending => {
             let cfg = ctx.load_config()?;
             let settings = Settings::from_config(&cfg)?;
