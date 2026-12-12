@@ -274,9 +274,13 @@ Slack mirrors them. Your answers travel on subjects that no seat is meant to
 write, so an agent cannot speak as you. See the limits below. Details:
 [owner channel](owner.md).
 
-An optional **screen** seat uses a fast model to suggest which controller notes
-need no attention. It only records suggestions today. Letting rules act is
-planned (#187, #189).
+An optional **screen** seat (the first-stage controller, #1751) uses a fast
+model to name a rule and an action for each controller note. A list fixed in
+code goes to the main controller at once; the model never sees those notes. It
+only records suggestions today. A rule acts only once it has its shadow record
+and an owner's answer in a thread names it (`hgl-ai screen rule act`). The
+owner reads the fixed list and the rules with their counts from
+`hgl-ai screen rule list --markdown`.
 
 ## Sandboxing and isolation
 

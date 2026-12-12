@@ -2081,6 +2081,177 @@ async fn screen_commands_audit_and_read_on_both_hub_layouts() {
     }
 }
 
+/// A rule is in `act` only with its shadow record and an owner thread that names it
+/// (hgl-ai#1763), on both hub layouts, with the `screen-rules` credential reading the
+/// one thread by key.
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn screen_rule_act_needs_a_shadow_record_and_an_owner_thread_that_names_it() {
+    for accounts in [false, true] {
+        let mut registry = Registry::default();
+        let admin = registry.issue("test-admin", HubRole::Admin, false).unwrap();
+        let rules = registry
+            .issue("test-rules", HubRole::ScreenRules, false)
+            .unwrap();
+        let screen = registry.issue("screen", HubRole::Screen, false).unwrap();
+        let auth = if accounts {
+            Auth::Accounts(&registry)
+        } else {
+            Auth::Users(&registry)
+        };
+        let Some(hub) = Hub::start_conf("screen", &rules, |dir| {
+            let store = dir.join("store");
+            std::fs::create_dir_all(&store).unwrap();
+            render_conf("127.0.0.1", 0, &store, &auth)
+        }) else {
+            return;
+        };
+        let admin_cred = hub.dir.0.join("admin.cred");
+        std::fs::write(&admin_cred, &admin).unwrap();
+        ok(&hub
+            .cmd(&["init"])
+            .env("HGL_AI_HUB_CREDENTIAL", &admin_cred)
+            .output()
+            .unwrap());
+        let admin_client = nats_for(&hub, &admin).await;
+        let threads = admin_client.get_key_value("HGL_THREADS").await.unwrap();
+        let screen = Bus::connect_with(&hub.url, parse_credential(&screen).unwrap())
+            .await
+            .unwrap();
+
+        let rule = r#"{
+            "id":"progress", "kinds":["note"], "roles":["implementor"],
+            "when":"The note reports routine progress.", "action":"close",
+            "cites":"hgl-ai#1751", "expires":"29990101T000000Z"
+        }"#;
+        ok(&hub.run_stdin(&["screen", "rule", "add", "-"], rule));
+        let act = [
+            "--json",
+            "screen",
+            "rule",
+            "act",
+            "progress",
+            "--thread",
+            "q-1234abcd",
+        ];
+        let refuses = |why: &str| {
+            let out = hub.run(&act);
+            assert_eq!(out.status.code(), Some(1), "{why}");
+            assert!(err(&out).contains(why), "{why}: {}", err(&out));
+            let now: ScreenRule = serde_json::from_str(&ok(
+                &hub.run(&["--json", "screen", "rule", "show", "progress"])
+            ))
+            .unwrap();
+            assert_eq!(now.mode, ScreenMode::Shadow, "{why}");
+        };
+        let thread = |state: &str, answer: serde_json::Value| {
+            let record = serde_json::json!({
+                "id": "q-1234abcd", "kind": "question", "title": "Which rules may act?",
+                "state": state, "seat": "controller",
+                "created_at": "20261219T090000Z", "updated_at": "20261219T100000Z",
+                "question": "Which rules may act?",
+                "options": [
+                    {"label": "a", "line": "progress may act"},
+                    {"label": "b", "line": "none yet"}
+                ],
+                "suggested": "a", "answer": answer, "seq": 1
+            });
+            serde_json::to_vec(&record).unwrap()
+        };
+        let owner_answer = |option: &str| {
+            serde_json::json!({
+                "choice": "option", "option": option, "user": "github:owner",
+                "at": "20261219T100000Z"
+            })
+        };
+
+        // No shadow record, then no thread, an open thread, an answer that does not name it.
+        refuses("no shadow record");
+        for seq in 1..=200 {
+            screen
+                .screen_log_put(&ScreenLog {
+                    seq,
+                    rule: Some("progress".into()),
+                    action: ScreenAction::Close,
+                    reply: String::new(),
+                    mode: ScreenMode::Shadow,
+                    model: "fixture-model".into(),
+                })
+                .await
+                .unwrap();
+        }
+        refuses("no owner thread");
+        threads
+            .put("q-1234abcd", thread("open", serde_json::Value::Null).into())
+            .await
+            .unwrap();
+        refuses("no owner answer");
+        threads
+            .put("q-1234abcd", thread("answered", owner_answer("b")).into())
+            .await
+            .unwrap();
+        refuses("does not name rule progress");
+
+        // The owner's answer names it.
+        threads
+            .put("q-1234abcd", thread("answered", owner_answer("a")).into())
+            .await
+            .unwrap();
+        let acted: ScreenRule = serde_json::from_str(&ok(&hub.run(&act))).unwrap();
+        assert_eq!(acted.mode, ScreenMode::Act);
+        assert_eq!(acted.act_thread.as_deref(), Some("q-1234abcd"));
+        assert_eq!(
+            ok(&hub.run(&act)),
+            serde_json::to_string(&acted).unwrap() + "\n",
+            "a repeat changes nothing"
+        );
+        let other = hub.run(&[
+            "screen",
+            "rule",
+            "act",
+            "progress",
+            "--thread",
+            "q-00000000",
+        ]);
+        assert!(err(&other).contains("already acts on thread q-1234abcd"));
+        // Nothing but `act` writes the mode: a rule in act with no thread is invalid.
+        let mut bare = acted.clone();
+        bare.act_thread = None;
+        assert!(screen.screen_rule_update(&bare, 1, None).await.is_err());
+
+        let markdown = ok(&hub.run(&["screen", "rule", "list", "--markdown"]));
+        assert!(
+            markdown.contains("### progress (act, active)"),
+            "{markdown}"
+        );
+        assert!(markdown.contains("Owner thread: q-1234abcd"));
+        assert!(markdown.contains("200 decisions; shadow record 200 of 200 decisions"));
+        assert!(markdown.contains("## Always the main controller, at once"));
+
+        let back: ScreenRule = serde_json::from_str(&ok(&hub.run(&[
+            "--json",
+            "screen",
+            "rule",
+            "shadow",
+            "progress",
+            "--reason",
+            "two misroutes",
+        ])))
+        .unwrap();
+        assert_eq!(back.mode, ScreenMode::Shadow);
+        assert_eq!(back.act_thread, None);
+        assert_eq!(back.shadow_reason.as_deref(), Some("two misroutes"));
+        let lines = ok(&hub.run(&["decision", "tail"]));
+        assert!(lines.contains("screen rule add progress"));
+        assert!(lines.contains("screen rule act progress"));
+        assert!(lines.contains("on owner thread q-1234abcd"));
+        assert!(lines.contains("screen rule shadow progress"));
+        assert!(lines.contains(": two misroutes"));
+        let markdown = ok(&hub.run(&["screen", "rule", "list", "--markdown"]));
+        assert!(markdown.contains("Back in shadow because: two misroutes"));
+    }
+}
+
 /// The capability table (hgl-ai#1069): only the controller's and the owner's (the
 /// console's) credentials write. A change and its reason are one write — the
 /// message that sets or removes a cell carries the reason and the decision's
