@@ -7,9 +7,9 @@ use std::sync::{Arc, Mutex};
 use serde_json::{Value, json};
 
 use super::*;
-use crate::exec::fake::FakeGh;
 use crate::forge::http::{Boxed, Method, Reply, Request, Transport};
 use crate::live_tests::{bus, hub};
+use crate::testutil::forgejo::NoGh;
 
 const REPO: &str = "alpha";
 const DRAFT: u64 = 99;
@@ -92,7 +92,7 @@ async fn a_forgejo_rebuild_does_not_rewrite_a_title_that_already_reads() {
         }),
         state: Mutex::default(),
     });
-    let gh = FakeGh::default();
+    let gh = NoGh::default();
     let service = Service {
         gh: &gh,
         settings: &s,
@@ -129,5 +129,5 @@ async fn a_forgejo_rebuild_does_not_rewrite_a_title_that_already_reads() {
     crate::forge::test_transport::CURRENT
         .scope(api.clone(), run)
         .await;
-    assert!(gh.calls().is_empty());
+    assert!(gh.runs().is_empty(), "{:?}", gh.runs());
 }
