@@ -299,6 +299,7 @@ struct Owner {
     bus: Bus,
     gh: GhCli,
     app: GhCli,
+    working: GhCli,
     config: hgl_ai_gh::release::Config,
     plan: hgl_ai_gh::bump::PublicationPlan,
     landing: Option<(String, String)>,
@@ -314,6 +315,7 @@ impl Owner {
         let settings = Settings::from_config(&cfg)?;
         let bus = Bus::connect(&cfg).await?;
         let (mut config, revision) = hgl_ai_gh::release::load(&bus, repo).await.map_err(lift)?;
+        let working = super::repo_gh(&cfg, &settings, repo, GhLaunch::Operator)?;
         let mut plan = hgl_ai_gh::bump::PublicationPlan::default();
         let mut landing = None;
         if let Some((record, _)) = BusReleaseStore::new(&bus)
@@ -321,7 +323,6 @@ impl Owner {
             .await
             .map_err(lift)?
         {
-            let working = super::repo_gh(&cfg, &settings, repo, GhLaunch::Operator)?;
             plan = hgl_ai_gh::bump::PublicationPlan::load(
                 &working,
                 &settings,
@@ -335,9 +336,7 @@ impl Owner {
             landing = record.landed.map(|m| (m, record.tag));
         }
         let providers = release_providers(&cfg, &settings);
-        let public = hgl_ai_gh::forge::ResolvedRepo::from_config(
-            providers.public.resolved_target(repo).map_err(lift)?,
-        );
+        let public = hgl_ai_gh::bump::publication_target(&settings, repo).map_err(lift)?;
         let gh = super::bump::owner_client_for(
             GhCli {
                 launch: GhLaunch::Release,
@@ -350,6 +349,7 @@ impl Owner {
         Ok(Self {
             gh,
             app,
+            working,
             settings,
             bus,
             config,
@@ -386,6 +386,7 @@ impl Owner {
             POLL,
             self.public.clone(),
         )
+        .map(|port| port.with_working(&self.working))
         .map_err(lift)
     }
 }

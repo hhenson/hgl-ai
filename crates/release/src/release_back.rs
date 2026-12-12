@@ -628,6 +628,9 @@ async fn prepare_release_for_pass(
     let preserved_baseline = baseline_state.baseline;
 
     let bump = store.load_bump(&repo).await?;
+    if let Some(bump) = &bump {
+        bump.check_git(&fork_ep, &public_ep)?;
+    }
     let (fork_commit, version) =
         choose_target_commit(&ws, &base_fork_commit, &fork_main, bump.as_ref()).await?;
 

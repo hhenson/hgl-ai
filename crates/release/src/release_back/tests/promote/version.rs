@@ -328,6 +328,20 @@ async fn release_pass_honours_the_reservation_and_rechecks_the_requested_version
     let f = Fixture::new();
     let m = &f.h.m;
     let mut bump = version("2026.12.1", m);
+    let mut redirected = bump.clone();
+    redirected.rest.insert(
+        "public_target".into(),
+        serde_json::json!({"git_digest":"another-destination"}),
+    );
+    f.record_version(&redirected).await;
+    assert!(
+        f.h.pass()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("Git destinations")
+    );
+    assert!(f.h.record().await.attempt.is_none());
     bump.landed = None;
     f.record_version(&bump).await;
     assert!(

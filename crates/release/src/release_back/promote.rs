@@ -519,6 +519,9 @@ pub(super) async fn pass_with_tick(
     let repo = repo_key(opts.prepare.repo);
     // Taking the lease fences the hub record and the fork before ownership takes effect (#857).
     let fork_ep = fork_port.git_endpoint(&repo)?;
+    if let Some(bump) = store.load_bump(&repo).await? {
+        bump.check_git(&fork_ep, &public_port.git_endpoint(&repo)?)?;
+    }
     let lease =
         acquire_release_lease_waiting(store, &repo, opts.holder, Some(&fork_ep), LEASE_WAIT)
             .await?;

@@ -500,7 +500,13 @@ impl ProfileRoutingPort {
 
     /// The repository this port serves for `repo`: the fork's, or the public side's (#837).
     pub fn resolved_target(&self, repo: &str) -> Result<ResolvedRepo> {
-        let mut target = self.resolve_target(&repo_key(repo))?;
+        self.resolve_target(&repo_key(repo))
+    }
+
+    /// Resolve API identity from the profile first, including legacy profiles
+    /// that derive it from clone_url. Only Git uses the destination override.
+    pub fn version_target(&self, repo: &str) -> Result<super::ResolvedRepo> {
+        let mut target = super::ResolvedRepo::from_config(self.resolved_target(repo)?);
         if let Some(url) = self.url_override(repo) {
             target.clone_url = url.to_owned();
         }
@@ -615,7 +621,7 @@ impl ProfileRoutingPort {
                         .into(),
                 )
             })?;
-        read_token_file(file)
+        super::github::read_role_token(&hgl_ai_config::expand(file)?)
     }
 
     fn credential_file_for(&self, resolved: &ResolvedRepo) -> Option<&str> {

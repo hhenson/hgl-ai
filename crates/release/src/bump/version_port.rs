@@ -18,6 +18,7 @@ use crate::{Result, Settings, exec::Gh, guard::Guard, invalid};
 pub struct GhVersionPort<'a, G: Gh> {
     owner: &'a G,
     app: &'a G,
+    working: Option<&'a G>,
     settings: &'a Settings,
     release: &'a Release,
     guard: Guard<'a>,
@@ -42,8 +43,8 @@ impl<'a, G: Gh> GhVersionPort<'a, G> {
         Ok(Self {
             owner,
             app,
-            settings,
-            release,
+            working: None,
+            settings: release,
             guard,
             interval,
             target: BumpRepo::from_resolved(public)?,
@@ -57,6 +58,12 @@ impl<'a, G: Gh> GhVersionPort<'a, G> {
     pub fn for_bump(mut self, commit: String, tag: String, merge_targets: Vec<String>) -> Self {
         self.expected = Some((commit, tag));
         self.merge_targets = merge_targets;
+        self
+    }
+
+    /// Use the working profile for blocker reads, including during a resumed publication.
+    pub fn with_working(mut self, working: &'a G) -> Self {
+        self.working = Some(working);
         self
     }
 
@@ -75,7 +82,10 @@ impl<'a, G: Gh> GhVersionPort<'a, G> {
 
     async fn working_blockers(&self, repo: &str) -> Result<()> {
         if super::released_back(self.settings, repo) {
-            let working = crate::forge::bump::working(self.app, self.settings, repo, true)?;
+            let client = self
+                .working
+                .ok_or_else(|| invalid("missing working forge client"))?;
+            let working = crate::forge::for_repo(client, self.settings, repo)?;
             working.check_release_blockers(repo).await?;
         }
         Ok(())

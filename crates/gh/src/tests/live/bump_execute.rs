@@ -351,7 +351,7 @@ async fn run_bump<G: Gh>(
         },
         land,
     );
-    Box::pin(bump::execute(gh, fleet, s, bus, opts, hooks)).await
+    Box::pin(bump::execute(gh, fleet, fleet, s, bus, opts, hooks)).await
 }
 
 #[tokio::test]
@@ -879,12 +879,21 @@ async fn fork_bump_recovers_the_version_branch_and_hands_off_only_the_verified_m
         .unwrap()
         .unwrap();
     let mut active = release::Config::parse("tool", &changed).unwrap();
-    Box::pin(CURRENT.scope(
+    let original = Box::pin(CURRENT.scope(
         http.clone(),
-        bump::recover_config(&s, "tool", None, &pending, &mut active, revision),
+        bump::recover_config(
+            &crate::exec::GhCli::no_github(),
+            &s,
+            "tool",
+            None,
+            &pending,
+            &mut active,
+            revision,
+        ),
     ))
     .await
     .unwrap();
+    assert_eq!(original, rev);
     let result = Box::pin(CURRENT.scope(
         http.clone(),
         run_bump(
@@ -919,7 +928,8 @@ async fn fork_bump_recovers_the_version_branch_and_hands_off_only_the_verified_m
         Duration::ZERO,
         bump::publication_target(&s, "tool").unwrap(),
     )
-    .unwrap();
+    .unwrap()
+    .with_working(&fleet);
     use crate::release_back::version::VersionPublicPort;
     let error = CURRENT
         .scope(http, port.before_release_back("tool"))

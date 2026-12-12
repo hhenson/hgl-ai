@@ -77,6 +77,19 @@ pub fn intake_key(repo: &str, public_number: u64) -> String {
     format!("intake.{}.{public_number}", repo_key(repo))
 }
 
+/// Projection of a journalled forge identity for release-back. URLs, including
+/// any local fixture paths, stay out of this record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitPin {
+    #[serde(default)]
+    git_digest: String,
+}
+
+pub(crate) fn git_digest(url: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(url.as_bytes()))
+}
+
 /// Fields of `HGL_BUILD/bump.<repo>` relevant to FORGE-17 commit binding.
 ///
 /// Extra fields written by `bump::execute::Record` are ignored so this reader stays
@@ -87,6 +100,10 @@ pub struct BumpBinding {
     /// cannot distinguish a newly merged version from ordinary fork main.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<GitPin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_target: Option<GitPin>,
     pub next: String,
     pub tag: String,
     #[serde(default)]
@@ -102,6 +119,23 @@ pub struct BumpBinding {
 }
 
 impl BumpBinding {
+    pub(super) fn check_git(&self, fork: &GitEndpoint, public: &GitEndpoint) -> Result<()> {
+        if !self.done
+            && !self.superseded
+            && let Some(pin) = &self.public_target
+            && (pin.git_digest != git_digest(&public.url)
+                || self
+                    .target
+                    .as_ref()
+                    .is_none_or(|t| t.git_digest != git_digest(&fork.url)))
+        {
+            return Err(invalid(
+                "release Git destinations differ from the recorded bump",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.next.trim().is_empty()
             || self

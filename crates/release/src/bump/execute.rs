@@ -202,22 +202,17 @@ pub fn released_back(s: &Settings, repo: &str) -> bool {
 pub fn publication_target(s: &Settings, repo: &str) -> Result<ResolvedRepo> {
     if released_back(s, repo) {
         let providers = forge::release_back::providers_from_settings(s, None, None);
-        let public = providers.public.resolved_target(repo)?;
-        let public = ResolvedRepo::from_config(public);
+        let public = providers.public.version_target(repo)?;
         // An override never inherits the profile's writer credential. A bump
         // can only stage on the same fork used by release-back.
         let working = s.resolved_repo(repo);
-        if s.forge.is_some() && providers.fork.resolved_target(repo)?.clone_url != working.clone_url
-        {
-            return Err(invalid(
-                "release fork differs from the working writer destination",
-            ));
-        }
         let mapping = &s.release_config.as_ref().unwrap().repos[&hgl_ai_proto::repo_key(repo)];
-        if mapping
-            .fork_url
-            .as_ref()
-            .is_some_and(|url| url != &working.clone_url)
+        if (s.forge.is_some()
+            && providers.fork.version_target(repo)?.clone_url != working.clone_url)
+            || mapping
+                .fork_url
+                .as_ref()
+                .is_some_and(|url| url != &working.clone_url)
         {
             return Err(invalid(
                 "release fork_url differs from the working writer destination",
@@ -322,6 +317,7 @@ fn check_bound_token<G: Gh>(gh: &G, target_host: &str, role: &str) -> Result<()>
 pub async fn execute<G: Gh, L: LockAcquire, P: LandingProgress>(
     gh: &G,
     fleet: &G,
+    app: &G,
     s: &Settings,
     bus: &Bus,
     opts: Execution<'_>,
@@ -342,7 +338,11 @@ pub async fn execute<G: Gh, L: LockAcquire, P: LandingProgress>(
     }
     let target = BumpRepo::from_resolved(publication_target(s, repo)?)?;
     check_bound_token(gh, target.host(), "owner")?;
-    check_bound_token(fleet, target.host(), "fleet")?;
+    check_bound_token(app, target.host(), "publication")?;
+    if fleet.git_read_token().is_some() {
+        let working = s.resolved_repo(repo);
+        check_bound_token(fleet, forge::github::release_host(&working)?, "fleet")?;
+    }
     Guard::new(Some(bus), None)
         .check("authenticating release owner")
         .await?;
@@ -365,9 +365,10 @@ pub async fn execute<G: Gh, L: LockAcquire, P: LandingProgress>(
     let guard = Guard::new(Some(bus), Some(&lock));
     let checked = crate::guard::Checked::new(gh, guard);
     let fleet = crate::guard::Checked::new(fleet, guard);
+    let app = crate::guard::Checked::new(app, guard);
     let result = async {
         let fork = released_back(s, repo);
-        let forge = forge::bump::working(&fleet, s, repo, fork)?.with_hub(Some(bus));
+        let forge = forge::for_repo(&fleet, s, repo)?.with_hub(Some(bus));
         let login = forge.writer_login().await
             .map_err(crate::redacted_gh_error("could not verify bump author"))?;
         if !allowed_bump_author(&login, repo, s) {
@@ -376,7 +377,7 @@ pub async fn execute<G: Gh, L: LockAcquire, P: LandingProgress>(
             ));
         }
         let public = if fork {
-            Some(forge::for_resolved(Some(&fleet), target.resolved.clone(), Default::default())?)
+            Some(forge::for_resolved(Some(&app), target.resolved.clone(), Default::default())?)
         } else { None };
         let author = Author { forge: &forge, login, public };
         Box::pin(run(&checked, &author, &target, s, bus, guard, opts, hooks)).await

@@ -1028,6 +1028,8 @@ async fn bound_version_commit_caps_m_until_confirmed_or_superseded() {
         "delta",
         BumpBinding {
             pr: None,
+            target: None,
+            public_target: None,
             next: "2.0.0".into(),
             tag: "v2.0.0".into(),
             landed: Some(m_ver.clone()),
@@ -1076,6 +1078,8 @@ async fn bound_version_commit_caps_m_until_confirmed_or_superseded() {
         "delta",
         BumpBinding {
             pr: None,
+            target: None,
+            public_target: None,
             next: "2.0.0".into(),
             tag: "v2.0.0".into(),
             landed: Some(m_ver.clone()),
@@ -1096,6 +1100,8 @@ async fn bound_version_commit_caps_m_until_confirmed_or_superseded() {
         "delta",
         BumpBinding {
             pr: None,
+            target: None,
+            public_target: None,
             next: "2.0.0".into(),
             tag: "v2.0.0".into(),
             landed: Some(m_ver.clone()),
@@ -1720,6 +1726,8 @@ async fn live_nats_bus_store_round_trips_records_bumps_and_intake() {
 
     let bump_bytes = serde_json::to_vec(&BumpBinding {
         pr: None,
+        target: None,
+        public_target: None,
         next: "3.0.0".into(),
         tag: "v3.0.0".into(),
         landed: Some(r2.fork_commit.clone()),

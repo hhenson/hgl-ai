@@ -77,7 +77,7 @@ async fn plan_uses_all_version_sources_at_one_main_and_all_tag_pages() {
     let gh = ReadOnly(github(
         FakeGh::default().on("git/ref/heads/main", &main_ref(MAIN)),
     ));
-    let result = plan(&gh, &settings(), opts(release)).await.unwrap();
+    let result = plan(&gh, None, &settings(), opts(release)).await.unwrap();
     assert_eq!(result.main, MAIN);
     assert_eq!(result.next, "2126.11.10");
     assert_eq!(result.tag, result.next);
@@ -125,7 +125,7 @@ async fn a_new_month_starts_the_count_again() {
         today: NaiveDate::from_ymd_opt(2126, 12, 1).unwrap(),
         ..opts(release)
     };
-    let result = plan(&gh, &settings(), december).await.unwrap();
+    let result = plan(&gh, None, &settings(), december).await.unwrap();
     assert_eq!(result.next, "2126.12.1");
 }
 
@@ -137,9 +137,14 @@ async fn plan_refuses_main_that_advanced_during_the_read() {
             .once("git/ref/heads/main", &main_ref(MAIN))
             .on("git/ref/heads/main", &main_ref(NEW_MAIN)),
     ));
-    let error = plan(&gh, &settings(), opts(file.select("hgl-ai", None).unwrap()))
-        .await
-        .unwrap_err();
+    let error = plan(
+        &gh,
+        None,
+        &settings(),
+        opts(file.select("hgl-ai", None).unwrap()),
+    )
+    .await
+    .unwrap_err();
     assert!(error.to_string().contains("main advanced"));
 }
 
@@ -156,6 +161,7 @@ async fn plan_refuses_an_out_of_sync_pin() {
     ));
     let error = plan(
         &gh,
+        None,
         &settings(),
         opts(config.select("hgl-ai", None).unwrap()),
     )
@@ -177,7 +183,7 @@ async fn plan_suppresses_remote_diagnostics_and_malformed_refs() {
         ),
         FakeGh::default().on("git/ref/heads/main", &main_ref(secret)),
     ] {
-        let error = plan(&ReadOnly(gh), &settings(), opts(release))
+        let error = plan(&ReadOnly(gh), None, &settings(), opts(release))
             .await
             .unwrap_err();
         assert!(!error.to_string().contains(secret));
@@ -185,7 +191,7 @@ async fn plan_suppresses_remote_diagnostics_and_malformed_refs() {
     }
     let response = "x".repeat(16 * 1024 + 1);
     let gh = FakeGh::default().on("git/ref/heads/main", &response);
-    let error = plan(&ReadOnly(gh), &settings(), opts(release))
+    let error = plan(&ReadOnly(gh), None, &settings(), opts(release))
         .await
         .unwrap_err();
     assert!(error.to_string().len() < 100);
@@ -574,6 +580,7 @@ timeout = "10m"
                 http.clone(),
                 plan(
                     &gh,
+                    Some(&gh),
                     &s,
                     PlanOpts {
                         repo: "tool",
@@ -676,6 +683,15 @@ async fn publication_pins_the_effective_git_destinations() {
             .await
             .is_err()
     );
+    let mapping = s
+        .release_config
+        .as_mut()
+        .unwrap()
+        .repos
+        .get_mut("tool")
+        .unwrap();
+    mapping.public_url = Some("https://other.example.test/hhenson/tool.git".into());
+    assert!(publication_target(&s, "tool").is_err());
     let mapping = s
         .release_config
         .as_mut()

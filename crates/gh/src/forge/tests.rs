@@ -3536,7 +3536,7 @@ esac
             },
             land,
         );
-        Box::pin(crate::bump::execute(gh, fleet, s, bus, opts, hooks)).await
+        Box::pin(crate::bump::execute(gh, fleet, fleet, s, bus, opts, hooks)).await
     }
 
     // 2a. Cross-host and unbound explicit owner/fleet tokens are refused at `bump::execute` entry
@@ -4148,7 +4148,7 @@ esac
             },
             land,
         );
-        Box::pin(crate::bump::execute(gh, fleet, s, bus, opts, hooks)).await
+        Box::pin(crate::bump::execute(gh, fleet, fleet, s, bus, opts, hooks)).await
     }
 
     // Stage A: Create a real unfinished journal record with a valid same-host tap, then stop

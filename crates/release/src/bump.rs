@@ -54,10 +54,7 @@ impl TargetIdentity {
             web_base: resolved.web_base.trim_end_matches('/').to_owned(),
             owner: resolved.owner.clone(),
             repo: resolved.repo.clone(),
-            git_digest: {
-                use sha2::{Digest, Sha256};
-                hex::encode(Sha256::digest(resolved.clone_url.as_bytes()))
-            },
+            git_digest: crate::release_back::store::git_digest(&resolved.clone_url),
         }
     }
 }
@@ -280,14 +277,15 @@ pub struct PlanOpts<'a> {
 
 pub async fn plan<'a, G: Gh>(
     gh: &ReadOnly<G>,
+    app: Option<&ReadOnly<G>>,
     settings: &Settings,
     opts: PlanOpts<'a>,
 ) -> Result<Plan<'a>> {
     let fork = released_back(settings, opts.repo);
-    let forge = forge::bump::working(gh, settings, opts.repo, fork)?;
+    let forge = forge::for_repo(gh, settings, opts.repo)?;
     let public = if fork {
         Some(forge::for_resolved(
-            Some(gh),
+            Some(app.ok_or_else(|| invalid("missing public tag reader"))?),
             publication_target(settings, opts.repo)?,
             Default::default(),
         )?)
@@ -416,35 +414,37 @@ pub struct PublicationPlan {
 /// A newer import may even have removed the selected entry. Only a landed
 /// version or a merged PR can recover it. Open PRs still require the active import.
 pub async fn recover_config(
+    gh: &exec::GhCli,
     settings: &Settings,
     repo: &str,
     name: Option<&str>,
     record: &crate::release_back::version::VersionRecord,
     active: &mut crate::release::Config,
     revision: u64,
-) -> Result<()> {
-    let gh = exec::GhCli::no_github();
+) -> Result<u64> {
     if record.done
         || record.rest.get("revision").and_then(|v| v.as_u64()) == Some(revision)
         || record.rest.get("name").and_then(|v| v.as_str()) != Some(name.unwrap_or(repo))
     {
-        return Ok(());
+        return Ok(revision);
     }
     if record.landed.is_none() {
         let Some(pr) = record.rest.get("pr").and_then(|v| v.as_u64()) else {
-            return Ok(());
+            return Ok(revision);
         };
-        if !forge::bump::working(&gh, settings, repo, true)?
+        if !forge::for_repo(gh, settings, repo)?
             .pull_identity(repo, pr)
             .await?
             .pr
             .merged
         {
-            return Ok(());
+            return Ok(revision);
         }
     }
-    PublicationPlan::load(&gh, settings, repo, record, active, revision).await?;
-    Ok(())
+    // Never pair recovered content with a later revision if the journal
+    // changes between this read and acquiring the bump lock.
+    let plan = PublicationPlan::load(gh, settings, repo, record, active, revision).await?;
+    Ok(plan.revision.unwrap_or(revision))
 }
 
 impl PublicationPlan {

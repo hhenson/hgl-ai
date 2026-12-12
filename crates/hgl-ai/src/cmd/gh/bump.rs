@@ -70,7 +70,7 @@ pub(super) async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     let cfg = ctx.load_config()?;
     let settings = Settings::from_config(&cfg)?;
     let bus = Bus::connect(&cfg).await?;
-    let (mut file, revision) = release::load(&bus, &repo).await.map_err(lift)?;
+    let (mut file, mut revision) = release::load(&bus, &repo).await.map_err(lift)?;
     if !args.dry_run && bump::released_back(&settings, &repo) {
         use hgl_ai_gh::release_back::store::{BusReleaseStore, ReleaseStore};
         if let Some((record, _)) = BusReleaseStore::new(&bus)
@@ -78,7 +78,9 @@ pub(super) async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             .await
             .map_err(lift)?
         {
-            bump::recover_config(
+            let working = repo_gh(&cfg, &settings, &repo, GhLaunch::Operator)?;
+            revision = bump::recover_config(
+                &working,
                 &settings,
                 &repo,
                 name.as_deref(),
@@ -117,11 +119,14 @@ pub(super) async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         part: args.part,
         merge,
     };
+    let app = bump::released_back(&settings, &repo)
+        .then(|| super::release_back::publication_client(&settings, &repo))
+        .transpose()?;
     if !args.dry_run {
         let gh = owner_client(&settings, &repo).await?;
         let fleet = if bump::released_back(&settings, &repo) {
             super::release_back::tap_clients(&cfg, &settings, release)?;
-            super::release_back::publication_client(&settings, &repo)?
+            repo_gh(&cfg, &settings, &repo, GhLaunch::Release)?
         } else {
             fleet_client(&cfg, &settings, &repo)?
         };
@@ -147,7 +152,13 @@ pub(super) async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             },
         );
         let result = Box::pin(bump::execute(
-            &gh, &fleet, &settings, &bus, execution, hooks,
+            &gh,
+            &fleet,
+            app.as_ref().unwrap_or(&fleet),
+            &settings,
+            &bus,
+            execution,
+            hooks,
         ))
         .await
         .map_err(lift)?;
@@ -164,12 +175,9 @@ pub(super) async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         }
         return Ok(EXIT_OK);
     }
-    let gh = if bump::released_back(&settings, &repo) {
-        super::release_back::publication_client(&settings, &repo)?
-    } else {
-        repo_gh(&cfg, &settings, &repo, GhLaunch::Operator)?
-    };
-    let plan = bump::plan(&ReadOnly(gh), &settings, options)
+    let gh = repo_gh(&cfg, &settings, &repo, GhLaunch::Operator)?;
+    let app = app.map(ReadOnly);
+    let plan = bump::plan(&ReadOnly(gh), app.as_ref(), &settings, options)
         .await
         .map_err(lift)?;
     if ctx.json {

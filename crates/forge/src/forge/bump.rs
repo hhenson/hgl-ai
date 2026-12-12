@@ -23,21 +23,6 @@ impl StagedVersion {
     }
 }
 
-/// A public App client must never authenticate to the working fork. The
-/// latter has its own role credential, independent of the public executor.
-pub fn working<'a, G: Gh>(
-    gh: &'a G,
-    s: &'a crate::Settings,
-    repo: &str,
-    fork: bool,
-) -> Result<Adapter<'a, G>> {
-    if fork {
-        super::for_resolved(None, s.resolved_repo(repo), s.role_credential_for(repo))
-    } else {
-        super::for_repo(gh, s, repo)
-    }
-}
-
 impl<G: Gh> Adapter<'_, G> {
     pub async fn check_release_blockers(&self, repo: &str) -> Result<()> {
         if self.release_blocked(repo).await? {
