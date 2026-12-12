@@ -3166,11 +3166,17 @@ Max locked memory         8388608              8388608              bytes
     fn standard_separate_builder_config_passes_without_seat_lstat() {
         let dir = tempfile::tempdir().unwrap();
         let f = healthy(dir.path());
-        f.on(|c| {
+        // Never the uid running the test: the fixture's directories are its own.
+        // SAFETY: getuid has no preconditions.
+        let builder_uid = match unsafe { libc::getuid() } {
+            997 => 998,
+            _ => 997,
+        };
+        f.on(move |c| {
             let args: Vec<&str> = c.args.iter().map(String::as_str).collect();
             match (c.program.as_str(), args.as_slice()) {
                 ("id", ["-u"]) => Output::success("1002\n"),
-                ("id", ["-u", "builder"]) => Output::success("997\n"),
+                ("id", ["-u", "builder"]) => Output::success(format!("{builder_uid}\n")),
                 ("getent", ["passwd", "builder"]) => {
                     Output::success("builder:x:997:997::/home/builder:/sbin/nologin\n")
                 }
