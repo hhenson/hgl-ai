@@ -4,6 +4,7 @@ use clap::{Args, Parser, Subcommand};
 
 #[macro_use]
 mod common;
+mod compare_tests;
 mod deployment;
 mod image;
 mod rust_source;
@@ -38,6 +39,11 @@ enum Check {
     TestTime(ScanArgs),
     TimerLoops(ScanArgs),
     TestWorkspace(workspace::Options),
+    /// Compare two `cargo test -- --list` outputs. Exit 1 if any test was lost.
+    CompareTests {
+        before: PathBuf,
+        after: PathBuf,
+    },
     /// Role image tooling (containers/).
     Image {
         #[command(subcommand)]
@@ -79,6 +85,9 @@ fn main() -> ExitCode {
             timer_loops::run(&root(scan.root), scan.print),
         ),
         Check::TestWorkspace(options) => ("", 1, workspace::run(&options)),
+        Check::CompareTests { before, after } => {
+            ("compare-tests: ", 2, compare_tests::run(&before, &after))
+        }
         Check::Image { command } => ("image: ", 1, image::run(&root(None), command)),
     };
     match result {
