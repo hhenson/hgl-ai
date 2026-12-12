@@ -1291,12 +1291,16 @@ async fn lane_loop(
                     // holds open on Windows) must not hold the lane's queue (hgl-ai#1250).
                     let l = lane.clone();
                     let done = blocking(move || clean_leftovers(&l)).await;
-                    let why = done.as_ref().err().map(|e| {
+                    // The log names each one; the builder's record has room for less.
+                    let full = done.as_ref().err().map(|e| {
                         hgl_ai_proto::redact::single_line(
                             &format!("leftovers not cleaned up: {e:?}"),
-                            200,
+                            4000,
                         )
                     });
+                    let why = full
+                        .as_deref()
+                        .map(|f| hgl_ai_proto::redact::single_line(f, 200));
                     let was = std::mem::replace(
                         &mut *lane.leftovers.lock().unwrap_or_else(|e| e.into_inner()),
                         why.clone(),
@@ -1309,7 +1313,8 @@ async fn lane_loop(
                             }
                         }
                         Some(why) if was.as_ref() != Some(&why) => {
-                            tracing::warn!(builder = %lane.label, "{why}; jobs are taken meanwhile and the cleanup retried each heartbeat")
+                            let full = full.unwrap_or(why);
+                            tracing::warn!(builder = %lane.label, "{full}; jobs are taken meanwhile and the cleanup retried each heartbeat")
                         }
                         Some(_) => {}
                     }

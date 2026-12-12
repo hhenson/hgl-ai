@@ -488,7 +488,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     checks runs older than `[limits].turn_timeout`. Live jobs, saved builder results,
     and runs with inconclusive evidence stay on the hub. Builders telemetry
     omits the closed records. The builder also makes one pass over the leftover job
-    directories and cache slots before taking jobs. A leftover it cannot remove does not
+    directories and cache slots before taking jobs. Removal restores the owner's rights
+    on read-only directories (hgl-ai#1707). A leftover it cannot remove stops no other
+    job directory's removal, and does not
     hold the queue (hgl-ai#1250): the builder takes jobs, retries the pass each heartbeat
     beside them, keeping every job directory in use, and lends no slot until the cache
     is reconciled. Until the pass succeeds the record's `reason` (shown by `builder list`)

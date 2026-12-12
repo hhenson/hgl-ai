@@ -1643,13 +1643,17 @@ async fn leftovers_that_cannot_be_removed_hold_no_job() {
     }
     let leftover = w.remote.join("jobs/20261126-000000-000000");
     std::fs::create_dir_all(leftover.join("src")).unwrap();
+    // A leftover's own directories are given their rights back (hgl-ai#1707), so its
+    // parent refuses here. It is the generation before the takeover's: no build uses it.
+    let older = w.remote.join("jobs");
     let mode = |m: u32| {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&leftover, std::fs::Permissions::from_mode(m)).unwrap();
+        std::fs::set_permissions(&older, std::fs::Permissions::from_mode(m)).unwrap();
     };
     mode(0o500);
-    if std::fs::remove_dir(leftover.join("src")).is_ok() {
+    if std::fs::write(older.join("probe"), "").is_ok() {
         // Permissions do not hold (root): nothing to test.
+        mode(0o755);
         return;
     }
     // Each build notes its id once its checkout is in place, then waits for the release

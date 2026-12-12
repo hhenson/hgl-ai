@@ -29,7 +29,8 @@ pub use super::remote_owner::{OwnerMarker, RemoteContainer, RemoteRecord};
 pub use super::route::Dial;
 use super::{
     ARTIFACT_FILES, ARTIFACT_LIMIT, Cancel, Checkout, CheckoutSource, Executor, HostError, HostOps,
-    Out, Prep, Probe, StepRun, StepSpec, Takeover, Workspace, checkout, expand_vars, remove_job,
+    Out, Prep, Probe, StepRun, StepSpec, Takeover, Unremoved, Workspace, checkout, expand_vars,
+    remove_job,
 };
 
 /// Longest command line sent; `cmd.exe`, Windows OpenSSH's default shell, takes 8191.
@@ -274,7 +275,14 @@ try {{ Remove-HglTree $root }} catch {{ [Console]::Error.WriteLine($_.Exception.
 exit 0"
                 )
             }
-            Dialect::Posix => format!("rm -rf {}", self.quote(p)),
+            // A test can leave directories their owner cannot change (hgl-ai#1594,
+            // hgl-ai#1707): where the first pass fails, this user's directories get those
+            // rights and it runs again. Directories only, as a file may be linked from
+            // outside the tree; `find` follows no link.
+            Dialect::Posix => format!(
+                "rm -rf {0} 2>/dev/null || {{ find {0} -type d ! -perm -700 -exec chmod u+rwx {{}} \\; ; rm -rf {0}; }}",
+                self.quote(p)
+            ),
         }
     }
 
@@ -3322,18 +3330,22 @@ impl Executor for Ssh {
         self.reachable()?;
         self.fence_windows_starts(None)?;
         self.kill_orphans()?;
+        // A directory that cannot be removed stops none of the others; all are reported.
+        let mut unremoved = Unremoved::default();
         let Some(current) = self.generation() else {
             let jobs = format!("{}/jobs", self.work_dir);
-            if keep.is_empty() {
-                return self.remove(&jobs);
-            }
-            // An outgoing builder still uses some (hgl-ai#1122): the others one by one.
+            // One by one, so one that cannot be removed leaves no other behind; an
+            // outgoing builder may still use some (hgl-ai#1122).
+            let mut stuck = false;
             for name in self.list_dirs(&self.dialect.dirs(&jobs, "*"), &jobs)? {
                 if !keep.contains(&name) {
-                    self.remove(&format!("{jobs}/{name}"))?;
+                    stuck |= !unremoved.note(self.remove(&format!("{jobs}/{name}")))?;
                 }
             }
-            return Ok(());
+            if keep.is_empty() && !stuck {
+                unremoved.note(self.remove(&jobs))?;
+            }
+            return unremoved.into_result();
         };
         // Verify ownership up front so a superseded holder's `clean_all` exits on the
         // marker check even when no directories are present to remove.
@@ -3342,7 +3354,7 @@ impl Executor for Ssh {
         let jobs_now = self.jobs_dir();
         for name in self.list_dirs(&self.dialect.dirs(&jobs_now, "*"), &jobs_now)? {
             if !keep.contains(&name) {
-                self.remove(&format!("{jobs_now}/{name}"))?;
+                unremoved.note(self.remove(&format!("{jobs_now}/{name}")))?;
             }
         }
         // Clean older generations (`jobs`, `jobs.<k>`, `clone.<k>` for `k < current`),
@@ -3362,27 +3374,23 @@ impl Executor for Ssh {
         }
         let mut kept_old = false;
         for dir in &old_jobs {
-            if keep.is_empty() {
-                self.remove(dir)?;
-            } else {
-                let mut kept = false;
-                for name in self.list_dirs(&self.dialect.dirs(dir, "*"), dir)? {
-                    if keep.contains(&name) {
-                        kept = true;
-                    } else {
-                        self.remove(&format!("{dir}/{name}"))?;
-                    }
-                }
-                if kept {
-                    kept_old = true;
+            let (mut kept, mut stuck) = (false, false);
+            for name in self.list_dirs(&self.dialect.dirs(dir, "*"), dir)? {
+                if keep.contains(&name) {
+                    kept = true;
                 } else {
-                    self.remove(dir)?;
+                    stuck |= !unremoved.note(self.remove(&format!("{dir}/{name}")))?;
                 }
+            }
+            if kept {
+                kept_old = true;
+            } else if !stuck {
+                unremoved.note(self.remove(dir))?;
             }
         }
         if !kept_old {
             for dir in &old_clones {
-                self.remove(dir)?;
+                unremoved.note(self.remove(dir))?;
             }
         }
         let clones_now = self.clones_dir();
@@ -3395,7 +3403,7 @@ impl Executor for Ssh {
                 let _ = self.git(&clone, &["worktree", "prune"])?;
             }
         }
-        Ok(())
+        unremoved.into_result()
     }
 
     fn cargo_cache_slots(&self) -> Result<Vec<String>, HostError> {
@@ -3560,10 +3568,10 @@ mod tests {
             ps.contains("catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }"),
             "{ps}"
         );
-        assert_eq!(
-            Dialect::Posix.remove(p),
-            "rm -rf 'C:/w/jobs/1/build'",
-            "POSIX removes the link itself"
+        let sh = Dialect::Posix.remove(p);
+        assert!(
+            sh.starts_with("rm -rf 'C:/w/jobs/1/build' "),
+            "POSIX removes the link itself: {sh}"
         );
     }
 
