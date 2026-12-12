@@ -352,6 +352,19 @@ pub async fn install(sys: &dyn System, hub: &impl Hub, o: &ServerOpts) -> Result
     let data_dir = env.expand(&cfg.paths.data_dir);
     let store = env.expand(&srv.store_dir);
     let token_path = env.expand(&cfg.hub.token_file);
+    // An active handoff, even under this install's own ID (a saved script run twice), is
+    // another install's: replacing its mark would let a user change land before that
+    // install provisions (hgl-ai#1624). Checked under the locks before anything is
+    // installed, nats-server included.
+    if let Some(active) = Registry::load(sys, &data_dir)?.installing.as_deref()
+        && o.take_over_handoff.as_deref() != Some(active)
+    {
+        return Err(other(format!(
+            "a system install of this hub is still handing over (handoff {active}); \
+             nothing changed. Let it finish, or, if it stopped, rerun the install with \
+             `--take-over-handoff {active}`"
+        )));
+    }
 
     let (nats_bin, src) = match &o.nats_server {
         Some(p) => nats::ensure_chosen(sys, &data_dir, &srv.nats_version, &artifacts, p)?,
@@ -396,18 +409,6 @@ pub async fn install(sys: &dyn System, hub: &impl Hub, o: &ServerOpts) -> Result
         }
         HubAuth::Users => {
             let mut reg = Registry::load(sys, &data_dir)?;
-            // Another install's handoff is active: replacing its mark would let a user
-            // change land before that install provisions (hgl-ai#1624).
-            if let Some(active) = reg.installing.as_deref()
-                && o.handoff.as_deref() != Some(active)
-                && o.take_over_handoff.as_deref() != Some(active)
-            {
-                return Err(other(format!(
-                    "a system install of this hub is still handing over (handoff {active}); \
-                     nothing changed. Let it finish, or, if it stopped, rerun the install \
-                     with `--take-over-handoff {active}`"
-                )));
-            }
             let cdir = env.config_dir();
             let admin = format!("{}-admin", cfg.host);
             creds.admin = Some(ensure_user(
@@ -2746,12 +2747,29 @@ mod tests {
         let marked = |f: &Fake| Registry::load(f, &data).unwrap().installing;
         let before = std::fs::read(&admin).unwrap();
 
-        // Install B's server step, and a same-user install: both refused, nothing changed.
-        for o in [step("b"), ServerOpts::default()] {
+        // Install B's server step, a replay of A's own (a saved script run twice, round 5),
+        // B pinning its own nats-server, and a same-user install: all refused before
+        // anything is installed. A's pinned executable and receipt stay as they are.
+        let bin = crate::nats::release_path(&data);
+        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        std::fs::write(&bin, "A's nats-server").unwrap();
+        std::fs::write(bin.with_extension("sha256"), "A's receipt").unwrap();
+        let commands = f.cmds.borrow().len();
+        let own_release = ServerOpts {
+            nats_server: None,
+            ..step("b")
+        };
+        for o in [step("b"), step("a"), own_release, ServerOpts::default()] {
             let err = install(&f, &hub, &o).await.unwrap_err().to_string();
             assert!(err.contains("still handing over (handoff a)"), "{err}");
             assert!(err.contains("`--take-over-handoff a`"), "{err}");
         }
+        assert_eq!(f.cmds.borrow().len(), commands, "nothing ran");
+        assert_eq!(std::fs::read_to_string(&bin).unwrap(), "A's nats-server");
+        assert_eq!(
+            std::fs::read_to_string(bin.with_extension("sha256")).unwrap(),
+            "A's receipt"
+        );
         assert_eq!(marked(&f).as_deref(), Some("a"));
         assert_eq!(std::fs::read(&admin).unwrap(), before);
 

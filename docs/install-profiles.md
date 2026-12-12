@@ -645,8 +645,10 @@ own provisioning at start (`server run`) takes the lock too. A system install's
 server step marks the registry `installing` with the install's handoff id; user
 changes wait until its last step, `server user apply --handoff ID` after `init`,
 clears it. No other `apply` does, and the printed script stops at a failed `init`.
-Another install's server step is refused while that handoff is active; if the
-install stopped, rerun it with `--take-over-handoff ID` (the ID the refusal names). `server install` and
+While that handoff is active, any other server step is refused before it installs
+anything, even one with the same ID (a saved script run twice), and the printed
+server step stops the script. If the install stopped, rerun it with
+`--take-over-handoff ID` (the ID the refusal names). `server install` and
 `server uninstall` also exclude each other through `hub-install.lock` until the
 last unit change. A users hub's writer
 refuses when `hub-users.toml` is missing rather than render an empty `nats.conf`.

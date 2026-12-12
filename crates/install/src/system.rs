@@ -722,10 +722,14 @@ pub fn install(sys: &dyn System, o: &SystemOpts) -> Result<Option<String>> {
     let handoff = crate::token::generate()?[..16].to_string();
     inner = inner.args(["--handoff", &handoff]);
     // `sudo -u USER env ... hgl-ai server install ...`: written as `sudo` + those words.
-    let installed = root.attempt(
-        &format!("the server side's configuration, credentials and nats.conf, as {user}"),
-        inner,
-    )??;
+    let why = format!("the server side's configuration, credentials and nats.conf, as {user}");
+    let installed = if o.print_only {
+        // A refused or failed server step stops the script before any unit is published.
+        root.script.push(format!("# {why}\nsudo {inner} || exit 1"));
+        crate::Output::success("")
+    } else {
+        root.attempt(&why, inner)??
+    };
     if o.print_only && o.console {
         // A reinstall can have private settings only the server account can read.
         if !exists && let Some(url) = &o.console_url {
@@ -1773,6 +1777,15 @@ mod tests {
         let init = script.find(" init || exit 1\n").expect("guarded init");
         let apply = script.find(" server user apply --handoff ").unwrap();
         assert!(init < apply, "{script}");
+        // Round 5: a refused server step (an active handoff) stops the script before any
+        // unit is published, so it neither restarts the hub nor runs its own apply.
+        let step = script.find(" server install --same-user").unwrap();
+        let end = step + script[step..].find('\n').unwrap();
+        assert!(script[step..end].ends_with(" || exit 1"), "{script}");
+        let unit = script
+            .find("/etc/systemd/system/hgl-ai-hub.service")
+            .unwrap();
+        assert!(end < unit, "{script}");
     }
 
     #[test]
