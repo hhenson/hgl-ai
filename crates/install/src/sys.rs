@@ -1246,7 +1246,7 @@ pub(crate) mod fake {
         /// Outside the fake root, a root-owned 0755 directory: the host's own `/`, `/tmp`.
         fn entry(&self, p: &Path) -> io::Result<hgl_ai_config::builder::Entry> {
             if !p.starts_with(&self.root) {
-                return Ok(hgl_ai_config::builder::Entry::Node(
+                return Ok(hgl_ai_config::builder::Entry::Dir(
                     hgl_ai_config::builder::Stat {
                         uid: 0,
                         gid: 0,

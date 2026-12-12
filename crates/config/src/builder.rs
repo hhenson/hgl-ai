@@ -298,11 +298,13 @@ impl Stat {
     }
 }
 
-/// One existing path, not followed: a symlink and its target, or anything else and its bits.
+/// One existing path, not followed: a symlink and its target, a directory and its bits,
+/// or anything else.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Entry {
     Link(std::path::PathBuf),
-    Node(Stat),
+    Dir(Stat),
+    Other,
 }
 
 impl Entry {
@@ -313,7 +315,10 @@ impl Entry {
         if m.file_type().is_symlink() {
             return Ok(Entry::Link(std::fs::read_link(p)?));
         }
-        Ok(Entry::Node(Stat {
+        if !m.is_dir() {
+            return Ok(Entry::Other);
+        }
+        Ok(Entry::Dir(Stat {
             uid: m.uid(),
             gid: m.gid(),
             mode: m.mode() & 0o7777,
@@ -364,13 +369,15 @@ pub fn snapshot_dir_unreachable(
         }
     };
     push(&mut rest, dir);
-    // Always a resolved directory: `/`, a non-link entry, or a parent of one.
+    // Always a resolved directory: `/`, a directory entry, or a parent of one.
     let mut path = PathBuf::from("/");
     let mut links = 0;
     loop {
         let st = match entry(&path) {
-            Ok(Entry::Node(st)) => st,
-            Ok(Entry::Link(_)) => return Some(format!("{} changed while checked", path.display())),
+            Ok(Entry::Dir(st)) => st,
+            Ok(Entry::Link(_) | Entry::Other) => {
+                return Some(format!("{} changed while checked", path.display()));
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
             Err(e) => return Some(format!("cannot inspect {}: {e}", path.display())),
         };
@@ -406,7 +413,9 @@ pub fn snapshot_dir_unreachable(
                 }
                 push(&mut rest, &target);
             }
-            Ok(Entry::Node(_)) => path = next,
+            Ok(Entry::Dir(_)) => path = next,
+            // The kernel's ENOTDIR: `..` never pops a file.
+            Ok(Entry::Other) => return Some(format!("{} is not a directory", next.display())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
             Err(e) => return Some(format!("cannot inspect {}: {e}", next.display())),
         }
@@ -572,7 +581,7 @@ duration = "30m"
             uid: 1001,
             gids: vec![1001, 2000],
         };
-        let node = |uid, gid, mode| Entry::Node(Stat { uid, gid, mode });
+        let node = |uid, gid, mode| Entry::Dir(Stat { uid, gid, mode });
         let link = |to: &str| Entry::Link(to.into());
         let host: BTreeMap<&str, Entry> = BTreeMap::from([
             ("/", node(0, 0, 0o755)),
@@ -595,6 +604,9 @@ duration = "30m"
             ("/srv/hop", link("/srv/abs")),
             ("/srv/ok", link("hgl")),
             ("/srv/loop", link("/srv/loop")),
+            // A 0755 file is no directory, whatever its execute bit: `..` cannot pop it.
+            ("/srv/hgl/tool", Entry::Other),
+            ("/srv/via-file", link("hgl/tool/../snapshots")),
         ]);
         let reach = |dir: &str| {
             snapshot_dir_unreachable(Path::new(dir), &builder, |p| {
@@ -628,6 +640,18 @@ duration = "30m"
             "a link inside reachable dirs"
         );
         assert!(reach("/srv/loop/x").unwrap().contains("too many symlinks"));
+        assert_eq!(reach("/srv/hgl/snapshots"), None, "the target itself");
+        for through in [
+            "/srv/via-file",
+            "/srv/hgl/tool/../snapshots",
+            "/srv/hgl/tool/x",
+        ] {
+            let why = reach(through).unwrap();
+            assert!(
+                why.contains("/srv/hgl/tool is not a directory"),
+                "{through}: {why}"
+            );
+        }
         let root = Account {
             uid: 0,
             gids: vec![0],
@@ -637,6 +661,20 @@ duration = "30m"
                 unreachable!()
             }),
             None
+        );
+    }
+
+    #[test]
+    fn entries_keep_their_kind() {
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join("tool");
+        std::fs::write(&file, b"").unwrap();
+        std::os::unix::fs::symlink("tool", d.path().join("link")).unwrap();
+        assert!(matches!(Entry::of(d.path()), Ok(Entry::Dir(_))));
+        assert_eq!(Entry::of(&file).unwrap(), Entry::Other);
+        assert_eq!(
+            Entry::of(&d.path().join("link")).unwrap(),
+            Entry::Link("tool".into())
         );
     }
 
