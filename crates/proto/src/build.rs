@@ -630,6 +630,12 @@ pub struct BuildJob {
     /// `scope=full`, so a pass chosen by path never counts as one. Only on a gate build.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub full: bool,
+    /// A gate build the coordinator asked for at a pull request's Ready (hgl-ai#1741), ahead
+    /// of any landing's need. A builder starts the jobs it holds that are not so marked
+    /// first, so a landing's build is never behind one asked at Ready. Only on a gate
+    /// build; a builder that does not know the field treats the job as any other.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub at_ready: bool,
     /// Where the `receipt` goes ([`reply_seat`]).
     pub reply_to: Seat,
     /// A seat that also gets the receipt, so its agent wakes when the build ends.
@@ -1453,6 +1459,9 @@ impl BuildJob {
         if self.full && self.verdict.is_none() {
             return Err("full: only a gate build gives a full verdict".into());
         }
+        if self.at_ready && self.verdict.is_none() {
+            return Err("at_ready: only a gate build is asked at Ready".into());
+        }
         if let Some(v) = &self.verdict {
             if self.issue == 0 || self.base.is_none() {
                 return Err(format!(
@@ -1922,6 +1931,7 @@ mod tests {
         let id = new_build_id();
         let head = "8a5c3d264c2edbbdaa61530d810bff276c3eebba";
         let job = BuildJob {
+            at_ready: false,
             train_base: Vec::new(),
             v: BUILD_VERSION,
             id: id.clone(),
@@ -2056,6 +2066,7 @@ mod tests {
         let id = new_build_id();
         let head = "8a5c3d264c2edbbdaa61530d810bff276c3eebba";
         let job = BuildJob {
+            at_ready: false,
             train_base: Vec::new(),
             v: WORKTREE_BUILD_VERSION,
             id: id.clone(),
@@ -2560,6 +2571,7 @@ mod tests {
 
     fn sample_job(id: &str, notify: Option<&str>) -> BuildJob {
         BuildJob {
+            at_ready: false,
             v: BUILD_VERSION,
             id: id.into(),
             repo: "hgl-ai".into(),

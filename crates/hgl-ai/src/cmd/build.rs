@@ -1264,6 +1264,7 @@ async fn run_worktree(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     };
     // Staged once a builder is chosen; `head` and `source` are the snapshot's.
     let mut job = BuildJob {
+        at_ready: false,
         train_base: Vec::new(),
         v: WORKTREE_BUILD_VERSION,
         id: id.clone(),
@@ -1377,6 +1378,7 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     let id = new_build_id();
     let reply = reply_seat(&id)?;
     let mut job = BuildJob {
+        at_ready: false,
         train_base: Vec::new(),
         v: if a.cold {
             COLD_BUILD_VERSION
@@ -1669,6 +1671,7 @@ async fn compare(ctx: &Ctx, a: CompareArgs) -> anyhow::Result<i32> {
             None => {
                 let id = new_build_id();
                 let job = BuildJob {
+                    at_ready: false,
                     train_base: Vec::new(),
                     v: if cold {
                         COLD_BUILD_VERSION
@@ -1807,7 +1810,7 @@ async fn gate(
     let deadline = Instant::now() + timeout;
     let mut shown = String::new();
     loop {
-        let (head, main, states) = hgl_ai_gh::builds::gate(&gh, &s, &bus, &builds, repo, pr)
+        let (head, main, states) = hgl_ai_gh::builds::gate(&gh, &s, &bus, &builds, repo, pr, None)
             .await
             .map_err(super::gh::lift)?;
         let mut lines = format!(

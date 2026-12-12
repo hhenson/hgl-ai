@@ -21,6 +21,8 @@ use hgl_ai_proto::{Seat, utc_now_stamp};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+pub mod at_ready;
+
 use crate::{Error, Result, lock::LandLock};
 
 /// One local build verdict as the gate reads it, for this head on this `main` under the
@@ -71,6 +73,16 @@ struct Dispatch {
     pr: Option<u64>,
     #[serde(default)]
     name: Option<String>,
+    /// Asked by the coordinator at a Ready (hgl-ai#1741), not for a landing: the only
+    /// builds a later Ready of the same pull request may stop, and queued behind any
+    /// landing's. A landing that needs the same pair takes it over ([`resolve`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    at_ready: bool,
+    /// The repository `pr` belongs to. The key is a hash of repository, head, `main` and
+    /// recipe, so without it two repositories' same-numbered pull requests at one head
+    /// could not be told apart when a build is found by its dispatch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    repo: Option<String>,
 }
 
 /// A hold prevents reconstructing projected bases from Git. The dispatch
@@ -110,6 +122,8 @@ pub struct GateBuilds {
     pub requester: String,
     asked: Mutex<BTreeMap<String, Asked>>,
     ahead: Option<Vec<String>>,
+    /// Its builds are the coordinator's, asked at Ready (hgl-ai#1741).
+    at_ready: bool,
 }
 
 /// What one verdict needs: the gate's pull request, name, head, `main` and the recipe
@@ -161,6 +175,16 @@ impl GateBuilds {
             requester: requester.into(),
             asked: Mutex::new(BTreeMap::new()),
             ahead: None,
+            at_ready: false,
+        }
+    }
+
+    /// The builds the coordinator asks for at a pull request's Ready (hgl-ai#1741): marked
+    /// so that a builder starts a landing's first, and so that a later Ready may stop them.
+    pub fn at_ready(sender: Seat, requester: impl Into<String>) -> GateBuilds {
+        GateBuilds {
+            at_ready: true,
+            ..GateBuilds::new(sender, requester)
         }
     }
 
@@ -182,6 +206,7 @@ impl GateBuilds {
 
     fn job(&self, w: &Want<'_>, id: &str) -> Result<BuildJob> {
         Ok(BuildJob {
+            at_ready: self.at_ready,
             train_base: self.ahead.clone().unwrap_or_default(),
             v: BUILD_VERSION,
             id: id.to_string(),
@@ -205,6 +230,7 @@ impl GateBuilds {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn dispatch(
         &self,
         bus: &Bus,
@@ -213,6 +239,7 @@ impl GateBuilds {
         builder: &BuilderRecord,
         id: &str,
         recovering: bool,
+        at_ready: bool,
     ) -> Result<bool> {
         hgl_ai_proto::build::check_build_id(id)?;
         let msg_id = format!("train-build-{id}");
@@ -224,7 +251,8 @@ impl GateBuilds {
         {
             return Ok(true);
         }
-        let job = self.job(w, id)?;
+        let mut job = self.job(w, id)?;
+        job.at_ready = at_ready;
         let note = request::note(self.sender.clone(), builder, &job).map_err(store_err)?;
         let run = hgl_ai_build::store::run_get(bus, id)
             .await
@@ -853,6 +881,8 @@ async fn pending_legacy(
                     exhausted: false,
                     pr: Some(job.issue),
                     name: job.verdict,
+                    at_ready: job.at_ready,
+                    repo: Some(job.repo),
                 }));
             }
             let Some(seq) = last else { break };
@@ -1134,6 +1164,30 @@ async fn resolve(
                 "{id} is queued again with builder {label}, which takes no jobs"
             ));
         } else if let Some(d) = dispatch.as_ref() {
+            // A landing never waits behind a build asked at Ready (hgl-ai#1741): one not yet
+            // started is cancelled and asked again as the landing's, ahead of them in the
+            // builder's queue. One that has started is waited for as it is.
+            if d.at_ready
+                && d.sent
+                && builds.is_some_and(|b| !b.at_ready)
+                && run
+                    .as_ref()
+                    .is_some_and(|s| s.status == BuildStatus::Queued)
+            {
+                return match store::cancel_queued(bus, id).await {
+                    // Read again: a cancelled run is lost and the landing asks; one the
+                    // builder claimed first runs and the landing waits for it.
+                    Ok(_)
+                    | Err(
+                        store::StoreError::Other(_)
+                        | store::StoreError::Bus(BusError::Conflict { .. }),
+                    ) => Err(Error::Bus(BusError::Conflict {
+                        key: pair.to_string(),
+                        expected: revision,
+                    })),
+                    Err(e) => Err(store_err(e)),
+                };
+            }
             if !d.sent
                 && !moved
                 && let Some(builds) = builds
@@ -1142,8 +1196,11 @@ async fn resolve(
                     .iter()
                     .find(|b| b.label == label)
                     .expect("live builder");
+                // Whoever sends it decides its place in the queue: a landing's is never an
+                // at-Ready build, and a Ready never makes a landing's one.
+                let at_ready = d.at_ready && builds.at_ready;
                 if !builds
-                    .dispatch(bus, &origin, lock, builder, id, true)
+                    .dispatch(bus, &origin, lock, builder, id, true, at_ready)
                     .await?
                 {
                     return Ok(VerdictState::Missing(Some(format!(
@@ -1152,6 +1209,8 @@ async fn resolve(
                 }
                 let mut d = dispatch.expect("observed request");
                 d.sent = true;
+                d.at_ready = at_ready;
+                d.repo.get_or_insert_with(|| w.repo.into());
                 d.pr.get_or_insert(w.pr);
                 d.name.get_or_insert_with(|| w.name.into());
                 save_dispatch(bus, pair, &d, revision, lock).await?;
@@ -1170,6 +1229,8 @@ async fn resolve(
                         exhausted: false,
                         pr: Some(origin.pr),
                         name: Some(origin.name.into()),
+                        at_ready: d.at_ready,
+                        repo: Some(origin.repo.into()),
                     };
                     save_dispatch(bus, pair, &promoted, 0, lock).await?;
                 }
@@ -1299,10 +1360,12 @@ async fn resolve(
         name: Some(w.name.into()),
         sent: false,
         exhausted: false,
+        at_ready: builds.at_ready,
+        repo: Some(w.repo.into()),
     };
     let revision = save_dispatch(bus, pair, &d, revision, lock).await?;
     builds
-        .dispatch(bus, w, lock, &builder, &a.id, false)
+        .dispatch(bus, w, lock, &builder, &a.id, false, builds.at_ready)
         .await?;
     d.sent = true;
     save_dispatch(bus, pair, &d, revision, lock).await?;
@@ -1338,6 +1401,8 @@ async fn save_dispatch(
 /// `hgl-ai build gate`: every local build verdict `repo#pr` needs, for its head on the
 /// present `main`, asking for those neither judged nor being built (as `gh land` does).
 /// Returns the head, `main` and each verdict.
+///
+/// With `expect`, a pull request whose head is another asks for nothing (PC-1).
 pub async fn gate<G: crate::exec::Gh>(
     gh: &G,
     s: &crate::Settings,
@@ -1345,6 +1410,7 @@ pub async fn gate<G: crate::exec::Gh>(
     builds: &GateBuilds,
     repo: &str,
     pr: u64,
+    expect: Option<&str>,
 ) -> Result<(String, String, Vec<(String, VerdictState)>)> {
     let rules = s.gate_rules(repo);
     if rules.verdicts.is_empty() {
@@ -1355,6 +1421,15 @@ pub async fn gate<G: crate::exec::Gh>(
     let p = crate::gate::fetch_pr(gh, s, repo, pr).await?;
     if p.merged || p.state != "open" {
         return Err(Error::Invalid(format!("{repo} #{pr} is not open")));
+    }
+    if let Some(head) = expect
+        && p.head != head
+    {
+        return Err(Error::Invalid(format!(
+            "{repo} #{pr} is at {}, not {}",
+            crate::short(&p.head),
+            crate::short(head)
+        )));
     }
     let main = crate::gate::main_head(gh, s, repo).await?;
     let mut out = Vec::new();

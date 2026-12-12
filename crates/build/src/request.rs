@@ -412,6 +412,7 @@ needs = ["sdk:linux-sdk"]
 
     fn job() -> BuildJob {
         BuildJob {
+            at_ready: false,
             train_base: Vec::new(),
             v: BUILD_VERSION,
             id: "20261211-043446-ddf991".into(),

@@ -1474,7 +1474,7 @@ async fn lane_loop(
         let held_max = lane.held_max.load(Ordering::SeqCst);
         lane.set_waiting(held.len(), waiting.as_deref());
         let next = if waiting.is_none() {
-            held.pop_first().map(|(_, h)| h)
+            take_next(&mut held)
         } else {
             None
         };
@@ -2989,6 +2989,25 @@ const RETURN_DELAY: Duration = Duration::from_secs(1);
 /// unacknowledged: those handed back at the limit, and older ones held elsewhere.
 pub const RECOVERY_ALLOWANCE: usize = 4;
 
+/// The order the lane starts the jobs it holds: those asked for a landing or by hand first,
+/// then those the coordinator asked at a Ready (hgl-ai#1741), each by stream sequence. A
+/// landing's build is never behind one asked at Ready. Among the jobs this lane holds only:
+/// one still in the inbox, past its held limit, is not ranked.
+fn start_order(jobs: impl Iterator<Item = (u64, bool)>) -> Vec<u64> {
+    let (ready, first): (Vec<_>, Vec<_>) = jobs.partition(|(_, at_ready)| *at_ready);
+    first.into_iter().chain(ready).map(|(seq, _)| seq).collect()
+}
+
+fn held_order(held: &std::collections::BTreeMap<u64, Held>) -> Vec<u64> {
+    start_order(held.iter().map(|(seq, h)| (*seq, h.job.at_ready)))
+}
+
+/// The job to start next, by [`start_order`].
+fn take_next(held: &mut std::collections::BTreeMap<u64, Held>) -> Option<Held> {
+    let seq = *held_order(held).first()?;
+    held.remove(&seq)
+}
+
 /// A job a lane accepted from its inbox and has not started (hgl-ai#1530).
 struct Held {
     d: Delivery,
@@ -3231,7 +3250,9 @@ async fn record_queued(
     why: &str,
 ) {
     let mut builder = None;
-    for (n, (seq, h)) in held.iter_mut().enumerate() {
+    let order = held_order(held);
+    for (n, seq) in order.into_iter().enumerate() {
+        let h = held.get_mut(&seq).expect("a held job");
         let place = (u32::try_from(n + 1).unwrap_or(u32::MAX), why.to_owned());
         if h.shown.as_ref() == Some(&place) {
             continue;
@@ -3240,7 +3261,7 @@ async fn record_queued(
         let mut s = crate::request::queued(&h.job, b);
         s.queue_position = Some(place.0);
         s.reason = Some(place.1.clone());
-        let put = store::run_put_queued(bus, &s, &h.job, *seq);
+        let put = store::run_put_queued(bus, &s, &h.job, seq);
         match tokio::time::timeout(Duration::from_secs(5), put).await {
             // `false`: the run started, ended or moved; its record is not this lane's.
             Ok(Ok(_)) => h.shown = Some(place),
@@ -3656,6 +3677,17 @@ mod tests {
     use hgl_ai_proto::build::StepSummary;
 
     use super::*;
+
+    /// hgl-ai#1741: a landing's build starts before every build asked at Ready, whatever
+    /// their order in the inbox; each kind keeps its own order.
+    #[test]
+    fn a_landings_build_starts_before_the_builds_asked_at_ready() {
+        let held = [(3, true), (4, false), (5, true), (9, false)];
+        assert_eq!(start_order(held.into_iter()), [4, 9, 3, 5]);
+        assert_eq!(start_order([(1, true), (2, true)].into_iter()), [1, 2]);
+        assert_eq!(start_order([(2, false), (1, false)].into_iter()), [2, 1]);
+        assert!(start_order(std::iter::empty()).is_empty());
+    }
 
     /// A scripted hub for admission: its answers (`None`: no answer), a hook run while it
     /// counts, and the reads in the order made.
