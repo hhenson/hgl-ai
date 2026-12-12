@@ -291,6 +291,7 @@ fn seat_imports_only_its_current_forge_recipe_and_runs_the_review_step() {
     // A turn runs the pinned revision through admission even in foreground
     // mode. Give the builder its own account and leave the seat's grants alone.
     let mut builder = cfg.clone();
+    std::fs::create_dir_all(cfg.work_root().unwrap().join("snapshots")).unwrap();
     builder.builder.credential = Some(builder_cred.display().to_string());
     builder.builder.rust = false;
     builder.builder.toolchains = vec!["git".into()];
