@@ -356,6 +356,9 @@ pub enum GhLaunch {
     /// Release operations address the same host as their authenticated identity checks.
     Release,
     Unattended,
+    /// A mixed inventory after a Forgejo landing. Only the GitHub adapter can
+    /// supply an explicit token for a repository it serves. No ambient login.
+    ProfileOnly,
     /// For a repository GitHub does not serve (hgl-ai#1220): every run is refused before
     /// any credential is looked for, ambient ones included.
     NoGithub,
@@ -368,6 +371,9 @@ impl GhLaunch {
         has_probe_credential: impl FnOnce() -> bool,
     ) -> Result<std::process::Command> {
         match self {
+            Self::ProfileOnly => Err(Error::Auth(
+                "landing needs the GitHub repository's own configured credential".into(),
+            )),
             Self::NoGithub => Err(Error::Auth(
                 "GitHub does not serve this repository; `gh` is not run for it".into(),
             )),
@@ -425,6 +431,26 @@ impl Default for GhCli {
 }
 
 impl GhCli {
+    /// The snapshot and pin sync after a landing span repositories. Keep the
+    /// target's runner closed to unscoped calls while allowing each GitHub
+    /// repository's adapter to select its own credential.
+    pub fn for_landing(mut self, settings: &crate::Settings) -> Self {
+        if matches!(self.launch, GhLaunch::NoGithub) && settings.github_serves_any() {
+            self.launch = GhLaunch::ProfileOnly;
+        }
+        self
+    }
+
+    fn scoped(&self, token: &str) -> Self {
+        let mut cli = self.clone();
+        if matches!(cli.launch, GhLaunch::ProfileOnly) {
+            cli.launch = GhLaunch::Unattended;
+        }
+        cli.token = Some(token.to_owned());
+        cli.token_host = None;
+        cli
+    }
+
     /// The runner of a repository GitHub does not serve (hgl-ai#1220, #1738): it opens no
     /// credential and refuses every `gh` run, so none is started for it.
     pub fn no_github() -> Self {
@@ -559,10 +585,7 @@ impl Gh for GhCli {
         let scoped;
         let cli = match token {
             Some(tok) => {
-                let mut cloned = self.clone();
-                cloned.token = Some(tok.to_owned());
-                cloned.token_host = None;
-                scoped = cloned;
+                scoped = self.scoped(tok);
                 &scoped
             }
             None => self,
@@ -606,10 +629,7 @@ impl Gh for GhCli {
         token: Option<&str>,
     ) -> Result<Output> {
         if let Some(tok) = token {
-            let mut scoped = self.clone();
-            scoped.token = Some(tok.to_owned());
-            scoped.token_host = None;
-            return scoped.exec(args, stdin).await;
+            return self.scoped(tok).exec(args, stdin).await;
         }
         self.exec(args, stdin).await
     }
