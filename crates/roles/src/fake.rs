@@ -168,7 +168,7 @@ struct Inner {
     /// `tree_merge` calls waiting at the gate.
     merges_held: AtomicU64,
     events: Mutex<Vec<(u64, Ev)>>,
-    acked_delivery: Mutex<HashMap<u64, u64>>,
+    last_ack_attempt: Mutex<HashMap<u64, u64>>,
     seq: AtomicU64,
     /// name -> (holder, revision)
     leases: Mutex<HashMap<String, (String, u64)>>,
@@ -646,8 +646,12 @@ impl FakeBus {
 
     /// Deliver again a note sent earlier as `seq` (JetStream redelivering it).
     pub fn redeliver(&self, to: &str, seq: u64, note: Note) {
+        self.deliver_again(to, seq, 2, note);
+    }
+
+    pub fn deliver_again(&self, to: &str, seq: u64, delivered: u64, note: Note) {
         let subject = note.subject();
-        self.enqueue(Seat::new(to).unwrap(), seq, 2, subject, None, note);
+        self.enqueue(Seat::new(to).unwrap(), seq, delivered, subject, None, note);
     }
 
     /// Who holds the lease `name`.
@@ -727,8 +731,8 @@ impl FakeBus {
     }
 
     #[cfg(feature = "integration-tests")]
-    pub fn acked_delivery(&self, seq: u64) -> Option<u64> {
-        g(&self.0.acked_delivery).get(&seq).copied()
+    pub fn last_ack_attempt(&self, seq: u64) -> Option<u64> {
+        g(&self.0.last_ack_attempt).get(&seq).copied()
     }
 
     pub fn progressed(&self, seq: u64) -> bool {
@@ -1732,6 +1736,7 @@ impl DeliveryApi for FakeDelivery {
         self.msg_id.as_deref()
     }
     async fn ack(&self) -> Result<()> {
+        g(&self.bus.0.last_ack_attempt).insert(self.seq, self.delivered);
         if let Some(n) = g(&self.bus.0.ack_failures)
             .get_mut(&self.seq)
             .filter(|n| **n > 0)
@@ -1739,7 +1744,6 @@ impl DeliveryApi for FakeDelivery {
             *n -= 1;
             return Err(BusError::Nats("ack failed".into()));
         }
-        g(&self.bus.0.acked_delivery).insert(self.seq, self.delivered);
         self.record(Ev::Ack);
         if g(&self.bus.0.lost_acks).remove(&self.seq) {
             return Err(BusError::Nats("ack confirmation lost".into()));

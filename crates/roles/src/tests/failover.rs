@@ -650,7 +650,7 @@ async fn check_assignment_repair(disk_failure: bool, restart: bool) {
     })
     .await;
     assert_eq!((local(), registered()), (Some(seq), Some(seq)));
-    assert_eq!(h.bus.acked_delivery(seq), Some(2));
+    assert_eq!(h.bus.last_ack_attempt(seq), Some(2));
     stop_paused(tx, j).await;
 
     let other = h.other_host("build-2");

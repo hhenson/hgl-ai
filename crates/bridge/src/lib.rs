@@ -442,6 +442,8 @@ struct SeatState<D> {
     /// Failed runs whose `failed` event the hub has not confirmed yet: their notes are
     /// held, not settled, until the event is published (hgl-ai#1023, r14 P1).
     failed_reports: Vec<FailedReport<D>>,
+    /// Published terminal failures whose ordinary-seat ACK did not confirm.
+    failed_acks: HashMap<u64, Instant>,
     running: Option<Running<D>>,
     /// Targets not started before the time: a turn lock held elsewhere, a tree that could
     /// not be prepared.
@@ -475,6 +477,7 @@ impl<D> SeatState<D> {
             release: Default::default(),
             releasing: Vec::new(),
             failed_reports: Vec::new(),
+            failed_acks: HashMap::new(),
             running: None,
             busy: HashMap::new(),
             set_gather: HashMap::new(),

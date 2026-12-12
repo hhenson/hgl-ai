@@ -744,18 +744,25 @@ async fn a_transient_failed_event_publish_failure_holds_the_note_until_confirmed
         h.bus.remaining_event_failures() == 0
     })
     .await;
-    h.bus.redeliver("w1", a, assign);
+    h.bus.fail_ack(a, 1);
+    h.bus.redeliver("w1", a, assign.clone());
     settle(Duration::from_millis(200)).await;
     assert!(h.bus.failed_events().is_empty());
     assert!(
         h.bus.events(a).is_empty(),
         "the note is not settled before its failed event is confirmed"
     );
+    paused_until("terminal report confirmed but ACK failed", || {
+        h.bus.failed_events().len() == 1 && h.bus.last_ack_attempt(a) == Some(2)
+    })
+    .await;
+    assert!(h.bus.events(a).is_empty());
+    h.bus.deliver_again("w1", a, 3, assign);
     paused_until("the event published and the note settled", || {
         h.bus.failed_events().len() == 1 && h.bus.events(a) == [Ev::Ack]
     })
     .await;
-    assert_eq!(h.bus.acked_delivery(a), Some(2));
+    assert_eq!(h.bus.last_ack_attempt(a), Some(3));
     assert_eq!(
         h.calls("codex").len(),
         1,

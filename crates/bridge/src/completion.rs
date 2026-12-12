@@ -657,8 +657,7 @@ impl<B: BusApi> Bridge<B> {
                 // republishes the same final event id, deduplicated by the hub.
                 match self.bus.publish_event(&event).await {
                     Ok(()) => {
-                        let releases = newest(ds.to_vec()).into_iter().map(PendingRelease::ack);
-                        self.release(seat, st, releases).await;
+                        self.release_failed(seat, st, newest(ds.to_vec())).await;
                     }
                     Err(e) => {
                         tracing::error!(
@@ -673,6 +672,30 @@ impl<B: BusApi> Bridge<B> {
                         });
                     }
                 }
+            }
+        }
+    }
+
+    /// Headless seats already persist release decisions. On ordinary seats
+    /// retry only the ACK on redelivery, even if its first reply was lost.
+    async fn release_failed(
+        &self,
+        seat: &Arc<SeatRt>,
+        st: &mut SeatState<B::Delivery>,
+        deliveries: Vec<Arc<B::Delivery>>,
+    ) {
+        if seat.cfg.headless {
+            self.release(seat, st, deliveries.into_iter().map(PendingRelease::ack))
+                .await;
+            return;
+        }
+        let now = Instant::now();
+        st.failed_acks.retain(|_, until| *until > now);
+        for d in deliveries {
+            st.resolved_receipts.remove(&d.seq());
+            if !*seat.lost.borrow() && d.ack().await.is_err() {
+                st.failed_acks
+                    .insert(d.seq(), now + hgl_ai_bus::NOTES_MAX_AGE);
             }
         }
     }
@@ -698,7 +721,7 @@ impl<B: BusApi> Bridge<B> {
             }
             match self.bus.publish_event(&report.event).await {
                 Ok(()) => {
-                    releases.extend(report.deliveries.into_iter().map(PendingRelease::ack));
+                    releases.extend(report.deliveries);
                 }
                 Err(e) => {
                     tracing::warn!(
@@ -714,7 +737,7 @@ impl<B: BusApi> Bridge<B> {
         }
         st.failed_reports = keep;
         if !releases.is_empty() {
-            self.release(seat, st, releases).await;
+            self.release_failed(seat, st, releases).await;
         }
     }
 
