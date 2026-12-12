@@ -186,7 +186,19 @@ impl Bus {
     /// The end of `task` for `seat` recorded in `HGL_ENDED`, if any (within the bucket's
     /// `max_age`).
     pub async fn ended_get(&self, seat: &Seat, task: &TaskKey) -> Result<Option<EndedRecord>> {
-        let key = ended_key(seat, task);
+        self.end_record(ended_key(seat, task)).await
+    }
+
+    /// Latest clean assignment, independent of the host and its tree. Task
+    /// end keys always end in a numeric issue, so the namespaces are disjoint.
+    pub async fn assign_done_get(&self, seat: &Seat, task: &TaskKey) -> Result<Option<u64>> {
+        Ok(self
+            .end_record(format!("{}.assign", ended_key(seat, task)))
+            .await?
+            .map(|r| r.seq))
+    }
+
+    async fn end_record(&self, key: String) -> Result<Option<EndedRecord>> {
         check_kv_key(&key)?;
         let store = self.store(&self.ended, KV_ENDED).await?;
         match live_entry(store, &key).await? {
@@ -201,7 +213,17 @@ impl Bus {
     /// `seq` (compare-and-set: an end at a later sequence already recorded stands). Returns
     /// the sequence recorded now.
     pub async fn ended_put(&self, seat: &Seat, task: &TaskKey, seq: u64) -> Result<u64> {
-        let key = ended_key(seat, task);
+        self.advance_end_record(ended_key(seat, task), seq).await
+    }
+
+    /// A completion survives a handover during registry repair and expires
+    /// with the same margin over note retention as a task end.
+    pub async fn assign_done_put(&self, seat: &Seat, task: &TaskKey, seq: u64) -> Result<u64> {
+        self.advance_end_record(format!("{}.assign", ended_key(seat, task)), seq)
+            .await
+    }
+
+    async fn advance_end_record(&self, key: String, seq: u64) -> Result<u64> {
         check_kv_key(&key)?;
         let store = self.store(&self.ended, KV_ENDED).await?;
         let record = EndedRecord {

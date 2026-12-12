@@ -1167,6 +1167,12 @@ landing fails; a repository with no `main` (HTTP 404) is left out with a warning
 sequence of the note that ended the task for the seat. A later end replaces an
 earlier one; a record outlives the notes stream by a day.
 
+`HGL_ENDED/<seat>.<repo>-<issue>.assign` records the latest clean assignment
+sequence with the same format, retention and compare-and-set rule. It leaves the
+task open. A successor uses it to finish a pending tree registration after
+handover. Upgrade all bridges that can serve a seat before relying on this
+recovery during a registry outage.
+
 ## 9. Host record
 
 Each bridge writes `HGL_HOSTS/bridge.<host>.<id>` every 30 s, and at once when it

@@ -7,7 +7,7 @@ use async_nats::jetstream::{
 };
 use futures::StreamExt;
 
-use crate::{Bus, CONNECT_TIMEOUT, READ_BATCH, READER_IDLE, Result, live_entry, nats};
+use crate::{Bus, CONNECT_TIMEOUT, READ_BATCH, Result, live_entry, nats, reader};
 
 pub(crate) async fn keys(
     bus: &Bus,
@@ -86,18 +86,17 @@ pub(crate) async fn read(
     mut visit: impl FnMut(jetstream::Message) -> Result<()>,
 ) -> Result<()> {
     let what = format!("reading {} ({filter})", store.name);
-    let consumer = store
-        .stream
-        .create_consumer(pull::Config {
-            description: Some("hgl-ai KV reader".into()),
-            filter_subject: format!("{}{filter}", store.prefix),
-            deliver_policy,
-            ack_policy: AckPolicy::None,
-            headers_only,
-            inactive_threshold: READER_IDLE,
-            memory_storage: true,
-            ..Default::default()
-        })
+    let config = pull::Config {
+        description: Some("hgl-ai KV reader".into()),
+        filter_subject: format!("{}{filter}", store.prefix),
+        deliver_policy,
+        ack_policy: AckPolicy::None,
+        headers_only,
+        inactive_threshold: reader::READER_IDLE,
+        memory_storage: true,
+        ..Default::default()
+    };
+    let consumer = reader::open(&store.stream, config)
         .await
         .map_err(|e| nats(&what, e))?;
     // Bound the read to the pending count at creation even if writers keep publishing.
