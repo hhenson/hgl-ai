@@ -439,8 +439,9 @@ impl Bus {
         let what = "reading the screen log";
         let prefix = format!("$KV.{KV_SCREEN}.log.");
         // One counter at a time. A role cannot delete a consumer, so the earlier one
-        // expires on its own after `COUNTER_IDLE`; until then this create is refused, as
-        // its start differs, and the caller reads again after that.
+        // expires on its own after `COUNTER_IDLE`; until then this read fails (the create
+        // is refused when its start differs, or finds the used counter) and the caller
+        // reads again after that.
         let consumer = stream
             .create_consumer(pull::Config {
                 // Named, so the create is the filtered form `CONSUMER.CREATE.<stream>.<name>.<filter>`
@@ -462,6 +463,15 @@ impl Bus {
             })
             .await
             .map_err(|e| nats(what, e))?;
+        // The same create returns a counter that is already there, at its position: another
+        // reader's, or this one's earlier read. Count only from a fresh one, whose start is
+        // this tally's; an used one is left to expire (`COUNTER_IDLE`) and this read fails.
+        if consumer.cached_info().delivered.consumer_sequence != 0 {
+            return Err(nats(
+                what,
+                "the log counter is in use by another read; read again after it expires",
+            ));
+        }
         let mut remaining = consumer.cached_info().num_pending;
         let subject = format!(
             "{}.CONSUMER.MSG.NEXT.KV_{KV_SCREEN}.{}",

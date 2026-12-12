@@ -458,6 +458,11 @@ async fn console_reads_rules_and_counts_but_not_intake_or_writes_on_both_layouts
         let mut tally = hgl_ai_bus::RuleTally::default();
         refresh(&console, &mut tally).await;
         assert_eq!(tally.counts(), &counts);
+        // A second, independent tally (another console, or a restart) starts from the
+        // beginning too, never from the first one's position.
+        let mut second = hgl_ai_bus::RuleTally::default();
+        refresh(&console, &mut second).await;
+        assert_eq!(second.counts(), &counts);
         // A consumer of another purpose on the stream, holding intake: the console may
         // not pull it, delete it or make one like it.
         js.get_stream("KV_HGL_SCREEN")
