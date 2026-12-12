@@ -1675,6 +1675,7 @@ dependencies = [
  "hgl-ai-bus",
  "hgl-ai-config",
  "hgl-ai-forge",
+ "hgl-ai-install",
  "hgl-ai-owner",
  "hgl-ai-proto",
  "hgl-ai-test-hub",
