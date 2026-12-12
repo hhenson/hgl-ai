@@ -11,6 +11,7 @@
 //! success with them undone.
 
 pub mod check;
+pub mod citations;
 pub mod queue;
 
 use std::time::{Duration, Instant};

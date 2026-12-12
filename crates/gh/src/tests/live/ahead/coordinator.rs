@@ -190,3 +190,74 @@ async fn only_the_current_tree_can_fail_and_the_next_receipt_readmits_it() {
     assert_eq!(notes().await.unwrap().0.len(), 1);
     t.r.stop().await;
 }
+
+#[tokio::test]
+async fn land_citations_require_the_live_merge_tree_and_accept_a_projected_base() {
+    use crate::land::citations::verify;
+
+    let mut t = Rig::start(false).await;
+    let report = t.ask("7 8").await;
+    let jobs = t.jobs().await;
+    let pos = &report.positions[1];
+    let mut run = t.run(&jobs[1]).await;
+    run.status = BuildStatus::Pass;
+    run.base_sha = Some(pos.base.clone());
+    run.tree = Some(pos.tree.clone());
+    let bus = &t.r.b;
+    runs::run_put(bus, &run).await.unwrap();
+    let good = run.id.clone();
+    let head_only = git(&t.r.seed, &["rev-parse", &format!("{}^{{tree}}", t.b)]);
+    run.id = "20261212-100000-2333a1".into();
+    run.tree = Some(head_only.clone());
+    run.base_sha = None;
+    runs::run_put(bus, &run).await.unwrap();
+    let older = git(&t.r.seed, &["merge-tree", "--write-tree", &t.main, &t.b]);
+    run.id = "20261212-100000-02e064".into();
+    run.tree = Some(older.clone());
+    run.base_sha = Some(t.main.clone());
+    runs::run_put(bus, &run).await.unwrap();
+
+    t.main = t.land(&t.main, &t.r.head);
+    assert_ne!(t.main, pos.base);
+    let gh = t.queue_forge(true);
+    let forge = crate::forge::for_repo(&gh, &t.s, "demo").unwrap();
+    let ids = [good.clone(), "2333a1".into(), run.id.clone()]
+        .into_iter()
+        .collect();
+    let err = verify(&forge, &t.s, bus, "demo", 8, &t.b, &ids)
+        .await
+        .unwrap_err()
+        .to_string();
+    for expected in [&pos.tree, &head_only, &older, "2333a1", "02e064"] {
+        assert!(err.contains(expected), "{err}");
+    }
+    assert!(!err.contains(&good));
+    let ids = [good].into_iter().collect();
+    let verified = verify(&forge, &t.s, bus, "demo", 8, &t.b, &ids)
+        .await
+        .unwrap();
+    assert_eq!(verified.tree, pos.tree);
+    assert!(verified.text().contains(&format!("base_sha {}", pos.base)));
+    let moved = FakeGh::default()
+        .once(
+            "git/ref/heads/main",
+            &json!({"object":{"sha":t.main}}).to_string(),
+        )
+        .on(
+            "git/ref/heads/main",
+            &json!({"object":{"sha":t.c}}).to_string(),
+        )
+        .on(
+            "pulls/8",
+            &pull(8, &t.b).replace("\"number\": 8", "\"labels\": [], \"number\": 8"),
+        );
+    let moved = crate::forge::for_repo(&moved, &t.s, "demo").unwrap();
+    assert!(
+        verify(&moved, &t.s, bus, "demo", 8, &t.b, &ids)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("main moved")
+    );
+    t.r.stop().await;
+}

@@ -75,13 +75,19 @@ pub(super) trait Hub {
     async fn send(&self, note: &Note, msg_id: &str) -> anyhow::Result<u64>;
 }
 
-impl Hub for Bus {
+struct Sender<'a> {
+    bus: &'a Bus,
+    cfg: &'a hgl_ai_config::Config,
+}
+
+impl Hub for Sender<'_> {
     async fn page(
         &self,
         subjects: &[String],
         from: u64,
     ) -> anyhow::Result<(Vec<StreamNote>, Option<u64>)> {
         Ok(self
+            .bus
             .read_subjects_page(subjects.to_vec(), from, PAGE, None)
             .await?)
     }
@@ -94,6 +100,7 @@ impl Hub for Bus {
         let mut from = after + 1;
         loop {
             let (notes, last) = self
+                .bus
                 .read_subjects_page(subjects.to_vec(), from, PAGE, Some(msg_id))
                 .await?;
             if let Some(n) = notes.first() {
@@ -106,10 +113,16 @@ impl Hub for Bus {
         }
     }
     async fn ended(&self, seat: &Seat, task: &TaskKey) -> anyhow::Result<Option<u64>> {
-        Ok(self.ended_get(seat, task).await?.map(|r| r.seq))
+        Ok(self.bus.ended_get(seat, task).await?.map(|r| r.seq))
     }
     async fn send(&self, note: &Note, msg_id: &str) -> anyhow::Result<u64> {
-        Ok(self.send_with_id(note, msg_id).await?.seq)
+        Box::pin(super::super::land::check_note(
+            self.cfg,
+            note,
+            Some(self.bus),
+        ))
+        .await?;
+        Ok(self.bus.send_with_id(note, msg_id).await?.seq)
     }
 }
 
@@ -118,7 +131,16 @@ pub(super) async fn run(ctx: &Ctx, a: ResendArgs) -> anyhow::Result<i32> {
     let controller = cfg.controller()?;
     let bus = Bus::connect(&cfg).await?;
     let mut out = hgl_ai_output::stdout().lock();
-    let failed = resend(&bus, &controller, &a, &mut out).await?;
+    let failed = resend(
+        &Sender {
+            bus: &bus,
+            cfg: &cfg,
+        },
+        &controller,
+        &a,
+        &mut out,
+    )
+    .await?;
     Ok(if failed { EXIT_FAIL } else { EXIT_OK })
 }
 

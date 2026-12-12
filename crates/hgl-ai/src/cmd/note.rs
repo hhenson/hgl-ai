@@ -781,6 +781,7 @@ async fn send_outside_turn(ctx: &Ctx, a: SendArgs, body: String) -> anyhow::Resu
     check_target(&cfg, &bus, &note).await?;
     stamp_review(&cfg, &bus, &mut note).await?;
     note.validate()?;
+    Box::pin(super::land::check_note(&cfg, &note, Some(&bus))).await?;
     let r = bus.send(&note).await?;
     if let Some(event) = hgl_ai_proto::Event::for_note(&note) {
         bus.publish_hub_event_best_effort(&event).await;

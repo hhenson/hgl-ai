@@ -31,22 +31,25 @@ pub struct Service {
     pub(crate) deps: Deps,
     pub(crate) disk_alert: DiskWatcher,
     review_importer: Option<Arc<dyn crate::ReviewImporter>>,
+    land_check: Option<Arc<dyn crate::LandCheck>>,
 }
 
 impl Service {
     pub fn new(trees: Trees, deps: Deps) -> Arc<Self> {
-        Self::with_review_importer(trees, deps, None)
+        Self::with_checks(trees, deps, None, None)
     }
 
-    pub fn with_review_importer(
+    pub fn with_checks(
         trees: Trees,
         deps: Deps,
         review_importer: Option<Arc<dyn crate::ReviewImporter>>,
+        land_check: Option<Arc<dyn crate::LandCheck>>,
     ) -> Arc<Self> {
         Arc::new(Self {
             trees: Arc::new(trees),
             deps,
             review_importer,
+            land_check,
             disk_alert: DiskWatcher::default(),
         })
     }
@@ -137,6 +140,7 @@ impl<B: BusApi> RoleService<B> for Service {
                 trees: &self.trees,
                 deps: &self.deps,
                 review_importer: self.review_importer.as_deref(),
+                land_check: self.land_check.clone(),
             }
             .turn(job)
             .await

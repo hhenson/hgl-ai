@@ -228,7 +228,13 @@ in numeric order.
 | `tick` | console → controller | A status report is due (`[console] status_every`). |
 
 A controller's `note` to `operator` beginning `Land: REPO#PR head SHA` is a landing request;
-its body carries the receipts and other evidence. `hgl-ai land pending` folds these retained
+its body carries the receipts and other evidence. Cite full build IDs, or unique six-hex
+suffixes on a `Builds` line. Before publication the bridge or CLI checks every cited pass
+against the Git tree of the head merged onto live main. The operator repeats
+`hgl-ai land verify-builds REPO PR HEAD BUILD...` before a hand landing. It reports
+each `base_sha` for diagnosis. With `--tree TREE` in place of build IDs it reads
+the open ask at that head and also requires the validated tree. A projected base is valid when the trees match (BUILD-15).
+`hgl-ai land pending` folds these retained
 notes oldest first, without consuming the operator's inbox. Exact duplicates keep their first
 ask time, a different head replaces the prior ask, and a controller `Land update:` naming the
 same pull request and `withdrawn` clears it. A `landed` note at the asked head also clears it;
