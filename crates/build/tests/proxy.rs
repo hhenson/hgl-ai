@@ -251,44 +251,17 @@ fn alive(pid: &str) -> bool {
 /// without resolving the requested commit.
 #[test]
 fn remote_checkout_refuses_failed_or_empty_fetches() {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let w = World::new();
-    let marker = w.root.join("fetch-failure");
-    let empty = w.root.join("empty-fetch");
     let posix = Dialect::Posix;
-    // The failing and empty fetches are a `git` shim ahead of the remote's PATH (the fake
-    // ssh's `path` file), not a generated ssh wrapper: a script written and run at once
-    // can fail to start with "text file busy" when a concurrent test's fork holds its
-    // write descriptor (Linux; "the remote does not answer", hgl-ai#1811).
-    let shims = w.root.join("git-shims");
-    std::fs::create_dir(&shims).unwrap();
-    let git_shim = shims.join("git");
-    std::fs::write(
-        &git_shim,
-        format!(
-            r#"#!/bin/sh
-real=$(PATH=${{PATH#*:}} command -v git)
-case "$*" in
-  *fetch*origin*)
-    if [ -f {} ]; then
-      echo "SSH warning" >&2
-      echo "fatal: authentication required" >&2
-      exit 128
-    fi
-    if [ -f {empty} ]; then exit 0; fi ;;
-  *rev-parse*--verify*|*cat-file*-e*)
-    if [ -f {empty} ]; then exit 0; fi ;;
-esac
-exec "$real" "$@"
-"#,
-            posix.quote(marker.to_str().unwrap()),
-            empty = posix.quote(empty.to_str().unwrap())
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&git_shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // The failing and empty fetches are a checked-in `git` shim ahead of the remote's PATH
+    // (the fake ssh's `path` file), configured by the files beside its symlink. No
+    // executable is written by the test: a script written and then run can fail to start
+    // with "text file busy" when a concurrent test's fork holds its write descriptor
+    // (Linux; "the remote does not answer", hgl-ai#1811).
+    let shims = shim_dir(&w, "git-shims", "git-shim", &["git"]);
     std::fs::write(w.state.join("path"), shims.display().to_string()).unwrap();
+    let marker = shims.join("fetch-failure");
+    let empty = shims.join("empty-fetch");
     let conn = Conn::direct(
         "win1",
         w.state.to_str().unwrap(),
@@ -334,6 +307,19 @@ exec "$real" "$@"
     );
     assert!(w.jobs().is_empty());
     conn.close();
+}
+
+/// A directory `dir` in `w` of symlinks `names` to the checked-in `tests/support/<script>`.
+/// Run from the fake ssh's `path` file, each shim finds its test's files beside its link.
+/// A symlink holds no writable descriptor, so a concurrent test's fork cannot make a later
+/// run of it fail with "text file busy" (Linux; hgl-ai#1718, hgl-ai#1811).
+fn shim_dir(w: &World, dir: &str, script: &str, names: &[&str]) -> PathBuf {
+    let dir = w.root.join(dir);
+    std::fs::create_dir(&dir).unwrap();
+    for name in names {
+        std::os::unix::fs::symlink(fake_ssh().with_file_name(script), dir.join(name)).unwrap();
+    }
+    dir
 }
 
 /// A `sh` shim in `w` that runs the Windows stand-in (`support/fake-windows.rs`) as `name`.
@@ -2457,90 +2443,20 @@ mod remote_takeover {
     ///     creates its marker exits on the marker check without running its payload.
     #[test]
     fn a_command_checking_just_before_the_marker_is_seen_by_takeover_and_one_after_exits() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let w = World::new();
         let mut guards = KillOnDrop::new();
-        let real_awk = String::from_utf8(
-            Command::new("sh")
-                .args(["-c", "command -v awk"])
-                .output()
-                .unwrap()
-                .stdout,
-        )
-        .unwrap()
-        .trim()
-        .to_string();
 
-        let real_mv = String::from_utf8(
-            Command::new("sh")
-                .args(["-c", "command -v mv"])
-                .output()
-                .unwrap()
-                .stdout,
-        )
-        .unwrap()
-        .trim()
-        .to_string();
-
-        // Build a wrapper directory with scripted `awk` (pauses after `hgl_hi` reads
-        // owner) and `mv` (pauses after writing `<nonce>.json` and BEFORE `hgl_hi` lists
-        // `owner/`), prepended to PATH ONLY for proxy 1.
-        let hook_bin = w.root.join("hook-bin");
-        std::fs::create_dir_all(&hook_bin).unwrap();
-        let mode_file = w.root.join("awk.mode");
-        let reached_file = w.root.join("awk.reached");
-        let release_file = w.root.join("awk.release");
-        let awk_script = format!(
-            r#"#!/bin/sh
-mode=$(cat '{mode}' 2>/dev/null)
-if [ "$mode" = "after-check" ] && [ "$1" = "-F." ]; then
-  out=$('{real}' "$@")
-  rc=$?
-  printf '%s\n' "$$" > '{reached}'
-  while [ ! -e '{release}' ]; do sleep 0.02; done
-  printf '%s\n' "$out"
-  exit $rc
-else
-  exec '{real}' "$@"
-fi
-"#,
-            mode = mode_file.display(),
-            real = real_awk,
-            reached = reached_file.display(),
-            release = release_file.display(),
-        );
-        let awk_path = hook_bin.join("awk");
-        std::fs::write(&awk_path, awk_script).unwrap();
-        std::fs::set_permissions(&awk_path, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let mv_script = format!(
-            r#"#!/bin/sh
-mode=$(cat '{mode}' 2>/dev/null)
-if [ "$mode" = "before-check" ]; then
-  '{real}' "$@"
-  rc=$?
-  printf '%s\n' "$$" > '{reached}'
-  while [ ! -e '{release}' ]; do sleep 0.02; done
-  exit $rc
-else
-  exec '{real}' "$@"
-fi
-"#,
-            mode = mode_file.display(),
-            real = real_mv,
-            reached = reached_file.display(),
-            release = release_file.display(),
-        );
-        let mv_path = hook_bin.join("mv");
-        std::fs::write(&mv_path, mv_script).unwrap();
-        std::fs::set_permissions(&mv_path, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        // The hooks reach the remote's commands through the fake ssh's `path` shims, in a
-        // state directory of their own, so the hooked proxies run the checked-in fake
-        // ssh. Running a script written a moment before (a generated ssh wrapper) can
-        // fail to start with "text file busy" when a concurrent test's fork holds its
-        // write descriptor (Linux; the "remote does not answer" flake, hgl-ai#1718).
+        // The checked-in `awk` (pauses after `hgl_hi` reads the owner) and `mv` (pauses after
+        // writing `<nonce>.json` and BEFORE `hgl_hi` lists `owner/`) hooks, ahead of PATH
+        // ONLY for proxies 1 and 3: the fake ssh's `path` file in a state directory of
+        // their own, so they run the checked-in fake ssh too. The test writes no
+        // executable: a script written and then run can fail to start with "text file
+        // busy" when a concurrent test's fork holds its write descriptor (Linux; the "the
+        // remote does not answer" flake, hgl-ai#1718).
+        let hook_bin = shim_dir(&w, "hook-bin", "hook-shim", &["awk", "mv"]);
+        let mode_file = hook_bin.join("mode");
+        let reached_file = hook_bin.join("reached");
+        let release_file = hook_bin.join("release");
         let hooked_state = w.root.join("winbox-hooked");
         std::fs::create_dir_all(&hooked_state).unwrap();
         std::fs::write(hooked_state.join("path"), hook_bin.display().to_string()).unwrap();
