@@ -223,9 +223,9 @@ In practice:
   tree, the review carries automatically: no reviewer round. This amends ROLE-11 for
   generated files." A clean receipt covers a head whose commits since it are merges of
   a commit reachable from `main` and commits that change declared files only, where a
-  merge's conflicts, edits and overlap with `main`'s changes are in documentation or
-  declared files, and the declared step passed in a gate build of the exact tree that
-  lands (the head merged onto its `main`). A difference in any other file (the
+  merge's conflicts, edits and overlap with `main`'s changes are in declared files,
+  and the declared step passed in a gate build of the exact tree that lands (the head
+  merged onto its `main`). A difference in any other file (the
   hgl-ai#606 rule stays), a step skipped, failed, not run or run on another tree, a
   findings receipt, or an open P0 or P1 bot thread along the chain does not carry. The
   gate's line names the reviewed head, the generated files that differ and the build
@@ -358,10 +358,10 @@ In practice:
 - **Reviewer families (owner 2026-12-11).** Code reviews are by the gemini and gpt
   families only; Claude may review architecture and documents. Review rounds come
   before audits.
-  - Code written by Claude or Kimi: Terra for first rounds, Sol for interim rounds,
-    Astra for the final round; on the compiler repository the final reviewer (Astra)
-    reads from round 1 alongside the first, not after it (Review rounds); never a
-    seat run through Antigravity.
+  - Code written by Claude or Kimi: Terra for first rounds, Sol for interim rounds;
+    on the compiler repository Astra is the final reviewer, reading from round 1
+    alongside the first, not after it (Review rounds); never a seat run through
+    Antigravity.
   - Code written by GPT: Gemini through Antigravity, else a cross-model GPT reviewer.
   - A pull request a gpt-6.3-astra seat wrote: Sol reviews every round and the
     architect (Claude Fable) gives the final review, instead of the GPT path above
