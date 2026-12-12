@@ -1612,8 +1612,7 @@ async fn lane_loop(
             for d in deliveries {
                 returned.remove(&d.seq);
                 if let Some(job) = accept(&bus, &lane, &settings, &d).await {
-                    let Some(replay) = Box::pin(replay_only(&bus, &lane.runs, &job, &d)).await
-                    else {
+                    let Some(replay) = Box::pin(replay_only(&bus, &lane, &job, &d)).await else {
                         let _ = d.nak(Duration::from_secs(15)).await;
                         continue;
                     };
@@ -2427,9 +2426,16 @@ async fn run_job(
                     return JobOutcome::Done;
                 }
             }
-            // The final record changed or was trimmed. Retry through normal
-            // admission before allowing this delivery to execute anything.
+            // Both copies can be pruned before ACK. A retained receipt for
+            // this delivery settles it without recreating a result from a note.
+            // Otherwise retry through normal admission before executing.
             if replay {
+                if entry.is_none()
+                    && revision != 0
+                    && Box::pin(delivery_receipted(bus, lane, job, seq)).await == Some(true)
+                {
+                    return JobOutcome::Done;
+                }
                 return JobOutcome::Retry;
             }
             // Under the stop budget: a claim a cancellation catches waiting on the hub
@@ -3373,7 +3379,7 @@ fn places(
     let mut places = Vec::new();
     for &seq in order {
         let sub = &held[&seq].submission;
-        if !paused && sub.share.is_some() {
+        if held[&seq].replay || (!paused && sub.share.is_some()) {
             continue;
         }
         let (place, leader) = if let Some(key) = &sub.key {
@@ -3457,11 +3463,11 @@ async fn accept(
 /// Once the run releases its marker its ACK may still be in flight. Read the
 /// summary *after* checking the lock: a published result precedes release.
 /// Only retry publication for a final job, without crediting it anywhere.
-async fn replay_only(bus: &Bus, live: &Live, job: &BuildJob, d: &Delivery) -> Option<bool> {
+async fn replay_only(bus: &Bus, lane: &Lane, job: &BuildJob, d: &Delivery) -> Option<bool> {
     if d.delivered <= 1 {
         return Some(false);
     }
-    match live.try_idle(&job.id) {
+    match lane.runs.try_idle(&job.id) {
         Ok(Some(_)) => {}
         Ok(None) => return None,
         Err(e) => {
@@ -3469,13 +3475,45 @@ async fn replay_only(bus: &Bus, live: &Live, job: &BuildJob, d: &Delivery) -> Op
             return None;
         }
     }
+    if store::saved_builder_result(&lane.logs.join(&job.id), &job.id, Some(d.seq)).is_some() {
+        return Some(true);
+    }
     match store::run_get(bus, &job.id).await {
-        Ok(s) => Some(s.is_some_and(|s| s.status.is_final())),
+        Ok(Some(s)) => Some(s.status.is_final()),
+        Ok(None) => {
+            // trim leaves a tombstone. For an old enough job, prune_logs
+            // can remove the local result in the same publication pass.
+            let key = hgl_ai_proto::build::run_key(&job.id);
+            if bus.build_revision(&key).await.ok()? == 0 {
+                return Some(false);
+            }
+            delivery_receipted(bus, lane, job, d.seq).await
+        }
         Err(e) => {
             tracing::warn!("reading redelivered build {}: {e}", job.id);
             None
         }
     }
+}
+
+/// Check the same per-delivery identity used by publish_receipt. The reply
+/// outlives the request in the stream. A read error must withhold credit.
+async fn delivery_receipted(bus: &Bus, lane: &Lane, job: &BuildJob, seq: u64) -> Option<bool> {
+    let id = store::ReceiptGeneration::Delivery(seq).message_id(&job.reply_to);
+    let reply = bus
+        .retained_note(Some(&job.reply_to), seq, &id)
+        .await
+        .ok()?;
+    Some(reply.is_some_and(|r| {
+        r.note.sender == lane.inbox
+            && store::parse_receipt(&r.note, &job.id).is_ok_and(|s| {
+                s.status.is_final()
+                    && s.host == lane.label
+                    && s.repo == job.repo
+                    && s.head.as_ref() == Some(&job.head)
+                    && s.base == job.base
+            })
+    }))
 }
 
 /// The hub's side of a lane's inbox that admission reads (hgl-ai#1530).

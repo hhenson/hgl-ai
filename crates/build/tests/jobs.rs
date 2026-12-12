@@ -5362,6 +5362,99 @@ async fn a_final_redelivery_can_settle_while_a_younger_build_waits() {
         .unwrap();
 }
 
+/// X still has its saved result, Y only its delivery receipt. Neither
+/// redelivery gets a place or covers for A after the original ACKs land.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn trimmed_replays_take_neither_queue_positions_nor_pending_credit() {
+    let Some(mut r) = Rig::start().await else {
+        return;
+    };
+    r.halt().await;
+    store::recipe_put(&r.bus, &queue_recipe(&r.root), None)
+        .await
+        .unwrap();
+    let a = step_job(&r, "20261212-130001-aaaaaa", "quick");
+    let x = step_job(&r, "20261212-130002-bbbbbb", "quick");
+    let y = step_job(&r, "20261212-130003-cccccc", "quick");
+    let b = step_job(&r, "20261212-130004-dddddd", "quick");
+    for j in [&a, &x, &y, &b] {
+        r.send(j).await;
+    }
+    let da = take_as_former(&r, &a.id).await;
+    let dx = take_as_former(&r, &x.id).await;
+    let dy = take_as_former(&r, &y.id).await;
+    let mut saved = hgl_ai_build::request::queued(&x, &r.lane.record());
+    saved.status = BuildStatus::Pass;
+    store::run_put(&r.bus, &saved).await.unwrap();
+    let dir = r.lane.logs.join(&x.id);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("request.json"), serde_json::to_vec(&x).unwrap()).unwrap();
+    let mut result = serde_json::to_value(&saved).unwrap();
+    result["delivery"] = dx.seq.into();
+    std::fs::write(
+        dir.join(store::SUMMARY_FILE),
+        serde_json::to_vec(&result).unwrap(),
+    )
+    .unwrap();
+    let mut published = hgl_ai_build::request::queued(&y, &r.lane.record());
+    published.status = BuildStatus::Pass;
+    store::run_put(&r.bus, &published).await.unwrap();
+    store::publish_receipt(
+        &r.bus,
+        &r.lane.inbox,
+        &y.reply_to,
+        &published,
+        y.issue,
+        Some(store::ReceiptGeneration::Delivery(dy.seq)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(store::trim(&r.bus, 0).await.unwrap(), 2);
+
+    let gate = service::gate_key("lab1");
+    r.bus.state_put(&gate, "drain").await.unwrap();
+    dx.nak(Duration::ZERO).await.unwrap();
+    dy.nak(Duration::ZERO).await.unwrap();
+    let (lane, tx, svc) = lane_holding(&r, 4);
+    until(
+        "the drained lane did not hold both replays and B",
+        || async { lane.queue_high_water().0 == 3 && queued(&r, &b.id).await.is_some() },
+    )
+    .await;
+    assert_eq!(
+        queued(&r, &b.id).await,
+        Some((1, "the builder is draining".into()))
+    );
+    assert_eq!(lane.record().waiting.unwrap().jobs, 1);
+    for j in [&x, &y] {
+        assert!(store::run_get(&r.bus, &j.id).await.unwrap().is_none());
+    }
+    dx.ack().await.unwrap();
+    dy.ack().await.unwrap();
+    r.bus.state_del(&gate).await.unwrap();
+    assert_eq!(r.receipt(&x.id).await.status, BuildStatus::Pass);
+    let why = "waiting for 1 earlier jobs a former builder process took to come back";
+    until("B did not wait for A after both late ACKs", || async {
+        queued(&r, &b.id).await == Some((1, why.into()))
+    })
+    .await;
+    assert!(marks(&r).is_empty());
+    da.nak(Duration::ZERO).await.unwrap();
+    for j in [&a, &b] {
+        assert_eq!(r.receipt(&j.id).await.status, BuildStatus::Pass);
+    }
+    assert_eq!(
+        marks(&r),
+        [format!("quick {}", a.id), format!("quick {}", b.id)]
+    );
+    let _ = tx.send(true);
+    tokio::time::timeout(Duration::from_secs(60), svc)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
 /// hgl-ai#1530 r23 (Forge 7742, architect 58119), one slot and a held limit of one: a
 /// former process withholds A; B is held; A comes back and displaces B, which is handed
 /// back; C is sent while A runs and B is away. A newer C never passes the returned B:
