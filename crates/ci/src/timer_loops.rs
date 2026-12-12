@@ -266,6 +266,11 @@ const ALLOWED_WAITS: &[(&str, &str, &str)] = &[
         "turn lock poll",
     ),
     (
+        "crates/bridge/src/note_send.rs",
+        "serve_exchange",
+        "one-shot drain grace after the turn stops",
+    ),
+    (
         "crates/seats/src/proc.rs",
         "run_with_env",
         "process cgroup poll and shutdown grace timeout",
