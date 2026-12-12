@@ -376,19 +376,30 @@ impl<B: BusApi> Execution<'_, B> {
     }
 
     /// The other review trees of a review set (hgl-ai#1769): each made fresh, as a
-    /// review's own tree is, and registered.
+    /// review's own tree is, and registered, with its turn lock held for the turn. A tree
+    /// another process still holds is left as it is and the set's turn is `Busy`, so the
+    /// whole set waits and runs again.
     async fn set_trees(
         &self,
         seat: &Seat,
         job: &Job,
-    ) -> Result<Vec<(PathBuf, hgl_ai_tree::TaskFile)>, Outcome> {
-        let mut made = Vec::with_capacity(job.set_trees.len());
-        for (seq, task, create) in &job.set_trees {
+    ) -> Result<(Vec<(PathBuf, hgl_ai_tree::TaskFile)>, Vec<FileLock>), Outcome> {
+        let mut dirs = Vec::with_capacity(job.set_trees.len());
+        let mut locks = Vec::with_capacity(job.set_trees.len());
+        // Every existing tree's lock first: a busy one stops the set before any is touched.
+        for (_, task, _) in &job.set_trees {
             let dir = self
                 .trees
                 .layout()
                 .task_dir(seat, task, true)
                 .map_err(|e| Outcome::PrepFailed(e.to_string()))?;
+            if dir.exists() {
+                locks.push(take_lock(&dir).await?);
+            }
+            dirs.push(dir);
+        }
+        let mut made = Vec::with_capacity(job.set_trees.len());
+        for ((seq, task, create), dir) in job.set_trees.iter().zip(&dirs) {
             if dir.join(TASK_FILE).exists() {
                 clear_review(self.host, self.bus, self.trees, seat, task)
                     .await
@@ -407,9 +418,16 @@ impl<B: BusApi> Execution<'_, B> {
             {
                 tracing::warn!(key = %created.record.key(), "registering: {e}");
             }
+            // The new tree's own lock file; the old one went with the old tree.
+            if !locks
+                .iter()
+                .any(|l| same_file(l, &created.dir.join(lock::TURN_LOCK)))
+            {
+                locks.push(take_lock(&created.dir).await?);
+            }
             made.push((created.dir, created.file));
         }
-        Ok(made)
+        Ok((made, locks))
     }
 
     pub(crate) async fn turn(&self, mut job: Job) -> TurnOut {
@@ -718,7 +736,8 @@ impl<B: BusApi> Execution<'_, B> {
         // The task's class (docs/roles.md §3), recorded in its tree; an inbox turn has none.
         let mut file = file;
         // A review set's other trees, each made fresh beside this one (hgl-ai#1769).
-        let set_trees = match self.set_trees(&name, job).await {
+        // `_set_locks` lives to the end of the turn, as the turn's own lock does.
+        let (set_trees, _set_locks) = match self.set_trees(&name, job).await {
             Ok(trees) => trees,
             Err(outcome) => return outcome,
         };

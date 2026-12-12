@@ -86,6 +86,18 @@ impl<B: BusApi> Bridge<B> {
         let sets = review_sets(&st.pending, &held);
         st.set_gather.retain(|key, _| sets.contains_key(key));
         for (key, (listed, present)) in &sets {
+            // A member whose tree another process holds keeps the whole set waiting, so no
+            // other member's target starts it early.
+            if let Some(until) = present
+                .iter()
+                .filter_map(|j| st.busy.get(&plans[*j].target).copied())
+                .filter(|until| *until > now)
+                .max()
+            {
+                for j in present {
+                    st.busy.insert(plans[*j].target.clone(), until);
+                }
+            }
             let have: HashSet<u64> = present
                 .iter()
                 .map(|j| st.pending[*j].note().issue)

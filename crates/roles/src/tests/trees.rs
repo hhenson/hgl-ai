@@ -1207,3 +1207,55 @@ async fn a_review_set_waits_for_its_other_notes_then_starts_with_those_that_came
     assert!(!h.work().join("r1/demo-6-review").exists());
     stop(tx, j).await;
 }
+
+/// hgl-ai#1769 r24 P1: a set member's review tree that another process still holds (a
+/// bridge restart, a seat failover) is not removed or replaced: the whole set waits, and
+/// runs once the holder lets go.
+#[tokio::test(start_paused = true)]
+async fn a_review_set_waits_while_another_process_holds_a_members_tree() {
+    let mut h = harness();
+    h.opts.busy_retry = Duration::from_millis(200);
+    let (a_head, b_head) = pushed_heads(&h);
+    h.script("claude", &format!("cat '{}'", fixture("claude-ok.jsonl")));
+    let held_dir = h.work().join("r1/demo-6-review");
+    std::fs::create_dir_all(&held_dir).unwrap();
+    let live = held_dir.join("live-review.txt");
+    std::fs::write(&live, "an earlier turn's work\n").unwrap();
+    // An earlier turn's review tree of demo#6, at another head.
+    let earlier: hgl_ai_tree::TaskFile = serde_json::from_value(serde_json::json!({
+        "seat": "r1", "repo": "demo", "issue": 6, "review": true, "head": a_head,
+        "base": "origin/main", "start": a_head, "created_at": "20261211T000000Z",
+    }))
+    .unwrap();
+    hgl_ai_tree::write_task(&held_dir, &earlier).unwrap();
+    let held = turn_lock_paused(&held_dir.join(hgl_ai_bridge::lock::TURN_LOCK)).await;
+    let (tx, j) = h.start(&["r1"]);
+    let notes = set_reviews(&[(5, &a_head), (6, &b_head)]);
+    let a = h.bus.push("r1", notes[0].clone());
+    let b = h.bus.push("r1", notes[1].clone());
+    paused_until("busy told", || {
+        !h.bus
+            .sent_containing("still holds the turn lock")
+            .is_empty()
+    })
+    .await;
+    settle(Duration::from_millis(1000)).await;
+    assert!(
+        h.calls("claude").is_empty(),
+        "no turn while a member is held"
+    );
+    assert!(live.exists(), "the held tree is left as it is");
+    assert!(h.bus.events(a).is_empty() && h.bus.events(b).is_empty());
+    drop(held);
+    paused_until("both acked", || {
+        h.bus.events(a) == [Ev::Ack] && h.bus.events(b) == [Ev::Ack]
+    })
+    .await;
+    assert_eq!(h.calls("claude").len(), 1, "one turn for the set");
+    assert!(!live.exists(), "made fresh once free");
+    assert_eq!(
+        hgl_ai_tree::read_task(&held_dir).unwrap().head.as_deref(),
+        Some(b_head.as_str())
+    );
+    stop_paused(tx, j).await;
+}
