@@ -272,6 +272,134 @@ async fn retry_incomplete_projections_and_reconcile_an_interrupted_replacement()
 }
 
 #[tokio::test]
+async fn restart_finishes_an_unsent_follower_with_the_same_online_builder_and_id() {
+    let t = Rig::start(false).await;
+    let bus = &t.r.b;
+    let mut builder = super::super::train::parked_builder(&t.r).await;
+    builder.projected_bases = false;
+    bus.builder_put(&builder).await.unwrap();
+    t.review(7, &t.r.head, Verdict::Clean).await;
+    t.review(8, &t.b, Verdict::Clean).await;
+    t.reconcile(&mut Coordinator::default(), false)
+        .await
+        .unwrap();
+    let checkpoint = t.snapshot().await;
+    let record: Value = serde_json::from_str(
+        &bus.state_get("gate.ahead.demo")
+            .await
+            .unwrap()
+            .unwrap()
+            .value,
+    )
+    .unwrap();
+    let mut missing = Vec::new();
+    for pair in record["pairs"].as_array().unwrap() {
+        let key = pair.as_str().unwrap();
+        if bus.state_get(key).await.unwrap().is_none() {
+            missing.push(key);
+        }
+    }
+    assert_eq!(missing.len(), 1);
+    assert_eq!(t.jobs().await.len(), 1);
+    builder.projected_bases = true;
+    bus.builder_put(&builder).await.unwrap();
+    // Stop H1's retry after saving the intent but before publishing the job.
+    let id = "20261212-120000-7abcde";
+    let intent = json!({
+        "asked": {"head": t.b, "main": checkpoint["positions"][1]["base"],
+            "recipe": checkpoint["recipe"], "id": id, "builder": builder.label, "asks": 1},
+        "pr": 8, "repo": "demo", "name": t.r.name,
+        "sent": false, "asked_ahead": true, "ahead_priority": true
+    });
+    bus.state_put(missing[0], &intent.to_string())
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        t.reconcile(&mut Coordinator::default(), false)
+            .await
+            .unwrap();
+    }
+    let jobs = t.jobs().await;
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs[1].id, id);
+    assert_eq!(jobs[1].train_base, [t.main.clone(), t.r.head.clone()]);
+    assert_eq!(checkpoint, t.snapshot().await);
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn the_manual_waiter_keeps_its_queue_when_the_clean_list_is_unchanged() {
+    let t = Rig::start(false).await;
+    t.review(7, &t.r.head, Verdict::Clean).await;
+    t.review(8, &t.b, Verdict::Clean).await;
+    t.reconcile(&mut Coordinator::default(), false)
+        .await
+        .unwrap();
+    let mut manual = Queue::default();
+    let gh = t.forge(&t.main);
+    t.poll(&mut manual, &gh, "7 9").await.unwrap();
+    let jobs = t.jobs().await;
+    assert_eq!(jobs.len(), 3);
+    assert_eq!(t.run(&jobs[1]).await.status, BuildStatus::NotRun);
+    for _ in 0..2 {
+        t.reconcile(&mut Coordinator::default(), false)
+            .await
+            .unwrap();
+        t.poll(&mut manual, &gh, "7 9").await.unwrap();
+    }
+    assert_eq!(t.jobs().await.len(), 3);
+    assert_eq!(t.run(&jobs[2]).await.status, BuildStatus::Queued);
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn a_clean_reply_after_a_failure_notice_survives_interrupted_eviction() {
+    let t = Rig::start(false).await;
+    let bus = &t.r.b;
+    let author = Seat::new("w1").unwrap();
+    let mut ready = Note::new(
+        author.clone(),
+        t.s.controller.clone(),
+        Kind::Ready,
+        "[codex] Ready",
+    );
+    ready.repo = Some("demo".into());
+    ready.issue = 8;
+    ready.head = Some(t.b.clone());
+    bus.send(&ready).await.unwrap();
+    t.review(7, &t.r.head, Verdict::Clean).await;
+    t.review(8, &t.b, Verdict::Clean).await;
+    let mut coordinator = Coordinator::default();
+    t.reconcile(&mut coordinator, false).await.unwrap();
+    let old = t.snapshot().await;
+    let job = &t.jobs().await[1];
+    t.finish(job, &old["positions"][1]["tree"], BuildStatus::Fail)
+        .await;
+    // Invalidate the replacement after the failure has been published.
+    t.race(&mut coordinator, 7, &t.r.head, 2, "hold").await;
+    let notes = || bus.read_page(std::slice::from_ref(&author), 1, 10);
+    assert_eq!(notes().await.unwrap().0.len(), 1);
+    let interrupted = t.snapshot().await;
+    let failure = &interrupted["failed"]["8"];
+    assert_eq!(interrupted["targets"], old["targets"]);
+    assert_eq!(failure["seen"], json!([job.id]));
+    assert_eq!(
+        failure["pending"][&job.id]["tree"],
+        old["positions"][1]["tree"]
+    );
+    t.review(8, &t.b, Verdict::Clean).await;
+    t.reconcile(&mut Coordinator::default(), false)
+        .await
+        .unwrap();
+    let resumed = t.snapshot().await;
+    assert_eq!(resumed["targets"], old["targets"]);
+    assert_eq!(resumed["failed"]["8"]["through"], failure["through"]);
+    assert_eq!(resumed["failed"]["8"]["pending"], json!({}));
+    assert_eq!(notes().await.unwrap().0.len(), 1);
+    t.r.stop().await;
+}
+
+#[tokio::test]
 async fn after_landing_follow_the_original_dispatch_and_the_new_gate_pair() {
     use hgl_ai_proto::build::verdict_key;
     let mut t = Rig::start(false).await;

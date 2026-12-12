@@ -75,6 +75,13 @@ async fn load(bus: &Bus, repo: &str) -> Result<(Snapshot, u64)> {
     Ok((saved, rev))
 }
 
+#[derive(PartialEq, Eq)]
+enum QueueChange {
+    Unchanged,
+    Interrupted,
+    Manual,
+}
+
 pub(in crate::builds) async fn managed(bus: &Bus, repo: &str, pr: u64, head: &str) -> Result<bool> {
     let (saved, _) = load(bus, repo).await?;
     Ok(saved
@@ -104,20 +111,31 @@ impl Coordinator {
         )
         .await?;
         let result = async {
-            let (old, revision) = load(bus, repo).await?;
+            let (mut old, revision) = load(bus, repo).await?;
             let main = forge.main_head(repo).await?;
             let list = self.candidates.read(forge, s, bus, repo, &main).await?;
             let (entry, queue_revision) = bus.state_last(&format!("gate.ahead.{repo}")).await?;
             // H1 can commit before we checkpoint. Even a return to the old
             // list (including an empty one) must retire the intervening jobs.
-            let drift = queue_revision != old.queue_revision
-                && (old.active
-                    || entry
-                        .map(|e| serde_json::from_str::<Record>(&e.value))
-                        .transpose()
-                        .map_err(|_| invalid("unreadable build queue"))?
-                        .is_some_and(|r| r.coordinator && !r.targets.is_empty()));
-            if !drift && list.is_empty() && old.targets.is_empty() && old.failed.is_empty() {
+            let change = if queue_revision == old.queue_revision {
+                QueueChange::Unchanged
+            } else {
+                let record = entry
+                    .map(|e| serde_json::from_str::<Record>(&e.value))
+                    .transpose()
+                    .map_err(|_| invalid("unreadable build queue"))?;
+                match record {
+                    Some(r) if !r.coordinator => QueueChange::Manual,
+                    Some(r) if !r.targets.is_empty() => QueueChange::Interrupted,
+                    _ if old.active => QueueChange::Interrupted,
+                    _ => QueueChange::Unchanged,
+                }
+            };
+            if change != QueueChange::Interrupted
+                && list.is_empty()
+                && old.targets.is_empty()
+                && old.failed.is_empty()
+            {
                 return Ok(());
             }
             let builds = GateBuilds::at_ready(sender.clone(), format!("{sender}, ahead"));
@@ -130,21 +148,16 @@ impl Coordinator {
                 names: s.gate_rules(repo).verdicts,
             };
             let mut round = Round {
+                revision,
                 forge,
                 s,
                 list: &list,
                 stream: self.candidates.stream().to_owned(),
                 candidates: &mut self.candidates,
             };
-            let next = Box::pin(request.reconcile(&mut round, main, &old, drift)).await?;
+            let next = Box::pin(request.reconcile(&mut round, main, &mut old, change)).await?;
             if next != old {
-                lock.confirm("record clean queue").await?;
-                bus.state_replace(
-                    &key(repo),
-                    &serde_json::to_string(&next).expect("queue encodes"),
-                    revision,
-                )
-                .await?;
+                request.save(&next, &mut round.revision).await?;
             }
             Ok(())
         }
@@ -155,6 +168,7 @@ impl Coordinator {
 }
 
 struct Round<'a, F> {
+    revision: u64,
     forge: &'a F,
     s: &'a Settings,
     list: &'a [Candidate],
@@ -180,13 +194,27 @@ impl<F: Forge> Round<'_, F> {
 }
 
 impl Replacement<'_> {
+    async fn save(&self, snapshot: &Snapshot, revision: &mut u64) -> Result<()> {
+        self.lock.confirm("record clean queue").await?;
+        *revision = self
+            .bus
+            .state_replace(
+                &key(self.repo),
+                &serde_json::to_string(snapshot).expect("queue encodes"),
+                *revision,
+            )
+            .await?;
+        Ok(())
+    }
+
     async fn reconcile(
         &self,
         round: &mut Round<'_, impl Forge>,
         main: String,
-        old: &Snapshot,
-        drift: bool,
+        old: &mut Snapshot,
+        change: QueueChange,
     ) -> Result<Snapshot> {
+        let drift = change == QueueChange::Interrupted;
         let repo = self.repo;
         let forge = round.forge;
         let mut next = Snapshot {
@@ -308,6 +336,13 @@ impl Replacement<'_> {
                 }
                 f.pending
                     .retain(|_, n| pos.is_some_and(|p| p.tree == n.tree));
+                if new_failure {
+                    // Commit the original cutoff, IDs and outbox before the
+                    // author can reply. Keep the last completed H1 projection
+                    // until the replacement succeeds, even on a lost lease.
+                    old.failed.insert(pr, f.clone());
+                    self.save(old, &mut round.revision).await?;
+                }
                 if let Some(author) = c.author(self.bus, repo).await? {
                     for n in f.pending.values() {
                         let failure = at_ready::Failure {
@@ -331,7 +366,10 @@ impl Replacement<'_> {
             }
             next.active =
                 next.targets.len() >= 2 || ((old.active || drift) && !next.targets.is_empty());
-            if drift || ((old.active || next.active) && ((changed && !landing) || retry)) {
+            // A manual queue can deliberately cancel one of our jobs.
+            // Its absence must not fence the CLI's next --wait poll.
+            let resume = retry && change != QueueChange::Manual;
+            if drift || ((old.active || next.active) && ((changed && !landing) || resume)) {
                 Box::pin(round.confirm(self.bus, repo, &next.main)).await?;
                 revalidate(forge, repo, &next.main, &mut report).await?;
                 if report.pin_changed {
@@ -368,7 +406,7 @@ impl Replacement<'_> {
             for base in std::iter::once(want.main).chain(live_base.filter(|b| *b != want.main)) {
                 let pair = Want { main: base, ..want };
                 let exact =
-                    Box::pin(verdict_for(self.bus, Requests::Landing(None), None, &pair)).await?;
+                    Box::pin(verdict_for(self.bus, Requests::InspectAhead, None, &pair)).await?;
                 missing &= matches!(exact, VerdictState::Missing(_));
                 if let VerdictState::Fail(raw) = exact
                     && let Some(v) = VerdictValue::parse(&raw)

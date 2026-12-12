@@ -115,6 +115,8 @@ pub(crate) enum Requests<'a> {
     Landing(Option<&'a GateBuilds>),
     Train(Option<(&'a GateBuilds, &'a LandLock)>),
     Ahead(&'a GateBuilds, &'a LandLock),
+    /// Read-only ahead poll. An unfinished dispatch needs the writer back.
+    InspectAhead,
 }
 
 /// The gate builds one `gh land`, `gh merge-if-clean` or `build gate` has asked for. While
@@ -1021,7 +1023,7 @@ async fn resolve(
         Requests::Train(Some((builds, lock))) | Requests::Ahead(builds, lock) => {
             (Some(builds), Some(lock))
         }
-        Requests::Train(None) => (None, None),
+        Requests::Train(None) | Requests::InspectAhead => (None, None),
     };
     let train = matches!(requests, Requests::Train(_));
     let entry = bus.state_get(pair).await?;
@@ -1227,6 +1229,11 @@ async fn resolve(
                     key: pair.into(),
                     expected: revision,
                 }));
+            }
+            if !d.sent && !moved && matches!(requests, Requests::InspectAhead) {
+                // Recover by the same ID even if the builder is still live.
+                // dispatch() checks whether the publish actually made it.
+                return Ok(VerdictState::Missing(None));
             }
             if !d.sent
                 && !moved
