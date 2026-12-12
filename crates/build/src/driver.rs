@@ -88,6 +88,7 @@ pub fn start(meta: &Meta, exec: &dyn Executor, log_dir: &Path, status: BuildStat
         worktree: meta.worktree,
         queued_ms: meta.queued_ms,
         queue_position: None,
+        source_head: None,
         checkout_sha: None,
         tree: None,
         v: BUILD_VERSION,
@@ -229,7 +230,8 @@ fn checkout_repo(exec: &dyn Executor, ws: &Workspace) -> Option<String> {
     repo_from_url(out.stdout.trim())
 }
 
-fn repo_from_url(url: &str) -> Option<String> {
+/// A known origin name can be checked before exporting a worktree.
+pub fn repo_from_url(url: &str) -> Option<String> {
     if url.lines().count() != 1 {
         return None;
     }
@@ -281,7 +283,7 @@ fn step_rejection_reason(
 /// Why a checkout of `checkout` must not run a recipe for `recipe_repo` recorded as
 /// `meta_repo`'s build (hgl-ai#887). Both repositories are named, so the operator can
 /// tell which side the wrong one is. `None` when they agree.
-fn repository_mismatch(meta_repo: &str, recipe_repo: &str, checkout: &str) -> Option<String> {
+pub fn repository_mismatch(meta_repo: &str, recipe_repo: &str, checkout: &str) -> Option<String> {
     if meta_repo == checkout && recipe_repo == checkout {
         return None;
     }
@@ -311,6 +313,82 @@ fn checkout_ids(stdout: &str) -> Option<(&str, &str)> {
     hgl_ai_proto::check_head(sha).ok()?;
     hgl_ai_proto::check_head(tree).ok()?;
     Some((sha, tree))
+}
+
+/// Check the materialized input before any step. A clean status alone could be
+/// another commit, and HEAD alone could hide stale files in a warm slot.
+fn verify_input(
+    exec: &dyn Executor,
+    ws: &Workspace,
+    meta: &Meta,
+    sha: &str,
+    tree: &str,
+) -> Result<Option<String>, HostError> {
+    let fail = || HostError::Failed("prepared checkout does not match the requested input".into());
+    let read = |args: &[&str]| {
+        let out = exec.git(&ws.src, args)?;
+        out.ok
+            .then(|| out.stdout.trim_start_matches('\u{feff}').trim().to_owned())
+            .ok_or_else(fail)
+    };
+    let head = meta.head.as_deref().ok_or_else(fail)?;
+    if let Some(base) = &meta.base {
+        let start = ws.base_sha.as_deref().ok_or_else(fail)?;
+        if (hgl_ai_proto::check_head(base).is_ok() && base != start)
+            || read(&[
+                "--no-replace-objects",
+                "merge-tree",
+                "--write-tree",
+                "--no-messages",
+                start,
+                head,
+            ])? != tree
+        {
+            return Err(fail());
+        }
+    } else if sha != head || ws.base_sha.is_some() {
+        return Err(fail());
+    }
+    if !read(&[
+        "--no-replace-objects",
+        "status",
+        "--porcelain",
+        "--untracked-files=normal",
+        "--ignore-submodules=none",
+    ])?
+    .is_empty()
+        || read(&["--no-replace-objects", "write-tree"])? != tree
+    {
+        return Err(fail());
+    }
+    // A clean superproject may have skipped initialization (update=none).
+    // A space means the submodule is present at the index commit. Git uses
+    // '-', '+' or 'U' for an absent, mismatched or conflicted checkout.
+    let modules = exec.git(
+        &ws.src,
+        &["--no-replace-objects", "submodule", "status", "--recursive"],
+    )?;
+    if !modules.ok
+        || modules
+            .stdout
+            .trim_start_matches('\u{feff}')
+            .lines()
+            .any(|line| !line.starts_with(' '))
+    {
+        return Err(fail());
+    }
+    if meta.worktree {
+        let parent = read(&[
+            "--no-replace-objects",
+            "rev-parse",
+            "--verify",
+            &format!("{head}^"),
+        ])?;
+        hgl_ai_proto::check_head(&parent).map_err(|_| fail())?;
+        Ok(Some(parent))
+    } else {
+        Ok(None)
+    }
 }
 
 pub fn drive(
@@ -380,8 +458,25 @@ fn drive_at_width<const WIDTH: usize>(
                 unreachable,
             };
         };
+        if meta.builder_job && !opts.gate {
+            match verify_input(exec, ws, meta, sha, tree) {
+                Ok(source) => s.source_head = source,
+                Err(err) => {
+                    return Driven {
+                        unreachable: matches!(err, HostError::Unreachable(_)),
+                        summary: not_run(
+                            s,
+                            "could not verify the prepared checkout against the requested input",
+                        ),
+                    };
+                }
+            }
+        }
         s.checkout_sha = Some(sha.to_owned());
-        s.tree = Some(tree.to_owned());
+        // The caller's mutable edits have no verified root tree.
+        if meta.builder_job || !meta.dirty {
+            s.tree = Some(tree.to_owned());
+        }
     }
     // hgl-ai#887: a local recipe is selected by repository, but the checkout is the
     // caller's. Another repository's checkout fails a recipe's first step (a missing

@@ -1023,6 +1023,7 @@ async fn receipt(
 fn job(id: &str, head: &str) -> (Note, Seat) {
     let reply = reply_seat(id).unwrap();
     let j = BuildJob {
+        worktree_trigger: None,
         at_ready: false,
         train_base: Vec::new(),
         v: BUILD_VERSION,
