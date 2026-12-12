@@ -211,6 +211,63 @@ async fn usage_quota_refusal_deduplicates_a_turn(layout: Layout) {
     );
 }
 
+/// Shorten the usage history's and the events' duplicate windows to 200 ms.
+async fn short_duplicate_windows(js: &jetstream::Context) {
+    for stream in [hgl_ai_proto::STREAM_USAGE, hgl_ai_proto::STREAM_EVENTS] {
+        let mut cfg = js
+            .get_stream(stream)
+            .await
+            .unwrap()
+            .info()
+            .await
+            .unwrap()
+            .config
+            .clone();
+        cfg.duplicate_window = Duration::from_millis(200);
+        js.update_stream(&cfg).await.unwrap();
+    }
+}
+
+/// Wait until both duplicate windows have passed.
+async fn expire_duplicate_windows(js: &jetstream::Context) {
+    for (stream, prefix) in [
+        (hgl_ai_proto::STREAM_USAGE, hgl_ai_proto::USAGE_PREFIX),
+        (hgl_ai_proto::STREAM_EVENTS, hgl_ai_proto::EVENTS_PREFIX),
+    ] {
+        observe_duplicate_window_expiry(js, stream, format!("{prefix}.window-probe")).await;
+    }
+}
+
+/// The usage records in the history of `subject`, oldest first.
+async fn usage_rows(bus: &Bus, subject: &str) -> Vec<hgl_ai_proto::UsageRecord> {
+    bus.history(
+        hgl_ai_proto::STREAM_USAGE,
+        subject,
+        chrono::DateTime::UNIX_EPOCH,
+        100,
+    )
+    .await
+    .unwrap()
+    .iter()
+    .map(|m| serde_json::from_slice(&m.payload).unwrap())
+    .collect()
+}
+
+/// The usage events, oldest first.
+async fn usage_events(bus: &Bus) -> Vec<hgl_ai_proto::Event> {
+    bus.history(
+        hgl_ai_proto::STREAM_EVENTS,
+        &hgl_ai_proto::EventKind::Usage.subject(),
+        chrono::DateTime::UNIX_EPOCH,
+        100,
+    )
+    .await
+    .unwrap()
+    .iter()
+    .map(|m| serde_json::from_slice(&m.payload).unwrap())
+    .collect()
+}
+
 async fn observe_duplicate_window_expiry(js: &jetstream::Context, stream: &str, subject: String) {
     let publish = || {
         let subject = subject.clone();
@@ -257,28 +314,7 @@ async fn usage_history_never_repeats_an_observation(layout: Layout) {
     };
     let bus = hub.ready().await;
     let js = hub.raw().await;
-    let mut cfg = js
-        .get_stream(hgl_ai_proto::STREAM_USAGE)
-        .await
-        .unwrap()
-        .info()
-        .await
-        .unwrap()
-        .config
-        .clone();
-    cfg.duplicate_window = Duration::from_millis(200);
-    js.update_stream(&cfg).await.unwrap();
-    let mut events_cfg = js
-        .get_stream(hgl_ai_proto::STREAM_EVENTS)
-        .await
-        .unwrap()
-        .info()
-        .await
-        .unwrap()
-        .config
-        .clone();
-    events_cfg.duplicate_window = Duration::from_millis(200);
-    js.update_stream(&events_cfg).await.unwrap();
+    short_duplicate_windows(&js).await;
     let rec = usage("host-1", "20261127T100000Z");
     let refusal = QuotaRefusal {
         profile: None,
@@ -299,12 +335,7 @@ async fn usage_history_never_repeats_an_observation(layout: Layout) {
     bus.usage_quota_refusal(&refusal, "turn-b").await.unwrap();
     bus.usage_quota_refusal(&refusal, "turn-c").await.unwrap();
     assert_eq!(bus.usage().await.unwrap(), std::slice::from_ref(&rec));
-    for (stream, prefix) in [
-        (hgl_ai_proto::STREAM_USAGE, hgl_ai_proto::USAGE_PREFIX),
-        (hgl_ai_proto::STREAM_EVENTS, hgl_ai_proto::EVENTS_PREFIX),
-    ] {
-        observe_duplicate_window_expiry(&js, stream, format!("{prefix}.window-probe")).await;
-    }
+    expire_duplicate_windows(&js).await;
     for _ in 0..2 {
         assert!(matches!(
             bus.usage_put(&rec).await.unwrap(),
@@ -462,35 +493,15 @@ async fn usage_history_keeps_a_record_a_newer_observation_replaces(layout: Layou
         bus.usage_put(&newer).await.unwrap(),
         UsagePut::Written { history_seq: 3, .. }
     ));
-    let history = bus
-        .history(
-            hgl_ai_proto::STREAM_USAGE,
-            &first.subject(),
-            chrono::DateTime::UNIX_EPOCH,
-            100,
-        )
-        .await
-        .unwrap();
-    let want = [&first, &stranded, &newer].map(|r| r.observed_at.clone());
-    let observed = history
-        .iter()
-        .map(|m| {
-            serde_json::from_slice::<hgl_ai_proto::UsageRecord>(&m.payload)
-                .unwrap()
-                .observed_at
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(observed, want);
-    let events = bus
-        .history(
-            hgl_ai_proto::STREAM_EVENTS,
-            &hgl_ai_proto::EventKind::Usage.subject(),
-            chrono::DateTime::UNIX_EPOCH,
-            10,
-        )
-        .await
-        .unwrap();
-    assert_eq!(events.len(), 3, "the repaired record has its event too");
+    assert_eq!(
+        usage_rows(&bus, &first.subject()).await,
+        [first.clone(), stranded.clone(), newer.clone()]
+    );
+    assert_eq!(
+        usage_events(&bus).await,
+        [&first, &stranded, &newer].map(hgl_ai_proto::Event::for_usage),
+        "the repaired record has its event too"
+    );
     // Nothing more to repair: a newer observation adds only itself.
     assert!(matches!(
         bus.usage_put(&usage("host-1", "20261127T130000Z"))
@@ -498,6 +509,163 @@ async fn usage_history_keeps_a_record_a_newer_observation_replaces(layout: Layou
             .unwrap(),
         UsagePut::Written { history_seq: 4, .. }
     ));
+}
+
+/// hgl-ai#1922 review: a writer that read the held record before another writer replaced
+/// it, past both duplicate windows, sees the newer observation in the history and never
+/// publishes the replaced one again; it retries from fresh state and is stale.
+async fn usage_a_stale_read_never_republishes_a_replaced_observation(layout: Layout) {
+    use hgl_ai_bus::UsagePut;
+    let Some(hub) = Hub::start(layout) else {
+        return;
+    };
+    let bus = hub.ready().await;
+    let js = hub.raw().await;
+    short_duplicate_windows(&js).await;
+    let a = usage("host-1", "20261127T100000Z");
+    bus.usage_put(&a).await.unwrap();
+    expire_duplicate_windows(&js).await;
+
+    // The slow writer reads `a` from the KV, then stops before its history read.
+    let proxy = SlowAck::start(&hub.url).await;
+    let slow = hub.connect_at(&proxy.url, HubRole::Seat).await;
+    let api = match layout {
+        Layout::Accounts => HUB_API_PREFIX,
+        _ => "$JS.API",
+    };
+    let (seen, release) = proxy.hold_next_outbound(format!(
+        "{api}.STREAM.MSG.GET.{}",
+        hgl_ai_proto::STREAM_USAGE
+    ));
+    let between = usage("host-3", "20261127T103000Z");
+    let task = tokio::spawn(async move { slow.usage_put(&between).await });
+    tokio::time::timeout(LONG, seen)
+        .await
+        .expect("the slow writer reads the history")
+        .unwrap();
+    // Another writer advances the KV and the history meanwhile.
+    let b = usage("host-2", "20261127T110000Z");
+    assert!(matches!(
+        bus.usage_put(&b).await.unwrap(),
+        UsagePut::Written { .. }
+    ));
+    release.send(()).unwrap();
+    assert_eq!(
+        task.await.unwrap().unwrap(),
+        UsagePut::Stale {
+            host: "host-2".into(),
+            observed_at: b.observed_at.clone()
+        }
+    );
+    assert_eq!(usage_rows(&bus, &a.subject()).await, [a.clone(), b.clone()]);
+    assert_eq!(
+        usage_events(&bus).await,
+        [&a, &b].map(hgl_ai_proto::Event::for_usage)
+    );
+}
+
+/// hgl-ai#1922 review: only a valid record under its own key won that key. A record of
+/// another login stored under the key, or one with an unreadable stamp, is overwritten
+/// and reaches no history and no event.
+async fn usage_only_a_winning_record_reaches_the_history(layout: Layout) {
+    use hgl_ai_bus::UsagePut;
+    let Some(hub) = Hub::start(layout) else {
+        return;
+    };
+    let bus = hub.ready().await;
+    let kv = hub
+        .raw()
+        .await
+        .get_key_value(hgl_ai_proto::KV_USAGE)
+        .await
+        .unwrap();
+    let login = |id: &str, at: &str| {
+        let mut r = usage("host-1", at);
+        r.account = hgl_ai_proto::account_fingerprint(id);
+        r
+    };
+    let x = login("x", "20261127T100000Z");
+    let y = login("y", "20261127T100000Z");
+    kv.put(x.key(), serde_json::to_vec(&y).unwrap().into())
+        .await
+        .unwrap();
+    let mut z = login("z", "20261127T100000Z");
+    z.observed_at = "2026-11-27".into();
+    kv.put(z.key(), serde_json::to_vec(&z).unwrap().into())
+        .await
+        .unwrap();
+    let newer_x = login("x", "20261127T110000Z");
+    let newer_z = login("z", "20261127T110000Z");
+    for r in [&newer_x, &newer_z] {
+        assert!(matches!(
+            bus.usage_put(r).await.unwrap(),
+            UsagePut::Written { .. }
+        ));
+    }
+    assert!(usage_rows(&bus, &y.subject()).await.is_empty());
+    assert_eq!(
+        usage_rows(&bus, &x.subject()).await,
+        std::slice::from_ref(&newer_x)
+    );
+    assert_eq!(
+        usage_rows(&bus, &z.subject()).await,
+        std::slice::from_ref(&newer_z)
+    );
+    assert_eq!(
+        usage_events(&bus).await,
+        [&newer_x, &newer_z].map(hgl_ai_proto::Event::for_usage)
+    );
+}
+
+/// hgl-ai#1922 review: a record the history missed and a later login marks replaced
+/// reaches the history as it won the key, unmarked, byte for byte, with its own event.
+async fn usage_a_mark_never_changes_the_recovered_observation(layout: Layout) {
+    use hgl_ai_bus::UsagePut;
+    let Some(hub) = Hub::start(layout) else {
+        return;
+    };
+    let bus = hub.ready().await;
+    let login = |id: &str, at: &str| {
+        let mut r = usage("host-1", at);
+        r.account = hgl_ai_proto::account_fingerprint(id);
+        r
+    };
+    // The KV written, the history not.
+    let a = login("a", "20261127T100000Z");
+    let won = serde_json::to_vec(&a).unwrap();
+    hub.raw()
+        .await
+        .get_key_value(hgl_ai_proto::KV_USAGE)
+        .await
+        .unwrap()
+        .put(a.key(), won.clone().into())
+        .await
+        .unwrap();
+    let b = login("b", "20261127T110000Z");
+    bus.usage_put(&b).await.unwrap();
+    assert_eq!(bus.usage_supersede(&b).await.unwrap(), [a.key()]);
+    let newer_a = login("a", "20261127T120000Z");
+    assert!(matches!(
+        bus.usage_put(&newer_a).await.unwrap(),
+        UsagePut::Written { .. }
+    ));
+    let rows = bus
+        .history(
+            hgl_ai_proto::STREAM_USAGE,
+            &a.subject(),
+            chrono::DateTime::UNIX_EPOCH,
+            100,
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(&rows[0].payload[..], won.as_slice());
+    assert_eq!(
+        usage_rows(&bus, &a.subject()).await,
+        [a.clone(), newer_a.clone()]
+    );
+    let event = hgl_ai_proto::Event::for_usage(&a);
+    assert_eq!(bus.event_find(&event.id).await.unwrap(), Some(event));
 }
 
 /// hgl-ai#1585: a host's report marks only its logins it observed strictly before it, so
@@ -593,4 +761,7 @@ live_cases! { shared_token: Token, single_account: Users, role_accounts: Account
     usage_supersedes_a_hosts_other_logins_and_forgets,
     usage_history_keeps_a_record_a_newer_observation_replaces,
     usage_late_logins_never_supersede_the_current_one,
+    usage_a_stale_read_never_republishes_a_replaced_observation,
+    usage_only_a_winning_record_reaches_the_history,
+    usage_a_mark_never_changes_the_recovered_observation,
 } }

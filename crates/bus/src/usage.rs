@@ -67,23 +67,31 @@ impl Bus {
         let kv_subject = self.kv_subject(KV_USAGE, &key);
         for attempt in 0..APPEND_ATTEMPTS {
             let held = live_entry(store, &key).await?;
-            let previous = held
-                .as_ref()
-                .and_then(|entry| serde_json::from_slice::<UsageRecord>(&entry.value).ok());
+            // Only a valid record under its own key is an observation that won the key; any
+            // other value is overwritten and never reaches the history.
+            let previous = held.as_ref().and_then(|entry| winning(&entry.value, &key));
             if let Some((entry, old)) = held.as_ref().zip(previous.as_ref()) {
                 let old_at = parse_stamp(&old.observed_at);
-                if old_at.is_some() && old_at >= new_at {
-                    if old_at == new_at {
-                        self.usage_history_repair(old, &entry.value).await?;
+                let stale = old_at.is_some() && old_at >= new_at;
+                // An equal observation finds a stop between the two writes; a newer one is
+                // about to replace the held record, so the history gets it first and a newer
+                // observation never strands it (PROTO-24, hgl-ai#1586).
+                if old_at == new_at || !stale {
+                    match self.usage_history_repair(old, &entry.value).await {
+                        Ok(()) => {}
+                        Err(BusError::Conflict { .. }) => {
+                            tokio::time::sleep(backoff(attempt)).await;
+                            continue;
+                        }
+                        Err(e) => return Err(e),
                     }
+                }
+                if stale {
                     return Ok(UsagePut::Stale {
                         host: old.host.clone(),
                         observed_at: old.observed_at.clone(),
                     });
                 }
-                // The held record leaves the KV with this write: the history gets it first,
-                // so a newer observation never strands it (PROTO-24, hgl-ai#1586).
-                self.usage_history_repair(old, &entry.value).await?;
             }
             let expected = held.as_ref().map_or(0, |entry| entry.revision);
             let mut observed = rec.clone();
@@ -159,7 +167,7 @@ impl Bus {
                 let Some(e) = live_entry(store, &key).await? else {
                     break;
                 };
-                let Ok(mut old) = serde_json::from_slice::<UsageRecord>(&e.value) else {
+                let Some(mut old) = winning(&e.value, &key) else {
                     break;
                 };
                 // Checked again on every retry: a write between the read and the update
@@ -172,6 +180,16 @@ impl Bus {
                     || !observed_before(&old, rec)
                 {
                     break;
+                }
+                // The history gets the observation as it won the key before the mark
+                // changes the stored bytes (hgl-ai#1586).
+                match self.usage_history_repair(&old, &e.value).await {
+                    Ok(()) => {}
+                    Err(BusError::Conflict { .. }) => {
+                        tokio::time::sleep(backoff(attempt)).await;
+                        continue;
+                    }
+                    Err(err) => return Err(err),
                 }
                 old.replaced_by = Some(rec.account.clone());
                 let value =
@@ -301,38 +319,72 @@ impl Bus {
     }
 
     /// A stop between the KV write and the history publish leaves the held record out of
-    /// the history: publish it (`value` is its encoding in the KV) and its event, unless
-    /// the history already has it.
+    /// the history: publish it (`value` is its encoding in the KV) and its event when the
+    /// history lacks it. The publish expects the subject's last sequence as read, so a
+    /// writer that advanced the history meanwhile turns it into [`BusError::Conflict`] and
+    /// the caller retries from fresh state. A record the history has passed is never
+    /// published again. A replaced mark is not part of the observation and is left out.
     async fn usage_history_repair(&self, held: &UsageRecord, value: &[u8]) -> Result<()> {
-        if !self.usage_in_history(held).await? {
-            self.usage_history(held, value.to_vec()).await?;
-            self.publish_hub_event_best_effort(&hgl_ai_proto::Event::for_usage(held))
-                .await;
-        }
+        let HistoryState::Lacks { last } = self.usage_history_state(held).await? else {
+            return Ok(());
+        };
+        let (observed, value) = if held.replaced_by.is_some() {
+            let mut unmarked = held.clone();
+            unmarked.replaced_by = None;
+            let value = serde_json::to_vec(&unmarked)
+                .map_err(|e| nats(&format!("encoding {}", held.key()), e))?;
+            (unmarked, value)
+        } else {
+            (held.clone(), value.to_vec())
+        };
+        let subject = observed.subject();
+        let publish = Publish::build()
+            .payload(value.into())
+            .message_id(format!("{}.{}", observed.key(), observed.observed_at))
+            .expected_last_subject_sequence(last);
+        self.publish_usage(&subject, publish, Some(last)).await?;
+        self.publish_hub_event_best_effort(&hgl_ai_proto::Event::for_usage(&observed))
+            .await;
         Ok(())
     }
 
-    /// Whether the latest retained observation for the key is this one, even when quota
-    /// events follow it or the deduplication window has elapsed.
-    async fn usage_in_history(&self, rec: &UsageRecord) -> Result<bool> {
+    /// Where the history stands for `rec`: its latest retained observation, even when quota
+    /// events follow it or the deduplication window has elapsed, is `rec`, newer, or
+    /// neither.
+    async fn usage_history_state(&self, rec: &UsageRecord) -> Result<HistoryState> {
         let stream = self.usage_stream().await?;
         let subject = rec.subject();
         let Some(latest) = usage_latest(&stream, &subject).await? else {
-            return Ok(false);
+            return Ok(HistoryState::Lacks { last: 0 });
         };
-        let seq = observation_sequence(&latest);
-        let observed = match seq {
-            0 => return Ok(false),
+        let lacks = HistoryState::Lacks {
+            last: latest.sequence,
+        };
+        let observed = match observation_sequence(&latest) {
+            0 => return Ok(lacks),
             n if n == latest.sequence => latest,
             n => match stream.get_raw_message(n).await {
                 Ok(m) => m,
-                Err(e) if e.kind() == LastRawMessageErrorKind::NoMessageFound => return Ok(false),
+                Err(e) if e.kind() == LastRawMessageErrorKind::NoMessageFound => return Ok(lacks),
                 Err(e) => return Err(nats(&format!("reading the history of {subject}"), e)),
             },
         };
-        Ok(observed.subject.as_str() == subject
-            && serde_json::from_slice::<UsageRecord>(&observed.payload)
-                .is_ok_and(|h| h.observed_at == rec.observed_at))
+        let Some(history) = (observed.subject.as_str() == subject)
+            .then(|| serde_json::from_slice::<UsageRecord>(&observed.payload).ok())
+            .flatten()
+        else {
+            return Ok(lacks);
+        };
+        if history.observed_at == rec.observed_at {
+            return Ok(HistoryState::Has);
+        }
+        match (
+            parse_stamp(&history.observed_at),
+            parse_stamp(&rec.observed_at),
+        ) {
+            (Some(history_at), Some(rec_at)) if history_at > rec_at => Ok(HistoryState::Superseded),
+            _ => Ok(lacks),
+        }
     }
 
     async fn publish_usage(
@@ -469,6 +521,24 @@ fn observation_sequence(m: &StreamMessage) -> u64 {
     m.headers
         .get(OBSERVATION_SEQUENCE)
         .map_or(m.sequence, |h| h.as_str().parse().unwrap_or(0))
+}
+
+/// Where the history stands for a held record.
+enum HistoryState {
+    /// The history has the observation.
+    Has,
+    /// The history has a newer observation of the key: the held record was read before
+    /// another writer replaced it, or never won against what the history has.
+    Superseded,
+    /// The history lacks it; `last` is the subject's last sequence (0 for none).
+    Lacks { last: u64 },
+}
+
+/// The record in `value` if it is a valid observation stored under its own `key`.
+fn winning(value: &[u8], key: &str) -> Option<UsageRecord> {
+    serde_json::from_slice::<UsageRecord>(value)
+        .ok()
+        .filter(|r| r.validate().is_ok() && r.key() == key)
 }
 
 /// Whether `old` was observed strictly before `rec`, by the reporting host's clock; an
