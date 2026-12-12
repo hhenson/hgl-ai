@@ -1227,13 +1227,11 @@ async fn resolve(
                     .iter()
                     .find(|b| b.label == label)
                     .expect("live builder");
-                // Whoever sends it decides its place in the queue: a landing's is never an
-                // at-Ready build, and a Ready never makes a landing's one.
+                // Request landing priority when recovering a landing's intent.
                 let at_ready = (d.at_ready || d.asked_ahead) && builds.at_ready;
                 let mut d = d.clone();
                 let took_over = d.at_ready && !at_ready;
                 d.at_ready &= at_ready;
-                d.ahead_priority &= at_ready;
                 d.repo.get_or_insert_with(|| w.repo.into());
                 d.pr.get_or_insert(w.pr);
                 d.name.get_or_insert_with(|| w.name.into());
@@ -1251,6 +1249,22 @@ async fn resolve(
                     return Ok(VerdictState::Missing(Some(format!(
                         "waiting for a free slot on {label}"
                     ))));
+                }
+                // Recovery may have found the original delivery or lost the
+                // publish race to it. Only clear the priority marker when the
+                // retained job actually has landing priority.
+                if d.ahead_priority
+                    && !at_ready
+                    && let Some(delivery) = bus
+                        .retained_note(Some(&builder.inbox), 1, &format!("train-build-{id}"))
+                        .await?
+                {
+                    let job: BuildJob = serde_json::from_str(&delivery.note.body)
+                        .map_err(|_| crate::invalid("unreadable gate build delivery"))?;
+                    if job.id != id {
+                        return Err(crate::invalid("gate build delivery changed ID"));
+                    }
+                    d.ahead_priority = job.at_ready;
                 }
                 d.sent = true;
                 save_dispatch(bus, pair, &d, revision, lock).await?;

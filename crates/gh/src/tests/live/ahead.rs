@@ -247,6 +247,58 @@ async fn missing_pr_keeps_the_prefix_and_only_a_definitive_stop_replaces_the_que
 }
 
 #[tokio::test]
+async fn replacing_a_blocked_list_with_its_prefix_fences_the_old_waiter() {
+    let t = Rig::start(false).await;
+    let mut waiting = Queue::default();
+    let draft = FakeGh::default()
+        .on(
+            "git/ref/heads/main",
+            &serde_json::json!({"object":{"sha":t.main}}).to_string(),
+        )
+        .on("pulls/7", &pull(7, &t.r.head))
+        .on(
+            "pulls/8",
+            &pull(8, &t.b).replace("\"draft\": false", "\"draft\": true"),
+        );
+    let first = t.poll(&mut waiting, &draft, "7 8").await.unwrap();
+    assert_eq!(first.stopped.as_deref(), Some("demo #8: draft"));
+    assert_eq!(first.positions.len(), 1);
+    t.ask("7").await;
+    // The pairs didn't change, but the newer caller dropped #8.
+    assert!(matches!(
+        t.poll(&mut waiting, &t.forge(&t.main), "7 8").await,
+        Err(Error::Locked(_))
+    ));
+    assert_eq!(t.jobs().await.len(), 1);
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn moved_main_preserves_the_queue_even_when_the_first_merge_conflicted() {
+    let t = Rig::start(false).await;
+    t.ask("7").await;
+    let job = t.jobs().await.pop().unwrap();
+    let conflicting = commit_on(&t.r.seed, "other", &t.r.m1, "g.txt", "conflict");
+    let gh = FakeGh::default()
+        .once(
+            "git/ref/heads/main",
+            &serde_json::json!({"object":{"sha":conflicting}}).to_string(),
+        )
+        .on(
+            "git/ref/heads/main",
+            &serde_json::json!({"object":{"sha":t.main}}).to_string(),
+        )
+        .on("pulls/7", &pull(7, &t.r.head));
+    assert!(matches!(
+        t.poll(&mut Queue::default(), &gh, "7").await,
+        Err(Error::Locked(reason)) if reason.contains("main moved")
+    ));
+    assert_eq!(t.run(&job).await.status, BuildStatus::Queued);
+    assert_eq!(t.jobs().await.len(), 1);
+    t.r.stop().await;
+}
+
+#[tokio::test]
 async fn repeated_and_concurrent_queues_share_dispatch_and_replacement_stops_only_obsolete_jobs() {
     let t = Rig::start(false).await;
     let mut waiting = Queue::default();
@@ -285,12 +337,47 @@ async fn repeated_and_concurrent_queues_share_dispatch_and_replacement_stops_onl
 }
 
 #[tokio::test]
+async fn takeover_recovers_the_priority_of_a_delivery_published_during_the_ask() {
+    let t = Rig::start(false).await;
+    t.ask("7").await;
+    let job = t.jobs().await.pop().unwrap();
+    assert!(job.at_ready);
+    let queued = t.run(&job).await;
+    let bus = &t.r.b;
+    let key = bus.state_keys("gate.build.").await.unwrap().remove(0);
+    let entry = bus.state_get(&key).await.unwrap().unwrap();
+    let mut d: serde_json::Value = serde_json::from_str(&entry.value).unwrap();
+    d["sent"] = false.into();
+    bus.state_put(&key, &d.to_string()).await.unwrap();
+    // Reproduce the two observations in the race: no run at takeover,
+    // then the original sender's retained job at dispatch recovery.
+    bus.build_del(&hgl_ai_proto::build::run_key(&job.id))
+        .await
+        .unwrap();
+    assert!(
+        matches!(t.gate(&t.main, 7).await, VerdictState::Building(msg) if msg.contains(&job.id))
+    );
+    assert_eq!(t.jobs().await.len(), 1);
+    runs::run_put(bus, &queued).await.unwrap();
+    assert!(matches!(
+        t.gate(&t.main, 7).await,
+        VerdictState::Building(_)
+    ));
+    assert_eq!(t.run(&job).await.reason.as_deref(), Some(runs::CANCELLED));
+    let jobs = t.jobs().await;
+    assert_eq!(jobs.len(), 2);
+    assert!(!jobs[1].at_ready);
+    t.r.stop().await;
+}
+
+#[tokio::test]
 async fn landing_promotes_a_running_ahead_job_requeued_after_takeover() {
     let t = Rig::start(false).await;
     t.ask("7").await;
     let job = t.jobs().await.pop().unwrap();
     assert!(job.at_ready);
-    let mut run = t.run(&job).await;
+    let (queued, revision) = runs::run_revision(&t.r.b, &job.id).await.unwrap().unwrap();
+    let mut run = queued.clone();
     run.status = BuildStatus::Running;
     runs::run_put(&t.r.b, &run).await.unwrap();
     assert!(
@@ -299,6 +386,12 @@ async fn landing_promotes_a_running_ahead_job_requeued_after_takeover() {
     run.status = BuildStatus::Queued;
     run.reason = Some(runs::SHUTDOWN_REQUEUE.into());
     runs::run_put(&t.r.b, &run).await.unwrap();
+    // A replacement paused after its ownership check must lose the CAS
+    // even though the run is queued again with the same ID.
+    assert!(matches!(
+        runs::cancel_queued_revision(&t.r.b, queued, revision).await,
+        Err(runs::StoreError::Bus(hgl_ai_bus::BusError::Conflict { .. }))
+    ));
     // Only the landing may now cancel the requeued job.
     t.ask("8").await;
     assert_eq!(t.run(&job).await.status, BuildStatus::Queued);

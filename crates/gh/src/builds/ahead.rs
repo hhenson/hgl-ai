@@ -11,7 +11,7 @@ use crate::forge::{self, Forge};
 use crate::train::history::{self, GitRead, Prediction, Projection};
 use crate::{Error, Result, Settings, gate::VerdictResult, invalid, lock::LandLock};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Target {
     pr: u64,
     expected: Option<String>,
@@ -94,9 +94,9 @@ async fn project(
     forge: &impl Forge,
     s: &Settings,
     repo: &str,
+    main: &str,
     targets: &[Target],
 ) -> Result<Report> {
-    let main = forge.main_head(repo).await?;
     let mut report = Report::default();
     let mut heads = Vec::new();
     let mut seen = BTreeSet::new();
@@ -124,7 +124,7 @@ async fn project(
         header = forge::git_read_header(s, repo)?;
         GitRead::Header(&header)
     };
-    let mut projection = Projection::fetch_as(&s.clone_url_for(repo), &main, &heads, auth).await?;
+    let mut projection = Projection::fetch_as(&s.clone_url_for(repo), main, &heads, auth).await?;
     let patterns = s.gate_rules(repo).verdicts_skip_paths;
     let mut heads = heads.into_iter().peekable();
     while let Some((pr, head)) = heads.next() {
@@ -174,7 +174,7 @@ async fn project(
 
 /// Git fetch and projection can take long enough for a push, closure or
 /// draft conversion. Even unpinned targets must still have the projected HEAD.
-async fn revalidate(forge: &impl Forge, repo: &str, report: &mut Report) -> Result<()> {
+async fn revalidate(forge: &impl Forge, repo: &str, main: &str, report: &mut Report) -> Result<()> {
     for (i, pos) in report.positions.iter().enumerate() {
         if let Head::Blocked(reason) = current_head(forge, repo, pos.pr, Some(&pos.head)).await? {
             report.positions.truncate(i);
@@ -182,9 +182,7 @@ async fn revalidate(forge: &impl Forge, repo: &str, report: &mut Report) -> Resu
             break;
         }
     }
-    if let Some(first) = report.positions.first()
-        && forge.main_head(repo).await? != first.base
-    {
+    if forge.main_head(repo).await? != main {
         return Err(Error::Locked(format!(
             "{repo}: main moved during projection"
         )));
@@ -194,6 +192,10 @@ async fn revalidate(forge: &impl Forge, repo: &str, report: &mut Report) -> Resu
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Record {
+    /// Include pins and blocked followers, even when the buildable prefix
+    /// has exactly the same pairs as a different request.
+    #[serde(default)]
+    targets: Vec<Target>,
     pairs: BTreeSet<String>,
     /// Superseded pair -> build ID. Keep these recoverable even if dispatch
     /// fails after the replacement or the client exits before printing.
@@ -240,13 +242,14 @@ impl Queue {
                 .transpose()
                 .map_err(|_| invalid("unreadable build queue"))?
                 .unwrap_or_default();
-            let mut report = project(forge, s, repo, targets).await?;
+            let main = forge.main_head(repo).await?;
+            let mut report = project(forge, s, repo, &main, targets).await?;
             let recipe = store::recipe_get(bus, repo, None)
                 .await
                 .map_err(store_err)?
                 .ok_or_else(|| invalid(format!("no recipe for {repo} on the hub")))?
                 .revision;
-            revalidate(forge, repo, &mut report).await?;
+            revalidate(forge, repo, &main, &mut report).await?;
             let mut pairs = BTreeSet::new();
             for pos in report.positions.iter().filter(|p| !p.skip) {
                 for name in &names {
@@ -271,12 +274,17 @@ impl Queue {
                 }
             }
             lock.confirm("replace build queue").await?;
-            self.revision = Some(if previous.pairs == pairs {
+            self.revision = Some(if previous.targets == targets && previous.pairs == pairs {
                 revision
             } else {
                 bus.state_replace(
                     &key,
-                    &serde_json::to_string(&Record { pairs, running }).expect("queue encodes"),
+                    &serde_json::to_string(&Record {
+                        targets: targets.to_vec(),
+                        pairs,
+                        running,
+                    })
+                    .expect("queue encodes"),
                     revision,
                 )
                 .await?
@@ -333,7 +341,7 @@ async fn cancel_obsolete(
             return Ok(None);
         }
         check_build_id(&id)?;
-        let Some(run) = store::run_get(bus, &id).await.map_err(store_err)? else {
+        let Some((run, revision)) = store::run_revision(bus, &id).await.map_err(store_err)? else {
             return Ok(None);
         };
         if run.status.is_final() {
@@ -359,11 +367,9 @@ async fn cancel_obsolete(
             return Ok(Some(id));
         }
         lock.confirm("cancel obsolete queued build").await?;
-        match store::cancel_queued(bus, &id).await {
+        match store::cancel_queued_revision(bus, run, revision).await {
             Ok(_) => return Ok(None),
-            Err(
-                store::StoreError::Bus(BusError::Conflict { .. }) | store::StoreError::Other(_),
-            ) => continue,
+            Err(store::StoreError::Bus(BusError::Conflict { .. })) => continue,
             Err(e) => return Err(store_err(e)),
         }
     }
