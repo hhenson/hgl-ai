@@ -154,13 +154,19 @@ the resolved public destination. The workflow builds any bottle and adds its
 stanza to the formula branch. The release command checks the rendered formula
 and any stanza against the published digests.
 
-Before upgrading, remove the tap from `github.repos`, `github.gate`, `forge.repos`,
-`forge.repositories`, `forge_install.repos` and `release.repos`. Remove tap
-references from `github.pins` and `release.repos.<source>.pins`. Keep the old
-`forge.profiles.<id>` definition until interrupted tap landings finish. Older
-checkpoints include that profile name in their digest. If already removed,
-restore the definition before resuming. Remove `source_repo` and
-`bottle_workflow` from `[github.tap]` and run `hgl-ai config check FILE`.
+**Before upgrading**, remove the tap from `github.repos`, `github.gate`,
+`forge.repos`, `forge.repositories`, `forge_install.repos` and `release.repos`.
+Remove tap references from `github.pins` and `release.repos.<source>.pins`.
+Keep `source_repo` and `bottle_workflow` in any explicit `[github.tap]` table.
+The old binary requires both keys.
+
+**With the upgrade**, remove those two keys from the staged configuration.
+Run `hgl-ai config check FILE` on it with the new binary, which rejects both
+keys. Switch the binary and configuration together.
+
+Keep the old `forge.profiles.<id>` definition until interrupted tap landings
+finish. Older checkpoints include that profile name in their digest. If
+already removed, restore the definition before resuming.
 
 ### Tap App checklist
 

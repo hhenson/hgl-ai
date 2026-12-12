@@ -4174,6 +4174,42 @@ esac
         Box::pin(crate::bump::execute(gh, fleet, s, bus, opts, hooks)).await
     }
 
+    let execution = || crate::bump::Execution {
+        plan: crate::bump::PlanOpts {
+            repo: "beta",
+            release,
+            revision: rev,
+            today: chrono::NaiveDate::from_ymd_opt(2026, 12, 3).unwrap(),
+            part: None,
+            merge: None,
+        },
+        interval: Duration::from_millis(10),
+    };
+    // Test this before creating a journal. A changed source on resume
+    // would fail the journal identity check before reaching tap preflight.
+    let mut missing_web = s.clone();
+    let source = missing_web.resolved_repos.get_mut("beta").unwrap();
+    source.profile_id = "enterprise".into();
+    source.web_base.clear();
+    let err = run_bump(
+        &ent_owner_gh,
+        &ent_fleet_gh,
+        &missing_web,
+        &bus,
+        execution(),
+        async |_, _| panic!("empty source web_base must block landing"),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("web_base on source profile \"enterprise\""),
+        "expected the source profile's missing web_base, got: {err}"
+    );
+    assert!(bus.build_get("bump.beta").await.unwrap().is_none());
+    let log = std::fs::read_to_string(&log_path).unwrap();
+    assert!(!log.contains("-X POST") && !log.contains("-X PUT"), "{log}");
+
     // Stage A: Create a real unfinished journal record with a valid same-host tap, then stop
     // before landing the bump PR.
     let err = run_bump(
@@ -4181,17 +4217,7 @@ esac
         &ent_fleet_gh,
         &s,
         &bus,
-        crate::bump::Execution {
-            plan: crate::bump::PlanOpts {
-                repo: "beta",
-                release,
-                revision: rev,
-                today: chrono::NaiveDate::from_ymd_opt(2026, 12, 3).unwrap(),
-                part: None,
-                merge: None,
-            },
-            interval: Duration::from_millis(10),
-        },
+        execution(),
         async |_, _| Err(Error::Invalid("stop before landing".into())),
     )
     .await

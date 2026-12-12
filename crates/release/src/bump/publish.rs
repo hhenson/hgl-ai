@@ -81,10 +81,11 @@ pub(super) fn resolve_authorized_tap<G: Gh>(
             tap_target.host()
         )));
     }
-    if tap_target.web_base().is_empty() {
-        return Err(invalid(
-            "homebrew tap publication requires a configured tap web_base",
-        ));
+    if repo_target.web_base().is_empty() {
+        return Err(invalid(format!(
+            "homebrew tap publication requires web_base on source profile {:?}",
+            repo_target.resolved.profile_id
+        )));
     }
     Ok(tap_target)
 }
