@@ -135,10 +135,20 @@ the Ready head, timestamp and failure reason. The coordinator retries on later r
    configuration at `/etc/hgl-ai/landing.toml`, root-owned and readable by
    the lander. Keep its parent directory writable only by root. In
    `[github] repos`, list the repositories this helper may land. Match their
-   gate, tier and review settings to the controller. Set `[github] token_file`
-   to a **fleet bot** token for ordinary GitHub calls. Create an empty root-owned
-   `/etc/hgl-ai/gh-empty` for the privileged GitHub CLI's configuration.
-3. In the owner's GitHub developer settings, create a fine-grained PAT with
+   gate, tier and review settings to the controller. Leave `landing_via_sudo`
+   off in the helper's configuration.
+3. For Forgejo, select the repository's profile in `[forge_install] profile`.
+   Give it its ordinary token in `[github.profile_tokens]`. Set
+   `[forge_install.credential]` to the dedicated lander's `user`, `role = "lander"`
+   and private mode-0600 token `file`. Configure the staging mirror in
+   `[forge_install.backup]`. A Forgejo-only helper needs no GitHub credentials.
+   If the helper also raises pins, include the wrapper in the helper's allowlist
+   and configure it for landing too. The helper checks both targets before merging.
+
+   For GitHub, set the profile token or `[github] token_file` to a **fleet bot**
+   token for ordinary calls. Create an empty root-owned `/etc/hgl-ai/gh-empty`
+   for the privileged GitHub CLI's configuration.
+   In the owner's GitHub developer settings, create a fine-grained PAT with
    **Only select repositories**, select the repositories the lander may land,
    and grant **Contents: read and write** and **Pull requests: read and write**.
    Provision it with the secret manager directly into the lander's private
@@ -1574,8 +1584,9 @@ off_host_dir = "<backup-user>@<backup-host>:<dumps-dir>"
    - Landing (the Forgejo provider, hgl-ai#834) makes the merge commit itself. It stages the
      commit on the second host (`mirror_url`) as `refs/landing/<pr>`. It then moves the
      forge's `main` from the exact base the gate passed, with the lander's token
-     (`merge_token_file`). It moves the second host's `main` and marks the pull request
-     merged by that commit (`manually-merged`, which each repository must allow). It deletes
+     (`[forge_install.credential] file`, `role = "lander"`). It moves the second host's
+     `main` and uses the same lander token to mark the pull request merged by that
+     commit (`manually-merged`, which each repository must allow). It deletes
      `refs/landing/<pr>`, since both `main`s now hold the commit. Only then does it
      acknowledge (`landed.log`, `landed`). A landing stopped after the forge's `main` moved
      is finished by the next `gh land` of that head. Without `[forge_install.backup]`
