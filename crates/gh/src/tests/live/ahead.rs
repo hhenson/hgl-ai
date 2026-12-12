@@ -219,9 +219,9 @@ async fn missing_pr_keeps_the_prefix_and_only_a_definitive_stop_replaces_the_que
     let jobs = t.jobs().await;
     let failed = t
         .forge(&t.main)
-        .fail("pulls/999999", "gh: Server Error (HTTP 502)");
+        .fail("pulls/123456", "gh: Server Error (HTTP 502)");
     assert!(
-        t.poll(&mut Queue::default(), &failed, "7 999999 9")
+        t.poll(&mut Queue::default(), &failed, "7 123456 9")
             .await
             .is_err()
     );
@@ -230,12 +230,12 @@ async fn missing_pr_keeps_the_prefix_and_only_a_definitive_stop_replaces_the_que
     }
     let missing = t
         .forge(&t.main)
-        .fail("pulls/999999", "gh: Not Found (HTTP 404)");
+        .fail("pulls/123456", "gh: Not Found (HTTP 404)");
     let report = t
-        .poll(&mut Queue::default(), &missing, "7 999999 9")
+        .poll(&mut Queue::default(), &missing, "7 123456 9")
         .await
         .unwrap();
-    assert_eq!(report.stopped.as_deref(), Some("demo #999999: not found"));
+    assert_eq!(report.stopped.as_deref(), Some("demo #123456: not found"));
     assert_eq!(report.positions.len(), 1);
     assert_eq!(report.positions[0].pr, 7);
     assert_eq!(t.run(&jobs[0]).await.status, BuildStatus::Queued);
