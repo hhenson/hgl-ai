@@ -546,6 +546,12 @@ impl Settings {
         self.resolved_repo(repo).provider.is_github()
     }
 
+    /// Whether GitHub serves any configured repository: where none is, nothing asks GitHub
+    /// (hgl-ai#1738).
+    pub fn github_serves_any(&self) -> bool {
+        self.repos.iter().any(|repo| self.github_serves(repo))
+    }
+
     /// The resolved repository owner for `repo`.
     pub fn owner_for(&self, repo: &str) -> &str {
         let key = self.repo_name(repo);
