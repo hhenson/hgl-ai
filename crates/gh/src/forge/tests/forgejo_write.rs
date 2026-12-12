@@ -1453,6 +1453,56 @@ async fn labels_are_by_name_and_a_numeric_name_is_never_an_id() {
 }
 
 #[tokio::test]
+async fn a_label_is_renamed_by_its_name_ignoring_case_and_keeps_its_id() {
+    let fx = Fx::new();
+    fx.fake
+        .set(|s| s.repo_labels = vec![(2, "tier-2".into()), (3, "CODEX".into())]);
+    let forge = fx.forge(None);
+    // The preview finds CODEX for the legacy `codex` (labels::migrate folds case): apply must too.
+    forge
+        .rename_label("alpha", "codex", "Up next")
+        .await
+        .unwrap();
+    assert_eq!(
+        fx.writes_last(),
+        (
+            format!("PATCH {R}/labels/3"),
+            Some(json!({"name": "Up next"}))
+        )
+    );
+    assert_eq!(fx.fake.writes().len(), 1);
+}
+
+#[tokio::test]
+async fn labels_that_differ_only_in_case_are_refused_before_any_write() {
+    let fx = Fx::new();
+    fx.fake.set(|s| {
+        s.repo_labels = vec![
+            (2, "tier-2".into()),
+            (3, "codex".into()),
+            (4, "CODEX".into()),
+        ];
+    });
+    let forge = fx.forge(None);
+    // Ambiguous for any name that folds to both: nothing is renamed.
+    assert!(
+        forge
+            .rename_label("alpha", "codex", "Up next")
+            .await
+            .is_err()
+    );
+    assert!(
+        forge
+            .rename_label("alpha", "Codex", "Up next")
+            .await
+            .is_err()
+    );
+    // The whole list is refused too, so a migration plan that reads it writes nothing.
+    assert!(forge.repo_label_names("alpha").await.is_err());
+    assert!(fx.fake.writes().is_empty());
+}
+
+#[tokio::test]
 async fn a_draft_is_opened_with_the_wip_prefix_and_keeps_it_on_retitle() {
     let fx = Fx::new();
     let forge = fx.forge(None);
