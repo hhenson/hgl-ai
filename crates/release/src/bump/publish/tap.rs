@@ -81,9 +81,19 @@ impl Tap<'_> {
         let owner = self.target.owner();
         let author = s.tap.pr_author_or(owner);
         let path = format!("Formula/{}.rb", self.formula);
+        // Keep the six fields hashed by existing tap checkpoints (#1634).
+        // The bump journal also pins a Git URL digest, which would change this hash.
+        let resolved = &self.target.resolved;
         let target = crate::tap::sha256_hex(
             json!([
-                self.target.identity(),
+                {
+                    "provider": resolved.provider,
+                    "profile_id": resolved.profile_id,
+                    "api_base": resolved.api_base.trim_end_matches('/'),
+                    "web_base": self.target.web_base(),
+                    "owner": owner,
+                    "repo": resolved.repo,
+                },
                 self.branch,
                 path,
                 author,

@@ -3291,7 +3291,7 @@ case "$*" in
     hdr
     printf '{{"object":{{"sha":"{head}"}}}}'
     ;;
-  *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/pulls?state=all"*)
+  *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/pulls?head="*)
     hdr
     printf '['
     cat "{pull_json}"
@@ -3523,7 +3523,7 @@ esac
         bus: &Bus,
         opts: crate::bump::Execution<'_>,
         land: impl AsyncFn(u64, &str) -> Result<bool>,
-    ) -> Result<crate::bump::Report> {
+    ) -> Result<crate::bump::Outcome> {
         let repo = opts.plan.repo;
         let hooks = crate::bump::Hooks::new(
             &crate::lock::HubLocks,
@@ -3536,7 +3536,7 @@ esac
             },
             land,
         );
-        Box::pin(crate::bump::execute(gh, fleet, s, bus, opts, hooks)).await
+        Box::pin(crate::bump::execute(gh, fleet, fleet, s, bus, opts, hooks)).await
     }
 
     // 2a. Cross-host and unbound explicit owner/fleet tokens are refused at `bump::execute` entry
@@ -4050,7 +4050,7 @@ case "$*" in
     echo "gh: Not Found (HTTP 404)" >&2
     exit 1
     ;;
-  *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/pulls?state=all"*)
+  *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/pulls?head="*)
     hdr
     printf '['
     cat "{pull_json}"
@@ -4144,7 +4144,7 @@ esac
         bus: &Bus,
         opts: crate::bump::Execution<'_>,
         land: impl AsyncFn(u64, &str) -> Result<bool>,
-    ) -> Result<crate::bump::Report> {
+    ) -> Result<crate::bump::Outcome> {
         let repo = opts.plan.repo;
         let hooks = crate::bump::Hooks::new(
             &crate::lock::HubLocks,
@@ -4157,7 +4157,7 @@ esac
             },
             land,
         );
-        Box::pin(crate::bump::execute(gh, fleet, s, bus, opts, hooks)).await
+        Box::pin(crate::bump::execute(gh, fleet, fleet, s, bus, opts, hooks)).await
     }
 
     // Stage A: Create a real unfinished journal record with a valid same-host tap, then stop
@@ -4992,3 +4992,122 @@ mod forgejo;
 mod forgejo_land;
 mod forgejo_live_write;
 mod forgejo_write;
+
+// #1782: preserve mixed-case application on GitHub until Forgejo can resolve the ID (#1837).
+#[tokio::test]
+async fn github_renames_mixed_case_legacy_objects() {
+    let mut s = settings();
+    s.repos = vec!["demo".into()];
+    s.work_labels.insert(
+        "demo".into(),
+        serde_json::from_str(r#"{"ready":"Up next"}"#).unwrap(),
+    );
+    let list = "/labels?per_page=100";
+    for apply in [false, true] {
+        let gh = FakeGh::default()
+            .on(
+                list,
+                r#"[{"name":"CODEX"},{"name":"priority"},{"name":"codex-ready"}]"#,
+            )
+            .on("-X PATCH", "{}");
+        let plan = crate::labels::migrate(&gh, &s, "demo", apply)
+            .await
+            .unwrap();
+        assert_eq!(
+            plan.iter()
+                .map(|r| (r.from, r.to.as_str()))
+                .collect::<Vec<_>>(),
+            [("codex", "Up next"), ("codex-ready", "pr-ready")]
+        );
+        let calls = gh.calls();
+        assert_eq!(calls.len(), if apply { 3 } else { 1 });
+        if apply {
+            assert!(calls[1].ends_with("/labels/codex -f new_name=Up next"));
+            assert!(calls[2].ends_with("/labels/codex-ready -f new_name=pr-ready"));
+        }
+    }
+    let gh = FakeGh::default().on(list, r#"[{"name":"Up next"},{"name":"pr-ready"}]"#);
+    assert!(
+        crate::labels::migrate(&gh, &s, "demo", true)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(gh.calls().len(), 1);
+}
+
+// #1782: the GitHub provider rejects a malformed success body (#1838).
+#[tokio::test]
+async fn github_refuses_a_truncated_comment_answer() {
+    let s = settings();
+    let gh = FakeGh::default()
+        .once("issues/7/comments?", "[]")
+        .on("-X POST", "{\"id\":");
+    let post = async |gh: &_| {
+        let forge = GithubForge::new(gh, &s.owner);
+        crate::verdict::post_once(&forge, &s, "alpha", 7, "Approved", HEAD, "Approved").await
+    };
+    assert!(
+        matches!(post(&gh).await, Err(Error::Response { what, .. }) if what.ends_with("issues/7/comments"))
+    );
+    let sent = gh.sent_bodies("issues/7/comments");
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].contains(&format!("hgl-ai-op:Approved:alpha#7:{HEAD}")));
+    let persisted = json!([{"user":{"login":s.note_authors[0]}, "body":sent[0]}]);
+    let gh = gh.on("issues/7/comments?", &persisted.to_string());
+    post(&gh).await.unwrap();
+    assert_eq!(gh.sent_bodies("issues/7/comments"), sent);
+}
+
+// #1782: a missing continuation is an error, unlike a missing branch guess (#1839).
+#[tokio::test]
+async fn github_refuses_a_missing_second_issue_labels_page() {
+    let next = "https://api.github.com/repos/hhenson/alpha/issues/980/labels?page=2";
+    let closing = json!({"data":{"repository":{"pullRequest":{"closingIssuesReferences":{
+        "nodes":[], "pageInfo":{"hasNextPage":false}
+    }}}}});
+    let gh = FakeGh::default()
+        .on("closingIssuesReferences", &closing.to_string())
+        .on("issues/7/labels?", "[]")
+        .fail(next, "gh: Not Found (HTTP 404)")
+        .on(
+            "issues/980/labels?",
+            &format!("HTTP/2 200\nLink: <{next}>; rel=\"next\"\n\n[]"),
+        );
+    let forge = GithubForge::new(&gh, "hhenson");
+    assert!(
+        forge
+            .issue_labels(&IssueRef::new("hhenson/alpha", 980))
+            .await
+            .is_err()
+    );
+    #[cfg(feature = "integration-tests")]
+    {
+        let Some(h) = crate::live_tests::hub() else {
+            return;
+        };
+        let bus = crate::live_tests::bus(&h).await;
+        let s = settings();
+        let pr = gate::Pr::from_rest(&crate::testutil::json("pr-open.json")).unwrap();
+        // Only the branch names 980. Its first page may be absent, its second may not.
+        let err = gate::check_owner_questions(
+            &forge,
+            &s,
+            Some(&bus),
+            "alpha",
+            &pr,
+            &["needs-owner".into()],
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("reading owner-question labels"),
+            "{err}"
+        );
+        assert_eq!(
+            gh.calls().iter().filter(|call| call.contains(next)).count(),
+            2
+        );
+    }
+}

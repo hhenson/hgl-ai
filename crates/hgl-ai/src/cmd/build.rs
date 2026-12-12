@@ -20,7 +20,8 @@ use hgl_ai_gh::exec::GhLaunch;
 use hgl_ai_proto::Seat;
 use hgl_ai_proto::build::{
     BUILD_VERSION, BuildJob, BuildStatus, COLD_BUILD_VERSION, Platform, StepStatus, Summary,
-    VerdictValue, VerdictWord, WORKTREE_BUILD_VERSION, check_build_id, new_build_id, reply_seat,
+    TRIGGER_BUILD_VERSION, VerdictValue, VerdictWord, WORKTREE_BUILD_VERSION, check_build_id,
+    new_build_id, reply_seat,
 };
 use hgl_ai_tree::Git;
 use hgl_ai_tree::layout::{CLONES, INBOX, SALVAGE, SNAPSHOTS, parse_task_dir_name};
@@ -1253,6 +1254,13 @@ async fn run_worktree(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
             task.issue
         );
     }
+    // A private index stages the enclosing repository even from a subdirectory.
+    if let Some(url) = git_out(&src, &["remote", "get-url", "origin"])
+        && let Some(checkout) = driver::repo_from_url(&url)
+        && let Some(why) = driver::repository_mismatch(&repo, &stored.recipe.repo, &checkout)
+    {
+        return Err(NotReady(why).into());
+    }
     let issue = task.issue;
     let builders = bus.builders().await?;
     let steps = revision_steps(
@@ -1261,25 +1269,27 @@ async fn run_worktree(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         &stored.recipe,
         Some(platform),
     )?;
-    let id = match &a.id {
-        Some(id) => {
-            check_build_id(id)?;
-            id.clone()
-        }
-        None => new_build_id(),
-    };
+    // Only a local detached child inherits --id. A previous record for the
+    // same snapshot could otherwise acknowledge a different step plan.
+    let id = new_build_id();
     // Staged once a builder is chosen; `head` and `source` are the snapshot's.
+    let worktree_trigger = a.recipe_rev.map(|_| Trigger::Full);
     let mut job = BuildJob {
+        v: if worktree_trigger.is_some() {
+            TRIGGER_BUILD_VERSION
+        } else {
+            WORKTREE_BUILD_VERSION
+        },
+        worktree_trigger,
         at_ready: false,
         train_base: Vec::new(),
-        v: WORKTREE_BUILD_VERSION,
         id: id.clone(),
         repo: repo.clone(),
         head: String::new(),
         base: None,
         issue,
         steps,
-        recipe_rev: a.recipe_rev,
+        recipe_rev: Some(stored.revision),
         keep_going: a.keep_going,
         cold: false,
         worktree: true,
@@ -1311,12 +1321,30 @@ async fn run_worktree(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         hgl_ai_build::worktree::stage(&src, &cfg.work_root()?, &id).map_err(anyhow::Error::msg)?;
     job.head = snapshot.head.clone();
     job.source = Some(snapshot.source.display().to_string());
-    if let Err(e) = hgl_ai_build::request::send(&bus, seat, &b, &job).await {
-        let _ = std::fs::remove_file(&snapshot.source);
-        return Err(e.into());
+    let discard = hgl_ai_build::worktree::ConsumedSnapshot::of(snapshot.source.parent(), &job);
+    let note = hgl_ai_build::request::note(seat, &b, &job)?;
+    job.check(&note).map_err(anyhow::Error::msg)?;
+    // Cancellation during publish is ambiguous too. From here only a
+    // confirmed rejection can retire the input before the builder does.
+    discard.retain();
+    match bus.send_tracked(&note).await {
+        Ok(_) => {}
+        Err(hgl_ai_bus::NoteSendError::Rejected(e)) => {
+            drop(hgl_ai_build::worktree::ConsumedSnapshot::of(
+                snapshot.source.parent(),
+                &job,
+            ));
+            return Err(e.into());
+        }
+        Err(hgl_ai_bus::NoteSendError::Unconfirmed(e)) => {
+            bail!(
+                "build {id} may have been submitted to {}: {e}. Check `hgl-ai build status {id}`",
+                b.label
+            );
+        }
     }
-    // The snapshot stays: the job is in the builder's inbox and may still run.
-    await_record(&bus, &id, &b.label).await?;
+    await_record(&bus, &job, &b.label).await?;
+    super::audit::pending("build");
     if ctx.json {
         println!(
             "{}",
@@ -1324,6 +1352,8 @@ async fn run_worktree(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
                 "id": id,
                 "builder": b.label,
                 "head": snapshot.head,
+                "source_head": snapshot.source_head,
+                "tree": snapshot.tree,
                 "worktree": true,
             })
         );
@@ -1384,6 +1414,7 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     let id = new_build_id();
     let reply = reply_seat(&id)?;
     let mut job = BuildJob {
+        worktree_trigger: None,
         at_ready: false,
         train_base: Vec::new(),
         v: if a.cold {
@@ -1397,7 +1428,7 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         base: a.base.clone(),
         issue,
         steps,
-        recipe_rev: a.recipe_rev,
+        recipe_rev: Some(stored.revision),
         keep_going: a.keep_going,
         cold: a.cold,
         worktree: false,
@@ -1431,7 +1462,8 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     }
     hgl_ai_build::request::send(&bus, sender(&cfg)?, &b, &job).await?;
     if a.detach || turn {
-        await_record(&bus, &id, &b.label).await?;
+        await_record(&bus, &job, &b.label).await?;
+        super::audit::pending("build");
         if ctx.json {
             println!("{}", serde_json::json!({ "id": id, "builder": b.label }));
         } else {
@@ -1505,9 +1537,22 @@ const RECORD_POLL: Duration = Duration::from_millis(500);
 
 /// Return once the hub records build `id`, queued or started; fail when no builder has
 /// recorded it within [`RECORD_WAIT`], rather than report it sent.
-async fn await_record(bus: &Bus, id: &str, builder: &str) -> anyhow::Result<()> {
-    recorded_within(id, builder, || async {
-        Ok(store::run_get(bus, id).await?.is_some())
+async fn await_record(bus: &Bus, job: &BuildJob, builder: &str) -> anyhow::Result<()> {
+    recorded_within(&job.id, builder, || async {
+        let Some(s) = store::run_get(bus, &job.id).await? else {
+            return Ok(false);
+        };
+        anyhow::ensure!(
+            s.builder_job
+                && s.id == job.id
+                && s.repo == job.repo
+                && s.head.as_ref() == Some(&job.head)
+                && s.base == job.base
+                && s.worktree == job.worktree
+                && s.requester.as_ref() == Some(&job.requester),
+            "the recorded build belongs to another request"
+        );
+        Ok(s.status != BuildStatus::Queued || s.queue_position.is_some())
     })
     .await
 }
@@ -1546,6 +1591,19 @@ async fn recorded_within<F: std::future::Future<Output = anyhow::Result<bool>>>(
     )))
 }
 
+async fn with_progress<T>(
+    receipt: impl Future<Output = T>,
+    progress: impl Future<Output = ()>,
+    budget: Duration,
+) -> T {
+    tokio::pin!(receipt);
+    tokio::select! {
+        biased;
+        answer = &mut receipt => answer,
+        _ = tokio::time::timeout(budget, progress) => receipt.await,
+    }
+}
+
 /// Wait for the receipt of `id`, or the hub's final summary of it. With `builder`, give up
 /// when its record is gone for three checks in a row (the job stays in its inbox).
 async fn wait_remote(
@@ -1559,6 +1617,7 @@ async fn wait_remote(
     let mut gone = 0;
     let mut last_generation = 0;
     let mut seen = 0;
+    let mut shown = None;
     loop {
         let left = deadline.map(|d| d.saturating_duration_since(Instant::now()));
         if left.is_some_and(|l| l.is_zero()) {
@@ -1567,7 +1626,30 @@ async fn wait_remote(
         let step = left.unwrap_or(Duration::MAX).min(Duration::from_secs(30));
         // Only the builder's receipt of this build counts; another note on the address
         // (a stray or a forged one) is passed over once, the hub's copy standing in.
-        let received = bus.next_build_reply(&reply, seen, step).await?;
+        // Progress is advisory. An unavailable KV lookup cannot delay the
+        // receipt, consume extra wait time, or fail the wait.
+        let progress = async {
+            if let Ok(Some(s)) = store::run_get(bus, id).await
+                && !s.status.is_final()
+            {
+                let state = (s.host, s.status, s.queue_position, s.reason);
+                if shown.as_ref() != Some(&state) {
+                    let place = state
+                        .2
+                        .map(|n| format!(", position {n}"))
+                        .unwrap_or_default();
+                    let why = state
+                        .3
+                        .as_deref()
+                        .map(|s| format!(" ({})", hgl_ai_proto::redact::single_line(s, 240)))
+                        .unwrap_or_default();
+                    eprintln!("build {id} on {}: {}{place}{why}", state.0, state.1);
+                    shown = Some(state);
+                }
+            }
+        };
+        let received =
+            with_progress(bus.next_build_reply(&reply, seen, step), progress, step).await?;
         let quiet_poll = received.is_none();
         let moved = hgl_ai_build::request::movement(bus, id).await?;
         if let Some((reply, msg_id)) = received {
@@ -1677,6 +1759,7 @@ async fn compare(ctx: &Ctx, a: CompareArgs) -> anyhow::Result<i32> {
             None => {
                 let id = new_build_id();
                 let job = BuildJob {
+                    worktree_trigger: None,
                     at_ready: false,
                     train_base: Vec::new(),
                     v: if cold {
@@ -2042,9 +2125,7 @@ async fn status(ctx: &Ctx, id: &str, log_dir: Option<PathBuf>) -> anyhow::Result
     check_build_id(id)?;
     let cfg = ctx.load_config().ok();
     // A builder writes its local final before confirming wake and committing the run.
-    if let Some(d) = find_local(id, log_dir, cfg.as_ref())
-        .filter(|d| local_run(d) || cfg.as_ref().is_some_and(|c| !c.power.can_sleep))
-    {
+    if let Some(d) = find_local(id, log_dir, cfg.as_ref()).filter(|d| local_run(d)) {
         if let Some(local) = store::read_status(&d).filter(|s| !s.status.is_final())
             && let Some(cfg) = &cfg
             && let Ok(bus) = Bus::connect(cfg).await
@@ -2161,8 +2242,23 @@ async fn list(ctx: &Ctx, repo: Option<String>, failed: bool, limit: usize) -> an
             .filter(|_| s.status == BuildStatus::Queued)
             .map(|n| format!(" #{n}"))
             .unwrap_or_default();
+        let source = s
+            .source_head
+            .as_deref()
+            .map(|h| format!(" source {h}"))
+            .unwrap_or_default();
+        let tree = s
+            .tree
+            .as_deref()
+            .map(|t| format!(" tree {t}"))
+            .unwrap_or_default();
+        let reused = s
+            .reused
+            .as_ref()
+            .map(|u| format!(" reused {}", u.from))
+            .unwrap_or_default();
         println!(
-            "{} {} {head} {}/{} {}{place} {} errors {} failed {}",
+            "{} {} {head} {}/{} {}{place} {} errors {} failed {}{source}{tree}{reused}",
             s.id,
             s.repo,
             s.host,
@@ -3292,6 +3388,23 @@ mod tests {
         assert_eq!(s.status, BuildStatus::Stopped);
         assert_eq!(s.steps[1].status, StepStatus::Stopped);
         assert_eq!(s.reason.as_deref(), Some("the build's process is gone"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn progress_cannot_delay_a_receipt_or_run_past_the_wait_budget() {
+        let budget = Duration::from_secs(3);
+        let start = tokio::time::Instant::now();
+        let received = with_progress(async { 7 }, std::future::pending(), budget).await;
+        assert_eq!(received, 7);
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let receipt = async { rx.await.unwrap_err() };
+        let progress = async {
+            std::future::pending::<()>().await;
+            drop(tx);
+        };
+        with_progress(receipt, progress, budget).await;
+        assert_eq!(start.elapsed(), budget);
     }
 
     /// hgl-ai#1530: a job sent and not waited for counts as sent only once the hub records

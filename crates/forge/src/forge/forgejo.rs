@@ -29,6 +29,7 @@
 //! finished when `merge_at_head` answers, never accepted for later.
 
 pub mod adaptor;
+mod bump;
 pub mod findings;
 mod fleet;
 mod land;
@@ -62,6 +63,9 @@ use super::{
 };
 use crate::guard::Guard;
 
+/// Forgejo's default work-in-progress prefix: a pull request so titled is a draft. Writes add
+/// it; [`parse_pr`] takes it off again.
+const DRAFT_PREFIX: &str = "WIP: ";
 /// Items asked for per page (Forgejo's default `MAX_RESPONSE_ITEMS`).
 const PAGE_LIMIT: usize = 50;
 /// Entries asked for per tree page.
@@ -387,6 +391,12 @@ pub fn parse_pr(v: &Value) -> Result<PullRequest> {
         Some(Value::Bool(_) | Value::Null) => None,
         _ => return Err(bad("mergeable neither null nor a boolean")),
     };
+    // A draft's title is the one it was given, as on GitHub, without the prefix marking it.
+    let title = str_at(v, "/title").unwrap_or_default();
+    let title = match title.strip_prefix(DRAFT_PREFIX) {
+        Some(given) if draft => given.to_owned(),
+        _ => title,
+    };
     let mergeable_state = match (draft, mergeable) {
         (true, _) => "DRAFT",
         (false, Some(true)) => "CLEAN",
@@ -414,7 +424,7 @@ pub fn parse_pr(v: &Value) -> Result<PullRequest> {
         head_repo,
         base,
         draft,
-        title: str_at(v, "/title").unwrap_or_default(),
+        title,
         body: str_at(v, "/body").unwrap_or_default(),
         merge_commit,
         url: str_at(v, "/html_url").unwrap_or_default(),
@@ -2255,6 +2265,8 @@ impl Forge for ForgejoForge<'_> {
             ))
     }
 
+    /// One read is every label: unlike a list, Forgejo does not page this endpoint
+    /// (`ListIssueLabels`, v15.0.12: no page or limit, no count or `Link`; hgl-ai#1839).
     async fn issue_labels(&self, issue: &IssueRef) -> Result<Option<Vec<String>>> {
         let api = Self::issue_api(issue)?;
         let what = "issue labels";

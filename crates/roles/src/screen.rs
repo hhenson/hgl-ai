@@ -19,7 +19,9 @@ use tokio::task::JoinSet;
 use hgl_ai_bridge::{Bridge, BridgeError, FETCH_POLL, Result, down, lock::FileLock};
 use hgl_ai_seats::usage::UsageQueues;
 
-const CADENCE: Duration = Duration::from_secs(600);
+/// How long a decision on a matter with no issue number stays a follow-up, and how long a
+/// held note may wait: the back-test (hgl-ai#1762) applies the same expiry.
+pub const CADENCE: Duration = Duration::from_secs(600);
 const DIGEST_SIZE: usize = 10;
 
 /// Use the host connection for the lease, account usage, and read-only observations.
