@@ -426,18 +426,39 @@ async fn run_inner(
                 "give each client its own hub user: docs/install-profiles.md, Hub users",
             )
         } else {
-            let n = c.server.as_ref().map(|_| {
-                crate::users::Registry::load(sys, &env.expand(&c.paths.data_dir))
-                    .map(|r| r.users.len())
-                    .unwrap_or(0)
-            });
-            Check::ok(
-                "hub auth",
-                match n {
-                    Some(n) => format!("hub users ({n} registered)"),
-                    None => "hub user".to_string(),
-                },
-            )
+            let reg = c
+                .server
+                .as_ref()
+                .map(|_| crate::users::Registry::load(sys, &env.expand(&c.paths.data_dir)));
+            match reg {
+                Some(Err(e)) => Check::warn(
+                    "hub auth",
+                    format!(
+                        "cannot read the hub-user registry, so pending removals are unchecked: {e}"
+                    ),
+                    "check hub-users.toml in the server's data directory",
+                ),
+                // A removal the hub has not confirmed serving: the old credential may
+                // still work (hgl-ai#1623).
+                Some(Ok(r)) if !r.revoking.is_empty() => Check::warn(
+                    "hub auth",
+                    format!(
+                        "hub users ({} registered); removal not confirmed by the hub: {}",
+                        r.users.len(),
+                        r.revoking
+                            .iter()
+                            .map(|r| format!("{} ({})", r.name, crate::users::fingerprint(&r.nkey)))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                    "`hgl-ai server user apply` on the hub host finishes them",
+                ),
+                Some(Ok(r)) => Check::ok(
+                    "hub auth",
+                    format!("hub users ({} registered)", r.users.len()),
+                ),
+                None => Check::ok("hub auth", "hub user"),
+            }
         });
         let mut health_cfg = c.clone();
         health_cfg.hub.token_file = env.expand(shown).display().to_string();
@@ -1752,7 +1773,51 @@ fn worktree_builder_checks(sys: &dyn System, cfg: &Config, me: Option<&str>) -> 
         separated,
         seat_credential_role_check(own_role.as_deref()),
         credential_check,
+        snapshot_reach_check(sys, cfg, builder_uid, user),
     ]
+}
+
+/// hgl-ai#1926: the builder user reads and removes the bundles seats stage, so it must
+/// reach the snapshot directory without the seat's home being opened to it.
+fn snapshot_reach_check(
+    sys: &dyn System,
+    cfg: &Config,
+    builder_uid: Option<u32>,
+    user: Option<&str>,
+) -> Check {
+    let name = "builder snapshot dir";
+    let dir = match &cfg.builder.snapshot_dir {
+        Some(dir) => PathBuf::from(dir),
+        None => sys.env().expand(&cfg.paths.work_root).join("snapshots"),
+    };
+    let fix = "set [builder] snapshot_dir in the seat and builder configurations to a directory \
+               outside the seat home that the builder user can search and write";
+    let (Some(uid), Some(user)) = (builder_uid, user) else {
+        return Check::fail(
+            name,
+            format!(
+                "cannot resolve the builder user to check it reaches {}",
+                dir.display()
+            ),
+            fix,
+        );
+    };
+    let gids = sys
+        .query(&Cmd::new("id").args(["-G", user]).timeout(PROBE))
+        .ok()
+        .filter(|o| o.ok())
+        .map(|o| {
+            o.stdout
+                .split_whitespace()
+                .filter_map(|g| g.parse().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    let who = hgl_ai_config::builder::Account { uid, gids };
+    match hgl_ai_config::builder::snapshot_dir_unreachable(&dir, &who, |p| sys.entry(p)) {
+        None => Check::ok(name, format!("{user} reaches {}", dir.display())),
+        Some(why) => Check::fail(name, format!("builder {user}: {why}"), fix),
+    }
 }
 
 /// Evaluates the `builder credential` check from `symlink_metadata` fields and the current UID.
@@ -3150,11 +3215,17 @@ Max locked memory         8388608              8388608              bytes
     fn standard_separate_builder_config_passes_without_seat_lstat() {
         let dir = tempfile::tempdir().unwrap();
         let f = healthy(dir.path());
-        f.on(|c| {
+        // Never the uid running the test: the fixture's directories are its own.
+        // SAFETY: getuid has no preconditions.
+        let builder_uid = match unsafe { libc::getuid() } {
+            997 => 998,
+            _ => 997,
+        };
+        f.on(move |c| {
             let args: Vec<&str> = c.args.iter().map(String::as_str).collect();
             match (c.program.as_str(), args.as_slice()) {
                 ("id", ["-u"]) => Output::success("1002\n"),
-                ("id", ["-u", "builder"]) => Output::success("997\n"),
+                ("id", ["-u", "builder"]) => Output::success(format!("{builder_uid}\n")),
                 ("getent", ["passwd", "builder"]) => {
                     Output::success("builder:x:997:997::/home/builder:/sbin/nologin\n")
                 }
@@ -3164,11 +3235,50 @@ Max locked memory         8388608              8388608              bytes
         let mut cfg = Config::new("lab1");
         cfg.builder.user = Some("builder".into());
         cfg.builder.credential = None;
+        let mode = |p: &Path, m| {
+            std::fs::set_permissions(p, std::os::unix::fs::PermissionsExt::from_mode(m)).unwrap()
+        };
+        let shared = dir.path().join("srv/snapshots");
+        std::fs::create_dir_all(&shared).unwrap();
+        mode(dir.path(), 0o755);
+        mode(&dir.path().join("srv"), 0o755);
+        mode(&shared, 0o777);
+        cfg.builder.snapshot_dir = Some(shared.display().to_string());
         let checks = worktree_builder_checks(&f, &cfg, Some("seat"));
-        assert_eq!(checks.len(), 3);
+        assert_eq!(checks.len(), 4);
         assert!(
             checks.iter().all(|check| check.level == Level::Ok),
             "{checks:?}"
+        );
+
+        // hgl-ai#1926: the default snapshot dir under a private seat home is refused.
+        cfg.builder.snapshot_dir = None;
+        cfg.paths.work_root = f.env.home.join("hgl-ai/work").display().to_string();
+        std::fs::create_dir_all(f.env.home.join("hgl-ai/work")).unwrap();
+        mode(&f.env.home, 0o700);
+        let checks = worktree_builder_checks(&f, &cfg, Some("seat"));
+        let reach = checks
+            .iter()
+            .find(|c| c.name == "builder snapshot dir")
+            .unwrap();
+        assert_eq!(reach.level, Level::Fail, "{reach:?}");
+        assert!(reach.detail.contains("cannot search"), "{reach:?}");
+
+        // A link from the shared directory into the private home does not open it.
+        let link = dir.path().join("srv/link");
+        std::os::unix::fs::symlink(f.env.home.join("hgl-ai/work"), &link).unwrap();
+        cfg.builder.snapshot_dir = Some(link.join("snapshots").display().to_string());
+        let checks = worktree_builder_checks(&f, &cfg, Some("seat"));
+        let reach = checks
+            .iter()
+            .find(|c| c.name == "builder snapshot dir")
+            .unwrap();
+        assert_eq!(reach.level, Level::Fail, "{reach:?}");
+        assert!(
+            reach
+                .detail
+                .contains(&format!("search {} ", f.env.home.display())),
+            "{reach:?}"
         );
     }
 
@@ -5393,6 +5503,41 @@ base = "https://api.kimi.example.test/coding/v1"
         assert_eq!(auth.level, Level::Warn);
         assert!(auth.detail.contains("publish as the owner"), "{auth:?}");
         assert!(!any_fail(&cs));
+    }
+
+    /// hgl-ai#1623: on the hub host, a removal the hub has not confirmed is a warning.
+    #[tokio::test]
+    async fn warns_on_an_unconfirmed_hub_user_removal() {
+        let d = tempfile::tempdir().unwrap();
+        let f = healthy(d.path());
+        let mut cfg = crate::load_config(&f, &f.env).unwrap().unwrap();
+        cfg.server = Some(hgl_ai_config::Server {
+            auth: hgl_ai_config::HubAuth::Users,
+            ..Default::default()
+        });
+        crate::save_config(&f, &f.env, &cfg).unwrap();
+        let auth = |cs: &[Check]| cs.iter().find(|c| c.name == "hub auth").cloned().unwrap();
+        assert_eq!(auth(&run(&f, &FakeHub::up()).await).level, Level::Ok);
+        let data = f.env.expand(&cfg.paths.data_dir);
+        let mut reg = crate::users::Registry::default();
+        let key = nkeys::KeyPair::new_user().public_key();
+        reg.revoke("gone", &key);
+        reg.save(&f, &data).unwrap();
+        let w = auth(&run(&f, &FakeHub::up()).await);
+        assert_eq!(w.level, Level::Warn);
+        assert!(
+            w.detail.contains("not confirmed by the hub: gone ("),
+            "{w:?}"
+        );
+        assert!(
+            w.fix.as_deref().unwrap().contains("server user apply"),
+            "{w:?}"
+        );
+        // A registry that cannot be read is not an empty one.
+        std::fs::write(crate::users::registry_path(&data), "user = 1\n").unwrap();
+        let w = auth(&run(&f, &FakeHub::up()).await);
+        assert_eq!(w.level, Level::Warn);
+        assert!(w.detail.contains("pending removals are unchecked"), "{w:?}");
     }
 
     #[tokio::test]

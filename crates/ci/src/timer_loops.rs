@@ -163,6 +163,16 @@ const ALLOWED_WAITS: &[(&str, &str, &str)] = &[
     ("crates/bus/src/usage.rs", "usage_put", "CAS retry backoff"),
     (
         "crates/bus/src/usage.rs",
+        "usage_history_written",
+        "CAS retry backoff",
+    ),
+    (
+        "crates/bus/src/usage.rs",
+        "usage_forget",
+        "CAS retry backoff",
+    ),
+    (
+        "crates/bus/src/usage.rs",
         "usage_supersede",
         "CAS retry backoff",
     ),
@@ -495,8 +505,8 @@ const ALLOWED_WAITS: &[(&str, &str, &str)] = &[
     ),
     (
         "crates/install/src/server.rs",
-        "run_hub",
-        "hub process restart backoff",
+        "provision_locked",
+        "hub start: registry lock wait and provisioning retry (run_hub)",
     ),
     (
         "crates/install/src/service/ab_units.rs",

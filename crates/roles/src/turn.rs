@@ -810,10 +810,10 @@ impl<B: BusApi> Execution<'_, B> {
         if self.cfg.builder.worktree {
             match self
                 .cfg
-                .work_root()
+                .snapshot_dir()
                 .map_err(|e| e.to_string())
-                .and_then(|root| {
-                    hgl_ai_tree::layout::ensure_snapshot_root(&root).map_err(|e| e.to_string())
+                .and_then(|dir| {
+                    hgl_ai_tree::layout::ensure_snapshot_root(&dir).map_err(|e| e.to_string())
                 }) {
                 Ok(root) => writable.push(root),
                 Err(e) => {

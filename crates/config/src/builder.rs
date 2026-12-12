@@ -35,6 +35,12 @@ pub struct Builder {
     /// Route seat worktree builds through this host's own builder (one-host-first rollout).
     #[serde(default, skip_serializing_if = "is_no")]
     pub worktree: bool,
+    /// Where seats stage worktree snapshot bundles and the builder reads and removes them
+    /// (hgl-ai#1926): an absolute directory both users reach, the same in the seat and
+    /// builder configurations. Default `<work_root>/snapshots`, which a builder running as
+    /// another user cannot reach when `work_root` is under the seat user's private home.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_dir: Option<String>,
     /// Maximum retained Cargo intermediates on this builder, in GiB. Zero disables it.
     #[serde(default = "cache_gib", skip_serializing_if = "is_default_cache_gib")]
     pub cargo_cache_gib: u32,
@@ -91,6 +97,7 @@ impl Default for Builder {
             step_memory_gib: None,
             parallel_revisions: BTreeMap::new(),
             worktree: false,
+            snapshot_dir: None,
             cargo_cache_gib: cache_gib(),
             sdk: BTreeMap::new(),
             toolchains: default_toolchains(),
@@ -263,6 +270,158 @@ pub fn valid_digest(value: &str) -> bool {
     })
 }
 
+/// An OS account as permission bits see it: its uid and every group id it has.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Account {
+    pub uid: u32,
+    pub gids: Vec<u32>,
+}
+
+/// Owner, group and permission bits of one existing path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stat {
+    pub uid: u32,
+    pub gid: u32,
+    pub mode: u32,
+}
+
+impl Stat {
+    fn grants(&self, who: &Account, bits: u32) -> bool {
+        let shift = if who.uid == self.uid {
+            6
+        } else if who.gids.contains(&self.gid) {
+            3
+        } else {
+            0
+        };
+        (self.mode >> shift) & bits == bits
+    }
+}
+
+/// One existing path, not followed: a symlink and its target, a directory and its bits,
+/// or anything else.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Entry {
+    Link(std::path::PathBuf),
+    Dir(Stat),
+    Other,
+}
+
+impl Entry {
+    /// `lstat`, and `readlink` for a symlink.
+    pub fn of(p: &std::path::Path) -> std::io::Result<Entry> {
+        use std::os::unix::fs::MetadataExt as _;
+        let m = std::fs::symlink_metadata(p)?;
+        if m.file_type().is_symlink() {
+            return Ok(Entry::Link(std::fs::read_link(p)?));
+        }
+        if !m.is_dir() {
+            return Ok(Entry::Other);
+        }
+        Ok(Entry::Dir(Stat {
+            uid: m.uid(),
+            gid: m.gid(),
+            mode: m.mode() & 0o7777,
+        }))
+    }
+}
+
+/// Symlinks followed while resolving one path, as the kernel's limit.
+const MAX_LINKS: usize = 40;
+
+/// Why the builder account `who` cannot use the snapshot directory `dir` (hgl-ai#1926):
+/// it must search every existing directory it passes on the way, symlink targets resolved
+/// one component at a time, and, when `dir` exists, write it without a sticky bit it does
+/// not own (it removes seat-owned consumed bundles). `dir` is made absent with traversable
+/// parents and a writable root by the seat that stages first, so a missing tail needs
+/// nothing more. `entry` reads one path unfollowed; `NotFound` ends the existing part.
+pub fn snapshot_dir_unreachable(
+    dir: &std::path::Path,
+    who: &Account,
+    entry: impl Fn(&std::path::Path) -> std::io::Result<Entry>,
+) -> Option<String> {
+    use std::path::{Component, Path, PathBuf};
+    if !dir.is_absolute() {
+        return Some(format!("{} is not absolute", dir.display()));
+    }
+    if who.uid == 0 {
+        return None;
+    }
+    let deny = |path: &Path, st: &Stat, what: &str| {
+        format!(
+            "uid {} cannot {what} {} (owner {}, group {}, mode {:o})",
+            who.uid,
+            path.display(),
+            st.uid,
+            st.gid,
+            st.mode
+        )
+    };
+    // Still to resolve, next first.
+    let mut rest: Vec<std::ffi::OsString> = Vec::new();
+    let push = |rest: &mut Vec<std::ffi::OsString>, p: &Path| {
+        for c in p.components().rev() {
+            match c {
+                Component::Normal(n) => rest.push(n.to_os_string()),
+                Component::ParentDir => rest.push("..".into()),
+                Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
+            }
+        }
+    };
+    push(&mut rest, dir);
+    // Always a resolved directory: `/`, a directory entry, or a parent of one.
+    let mut path = PathBuf::from("/");
+    let mut links = 0;
+    loop {
+        let st = match entry(&path) {
+            Ok(Entry::Dir(st)) => st,
+            Ok(Entry::Link(_) | Entry::Other) => {
+                return Some(format!("{} changed while checked", path.display()));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(e) => return Some(format!("cannot inspect {}: {e}", path.display())),
+        };
+        let Some(name) = rest.pop() else {
+            if !st.grants(who, 0o3) {
+                return Some(deny(&path, &st, "search and write"));
+            }
+            if st.mode & 0o1000 != 0 && st.uid != who.uid {
+                return Some(deny(
+                    &path,
+                    &st,
+                    "remove seat-owned bundles from the sticky directory",
+                ));
+            }
+            return None;
+        };
+        if !st.grants(who, 0o1) {
+            return Some(deny(&path, &st, "search"));
+        }
+        if name == ".." {
+            path.pop();
+            continue;
+        }
+        let next = path.join(&name);
+        match entry(&next) {
+            Ok(Entry::Link(target)) => {
+                links += 1;
+                if links > MAX_LINKS {
+                    return Some(format!("too many symlinks under {}", dir.display()));
+                }
+                if target.is_absolute() {
+                    path = PathBuf::from("/");
+                }
+                push(&mut rest, &target);
+            }
+            Ok(Entry::Dir(_)) => path = next,
+            // The kernel's ENOTDIR: `..` never pops a file.
+            Ok(Entry::Other) => return Some(format!("{} is not a directory", next.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(e) => return Some(format!("cannot inspect {}: {e}", next.display())),
+        }
+    }
+}
+
 /// Check `[builder]` for host `host`.
 pub fn validate(b: &Builder, host: &str) -> Result<(), String> {
     if let Some(digest) = &b.image_digest
@@ -278,6 +437,17 @@ pub fn validate(b: &Builder, host: &str) -> Result<(), String> {
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
     }) {
         return Err("builder.user must be an OS user name".into());
+    }
+    if b.snapshot_dir.as_deref().is_some_and(|d| {
+        !std::path::Path::new(d).is_absolute()
+            || std::path::Path::new(d).components().any(|c| {
+                !matches!(
+                    c,
+                    std::path::Component::RootDir | std::path::Component::Normal(_)
+                )
+            })
+    }) {
+        return Err("builder.snapshot_dir must be an absolute path without `.` or `..`".into());
     }
     if b.concurrency == 0 {
         return Err("builder.concurrency must be at least 1".into());
@@ -400,6 +570,128 @@ duration = "30m"
         config.duration = "1h".into();
         config.tz = Some("invalid zone".into());
         assert!(config.schedule().is_err());
+    }
+
+    #[test]
+    fn the_builder_must_reach_the_snapshot_dir() {
+        use std::collections::BTreeMap;
+        use std::path::Path;
+        let seat = 1000;
+        let builder = Account {
+            uid: 1001,
+            gids: vec![1001, 2000],
+        };
+        let node = |uid, gid, mode| Entry::Dir(Stat { uid, gid, mode });
+        let link = |to: &str| Entry::Link(to.into());
+        let host: BTreeMap<&str, Entry> = BTreeMap::from([
+            ("/", node(0, 0, 0o755)),
+            ("/home", node(0, 0, 0o755)),
+            ("/home/seat", node(seat, seat, 0o700)),
+            ("/home/seat/work", node(seat, seat, 0o755)),
+            ("/home/seat/work/snapshots", node(seat, seat, 0o777)),
+            ("/srv", node(0, 0, 0o755)),
+            ("/srv/hgl", node(0, 2000, 0o770)),
+            ("/srv/hgl/snapshots", node(seat, 2000, 0o2770)),
+            ("/srv/ro", node(0, 0, 0o755)),
+            ("/srv/ro/snapshots", node(seat, seat, 0o755)),
+            // Sticky: only the directory's owner may remove the seat's bundles.
+            ("/srv/sticky", node(0, 0, 0o1777)),
+            ("/srv/shared-sticky", node(seat, 2000, 0o3770)),
+            ("/srv/own-sticky", node(builder.uid, 2000, 0o3770)),
+            // Links into the private home, absolute and relative, and through another link.
+            ("/srv/abs", link("/home/seat/work")),
+            ("/srv/rel", link("../home/seat/work")),
+            ("/srv/hop", link("/srv/abs")),
+            ("/srv/ok", link("hgl")),
+            ("/srv/loop", link("/srv/loop")),
+            // A 0755 file is no directory, whatever its execute bit: `..` cannot pop it.
+            ("/srv/hgl/tool", Entry::Other),
+            ("/srv/via-file", link("hgl/tool/../snapshots")),
+        ]);
+        let reach = |dir: &str| {
+            snapshot_dir_unreachable(Path::new(dir), &builder, |p| {
+                host.get(p.to_str().unwrap())
+                    .cloned()
+                    .ok_or_else(|| std::io::ErrorKind::NotFound.into())
+            })
+        };
+        let why = reach("/home/seat/work/snapshots").unwrap();
+        assert!(why.contains("search /home/seat "), "{why}");
+        assert_eq!(reach("/srv/hgl/snapshots"), None, "through its group");
+        assert_eq!(reach("/srv/hgl/new/snapshots"), None, "made by the seat");
+        assert!(reach("/srv/ro/snapshots").unwrap().contains("write"));
+        assert!(reach("/home/seat/x").is_some(), "the private home stops it");
+        for sticky in ["/srv/sticky", "/srv/shared-sticky"] {
+            let why = reach(sticky).unwrap();
+            assert!(why.contains("sticky"), "{why}");
+        }
+        assert_eq!(reach("/srv/own-sticky"), None, "the builder owns it");
+        for linked in [
+            "/srv/abs/snapshots",
+            "/srv/rel/snapshots",
+            "/srv/hop/snapshots",
+        ] {
+            let why = reach(linked).unwrap();
+            assert!(why.contains("search /home/seat "), "{linked}: {why}");
+        }
+        assert_eq!(
+            reach("/srv/ok/snapshots"),
+            None,
+            "a link inside reachable dirs"
+        );
+        assert!(reach("/srv/loop/x").unwrap().contains("too many symlinks"));
+        assert_eq!(reach("/srv/hgl/snapshots"), None, "the target itself");
+        for through in [
+            "/srv/via-file",
+            "/srv/hgl/tool/../snapshots",
+            "/srv/hgl/tool/x",
+        ] {
+            let why = reach(through).unwrap();
+            assert!(
+                why.contains("/srv/hgl/tool is not a directory"),
+                "{through}: {why}"
+            );
+        }
+        let root = Account {
+            uid: 0,
+            gids: vec![0],
+        };
+        assert_eq!(
+            snapshot_dir_unreachable(Path::new("/home/seat/work/snapshots"), &root, |_| {
+                unreachable!()
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn entries_keep_their_kind() {
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join("tool");
+        std::fs::write(&file, b"").unwrap();
+        std::os::unix::fs::symlink("tool", d.path().join("link")).unwrap();
+        assert!(matches!(Entry::of(d.path()), Ok(Entry::Dir(_))));
+        assert_eq!(Entry::of(&file).unwrap(), Entry::Other);
+        assert_eq!(
+            Entry::of(&d.path().join("link")).unwrap(),
+            Entry::Link("tool".into())
+        );
+    }
+
+    #[test]
+    fn snapshot_dir_is_absolute() {
+        for (dir, valid) in [
+            ("/srv/hgl-ai/snapshots", true),
+            ("~/snapshots", false),
+            ("snapshots", false),
+            ("/srv/../home/x", false),
+        ] {
+            let b = Builder {
+                snapshot_dir: Some(dir.into()),
+                ..Builder::default()
+            };
+            assert_eq!(validate(&b, "host").is_ok(), valid, "{dir}");
+        }
     }
 
     #[test]

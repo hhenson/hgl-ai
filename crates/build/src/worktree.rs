@@ -14,9 +14,10 @@ pub struct Snapshot {
     pub source: PathBuf,
 }
 
-pub fn staged_path(work_root: &Path, id: &str) -> Result<PathBuf, String> {
+/// The bundle of build `id` in the snapshot directory `dir` (`Config::snapshot_dir`).
+pub fn staged_path(dir: &Path, id: &str) -> Result<PathBuf, String> {
     check_build_id(id).map_err(|e| e.to_string())?;
-    Ok(work_root.join("snapshots").join(format!("{id}.bundle")))
+    Ok(dir.join(format!("{id}.bundle")))
 }
 
 struct Scratch(PathBuf);
@@ -29,12 +30,12 @@ impl Drop for Scratch {
 
 /// Commit `src` as it stands through a private index, then export that otherwise
 /// unreferenced commit through a temporary repository and ref. Neither the checkout's real
-/// index nor any of its refs is written.
-pub fn stage(src: &Path, work_root: &Path, id: &str) -> Result<Snapshot, String> {
+/// index nor any of its refs is written. The bundle goes in the snapshot directory `dir`.
+pub fn stage(src: &Path, dir: &Path, id: &str) -> Result<Snapshot, String> {
     use std::os::unix::fs::PermissionsExt as _;
 
-    let source = staged_path(work_root, id)?;
-    let root = hgl_ai_tree::layout::ensure_snapshot_root(work_root).map_err(|e| e.to_string())?;
+    let source = staged_path(dir, id)?;
+    let root = hgl_ai_tree::layout::ensure_snapshot_root(dir).map_err(|e| e.to_string())?;
     let source = root.join(source.file_name().expect("a bundle file name"));
     let scratch = root.join(format!(".{id}.{}.tmp", std::process::id()));
     std::fs::create_dir(&scratch)
@@ -332,12 +333,12 @@ mod tests {
         let mut job: BuildJob = serde_json::from_value(serde_json::json!({
             "v": 3, "id": "20261207-120000-abcdef", "repo": "demo",
             "head": "a".repeat(40), "issue": 7, "worktree": true,
-            "source": staged_path(tmp.path(), "20261207-120000-abcdef")
+            "source": staged_path(&tmp.path().join("snapshots"), "20261207-120000-abcdef")
                 .unwrap().display().to_string(),
             "reply_to": "r-20261207-120000-abcdef", "requester": "w1",
         }))
         .unwrap();
-        let path = staged_path(tmp.path(), &job.id).unwrap();
+        let path = staged_path(&tmp.path().join("snapshots"), &job.id).unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, b"bundle").unwrap();
         drop(ConsumedSnapshot::of(Some(path.parent().unwrap()), &job));

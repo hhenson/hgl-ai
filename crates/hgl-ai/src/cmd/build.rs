@@ -1317,8 +1317,8 @@ async fn run_worktree(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
             b.reason.as_deref().unwrap_or("no reason given")
         );
     }
-    let snapshot =
-        hgl_ai_build::worktree::stage(&src, &cfg.work_root()?, &id).map_err(anyhow::Error::msg)?;
+    let snapshot = hgl_ai_build::worktree::stage(&src, &cfg.snapshot_dir()?, &id)
+        .map_err(anyhow::Error::msg)?;
     job.head = snapshot.head.clone();
     job.source = Some(snapshot.source.display().to_string());
     let discard = hgl_ai_build::worktree::ConsumedSnapshot::of(snapshot.source.parent(), &job);

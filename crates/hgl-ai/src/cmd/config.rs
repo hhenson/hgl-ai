@@ -54,6 +54,7 @@ fn check(ctx: &Ctx, file: &std::path::Path) -> anyhow::Result<i32> {
             for m in cfg.missing_deployment_values() {
                 problems.push(format!("missing {}: {}; fix: {}", m.name, m.detail, m.fix));
             }
+            problems.extend(snapshot_reach(&cfg));
         }
         Err(e) => problems.push(e.to_string()),
     }
@@ -71,6 +72,45 @@ fn check(ctx: &Ctx, file: &std::path::Path) -> anyhow::Result<i32> {
     } else {
         EXIT_FAIL
     })
+}
+
+/// hgl-ai#1926: `[builder] worktree = true` with a separate builder user needs that user
+/// to reach the snapshot directory; a seat home it cannot search refuses the configuration.
+fn snapshot_reach(cfg: &hgl_ai_config::Config) -> Option<String> {
+    let user = cfg
+        .builder
+        .user
+        .as_deref()
+        .filter(|_| cfg.builder.worktree)?;
+    let fix = "fix: set [builder] snapshot_dir in the seat and builder configurations to a \
+               directory outside the seat home that the builder user can search and write";
+    let dir = match cfg.snapshot_dir() {
+        Ok(dir) => dir,
+        Err(e) => return Some(format!("builder snapshot dir: {e}")),
+    };
+    let id = |arg: &str| {
+        std::process::Command::new("id")
+            .args([arg, user])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+    };
+    let uid = id("-u").and_then(|o| o.trim().parse().ok());
+    let gids = id("-G").map(|o| {
+        o.split_whitespace()
+            .filter_map(|g| g.parse().ok())
+            .collect()
+    });
+    let (Some(uid), Some(gids)) = (uid, gids) else {
+        return Some(format!(
+            "builder snapshot dir: cannot resolve builder user {user} to check it reaches {}; {fix}",
+            dir.display()
+        ));
+    };
+    let who = hgl_ai_config::builder::Account { uid, gids };
+    hgl_ai_config::builder::snapshot_dir_unreachable(&dir, &who, hgl_ai_config::builder::Entry::of)
+        .map(|why| format!("builder snapshot dir: builder {user}: {why}; {fix}"))
 }
 
 #[cfg(test)]

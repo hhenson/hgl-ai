@@ -133,10 +133,29 @@ pub struct User {
     pub created_at: String,
 }
 
+/// A removal the hub has not confirmed: the key it may still accept, and whose it was.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Revoked {
+    pub name: String,
+    pub nkey: String,
+}
+
 /// `<data_dir>/hub-users.toml`
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Registry {
+    /// The handoff id of a system install whose server step wrote this and whose last
+    /// step (`server user apply --handoff ID`, after the hub starts and `init` provisions
+    /// as its admin) has not run: user changes wait for it, so none lands between them,
+    /// and only that step ends it (hgl-ai#1624).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installing: Option<String>,
+    /// Keys removed here that the hub has not yet confirmed no longer serving: kept
+    /// until a change it confirms, which finishes them (hgl-ai#1623). Each is bound to
+    /// the key it revokes, so a later user of the same name is not touched.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub revoking: Vec<Revoked>,
     #[serde(default, rename = "user")]
     pub users: Vec<User>,
     /// A public key with no rights, new at each write of `nats.conf` and never stored:
@@ -223,6 +242,15 @@ impl Registry {
         if let Some(u) = self.users.iter().find(|u| u.nkey == nkey && u.name != name) {
             return Err(other(format!("that key is already hub user {}", u.name)));
         }
+        // Its removal may not be finished: an old credential file of it may remain, and
+        // the hub may not have confirmed anything yet (hgl-ai#1623).
+        if let Some(r) = self.revoking.iter().find(|r| r.nkey == nkey) {
+            return Err(other(format!(
+                "that key's removal from hub user {} is not finished; run \
+                 `hgl-ai server user apply` first",
+                r.name
+            )));
+        }
         let user = User {
             name: name.to_string(),
             role,
@@ -239,6 +267,22 @@ impl Registry {
         let before = self.users.len();
         self.users.retain(|u| u.name != name);
         self.users.len() != before
+    }
+
+    /// Hold the removal of `name`'s key `nkey` pending until the hub confirms it.
+    pub fn revoke(&mut self, name: &str, nkey: &str) {
+        let r = Revoked {
+            name: name.to_string(),
+            nkey: nkey.to_string(),
+        };
+        if !self.revoking.contains(&r) {
+            self.revoking.push(r);
+        }
+    }
+
+    /// Whether a removal of a key of `name` is pending.
+    pub fn is_revoking(&self, name: &str) -> bool {
+        self.revoking.iter().any(|r| r.name == name)
     }
 }
 

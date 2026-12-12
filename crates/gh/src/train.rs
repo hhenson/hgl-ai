@@ -5643,9 +5643,10 @@ async fn step_pass<G: crate::exec::Gh>(
         };
         let mut snapshot = read(bus, repo).await?;
         snapshot.coordinator = coordinator;
+        // Keep both large alternatives out of the pass frame during nested gate checks.
         if let Some(pending) = snapshot.train.pending.clone() {
             let before = snapshot.train.left.len();
-            let pass = settle_pending(
+            let pass = Box::pin(settle_pending(
                 gh,
                 settings,
                 bus,
@@ -5655,7 +5656,7 @@ async fn step_pass<G: crate::exec::Gh>(
                 pending,
                 url,
                 false,
-            )
+            ))
             .await?;
             if coordinator && snapshot.train.left.len() > before {
                 let left = &snapshot.train.left[before..];
@@ -5713,7 +5714,7 @@ async fn step_pass<G: crate::exec::Gh>(
             }
         }
         let revision = snapshot.revision;
-        let mut pass = step_existing(
+        let mut pass = Box::pin(step_existing(
             gh,
             settings,
             bus,
@@ -5724,7 +5725,7 @@ async fn step_pass<G: crate::exec::Gh>(
             &infos,
             url,
             false,
-        )
+        ))
         .await?;
         let settled = snapshot.revision != revision;
         if settled && (!coordinator || snapshot.train.left.is_empty()) {
