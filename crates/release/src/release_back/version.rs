@@ -152,6 +152,11 @@ pub struct PublicationProof {
     pub taps: Vec<String>,
 }
 
+/// Checkpoint a verified tap intent or its exact readback in the same version CAS.
+pub trait TapJournal: Send {
+    fn save_tap(&mut self, key: String, value: Value) -> BoxFuture<'_, Result<()>>;
+}
+
 /// The public provider's entries a version publication needs (FORGE-2: results, not means).
 pub trait VersionPublicPort: Send + Sync {
     /// Refuse a different release from the one this invocation is configured to publish.
@@ -164,6 +169,12 @@ pub trait VersionPublicPort: Send + Sync {
     }
     /// The login the provider's writes are authenticated as.
     fn login(&self) -> BoxFuture<'_, Result<String>>;
+    /// Check prerequisites before requesting a release back or starting publication.
+    fn preflight<'a>(
+        &'a self,
+        repo: &'a str,
+        record: &'a VersionRecord,
+    ) -> BoxFuture<'a, Result<()>>;
     /// The monitored release workflows.
     fn workflows(&self) -> Vec<String>;
     /// The commit `tag` names, if it exists.
@@ -173,7 +184,7 @@ pub trait VersionPublicPort: Send + Sync {
         tag: &'a str,
     ) -> BoxFuture<'a, Result<Option<String>>>;
     /// Check the publication targets and tag workflows at R before recording a push.
-    fn preflight<'a>(
+    fn preflight_tag<'a>(
         &'a self,
         repo: &'a str,
         record: &'a VersionRecord,
@@ -206,9 +217,9 @@ pub trait VersionPublicPort: Send + Sync {
     fn verify_publication<'a>(
         &'a self,
         repo: &'a str,
-        version: &'a str,
-        tag: &'a str,
+        record: &'a VersionRecord,
         commit: &'a str,
+        journal: &'a mut dyn TapJournal,
     ) -> BoxFuture<'a, Result<PublicationProof>>;
 }
 
@@ -276,6 +287,69 @@ struct State<'a> {
     repo: String,
     rec: VersionRecord,
     rev: u64,
+}
+
+/// Direct bumps hold the bump lease through the readback. Publication at R
+/// instead shares the version CAS with other passes, including during the push.
+pub(crate) struct VersionTapJournal<'a> {
+    pub store: &'a dyn ReleaseStore,
+    pub repo: &'a str,
+    pub rec: &'a mut VersionRecord,
+    pub rev: &'a mut u64,
+}
+
+impl TapJournal for VersionTapJournal<'_> {
+    fn save_tap(&mut self, key: String, value: Value) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            let mut next = self.rec.clone();
+            next.rest.insert(key.clone(), value.clone());
+            let mut rev = *self.rev;
+            loop {
+                match self.store.save_version(self.repo, &next, rev).await {
+                    Ok(saved) => {
+                        *self.rec = next;
+                        *self.rev = saved;
+                        return Ok(());
+                    }
+                    Err(conflict @ Error::Bus(hgl_ai_bus::BusError::Conflict { .. }))
+                        if value["confirmed"] == true =>
+                    {
+                        // Reapply only this exact readback. A competing pass may
+                        // have re-saved the same intent and stopped before pushing.
+                        let Some((latest, current)) = self.store.load_version(self.repo).await?
+                        else {
+                            return Err(conflict);
+                        };
+                        // The publication identity is (tag, R, id). Rebase only
+                        // this confirmation onto the latest dispatch/run progress.
+                        let same_publication = matches!(
+                            (&self.rec.publication, &latest.publication),
+                            (Some(ours), Some(theirs)) if ours.tag == theirs.tag
+                                && ours.release_commit == theirs.release_commit
+                                && ours.id == theirs.id
+                        );
+                        if current <= rev || latest.done || latest.superseded || !same_publication {
+                            return Err(conflict);
+                        }
+                        if latest.rest.get(&key) == Some(&value) {
+                            *self.rec = latest;
+                            *self.rev = current;
+                            return Ok(());
+                        }
+                        let mut pending = value.clone();
+                        pending["confirmed"] = false.into();
+                        if latest.rest.get(&key) != Some(&pending) {
+                            return Err(conflict);
+                        }
+                        next = latest;
+                        next.rest.insert(key.clone(), value.clone());
+                        rev = current;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        })
+    }
 }
 
 impl State<'_> {
@@ -403,6 +477,8 @@ pub async fn publish_pass(
         rec,
         rev,
     };
+
+    port.preflight(&repo, &st.rec).await?;
 
     // M's tree, carried with the request.
     if st.rec.tree.is_none() {
@@ -548,7 +624,7 @@ pub async fn publish_pass(
                     "FORGE-17: the tag push is the owner's authorised step; run it with the owner's credential",
                 ));
             }
-            port.preflight(&repo, &st.rec, &r).await?;
+            port.preflight_tag(&repo, &st.rec, &r).await?;
             if st.publication().tag_push_started.is_none() {
                 st.publication().tag_push_started = Some(opts.now.to_rfc3339());
                 st.save().await?;
@@ -647,8 +723,15 @@ pub async fn publish_pass(
     }
 
     // Proof of publication: the assets and the tap pull request, verified at R.
+    let snapshot = st.rec.clone();
+    let mut journal = VersionTapJournal {
+        store,
+        repo: &repo,
+        rec: &mut st.rec,
+        rev: &mut st.rev,
+    };
     let proof = match port
-        .verify_publication(&repo, &st.rec.next.clone(), &tag, &r)
+        .verify_publication(&repo, &snapshot, &r, &mut journal)
         .await
     {
         Ok(proof) => proof,

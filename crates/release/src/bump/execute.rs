@@ -7,9 +7,7 @@ use serde_json::Value;
 use std::time::Duration;
 
 use super::{
-    BumpRepo, PlanOpts, Release, TargetIdentity,
-    config::{TapFlow, Target, TriggerKind},
-    get, plan_snapshot, publish,
+    BumpRepo, PlanOpts, Release, TargetIdentity, config::TriggerKind, get, plan_snapshot, publish,
 };
 use crate::{
     Error, Result, Settings,
@@ -46,8 +44,6 @@ pub trait LandingProgress {
 pub struct Hooks<'a, L, P, R, F> {
     pub locks: &'a L,
     pub progress: &'a P,
-    /// Check local publication credentials against the selected release.
-    pub check_release: &'a (dyn Fn(&Release) -> std::result::Result<(), String> + Sync),
     pub request_review: R,
     pub land: F,
 }
@@ -61,7 +57,6 @@ impl<'a, L, P, R, F> Hooks<'a, L, P, R, F> {
         Self {
             locks,
             progress,
-            check_release: &|_| Ok(()),
             request_review,
             land,
         }
@@ -121,7 +116,7 @@ impl std::fmt::Display for Report {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Record {
     pub name: String,
     pub base: String,
@@ -132,9 +127,9 @@ pub(super) struct Record {
     target: Option<TargetIdentity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     public_target: Option<TargetIdentity>,
-    revision: u64,
+    pub(super) revision: u64,
     created: String,
-    merge_targets: Vec<String>,
+    pub(super) merge_targets: Vec<String>,
     head: Option<String>,
     pr: Option<u64>,
     landed: Option<String>,
@@ -145,7 +140,7 @@ pub(super) struct Record {
     done: bool,
     /// FORGE-17's fields (M's tree, R, the publication intent, supersession), kept as written.
     #[serde(flatten, default)]
-    extra: serde_json::Map<String, Value>,
+    pub(super) extra: serde_json::Map<String, Value>,
 }
 impl Record {
     fn branch(&self) -> String {
@@ -174,30 +169,18 @@ impl Record {
             }
         }
     }
+}
 
-    /// The fields publication checks read, for a version FORGE-17 publishes at R.
-    pub(super) fn for_publication(name: &str, next: &str, tag: &str) -> Self {
-        Record {
-            name: name.into(),
-            base: String::new(),
-            current: String::new(),
-            next: next.into(),
-            tag: tag.into(),
-            target: None,
-            public_target: None,
-            revision: 0,
-            created: String::new(),
-            merge_targets: Vec::new(),
-            head: None,
-            pr: None,
-            landed: None,
-            tag_intent: false,
-            tagged: false,
-            status_after: None,
-            report: None,
-            done: false,
-            extra: serde_json::Map::new(),
-        }
+impl crate::release_back::version::TapJournal for (&mut Journal<'_>, &mut Record) {
+    fn save_tap(
+        &mut self,
+        key: String,
+        value: Value,
+    ) -> crate::release_back::port::BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            self.1.extra.insert(key, value);
+            self.0.save(self.1).await
+        })
     }
 }
 
@@ -597,20 +580,9 @@ async fn run<G: Gh, L: LockAcquire, P: LandingProgress>(
     let release::Entry::Sources(release) = config.select(repo, Some(name))? else {
         return Err(invalid("execution requires explicit version sources"));
     };
-    if !matches!(release.trigger.kind, TriggerKind::Tag)
-        || release.trigger.workflows.is_empty()
-        || release.targets.iter().any(|t| {
-            matches!(
-                t,
-                Target::HomebrewTap {
-                    flow: TapFlow::Bottle,
-                    ..
-                }
-            )
-        })
-    {
+    if !matches!(release.trigger.kind, TriggerKind::Tag) || release.trigger.workflows.is_empty() {
         return Err(invalid(
-            "execution supports tag triggers with monitored workflows, GitHub assets and workflow-pr tap targets",
+            "execution supports tag triggers with monitored workflows, GitHub assets and workflow-created tap pull requests",
         ));
     }
     let merge = if opts.merge_tap {
@@ -618,7 +590,6 @@ async fn run<G: Gh, L: LockAcquire, P: LandingProgress>(
     } else {
         opts.merge
     };
-    (hooks.check_release)(release).map_err(invalid)?;
     if fork
         && let Some(r) = &saved
         && r.name == name
@@ -1027,10 +998,9 @@ impl<G: Gh> Operation<'_, G> {
                 release_guard,
                 release,
                 target,
-                r,
+                &r.clone(),
+                &mut (&mut *journal, &mut *r),
                 &merged,
-                &r.merge_targets,
-                None,
                 deadline,
                 self.interval,
             )

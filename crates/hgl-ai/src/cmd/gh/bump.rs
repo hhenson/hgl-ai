@@ -97,12 +97,7 @@ pub(super) async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             merge_tap: args.merge_tap,
             interval: std::time::Duration::from_secs(30),
         };
-        let check_taps = |release: &bump::Release| {
-            super::release_back::tap_clients(&cfg, &settings, release)
-                .map(|_| ())
-                .map_err(|e| e.to_string())
-        };
-        let mut hooks = bump::Hooks::new(
+        let hooks = bump::Hooks::new(
             &HubLocks,
             &HubProgress,
             async |guard, pr, head| {
@@ -117,9 +112,6 @@ pub(super) async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                     .map_err(|e| *e)
             },
         );
-        if bump::released_back(&settings, &repo) {
-            hooks.check_release = &check_taps;
-        }
         let result = Box::pin(bump::execute(
             &gh,
             &fleet,

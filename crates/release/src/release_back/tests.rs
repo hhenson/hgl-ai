@@ -249,6 +249,58 @@ fn run_git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8(out.stdout).unwrap().trim().to_string()
 }
 
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn evicted_release_revision_recovers_the_checked_base_not_the_new_import() {
+    let fork = GitFixture::new("config");
+    let original = include_str!("../../../../release.toml");
+    let base = fork.commit_file("release.toml", original, "checked configuration");
+    fork.commit_file(
+        "release.toml",
+        &original.replace("merge = false", "merge = true"),
+        "later defaults",
+    );
+    let endpoint = GitEndpoint::unauthenticated(fork.url());
+    let recovered = super::git::ReleaseWorkspace::release_config_at_base(&endpoint, &base)
+        .await
+        .unwrap();
+    assert_eq!(recovered, original);
+    assert!(
+        super::git::ReleaseWorkspace::release_config_at_base(&endpoint, &"a".repeat(40))
+            .await
+            .is_err()
+    );
+}
+
+#[cfg(all(feature = "integration-tests", unix))]
+#[tokio::test]
+async fn evicted_release_revision_follows_only_in_tree_release_links_at_base() {
+    use super::git::ReleaseWorkspace;
+    let fork = GitFixture::new("linked-config");
+    let link = fork.work.join("release.toml");
+    let target = "config/release.toml";
+    std::os::unix::fs::symlink(target, &link).unwrap();
+    run_git(&fork.work, &["add", "release.toml"]);
+    let original = include_str!("../../../../release.toml");
+    let base = fork.commit_file(target, original, "checked linked configuration");
+    fork.commit_file(target, "later defaults", "change link target contents");
+    let endpoint = GitEndpoint::unauthenticated(fork.url());
+    let recovered = ReleaseWorkspace::release_config_at_base(&endpoint, &base)
+        .await
+        .unwrap();
+    assert_eq!(recovered, original);
+
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink("../outside.toml", &link).unwrap();
+    run_git(&fork.work, &["add", "release.toml"]);
+    let outside = fork.commit_file(target, original, "link outside the tree");
+    assert!(
+        ReleaseWorkspace::release_config_at_base(&endpoint, &outside)
+            .await
+            .is_err()
+    );
+}
+
 /// Scripted `ReleaseForgePort` backed by local bare repositories and an in-memory PR table.
 struct ScriptedPort {
     version_blocked: Mutex<bool>,
