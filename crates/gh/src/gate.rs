@@ -3018,6 +3018,9 @@ async fn merge_step<F: Forge>(
     }
 }
 
+#[cfg(all(test, feature = "integration-tests"))]
+pub(crate) use owner_questions::check as check_owner_questions;
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -22,7 +22,7 @@ impl OwnerQuestion {
     }
 }
 
-pub(super) async fn check<F: Forge>(
+pub(crate) async fn check<F: Forge>(
     forge: &F,
     s: &Settings,
     bus: Option<&Bus>,
@@ -319,7 +319,14 @@ mod tests {
         for (owner_bar, expected) in [(true, CarGate::Wait), (false, CarGate::Ready)] {
             let mut fx = gate_fixture(&pr);
             fx.s.gates.get_mut(REPO).unwrap().owner_bar = owner_bar;
-            fx.api.state().issue(980).labels.push(1);
+            fx.api.set(|r| {
+                r.pulls.get_mut(&7).unwrap().body = Some("Closes-task: #42\nCloses #42".into());
+                r.issue(42).timeline.push(json!({
+                    "id":1, "ref_action":"closes",
+                    "ref_issue":{"number":7,"repository":{"full_name":fx.s.full(REPO)}}
+                }));
+                r.issue(980).labels.push(1);
+            });
             let adapter = GateAdapter {
                 gh: &fx.gh,
                 settings: &fx.s,
@@ -329,13 +336,14 @@ mod tests {
                 builds: None,
             };
             assert_eq!(fx.run(adapter.inspect(&car, MAIN)).await.unwrap(), expected);
-            assert_eq!(
-                fx.api
-                    .calls()
-                    .iter()
-                    .any(|call| call.path.ends_with("/issues/980/labels")),
-                owner_bar
-            );
+            let calls = fx.api.calls();
+            for route in ["/issues/42/timeline", "/issues/980/labels"] {
+                assert_eq!(
+                    calls.iter().any(|call| call.path.ends_with(route)),
+                    owner_bar,
+                    "{route}"
+                );
+            }
         }
     }
 

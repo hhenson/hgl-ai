@@ -5030,20 +5030,41 @@ async fn github_renames_mixed_case_legacy_objects() {
 // #1782: the GitHub provider rejects a malformed success body (#1838).
 #[tokio::test]
 async fn github_refuses_a_truncated_comment_answer() {
-    let gh = FakeGh::default().on("-X POST", "{\"id\":");
-    let forge = GithubForge::new(&gh, "hhenson");
-    assert!(forge.post_comment("alpha", 7, "Approved").await.is_err());
-    assert_eq!(gh.sent_bodies("issues/7/comments"), ["Approved"]);
+    let s = settings();
+    let gh = FakeGh::default()
+        .once("issues/7/comments?", "[]")
+        .on("-X POST", "{\"id\":");
+    let post = async |gh: &_| {
+        let forge = GithubForge::new(gh, &s.owner);
+        crate::verdict::post_once(&forge, &s, "alpha", 7, "Approved", HEAD, "Approved").await
+    };
+    assert!(
+        matches!(post(&gh).await, Err(Error::Response { what, .. }) if what.ends_with("issues/7/comments"))
+    );
+    let sent = gh.sent_bodies("issues/7/comments");
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].contains(&format!("hgl-ai-op:Approved:alpha#7:{HEAD}")));
+    let persisted = json!([{"user":{"login":s.note_authors[0]}, "body":sent[0]}]);
+    let gh = gh.on("issues/7/comments?", &persisted.to_string());
+    post(&gh).await.unwrap();
+    assert_eq!(gh.sent_bodies("issues/7/comments"), sent);
 }
 
 // #1782: a missing continuation is an error, unlike a missing branch guess (#1839).
 #[tokio::test]
 async fn github_refuses_a_missing_second_issue_labels_page() {
     let next = "https://api.github.com/repos/hhenson/alpha/issues/980/labels?page=2";
-    let gh = FakeGh::default().fail(next, "gh: Not Found (HTTP 404)").on(
-        "issues/980/labels?",
-        &format!("HTTP/2 200\nLink: <{next}>; rel=\"next\"\n\n[]"),
-    );
+    let closing = json!({"data":{"repository":{"pullRequest":{"closingIssuesReferences":{
+        "nodes":[], "pageInfo":{"hasNextPage":false}
+    }}}}});
+    let gh = FakeGh::default()
+        .on("closingIssuesReferences", &closing.to_string())
+        .on("issues/7/labels?", "[]")
+        .fail(next, "gh: Not Found (HTTP 404)")
+        .on(
+            "issues/980/labels?",
+            &format!("HTTP/2 200\nLink: <{next}>; rel=\"next\"\n\n[]"),
+        );
     let forge = GithubForge::new(&gh, "hhenson");
     assert!(
         forge
@@ -5051,4 +5072,33 @@ async fn github_refuses_a_missing_second_issue_labels_page() {
             .await
             .is_err()
     );
+    #[cfg(feature = "integration-tests")]
+    {
+        let Some(h) = crate::live_tests::hub() else {
+            return;
+        };
+        let bus = crate::live_tests::bus(&h).await;
+        let s = settings();
+        let pr = gate::Pr::from_rest(&crate::testutil::json("pr-open.json")).unwrap();
+        // Only the branch names 980. Its first page may be absent, its second may not.
+        let err = gate::check_owner_questions(
+            &forge,
+            &s,
+            Some(&bus),
+            "alpha",
+            &pr,
+            &["needs-owner".into()],
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("reading owner-question labels"),
+            "{err}"
+        );
+        assert_eq!(
+            gh.calls().iter().filter(|call| call.contains(next)).count(),
+            2
+        );
+    }
 }

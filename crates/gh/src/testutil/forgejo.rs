@@ -80,6 +80,15 @@ impl Fixture {
         );
         result
     }
+
+    /// Check the wire representation itself, including fields the provider discards.
+    async fn get(&self, route: &str) -> Reply {
+        let url = format!("{FORGEJO_API}/repos/{}/{route}", self.api.primary);
+        self.api
+            .send(Request::get(&url, forge::http::JSON, None, 1 << 20))
+            .await
+            .unwrap()
+    }
 }
 
 #[derive(Default)]
@@ -350,19 +359,21 @@ async fn holding_the_second_read_allows_concurrent_changes_and_records_each_atte
         let f = forge::for_repo(&fx.gh, &fx.s, "alpha").unwrap();
         let read = || crate::gate::main_head(&fx.gh, &fx.s, "alpha");
         assert_eq!(read().await.unwrap(), "a".repeat(40));
-        let change = async {
-            held.await.unwrap();
-            fx.api.set(|r| {
-                r.main = "b".repeat(40);
-                r.statuses.insert(
-                    r.main.clone(),
-                    vec![json!({"context":"build","status":"success","id":1})],
-                );
-            });
-            resume.send(()).unwrap();
-        };
-        let (head, ()) = tokio::join!(read(), change);
-        let head = head.unwrap();
+        let second = read();
+        tokio::pin!(second);
+        tokio::select! {
+            result = &mut second => panic!("second read missed the hold: {result:?}"),
+            arrived = held => arrived.unwrap(),
+        }
+        fx.api.set(|r| {
+            r.main = "b".repeat(40);
+            r.statuses.insert(
+                r.main.clone(),
+                vec![json!({"context":"build","status":"success","id":1})],
+            );
+        });
+        resume.send(()).unwrap();
+        let head = second.await.unwrap();
         assert_eq!(head, "b".repeat(40));
         assert_eq!(
             f.commit_checks("alpha", &head).await.unwrap()[0].name,

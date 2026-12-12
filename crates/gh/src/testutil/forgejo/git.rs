@@ -247,6 +247,32 @@ impl Repo {
         self.parents.insert(sha.into(), vec![parent.into()]);
     }
 
+    fn known_commit(&self, sha: &str) -> bool {
+        // Roots can be named only as parents after main advances.
+        sha == self.main
+            || self.parents.contains_key(sha)
+            || self.parents.values().flatten().any(|p| p == sha)
+    }
+
+    pub(super) fn merge_base<'a>(&'a self, head: &'a str) -> Option<&'a str> {
+        if let Some(local) = &self.local {
+            return Some(&local.base);
+        }
+        let main: BTreeSet<_> = self.history(&self.main).into_iter().collect();
+        let head: BTreeSet<_> = self.history(head).into_iter().collect();
+        let mut common: BTreeSet<_> = main.intersection(&head).copied().collect();
+        // Every ancestor of a common commit is common too. Remove all such parents
+        // and report a base only if the graph has a unique best common ancestor.
+        for child in main.intersection(&head) {
+            if let Some(parents) = self.parents.get(*child) {
+                for parent in parents {
+                    common.remove(parent.as_str());
+                }
+            }
+        }
+        (common.len() == 1).then(|| common.pop_first().unwrap())
+    }
+
     fn commit_json(&self, sha: &str) -> Value {
         let parents = self
             .parents
@@ -297,6 +323,9 @@ impl Repo {
         match path {
             ["commits"] => {
                 let (from, not) = (q("sha"), q("not"));
+                if !self.known_commit(from) || !self.known_commit(not) {
+                    return missing();
+                }
                 let exclude: BTreeSet<_> = self.history(not).into_iter().collect();
                 self.page(
                     req,
@@ -307,10 +336,8 @@ impl Repo {
                         .collect(),
                 )
             }
-            ["git", "commits", sha] if self.parents.contains_key(*sha) || *sha == self.main => {
-                ok(self.commit_json(sha))
-            }
-            ["git", "trees", sha] => {
+            ["git", "commits", sha] if self.known_commit(sha) => ok(self.commit_json(sha)),
+            ["git", "trees", sha] if self.known_commit(sha) => {
                 let tree = self.trees.get(*sha).map_or(&[][..], Vec::as_slice);
                 ok(
                     json!({"sha":sha,"page":1,"total_count":tree.len(),"truncated":false,"tree":tree}),
@@ -327,4 +354,25 @@ impl Repo {
             _ => missing(),
         }
     }
+}
+
+#[tokio::test]
+async fn unknown_range_endpoints_and_trees_are_missing_even_for_identical_tips() {
+    use crate::forge::Forge;
+    let fx = Fixture::new(&["alpha"]);
+    let main = fx.api.state().main.clone();
+    let absent = "f".repeat(40);
+    for (from, not) in [(&absent, &main), (&main, &absent), (&absent, &absent)] {
+        let response = fx.get(&format!("commits?sha={from}&not={not}")).await;
+        assert_eq!(response.status, 404);
+    }
+    for object in ["trees", "commits"] {
+        assert_eq!(fx.get(&format!("git/{object}/{absent}")).await.status, 404);
+        assert_eq!(fx.get(&format!("git/{object}/{main}")).await.status, 200);
+    }
+    fx.run(async {
+        let f = forge::for_repo(&fx.gh, &fx.s, "alpha").unwrap();
+        assert!(!f.is_ancestor("alpha", &absent, &absent).await.unwrap());
+    })
+    .await;
 }
