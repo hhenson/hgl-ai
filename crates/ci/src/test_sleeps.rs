@@ -143,8 +143,9 @@ fn braces_open(code: &str) -> usize {
 }
 
 /// Whether the wait at `at`, in the `if` condition of the statement at `start`, is
-/// skipped only as the loop ends: its block leaves, every `||` before the wait
-/// joins whole operands of the condition, and no `&&` follows the last.
+/// skipped only as the loop ends: its block leaves by a `break` or `return`
+/// statement of its own, every `||` before the wait joins whole operands of the
+/// condition, and no `&&` follows the last.
 fn skipped_only_on_exit(block: &str, start: usize, at: usize) -> bool {
     let Some(keyword) = re!(r"^\s*if\b").find(&block[start..at]) else {
         return false;
@@ -163,9 +164,11 @@ fn skipped_only_on_exit(block: &str, start: usize, at: usize) -> bool {
         && block_body(block, start + keyword.end()).is_some_and(|(open, end)| {
             let taken = &block[open..end];
             !re!(r"\bcontinue\b").is_match(taken)
-                && re!(r"\b(?:break|return)\b")
-                    .find_iter(taken)
-                    .any(|exit| braces_open(&taken[..exit.start()]) == 1)
+                && re!(r"\b(?:break|return)\b").find_iter(taken).any(|exit| {
+                    // Inside an expression, as in `flag && break`, it may not run.
+                    let before = &taken[..exit.start()];
+                    braces_open(before) == 1 && before.trim_end().ends_with(['{', ';', '}'])
+                })
         })
 }
 

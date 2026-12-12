@@ -280,6 +280,7 @@ async fn when() { loop { if path.exists() && rx.recv().await.is_none() { break; 
 async fn negated() { loop { if !(path.exists() || rx.recv().await.is_none()) { break; } } }
 async fn grouped() { loop { if first && (path.exists() || rx.recv().await.is_none()) { break; } } }
 async fn mixed() { loop { if path.exists() || first && rx.recv().await.is_none() { break; } } }
+async fn flagged() { loop { if path.exists() || rx.recv().is_err() { let _ = done.load(SeqCst) && break; } } }
 async fn stays() { loop { if done.load(SeqCst) { break; } if path.exists() || rx.recv().await.is_none() { log(); } } }
 async fn both() { loop { if path.exists() { break; } let _ = first && rx.recv().await.is_some(); } }
 async fn otherwise() { while !path.exists() { if a {} else if rx.recv().await.is_some() {} } }
@@ -291,6 +292,7 @@ fn blocked() { loop { if path.exists() { break; } events.recv(); } }
 async fn first() { while rx.recv().await.is_some() || done() { if path.exists() { break; } } }
 async fn and() { while !path.exists() && rx.recv().await.is_some() {} }
 async fn unless() { loop { if path.exists() || rx.recv().await.is_none() { break; } } }
+async fn logged() { loop { if path.exists() || rx.recv().is_err() { log(); return; } } }
 async fn either_done() { loop { if first && path.exists() || rx.recv().await.is_none() { return; } } }
 fn condvar() { while !flag.load(SeqCst) { guard = ready.wait(guard).unwrap(); } }
 async fn proxy() { loop { let n = socket.read(&mut buffer).await; if stop.load(SeqCst) { break; } } }
@@ -301,7 +303,7 @@ async fn armed() { loop { let saw = seen.notified(); tokio::pin!(saw); if flag.l
             ("crates/demo/tests/gated.rs", gated),
             ("crates/demo/tests/spins.rs", spins),
         ]),
-        ["poll crates/demo/tests/spins.rs 13"]
+        ["poll crates/demo/tests/spins.rs 14"]
     );
 }
 
