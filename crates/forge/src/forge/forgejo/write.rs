@@ -17,7 +17,10 @@
 use serde_json::{Value, json};
 
 use super::findings::{self, Resolved};
-use super::{Conversation, ForgejoForge, MAX_JSON, check_sha, parse_review, resp, sha_at, str_at};
+use super::{
+    Conversation, DRAFT_PREFIX, ForgejoForge, MAX_JSON, check_sha, parse_review, resp, sha_at,
+    str_at,
+};
 use crate::forge::Fence;
 use crate::forge::http::{Method, Reply, Request};
 use crate::forge::{
@@ -27,8 +30,6 @@ use crate::forge::{
 };
 use crate::{Error, Result, invalid};
 
-/// Forgejo's default work-in-progress prefix: a pull request so titled is a draft.
-const DRAFT_PREFIX: &str = "WIP: ";
 /// Longest reply taken (Forgejo's own limit is larger).
 const MAX_REPLY: usize = 32 * 1024;
 
@@ -651,13 +652,14 @@ impl ForgeWrite for ForgejoForge<'_> {
         crate::forge::closing::warn_pr_retitle(&self.full(repo), number, title);
         let api = self.repo_api(repo)?;
         let current = self.pr_value(repo, number, MAX_JSON).await?;
-        // A draft stays a draft: its prefix is kept.
+        // A draft stays a draft: its mark goes before the whole title, as on open, so a
+        // title that itself starts with the prefix reads back as given.
         let draft = current.get("draft").and_then(Value::as_bool) == Some(true)
             || current
                 .get("title")
                 .and_then(Value::as_str)
                 .is_some_and(|t| t.starts_with(DRAFT_PREFIX));
-        let title = if draft && !title.starts_with(DRAFT_PREFIX) {
+        let title = if draft {
             format!("{DRAFT_PREFIX}{title}")
         } else {
             title.to_owned()

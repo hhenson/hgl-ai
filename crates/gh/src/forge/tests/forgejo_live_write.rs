@@ -308,7 +308,15 @@ async fn live_forgejo_writes_and_thread_resolve() {
         .await
         .unwrap();
     let dp = forge.fetch_pr("alpha", d).await.unwrap();
-    assert!(dp.draft && dp.title.ends_with("Still a draft"), "{dp:?}");
+    assert_eq!((dp.title.as_str(), dp.draft), ("Still a draft", true));
+    // A draft retitled to a title that itself starts with the prefix reads back as
+    // written, and writing what was read changes nothing.
+    let literal = "WIP: investigate";
+    for title in [literal, literal] {
+        forge.retitle_pull_request("alpha", d, title).await.unwrap();
+        let dp = forge.fetch_pr("alpha", d).await.unwrap();
+        assert_eq!((dp.title.as_str(), dp.draft), (literal, true));
+    }
 
     // Comments.
     let posted = forge
@@ -502,4 +510,38 @@ async fn live_forgejo_writes_and_thread_resolve() {
         .unwrap()
         .unwrap();
     assert_eq!(labels, ["ready"]);
+
+    // hgl-ai#1839: one read gives every label, past Forgejo's default page (30) and
+    // largest page (50) of a list.
+    let many: Vec<String> = (0..60).map(|i| format!("many-{i:02}")).collect();
+    for name in &many {
+        call(
+            &http,
+            &api,
+            &token,
+            Method::Post,
+            &format!("{r}/labels"),
+            json!({"name": name, "color": "#00aabb"}),
+        )
+        .await;
+    }
+    call(
+        &http,
+        &api,
+        &token,
+        Method::Post,
+        &format!("{r}/issues/{}/labels", made.number),
+        json!({"labels": many}),
+    )
+    .await;
+    let mut labels = forge
+        .issue_labels(&IssueRef::new("fleet/alpha", made.number))
+        .await
+        .unwrap()
+        .unwrap();
+    labels.sort();
+    let mut want = many;
+    want.push("ready".into());
+    want.sort();
+    assert_eq!(labels, want);
 }
