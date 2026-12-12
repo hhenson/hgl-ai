@@ -135,10 +135,18 @@ the Ready head, timestamp and failure reason. The coordinator retries on later r
    configuration at `/etc/hgl-ai/landing.toml`, root-owned and readable by
    the lander. Keep its parent directory writable only by root. In
    `[github] repos`, list the repositories this helper may land. Match their
-   gate, tier and review settings to the controller. Set `[github] token_file`
-   to a **fleet bot** token for ordinary GitHub calls. Create an empty root-owned
-   `/etc/hgl-ai/gh-empty` for the privileged GitHub CLI's configuration.
-3. In the owner's GitHub developer settings, create a fine-grained PAT with
+   gate, tier and review settings to the controller. Leave `landing_via_sudo`
+   off in the helper's configuration.
+3. For Forgejo, select the repository's profile in `[forge_install] profile`.
+   Give it its ordinary token in `[github.profile_tokens]`. Set
+   `[forge_install.credential]` to the dedicated lander's `user`, `role = "lander"`
+   and private mode-0600 token `file`. Configure the staging mirror in
+   `[forge_install.backup]`. A Forgejo-only helper needs no GitHub credentials.
+
+   For GitHub, set the profile token or `[github] token_file` to a **fleet bot**
+   token for ordinary calls. Create an empty root-owned `/etc/hgl-ai/gh-empty`
+   for the privileged GitHub CLI's configuration.
+   In the owner's GitHub developer settings, create a fine-grained PAT with
    **Only select repositories**, select the repositories the lander may land,
    and grant **Contents: read and write** and **Pull requests: read and write**.
    Provision it with the secret manager directly into the lander's private

@@ -1,6 +1,8 @@
 //! Agent callers delegate the complete gated operation. The helper acquires its own
 //! landing lock and uses only the landing user's installed configuration and binaries.
 use super::*;
+use anyhow::Context as _;
+use hgl_ai_config::forge_install::ForgeRole;
 use hgl_ai_install::LANDING_HELPER as HELPER;
 use serde::{Deserialize, Serialize};
 use std::io::Read;
@@ -413,59 +415,59 @@ fn decode(
     Ok(request)
 }
 
-fn check_receive_credentials(
+/// Only the helper may bind the installed lander's credential, and only to the
+/// authorized target. Neither the profile's read token nor a GitHub merge token
+/// grants a Forgejo landing.
+fn bind_landing_credentials(
     cfg: &hgl_ai_config::Config,
-    s: &Settings,
+    s: &mut Settings,
     repo: &str,
 ) -> anyhow::Result<()> {
-    let github = s.github_serves(repo);
-    if github {
-        anyhow::ensure!(
-            cfg.github.merge_token_file.is_some(),
-            "merge needs the merge token (see docs/install-profiles.md#auto-land-owner-setup)"
-        );
-    }
     anyhow::ensure!(
         !cfg.github.landing_via_sudo,
-        "landing helper needs its dedicated configuration and bot credential (see docs/install-profiles.md#auto-land-owner-setup)"
+        "landing helper needs its dedicated configuration (see docs/install-profiles.md#auto-land-owner-setup)"
     );
-    if github {
+    if s.github_serves(repo) {
+        let credential = s.role_credential_for(repo);
         anyhow::ensure!(
-            cfg.github.token_file.is_some(),
+            credential.landing_token_file.is_some(),
+            "merge needs the merge token (see docs/install-profiles.md#auto-land-owner-setup)"
+        );
+        anyhow::ensure!(
+            credential.token_file.is_some(),
             "landing helper needs its dedicated configuration and bot credential (see docs/install-profiles.md#auto-land-owner-setup)"
         );
     } else {
-        anyhow::ensure!(
-            s.role_credential_for(repo).token_file.is_some(),
-            "landing helper needs the selected forge profile credential (see docs/install-profiles.md#auto-land-owner-setup)"
-        );
-    }
-    Ok(())
-}
-
-async fn check_receive_auth(
-    s: &Settings,
-    gh: &GhCli,
-    repo: &str,
-    train: bool,
-) -> anyhow::Result<()> {
-    if s.github_serves(repo) && !train {
-        hgl_ai_gh::exec::check_auth(gh).await.map_err(lift)?;
+        // The resolved inventory is bounded by forge_install.profile and its owner.
+        let lander = cfg
+            .resolve_forge_install()?
+            .filter(|install| install.repos.iter().any(|r| r == repo))
+            .and_then(|install| install.credential)
+            .filter(|c| c.role == ForgeRole::Lander)
+            .context(
+                "landing helper needs the installed Forgejo lander credential for this repository \
+                 (see docs/install-profiles.md#auto-land-owner-setup)",
+            )?;
+        let credential = s
+            .repo_credentials
+            .get_mut(repo)
+            .filter(|c| c.token_file.is_some())
+            .context("landing helper needs the selected forge profile credential")?;
+        credential.landing_token_file = Some(lander.file.into());
     }
     Ok(())
 }
 
 pub(super) async fn receive(
     cfg: &hgl_ai_config::Config,
-    s: &Settings,
-    gh: &GhCli,
+    s: &mut Settings,
     repo: &str,
     pr: u64,
     head: &str,
     main: &str,
 ) -> anyhow::Result<i32> {
-    // The installed launcher fixes the config path. Authorize before reading stdin or
-    // contacting GitHub or the hub.
+    // The installed launcher fixes the config path. Authorize before reading stdin,
+    // opening credentials or contacting the forge or the hub.
     authorize_repo(cfg, repo)?;
     let start = Instant::now();
     let mut signals = Signals::install()?;
@@ -486,7 +488,7 @@ pub(super) async fn receive(
         why = signals.stop(start + MAX_HELPER_TIME) => return Err(why.into()),
         r = rx => r??,
     };
-    check_receive_credentials(cfg, s, repo)?;
+    bind_landing_credentials(cfg, s, repo)?;
     let ctx = Ctx {
         config_path: None,
         json: request.json,
@@ -494,14 +496,16 @@ pub(super) async fn receive(
     let deadline = start + request.operation.budget();
     let stop = signals.stop(deadline);
     tokio::pin!(stop);
-    let bus = tokio::select! {
+    let (gh, bus) = tokio::select! {
         why = &mut stop => return Err(why.into()),
         r = async {
             // The train validates its handoff under the lease before its first forge call.
-            // Only a GitHub-served target has a GitHub login to check.
-            check_receive_auth(s, gh, repo, matches!(request.operation, Operation::TrainFront(_)))
-                .await?;
-            Ok::<_, anyhow::Error>(Arc::new(Bus::connect(cfg).await?))
+            let gh = if matches!(request.operation, Operation::TrainFront(_)) {
+                repo_gh(cfg, s, repo, GhLaunch::Unattended)?
+            } else {
+                repo_gh_checked(cfg, s, repo, GhLaunch::Unattended).await?
+            };
+            Ok::<_, anyhow::Error>((gh, Arc::new(Bus::connect(cfg).await?)))
         } => r?,
     };
     eprintln!("landing helper checking the landing lock for {repo} #{pr}");
@@ -509,7 +513,7 @@ pub(super) async fn receive(
         tokio::select! {
             biased;
             why = &mut stop => Err(why.into()),
-            result = Box::pin(execute(&ctx, cfg, s, gh, &bus, request.operation,
+            result = Box::pin(execute(&ctx, cfg, s, &gh, &bus, request.operation,
                 Some((main.as_bytes().try_into()?, deadline)))) => result,
         }
     })
@@ -640,49 +644,73 @@ mod tests {
         assert!(authorize_repo(&cfg, "--config").is_err());
     }
 
-    #[tokio::test]
-    async fn forgejo_receiver_uses_its_profile_without_github_credentials() {
+    #[test]
+    fn forgejo_receiver_binds_only_its_installed_lander_to_the_target() {
         let mut cfg: hgl_ai_config::Config = toml::from_str(
             r#"
 host = "test"
 [forge]
-default_profile = "local"
+default_profile = "other"
+[forge.profiles.other]
+provider = "forgejo"
+owner = "acme"
+web_base = "https://other.example.test"
+api_base = "https://other.example.test/api/v1"
+clone_url = "https://other.example.test/{owner}/{repo}.git"
 [forge.profiles.local]
 provider = "forgejo"
 owner = "acme"
 web_base = "https://forge.example.test"
 api_base = "https://forge.example.test/api/v1"
 clone_url = "https://forge.example.test/{owner}/{repo}.git"
+[forge.repos.alpha]
+profile = "local"
+[forge_install]
+product = "forgejo"
+lts_line = "15"
+version = "15.0.12"
+profile = "local"
+binary = "/example/forgejo"
+[forge_install.credential]
+user = "lander"
+role = "lander"
+file = "/nonexistent/lander.token"
 [github]
-repos = ["alpha"]
+repos = ["alpha", "beta"]
 branch_prefix = "codex/"
 wrapper = "alpha"
 [github.profile_tokens]
 local = "/nonexistent/forgejo.token"
+other = "/nonexistent/other.token"
 "#,
         )
         .unwrap();
         cfg.paths.data_dir = "/nonexistent/hgl-ai-test".into();
         assert!(cfg.github.token_file.is_none() && cfg.github.merge_token_file.is_none());
-        let s = Settings::from_config(&cfg).unwrap();
-        let cmd = Cmd::ApproveAndMerge {
-            repo: "alpha".into(),
-            pr: 7,
-            head: HEAD.into(),
-            main: MAIN.into(),
-        };
-        let gh = landing_gh(&cfg, &s, &cmd, GhLaunch::Unattended).unwrap();
-        assert!(matches!(gh.launch, GhLaunch::NoGithub));
-        assert!(gh.token.is_none() && gh.merge_token_file.is_none());
-        check_receive_credentials(&cfg, &s, "alpha").unwrap();
-        check_receive_auth(&s, &gh, "alpha", false).await.unwrap();
+        let mut s = Settings::from_config(&cfg).unwrap();
+        assert!(s.role_credential_for("alpha").landing_token_file.is_none());
+        bind_landing_credentials(&cfg, &mut s, "alpha").unwrap();
+        let target = s.role_credential_for("alpha");
+        assert_eq!(target.token_file, Some("/nonexistent/forgejo.token".into()));
+        assert_eq!(
+            target.landing_token_file,
+            Some("/nonexistent/lander.token".into())
+        );
+        assert!(bind_landing_credentials(&cfg, &mut s, "beta").is_err());
+        assert!(s.role_credential_for("beta").landing_token_file.is_none());
 
-        authorize_repo(&cfg, "alpha").unwrap();
-        for repo in ["beta", "HGL-AI", "acme/alpha", "--config"] {
-            assert!(authorize_repo(&cfg, repo).is_err(), "{repo:?}");
-        }
+        let check = |cfg: &hgl_ai_config::Config| {
+            bind_landing_credentials(cfg, &mut Settings::from_config(cfg).unwrap(), "alpha")
+        };
         cfg.github.landing_via_sudo = true;
-        assert!(check_receive_credentials(&cfg, &s, "alpha").is_err());
+        assert!(check(&cfg).is_err());
+        cfg.github.landing_via_sudo = false;
+        cfg.github.merge_token_file = Some("/nonexistent/github.token".into());
+        let install = cfg.forge_install.as_mut().unwrap();
+        install.credential.as_mut().unwrap().role = ForgeRole::Bridge;
+        assert!(check(&cfg).is_err());
+        cfg.forge_install.as_mut().unwrap().credential = None;
+        assert!(check(&cfg).is_err());
     }
 
     #[test]
@@ -690,14 +718,16 @@ local = "/nonexistent/forgejo.token"
         let mut cfg = hgl_ai_config::Config::new("test");
         cfg.paths.data_dir = "/nonexistent/hgl-ai-test".into();
         cfg.github.repos = vec!["alpha".into()];
-        let s = Settings::from_config(&cfg).unwrap();
-        assert!(check_receive_credentials(&cfg, &s, "alpha").is_err());
+        let check = |cfg: &hgl_ai_config::Config| {
+            bind_landing_credentials(cfg, &mut Settings::from_config(cfg).unwrap(), "alpha")
+        };
+        assert!(check(&cfg).is_err());
         cfg.github.merge_token_file = Some("/nonexistent/merge.token".into());
-        assert!(check_receive_credentials(&cfg, &s, "alpha").is_err());
+        assert!(check(&cfg).is_err());
         cfg.github.token_file = Some("/nonexistent/github.token".into());
-        check_receive_credentials(&cfg, &s, "alpha").unwrap();
+        check(&cfg).unwrap();
         cfg.github.landing_via_sudo = true;
-        assert!(check_receive_credentials(&cfg, &s, "alpha").is_err());
+        assert!(check(&cfg).is_err());
     }
 
     #[test]

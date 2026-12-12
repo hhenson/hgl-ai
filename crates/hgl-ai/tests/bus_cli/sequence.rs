@@ -28,7 +28,7 @@ pub(super) struct Fixture {
 }
 
 impl Fixture {
-    fn pull(&self, pr: u64, head: &str, merge: Option<&str>) {
+    pub(super) fn pull(&self, pr: u64, head: &str, merge: Option<&str>) {
         self.pulls.lock().unwrap().insert(pr, json!({
             "number": pr, "state": if merge.is_some() { "closed" } else { "open" },
             "merged": merge.is_some(), "merge_commit_sha": merge, "draft": false, "mergeable": true,

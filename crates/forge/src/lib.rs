@@ -283,7 +283,8 @@ fn repo_credentials(
             forge::RoleCredential {
                 role: Some(controller.as_str().to_owned()),
                 token_file: Some(PathBuf::from(file)),
-                // The merge token is GitHub's; landing on another provider is not here yet.
+                // The merge token is GitHub's. The delegated helper binds the
+                // Forgejo lander's credential only after authorizing the target.
                 landing_token_file: if resolved.provider.is_github() {
                     cfg.github.merge_token_file.as_deref().map(PathBuf::from)
                 } else {
