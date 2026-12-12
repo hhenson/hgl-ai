@@ -565,9 +565,11 @@ async fn a_followup_before_redelivery_preserves_registry_only_completion() {
     let mut file = hgl_ai_tree::read_task(&dir).unwrap();
     file.assign_done_seq = None;
     hgl_ai_tree::write_task(&dir, &file).unwrap();
+    let scans = h.bus.tree_scans();
     let (tx, j) = h.start(&["w1"]);
     let followup = h.bus.push("w1", note(Kind::Note, "w1", 985, "Follow-up"));
     paused_until("follow-up", || h.bus.events(followup) == [Ev::Ack]).await;
+    assert_eq!(h.bus.tree_scans(), scans, "only the local key is needed");
     assert_eq!(
         hgl_ai_tree::read_task(&dir).unwrap().assign_done_seq,
         Some(seq)
@@ -583,22 +585,80 @@ async fn a_followup_before_redelivery_preserves_registry_only_completion() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn unreadable_task_file_keeps_the_assignment_pending_until_repaired() {
+    let mut h = harness();
+    h.opts.hub_retry = Duration::from_millis(200);
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let assign = note(Kind::Assign, "w1", 986, "Original");
+    let seq = h.bus.push("w1", assign.clone());
+    h.bus.lose_ack_reply(seq);
+    let (tx, j) = h.start(&["w1"]);
+    paused_until("first ACK", || h.bus.events(seq) == [Ev::Ack]).await;
+    stop_paused(tx, j).await;
+
+    let dir = h.work().join("w1/demo-986");
+    let mut file = hgl_ai_tree::read_task(&dir).unwrap();
+    file.assign_done_seq = None;
+    std::fs::write(dir.join(hgl_ai_tree::TASK_FILE), "{").unwrap();
+    let scans = h.bus.tree_scans();
+    let (tx, j) = h.start(&["w1"]);
+    h.bus.redeliver("w1", seq, assign);
+    paused_until("replay deferred and retried", || {
+        h.bus.tree_scans() >= scans + 2
+    })
+    .await;
+    assert_eq!(h.bus.events(seq), [Ev::Ack]);
+    hgl_ai_tree::write_task(&dir, &file).unwrap();
+    paused_until("repaired before ACK", || {
+        h.bus.events(seq) == [Ev::Ack, Ev::Ack]
+    })
+    .await;
+    assert_eq!(
+        hgl_ai_tree::read_task(&dir).unwrap().assign_done_seq,
+        Some(seq)
+    );
+    assert_eq!(h.calls("codex").len(), 1);
+    stop_paused(tx, j).await;
+}
+
+enum Recovery {
+    Retry,
+    Restart,
+    Handover,
+    ScopedLanding,
+}
+
+#[tokio::test(start_paused = true)]
 async fn registry_outage_after_clean_turn_does_not_repeat_agent() {
-    check_assignment_repair(false, false).await;
-    check_assignment_repair(false, true).await;
+    check_assignment_repair(false, Recovery::Retry).await;
+    check_assignment_repair(false, Recovery::Restart).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn handover_before_registry_repair_never_repeats_the_assignment() {
+    check_assignment_repair(false, Recovery::Handover).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn scoped_landing_retires_the_pending_repair_and_allows_reassignment() {
+    check_assignment_repair(true, Recovery::ScopedLanding).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn task_write_failure_after_clean_turn_does_not_repeat_agent() {
-    check_assignment_repair(true, false).await;
-    check_assignment_repair(true, true).await;
+    check_assignment_repair(true, Recovery::Retry).await;
+    check_assignment_repair(true, Recovery::Restart).await;
 }
 
 /// Stop between the two markers or let the seat repair them in place.
 /// After ACK loss a different host must see the completed assignment (#1613).
-async fn check_assignment_repair(disk_failure: bool, restart: bool) {
+async fn check_assignment_repair(disk_failure: bool, recovery: Recovery) {
     let mut h = harness();
-    h.opts.hub_retry = Duration::from_millis(200);
+    h.opts.hub_retry = if matches!(recovery, Recovery::ScopedLanding) {
+        Duration::from_secs(3600)
+    } else {
+        Duration::from_millis(200)
+    };
     let flag = h.root.join("release-clean");
     h.script(
         "codex",
@@ -627,7 +687,42 @@ async fn check_assignment_repair(disk_failure: bool, restart: bool) {
         local() == Some(seq) || registered() == Some(seq)
     })
     .await;
-    let (tx, j) = if restart {
+    if matches!(recovery, Recovery::ScopedLanding) {
+        let review = h.work().join("w1/demo-984-review");
+        std::fs::create_dir(&review).unwrap();
+        let mut file = hgl_ai_tree::read_task(&dir).unwrap();
+        file.review = true;
+        file.head = Some("b".repeat(40));
+        hgl_ai_tree::write_task(&review, &file).unwrap();
+        let landed = h.bus.push("w1", landed_for(&h, "w1", 984, false));
+        paused_until("scoped landing", || h.bus.events(landed) == [Ev::Ack]).await;
+        assert!(review.exists() && !dir.exists());
+        assert_eq!(h.bus.ended("w1", "demo", 984), None);
+        assert_eq!(h.bus.events(seq), [Ev::Ack]);
+        let again = h.bus.push("w1", assign);
+        paused_until("new assignment", || h.bus.events(again) == [Ev::Ack]).await;
+        assert_eq!(local(), Some(again));
+        assert_eq!(h.calls("codex").len(), 2);
+        stop_paused(tx, j).await;
+        return;
+    }
+    let (tx, j) = if matches!(recovery, Recovery::Handover) {
+        assert_eq!(registered(), None);
+        tx.send(RunState::Handover(
+            tokio::time::Instant::now() + Duration::from_secs(30),
+        ))
+        .unwrap();
+        join_paused("hand over the seat", j).await;
+        assert_eq!(h.bus.events(seq), [Ev::Nak(Duration::ZERO)]);
+        let scans = h.bus.tree_scans();
+        let next = h.start_with(&h.other_host("build-2"), &["w1"]);
+        paused_until("successor retried the repair", || {
+            h.bus.tree_scans() >= scans + 2
+        })
+        .await;
+        assert!(!h.root.join("build-2/work/w1/demo-984").exists());
+        next
+    } else if matches!(recovery, Recovery::Restart) {
         stop_paused(tx, j).await;
         assert_eq!(h.bus.events(seq), [Ev::Nak(h.opts.nak_delay)]);
         h.start(&["w1"])

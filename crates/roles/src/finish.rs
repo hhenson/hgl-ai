@@ -18,6 +18,9 @@ impl Service {
         task: &TaskKey,
         seq: u64,
     ) -> hgl_ai_bridge::Result<()> {
+        // A successor cannot see the local file during a registry outage.
+        // Record the clean sequence independently before touching the tree.
+        let shared = host.bus().assign_done_put(seat, task, seq).await;
         let tree_error = |e| BridgeError::Tree(Box::new(e));
         let dir = self
             .trees
@@ -26,9 +29,22 @@ impl Service {
             .map_err(tree_error)?;
         let key = hgl_ai_proto::tree_key(self.trees.host(), seat, task, false);
         let _reg = host.registry_lock(&key).await;
+        let _shared = hgl_ai_bridge::lock::FileLock::registry(self.trees.layout().root(), &key)
+            .await
+            .map_err(|e| BridgeError::Tree(Box::new(e)))?;
+        // The CLI may have removed this generation while we waited.
+        if !dir
+            .try_exists()
+            .map_err(|e| BridgeError::Tree(Box::new(e)))?
+        {
+            return shared.map_err(Into::into);
+        }
         let mut f = hgl_ai_tree::read_task(&dir).map_err(tree_error)?;
-        if f.seat != *seat || f.task() != *task || f.review || f.seq.is_some_and(|s| s > seq) {
+        if f.seat != *seat || f.task() != *task || f.review {
             return Err(BridgeError::Invalid("assignment tree changed".into()));
+        }
+        if f.seq.is_some_and(|s| s > seq) {
+            return shared.map_err(Into::into);
         }
         // Either marker can survive a restart. Try the registry even on a disk
         // failure, and publish again when only the local write succeeded (#1613).
@@ -44,6 +60,9 @@ impl Service {
             .unwrap_or(0);
         let rec = self.trees.record(&dir, &f, size);
         host.bus().tree_put(&rec).await?;
+        if let Err(e) = shared {
+            tracing::warn!(%seat, %task, seq, "assignment registered in HGL_TREES only: {e}");
+        }
         local.map_err(tree_error)
     }
 

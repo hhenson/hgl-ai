@@ -163,7 +163,18 @@ async fn hosts_and_trees_round_trip(layout: Layout) {
     let mut old = a.clone();
     old.seq = Some(1);
     assert_eq!(bus.tree_merge(&old).await.unwrap(), newer);
+    bus.repair_tree_assignment(&old, 1).await.unwrap();
     assert_eq!(bus.trees().await.unwrap(), vec![newer.clone()]);
+    bus.repair_tree_assignment(&newer, 20).await.unwrap();
+    assert_eq!(
+        bus.tree_entry(&newer.key())
+            .await
+            .unwrap()
+            .unwrap()
+            .record
+            .assign_done_seq,
+        Some(20)
+    );
     // A newer tree's listing replaces an older tree's record.
     let mut newest = a.clone();
     newest.seq = Some(30);
@@ -194,6 +205,9 @@ async fn hosts_and_trees_round_trip(layout: Layout) {
     assert_eq!(current.record, replacement);
     assert!(current.revision > observed.revision);
     bus.tree_del_at(&key, current.revision).await.unwrap();
+    bus.repair_tree_assignment(&current.record, 30)
+        .await
+        .unwrap();
     assert!(bus.tree_entry(&key).await.unwrap().is_none());
 }
 
@@ -399,8 +413,19 @@ async fn ended_tasks_are_shared_and_a_later_end_stands(layout: Layout) {
         repo: "hgl-compiler".into(),
         issue: 992,
     };
+    assert_eq!(bus.assign_done_put(&seat("w1"), &t, 9).await.unwrap(), 9);
+    assert_eq!(
+        other.assign_done_get(&seat("w1"), &t).await.unwrap(),
+        Some(9)
+    );
+    assert_eq!(other.assign_done_put(&seat("w1"), &t, 8).await.unwrap(), 9);
+    assert_eq!(bus.assign_done_get(&seat("w2"), &t).await.unwrap(), None);
     assert_eq!(bus.ended_get(&seat("w1"), &t).await.unwrap(), None);
     assert_eq!(bus.ended_put(&seat("w1"), &t, 10).await.unwrap(), 10);
+    assert_eq!(
+        other.assign_done_get(&seat("w1"), &t).await.unwrap(),
+        Some(9)
+    );
     // Another connection (another host) reads it.
     let r = other.ended_get(&seat("w1"), &t).await.unwrap().unwrap();
     assert_eq!(r.seq, 10);

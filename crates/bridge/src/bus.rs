@@ -11,7 +11,7 @@ use hgl_ai_bus::{
 };
 use hgl_ai_proto::build::{ReceiptCheck, ResolvedReceipt};
 use hgl_ai_proto::{
-    HostRecord, Kind, Note, ProviderTurnUsage, QuotaRefusal, Seat, TaskKey, UsageRecord,
+    HostRecord, Kind, Note, ProviderTurnUsage, QuotaRefusal, Seat, TaskKey, TreeRecord, UsageRecord,
 };
 
 /// Outcome of validating a delivery as a protected build receipt or coordinator
@@ -257,6 +257,23 @@ pub trait BusApi: Registry + Send + Sync + 'static {
         holder: &str,
         stale: &str,
     ) -> impl Future<Output = Result<Self::Lease>> + Send;
+    fn tree_record(&self, key: &str) -> impl Future<Output = Result<Option<TreeRecord>>> + Send;
+    fn repair_tree_assignment(
+        &self,
+        rec: &TreeRecord,
+        seq: u64,
+    ) -> impl Future<Output = Result<()>> + Send;
+    fn assign_done_get(
+        &self,
+        seat: &Seat,
+        task: &TaskKey,
+    ) -> impl Future<Output = Result<Option<u64>>> + Send;
+    fn assign_done_put(
+        &self,
+        seat: &Seat,
+        task: &TaskKey,
+        seq: u64,
+    ) -> impl Future<Output = Result<()>> + Send;
     /// The stream sequence of the note that ended `task` for `seat` (`HGL_ENDED`), if any.
     fn ended_get(
         &self,
@@ -608,6 +625,20 @@ impl BusApi for hgl_ai_bus::Bus {
     }
     async fn lock_take_over(&self, name: &str, holder: &str, stale: &str) -> Result<Self::Lease> {
         hgl_ai_bus::Bus::lock_take_over(self, name, holder, stale).await
+    }
+    async fn tree_record(&self, key: &str) -> Result<Option<TreeRecord>> {
+        Ok(self.tree_entry(key).await?.map(|e| e.record))
+    }
+    async fn repair_tree_assignment(&self, rec: &TreeRecord, seq: u64) -> Result<()> {
+        hgl_ai_bus::Bus::repair_tree_assignment(self, rec, seq).await
+    }
+    async fn assign_done_get(&self, seat: &Seat, task: &TaskKey) -> Result<Option<u64>> {
+        hgl_ai_bus::Bus::assign_done_get(self, seat, task).await
+    }
+    async fn assign_done_put(&self, seat: &Seat, task: &TaskKey, seq: u64) -> Result<()> {
+        hgl_ai_bus::Bus::assign_done_put(self, seat, task, seq)
+            .await
+            .map(drop)
     }
     async fn ended_get(&self, seat: &Seat, task: &TaskKey) -> Result<Option<u64>> {
         Ok(hgl_ai_bus::Bus::ended_get(self, seat, task)

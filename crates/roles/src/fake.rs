@@ -159,6 +159,7 @@ struct Inner {
     hosts: Mutex<Vec<HostRecord>>,
     deleted_hosts: Mutex<Vec<String>>,
     trees: Mutex<BTreeMap<String, TreeRecord>>,
+    tree_scans: AtomicU64,
     tree_put_down: AtomicBool,
     state_down: AtomicBool,
     /// Remaining `state_get` failures by key.
@@ -777,8 +778,18 @@ impl FakeBus {
         g(&self.0.state).remove(k);
     }
 
+    pub fn completed_assignment(&self, seat: &Seat, task: &TaskKey) -> Option<u64> {
+        g(&self.0.ended)
+            .get(&format!("{}.assign", ended_key(seat, task)))
+            .copied()
+    }
+
     pub fn set_tree_put_down(&self, down: bool) {
         self.0.tree_put_down.store(down, Ordering::SeqCst);
+    }
+    #[cfg(feature = "integration-tests")]
+    pub fn tree_scans(&self) -> u64 {
+        self.0.tree_scans.load(Ordering::SeqCst)
     }
 
     /// Every `state_get` fails while `down`.
@@ -948,6 +959,7 @@ impl Registry for FakeBus {
         Ok(())
     }
     async fn trees(&self) -> Result<Vec<TreeRecord>> {
+        self.0.tree_scans.fetch_add(1, Ordering::SeqCst);
         Ok(g(&self.0.trees).values().cloned().collect())
     }
 }
@@ -1567,6 +1579,34 @@ impl BusApi for FakeBus {
     }
     async fn lock_take_over(&self, name: &str, holder: &str, stale: &str) -> Result<FakeLease> {
         self.take_lease(name, holder, Some(stale))
+    }
+    async fn tree_record(&self, key: &str) -> Result<Option<TreeRecord>> {
+        Ok(g(&self.0.trees).get(key).cloned())
+    }
+    async fn repair_tree_assignment(&self, observed: &TreeRecord, seq: u64) -> Result<()> {
+        if self.0.tree_put_down.load(Ordering::SeqCst) {
+            return Err(no_responders());
+        }
+        if let Some(rec) = g(&self.0.trees).get_mut(&observed.key())
+            && rec.seq == observed.seq
+            && rec.created_at == observed.created_at
+        {
+            rec.assign_done_seq = rec.assign_done_seq.max(Some(seq));
+        }
+        Ok(())
+    }
+    async fn assign_done_get(&self, seat: &Seat, task: &TaskKey) -> Result<Option<u64>> {
+        self.ended_up(&self.0.ended_reads_down)?;
+        Ok(self.completed_assignment(seat, task))
+    }
+    async fn assign_done_put(&self, seat: &Seat, task: &TaskKey, seq: u64) -> Result<()> {
+        self.ended_up(&self.0.ended_writes_down)?;
+        let mut e = g(&self.0.ended);
+        let v = e
+            .entry(format!("{}.assign", ended_key(seat, task)))
+            .or_insert(seq);
+        *v = (*v).max(seq);
+        Ok(())
     }
     async fn ended_get(&self, seat: &Seat, task: &TaskKey) -> Result<Option<u64>> {
         let delay = *g(&self.0.ended_read_delay);

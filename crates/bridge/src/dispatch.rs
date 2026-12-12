@@ -499,18 +499,43 @@ impl<B: BusApi> Bridge<B> {
         let records = recs.iter().filter(|r| {
             r.seat == *seat.name() && r.task == *task && !r.review && live(r.handoff_seq.max(r.seq))
         });
-        if let Some(dir) = self.roles.existing(seat.name(), task, false)
-            && let Some(file) = self.roles.read_task(&dir)
-            && live(file.handoff_seq.max(file.seq))
-        {
+        let shared = self.bus.assign_done_get(seat.name(), task).await?;
+        // A task file that exists but cannot be read may need its own
+        // marker repaired. Don't turn a failed read into a foreign replay.
+        let file = self
+            .roles
+            .existing(seat.name(), task, false)
+            .map(|dir| {
+                self.roles
+                    .read_task(&dir)
+                    .ok_or_else(|| BridgeError::Invalid("cannot read the assignment tree".into()))
+            })
+            .transpose()?;
+        if shared == Some(seq) {
+            // The former host completed the turn but may have handed the
+            // seat over before registering it. Repair only a matching tree.
+            for rec in records.clone().filter(|r| {
+                r.host != self.cfg.host
+                    && r.assign_done_seq < Some(seq)
+                    && (r.seq == Some(seq) || r.handoff_seq == Some(seq))
+            }) {
+                self.bus.repair_tree_assignment(rec, seq).await?;
+            }
+        }
+        if let Some(file) = file.filter(|f| live(f.handoff_seq.max(f.seq))) {
             let local = file.assign_done_seq.is_some_and(|done| done >= seq);
-            let registered = records
-                .clone()
-                .any(|r| r.assign_done_seq.is_some_and(|done| done >= seq));
+            let registered = records.clone().any(|r| {
+                r.host == self.cfg.host
+                    && r.seq == file.seq
+                    && r.created_at == file.created_at
+                    && r.assign_done_seq >= Some(seq)
+            });
             // A restart can find either half of the completion. An unfinished
             // local tree alone cannot authorize a rerun on this host (#1613).
-            if local || (registered && (file.seq == Some(seq) || file.handoff_seq == Some(seq))) {
-                if local != registered {
+            let completed =
+                shared == Some(seq) || records.clone().any(|r| r.assign_done_seq >= Some(seq));
+            if local || (completed && (file.seq == Some(seq) || file.handoff_seq == Some(seq))) {
+                if !local || !registered {
                     self.roles
                         .mark_assign_done(
                             self,
@@ -537,6 +562,12 @@ impl<B: BusApi> Bridge<B> {
                     seat.name()
                 )));
             }
+        }
+        if shared >= Some(seq) {
+            return Ok(Some(format!(
+                "seat {} already completed assign seq {seq}",
+                seat.name()
+            )));
         }
         for rec in records {
             if rec.assign_done_seq.is_some_and(|done| done >= seq) {
@@ -882,7 +913,12 @@ impl<B: BusApi> Bridge<B> {
                         self.opts.cleanup_retry
                     ));
                 }
-                None => lock(&seat.cleanup).settle(&task, review),
+                None => {
+                    lock(&seat.cleanup).settle(&task, review);
+                    if !review {
+                        self.retire_assignment(seat, st, &task, end).await;
+                    }
+                }
             }
             cleared.push(target);
         }
@@ -918,6 +954,35 @@ impl<B: BusApi> Bridge<B> {
                 tracing::warn!(target: "hgl_ai_bridge", seat = %seat.name(), %task, "recording the end in {}: {e}; held, done again in {:?}", hgl_ai_proto::KV_ENDED, self.opts.hub_retry);
                 st.deferred.push((d, Instant::now() + self.opts.hub_retry));
             }
+        }
+    }
+
+    /// A branch-scoped landing can remove the assignment's tree while a
+    /// review tree survives. No task-wide end will retire this repair.
+    async fn retire_assignment(
+        &self,
+        seat: &Arc<SeatRt>,
+        st: &mut SeatState<B::Delivery>,
+        task: &TaskKey,
+        end: u64,
+    ) {
+        let Some(&seq) = st.finishing_assigns.get(task) else {
+            return;
+        };
+        if seq >= end
+            || self
+                .bus
+                .assign_done_put(seat.name(), task, seq)
+                .await
+                .is_err()
+        {
+            return;
+        }
+        st.finishing_assigns.remove(task);
+        if let Some(i) = st.deferred.iter().position(|(d, _)| d.seq() == seq) {
+            let (d, _) = st.deferred.remove(i);
+            self.release(seat, st, [crate::inbox_record::PendingRelease::ack(d)])
+                .await;
         }
     }
 
@@ -1019,6 +1084,9 @@ impl<B: BusApi> Bridge<B> {
             match self.roles.remove(s, t, review).await {
                 Ok(Ok(rm)) => {
                     lock(&seat.cleanup).settle(&task, o.review);
+                    if !o.review {
+                        self.retire_assignment(seat, st, &task, o.end).await;
+                    }
                     let what = match &rm {
                         Some(rm) => {
                             let _reg = self.registry_lock(&rm.key).await;

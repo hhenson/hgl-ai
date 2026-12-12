@@ -235,6 +235,31 @@ impl Bus {
         Err(BusError::Conflict { key, expected: 0 })
     }
 
+    /// Finish the previous host's registration after handover. Only update
+    /// the observed generation, never recreate a deleted key.
+    pub async fn repair_tree_assignment(&self, observed: &TreeRecord, seq: u64) -> Result<()> {
+        let key = observed.key();
+        let Some(mut entry) = self.tree_entry(&key).await? else {
+            return Ok(());
+        };
+        let rec = &mut entry.record;
+        if rec.key() != key
+            || rec.seq != observed.seq
+            || rec.created_at != observed.created_at
+            || rec.assign_done_seq >= Some(seq)
+        {
+            return Ok(());
+        }
+        rec.assign_done_seq = Some(seq);
+        let value = serde_json::to_vec(rec).map_err(|e| nats("encoding assignment repair", e))?;
+        self.store(&self.trees, KV_TREES)
+            .await?
+            .update(&key, value.into(), entry.revision)
+            .await
+            .map(drop)
+            .map_err(|e| nats(&format!("repairing assignment in {key}"), e))
+    }
+
     /// Deregister a tree by its key ([`TreeRecord::key`]). Deleting a missing key succeeds.
     pub async fn tree_del(&self, key: &str) -> Result<()> {
         check_kv_key(key)?;
