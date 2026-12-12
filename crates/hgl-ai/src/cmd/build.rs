@@ -1838,7 +1838,9 @@ async fn gate(
                 .map_err(super::gh::lift)?;
             stopped = report.stopped;
             for id in report.still_running {
-                println!("{repo} superseded build {id} is running and will finish");
+                lines.push_str(&format!(
+                    "{repo} superseded build {id} is running and will finish\n"
+                ));
             }
             report
                 .positions
@@ -1875,32 +1877,56 @@ async fn gate(
             }
             states.extend(row);
         }
+        if let Some(reason) = &stopped {
+            lines.push_str(&format!("blocked: {reason}\n"));
+        }
         if lines != shown {
             print!("{lines}");
             shown = lines;
         }
-        if let Some(reason) = stopped {
-            return Err(NotReady(reason).into());
-        }
-        let failed = states
-            .iter()
-            .any(|(_, st)| matches!(st, VerdictState::Fail(_) | VerdictState::NotRun(_)));
-        let open = states
-            .iter()
-            .any(|(_, st)| matches!(st, VerdictState::Building(_)));
-        if failed {
-            return Ok(EXIT_FAIL);
-        }
-        if states
-            .iter()
-            .all(|(_, st)| matches!(st, VerdictState::Pass(_)))
-        {
-            return Ok(EXIT_OK);
-        }
-        if !wait || !open || Instant::now() >= deadline {
-            return Err(NotReady(format!("{subject}: local build verdicts not all judged")).into());
+        if let Some(code) = gate_result(
+            &states,
+            stopped.is_some(),
+            wait && Instant::now() < deadline,
+        ) {
+            if code == super::EXIT_NOT_READY && stopped.is_none() {
+                return Err(
+                    NotReady(format!("{subject}: local build verdicts not all judged")).into(),
+                );
+            }
+            return Ok(code);
         }
         tokio::time::sleep(Duration::from_secs(30)).await;
+    }
+}
+
+/// A blocked follower prevents success but does not shorten the wait for
+/// builds already requested for the valid prefix.
+fn gate_result(
+    states: &[hgl_ai_gh::gate::VerdictResult],
+    blocked: bool,
+    can_wait: bool,
+) -> Option<i32> {
+    use hgl_ai_gh::gate::VerdictState;
+    if states
+        .iter()
+        .any(|(_, st)| matches!(st, VerdictState::Fail(_) | VerdictState::NotRun(_)))
+    {
+        Some(EXIT_FAIL)
+    } else if can_wait
+        && states
+            .iter()
+            .any(|(_, st)| matches!(st, VerdictState::Building(_)))
+    {
+        None
+    } else if blocked
+        || !states
+            .iter()
+            .all(|(_, st)| matches!(st, VerdictState::Pass(_)))
+    {
+        Some(super::EXIT_NOT_READY)
+    } else {
+        Some(EXIT_OK)
     }
 }
 
@@ -2935,6 +2961,23 @@ mod tests {
     struct RunCli {
         #[command(flatten)]
         a: RunArgs,
+    }
+
+    #[test]
+    fn blocked_queue_waits_for_the_prefix_and_preserves_its_failure() {
+        use hgl_ai_gh::gate::VerdictState::*;
+        let result = |state, blocked, wait| gate_result(&[("gate".into(), state)], blocked, wait);
+        assert_eq!(result(Building("A".into()), true, true), None);
+        assert_eq!(
+            result(Building("A".into()), true, false),
+            Some(super::super::EXIT_NOT_READY)
+        );
+        assert_eq!(
+            result(Pass("A".into()), true, true),
+            Some(super::super::EXIT_NOT_READY)
+        );
+        assert_eq!(result(Fail("A".into()), true, true), Some(EXIT_FAIL));
+        assert_eq!(result(Pass("A".into()), false, true), Some(EXIT_OK));
     }
 
     #[test]

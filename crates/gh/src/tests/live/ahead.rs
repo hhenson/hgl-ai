@@ -157,6 +157,96 @@ async fn the_gate_finds_each_projected_pass_after_real_merges_but_not_after_a_pu
 }
 
 #[tokio::test]
+async fn order_sensitive_merge_builds_the_landing_but_stops_its_follower() {
+    let mut t = Rig::start(false).await;
+    let seed = &t.r.seed;
+    let attrs = commit_on(seed, "attrs", &t.r.m1, ".gitattributes", "u merge=union\n");
+    let shared = commit_on(seed, "shared", &attrs, "u", "x\n");
+    t.main = commit_on(seed, "main", &shared, "u", "x\nbase\n");
+    t.r.head = commit_on(seed, "feature", &shared, "u", "x\nhead\n");
+    let report = t.ask("7 8").await;
+    assert_eq!(report.positions.len(), 1);
+    assert!(
+        report
+            .stopped
+            .unwrap()
+            .contains("#8: projected base after #7")
+    );
+    assert_eq!(t.jobs().await.len(), 1);
+    let a = t.land(&t.main, &t.r.head);
+    assert_eq!(
+        report.positions[0].tree,
+        git(seed, &["rev-parse", &format!("{a}^{{tree}}")])
+    );
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn a_push_closure_or_draft_during_projection_invalidates_the_suffix() {
+    let t = Rig::start(false).await;
+    let original = pull(7, &t.r.head);
+    for (second, reason) in [
+        (pull(7, &t.c), "head changed"),
+        (original.replace("\"open\"", "\"closed\""), "not open"),
+        (
+            original.replace("\"draft\": false", "\"draft\": true"),
+            "draft",
+        ),
+    ] {
+        let gh = FakeGh::default()
+            .on(
+                "git/ref/heads/main",
+                &serde_json::json!({"object":{"sha":t.main}}).to_string(),
+            )
+            .once("pulls/7", &original)
+            .on("pulls/7", &second)
+            .on("pulls/8", &pull(8, &t.b));
+        let report = t
+            .poll(&mut Queue::default(), &gh, &format!("7@{} 8", t.r.head))
+            .await
+            .unwrap();
+        assert_eq!(report.stopped, Some(format!("demo #7: {reason}")));
+        assert!(report.positions.is_empty());
+    }
+    assert!(t.jobs().await.is_empty());
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn missing_pr_keeps_the_prefix_and_only_a_definitive_stop_replaces_the_queue() {
+    let t = Rig::start(false).await;
+    t.ask("7 8 9").await;
+    let jobs = t.jobs().await;
+    let failed = t
+        .forge(&t.main)
+        .fail("pulls/999999", "gh: Server Error (HTTP 502)");
+    assert!(
+        t.poll(&mut Queue::default(), &failed, "7 999999 9")
+            .await
+            .is_err()
+    );
+    for job in &jobs {
+        assert_eq!(t.run(job).await.status, BuildStatus::Queued);
+    }
+    let missing = t
+        .forge(&t.main)
+        .fail("pulls/999999", "gh: Not Found (HTTP 404)");
+    let report = t
+        .poll(&mut Queue::default(), &missing, "7 999999 9")
+        .await
+        .unwrap();
+    assert_eq!(report.stopped.as_deref(), Some("demo #999999: not found"));
+    assert_eq!(report.positions.len(), 1);
+    assert_eq!(report.positions[0].pr, 7);
+    assert_eq!(t.run(&jobs[0]).await.status, BuildStatus::Queued);
+    for job in &jobs[1..] {
+        assert_eq!(t.run(job).await.reason.as_deref(), Some(runs::CANCELLED));
+    }
+    assert_eq!(t.jobs().await.len(), 3);
+    t.r.stop().await;
+}
+
+#[tokio::test]
 async fn repeated_and_concurrent_queues_share_dispatch_and_replacement_stops_only_obsolete_jobs() {
     let t = Rig::start(false).await;
     let mut waiting = Queue::default();
@@ -195,6 +285,36 @@ async fn repeated_and_concurrent_queues_share_dispatch_and_replacement_stops_onl
 }
 
 #[tokio::test]
+async fn landing_promotes_a_running_ahead_job_requeued_after_takeover() {
+    let t = Rig::start(false).await;
+    t.ask("7").await;
+    let job = t.jobs().await.pop().unwrap();
+    assert!(job.at_ready);
+    let mut run = t.run(&job).await;
+    run.status = BuildStatus::Running;
+    runs::run_put(&t.r.b, &run).await.unwrap();
+    assert!(
+        matches!(t.gate(&t.main, 7).await, VerdictState::Building(msg) if msg.contains(&job.id))
+    );
+    run.status = BuildStatus::Queued;
+    run.reason = Some(runs::SHUTDOWN_REQUEUE.into());
+    runs::run_put(&t.r.b, &run).await.unwrap();
+    // Only the landing may now cancel the requeued job.
+    t.ask("8").await;
+    assert_eq!(t.run(&job).await.status, BuildStatus::Queued);
+    assert!(matches!(
+        t.gate(&t.main, 7).await,
+        VerdictState::Building(_)
+    ));
+    assert_eq!(t.run(&job).await.reason.as_deref(), Some(runs::CANCELLED));
+    let jobs = t.jobs().await;
+    assert_eq!(jobs.len(), 3);
+    assert_eq!(jobs[2].issue, 7);
+    assert!(!jobs[2].at_ready);
+    t.r.stop().await;
+}
+
+#[tokio::test]
 async fn replacement_names_each_obsolete_running_build_and_leaves_it_to_finish() {
     let t = Rig::start(false).await;
     t.ask("7 8 9").await;
@@ -209,11 +329,15 @@ async fn replacement_names_each_obsolete_running_build_and_leaves_it_to_finish()
     let mut expected = [jobs[1].id.clone(), jobs[2].id.clone()];
     expected.sort();
     assert_eq!(reported, expected);
+    // A client that lost the response can recover both IDs after the write.
+    let mut retry = t.ask("7 9").await.still_running;
+    retry.sort();
+    assert_eq!(retry, expected);
     for job in &jobs {
         assert_eq!(t.run(job).await.status, BuildStatus::Running);
     }
     // Reinstating the list attaches to both jobs still running.
-    t.ask("7 8 9").await;
+    assert!(t.ask("7 8 9").await.still_running.is_empty());
     assert_eq!(t.jobs().await.len(), 4);
     t.r.stop().await;
 }

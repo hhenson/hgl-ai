@@ -1,6 +1,6 @@
 //! Build a clean prefix on successive proposed bases without touching the train
 //! or any branches. The only authority for a pass remains the ordinary gate.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use hgl_ai_bus::{Bus, BusError};
@@ -66,6 +66,30 @@ pub struct Report {
     pub still_running: Vec<String>,
 }
 
+enum Head {
+    Current(String),
+    Blocked(String),
+}
+
+/// Missing, closed, draft and moved PRs end the prefix. A failed read
+/// leaves the previous queue intact.
+async fn current_head(
+    forge: &impl Forge,
+    repo: &str,
+    pr: u64,
+    expected: Option<&str>,
+) -> Result<Head> {
+    let reason = match forge.fetch_pr(repo, pr).await {
+        Err(e) if crate::land::queue::missing(&e) => "not found",
+        Err(e) => return Err(e),
+        Ok(p) if p.merged || p.state != "open" => "not open",
+        Ok(p) if p.draft => "draft",
+        Ok(p) if expected.is_some_and(|h| h != p.head) => "head changed",
+        Ok(p) => return Ok(Head::Current(p.head)),
+    };
+    Ok(Head::Blocked(format!("{repo} #{pr}: {reason}")))
+}
+
 async fn project(
     forge: &impl Forge,
     s: &Settings,
@@ -78,23 +102,17 @@ async fn project(
     let mut seen = BTreeSet::new();
     for target in targets {
         let pr = target.pr;
-        let p = forge.fetch_pr(repo, pr).await?;
-        let reason = if !seen.insert(pr) {
-            Some("listed twice")
-        } else if p.merged || p.state != "open" {
-            Some("not open")
-        } else if p.draft {
-            Some("draft")
-        } else if target.expected.as_ref().is_some_and(|h| *h != p.head) {
-            Some("head changed")
-        } else {
-            None
-        };
-        if let Some(reason) = reason {
-            report.stopped = Some(format!("{repo} #{pr}: {reason}"));
+        if !seen.insert(pr) {
+            report.stopped = Some(format!("{repo} #{pr}: listed twice"));
             break;
         }
-        heads.push((pr, p.head));
+        match current_head(forge, repo, pr, target.expected.as_deref()).await? {
+            Head::Current(head) => heads.push((pr, head)),
+            Head::Blocked(reason) => {
+                report.stopped = Some(reason);
+                break;
+            }
+        }
     }
     if heads.is_empty() {
         return Ok(report);
@@ -108,7 +126,8 @@ async fn project(
     };
     let mut projection = Projection::fetch_as(&s.clone_url_for(repo), &main, &heads, auth).await?;
     let patterns = s.gate_rules(repo).verdicts_skip_paths;
-    for (pr, head) in heads {
+    let mut heads = heads.into_iter().peekable();
+    while let Some((pr, head)) = heads.next() {
         if projection.parts.len() > MAX_TRAIN_BASE {
             report.stopped = Some(format!(
                 "{repo} #{pr}: projected base exceeds {MAX_TRAIN_BASE} parts"
@@ -117,17 +136,12 @@ async fn project(
         }
         let base = projection.base.clone();
         let parts = projection.parts.clone();
-        let conflict = || format!("{repo} #{pr}: merge conflict on {base}");
         let Some(tree) = projection.landing_tree(&head).await? else {
-            report.stopped = Some(conflict());
+            report.stopped = Some(format!("{repo} #{pr}: merge conflict on {base}"));
             break;
         };
-        if matches!(projection.advance(&head).await?, Prediction::Conflict(_)) {
-            report.stopped = Some(conflict());
-            break;
-        }
         let skip = history::skips_paths(projection.url()?, &base, &head, &patterns).await?;
-        report.positions.push(Position {
+        let pos = Position {
             pr,
             head,
             base,
@@ -135,9 +149,55 @@ async fn project(
             parts,
             skip,
             states: Vec::new(),
-        });
+        };
+        // The builder replays predecessor merges head-first. Even a clean
+        // replay can differ from the base-first landing (e.g. merge=union).
+        // Keep this PR's build but never give that base to a follower.
+        if let Some((next, _)) = heads.peek() {
+            let agrees = match projection.advance(&pos.head).await? {
+                Prediction::Contained => true,
+                Prediction::Clean(projected) => projected == pos.tree,
+                Prediction::Conflict(_) => false,
+            };
+            if !agrees {
+                report.stopped = Some(format!(
+                    "{repo} #{next}: projected base after #{pr} differs from its landing tree"
+                ));
+                report.positions.push(pos);
+                break;
+            }
+        }
+        report.positions.push(pos);
     }
     Ok(report)
+}
+
+/// Git fetch and projection can take long enough for a push, closure or
+/// draft conversion. Even unpinned targets must still have the projected HEAD.
+async fn revalidate(forge: &impl Forge, repo: &str, report: &mut Report) -> Result<()> {
+    for (i, pos) in report.positions.iter().enumerate() {
+        if let Head::Blocked(reason) = current_head(forge, repo, pos.pr, Some(&pos.head)).await? {
+            report.positions.truncate(i);
+            report.stopped = Some(reason);
+            break;
+        }
+    }
+    if let Some(first) = report.positions.first()
+        && forge.main_head(repo).await? != first.base
+    {
+        return Err(Error::Locked(format!(
+            "{repo}: main moved during projection"
+        )));
+    }
+    Ok(())
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct Record {
+    pairs: BTreeSet<String>,
+    /// Superseded pair -> build ID. Keep these recoverable even if dispatch
+    /// fails after the replacement or the client exits before printing.
+    running: BTreeMap<String, String>,
 }
 
 /// The last queue this command saw. A sleeping --wait must never put back a
@@ -175,7 +235,7 @@ impl Queue {
             if self.revision.is_some_and(|r| r != revision) {
                 return Err(Error::Locked(format!("{repo}: --ahead queue replaced")));
             }
-            let previous: BTreeSet<String> = entry
+            let previous: Record = entry
                 .map(|e| serde_json::from_str(&e.value))
                 .transpose()
                 .map_err(|_| invalid("unreadable build queue"))?
@@ -186,6 +246,7 @@ impl Queue {
                 .map_err(store_err)?
                 .ok_or_else(|| invalid(format!("no recipe for {repo} on the hub")))?
                 .revision;
+            revalidate(forge, repo, &mut report).await?;
             let mut pairs = BTreeSet::new();
             for pos in report.positions.iter().filter(|p| !p.skip) {
                 for name in &names {
@@ -196,18 +257,26 @@ impl Queue {
             }
             // Cancel before forgetting, record before sending. After interruption
             // the next call retries cancellations and resumes each dispatch by ID.
-            for pair in previous.difference(&pairs) {
-                if let Some(id) = cancel_obsolete(bus, repo, pair, &lock).await? {
-                    report.still_running.push(id);
+            let removed = previous.pairs.difference(&pairs).map(|pair| (pair, None));
+            let pending = previous
+                .running
+                .iter()
+                .filter(|(pair, _)| !pairs.contains(*pair))
+                .map(|(pair, id)| (pair, Some(id.as_str())));
+            let mut running = BTreeMap::new();
+            for (pair, expected) in removed.chain(pending) {
+                if let Some(id) = cancel_obsolete(bus, repo, pair, expected, &lock).await? {
+                    report.still_running.push(id.clone());
+                    running.insert(pair.clone(), id);
                 }
             }
             lock.confirm("replace build queue").await?;
-            self.revision = Some(if previous == pairs {
+            self.revision = Some(if previous.pairs == pairs {
                 revision
             } else {
                 bus.state_replace(
                     &key,
-                    &serde_json::to_string(&pairs).expect("pairs encode"),
+                    &serde_json::to_string(&Record { pairs, running }).expect("queue encodes"),
                     revision,
                 )
                 .await?
@@ -247,6 +316,7 @@ async fn cancel_obsolete(
     bus: &Bus,
     repo: &str,
     pair: &str,
+    expected_id: Option<&str>,
     lock: &LandLock,
 ) -> Result<Option<String>> {
     for _ in 0..16 {
@@ -259,6 +329,9 @@ async fn cancel_obsolete(
             return Ok(None);
         }
         let id = d.asked.id;
+        if expected_id.is_some_and(|expected| expected != id) {
+            return Ok(None);
+        }
         check_build_id(&id)?;
         let Some(run) = store::run_get(bus, &id).await.map_err(store_err)? else {
             return Ok(None);

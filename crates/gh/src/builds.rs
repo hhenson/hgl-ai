@@ -80,6 +80,9 @@ struct Dispatch {
     /// Owned by build gate --ahead, separately from the coordinator's Ready asks.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     asked_ahead: bool,
+    /// Builder job priority survives a landing taking cancellation ownership.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    low_priority: bool,
     /// The repository `pr` belongs to. The key is a hash of repository, head, `main` and
     /// recipe, so without it two repositories' same-numbered pull requests at one head
     /// could not be told apart when a build is found by its dispatch.
@@ -897,6 +900,7 @@ async fn pending_legacy(
                     name: job.verdict,
                     at_ready: job.at_ready,
                     asked_ahead: false,
+                    low_priority: job.at_ready,
                     repo: Some(job.repo),
                 }));
             }
@@ -1184,7 +1188,8 @@ async fn resolve(
             // A landing never waits behind a build asked at Ready (hgl-ai#1741): one not yet
             // started is cancelled and asked again as the landing's, ahead of them in the
             // builder's queue. One that has started is waited for as it is.
-            if (d.at_ready && d.sent || d.asked_ahead)
+            // Older dispatches only recorded the Ready owner.
+            if (d.low_priority || d.at_ready && d.sent)
                 && builds.is_some_and(|b| !b.at_ready)
                 && run
                     .as_ref()
@@ -1236,6 +1241,7 @@ async fn resolve(
                 let mut d = dispatch.expect("observed request");
                 d.sent = true;
                 d.at_ready &= at_ready;
+                d.low_priority = at_ready;
                 d.repo.get_or_insert_with(|| w.repo.into());
                 d.pr.get_or_insert(w.pr);
                 d.name.get_or_insert_with(|| w.name.into());
@@ -1257,6 +1263,7 @@ async fn resolve(
                         name: Some(origin.name.into()),
                         at_ready: d.at_ready,
                         asked_ahead: d.asked_ahead,
+                        low_priority: d.low_priority,
                         repo: Some(origin.repo.into()),
                     };
                     save_dispatch(bus, pair, &promoted, 0, lock).await?;
@@ -1389,6 +1396,7 @@ async fn resolve(
         exhausted: false,
         at_ready: builds.at_ready && !matches!(requests, Requests::Ahead(..)),
         asked_ahead: matches!(requests, Requests::Ahead(..)),
+        low_priority: matches!(requests, Requests::Ahead(..)),
         repo: Some(w.repo.into()),
     };
     let revision = save_dispatch(bus, pair, &d, revision, lock).await?;
@@ -1396,6 +1404,7 @@ async fn resolve(
         .dispatch(bus, w, lock, &builder, &a.id, false, builds.at_ready)
         .await?;
     d.sent = true;
+    d.low_priority = builds.at_ready;
     save_dispatch(bus, pair, &d, revision, lock).await?;
     builds
         .asked
