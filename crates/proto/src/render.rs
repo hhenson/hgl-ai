@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use crate::build::{SlotUse, StepStatus, Summary};
+use crate::build::{BuildStatus, SlotUse, StepStatus, Summary};
 
 /// Errors and failing tests shown in the text and kept on the hub.
 pub const SHOWN: usize = 20;
@@ -142,8 +142,22 @@ fn render_at(s: &Summary, width: usize, shown: usize) -> String {
             "  worktree build: the role's tree as it stands, not a pushed commit; no verdict\n",
         );
     }
+    if let Some(r) = &s.reused {
+        let how = match r.how {
+            crate::build::ReuseKind::Attached => "attached to the identical build",
+            crate::build::ReuseKind::Pass => "answered by the recent pass of the identical build",
+        };
+        let _ = writeln!(
+            o,
+            "  reused: {how} {} on {}; nothing ran again (logs: `hgl-ai build log {} STEP`)",
+            r.from, r.host, r.from
+        );
+    }
     if let Some(q) = s.queued_ms {
         let _ = writeln!(o, "  queued {} before it started", ms(q));
+    }
+    if let Some(n) = s.queue_position.filter(|_| s.status == BuildStatus::Queued) {
+        let _ = writeln!(o, "  position {n} in the queue of {}", s.host);
     }
     if let Some(r) = &s.reason {
         let _ = writeln!(o, "  {}", cut(r, width));
@@ -198,6 +212,9 @@ fn render_at(s: &Summary, width: usize, shown: usize) -> String {
             let _ = write!(line, " ({})", skip.reason());
         } else if let Some(selection) = st.selection {
             let _ = write!(line, " ({})", selection.reason());
+        }
+        if let Some(n) = st.changed_paths {
+            let _ = write!(line, " (tests chosen from {n} changed paths)");
         }
         if let Some(r) = &st.reason {
             let _ = write!(line, ": {}", cut(r, width));

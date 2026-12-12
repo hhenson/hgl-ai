@@ -48,7 +48,8 @@ fn jetbrains_plugin_recipe_runs_the_linux_gate() {
             "compiler",
             "parser-fixtures",
             "documentation-fixture",
-            "gradle"
+            "gradle",
+            "verifier-integration"
         ]
     );
 
@@ -112,11 +113,6 @@ fn jetbrains_plugin_recipe_runs_the_linux_gate() {
 
     let run = plan[3].run_for(Platform::Linux).unwrap();
     assert!(
-        run.contains(r#"JAVA_HOME="${HGL_SDK_JAVA:-$HOME/.jdks/temurin-25}""#),
-        "{run}"
-    );
-    assert!(run.contains(r#"*'"25.'*)"#), "{run}");
-    assert!(
         run.contains("HGL_AI_BUILD_DIR/hgl-test-compiler.env"),
         "{run}"
     );
@@ -138,10 +134,65 @@ fn jetbrains_plugin_recipe_runs_the_linux_gate() {
             .any(|n| matches!(n, Need::Step(s) if s == "compiler")),
         "gradle does not need the compiler step"
     );
+
+    let verifier = plan[4];
+    assert!(!verifier.applies(Platform::Macos));
+    assert_eq!(verifier.needs(), [Need::Tool("python3".into())]);
+    let probe = verifier.run_for(Platform::Linux).unwrap();
+    for script in [run, probe] {
+        assert!(
+            script.contains(r#"JAVA_HOME="${HGL_SDK_JAVA:-$HOME/.jdks/temurin-25}""#),
+            "{script}"
+        );
+        assert!(script.contains(r#"*'"25"'*|*'"25.'*)"#), "{script}");
+        #[cfg(feature = "integration-tests")]
+        assert_jdk_25_version_check(script);
+    }
+    assert!(probe.contains("python3 -m unittest discover -s tools/integration -p 'test_*.py'"));
+
+    assert_eq!(
+        verifier.paths.as_deref().unwrap(),
+        &[
+            "build.gradle.kts",
+            "settings.gradle.kts",
+            "gradle.properties",
+            "gradlew",
+            "gradle/wrapper/**",
+            "tools/integration/**",
+            "recipes/hgl_jetbrains_plugin.toml",
+            ".github/workflows/ci.yml",
+        ]
+    );
+}
+
+#[cfg(feature = "integration-tests")]
+fn assert_jdk_25_version_check(script: &str) {
+    let start = "case \"$version\" in\n";
+    let (_, arms) = script.split_once(start).unwrap();
+    let (arms, _) = arms.split_once("\nesac").unwrap();
+    let check = format!("{start}{arms}\nesac");
+
+    for (banner, expected_exit) in [
+        (r#"openjdk version "25" 2025-09-16"#, 0),
+        (r#"openjdk version "25.0.1" 2025-10-21"#, 0),
+        (r#"openjdk version "26.0.1" 2026-04-21"#, 1),
+    ] {
+        let result = std::process::Command::new("sh")
+            .args(["-c", &check])
+            .env("version", banner)
+            .output()
+            .unwrap();
+        assert_eq!(
+            result.status.code(),
+            Some(expected_exit),
+            "{banner}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
 }
 
 /// hgl-ai#1101 (owner ruling, 5 Dec): the recipe requires the release wheel, its Python
-/// 3.12 suite and the five extension wheels on every platform (the extensions tested on
+/// 3.12 suite and the extension wheels on every platform (the extensions tested on
 /// Linux only), the Linux source distributions and the AddressSanitizer steps. The
 /// plain C++ ctest steps and the builds that only fed them are gone. Each plan is
 /// exactly what remains, and no step runs ctest outside the sanitizer one.
@@ -170,12 +221,10 @@ fn hgraph_plans_are_the_wheels_and_the_sanitizer() {
             "ext-analytics",
             "ext-web",
             "ext-persistence",
-            "ext-fabric",
             "ext-test-kafka",
             "ext-test-analytics",
             "ext-test-web",
-            "ext-test-persistence",
-            "ext-test-fabric"
+            "ext-test-persistence"
         ]
     );
     assert_eq!(
@@ -187,8 +236,7 @@ fn hgraph_plans_are_the_wheels_and_the_sanitizer() {
             "ext-kafka-macos",
             "ext-analytics-macos",
             "ext-web-macos",
-            "ext-persistence-macos",
-            "ext-fabric-macos"
+            "ext-persistence-macos"
         ]
     );
     assert_eq!(
@@ -202,8 +250,7 @@ fn hgraph_plans_are_the_wheels_and_the_sanitizer() {
             "ext-kafka-msvc",
             "ext-analytics-msvc",
             "ext-web-msvc",
-            "ext-persistence-msvc",
-            "ext-fabric-msvc"
+            "ext-persistence-msvc"
         ]
     );
     for s in &r.steps {
@@ -557,14 +604,14 @@ fn hgraph_deps_bounds_uv_installs_before_installing() {
 }
 
 /// hgl-ai#862: unbounded tokio/rayon worker threads on a many-CPU host can abort
-/// inside `DeltaTable.__init__` under the Linux `wheel-test` 32 GiB cap.
+/// inside `DeltaTable.__init__` under the Linux `wheel-test` memory cap.
 #[test]
 fn hgraph_wheel_test_bounds_worker_threads() {
     use hgl_ai_proto::build::Platform;
     let r = hgraph();
     let step = step_of(&r, "wheel-test");
     assert_eq!(step.platforms.as_deref(), Some(&[Platform::Linux][..]));
-    assert_eq!(step.memcap_bytes(), 32u64 << 30);
+    assert_eq!(step.memcap_bytes(), 16u64 << 30);
     for key in ["TOKIO_WORKER_THREADS", "RAYON_NUM_THREADS"] {
         let val = step
             .env
@@ -713,7 +760,7 @@ fn hgraph_windows_wheel_mirrors_the_release() {
     }
 }
 
-const PACKAGES: [&str; 5] = ["kafka", "analytics", "web", "persistence", "fabric"];
+const PACKAGES: [&str; 4] = ["kafka", "analytics", "web", "persistence"];
 
 fn step_of<'a>(r: &'a Recipe, name: &str) -> &'a hgl_ai_build::Step {
     r.steps
@@ -734,11 +781,10 @@ fn full_run(r: &Recipe, name: &str, p: hgl_ai_proto::build::Platform) -> String 
 }
 
 /// hgl-ai#1101: the owner's choice "build the extensions but only test on one platform
-/// for now". All three platforms build and audit the five extension wheels, one step
-/// each after one environment step, with persistence before fabric; only Linux runs
-/// their suites (Kafka's integration tier and the Fabric SDK consumer with them); no
-/// source distributions are built. The macOS build is offline: every fetched dependency
-/// is a staged source at the directory its archive unpacks to.
+/// for now". All three platforms build and audit the four extension wheels, one step
+/// each after one environment step; only Linux runs their suites (Kafka's integration
+/// tier with them); no source distributions are built. The macOS build is offline: every
+/// fetched dependency is a staged source at the directory its archive unpacks to.
 #[test]
 fn hgraph_extensions_are_built_everywhere_and_tested_on_linux() {
     use hgl_ai_build::recipe::{Need, source_var};
@@ -788,20 +834,11 @@ fn hgraph_extensions_are_built_everywhere_and_tested_on_linux() {
             assert!(paths.contains(&own), "{name}: {paths:?}");
             assert!(paths.contains(&"src/**".to_string()), "{name}: the core");
         }
-        let fabric = step_of(&r, &format!("ext-fabric{suffix}"));
-        assert!(
-            fabric
-                .needs()
-                .contains(&Need::Step(format!("ext-persistence{suffix}"))),
-            "fabric builds on persistence"
-        );
-        assert!(
-            fabric
-                .paths
-                .as_ref()
-                .unwrap()
-                .contains(&"extensions/persistence/**".to_string())
-        );
+    }
+    // The Fabric extension is removed (hgl-ai#1754): no step builds, tests or watches it.
+    for s in &r.steps {
+        let step = format!("{s:?}").to_lowercase();
+        assert!(!step.contains("fabric"), "{}: {step}", s.name);
     }
     // Linux web links the release's pinned private static OpenSSL, not the host's.
     let run = step_of(&r, "ext-web").run_for(Platform::Linux).unwrap();
@@ -825,11 +862,6 @@ fn hgraph_extensions_are_built_everywhere_and_tested_on_linux() {
             run.contains("extensions/kafka/python/tests -q -m integration"),
             pkg == "kafka",
             "{name}: Kafka's integration tier"
-        );
-        assert_eq!(
-            run.contains("extensions/fabric/test_package/check.py"),
-            pkg == "fabric",
-            "{name}: the Fabric SDK consumer"
         );
     }
     // macOS: offline, so each fetched dependency is a staged source its package needs.
@@ -909,22 +941,126 @@ fn hgraph_core_wheel_tests_run_the_installed_consumers() {
     }
 }
 
+/// Run git in `dir`: its exit status (0 or 1) and standard output.
+fn git_in(dir: &std::path::Path, args: &[&str]) -> (i32, Vec<u8>) {
+    let out = std::process::Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(out.status.code().is_some_and(|c| c <= 1), "git {args:?}");
+    (out.status.code().unwrap(), out.stdout)
+}
+
+/// hgl-ai#1742: against a real tree, the files nothing names are listed by
+/// `unnamed_files_args`, and a change to one is found by the pathspecs the planner
+/// uses; a file a step's `paths` or an `inert` pattern names is in neither.
+#[test]
+fn unnamed_files_are_listed_and_found_by_git() {
+    let recipe = |inert: &str| {
+        Recipe::parse(&format!(
+            "repo = \"demo\"\n{inert}\n[[step]]\nname = \"lib\"\nrun = \"true\"\npaths = [\"src/**\", \"Cargo.lock\"]\n[[step]]\nname = \"docs\"\nrun = \"true\"\npaths = [\"docs/*.md\"]\n"
+        ))
+        .unwrap()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| git_in(dir.path(), args);
+    git(&["init", "-q"]);
+    let files = [
+        "src/a.rs",
+        "src/deep/b.rs",
+        "Cargo.lock",
+        "docs/a.md",
+        "docs/deep/b.md",
+        "CHANGELOG.md",
+        "notes/x/y.md",
+        "README.md",
+        "tools/run.sh",
+    ];
+    for f in files {
+        let p = dir.path().join(f);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, f).unwrap();
+    }
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "base"]);
+    let unnamed = |r: &Recipe| {
+        let args: Vec<_> = r.unnamed_files_args();
+        let args: Vec<_> = args.iter().map(String::as_str).collect();
+        let (_, out) = git(&args);
+        String::from_utf8(out)
+            .unwrap()
+            .split('\0')
+            .filter(|f| !f.is_empty())
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    // `docs/*.md` stays within one component, so docs/deep/b.md is not named.
+    let plain = recipe("");
+    assert_eq!(
+        unnamed(&plain),
+        [
+            "CHANGELOG.md",
+            "README.md",
+            "docs/deep/b.md",
+            "notes/x/y.md",
+            "tools/run.sh"
+        ]
+    );
+    let inert = recipe(
+        "inert = [\"CHANGELOG.md\", \"notes/**\", \"README.md\", \"docs/deep/**\", \"tools\"]",
+    );
+    assert!(unnamed(&inert).is_empty(), "{:?}", unnamed(&inert));
+    assert_eq!(
+        inert.named_patterns().unwrap().len(),
+        3 + 5,
+        "paths of every step and every inert pattern"
+    );
+    assert_eq!(plain.named_patterns(), None);
+
+    // A change is unnamed exactly when it touches a file the list above holds.
+    let changed = |r: &Recipe, f: &str| {
+        let p = dir.path().join(f);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, "changed").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", f]);
+        let specs = hgl_ai_build::recipe::unnamed_pathspecs(&r.every_named_pattern());
+        let mut args = vec!["diff", "--quiet", "--no-renames", "HEAD~1", "HEAD", "--"];
+        args.extend(specs.iter().map(String::as_str));
+        git(&args).0 == 1
+    };
+    for (f, is_unnamed) in [
+        ("src/a.rs", false),
+        ("src/deep/b.rs", false),
+        ("Cargo.lock", false),
+        ("docs/a.md", false),
+        ("CHANGELOG.md", false),
+        ("notes/x/y.md", false),
+        ("docs/deep/b.md", false),
+        ("tools/run.sh", false),
+        ("new/file.txt", true),
+        ("docs/a.txt", true),
+    ] {
+        assert_eq!(changed(&inert, f), is_unnamed, "{f}");
+    }
+    // A deleted unnamed file counts, as does one moved out of a named path.
+    git(&["rm", "-q", "README.md"]);
+    git(&["commit", "-q", "-m", "rm"]);
+    let specs = hgl_ai_build::recipe::unnamed_pathspecs(&plain.every_named_pattern());
+    let mut args = vec!["diff", "--quiet", "--no-renames", "HEAD~1", "HEAD", "--"];
+    args.extend(specs.iter().map(String::as_str));
+    assert_eq!(git(&args).0, 1);
+}
+
 /// The steps a pull request selects, as the builder's changed-path selection decides
 /// it: a step without `paths` always runs, one with `paths` runs when `git diff` between
 /// the base and the head touches them, or when a selected later step needs it.
 fn selected(r: &Recipe, p: hgl_ai_proto::build::Platform, changed: &[&str]) -> Vec<String> {
     use hgl_ai_build::recipe::Need;
     let dir = tempfile::tempdir().unwrap();
-    let git = |args: &[&str]| {
-        let out = std::process::Command::new("git")
-            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
-            .args(args)
-            .current_dir(dir.path())
-            .output()
-            .unwrap();
-        assert!(out.status.code().is_some_and(|c| c <= 1), "git {args:?}");
-        out.status.code().unwrap()
-    };
+    let git = |args: &[&str]| git_in(dir.path(), args).0;
     git(&["init", "-q"]);
     std::fs::write(dir.path().join("README.md"), "base").unwrap();
     git(&["add", "."]);
@@ -936,11 +1072,19 @@ fn selected(r: &Recipe, p: hgl_ai_proto::build::Platform, changed: &[&str]) -> V
     }
     git(&["add", "."]);
     git(&["commit", "-q", "-m", "head"]);
+    // hgl-ai#1742: with an `inert` list, a change nothing names runs every step.
+    let unnamed = r.named_patterns().is_some() && {
+        let specs = hgl_ai_build::recipe::unnamed_pathspecs(&r.every_named_pattern());
+        let mut args = vec!["diff", "--quiet", "--no-renames", "HEAD~1", "HEAD", "--"];
+        args.extend(specs.iter().map(String::as_str));
+        git(&args) == 1
+    };
     let mut needed = std::collections::BTreeSet::new();
     let mut picked = Vec::new();
     for s in r.plan(p, None).unwrap().into_iter().rev() {
         let on = match &s.paths {
             None => true,
+            Some(_) if unnamed => true,
             Some(paths) => {
                 let specs: Vec<_> = paths.iter().map(|x| format!(":(top,glob){x}")).collect();
                 let mut args = vec!["diff", "--quiet", "--no-renames", "HEAD~1", "HEAD", "--"];
@@ -961,9 +1105,8 @@ fn selected(r: &Recipe, p: hgl_ai_proto::build::Platform, changed: &[&str]) -> V
 }
 
 /// hgl-ai#1101: build only what a change affects. A change confined to one extension
-/// selects its steps and what they need (the environment step; for fabric, persistence's
-/// build) and no other extension's; persistence's change also selects fabric, which
-/// builds on it; a core change, or one to a shared tool, selects every extension; a
+/// selects its steps and what they need (the environment step) and no other
+/// extension's; a core change, or one to a shared tool, selects every extension; a
 /// change to docs selects none.
 #[test]
 fn hgraph_extension_steps_follow_the_changed_paths() {
@@ -994,30 +1137,14 @@ fn hgraph_extension_steps_follow_the_changed_paths() {
             web,
             "{p}"
         );
-        // Fabric needs persistence's build, but not its tests.
-        let mut fabric = vec![
-            env.to_string(),
-            format!("ext-persistence{suffix}"),
-            format!("ext-fabric{suffix}"),
-        ];
+        let mut persistence = vec![env.to_string(), format!("ext-persistence{suffix}")];
         if p == Platform::Linux {
-            fabric.push("ext-test-fabric".into());
+            persistence.push("ext-test-persistence".into());
         }
-        assert_eq!(ext(p, &["extensions/fabric/include/a.h"]), fabric, "{p}");
-        // Persistence's change reaches fabric, which builds on it.
-        let persistence = ext(p, &["extensions/persistence/src/a.cpp"]);
-        for want in [
-            env,
-            &format!("ext-persistence{suffix}"),
-            &format!("ext-fabric{suffix}"),
-        ] {
-            assert!(persistence.iter().any(|n| n == want), "{p}: {want}");
-        }
-        assert!(
-            persistence
-                .iter()
-                .all(|n| !n.contains("kafka") && !n.contains("web")),
-            "{p}: {persistence:?}"
+        assert_eq!(
+            ext(p, &["extensions/persistence/src/a.cpp"]),
+            persistence,
+            "{p}"
         );
         // The core, and the shared tools and build files, select every extension.
         for core in [
@@ -1067,7 +1194,7 @@ fn hgraph_windows_steps_fit_the_remote_command_limit() {
     .map(|(k, v)| (k.to_string(), v))
     .collect();
     let plan = r.plan(Platform::Windows, None).unwrap();
-    assert!(plan.len() >= 10, "{} Windows steps", plan.len());
+    assert!(plan.len() >= 9, "{} Windows steps", plan.len());
     for s in plan {
         let script = Dialect::PowerShell.step(
             &format!("{dir}/src"),
@@ -1206,6 +1333,24 @@ fn hgl_core_recipe_pins_compiler_and_filters_doc_changes() {
             && !compiler_run.contains("crates/hgl_cpp"),
         "{compiler_run}"
     );
+    // hgl-ai#1723: the rejection cases run on a release hgl; the cache name
+    // keeps an older debug binary at the same pin from being reused.
+    assert!(
+        compiler_run.contains("cargo build --release --locked --bin hgl")
+            && compiler_run.contains("hgl-compiler-target/release/hgl")
+            && compiler_run.contains("compiler-release-$PIN")
+            && !compiler_run.contains("debug/hgl")
+            && !compiler_run.contains("t=\"$cache/compiler-$PIN\""),
+        "{compiler_run}"
+    );
+    // hgl-ai#1722: one CMake job at a time in the C++ conformance step.
+    assert_eq!(
+        step_of(&r, "conformance-cpp")
+            .env
+            .get("CMAKE_BUILD_PARALLEL_LEVEL")
+            .map(String::as_str),
+        Some("1")
+    );
     let conformance_run = step_of(&r, "conformance-cpp")
         .run_for(Platform::Linux)
         .unwrap();
@@ -1308,6 +1453,87 @@ fn hgl_core_recipe_pins_compiler_and_filters_doc_changes() {
     );
 }
 
+/// hgl-ai#1771: hgl_std runs `hgl test hgl tests --target hgraph` on Linux with
+/// Core's compiler pin and Core's compiler step (so one cached release build
+/// serves both recipes), and takes the SDK and deps from the builder's sdk
+/// table.
+#[test]
+fn hgl_std_recipe_shares_core_compiler_and_runs_hgraph_tests() {
+    use hgl_ai_build::recipe::Need;
+    use hgl_ai_proto::build::Platform;
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../recipes");
+    let load = |f: &str| Recipe::parse(&std::fs::read_to_string(dir.join(f)).unwrap()).unwrap();
+    let (core, std) = (load("hgl_core.toml"), load("hgl_std.toml"));
+    assert_eq!(std.repo, "hgl_std");
+
+    let pins = |r: &Recipe| {
+        r.git_dependencies
+            .iter()
+            .map(|d| (d.name.clone(), d.repo.clone(), d.rev.clone(), d.cargo))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(pins(&std), pins(&core), "one compiler pin for Core and std");
+
+    // The same script, so the cache directory, lock and layout are Core's: a
+    // build by either recipe satisfies the other.
+    let (core_compiler, std_compiler) = (step_of(&core, "compiler"), step_of(&std, "compiler"));
+    assert_eq!(
+        std_compiler.run_for(Platform::Linux),
+        core_compiler.run_for(Platform::Linux),
+        "hgl_std's compiler step is hgl_core's"
+    );
+    assert_eq!(std_compiler.needs, core_compiler.needs);
+    assert_eq!(std_compiler.env, core_compiler.env);
+    assert_eq!(std_compiler.cargo_group, core_compiler.cargo_group);
+    assert_eq!(std_compiler.memcap_gb, core_compiler.memcap_gb);
+    assert_eq!(std_compiler.time, core_compiler.time);
+    assert_eq!(std_compiler.parser, core_compiler.parser);
+    assert_eq!(std_compiler.platforms, Some(vec![Platform::Linux]));
+
+    let names = |r: &Recipe, p| {
+        r.plan(p, None)
+            .unwrap()
+            .iter()
+            .map(|s| s.name.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(&std, Platform::Linux), ["compiler", "tests-cpp"]);
+    assert!(names(&std, Platform::Macos).is_empty());
+    assert!(names(&std, Platform::Windows).is_empty());
+
+    let tests = step_of(&std, "tests-cpp");
+    let run = tests.run_for(Platform::Linux).unwrap();
+    assert!(
+        run.contains("\"$hgl\" test hgl tests --target hgraph\n")
+            && run.contains("sed -n 's/^HGL_HGRAPH_SDK=//p'")
+            && run.contains("export HGL_HGRAPH_SDK=\"$sdk\""),
+        "{run}"
+    );
+    assert_eq!(
+        tests.env.get("HGL_HGRAPH_DEPS").map(String::as_str),
+        Some("$HGL_SDK_HGRAPH_DEPS")
+    );
+    assert!(tests.needs().contains(&Need::Step("compiler".into())));
+    assert!(tests.needs().contains(&Need::Sdk("hgraph-deps".into())));
+    assert_eq!(tests.parser, hgl_ai_build::recipe::ParserKind::HglTest);
+
+    assert!(selected(&std, Platform::Linux, &["README.md"]).is_empty());
+    assert!(selected(&std, Platform::Linux, &["spec/modules.md"]).is_empty());
+    // hgl-ai#1742: a path no step and no inert pattern names runs every step.
+    assert_eq!(
+        selected(&std, Platform::Linux, &["native/std/stream.cpp"]),
+        ["compiler", "tests-cpp"]
+    );
+    assert_eq!(
+        selected(&std, Platform::Linux, &["tests/stream.hgl"]),
+        ["compiler", "tests-cpp"]
+    );
+    assert_eq!(
+        selected(&std, Platform::Linux, &["hgl/std/collection.hgl"]),
+        ["compiler", "tests-cpp"]
+    );
+}
+
 /// hgl-ai#1289: hgl_core runs the conformance-map regression suite and map check
 /// on Linux without a file guard or compiler prerequisite, selects on Core/pinned
 /// spec, both conformance trees, both checker scripts, .gitmodules, and the recipe,
@@ -1319,9 +1545,14 @@ fn hgl_core_conformance_map_step_and_selection() {
     let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../recipes/hgl_core.toml");
     let r = Recipe::parse(&std::fs::read_to_string(p).unwrap()).unwrap();
 
+    // hgl-ai#1750: the generated map and the step that checks it.
+    assert_eq!(r.generated.len(), 1);
+    assert_eq!(r.generated[0].step, "conformance-map");
+    assert_eq!(r.generated[0].paths, ["tests/conformance/rule-map.json"]);
+
     let step = step_of(&r, "conformance-map");
     assert_eq!(step.platforms.as_deref(), Some(&[Platform::Linux][..]));
-    assert_eq!(step.memcap_gb, Some(4));
+    assert_eq!(step.memcap_gb, Some(2));
     assert_eq!(step.parser, ParserKind::Lines);
     assert_eq!(
         step.needs(),
@@ -1428,6 +1659,40 @@ fn hgl_core_conformance_execution_selection() {
     );
 }
 
+/// hgl-ai#1698 (r25): a shared Rust input selects the workspace `test` step, which asks
+/// for its changed paths, so a change to it alone never skips the suite; the runner then
+/// widens to the full suite. Lint and format follow the toolchain too.
+#[test]
+fn hgl_ai_shared_rust_inputs_select_the_test_step() {
+    use hgl_ai_proto::build::Platform;
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../recipes/hgl-ai.toml");
+    let r = Recipe::parse(&std::fs::read_to_string(p).unwrap()).unwrap();
+    let test = r.steps.iter().find(|s| s.name == "test").unwrap();
+    assert_eq!(
+        test.env.get("HGL_AI_TEST_SELECT").map(String::as_str),
+        Some("changed-paths")
+    );
+    for shared in [
+        "rust-toolchain.toml",
+        "rust-toolchain",
+        "Cargo.lock",
+        "Cargo.toml",
+        "crates/bus/Cargo.toml",
+        ".cargo/config.toml",
+        "crates/config/build.rs",
+    ] {
+        for platform in [Platform::Linux, Platform::Macos] {
+            let picked = selected(&r, platform, &[shared]);
+            for step in ["test", "clippy", "fmt"] {
+                assert!(
+                    picked.iter().any(|s| s == step),
+                    "{shared} on {platform}: {step} not in {picked:?}"
+                );
+            }
+        }
+    }
+}
+
 /// hgl-ai#1449 (owner ruling on hgl-ai#1444): hgl-ai's own farm code is Rust, so no
 /// step of its recipe declares or runs Python or Perl.
 #[test]
@@ -1456,6 +1721,394 @@ fn hgl_ai_recipe_needs_neither_python_nor_perl() {
     }
 }
 
+/// Calls `f(tokens, i)` for every token position in `stream`, at every nesting depth.
+fn walk(stream: proc_macro2::TokenStream, f: &mut dyn FnMut(&[proc_macro2::TokenTree], usize)) {
+    use proc_macro2::TokenTree;
+    let tokens: Vec<_> = stream.into_iter().collect();
+    for i in 0..tokens.len() {
+        f(&tokens, i);
+        if let TokenTree::Group(g) = &tokens[i] {
+            walk(g.stream(), f);
+        }
+    }
+}
+
+fn lex(src: &str) -> Result<proc_macro2::TokenStream, String> {
+    src.parse().map_err(|e| format!("not lexable as Rust: {e}"))
+}
+
+/// Whether `tokens[i]` is the punctuation `c`.
+fn is_punct(tokens: &[proc_macro2::TokenTree], i: usize, c: char) -> bool {
+    matches!(tokens.get(i), Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == c)
+}
+
+/// The identifier at `tokens[i]`.
+fn ident(tokens: &[proc_macro2::TokenTree], i: usize) -> Option<String> {
+    match tokens.get(i) {
+        // `r#part` names the same item as `part`.
+        Some(proc_macro2::TokenTree::Ident(id)) => {
+            let s = id.to_string();
+            Some(s.strip_prefix("r#").unwrap_or(&s).to_string())
+        }
+        _ => None,
+    }
+}
+
+/// The text of a plain or raw string literal with no escape.
+fn string_literal(token: Option<&proc_macro2::TokenTree>) -> Option<String> {
+    let Some(proc_macro2::TokenTree::Literal(l)) = token else {
+        return None;
+    };
+    let s = l.to_string();
+    if let Some(body) = s.strip_prefix('"').and_then(|r| r.strip_suffix('"')) {
+        return (!body.contains('\\')).then(|| body.to_string());
+    }
+    let raw = s.strip_prefix('r')?;
+    let hashes = raw.len() - raw.trim_start_matches('#').len();
+    let inner = raw[hashes..].strip_prefix('"')?;
+    let inner = inner.strip_suffix(&format!("\"{}", "#".repeat(hashes)))?;
+    Some(inner.to_string())
+}
+
+/// The path an `include_*!` argument names, as a template: a string literal as written,
+/// or `concat!` of literals, `env!("OUT_DIR")` (`$OUT_DIR`), `env!("CARGO_MANIFEST_DIR")`
+/// (`$CARGO_MANIFEST_DIR`) and macro parameters (`$$`). None for anything else.
+fn include_template(args: proc_macro2::TokenStream) -> Option<String> {
+    use proc_macro2::TokenTree;
+    let t: Vec<_> = args.into_iter().collect();
+    if t.len() == 1 {
+        return string_literal(t.first());
+    }
+    let (true, true, Some(TokenTree::Group(g))) =
+        (ident(&t, 0)? == "concat", is_punct(&t, 1, '!'), t.get(2))
+    else {
+        return None;
+    };
+    if t.len() != 3 {
+        return None;
+    }
+    let p: Vec<_> = g.stream().into_iter().collect();
+    let mut out = String::new();
+    let mut k = 0;
+    while k < p.len() {
+        if let Some(s) = string_literal(p.get(k)) {
+            out.push_str(&s);
+            k += 1;
+        } else if ident(&p, k).as_deref() == Some("env") && is_punct(&p, k + 1, '!') {
+            let Some(TokenTree::Group(v)) = p.get(k + 2) else {
+                return None;
+            };
+            let v: Vec<_> = v.stream().into_iter().collect();
+            match string_literal(v.first()).filter(|_| v.len() == 1)?.as_str() {
+                var @ ("OUT_DIR" | "CARGO_MANIFEST_DIR") => out.push_str(&format!("${var}")),
+                _ => return None,
+            }
+            k += 3;
+        } else if is_punct(&p, k, '$') && ident(&p, k + 1).is_some() {
+            out.push_str("$$");
+            k += 2;
+        } else {
+            return None;
+        }
+        if k < p.len() {
+            if !is_punct(&p, k, ',') {
+                return None;
+            }
+            k += 1;
+        }
+    }
+    Some(out)
+}
+
+/// The paths a Rust source compiles in with `include_str!`, `include_bytes!` or
+/// `include!`, as templates (see `include_template`), found in the token tree: comments,
+/// whitespace, line breaks, nesting and string forms are the compiler-grade lexer's
+/// concern. A call whose argument is not recognised is an error, so a new form cannot
+/// silently escape the check.
+fn included_paths(src: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut bad = None;
+    walk(lex(src)?, &mut |t, i| {
+        let Some(name) = ident(t, i) else { return };
+        let Some(proc_macro2::TokenTree::Group(g)) = t.get(i + 2) else {
+            return;
+        };
+        if !matches!(name.as_str(), "include_str" | "include_bytes" | "include")
+            || !is_punct(t, i + 1, '!')
+        {
+            return;
+        }
+        match include_template(g.stream()) {
+            Some(p) => out.push(p),
+            None => {
+                let args: String = g.stream().to_string().chars().take(80).collect();
+                bad.get_or_insert(format!("unrecognised {name}!({args})"));
+            }
+        }
+    });
+    bad.map_or(Ok(out), Err)
+}
+
+#[test]
+fn included_paths_reads_every_supported_form_and_refuses_the_rest() {
+    let src = r##"
+        // include_str!("../comment.md")
+        /* include_str!("../block.md") */
+        const S: &str = "include_str!(\"../string.md\")";
+        const A: &str = include_str!("../a.md");
+        const B: &str = include_str!(
+            "../multi/line.md"
+        );
+        const C: &str = include_str! ( r#"../raw.md"# );
+        const D: &[u8] = include_bytes!{ "../bytes.bin" };
+        const Q: char = '"'; fn f<'a>(_: &'a str) {}
+        include!("gen.rs");
+        const G: &str = include_str!(/* c */ "../c1.md");
+        const H: &str = include_str! /* c */ ( // c
+            "../c2.md" /* c */);
+        const I: &str = include_str /* c */ ! /* /* nested */ */ ("../c3.md");
+        const J: &str = include_str!(concat!( /* c */ "../c4", // c
+            ".md" /* c */, ));
+        const K: &[u8] = br#"x" /* "#; const L: &str = include_str!("../after.md");
+        mod m { fn g() { assert!(x.contains(include_str!("../nested.md"))); } }
+        const M: &str = r#include_str!(r#concat!("../r1", ".md"));
+        const E: &str = include_str!(concat!(env!("OUT_DIR"), "/x.toml"));
+        const F: &str = include_str!(concat!("profiles/", $part, ".sb"));
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/short.rs"
+        ));
+    "##;
+    assert_eq!(
+        included_paths(src).unwrap(),
+        [
+            "../a.md",
+            "../multi/line.md",
+            "../raw.md",
+            "../bytes.bin",
+            "gen.rs",
+            "../c1.md",
+            "../c2.md",
+            "../c3.md",
+            "../c4.md",
+            "../after.md",
+            "../nested.md",
+            "../r1.md",
+            "$OUT_DIR/x.toml",
+            "profiles/$$.sb",
+            "$CARGO_MANIFEST_DIR/tests/short.rs"
+        ]
+    );
+    for bad in [
+        r#"include_str!(concat!("../a", env!("P")));"#,
+        "include_str!(\n    env!(\"P\"));",
+        r#"include_str!(path());"#,
+        r#"include_str!("../a\u{2e}md");"#,
+        r#"include_str!(concat!("../a" "b"));"#,
+        r#"include_str!();"#,
+        r#"fn f() { include_str!(x) }"#,
+    ] {
+        assert!(included_paths(bad).is_err(), "{bad}");
+    }
+    assert!(included_paths("fn f( {").is_err());
+}
+
+/// The macros `macro_rules!` defines in `src`.
+fn macros_defined(src: &str) -> Result<Vec<String>, String> {
+    let mut names = Vec::new();
+    walk(lex(src)?, &mut |t, i| {
+        if ident(t, i).as_deref() == Some("macro_rules") && is_punct(t, i + 1, '!') {
+            names.extend(ident(t, i + 2));
+        }
+    });
+    Ok(names)
+}
+
+/// The literal argument of every invocation of the macro `name` in `src`
+/// (`name!("a")`, with any spacing or comments); any other invocation is an error, as a
+/// macro-parameter path cannot be proved against arguments the test does not read.
+fn macro_arguments(src: &str, name: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut bad = None;
+    walk(lex(src)?, &mut |t, i| {
+        if ident(t, i).as_deref() != Some(name) || !is_punct(t, i + 1, '!') {
+            return;
+        }
+        // Only a delimited group after the bang is an invocation (`part != x` is not).
+        let Some(proc_macro2::TokenTree::Group(g)) = t.get(i + 2) else {
+            return;
+        };
+        let args: Vec<_> = g.stream().into_iter().collect();
+        match (args.len(), string_literal(args.first())) {
+            (1, Some(s)) => out.push(s),
+            _ => {
+                bad.get_or_insert(format!("unrecognised {name}! invocation"));
+            }
+        }
+    });
+    bad.map_or(Ok(out), Err)
+}
+
+/// The files outside `crates/` (relative to `root`) that the Rust sources under
+/// `root/crates` compile in. A path with a macro parameter is expanded with each
+/// literal argument any source gives the macros its file defines; one the test cannot
+/// expand is an error.
+fn included_outside_crates(root: &std::path::Path) -> std::collections::BTreeSet<String> {
+    fn sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                sources(&p, out);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                out.push(p);
+            }
+        }
+    }
+    let mut files = Vec::new();
+    sources(&root.join("crates"), &mut files);
+    let texts: Vec<_> = files
+        .into_iter()
+        .map(|f| {
+            let text = std::fs::read_to_string(&f).unwrap();
+            (f, text)
+        })
+        .collect();
+    let mut outside = std::collections::BTreeSet::new();
+    for (f, text) in &texts {
+        let fail = |e: String| -> ! { panic!("{}: {e}", f.display()) };
+        let targets = included_paths(text).unwrap_or_else(|e| fail(e));
+        let manifest = f
+            .ancestors()
+            .find(|a| a.join("Cargo.toml").is_file())
+            .unwrap();
+        for target in targets {
+            let mut paths = Vec::new();
+            if target.starts_with("$OUT_DIR") {
+                // Generated by the crate's build script, which names its own inputs.
+                assert!(
+                    manifest.join("build.rs").is_file(),
+                    "{}: {target}",
+                    f.display()
+                );
+            } else if let Some(rest) = target.strip_prefix("$CARGO_MANIFEST_DIR") {
+                paths.push(manifest.join(rest.trim_start_matches('/')));
+            } else if target.contains("$$") {
+                let mut args = Vec::new();
+                for name in macros_defined(text).unwrap_or_else(|e| fail(e)) {
+                    for (_, other) in &texts {
+                        args.extend(macro_arguments(other, &name).unwrap_or_else(|e| fail(e)));
+                    }
+                }
+                if args.is_empty() {
+                    fail(format!("{target}: no literal macro argument to expand it"));
+                }
+                for arg in args {
+                    paths.push(f.parent().unwrap().join(target.replace("$$", &arg)));
+                }
+            } else {
+                paths.push(f.parent().unwrap().join(&target));
+            }
+            for path in paths {
+                let full = path
+                    .canonicalize()
+                    .unwrap_or_else(|e| fail(format!("{}: {e}", path.display())));
+                let rel = full.strip_prefix(root).unwrap_or_else(|_| {
+                    fail(format!("{} is outside the checkout", full.display()))
+                });
+                if !rel.starts_with("crates") {
+                    outside.insert(rel.to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+    outside
+}
+
+#[test]
+fn included_outside_crates_expands_macro_parameters_and_reads_raw_byte_strings() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let w = |p: &str, text: &str| {
+        let p = root.join(p);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    };
+    let found = || {
+        included_outside_crates(&root)
+            .into_iter()
+            .collect::<Vec<_>>()
+    };
+    w("crates/c/Cargo.toml", "");
+    w("crates/c/src/profiles/a.sb", "");
+    w("docs/fixture.sb", "");
+    w("docs/raw.sb", "");
+    w("docs/after.md", "");
+    // A raw byte string holding `/*` must not swallow the include after it.
+    w(
+        "crates/c/src/lib.rs",
+        r##"
+        const RAW: &[u8] = br#"x" /* "#;
+        const AFTER: &str = include_str!("../../../docs/after.md");
+        macro_rules! part { ($part:literal) => { include_str!(concat!("profiles/", $part, ".sb")) }; }
+        const A: &str = part!("a");
+        "##,
+    );
+    assert_eq!(found(), ["docs/after.md"]);
+    // An argument that leaves `crates/` through the parameter is found, however the
+    // invocation is spelled, and from another file of the crate.
+    w(
+        "crates/c/src/lib.rs",
+        r#"
+        macro_rules! part { ($part:literal) => { include_str!(concat!("profiles/", $part, ".sb")) }; }
+        const A: &str = part!("a");
+        const B: &str = part /* fixture */ !("../../../../docs/fixture");
+        const C: &str = r#part!("../../../../docs/raw");
+        "#,
+    );
+    assert_eq!(found(), ["docs/fixture.sb", "docs/raw.sb"]);
+    w(
+        "crates/c/src/lib.rs",
+        r#"
+        macro_rules! part { ($part:literal) => { include_str!(concat!("profiles/", $part, ".sb")) }; }
+        "#,
+    );
+    w(
+        "crates/c/src/other.rs",
+        "const B: &str = part\n    !(\n  \"../../../../docs/fixture\" );",
+    );
+    assert_eq!(found(), ["docs/fixture.sb"]);
+    assert_eq!(
+        macro_arguments("part!(\"x\") part !{ r\"y\" } xpart!(1)", "part").unwrap(),
+        ["x", "y"]
+    );
+    for bad in ["part!(x)", "part!(\"a\", 1)", "part!(\"a\\n\")", "part!()"] {
+        assert!(macro_arguments(bad, "part").is_err(), "{bad}");
+    }
+}
+
+/// hgl-ai#1700: a file outside `crates/` that Rust compiles in with `include_str!`
+/// changes the `test` and `clippy` steps' results (`--all-targets`), so a change to
+/// only that file selects both (a path-filtered gate build must not skip them).
+#[test]
+fn hgl_ai_test_step_paths_cover_every_included_file_outside_crates() {
+    use hgl_ai_proto::build::Platform;
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let root = root.canonicalize().unwrap();
+    let r =
+        Recipe::parse(&std::fs::read_to_string(root.join("recipes/hgl-ai.toml")).unwrap()).unwrap();
+    let outside = included_outside_crates(&root);
+    assert!(outside.contains("docs/roles.md"), "{outside:?}");
+    for rel in &outside {
+        let steps = selected(&r, Platform::Linux, &[rel]);
+        for step in ["test", "clippy"] {
+            assert!(
+                steps.contains(&step.to_string()),
+                "{rel}: a change to it skips the {step} step"
+            );
+        }
+    }
+}
+
 /// hgl-ai#1109: the recipe builds the x86_64 Linux package the release publishes,
 /// through the script `release.yml`'s `build` job calls, with the release's target,
 /// C toolchain and pinned Rust toolchain, and keeps the archive and its sidecar.
@@ -1471,8 +2124,8 @@ fn hgl_ai_recipe_builds_the_x86_64_linux_release_package() {
     let linux_plan = r.plan(Platform::Linux, None).unwrap();
     assert_eq!(
         linux_plan.len(),
-        63,
-        "63 Linux steps in recipes/hgl-ai.toml"
+        65,
+        "65 Linux steps in recipes/hgl-ai.toml"
     );
     let pr_applicable: Vec<_> = linux_plan
         .iter()
@@ -1484,8 +2137,8 @@ fn hgl_ai_recipe_builds_the_x86_64_linux_release_package() {
         .collect();
     assert_eq!(
         pr_applicable.len(),
-        62,
-        "62 applicable Linux steps for PR builds (excluding main/release-only musl)"
+        64,
+        "64 applicable Linux steps for PR builds (excluding main/release-only musl)"
     );
     assert!(
         pr_applicable
@@ -1605,8 +2258,8 @@ fn release_toolchain() -> String {
 /// that runs them concurrently (#1522's treatment). Every step, on every
 /// platform, has exactly its intended Cargo group: hgl-compiler's `test` and
 /// macOS steps stay in the default group, and each Core step has a group of
-/// its own. Every Linux cap fits a build's share of the 3-wide, 128 GiB
-/// lane; the macOS-only steps run one at a time and keep their caps. A step
+/// its own. Ordinary Linux caps fit a build's share of the 3-wide, 128 GiB
+/// lane. The sanitized SDK build can reserve 44 GiB and run alone. A step
 /// that names another's build-directory path needs the first step naming
 /// it, a step that runs another's `debug/hgl` needs exactly that producer in
 /// its group, and the plain and sanitized SDK runs keep separate native
@@ -1732,9 +2385,14 @@ fn hgl_compiler_and_core_steps_can_overlap() {
                 .collect::<std::collections::BTreeSet<_>>()
         };
         for (i, s) in linux.iter().enumerate() {
+            let limit = if file == "hgl-compiler.toml" && s.name == "sdk-sanitize" {
+                44u64 << 30
+            } else {
+                share
+            };
             assert!(
-                s.memcap_bytes() <= share,
-                "{file} {}: cap above the Linux lane's share",
+                s.memcap_bytes() <= limit,
+                "{file} {}: cap above its Linux reservation limit",
                 s.name
             );
             for path in paths(s) {

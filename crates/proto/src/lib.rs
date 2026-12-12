@@ -13,9 +13,11 @@ pub mod dispatch_hold;
 pub mod precheck;
 pub mod redact;
 pub mod render;
+pub mod review_stamp;
 pub mod routing;
 pub mod runbook;
 pub mod screen;
+pub mod soft_limit;
 pub mod task_tree;
 pub mod timer;
 pub mod usage;
@@ -25,6 +27,11 @@ pub use events::{
     EVENTS_DUPLICATE_WINDOW, EVENTS_MAX_AGE, EVENTS_PREFIX, Event, EventEnding, EventKind,
     EventLimit, EventMerge, EventNoteRef, EventRetry, EventTask, FORGE_BACKUP_SCHEDULE, MergeFact,
     STREAM_EVENTS, TickEvent, check_publisher, responder_consumer,
+};
+pub use review_stamp::{ReviewSet, ReviewStamp, SetMember, StampedFinding};
+pub use soft_limit::{
+    SOFT_LIMIT_ANSWER_MARKER, SOFT_LIMIT_ANSWER_VERSION, SOFT_LIMIT_REASON_MAX, SoftLimitAnswer,
+    SoftLimitDecision,
 };
 pub use usage::{
     KV_USAGE, ProviderTurnUsage, QuotaRefusal, STREAM_USAGE, USAGE_PREFIX, UsageBucket, UsageLabel,
@@ -106,6 +113,47 @@ mod tests {
 
     fn seat(s: &str) -> Seat {
         Seat::new(s).unwrap()
+    }
+
+    fn host_json(host: &str, at: &str, seats: bool, builds: Option<&str>) -> HostRecord {
+        let seats = if seats {
+            r#"[{"seat":"w1","role":"implementor","runtime":"claude","family":"claude","model":"m"}]"#
+        } else {
+            "[]"
+        };
+        let builds = builds.map_or(String::new(), |b| format!(r#","seat_builds":"{b}""#));
+        serde_json::from_str(&format!(
+            r#"{{"host":"{host}","seats":{seats},"memcap_gb":1,"work_root_free_gb":1,"updated_at":"{at}"{builds}}}"#
+        ))
+        .unwrap()
+    }
+
+    /// hgl-ai#1797: the controller's policy line from scripted host records.
+    #[test]
+    fn seat_builds_line_names_each_host_with_seats_by_its_newest_record() {
+        let old = host_json("host-c", "20261211T100000Z", true, None);
+        assert_eq!(
+            old.seat_builds, None,
+            "an older bridge's record reads as unreported"
+        );
+        assert!(!serde_json::to_string(&old).unwrap().contains("seat_builds"));
+        let hosts = [
+            host_json("host-b", "20261211T100000Z", true, Some("foreground")),
+            host_json("host-a", "20261211T100000Z", true, Some("foreground")),
+            // A newer record of the same host (a restarted bridge) names its mode.
+            host_json("host-a", "20261211T110000Z", true, Some("builder")),
+            old,
+            // A host without seats (a monitor record) is not named.
+            host_json("host-d", "20261211T100000Z", false, Some("foreground")),
+        ];
+        assert_eq!(
+            seat_builds_line(&hosts).as_deref(),
+            Some("Seat builds: host-a builder, host-b foreground, host-c unreported")
+        );
+        assert_eq!(seat_builds_line(&hosts[4..]), None);
+        assert_eq!(seat_builds_line(&[]), None);
+        assert_eq!(SeatBuilds::from_worktree(true), SeatBuilds::Builder);
+        assert_eq!(SeatBuilds::from_worktree(false), SeatBuilds::Foreground);
     }
 
     #[test]

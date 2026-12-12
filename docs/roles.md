@@ -56,10 +56,21 @@ In practice:
   2026-11-29, "Ultimately we need to remove the admin merge and rather use fine
   grained tokens with appropriate rights to manage this. I don't like the having
   to force to merge", hgl-ai#342).
-- **Screen** (seat and hub role `screen`). The bridge checks a fast model's
-  shadow decisions against active rules, the note kind, the sender role and
-  the decision log. It forwards sensitive or uncertain notes and records
-  would-be closes and answers. Only the controller receives a digest.
+- **Screen** (seat and hub role `screen`; the first-stage controller,
+  hgl-ai#1751). The bridge checks a fast model's shadow decisions against
+  active rules, the note kind, the sender role and the decision log. It
+  records would-be actions (close, answer, review, sendback, land-ask, batch)
+  and wakes the main controller (`wake`; old log rows say `forward`) for
+  anything else. A list fixed in code always goes to the main controller at
+  once: the owner's, console's and operator's notes; questions, blocked and
+  answers; alarms; rulings, permissions, credentials and releases; (not yet checked
+  by code, hgl-ai#1764:) owner-written
+  pull requests; contested findings; a second note on a handled matter. It is
+  checked before the model is asked and again on its answer. Ready, receipts,
+  sign-offs and builder verdicts are not on it. A rule is in `act` only after
+  its shadow record (200 decisions or 7 days) and an owner thread that names it
+  (`screen rule act`); `screen rule list --markdown` prints what the owner
+  reads. Only the controller receives a digest.
 - **ROLE-3 — Triage** (seat `triage`). Owns intake: labels and slices new
   issues, folds duplicates, keeps the claimable backlog ordered, and batches
   questions for the owner into one labelled list. Gives every task its class
@@ -158,6 +169,10 @@ In practice:
   receipt that carries from a reviewed parent. The bridges record the authors'
   families in `HGL_TREES`. Set `[github.gate.<repo>] review_receipt = false` to
   exempt a repository. An architect can sign off on an owner-bar PR they authored.
+  The owner's exceptions under Reviewer families (a cross-model GPT reviewer for
+  GPT-written code when no Gemini reviewer is available; Sol rounds and the architect's
+  final review for Astra-written compiler changes) replace the independent-family
+  requirement for those cases only.
   The sign-off family counts among the author families. When the optional review
   bot is configured, its open P0 and P1 threads at the landing head or along the
   verified receipt-carry chain also block. Set `[github] review_bot = ""` to
@@ -177,6 +192,22 @@ In practice:
   only, and only when a clean receipt already covers the work before the merge; an
   intervening non-merge commit needs a fresh receipt. A findings receipt at any merge
   in the chain requires a clean other-family receipt at that commit to carry.
+  Generated files carry for every repository whose recipe declares them (hgl-ai#1721,
+  hgl-ai#1750). HPH, 2026-12-11: "Owner ruling (HPH 2026-12-11): option a. When a
+  reviewed PR's only difference since its review is in files the repository declares
+  as generated, and the gate ran the check that regenerates them on the exact merge
+  tree, the review carries automatically: no reviewer round. This amends ROLE-11 for
+  generated files." A clean receipt covers a head whose commits since it are merges of
+  a commit reachable from `main` and commits that change declared files only, where a
+  merge's conflicts, edits and overlap with `main`'s changes are in documentation or
+  declared files, and the declared step passed in a gate build of the exact tree that
+  lands (the head merged onto its `main`). A difference in any other file (the
+  hgl-ai#606 rule stays), a step skipped, failed, not run or run on another tree, a
+  findings receipt, or an open P0 or P1 bot thread along the chain does not carry. The
+  gate's line names the reviewed head, the generated files that differ and the build
+  that ran the check; `gh merge-if-clean --dry-run` prints it. A repository with no
+  declaration carries as before. The merge train does not read this carry yet: it
+  asks for a merge-only review.
   The proof uses each merge's first-parent `.gitattributes` and Git 2.43 or later.
   A pull request the tool makes (the wrapper's pins) has
   no author and needs none. An agent never reviews work it wrote, paired on or
@@ -205,7 +236,7 @@ In practice:
   findings on the member at its head and sends one
   PROTO-19 batch receipt. Charge findings involving multiple members to the
   later member in merge order. Send a PR to single review after an hour if
-  a batch has not formed.
+  a batch has not formed, and a small pull request at once.
   `gh batch drop REPO BATCH PR@HEAD` sends back a member with findings and
   rebuilds the draft. The returned member follows focused single-PR re-review.
   Further drops may use findings from the same receipt at each member's
@@ -214,22 +245,130 @@ In practice:
   remaining member, none touches a global path, and CI passes on the rebuilt
   tip. Otherwise the reviewer re-reviews the rebuilt tip, focusing on overlap.
   Batch landing is tracked in hgl-ai#201.
+- **Small pull requests (every repository; hgl-ai#1784).** A pull request is
+  *small* when its diff at the head has 40 changed lines or fewer: additions plus
+  deletions, every file counted (`[github.gate.<repo>] small_lines`, default 40; 0
+  makes none small; `is_small` is the one place that decides it). A small pull
+  request goes to one reviewer when it is Ready: it joins no review set and waits
+  for no batch review. Size changes the waiting and nothing else: the receipt from
+  another family at the exact head, the gate on the exact merged tree and a
+  sign-off where the paths need one are still required. The controller and the
+  operator may put a small pull request in a batch that is going out anyway, and
+  say so on the pull request. HPH, 2026-12-11 (q-a05e2c7e, hgl-ai#1721): "accept
+  a: Both."
+- **Review sets (every routed repository; hgl-ai#1769).** Reviews are batched like
+  landings: the coordinator holds each repository's round 1 Readys (no review of the
+  pull request yet) in one set, from the set's first Ready for
+  `[github.review_pools.<repo>] review_window_minutes` (default 10; 0 sends each
+  Ready at once) or until it holds `review_set_max` (default 5, at most 16). It
+  then sends the set to one reviewer the pool allows for every member (never a
+  member author's family), one `review` note for each member; when no one reviewer
+  is allowed for all, the set splits by author family, and a part with none goes to
+  the controller as a single Ready would. A full reviewer hands the set to the
+  controller, as today. A member whose head moves leaves the set; its new Ready
+  joins as a new member. A small Ready, and a round 2 Ready (to the reviewer who
+  gave the findings), go at once and alone. The set and its window are hub state
+  in the routing checkpoint, so each member is asked once across a restart and two
+  coordinators. Each note carries the set in its stamp, and the bridge runs the
+  set's notes as one turn: a review tree for each member, merged onto main, the
+  turn in the first one's. The reviewer posts one review and sends one receipt
+  (today's PROTO-19 form) for each member; a finding that needs two members is
+  charged to the one whose diff holds it. Owner, 2026-12-11, relayed on
+  hgl-ai#1751 (note 66310): several pull requests that need review in one
+  repository go to one reviewer in one request, with one receipt for each.
+- **Batch landing (every repository; owner 2026-12-11).** Land reviewed pull
+  requests together. When two or more pull requests in one repository are each
+  ready to land on their own (clean receipt or sign-off at the exact head, no open
+  findings), the controller merges them into one batch pull request from current
+  `main`, each member at its reviewed head, and sends one Land ask. Owner: "This was
+  something I had been asking for and it is doing it!"
+  - A member enters at its reviewed head. A head that moved only by merging `main`
+    keeps its review only under ROLE-10 and ROLE-11: what `main` changed since the
+    reviewed merge base touches no file the member changes (documentation
+    excepted, as in ROLE-11) and no global path. Otherwise the member gets a merge-only review at its new head first.
+  - A reviewer from another family than the members' authors reviews the batch
+    head before the Land ask: how the members interact, even where Git merged them
+    without a conflict, and every hand resolution, which it replays and records in
+    its receipt.
+  - One full gate runs on the batch head against current `main`, on every platform
+    the repository requires, and must have built the exact merge tree.
+  - The Land ask lists every member, its reviewed head, and the issues each closes.
+    After landing, the operator closes every member pull request and the issues
+    they close; issues a member is only part of stay open.
+  - A member with findings leaves the batch. The rest keep their verdicts only when
+    every remaining member has a clean verdict, the removed member shares no changed
+    file with any remaining member, none of them touches a global path, and the
+    rebuilt batch passes its gate. Otherwise the reviewer re-reviews the rebuilt
+    batch head, focusing on the overlap.
+- **Endorsed behaviour is recorded (owner 2026-12-11).** When the owner approves of
+  something a role did, as well as when he corrects one, the seat that hears it
+  records it for every role: a rule in this file (or the role's runbook) with the
+  owner's words and date, through a pull request, and a line in the wrapper's
+  `context/agent-working-rules.md` when it applies across projects. A private
+  memory note or an inbox `AGENTS.md` line alone is not a record. Owner: "We need
+  these good outcomes / behaviours tracked and captured for shared use."
+- **The rule-books stay current (owner 2026-12-11).** This file, the role runbooks and
+  the wrapper's working rules describe the best of what the fleet does now, and
+  nothing it no longer does. A change to how a role works updates them in the same
+  pull request. An owner rule written first into a seat's inbox `AGENTS.md` is folded
+  in here within a day and then removed from the inbox. The documentation lead
+  sweeps them weekly against current practice and removes what is obsolete. The
+  fleet works on the forge; GitHub is only the public mirror and the release
+  target, and the documents and code say so (hgl-ai#1725). Owner: "This should be
+  kept up to date with the best of what we do constantly, we no longer work with
+  github directly that is the past and the docs and code should reflect that."
+- **Reports are readable without links (owner 2026-12-11).** Every status post, note
+  to the owner or operator, landing report and release note says in plain words what
+  each item is, what was done, and what it improves, affects or corrects. Issue,
+  pull request and release numbers go with that text, never in its place. Each
+  reference is a full forge URL (or `repo#N` that the renderer turns into one); a
+  bare `#N` is never written, because viewers resolve it against the wrapper's
+  GitHub repository. Owner: "as a human I need to know what is done, what the
+  improvement/impact/correction is, I am not wanting to link to each id to find
+  the information."
 - **ROLE-12 — Pins follow merges.** A merge in `hgl_spec`, `hgl_core` or
   `hgl-compiler` is followed by the wrapper pin update and a new `main` state.
 - **ROLE-13 — No scope creep.** A defect found on the way that the change does
   not need is filed or linked, not fixed in the same pull request.
-- **Focused re-review for hgl-ai.** After a sendback, if the fix changes only what the
-  findings named, the reviewer checks each finding against the diff since the reviewed
-  head and checks that diff for regressions. The receipt binds the new exact head
-  (ROLE-9). A fix beyond the findings gets a full review. This follows the owner's
-  decision (HPH, 2026-11-28: "4. Yes to both", hgl-ai#118); ROLE-10, ROLE-11 and
-  ROLE-20 also remain in force.
-- **Review rounds for hgl-ai.** The first review of a pull request is exhaustive: it
-  reports every finding at once. A focused re-review checks only the named findings and
-  any regression their fix causes. A new finding outside that delta is filed as a
-  follow-up issue (ROLE-13) unless it is P1; a P3 found in a focused re-review is filed
-  too and does not hold the pull request (HPH 2026-11-29: "Agree to the review
-  changes").
+- **Review rounds (every repository).** The first review of a pull request by a
+  reviewer is exhaustive: it reports every finding at once, each with file, line and
+  P1, P2 or P3, and a finding it could have made then and makes later is a review
+  fault. A later round by the same reviewer checks each finding of its earlier
+  receipt against the diff since the head it reviewed, and that diff for
+  regressions; it does not review the rest again. A new finding outside that diff
+  is reported if it is P1; a P2 or P3 is filed as a follow-up issue (ROLE-13),
+  named in the receipt, and does not hold the pull request. After round 2 a P2
+  outside the fix's diff is a follow-up issue by rule. A fix that goes beyond the
+  findings is said so in the receipt and what it added is reviewed in full. A
+  reviewer new to the pull request is in round 1 whenever it is asked, and the
+  final reviewer reads from round 1 alongside the first, not after it. The receipt
+  binds the new exact head (ROLE-9); ROLE-10, ROLE-11 and ROLE-20 stay in force.
+  Code carries it: every `review` request (the pool's or `hgl-ai note send --kind
+  review`) is stamped at send with the round (1, or one more than the heads this
+  reviewer has reviewed there; a merge-only review is not a round), the full earlier
+  head (its latest receipt, round 2 on) and the findings receipts at that head with
+  a link to the posted reviews. The sender neither writes nor changes them. The
+  review tree records the stamp in `task.json`, fetches the earlier head, and the
+  reviewer's prompt states the round's rule (same for every repository). Owner
+  rulings: HPH 2026-11-28 "4. Yes to both" (hgl-ai#118, focused re-review); HPH
+  2026-11-29 "Agree to the review changes" (exhaustive first round, findings outside
+  the delta are filed); HPH 2026-12-11, trial C of hgl-ai#1794 "Reviews converge: the
+  first round lists every finding; later rounds cover the fix diff only; the final
+  reviewer (Astra on compiler) reads from round 1, alongside the first, not after
+  it; after round 2 a P2 outside the fix diff becomes a follow-up issue".
+- **Reviewer families (owner 2026-12-11).** Code reviews are by the gemini and gpt
+  families only; Claude may review architecture and documents. Review rounds come
+  before audits.
+  - Code written by Claude or Kimi: Terra for first rounds, Sol for interim rounds,
+    Astra for the final round; never a seat run through Antigravity.
+  - Code written by GPT: Gemini through Antigravity, else a cross-model GPT reviewer.
+  - Every pull request to the compiler repository needs a clean Astra round at its
+    head before the Land ask. For a pull request Astra wrote: Sol rounds before the
+    Land ask, and the architect's (Claude Fable) final review in place of the Astra
+    round.
+  - These are the owner's exceptions to ROLE-11's independence (decision q-45b28c04);
+    otherwise the reviewer is never of the author's family. Each pull request has one
+    landing path: the clean receipts above at its exact head.
 - **Review record.** Each landing records the highest PR tier label (or `null`),
   `batch` (or `null`), `rounds` (mirrored sendbacks), `reviewer_turns` (retained
   receipts), `bot_rounds` (visible completed reviews), `ready_to_landed` (seconds
@@ -376,15 +515,39 @@ preference and an ordered seat list with an overnight window. The recorded-week
 replay lacks decision-time inputs. The owner's ruling on the replacement check
 is pending in hgl-ai#1070. C1d pool removal also requires the owner's grid confirmation.
 
-When ROLE-11 requires a receipt, its reviewer is never of the author's family.
-A change a GPT model wrote needs a Neon or Carbon receipt in that case.
+When ROLE-11 requires a receipt, its reviewer is never of the author's family,
+except as Reviewer families allows. A change a GPT model wrote needs a Neon or Carbon
+receipt in that case, else the cross-model GPT reviewer that exception names.
 The controller routes specification and Core reviews by hand, following the
 owner's 2026-12-01 preference in [#641](https://github.com/hhenson/hgl-ai/issues/641)
 within ROLE-11's eligibility rules.
 
-- **ROLE-14 — Spread by subscription.** The table spreads work over the three
-  subscriptions (GPT implements runtime work, Claude refactors and tooling, Gemini
-  reviews and checker work); when one runs out, its rows move to their second choice.
+- **ROLE-14 — Spread by subscription.** Review and analysis spread over the gpt and
+  gemini subscriptions; implementation goes to Claude (ROLE-22). When a subscription
+  runs out, its rows move to their second choice.
+- **ROLE-22 — Claude implements, GPT reviews (owner 2026-12-11).** New implementation
+  goes to Claude seats: Opus for any class, complex tasks first; Sonnet for simple and
+  standard. The Implementation rows above name the preferred model for each kind of
+  work only within that. Codex implementors take no new tasks while Claude quota
+  remains, and keep only sendbacks on their own open pull requests. Codex quota is
+  for reviews and analysis.
+- **ROLE-23 — Claude quota.** Claude seats run to 100% of each account's included
+  weekly quota, then stop; never on paid credits. When one account stops, its busy
+  seats move to the other account, keeping their tree and context.
+- **ROLE-24 — No idle seat with work waiting.** An idle seat while suitable work waits
+  is waste: the controller assigns it.
+- **ROLE-25 — Out of scope (owner 2026-12-11).**
+  - `hgraph_std` is an experiment: no tasks, reviews, Land asks or new issues for it.
+  - `hgraph_spec` is a reference, not an authority; the HGL specification repository is
+    the source of runtime behaviour. No `hgraph_spec` work, pull requests or questions.
+  - No new work on the web, kafka, analytics and persistence extensions or on the
+    fabric until HGL real-time plugins are designed; extension issues stay parked. Removing the Fabric extension continues, because it saves effort. A flaky
+    extension test gets only the cheapest fix that makes the gates deterministic, e.g.
+    a path-gated integration tier.
+- **ROLE-26 — Priority, not caps (owner 2026-12-11).** Open-pull-request caps are not
+  raised; raise priority instead. Order: P1 faults seen in the last 7 days, with the
+  evidence on the issue (keep 1-2 hgl-ai slots for them); then delivery speed-up work;
+  then the rest.
 - **ROLE-15 — Escalate once.** A task whose work is sent back twice for the same
   finding moves up a class (simple to standard, standard to complex). The controller
   judges "the same finding" and sends that second sendback with the next class and a
@@ -416,6 +579,9 @@ within ROLE-11's eligibility rules.
 - **ROLE-19 — Hold and drain.** While `HGL_STATE/hold` exists, defer every
   GitHub call that can wait. In `drain` mode, finish in-flight work only and
   go idle.
+- **ROLE-27 — Build economy (owner 2026-12-11).** Spread non-gating builds to macOS
+  where the recipe has macOS steps. Never build unchanged `main` as a baseline. One
+  build per head: wait for it, don't resubmit; iterate with `--steps`.
 
 ## 5. Hosts
 

@@ -84,6 +84,7 @@ pub fn permissions(role: Role) -> Option<Permissions> {
         | Role::Precheck
         | Role::ControllerBridge
         | Role::Scheduler
+        | Role::ForgeAdaptor
         | Role::ForgeBackup => {
             return Some(Permissions {
                 publish_allow: role_services(role).into_iter().map(|s| s.subject).collect(),
@@ -341,6 +342,7 @@ pub fn permissions(role: Role) -> Option<Permissions> {
         | Role::Precheck
         | Role::ControllerBridge
         | Role::Scheduler
+        | Role::ForgeAdaptor
         | Role::ForgeBackup
         | Role::ReviewRecipe
         | Role::Admin => {

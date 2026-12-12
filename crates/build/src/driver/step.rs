@@ -6,6 +6,7 @@ use super::{Options, read_log};
 use crate::exec::{Cancel, Executor, HostError, StepSpec, Workspace, expand_vars};
 use crate::parse::{self, Parsed, Reports};
 use crate::recipe::{Need, Recipe, Step, sdk_var};
+use crate::selection::{CHANGED_ALL_ENV, CHANGED_ENV, Offer};
 use hgl_ai_proto::build::{StepStatus, StepSummary};
 
 pub(super) struct StepContext<'a> {
@@ -15,6 +16,9 @@ pub(super) struct StepContext<'a> {
     pub opts: &'a Options,
     pub build_env: Vec<(String, String)>,
     pub mirrors: BTreeMap<String, String>,
+    /// Changed paths, and how many, for the steps of an iteration build that ask for
+    /// them (hgl-ai#1698), by plan index.
+    pub changed: BTreeMap<usize, Offer>,
     pub cargo_root: String,
     pub scratch_root: String,
 }
@@ -64,9 +68,7 @@ impl StepContext<'_> {
                 Need::Sdk(n) => match exec.sdk(n) {
                     Some(p) => env.push((sdk_var(n), p)),
                     None => {
-                        return Err(HostError::Failed(format!(
-                            "needs {need}: set its prefix in [builder.sdk] of this host"
-                        )));
+                        return Err(HostError::Failed(crate::request::missing_sdk_reason(n)));
                     }
                 },
                 Need::Source(n) => {
@@ -102,6 +104,21 @@ impl StepContext<'_> {
             let v = expand_vars(v, &env);
             env.push((k.clone(), v));
         }
+        // Only the driver says which paths changed; a recipe or caller value is dropped.
+        // Without an offer both are set empty, never left out: every executor overlays the
+        // step's environment on what it inherits, so an empty value also hides one the
+        // builder process itself holds, and the step runs its whole suite (r23).
+        env.retain(|(k, _)| {
+            !k.eq_ignore_ascii_case(CHANGED_ENV) && !k.eq_ignore_ascii_case(CHANGED_ALL_ENV)
+        });
+        let (under, all) = self
+            .changed
+            .get(&index)
+            .map_or((String::new(), String::new()), |o| {
+                (o.under.clone(), o.all.clone())
+            });
+        env.push((CHANGED_ENV.into(), under));
+        env.push((CHANGED_ALL_ENV.into(), all));
         if let Some(admission) = &self.opts.admission {
             admission.bound_jobs(&mut env);
         }
@@ -123,6 +140,7 @@ impl StepContext<'_> {
             mem_bytes: step.memcap_bytes(),
             time: step.time_limit(),
             address_limit: step.address_limit.unwrap_or(true),
+            macos_debug: step.macos_debug.unwrap_or(false),
         })
     }
 

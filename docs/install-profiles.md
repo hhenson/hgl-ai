@@ -161,9 +161,10 @@ controller-login ALL=(LANDER_USER) NOPASSWD: NOSETENV: HGL_LAND
 `gh land` and `gh merge-if-clean` invoke the helper with the repository, PR
 number, head and current main SHA. `build recipe import --review --repo R --pr N
 --head SHA` from a seat credential invokes it as `--review-recipe R N SHA SEAT`
-(hgl-ai#1550). The helper then reads the recipe from the forge at SHA. It checks SHA
-against open PR N and stages a review revision as the lander. This needs
-`[forge]` profiles and tokens for those repositories in `landing.toml`. The helper takes its home from the OS account database and resets the
+(hgl-ai#1550). With `--source-repo SOURCE`, the helper receives SOURCE as its final
+argument (hgl-ai#1659). It checks SHA against open PR N in SOURCE (default R), reads
+`recipes/R.toml` there at SHA, and stages a review revision as the lander. This uses
+the source's `[forge]` profile and token in `landing.toml`. The helper takes its home from the OS account database and resets the
 environment and working directory and authorizes the target against `[github] repos` in the root-owned
 landing config. It checks the registered task and applies the repository's gate
 under its landing lock. Any `[github.gate.<repo>]` table replaces the entire
@@ -183,6 +184,10 @@ for a front car waiting on a merge-only Ready. With coordinator landing,
 an idle seat from `github.implementor_pool` can handle a new front-car conflict
 if the author is running another task. A timed-out car yields its place until
 a fresh Ready passes readmission.
+
+With `verdicts` set, the coordinator asks for those builds when a Ready arrives,
+beside the review. Set `at_ready = false` in the same table to leave them to the
+landing and `build gate`; the default is on.
 
 Where configured, require the repository's builder verdicts at the PR head on
 current `main`. Keep hosted checks running on PRs and `main`. Triage a failure
@@ -500,6 +505,7 @@ hgl-ai server user ...`).
 | --- | --- |
 | `seat` | `hgl.notes.<seat>`, `hgl.console.>`, `hgl.turns.record.>`, `HGL_STATE`, `HGL_HOSTS`, `HGL_TREES`, `HGL_LOCKS`, `HGL_ENDED`, `HGL_SCREEN/intake.>`, `HGL_BUILD/run.*`, `HGL_USAGE`, `hgl.usage.>`; never `hgl.owner.>`, `hgl.notes.owner.>`, `HGL_THREADS`, recipes (`HGL_BUILD/recipe.*`), verdicts (`HGL_STATE/verdict.*`, `HGL_VERDICTS`), stream changes |
 | `lander` | a seat's, the active `HGL_BUILD/recipe.*` and `release.*`, review imports `HGL_BUILD/review-recipe.*`, release records `HGL_BUILD/release-back.*` and `release-back-epoch.*`, and the controller's runbook |
+| `forge-adaptor` | `hgl.events.issue`, `hgl.events.comment`, `hgl.events.review`, `hgl.events.push`, `hgl.events.pull-request` and `hgl.events.merged` |
 | `controller` | a seat's, the review imports `HGL_BUILD/review-recipe.*`, the capability table `HGL_CAPS` and ordered task plans; never the active `recipe.*`, release decisions or the runbook |
 | `review-recipe` | `HGL_BUILD/review-recipe.*` on the role-account layout, for supervised macOS bridges |
 | `coord` | a seat's, `HGL_METRICS`, `HGL_PRECHECK/counter.>`, judgement requests in `HGL_PRECHECK_REQUESTS`, and `hgl.notes.build-recovery.*` |
@@ -507,12 +513,18 @@ hgl-ai server user ...`).
 | `console` | `hgl.owner.thread.<id>`, `hgl.owner.digest.<team>.<channel>`, `hgl.notes.owner.<seat>`, `tick` notes, `HGL_THREADS`, `decisions.log`, the capability table `HGL_CAPS` and ordered task plans. Reads `HGL_TURNS`. |
 | `slack` | `hgl.owner.thread.<id>.slack.<team>.<channel>.<source>`, `HGL_SLACK`, and `HGL_STATE/slack.startup` |
 | `screen` | publishes `hgl.notes.screen.<seat>`; reads and writes `HGL_SCREEN/log.>`; pulls and acknowledges `inbox-screen`; reads `HGL_STATE`, `HGL_TREES`, `HGL_SCREEN/rule.>` and `HGL_PRECHECK` rules and counters |
-| `screen-rules` | reads and writes `HGL_SCREEN/rule.>` and `HGL_STATE/decisions.log`; lists and reads `HGL_SCREEN/log.>` and `intake.>` |
+| `screen-rules` | reads and writes `HGL_SCREEN/rule.>` and `HGL_STATE/decisions.log`; lists and reads `HGL_SCREEN/log.>` and `intake.>`; gets one `HGL_THREADS` record by key (no listing) |
 | `precheck-rules` | reads and writes `HGL_PRECHECK/rules` only |
 | `precheck` | lists and reads `HGL_PRECHECK_REQUESTS` and creates claims and replies in `HGL_PRECHECK_RUNS` |
 | `controller-bridge` | reads and writes `HGL_STATE/inbox.release.>` only (durable, signed release decisions and pending termination notices for headless controller seats) |
 | `viewer` | nothing by subject (replies are not enforced until hgl-ai#141): reads and watches `HGL_HOSTS`, `HGL_METRICS`, `HGL_BUILD`, `HGL_USAGE`, and of `HGL_STATE` only `prs`, `backlog`, `landed.log`, `tasks`, `mode`, `hold`, `power`, `dispatch.idle` and the one-token `train.*` (each repository's train state; the console's page, docs/owner.md §3); consumers only in the filtered create form; subscribes to `_INBOX_VIEWER.>` only; no other stream or bucket, no consumer delete (docs/design.md §9) |
 | `admin` | everything (`hgl-ai init`, `server install`, `build recipe import`) |
+
+The operator provisions the Forgejo publisher with
+`hgl-ai server user add forge-adaptor --role forge-adaptor`. Give its private
+credential file to the adaptor service. The lander keeps its `merged` grant during rollout.
+The adaptor's Forgejo profile token reads reviews and repository activity with `read:repository`
+and PR push timeline records with `read:issue`.
 
 Refresh the hub's role grants with `hgl-ai server install` before registering
 ordered tasks or switching on their responder on an existing hub. The controller, the
@@ -621,6 +633,18 @@ Register the printed public key as the hub's server user with
 `hgl-ai server user add controller-rules --role screen-rules --nkey U...`.
 Rerun `hgl-ai server install` on an existing hub to load the updated grants.
 
+After re-provisioning B2c readers, verify their durable consumers with
+`hgl-ai note inbox-info` under the existing host/operator credential, or an
+admin credential through `HGL_AI_HUB_CREDENTIAL`. With no seat it checks the
+host's configured seats and screen; `hgl-ai note inbox-info SEAT` checks one.
+The read-only report includes every filter, the acknowledgement floor and the
+screen's shadow start. It checks the same filters, serial delivery limit and
+shadow cursor as the shadow worker. A missing durable or any failed readiness
+condition is reported and exits with status 3 after all targets are checked;
+the command never creates, updates, pulls or acknowledges a consumer delivery.
+On a single-user host, the admin override is specific to this consumer-info
+path and leaves restricted note intake and ordinary credential rules unchanged.
+
 Use that key as `HGL_AI_HUB_CREDENTIAL` with `hgl-ai screen rule add FILE`,
 `rule retire ID`, `rule list`, `rule show ID` and `screen log [--since SEQ]`.
 
@@ -709,10 +733,24 @@ the screen lease. The screen runs the `[screen]` `bindings` with tools
 disabled; set them explicitly (the compiled defaults are retired, hgl-ai#850;
 see `examples/hgl-host.toml`).
 Load one JSON rule with `id`, `kinds`, `roles`, a one-sentence `when`,
-`action` (`close` or `answer`), `reply` for an answer, `cites`
-(`repo#number` or an exact decision line), and `expires` (UTC
-`YYYYMMDDTHHMMSSZ`). New rules start in `shadow`. If a rule command reports
-a pending decision-log write, repeat the same command to finish it.
+`action` (`close`, `answer`, `review`, `sendback`, `land-ask` or `batch`),
+`reply` for an answer, `cites` (`repo#number` or an exact decision line), and
+`expires` (UTC `YYYYMMDDTHHMMSSZ`). Three optional one-line texts fill the
+owner's listing: `checks` (what code checks first), `does` and `escalate`
+(when the note goes to the main controller instead). New rules start in
+`shadow`. If a rule command reports a pending decision-log write, repeat the
+same command to finish it.
+
+`screen rule act ID --thread Q` moves a rule to `act`. It refuses unless the
+rule has its shadow record (200 shadow decisions in the log, or 7 days since
+the first one) and thread Q is a question the owner answered, with the rule's
+ID as a word in the answer's text or note, or in the line of the option the
+answer chose. `screen rule shadow ID --reason TEXT` moves it back. Both write
+a line to `decisions.log`. No other command, setting or default sets `act`; a
+stored rule in `act` without its thread is invalid. `screen rule list
+--markdown` prints what the owner reads: the fixed list (the code's own
+table), then each rule with its checks, action, escalation, citation and counts.
+The `screen-rules` user reads one thread by its key for this check.
 
 `user add` and `remove` rewrite `nats.conf` and reload the hub (SIGHUP through
 its pid file; connections that stay valid are kept). On the client: `hgl-ai client install --token-file <the .cred>`. A
@@ -1200,7 +1238,11 @@ The Linux builder service alternates between `hgl-ai-builder.service` and
 (run as a separate builder account, with its builder-role credential as
 `--token-file`) start the other unit. `hgl-ai builder handover`, as the builder's
 account, does the same with the running unit's own file and drop-ins: a configuration
-change with no upgrade. The first install over a builder without handover support
+change with no upgrade. A handover recorded as unfinished whose outgoing unit has
+exited (a builder that handed itself over can exit on its own SIGHUP before it records
+the switch) is recorded as finished, with a line saying so, and the new handover goes on;
+one whose outgoing unit still runs is refused, naming both units and the outgoing
+one's state (hgl-ai#1530). The first install over a builder without handover support
 restarts it.
 
 The incoming builder signals readiness after it has connected to the hub, read its
@@ -1444,10 +1486,24 @@ off_host_dir = "<backup-user>@<backup-host>:<dumps-dir>"
    Existing status checks and signing stay as they are. Configured required status names are
    recorded but not enforced until the per-repository landing slices enable them. Each step looks
    first, so a run stopped anywhere is finished by the next; two runs cannot overlap.
-   `doctor` compares the running forge against the same inventory, read-only, and names every
-   difference: a repository missing (a `make` one the provision creates, an `adopt` one the
-   import makes), a team or its members, a repository label, a team attachment, and each
-   protection field. Nothing is changed by it; the scheduled fix is the next part.
+   `doctor` compares the running forge against the same inventory and names every difference:
+   a repository missing (a `make` one the provision creates, an `adopt` one the import makes),
+   a team or its members, a repository label, a team attachment, and each protection field.
+   Without `--fix` nothing is changed. `hgl-ai doctor --fix`, run as the forge service user,
+   restores only the findings owned by provisioning. It prints each finding and restoration,
+   then appends one JSON record per actual change to `HGL_STATE/forge.fixes.log`; a clean pass
+   appends nothing. Each mutation is written as an intent in an atomic local pending file before
+   it runs, then marked complete; after interruption, idempotent provisioning and each intent's
+   own passing doctor check reconcile uncertain outcomes before publication. A missing or failed
+   check retains the intent. Server-token intents use an explicit internal server identity, never
+   a same-named client credential or aggregate check. A stable change ID and idempotent append make a retry after a lost
+   hub response a no-op. The initial findings do not fail a successful repair:
+   the recheck and repair or recording errors determine the exit.
+   For the scheduled pass, run `hgl-ai doctor --fix --watch` with a hub
+   credential that can consume `forge-doctor` ticks and append that log (the `forge-backup`
+   role has both grants). A tick stays unacknowledged when repair, recheck or recording fails.
+   Deploying the watcher and adding the schedule are operator steps, for
+   example `hgl-ai schedule add forge-doctor --every 1h`.
 3. **Deliver.** On each consuming host, as the bridge's own user, `hgl-ai forge credential
    install --from - --attest FILE` takes the token on standard input (never as an argument) and
    the attestation `provision` wrote beside it (`<token file>.attest`). The attestation is the

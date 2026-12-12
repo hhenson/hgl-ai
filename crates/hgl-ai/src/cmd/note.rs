@@ -7,7 +7,7 @@ use std::time::Duration;
 use anyhow::{Context as _, bail};
 use hgl_ai_bridge::holder;
 use hgl_ai_bridge::lock::{self, FileLock};
-use hgl_ai_bus::{Bus, BusError, Delivery, Lease, MAX_NOTE_BYTES, StreamNote};
+use hgl_ai_bus::{Bus, BusError, Delivery, InboxInfo, Lease, MAX_NOTE_BYTES, StreamNote};
 use hgl_ai_proto::{Kind, Note, NotePriority, Seat, TaskClass, TaskKey, seat_lock_key};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::{oneshot, watch};
@@ -39,6 +39,9 @@ enum Cmd {
     /// Print the notes SEAT's inbox has not acknowledged, without taking or acknowledging
     /// them (a peek spends no delivery).
     Peek(PeekArgs),
+    /// Inspect durable filters, ack floor and shadow start without changing consumer state.
+    /// With no SEAT, check this host's configured seats and its configured screen.
+    InboxInfo(InboxInfoArgs),
     /// Send notes again to their seats, as they were: those named with `--seat` and
     /// `--seq`, or every one a dead letter sent since `--since` names (notices written
     /// before hgl-ai#1023; a failed run now publishes a `failed` event instead). Each
@@ -115,6 +118,13 @@ struct PeekArgs {
     force: bool,
 }
 
+#[derive(clap::Args)]
+struct InboxInfoArgs {
+    /// One seat's durable, or `screen` for the configured controller's shadow filters.
+    #[arg(value_name = "SEAT")]
+    seat: Option<Seat>,
+}
+
 pub(super) fn duration(s: &str) -> Result<Duration, String> {
     hgl_ai_config::parse_duration(s)
         .ok_or_else(|| format!("invalid duration {s:?}: use 30s, 5m, 2h or 3d"))
@@ -140,7 +150,162 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             receive(ctx, &a.seat, a.max, wait, a.force, true).await
         }
         Cmd::Peek(a) => receive(ctx, &a.seat, a.max, PEEK_WAIT, a.force, false).await,
+        Cmd::InboxInfo(a) => inbox_info(ctx, a).await,
         Cmd::Resend(a) => resend::run(ctx, a).await,
+    }
+}
+
+#[derive(serde::Serialize)]
+struct InboxInfoReport {
+    consumer: String,
+    seat: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    controller: Option<String>,
+    filter_subjects: Vec<String>,
+    ack_floor: Option<u64>,
+    max_ack_pending: Option<i64>,
+    shadow_start: Option<u64>,
+    b2c_present: bool,
+    missing_b2c_subjects: Vec<String>,
+    missing: bool,
+    ready: bool,
+}
+
+async fn inbox_info(ctx: &Ctx, args: InboxInfoArgs) -> anyhow::Result<i32> {
+    let cfg = ctx.load_config()?;
+    let screen_controller = cfg.screen_controller()?;
+    let mut targets = Vec::new();
+    match args.seat {
+        Some(seat) => {
+            let controller = if seat.is_screen() {
+                Some(screen_controller.ok_or_else(|| {
+                    anyhow::anyhow!("screen inbox-info requires github.screen_intake")
+                })?)
+            } else {
+                None
+            };
+            targets.push((seat, controller));
+        }
+        None => {
+            targets.extend(cfg.seats.iter().map(|seat| (seat.name.clone(), None)));
+            if let Some(controller) = screen_controller {
+                targets.push((Seat::screen(), Some(controller)));
+            }
+        }
+    }
+    if targets.is_empty() {
+        bail!("no configured seat inbox; pass SEAT to inspect one durable");
+    }
+
+    let bus = Bus::connect_inbox_info(&cfg).await?;
+    let mut reports = Vec::new();
+    for (seat, controller) in targets {
+        match bus.inbox_info(&seat).await {
+            Ok(info) => reports.push(inbox_info_report(seat, controller, info)),
+            Err(BusError::ConsumerNotFound(_)) => {
+                reports.push(missing_inbox_info_report(seat, controller));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    if ctx.json {
+        println!("{}", serde_json::to_string_pretty(&reports)?);
+    } else {
+        for report in &reports {
+            let optional = |value: Option<u64>| {
+                value.map_or_else(|| "-".to_string(), |value| value.to_string())
+            };
+            let ack_floor = optional(report.ack_floor);
+            let max_ack_pending = report
+                .max_ack_pending
+                .map_or_else(|| "-".to_string(), |value| value.to_string());
+            let shadow_start = optional(report.shadow_start);
+            let controller = report
+                .controller
+                .as_deref()
+                .map_or_else(String::new, |seat| format!(" controller={seat}"));
+            let missing = if report.missing_b2c_subjects.is_empty() {
+                "-".to_string()
+            } else {
+                report.missing_b2c_subjects.join(",")
+            };
+            println!(
+                "{} seat={}{} ack_floor={} max_ack_pending={} shadow_start={} b2c={} ready={} missing={} missing_b2c={} filters={}",
+                report.consumer,
+                report.seat,
+                controller,
+                ack_floor,
+                max_ack_pending,
+                shadow_start,
+                report.b2c_present,
+                report.ready,
+                report.missing,
+                missing,
+                report.filter_subjects.join(",")
+            );
+        }
+    }
+    let failed: Vec<_> = reports
+        .iter()
+        .filter(|report| !report.ready)
+        .map(|report| report.consumer.as_str())
+        .collect();
+    if failed.is_empty() {
+        Ok(EXIT_OK)
+    } else {
+        Err(NotReady(format!(
+            "durable inbox verification failed for {}",
+            failed.join(", ")
+        ))
+        .into())
+    }
+}
+
+fn inbox_info_report(seat: Seat, controller: Option<Seat>, info: InboxInfo) -> InboxInfoReport {
+    let filtered = controller.as_ref().unwrap_or(&seat);
+    let required = [
+        filtered.builder_subject(),
+        filtered.build_recovery_subject(),
+    ];
+    let missing_b2c_subjects: Vec<_> = required
+        .into_iter()
+        .filter(|subject| !info.filter_subjects.contains(subject))
+        .collect();
+    let b2c_present = missing_b2c_subjects.is_empty();
+    let ready = b2c_present && (!seat.is_screen() || info.shadow_ready(filtered));
+    InboxInfoReport {
+        consumer: info.consumer,
+        seat: seat.to_string(),
+        controller: controller.map(|seat| seat.to_string()),
+        filter_subjects: info.filter_subjects,
+        ack_floor: Some(info.ack_floor),
+        max_ack_pending: Some(info.max_ack_pending),
+        shadow_start: info.shadow_start,
+        b2c_present,
+        missing_b2c_subjects,
+        missing: false,
+        ready,
+    }
+}
+
+fn missing_inbox_info_report(seat: Seat, controller: Option<Seat>) -> InboxInfoReport {
+    let filtered = controller.as_ref().unwrap_or(&seat);
+    let missing_b2c_subjects = vec![
+        filtered.builder_subject(),
+        filtered.build_recovery_subject(),
+    ];
+    InboxInfoReport {
+        consumer: seat.consumer(),
+        seat: seat.to_string(),
+        controller: controller.map(|seat| seat.to_string()),
+        filter_subjects: Vec::new(),
+        ack_floor: None,
+        max_ack_pending: None,
+        shadow_start: None,
+        b2c_present: false,
+        missing_b2c_subjects,
+        missing: true,
+        ready: false,
     }
 }
 
@@ -189,22 +354,28 @@ async fn check_retry_ready(
     Ok(())
 }
 
-fn receipt_review_task(sender: &Seat, task_dir: &Path) -> anyhow::Result<Option<TaskKey>> {
+/// The review task a receipt may name: the turn's own, then the other members of its
+/// review set (hgl-ai#1769). Empty outside a review tree.
+fn receipt_review_task(sender: &Seat, task_dir: &Path) -> anyhow::Result<Vec<TaskKey>> {
     let task = match hgl_ai_tree::read_task(task_dir) {
         Err(hgl_ai_tree::TreeError::Io { source, .. })
             if source.kind() == std::io::ErrorKind::NotFound =>
         {
-            return Ok(None);
+            return Ok(Vec::new());
         }
         result => result.context("reading review task.json for receipt")?,
     };
     if !task.review {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     if &task.seat != sender {
         bail!("receipt sender must match the reviewer assigned to this task");
     }
-    Ok(Some(task.task()))
+    let members = task.set.iter().map(|m| TaskKey {
+        repo: task.repo.clone(),
+        issue: m.pr,
+    });
+    Ok(std::iter::once(task.task()).chain(members).collect())
 }
 
 /// The bridge's private send endpoint for this turn and the turn's task record
@@ -307,6 +478,22 @@ impl TurnSend {
 
 /// The pre-send checks the sender makes: not to a sleeping seat, not for a task another
 /// live tree holds, and high priority only from the controller or triage.
+/// A `review` request carries its round, earlier head and findings, stamped here from the
+/// pull request's history whoever sends it (hgl-ai#1798); the sender cannot set them.
+async fn stamp_review(
+    cfg: &hgl_ai_config::Config,
+    bus: &Bus,
+    note: &mut Note,
+) -> anyhow::Result<()> {
+    note.review = None;
+    if note.kind != Kind::Review {
+        return Ok(());
+    }
+    let settings = hgl_ai_gh::Settings::from_config(cfg)?;
+    hgl_ai_gh::routing::stamp_review(bus, &settings, note).await?;
+    Ok(())
+}
+
 async fn check_target(cfg: &hgl_ai_config::Config, bus: &Bus, note: &Note) -> anyhow::Result<()> {
     if matches!(note.kind, Kind::Assign | Kind::Review) {
         let hosts = bus.hosts().await?;
@@ -447,7 +634,7 @@ async fn send(ctx: &Ctx, mut a: SendArgs) -> anyhow::Result<i32> {
 /// the tool keeps the routing and target checks and submits the draft (hgl-ai#475).
 async fn send_in_turn(ctx: &Ctx, a: SendArgs, turn: TurnSend, body: String) -> anyhow::Result<i32> {
     let cfg = ctx.load_config()?;
-    let (repo, issue) = turn.task_headers(&a);
+    let (repo, mut issue) = turn.task_headers(&a);
     let mut note = Note::new(turn.seat.clone(), a.to.clone(), a.kind, body.clone());
     note.priority = a.priority;
     note.branch = a.branch.clone();
@@ -456,7 +643,21 @@ async fn send_in_turn(ctx: &Ctx, a: SendArgs, turn: TurnSend, body: String) -> a
     note.repo = repo;
     note.issue = issue;
     note.head = turn.head(a.kind, a.head.as_deref())?;
+    // A receipt for another member of the turn's review set (hgl-ai#1769): the bridge
+    // stamps that member's pull request and head, so the checks here use them too.
+    if a.kind == Kind::Receipt
+        && let Some(member) = turn
+            .task
+            .as_ref()
+            .filter(|task| task.review)
+            .and_then(|task| task.set_member(&body))
+    {
+        issue = member.pr;
+        note.issue = issue;
+        note.head = Some(member.head.clone());
+    }
     note.validate()?;
+    note.check_send()?;
     // A Ready retried from the inbox (no task record) still needs its open pull request.
     let retry_ready = note.kind == Kind::Ready
         && std::env::var("HGL_AI_ROLE").as_deref() == Ok("implementor")
@@ -469,12 +670,13 @@ async fn send_in_turn(ctx: &Ctx, a: SendArgs, turn: TurnSend, body: String) -> a
     let review_task = if note.kind == Kind::Receipt {
         receipt_review_task(&note.sender, &turn.task_dir)?
     } else {
-        None
+        Vec::new()
     };
-    hgl_ai_gh::routing::redirect(&cfg.github, &mut note, review_task.as_ref())?;
+    hgl_ai_gh::routing::redirect(&cfg.github, &mut note, &review_task)?;
     if note.priority == NotePriority::High || matches!(note.kind, Kind::Assign | Kind::Review) {
         let bus = Bus::connect(&cfg).await?;
         check_target(&cfg, &bus, &note).await?;
+        stamp_review(&cfg, &bus, &mut note).await?;
     }
     // The bridge answers the header itself; these task headers and the sender are dropped
     // with one warning per send, however many of them the caller passed.
@@ -495,6 +697,7 @@ async fn send_in_turn(ctx: &Ctx, a: SendArgs, turn: TurnSend, body: String) -> a
         issue,
         head: a.head,
         from: a.from,
+        review: note.review.clone(),
     };
     let sent = hgl_ai_bridge::note_send::submit(&turn.endpoint, &turn.token, draft)
         .await
@@ -554,6 +757,7 @@ async fn send_outside_turn(ctx: &Ctx, a: SendArgs, body: String) -> anyhow::Resu
     note.base = a.base;
     note.class = a.class;
     note.validate()?;
+    note.check_send()?;
     let task_dir = std::env::var_os("HGL_AI_TASK_DIR").filter(|dir| !dir.is_empty());
     let retry_ready = note.kind == Kind::Ready
         && std::env::var("HGL_AI_ROLE").as_deref() == Ok("implementor")
@@ -570,11 +774,13 @@ async fn send_outside_turn(ctx: &Ctx, a: SendArgs, body: String) -> anyhow::Resu
     {
         receipt_review_task(&note.sender, Path::new(&dir))?
     } else {
-        None
+        Vec::new()
     };
-    hgl_ai_gh::routing::redirect(&cfg.github, &mut note, review_task.as_ref())?;
+    hgl_ai_gh::routing::redirect(&cfg.github, &mut note, &review_task)?;
     let bus = Bus::connect(&cfg).await?;
     check_target(&cfg, &bus, &note).await?;
+    stamp_review(&cfg, &bus, &mut note).await?;
+    note.validate()?;
     let r = bus.send(&note).await?;
     if let Some(event) = hgl_ai_proto::Event::for_note(&note) {
         bus.publish_hub_event_best_effort(&event).await;
@@ -646,6 +852,14 @@ async fn served_by_bridge(bus: &Bus, seat: &Seat) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn is_broken_pipe(e: &anyhow::Error) -> bool {
+    e.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe)
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn receive_held(
     ctx: &Ctx,
@@ -672,9 +886,14 @@ async fn receive_held(
         if got.is_empty() {
             return Err(NotReady(format!("no note for {seat}")).into());
         }
-        let mut out = std::io::stdout().lock();
+        let mut out = hgl_ai_output::raw_stdout().lock();
         for n in &got {
-            print_peeked(&mut out, n, ctx.json, seat).context("printing a note")?;
+            if let Err(e) = print_peeked(&mut out, n, ctx.json, seat) {
+                if is_broken_pipe(&e) {
+                    return Ok(EXIT_OK);
+                }
+                return Err(e).context("printing a note");
+            }
         }
         return Ok(EXIT_OK);
     }
@@ -697,12 +916,15 @@ async fn receive_held(
         };
         return Err(NotReady(format!("no note for {seat}{within}")).into());
     }
-    let mut out = std::io::stdout().lock();
+    let mut out = hgl_ai_output::raw_stdout().lock();
     for (i, d) in got.iter().enumerate() {
         if let Err(e) = print_delivery(&mut out, d, ctx.json, seat) {
             // Not shown, so hand back this note and the rest at once.
             for rest in &got[i..] {
                 let _ = rest.nak(Duration::ZERO).await;
+            }
+            if is_broken_pipe(&e) {
+                return Ok(EXIT_OK);
             }
             return Err(e.context("printing a note"));
         }
@@ -952,6 +1174,79 @@ mod tests {
 
     fn seat(s: &str) -> Seat {
         Seat::new(s).unwrap()
+    }
+
+    #[test]
+    fn inbox_info_requires_worker_readiness_and_reports_missing_consumers() {
+        let w1 = seat("w1");
+        let report = inbox_info_report(
+            w1.clone(),
+            None,
+            InboxInfo {
+                consumer: w1.consumer(),
+                filter_subjects: vec![w1.builder_subject()],
+                ack_floor: 17,
+                max_ack_pending: -1,
+                shadow_start: None,
+            },
+        );
+        assert_eq!(report.ack_floor, Some(17));
+        assert!(!report.b2c_present);
+        assert!(!report.ready);
+        assert_eq!(report.missing_b2c_subjects, [w1.build_recovery_subject()]);
+
+        let controller = seat("tier-two");
+        let info = InboxInfo {
+            consumer: Seat::screen().consumer(),
+            filter_subjects: vec![
+                controller.subject(),
+                controller.owner_subject(),
+                controller.builder_subject(),
+                controller.build_recovery_subject(),
+            ],
+            ack_floor: 23,
+            max_ack_pending: 1,
+            shadow_start: None,
+        };
+        let report = inbox_info_report(Seat::screen(), Some(controller.clone()), info.clone());
+        assert!(report.b2c_present);
+        assert!(!report.ready);
+        let healthy = InboxInfo {
+            shadow_start: Some(11),
+            ..info
+        };
+        let report = inbox_info_report(Seat::screen(), Some(controller.clone()), healthy.clone());
+        assert!(report.ready);
+
+        for missing in [controller.subject(), controller.owner_subject()] {
+            let mut broken = healthy.clone();
+            broken.filter_subjects.retain(|subject| subject != &missing);
+            let report = inbox_info_report(Seat::screen(), Some(controller.clone()), broken);
+            assert!(report.b2c_present);
+            assert!(!report.ready, "missing filter {missing}");
+        }
+        let report = inbox_info_report(
+            Seat::screen(),
+            Some(controller.clone()),
+            InboxInfo {
+                max_ack_pending: 2,
+                ..healthy
+            },
+        );
+        assert!(report.b2c_present);
+        assert!(!report.ready);
+
+        let w9 = seat("w9");
+        let report = missing_inbox_info_report(w9.clone(), None);
+        assert_eq!(report.consumer, w9.consumer());
+        assert_eq!(report.ack_floor, None);
+        assert_eq!(report.max_ack_pending, None);
+        assert!(report.missing);
+        assert!(!report.ready);
+        assert_eq!(
+            report.missing_b2c_subjects,
+            [w9.builder_subject(), w9.build_recovery_subject()]
+        );
     }
 
     #[test]

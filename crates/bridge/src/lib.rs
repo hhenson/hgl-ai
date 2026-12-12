@@ -125,6 +125,9 @@ pub struct Options {
     pub cleanup_retry: Duration,
     /// Retry of a task whose turn lock another process holds.
     pub busy_retry: Duration,
+    /// How long the first note of a review set waits for the set's other notes before its
+    /// turn starts with those that came (hgl-ai#1769).
+    pub set_gather: Duration,
     /// Also how often held `assign` notes are looked at again.
     pub in_progress_every: Duration,
     /// Also the refresh of the seat leases.
@@ -140,6 +143,8 @@ pub struct Options {
     /// Retry of a seat whose seat lock or lease another process holds.
     pub seat_retry: Duration,
     pub turn_timeout: Duration,
+    /// When a still running turn publishes its `soft-limit` event; none publishes nothing.
+    pub turn_soft_timeout: Option<Duration>,
     pub shutdown_grace: Duration,
     pub kill_grace: Duration,
     /// Longest line of agent output kept.
@@ -171,6 +176,7 @@ impl Options {
             failover_cooldown: cfg.failover_cooldown(),
             cleanup_retry: Duration::from_secs(300),
             busy_retry: Duration::from_secs(30),
+            set_gather: Duration::from_secs(90),
             in_progress_every: Duration::from_secs(60),
             heartbeat_every: Duration::from_secs(30),
             report_every: Duration::from_secs(86400),
@@ -180,6 +186,7 @@ impl Options {
             usage_sources: usage::configured_sources(cfg),
             seat_retry: Duration::from_secs(30),
             turn_timeout: cfg.turn_timeout(),
+            turn_soft_timeout: cfg.turn_soft_timeout(),
             shutdown_grace: Duration::from_secs(30),
             kill_grace: Duration::from_secs(10),
             max_line: 16 << 20,
@@ -439,6 +446,8 @@ struct SeatState<D> {
     /// Targets not started before the time: a turn lock held elsewhere, a tree that could
     /// not be prepared.
     busy: HashMap<Target, Instant>,
+    /// When each review set still missing notes starts anyway, by repository and set id.
+    set_gather: HashMap<(String, u64), Instant>,
     /// Notes whose end the hub could not answer or record, looked at again then.
     deferred: Vec<(Arc<D>, Instant)>,
     /// Failed preparations in a row, per target: the retry backs off.
@@ -466,6 +475,7 @@ impl<D> SeatState<D> {
             failed_reports: Vec::new(),
             running: None,
             busy: HashMap::new(),
+            set_gather: HashMap::new(),
             deferred: Vec::new(),
             prep_failures: HashMap::new(),
             hold: Default::default(),
@@ -500,12 +510,14 @@ struct FailedReport<D> {
 /// A turn in flight in a seat loop.
 struct Running<D> {
     tick_seqs: Vec<u64>,
+    turn_id: String,
     target: Target,
     /// The stream sequence of the note that made the tree the turn runs in (`task.json`
     /// `seq`, or this turn's creating note); `None` when unknown.
     start: Option<u64>,
     deliveries: Arc<Mutex<Vec<Arc<D>>>>,
     stop: watch::Sender<Stop>,
+    soft_limit_replies: mpsc::UnboundedSender<hgl_ai_proto::SoftLimitAnswer>,
     handle: JoinHandle<TurnOut>,
     slot: TreeSlot,
 }

@@ -130,6 +130,7 @@ async fn a_lane_serves_only_as_a_builder_user() {
         ));
         let id = "20261206-120000-aaaaaa";
         let job = BuildJob {
+            at_ready: false,
             train_base: Vec::new(),
             v: BUILD_VERSION,
             id: id.into(),
@@ -206,6 +207,7 @@ async fn request_send_succeeds_without_a_seat_run_write_grant() {
             .unwrap();
         let id = "20261207-120000-aaaaaa";
         let job = BuildJob {
+            at_ready: false,
             train_base: Vec::new(),
             v: BUILD_VERSION,
             id: id.into(),
@@ -449,6 +451,7 @@ async fn ordinary_build_and_run_grants_stay_compatible_with_additive_rules() {
             .unwrap();
         let id = "20261207-120001-bbbbbb";
         let job = BuildJob {
+            at_ready: false,
             train_base: Vec::new(),
             v: BUILD_VERSION,
             id: id.into(),
@@ -500,6 +503,7 @@ async fn ordinary_build_and_run_grants_stay_compatible_with_additive_rules() {
 
 fn b2c2_job(id: &str, repo: &str, notify: Option<&str>) -> BuildJob {
     BuildJob {
+        at_ready: false,
         train_base: Vec::new(),
         v: BUILD_VERSION,
         id: id.into(),
@@ -523,10 +527,12 @@ fn b2c2_job(id: &str, repo: &str, notify: Option<&str>) -> BuildJob {
 
 fn b2c2_summary(job: &BuildJob, host: &str, status: BuildStatus) -> hgl_ai_proto::build::Summary {
     hgl_ai_proto::build::Summary {
+        reused: None,
         builder_job: true,
         slot: None,
         worktree: job.worktree,
         queued_ms: None,
+        queue_position: None,
         checkout_sha: None,
         tree: None,
         v: BUILD_VERSION,
@@ -709,6 +715,9 @@ async fn b2c2_compatible_readers_preserve_order_floors_and_shadow_on_both_layout
         // Re-open `w1`'s inbox through B2c.2 reader -> updates filter_subjects in place, keeps ack_floor & unacked msg 2!
         let mut inbox = seat_bus.inbox(&w1).await.unwrap();
         let info = stream.consumer_info(w1.consumer()).await.unwrap();
+        let observed = seat_bus.inbox_info(&w1).await.unwrap();
+        assert_eq!(observed.ack_floor, floor_before);
+        assert_eq!(observed.filter_subjects, info.config.filter_subjects);
         assert!(
             info.config.filter_subjects.contains(&w1.builder_subject()),
             "accounts {accounts}: missing builder filter"
@@ -855,6 +864,13 @@ async fn b2c2_compatible_readers_preserve_order_floors_and_shadow_on_both_layout
             .consumer_info(Seat::screen().consumer())
             .await
             .unwrap();
+        let observed_screen = screen.inbox_info(&Seat::screen()).await.unwrap();
+        assert_eq!(observed_screen.ack_floor, ctrl_seq);
+        assert_eq!(observed_screen.shadow_start, Some(shadow_start_seq));
+        assert_eq!(
+            observed_screen.filter_subjects,
+            sinfo.config.filter_subjects
+        );
         assert_eq!(
             sinfo
                 .config

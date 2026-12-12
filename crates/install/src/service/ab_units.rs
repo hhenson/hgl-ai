@@ -419,8 +419,24 @@ pub(super) fn prepare(sys: &dyn System, s: Service) -> Result<Selection> {
                 Selection::Switching(slot).write(sys, s)?;
                 complete_switch(sys, s, slot)?;
             }
+            // A process that hands itself over (a replaced binary, hgl-ai#1136) can exit on
+            // its own SIGHUP before it records the switch: then the handover is over, not
+            // interrupted (hgl-ai#1530).
+            let outgoing = slot.other();
+            let state = outgoing.status(sys, s)?;
+            if matches!(state.as_str(), "inactive" | "failed") {
+                sys.say(&format!(
+                    "{short}: the last handover, to {}, had finished ({} is {state}); recorded it",
+                    slot.name(s),
+                    outgoing.name(s),
+                    short = s.short(),
+                ));
+                return Ok(Selection::Active(slot));
+            }
             Err(other(format!(
-                "previous {short} installation was interrupted during handover; check {} and retry the install once the outgoing {short} exits, or rerun the install with `--wait[=DURATION]` to wait for it",
+                "previous {short} installation was interrupted during handover: {} runs and the outgoing {} is {state}; check {} and retry the install once the outgoing {short} exits, or rerun the install with `--wait[=DURATION]` to wait for it",
+                slot.name(s),
+                outgoing.name(s),
                 status_hint(s),
                 short = s.short(),
             )))
@@ -550,11 +566,11 @@ pub(super) fn handover(sys: &dyn System, s: Service) -> Result<()> {
                 short = s.short()
             )));
         }
-        // A journaled handover is finished or refused, never started over.
-        Selection::Starting(_) | Selection::Switching(_) => return prepare(sys, s).map(drop),
         _ => {}
     }
-    // A running unselected slot is adopted, and then is the one handed over.
+    // A journaled handover is finished (or undone) first, or refused while its outgoing
+    // unit still runs; a running unselected slot is adopted. Then the selected slot is
+    // the one handed over (hgl-ai#1530).
     let Selection::Active(slot) = prepare(sys, s)? else {
         return Err(other(format!("no {} slot is selected", s.short())));
     };
@@ -1412,6 +1428,43 @@ mod tests {
                 &"systemctl --user kill --kill-whom=main --signal=HUP hgl-ai-builder.service"
                     .to_string()
             )
+        );
+    }
+
+    /// hgl-ai#1530 (linux192, 2026-12-10): a builder that handed itself over exited on its
+    /// own SIGHUP before it recorded the switch. The next `builder handover` finds that
+    /// handover finished, says so and hands over again; while the outgoing unit still
+    /// runs it refuses, naming what it found.
+    #[test]
+    fn a_handover_after_a_self_restart_records_it_and_goes_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let sys = Fake::new(dir.path(), Os::Linux);
+        let b = Service::Builder;
+        let unit = render_systemd(&builder_spec());
+        for slot in [Slot::A, Slot::B] {
+            sys.write(&slot.path(&sys, b), unit.as_bytes(), 0o644)
+                .unwrap();
+        }
+        // `-next` handed over to the first unit and is gone; the record still says so.
+        Selection::Switching(Slot::A).write(&sys, b).unwrap();
+        builder_status(&sys, "active", "inactive");
+        handover(&sys, b).unwrap();
+        assert_eq!(selected(&sys, b).unwrap(), Slot::B);
+        let said = sys.said.borrow().join("\n");
+        assert!(
+            said.contains(
+                "builder: the last handover, to hgl-ai-builder.service, had finished (hgl-ai-builder-next.service is inactive)"
+            ),
+            "{said}"
+        );
+
+        // Recorded mid-switch with the outgoing one still finishing its jobs.
+        Selection::Switching(Slot::B).write(&sys, b).unwrap();
+        builder_status(&sys, "active", "active");
+        let e = handover(&sys, b).unwrap_err().to_string();
+        assert!(
+            e.contains("interrupted during handover: hgl-ai-builder-next.service runs and the outgoing hgl-ai-builder.service is active"),
+            "{e}"
         );
     }
 

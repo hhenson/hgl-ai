@@ -1,9 +1,8 @@
 # hgl_jetbrains_plugin (draft): the plugin's Gradle gate, on Linux.
 # JDK 25 is the builder account's user-local Eclipse Temurin install at
 # $HOME/.jdks/temurin-25, a stable symlink (docs/install-profiles.md, "Builder JDK
-# for Gradle recipes"); HGL_SDK_JAVA overrides it. The Gradle step sets JAVA_HOME
-# itself and fails fast when that is not JDK 25, so no builder service environment
-# or [builder.sdk] entry is needed.
+# for Gradle recipes"); HGL_SDK_JAVA overrides it. Both Gradle-backed steps set
+# JAVA_HOME and check for JDK 25 without requiring a [builder.sdk] entry on Linux.
 #
 # Compiler-backed process tests (hgl-ai#978; hgl_jetbrains_plugin#54-#56): the
 # plugin's tracked tools/build_test_compiler.sh checks out tools/test-compiler.pin,
@@ -20,8 +19,6 @@
 # Wrapper, IDE and verifier downloads use the builder's network and stay in its
 # Gradle home. The compiler checkout, SDK and dependency prefix live in the build
 # directory, so a builder job starts without them and makes them once.
-# The compiler and Gradle steps cap at 64G because each includes a C++ build: the
-# SDK in the compiler step, and the tests' native fixtures in the Gradle step.
 repo = "hgl_jetbrains_plugin"
 env = { CXX = "g++-15" }
 
@@ -50,7 +47,7 @@ esac
 } > "$env_file"
 '''
 platforms = ["linux"]
-memcap_gb = 64
+memcap_gb = 56
 time = "60m"
 parser = "lines"
 patterns = { error = ['^error(\[[A-Za-z0-9]+\])?: .+$', '^CMake Error.*$', '^cargo: error: .+$'], warning = ['^warning: .+$', '^CMake Warning.*$'] }
@@ -64,7 +61,7 @@ tools/refresh_test_data.sh
 test -z "$(git status --porcelain -- src/test/testData/parser)"
 '''
 platforms = ["linux"]
-memcap_gb = 4
+memcap_gb = 2
 time = "10m"
 parser = "lines"
 needs = ["tool:python3", "tool:git"]
@@ -77,7 +74,7 @@ python3 tools/refresh_doc_fixture.py "$HGL_AI_BUILD_DIR/test-compiler"
 git diff --exit-code -- src/test/testData/documentation
 '''
 platforms = ["linux"]
-memcap_gb = 32
+memcap_gb = 2
 time = "10m"
 parser = "lines"
 needs = ["tool:python3", "tool:git", "step:compiler"]
@@ -111,7 +108,7 @@ export JAVA_HOME
 version="$("$JAVA_HOME/bin/java" -version 2>&1 | head -n 1)"
 echo "$version"
 case "$version" in
-  *'"25.'*) ;;
+  *'"25"'*|*'"25.'*) ;;
   *) echo "hgl_jetbrains_plugin builds with JDK 25; JAVA_HOME=$JAVA_HOME is not JDK 25" >&2; exit 1 ;;
 esac
 # --no-daemon leaves no Gradle process outside the step's cap. With HGL_TEST_CLI
@@ -119,8 +116,40 @@ esac
 ./gradlew --no-daemon test testRustRover buildPlugin verifyPlugin
 '''
 platforms = ["linux"]
-memcap_gb = 64
+memcap_gb = 28
 time = "90m"
 parser = "lines"
 patterns = { error = ['^> Task .+ FAILED$', '^.+ > .+ FAILED$', '^e: .+$', '^[[:space:]]*error: .+$'], warning = ['^w: .+$', '^[[:space:]]*warning: .+$'] }
 needs = ["step:compiler"]
+
+[[step]]
+name = "verifier-integration"
+run = '''
+set -eu
+: "${HOME:?HOME is not set}"
+JAVA_HOME="${HGL_SDK_JAVA:-$HOME/.jdks/temurin-25}"
+export JAVA_HOME
+version="$("$JAVA_HOME/bin/java" -version 2>&1 | head -n 1)"
+echo "$version"
+case "$version" in
+  *'"25"'*|*'"25.'*) ;;
+  *) echo "hgl_jetbrains_plugin builds with JDK 25; JAVA_HOME=$JAVA_HOME is not JDK 25" >&2; exit 1 ;;
+esac
+# The integration fixture invokes the checkout's Gradle wrapper.
+python3 -m unittest discover -s tools/integration -p 'test_*.py'
+'''
+platforms = ["linux"]
+paths = [
+  "build.gradle.kts",
+  "settings.gradle.kts",
+  "gradle.properties",
+  "gradlew",
+  "gradle/wrapper/**",
+  "tools/integration/**",
+  "recipes/hgl_jetbrains_plugin.toml",
+  ".github/workflows/ci.yml",
+]
+memcap_gb = 8
+time = "5m"
+parser = "lines"
+needs = ["tool:python3"]

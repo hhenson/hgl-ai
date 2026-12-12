@@ -91,19 +91,35 @@ async fn pr_ended(
             return None;
         }
     };
-    let gh = match super::gh::gh_client(cfg, GhLaunch::Unattended).await {
-        Ok(g) => Arc::new(g),
-        Err(e) => {
-            tracing::warn!("`gh` cannot read GitHub here ({e}): verdict keys go by age only");
-            return None;
+    // Only a GitHub-served repository asks `gh`, and only it needs the sign-in; a fleet
+    // with none starts no `gh` process (hgl-ai#1738). Another forge's repository is read
+    // through its own port whatever `gh` can do.
+    let github = if s.github_serves_any() {
+        match super::gh::gh_client(cfg, GhLaunch::Unattended).await {
+            Ok(g) => Ok(Arc::new(g)),
+            Err(e) => {
+                tracing::warn!(
+                    "`gh` cannot read GitHub here ({e}): its verdict keys go by age only"
+                );
+                Err(e.to_string())
+            }
         }
+    } else {
+        Err("GitHub serves no repository here".to_owned())
     };
+    let other = Arc::new(hgl_ai_gh::exec::GhCli::no_github());
     Some(Arc::new(move |repo: String, pr: u64| {
-        let (s, gh, bus) = (s.clone(), gh.clone(), bus.clone());
+        let (s, bus) = (s.clone(), bus.clone());
+        let gh = if s.github_serves(&repo) {
+            github.clone()
+        } else {
+            Ok(other.clone())
+        };
         Box::pin(async move {
             if let Ok(Some(h)) = bus.state_get("hold").await {
                 return Err(format!("GitHub on hold until {}", h.value.trim()));
             }
+            let gh = gh?;
             let p = hgl_ai_gh::gate::fetch_pr(gh.as_ref(), &s, &repo, pr)
                 .await
                 .map_err(|e| e.to_string())?;
@@ -562,16 +578,28 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
                         None => format!(" remote boot {}", boot.at),
                     });
                 let free = b.free_gb.map(|g| format!(" free {g}G")).unwrap_or_default();
-                let tools: Vec<String> = b
+                let mut tools: Vec<String> = b
                     .toolchains
                     .iter()
                     .map(|(k, v)| format!("{k}: {v}"))
                     .collect();
+                tools.extend(sdk_text(&b));
                 let queue = b.queue.as_ref().map(queue_text).unwrap_or_default();
                 let handover = b
                     .outgoing
                     .as_ref()
                     .map(|o| format!(" handover: outgoing PID {} has {} jobs left", o.pid, o.jobs))
+                    .unwrap_or_default();
+                // Taking the remote over (hgl-ai#1712): its running builds finish first.
+                let handover = if b.takeover_pending {
+                    format!("{handover} remote takeover pending")
+                } else {
+                    handover
+                };
+                let waiting = b
+                    .waiting
+                    .as_ref()
+                    .map(|w| format!(" queued {} ({})", w.jobs, w.reason))
                     .unwrap_or_default();
                 let missing = if missing_tools.is_empty() {
                     String::new()
@@ -586,7 +614,7 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
                     )
                 };
                 println!(
-                    "{} {} {}{via} {}{power} {health} busy {}/{}{free}{queue}{handover}{restart}{boot}{}{missing}",
+                    "{} {} {}{via} {}{power} {health} busy {}/{}{waiting}{free}{queue}{handover}{restart}{boot}{}{missing}",
                     b.label,
                     b.platform,
                     b.executor,
@@ -615,6 +643,23 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
         }
     }
     Ok(EXIT_OK)
+}
+
+/// What `builder list` says of a builder's `[builder.sdk]` keys (hgl-ai#1690): their names,
+/// never their paths; nothing for an older builder that does not report them.
+fn sdk_text(b: &hgl_ai_proto::build::BuilderRecord) -> Option<String> {
+    let keys = b.sdks.as_ref()?;
+    Some(if keys.is_empty() {
+        "sdk: none".into()
+    } else {
+        format!(
+            "sdk: {}",
+            keys.iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    })
 }
 
 /// What `builder list` says of a builder's queue time: how long its recent jobs waited to start.
@@ -694,6 +739,23 @@ mod tests {
         assert_eq!(roots.fetch, dir.path().join("builder/fetch.4"));
         assert_eq!(roots.cache, dir.path().join("builder/stepcache.4"));
         assert!(no_rust);
+    }
+
+    /// hgl-ai#1690: `builder list` shows a builder's `[builder.sdk]` key names, and
+    /// nothing for an older builder that does not report them.
+    #[test]
+    fn the_list_shows_sdk_key_names() {
+        let mut b: hgl_ai_proto::build::BuilderRecord = serde_json::from_value(serde_json::json!({
+            "label": "mac192", "inbox": "builder-mac192", "platform": "macos",
+            "executor": "local", "reachable": true, "state": "active", "slots": 4,
+            "busy": 0, "updated_at": "20261211T000000Z"
+        }))
+        .unwrap();
+        assert_eq!(sdk_text(&b), None);
+        b.sdks = Some(Default::default());
+        assert_eq!(sdk_text(&b).as_deref(), Some("sdk: none"));
+        b.sdks = Some(["hgraph-sdks".to_string(), "hgraph".to_string()].into());
+        assert_eq!(sdk_text(&b).as_deref(), Some("sdk: hgraph, hgraph-sdks"));
     }
 
     /// hgl-ai#1321: `builder list` says how long a host's recent jobs waited to start.

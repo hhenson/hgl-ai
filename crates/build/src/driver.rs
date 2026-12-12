@@ -82,10 +82,12 @@ pub fn git_urls(recipe: &Recipe, resolve: impl Fn(&str) -> String) -> BTreeMap<S
 /// A summary with no steps yet.
 pub fn start(meta: &Meta, exec: &dyn Executor, log_dir: &Path, status: BuildStatus) -> Summary {
     Summary {
+        reused: None,
         builder_job: meta.builder_job,
         slot: meta.slot,
         worktree: meta.worktree,
         queued_ms: meta.queued_ms,
+        queue_position: None,
         checkout_sha: None,
         tree: None,
         v: BUILD_VERSION,
@@ -432,7 +434,19 @@ fn drive_at_width<const WIDTH: usize>(
     if let Some(CargoPaths::Task { home }) = &opts.cargo {
         build_env.push(("CARGO_HOME".into(), home.display().to_string()));
     }
-    let planned = selection::plan(exec, ws, plan, &opts.trigger);
+    let planned = selection::plan(
+        exec,
+        ws,
+        plan,
+        &opts.trigger,
+        recipe.named_patterns().as_deref(),
+    );
+    // A gate step always runs its whole suite (hgl-ai#1698).
+    let changed = if opts.gate {
+        BTreeMap::new()
+    } else {
+        selection::changed_paths(exec, ws, &planned, &opts.trigger)
+    };
     s.total_steps = u32::try_from(planned.len()).ok();
     // Dependencies before the first step, outside every step's profile (hgl-ai#555). A
     // fetch that fails is the builder's, not the change's: the build is not run.
@@ -561,6 +575,7 @@ fn drive_at_width<const WIDTH: usize>(
         opts,
         build_env,
         mirrors,
+        changed,
         cargo_root,
         scratch_root,
     };

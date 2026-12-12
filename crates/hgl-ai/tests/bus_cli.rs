@@ -11,6 +11,10 @@ mod forge_backup;
 mod fleet_health;
 
 #[cfg(feature = "integration-tests")]
+#[path = "bus_cli/inbox_info.rs"]
+mod inbox_info;
+
+#[cfg(feature = "integration-tests")]
 #[path = "bus_cli/scheduler_maintenance.rs"]
 mod scheduler_maintenance;
 
@@ -68,6 +72,19 @@ impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+#[cfg(all(unix, feature = "integration-tests"))]
+fn closed_pipe() -> std::os::fd::OwnedFd {
+    use std::os::fd::{FromRawFd as _, OwnedFd};
+
+    let mut pipe = [0; 2];
+    // SAFETY: pipe initializes two new file descriptors on success.
+    assert_eq!(unsafe { libc::pipe(pipe.as_mut_ptr()) }, 0);
+    // SAFETY: pipe[0] is an open read descriptor owned by this test.
+    assert_eq!(unsafe { libc::close(pipe[0]) }, 0);
+    // SAFETY: pipe[1] is an open write descriptor owned by this test.
+    unsafe { OwnedFd::from_raw_fd(pipe[1]) }
 }
 
 /// Synthetic tier models for fixtures; never live deployment names (hgl-ai#850).
@@ -399,6 +416,7 @@ async fn tree_remove_deregisters_missing_and_forget_is_admin_scoped() {
                 updated_at: hgl_ai_proto::utc_now_stamp(),
                 bridge: None,
                 accounts_capable: true,
+                seat_builds: None,
             })
             .await
             .unwrap();
@@ -762,6 +780,7 @@ async fn hub_startup_provisioning_restores_bridge_and_builder_registration() {
                 draining_since: None,
             }),
             accounts_capable: true,
+            seat_builds: None,
         };
         let builder_record = hgl_ai_proto::build::BuilderRecord {
             projected_bases: false,
@@ -783,9 +802,12 @@ async fn hub_startup_provisioning_restores_bridge_and_builder_registration() {
             free_gb: Some(500),
             toolchains: Default::default(),
             missing_toolchains: Default::default(),
+            sdks: None,
             updated_at: "20261204T090000Z".into(),
             restarts: None,
             outgoing: None,
+            waiting: None,
+            takeover_pending: false,
             remote_boot: None,
             restart_window: None,
         };
@@ -1030,6 +1052,7 @@ fn bridged_seats_refuse_interactive_waits() {
             updated_at: "20261127T083000Z".into(),
             bridge: None,
             accounts_capable: false,
+            seat_builds: None,
         })
         .await
         .unwrap();
@@ -1185,6 +1208,59 @@ fn an_interactive_wait_holds_the_seat_lease() {
     assert_eq!(refused.status.code(), Some(1), "{}", err(&refused));
     assert!(err(&refused).contains(&format!("seat w5 is held by {other}")));
     rt.block_on(lease.release()).unwrap();
+}
+
+/// Closed stdout still returns unprinted deliveries and releases the receive lease.
+#[cfg(all(unix, feature = "integration-tests"))]
+#[test]
+fn closed_stdout_note_receives_clean_up_before_exiting() {
+    let Some(hub) = Hub::start("closed-stdout") else {
+        return;
+    };
+    ok(&hub.run(&["init"]));
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let bus = rt.block_on(async {
+        hgl_ai_bus::Bus::connect_url(&hub.url, Some(hub.token()))
+            .await
+            .unwrap()
+    });
+    let holder = |seat: &str| {
+        rt.block_on(bus.lock_get(&format!("seat.{seat}")))
+            .unwrap()
+            .map(|r| r.holder)
+    };
+    for body in ["first", "second"] {
+        ok(&hub.run(&[
+            "note", "send", "--from", "w1", "--to", "w6", "--kind", "note", "--body", body,
+        ]));
+    }
+    let closed = hub
+        .cmd(&["note", "wait", "w6", "--timeout", "5s"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(closed_pipe()))
+        .output()
+        .unwrap();
+    assert!(closed.status.success(), "{}", err(&closed));
+    assert_eq!(holder("w6"), None, "wait released its lease");
+
+    let retried = hub.run(&["note", "wait", "w6", "--timeout", "5s"]);
+    let shown = ok(&retried);
+    let first = shown.find("first").expect("first note redelivered");
+    let second = shown.find("second").expect("second note redelivered");
+    assert!(first < second, "{shown}");
+
+    ok(&hub.run(&[
+        "note", "send", "--from", "w1", "--to", "w7", "--kind", "note", "--body", "peeked",
+    ]));
+    let closed = hub
+        .cmd(&["note", "peek", "w7"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(closed_pipe()))
+        .output()
+        .unwrap();
+    assert!(closed.status.success(), "{}", err(&closed));
+    assert_eq!(holder("w7"), None, "peek released its lease");
+    assert!(ok(&hub.run(&["note", "peek", "w7"])).contains("peeked"));
 }
 
 /// Store one raw status record, as any writer of the owner stream could.
@@ -1729,6 +1805,7 @@ fn high_priority_is_restricted_to_controller_and_triage_assignments() {
             min_free_gb: None,
             free_measured: false,
             updated_at: hgl_ai_proto::utc_now_stamp(),
+            seat_builds: None,
         })
         .await
         .unwrap();
@@ -2001,6 +2078,177 @@ async fn screen_commands_audit_and_read_on_both_hub_layouts() {
             "[]"
         );
         assert!(screen.screen_log(0).await.is_err());
+    }
+}
+
+/// A rule is in `act` only with its shadow record and an owner thread that names it
+/// (hgl-ai#1763), on both hub layouts, with the `screen-rules` credential reading the
+/// one thread by key.
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn screen_rule_act_needs_a_shadow_record_and_an_owner_thread_that_names_it() {
+    for accounts in [false, true] {
+        let mut registry = Registry::default();
+        let admin = registry.issue("test-admin", HubRole::Admin, false).unwrap();
+        let rules = registry
+            .issue("test-rules", HubRole::ScreenRules, false)
+            .unwrap();
+        let screen = registry.issue("screen", HubRole::Screen, false).unwrap();
+        let auth = if accounts {
+            Auth::Accounts(&registry)
+        } else {
+            Auth::Users(&registry)
+        };
+        let Some(hub) = Hub::start_conf("screen", &rules, |dir| {
+            let store = dir.join("store");
+            std::fs::create_dir_all(&store).unwrap();
+            render_conf("127.0.0.1", 0, &store, &auth)
+        }) else {
+            return;
+        };
+        let admin_cred = hub.dir.0.join("admin.cred");
+        std::fs::write(&admin_cred, &admin).unwrap();
+        ok(&hub
+            .cmd(&["init"])
+            .env("HGL_AI_HUB_CREDENTIAL", &admin_cred)
+            .output()
+            .unwrap());
+        let admin_client = nats_for(&hub, &admin).await;
+        let threads = admin_client.get_key_value("HGL_THREADS").await.unwrap();
+        let screen = Bus::connect_with(&hub.url, parse_credential(&screen).unwrap())
+            .await
+            .unwrap();
+
+        let rule = r#"{
+            "id":"progress", "kinds":["note"], "roles":["implementor"],
+            "when":"The note reports routine progress.", "action":"close",
+            "cites":"hgl-ai#1751", "expires":"29990101T000000Z"
+        }"#;
+        ok(&hub.run_stdin(&["screen", "rule", "add", "-"], rule));
+        let act = [
+            "--json",
+            "screen",
+            "rule",
+            "act",
+            "progress",
+            "--thread",
+            "q-1234abcd",
+        ];
+        let refuses = |why: &str| {
+            let out = hub.run(&act);
+            assert_eq!(out.status.code(), Some(1), "{why}");
+            assert!(err(&out).contains(why), "{why}: {}", err(&out));
+            let now: ScreenRule = serde_json::from_str(&ok(
+                &hub.run(&["--json", "screen", "rule", "show", "progress"])
+            ))
+            .unwrap();
+            assert_eq!(now.mode, ScreenMode::Shadow, "{why}");
+        };
+        let thread = |state: &str, answer: serde_json::Value| {
+            let record = serde_json::json!({
+                "id": "q-1234abcd", "kind": "question", "title": "Which rules may act?",
+                "state": state, "seat": "controller",
+                "created_at": "20261219T090000Z", "updated_at": "20261219T100000Z",
+                "question": "Which rules may act?",
+                "options": [
+                    {"label": "a", "line": "progress may act"},
+                    {"label": "b", "line": "none yet"}
+                ],
+                "suggested": "a", "answer": answer, "seq": 1
+            });
+            serde_json::to_vec(&record).unwrap()
+        };
+        let owner_answer = |option: &str| {
+            serde_json::json!({
+                "choice": "option", "option": option, "user": "github:owner",
+                "at": "20261219T100000Z"
+            })
+        };
+
+        // No shadow record, then no thread, an open thread, an answer that does not name it.
+        refuses("no shadow record");
+        for seq in 1..=200 {
+            screen
+                .screen_log_put(&ScreenLog {
+                    seq,
+                    rule: Some("progress".into()),
+                    action: ScreenAction::Close,
+                    reply: String::new(),
+                    mode: ScreenMode::Shadow,
+                    model: "fixture-model".into(),
+                })
+                .await
+                .unwrap();
+        }
+        refuses("no owner thread");
+        threads
+            .put("q-1234abcd", thread("open", serde_json::Value::Null).into())
+            .await
+            .unwrap();
+        refuses("no owner answer");
+        threads
+            .put("q-1234abcd", thread("answered", owner_answer("b")).into())
+            .await
+            .unwrap();
+        refuses("does not name rule progress");
+
+        // The owner's answer names it.
+        threads
+            .put("q-1234abcd", thread("answered", owner_answer("a")).into())
+            .await
+            .unwrap();
+        let acted: ScreenRule = serde_json::from_str(&ok(&hub.run(&act))).unwrap();
+        assert_eq!(acted.mode, ScreenMode::Act);
+        assert_eq!(acted.act_thread.as_deref(), Some("q-1234abcd"));
+        assert_eq!(
+            ok(&hub.run(&act)),
+            serde_json::to_string(&acted).unwrap() + "\n",
+            "a repeat changes nothing"
+        );
+        let other = hub.run(&[
+            "screen",
+            "rule",
+            "act",
+            "progress",
+            "--thread",
+            "q-00000000",
+        ]);
+        assert!(err(&other).contains("already acts on thread q-1234abcd"));
+        // Nothing but `act` writes the mode: a rule in act with no thread is invalid.
+        let mut bare = acted.clone();
+        bare.act_thread = None;
+        assert!(screen.screen_rule_update(&bare, 1, None).await.is_err());
+
+        let markdown = ok(&hub.run(&["screen", "rule", "list", "--markdown"]));
+        assert!(
+            markdown.contains("### progress (act, active)"),
+            "{markdown}"
+        );
+        assert!(markdown.contains("Owner thread: q-1234abcd"));
+        assert!(markdown.contains("200 decisions; shadow record 200 of 200 decisions"));
+        assert!(markdown.contains("## Always the main controller, at once"));
+
+        let back: ScreenRule = serde_json::from_str(&ok(&hub.run(&[
+            "--json",
+            "screen",
+            "rule",
+            "shadow",
+            "progress",
+            "--reason",
+            "two misroutes",
+        ])))
+        .unwrap();
+        assert_eq!(back.mode, ScreenMode::Shadow);
+        assert_eq!(back.act_thread, None);
+        assert_eq!(back.shadow_reason.as_deref(), Some("two misroutes"));
+        let lines = ok(&hub.run(&["decision", "tail"]));
+        assert!(lines.contains("screen rule add progress"));
+        assert!(lines.contains("screen rule act progress"));
+        assert!(lines.contains("on owner thread q-1234abcd"));
+        assert!(lines.contains("screen rule shadow progress"));
+        assert!(lines.contains(": two misroutes"));
+        let markdown = ok(&hub.run(&["screen", "rule", "list", "--markdown"]));
+        assert!(markdown.contains("Back in shadow because: two misroutes"));
     }
 }
 
@@ -3520,8 +3768,10 @@ async fn event_tail_lists_newest_events_and_filters_by_kind() {
         commit: Some("f53393f1a64070639cdb34a8ad9ef0a752ce3101".into()),
         pr: None,
         merge: None,
+        forge: None,
         task: None,
         note: None,
+        turn: None,
         ending: None,
         progress: None,
         retry: None,
@@ -3699,6 +3949,7 @@ async fn assign_and_pick_worker_refuse_held_task_naming_seat_and_allow_after_end
         free_measured: true,
         updated_at: hgl_ai_proto::utc_now_stamp(),
         accounts_capable: true,
+        seat_builds: None,
     })
     .await
     .unwrap();

@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "2026.12.6"
+version = "2026.12.7"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
@@ -14,6 +14,7 @@ large_futures = "deny"
 
 [workspace.dependencies]
 hgl-ai-proto = { path = "crates/proto" }
+hgl-ai-output = { path = "crates/output" }
 hgl-ai-config = { path = "crates/config" }
 hgl-ai-bus = { path = "crates/bus" }
 hgl-ai-cap = { path = "crates/cap" }
@@ -53,6 +54,7 @@ chrono-tz = { version = "=0.10.4", features = ["serde"] }
 regex = "1"
 jiff = "1"
 tempfile = "3"
+proc-macro2 = "1"
 rustix = { version = "1", features = ["fs"] }
 rustc-stable-hash = "0.1.2"
 base64 = "0.22"

@@ -73,7 +73,16 @@ and the configured controller recipient. Screen notes use the screen key.
   Host labels are unique in a fleet; a machine that shares a label by mistake
   has another host id, so its leases are never taken.
   `note peek` reads the stream after the inbox's acknowledged floor and spends
-  no delivery.
+  no delivery. `note inbox-info [SEAT]` only reads consumer information: it
+  creates or updates nothing, takes no lock or lease, and spends no delivery.
+  It prints the durable's filters, acknowledgement floor, delivery limit and
+  shadow start, and whether both B2c protected subjects are present. Screen
+  readiness uses the worker's ordinary, owner and protected filters, serial
+  delivery limit and shadow cursor. A named seat checks one durable; with no
+  seat it checks the host's configured seats and configured screen. A missing
+  durable is reported with `missing=true` and null state. Any missing durable,
+  B2c filter or screen readiness condition exits with status 3 after all
+  configured targets have been reported.
 
 ```sh
 hgl-ai note send --to controller --issue 980 --kind ready --body-file ready.md
@@ -105,12 +114,12 @@ before hub users takes one shared token until it moves.
 | Usage | KV `HGL_USAGE`; stream `HGL_USAGE_LOG`, subjects `hgl.usage.>` | KV file storage, history 1; stream file storage, `max_age` 35 d, dedup window 24 h (§10) |
 | Turns | stream `HGL_TURNS`, subjects `hgl.turns.record.>` | file storage, `max_age` 14 d, `max_bytes` 256 MiB, discard old, dedup window 24 h: one immutable JSON record per completed controller, architect or triage turn (§11) |
 | Events | stream `HGL_EVENTS`, one subject per kind, `hgl.events.<kind>` | file storage, `max_age` 14 d, dedup window 24 h: one JSON event per subject, no receiver; one provisioned durable per responder (§12) |
-| Builds | KV `HGL_BUILD` | file storage, history 64: `recipe.<repo>` (TOML), `run.<id>` (summary JSON; newest 1000 kept), `completion.<delivery>` (builder completion evidence, `builder` writes) |
+| Builds | KV `HGL_BUILD` | file storage, history 64: `recipe.<repo>` (TOML), `run.<id>` (summary JSON; newest 1000 kept), `completion.<delivery>` (builder completion evidence, `builder` writes), `completion.admit.<digest>[.<id>]` (admission records and leader results, BUILD-26; `builder` writes, the sweep removes them after 48 h) |
 | Canary | KV `HGL_CANARY` | file storage, history 1, no age limit, no rollup, purge or delete. No role writes it; every role reads it. `doctor` (`hub boundary`) tries a write there outside its role's rights and reports one that arrives |
 
 Screen records use `rule.<id>` for the rule and `rule._ids` for discovery.
 Retirement sets `retired_at` on the rule and preserves its older revisions.
-Each add or retirement records a line in `HGL_STATE/decisions.log`; a pending
+Each add, retirement, `act` or `shadow` records a line in `HGL_STATE/decisions.log`; a pending
 write travels with the rule revision so the command can resume after interruption.
 The first result for an original note sequence is kept at `log.<seq>`.
 `screen log --since SEQ` returns results with a strictly greater note sequence,
@@ -207,7 +216,7 @@ in numeric order.
 | `ready` | implementor → controller or coordinator | Pull request at `head` passes the author's checks. From an implementor tree, `ready_authors` stamps the tree's task and `task.json` families read at send time. |
 | `blocked` | any → controller | Cannot proceed; states the question or dependency. |
 | `question` / `answer` | any ↔ any | Clarification; no GitHub comment unless it settles something. |
-| `review` | controller or coordinator → reviewer | Review `repo#issue` at `head`. The bridge creates a review worktree. |
+| `review` | controller or coordinator → reviewer | Review `repo#issue` at `head`. The bridge creates a review worktree. A review request is only a `review`: a `note` whose first line opens with `Review request` (after an optional `[runtime]` tag) is refused at send, since it leaves the reviewer's task at its earlier head (hgl-ai#1709). |
 | `receipt` | reviewer or desk → controller, reviewer → coordinator | Gate result at `head` (§7). |
 | `sendback` | controller or coordinator → implementor | Findings at `head`; fix with new commits. The controller may set `class` to move the task up (ROLE-15). |
 | `approved` | controller → implementor | Sign-off for `head` on a verified `main`. |
@@ -403,11 +412,28 @@ standing Ready while it is retained.
   In shadow the screen records `log.<sequence>` and sends a digest to the
   controller after ten items or ten minutes. Each row carries the original
   sequence, kind, sender, and proposed action. A hub outbox recovers a digest
-  interrupted during publication. The screen forwards receipts, sensitive
-  requests, replies on previously answered matters, notes ten minutes old,
-  and issue notes without a recent complete non-security label observation.
-  For notes without an issue, the follow-up window is ten minutes for the
-  same sender and repository.
+  interrupted during publication. A log row's action is `close`, `answer`,
+  `review`, `sendback`, `land-ask`, `batch` or `wake` (`forward` in rows written
+  before hgl-ai#1763 reads as `wake`). The fixed list of hgl-ai#1751 wakes the
+  main controller whatever a rule or the model says: a note from the owner, the
+  console or an operator; a `question`, `blocked` or `answer`; a failed run,
+  soft-limit warning, coordinator escalation or builder refusal; a request for
+  a ruling, permission, credential, deploy, release or force-merge, or
+  anything marked security; a second note on a handled matter; and, not yet
+  checked by code (hgl-ai#1764), a pull request the owner wrote and a contested
+  finding. It is checked before the model
+  is asked and again on its answer. A note over 8 KiB, with secret-shaped
+  text, or ten minutes old also wakes it. Ready, receipts, sign-offs, builder
+  verdicts and notes on the specification repositories are not on the list. For
+  notes without an issue, the follow-up window is ten minutes for the same
+  sender and repository.
+
+  A rule is `act` only with `act_thread`, an owner question; the stored rule
+  is invalid otherwise. `screen rule act ID --thread Q` needs the rule's shadow
+  record (200 shadow decisions, or 7 days since the first) and an answer in Q
+  by the owner that names the rule's ID in its text, note or chosen option.
+  `screen rule shadow ID --reason TEXT` returns it. Each change writes a
+  `decisions.log` line (`screen rule act|shadow ID (revision N)`).
 
   Builder execution receipts and refusal alerts travel on
   `hgl.notes.builder.<recipient>` (published only by the builder role), and
@@ -846,6 +872,7 @@ standing Ready while it is retained.
 | `coord.gate.<repo>` | acting train passes | JSON array, at most 64: the gate's last result per pull request (head, base, word, retry, approved, building, one-line reason and line, redacted and bounded). Written under the landing lock; the `# car` lines are made from it. |
 | `train.<repo>` | acting train passes | Console mirror (and legacy migration source) of `landing.<repo>.t`, written under the same landing fence so the `viewer` user's `train.*` watch stays current without letting a superseded holder overwrite it. `train.order.<repo>` is the separate preferred order beside it. |
 | `coord.routing` | coordinator service | Note cursor, pending review route and controller digest. The coordinator saves progress under `lock.coord.routing`. |
+| `coord.atready` | coordinator service | Note cursor, and per pull request (`<repo>#<pr>`) the head whose gate builds a Ready asked, its `main`, verdict names and the names settled, and the heads whose queued builds a newer Ready ordered stopped until each is confirmed stopped, started or ended. Claimed by compare-and-set before the ask, and asked again by the next look if still unasked after 60 s; dropped when every verdict is settled or 48 h after the ask (BUILD-15). |
 | `landed.log` | controller | `<UTC> <repo> #<pr> <merge sha>` per merge, followed by a tab and the review record JSON. Readers also accept older four-field rows. |
 | `hold` | coordinator, controller | The coordinator alerts the controller and holds until reset at 20% of the GraphQL limit or the configured point floor, whichever is higher. Defer every call that can wait. |
 | `mode` | controller | `normal` (default) or `drain`: finish in-flight work, take nothing new. |
@@ -856,6 +883,7 @@ standing Ready while it is retained.
 | `sequence.<digest>` | controller, console, coordinator | Revisioned plan for one parent task, with its seat, ordered items, priority source, current PR/head binding, proofs for predecessors, generation, responder switch and the current item's start intent. |
 | `sequence.<digest>.blocks` | coordinator | The responder's recorded blockers for the due item and its pending controller report (hgl-ai#1466). |
 | `decisions.log` | controller, console | The controller's decision log (OWN-8): newest 2000 lines. |
+| `forge.fixes.log` | forge doctor (the `forge-backup` role) | One JSON line per actual provisioning change: stable ID, UTC time, manual or scheduled trigger, the failed checks found and the change put back. Retrying the same line is idempotent; scheduled clean passes append nothing (FORGE-4, I1d). |
 | `controller.runbook`, `controller.runbook.r<N>` | `hgl-ai runbook publish`, as the lander only | The controller's runbook and fleet policy, one versioned JSON document (docs/owner.md §5); `.r<N>` keeps each revision. |
 | `landing.<repo>.<pr>` | `gh land`, `gh merge-if-clean` | JSON `{"head","merge","done","by","sent","uuid","last_failure","retired","branch","pins","notes_at","landed_body","config_revisions","hosted_advisory","task","updated_at"}`: what a landing has done. Written under the landing lock from right before the merge call, every write fenced (below), by the intent's state table only (crates/gh/src/intent.rs); deleted when every step is done. An optional `hosted_advisory` keeps the gate's report for the landed note. A failed request records its UUID and sanitized reason in `last_failure`. A confirmed failure retires the matching intent with `retired: true` at the same key, readable until the next attempt. |
 | `landing.<repo>.batch-<n>` | `gh batch` | Review batch main, tip, member heads and tasks, draft PR, drop history and pending operation. The largest allocated number is the repository's counter. The landing lock fences writes. |
@@ -1332,6 +1360,11 @@ holds a review request on the PR, and is not its implementor, is review-done:
 dropped with no escalation or re-route (hgl-ai#695). Reviewers still send
 receipts.
 
+A `review` request carries `review`, stamped at send from the pull request's
+receipts (hgl-ai#1798): `round`, `earlier` (the reviewer's latest receipt head, round 2
+on) and `findings` (receipt sequence, reviewer, link, bounded text). The sender cannot
+set it, a merge-only request has none, and no other kind may carry it.
+
 A pre-check sendback carries `sendback_class: "precheck"`. It goes to the current
 author and carries no task difficulty. Review sendbacks omit this field and
 have their own ROLE-15 accounting. Answer each reported rule in the next Ready
@@ -1388,7 +1421,7 @@ notices something publishes one on `HGL_EVENTS` and knows nothing of who listens
 responder reads through its own provisioned durable, `ev-<responder>` — one each for
 `coordinator`, `console`, `controller`, `notifier`, `pin-updater`, `recipe-refresher`,
 `watcher`, `forge-adaptor`, `usage-service`, `state-projector` and, for schedule ticks
-only, `forge-backup`, `release-back` and `fleet-health` — so an event
+only, `forge-backup`, `forge-doctor`, `release-back` and `fleet-health` — so an event
 published while a responder is away waits there and is delivered once when the
 responder pulls; the role that will run a responder pulls from and acknowledges its
 durables only. `hgl-ai event tail [--kind K]` reads the newest events.
@@ -1432,7 +1465,8 @@ one build event.
 - A `failed` event says how the run ended and carries its role's task and progress
   (hgl-ai#1023, `design/components/roles.md` 8):
   `task` (`repo`, `issue`), `note` (`seq`, `kind`, `from`), `ending` (`crashed` with
-  its `exit`, or `limit` = `time`|`memory`; `start-failed` with its `why`), `progress`
+  its `exit`, `limit` = `time`|`memory`, `start-failed` with its `why`, or
+  `controller-ended` with its redacted `reason`), `progress`
   (redacted, at most 4 KiB) and, when a written rule retries it, `retry` (`cause`,
   `attempt`, `count`, `wait_secs`). An `allowance-spent` event carries
   `ending: {"kind":"allowance-spent"}` and the same task, note and progress fields.
@@ -1451,6 +1485,64 @@ one build event.
     "retry": {"cause": "network", "attempt": 1, "count": 2, "wait_secs": 30}
   }
   ```
+- A `soft-limit` event is published for a turn still running after
+  `[limits] turn_soft_timeout` (hgl-ai#1572; no key, no event). It has no `ending`: the
+  turn runs on, and `turn_timeout` stops it with or without this event. It carries
+  `turn` (the exact turn id), `task`, `note` (the oldest of the turn's notes) and `progress`
+  (redacted, at most 2 KiB: the limits, the tree's branch, the latest known actions and any
+  summary). R3a events without `turn` remain readable but cannot be answered. The first
+  warning keeps R3a's stable `id`, `soft-limit-<hash of the turn id>`; warning N after a
+  go-on answer uses `soft-limit-<hash of the turn id, NUL, N>`. An unconfirmed publish, one
+  with no acknowledgement within 30 s included, is repeated with the same id while that
+  warning is current and dropped when the turn ends.
+
+  The configured controller reads warnings through its cursor-based exception batch
+  (`HGL_STATE/soft-limit.seen.<controller>`), alongside the failed-event batch. Before the
+  first intake it persists `HGL_STATE/soft-limit.seen.bootstrap.<controller>` as the original
+  lower bound; a restart before the first clean cursor commit reuses that bound even after a
+  fresh one-hour bootstrap window would exclude the warning. Bootstrap starts only on a
+  confirmed absent cursor; a cursor read error leaves that event kind pending without rewind.
+  It records
+  the warning id and complete marked answer body, including its reason, as one decision line,
+  then sends an authenticated `answer` note to the event's seat.
+  The note body starts with `soft-limit-answer:` on its own line, followed by this versioned
+  JSON with the exact `turn` and `warning` event id. The marker is recognized before JSON
+  decoding, so malformed or schema-invalid control bodies are consumed rather than dispatched
+  as ordinary work:
+
+  ```text
+  soft-limit-answer:
+  {
+    "v": 1,
+    "turn": "20261211T000000Z-host-w1-123-1",
+    "warning": "soft-limit-0123456789abcdef01234567",
+    "decision": {"action": "go-on", "after_secs": 1200},
+    "reason": "the current build is still making progress"
+  }
+  ```
+
+  `end` instead carries `decision: {"action":"end"}`. The reason is nonempty and at most
+  512 bytes. A decision record is not proof that its answer was sent. If an interrupted
+  controller turn replays the warning, the controller reads and sends exactly the recorded
+  decision again; the receiver's exact-turn/warning deduplication makes that recovery safe.
+  Go-on sets the next soft deadline `after_secs` after the live turn applies it;
+  zero, overflow, an already passed deadline, or one reaching or exceeding the original
+  hard deadline is rejected. That renewal changes neither the process nor the hard limit.
+  The next warning has refreshed progress and a new logical id. End drives the normal
+  TERM/KILL and process-reap cleanup and publishes one final `failed` event with
+  `ending: {"kind":"controller-ended","reason":"..."}`. That failure is settled: a later
+  controller batch records no reassignment, retry or block for it, and no replacement turn
+  starts. A turn that finishes first keeps its own outcome, and the hard limit wins
+  a race with an answer.
+
+  The receiving bridge authenticates the configured controller from the note sender and
+  applies the answer only to the matching live turn and current warning. Wrong-sender,
+  wrong-turn, duplicate, stale and late answers have no effect and are acknowledged as
+  control traffic rather than queued as another turn. With no answer or a hub outage, the
+  original R2 time-limit outcome remains unchanged. For rollout, deploy compatible
+  work-host bridge readers before enabling controller replies; older bridges would treat
+  these answer bodies as ordinary work. Deploy the compatible controller reader before the
+  runbook enables decisions, and leave turn-less R3a warnings observe-only.
 - A `tick` event (`kind: "tick"`, `hgl.events.tick`, published only by hub role
   `scheduler`; hgl-ai#1018, `design/components/scheduler.md`) carries
   `tick: { schedule, seq, due, not_after, manual }`. Its deterministic `id`
@@ -1477,7 +1569,6 @@ one build event.
   builders also publish `question` and `usage`; a builder publishes `verdict` and
   `not-run`, and a coordinator may publish expiry `not-run`; the coordinator `stall`
   and `decision-routing`; the controller `decision-controller`; the lander `gate`
-  and, until A1, `merged`; only the
-  scheduler `tick`; only the console or the operator an owner's `decision-owner`. The
-  forge's own kinds have no publisher yet (the forge adaptor, A1). The rows bind once
-  the hub's per-role accounts are cut over.
+  and `merged`. The Forgejo adaptor role may publish `issue`, `comment`, `review`,
+  `push` and `merged`. The scheduler publishes `tick`, and the console or operator
+  publishes the owner's `decision-owner`. The per-role accounts enforce the boundary.

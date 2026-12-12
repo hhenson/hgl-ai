@@ -1,9 +1,36 @@
 //! The `hgl-ai` command line (docs/design.md §2). Each command group lives in
 //! `cmd/<group>.rs` with its own arguments; this file only dispatches.
 
+#[macro_use]
+extern crate hgl_ai_output;
+
 mod cmd;
 
+use std::io::{self, Write as _};
+
 use clap::{Parser, Subcommand};
+
+#[cfg(feature = "integration-tests")]
+const CLOSED_WRITER_PROBE_ARG: &str = "__test-closed-writer";
+
+#[cfg(feature = "integration-tests")]
+fn closed_writer_probe(mut args: std::env::ArgsOs) -> i32 {
+    use std::os::fd::FromRawFd as _;
+
+    let fd = args
+        .next()
+        .and_then(|fd| fd.to_str().map(str::to_owned))
+        .and_then(|fd| fd.parse::<std::os::fd::RawFd>().ok());
+    let Some(fd) = fd else {
+        return 2;
+    };
+    // SAFETY: the integration test passes ownership of this open write descriptor.
+    let mut writer = unsafe { std::fs::File::from_raw_fd(fd) };
+    match writer.write_all(b"probe") {
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => 0,
+        _ => 1,
+    }
+}
 
 #[derive(Parser)]
 #[command(
@@ -39,6 +66,12 @@ enum Command {
         /// Check the Linux Podman builder as hgl_build.
         #[arg(long, value_parser = ["podman"])]
         builder_runtime: Option<String>,
+        /// Restore provision-owned forge differences and record each change on the hub.
+        #[arg(long, conflicts_with = "builder_runtime")]
+        fix: bool,
+        /// Wait for forge-doctor scheduler ticks and restore differences for each one.
+        #[arg(long, requires = "fix")]
+        watch: bool,
     },
     /// Read hub events (`HGL_EVENTS`).
     Event(cmd::event::Args),
@@ -167,9 +200,18 @@ fn main() {
         Some(hgl_ai_install::doctor::PODMAN_PROBE_ARG) => {
             std::process::exit(hgl_ai_install::doctor::podman_probe(args))
         }
+        #[cfg(feature = "integration-tests")]
+        Some(CLOSED_WRITER_PROBE_ARG) => std::process::exit(closed_writer_probe(args)),
         _ => {}
     }
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(e) => {
+            let code = e.exit_code();
+            let _ = e.print();
+            std::process::exit(code);
+        }
+    };
     let notify_socket = if matches!(&cli.command, Command::Bridge(_) | Command::Builder(_)) {
         let socket = std::env::var_os("NOTIFY_SOCKET");
         for name in [
@@ -195,13 +237,14 @@ fn main() {
 #[tokio::main]
 async fn run(cli: Cli, notify_socket: Option<std::ffi::OsString>) {
     // Logs go to stderr; `HGL_AI_LOG` sets the filter. The defaults include GraphQL
-    // usage, remote builder connections and takeover timings.
+    // usage, durable consumer updates, remote builder connections and takeover timings.
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_env("HGL_AI_LOG").unwrap_or_else(|_| {
                 tracing_subscriber::EnvFilter::new(concat!(
                     "warn,hgl_ai_gh::budget=info,hgl_ai_gh::meter=info,",
+                    "hgl_ai_bus::inbox=info,",
                     "hgl_ai_build::exec::route=info,hgl_ai_build::takeover=info"
                 ))
             }),
@@ -385,9 +428,11 @@ fn dispatch(
             })?;
             Ok(0)
         }),
-        Command::Doctor { builder_runtime } => {
-            Box::pin(cmd::doctor::run(ctx, builder_runtime.is_some()))
-        }
+        Command::Doctor {
+            builder_runtime,
+            fix,
+            watch,
+        } => Box::pin(cmd::doctor::run(ctx, builder_runtime.is_some(), fix, watch)),
         Command::Event(a) => Box::pin(cmd::event::run(ctx, a)),
         Command::Scheduler(a) => Box::pin(cmd::scheduler::run(ctx, a)),
         Command::Schedule(a) => Box::pin(cmd::schedule::run(ctx, a)),

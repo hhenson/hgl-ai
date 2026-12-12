@@ -345,6 +345,7 @@ mod build_protected {
 
     fn sample_job(id: &str, repo: &str, notify: &str) -> BuildJob {
         BuildJob {
+            at_ready: false,
             v: BUILD_VERSION,
             id: id.into(),
             repo: repo.into(),
@@ -368,10 +369,12 @@ mod build_protected {
 
     fn sample_summary(job: &BuildJob, host: &str, status: BuildStatus) -> Summary {
         Summary {
+            reused: None,
             builder_job: true,
             slot: None,
             worktree: job.worktree,
             queued_ms: None,
+            queue_position: None,
             checkout_sha: None,
             tree: None,
             v: BUILD_VERSION,

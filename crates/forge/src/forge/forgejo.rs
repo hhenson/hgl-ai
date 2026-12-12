@@ -28,6 +28,7 @@
 //! [`Error::Unsupported`] with the entry's name, as does `poll_merge`: a landing here is
 //! finished when `merge_at_head` answers, never accepted for later.
 
+pub mod adaptor;
 pub mod findings;
 mod fleet;
 mod land;
@@ -1877,6 +1878,10 @@ impl Forge for ForgejoForge<'_> {
             ));
         }
         Ok(pr)
+    }
+
+    async fn pull_times(&self, repo: &str, number: u64) -> Result<crate::forge::PullTimes> {
+        crate::forge::pull_times::parse(&self.pr_value(repo, number, MAX_JSON).await?, number)
     }
 
     async fn main_head(&self, repo: &str) -> Result<String> {

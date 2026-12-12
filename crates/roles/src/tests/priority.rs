@@ -53,6 +53,7 @@ async fn backlog_batches_allow_ack_extensions_and_lease_loss() {
     }
 }
 
+#[cfg(feature = "integration-tests")]
 #[tokio::test(start_paused = true)]
 async fn sync_wakes_a_long_idle_fetch() {
     let mut h = harness();
@@ -69,6 +70,7 @@ async fn sync_wakes_a_long_idle_fetch() {
     stop_paused(tx, j).await;
 }
 
+#[cfg(feature = "integration-tests")]
 #[tokio::test(start_paused = true)]
 async fn followup_turns_precede_high_priority_new_work() {
     let h = harness();
@@ -98,6 +100,7 @@ async fn followup_turns_precede_high_priority_new_work() {
     stop_paused(tx, j).await;
 }
 
+#[cfg(feature = "integration-tests")]
 #[tokio::test(start_paused = true)]
 async fn rereview_precedes_high_priority_new_review() {
     let h = harness();
@@ -140,6 +143,7 @@ async fn rereview_precedes_high_priority_new_review() {
     stop_paused(tx, j).await;
 }
 
+#[cfg(feature = "integration-tests")]
 #[tokio::test(start_paused = true)]
 async fn closed_drops_a_queued_high_priority_turn() {
     let h = harness();
@@ -167,6 +171,7 @@ async fn closed_drops_a_queued_high_priority_turn() {
     stop_paused(tx, j).await;
 }
 
+#[cfg(feature = "integration-tests")]
 #[tokio::test(start_paused = true)]
 async fn grouped_notes_keep_stream_order_after_late_delivery() {
     let h = harness();
@@ -197,6 +202,7 @@ async fn grouped_notes_keep_stream_order_after_late_delivery() {
     stop_paused(tx, j).await;
 }
 
+#[cfg(feature = "integration-tests")]
 #[tokio::test(start_paused = true)]
 async fn startup_drains_all_batches_before_selecting_or_starting_closed_tasks() {
     let mut h = harness();
@@ -243,6 +249,7 @@ async fn startup_drains_all_batches_before_selecting_or_starting_closed_tasks() 
     stop_paused(tx, j).await;
 }
 
+#[cfg(feature = "integration-tests")]
 #[tokio::test(start_paused = true)]
 async fn unauthorized_high_priority_does_not_reorder_a_seat() {
     let h = harness();

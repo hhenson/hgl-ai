@@ -1,4 +1,4 @@
-use hgl_ai_proto::timer::{SCHEDULE_FLEET_HEALTH, SCHEDULE_RELEASE_BACK};
+use hgl_ai_proto::timer::{SCHEDULE_FLEET_HEALTH, SCHEDULE_FORGE_DOCTOR, SCHEDULE_RELEASE_BACK};
 use hgl_ai_proto::{EventKind, FORGE_BACKUP_SCHEDULE, STREAM_EVENTS, responder_consumer};
 
 use super::{Access, Row, Target, row, subj};
@@ -7,8 +7,7 @@ use super::{Access, Row, Target, row, subj};
 /// row per kind per hub role. The rows bind once the hub's per-role accounts are cut
 /// over (#147); E2's producers publish beside their notes (#1007). `tick` is
 /// published by the scheduler (S1, hgl-ai#1018). The lander publishes `merged` until the
-/// forge adaptor (A1) takes over. The forge's own kinds (`issue`, `comment`, `review`,
-/// `push`) have no row yet, so for now every role is refused for them.
+/// forge adaptor (A1) takes over. Both can publish the same merge fact during cutover.
 pub(super) fn rows() -> Vec<Row> {
     use Access::{No, R, W};
     // Columns: seat, coord, builder, console, slack, screen, screen-rules, precheck-rules, precheck.
@@ -32,6 +31,10 @@ pub(super) fn rows() -> Vec<Row> {
         access[index] = R;
         row(pull(responder), access)
     };
+    let forge_event = |kind: EventKind| Row {
+        forge_adaptor: W,
+        ..row(subj(kind.subject()), [No; 9])
+    };
     vec![
         Row {
             forge_backup: R,
@@ -40,6 +43,10 @@ pub(super) fn rows() -> Vec<Row> {
         Row {
             forge_backup: R,
             ..row(pull(FORGE_BACKUP_SCHEDULE), [No; 9])
+        },
+        Row {
+            forge_backup: R,
+            ..row(pull(SCHEDULE_FORGE_DOCTOR), [No; 9])
         },
         // Reading is by sequence only (`hgl-ai event tail`): no consumer, no ack.
         row(
@@ -86,9 +93,14 @@ pub(super) fn rows() -> Vec<Row> {
             lander: W,
             ..row(subj(EventKind::Gate.subject()), [No; 9])
         },
+        forge_event(EventKind::Issue),
+        forge_event(EventKind::Comment),
+        forge_event(EventKind::Review),
+        forge_event(EventKind::Push),
+        forge_event(EventKind::PullRequest),
         Row {
             lander: W,
-            ..row(subj(EventKind::Merged.subject()), [No; 9])
+            ..forge_event(EventKind::Merged)
         },
         Row {
             controller: W,

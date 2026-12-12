@@ -10,7 +10,14 @@ pub(super) struct Git(tempfile::TempDir);
 
 pub(super) struct Changes {
     pub paths: BTreeSet<Vec<u8>>,
-    pub lines: u64,
+    pub additions: u64,
+    pub deletions: u64,
+}
+
+impl Changes {
+    pub fn lines(&self) -> u64 {
+        self.additions.saturating_add(self.deletions)
+    }
 }
 
 impl Git {
@@ -93,7 +100,7 @@ impl Git {
                 Some(1) => continue,
                 _ => return Err(invalid("could not merge batch member")),
             };
-            lines = lines.saturating_add(self.member_changes(main, member).await?.lines);
+            lines = lines.saturating_add(self.member_changes(main, member).await?.lines());
             if lines > 1_500 {
                 return Err(invalid("batch exceeds 1,500 changed lines"));
             }
@@ -153,19 +160,19 @@ impl Git {
             return Err(invalid("could not read batch changes"));
         }
         let mut paths = BTreeSet::new();
-        let mut lines = 0u64;
+        let mut counts = [0u64; 2];
         let records = out.stdout.split_inclusive(|b| *b == 0);
         for record in records {
             let record = record.strip_suffix(&[0]).ok_or_else(invalid_stat)?;
             let mut fields = record.splitn(3, |b| *b == b'\t');
-            for _ in 0..2 {
+            for total in &mut counts {
                 let field = fields.next().ok_or_else(invalid_stat)?;
                 if field != b"-" {
                     let count = std::str::from_utf8(field)
                         .ok()
                         .and_then(|n| n.parse::<u64>().ok())
                         .ok_or_else(invalid_stat)?;
-                    lines = lines.saturating_add(count);
+                    *total = total.saturating_add(count);
                 }
             }
             paths.insert(
@@ -176,7 +183,12 @@ impl Git {
                     .into(),
             );
         }
-        Ok(Changes { paths, lines })
+        let [additions, deletions] = counts;
+        Ok(Changes {
+            paths,
+            additions,
+            deletions,
+        })
     }
 
     async fn ancestor(&self, ancestor: &str, head: &str) -> Result<bool> {

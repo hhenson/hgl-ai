@@ -32,6 +32,7 @@ impl Role {
             Role::Precheck => "PRECHECK",
             Role::ControllerBridge => "CONTROLLER_BRIDGE",
             Role::Scheduler => "SCHEDULER",
+            Role::ForgeAdaptor => "FORGE_ADAPTOR",
             Role::ForgeBackup => "FORGE_BACKUP",
             Role::ReviewRecipe => "REVIEW_RECIPE",
             // Not rendered yet: the viewer's account and imports are hgl-ai#148.
@@ -155,8 +156,8 @@ pub fn role_services(role: Role) -> Vec<Service> {
 /// (a deny wins over its bucket-wide allow): the per-PR author ledgers, which only the
 /// coordinator writes (hgl-ai#736), the controller's runbook and its history, which only
 /// the lander publishes (hgl-ai#721), the controller bridge's durable release decisions
-/// (hgl-ai#764), and the forge providers' finding records, which builders only read
-/// (hgl-ai#833).
+/// (hgl-ai#764), the forge providers' finding records, which builders only read
+/// (hgl-ai#833), and the forge doctor's change log (hgl-ai#1062).
 pub const WRITE_NARROWED: &[&str] = &[
     "authors.>",
     "idle-intake.>",
@@ -164,6 +165,7 @@ pub const WRITE_NARROWED: &[&str] = &[
     "controller.runbook",
     "controller.runbook.>",
     "forge.findings.>",
+    hgl_ai_proto::KEY_FORGE_FIXES,
     hgl_ai_proto::INBOX_RELEASE_KEYS,
     hgl_ai_proto::SCHEDULE_STATE_KEYS,
     hgl_ai_proto::SEQUENCE_STATE_KEYS,

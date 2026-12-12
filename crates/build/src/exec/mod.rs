@@ -165,6 +165,8 @@ pub struct StepSpec {
     pub time: Duration,
     /// A per-process address-space limit where the cap uses one (off for sanitizers).
     pub address_limit: bool,
+    /// Allow debugging within the same sandbox for a profiled macOS step.
+    pub macos_debug: bool,
 }
 
 /// Writable Cargo paths come from the task or the builder's cache lease.
@@ -381,6 +383,8 @@ pub(crate) trait HostOps: Executor {
     /// Exclusive use of the shared clone `clone` (its config, refs and worktrees) for a
     /// checkout or a removal.
     fn lock_clone(&self, clone: &str) -> Result<CloneGuard, HostError>;
+    /// [`Self::lock_clone`] without waiting: `None` while another holds it.
+    fn try_lock_clone(&self, clone: &str) -> Result<Option<CloneGuard>, HostError>;
     fn exists(&self, path: &str) -> Result<bool, HostError>;
     /// `path` is a directory itself, not a link to one.
     fn is_dir(&self, path: &str) -> Result<bool, HostError>;

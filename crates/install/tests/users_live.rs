@@ -92,6 +92,7 @@ impl Hub {
             ("precheck", Role::Precheck),
             ("controller-bridge", Role::ControllerBridge),
             ("scheduler", Role::Scheduler),
+            ("forge-adaptor", Role::ForgeAdaptor),
             ("forge-backup", Role::ForgeBackup),
             ("review-recipe", Role::ReviewRecipe),
         ] {
@@ -1188,7 +1189,7 @@ use async_nats::jetstream::{self, consumer};
 use hgl_ai_install::users::{Target, access_table, local_subject};
 
 /// The user of each role with an account.
-const ROLE_USERS: [(Role, &str); 14] = [
+const ROLE_USERS: [(Role, &str); 15] = [
     (Role::Seat, "build-1"),
     (Role::Coord, "hub-coord"),
     (Role::Builder, "lab1-builder"),
@@ -1203,6 +1204,7 @@ const ROLE_USERS: [(Role, &str); 14] = [
     (Role::ControllerBridge, "controller-bridge"),
     (Role::Scheduler, "scheduler"),
     (Role::ForgeBackup, "forge-backup"),
+    (Role::ForgeAdaptor, "forge-adaptor"),
 ];
 
 /// A NATS subject pattern matches `subject`.
@@ -1296,6 +1298,7 @@ async fn seeded(hub: &Hub) -> jetstream::Context {
         {
             let store = js.get_key_value(&bucket).await.unwrap();
             for k in [
+                "seed",
                 "seed.a",
                 "seed.b",
                 "links.a.b",

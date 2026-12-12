@@ -21,6 +21,8 @@ use hgl_ai_proto::{Seat, utc_now_stamp};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+pub mod at_ready;
+
 use crate::{Error, Result, lock::LandLock};
 
 /// One local build verdict as the gate reads it, for this head on this `main` under the
@@ -53,6 +55,10 @@ struct Asked {
     builder: String,
     /// Asks for this head, `main` and recipe so far.
     asks: u32,
+    /// Asked again after a build did not run for a missing `[builder.sdk]` key: that retry
+    /// is made once (hgl-ai#1690).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    sdk_retried: bool,
 }
 
 /// Dispatch intent shared across commands. Older train slots omit the originating
@@ -67,6 +73,16 @@ struct Dispatch {
     pr: Option<u64>,
     #[serde(default)]
     name: Option<String>,
+    /// Asked by the coordinator at a Ready (hgl-ai#1741), not for a landing: the only
+    /// builds a later Ready of the same pull request may stop, and queued behind any
+    /// landing's. A landing that needs the same pair takes it over ([`resolve`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    at_ready: bool,
+    /// The repository `pr` belongs to. The key is a hash of repository, head, `main` and
+    /// recipe, so without it two repositories' same-numbered pull requests at one head
+    /// could not be told apart when a build is found by its dispatch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    repo: Option<String>,
 }
 
 /// A hold prevents reconstructing projected bases from Git. The dispatch
@@ -106,6 +122,8 @@ pub struct GateBuilds {
     pub requester: String,
     asked: Mutex<BTreeMap<String, Asked>>,
     ahead: Option<Vec<String>>,
+    /// Its builds are the coordinator's, asked at Ready (hgl-ai#1741).
+    at_ready: bool,
 }
 
 /// What one verdict needs: the gate's pull request, name, head, `main` and the recipe
@@ -157,6 +175,16 @@ impl GateBuilds {
             requester: requester.into(),
             asked: Mutex::new(BTreeMap::new()),
             ahead: None,
+            at_ready: false,
+        }
+    }
+
+    /// The builds the coordinator asks for at a pull request's Ready (hgl-ai#1741): marked
+    /// so that a builder starts a landing's first, and so that a later Ready may stop them.
+    pub fn at_ready(sender: Seat, requester: impl Into<String>) -> GateBuilds {
+        GateBuilds {
+            at_ready: true,
+            ..GateBuilds::new(sender, requester)
         }
     }
 
@@ -178,6 +206,7 @@ impl GateBuilds {
 
     fn job(&self, w: &Want<'_>, id: &str) -> Result<BuildJob> {
         Ok(BuildJob {
+            at_ready: self.at_ready,
             train_base: self.ahead.clone().unwrap_or_default(),
             v: BUILD_VERSION,
             id: id.to_string(),
@@ -201,6 +230,7 @@ impl GateBuilds {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn dispatch(
         &self,
         bus: &Bus,
@@ -209,6 +239,7 @@ impl GateBuilds {
         builder: &BuilderRecord,
         id: &str,
         recovering: bool,
+        at_ready: bool,
     ) -> Result<bool> {
         hgl_ai_proto::build::check_build_id(id)?;
         let msg_id = format!("train-build-{id}");
@@ -220,7 +251,8 @@ impl GateBuilds {
         {
             return Ok(true);
         }
-        let job = self.job(w, id)?;
+        let mut job = self.job(w, id)?;
+        job.at_ready = at_ready;
         let note = request::note(self.sender.clone(), builder, &job).map_err(store_err)?;
         let run = hgl_ai_build::store::run_get(bus, id)
             .await
@@ -310,7 +342,7 @@ impl LandingTrees {
 
     /// The tree of `head` merged onto `base`; `None` on a conflict or when Git cannot say,
     /// so the gate asks for a build as it would without this.
-    async fn of(&self, head: &str, base: &str) -> Option<String> {
+    pub(crate) async fn of(&self, head: &str, base: &str) -> Option<String> {
         let pair = (head.to_string(), base.to_string());
         if let Some(t) = self
             .seen
@@ -594,11 +626,18 @@ pub(crate) async fn observe(
             .as_ref()
             .and_then(|r| r.not_run_reason())
             .or_else(|| refused.and_then(|v| v.reason.clone()));
-        // These the gate asks again.
+        // These the gate asks again; a missing SDK, on any step, once elsewhere
+        // (hgl-ai#1690).
+        let sdk_missing = reason.as_deref().and_then(request::missing_sdk).is_some()
+            || run
+                .as_ref()
+                .is_some_and(|r| !request::summary_missing_sdks(r).is_empty());
+        let sdk_retry = sdk_missing && !dispatch.as_ref().is_some_and(|d| d.asked.sdk_retried);
         return Ok(match reason.as_deref() {
             Some(store::CARGO_CACHE_MISS | store::ABANDONED | store::CANCELLED) => {
                 Observed::missing()
             }
+            _ if sdk_retry => Observed::missing(),
             _ => of("not run", asked),
         });
     }
@@ -836,11 +875,14 @@ async fn pending_legacy(
                         id: job.id,
                         builder: builder.label.clone(),
                         asks: 1,
+                        sdk_retried: false,
                     },
                     sent: true,
                     exhausted: false,
                     pr: Some(job.issue),
                     name: job.verdict,
+                    at_ready: job.at_ready,
+                    repo: Some(job.repo),
                 }));
             }
             let Some(seq) = last else { break };
@@ -1020,7 +1062,23 @@ async fn resolve(
     let mut avoid = None;
     let mut lost = None;
     let mut attempts = a.map_or(0, |a| a.asks);
+    let mut sdk_retried = a.is_some_and(|a| a.sdk_retried);
+    // The keys of the steps a build that lacked an SDK selected, for its one retry.
+    let mut lacked = std::collections::BTreeSet::new();
+    let mut lacked_run = None;
     if let Some((id, label)) = observed {
+        // The builder writes its verdict before its final run record: a caller that can
+        // ask again acts on a not-run once that summary says which steps lacked what,
+        // while its builder lives (hgl-ai#1690 r22). A read-only one reads it as before.
+        if builds.is_some()
+            && ours.is_some_and(|v| v.word == VerdictWord::NotRun)
+            && run.as_ref().is_some_and(|s| !s.status.is_final())
+            && alive(&builders, label)
+        {
+            return Ok(VerdictState::Building(format!(
+                "{id} on {label} did not run; waiting for its summary"
+            )));
+        }
         let reason = run
             .as_ref()
             .filter(|s| s.status == BuildStatus::NotRun || s.status == BuildStatus::Stopped)
@@ -1035,7 +1093,35 @@ async fn resolve(
             || ours.is_some_and(|v| v.word == VerdictWord::NotRun);
         if refused {
             let reason = reason.unwrap_or_else(|| "no reason given".into());
+            // The final step data, when written: a stale builder's `Running` record or an
+            // absent one shows neither which steps ran nor which lacked what (r22).
+            let done = run.as_ref().filter(|s| s.status.is_final());
+            // Every step's, not only the first reason's: a gate build keeps going, so an
+            // earlier missing tool can come first (hgl-ai#1690 r22).
+            let sdk_missing: std::collections::BTreeSet<String> = done
+                .into_iter()
+                .flat_map(request::summary_missing_sdks)
+                .chain(request::missing_sdk(&reason).map(str::to_owned))
+                .collect();
             match reason.as_str() {
+                // A spent retry without its final summary cannot show it lacked no SDK,
+                // whatever its first reason, a cache miss included (r22).
+                _ if sdk_retried && done.is_none() => {
+                    return Ok(VerdictState::NotRun(reason));
+                }
+                // A recorded missing SDK wins over cache recovery: a gate build keeps
+                // going, so a cache miss can come first (r6).
+                _ if !sdk_retried && !sdk_missing.is_empty() => {
+                    avoid = Some(label);
+                    sdk_retried = true;
+                    lacked = sdk_missing;
+                    lacked_run = done.cloned();
+                }
+                // The retry is spent: its own missing SDK is the verdict, for every gate
+                // client, whatever it remembers (hgl-ai#1690).
+                _ if !sdk_missing.is_empty() => {
+                    return Ok(VerdictState::NotRun(reason));
+                }
                 store::CARGO_CACHE_MISS => avoid = Some(label),
                 store::ABANDONED | store::CANCELLED => {}
                 _ if moved || train || memory.as_ref().is_some_and(|a| a.id == id) => {
@@ -1078,6 +1164,30 @@ async fn resolve(
                 "{id} is queued again with builder {label}, which takes no jobs"
             ));
         } else if let Some(d) = dispatch.as_ref() {
+            // A landing never waits behind a build asked at Ready (hgl-ai#1741): one not yet
+            // started is cancelled and asked again as the landing's, ahead of them in the
+            // builder's queue. One that has started is waited for as it is.
+            if d.at_ready
+                && d.sent
+                && builds.is_some_and(|b| !b.at_ready)
+                && run
+                    .as_ref()
+                    .is_some_and(|s| s.status == BuildStatus::Queued)
+            {
+                return match store::cancel_queued(bus, id).await {
+                    // Read again: a cancelled run is lost and the landing asks; one the
+                    // builder claimed first runs and the landing waits for it.
+                    Ok(_)
+                    | Err(
+                        store::StoreError::Other(_)
+                        | store::StoreError::Bus(BusError::Conflict { .. }),
+                    ) => Err(Error::Bus(BusError::Conflict {
+                        key: pair.to_string(),
+                        expected: revision,
+                    })),
+                    Err(e) => Err(store_err(e)),
+                };
+            }
             if !d.sent
                 && !moved
                 && let Some(builds) = builds
@@ -1086,8 +1196,11 @@ async fn resolve(
                     .iter()
                     .find(|b| b.label == label)
                     .expect("live builder");
+                // Whoever sends it decides its place in the queue: a landing's is never an
+                // at-Ready build, and a Ready never makes a landing's one.
+                let at_ready = d.at_ready && builds.at_ready;
                 if !builds
-                    .dispatch(bus, &origin, lock, builder, id, true)
+                    .dispatch(bus, &origin, lock, builder, id, true, at_ready)
                     .await?
                 {
                     return Ok(VerdictState::Missing(Some(format!(
@@ -1096,6 +1209,8 @@ async fn resolve(
                 }
                 let mut d = dispatch.expect("observed request");
                 d.sent = true;
+                d.at_ready = at_ready;
+                d.repo.get_or_insert_with(|| w.repo.into());
                 d.pr.get_or_insert(w.pr);
                 d.name.get_or_insert_with(|| w.name.into());
                 save_dispatch(bus, pair, &d, revision, lock).await?;
@@ -1114,6 +1229,8 @@ async fn resolve(
                         exhausted: false,
                         pr: Some(origin.pr),
                         name: Some(origin.name.into()),
+                        at_ready: d.at_ready,
+                        repo: Some(origin.repo.into()),
                     };
                     save_dispatch(bus, pair, &promoted, 0, lock).await?;
                 }
@@ -1166,8 +1283,56 @@ async fn resolve(
         live
     };
     let slot = hgl_ai_proto::build::ChangeSlot::of(w.repo, w.pr, w.head);
-    let Some(builder) = request::choose(&live, platform, None, Some(&slot)) else {
-        let why = format!("no live {platform} builder is registered");
+    let id = new_build_id();
+    // The keys the builder's own plan of this gate build may need (hgl-ai#1690).
+    let recipe = store::recipe_get(bus, w.repo, Some(w.recipe))
+        .await
+        .map_err(store_err)?;
+    let mut needs = match &recipe {
+        Some(stored) => request::sdk_needs(&stored.recipe, platform, &builds.job(w, &id)?),
+        None => Default::default(),
+    };
+    let lacked_any = !lacked.is_empty();
+    let live = if lacked.is_empty() {
+        live
+    } else {
+        // A retry goes only to a builder that advertises every key of the steps the
+        // build selected (r22): its builder compared the paths. Without its final
+        // summary, every key the job may need: a builder that serves any selection.
+        match (&recipe, &lacked_run) {
+            (Some(stored), Some(done)) => {
+                lacked.extend(request::summary_sdk_needs(&stored.recipe, done));
+            }
+            _ => lacked.extend(needs.all()),
+        }
+        needs = request::retry_needs(&needs, &lacked);
+        live.into_iter()
+            .filter(|b| request::serves(b, &needs.hard) == Some(true))
+            .collect()
+    };
+    let chosen = match request::choose_serving(&live, platform, None, Some(&slot), &needs) {
+        Ok(chosen) => chosen,
+        Err(why) => {
+            return Ok(VerdictState::Missing(Some(match lost {
+                Some(l) => format!("{l}; {why}"),
+                None => why,
+            })));
+        }
+    };
+    let Some(builder) = chosen else {
+        let why = if lacked_any {
+            format!(
+                "no other live {platform} builder advertises sdk:{}",
+                needs
+                    .hard
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", sdk:")
+            )
+        } else {
+            format!("no live {platform} builder is registered")
+        };
         return Ok(VerdictState::Missing(Some(match lost {
             Some(l) => format!("{l}; {why}"),
             None => why,
@@ -1180,13 +1345,14 @@ async fn resolve(
         head: w.head.into(),
         main: w.main.into(),
         recipe: w.recipe,
-        id: new_build_id(),
+        id,
         builder: builder.label.clone(),
         asks: if !train && memory.is_none() {
             1
         } else {
             attempts + 1
         },
+        sdk_retried,
     };
     let mut d = Dispatch {
         asked: a.clone(),
@@ -1194,10 +1360,12 @@ async fn resolve(
         name: Some(w.name.into()),
         sent: false,
         exhausted: false,
+        at_ready: builds.at_ready,
+        repo: Some(w.repo.into()),
     };
     let revision = save_dispatch(bus, pair, &d, revision, lock).await?;
     builds
-        .dispatch(bus, w, lock, &builder, &a.id, false)
+        .dispatch(bus, w, lock, &builder, &a.id, false, builds.at_ready)
         .await?;
     d.sent = true;
     save_dispatch(bus, pair, &d, revision, lock).await?;
@@ -1233,6 +1401,8 @@ async fn save_dispatch(
 /// `hgl-ai build gate`: every local build verdict `repo#pr` needs, for its head on the
 /// present `main`, asking for those neither judged nor being built (as `gh land` does).
 /// Returns the head, `main` and each verdict.
+///
+/// With `expect`, a pull request whose head is another asks for nothing (PC-1).
 pub async fn gate<G: crate::exec::Gh>(
     gh: &G,
     s: &crate::Settings,
@@ -1240,6 +1410,7 @@ pub async fn gate<G: crate::exec::Gh>(
     builds: &GateBuilds,
     repo: &str,
     pr: u64,
+    expect: Option<&str>,
 ) -> Result<(String, String, Vec<(String, VerdictState)>)> {
     let rules = s.gate_rules(repo);
     if rules.verdicts.is_empty() {
@@ -1250,6 +1421,15 @@ pub async fn gate<G: crate::exec::Gh>(
     let p = crate::gate::fetch_pr(gh, s, repo, pr).await?;
     if p.merged || p.state != "open" {
         return Err(Error::Invalid(format!("{repo} #{pr} is not open")));
+    }
+    if let Some(head) = expect
+        && p.head != head
+    {
+        return Err(Error::Invalid(format!(
+            "{repo} #{pr} is at {}, not {}",
+            crate::short(&p.head),
+            crate::short(head)
+        )));
     }
     let main = crate::gate::main_head(gh, s, repo).await?;
     let mut out = Vec::new();

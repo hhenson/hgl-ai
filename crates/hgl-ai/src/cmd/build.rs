@@ -90,6 +90,9 @@ enum Cmd {
         /// A byte range of the log, START-END, as the summary gives it.
         #[arg(long, value_name = "START-END")]
         bytes: Option<String>,
+        /// Mask credentials in a local excerpt before printing it.
+        #[arg(long)]
+        redact: bool,
         #[arg(long, value_name = "DIR")]
         log_dir: Option<PathBuf>,
     },
@@ -254,6 +257,9 @@ enum RecipeCmd {
         /// review revision only, no checkout needed (hgl-ai#1550).
         #[arg(long, value_name = "N", conflicts_with = "file", requires_all = ["review", "repo", "head"])]
         pr: Option<u64>,
+        /// The repository containing PR N (defaults to --repo).
+        #[arg(long, value_parser = crate::cmd::repo_arg, requires = "pr")]
+        source_repo: Option<String>,
         /// The full commit of pull request N to read the recipe at.
         #[arg(long, value_name = "SHA", requires = "pr")]
         head: Option<String>,
@@ -282,10 +288,20 @@ enum RecipeCmd {
         #[arg(long)]
         allow_missing: bool,
     },
-    /// Check active hub recipes against `recipes/<repo>.toml` on `main`.
+    /// Check active hub recipes against `recipes/<repo>.toml` on `main`; with `--tracked`,
+    /// list the files of a checkout that no step's `paths` and no `inert` pattern names.
     Check {
-        #[arg(value_parser = crate::cmd::repo_arg)]
+        #[arg(value_parser = crate::cmd::repo_arg, conflicts_with = "tracked")]
         repo: Option<String>,
+        /// The checkout whose tracked files to list (no hub needed); needs `--recipe`.
+        #[arg(long, value_name = "DIR", requires = "recipe")]
+        tracked: Option<PathBuf>,
+        /// The recipe file the tracked files are read against.
+        #[arg(long, value_name = "FILE", requires = "tracked")]
+        recipe: Option<PathBuf>,
+        /// Fail when a tracked file is named by no step and no `inert` pattern.
+        #[arg(long, requires = "tracked")]
+        strict: bool,
     },
 }
 
@@ -339,8 +355,9 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             id,
             step,
             bytes,
+            redact,
             log_dir,
-        } => log(ctx, &id, step, bytes, log_dir).await,
+        } => log(ctx, &id, step, bytes, redact, log_dir).await,
         Cmd::Shell(a) => shell(ctx, a).await,
         Cmd::Recipe(a) => recipe(ctx, a).await,
         Cmd::Compare(a) => compare(ctx, a).await,
@@ -545,16 +562,10 @@ fn review_importer(named: Option<&str>, turn: bool) -> anyhow::Result<Seat> {
 async fn import_pr_review(
     cfg: &Config,
     bus: &Bus,
-    repo: &str,
-    pr: u64,
-    head: &str,
+    request: &hgl_ai_gh::review_recipe::PrRecipe,
     imported_by: Option<&str>,
 ) -> anyhow::Result<i32> {
-    let request = hgl_ai_gh::review_recipe::PrRecipe {
-        repo: repo.to_owned(),
-        pr,
-        head: head.to_owned(),
-    };
+    let hgl_ai_gh::review_recipe::PrRecipe { repo, pr, head, .. } = request;
     anyhow::ensure!(
         hgl_ai_proto::check_head(head).is_ok(),
         "--head must be the full 40-character commit ID"
@@ -567,7 +578,7 @@ async fn import_pr_review(
              the lander helper stages it, or use a controller, lander or admin hub credential"
         );
         let lander = hgl_ai_config::install::InstallProfile::load()?.lander_user;
-        let mut cmd = super::gh::review_recipe_helper(&lander, &request, &seat);
+        let mut cmd = super::gh::review_recipe_helper(&lander, request, &seat);
         let status = cmd.status().await.context("running the landing helper")?;
         return Ok(status.code().unwrap_or(1));
     }
@@ -577,12 +588,18 @@ async fn import_pr_review(
         source_cfg.github.repos.iter().any(|r| r == repo),
         "expected a configured repository: {repo}"
     );
-    let (settings, gh) = super::doctor::recipe_source_client(source_cfg, repo)?;
-    let forge = hgl_ai_gh::forge::for_repo(&gh, &settings, repo).map_err(super::gh::lift)?;
-    let imported =
-        hgl_ai_gh::review_recipe::stage_pr(&forge, settings.owner_for(repo), bus, &seat, &request)
-            .await
-            .map_err(anyhow::Error::msg)?;
+    let source_repo = request.source_repo();
+    let (settings, gh) = super::doctor::recipe_source_client(source_cfg, source_repo)?;
+    let forge = hgl_ai_gh::forge::for_repo(&gh, &settings, source_repo).map_err(super::gh::lift)?;
+    let imported = hgl_ai_gh::review_recipe::stage_pr(
+        &forge,
+        settings.owner_for(source_repo),
+        bus,
+        &seat,
+        request,
+    )
+    .await
+    .map_err(anyhow::Error::msg)?;
     println!(
         "review-recipe.{} revision {} (#{pr} at {head})",
         imported.repo, imported.revision
@@ -640,7 +657,10 @@ fn print_summary(ctx: &Ctx, s: &Summary) {
     if ctx.json {
         println!("{}", serde_json::to_string_pretty(s).unwrap_or_default());
     } else {
-        print!("{}", summary::render(s));
+        // A running build's record stands still between steps; its time does not.
+        let mut s = s.clone();
+        s.wall_ms = s.wall_ms_at(chrono::Utc::now());
+        print!("{}", summary::render(&s));
     }
 }
 
@@ -896,8 +916,8 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         let p = Platform::current().map_or("linux", Platform::as_str);
         return Err(NotReady(format!(
             "a build detached inside an agent turn ends with the turn; hand it to this \
-             host's builder, which outlives the turn: `hgl-ai build run --platform {p} \
-             --detach` (then `build wait ID`), or run it without --detach"
+             host's builder, which outlives the turn: `hgl-ai build run --platform {p}` \
+             (its receipt starts your next turn with the summary), or run it without --detach"
         ))
         .into());
     }
@@ -973,6 +993,16 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
             eprintln!("detached; `hgl-ai build wait {id}` prints the summary");
         }
         return Ok(EXIT_OK);
+    }
+    let role = std::env::var("HGL_AI_ROLE").ok();
+    if holds_turn_applies(in_turn, role.as_deref(), &a)
+        && let (Some(c), Some(b)) = (&cfg, &bus)
+    {
+        // hgl-ai#1797: tell the seat the build holds its turn; it still runs.
+        let builders = b.builders().await.unwrap_or_default();
+        if let Some(line) = holds_turn_line(&builders, &c.host) {
+            eprintln!("{line}");
+        }
     }
     std::fs::create_dir_all(&run_dir)?;
     let foreground = if let Some(config) = cfg.as_ref().filter(|_| bus.is_some()) {
@@ -1157,7 +1187,28 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     Ok(s.status.exit_code())
 }
 
-pub use hgl_ai_build::request::choose;
+use hgl_ai_build::request::choose;
+
+/// What a foreground build of a whole recipe in an implementor's turn prints when this
+/// host has a registered builder (hgl-ai#1797).
+const HOLDS_TURN: &str =
+    "hgl-ai: this build holds the turn; `[builder] worktree = true` sends it to the builder";
+
+/// A foreground build of a whole recipe (no `--steps`; not a detached child's `--id`) in
+/// an implementor's turn: the build [`HOLDS_TURN`] is for.
+fn holds_turn_applies(in_turn: bool, role: Option<&str>, a: &RunArgs) -> bool {
+    in_turn && role == Some("implementor") && a.steps.is_none() && a.id.is_none() && !a.detach
+}
+
+/// [`HOLDS_TURN`] when this host's builder (labelled `host`, this platform) is registered.
+fn holds_turn_line(
+    builders: &[hgl_ai_proto::build::BuilderRecord],
+    host: &str,
+) -> Option<&'static str> {
+    let platform = Platform::current()?;
+    choose(builders, platform, Some(host), None).map(|_| HOLDS_TURN)
+}
+pub use hgl_ai_build::request::choose_serving;
 
 async fn run_worktree(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     for (given, what) in [
@@ -1198,7 +1249,45 @@ async fn run_worktree(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     }
     let issue = task.issue;
     let builders = bus.builders().await?;
-    let Some(b) = choose(&builders, platform, Some(&cfg.host), None) else {
+    let steps = revision_steps(
+        a.steps.clone(),
+        a.recipe_rev,
+        &stored.recipe,
+        Some(platform),
+    )?;
+    let id = match &a.id {
+        Some(id) => {
+            check_build_id(id)?;
+            id.clone()
+        }
+        None => new_build_id(),
+    };
+    // Staged once a builder is chosen; `head` and `source` are the snapshot's.
+    let mut job = BuildJob {
+        at_ready: false,
+        train_base: Vec::new(),
+        v: WORKTREE_BUILD_VERSION,
+        id: id.clone(),
+        repo: repo.clone(),
+        head: String::new(),
+        base: None,
+        issue,
+        steps,
+        recipe_rev: a.recipe_rev,
+        keep_going: a.keep_going,
+        cold: false,
+        worktree: true,
+        source: None,
+        verdict: None,
+        full: false,
+        reply_to: reply_seat(&id)?,
+        notify: Some(seat.clone()),
+        requester: seat.to_string(),
+    };
+    let needs = hgl_ai_build::request::sdk_needs(&stored.recipe, platform, &job);
+    let Some(b) =
+        choose_serving(&builders, platform, Some(&cfg.host), None, &needs).map_err(NotReady)?
+    else {
         return Err(NotReady(format!(
             "no {platform} builder {} is registered on the hub",
             cfg.host
@@ -1212,44 +1301,16 @@ async fn run_worktree(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
             b.reason.as_deref().unwrap_or("no reason given")
         );
     }
-    let id = match &a.id {
-        Some(id) => {
-            check_build_id(id)?;
-            id.clone()
-        }
-        None => new_build_id(),
-    };
     let snapshot =
         hgl_ai_build::worktree::stage(&src, &cfg.work_root()?, &id).map_err(anyhow::Error::msg)?;
-    let job = BuildJob {
-        train_base: Vec::new(),
-        v: WORKTREE_BUILD_VERSION,
-        id: id.clone(),
-        repo: repo.clone(),
-        head: snapshot.head.clone(),
-        base: None,
-        issue,
-        steps: revision_steps(
-            a.steps.clone(),
-            a.recipe_rev,
-            &stored.recipe,
-            Some(platform),
-        )?,
-        recipe_rev: a.recipe_rev,
-        keep_going: a.keep_going,
-        cold: false,
-        worktree: true,
-        source: Some(snapshot.source.display().to_string()),
-        verdict: None,
-        full: false,
-        reply_to: reply_seat(&id)?,
-        notify: Some(seat.clone()),
-        requester: seat.to_string(),
-    };
+    job.head = snapshot.head.clone();
+    job.source = Some(snapshot.source.display().to_string());
     if let Err(e) = hgl_ai_build::request::send(&bus, seat, &b, &job).await {
         let _ = std::fs::remove_file(&snapshot.source);
         return Err(e.into());
     }
+    // The snapshot stays: the job is in the builder's inbox and may still run.
+    await_record(&bus, &id, &b.label).await?;
     if ctx.json {
         println!(
             "{}",
@@ -1306,29 +1367,18 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     // The builder that holds the change's slot builds it warm (hgl-ai#1065). A cold
     // request does not prefer that holder: whichever builder takes it starts afresh.
     let slot = hgl_ai_proto::build::ChangeSlot::of(&repo, issue, &head);
+    let change = (!a.cold).then_some(&slot);
     let builders = bus.builders().await?;
-    let Some(b) = choose(
-        &builders,
-        platform,
-        a.builder.as_deref(),
-        (!a.cold).then_some(&slot),
-    ) else {
-        return Err(NotReady(match &a.builder {
-            Some(l) => format!("no {platform} builder {l} is registered"),
-            None => format!("no {platform} builder is registered on the hub"),
-        })
-        .into());
-    };
-    if !b.reachable {
-        eprintln!(
-            "hgl-ai: builder {} is unreachable ({}); the job waits for it",
-            b.label,
-            b.reason.as_deref().unwrap_or("no reason given")
-        );
-    }
+    let steps = revision_steps(
+        a.steps.clone(),
+        a.recipe_rev,
+        &stored.recipe,
+        Some(platform),
+    )?;
     let id = new_build_id();
     let reply = reply_seat(&id)?;
-    let job = BuildJob {
+    let mut job = BuildJob {
+        at_ready: false,
         train_base: Vec::new(),
         v: if a.cold {
             COLD_BUILD_VERSION
@@ -1340,12 +1390,7 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         head: head.clone(),
         base: a.base.clone(),
         issue,
-        steps: revision_steps(
-            a.steps.clone(),
-            a.recipe_rev,
-            &stored.recipe,
-            Some(platform),
-        )?,
+        steps,
         recipe_rev: a.recipe_rev,
         keep_going: a.keep_going,
         cold: a.cold,
@@ -1361,8 +1406,26 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         },
         requester: requester(Some(&cfg)),
     };
+    let needs = hgl_ai_build::request::sdk_needs(&stored.recipe, platform, &job);
+    let Some(b) = choose_serving(&builders, platform, a.builder.as_deref(), change, &needs)
+        .map_err(NotReady)?
+    else {
+        return Err(NotReady(match &a.builder {
+            Some(l) => format!("no {platform} builder {l} is registered"),
+            None => format!("no {platform} builder is registered on the hub"),
+        })
+        .into());
+    };
+    if !b.reachable {
+        eprintln!(
+            "hgl-ai: builder {} is unreachable ({}); the job waits for it",
+            b.label,
+            b.reason.as_deref().unwrap_or("no reason given")
+        );
+    }
     hgl_ai_build::request::send(&bus, sender(&cfg)?, &b, &job).await?;
     if a.detach || turn {
+        await_record(&bus, &id, &b.label).await?;
         if ctx.json {
             println!("{}", serde_json::json!({ "id": id, "builder": b.label }));
         } else {
@@ -1381,16 +1444,100 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         }
         return Ok(EXIT_OK);
     }
-    match wait_remote(&bus, &id, Some(&b.label), a.timeout).await? {
-        Some(s) => {
+    let deadline = a.timeout.map(|t| Instant::now() + t);
+    let mut b = b;
+    let mut retried = false;
+    loop {
+        let left = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+        let Some(s) = wait_remote(&bus, &job.id, Some(&b.label), left).await? else {
+            eprintln!(
+                "hgl-ai: build {} has not ended; `hgl-ai build wait {}`",
+                job.id, job.id
+            );
+            return Ok(EXIT_FAIL);
+        };
+        // A builder whose record predates its SDK keys did not run it: once, on one that
+        // advertises them (hgl-ai#1690).
+        let next = if retried || a.builder.is_some() {
+            None
+        } else {
+            hgl_ai_build::request::reroute(
+                &bus.builders().await?,
+                &stored.recipe,
+                &s,
+                platform,
+                change,
+                &needs,
+            )
+        };
+        let Some(next) = next else {
             print_summary(ctx, &s);
-            Ok(s.status.exit_code())
+            return Ok(s.status.exit_code());
+        };
+        retried = true;
+        let missing = hgl_ai_build::request::summary_missing_sdks(&s);
+        job.id = new_build_id();
+        job.reply_to = reply_seat(&job.id)?;
+        eprintln!(
+            "hgl-ai: build {} on {} lacked sdk:{}; retrying once as {} on {}",
+            s.id,
+            s.host,
+            missing.into_iter().collect::<Vec<_>>().join(", sdk:"),
+            job.id,
+            next.label
+        );
+        hgl_ai_build::request::send(&bus, sender(&cfg)?, &next, &job).await?;
+        b = next;
+    }
+}
+
+/// How long a job sent and not waited for may go without a hub record (hgl-ai#1530). A
+/// builder records each job it accepts, queued or started, within seconds.
+const RECORD_WAIT: Duration = Duration::from_secs(60);
+/// How often [`await_record`] looks.
+const RECORD_POLL: Duration = Duration::from_millis(500);
+
+/// Return once the hub records build `id`, queued or started; fail when no builder has
+/// recorded it within [`RECORD_WAIT`], rather than report it sent.
+async fn await_record(bus: &Bus, id: &str, builder: &str) -> anyhow::Result<()> {
+    recorded_within(id, builder, || async {
+        Ok(store::run_get(bus, id).await?.is_some())
+    })
+    .await
+}
+
+/// [`await_record`] with the hub lookup given, on the runtime's clock.
+async fn recorded_within<F: std::future::Future<Output = anyhow::Result<bool>>>(
+    id: &str,
+    builder: &str,
+    mut recorded: impl FnMut() -> F,
+) -> anyhow::Result<()> {
+    // Every lookup ends by the deadline too, and a failed one says what was sent: the job
+    // is published either way and may still start (hgl-ai#1530).
+    let sent = |why: String| {
+        anyhow::anyhow!(
+            "build {id} was sent to {builder}, but {why}. It stays in {builder}'s inbox and may still start; check `hgl-ai builder list` and `hgl-ai build status {id}` before sending it again"
+        )
+    };
+    // The deadline is checked before each lookup and before an answer counts: a lookup
+    // that answers at the deadline, or a poll that wakes at it, does not (r23).
+    let deadline = tokio::time::Instant::now() + RECORD_WAIT;
+    let open = || tokio::time::Instant::now() < deadline;
+    while open() {
+        match tokio::time::timeout_at(deadline, recorded()).await {
+            Ok(Ok(true)) if open() => return Ok(()),
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => return Err(sent(format!("looking up its record failed: {e:#}"))),
+            Err(_) => break,
         }
-        None => {
-            eprintln!("hgl-ai: build {id} has not ended; `hgl-ai build wait {id}`");
-            Ok(EXIT_FAIL)
+        if open() {
+            tokio::time::sleep_until(deadline.min(tokio::time::Instant::now() + RECORD_POLL)).await;
         }
     }
+    Err(sent(format!(
+        "no builder recorded it within {}s: it is neither queued nor running on the hub",
+        RECORD_WAIT.as_secs()
+    )))
 }
 
 /// Wait for the receipt of `id`, or the hub's final summary of it. With `builder`, give up
@@ -1522,20 +1669,9 @@ async fn compare(ctx: &Ctx, a: CompareArgs) -> anyhow::Result<i32> {
         let (id, builder) = match follow {
             Some(follow) => follow,
             None => {
-                let Some(b) = choose(
-                    &builders,
-                    platform,
-                    a.builder.as_deref(),
-                    (!cold).then_some(&slot),
-                ) else {
-                    return Err(NotReady(match &a.builder {
-                        Some(l) => format!("no {platform} builder {l} is registered"),
-                        None => format!("no {platform} builder is registered on the hub"),
-                    })
-                    .into());
-                };
                 let id = new_build_id();
                 let job = BuildJob {
+                    at_ready: false,
                     train_base: Vec::new(),
                     v: if cold {
                         COLD_BUILD_VERSION
@@ -1558,6 +1694,22 @@ async fn compare(ctx: &Ctx, a: CompareArgs) -> anyhow::Result<i32> {
                     reply_to: reply_seat(&id)?,
                     notify: None,
                     requester: requester.clone(),
+                };
+                let needs = hgl_ai_build::request::sdk_needs(&stored.recipe, platform, &job);
+                let Some(b) = choose_serving(
+                    &builders,
+                    platform,
+                    a.builder.as_deref(),
+                    (!cold).then_some(&slot),
+                    &needs,
+                )
+                .map_err(NotReady)?
+                else {
+                    return Err(NotReady(match &a.builder {
+                        Some(l) => format!("no {platform} builder {l} is registered"),
+                        None => format!("no {platform} builder is registered on the hub"),
+                    })
+                    .into());
                 };
                 hgl_ai_build::request::send_recorded(&bus, sender.clone(), &b, &job).await?;
                 (id, b.label)
@@ -1651,14 +1803,14 @@ async fn gate(
     use hgl_ai_gh::gate::VerdictState;
     let (cfg, bus) = connect(ctx).await?;
     let s = hgl_ai_gh::Settings::from_config(&cfg)?;
-    let gh = super::gh::gh_client(&cfg, GhLaunch::Operator).await?;
+    let gh = super::gh::repo_gh_checked(&cfg, &s, repo, GhLaunch::Operator).await?;
     let builds = super::gh::gate_builds(&cfg)?;
     // A lost build (its builder gone, past its bound) is asked again on a live builder by
     // each round, as `gh land` does.
     let deadline = Instant::now() + timeout;
     let mut shown = String::new();
     loop {
-        let (head, main, states) = hgl_ai_gh::builds::gate(&gh, &s, &bus, &builds, repo, pr)
+        let (head, main, states) = hgl_ai_gh::builds::gate(&gh, &s, &bus, &builds, repo, pr, None)
             .await
             .map_err(super::gh::lift)?;
         let mut lines = format!(
@@ -1936,14 +2088,19 @@ async fn list(ctx: &Ctx, repo: Option<String>, failed: bool, limit: usize) -> an
             .as_deref()
             .map(|h| &h[..h.len().min(8)])
             .unwrap_or("-");
+        let place = s
+            .queue_position
+            .filter(|_| s.status == BuildStatus::Queued)
+            .map(|n| format!(" #{n}"))
+            .unwrap_or_default();
         println!(
-            "{} {} {head} {}/{} {} {} errors {} failed {}",
+            "{} {} {head} {}/{} {}{place} {} errors {} failed {}",
             s.id,
             s.repo,
             s.host,
             s.platform,
             s.status,
-            summary::ms(s.wall_ms),
+            summary::ms(s.wall_ms_at(chrono::Utc::now())),
             s.errors_total,
             s.tests.failed
         );
@@ -1956,6 +2113,7 @@ async fn log(
     id: &str,
     step: Option<String>,
     bytes: Option<String>,
+    redact: bool,
     log_dir: Option<PathBuf>,
 ) -> anyhow::Result<i32> {
     check_build_id(id)?;
@@ -1969,7 +2127,13 @@ async fn log(
         let s = local_status(&dir)
             .context("build has no summary")
             .with_context(hint)?;
-        hgl_ai_build::log::read(&dir, &s, step.as_deref(), bytes.as_deref())
+        if redact {
+            hgl_ai_build::log::read_redacted(&dir, &s, step.as_deref(), bytes.as_deref())
+        } else {
+            hgl_ai_build::log::read(&dir, &s, step.as_deref(), bytes.as_deref())
+        }
+    } else if redact {
+        bail!("redacted excerpts require a local build log");
     } else if let Some(data) = cfg
         .as_ref()
         .and_then(|cfg| read_task_log(cfg, id, step.as_deref(), bytes.as_deref()))
@@ -1986,7 +2150,7 @@ async fn log(
     .map_err(anyhow::Error::msg)
     .with_context(hint)?;
     use std::io::Write;
-    std::io::stdout().write_all(&data)?;
+    hgl_ai_output::stdout().write_all(&data)?;
     if !data.ends_with(b"\n") {
         println!();
     }
@@ -2092,7 +2256,71 @@ async fn shell(ctx: &Ctx, a: ShellArgs) -> anyhow::Result<i32> {
     Ok(code)
 }
 
+/// A tracked path for output: as it is, unless it holds a control or replacement character.
+fn display_path(p: &str) -> String {
+    if p.chars()
+        .any(|c| c.is_control() || c == char::REPLACEMENT_CHARACTER)
+    {
+        format!("{p:?}")
+    } else {
+        p.to_owned()
+    }
+}
+
+/// The tracked files of `dir` that no step's `paths` and no `inert` pattern of `recipe`
+/// matches (hgl-ai#1742).
+fn unnamed_files(dir: &Path, recipe: &Recipe) -> anyhow::Result<Vec<String>> {
+    let out = Git::default()
+        .output(dir, recipe.unnamed_files_args())
+        .with_context(|| format!("git ls-files in {}", dir.display()))?;
+    if !out.ok {
+        bail!("git ls-files in {} failed", dir.display());
+    }
+    Ok(out
+        .stdout
+        .split('\0')
+        .filter(|f| !f.is_empty())
+        .map(str::to_owned)
+        .collect())
+}
+
+fn recipe_unnamed(ctx: &Ctx, dir: &Path, file: &Path, strict: bool) -> anyhow::Result<i32> {
+    let text = std::fs::read_to_string(file).with_context(|| format!("{}", file.display()))?;
+    let recipe = Recipe::parse(&text).with_context(|| format!("{}", file.display()))?;
+    let unnamed = unnamed_files(dir, &recipe)?;
+    let ok = !strict || unnamed.is_empty();
+    if ctx.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "ok": ok,
+                "enforced": recipe.inert.is_some(),
+                "unnamed": unnamed,
+            }))?
+        );
+    } else {
+        for f in &unnamed {
+            println!("{}", display_path(f));
+        }
+        if unnamed.is_empty() {
+            println!("every tracked file is named by a step or an inert pattern");
+        } else if recipe.inert.is_none() {
+            eprintln!("hgl-ai: the recipe has no `inert` list: these files select no step");
+        }
+    }
+    Ok(if ok { EXIT_OK } else { EXIT_FAIL })
+}
+
 async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
+    if let RecipeCmd::Check {
+        tracked: Some(dir),
+        recipe: Some(file),
+        strict,
+        ..
+    } = &a.cmd
+    {
+        return recipe_unnamed(ctx, &std::path::absolute(dir)?, file, *strict);
+    }
     let (cfg, bus) = connect(ctx).await?;
     let repo_or = |r: Option<String>| -> anyhow::Result<String> {
         let src = source_dir(None)?;
@@ -2111,7 +2339,16 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
             if ctx.json {
                 println!(
                     "{}",
-                    serde_json::json!({ "repo": repo, "key": s.key, "revision": s.revision, "imported_by": s.imported_by(), "head": s.head(), "pr": s.pr(), "text": s.text })
+                    serde_json::json!({
+                        "repo": repo,
+                        "key": s.key,
+                        "revision": s.revision,
+                        "imported_by": s.imported_by(),
+                        "head": s.head(),
+                        "pr": s.pr(),
+                        "source_repo": s.source_repo(),
+                        "text": s.text,
+                    })
                 );
             } else {
                 eprintln!("# {} revision {}", s.key, s.revision);
@@ -2137,11 +2374,18 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
             review,
             allow_missing,
             pr,
+            source_repo,
             head,
             imported_by,
         } => {
-            if let (Some(pr), Some(head), Some(repo)) = (pr, &head, &repo) {
-                return import_pr_review(&cfg, &bus, repo, pr, head, imported_by.as_deref()).await;
+            if let (Some(pr), Some(head), Some(repo)) = (pr, head, &repo) {
+                let request = hgl_ai_gh::review_recipe::PrRecipe {
+                    repo: repo.clone(),
+                    source_repo,
+                    pr,
+                    head,
+                };
+                return import_pr_review(&cfg, &bus, &request, imported_by.as_deref()).await;
             }
             let file = file.context("expected a recipe FILE or --pr")?;
             let text = read_bounded(
@@ -2301,7 +2545,7 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
                 }
             }
         }
-        RecipeCmd::Check { repo } => {
+        RecipeCmd::Check { repo, .. } => {
             let active = match repo {
                 Some(repo) => {
                     let key = hgl_ai_proto::build::recipe_key(&repo);
@@ -2355,7 +2599,7 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
                 return Ok(EXIT_OK);
             }
             let mut results = Vec::with_capacity(active.len());
-            let sources = super::doctor::PortFiles::new();
+            let sources = super::doctor::PortFiles::for_recipe_check();
             for item in &active {
                 results
                     .push(hgl_ai_install::doctor::check_active_recipe(&cfg, item, &sources).await);
@@ -2645,6 +2889,59 @@ mod tests {
         assert_eq!(s.status, BuildStatus::Stopped);
     }
 
+    #[derive(clap::Parser)]
+    struct RunCli {
+        #[command(flatten)]
+        a: RunArgs,
+    }
+
+    fn run_args(args: &[&str]) -> RunArgs {
+        use clap::Parser as _;
+        RunCli::try_parse_from(std::iter::once("run").chain(args.iter().copied()))
+            .unwrap()
+            .a
+    }
+
+    /// hgl-ai#1797: only an implementor's whole-recipe foreground build in a turn.
+    #[test]
+    fn holds_turn_applies_to_an_implementors_whole_build_in_a_turn() {
+        let whole = run_args(&[]);
+        assert!(holds_turn_applies(true, Some("implementor"), &whole));
+        assert!(!holds_turn_applies(false, Some("implementor"), &whole));
+        assert!(!holds_turn_applies(true, Some("reviewer"), &whole));
+        assert!(!holds_turn_applies(true, None, &whole));
+        let steps = run_args(&["--steps", "fmt,clippy"]);
+        assert!(!holds_turn_applies(true, Some("implementor"), &steps));
+        let child = run_args(&["--id", "20261211-120000-abcdef"]);
+        assert!(!holds_turn_applies(true, Some("implementor"), &child));
+        let detached = run_args(&["--detach"]);
+        assert!(!holds_turn_applies(true, Some("implementor"), &detached));
+    }
+
+    /// hgl-ai#1797: the line prints only when this host's own builder is registered.
+    #[test]
+    fn holds_turn_line_names_the_builder_setting_when_the_host_has_a_builder() {
+        let Some(platform) = Platform::current() else {
+            return;
+        };
+        let line = holds_turn_line(&[rec("host-a", platform, true, 0)], "host-a");
+        assert_eq!(
+            line,
+            Some(
+                "hgl-ai: this build holds the turn; `[builder] worktree = true` sends it to \
+                 the builder"
+            )
+        );
+        assert_eq!(holds_turn_line(&[], "host-a"), None);
+        assert_eq!(
+            holds_turn_line(&[rec("host-b", platform, true, 0)], "host-a"),
+            None
+        );
+        let mut retired = rec("host-a", platform, true, 0);
+        retired.state = "retired".into();
+        assert_eq!(holds_turn_line(&[retired], "host-a"), None);
+    }
+
     fn rec(label: &str, platform: Platform, reachable: bool, busy: u32) -> BuilderRecord {
         BuilderRecord {
             projected_bases: true,
@@ -2666,9 +2963,12 @@ mod tests {
             free_gb: None,
             toolchains: Default::default(),
             missing_toolchains: Default::default(),
+            sdks: None,
             updated_at: String::new(),
             restarts: None,
             outgoing: None,
+            waiting: None,
+            takeover_pending: false,
             remote_boot: None,
             restart_window: None,
         }
@@ -2790,6 +3090,58 @@ mod tests {
         );
     }
 
+    /// hgl-ai#1712: a remote lane taking the remote over from the outgoing builder of a
+    /// handover is reachable with a slot free, yet starts nothing until its adopted builds
+    /// end. A warm job goes to an idle builder of the platform instead; with none, it
+    /// queues on that lane.
+    #[test]
+    fn a_pending_remote_takeover_is_a_fallback_not_a_ready_builder() {
+        use hgl_ai_proto::build::ChangeSlot;
+        let slot = ChangeSlot::of("demo", 12, &"a".repeat(40));
+        let mut promoting = rec("win1", Platform::Windows, true, 1);
+        promoting.slots = 2;
+        promoting.takeover_pending = true;
+        promoting.change_slots.push(slot.clone());
+        let idle = rec("win2", Platform::Windows, true, 0);
+        assert!(!promoting.ready());
+        assert!(idle.ready());
+        let both = vec![promoting.clone(), idle];
+        for change in [Some(&slot), None] {
+            assert_eq!(
+                choose(&both, Platform::Windows, None, change)
+                    .unwrap()
+                    .label,
+                "win2",
+                "{change:?}"
+            );
+        }
+        assert_eq!(
+            choose(
+                std::slice::from_ref(&promoting),
+                Platform::Windows,
+                None,
+                Some(&slot)
+            )
+            .unwrap()
+            .label,
+            "win1",
+            "the only one of the platform: the job waits for it"
+        );
+        promoting.takeover_pending = false;
+        assert_eq!(
+            choose(
+                &[promoting, rec("win2", Platform::Windows, true, 0)],
+                Platform::Windows,
+                None,
+                Some(&slot)
+            )
+            .unwrap()
+            .label,
+            "win1",
+            "promoted: the slot holder builds it warm"
+        );
+    }
+
     /// A stored non-final summary and a pid that is not alive: what `build status`
     /// reports. Deterministic: pid 0 is never alive, no process or wall clock.
     fn gone_status(steps: Vec<hgl_ai_proto::build::StepSummary>) -> Summary {
@@ -2827,6 +3179,94 @@ mod tests {
         assert_eq!(s.status, BuildStatus::Stopped);
         assert_eq!(s.steps[1].status, StepStatus::Stopped);
         assert_eq!(s.reason.as_deref(), Some("the build's process is gone"));
+    }
+
+    /// hgl-ai#1530: a job sent and not waited for counts as sent only once the hub records
+    /// it; with no record by [`RECORD_WAIT`] the send fails, naming the job and builder.
+    #[tokio::test(start_paused = true)]
+    async fn a_sent_job_counts_only_once_the_hub_records_it() {
+        let id = "20261210-080000-aaaaaa";
+        let looks = std::cell::Cell::new(0);
+        let start = tokio::time::Instant::now();
+        recorded_within(id, "lab1", || {
+            looks.set(looks.get() + 1);
+            let seen = looks.get() >= 3;
+            async move { Ok(seen) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(looks.get(), 3);
+        assert!(start.elapsed() < RECORD_WAIT);
+
+        let start = tokio::time::Instant::now();
+        let e = recorded_within(id, "lab1", || async { Ok(false) })
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(start.elapsed(), RECORD_WAIT);
+        assert!(e.contains(&format!("build {id} was sent to lab1")), "{e}");
+        assert!(e.contains("no builder recorded it"), "{e}");
+
+        // A failed lookup after the publish keeps what was sent (r23).
+        let e = recorded_within(id, "lab1", || async { anyhow::bail!("hub unreachable") })
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains(&format!("build {id} was sent to lab1")), "{e}");
+        assert!(
+            e.contains("looking up its record failed: hub unreachable"),
+            "{e}"
+        );
+        assert!(e.contains("may still start"), "{e}");
+
+        // A lookup still in flight at the deadline ends there; its late answer is not
+        // waited for (r23).
+        let start = tokio::time::Instant::now();
+        let looks = std::cell::Cell::new(0);
+        let e = recorded_within(id, "lab1", || {
+            looks.set(looks.get() + 1);
+            async {
+                tokio::time::sleep(Duration::from_secs(45)).await;
+                Ok(false)
+            }
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+        assert_eq!(start.elapsed(), RECORD_WAIT, "not past the deadline");
+        assert_eq!(looks.get(), 2, "the second lookup crossed the deadline");
+        assert!(e.contains("no builder recorded it within 60s"), "{e}");
+        assert!(e.contains("may still start"), "{e}");
+
+        // A record found exactly at the deadline, the timer and the answer ready at once,
+        // does not count (r23 7715).
+        let start = tokio::time::Instant::now();
+        let e = recorded_within(id, "lab1", || async {
+            tokio::time::sleep(RECORD_WAIT).await;
+            Ok(true)
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+        assert_eq!(start.elapsed(), RECORD_WAIT);
+        assert!(e.contains("no builder recorded it within 60s"), "{e}");
+
+        // No lookup starts at or after the deadline: the last poll wakes at it and stops.
+        let start = tokio::time::Instant::now();
+        let at = std::cell::RefCell::new(Vec::new());
+        recorded_within(id, "lab1", || {
+            at.borrow_mut().push(start.elapsed());
+            async { Ok(false) }
+        })
+        .await
+        .unwrap_err();
+        let at = at.into_inner();
+        assert_eq!(
+            at.len(),
+            120,
+            "one each {RECORD_POLL:?} before the deadline"
+        );
+        assert!(at.iter().all(|t| *t < RECORD_WAIT), "{:?}", at.last());
     }
 
     #[tokio::test(start_paused = true)]

@@ -14,7 +14,7 @@ use hgl_ai_proto::Runtime;
 use hgl_ai_usage::auth::ProbeCredentials;
 use tokio::sync::watch;
 
-use self::adapter::capture::{Capture, Captured};
+use self::adapter::capture::{Capture, Captured, LiveCapture};
 use self::adapter::{Parsed, Parser, TurnInput};
 use self::proc::{AgentLaunch, Auth, CmdSpec, Limits, Run, Stop, TreeSlot, TurnLock};
 
@@ -110,6 +110,8 @@ pub struct TurnRun<'a> {
     pub slot: &'a TreeSlot,
     pub out_log: Option<File>,
     pub err_log: Option<File>,
+    /// Filled while the turn runs.
+    pub live: &'a LiveCapture,
 }
 
 pub struct TurnOutput {
@@ -187,6 +189,7 @@ impl<'a> Turn<'a> {
             |line| {
                 parser.line(line);
                 capture.line(line);
+                capture.share(io.live);
             },
             io.out_log,
             io.err_log,

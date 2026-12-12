@@ -4,8 +4,8 @@ use std::fmt;
 use std::sync::Arc;
 
 use hgl_ai_proto::task_tree::Create;
-use hgl_ai_proto::{Kind, Note, Seat, TaskKey};
-use tokio::sync::watch;
+use hgl_ai_proto::{Kind, Note, Seat, SoftLimitAnswer, TaskKey};
+use tokio::sync::{mpsc, watch};
 
 use crate::SeatRt;
 use crate::proc::{Stop, TreeSlot};
@@ -53,9 +53,14 @@ pub struct Plan {
 
 pub struct Job {
     pub seat: Arc<SeatRt>,
+    /// The exact id its soft-limit warnings and answers name.
+    pub turn_id: String,
     pub target: Target,
     /// The tree to create, with the stream sequence of the note asking for it.
     pub create: Option<(u64, Create)>,
+    /// The other trees of a review set this turn takes with its own (hgl-ai#1769): each
+    /// member's task and the review tree to create, with its note's stream sequence.
+    pub set_trees: Vec<(u64, TaskKey, Create)>,
     /// (seq, delivery count, note)
     pub notes: Vec<(u64, u64, Note)>,
     pub tick_notes: Vec<(u64, u64, Note)>,
@@ -65,6 +70,10 @@ pub struct Job {
     pub mode: Option<String>,
     pub binding_idx: usize,
     pub stop: watch::Receiver<Stop>,
+    /// The soft-limit watcher can request the same normal process cleanup as other stops.
+    pub stop_control: watch::Sender<Stop>,
+    /// Authenticated answers are consumed only by this running turn.
+    pub soft_limit_replies: Option<mpsc::UnboundedReceiver<SoftLimitAnswer>>,
     pub slot: TreeSlot,
 }
 
@@ -78,6 +87,8 @@ pub enum Ending {
     Limit(hgl_ai_proto::EventLimit),
     /// The runtime could not be started this time.
     StartFailed { why: String },
+    /// The controller ended the turn through its soft-limit answer.
+    ControllerEnded { reason: String },
 }
 
 impl Ending {
@@ -88,6 +99,12 @@ impl Ending {
             Ending::StartFailed { why } => hgl_ai_proto::EventEnding::StartFailed {
                 why: hgl_ai_proto::redact::single_line(why, hgl_ai_proto::EVENT_WHY_MAX),
             },
+            Ending::ControllerEnded { reason } => hgl_ai_proto::EventEnding::ControllerEnded {
+                reason: hgl_ai_proto::redact::single_line(
+                    reason,
+                    hgl_ai_proto::SOFT_LIMIT_REASON_MAX,
+                ),
+            },
         }
     }
 
@@ -97,6 +114,7 @@ impl Ending {
             Ending::Crashed { exit: None } => "crashed".into(),
             Ending::Limit(limit) => format!("stopped at the {limit}"),
             Ending::StartFailed { why } => format!("could not start: {why}"),
+            Ending::ControllerEnded { reason } => format!("controller ended: {reason}"),
         }
     }
 }

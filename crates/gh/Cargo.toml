@@ -43,6 +43,8 @@ hgl-ai-release = { workspace = true, features = ["test-util"] }
 hgl-ai-install.workspace = true
 hgl-ai-test-hub.workspace = true
 async-nats.workspace = true
+reqwest.workspace = true
+hmac = "0.12"
 tokio = { workspace = true, features = ["test-util"] }
 
 [features]

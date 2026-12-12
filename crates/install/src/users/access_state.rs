@@ -1,7 +1,7 @@
 use hgl_ai_proto::build::KV_VERDICTS;
 use hgl_ai_proto::{
-    INBOX_RELEASE_KEYS, KEY_DECISIONS, KEY_FORGE_FINDINGS, KV_ENDED, KV_HOSTS, KV_LOCKS, KV_STATE,
-    KV_THREADS, KV_TREES, SEQUENCE_STATE_KEYS, SLACK_STATUS_FEED, STREAM_OWNER,
+    INBOX_RELEASE_KEYS, KEY_DECISIONS, KEY_FORGE_FINDINGS, KEY_FORGE_FIXES, KV_ENDED, KV_HOSTS,
+    KV_LOCKS, KV_STATE, KV_THREADS, KV_TREES, SEQUENCE_STATE_KEYS, SLACK_STATUS_FEED, STREAM_OWNER,
 };
 
 use hgl_ai_proto::runbook::KEY as RUNBOOK_KEY;
@@ -16,7 +16,18 @@ pub(super) fn rows() -> Vec<Row> {
     // Columns: seat, coord, builder, console, slack, screen, screen-rules, precheck-rules, precheck.
     vec![
         row(all(KV_THREADS), [R, R, R, RW, No, No, No, No, No]),
+        // `rule act` reads one thread to check the owner's answer (hgl-ai#1763): a get by
+        // key, with no listing or watch.
+        row(keys(KV_THREADS, "*"), [No, No, No, No, No, No, R, No, No]),
         row(all(KV_STATE), [RW, RW, RW, R, No, R, No, No, No]),
+        Row {
+            forge_backup: RW,
+            ..row(keys(KV_STATE, KEY_FORGE_FIXES), [No; 9])
+        },
+        Row {
+            forge_backup: R,
+            ..row(Target::StreamInfo(kv(KV_STATE)), [No; 9])
+        },
         Row {
             controller: RW,
             ..row(

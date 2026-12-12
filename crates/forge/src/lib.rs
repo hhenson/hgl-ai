@@ -489,6 +489,14 @@ impl Settings {
         }
     }
 
+    /// Whether the coordinator asks for `repo`'s gate builds at a Ready (`[github.gate.<repo>]
+    /// at_ready`, default on).
+    pub fn gate_at_ready(&self, repo: &str) -> bool {
+        self.gates
+            .get(&self.repo_name(repo))
+            .is_none_or(|g| g.at_ready)
+    }
+
     /// Whether the coordinator lands `repo`'s pull requests (`[github.gate.<repo>]
     /// coordinator_lands`).
     pub fn coordinator_lands(&self, repo: &str) -> bool {
@@ -508,6 +516,14 @@ impl Settings {
     /// Whether the train is allowed to operate on this configured repository.
     pub fn train_allowed(&self, repo: &str) -> bool {
         self.repos.iter().any(|r| r == repo) && self.gates.get(repo).is_some_and(|g| g.train)
+    }
+
+    /// `[github.gate.<repo>] small_lines`: the largest diff, in changed lines, that is small
+    /// (default 40; 0 means none is). Pass it to [`hgl_ai_config::github::is_small`].
+    pub fn small_lines(&self, repo: &str) -> u64 {
+        self.gates
+            .get(&self.repo_name(repo))
+            .map_or_else(|| RepoGate::default().small_lines, |gate| gate.small_lines)
     }
 
     pub fn train_wait_minutes(&self, repo: &str) -> u32 {
@@ -536,6 +552,12 @@ impl Settings {
     /// Whether GitHub serves `repo`, so a command on it asks GitHub (hgl-ai#1220).
     pub fn github_serves(&self, repo: &str) -> bool {
         self.resolved_repo(repo).provider.is_github()
+    }
+
+    /// Whether GitHub serves any configured repository: where none is, nothing asks GitHub
+    /// (hgl-ai#1738).
+    pub fn github_serves_any(&self) -> bool {
+        self.repos.iter().any(|repo| self.github_serves(repo))
     }
 
     /// The resolved repository owner for `repo`.

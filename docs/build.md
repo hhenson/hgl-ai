@@ -1,6 +1,6 @@
 # Builds
 
-Status: proposed. §1, §2, §2a, BUILD-15 and BUILD-16's role prerequisite are implemented
+Status: proposed. §1, §2 (with BUILD-26), §2a, BUILD-15 and BUILD-16's role prerequisite are implemented
 (`crates/build`, `crates/gh`);
 §3, the merge queue, is not: today the controller lands with `hgl-ai gh land`
 (`docs/protocol.md` §8). The
@@ -49,6 +49,7 @@ platforms = ["linux", "macos", "windows"] # default: all
 cwd = "."                                 # in the checkout
 memcap_gb = 64                            # default 32; no cap on a Windows remote
 address_limit = false                     # sanitizers: no per-process address limit
+macos_debug = true                        # debugger tests within the same step sandbox
 time = "40m"                              # default 60m
 parser = "cargo"                          # default lines
 needs = ["sdk:hgraph", "tool:cmake", "step:build"]
@@ -56,6 +57,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
 ```
 
 - A step's `run` may be a table per platform: `run.default = "..."`, `run.windows = "..."`.
+- `macos_debug = true` lets a profiled macOS builder step debug processes in that same
+  sandbox. The default denies debugger task ports. The flag applies only to macOS
+  builder-step profiles. Deploy a binary that supports it before staging or activating
+  recipes that use it.
 - A step may set `on = ["main", "release"]` (`main`, `release`, `pull-request`,
   `workflow-dispatch`, `nightly`) to run only for matching triggers. `main` is a build
   of the default branch with no pull request head; `release` is the release workflow or a
@@ -81,11 +86,54 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   new binary is deployed everywhere; once upgraded, retry `hgl-ai gh land` or run
   `hgl-ai build recipe activate <SOURCE_REPO> <MERGE_SHA>` and confirm with
   `hgl-ai build recipe check`.
+- A recipe may declare generated files and the step that checks them, next to the
+  steps: `[[generated]]` with `step = "conformance-map"` and
+  `paths = ["tests/conformance/rule-map.json"]` (exact repository-relative files, no
+  patterns). A declaration that names no step of the recipe is refused when the recipe
+  is parsed (import, activation, `build run`). The gate carries a clean review over a
+  change in those files alone when that step passed in a gate build of the exact tree
+  that lands (ROLE-11, hgl-ai#1750). Deploy a binary that reads `[[generated]]`
+  before activating a recipe that has one.
 - A step may set `paths = ["crates/bridge/**", "Cargo.lock"]`. Any match selects it.
   Patterns are relative to the repository root. Git matches case by default.
   `GIT_ICASE_PATHSPECS=1` allows case-insensitive matches. `*` and `?` match within one
   path component, and a `**` component matches across directories. Deleted paths and
   both sides of moves count. A selected step also selects its prerequisites in the plan.
+- A recipe may set a top-level `inert = ["CHANGELOG.md", "notes/**"]` (hgl-ai#1742): files
+  no step reads, in the same patterns as `paths`. With an `inert` list (an empty one
+  too), nothing is left out by omission: on a pull request build, a changed path that
+  no step's `paths` and no `inert` pattern matches selects every step that has `paths`
+  (`selection` `unnamed`, "a changed path no step or inert pattern names"). A change
+  to inert files alone skips every step with `paths`; a step without `paths` still
+  runs. Without `inert` a recipe plans as before, so a path no step names selects
+  nothing. Release, tag, nightly, dispatch, `full` and unavailable-comparison builds
+  run every step as ever. Because `Recipe` denies unknown fields, an older `hgl-ai`
+  cannot parse a recipe with `inert`: deploy the new binary before activating one, as for
+  `on`. `hgl-ai build recipe check --tracked DIR --recipe FILE [--strict] [--json]` needs no
+  hub: it lists the tracked files of `DIR` that no step's `paths` and no `inert` pattern of
+  `FILE` matches, and with `--strict` exits `1` while there is one.
+- Iteration selection (hgl-ai#1698). A builder job with a base and no verdict, like a
+  local `--pr-base` build, chooses its steps by `paths`; one naming `--steps` runs them
+  all. A matched step with `env = { HGL_AI_TEST_SELECT = "changed-paths" }` gets
+  `HGL_AI_CHANGED_PATHS`: the changed paths under its filter from the same exact-base
+  comparison, space-separated; and `HGL_AI_CHANGED_ALL`: every changed path, so a shared
+  input the filter leaves out still widens the choice. Every step gets both keys, empty
+  without an offer, so a value in the builder's own environment never narrows a gate
+  step; the runner removes both from every process it starts. A list over 2,000 paths or 64 KiB, or with a name outside
+  `[A-Za-z0-9._/@+-]`, is not given and the step runs in full. The summary records the
+  count (`tests chosen from N changed paths`). Such a summary is never a verdict (its
+  pass or fail is written as `not-run`) and never full. A gate build never gives the
+  list, so the landing gate runs each step's whole suite.
+  The hgl-ai workspace `test` runner still builds every harness as the full suite does,
+  then runs those of: the changed packages and packages compiling in one of their files;
+  every package depending on those (normal, dev or build); and packages whose sources
+  name a changed path or walk up from `CARGO_MANIFEST_DIR` with `.parent()`. A changed
+  manifest, lockfile, `.cargo`, toolchain file or build script anywhere in the change,
+  or a path under the filter outside every package, runs the full suite; the recipe's
+  `test` paths include each of these, so one alone selects the step. The step log's `test selection:` line gives the choice;
+  `hgl-ai-ci test-workspace --plan` prints it without running (`HGL_AI_CHANGED_ALL`
+  defaults to `HGL_AI_CHANGED_PATHS` there).
+  The names come from reading the sources, not from proof: a miss surfaces at the gate.
 - BUILD-15 compares the exact base commit to the prepared pull request merge.
   For a local or CI pull request build, check out that merge with its base available
   and pass `hgl-ai build run --pr-base SHA`. An absent or unusable comparison, including
@@ -194,8 +242,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   and runs; builders keep `run.*`, with queued records still written by the coordinator/lander paths.
 
   Recipe reads use each source repository's working `[forge]` profile and its
-  `[github.profile_tokens]` entry. During migration, set `HGL_AI_RECIPE_SOURCE_CONFIG`
-  to the same config file for the drift check and landing hook, with the fleet repo
+  `[github.profile_tokens]` entry. `build recipe check` reads `HGL_AI_RECIPE_SOURCE_CONFIG`
+  when set, else `/etc/hgl-ai/recipe-source.toml` when readable. During migration, set
+  `HGL_AI_RECIPE_SOURCE_CONFIG` to the same config file for the drift check and landing hook, with the fleet repo
   list, working profiles and their read token files. `doctor` recipe rows and build
   advisories also use this override. Hub access uses the command's normal config.
   Activation fails if it cannot verify the merge and its first parent on the selected source.
@@ -245,15 +294,19 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   head. The bridge checks the signed handoff, open PR head and exact file bytes.
   An admin, the lander or the controller can also stage a file directly. With no
   checkout, `hgl-ai build recipe import --review --repo REPO --pr N --head SHA` reads
-  `recipes/<repo>.toml` from the forge at SHA (hgl-ai#1550). SHA is the full head of open
-  PR N, or an earlier commit of its branch that `main` lacks. A controller, lander or
+  `recipes/<repo>.toml` from the forge at SHA (hgl-ai#1550). When PR N is in another
+  repository, pass `--source-repo SOURCE` (hgl-ai#1659). Both names must be configured.
+  SHA is the full head of open PR N in the source repository, or an earlier commit of
+  its branch that the source's `main` lacks. A controller, lander or
   admin credential stores it directly. A seat credential, such as the controller's
   tree-less turn, hands it to the landing helper (`landing_via_sudo`). Only review
   revisions: activation stays with `build recipe activate` after the merge. The command
   returns a revision in `review-recipe.<repo>`, whose first line records the importing
   seat (`# imported-by: SEAT`). A revision read from a commit records its full head on
   the next line (`# head: SHA`), and the PR after it when one was named (`# pr: N`).
-  `build recipe show --json` gives them as `head` and `pr`. From the review checkout, run
+  A cross-repository import adds `source-repo: SOURCE` to the first line.
+  `build recipe show --json` gives `head`, `pr`, and `source_repo`. When `source_repo` is
+  null and `pr` is present, the PR belongs to `repo`. From the review checkout, run
   `hgl-ai build run REPO --recipe-rev REV --steps STEP`. Add `--platform P --head SHA
   --base BASE_SHA` to have a builder prepare the merge; no checkout is needed then.
   Explicit revision selection runs the named steps even if their path filters would
@@ -269,7 +322,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   and `hgl-ai build wait ID` report progress and the summary. A long build costs an agent no
   tokens while it runs. Inside an agent turn a local `--detach` is refused (the bridge
   ends the turn's processes with it): `--platform P --detach` hands it to a builder.
-  Every `--platform P` request inside a turn returns after submission and notifies that seat;
+  Every `--platform P` request inside a turn returns once the builder records the job
+  (queued or started; an error when none does, hgl-ai#1530) and notifies that seat;
   its receipt resumes the existing task session with a rendered summary. Outside a turn the
   existing waiting behavior is unchanged.
 - **BUILD-6 — Elsewhere.** `--platform macos` (or `windows`) sends the build to a host of
@@ -280,7 +334,22 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     one, the one holding the change's build slot first, then the least busy
     (`--builder LABEL` to choose); with none ready, the holder first, and an unreachable
     one holds the job until it is back. A job no ready builder holds the slot of builds
-    cold, and its summary says so. `--cold` explicitly requests a fresh checkout and outputs,
+    cold, and its summary says so.
+    Builders also advertise their `[builder.sdk]` key names, not paths (hgl-ai#1690;
+    `builder list` shows them). The sender, `build compare` and the gate place a job only
+    on a builder whose keys cover the `sdk:` needs of the steps the builder will run: its
+    step selection, its trigger's `on` exclusions and the steps a running step needs. A
+    gate build's path-filtered steps may be skipped by the change, which the sender cannot
+    compare: their keys only prefer a builder, never refuse one. A builder that reports no
+    keys (an older one) is taken only when none advertises them. With none, the request is
+    refused at submit time naming the missing key. A build that
+    still does not run for a missing SDK (on any step) is asked again once, on another
+    builder that advertises every key of the steps that build selected: by the gate, and by a waiting `build run --platform` without
+    `--builder`; a detached or in-turn request gets the not-run receipt. The gate records
+    the retry with its request, so the retry's own missing SDK is the verdict for any gate
+    client, and acts on a not-run only once its final summary is written. Without that
+    summary (its builder gone, or its record), the retry needs every key the job may need,
+    and a spent retry is the verdict. `--cold` explicitly requests a fresh checkout and outputs,
   preserving the change's warm slot; it does not prefer the builder holding that slot. Cold
   jobs carry job format version 2, which an older builder rejects rather than silently
   building warm (hgl-ai#1066).
@@ -295,15 +364,61 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   summary says `worktree` (text `+worktree`). Worktree jobs carry job format version 3.
   With `[builder] worktree = true` on a seat host, `build run` without `--platform` uses this
   path through the host builder whose label is exactly `cfg.host`; false preserves the
-  in-process default. Production submission uses a temporary index for `read-tree`, `add -A`,
+  in-process default. The implementor's prompt follows the setting (hgl-ai#1797): with
+  it, `build run` returns once the job is sent and the turn ends after it, the receipt
+  starting the next turn with the summary (no `build wait` in the turn); without it, the
+  build runs in the turn's processes and the seat waits for its summary before the turn
+  ends. Each bridge reports the setting in its host record (`seat_builds`: `builder` or
+  `foreground`), and a controller turn's prompt carries `Seat builds: HOST MODE, ...` for
+  every host with seats (`unreported` from an older bridge). A foreground `build run` of a
+  whole recipe (no `--steps`) in an implementor's turn, on a host with a registered builder
+  labelled `cfg.host`, prints `this build holds the turn; [builder] worktree = true sends it
+  to the builder` before it starts, and still runs. Turning the setting on is the
+  operator's deployment step on each seat host. Production submission uses a temporary index for `read-tree`, `add -A`,
   `write-tree` and `commit-tree -p HEAD`, then exports through a temporary repository into
   `<work_root>/snapshots/<build-id>.bundle`. It changes no worktree file, real index or ref.
   Every newly created staging parent, including an absent work root, is made mode 0755;
   the staging directory is traversable and the published bundle mode 0444 regardless of the
   seat's umask. The builder fetches it read-only and removes that exact bundle on a terminal
   outcome, retaining it across retries. Submission returns immediately and notifies the
-  current seat. Ordinary `request::send` does not write `HGL_BUILD/run.<id>`; the builder's
-  claim CAS creates it. The coordinator/lander comparison path still records its queued run.
+  current seat. Ordinary `request::send` does not write `HGL_BUILD/run.<id>`; the builder
+  does (hgl-ai#1530). It takes the jobs in its inbox as they arrive, up to 64 beyond its
+  running builds, and starts them in the order they were sent (stream sequence), whether or
+  not a slot is free. Each waiting job shows as `queued` with `queue_position` (1 next) and
+  why it waits in `reason`, e.g. `3/3 slots busy` or, during a handover, `3/3 slots
+  busy, 2 by outgoing PID N`; `build status` and `build list` show it, and the builder record's `waiting`
+  (`builder list`: `queued N (why)`) counts them. A builder that stops, drains, hands over
+  or sleeps returns the jobs it has not started to its inbox. A job the hub still counts as
+  handed out that no process of the lane holds (one a former process took and did not
+  return) is older than any job taken since: nothing newer starts until it comes back,
+  at most its `ack_wait` later (`waiting for N earlier jobs a former builder process took
+  to come back`). It pulls for it even with its queue full, handing the newest held job
+  back for a second each time so the queue stays at its limit, and a process stops
+  counting a finished job as its own before acknowledging it. The hub is read before the
+  lane counts its own, from a fresh scan of its run registry (never the heartbeat's
+  cached count); a read or scan that fails makes it wait. Only run files marked
+  `# released before ack` count. An older builder acknowledges a job before it releases
+  the run, so while any of its runs is live nothing starts (`waiting for N jobs of an
+  older builder process to end`): during the handover that upgrades to this version the
+  incoming builder waits for the old builder's running jobs to end. A run file that
+  cannot be read makes it wait too. A job it handed back that is older than every job it
+  holds starts first, once pulled again; one that ages out of the notes stream (14 days)
+  meanwhile is never handed out again, and is forgotten, not waited for. Nothing whose
+  delivery has aged out counts as the lane's own: a run outlives its delivery, and its
+  credit would hide an older job (run files name their delivery's stream sequence).
+  The bound: the builder inbox hands out at most H + slots + 4 jobs unacknowledged (H = its held limit,
+  64; held, running, handed back and held elsewhere alike), set on the durable as
+  `max_ack_pending`, so the lane holds at most H and remembers at most that many handed
+  back, whatever the backlog; the rest wait in the inbox, and a job handed back still
+  comes back at the cap. A durable that had more handed out when the lane opened (a
+  former, higher cap) hands out nothing new until it is below the cap; the lane remembers
+  at most that inherited count, which only shrinks. It cannot remember fewer: a job the
+  hub counts and the lane cannot account for keeps the oldest waiting. An inbox read
+  never drops what it took: it bounds itself and
+  returns those jobs on a stall or an error. `build run --platform P
+  --detach`, and a remote or worktree build inside a turn, return once the hub records the
+  job and fail when nothing records it within 60 s; the job may still start later. The
+  coordinator/lander comparison path still records its queued run before sending.
   Every builder job's summary has `queued_ms`, from its note's stamp (whole seconds) to the
   start of execution; the builder record's `queue` and `hgl-ai builder list` show the last,
   mean and longest wait of its last 32 jobs.
@@ -315,8 +430,25 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     A native builder can set `[builder] step_memory_gib` to the usable GiB after
     reserving RAM for the OS, other services and any enclosing limit. The pool
     also leaves at least one eighth of physical RAM free. All builds on the lane
-    reserve each running step's full cap until the executor returns. During
-    handover a new pool waits for outgoing builds to finish.
+    reserve each running step's full cap until the executor returns. During a
+    handover the incoming builder takes jobs at once, up to `concurrency` less the
+    outgoing builder's running builds (hgl-ai#1530). Each pool publishes what it
+    holds in `logs/<label>.live/.pool.<pid>.<n>` (held with `flock`) and counts what
+    the other process's pool holds there, so a step waits for the bytes the outgoing
+    builds hold, not for them to end. A process with no pool, or a builder older than
+    this, publishes nothing: then the incoming pool counts only its own steps.
+    The ledger fails closed: each check and write is made under the registry's
+    `.gate`, a reservation counts only once written, and a gate, directory, read or
+    parse error, or a held file with no byte count, admits no step until it clears. A
+    record is the count and a newline, written last, so a write that stops part way is
+    never read as a smaller count. A pool whose last write failed rewrites its own
+    record first, under the gate, before it reads the others', so two torn pools recover. An
+    idle pool does the same each heartbeat, so a peer is not stopped on a record its owner
+    tore and left.
+    A pool smaller than the sum of the caps of the steps its builds run at once
+    serialises the lane: with production caps of 32-64 GiB, `step_memory_gib = 128`
+    runs about two steps at a time however many slots are free. Set it to at least
+    `concurrency` times the largest step cap the lane runs, or leave it unset.
     `[builder.parallel_revisions]` maps repository names to audited imported
     revision numbers. Removing an entry restores sequential execution for that
     repository. Concurrent steps require a native Linux builder with a recorded
@@ -464,6 +596,24 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     request slot, including candidates closed before admission. Verdict keys and shared dispatch intents expire
     after 15 days, measured from the hub's write time. While GitHub is on hold or
     unreachable, request slots stay queued for a later sweep.
+  - **At Ready** (hgl-ai#1741). The coordinator reads each `ready` note, and for a
+    repository whose gate names `verdicts` (and not `at_ready = false`) asks for them as
+    `build gate` does, for the head the pull request still has (PC-1), marking each job
+    `at_ready`. `HGL_STATE/coord.atready` claims the head by compare-and-set before the
+    ask, so a redelivered Ready, two coordinators or a restart start one build (PC-10,
+    PC-11). A Ready older than 6 h is left to the controller. A Ready at a newer head
+    cancels the older head's builds this rule sent while they are queued (found by their
+    dispatch intents, which name the repository; a cancellation that failed is kept and
+    retried, and the stop is kept 10 min past an older ask that had not finished, which
+    cancels its own build when it comes out of the gate); it stops none a
+    landing asked for, and none that a builder has started (a running build is not yet
+    stopped: hgl-ai#1806). A builder starts the jobs it holds that are not `at_ready`
+    first, so a landing's build is never behind one asked at Ready; a landing that finds
+    the pair's build queued as `at_ready` cancels it and asks as its own, and waits for
+    one already started. A `fail` of a build goes to the Ready's author as one note
+    with the summary, at once. What a landing requires does not change: the verdict is keyed by
+    head, `main` and recipe revision, and a pass counts only by that key or by the same
+    tree (hgl-ai#600).
   - `hgl-ai build gate REPO PR [--wait] [--timeout DUR]` does the same by hand. It prints
     each verdict for the head on the present `main` and asks for the missing or lost ones.
     `--wait` asks again each 30 s round, up to `--timeout` (default 2h). Exit 0 all pass,
@@ -492,6 +642,56 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     credential and write a verdict. Keep that file readable only by an OS user no agent
     runs as. Separate OS accounts, and verdicts signed by the builder's key, are
     hgl-ai#16. On a hub with one shared token, any client can write a verdict.
+- **BUILD-26 — Admission (hgl-ai#1662, slice 1).** Identical non-gate builder jobs on
+  one lane share one execution, whatever client sent them. When a lane claims a job,
+  before checkout, it computes the job's identity: the lane's label, repository, head,
+  `base` commit, PR or main trigger, recipe revision, the effective step plan,
+  `keep_going`, `cold`, worktree, and the lane's platform, arch, executor, image, SDK
+  prefixes and the versions of its configured tools and of the tools the plan needs. A
+  lane admits nothing before it has probed its configured tools. Requester, seat, issue
+  number, build id and note time are not part of it. The lane then reads
+  `HGL_BUILD/completion.admit.<digest>` (builder-written only) and, by compare-and-set
+  on the revision read, **leads** (no record, its own record, the leader ended without
+  a pass in the window, or the leader is gone), **follows** the running leader (its run
+  shows `attached to build ID on LABEL`) and takes its pass or fail, or **answers** from
+  the leader's pass if it ended within `[builder] reuse_pass_hours` (default 4, at most
+  24; 0: attach only). The leader keeps its result under
+  `completion.admit.<digest>.<id>` and the follower its leader in its job directory. Once
+  another job holds the record, the follower takes its leader's failure but never its
+  pass (later runs may have been judged): it is admitted afresh, as a new job would be.
+
+  Guarantees:
+  1. **Same work.** A job that did not run reports the result of an execution on its own
+     lane with its own identity. An execution under another recipe revision never ends
+     this identity's record with a pass or a fail: a leader records the key and revision
+     it leads, each attempt clears that first, and a judged result ends the record only
+     under the same revision.
+  2. **No stale pass.** A fail, a not-run or a stopped build never answers a new job. A
+     later run of the identity replaces the record, so an older pass answers nothing.
+     The window runs from the end of the execution that ran; an answer extends nothing.
+  3. **When in doubt, run.** On a hub error, a lost or unreadable local file, a restart,
+     a redelivery, a recipe change or `dedupe = false`, the job retries, is admitted
+     afresh as a new job would be, or runs. A second execution is the accepted cost.
+  4. **Bounded wait.** A follower waits at most its leader's budget (its steps' time
+     limits and 15 minutes); a leader whose builder is missing from three reads 5 s
+     apart is taken over.
+  5. **Gates untouched.** Gate jobs (`verdict`, `full`), projected train bases and a
+     `base` that is not a commit are not admitted. An answered job writes no verdict;
+     its summary and receipt carry its own id and requester, the leader's steps and
+     result, and `reused` (`from`, `host`, `how`: `attached` or `pass`).
+  6. **Proof.** The refusal and expiry paths are unit-tested on virtual time; an
+     integration test shows a resubmit loop as one recipe run; `dedupe = false` turns
+     admission off.
+
+  Limits: one lane only (sharing across lanes, and a tool known only as "on PATH" that
+  is upgraded on the lane inside the window, are hgl-ai#1747); admission happens at
+  claim, so a repeat still takes a queue place; a follower holds its build slot while it
+  waits, doing no work; after a leader is retried under another recipe revision, its old
+  record stays running until its budget ends (hgl-ai#1748). Worktree snapshots are
+  deterministic (fixed author, date and message), so the same worktree on the same HEAD
+  is one commit and one identity. The builder sweep removes records and results 48 hours
+  after their last write, except a record whose leader may still run. BUILD-15's
+  limitation on a shared builder credential applies to these records too.
 
 ## 2a. Proxy builders
 

@@ -646,6 +646,7 @@ async fn a_controller_batch_carries_failed_runs_and_advances_its_cursor() {
         commit: None,
         pr: None,
         merge: None,
+        forge: None,
         task: Some(hgl_ai_proto::EventTask {
             repo: "demo".into(),
             issue: 40,
@@ -655,6 +656,7 @@ async fn a_controller_batch_carries_failed_runs_and_advances_its_cursor() {
             kind: Kind::Assign,
             from: seat("claude"),
         }),
+        turn: None,
         ending: Some(hgl_ai_proto::EventEnding::Crashed { exit: Some(2) }),
         progress: Some("two files edited, nothing pushed".into()),
         retry: None,
@@ -792,11 +794,13 @@ async fn a_controller_batch_pages_failed_events_oldest_first() {
             commit: None,
             pr: None,
             merge: None,
+            forge: None,
             task: Some(hgl_ai_proto::EventTask {
                 repo: "demo".into(),
                 issue,
             }),
             note: None,
+            turn: None,
             ending: Some(hgl_ai_proto::EventEnding::Crashed { exit: Some(2) }),
             progress: Some("two files edited".into()),
             retry: None,
@@ -837,6 +841,120 @@ async fn a_controller_batch_pages_failed_events_oldest_first() {
     let second = &h.calls("codex")[1].stdin;
     assert!(second.contains("`w5-failed-c`"), "{second}");
     assert!(!second.contains("w5-failed-a"), "{second}");
+    stop_paused(tx, j).await;
+}
+
+/// hgl-ai#1670: after committed pages, a transient cursor read error neither replays the
+/// bootstrap window nor advances the cursor. The next healthy intake resumes after it.
+#[tokio::test(start_paused = true)]
+async fn a_cursor_read_error_leaves_committed_pages_pending_without_rewind() {
+    let mut h = harness();
+    let mut controller = h.cfg.seats[0].clone();
+    controller.name = seat("claude");
+    controller.role = Role::Controller;
+    controller.headless = true;
+    h.cfg.seats.push(controller);
+    h.cfg.validate().unwrap();
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    h.opts.controller_failed_max = 2;
+    h.bus.set_state(
+        "failed.seen.claude",
+        "{\"seq\":0,\"at\":\"2026-01-01T00:00:00Z\"}",
+    );
+    for (id, issue) in [
+        ("w5-failed-a", 40),
+        ("w5-failed-b", 41),
+        ("w5-failed-c", 42),
+        ("w5-failed-d", 43),
+        ("w5-failed-e", 44),
+    ] {
+        let mut event = hgl_ai_proto::Event::new(
+            id.into(),
+            "20261206T120000Z".into(),
+            "w5".into(),
+            hgl_ai_proto::EventKind::Failed,
+        );
+        event.task = Some(hgl_ai_proto::EventTask {
+            repo: "demo".into(),
+            issue,
+        });
+        event.ending = Some(hgl_ai_proto::EventEnding::Crashed { exit: Some(2) });
+        h.bus.push_event(event);
+    }
+    let (tx, j) = h.start(&["claude"]);
+
+    let q1 = h.bus.push(
+        "claude",
+        note(Kind::Question, "claude", 6, "[claude] Question: page one"),
+    );
+    paused_until("the first committed page", || h.bus.events(q1) == [Ev::Ack]).await;
+    let first = &h.calls("codex")[0].stdin;
+    assert!(first.contains("w5-failed-a") && first.contains("w5-failed-b"));
+    assert!(!first.contains("w5-failed-c"));
+    assert!(
+        h.bus
+            .state("failed.seen.claude")
+            .unwrap()
+            .contains("\"seq\":2")
+    );
+
+    let q2 = h.bus.push(
+        "claude",
+        note(Kind::Question, "claude", 6, "[claude] Question: page two"),
+    );
+    paused_until("the second committed page", || {
+        h.bus.events(q2) == [Ev::Ack]
+    })
+    .await;
+    let second = &h.calls("codex")[1].stdin;
+    assert!(second.contains("w5-failed-c") && second.contains("w5-failed-d"));
+    assert!(!second.contains("w5-failed-e"));
+    let saved = h.bus.state("failed.seen.claude").unwrap();
+    assert!(saved.contains("\"seq\":4"), "{saved}");
+
+    h.bus.fail_state_get("failed.seen.claude", 1);
+    let q3 = h.bus.push(
+        "claude",
+        note(
+            Kind::Question,
+            "claude",
+            6,
+            "[claude] Question: read failure",
+        ),
+    );
+    paused_until("the read-failed batch completed without events", || {
+        h.bus.events(q3) == [Ev::Ack]
+    })
+    .await;
+    let failed_read = &h.calls("codex")[2].stdin;
+    assert!(!failed_read.contains("w5-failed-"), "{failed_read}");
+    assert_eq!(
+        h.bus.state("failed.seen.claude").as_deref(),
+        Some(saved.as_str())
+    );
+
+    let q4 = h.bus.push(
+        "claude",
+        note(
+            Kind::Question,
+            "claude",
+            6,
+            "[claude] Question: healthy read",
+        ),
+    );
+    paused_until("the healthy batch resumed", || {
+        h.bus.events(q4) == [Ev::Ack]
+    })
+    .await;
+    let resumed = &h.calls("codex")[3].stdin;
+    assert!(resumed.contains("w5-failed-e"), "{resumed}");
+    assert!(!resumed.contains("w5-failed-a"), "{resumed}");
+    assert!(
+        h.bus
+            .state("failed.seen.claude")
+            .unwrap()
+            .contains("\"seq\":5")
+    );
     stop_paused(tx, j).await;
 }
 

@@ -15,11 +15,16 @@
 //! paths = ["crates/bridge/**", "Cargo.lock"] # optional pull request filter
 //! memcap_gb = 64                            # default 32; no cap on a Windows remote
 //! address_limit = false                     # sanitizer builds: no per-process address limit
+//! macos_debug = true                        # allow debugging within the same macOS step sandbox
 //! time = "40m"                              # default 60m
 //! parser = "cargo"                          # default lines
 //! needs = ["sdk:hgraph", "tool:cmake", "step:build"]
 //! artifacts = ["$HGL_AI_BUILD_DIR/ctest.xml"]
 //! patterns = { error = ['^ERROR: (?P<message>.*)'], warning = [] }   # parser `lines`
+//!
+//! # Top level: `inert = ["CHANGELOG.md", "docs/notes/**"]` names files no step reads. With
+//! # it (even `inert = []`), a changed path that no step's `paths` and no `inert` pattern
+//! # names selects every step (hgl-ai#1742).
 //!
 //! [[source]]                                # a pinned archive steps read offline
 //! name = "date"                             # needs = ["source:date"]
@@ -30,6 +35,10 @@
 //! name = "compiler"                         # needs = ["git:compiler"]
 //! repo = "compiler"
 //! rev = "d92d91d159c84a02343112bb92c667efd7983e41"
+//!
+//! [[generated]]                             # files a step regenerates and checks (hgl-ai#1750)
+//! step = "conformance-map"                  # the step that fails when they are stale
+//! paths = ["tests/conformance/rule-map.json"] # exact repository-relative files
 //! ```
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -58,6 +67,11 @@ pub struct Recipe {
     pub repo: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+    /// Patterns of files no step reads. Present (even empty), the recipe names every path:
+    /// a changed path that no step's `paths` and no `inert` pattern matches selects every
+    /// step. Absent, a path no step names selects nothing, as before (hgl-ai#1742).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inert: Option<Vec<String>>,
     #[serde(rename = "step")]
     pub steps: Vec<Step>,
     /// Pinned archives the dependency fetch stages for steps that need them.
@@ -66,6 +80,21 @@ pub struct Recipe {
     /// Pinned fleet repositories the builder stages through its checkout transport.
     #[serde(default, rename = "git", skip_serializing_if = "Vec::is_empty")]
     pub git_dependencies: Vec<GitDependency>,
+    /// Files the repository generates, each set with the step that checks them.
+    #[serde(default, rename = "generated", skip_serializing_if = "Vec::is_empty")]
+    pub generated: Vec<Generated>,
+}
+
+/// Generated files and the step that checks they are current (hgl-ai#1750). The gate
+/// carries a clean review over a change in these files alone when that step passed on the
+/// tree that lands. Declared with the steps, so the two cannot drift: a declaration that
+/// names no step is refused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Generated {
+    pub step: String,
+    /// Exact repository-relative file paths, no patterns.
+    pub paths: Vec<String>,
 }
 
 /// A pinned commit exposed to steps as a local bare repository at `HGL_AI_GIT_<NAME>`.
@@ -150,6 +179,14 @@ pub(crate) fn cargo_group_ok(group: &str) -> bool {
         )
 }
 
+/// Git pathspecs that match every path none of `patterns` matches: the whole tree less
+/// each pattern, read as a step's `paths` are (hgl-ai#1742).
+pub fn unnamed_pathspecs(patterns: &[String]) -> Vec<String> {
+    std::iter::once(":(top)".to_owned())
+        .chain(patterns.iter().map(|p| format!(":(exclude,top,glob){p}")))
+        .collect()
+}
+
 /// The environment variable a staged source is given in: `HGL_AI_SOURCE_<NAME>`.
 pub fn source_var(name: &str) -> String {
     format!(
@@ -228,6 +265,9 @@ pub struct Step {
     /// where the cap falls back to one (`hgl-ai cap --no-address-limit`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address_limit: Option<bool>,
+    /// Allow a debugger to access processes in the same macOS builder-step sandbox.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub macos_debug: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time: Option<String>,
     #[serde(default)]
@@ -326,6 +366,11 @@ fn path_pattern_ok(pattern: &str) -> bool {
             .all(|part| !matches!(part, "" | "." | "..") && (part == "**" || !part.contains("**")))
 }
 
+/// A declared generated file is one exact path: no pattern, nothing that leaves the checkout.
+fn generated_path_ok(path: &str) -> bool {
+    path_pattern_ok(path) && !path.contains(['*', '?', '{', '}', '!'])
+}
+
 impl Step {
     /// The command on `p`, if the step has one there.
     pub fn run_for(&self, p: Platform) -> Option<&str> {
@@ -407,7 +452,32 @@ impl Recipe {
                 return bad(format!("env name {k:?}"));
             }
         }
+        if let Some(inert) = &self.inert
+            && !inert.iter().all(|p| path_pattern_ok(p))
+        {
+            return bad("inert must be repository-relative globs".into());
+        }
         let mut seen = BTreeSet::new();
+        let mut declared = BTreeSet::new();
+        for g in &self.generated {
+            let at = |m: &str| RecipeError::Invalid(format!("generated {:?}: {m}", g.step));
+            if !self.steps.iter().any(|s| s.name == g.step) {
+                return Err(at("names no step of the recipe"));
+            }
+            if g.paths.is_empty() {
+                return Err(at("paths must be nonempty"));
+            }
+            for p in &g.paths {
+                if !generated_path_ok(p) {
+                    return Err(at(&format!(
+                        "path {p:?}: use an exact repository-relative file"
+                    )));
+                }
+                if !declared.insert(p.as_str()) {
+                    return Err(at(&format!("path {p:?} is declared twice")));
+                }
+            }
+        }
         for s in &self.steps {
             let at = |m: &str| RecipeError::Invalid(format!("step {:?}: {m}", s.name));
             if !name_ok(&s.name) {
@@ -503,6 +573,36 @@ impl Recipe {
             }
         }
         Ok(())
+    }
+
+    /// Every pattern a step's `paths` or the recipe's `inert` list names, from all steps
+    /// whatever their platform. `None` when the recipe has no `inert` list: it does not
+    /// claim to name every path (hgl-ai#1742).
+    pub fn named_patterns(&self) -> Option<Vec<String>> {
+        self.inert.as_ref()?;
+        Some(self.every_named_pattern())
+    }
+
+    /// [`Recipe::named_patterns`] whether or not the recipe has an `inert` list.
+    pub fn every_named_pattern(&self) -> Vec<String> {
+        self.steps
+            .iter()
+            .filter_map(|s| s.paths.as_deref())
+            .flatten()
+            .chain(self.inert.iter().flatten())
+            .cloned()
+            .collect()
+    }
+
+    /// The `git` arguments that list, NUL-separated, each tracked file no step's `paths`
+    /// and no `inert` pattern matches (`hgl-ai build recipe check --tracked`).
+    pub fn unnamed_files_args(&self) -> Vec<String> {
+        // As the planner reads them, whatever GIT_LITERAL_PATHSPECS says.
+        ["--no-literal-pathspecs", "ls-files", "-z", "--"]
+            .map(String::from)
+            .into_iter()
+            .chain(unnamed_pathspecs(&self.every_named_pattern()))
+            .collect()
     }
 
     /// The steps that run on `p`, in order; `only` selects some of them by name.
@@ -650,6 +750,48 @@ time = "40m"
         }
     }
 
+    /// hgl-ai#1750: generated files name a step of the recipe and exact files.
+    #[test]
+    fn generated_files_name_a_step_and_exact_paths() {
+        let step = "[[step]]\nname = \"check\"\nrun = \"x\"\n";
+        let ok = format!(
+            "repo = \"x\"\n{step}[[generated]]\nstep = \"check\"\npaths = [\"a/map.json\"]\n"
+        );
+        let r = Recipe::parse(&ok).unwrap();
+        assert_eq!(r.generated[0].step, "check");
+        assert_eq!(r.generated[0].paths, ["a/map.json"]);
+        assert_eq!(Recipe::parse(&toml::to_string(&r).unwrap()).unwrap(), r);
+        assert!(
+            Recipe::parse(&format!("repo = \"x\"\n{step}"))
+                .unwrap()
+                .generated
+                .is_empty()
+        );
+
+        for (decl, want) in [
+            ("step = \"nope\"\npaths = [\"a\"]", "names no step"),
+            ("step = \"check\"\npaths = []", "nonempty"),
+            ("step = \"check\"\npaths = [\"a/**\"]", "exact"),
+            ("step = \"check\"\npaths = [\"../a\"]", "exact"),
+            ("step = \"check\"\npaths = [\"a/\"]", "exact"),
+            ("step = \"check\"\npaths = [\"a\", \"a\"]", "twice"),
+        ] {
+            let text = format!("repo = \"x\"\n{step}[[generated]]\n{decl}\n");
+            let e = Recipe::parse(&text).unwrap_err().to_string();
+            assert!(e.contains(want), "{decl}: {e}");
+        }
+        let twice = format!(
+            "repo = \"x\"\n{step}[[generated]]\nstep = \"check\"\npaths = [\"a\"]\n\
+             [[generated]]\nstep = \"check\"\npaths = [\"a\"]\n"
+        );
+        assert!(
+            Recipe::parse(&twice)
+                .unwrap_err()
+                .to_string()
+                .contains("twice")
+        );
+    }
+
     const SUM: &str = "56e05531ee8994124eeb498d0e6a5e1c3b9d4fccbecdf555fe266631368fb55f";
 
     fn with_source(name: &str, url: &str, sha256: &str, need: &str) -> String {
@@ -709,6 +851,38 @@ time = "40m"
             let e = Recipe::parse(&text).unwrap_err().to_string();
             assert!(e.contains(want), "{text}: {e}");
         }
+    }
+
+    #[test]
+    fn inert_is_optional_validated_and_round_trips() {
+        let text = "repo = 'demo'\n[[step]]\nname = 'a'\nrun = 'x'\npaths = ['src/**']\n";
+        let plain = Recipe::parse(text).unwrap();
+        assert_eq!(plain.inert, None);
+        assert_eq!(plain.named_patterns(), None);
+        assert!(!toml::to_string(&plain).unwrap().contains("inert"));
+        for (inert, count) in [("[]", 1), ("['CHANGELOG.md', 'notes/**']", 3)] {
+            let r =
+                Recipe::parse(&format!("repo = 'demo'\ninert = {inert}\n{}", &text[14..])).unwrap();
+            assert_eq!(r.named_patterns().unwrap().len(), count, "{inert}");
+            assert_eq!(Recipe::parse(&toml::to_string(&r).unwrap()).unwrap(), r);
+        }
+        for bad in [
+            "['']",
+            "['../x']",
+            "['a/./b']",
+            "['a\\\\b']",
+            "['a:b']",
+            "['x**']",
+            "['/x']",
+        ] {
+            let t = format!("repo = 'demo'\ninert = {bad}\n{}", &text[14..]);
+            let e = Recipe::parse(&t).unwrap_err().to_string();
+            assert!(e.contains("inert"), "{bad}: {e}");
+        }
+        assert_eq!(
+            unnamed_pathspecs(&["a/**".into(), "b".into()]),
+            [":(top)", ":(exclude,top,glob)a/**", ":(exclude,top,glob)b"]
+        );
     }
 
     #[test]

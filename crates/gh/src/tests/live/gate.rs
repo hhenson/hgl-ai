@@ -46,14 +46,14 @@ async fn gate_builds_write_verdicts_and_a_moved_main_is_built_again() {
         "git/ref/heads/main",
         &format!("{{\"object\":{{\"sha\":\"{m1}\"}}}}"),
     );
-    let (h0, m0, by_hand) = crate::builds::gate(&fake, &st, b, &builds, "demo", 7)
+    let (h0, m0, by_hand) = crate::builds::gate(&fake, &st, b, &builds, "demo", 7, None)
         .await
         .unwrap();
     assert_eq!((h0.as_str(), m0.as_str()), (head.as_str(), m1.as_str()));
     assert_eq!(by_hand, vec![(name.to_string(), first.clone())]);
     st.gates.get_mut("demo").unwrap().verdicts.clear();
     assert!(
-        crate::builds::gate(&fake, &st, b, &builds, "demo", 7)
+        crate::builds::gate(&fake, &st, b, &builds, "demo", 7, None)
             .await
             .is_err()
     );
@@ -90,6 +90,63 @@ async fn gate_builds_write_verdicts_and_a_moved_main_is_built_again() {
         VerdictState::NotRun(why) => assert!(why.contains("does not merge"), "{why}"),
         other => panic!("{other:?}"),
     }
+    r.stop().await;
+}
+
+/// hgl-ai#1750: the declaration comes from the hub's active recipe, and the proof of its
+/// step comes from the summary of a real build: its tree must be the tree that lands.
+#[cfg(feature = "integration-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_real_builds_step_proves_the_generated_check_only_on_its_own_tree() {
+    use crate::builds::VerdictState;
+    use crate::gate::generated::{Evidence, GeneratedCarry, Proof, declared, evidence, judge};
+    let Some(r) = GateRig::start(true).await else {
+        return;
+    };
+    let (b, head, m1, name) = (&r.b, r.head.clone(), r.m1.clone(), r.name);
+    assert!(declared(Some(b), "demo").await.is_empty());
+    let text = format!("{GATE_RECIPE}[[generated]]\nstep = \"check\"\npaths = [\"g.txt\"]\n");
+    hgl_ai_build::store::recipe_put(b, &text, None)
+        .await
+        .unwrap();
+    let decl = declared(Some(b), "demo").await;
+    assert_eq!(decl.len(), 1);
+    assert_eq!(decl[0].paths, ["g.txt"]);
+
+    let first = judged(b, &controller_builds(), name, &head, &m1).await;
+    let VerdictState::Pass(raw) = &first else {
+        panic!("{first:?}")
+    };
+    let tree = git(&r.seed, &["rev-parse", &format!("{head}^{{tree}}")]);
+    let seen = evidence(Some(b), "demo", &[(name.to_string(), first.clone())])
+        .await
+        .unwrap();
+    let id = VerdictValue::parse(raw).unwrap().id.unwrap();
+    assert!(matches!(
+        &seen[..],
+        [Evidence::Built { id: built, tree: Some(t), steps, .. }]
+            if *built == id && *t == tree
+                && steps.iter().any(|(n, s)| n == "check" && *s == hgl_ai_proto::build::StepStatus::Pass)
+    ));
+    let carry = GeneratedCarry::new(&decl, vec![m1.clone()], &["g.txt".to_string()].into());
+    assert!(matches!(
+        judge(&carry, Some(&tree), &seen),
+        Proof::Passed(checks) if checks.len() == 1 && checks[0].build == id
+    ));
+    // The check ran on another tree than the one that lands.
+    assert!(matches!(
+        judge(&carry, Some(&m1), &seen),
+        Proof::Refused(why) if why.contains("not the tree that lands")
+    ));
+    // A build that has no such step proves nothing about it.
+    let other = GeneratedCarry {
+        steps: vec!["lint".into()],
+        ..carry
+    };
+    assert!(matches!(
+        judge(&other, Some(&tree), &seen),
+        Proof::Refused(_)
+    ));
     r.stop().await;
 }
 
@@ -229,6 +286,7 @@ async fn the_same_tree_after_a_landing_ahead_reuses_the_verdict() {
     let moved = hgl_ai_build::request::BuildMove {
         through: u64::MAX - 1,
         job: BuildJob {
+            at_ready: false,
             train_base: Vec::new(),
             v: hgl_ai_proto::build::BUILD_VERSION,
             id: id.clone(),
@@ -358,9 +416,12 @@ async fn a_lost_running_with_a_queued_replacement_is_asked_once() {
         free_gb: None,
         toolchains: Default::default(),
         missing_toolchains: Default::default(),
+        sdks: None,
         updated_at: hgl_ai_proto::utc_now_stamp(),
         restarts: None,
         outgoing: None,
+        waiting: None,
+        takeover_pending: false,
         remote_boot: None,
         restart_window: None,
     };
@@ -434,6 +495,7 @@ async fn a_lost_running_with_a_queued_replacement_is_asked_once() {
     // r3's minor: that build, stopped and queued again, with `parked` now draining: lost,
     // and asked of another builder (here none is live).
     let job = BuildJob {
+        at_ready: false,
         train_base: Vec::new(),
         v: hgl_ai_proto::build::BUILD_VERSION,
         id: "20261127-120000-ffffff".into(),
@@ -674,6 +736,378 @@ async fn gate_queue_attaches_cancels_and_recovers_without_a_heartbeat() {
     );
 }
 
+/// hgl-ai#1690: a gate build places only on builders whose advertised `[builder.sdk]`
+/// keys cover the recipe's, and a missing-SDK result from a stale record is asked again
+/// once, on another builder that advertises the key; a second one is the verdict.
+#[tokio::test]
+async fn a_missing_sdk_gate_build_is_retried_once_on_a_builder_that_has_it() {
+    missing_sdk_retry(None, None).await;
+}
+
+/// r22: the same when each build's first not-run step lacks a tool and a later one the
+/// SDK (a gate build keeps going): the masked SDK is still retried once, and the retry's
+/// is still the verdict for a fresh coordinator.
+#[tokio::test]
+async fn a_missing_sdk_behind_a_missing_tool_is_retried_once() {
+    missing_sdk_retry(Some(TOOL), None).await;
+}
+
+/// r6 (review 8379): the same when each build's first not-run step is a Cargo cache
+/// miss and a later one lacks the SDK: the recorded missing SDK wins over cache recovery,
+/// on the first build (an SDK retry) and on the retry (the verdict, for a fresh
+/// coordinator too).
+#[tokio::test]
+async fn a_missing_sdk_behind_a_cache_miss_is_retried_once() {
+    missing_sdk_retry(Some(hgl_ai_build::store::CARGO_CACHE_MISS), None).await;
+}
+
+/// r22 (review 8256): the retry's final summary never comes. Its builder went away after
+/// the verdict (its `Running` record stale), or the record is gone: the verdict's first
+/// reason is a missing tool, and no coordinator may ask for a third build.
+#[tokio::test]
+async fn a_spent_sdk_retry_without_its_summary_from_a_stale_builder_is_final() {
+    missing_sdk_retry(Some(TOOL), Some((Gone::Stale, TOOL))).await;
+}
+
+#[tokio::test]
+async fn a_spent_sdk_retry_without_its_run_record_is_final() {
+    missing_sdk_retry(Some(TOOL), Some((Gone::Absent, TOOL))).await;
+}
+
+/// r22 (review on 3b971692): the same when the spent retry reports a Cargo cache miss.
+/// Cache recovery may not ask for a third build that only soft SDK needs would place.
+#[tokio::test]
+async fn a_spent_sdk_retry_reporting_a_cache_miss_from_a_stale_builder_is_final() {
+    missing_sdk_retry(
+        Some(TOOL),
+        Some((Gone::Stale, hgl_ai_build::store::CARGO_CACHE_MISS)),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_spent_sdk_retry_reporting_a_cache_miss_without_its_run_record_is_final() {
+    missing_sdk_retry(
+        Some(TOOL),
+        Some((Gone::Absent, hgl_ai_build::store::CARGO_CACHE_MISS)),
+    )
+    .await;
+}
+
+const TOOL: &str = "needs tool:cmake: not on PATH";
+
+/// How a build's final summary is unavailable to the gate (review 8256).
+#[derive(Clone, Copy, PartialEq)]
+enum Gone {
+    /// Its builder went away after the verdict; its `Running` record stays.
+    Stale,
+    /// Its run record is gone.
+    Absent,
+}
+
+/// Make `run`'s final summary unavailable as `gone` says.
+async fn lose_summary(r: &GateRig, run: &hgl_ai_proto::build::Summary, gone: Gone) {
+    match gone {
+        Gone::Stale => r.b.builder_del(&run.host).await.unwrap(),
+        Gone::Absent => {
+            r.b.build_del(&hgl_ai_proto::build::run_key(&run.id))
+                .await
+                .unwrap()
+        }
+    }
+}
+
+/// r22 (review 8213): the builder writes a not-run verdict before its final run record.
+/// Stage that interval: the run `Running`, the verdict `not-run` with `reason`; a gate
+/// call, from the same and from a fresh coordinator, waits and asks for no build.
+async fn not_run_before_its_summary(
+    r: &GateRig,
+    builds: &crate::builds::GateBuilds,
+    host: &str,
+    reason: &str,
+) -> hgl_ai_proto::build::Summary {
+    use crate::builds::{VerdictState, verdict_state};
+    use hgl_ai_build::store;
+    use hgl_ai_proto::build::{BuildStatus, VerdictValue, VerdictWord};
+    let mut run = store::runs(&r.b, None, false, 10)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|s| s.host == host && !s.status.is_final())
+        .unwrap();
+    run.status = BuildStatus::Running;
+    store::run_put(&r.b, &run).await.unwrap();
+    let rev = r.rev().await;
+    let v = VerdictValue {
+        head: r.head.clone(),
+        main: r.m1.clone(),
+        word: VerdictWord::NotRun,
+        id: Some(run.id.clone()),
+        builder: Some(host.into()),
+        recipe: Some(rev),
+        delivery: None,
+        until: None,
+        tree: None,
+        full: false,
+        reason: Some(reason.into()),
+    };
+    let key = hgl_ai_proto::build::verdict_key("demo", 7, r.name, &r.head, &r.m1, rev);
+    r.b.verdict_put(&key, &v.render()).await.unwrap();
+    let runs = store::runs(&r.b, None, false, 10).await.unwrap().len();
+    for client in [builds, &controller_builds()] {
+        let state = verdict_state(Some(&r.b), Some(client), "demo", 7, r.name, &r.head, &r.m1)
+            .await
+            .unwrap();
+        assert!(
+            matches!(&state, VerdictState::Building(s) if s.contains("waiting for its summary")),
+            "{state:?}"
+        );
+    }
+    assert_eq!(
+        store::runs(&r.b, None, false, 10).await.unwrap().len(),
+        runs
+    );
+    run
+}
+
+async fn missing_sdk_retry(first: Option<&str>, gone: Option<(Gone, &str)>) {
+    use crate::builds::{VerdictState, verdict_state};
+    use hgl_ai_build::{request, store};
+    use hgl_ai_proto::build::{BuildStatus, StepStatus, StepSummary};
+    let Some(r) = GateRig::start(false).await else {
+        return;
+    };
+    let recipe = "repo = \"demo\"\n[[step]]\nname = \"tools\"\nrun = \"true\"\n[[step]]\nname = \"check\"\nrun = \"true\"\nneeds = [\"sdk:hgraph-sdks\"]\n";
+    store::recipe_put(&r.b, recipe, None).await.unwrap();
+    let keys = |k: &[&str]| Some(k.iter().map(|k| k.to_string()).collect());
+    let mut parked = super::train::parked_builder(&r).await;
+    parked.busy = 0;
+    parked.sdks = keys(&[]);
+    r.b.builder_put(&parked).await.unwrap();
+    let builds = controller_builds();
+    let request = async || {
+        verdict_state(Some(&r.b), Some(&builds), "demo", 7, r.name, &r.head, &r.m1)
+            .await
+            .unwrap()
+    };
+    // The only builder advertises no hgraph-sdks: refused, naming the key.
+    assert!(
+        matches!(request().await, VerdictState::Missing(Some(s)) if s.contains("sdk:hgraph-sdks") && s.contains("parked lacks")),
+    );
+    // Its stale record now claims the key: the build goes there and does not run.
+    parked.sdks = keys(&["hgraph-sdks"]);
+    r.b.builder_put(&parked).await.unwrap();
+    assert!(matches!(request().await, VerdictState::Building(s) if s.ends_with("of parked")));
+    let not_run = async |host: &str| {
+        let reason = match first {
+            Some(first) => first.to_string(),
+            None => request::missing_sdk_reason("hgraph-sdks"),
+        };
+        let mut run = not_run_before_its_summary(&r, &builds, host, &reason).await;
+        run.status = BuildStatus::NotRun;
+        let mut tools = StepSummary::new("tools", StepStatus::Pass);
+        if let Some(first) = first {
+            tools.status = StepStatus::NotRun;
+            tools.reason = Some(first.into());
+        }
+        let mut st = StepSummary::new("check", StepStatus::NotRun);
+        st.reason = Some(request::missing_sdk_reason("hgraph-sdks"));
+        run.steps = vec![tools, st];
+        store::run_put(&r.b, &run).await.unwrap();
+    };
+    let verdict = match (gone, first) {
+        (Some((_, reason)), _) | (None, Some(reason)) => reason,
+        (None, None) => "needs sdk:hgraph-sdks",
+    };
+    not_run("parked").await;
+    // No other builder advertises it: nothing is asked.
+    assert!(
+        matches!(request().await, VerdictState::Missing(Some(s)) if s.contains("no other live") && s.contains("sdk:hgraph-sdks")),
+    );
+    let mut spare = parked.clone();
+    spare.label = "spare".into();
+    spare.inbox = hgl_ai_proto::build::builder_inbox("spare").unwrap();
+    let mut unknown = spare.clone();
+    unknown.label = "unknown".into();
+    unknown.inbox = hgl_ai_proto::build::builder_inbox("unknown").unwrap();
+    unknown.sdks = None;
+    r.b.builder_put(&unknown).await.unwrap();
+    r.b.builder_put(&spare).await.unwrap();
+    assert!(matches!(request().await, VerdictState::Building(s) if s.ends_with("of spare")));
+    // The retry did not run either: no third ask.
+    let mut runs = 2;
+    match gone {
+        None => not_run("spare").await,
+        Some((gone, reason)) => {
+            let run = not_run_before_its_summary(&r, &builds, "spare", reason).await;
+            lose_summary(&r, &run, gone).await;
+            if gone == Gone::Absent {
+                runs = 1;
+            }
+        }
+    }
+    let state = request().await;
+    assert!(
+        matches!(&state, VerdictState::NotRun(s) if s.contains(verdict)),
+        "{state:?}"
+    );
+    // r25: a fresh coordinator, which remembers no ask, reads the spent retry from the
+    // hub and asks no more either.
+    for _ in 0..2 {
+        let fresh = controller_builds();
+        let state = verdict_state(Some(&r.b), Some(&fresh), "demo", 7, r.name, &r.head, &r.m1)
+            .await
+            .unwrap();
+        assert!(
+            matches!(&state, VerdictState::NotRun(s) if s.contains(verdict)),
+            "{state:?}"
+        );
+    }
+    assert_eq!(
+        store::runs(&r.b, None, false, 10).await.unwrap().len(),
+        runs
+    );
+}
+
+/// r22: path-gated steps need A, B and C. The first build selected A and B and lacked B
+/// (its builder has A and C). The retry needs A and B: not the less busy spare with B and
+/// C, which would lack A, but the builder with A and B.
+#[tokio::test]
+async fn the_sdk_retry_needs_every_key_the_build_selected() {
+    selected_keys_retry(None).await;
+}
+
+/// r22 (review 8256): the first build's final summary never comes (its builder went away,
+/// or its record is gone), so which steps it selected is unknown. The retry then needs
+/// every key the gate build may need: neither the B+C spare nor the A+B builder, but one
+/// with A, B and C, or none.
+#[tokio::test]
+async fn an_sdk_retry_after_a_stale_builder_needs_every_key() {
+    selected_keys_retry(Some(Gone::Stale)).await;
+}
+
+#[tokio::test]
+async fn an_sdk_retry_without_a_run_record_needs_every_key() {
+    selected_keys_retry(Some(Gone::Absent)).await;
+}
+
+async fn selected_keys_retry(gone: Option<Gone>) {
+    use crate::builds::{VerdictState, verdict_state};
+    use hgl_ai_build::{request, store};
+    use hgl_ai_proto::build::{BuildStatus, StepSelection, StepStatus, StepSummary};
+    let Some(r) = GateRig::start(false).await else {
+        return;
+    };
+    let step = |n: &str| {
+        format!(
+            "[[step]]\nname = \"{n}\"\nrun = \"true\"\npaths = [\"{n}/**\"]\nneeds = [\"sdk:{n}\"]\n"
+        )
+    };
+    let recipe = format!("repo = \"demo\"\n{}{}{}", step("a"), step("b"), step("c"));
+    store::recipe_put(&r.b, &recipe, None).await.unwrap();
+    let parked = super::train::parked_builder(&r).await;
+    let lane = |label: &str, busy: u32, keys: &[&str]| {
+        let mut b = parked.clone();
+        b.label = label.into();
+        b.inbox = hgl_ai_proto::build::builder_inbox(label).unwrap();
+        b.slots = 4;
+        b.busy = busy;
+        b.sdks = Some(keys.iter().map(|k| k.to_string()).collect());
+        b
+    };
+    r.b.builder_put(&lane("parked", 0, &["a", "c"]))
+        .await
+        .unwrap();
+    r.b.builder_put(&lane("spare", 1, &["b", "c"]))
+        .await
+        .unwrap();
+    r.b.builder_put(&lane("third", 2, &["a", "b"]))
+        .await
+        .unwrap();
+    let builds = controller_builds();
+    let request = async || {
+        verdict_state(Some(&r.b), Some(&builds), "demo", 7, r.name, &r.head, &r.m1)
+            .await
+            .unwrap()
+    };
+    // No builder covers every soft key: the least busy takes it.
+    assert!(matches!(request().await, VerdictState::Building(s) if s.ends_with("of parked")));
+    // The spare is now idle, the third busier.
+    r.b.builder_put(&lane("spare", 0, &["b", "c"]))
+        .await
+        .unwrap();
+    // Before the summary, only the verdict's missing B is known: the gate waits.
+    let mut run =
+        not_run_before_its_summary(&r, &builds, "parked", &request::missing_sdk_reason("b")).await;
+    if let Some(gone) = gone {
+        lose_summary(&r, &run, gone).await;
+        let runs = store::runs(&r.b, None, false, 10).await.unwrap().len();
+        for client in [&builds, &controller_builds()] {
+            let state = verdict_state(Some(&r.b), Some(client), "demo", 7, r.name, &r.head, &r.m1)
+                .await
+                .unwrap();
+            assert!(
+                matches!(&state, VerdictState::Missing(Some(s)) if s.contains("sdk:a, sdk:b, sdk:c")),
+                "{state:?}"
+            );
+        }
+        assert_eq!(
+            store::runs(&r.b, None, false, 10).await.unwrap().len(),
+            runs
+        );
+        r.b.builder_put(&lane("full", 3, &["a", "b", "c"]))
+            .await
+            .unwrap();
+        let state = request().await;
+        assert!(
+            matches!(&state, VerdictState::Building(s) if s.ends_with("of full")),
+            "{state:?}"
+        );
+        return;
+    }
+    run.status = BuildStatus::NotRun;
+    let mut a = StepSummary::new("a", StepStatus::Pass);
+    a.selection = Some(StepSelection::Matched);
+    let mut b = StepSummary::new("b", StepStatus::NotRun);
+    b.selection = Some(StepSelection::Matched);
+    b.reason = Some(request::missing_sdk_reason("b"));
+    let mut c = StepSummary::new("c", StepStatus::Skipped);
+    c.selection = Some(StepSelection::Unrelated);
+    run.steps = vec![a, b, c];
+    store::run_put(&r.b, &run).await.unwrap();
+    let state = request().await;
+    assert!(
+        matches!(&state, VerdictState::Building(s) if s.ends_with("of third")),
+        "{state:?}"
+    );
+}
+
+/// hgl-ai#1690 r25: a gate build's SDK steps that its path filter or trigger may skip
+/// never refuse placement: a docs-only change still gets its verdict built, preferably on
+/// a builder that has the SDK.
+#[tokio::test]
+async fn path_filtered_and_main_only_sdk_steps_do_not_refuse_a_gate_build() {
+    use crate::builds::{VerdictState, verdict_state};
+    use hgl_ai_build::store;
+    let Some(r) = GateRig::start(false).await else {
+        return;
+    };
+    let recipe = "repo = \"demo\"\n[[step]]\nname = \"docs\"\nrun = \"true\"\n[[step]]\nname = \"compiler\"\nrun = \"true\"\npaths = [\"src/**\"]\nneeds = [\"sdk:hgraph-sdks\"]\n[[step]]\nname = \"pack\"\nrun = \"true\"\non = [\"main\", \"release\"]\nneeds = [\"sdk:signing\"]\n";
+    store::recipe_put(&r.b, recipe, None).await.unwrap();
+    let mut parked = super::train::parked_builder(&r).await;
+    parked.busy = 0;
+    parked.sdks = Some(Default::default());
+    r.b.builder_put(&parked).await.unwrap();
+    let builds = controller_builds();
+    let state = verdict_state(Some(&r.b), Some(&builds), "demo", 7, r.name, &r.head, &r.m1)
+        .await
+        .unwrap();
+    assert!(
+        matches!(&state, VerdictState::Building(s) if s.ends_with("of parked")),
+        "{state:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_preexisting_builder_delivery_can_supply_another_pr_on_the_same_pair() {
     use hgl_ai_build::{request, store};
@@ -688,6 +1122,7 @@ async fn a_preexisting_builder_delivery_can_supply_another_pr_on_the_same_pair()
         ("20261127-150000-fedcba", Some(r.name.to_owned())),
     ] {
         let job = BuildJob {
+            at_ready: false,
             train_base: Vec::new(),
             v: BUILD_VERSION,
             id: id.into(),
@@ -741,6 +1176,7 @@ async fn a_pending_cold_job_is_not_adopted_by_a_warm_gate_request() {
     let b = super::train::parked_builder(&r).await;
     let id = "20261127-150000-c01d00";
     let job = BuildJob {
+        at_ready: false,
         train_base: Vec::new(),
         v: COLD_BUILD_VERSION,
         id: id.into(),

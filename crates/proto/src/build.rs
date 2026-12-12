@@ -151,6 +151,7 @@ impl StepStatus {
 pub enum StepSelection {
     Unrelated,
     Matched,
+    Unnamed,
     Unavailable,
     Required,
     Full,
@@ -164,6 +165,7 @@ impl StepSelection {
         match self {
             Self::Unrelated => "no changed paths matched",
             Self::Matched => "changed paths matched",
+            Self::Unnamed => "a changed path no step or inert pattern names",
             Self::Unavailable => "changed paths unavailable",
             Self::Required => "required by a selected step",
             Self::Full => "full build",
@@ -231,6 +233,10 @@ pub struct StepSummary {
     /// Why the trigger selector (`on`) omitted this step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger_skip: Option<TriggerSkip>,
+    /// How many changed paths an iteration build gave the step to choose its own tests
+    /// from (hgl-ai#1698). Never on a gate build; a summary with one is no verdict.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_paths: Option<u32>,
     /// The step's log (stdout and stderr together), which byte ranges refer to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log: Option<String>,
@@ -261,6 +267,7 @@ impl StepSummary {
             reason: None,
             selection: None,
             trigger_skip: None,
+            changed_paths: None,
             log: None,
             log_bytes: 0,
             errors: 0,
@@ -393,10 +400,17 @@ pub struct Summary {
     /// worktree as it stands, not a pushed commit. It gives no verdict.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub worktree: bool,
+    /// This build ran nothing itself: it carries the result of an identical execution
+    /// (BUILD-26, hgl-ai#1662).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reused: Option<Reused>,
     /// How long the job waited, from its note's stamp (whole seconds) to the start of its
     /// execution on the builder, in milliseconds (hgl-ai#1321). `None` for a local run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queued_ms: Option<u64>,
+    /// A queued builder job's place in its builder's queue, 1 first (hgl-ai#1530).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_position: Option<u32>,
     pub status: BuildStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -431,18 +445,39 @@ pub struct Summary {
 }
 
 impl Summary {
+    /// How long it has run as of `now`. A running build's record is written at step
+    /// boundaries, so its `wall_ms` stands still through a long step; this counts on from
+    /// `started_at` (hgl-ai#1712). In any other state, `wall_ms`.
+    pub fn wall_ms_at(&self, now: chrono::DateTime<chrono::Utc>) -> u64 {
+        if self.status != BuildStatus::Running {
+            return self.wall_ms;
+        }
+        let Some(start) = crate::parse_stamp(&self.started_at) else {
+            return self.wall_ms;
+        };
+        let since = u64::try_from((now - start).num_milliseconds()).unwrap_or(0);
+        self.wall_ms.max(since)
+    }
+
     /// Every applicable step ran as part of a full build: none was chosen or left out by
     /// its path filter (hgl-ai#1073), and no non-trigger-excluded step was skipped
     /// (hgl-ai#1385).
     pub fn ran_full(&self) -> bool {
-        self.steps.iter().all(|st| {
-            if st.trigger_skip.is_some() {
-                st.status == StepStatus::Skipped && st.selection.is_none()
-            } else {
-                st.selection.is_none_or(|x| x == StepSelection::Full)
-                    && st.status != StepStatus::Skipped
-            }
-        })
+        !self.narrowed()
+            && self.steps.iter().all(|st| {
+                if st.trigger_skip.is_some() {
+                    st.status == StepStatus::Skipped && st.selection.is_none()
+                } else {
+                    st.selection.is_none_or(|x| x == StepSelection::Full)
+                        && st.status != StepStatus::Skipped
+                }
+            })
+    }
+
+    /// A step chose its own tests from the changed paths (hgl-ai#1698): an iteration
+    /// result, never a gate verdict and never reused as one.
+    pub fn narrowed(&self) -> bool {
+        self.steps.iter().any(|st| st.changed_paths.is_some())
     }
 
     /// Build-level reason, or the first prerequisite failure, for the gate.
@@ -458,6 +493,71 @@ impl Summary {
                     .and_then(bounded_verdict_reason)
             })
     }
+}
+
+/// How a builder job answered from an identical execution instead of running
+/// (BUILD-26, hgl-ai#1662).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReuseKind {
+    /// It waited for the identical build running when it was claimed.
+    Attached,
+    /// A recent pass of the identical build answered it.
+    Pass,
+}
+
+impl ReuseKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ReuseKind::Attached => "attached",
+            ReuseKind::Pass => "pass",
+        }
+    }
+}
+
+/// The execution whose result a build carries (BUILD-26).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reused {
+    /// The build that ran.
+    pub from: String,
+    /// The builder that ran it.
+    pub host: String,
+    pub how: ReuseKind,
+}
+
+/// Prefix of builder admission records in `HGL_BUILD` (BUILD-26, hgl-ai#1662). Under
+/// [`COMPLETION_PREFIX`], so only a builder's user writes them.
+pub const ADMISSION_PREFIX: &str = "completion.admit.";
+/// Format version of [`Admission`].
+pub const ADMISSION_VERSION: u32 = 1;
+
+/// `completion.admit.<digest>`: the admission record of one build identity.
+pub fn admission_key(identity: &str) -> String {
+    format!(
+        "{ADMISSION_PREFIX}{}",
+        hex::encode(&Sha256::digest(identity.as_bytes())[..16])
+    )
+}
+
+/// `HGL_BUILD/completion.admit.<digest>` (BUILD-26): the one execution of a build
+/// identity that identical jobs follow, and its result once it ended. Written only by
+/// builders, each change a compare-and-set on the revision read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Admission {
+    pub v: u32,
+    /// Everything the result depends on, in the builder's canonical form; the key is
+    /// its digest.
+    pub identity: String,
+    /// The build that runs (or ran) it.
+    pub leader: String,
+    /// The builder running it.
+    pub label: String,
+    pub admitted_at: String,
+    /// After this the leader is presumed gone: another job of the identity may run.
+    pub until: String,
+    /// The leader's final summary (bounded), once it ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<Box<Summary>>,
 }
 
 /// Maximum number of source commits in one projected build base.
@@ -530,6 +630,12 @@ pub struct BuildJob {
     /// `scope=full`, so a pass chosen by path never counts as one. Only on a gate build.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub full: bool,
+    /// A gate build the coordinator asked for at a pull request's Ready (hgl-ai#1741), ahead
+    /// of any landing's need. A builder starts the jobs it holds that are not so marked
+    /// first, so a landing's build is never behind one asked at Ready. Only on a gate
+    /// build; a builder that does not know the field treats the job as any other.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub at_ready: bool,
     /// Where the `receipt` goes ([`reply_seat`]).
     pub reply_to: Seat,
     /// A seat that also gets the receipt, so its agent wakes when the build ends.
@@ -593,6 +699,10 @@ pub struct BuilderRecord {
     /// unprobed, including on older builders that supplied only `toolchains`.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub missing_toolchains: BTreeSet<String>,
+    /// The `[builder.sdk]` key names it serves (hgl-ai#1690), never their paths. `None`:
+    /// an older builder that does not report them, so its SDKs are unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sdks: Option<BTreeSet<String>>,
     pub updated_at: String,
     /// Service-manager counters for the process serving this lane, where available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -601,6 +711,14 @@ pub struct BuilderRecord {
     /// finishing its jobs. They count in `busy`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outgoing: Option<OutgoingBuilder>,
+    /// Jobs it accepted and has not started (hgl-ai#1530), and why they wait.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<WaitingJobs>,
+    /// A remote lane taking the remote over from the outgoing builder of a handover: it
+    /// starts no job until the builds it runs under that builder's marker finish
+    /// (hgl-ai#1712). Not [`Self::ready`], though reachable: a job sent to it waits.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub takeover_pending: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -628,6 +746,14 @@ pub struct OutgoingBuilder {
     pub pid: u32,
     /// Its jobs not finished yet.
     pub jobs: u32,
+}
+
+/// The jobs a builder accepted and has not started yet (hgl-ai#1530).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitingJobs {
+    pub jobs: u32,
+    /// Why the first of them has not started, e.g. every slot busy.
+    pub reason: String,
 }
 
 /// Counters scoped to one installed service slot. Launchd counts the initial launch too.
@@ -713,9 +839,13 @@ pub fn change_key(issue: u64, head: &str) -> String {
 }
 
 impl BuilderRecord {
-    /// Takes new jobs now: active, reachable, and a slot free.
+    /// Takes new jobs now: active, reachable, no remote takeover pending, and a slot free.
     pub fn ready(&self) -> bool {
-        self.power.awake() && self.state == "active" && self.reachable && self.busy < self.slots
+        self.power.awake()
+            && self.state == "active"
+            && self.reachable
+            && !self.takeover_pending
+            && self.busy < self.slots
     }
 }
 
@@ -1329,6 +1459,9 @@ impl BuildJob {
         if self.full && self.verdict.is_none() {
             return Err("full: only a gate build gives a full verdict".into());
         }
+        if self.at_ready && self.verdict.is_none() {
+            return Err("at_ready: only a gate build is asked at Ready".into());
+        }
         if let Some(v) = &self.verdict {
             if self.issue == 0 || self.base.is_none() {
                 return Err(format!(
@@ -1528,7 +1661,11 @@ impl VerdictValue {
     /// The value a build's summary gives, if it is the build of `head` merged onto a base.
     pub fn of(s: &Summary) -> Option<VerdictValue> {
         let head = s.head.clone()?;
-        let word = VerdictWord::of(s.status);
+        let mut word = VerdictWord::of(s.status);
+        // A narrowed build judged only some tests: it decides no gate (hgl-ai#1698).
+        if s.narrowed() && word != VerdictWord::Running {
+            word = VerdictWord::NotRun;
+        }
         // A judged build always knows the main it judged.
         let main = match (&s.base_sha, word) {
             (Some(m), _) => m.clone(),
@@ -1544,6 +1681,9 @@ impl VerdictValue {
                     .map(|step| step.name.as_str())
                     .collect();
                 (!skipped.is_empty()).then(|| format!("skipped: {}", skipped.join(", ")))
+            }
+            VerdictWord::NotRun if s.narrowed() => {
+                Some("an iteration build that chose its tests by changed path".into())
             }
             VerdictWord::NotRun => s.not_run_reason(),
             VerdictWord::Fail => s
@@ -1791,6 +1931,7 @@ mod tests {
         let id = new_build_id();
         let head = "8a5c3d264c2edbbdaa61530d810bff276c3eebba";
         let job = BuildJob {
+            at_ready: false,
             train_base: Vec::new(),
             v: BUILD_VERSION,
             id: id.clone(),
@@ -1925,6 +2066,7 @@ mod tests {
         let id = new_build_id();
         let head = "8a5c3d264c2edbbdaa61530d810bff276c3eebba";
         let job = BuildJob {
+            at_ready: false,
             train_base: Vec::new(),
             v: WORKTREE_BUILD_VERSION,
             id: id.clone(),
@@ -2236,10 +2378,12 @@ mod tests {
     #[test]
     fn a_summary_ran_full_only_with_no_step_chosen_by_path() {
         let mut s = Summary {
+            reused: None,
             builder_job: true,
             slot: None,
             worktree: false,
             queued_ms: None,
+            queue_position: None,
             checkout_sha: None,
             tree: None,
             v: BUILD_VERSION,
@@ -2279,6 +2423,7 @@ mod tests {
         for chosen in [
             StepSelection::Unrelated,
             StepSelection::Matched,
+            StepSelection::Unnamed,
             StepSelection::Unavailable,
             StepSelection::Required,
             StepSelection::ReleaseTag,
@@ -2308,6 +2453,27 @@ mod tests {
             serde_json::to_string(&TriggerSkip::MainReleaseOnly).unwrap(),
             "\"main-release-only\""
         );
+
+        // hgl-ai#1698: a step that chose its tests from changed paths judged only some of
+        // them. Its pass or failure is never a gate verdict, nor full.
+        s.steps.truncate(1);
+        s.head = Some("a".repeat(40));
+        s.base_sha = Some("b".repeat(40));
+        assert_eq!(VerdictValue::of(&s).unwrap().word, VerdictWord::Pass);
+        s.steps[0].changed_paths = Some(3);
+        assert!(s.narrowed() && !s.ran_full());
+        for status in [BuildStatus::Pass, BuildStatus::Fail] {
+            s.status = status;
+            let v = VerdictValue::of(&s).unwrap();
+            assert_eq!(v.word, VerdictWord::NotRun, "{status:?}");
+            assert!(!v.judged() && !v.full, "{status:?}");
+            assert!(v.reason.unwrap().contains("changed path"), "{status:?}");
+        }
+        let text = serde_json::to_string(&s.steps[0]).unwrap();
+        assert!(text.contains("\"changed_paths\":3"), "{text}");
+        s.steps[0].changed_paths = None;
+        let text = serde_json::to_string(&s.steps[0]).unwrap();
+        assert!(!text.contains("changed_paths"), "{text}");
     }
 
     #[test]
@@ -2331,10 +2497,12 @@ mod tests {
     #[test]
     fn summary_round_trip() {
         let s = Summary {
+            reused: None,
             builder_job: false,
             slot: None,
             worktree: false,
             queued_ms: None,
+            queue_position: None,
             checkout_sha: None,
             tree: None,
             v: BUILD_VERSION,
@@ -2403,6 +2571,7 @@ mod tests {
 
     fn sample_job(id: &str, notify: Option<&str>) -> BuildJob {
         BuildJob {
+            at_ready: false,
             v: BUILD_VERSION,
             id: id.into(),
             repo: "hgl-ai".into(),
@@ -2426,10 +2595,12 @@ mod tests {
 
     fn sample_summary(job: &BuildJob, host: &str, status: BuildStatus) -> Summary {
         Summary {
+            reused: None,
             builder_job: true,
             slot: None,
             worktree: job.worktree,
             queued_ms: None,
+            queue_position: None,
             checkout_sha: None,
             tree: None,
             v: BUILD_VERSION,
@@ -2460,6 +2631,25 @@ mod tests {
             tests: Tests::default(),
             warnings_total: 0,
             warnings: BTreeMap::new(),
+        }
+    }
+
+    /// hgl-ai#1712: a running build's elapsed time counts on from its start between the
+    /// step boundaries that write its record; a finished one keeps its own.
+    #[test]
+    fn a_running_builds_elapsed_time_counts_from_its_start() {
+        let job = sample_job("20261207-120000-aaaaaa", None);
+        let mut s = sample_summary(&job, "win1", BuildStatus::Running);
+        s.wall_ms = 7_200;
+        let at = |stamp: &str| crate::parse_stamp(stamp).unwrap();
+        assert_eq!(s.wall_ms_at(at("20261207T121500Z")), 15 * 60_000);
+        // Never less than the record says (a clock behind the builder's).
+        assert_eq!(s.wall_ms_at(at("20261207T115900Z")), 7_200);
+        s.started_at = "not a stamp".into();
+        assert_eq!(s.wall_ms_at(at("20261207T121500Z")), 7_200);
+        for status in [BuildStatus::Pass, BuildStatus::Queued, BuildStatus::Paused] {
+            let s = sample_summary(&job, "win1", status);
+            assert_eq!(s.wall_ms_at(at("20261207T121500Z")), 60_000, "{status:?}");
         }
     }
 

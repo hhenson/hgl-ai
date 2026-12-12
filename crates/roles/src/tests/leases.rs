@@ -1,5 +1,6 @@
 use super::*;
 
+#[cfg(feature = "integration-tests")]
 #[tokio::test(start_paused = true)]
 async fn a_seat_whose_lease_another_bridge_holds_is_not_served() {
     let h = harness();
@@ -32,6 +33,7 @@ async fn a_seat_whose_lease_another_bridge_holds_is_not_served() {
     assert_eq!(h.bus.lease_holder("seat.w1"), None, "released at shutdown");
 }
 
+#[cfg(feature = "integration-tests")]
 #[tokio::test(start_paused = true)]
 async fn the_lease_of_a_crashed_bridge_of_this_host_is_taken_over() {
     let h = harness();
@@ -82,6 +84,7 @@ async fn the_lease_of_a_crashed_bridge_of_this_host_is_taken_over() {
     stop_paused(tx, j).await;
 }
 
+#[cfg(feature = "integration-tests")]
 #[tokio::test(start_paused = true)]
 async fn a_lost_seat_lease_stops_the_seat() {
     let h = harness();
@@ -146,6 +149,7 @@ async fn a_lost_seat_lease_stops_the_seat() {
     );
 }
 
+#[cfg(feature = "integration-tests")]
 #[tokio::test(start_paused = true)]
 async fn a_seat_held_elsewhere_is_not_served() {
     let h = harness();
@@ -278,6 +282,7 @@ async fn a_seat_another_hosts_bridge_serves_is_not_served() {
         updated_at: hgl_ai_proto::utc_now_stamp(),
         bridge: None,
         accounts_capable: false,
+        seat_builds: None,
     });
     let (tx, j) = h.start(&["w1"]);
     let n = h.bus.push(
@@ -286,7 +291,7 @@ async fn a_seat_another_hosts_bridge_serves_is_not_served() {
     );
     settle(Duration::from_millis(500)).await;
     assert!(h.bus.events(n).is_empty(), "build-2 serves w1");
-    assert!(h.calls("codex").is_empty());
+    assert!(h.ready_call_dirs("codex").next().is_none());
     stop_paused(tx, j).await;
     assert!(
         matches!(h.bus.deleted_hosts().as_slice(), [key] if key.starts_with("bridge.build-1."))
@@ -303,6 +308,7 @@ async fn a_seat_another_hosts_bridge_serves_is_not_served() {
 /// records it; no refresh succeeds once `refresh_down` returns), not from when the test cut
 /// the hub, and the seat's note waits for its notice, which the bridge sends after handing
 /// the notes back.
+#[cfg(feature = "integration-tests")]
 #[tokio::test(start_paused = true)]
 async fn an_unrefreshed_lease_stops_the_seat_before_it_can_expire() {
     let h = harness();

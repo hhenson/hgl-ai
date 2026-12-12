@@ -1,5 +1,31 @@
 use super::*;
 
+fn shadow_inbox_ready(
+    filter_subjects: &[String],
+    max_ack_pending: i64,
+    shadow_start: Option<u64>,
+    controller: &Seat,
+) -> bool {
+    max_ack_pending == 1
+        && filter_subjects.contains(&controller.subject())
+        && filter_subjects.contains(&controller.owner_subject())
+        && filter_subjects.contains(&controller.builder_subject())
+        && filter_subjects.contains(&controller.build_recovery_subject())
+        && shadow_start.is_some()
+}
+
+impl InboxInfo {
+    /// Whether this durable meets the same readiness checks as [`Bus::shadow_inbox`].
+    pub fn shadow_ready(&self, controller: &Seat) -> bool {
+        shadow_inbox_ready(
+            &self.filter_subjects,
+            self.max_ack_pending,
+            self.shadow_start,
+            controller,
+        )
+    }
+}
+
 impl Bus {
     /// A retained note at one exact sequence, signed by a configured user key.
     pub async fn signed_note(&self, seq: u64, trusted: &[String]) -> Result<Option<Note>> {
@@ -91,6 +117,32 @@ impl Bus {
         .await
     }
 
+    /// Read a durable inbox without creating or updating it, spending a delivery,
+    /// acknowledging a note, or taking the seat's lease.
+    pub async fn inbox_info(&self, seat: &Seat) -> Result<InboxInfo> {
+        check_inbox_seat(seat)?;
+        let stream = self
+            .js
+            .get_stream_no_info(STREAM_NOTES)
+            .await
+            .map_err(|e| missing(&format!("stream {STREAM_NOTES}"), e))?;
+        let info = stream.consumer_info(seat.consumer()).await.map_err(|e| {
+            if e.kind() == jetstream::context::ConsumerInfoErrorKind::NotFound {
+                BusError::ConsumerNotFound(seat.consumer())
+            } else {
+                nats(&format!("reading the inbox of {seat}"), e)
+            }
+        })?;
+        let shadow_start = shadow_start(&info.config);
+        Ok(InboxInfo {
+            consumer: seat.consumer(),
+            filter_subjects: info.config.filter_subjects,
+            ack_floor: info.ack_floor.stream_sequence,
+            max_ack_pending: info.config.max_ack_pending,
+            shadow_start,
+        })
+    }
+
     /// The durable inbox of `seat`, created on first use (at provisioning for the screen).
     /// Only broadcasts published from its creation onward are delivered.
     pub async fn inbox(&self, seat: &Seat) -> Result<Inbox> {
@@ -101,15 +153,12 @@ impl Bus {
     pub async fn shadow_inbox(&self, controller: &Seat) -> Result<Inbox> {
         let inbox = self.inbox(&Seat::screen()).await?;
         let cfg = &inbox.consumer.cached_info().config;
-        if cfg.max_ack_pending != 1
-            || !cfg.filter_subjects.contains(&controller.subject())
-            || !cfg.filter_subjects.contains(&controller.owner_subject())
-            || !cfg.filter_subjects.contains(&controller.builder_subject())
-            || !cfg
-                .filter_subjects
-                .contains(&controller.build_recovery_subject())
-            || shadow_start(cfg).is_none()
-        {
+        if !shadow_inbox_ready(
+            &cfg.filter_subjects,
+            cfg.max_ack_pending,
+            shadow_start(cfg),
+            controller,
+        ) {
             return Err(nats(
                 "opening the shadow inbox",
                 "provision the hub with github.screen_intake first",
@@ -142,13 +191,16 @@ impl Bus {
             info.delivered.stream_sequence,
             info.config.ack_wait,
         );
+        let opened_pending = u64::try_from(info.num_ack_pending).unwrap_or(0);
         Ok(Inbox {
             allow_unknown: false,
             intake: self.intake.clone(),
             seat: seat.clone(),
             consumer,
             client: self.client.clone(),
+            js: self.js.clone(),
             startup,
+            opened_pending,
         })
     }
 
@@ -342,7 +394,74 @@ impl Bus {
     }
 }
 
+/// How long past its `wait` an [`Inbox::fetch`] may take before it returns what it has.
+pub const FETCH_MARGIN: Duration = Duration::from_secs(2);
+
+/// `read` until `hard` (on the runtime's clock), if given; past it, an error.
+async fn bounded(
+    hard: Option<tokio::time::Instant>,
+    seat: &Seat,
+    read: impl std::future::Future<Output = Result<()>>,
+) -> Result<()> {
+    match hard {
+        Some(hard) => tokio::time::timeout_at(hard, read)
+            .await
+            .unwrap_or_else(|_| {
+                Err(nats(
+                    &format!("reading the inbox of {seat}"),
+                    "no answer before the read's deadline",
+                ))
+            }),
+        None => read.await,
+    }
+}
+
+/// What a read collected: on an error, the deliveries already taken are returned and the
+/// error only logged; an error with none is the caller's.
+fn keep_partial<T>(read: Result<()>, out: Vec<T>, seat: &Seat) -> Result<Vec<T>> {
+    match read {
+        Ok(()) => Ok(out),
+        Err(e) if !out.is_empty() => {
+            tracing::warn!(
+                target: "hgl_ai_bus",
+                seat = %seat, "inbox read stopped after {} notes: {e}", out.len()
+            );
+            Ok(out)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 impl Inbox {
+    /// Deliveries this consumer has handed out and not had acknowledged, by any
+    /// reader of it, as the hub counts them now (hgl-ai#1530).
+    pub async fn ack_pending(&mut self) -> Result<u64> {
+        let info = self
+            .consumer
+            .info()
+            .await
+            .map_err(|e| nats(&format!("reading the inbox of {}", self.seat), e))?;
+        Ok(u64::try_from(info.num_ack_pending).unwrap_or(0))
+    }
+
+    /// The lowest stream sequence the notes stream still keeps (hgl-ai#1530). A delivery
+    /// below it has aged out (`max_age`, the stream's only limit): the hub no longer counts
+    /// it as handed out and never hands it out again.
+    pub async fn first_kept(&self) -> Result<u64> {
+        let stream = self
+            .js
+            .get_stream(STREAM_NOTES)
+            .await
+            .map_err(|e| nats(&format!("reading stream {STREAM_NOTES}"), e))?;
+        Ok(stream.cached_info().state.first_sequence)
+    }
+
+    /// Deliveries this consumer had handed out and not had acknowledged when it opened:
+    /// more than a cap set at the open where a former setting allowed more (hgl-ai#1530).
+    pub fn opened_pending(&self) -> u64 {
+        self.opened_pending
+    }
+
     /// Deliveries already outstanding when this consumer was opened. They can be
     /// temporarily invisible until their acknowledgement timers expire after a crash.
     pub fn startup_pending(&self) -> usize {
@@ -362,11 +481,30 @@ impl Inbox {
     /// A zero `wait` returns what is pending without waiting; `Duration::MAX`
     /// waits without end. A malformed message is terminated and logged, never
     /// returned.
+    ///
+    /// A finite `wait` also bounds the whole read, by [`FETCH_MARGIN`] past it: a hub that
+    /// stops answering part way ends it then (hgl-ai#1530). What arrived before that, or
+    /// before an error, is returned, never dropped: a delivery dropped here waits out its
+    /// `ack_wait` unseen by every reader.
     pub async fn fetch(&mut self, max: usize, wait: Duration) -> Result<Vec<Delivery>> {
         let mut out = Vec::new();
         if max == 0 {
             return Ok(out);
         }
+        let hard = tokio::time::Instant::now()
+            .checked_add(wait)
+            .and_then(|d| d.checked_add(FETCH_MARGIN));
+        let seat = self.seat.clone();
+        let read = bounded(hard, &seat, self.fetch_into(max, wait, &mut out)).await;
+        keep_partial(read, out, &seat)
+    }
+
+    async fn fetch_into(
+        &mut self,
+        max: usize,
+        wait: Duration,
+        out: &mut Vec<Delivery>,
+    ) -> Result<()> {
         // `None`: no deadline.
         let deadline = Instant::now().checked_add(wait);
         loop {
@@ -387,7 +525,7 @@ impl Inbox {
                 .messages()
                 .await
                 .map_err(|e| nats(&format!("waiting on the inbox of {}", self.seat), e))?;
-            self.take(batch, &mut out, false).await?;
+            self.take(batch, out, false).await?;
             if !out.is_empty() {
                 break;
             }
@@ -402,11 +540,11 @@ impl Inbox {
                 .messages()
                 .await
                 .map_err(|e| nats(&format!("reading the inbox of {}", self.seat), e))?;
-            if self.take(batch, &mut out, true).await? < remaining {
+            if self.take(batch, out, true).await? < remaining {
                 break;
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     async fn take(
@@ -547,5 +685,52 @@ impl Delivery {
                 ctx()
             ))),
         }
+    }
+}
+
+#[cfg(test)]
+mod fetch_tests {
+    use super::*;
+
+    /// hgl-ai#1530 r23: a read that took its first delivery and then stalls (a hub that
+    /// stops answering mid-pull, during a drain or not) returns that delivery at its
+    /// deadline instead of dropping it; one that fails after it returns it too. A read
+    /// that took nothing reports the stall or the error.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_that_stalls_after_its_first_delivery_hands_it_back() {
+        let seat = Seat::new("builder-lab1").unwrap();
+        let wait = Duration::from_secs(2);
+
+        let start = tokio::time::Instant::now();
+        let mut out = Vec::new();
+        let read = bounded(Some(start + wait + FETCH_MARGIN), &seat, async {
+            out.push("first");
+            std::future::pending::<Result<()>>().await
+        })
+        .await;
+        assert_eq!(
+            start.elapsed(),
+            wait + FETCH_MARGIN,
+            "bounded by its deadline"
+        );
+        assert_eq!(keep_partial(read, out, &seat).unwrap(), ["first"]);
+
+        let mut out = Vec::new();
+        let read = bounded(None, &seat, async {
+            out.push("first");
+            Err(nats("reading", "the rest failed"))
+        })
+        .await;
+        assert_eq!(keep_partial(read, out, &seat).unwrap(), ["first"]);
+
+        let start = tokio::time::Instant::now();
+        let read = bounded(
+            Some(start + FETCH_MARGIN),
+            &seat,
+            std::future::pending::<Result<()>>(),
+        )
+        .await;
+        let e = keep_partial(read, Vec::<&str>::new(), &seat).unwrap_err();
+        assert!(e.to_string().contains("no answer"), "{e}");
     }
 }

@@ -1,5 +1,5 @@
-//! `hgl-ai doctor`: one line per check, with the fix. It changes nothing (but for
-//! a probe directory it removes again, and the `HGL_CANARY` keys a hub that does not
+//! `hgl-ai doctor`: one line per check, with the fix. Without `--fix` it changes nothing
+//! (but for a probe directory it removes again, and the `HGL_CANARY` keys a hub that does not
 //! enforce role boundaries lets `hub boundary` write) and never spends a model turn.
 
 use std::os::unix::fs::MetadataExt as _;
@@ -43,6 +43,8 @@ pub struct Check {
     pub detail: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fix: Option<String>,
+    #[serde(skip)]
+    pub identity: Option<String>,
 }
 
 impl Check {
@@ -57,7 +59,12 @@ impl Check {
             level,
             detail: detail.into(),
             fix,
+            identity: None,
         }
+    }
+    fn with_identity(mut self, identity: String) -> Self {
+        self.identity = Some(identity);
+        self
     }
     pub fn ok(name: impl Into<String>, detail: impl Into<String>) -> Self {
         Check::new(name, Level::Ok, detail, None)
@@ -104,7 +111,7 @@ mod forge;
 pub use forge::{
     checks as forge_checks, checks_at as forge_checks_at, checks_for as forge_checks_for,
     checks_for_at as forge_checks_for_at, checks_for_inventory as forge_checks_for_inventory,
-    checks_with_inventory as forge_checks_with_inventory,
+    checks_with_inventory as forge_checks_with_inventory, watch as watch_forge_fixes,
 };
 mod host;
 mod macos;
@@ -160,7 +167,7 @@ async fn provider_probe(env: &hgl_ai_config::provider::ProviderEnv, model: &str)
 /// Run every check. Checks that need the configuration are skipped when it
 /// does not load.
 pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
-    run_with(sys, hub, None).await
+    run_inner(sys, hub, None, false).await
 }
 
 /// [`run`], with the recipe drift check reading each source through `files`.
@@ -168,6 +175,24 @@ pub async fn run_with(
     sys: &dyn System,
     hub: &impl Hub,
     files: Option<&dyn ForgeFiles>,
+) -> Vec<Check> {
+    run_inner(sys, hub, files, false).await
+}
+
+/// Run every check and restore provision-owned forge differences, recording each change.
+pub async fn run_fix_with(
+    sys: &dyn System,
+    hub: &impl Hub,
+    files: Option<&dyn ForgeFiles>,
+) -> Vec<Check> {
+    run_inner(sys, hub, files, true).await
+}
+
+async fn run_inner(
+    sys: &dyn System,
+    hub: &impl Hub,
+    files: Option<&dyn ForgeFiles>,
+    fix: bool,
 ) -> Vec<Check> {
     let env = sys.env();
     let mut out = Vec::new();
@@ -276,6 +301,22 @@ pub async fn run_with(
                         .await
                     }
                     None => forge::checks_for(sys, &f, &client, hub_store.as_deref()).await,
+                };
+                let checks = if fix && let Some(c) = cfg.as_ref() {
+                    forge::fix(
+                        sys,
+                        hub,
+                        c,
+                        &f,
+                        c.forge.as_ref(),
+                        &client,
+                        hub_store.as_deref(),
+                        checks,
+                        forge::FixSource::Manual,
+                    )
+                    .await
+                } else {
+                    checks
                 };
                 out.extend(checks);
             }
@@ -1500,7 +1541,12 @@ pub async fn run_with(
             .any(|repo| repo.eq_ignore_ascii_case("hgl-ai"))
     {
         match cfg.resolve_forge_repo("hgl-ai") {
-            Ok(resolved) => out.push(github_tier_labels(sys, gh, &resolved.owner, token)),
+            Ok(resolved) if resolved.provider.is_github() => {
+                out.push(github_tier_labels(sys, gh, &resolved.owner, token));
+            }
+            // A repository another forge serves has no GitHub tier labels to probe
+            // (hgl-ai#1738), whatever else makes `gh` available.
+            Ok(_) => {}
             Err(_) => out.push(Check::fail(
                 "github tier labels",
                 "could not resolve the hgl-ai forge owner",
@@ -1516,16 +1562,29 @@ fn github_host(cfg: Option<&Config>) -> Option<String> {
     let Some(cfg) = cfg.filter(|cfg| !cfg.github.repos.is_empty()) else {
         return Some(hgl_ai_forge::exec::GITHUB_HOST.into());
     };
-    cfg.github.repos.iter().find_map(|repo| {
-        let resolved =
-            hgl_ai_forge::forge::ResolvedRepo::from_config(cfg.resolve_forge_repo(repo).ok()?);
-        if !resolved.provider.is_github() {
-            return None;
-        }
-        hgl_ai_forge::exec::host_for_resolved(&resolved)
-            .ok()
-            .map(str::to_owned)
-    })
+    cfg.github
+        .repos
+        .iter()
+        .find_map(|repo| github_serves(cfg, repo))
+        // A configured release target reaches GitHub through `gh` whatever serves the
+        // repositories (hgl-ai#1738).
+        .or_else(|| {
+            cfg.release
+                .is_some()
+                .then(|| hgl_ai_forge::exec::GITHUB_HOST.to_owned())
+        })
+}
+
+/// The host `gh` asks for `repo` when GitHub serves it; `None` for another forge's.
+fn github_serves(cfg: &Config, repo: &str) -> Option<String> {
+    let resolved =
+        hgl_ai_forge::forge::ResolvedRepo::from_config(cfg.resolve_forge_repo(repo).ok()?);
+    if !resolved.provider.is_github() {
+        return None;
+    }
+    hgl_ai_forge::exec::host_for_resolved(&resolved)
+        .ok()
+        .map(str::to_owned)
 }
 
 /// Checks `gh` on PATH and its authentication; the path when it is ready for unattended use.
@@ -4578,6 +4637,49 @@ base = "https://api.kimi.example.test/coding/v1"
         }
     }
 
+    /// hgl-ai#1738: with `hgl-ai` on a forge and a `[release]` target keeping `gh` (and a
+    /// GitHub token) available, the tier-label probe asks GitHub nothing about it.
+    #[tokio::test]
+    async fn a_forge_served_hgl_ai_has_no_github_tier_label_probe() {
+        let d = tempfile::tempdir().unwrap();
+        let f = healthy(d.path());
+        let mut cfg = crate::load_config(&f, &f.env).unwrap().unwrap();
+        cfg.github.owner = hgl_ai_config::default_legacy_owner();
+        cfg.github.legacy_presence = Default::default();
+        cfg.forge = Some(hgl_ai_config::Forge {
+            default_profile: Some("mirror".into()),
+            profiles: std::collections::BTreeMap::from([(
+                "mirror".into(),
+                hgl_ai_config::ForgeProfile {
+                    provider: hgl_ai_config::ForgeProvider::Forgejo,
+                    owner: "fixture-owner".into(),
+                    web_base: "https://forge.example.test".into(),
+                    api_base: "https://forge.example.test/api/v1".into(),
+                    clone_url: "https://forge.example.test/{owner}/{repo}.git".into(),
+                },
+            )]),
+            ..Default::default()
+        });
+        cfg.github.repos = vec!["hgl-ai".into()];
+        cfg.release = Some(Default::default());
+        cfg.github.token_file = Some("~/.config/hgl-ai/github.token".into());
+        crate::save_config(&f, &f.env, &cfg).unwrap();
+        let token = f.env.home.join(".config/hgl-ai/github.token");
+        crate::sys::write_atomic(&token, b"github_pat_example\n", 0o600).unwrap();
+        f.on(|cmd| {
+            assert!(
+                !cmd.args.iter().any(|a| a.starts_with("repos/")),
+                "GitHub was asked about a forge repository: {:?}",
+                cmd.args
+            );
+            Output::success("")
+        });
+        let checks = run(&f, &FakeHub::up()).await;
+        // The release target keeps its `gh` check; the repository gets no GitHub probe.
+        assert!(check(&checks, "gh").is_some(), "{checks:?}");
+        assert!(check(&checks, "github tier labels").is_none(), "{checks:?}");
+    }
+
     /// The recipe drift check reads through the forge port it is given, so a host whose
     /// recipe sources are on a Forgejo profile checks them with no `gh` at all (#839).
     #[tokio::test]
@@ -4691,6 +4793,15 @@ base = "https://api.kimi.example.test/coding/v1"
         assert!(
             github_host(Some(&cfg)).is_some(),
             "one repository on GitHub"
+        );
+        // Every repository on the forge, but a release target configured (hgl-ai#1738).
+        cfg.forge.as_mut().unwrap().repos.clear();
+        assert!(github_host(Some(&cfg)).is_none());
+        cfg.release = Some(Default::default());
+        assert_eq!(
+            github_host(Some(&cfg)).as_deref(),
+            Some(hgl_ai_forge::exec::GITHUB_HOST),
+            "the release commands keep `gh`"
         );
     }
 
@@ -4822,6 +4933,7 @@ base = "https://api.kimi.example.test/coding/v1"
             updated_at: "20261128T000000Z".into(),
             bridge: None,
             accounts_capable,
+            seat_builds: None,
         }
     }
 

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use hgl_ai_bus::Bus;
+use hgl_ai_gh::builds::at_ready;
 use hgl_ai_gh::exec::{GhCli, GhLaunch, ReadOnly};
 use hgl_ai_gh::gate::GateBuilds;
 use hgl_ai_gh::gate::{Kind, Opts};
@@ -17,6 +18,7 @@ use super::{Ctx, EXIT_OK, NotReady};
 mod bump;
 mod crossing;
 pub(crate) use crossing::review_recipe_helper;
+mod pr;
 mod release_back;
 
 fn duration(s: &str) -> Result<Duration, String> {
@@ -45,6 +47,11 @@ enum Cmd {
         /// The picker is always read-only.
         #[arg(long = "dry-run")]
         _dry_run: bool,
+    },
+    /// Read a pull request's records (`timeline`).
+    Pr {
+        #[command(subcommand)]
+        cmd: pr::PrCmd,
     },
     /// Request a bot review using the controller’s own GitHub sign-in.
     Bot {
@@ -625,6 +632,24 @@ pub(crate) async fn gh_client(
     Ok(gh)
 }
 
+/// [`repo_gh`], and for a GitHub-served repository checked signed in on its host: the
+/// sign-in is asked only where GitHub is (hgl-ai#1220, #1738).
+pub(crate) async fn repo_gh_checked(
+    cfg: &hgl_ai_config::Config,
+    s: &Settings,
+    repo: &str,
+    launch: GhLaunch,
+) -> anyhow::Result<GhCli> {
+    let gh = repo_gh(cfg, s, repo, launch)?;
+    if s.github_serves(repo) {
+        let host = github_host(s, repo)?;
+        hgl_ai_gh::exec::check_auth_on(&gh, &host)
+            .await
+            .map_err(lift)?;
+    }
+    Ok(gh)
+}
+
 pub(super) fn configured_gh(
     cfg: &hgl_ai_config::Config,
     launch: GhLaunch,
@@ -654,10 +679,7 @@ pub(super) fn repo_gh(
     launch: GhLaunch,
 ) -> anyhow::Result<GhCli> {
     if !s.github_serves(repo) {
-        return Ok(GhCli {
-            launch: GhLaunch::NoGithub,
-            ..GhCli::default()
-        });
+        return Ok(GhCli::no_github());
     }
     let host = github_host(s, repo)?;
     let gh = GhCli {
@@ -686,6 +708,35 @@ fn github_host(s: &Settings, repo: &str) -> anyhow::Result<String> {
     Ok(hgl_ai_gh::exec::host_for_resolved(&s.resolved_repo(repo))
         .map_err(lift)?
         .to_owned())
+}
+
+/// The forge and the gate as the coordinator's gate builds at Ready reach them (hgl-ai#1741).
+struct AtReady<'a> {
+    gh: &'a GhCli,
+    s: &'a Settings,
+}
+
+impl at_ready::Ports for AtReady<'_> {
+    async fn pull(&self, repo: &str, pr: u64) -> hgl_ai_gh::Result<at_ready::Pull> {
+        let p = hgl_ai_gh::gate::fetch_pr(self.gh, self.s, repo, pr).await?;
+        Ok(at_ready::Pull {
+            open: !p.merged && p.state == "open",
+            head: p.head,
+        })
+    }
+
+    async fn gate(
+        &self,
+        bus: &Bus,
+        builds: &GateBuilds,
+        repo: &str,
+        pr: u64,
+        head: &str,
+    ) -> hgl_ai_gh::Result<(String, Vec<(String, hgl_ai_gh::builds::VerdictState)>)> {
+        let (_, main, states) =
+            hgl_ai_gh::builds::gate(self.gh, self.s, bus, builds, repo, pr, Some(head)).await?;
+        Ok((main, states))
+    }
 }
 
 /// The gate builds a landing asks for (BUILD-15), sent as this seat (the controller), else
@@ -915,6 +966,7 @@ pub fn run(
             Box::pin(run_landing(ctx, cmd))
         }
         // Bump and import do not pass through `run_github`: record their write here.
+        Cmd::Pr { cmd } => Box::pin(pr::run(ctx, cmd)),
         Cmd::Bump(args) => {
             let dry_run = args.dry_run;
             let repo = args
@@ -1238,16 +1290,7 @@ async fn run_github_inner(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         // The repository's own credential; the GitHub sign-in is checked only where GitHub
         // is asked (hgl-ai#1220).
         cmd => match cmd.repo() {
-            Some(repo) => {
-                let gh = repo_gh(&cfg, &s, repo, GhLaunch::Operator)?;
-                if s.github_serves(repo) {
-                    let host = github_host(&s, repo)?;
-                    hgl_ai_gh::exec::check_auth_on(&gh, &host)
-                        .await
-                        .map_err(lift)?;
-                }
-                gh
-            }
+            Some(repo) => repo_gh_checked(&cfg, &s, repo, GhLaunch::Operator).await?,
             None => gh_client(&cfg, GhLaunch::Operator).await?,
         },
     };
@@ -1255,6 +1298,7 @@ async fn run_github_inner(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         Cmd::Labels {
             cmd: LabelsCmd::Show { .. },
         } => unreachable!("handled before GitHub authentication"),
+        Cmd::Pr { .. } => unreachable!("handled before GitHub authentication"),
         Cmd::Labels {
             cmd: LabelsCmd::Migrate { repo, apply, .. },
         } => {
@@ -1427,7 +1471,7 @@ async fn run_github_inner(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 dry_run,
                 interval,
             };
-            let mut out = std::io::stdout();
+            let mut out = hgl_ai_output::stdout();
             if dry_run {
                 coord::run(&ReadOnly(gh), &s, None, &o, &mut out)
                     .await
@@ -1442,12 +1486,22 @@ async fn run_github_inner(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 if once {
                     round.await.map_err(lift)?;
                     judgement.shadow_pass(&gh, &bus, &s).await?;
+                    let sender = gate_builds(&cfg)?.sender.clone();
+                    let ports = AtReady { gh: &gh, s: &s };
+                    if let Err(e) = at_ready::look(&ports, &bus, &s, &sender, &at_ready::Wall).await
+                    {
+                        tracing::warn!("gate builds at Ready: {e}");
+                    }
                 } else {
-                    // Beside the rounds, every few seconds: each task's last note.
+                    // Beside the rounds, every few seconds: each task's last note, and each
+                    // Ready's gate builds (hgl-ai#1741).
+                    let sender = gate_builds(&cfg)?.sender.clone();
+                    let ports = AtReady { gh: &gh, s: &s };
                     tokio::select! {
                         r = round => r.map_err(lift)?,
                         () = hgl_ai_gh::tasks::run(&bus) => {}
                         () = judgement.shadow_worker(&gh,&bus,&s) => {}
+                        () = at_ready::watch(&ports, &bus, &s, &sender) => {}
                     }
                 }
             }
@@ -1478,6 +1532,7 @@ async fn run_github_inner(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                         "draft_pr": batch.draft_pr, "omitted": batch.omitted,
                         "carry_candidate": batch.carry_candidate(),
                         "reviewer_families": batch.reviewer_families,
+                        "small": batch.small.iter().map(|(pr, lines)| serde_json::json!({"pr": pr, "lines": lines})).collect::<Vec<_>>(),
                     })
                 );
             } else {
@@ -1508,6 +1563,9 @@ async fn run_github_inner(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                     .map(|f| f.as_str())
                     .collect::<Vec<_>>();
                 println!("independent reviewer families {}", families.join(", "));
+                for line in batch.small_notes() {
+                    println!("{line}");
+                }
             }
             Ok(EXIT_OK)
         }

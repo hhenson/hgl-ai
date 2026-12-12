@@ -8,6 +8,10 @@
 # (including cmp_outcome_number, OPS-13 duration remainder, FMT-5 text
 # conversions, and EXPR-3/EXPR-7 negative list indices).
 #
+# The compiler step builds hgl with --release (hgl-ai#1723): the rejection
+# cases run about 7x faster than on a debug build, for a few seconds more to
+# build. Its cache directory is compiler-release-<sha>, so a debug binary
+# cached under the older name is never reused.
 # The compiler step caches the built hgl binary, HGRAPH_TAG, and
 # unsupported_cases.toml by pinned SHA under $XDG_CACHE_HOME/hgl-ai/hgl_core
 # (with flock) and verifies the matching hgraph SDK under $HGL_SDK_HGRAPH_SDKS.
@@ -16,9 +20,9 @@
 repo = "hgl_core"
 env = { CARGO_TERM_COLOR = "never", HGL_NATIVE_CACHE = "$HGL_AI_BUILD_DIR/native-cache" }
 
-# Concurrent steps (hgl-ai#1555, as #1522): each cap is at least 1.75 times
-# the worst linux192 or macOS peak in about 20 recent builds, and at least
-# 4 GiB. Each step has its own cargo_group, so that none waits on the
+# Concurrent steps (hgl-ai#1555, as #1522) reserve the caps below.
+# Caps round up twice the measured peak, with a 2 GiB floor for small checks.
+# Each step has its own cargo_group, so that none waits on the
 # default group; only `compiler` uses Cargo, in a target of its own. The
 # steps after it read its env file and need it.
 
@@ -34,6 +38,13 @@ repo = "hgl_core"
 # The spec/hgl_core gitlink at the compiler pin above.
 rev = "8817cc670aba4a7930d8765315ffa8b512088792"
 
+# hgl-ai#1750: the generated rule-to-case map and the step whose --check fails when it is
+# stale. A clean review carries over a change in these files alone when that step passed
+# on the tree that lands.
+[[generated]]
+step = "conformance-map"
+paths = ["tests/conformance/rule-map.json"]
+
 [[step]]
 name = "rule-heads"
 run = """
@@ -43,7 +54,7 @@ python3 -B scripts/check_rule_heads.py
 platforms = ["linux"]
 paths = ["spec/**", "scripts/check_rule_heads.py", "scripts/test_check_rule_heads.py"]
 cargo_group = "rule-heads"
-memcap_gb = 4
+memcap_gb = 2
 time = "10m"
 parser = "lines"
 needs = ["tool:python3"]
@@ -69,7 +80,7 @@ paths = [
   "recipes/**",
 ]
 cargo_group = "conformance-map"
-memcap_gb = 4
+memcap_gb = 2
 time = "10m"
 parser = "lines"
 needs = ["tool:python3", "tool:git"]
@@ -87,7 +98,7 @@ if [ "${HGL_AI_BUILD_COLD:-0}" = 1 ]; then
 else
   cache="${XDG_CACHE_HOME:-${HOME:?HOME is not set}/.cache}/hgl-ai/hgl_core"
 fi
-t="$cache/compiler-$PIN"
+t="$cache/compiler-release-$PIN"
 mkdir -p "$cache"
 exec 9>"$t.lock"
 flock -w 1800 9
@@ -103,9 +114,9 @@ if [ ! -f "$t/.complete" ]; then
   mkdir -p "$t/bin"
   (
     cd "$src"
-    CARGO_TARGET_DIR="$HGL_AI_BUILD_DIR/hgl-compiler-target" cargo build --locked --bin hgl
+    CARGO_TARGET_DIR="$HGL_AI_BUILD_DIR/hgl-compiler-target" cargo build --release --locked --bin hgl
   )
-  cp "$HGL_AI_BUILD_DIR/hgl-compiler-target/debug/hgl" "$t/bin/hgl"
+  cp "$HGL_AI_BUILD_DIR/hgl-compiler-target/release/hgl" "$t/bin/hgl"
   cp "$src/HGRAPH_TAG" "$t/HGRAPH_TAG"
   cp "$src/crates/hgl_hgraph/ci/unsupported_cases.toml" "$t/unsupported_cases.toml"
   rm -rf "$src" "$HGL_AI_BUILD_DIR/hgl-compiler-target"
@@ -143,7 +154,7 @@ python3 -B scripts/check_core_bodies.py --hgl "$hgl"
 platforms = ["linux"]
 paths = ["hgl/**", "scripts/check_core_bodies.py", "scripts/known_redirectable_calls.json", "recipes/**"]
 cargo_group = "core-bodies"
-memcap_gb = 4
+memcap_gb = 2
 time = "10m"
 parser = "lines"
 needs = ["tool:python3", "step:compiler"]
@@ -165,7 +176,7 @@ paths = [
   "recipes/**",
 ]
 cargo_group = "conformance-rejections"
-memcap_gb = 4
+memcap_gb = 2
 time = "20m"
 parser = "hgl-test"
 needs = ["step:compiler"]
@@ -183,7 +194,7 @@ hgl=$(sed -n 's/^HGL_BIN=//p' "$env_file" | head -n 1)
 platforms = ["linux"]
 paths = ["hgl/**", "tests/core_conformance/**/*.hgl", "recipes/**"]
 cargo_group = "core-conformance-rejections"
-memcap_gb = 4
+memcap_gb = 2
 time = "20m"
 parser = "hgl-test"
 needs = ["step:compiler"]
@@ -211,7 +222,8 @@ paths = [
   "tests/conformance/runtime/*.hgl",
   "recipes/**",
 ]
-env = { CXX = "g++-15", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", LD_LIBRARY_PATH = "$HGL_SDK_HGRAPH_DEPS/lib" }
+# hgl-ai#1722: one CMake job at a time.
+env = { CXX = "g++-15", CMAKE_BUILD_PARALLEL_LEVEL = "1", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", LD_LIBRARY_PATH = "$HGL_SDK_HGRAPH_DEPS/lib" }
 cargo_group = "conformance-cpp"
 memcap_gb = 16
 time = "40m"
@@ -286,7 +298,7 @@ platforms = ["linux"]
 paths = ["hgl/**", "native/**", "tests/core_conformance/**/*.hgl", "recipes/**"]
 env = { CXX = "g++-15", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", LD_LIBRARY_PATH = "$HGL_SDK_HGRAPH_DEPS/lib" }
 cargo_group = "core-conformance-cpp"
-memcap_gb = 16
+memcap_gb = 20
 time = "40m"
 parser = "hgl-test"
 needs = ["tool:python3", "step:compiler", "sdk:hgraph-deps", "tool:g++-15"]

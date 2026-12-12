@@ -3,17 +3,43 @@
 use hgl_ai_config::Config;
 use hgl_ai_gh::exec::GhLaunch;
 use hgl_ai_gh::forge::{self, Forge};
-use hgl_ai_install::{BusHub, doctor};
+use hgl_ai_install::{BusHub, System, doctor};
 
 use super::server::real_system;
 use super::{Ctx, EXIT_FAIL, EXIT_OK};
 
-pub async fn run(ctx: &Ctx, podman: bool) -> anyhow::Result<i32> {
+pub async fn run(ctx: &Ctx, podman: bool, fix: bool, watch: bool) -> anyhow::Result<i32> {
     let sys = real_system(ctx)?;
+    if watch {
+        let cfg = ctx.load_config()?;
+        let bus = hgl_ai_bus::Bus::connect(&cfg).await?;
+        #[cfg(unix)]
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        let shutdown = async move {
+            let sigterm = async {
+                #[cfg(unix)]
+                {
+                    term.recv().await;
+                }
+                #[cfg(not(unix))]
+                std::future::pending::<()>().await;
+            };
+            tokio::select! {
+                _ = sigterm => {}
+                _ = tokio::signal::ctrl_c() => {}
+            }
+        };
+        doctor::watch_forge_fixes(&bus, sys.env().clone(), shutdown)
+            .await
+            .map_err(super::server::lift)?;
+        return Ok(EXIT_OK);
+    }
     let mut checks = if podman {
         doctor::podman_checks(&sys)
+    } else if fix {
+        Box::pin(doctor::run_fix_with(&sys, &BusHub, Some(&PortFiles::new()))).await
     } else {
-        doctor::run_with(&sys, &BusHub, Some(&PortFiles::new())).await
+        Box::pin(doctor::run_with(&sys, &BusHub, Some(&PortFiles::new()))).await
     };
     if !podman {
         checks.extend(builder_tool_preflight(ctx).await);
@@ -26,11 +52,15 @@ pub async fn run(ctx: &Ctx, podman: bool) -> anyhow::Result<i32> {
             println!("{}", c.line());
         }
     }
-    Ok(if doctor::any_fail(&checks) {
+    Ok(exit_code(&checks))
+}
+
+fn exit_code(checks: &[doctor::Check]) -> i32 {
+    if doctor::any_fail(checks) {
         EXIT_FAIL
     } else {
         EXIT_OK
-    })
+    }
 }
 
 /// Every live builder's reported tools against every step of every active recipe.
@@ -159,10 +189,32 @@ pub(super) fn recipe_source_config() -> anyhow::Result<Option<Config>> {
     let Some(path) = std::env::var_os("HGL_AI_RECIPE_SOURCE_CONFIG") else {
         return Ok(None);
     };
-    let cfg = Config::load(std::path::Path::new(&path))?;
+    load_recipe_source(std::path::Path::new(&path))
+}
+
+/// The host's forge recipe source, read by `build recipe check` when
+/// `HGL_AI_RECIPE_SOURCE_CONFIG` is unset (#1802).
+const DEFAULT_RECIPE_SOURCE: &str = "/etc/hgl-ai/recipe-source.toml";
+
+/// `HGL_AI_RECIPE_SOURCE_CONFIG` wins; unset, a readable `default` is the source; with
+/// neither the check reads through the command's own configuration.
+fn recipe_source_config_or_default(
+    env: Option<std::ffi::OsString>,
+    default: &std::path::Path,
+) -> anyhow::Result<Option<Config>> {
+    match env {
+        Some(path) => load_recipe_source(std::path::Path::new(&path)),
+        None if std::fs::read(default).is_ok() => load_recipe_source(default),
+        None => Ok(None),
+    }
+}
+
+fn load_recipe_source(path: &std::path::Path) -> anyhow::Result<Option<Config>> {
+    let cfg = Config::load(path)?;
     anyhow::ensure!(
         cfg.forge.is_some(),
-        "HGL_AI_RECIPE_SOURCE_CONFIG must name a configuration with [forge] profiles"
+        "the recipe source configuration (HGL_AI_RECIPE_SOURCE_CONFIG) must name \
+         [forge] profiles"
     );
     Ok(Some(cfg))
 }
@@ -183,6 +235,14 @@ pub(crate) struct PortFiles(anyhow::Result<Option<Config>>);
 impl PortFiles {
     pub(crate) fn new() -> Self {
         Self(recipe_source_config())
+    }
+
+    /// `build recipe check`: the host's recipe source is the default (#1802).
+    pub(crate) fn for_recipe_check() -> Self {
+        Self(recipe_source_config_or_default(
+            std::env::var_os("HGL_AI_RECIPE_SOURCE_CONFIG"),
+            std::path::Path::new(DEFAULT_RECIPE_SOURCE),
+        ))
     }
 }
 
@@ -304,6 +364,44 @@ clone_url = "https://forge.example.test/forge/{owner}/{repo}.git"
 
     const MAIN_SHA: &str = "abcdef0123456789abcdef0123456789abcdef01";
 
+    /// #1802: `build recipe check` reads the recipe source `HGL_AI_RECIPE_SOURCE_CONFIG`
+    /// names, else the host's default file, else the command's own configuration.
+    fn recipe_source_owner(
+        env: Option<&str>,
+        default: &str,
+        dir: &std::path::Path,
+    ) -> Option<String> {
+        for (name, owner) in [
+            ("default.toml", "default-owner"),
+            ("explicit.toml", "explicit-owner"),
+        ] {
+            std::fs::write(dir.join(name), CONFIG.replace("mirror-owner", owner)).unwrap();
+        }
+        recipe_source_config_or_default(env.map(|n| dir.join(n).into()), &dir.join(default))
+            .unwrap()
+            .map(|c| c.forge.unwrap().profiles["mirror"].owner.clone())
+    }
+
+    #[test]
+    fn recipe_check_env_set_wins_over_the_default_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let got = recipe_source_owner(Some("explicit.toml"), "default.toml", dir.path());
+        assert_eq!(got.as_deref(), Some("explicit-owner"));
+    }
+
+    #[test]
+    fn recipe_check_env_unset_reads_the_default_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let got = recipe_source_owner(None, "default.toml", dir.path());
+        assert_eq!(got.as_deref(), Some("default-owner"));
+    }
+
+    #[test]
+    fn recipe_check_env_unset_and_default_absent_has_no_source() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(recipe_source_owner(None, "absent.toml", dir.path()), None);
+    }
+
     /// The owner's report on #839: doctor compared a recipe imported to the forge with
     /// GitHub's frozen main. A repository on a Forgejo profile is read from that forge's
     /// API, under its path prefix, as its configured owner, pinned at `main`'s commit head.
@@ -367,5 +465,21 @@ clone_url = "https://forge.example.test/forge/{owner}/{repo}.git"
             .await
             .unwrap_err();
         assert!(!err.contains("secret-in-reply"), "{err}");
+    }
+
+    #[test]
+    fn a_successful_manual_repair_exits_successfully() {
+        let checks = vec![
+            doctor::Check {
+                name: "forge protection one".into(),
+                level: doctor::Level::Warn,
+                detail: "before repair: merge access differs".into(),
+                fix: None,
+                identity: None,
+            },
+            doctor::Check::ok("forge fix", "put back: protection updated; recorded"),
+            doctor::Check::ok("forge protection one", "protection matches [forge]"),
+        ];
+        assert_eq!(exit_code(&checks), EXIT_OK);
     }
 }

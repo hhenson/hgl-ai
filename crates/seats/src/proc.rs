@@ -148,11 +148,13 @@ fn launch_masker(policy: AgentEnv, spec: &CmdSpec) -> Masker {
 }
 
 /// A request to stop a running turn.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Stop {
     None,
     /// The task ended (`landed`, `closed`): stop now.
     Now,
+    /// The controller answered the current soft-limit warning with `end`.
+    SoftLimitEnd(String),
     /// Shutdown: let it finish within the grace, then stop it.
     Graceful(Duration),
 }
@@ -166,6 +168,8 @@ pub enum Ended {
     MemoryCap,
     /// Stopped because its task ended.
     Stopped,
+    /// Stopped through the normal process cleanup after the controller's `end` answer.
+    ControllerEnded(String),
     /// Still running when the shutdown grace ran out.
     ShutdownKilled,
     /// Not started this time; a retry may start it.
@@ -196,7 +200,8 @@ pub struct Run {
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
     pub mem_bytes: u64,
-    pub timeout: Duration,
+    /// The turn's original hard deadline, including launch and login checks.
+    pub deadline: Instant,
     /// TERM to KILL.
     pub kill_grace: Duration,
     /// Longest stdout line kept; longer lines are skipped.
@@ -313,9 +318,7 @@ pub async fn run_agent(
             return not_started(Ended::CannotStart("provider requires a Claude seat".into()));
         }
     };
-    let mut limits = limits;
     if let Some(arg) = probe {
-        let started = Instant::now();
         let probe = CmdSpec {
             program: spec.program.clone(),
             cwd: spec.cwd.clone(),
@@ -334,7 +337,9 @@ pub async fn run_agent(
             &probe,
             &masker,
             Limits {
-                timeout: limits.timeout.min(Duration::from_secs(20)),
+                deadline: limits
+                    .deadline
+                    .min(Instant::now() + Duration::from_secs(20)),
                 ..limits
             },
             stop.clone(),
@@ -355,13 +360,14 @@ pub async fn run_agent(
         if !check.ended.success() || !has_models {
             return not_started(Ended::SpawnFailed("not signed in".into()));
         }
-        limits.timeout = limits.timeout.saturating_sub(started.elapsed());
-        if limits.timeout.is_zero() {
-            return not_started(Ended::TimedOut);
-        }
     }
-    if *stop.borrow() != Stop::None {
-        return not_started(Ended::Stopped);
+    match &*stop.borrow() {
+        // The role accepted this end before the deadline. Probe cleanup can
+        // cross the deadline before we reach the launch handoff.
+        Stop::SoftLimitEnd(why) => return not_started(Ended::ControllerEnded(why.clone())),
+        _ if Instant::now() >= limits.deadline => return not_started(Ended::TimedOut),
+        Stop::Now | Stop::Graceful(_) => return not_started(Ended::Stopped),
+        Stop::None => {}
     }
     let spec = match sandbox_spec(spec, sandbox) {
         Ok(spec) => spec,
@@ -583,9 +589,7 @@ async fn run_with_env(
 
         None => (Stdio::piped(), true),
     };
-    let cap = CapSpec::new(limits.mem_bytes)
-        .with_time(limits.timeout)
-        .with_kill_after(limits.kill_grace);
+    let cap = CapSpec::new(limits.mem_bytes).with_kill_after(limits.kill_grace);
     let mut c = CapCommand::new(cap, &cmd)
         .stdin(stdin)
         .stdout(Stdio::piped())
@@ -606,6 +610,9 @@ async fn run_with_env(
         pgid: None,
     };
     publish(slot, &tree);
+    if Instant::now() >= limits.deadline {
+        return not_started(Ended::TimedOut);
+    }
     let mut child = match c.spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -645,7 +652,9 @@ async fn run_with_env(
     let max = limits.max_line;
     let _reader = tokio::task::spawn_blocking(move || read_lines(stdout, max, ltx));
     let err_task = tokio::task::spawn_blocking(move || read_tail(stderr, err_log, &stderr_masker));
-    let mut waiter = tokio::task::spawn_blocking(move || child.wait());
+    let mut waiter = tokio::task::spawn_blocking(move || {
+        child.wait_with_deadline(|_| Instant::now() >= limits.deadline)
+    });
 
     let mut grace: Option<Instant> = None;
     let mut reason: Option<Ended> = None;
@@ -686,10 +695,14 @@ async fn run_with_env(
                     stop_open = false;
                     continue;
                 }
-                let s = *stop.borrow_and_update();
+                let s = stop.borrow_and_update().clone();
                 match s {
                     Stop::Now if reason.is_none() => {
                         reason = Some(Ended::Stopped);
+                        stopper.stop();
+                    }
+                    Stop::SoftLimitEnd(why) if reason.is_none() => {
+                        reason = Some(Ended::ControllerEnded(why));
                         stopper.stop();
                     }
                     Stop::Graceful(g) if grace.is_none() => grace = Some(Instant::now() + g),
@@ -730,7 +743,8 @@ async fn run_with_env(
     };
     let ended = match waited {
         Ok(Ok(o)) => match reason {
-            Some(r) if o.stopped || !o.limit_reached() => r,
+            Some(r) if o.stopped => r,
+            Some(r @ (Ended::Stopped | Ended::ShutdownKilled)) if !o.limit_reached() => r,
             _ if o.memory_limit => Ended::MemoryCap,
             _ if o.time_limit => Ended::TimedOut,
             _ if !o.started => Ended::SpawnFailed(format!(

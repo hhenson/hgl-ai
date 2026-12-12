@@ -17,6 +17,7 @@ hgl-ai note send --to SEAT --kind KIND [--class C] --body-file F   the bridge se
 hgl-ai note wait SEAT [--timeout DUR]   interactive controller only: block, print, ack
 hgl-ai state get KEY                    main, prs, landed.log, hold, mode
 hgl-ai land pending                     open operator Land asks, oldest first, with age
+hgl-ai gh pr timeline REPO PR           stage times and their records; --day DATE: the day's table
 hgl-ai hosts                            live hosts and their seats
 hgl-ai gh labels show REPO              print the configured work label names to write
 hgl-ai gh pick-worker REPO ISSUE        recommend an implementor; read-only snapshot
@@ -51,7 +52,9 @@ hgl-ai note peek SEAT                   print what is not acked yet; takes nothi
 hgl-ai note resend --seat SEAT --seq N  send a note again, once (--since STAMP: every pre-1023 dragged note since)
 hgl-ai screen rule add FILE             add a shadow rule from JSON (or - for stdin)
 hgl-ai screen rule retire ID            retire a rule and keep its history
-hgl-ai screen rule list                 list active, expired and retired rules
+hgl-ai screen rule list [--markdown]    list active, expired and retired rules; --markdown: the document the owner reads
+hgl-ai screen rule act ID --thread Q   move a rule to act: needs its shadow record and an owner answer in Q naming it
+hgl-ai screen rule shadow ID --reason T move a rule back to shadow
 hgl-ai screen rule show ID              display one rule
 hgl-ai screen log [--since SEQ]         decisions after the original note sequence
 hgl-ai hold set --host H | --seat S ... | --all --reason R
@@ -81,7 +84,7 @@ hgl-ai gh tap release VERSION           the Homebrew bottle flow
 
 Run `screen` commands with the owner's `screen-rules` NKey through
 `HGL_AI_HUB_CREDENTIAL`. Add and retire each record the change in
-`decisions.log`. See docs/install-profiles.md, Hub users, for the rule fields.
+`decisions.log`, as do `act` and `shadow`. See docs/install-profiles.md, Hub users, for the rule fields.
 Run `fleet capability set|unset` with the controller's (`controller`) or the
 owner's (`console`) hub credential through `HGL_AI_HUB_CREDENTIAL`; each change
 is revisioned and recorded in `decisions.log` with its reason. `list` reads with
@@ -132,9 +135,15 @@ Use the JSON body below for `receipt`.
 - `ready` notes and receipts name your model family and model.
 - Build and test with `hgl-ai build run` (each step is capped; exit 0 pass, 1 fail, 3 not
   run). Read its summary, not the log; open the log by byte range only when the summary
-  is not enough. Run local builds in the foreground, never background them in the shell;
-  wait for and report their summaries before ending the turn. A long or other-platform build: `--platform P --detach` (a builder runs
-  it, so it outlives your turn), then `build wait ID`.
+  is not enough. Your turn's prompt says which case holds on your host (hgl-ai#1797).
+  With `[builder] worktree = true`, `hgl-ai build run` sends the worktree to the host's
+  builder and returns: end the turn after it; the build's receipt starts your next turn
+  with the summary. Do not wait in the turn and do not run `build wait`. Without it, run
+  local builds in the foreground, never background them in the shell; wait for and report
+  their summaries before ending the turn. An other-platform build in a turn:
+  `--platform P` (a builder runs it, so it outlives your turn); it returns once the
+  builder records the job, and its receipt starts your next turn. Outside a turn,
+  `--platform P --detach`, then `build wait ID`.
   Not run (a missing SDK, tool or recipe) goes to the controller as `blocked`; never work
   around it. A recipe change is a pull request to the repository's `recipes/`.
 - Use scripted or virtual time in unit tests. Put real-time and real-process tests
@@ -215,7 +224,9 @@ implementation seat, then recheck availability before assigning. Write no code.
 **Implementor.** One issue at a time in `$HGL_AI_TASK_DIR/src`, on the branch
 the bridge made. Format, lint and test under `cap`, push, then send `ready`;
 the bridge refuses a dirty tree or a head that is not the pushed branch head.
-Run local builds in the foreground. When resolving merge
+Build as the Rules say: with `[builder] worktree = true` end the turn after
+`build run` and let its receipt resume you; without it run local builds in the
+foreground. When resolving merge
 conflicts, keep the merge commit separate from other fixes. Answer `sendback`
 with new commits; never force-push reviewed history unless told.
 
@@ -293,6 +304,12 @@ name them, with the full tip as the head.
 hgl-ai note send --to controller --kind receipt --repo REPO --issue DRAFT_PR --head TIP --body-file "$HGL_AI_TASK_DIR/receipt.json"
 ```
 
-For a focused re-review (hgl-ai#118), check the findings and the diff since the
-last reviewed head.
+Your prompt states your round: round 1 reports every finding now; a later round
+checks the listed findings against `git diff <earlier> <head>` and that diff only
+(docs/roles.md, Review rounds).
+A review set (docs/roles.md, Review sets) is one turn for several pull requests of
+one repository, each round 1, each in its own review tree that the prompt lists.
+For each member post its own review at its head and send its own receipt in the
+form above, naming that pull request: the bridge stamps that member's head. Charge
+a finding that needs two members to the one whose diff holds it.
 Never review work you wrote, paired on or coordinated: send `blocked`.

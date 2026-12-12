@@ -2,6 +2,8 @@
 //! queued summary on the hub, and the note. `build run --platform` and the merge gate's
 //! gate builds (BUILD-15) send through here.
 
+use std::collections::BTreeSet;
+
 use hgl_ai_bus::Bus;
 use hgl_ai_proto::build::{
     BUILD_VERSION, BuildJob, BuildStatus, BuilderRecord, ChangeSlot, Platform, Summary, Tests,
@@ -9,6 +11,7 @@ use hgl_ai_proto::build::{
 pub use hgl_ai_proto::build::{BuildMove, move_key};
 use hgl_ai_proto::{Kind, Note, Seat, utc_now_stamp};
 
+use crate::recipe::{Need, Recipe};
 use crate::store::{self, StoreError};
 
 /// The run CAS fences the old writer and records the destination before it can
@@ -61,14 +64,211 @@ pub fn choose(
     c.first().map(|b| (*b).clone())
 }
 
+/// What a step says when its builder has no `[builder.sdk]` key `name`; [`missing_sdk`]
+/// reads it back.
+pub fn missing_sdk_reason(name: &str) -> String {
+    format!("needs sdk:{name}: set its prefix in [builder.sdk] of this host")
+}
+
+/// The SDK key a [`missing_sdk_reason`] names.
+pub fn missing_sdk(reason: &str) -> Option<&str> {
+    let rest = reason.strip_prefix("needs sdk:")?;
+    let (name, hint) = rest.split_once(':')?;
+    (hint
+        .trim_start()
+        .starts_with("set its prefix in [builder.sdk]")
+        && Need::parse(&format!("sdk:{name}")).is_ok())
+    .then_some(name)
+}
+
+/// The SDK keys a finished build did not run for: its not-run steps' [`missing_sdk`] keys.
+pub fn summary_missing_sdks(s: &Summary) -> BTreeSet<String> {
+    if s.status != BuildStatus::NotRun {
+        return BTreeSet::new();
+    }
+    s.steps
+        .iter()
+        .filter(|st| st.status == hgl_ai_proto::build::StepStatus::NotRun)
+        .filter_map(|st| st.reason.as_deref().and_then(missing_sdk))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The `[builder.sdk]` keys a job's steps need on one platform (hgl-ai#1690), from the
+/// plan its builder will make: its step selection, its trigger's `on` exclusions and the
+/// earlier steps a running step needs. `hard`: keys of steps that run whatever the change
+/// touches. `soft`: keys only of steps a pull request's path filter may select, which the
+/// sender cannot compare; a builder that lacks one is placed on, preferred last.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SdkNeeds {
+    pub hard: BTreeSet<String>,
+    pub soft: BTreeSet<String>,
+}
+
+impl SdkNeeds {
+    /// Every key the job may need.
+    pub fn all(&self) -> BTreeSet<String> {
+        self.hard.union(&self.soft).cloned().collect()
+    }
+}
+
+/// The [`SdkNeeds`] of `job` on `platform` under `recipe`. A step selection the recipe
+/// refuses needs nothing: the builder refuses the job itself.
+pub fn sdk_needs(recipe: &Recipe, platform: Platform, job: &BuildJob) -> SdkNeeds {
+    use hgl_ai_proto::build::StepSelection;
+    let Ok(steps) = recipe.plan(platform, job.steps.as_deref()) else {
+        return SdkNeeds::default();
+    };
+    let trigger = crate::selection::job_trigger(job, None);
+    let keys = |paths: StepSelection| -> BTreeSet<String> {
+        crate::selection::plan_by(steps.clone(), &trigger, |_| paths)
+            .into_iter()
+            .filter(|(_, plan)| !plan.is_skipped())
+            .flat_map(|(step, _)| step.needs())
+            .filter_map(|need| match need {
+                Need::Sdk(name) => Some(name),
+                _ => None,
+            })
+            .collect()
+    };
+    let hard = keys(StepSelection::Unrelated);
+    let soft = keys(StepSelection::Matched)
+        .difference(&hard)
+        .cloned()
+        .collect();
+    SdkNeeds { hard, soft }
+}
+
+/// Whether `b` advertises every key of `needs`; `None` for a builder that does not report
+/// its keys.
+pub fn serves(b: &BuilderRecord, needs: &BTreeSet<String>) -> Option<bool> {
+    b.sdks.as_ref().map(|have| needs.is_subset(have))
+}
+
+/// [`choose`] among the builders that can serve `needs` (hgl-ai#1690): those advertising
+/// every key first, then those advertising the hard keys, then those that report no keys.
+/// `Err` refuses the job, naming the missing hard keys, when every builder [`choose`] could
+/// take advertises lacking one.
+pub fn choose_serving(
+    builders: &[BuilderRecord],
+    platform: Platform,
+    label: Option<&str>,
+    change: Option<&ChangeSlot>,
+    needs: &SdkNeeds,
+) -> Result<Option<BuilderRecord>, String> {
+    let all = needs.all();
+    if all.is_empty() {
+        return Ok(choose(builders, platform, label, change));
+    }
+    let tiers: [&dyn Fn(&BuilderRecord) -> bool; 3] = [
+        &|b| serves(b, &all) == Some(true),
+        &|b| serves(b, &needs.hard) == Some(true),
+        &|b| b.sdks.is_none(),
+    ];
+    for tier in tiers {
+        let c: Vec<_> = builders.iter().filter(|b| tier(b)).cloned().collect();
+        if let Some(b) = choose(&c, platform, label, change) {
+            return Ok(Some(b));
+        }
+    }
+    if choose(builders, platform, label, change).is_none() {
+        return Ok(None);
+    }
+    Err(sdk_refusal(builders, platform, label, &needs.hard))
+}
+
+/// Why no builder of `platform` (or `label`) can take a job needing `needs`.
+fn sdk_refusal(
+    builders: &[BuilderRecord],
+    platform: Platform,
+    label: Option<&str>,
+    needs: &BTreeSet<String>,
+) -> String {
+    let lacking: Vec<String> = builders
+        .iter()
+        .filter(|b| b.platform == platform && b.state != "retired")
+        .filter(|b| label.is_none_or(|l| b.label == l))
+        .filter_map(|b| {
+            let have = b.sdks.as_ref()?;
+            let missing: Vec<_> = needs.difference(have).map(|n| format!("sdk:{n}")).collect();
+            (!missing.is_empty()).then(|| format!("{} lacks {}", b.label, missing.join(", ")))
+        })
+        .collect();
+    let needs: Vec<_> = needs.iter().map(|n| format!("sdk:{n}")).collect();
+    format!(
+        "no {platform} builder{} advertises {} in [builder.sdk] ({})",
+        label.map(|l| format!(" {l}")).unwrap_or_default(),
+        needs.join(", "),
+        lacking.join("; ")
+    )
+}
+
+/// The SDK keys a finished build's own plan selected (hgl-ai#1690 r22): those of every
+/// step of `recipe` it did not skip by trigger or path, and every key it reports missing.
+/// Its builder compared the paths the sender could not, so a retry knows what will run.
+pub fn summary_sdk_needs(recipe: &Recipe, s: &Summary) -> BTreeSet<String> {
+    use hgl_ai_proto::build::StepSelection;
+    let mut keys = summary_missing_sdks(s);
+    for st in &s.steps {
+        if st.trigger_skip.is_some() || st.selection == Some(StepSelection::Unrelated) {
+            continue;
+        }
+        let Some(step) = recipe.steps.iter().find(|step| step.name == st.name) else {
+            continue;
+        };
+        keys.extend(step.needs().into_iter().filter_map(|need| match need {
+            Need::Sdk(name) => Some(name),
+            _ => None,
+        }));
+    }
+    keys
+}
+
+/// `needs` for the one retry of a build that did not run for a missing SDK: every key
+/// `selected` (from [`summary_sdk_needs`]) becomes hard.
+pub fn retry_needs(needs: &SdkNeeds, selected: &BTreeSet<String>) -> SdkNeeds {
+    SdkNeeds {
+        hard: needs.hard.union(selected).cloned().collect(),
+        soft: needs.soft.difference(selected).cloned().collect(),
+    }
+}
+
+/// The builder to retry a finished build on, once (hgl-ai#1690): when it did not run for a
+/// missing `[builder.sdk]` key, another builder that advertises every key of the steps the
+/// build selected and the job's hard `needs`. Builders that do not report their keys are
+/// not retried on.
+pub fn reroute(
+    builders: &[BuilderRecord],
+    recipe: &Recipe,
+    done: &Summary,
+    platform: Platform,
+    change: Option<&ChangeSlot>,
+    needs: &SdkNeeds,
+) -> Option<BuilderRecord> {
+    if summary_missing_sdks(done).is_empty() {
+        return None;
+    }
+    let needs = retry_needs(needs, &summary_sdk_needs(recipe, done));
+    let c: Vec<_> = builders
+        .iter()
+        .filter(|b| b.label != done.host && serves(b, &needs.hard) == Some(true))
+        .cloned()
+        .collect();
+    choose_serving(&c, platform, None, change, &needs)
+        .ok()
+        .flatten()
+}
+
 /// The summary of a job sent and not started, as `build status` shows it until the builder
 /// takes it.
 pub fn queued(job: &BuildJob, b: &BuilderRecord) -> Summary {
     Summary {
+        reused: None,
         builder_job: true,
         slot: None,
         worktree: job.worktree,
         queued_ms: None,
+        queue_position: None,
         checkout_sha: None,
         tree: None,
         v: BUILD_VERSION,
@@ -135,4 +335,385 @@ pub fn note(sender: Seat, b: &BuilderRecord, job: &BuildJob) -> Result<Note, Sto
     n.base = job.base.clone();
     n.issue = job.issue;
     Ok(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hgl_ai_proto::build::{StepStatus, StepSummary};
+
+    fn builder(label: &str, busy: u32, sdks: Option<&[&str]>) -> BuilderRecord {
+        let mut b: BuilderRecord = serde_json::from_value(serde_json::json!({
+            "label": label,
+            "inbox": format!("builder-{label}"),
+            "platform": "macos",
+            "executor": "local",
+            "reachable": true,
+            "state": "active",
+            "slots": 4,
+            "busy": busy,
+            "updated_at": "20261211T000000Z"
+        }))
+        .unwrap();
+        b.sdks = sdks.map(|keys| keys.iter().map(|k| k.to_string()).collect());
+        b
+    }
+
+    /// A Core-like recipe: an unconditional step, an SDK step a pull request's path filter
+    /// selects, a main/release-only SDK step, an SDK step another step depends on, and a
+    /// Linux-only one.
+    fn recipe() -> Recipe {
+        Recipe::parse(
+            r#"
+repo = "hgl_core"
+[[step]]
+name = "unit"
+run = "true"
+[[step]]
+name = "compiler"
+run = "true"
+platforms = ["macos"]
+paths = ["src/**"]
+needs = ["sdk:hgraph-sdks", "tool:cmake"]
+[[step]]
+name = "release-pack"
+run = "true"
+on = ["main", "release"]
+needs = ["sdk:signing"]
+[[step]]
+name = "runtime"
+run = "true"
+paths = ["runtime/**"]
+needs = ["sdk:runtime"]
+[[step]]
+name = "smoke"
+run = "true"
+needs = ["step:runtime"]
+[[step]]
+name = "linux-only"
+run = "true"
+platforms = ["linux"]
+needs = ["sdk:linux-sdk"]
+"#,
+        )
+        .unwrap()
+    }
+
+    fn keys(k: &[&str]) -> BTreeSet<String> {
+        k.iter().map(|k| k.to_string()).collect()
+    }
+
+    fn needs(hard: &[&str], soft: &[&str]) -> SdkNeeds {
+        SdkNeeds {
+            hard: keys(hard),
+            soft: keys(soft),
+        }
+    }
+
+    fn job() -> BuildJob {
+        BuildJob {
+            at_ready: false,
+            train_base: Vec::new(),
+            v: BUILD_VERSION,
+            id: "20261211-043446-ddf991".into(),
+            repo: "hgl_core".into(),
+            head: "1".repeat(40),
+            base: None,
+            issue: 0,
+            steps: None,
+            recipe_rev: None,
+            keep_going: false,
+            cold: false,
+            worktree: false,
+            source: None,
+            verdict: None,
+            full: false,
+            reply_to: hgl_ai_proto::build::reply_seat("20261211-043446-ddf991").unwrap(),
+            notify: None,
+            requester: "w48".into(),
+        }
+    }
+
+    fn not_run(host: &str, reason: &str) -> Summary {
+        let mut s = queued(&job(), &builder(host, 0, None));
+        s.status = BuildStatus::NotRun;
+        let mut st = StepSummary::new("compiler", StepStatus::NotRun);
+        st.reason = Some(reason.into());
+        s.steps.push(st);
+        s
+    }
+
+    /// hgl-ai#1690: the step's reason and the reader agree, and other reasons are not read
+    /// as a missing SDK.
+    #[test]
+    fn a_missing_sdk_reason_names_its_key() {
+        let r = missing_sdk_reason("hgraph-sdks");
+        assert_eq!(
+            r,
+            "needs sdk:hgraph-sdks: set its prefix in [builder.sdk] of this host"
+        );
+        assert_eq!(missing_sdk(&r), Some("hgraph-sdks"));
+        assert_eq!(missing_sdk("needs tool:cmake: not on PATH"), None);
+        assert_eq!(missing_sdk("needs sdk:x: something else"), None);
+        assert_eq!(missing_sdk("compiler did not run"), None);
+    }
+
+    /// hgl-ai#1690 r25: the keys follow the plan the builder makes. A `main` build needs
+    /// every step's; a pull request skips main/release-only steps, and the path-filtered
+    /// steps of a gate or iteration build (and the steps they need) are soft: a docs-only
+    /// change may skip them, which the sender cannot tell.
+    #[test]
+    fn sdk_needs_follow_the_builders_plan() {
+        let r = recipe();
+        let mut j = job();
+        // `main` (no pull request, no base): every macOS step runs.
+        assert_eq!(
+            sdk_needs(&r, Platform::Macos, &j),
+            needs(&["hgraph-sdks", "runtime", "signing"], &[])
+        );
+        // A pull request build that is no gate filters by path too (hgl-ai#1698):
+        // `compiler` is soft; naming the steps makes them all run.
+        j.issue = 7;
+        assert_eq!(
+            sdk_needs(&r, Platform::Macos, &j),
+            needs(&["runtime"], &["hgraph-sdks"])
+        );
+        let mut named = j.clone();
+        named.steps = Some(vec!["compiler".into()]);
+        assert_eq!(
+            sdk_needs(&r, Platform::Macos, &named),
+            needs(&["hgraph-sdks"], &[])
+        );
+        // A gate build filters by path: `compiler` is soft; `runtime` stays hard because
+        // `smoke`, which always runs, needs it.
+        j.verdict = Some("macos".into());
+        j.base = Some("2".repeat(40));
+        assert_eq!(
+            sdk_needs(&r, Platform::Macos, &j),
+            needs(&["runtime"], &["hgraph-sdks"])
+        );
+        // A full verdict runs every PR step.
+        j.full = true;
+        assert_eq!(
+            sdk_needs(&r, Platform::Macos, &j),
+            needs(&["hgraph-sdks", "runtime"], &[])
+        );
+        assert_eq!(
+            sdk_needs(&r, Platform::Linux, &j),
+            needs(&["linux-sdk", "runtime"], &[])
+        );
+        // Named steps: only theirs.
+        j.steps = Some(vec!["unit".into()]);
+        assert_eq!(sdk_needs(&r, Platform::Macos, &j), SdkNeeds::default());
+        // A selection the recipe refuses needs nothing; the builder refuses it.
+        j.steps = Some(vec!["linux-only".into()]);
+        assert_eq!(sdk_needs(&r, Platform::Macos, &j), SdkNeeds::default());
+    }
+
+    /// A dependency of an always-running step is hard when its own filter is the only
+    /// reason it might not run.
+    #[test]
+    fn a_step_a_running_step_needs_is_required() {
+        let r = Recipe::parse(
+            r#"
+repo = "demo"
+[[step]]
+name = "runtime"
+run = "true"
+paths = ["runtime/**"]
+needs = ["sdk:runtime"]
+[[step]]
+name = "smoke"
+run = "true"
+paths = ["smoke/**"]
+needs = ["step:runtime"]
+[[step]]
+name = "always"
+run = "true"
+needs = ["step:smoke"]
+"#,
+        )
+        .unwrap();
+        let mut j = job();
+        j.verdict = Some("macos".into());
+        j.issue = 7;
+        assert_eq!(sdk_needs(&r, Platform::Macos, &j), needs(&["runtime"], &[]));
+    }
+
+    /// mac256 (no hgraph-sdks) is idle and mac192 (has it) is busy: the job goes to
+    /// mac192. A builder that reports no keys is taken only when none advertises them.
+    #[test]
+    fn placement_prefers_a_builder_that_advertises_the_keys() {
+        let n = needs(&["hgraph-sdks"], &[]);
+        let mac256 = builder("mac256", 0, Some(&["other"]));
+        let mac192 = builder("mac192", 3, Some(&["hgraph-sdks"]));
+        let legacy = builder("legacy", 0, None);
+        let all = [mac256.clone(), mac192.clone(), legacy.clone()];
+        let pick = |bs: &[BuilderRecord], n: &SdkNeeds| {
+            choose_serving(bs, Platform::Macos, None, None, n).map(|b| b.map(|b| b.label))
+        };
+        assert_eq!(pick(&all, &n), Ok(Some("mac192".into())));
+        assert_eq!(
+            pick(&[mac256.clone(), legacy.clone()], &n),
+            Ok(Some("legacy".into()))
+        );
+        // Without a requirement, the least busy wins as before.
+        assert_eq!(pick(&all, &SdkNeeds::default()), Ok(Some("legacy".into())));
+        assert_eq!(pick(&[], &n), Ok(None));
+    }
+
+    /// hgl-ai#1690 r25: soft keys never refuse a job; a builder that has them is preferred.
+    #[test]
+    fn soft_keys_prefer_but_never_refuse() {
+        let soft = needs(&[], &["hgraph-sdks"]);
+        let mac256 = builder("mac256", 0, Some(&[]));
+        let mac192 = builder("mac192", 3, Some(&["hgraph-sdks"]));
+        let pick = |bs: &[BuilderRecord]| {
+            choose_serving(bs, Platform::Macos, None, None, &soft).map(|b| b.map(|b| b.label))
+        };
+        assert_eq!(pick(&[mac256.clone(), mac192]), Ok(Some("mac192".into())));
+        assert_eq!(pick(&[mac256]), Ok(Some("mac256".into())));
+    }
+
+    /// hgl-ai#1690: with no builder advertising a hard key, the job is refused at submit
+    /// time, naming the key and each builder that lacks it.
+    #[test]
+    fn a_missing_key_is_refused_at_submit() {
+        let n = needs(&["hgraph-sdks"], &["runtime"]);
+        let mac256 = builder("mac256", 0, Some(&[]));
+        let mac192 = builder("mac192", 0, Some(&["hgraph-sdks"]));
+        let why = choose_serving(
+            std::slice::from_ref(&mac256),
+            Platform::Macos,
+            None,
+            None,
+            &n,
+        )
+        .unwrap_err();
+        assert_eq!(
+            why,
+            "no macos builder advertises sdk:hgraph-sdks in [builder.sdk] (mac256 lacks sdk:hgraph-sdks)"
+        );
+        // A named builder that lacks it is refused even when another has it.
+        let why = choose_serving(&[mac256, mac192], Platform::Macos, Some("mac256"), None, &n)
+            .unwrap_err();
+        assert!(
+            why.starts_with("no macos builder mac256 advertises"),
+            "{why}"
+        );
+    }
+
+    /// A missing-SDK result is retried on another builder that advertises the key; not
+    /// on the one that failed, nor on one that does not report its keys, and not for
+    /// another not-run reason.
+    #[test]
+    fn a_missing_sdk_result_is_rerouted_to_a_compatible_builder() {
+        let stale = builder("mac256", 0, Some(&["hgraph-sdks"]));
+        let mac192 = builder("mac192", 2, Some(&["hgraph-sdks"]));
+        let legacy = builder("legacy", 0, None);
+        let done = not_run("mac256", &missing_sdk_reason("hgraph-sdks"));
+        let all = [stale.clone(), mac192.clone(), legacy.clone()];
+        let none = SdkNeeds::default();
+        assert_eq!(
+            reroute(&all, &recipe(), &done, Platform::Macos, None, &none).map(|b| b.label),
+            Some("mac192".into())
+        );
+        assert!(
+            reroute(
+                &[stale.clone(), legacy],
+                &recipe(),
+                &done,
+                Platform::Macos,
+                None,
+                &none
+            )
+            .is_none()
+        );
+        let other = not_run("mac256", "needs tool:cmake: not on PATH");
+        assert!(reroute(&all, &recipe(), &other, Platform::Macos, None, &none).is_none());
+        let mut passed = done.clone();
+        passed.status = BuildStatus::Pass;
+        assert!(reroute(&all, &recipe(), &passed, Platform::Macos, None, &none).is_none());
+    }
+
+    /// hgl-ai#1690 r22: path-gated steps need A, B and C; the build selected A and B and
+    /// lacked B. The retry needs A and B: not the faster spare with B and C, but the
+    /// builder with A and B.
+    #[test]
+    fn the_retry_needs_every_key_the_build_selected() {
+        use hgl_ai_proto::build::StepSelection;
+        let r = Recipe::parse(
+            r#"
+repo = "demo"
+[[step]]
+name = "a"
+run = "true"
+paths = ["a/**"]
+needs = ["sdk:a"]
+[[step]]
+name = "b"
+run = "true"
+paths = ["b/**"]
+needs = ["sdk:b"]
+[[step]]
+name = "c"
+run = "true"
+paths = ["c/**"]
+needs = ["sdk:c"]
+"#,
+        )
+        .unwrap();
+        let mut done = not_run("warm", &missing_sdk_reason("b"));
+        done.steps.clear();
+        let mut a = StepSummary::new("a", StepStatus::Pass);
+        a.selection = Some(StepSelection::Matched);
+        let mut b = StepSummary::new("b", StepStatus::NotRun);
+        b.selection = Some(StepSelection::Matched);
+        b.reason = Some(missing_sdk_reason("b"));
+        let mut c = StepSummary::new("c", StepStatus::Skipped);
+        c.selection = Some(StepSelection::Unrelated);
+        done.steps = vec![a, b, c];
+        assert_eq!(summary_sdk_needs(&r, &done), keys(&["a", "b"]));
+        let soft = needs(&[], &["a", "b", "c"]);
+        let builders = [
+            builder("warm", 0, Some(&["a", "c"])),
+            builder("spare", 0, Some(&["b", "c"])),
+            builder("third", 3, Some(&["a", "b"])),
+        ];
+        assert_eq!(
+            reroute(&builders, &r, &done, Platform::Macos, None, &soft).map(|b| b.label),
+            Some("third".into())
+        );
+        assert_eq!(
+            retry_needs(&soft, &summary_sdk_needs(&r, &done)),
+            needs(&["a", "b"], &["c"])
+        );
+    }
+
+    /// r22: an earlier step's missing tool does not hide a later step's missing SDK.
+    #[test]
+    fn every_not_run_step_is_read_for_a_missing_sdk() {
+        let mut done = not_run("warm", "needs tool:cmake: not on PATH");
+        let mut later = StepSummary::new("later", StepStatus::NotRun);
+        later.reason = Some(missing_sdk_reason("hgraph-sdks"));
+        done.steps.push(later);
+        assert_eq!(
+            done.not_run_reason().as_deref(),
+            Some("needs tool:cmake: not on PATH")
+        );
+        assert_eq!(summary_missing_sdks(&done), keys(&["hgraph-sdks"]));
+    }
+
+    /// Builders advertise key names only; older records without them still parse.
+    #[test]
+    fn builder_records_carry_sdk_key_names() {
+        let b = builder("mac192", 0, Some(&["hgraph-sdks"]));
+        let json = serde_json::to_value(&b).unwrap();
+        assert_eq!(json["sdks"], serde_json::json!(["hgraph-sdks"]));
+        let legacy = builder("legacy", 0, None);
+        let json = serde_json::to_value(&legacy).unwrap();
+        assert!(json.get("sdks").is_none());
+        let back: BuilderRecord = serde_json::from_value(json).unwrap();
+        assert_eq!(back.sdks, None);
+    }
 }

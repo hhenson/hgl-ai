@@ -28,6 +28,8 @@ pub const KEY_DECISIONS: &str = "decisions.log";
 /// Keys in `KV_STATE` holding the forge providers' finding records (FORGE-5): one per review
 /// thread, written by the bridges and the coordinator, read by no caller of the port.
 pub const KEY_FORGE_FINDINGS: &str = "forge.findings";
+/// Append-only records of forge differences restored by `doctor --fix` (FORGE-4).
+pub const KEY_FORGE_FIXES: &str = "forge.fixes.log";
 /// Durable release decisions and pending notices for headless controller seats (hgl-ai#764);
 /// only the `controller-bridge` hub role writes them.
 pub const INBOX_RELEASE_KEYS: &str = "inbox.release.>";

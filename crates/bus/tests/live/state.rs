@@ -68,6 +68,7 @@ async fn hosts_and_trees_round_trip(layout: Layout) {
         updated_at: "20261127T083000Z".into(),
         bridge: None,
         accounts_capable: true,
+        seat_builds: None,
     };
     let other = HostRecord {
         policy: Default::default(),
@@ -319,6 +320,34 @@ async fn concurrent_appends_keep_every_line(layout: Layout) {
     assert!(value.ends_with('\n'));
 }
 
+async fn idempotent_append_retries_a_committed_line(layout: Layout) {
+    let Some(hub) = Hub::start(layout) else {
+        return;
+    };
+    hub.ready().await;
+    let bus = hub.bus().await;
+    let first = bus
+        .append_line_once("landed.log", r#"{"id":"stable","put_back":"one"}"#)
+        .await
+        .unwrap();
+    let retry = bus
+        .append_line_once("landed.log", r#"{"id":"stable","put_back":"one"}"#)
+        .await
+        .unwrap();
+    assert_eq!(retry, first);
+    bus.append_line_once("landed.log", r#"{"id":"next","put_back":"two"}"#)
+        .await
+        .unwrap();
+    let value = bus.state_get("landed.log").await.unwrap().unwrap().value;
+    assert_eq!(
+        value.lines().collect::<Vec<_>>(),
+        [
+            r#"{"id":"stable","put_back":"one"}"#,
+            r#"{"id":"next","put_back":"two"}"#
+        ]
+    );
+}
+
 async fn bridge_host_names_the_serving_host(layout: Layout) {
     let Some(hub) = Hub::start(layout) else {
         return;
@@ -348,6 +377,7 @@ async fn bridge_host_names_the_serving_host(layout: Layout) {
         updated_at: "20261127T083000Z".into(),
         bridge: None,
         accounts_capable: false,
+        seat_builds: None,
     };
     bus.host_put(&host).await.unwrap();
     assert_eq!(
@@ -479,6 +509,7 @@ async fn coordination_reads_use_granted_subjects(layout: Layout) {
         updated_at: "20261129T040000Z".into(),
         bridge: None,
         accounts_capable: true,
+        seat_builds: None,
     };
     let tree = TreeRecord {
         host: host.host.clone(),
@@ -789,6 +820,7 @@ live_cases! { shared_token: Token, single_account: Users, role_accounts: Account
     compare_and_set,
     concurrent_tree_merges_lose_nothing,
     concurrent_appends_keep_every_line,
+    idempotent_append_retries_a_committed_line,
     bridge_host_names_the_serving_host,
     ended_tasks_are_shared_and_a_later_end_stands,
     kv_snapshots,

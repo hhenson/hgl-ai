@@ -105,6 +105,11 @@ const ALLOWED_WAITS: &[(&str, &str, &str)] = &[
         "bridge dispatcher hub retry backoff",
     ),
     (
+        "crates/roles/src/soft_limit.rs",
+        "beside",
+        "running turn's soft deadline and its event's hub retry backoff",
+    ),
+    (
         "crates/bridge/src/inbox_record.rs",
         "sync_release_tries",
         "durable release nak retry backoff",
@@ -143,7 +148,7 @@ const ALLOWED_WAITS: &[(&str, &str, &str)] = &[
     ),
     (
         "crates/bus/src/state.rs",
-        "append_line",
+        "append_line_inner",
         "CAS retry backoff",
     ),
     ("crates/bus/src/usage.rs", "usage_put", "CAS retry backoff"),
@@ -250,6 +255,11 @@ const ALLOWED_WAITS: &[(&str, &str, &str)] = &[
         "crates/seats/src/proc.rs",
         "gone_within",
         "process group exit poll",
+    ),
+    (
+        "crates/build/src/admit.rs",
+        "admit",
+        "builder admission: a follower polls the identical running build (BUILD-26)",
     ),
     (
         "crates/build/src/exec/launch.rs",
@@ -423,6 +433,11 @@ const ALLOWED_WAITS: &[(&str, &str, &str)] = &[
         "crates/hgl-ai/src/cmd/build.rs",
         "wait",
         "CLI build wait poll",
+    ),
+    (
+        "crates/hgl-ai/src/cmd/build.rs",
+        "recorded_within",
+        "CLI poll for a sent job's hub record (hgl-ai#1530)",
     ),
     (
         "crates/hgl-ai/src/cmd/gh/crossing.rs",

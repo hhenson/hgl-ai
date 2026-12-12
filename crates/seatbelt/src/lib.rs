@@ -1,5 +1,9 @@
 //! Assemble the #404 Seatbelt fragments in memory. Profile text never comes
 //! from the checkout. All variable paths are sandbox-exec parameters.
+#[allow(unused_imports)]
+#[macro_use]
+extern crate hgl_ai_output;
+
 pub mod at;
 pub mod deps;
 pub mod fetch_env;
@@ -1093,12 +1097,12 @@ impl Launch {
             fetch: fetch_cache(home),
             rustup_home: fetch_env::rustup_home(home),
         };
-        Self::builder_step_in(work, scratch, home, log, &roots, proxy_port)
+        Self::builder_step_in(work, scratch, home, log, &roots, proxy_port, false)
     }
 
     /// [`Launch::builder_step`] on a builder lane's own roots (docs/build.md BUILD-19):
     /// its step cache, fetch cache and rustup home, each of which it replaces at a
-    /// takeover.
+    /// takeover. An opt-in debugger can access only processes in the same sandbox.
     pub fn builder_step_in(
         work: &Path,
         scratch: &Path,
@@ -1106,6 +1110,7 @@ impl Launch {
         log: &Path,
         roots: &StepRoots,
         proxy_port: u16,
+        macos_debug: bool,
     ) -> io::Result<Self> {
         fs::create_dir_all(&roots.cache)?;
         Self::new(
@@ -1117,10 +1122,21 @@ impl Launch {
             scratch,
             None,
         )?
-        .builder_step_base(home, roots, log)
+        .builder_step_base(home, roots, log, macos_debug)
     }
 
-    fn builder_step_base(mut self, home: &Path, roots: &StepRoots, log: &Path) -> io::Result<Self> {
+    fn builder_step_base(
+        mut self,
+        home: &Path,
+        roots: &StepRoots,
+        log: &Path,
+        macos_debug: bool,
+    ) -> io::Result<Self> {
+        if macos_debug {
+            // Follow deny-last's blanket task-port denial with the scoped exception.
+            self.final_rules
+                .push_str("\n(allow mach-priv-task-port (target same-sandbox))\n");
+        }
         let cache = roots.cache.as_path();
         self.toolchain_with(home, roots.rustup_home.as_deref())?;
         // The fetch's downloads, read-only (hgl-ai#559 A6): `cargo/` and `npm/` only, not
@@ -1541,7 +1557,7 @@ mod tests {
         fs::create_dir_all(&roots.cache).unwrap();
         let log = root.join("step.log");
         let step = fixture(&root, Role::BuilderStep, Mode::MultiUser)
-            .builder_step_base(&root, &roots, &log)
+            .builder_step_base(&root, &roots, &log, false)
             .unwrap();
         let env = |key: &str| {
             step.env
@@ -1570,6 +1586,32 @@ mod tests {
     }
 
     #[test]
+    fn builder_step_debugging_is_opt_in_and_stays_in_the_same_sandbox() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let roots = StepRoots {
+            cache: root.join("cache"),
+            fetch: root.join("fetch"),
+            rustup_home: None,
+        };
+        fs::create_dir_all(&roots.cache).unwrap();
+        let build = |debug| {
+            fixture(root, Role::BuilderStep, Mode::MultiUser)
+                .builder_step_base(root, &roots, &root.join("step.log"), debug)
+                .unwrap()
+        };
+        let ordinary = build(false);
+        let debug = build(true);
+        let allow = "\n(allow mach-priv-task-port (target same-sandbox))\n";
+        assert!(ordinary.final_rules.contains("(deny mach-priv-task-port)"));
+        assert!(!ordinary.final_rules.contains("(allow mach-priv-task-port"));
+        assert_eq!(
+            debug.final_rules.strip_suffix(allow),
+            Some(ordinary.final_rules.as_str())
+        );
+    }
+
+    #[test]
     fn node_canary_runs_under_the_step_profile_with_no_grant_of_its_own() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
@@ -1580,7 +1622,7 @@ mod tests {
             rustup_home: fetch_env::rustup_home(&root),
         };
         let step = fixture(&root, Role::BuilderStep, Mode::MultiUser)
-            .builder_step_base(&root, &roots, &log)
+            .builder_step_base(&root, &roots, &log, false)
             .unwrap();
         let launcher = std::env::current_exe().unwrap();
         let plain: Vec<_> = step

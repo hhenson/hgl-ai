@@ -68,12 +68,17 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                             "controller.runbook" => ("controller.runbook", "seed.a"),
                             "controller.runbook.>" => ("controller.runbook.r1", "seed.a"),
                             "forge.findings.>" => ("forge.findings.seed", "seed.a"),
+                            hgl_ai_proto::KEY_FORGE_FIXES => {
+                                (hgl_ai_proto::KEY_FORGE_FIXES, "seed.a")
+                            }
                             "inbox.release.>" => ("inbox.release.seed", "seed.a"),
                             "schedule.>" => ("schedule.seed", "seed.a"),
                             hgl_ai_proto::SEQUENCE_STATE_KEYS => ("sequence.seed", "seed.a"),
                             hgl_ai_proto::usage_dispatch::KEY => (keys.as_str(), "seed.a"),
                             "st.>" => ("st.seed", "seed.a"),
                             "hb" => ("hb", "seed.a"),
+                            // One token: a thread ID; a two-token key is another row's.
+                            "*" => ("seed", "seed.a"),
                             "timer.generator" => ("timer.generator", "seed.a"),
                             _ => ("links.a.b", "d.a.b.c"),
                         };
@@ -84,7 +89,12 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                         };
                         let got = get(key).await;
                         // Exact-key rows already hold a preceding role's `ok` or the seed.
-                        if matches!(
+                        if keys == hgl_ai_proto::KEY_FORGE_FIXES {
+                            assert!(
+                                matches!(got.as_deref(), None | Some("")),
+                                "{what}: a new log starts absent"
+                            );
+                        } else if matches!(
                             keys.as_str(),
                             "rules"
                                 | "controller.runbook"
@@ -110,6 +120,7 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                             assert_eq!(get(private).await, None, "{what}");
                         }
                         let stream_info = (role != Role::ScreenRules || bucket != KV_SCREEN)
+                            && role != Role::ForgeBackup
                             && (role != Role::Scheduler
                                 || (bucket != hgl_ai_proto::KV_LOCKS
                                     && bucket != hgl_ai_proto::KV_STATE))
@@ -344,6 +355,7 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                 | Role::Precheck
                 | Role::ControllerBridge
                 | Role::Scheduler
+                | Role::ForgeAdaptor
                 | Role::ForgeBackup
         ) {
             hgl_ai_install::hub::lasting_consumers(&js)
@@ -373,8 +385,7 @@ async fn check_write_rows(roles: &[(Role, &str)]) {
         hgl_ai_proto::KV_STATE,
         hgl_ai_proto::usage_dispatch::KEY
     );
-    // Every kind's subject is probed, including the forge's own kinds, which have no
-    // publisher yet, so a role without the row is refused for each kind.
+    // Probe every event kind, including kinds with no write row.
     let patterns: Vec<String> = access_table()
         .iter()
         .filter_map(|r| write_pattern(&r.target))
@@ -997,6 +1008,7 @@ async fn doctor_boundary_fails_on_one_account_and_passes_on_accounts() {
             updated_at: hgl_ai_proto::utc_now_stamp(),
             bridge: None,
             accounts_capable,
+            seat_builds: None,
         };
         let seat = hub.bus("build-1").await;
         seat.host_put(&rec("build-1", true)).await.unwrap();
