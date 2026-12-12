@@ -416,6 +416,7 @@ async fn tree_remove_deregisters_missing_and_forget_is_admin_scoped() {
                 updated_at: hgl_ai_proto::utc_now_stamp(),
                 bridge: None,
                 accounts_capable: true,
+                seat_builds: None,
             })
             .await
             .unwrap();
@@ -779,6 +780,7 @@ async fn hub_startup_provisioning_restores_bridge_and_builder_registration() {
                 draining_since: None,
             }),
             accounts_capable: true,
+            seat_builds: None,
         };
         let builder_record = hgl_ai_proto::build::BuilderRecord {
             projected_bases: false,
@@ -1050,6 +1052,7 @@ fn bridged_seats_refuse_interactive_waits() {
             updated_at: "20261127T083000Z".into(),
             bridge: None,
             accounts_capable: false,
+            seat_builds: None,
         })
         .await
         .unwrap();
@@ -1802,6 +1805,7 @@ fn high_priority_is_restricted_to_controller_and_triage_assignments() {
             min_free_gb: None,
             free_measured: false,
             updated_at: hgl_ai_proto::utc_now_stamp(),
+            seat_builds: None,
         })
         .await
         .unwrap();
@@ -3774,6 +3778,7 @@ async fn assign_and_pick_worker_refuse_held_task_naming_seat_and_allow_after_end
         free_measured: true,
         updated_at: hgl_ai_proto::utc_now_stamp(),
         accounts_capable: true,
+        seat_builds: None,
     })
     .await
     .unwrap();

@@ -38,6 +38,13 @@ repo = "hgl_core"
 # The spec/hgl_core gitlink at the compiler pin above.
 rev = "8817cc670aba4a7930d8765315ffa8b512088792"
 
+# hgl-ai#1750: the generated rule-to-case map and the step whose --check fails when it is
+# stale. A clean review carries over a change in these files alone when that step passed
+# on the tree that lands.
+[[generated]]
+step = "conformance-map"
+paths = ["tests/conformance/rule-map.json"]
+
 [[step]]
 name = "rule-heads"
 run = """

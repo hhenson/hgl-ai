@@ -1084,6 +1084,7 @@ mod tests {
 
     fn sample_job(id: &str, notify: Option<&str>) -> BuildJob {
         BuildJob {
+            at_ready: false,
             v: BUILD_VERSION,
             id: id.into(),
             repo: "hgl-ai".into(),
@@ -1107,6 +1108,7 @@ mod tests {
 
     fn sample_summary(job: &BuildJob, host: &str, status: BuildStatus) -> Summary {
         Summary {
+            reused: None,
             builder_job: true,
             slot: None,
             worktree: job.worktree,

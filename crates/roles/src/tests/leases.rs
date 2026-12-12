@@ -282,6 +282,7 @@ async fn a_seat_another_hosts_bridge_serves_is_not_served() {
         updated_at: hgl_ai_proto::utc_now_stamp(),
         bridge: None,
         accounts_capable: false,
+        seat_builds: None,
     });
     let (tx, j) = h.start(&["w1"]);
     let n = h.bus.push(

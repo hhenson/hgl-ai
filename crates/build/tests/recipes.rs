@@ -192,7 +192,7 @@ fn assert_jdk_25_version_check(script: &str) {
 }
 
 /// hgl-ai#1101 (owner ruling, 5 Dec): the recipe requires the release wheel, its Python
-/// 3.12 suite and the five extension wheels on every platform (the extensions tested on
+/// 3.12 suite and the extension wheels on every platform (the extensions tested on
 /// Linux only), the Linux source distributions and the AddressSanitizer steps. The
 /// plain C++ ctest steps and the builds that only fed them are gone. Each plan is
 /// exactly what remains, and no step runs ctest outside the sanitizer one.
@@ -221,12 +221,10 @@ fn hgraph_plans_are_the_wheels_and_the_sanitizer() {
             "ext-analytics",
             "ext-web",
             "ext-persistence",
-            "ext-fabric",
             "ext-test-kafka",
             "ext-test-analytics",
             "ext-test-web",
-            "ext-test-persistence",
-            "ext-test-fabric"
+            "ext-test-persistence"
         ]
     );
     assert_eq!(
@@ -238,8 +236,7 @@ fn hgraph_plans_are_the_wheels_and_the_sanitizer() {
             "ext-kafka-macos",
             "ext-analytics-macos",
             "ext-web-macos",
-            "ext-persistence-macos",
-            "ext-fabric-macos"
+            "ext-persistence-macos"
         ]
     );
     assert_eq!(
@@ -253,8 +250,7 @@ fn hgraph_plans_are_the_wheels_and_the_sanitizer() {
             "ext-kafka-msvc",
             "ext-analytics-msvc",
             "ext-web-msvc",
-            "ext-persistence-msvc",
-            "ext-fabric-msvc"
+            "ext-persistence-msvc"
         ]
     );
     for s in &r.steps {
@@ -764,7 +760,7 @@ fn hgraph_windows_wheel_mirrors_the_release() {
     }
 }
 
-const PACKAGES: [&str; 5] = ["kafka", "analytics", "web", "persistence", "fabric"];
+const PACKAGES: [&str; 4] = ["kafka", "analytics", "web", "persistence"];
 
 fn step_of<'a>(r: &'a Recipe, name: &str) -> &'a hgl_ai_build::Step {
     r.steps
@@ -785,11 +781,10 @@ fn full_run(r: &Recipe, name: &str, p: hgl_ai_proto::build::Platform) -> String 
 }
 
 /// hgl-ai#1101: the owner's choice "build the extensions but only test on one platform
-/// for now". All three platforms build and audit the five extension wheels, one step
-/// each after one environment step, with persistence before fabric; only Linux runs
-/// their suites (Kafka's integration tier and the Fabric SDK consumer with them); no
-/// source distributions are built. The macOS build is offline: every fetched dependency
-/// is a staged source at the directory its archive unpacks to.
+/// for now". All three platforms build and audit the four extension wheels, one step
+/// each after one environment step; only Linux runs their suites (Kafka's integration
+/// tier with them); no source distributions are built. The macOS build is offline: every
+/// fetched dependency is a staged source at the directory its archive unpacks to.
 #[test]
 fn hgraph_extensions_are_built_everywhere_and_tested_on_linux() {
     use hgl_ai_build::recipe::{Need, source_var};
@@ -839,20 +834,11 @@ fn hgraph_extensions_are_built_everywhere_and_tested_on_linux() {
             assert!(paths.contains(&own), "{name}: {paths:?}");
             assert!(paths.contains(&"src/**".to_string()), "{name}: the core");
         }
-        let fabric = step_of(&r, &format!("ext-fabric{suffix}"));
-        assert!(
-            fabric
-                .needs()
-                .contains(&Need::Step(format!("ext-persistence{suffix}"))),
-            "fabric builds on persistence"
-        );
-        assert!(
-            fabric
-                .paths
-                .as_ref()
-                .unwrap()
-                .contains(&"extensions/persistence/**".to_string())
-        );
+    }
+    // The Fabric extension is removed (hgl-ai#1754): no step builds, tests or watches it.
+    for s in &r.steps {
+        let step = format!("{s:?}").to_lowercase();
+        assert!(!step.contains("fabric"), "{}: {step}", s.name);
     }
     // Linux web links the release's pinned private static OpenSSL, not the host's.
     let run = step_of(&r, "ext-web").run_for(Platform::Linux).unwrap();
@@ -876,11 +862,6 @@ fn hgraph_extensions_are_built_everywhere_and_tested_on_linux() {
             run.contains("extensions/kafka/python/tests -q -m integration"),
             pkg == "kafka",
             "{name}: Kafka's integration tier"
-        );
-        assert_eq!(
-            run.contains("extensions/fabric/test_package/check.py"),
-            pkg == "fabric",
-            "{name}: the Fabric SDK consumer"
         );
     }
     // macOS: offline, so each fetched dependency is a staged source its package needs.
@@ -960,22 +941,126 @@ fn hgraph_core_wheel_tests_run_the_installed_consumers() {
     }
 }
 
+/// Run git in `dir`: its exit status (0 or 1) and standard output.
+fn git_in(dir: &std::path::Path, args: &[&str]) -> (i32, Vec<u8>) {
+    let out = std::process::Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(out.status.code().is_some_and(|c| c <= 1), "git {args:?}");
+    (out.status.code().unwrap(), out.stdout)
+}
+
+/// hgl-ai#1742: against a real tree, the files nothing names are listed by
+/// `unnamed_files_args`, and a change to one is found by the pathspecs the planner
+/// uses; a file a step's `paths` or an `inert` pattern names is in neither.
+#[test]
+fn unnamed_files_are_listed_and_found_by_git() {
+    let recipe = |inert: &str| {
+        Recipe::parse(&format!(
+            "repo = \"demo\"\n{inert}\n[[step]]\nname = \"lib\"\nrun = \"true\"\npaths = [\"src/**\", \"Cargo.lock\"]\n[[step]]\nname = \"docs\"\nrun = \"true\"\npaths = [\"docs/*.md\"]\n"
+        ))
+        .unwrap()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| git_in(dir.path(), args);
+    git(&["init", "-q"]);
+    let files = [
+        "src/a.rs",
+        "src/deep/b.rs",
+        "Cargo.lock",
+        "docs/a.md",
+        "docs/deep/b.md",
+        "CHANGELOG.md",
+        "notes/x/y.md",
+        "README.md",
+        "tools/run.sh",
+    ];
+    for f in files {
+        let p = dir.path().join(f);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, f).unwrap();
+    }
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "base"]);
+    let unnamed = |r: &Recipe| {
+        let args: Vec<_> = r.unnamed_files_args();
+        let args: Vec<_> = args.iter().map(String::as_str).collect();
+        let (_, out) = git(&args);
+        String::from_utf8(out)
+            .unwrap()
+            .split('\0')
+            .filter(|f| !f.is_empty())
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    // `docs/*.md` stays within one component, so docs/deep/b.md is not named.
+    let plain = recipe("");
+    assert_eq!(
+        unnamed(&plain),
+        [
+            "CHANGELOG.md",
+            "README.md",
+            "docs/deep/b.md",
+            "notes/x/y.md",
+            "tools/run.sh"
+        ]
+    );
+    let inert = recipe(
+        "inert = [\"CHANGELOG.md\", \"notes/**\", \"README.md\", \"docs/deep/**\", \"tools\"]",
+    );
+    assert!(unnamed(&inert).is_empty(), "{:?}", unnamed(&inert));
+    assert_eq!(
+        inert.named_patterns().unwrap().len(),
+        3 + 5,
+        "paths of every step and every inert pattern"
+    );
+    assert_eq!(plain.named_patterns(), None);
+
+    // A change is unnamed exactly when it touches a file the list above holds.
+    let changed = |r: &Recipe, f: &str| {
+        let p = dir.path().join(f);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, "changed").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", f]);
+        let specs = hgl_ai_build::recipe::unnamed_pathspecs(&r.every_named_pattern());
+        let mut args = vec!["diff", "--quiet", "--no-renames", "HEAD~1", "HEAD", "--"];
+        args.extend(specs.iter().map(String::as_str));
+        git(&args).0 == 1
+    };
+    for (f, is_unnamed) in [
+        ("src/a.rs", false),
+        ("src/deep/b.rs", false),
+        ("Cargo.lock", false),
+        ("docs/a.md", false),
+        ("CHANGELOG.md", false),
+        ("notes/x/y.md", false),
+        ("docs/deep/b.md", false),
+        ("tools/run.sh", false),
+        ("new/file.txt", true),
+        ("docs/a.txt", true),
+    ] {
+        assert_eq!(changed(&inert, f), is_unnamed, "{f}");
+    }
+    // A deleted unnamed file counts, as does one moved out of a named path.
+    git(&["rm", "-q", "README.md"]);
+    git(&["commit", "-q", "-m", "rm"]);
+    let specs = hgl_ai_build::recipe::unnamed_pathspecs(&plain.every_named_pattern());
+    let mut args = vec!["diff", "--quiet", "--no-renames", "HEAD~1", "HEAD", "--"];
+    args.extend(specs.iter().map(String::as_str));
+    assert_eq!(git(&args).0, 1);
+}
+
 /// The steps a pull request selects, as the builder's changed-path selection decides
 /// it: a step without `paths` always runs, one with `paths` runs when `git diff` between
 /// the base and the head touches them, or when a selected later step needs it.
 fn selected(r: &Recipe, p: hgl_ai_proto::build::Platform, changed: &[&str]) -> Vec<String> {
     use hgl_ai_build::recipe::Need;
     let dir = tempfile::tempdir().unwrap();
-    let git = |args: &[&str]| {
-        let out = std::process::Command::new("git")
-            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
-            .args(args)
-            .current_dir(dir.path())
-            .output()
-            .unwrap();
-        assert!(out.status.code().is_some_and(|c| c <= 1), "git {args:?}");
-        out.status.code().unwrap()
-    };
+    let git = |args: &[&str]| git_in(dir.path(), args).0;
     git(&["init", "-q"]);
     std::fs::write(dir.path().join("README.md"), "base").unwrap();
     git(&["add", "."]);
@@ -1012,9 +1097,8 @@ fn selected(r: &Recipe, p: hgl_ai_proto::build::Platform, changed: &[&str]) -> V
 }
 
 /// hgl-ai#1101: build only what a change affects. A change confined to one extension
-/// selects its steps and what they need (the environment step; for fabric, persistence's
-/// build) and no other extension's; persistence's change also selects fabric, which
-/// builds on it; a core change, or one to a shared tool, selects every extension; a
+/// selects its steps and what they need (the environment step) and no other
+/// extension's; a core change, or one to a shared tool, selects every extension; a
 /// change to docs selects none.
 #[test]
 fn hgraph_extension_steps_follow_the_changed_paths() {
@@ -1045,30 +1129,14 @@ fn hgraph_extension_steps_follow_the_changed_paths() {
             web,
             "{p}"
         );
-        // Fabric needs persistence's build, but not its tests.
-        let mut fabric = vec![
-            env.to_string(),
-            format!("ext-persistence{suffix}"),
-            format!("ext-fabric{suffix}"),
-        ];
+        let mut persistence = vec![env.to_string(), format!("ext-persistence{suffix}")];
         if p == Platform::Linux {
-            fabric.push("ext-test-fabric".into());
+            persistence.push("ext-test-persistence".into());
         }
-        assert_eq!(ext(p, &["extensions/fabric/include/a.h"]), fabric, "{p}");
-        // Persistence's change reaches fabric, which builds on it.
-        let persistence = ext(p, &["extensions/persistence/src/a.cpp"]);
-        for want in [
-            env,
-            &format!("ext-persistence{suffix}"),
-            &format!("ext-fabric{suffix}"),
-        ] {
-            assert!(persistence.iter().any(|n| n == want), "{p}: {want}");
-        }
-        assert!(
-            persistence
-                .iter()
-                .all(|n| !n.contains("kafka") && !n.contains("web")),
-            "{p}: {persistence:?}"
+        assert_eq!(
+            ext(p, &["extensions/persistence/src/a.cpp"]),
+            persistence,
+            "{p}"
         );
         // The core, and the shared tools and build files, select every extension.
         for core in [
@@ -1118,7 +1186,7 @@ fn hgraph_windows_steps_fit_the_remote_command_limit() {
     .map(|(k, v)| (k.to_string(), v))
     .collect();
     let plan = r.plan(Platform::Windows, None).unwrap();
-    assert!(plan.len() >= 10, "{} Windows steps", plan.len());
+    assert!(plan.len() >= 9, "{} Windows steps", plan.len());
     for s in plan {
         let script = Dialect::PowerShell.step(
             &format!("{dir}/src"),
@@ -1463,6 +1531,11 @@ fn hgl_core_conformance_map_step_and_selection() {
     let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../recipes/hgl_core.toml");
     let r = Recipe::parse(&std::fs::read_to_string(p).unwrap()).unwrap();
 
+    // hgl-ai#1750: the generated map and the step that checks it.
+    assert_eq!(r.generated.len(), 1);
+    assert_eq!(r.generated[0].step, "conformance-map");
+    assert_eq!(r.generated[0].paths, ["tests/conformance/rule-map.json"]);
+
     let step = step_of(&r, "conformance-map");
     assert_eq!(step.platforms.as_deref(), Some(&[Platform::Linux][..]));
     assert_eq!(step.memcap_gb, Some(2));
@@ -1570,6 +1643,40 @@ fn hgl_core_conformance_execution_selection() {
         ["conformance-map", "compiler"],
         "real-time execution remains opt-in"
     );
+}
+
+/// hgl-ai#1698 (r25): a shared Rust input selects the workspace `test` step, which asks
+/// for its changed paths, so a change to it alone never skips the suite; the runner then
+/// widens to the full suite. Lint and format follow the toolchain too.
+#[test]
+fn hgl_ai_shared_rust_inputs_select_the_test_step() {
+    use hgl_ai_proto::build::Platform;
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../recipes/hgl-ai.toml");
+    let r = Recipe::parse(&std::fs::read_to_string(p).unwrap()).unwrap();
+    let test = r.steps.iter().find(|s| s.name == "test").unwrap();
+    assert_eq!(
+        test.env.get("HGL_AI_TEST_SELECT").map(String::as_str),
+        Some("changed-paths")
+    );
+    for shared in [
+        "rust-toolchain.toml",
+        "rust-toolchain",
+        "Cargo.lock",
+        "Cargo.toml",
+        "crates/bus/Cargo.toml",
+        ".cargo/config.toml",
+        "crates/config/build.rs",
+    ] {
+        for platform in [Platform::Linux, Platform::Macos] {
+            let picked = selected(&r, platform, &[shared]);
+            for step in ["test", "clippy", "fmt"] {
+                assert!(
+                    picked.iter().any(|s| s == step),
+                    "{shared} on {platform}: {step} not in {picked:?}"
+                );
+            }
+        }
+    }
 }
 
 /// hgl-ai#1449 (owner ruling on hgl-ai#1444): hgl-ai's own farm code is Rust, so no
