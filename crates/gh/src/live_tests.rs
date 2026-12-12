@@ -689,6 +689,8 @@ impl crate::exec::Gh for Racing {
     }
 }
 
+#[path = "tests/live/ahead.rs"]
+mod ahead;
 #[path = "tests/live/alerts.rs"]
 mod alerts;
 #[path = "tests/live/at_ready.rs"]
