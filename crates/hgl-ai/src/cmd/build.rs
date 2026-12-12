@@ -1319,8 +1319,10 @@ async fn run_worktree(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
             b.reason.as_deref().unwrap_or("no reason given")
         );
     }
+    let work_root = cfg.work_root()?;
+    hgl_ai_build::worktree::check_builder(&work_root, &b).map_err(NotReady)?;
     let snapshot =
-        hgl_ai_build::worktree::stage(&src, &cfg.work_root()?, &id).map_err(anyhow::Error::msg)?;
+        hgl_ai_build::worktree::stage(&src, &work_root, &id).map_err(anyhow::Error::msg)?;
     job.head = snapshot.head.clone();
     job.source = Some(snapshot.source.display().to_string());
     let discard = hgl_ai_build::worktree::ConsumedSnapshot::of(snapshot.source.parent(), &job);
@@ -3072,6 +3074,7 @@ mod tests {
 
     fn rec(label: &str, platform: Platform, reachable: bool, busy: u32) -> BuilderRecord {
         BuilderRecord {
+            snapshot_root_id: None,
             projected_bases: true,
             power: Default::default(),
             label: label.into(),

@@ -783,6 +783,7 @@ async fn hub_startup_provisioning_restores_bridge_and_builder_registration() {
             seat_builds: None,
         };
         let builder_record = hgl_ai_proto::build::BuilderRecord {
+            snapshot_root_id: None,
             projected_bases: false,
             power: Default::default(),
             label: "lab1".into(),

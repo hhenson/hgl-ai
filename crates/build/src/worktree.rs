@@ -3,8 +3,63 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
-use hgl_ai_proto::build::{BuildJob, check_build_id};
+use hgl_ai_proto::build::{BuildJob, BuilderRecord, check_build_id};
 use hgl_ai_tree::Git;
+
+/// Both accounts must see the same directory at the same canonical path.
+/// Keep host paths out of builder heartbeats and notice a replaced directory.
+fn root_id(root: &Path, builder: bool) -> Option<String> {
+    use rustix::fs::{Access, AtFlags, CWD, accessat};
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::MetadataExt;
+
+    let path = root.canonicalize().ok()?;
+    let meta = path.metadata().ok()?;
+    if !meta.is_dir() {
+        return None;
+    }
+    // In a sticky directory only its owner can remove another user's bundles.
+    // SAFETY: geteuid has no preconditions.
+    if builder && meta.mode() & 0o1000 != 0 && meta.uid() != unsafe { libc::geteuid() } {
+        return None;
+    }
+    accessat(
+        CWD,
+        &path,
+        Access::READ_OK | Access::WRITE_OK | Access::EXEC_OK,
+        AtFlags::EACCESS,
+    )
+    .ok()?;
+    let mut hash = Sha256::new();
+    hash.update(meta.dev().to_be_bytes());
+    hash.update(meta.ino().to_be_bytes());
+    hash.update(path.as_os_str().as_encoded_bytes());
+    Some(hex::encode(hash.finalize()))
+}
+
+pub(crate) fn builder_root_id(root: &Path) -> Option<String> {
+    root_id(root, true)
+}
+
+/// Seat-side check shared by doctor and submission. Never stage a bundle on
+/// the strength of a missing advertisement, including from an older builder.
+pub fn check_builder(work_root: &Path, builder: &BuilderRecord) -> Result<(), String> {
+    let label = &builder.label;
+    let Some(served) = &builder.snapshot_root_id else {
+        return Err(format!(
+            "builder {label} does not advertise a usable snapshot directory; check its version and access to paths.work_root/snapshots"
+        ));
+    };
+    let Some(local) = root_id(&work_root.join(hgl_ai_tree::layout::SNAPSHOTS), false) else {
+        return Err("the seat cannot access paths.work_root/snapshots for staging; provision the shared snapshot directory".into());
+    };
+    if &local != served {
+        return Err(format!(
+            "builder {label} and the seat use different snapshot directories; configure a shared paths.work_root before submitting"
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snapshot {

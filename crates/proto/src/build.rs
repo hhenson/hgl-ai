@@ -677,6 +677,10 @@ pub struct BuildJob {
 /// `proxy` the proxy's host label.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuilderRecord {
+    /// Opaque identity of the local snapshot directory this builder can
+    /// consume and sweep. Missing on older builders and non-local lanes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_root_id: Option<String>,
     /// The builder can reconstruct and verify the ordered train_base of a job.
     #[serde(default)]
     pub projected_bases: bool,

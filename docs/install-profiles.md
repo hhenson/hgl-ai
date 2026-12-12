@@ -1220,10 +1220,28 @@ under that account. Doctor checks the system service or the named user's service
 when its service manager is accessible. Remove any old client-user builder
 service when moving it to the separate account.
 
-For the one-host-first worktree-builder trial, set `worktree = true` in that host's seat
-configuration's `[builder]`, and use the same absolute `paths.work_root` in the seat and
-builder configurations so both name `<work_root>/snapshots`. Leave it false on every other
-host. On an opted-in host with seats, seat-side doctor fails unless the builder's effective UID
+#### Seat build snapshots
+
+Provision **every seat host before landing hgl-ai#1828**. Both foreground and
+detached turn builds without `--platform` use the local builder. Setting
+`[builder] worktree = false` keeps the turn waiting for the result and still
+requires the shared directory.
+
+1. Configure the seat and local builder with the same absolute `paths.work_root`.
+   Pre-create `<work_root>/snapshots`. Allow both accounts to traverse its parents
+   and read, write and traverse the directory. The builder must be able to read
+   and remove bundles owned by the seat. Use a dedicated shared group or ACL,
+   keep credentials private and avoid a sticky bit unless the builder owns the
+   directory. A work root inside a private home without traversal access fails.
+2. Verify those permissions as both service accounts on each host before
+   landing. During upgrade, start the new local builder first. It publishes
+   `snapshot_root_id` in its heartbeat when it can use the directory.
+3. Run the upgraded `hgl-ai doctor` as the seat user before resuming turns.
+   Require `seat build snapshots` to pass. A missing or different directory,
+   or a builder without the new heartbeat field, blocks submission before staging.
+
+With `[builder] worktree = true` the seat returns after submission.
+On these hosts seat-side doctor also fails unless the builder's effective UID
 differs, the seat credential lacks the builder role, and the builder's credential path is
 unreadable by the seat (a private builder home suffices; no seat-side `lstat` is required).
 Builder-only doctor verifies its regular mode-0600 credential and ownership. The service check

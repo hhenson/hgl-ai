@@ -1429,6 +1429,7 @@ fn worktree_submission_and_turn_platform_run_return_for_a_session_receipt() {
     let mut cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
     cfg.builder.worktree = true;
     cfg.builder.dedupe = true;
+    std::fs::create_dir_all(cfg.work_root().unwrap().join("snapshots")).unwrap();
     cfg.save(&hub.config).unwrap();
 
     let remotes = hub.dir.0.join("remotes");
@@ -1568,6 +1569,53 @@ fn worktree_submission_and_turn_platform_run_return_for_a_session_receipt() {
             .output()
             .unwrap()
     };
+    // Run the seat against the still-running builder's original root.
+    let mut seat = cfg.clone();
+    seat.seats.push(
+        toml::from_str(
+            r#"name = "w1"
+role = "implementor"
+runtime = "codex"
+model = "gpt-fixture""#,
+        )
+        .unwrap(),
+    );
+    let doctor = || {
+        let report = hub.run(&["--json", "doctor"]);
+        serde_json::from_slice::<Vec<serde_json::Value>>(&report.stdout)
+            .unwrap_or_else(|e| panic!("doctor JSON: {e}\n{}", text(&report)))
+            .into_iter()
+            .find(|c| c["name"] == "seat build snapshots")
+            .expect("snapshot check on a seat host")
+    };
+    seat.save(&hub.config).unwrap();
+    let check = doctor();
+    assert_eq!(check["level"], "ok", "{check}");
+    let other = hub.dir.0.join("other-work");
+    let snapshots = other.join("snapshots");
+    std::fs::create_dir_all(&snapshots).unwrap();
+    seat.paths.work_root = other.display().to_string();
+    for detached in [false, true] {
+        seat.builder.worktree = detached;
+        seat.save(&hub.config).unwrap();
+        let mismatch = rejected(&src, &[]);
+        assert!(
+            mismatch.status.code() == Some(3)
+                && text(&mismatch).contains("different snapshot directories"),
+            "{}",
+            text(&mismatch)
+        );
+        assert_eq!(std::fs::read_dir(&snapshots).unwrap().count(), 0);
+        let check = doctor();
+        assert_eq!(check["level"], "fail", "{check}");
+        assert!(
+            check["detail"]
+                .as_str()
+                .unwrap()
+                .contains("different snapshot directories")
+        );
+    }
+    cfg.save(&hub.config).unwrap();
     let origin = git(&src, &["remote", "get-url", "origin"]);
     git(&src, &["remote", "set-url", "origin", "other.git"]);
     let nested = src.join("nested");

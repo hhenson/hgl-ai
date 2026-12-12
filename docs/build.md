@@ -365,11 +365,18 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   Version 4 carries the foreground trigger separately from the task number so
   older builders refuse it. Pinned review runs use the full trigger.
   In a bridge turn, `build run` without `--platform` submits this snapshot to the
-  builder labelled `cfg.host`. Without that builder or a task the managed path refuses
-  the request. With `[builder] worktree = true` or `--detach` it returns the recorded
+  builder labelled `cfg.host`. The request needs a task and a builder reporting
+  the same usable snapshot directory. Before staging, the seat compares the
+  builder's `snapshot_root_id` with a fingerprint of the canonical path, device
+  and inode. See [seat build snapshots](install-profiles.md#seat-build-snapshots)
+  for provisioning. With `[builder] worktree = true` or `--detach` it returns the recorded
   id and the receipt resumes the task. Otherwise it waits in the foreground for the
   same builder's summary. Standalone local builds outside turns supply no admission
   evidence. A dirty local checkout has no verified tested tree.
+  Each bridge reports its default in the host record's `seat_builds` field
+  (hgl-ai#1797). `builder` returns after submission and `foreground` holds the
+  turn. The controller prompt lists every host with seats on the
+  `Seat builds: HOST MODE, ...` line, using `unreported` for an older bridge.
   Production submission uses a temporary index for `read-tree`, `add -A`,
   `write-tree` and `commit-tree -p HEAD`, then exports through a temporary repository into
   `<work_root>/snapshots/<build-id>.bundle`. It changes no worktree file, real index or ref.

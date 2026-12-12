@@ -501,6 +501,11 @@ impl Lane {
         let ready = self.conn.is_none()
             || (self.swept.load(Ordering::SeqCst) && (!promoting || self.busy() > 0));
         BuilderRecord {
+            snapshot_root_id: self
+                .snapshot_root
+                .as_deref()
+                .filter(|_| self.exec.kind() == "local")
+                .and_then(crate::worktree::builder_root_id),
             projected_bases: true,
             power: Default::default(),
             label: self.label.clone(),
@@ -1697,15 +1702,15 @@ async fn lane_loop(
         if uses_slot {
             lane.busy.fetch_add(1, Ordering::SeqCst);
             if let Some(key) = &submission.key {
-                starting.retain(|_, (_, rx)| rx.has_changed().is_ok());
-                let (tx, rx) = watch::channel(());
+                starting.retain(|_, rx| rx.has_changed().is_ok());
+                let (tx, rx) = watch::channel(job.id.clone());
                 submission.starting = Some(tx);
                 for h in held.values_mut() {
                     if h.submission.key.as_ref() == Some(key) && h.submission.share.is_none() {
-                        h.submission.share = Some(Share::Starting(job.id.clone(), rx.clone()));
+                        h.submission.share = Some(Share::Starting(rx.clone()));
                     }
                 }
-                starting.insert(key.clone(), (job.id.clone(), rx));
+                starting.insert(key.clone(), rx);
             }
         }
         let (bus, lane, settings, running, idle) = (
@@ -2493,8 +2498,8 @@ async fn execute_job(
         }
     }
     // BUILD-26: an identical job running or recently passed answers this one.
-    if let Some(Share::Starting(_, rx)) = &mut submission.share {
-        // The sender is dropped after the claim decides, including on errors.
+    if let Some(Share::Starting(rx)) = &mut submission.share {
+        // The claim either names the leader it follows or drops its sender.
         // If it stalls, redeliver instead of claiming leadership without a slot.
         if tokio::time::timeout(HUB_SIGNALS, rx.changed())
             .await
@@ -2888,7 +2893,7 @@ async fn admit(
     s0: &Summary,
     cancel: &Cancel,
     seq: u64,
-    submission: &Submission,
+    submission: &mut Submission,
 ) -> Admitted {
     use crate::admit::{self, Outcome};
     let dir = lane.logs.join(&job.id);
@@ -2907,9 +2912,15 @@ async fn admit(
     } else if !me.has_slot {
         return Admitted::Retry;
     }
+    let attached = match &submission.share {
+        Some(Share::Attached(id)) => Some(id.clone()),
+        Some(Share::Starting(rx)) => Some(rx.borrow().clone()),
+        _ => admit::restore_attached(&dir, &key),
+    };
     let mut hub = admit::BusHub {
         bus,
         show: |a: hgl_ai_proto::build::Admission| {
+            submission.following(&a.leader);
             // Kept for a later attempt: its leader's result decides this job.
             if let Err(e) = admit::save_attached(&dir, &key, &a.leader) {
                 tracing::warn!("{}: recording its attachment: {e}", job.id);
@@ -2922,10 +2933,6 @@ async fn admit(
                 }
             }
         },
-    };
-    let attached = match &submission.share {
-        Some(Share::Attached(id) | Share::Starting(id, _)) => Some(id.clone()),
-        _ => admit::restore_attached(&dir, &key),
     };
     let admitted = admit::admit(&mut hub, &me, &identity, &lane.admission, attached, || {
         cancel.is_cancelled()
@@ -3156,10 +3163,10 @@ fn held_order(held: &std::collections::BTreeMap<u64, Held>) -> Vec<u64> {
     start_order(held.iter().map(|(seq, h)| (*seq, h.job.at_ready)))
 }
 
-type Starting = std::collections::BTreeMap<String, (String, watch::Receiver<()>)>;
+type Starting = std::collections::BTreeMap<String, watch::Receiver<String>>;
 
 enum Share {
-    Starting(String, watch::Receiver<()>),
+    Starting(watch::Receiver<String>),
     Attached(String),
     Pass,
 }
@@ -3169,8 +3176,19 @@ struct Submission {
     key: Option<String>,
     revision: Option<u64>,
     share: Option<Share>,
-    starting: Option<watch::Sender<()>>,
+    starting: Option<watch::Sender<String>>,
     handover: Option<crate::admit::HandoverCheck>,
+}
+
+impl Submission {
+    /// A slot holder that follows another job has finished claiming. Wake
+    /// its subscribers now, naming the actual leader even if it ends before
+    /// their next read. Later arrivals can read the admission directly.
+    fn following(&mut self, leader: &str) {
+        if let Some(tx) = self.starting.take() {
+            tx.send_replace(leader.to_owned());
+        }
+    }
 }
 
 /// While the outgoing process drains, read each eligible held key once per
@@ -3239,11 +3257,11 @@ async fn submit(
     };
     let draining = lane.outgoing().is_some();
     let mut handover = None;
-    let share = if let Some((leader, rx)) = starting.get(&key)
-        && leader != &job.id
-        && rx.has_changed().is_ok()
+    let share = if let Some(rx) = starting
+        .get(&key)
+        .filter(|rx| *rx.borrow() != job.id && rx.has_changed().is_ok())
     {
-        Some(Share::Starting(leader.clone(), rx.clone()))
+        Some(Share::Starting(rx.clone()))
     } else {
         match admit::matching(&mut hub, &me, &identity, &lane.admission).await {
             Ok(admit::Match::Hit(id, hgl_ai_proto::build::ReuseKind::Attached)) => {
@@ -4438,6 +4456,42 @@ mod tests {
             lanes[0].snapshot_root.as_deref(),
             Some(dir.path().join("work/snapshots").as_path())
         );
+        let work = cfg.work_root().unwrap();
+        let old = lanes[0].record();
+        assert!(old.snapshot_root_id.is_none());
+        std::fs::create_dir_all(work.join("snapshots")).unwrap();
+        assert!(crate::worktree::check_builder(&work, &old).is_err());
+        let ready = lanes[0].record();
+        crate::worktree::check_builder(&work, &ready).unwrap();
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir_all(elsewhere.join("snapshots")).unwrap();
+        assert!(crate::worktree::check_builder(&elsewhere, &ready).is_err());
+        std::fs::rename(work.join("snapshots"), work.join("old")).unwrap();
+        std::fs::create_dir(work.join("snapshots")).unwrap();
+        assert!(crate::worktree::check_builder(&work, &ready).is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_holder_releases_its_subscribers_on_first_attachment() {
+        let (tx, mut rx) = watch::channel("holder".to_owned());
+        let mut second = rx.clone();
+        let mut holder = Submission {
+            starting: Some(tx),
+            ..Submission::default()
+        };
+        holder.following("leader");
+        holder.following("replacement");
+        for subscriber in [&mut rx, &mut second] {
+            tokio::time::timeout(HUB_SIGNALS, subscriber.changed())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(subscriber.borrow().as_str(), "leader");
+            assert!(
+                subscriber.has_changed().is_err(),
+                "later jobs must read the hub"
+            );
+        }
     }
 
     /// hgl-ai#1321: a job's queue time runs from its note's stamp to the start of its

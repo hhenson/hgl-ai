@@ -380,6 +380,7 @@ async fn departed_follower_alerts_once_and_reuses_ready_when_predecessor_lands()
 
 pub(super) async fn parked_builder(r: &GateRig) -> BuilderRecord {
     let builder = BuilderRecord {
+        snapshot_root_id: None,
         projected_bases: true,
         power: Default::default(),
         label: "parked".into(),

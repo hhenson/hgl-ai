@@ -231,7 +231,7 @@ pub enum SeatBuilds {
     /// `[builder] worktree = true`: the worktree goes to the host's builder and the
     /// turn ends; the receipt starts the next turn.
     Builder,
-    /// The build runs in the turn's own processes and holds the turn.
+    /// The turn waits for the host builder's result.
     Foreground,
 }
 
