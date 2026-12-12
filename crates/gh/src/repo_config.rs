@@ -7,6 +7,7 @@ use hgl_ai_bus::{Bus, MAX_VALUE_BYTES};
 use crate::forge::Forge;
 use crate::gate::LandedMerge;
 use crate::lock::LandLock;
+use crate::release::ReleaseLock;
 use crate::{Result, Settings, invalid, release};
 
 #[derive(Clone, Copy)]
@@ -265,6 +266,12 @@ async fn activate_configs<F: Forge>(
                 .into());
             }
             revision
+        } else if let Some(lock) = lock
+            && config.key == release::config_key(repo)
+        {
+            lock.build_fence()?
+                .update(bus, &config.key, &config.bytes, config.active_revision)
+                .await?
         } else {
             bus.build_update(&config.key, &config.bytes, config.active_revision)
                 .await?

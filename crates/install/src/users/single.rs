@@ -206,6 +206,7 @@ pub fn permissions(role: Role) -> Option<Permissions> {
             allow.push(format!("{}.>", hgl_ai_proto::turns::TURNS_PREFIX));
             // `HGL_BUILD`: run summaries, and active configuration for the dedicated lander.
             allow.push(format!("$KV.{KV_BUILD}.run.>"));
+            allow.push(format!("$KV.{KV_BUILD}.landing.>"));
             if role == Role::Lander {
                 allow.extend([
                     format!("$KV.{KV_BUILD}.recipe.>"),
@@ -434,8 +435,16 @@ pub fn permissions(role: Role) -> Option<Permissions> {
         format!("$JS.API.STREAM.INFO.{screen_bucket}"),
         format!("$JS.API.STREAM.MSG.GET.{screen_bucket}"),
         format!("$JS.API.DIRECT.GET.{screen_bucket}"),
-        format!("$JS.API.DIRECT.GET.{screen_bucket}.>"),
     ]);
+    if role == Role::Console {
+        // The owner's rule listing (hgl-ai#1786): the rules by key and nothing else.
+        allow.push(format!(
+            "$JS.API.DIRECT.GET.{screen_bucket}.$KV.{KV_SCREEN}.{}",
+            hgl_ai_proto::SCREEN_RULE_KEYS
+        ));
+    } else {
+        deny.push(format!("$JS.API.DIRECT.GET.{screen_bucket}.>"));
+    }
     // The canary: its three reads only (`canary_legacy`), not the wildcards' consumer
     // state (r6 on #192).
     deny.push(format!("$JS.API.CONSUMER.INFO.{}.*", kv(KV_CANARY)));

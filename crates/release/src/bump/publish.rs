@@ -56,17 +56,20 @@ fn archives(target: &Target, version: &str) -> Vec<(String, String)> {
     result
 }
 
-/// Resolve and authorize a Homebrew tap target against the source release's host and owner
-/// credential so unsupported providers or cross-host taps fail before any tag is pushed.
+/// The tap is a sibling of the resolved public source, including for a direct bump.
 pub(super) fn resolve_authorized_tap<G: Gh>(
     gh: &G,
     repo_target: &BumpRepo,
     s: &Settings,
     tap_repo: &str,
 ) -> Result<BumpRepo> {
-    let tap_target = BumpRepo::resolve(s, tap_repo)?;
-    if !tap_target.host().eq_ignore_ascii_case(repo_target.host()) {
-        return Err(crate::Error::Unsupported("homebrew_tap_cross_host".into()));
+    let mut resolved = repo_target.resolved.clone();
+    resolved.repo = hgl_ai_proto::repo_key(tap_repo);
+    // Derive a sibling URL from the same HTTPS origin, never the source's clone URL.
+    resolved.clone_url.clear();
+    let tap_target = BumpRepo::from_resolved(resolved)?;
+    if !tap_repo.eq_ignore_ascii_case(&s.tap.repo) {
+        return Err(invalid("homebrew tap target differs from github.tap.repo"));
     }
     if gh.git_read_token().is_some()
         && !gh
@@ -78,10 +81,11 @@ pub(super) fn resolve_authorized_tap<G: Gh>(
             tap_target.host()
         )));
     }
-    if tap_target.web_base().is_empty() {
-        return Err(invalid(
-            "homebrew tap publication requires a configured tap web_base",
-        ));
+    if repo_target.web_base().is_empty() {
+        return Err(invalid(format!(
+            "homebrew tap publication requires web_base on source profile {:?}",
+            repo_target.resolved.profile_id
+        )));
     }
     Ok(tap_target)
 }
@@ -276,6 +280,35 @@ pub async fn release_variables_at_main(
     super::preflight::missing(&required, &variables, &secrets)
 }
 
+/// A push of main and the tag can share a commit. Discard only a known
+/// mismatch. An unresolved row could be the failed or pending tag run.
+pub(super) fn tag_runs<'a>(
+    runs: &'a [Value],
+    tag: &str,
+    commit: &str,
+    workflow: u64,
+    event: Option<&str>,
+) -> Result<Vec<&'a Value>> {
+    let mut selected = Vec::new();
+    for run in runs {
+        if run["head_sha"] != commit || event.is_some_and(|e| run["event"] != e) {
+            continue;
+        }
+        let branch = run["head_branch"]
+            .as_str()
+            .filter(|b| *b == tag || hgl_ai_proto::check_branch(b).is_ok());
+        let id = run["workflow_id"].as_u64().filter(|id| *id > 0);
+        if branch.is_some_and(|b| b != tag) || id.is_some_and(|id| id != workflow) {
+            continue;
+        }
+        if branch.is_none() || id.is_none() {
+            return Err(invalid("unresolved tag workflow run identity"));
+        }
+        selected.push(run);
+    }
+    Ok(selected)
+}
+
 pub(super) async fn watch<G: Gh>(
     gh: &G,
     api: &str,
@@ -287,27 +320,14 @@ pub(super) async fn watch<G: Gh>(
 ) -> Result<()> {
     for id in workflow_ids(gh, api, r).await? {
         loop {
-            let page: Value = get(
+            let runs = exec::actions::workflow_runs(
                 gh,
                 &format!(
                     "{api}/actions/workflows/{id}/runs?event=push&head_sha={commit}&per_page=100"
                 ),
-                4 << 20,
             )
             .await?;
-            let runs = page["workflow_runs"]
-                .as_array()
-                .ok_or_else(|| invalid("invalid release workflow runs response"))?;
-            // A push of main and the tag may use the same SHA. Require the tag run.
-            let runs: Vec<_> = runs
-                .iter()
-                .filter(|run| {
-                    run["event"] == "push"
-                        && run["head_branch"] == tag
-                        && run["head_sha"] == commit
-                        && run["workflow_id"] == id
-                })
-                .collect();
+            let runs = tag_runs(&runs, tag, commit, id, Some("push"))?;
             if let Some(run) = runs
                 .iter()
                 .find(|r| r["status"] == "completed" && r["conclusion"] != "success")
@@ -491,6 +511,7 @@ pub(super) async fn verify<G: Gh>(
                     .and_then(|files| checksum(files, &bottle_asset).ok());
                 let tap = tap::Tap {
                     target: &tap_target,
+                    configured_repo: repo,
                     branch: &branch,
                     formula: formula_name,
                     expected: &expected,
@@ -563,6 +584,75 @@ mod tests {
             .on("contents/.github/workflows/release.yml", &file(WORKFLOW))
             .on("actions/variables?", &variables.to_string())
             .on("actions/secrets?", &secrets.to_string())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tag_watch_never_advances_on_a_partial_green_result() {
+        let config = crate::release::Config::parse("hgl-ai", CONFIG).unwrap();
+        let crate::release::Entry::Sources(release) = config.select("hgl-ai", None).unwrap() else {
+            panic!("expected explicit version sources")
+        };
+        let path =
+            format!("repos/o/r/actions/workflows/4/runs?event=push&head_sha={MAIN}&per_page=100");
+        let row = |id, status, conclusion| {
+            json!({
+                "id":id, "head_branch":"v1", "head_sha":MAIN, "workflow_id":4, "event":"push",
+                "status":status, "conclusion":conclusion
+            })
+        };
+        let first = json!({"total_count":2,"workflow_runs":[row(1,"completed","success")]});
+        let linked = format!(
+            "HTTP/2 200 OK\r\nLink: <{}/{path}&page=2>; rel=next\r\n\r\n{first}",
+            exec::GITHUB_API_BASE
+        );
+        let gh = || scripted(false).once(&path, &linked);
+        let last = |status, conclusion| {
+            json!({"total_count":2,"workflow_runs":[row(2,status,conclusion)]}).to_string()
+        };
+        let malformed = |key: &str, value: Value| {
+            let mut failed = row(2, "completed", "failure");
+            failed[key] = value;
+            let body = json!({"total_count":2, "workflow_runs":[failed]});
+            (
+                gh().on("&page=2", &body.to_string()),
+                "unresolved tag workflow",
+            )
+        };
+        for (reader, reason) in [
+            malformed("head_branch", Value::Null),
+            malformed("head_branch", json!("")),
+            malformed("head_branch", json!(3)),
+            malformed("workflow_id", Value::Null),
+            malformed("workflow_id", json!("4")),
+            malformed("workflow_id", json!(0)),
+            (gh().fail("&page=2", "untrusted"), "could not read all"),
+            (
+                gh().on("&page=2", &last("completed", "failure")),
+                "failed in run 2",
+            ),
+            (gh().on("&page=2", &last("in_progress", "")), "timed out"),
+        ] {
+            let error = watch(
+                &reader,
+                "repos/o/r",
+                release,
+                "v1",
+                MAIN,
+                tokio::time::Instant::now(),
+                Duration::ZERO,
+            )
+            .await
+            .unwrap_err();
+            assert!(error.to_string().contains(reason), "{error}");
+            assert_eq!(
+                reader
+                    .calls()
+                    .iter()
+                    .filter(|call| call.ends_with("&page=2"))
+                    .count(),
+                1
+            );
+        }
     }
 
     #[tokio::test]
@@ -728,6 +818,181 @@ esac
             .unwrap();
     }
 
+    struct Unused;
+    impl crate::release_back::version::TapJournal for Unused {
+        fn save_tap(
+            &mut self,
+            _: String,
+            _: Value,
+        ) -> crate::release_back::port::BoxFuture<'_, Result<()>> {
+            panic!("verification alone never records a landing")
+        }
+    }
+
+    // Both publication paths must work without a working profile for the tap.
+    #[tokio::test(start_paused = true)]
+    async fn bump_and_publication_report_the_public_tap_with_or_without_a_stanza() {
+        use crate::bump::GhVersionPort;
+        use crate::release_back::version::{VersionPublicPort, VersionRecord};
+
+        const HEAD: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        const FIRST: &str = "cccccccccccccccccccccccccccccccccccccccc";
+        let mut cfg: hgl_ai_config::Config =
+            toml::from_str(include_str!("../../../../examples/release-back.toml")).unwrap();
+        cfg.forge
+            .as_mut()
+            .unwrap()
+            .profiles
+            .get_mut("github")
+            .unwrap()
+            .owner = "publisher".into();
+        let token = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(token.path(), "fixture-tap").unwrap();
+        cfg.github.tap.api_token_file = Some(token.path().display().to_string());
+        cfg.github.tap.repo = "packages".into();
+        cfg.github.repos.push("app".into());
+        cfg.release
+            .as_mut()
+            .unwrap()
+            .repos
+            .insert("app".into(), Default::default());
+        cfg.validate().unwrap();
+        let s = Settings::from_config(&cfg).unwrap();
+        assert!(!s.resolved_repos.contains_key("packages"));
+        assert!(!s.github_serves_any());
+        let providers = crate::release_back::port::providers_from_settings(&s, None, None);
+        let public = ResolvedRepo::from_config(providers.public.resolved_target("app").unwrap());
+        // A direct bump coexists with an unrelated release-back owner on this host.
+        cfg.release.as_mut().unwrap().repos.remove("app");
+        let forge = cfg.forge.as_mut().unwrap();
+        let mut other = forge.profiles["github"].clone();
+        other.owner = "unrelated".into();
+        forge.profiles.insert("other".into(), other);
+        cfg.release.as_mut().unwrap().profile = Some("other".into());
+        cfg.forge.as_mut().unwrap().repos.insert(
+            "app".into(),
+            hgl_ai_config::ForgeRepoOverride {
+                profile: Some("github".into()),
+                owner: None,
+            },
+        );
+        cfg.validate().unwrap();
+        let direct = Settings::from_config(&cfg).unwrap();
+        let source = BumpRepo::resolve(&direct, "app").unwrap();
+        let release: Release = toml::from_str(
+            r#"
+[version]
+scheme="semver"
+tag="{version}"
+sources=[{kind="file",path="VERSION"}]
+[trigger]
+kind="tag"
+workflows=["Ship"]
+timeout="10m"
+[[target]]
+name="assets"
+kind="github-release"
+assets=["tool-{target}.zip"]
+targets=["linux"]
+checksums="sha256"
+[[target]]
+name="tap"
+kind="homebrew-tap"
+repo="Packages"
+formula="tool"
+flow="workflow-pr"
+"#,
+        )
+        .unwrap();
+        let version: VersionRecord = serde_json::from_value(json!({
+            "name":"app", "revision":7, "next":"1.0.0", "tag":"1.0.0", "base":MAIN,
+            "current":"0", "created":"fixture", "tag_intent":false,"tagged":true,"merge_targets":[]
+        }))
+        .unwrap();
+        let record: Record = serde_json::from_value(json!(version)).unwrap();
+        let digest = "d".repeat(64);
+        let root = "https://github.com/publisher/app/releases/download/1.0.0";
+        let template =
+            "  url \"{{url:linux}}\"\n  sha256 \"{{sha256:linux}}\"\n  license \"MIT\"\n\nend\n";
+        let rendered = format!(
+            "  url \"{root}/tool-linux.zip\"\n  sha256 \"{digest}\"\n  license \"MIT\"\n\nend\n"
+        );
+        let stanza = format!(
+            "  bottle do\n    root_url \"{root}\"\n    sha256 arm64_tahoe: \"{digest}\"\n  end"
+        );
+        let bottled = crate::tap::place_stanza(&rendered, &stanza, &s.tap.anchor).unwrap();
+        let asset = |name: &str, sha: &str| json!({"name":name, "state":"uploaded", "size":1, "digest":format!("sha256:{sha}")});
+        let assets = json!([
+            asset("tool-linux.zip", &digest),
+            asset(
+                "tool-linux.zip.sha256",
+                &crate::tap::sha256_hex(format!("{digest}  tool-linux.zip\n").as_bytes())
+            ),
+            asset("tool-1.0.0.arm64_tahoe.bottle.tar.gz", &digest)
+        ]);
+        let tap = "publisher/packages";
+        let pull = json!({
+            "number":8, "user":{"login":"publisher"}, "state":"open", "draft":false, "changed_files":1,
+            "head":{"ref":"codex/tool-1.0.0","sha":HEAD,"repo":{"full_name":tap}},
+            "base":{"ref":"main","sha":MAIN,"repo":{"full_name":tap}}
+        });
+        let interval = Duration::from_secs(1);
+        for found in [&rendered, &bottled] {
+            let gh = FakeGh::default()
+                .on("installation/repositories", &json!({"total_count":1,"repositories":[{"full_name":tap}]}).to_string())
+                .on("publisher/app/releases/tags/", r#"{"id":4,"draft":false,"tag_name":"1.0.0"}"#)
+                .on("publisher/app/releases/4/assets", &assets.to_string())
+                .on("publisher/app/contents/packaging/tool.rb.tmpl", &file(template))
+                .on("publisher/packages/pulls?state=all", &json!([pull]).to_string())
+                .on("pulls/8/files", r#"[{"filename":"Formula/tool.rb","status":"added"}]"#)
+                .on("pulls/8/commits", &json!([{"sha":FIRST}]).to_string())
+                .on("pulls/8", &pull.to_string())
+                .on("git/ref/heads/main", &json!({"object":{"sha":MAIN}}).to_string())
+                .on("git/trees/", &json!({"truncated":false,"tree":[{"path":"Formula/tool.rb","type":"blob","mode":"100644","sha":HEAD}]}).to_string())
+                .on(&format!("contents/Formula/tool.rb?ref={FIRST}"), &file(&rendered))
+                .on(&format!("contents/Formula/tool.rb?ref={HEAD}"), &file(found));
+            validate_targets(&gh, &source, &direct, &release, &record, MAIN, None)
+                .await
+                .unwrap();
+            let (_, taps) = verify(
+                &gh,
+                &direct,
+                Guard::new(None, None),
+                &release,
+                &source,
+                &record,
+                &mut Unused,
+                MAIN,
+                tokio::time::Instant::now() + interval,
+                interval,
+            )
+            .await
+            .unwrap();
+            assert_eq!(taps, ["https://github.com/publisher/packages/pull/8"]);
+            let port = GhVersionPort::new(
+                &gh,
+                &gh,
+                &s,
+                (&release, 7),
+                Guard::new(None, None),
+                interval,
+                public.clone(),
+            )
+            .unwrap();
+            port.preflight("app", &version).await.unwrap();
+            let proof = port
+                .verify_publication("app", &version, MAIN, &mut Unused)
+                .await
+                .unwrap();
+            assert_eq!(proof.taps, taps);
+            assert!(
+                gh.calls()
+                    .iter()
+                    .all(|call| !call.contains("dispatches") && !call.contains("git-push"))
+            );
+        }
+    }
+
     /// F1 of review r16 (#837): the release workflow opens the tap pull request with the tap
     /// App's token, so its author is the App's bot. It verifies when `[github.tap] pr_author`
     /// names that login, and not otherwise; an owner-authored one is then refused.
@@ -768,22 +1033,14 @@ esac
                 .on("git/trees/", &tree.to_string())
                 .on("contents/Formula/hgl-ai.rb", &file.to_string())
         };
-        struct Unused;
-        impl crate::release_back::version::TapJournal for Unused {
-            fn save_tap(
-                &mut self,
-                _: String,
-                _: Value,
-            ) -> crate::release_back::port::BoxFuture<'_, Result<()>> {
-                panic!("verification alone never records a landing")
-            }
-        }
         let verify = async |s: &Settings, author: &str| {
             let gh = gh_for(author);
-            let target = BumpRepo::resolve(s, "homebrew-hgraph").unwrap();
+            let source = BumpRepo::resolve(s, "hgl-ai").unwrap();
+            let target = resolve_authorized_tap(&gh, &source, s, "homebrew-hgraph").unwrap();
             let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
             let tap = tap::Tap {
                 target: &target,
+                configured_repo: "homebrew-hgraph",
                 branch: "codex/hgl-ai-2026.12.1",
                 formula: "hgl-ai",
                 expected: formula,
@@ -807,7 +1064,6 @@ esac
             .await
         };
         let mut s = settings();
-        s.repos.push("homebrew-hgraph".into());
         let token = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(token.path(), "fixture-fleet").unwrap();
         s.tap.api_token_file = Some(token.path().display().to_string());

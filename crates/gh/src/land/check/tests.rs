@@ -135,6 +135,7 @@ fn facts(r: &Recorded, case: &Case) -> Facts {
         authors: Ok(case.authors.iter().map(|a| family(a)).collect()),
         evidence,
         carry: Ok(None),
+        same_patch: Ok(None),
         bases_on_main: BTreeSet::new(),
         verdicts: Ok(if case.verdicts.is_empty() {
             Verdicts::NoneRequired
@@ -208,6 +209,44 @@ fn every_recorded_land_ask_is_eligible() {
     }
 }
 
+#[test]
+fn ahead_matches_the_land_report_except_for_the_gate_and_asks() {
+    let r = recorded();
+    let mut cases = 0;
+    for c in &r.cases {
+        let base = facts(&r, c);
+        let shared = shared(&c.repo);
+        for item in 0..=7 {
+            let mut f = base.clone();
+            match item {
+                0 => {}
+                1 => f.pull.as_mut().unwrap().draft = true,
+                2 => f.evidence.reviews.clear(),
+                3 => f.evidence.signoffs.clear(),
+                4 => f.threads = Err("unknown".into()),
+                5 => f.verdicts = Err("not built".into()),
+                6 => f.merges = Ok(Merge::Conflict(vec!["changed".into()])),
+                7 => f.pull.as_mut().unwrap().labels.push("hold".into()),
+                _ => unreachable!(),
+            }
+            let report = alone(&f);
+            let expected = report
+                .lines
+                .iter()
+                .filter(|l| matches!(l.item, 1..=4 | 6..=7))
+                .all(|l| l.status == Status::Holds);
+            assert_eq!(
+                ahead_sequence(&f, &shared).is_some(),
+                expected,
+                "{}",
+                report.text()
+            );
+            cases += 1;
+        }
+    }
+    assert_eq!(cases, 120);
+}
+
 /// Each prerequisite removed in turn: not eligible, and the line names it.
 #[test]
 fn each_removed_prerequisite_is_named() {
@@ -264,6 +303,7 @@ fn each_removed_prerequisite_is_named() {
             other: 0,
             bot_at_head: 1,
             bot_at_parent: 0,
+            bot_on_patch: 0,
         });
         refused(
             &f,
@@ -609,6 +649,41 @@ fn recorded_asks_and_their_merge_only_variants() {
 }
 
 #[test]
+fn same_patch_is_review_only_and_needs_a_pass_on_the_tree_that_lands() {
+    let r = merge_cases();
+    let c = case(&r, "hgl_core", 430);
+    let mut f = merge_only(&r, c);
+    let m = f.carry.as_mut().unwrap().take().unwrap();
+    let tree = "a".repeat(40);
+    f.same_patch = Ok(Some(carry::SamePatch {
+        head: m.head.clone(),
+        main: m.main.clone(),
+        ancestors: vec![m.parent],
+        tree: tree.clone(),
+        shared: "rule".into(),
+    }));
+    refused(&f, 2, Status::Missing, "no proof of the landing tree");
+    f.verdicts = Ok(Verdicts::States(vec![(
+        "linux".into(),
+        VerdictState::Pass(format!(
+            "{} {} pass build host r1 tree={tree}",
+            m.head, m.main
+        )),
+    )]));
+    let report = refused(&f, 3, Status::Missing, "sign-off must be renewed");
+    assert_eq!(line(&report, 2).status, Status::Holds);
+    assert!(
+        line(&report, 2)
+            .record
+            .contains("same patch (hgl-ai#1794 E)")
+    );
+    f.threads.as_mut().unwrap().bot_on_patch = 1;
+    refused(&f, 4, Status::Fails, "bot thread along the chain");
+    f.main = Ok(c.head.clone());
+    refused(&f, 2, Status::Missing, "main moved");
+}
+
+#[test]
 fn carried_signatures_exclude_the_signer_and_need_identical_objects() {
     let r = merge_cases();
     let c = case(&r, "hgl_core", 430);
@@ -932,6 +1007,7 @@ fn review_threads_hold_the_head() {
             other: 1,
             bot_at_head: 0,
             bot_at_parent: 0,
+            bot_on_patch: 0,
         });
         let report = refused(&f, 4, Status::Fails, "another's unresolved thread");
         assert!(line(&report, 4).record.contains("1 from others"));
@@ -1230,6 +1306,7 @@ fn capacity_releases_only_clean_current_heads_even_while_builds_wait() {
         other: 1,
         bot_at_head: 0,
         bot_at_parent: 0,
+        bot_on_patch: 0,
     });
     assert!(counts(&f));
     let mut f = base.clone();

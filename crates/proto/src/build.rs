@@ -24,6 +24,8 @@ pub const COLD_BUILD_VERSION: u32 = 2;
 /// Worktree-job format version (hgl-ai#1321). An older builder rejects it instead of
 /// ignoring `worktree` and building a pushed commit of the same name, or a stale one.
 pub const WORKTREE_BUILD_VERSION: u32 = 3;
+/// An older builder must refuse an explicit trigger it would otherwise ignore.
+pub const TRIGGER_BUILD_VERSION: u32 = 4;
 /// Longest host-local worktree source path a job may carry.
 pub const MAX_WORKTREE_SOURCE: usize = 1024;
 /// Prefix distinguishing builder records from bridge and legacy host records in `HGL_HOSTS`.
@@ -362,6 +364,10 @@ pub struct Summary {
     pub repo: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
+    /// For a worktree snapshot, the commit it was made from (`head` is the
+    /// immutable snapshot commit). Other builds use `head` directly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_head: Option<String>,
     /// The prepared checkout, including any local merge made by a builder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkout_sha: Option<String>,
@@ -580,6 +586,25 @@ pub fn train_commit_args<'a>(tree: &'a str, head: &'a str, ahead: &'a str) -> [&
     ]
 }
 
+/// What started the build.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Trigger {
+    /// A build of the default branch (`main`) with no pull-request head, or an
+    /// unconstrained run. Runs every step, including `on = ["main", ...]`.
+    #[default]
+    Full,
+    /// A pull-request build. Steps restricted away from pull requests (`on = ["main", "release"]`)
+    /// are skipped; when `full` is false, `paths` filters are evaluated against `base`.
+    PullRequest {
+        base: Option<String>,
+        full: bool,
+    },
+    ReleaseTag,
+    WorkflowDispatch,
+    Nightly,
+}
+
 /// The body of a `build` note to `builder-<label>` (BUILD-6).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuildJob {
@@ -611,9 +636,12 @@ pub struct BuildJob {
     /// A worktree build (hgl-ai#1321): `head` is a commit object made of the requester's
     /// worktree as it stands, not on `origin` and on no branch. The builder fetches it from
     /// [`BuildJob::source`]. Never with a `verdict` or `full`; such a job uses
-    /// [`WORKTREE_BUILD_VERSION`].
+    /// [`WORKTREE_BUILD_VERSION`] or [`TRIGGER_BUILD_VERSION`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub worktree: bool,
+    /// Explicit worktree trigger independent of the task number (version 4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_trigger: Option<Trigger>,
     /// Where on the builder's host the worktree's `head` commit object is read from: the
     /// absolute path of a git directory or a bundle file ([`check_worktree_source`]).
     /// Only on a worktree build, and then required.
@@ -1411,7 +1439,19 @@ impl BuildJob {
     /// id, head, repository or base of the wrong form, a disagreement with the note, a
     /// reply address other than its own, or a `notify` seat that may not get receipts.
     pub fn check(&self, n: &super::Note) -> Result<(), String> {
-        let version = if self.worktree {
+        let version = if let Some(trigger) = &self.worktree_trigger {
+            if !self.worktree
+                || self.base.is_some()
+                || matches!(
+                    trigger,
+                    Trigger::PullRequest { base: Some(_), .. }
+                        | Trigger::PullRequest { full: true, .. }
+                )
+            {
+                return Err("an explicit trigger needs a worktree snapshot without a base".into());
+            }
+            TRIGGER_BUILD_VERSION
+        } else if self.worktree {
             WORKTREE_BUILD_VERSION
         } else if self.cold {
             COLD_BUILD_VERSION
@@ -1931,6 +1971,7 @@ mod tests {
         let id = new_build_id();
         let head = "8a5c3d264c2edbbdaa61530d810bff276c3eebba";
         let job = BuildJob {
+            worktree_trigger: None,
             at_ready: false,
             train_base: Vec::new(),
             v: BUILD_VERSION,
@@ -2066,6 +2107,7 @@ mod tests {
         let id = new_build_id();
         let head = "8a5c3d264c2edbbdaa61530d810bff276c3eebba";
         let job = BuildJob {
+            worktree_trigger: None,
             at_ready: false,
             train_base: Vec::new(),
             v: WORKTREE_BUILD_VERSION,
@@ -2101,6 +2143,14 @@ mod tests {
             f(&mut j);
             j.check(&n).unwrap_err()
         };
+        let mut foreground = job.clone();
+        foreground.worktree_trigger = Some(Trigger::Full);
+        assert!(foreground.check(&n).is_err());
+        foreground.v = TRIGGER_BUILD_VERSION;
+        foreground.check(&n).unwrap();
+        foreground.worktree = false;
+        foreground.source = None;
+        assert!(foreground.check(&n).is_err());
         // Never a verdict, in any form: the combination is refused, not narrowed.
         assert!(bad(&|j| j.full = true).contains("no verdict"));
         let mut gate = job.clone();
@@ -2384,6 +2434,7 @@ mod tests {
             worktree: false,
             queued_ms: None,
             queue_position: None,
+            source_head: None,
             checkout_sha: None,
             tree: None,
             v: BUILD_VERSION,
@@ -2503,6 +2554,7 @@ mod tests {
             worktree: false,
             queued_ms: None,
             queue_position: None,
+            source_head: None,
             checkout_sha: None,
             tree: None,
             v: BUILD_VERSION,
@@ -2571,6 +2623,7 @@ mod tests {
 
     fn sample_job(id: &str, notify: Option<&str>) -> BuildJob {
         BuildJob {
+            worktree_trigger: None,
             at_ready: false,
             v: BUILD_VERSION,
             id: id.into(),
@@ -2601,6 +2654,7 @@ mod tests {
             worktree: job.worktree,
             queued_ms: None,
             queue_position: None,
+            source_head: None,
             checkout_sha: None,
             tree: None,
             v: BUILD_VERSION,

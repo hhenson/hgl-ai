@@ -228,10 +228,22 @@ in numeric order.
 | `tick` | console → controller | A status report is due (`[console] status_every`). |
 
 A controller's `note` to `operator` beginning `Land: REPO#PR head SHA` is a landing request;
-its body carries the receipts and other evidence. `hgl-ai land pending` folds these retained
+its body carries the receipts and other evidence. Cite full build IDs, or unique six-hex
+suffixes on a `Builds:` line. Before publication the bridge or CLI checks every cited
+pass. Gate jobs require a matching recorded verdict. Non-gate jobs can use the
+winning run's protected builder completion. The built tree must match the Git tree
+of the head merged onto live main. The operator repeats
+`hgl-ai land verify-builds REPO PR HEAD BUILD...` before a hand landing. It reports
+each `base_sha` for diagnosis. With `--tree TREE` in place of build IDs it reads
+the open ask at that head and requires the validated tree even for an ask with no builds. A projected base is valid when the trees match (BUILD-15).
+`hgl-ai land pending` folds these retained
 notes oldest first, without consuming the operator's inbox. Exact duplicates keep their first
-ask time, a different head replaces the prior ask, and a controller `Land update:` naming the
-same pull request and `withdrawn` clears it. A `landed` note at the asked head also clears it;
+ask time and a different head replaces the prior ask. To withdraw, the controller sends
+`Land update: REPO#PR head SHA. Land ask is withdrawn.` on the first line. A bare
+`Land update: REPO#PR withdrawn` applies to the current ask unless the envelope names a
+head. All supplied heads must be valid and match the ask. In `Land ask SEQ is withdrawn.`,
+`SEQ` must match the original ask sequence. Put explanations on later lines.
+A `landed` note at the asked head also clears it;
 the command reads each remaining pull request through its configured forge and drops one that
 is merged, closed or no longer at that head. `--json` includes the ask sequence, exact head,
 age, redacted body and 30-minute overdue flag. The controller's status report names every
@@ -932,6 +944,8 @@ standing Ready while it is retained.
 | `landing.<repo>.e` | the landing lock | The epoch: JSON `{"holder","at","generation","locks"}`, written when the lock is taken; its sequence is the holder's fence token. Never a record; scans skip it. |
 | `landing.<repo>.p` | the landing lock | The fence check's probe. Never written on a hub that fences. |
 | `botreq.<digest>` | owner bot worker | An explicit exact-head bot request intent. The owner worker uses it for recovery and removes it after recording the request. |
+| `gate.ahead.<repo>` | gate requester | Coordinator ownership, ordered targets and optional head pins, dispatch pairs and superseded running build IDs. Replaced under `lock.gate.ahead.<repo>` with a revision check (BUILD-15). |
+| `coord.ahead.<repo>` | coordinator service | Clean queue, H1 revision, main, recipe, platforms, skip paths, projections and active flag. Failed heads retain the notes generation and receipt sequence, handled build IDs and pending notices across restarts. Under the same lease, checkpoint failures before notification and the queue after dispatch. An unchanged clean list leaves a manual `--ahead` replacement in place. |
 | `gate.build.<digest>` | gate requester, builder for expiry | Shared dispatch intent for repo, head, main, active recipe revision and platform. Revision-checked creation selects the build ID and originating PR verdict key. A stable message ID makes dispatch recoverable. |
 | `train.build.<repo>.<pr>.<name>` | older train clients, builder for cleanup | Legacy request slot. Gate clients can resume a matching dispatch. |
 | `coord.disk` | coordinator service | JSON `{"hosts": {host: {level, last_alert}}, "pending": [...]}`: each low host's level and the disk reports (PROTO-26) not yet published, each anchored to the status subject's last sequence. |
@@ -1001,7 +1015,9 @@ key moved and the record, token included, still its own (a rewrite whose answer 
 never saw) takes that revision once, so only another record, or none, is a lost
 lease.
 `builder.<label>` is held by the one process serving that builder (`docs/build.md`).
-`lock.land.<repo>` is the landing lock: `gh land`,
+`lock.land.<repo>` requires the lowercase repository key. Other spellings are
+refused before lease acquisition so they cannot replace the same build epoch.
+`gh land`,
 `gh merge-if-clean` and `gh release watch` hold it from before the gate until
 the merge, `landed.log`, `main` and the `landed` notes are done.
 
@@ -1021,6 +1037,13 @@ PUT pins the same head and obeys repository rules. An observed racing push
 triggers dismissal of the gate's identified approval for the old commit.
 Only the approval, merge, and dismissal of that stale approval use the
 owner's token. Reads and bookkeeping use the bot.
+
+Every landing lock first installs its epoch in `HGL_BUILD/landing.<repo>` (lowercase
+repository), using the revision read before lease confirmation. Release imports and
+the bump report with its status cursor check this epoch and their target revision
+against one `HGL_BUILD` stream sequence. A publish asserts that sequence with
+`Nats-Expected-Last-Sequence`. A conflict requires a fresh snapshot of both keys.
+Thus a successor fences those writes before it can prepare a tag or move main.
 
 The landing lock fences the landing record (hgl-ai#123, the fencing design). Taking it
 writes the epoch `landing.<repo>.e`; that write's sequence is the holder's token. A lease
@@ -1166,6 +1189,12 @@ landing fails; a repository with no `main` (HTTP 404) is left out with a warning
 `HGL_ENDED/<seat>.<repo>-<issue>` holds `{"seq", "ended_at"}`: the stream
 sequence of the note that ended the task for the seat. A later end replaces an
 earlier one; a record outlives the notes stream by a day.
+
+`HGL_ENDED/<seat>.<repo>-<issue>.assign` records the latest clean assignment
+sequence with the same format, retention and compare-and-set rule. It leaves the
+task open. A successor uses it to finish a pending tree registration after
+handover. Upgrade all bridges that can serve a seat before relying on this
+recovery during a registry outage.
 
 ## 9. Host record
 

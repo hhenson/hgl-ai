@@ -29,8 +29,24 @@ pub use super::remote_owner::{OwnerMarker, RemoteContainer, RemoteRecord};
 pub use super::route::Dial;
 use super::{
     ARTIFACT_FILES, ARTIFACT_LIMIT, Cancel, Checkout, CheckoutSource, Executor, HostError, HostOps,
-    Out, Prep, Probe, StepRun, StepSpec, Takeover, Workspace, checkout, expand_vars, remove_job,
+    Out, Prep, Probe, StepRun, StepSpec, Takeover, Unremoved, Workspace, checkout, expand_vars,
+    remove_job,
 };
+
+/// `hgl_open NAME REAL`: give the directory `NAME`, and those below it, their owner's read
+/// and write rights. Files keep theirs (one may be linked from outside the tree). A
+/// surviving job process can put a link where a directory was at any moment, so no mode is
+/// changed by name: the shell enters the directory, checks it arrived at the real path
+/// `REAL`, and changes `.`, which stays that directory. One without search permission
+/// cannot be entered: it stays, and `rm` names it.
+const POSIX_OPEN_DIRS: &str = r#"hgl_open() {
+  cd -P -- "./$1" 2>/dev/null && [ "$(pwd -P)" = "$2" ] || return 0
+  [ -r . ] && [ -w . ] || chmod u+rwx .
+  for c in ./* ./.[!.]* ./..?*; do
+    if [ -d "$c" ] && [ ! -L "$c" ]; then (hgl_open "${c#./}" "${2%/}/${c#./}"); fi
+  done
+}
+"#;
 
 /// Longest command line sent; `cmd.exe`, Windows OpenSSH's default shell, takes 8191.
 pub const MAX_COMMAND: usize = 8000;
@@ -274,7 +290,24 @@ try {{ Remove-HglTree $root }} catch {{ [Console]::Error.WriteLine($_.Exception.
 exit 0"
                 )
             }
-            Dialect::Posix => format!("rm -rf {}", self.quote(p)),
+            // A test can leave directories their owner cannot change (hgl-ai#1594,
+            // hgl-ai#1707): where the first pass fails, [`POSIX_OPEN_DIRS`] gives this
+            // user's directories those rights and it runs again.
+            Dialect::Posix => {
+                let (parent, name) = match p.rsplit_once('/') {
+                    Some(("", name)) => ("/", name),
+                    Some(parts) => parts,
+                    None => (".", p),
+                };
+                format!(
+                    "rm -rf {p} 2>/dev/null || {{\n{POSIX_OPEN_DIRS}\
+(cd -P -- {parent} && w=$(pwd -P) && hgl_open {name} \"${{w%/}}\"/{name})\n\
+rm -rf {p}\n}}",
+                    p = self.quote(p),
+                    parent = self.quote(parent),
+                    name = self.quote(name),
+                )
+            }
         }
     }
 
@@ -2249,6 +2282,30 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
     }
 
     /// Run a [`Dialect::dirs`] listing of `dir`: the directory names.
+    /// Remove the job directories in `dir` but those `keep` names: whether `dir` may
+    /// hold a kept one, and whether one stayed. One that cannot be listed is recorded;
+    /// with nothing to keep, the caller then removes it whole.
+    fn remove_jobs(
+        &self,
+        dir: &str,
+        keep: &BTreeSet<String>,
+        unremoved: &mut Unremoved,
+    ) -> Result<(bool, bool), HostError> {
+        let listing = self.dialect.dirs(dir, "*");
+        let Some(names) = unremoved.take(self.list_dirs(&listing, dir))? else {
+            return Ok((!keep.is_empty(), false));
+        };
+        let (mut kept, mut stuck) = (false, false);
+        for name in names {
+            if keep.contains(&name) {
+                kept = true;
+            } else {
+                stuck |= !unremoved.note(self.remove(&format!("{dir}/{name}")))?;
+            }
+        }
+        Ok((kept, stuck))
+    }
+
     fn list_dirs(&self, listing: &str, dir: &str) -> Result<Vec<String>, HostError> {
         let out = self.exec(listing, SHORT)?;
         if !out.ok {
@@ -3322,34 +3379,28 @@ impl Executor for Ssh {
         self.reachable()?;
         self.fence_windows_starts(None)?;
         self.kill_orphans()?;
+        // What cannot be listed or removed stops none of the rest; all are reported.
+        let mut unremoved = Unremoved::default();
         let Some(current) = self.generation() else {
             let jobs = format!("{}/jobs", self.work_dir);
-            if keep.is_empty() {
-                return self.remove(&jobs);
+            let (_, stuck) = self.remove_jobs(&jobs, keep, &mut unremoved)?;
+            if keep.is_empty() && !stuck {
+                unremoved.note(self.remove(&jobs))?;
             }
-            // An outgoing builder still uses some (hgl-ai#1122): the others one by one.
-            for name in self.list_dirs(&self.dialect.dirs(&jobs, "*"), &jobs)? {
-                if !keep.contains(&name) {
-                    self.remove(&format!("{jobs}/{name}"))?;
-                }
-            }
-            return Ok(());
+            return unremoved.into_result();
         };
         // Verify ownership up front so a superseded holder's `clean_all` exits on the
         // marker check even when no directories are present to remove.
         self.verify_owner()?;
         // Clean the current generation's jobs directory, keeping live builds.
-        let jobs_now = self.jobs_dir();
-        for name in self.list_dirs(&self.dialect.dirs(&jobs_now, "*"), &jobs_now)? {
-            if !keep.contains(&name) {
-                self.remove(&format!("{jobs_now}/{name}"))?;
-            }
-        }
+        self.remove_jobs(&self.jobs_dir(), keep, &mut unremoved)?;
         // Clean older generations (`jobs`, `jobs.<k>`, `clone.<k>` for `k < current`),
         // never `clones` (used by `build shell`) and never any generation `>= current`.
         let mut old_jobs = Vec::new();
         let mut old_clones = Vec::new();
-        for name in self.list_dirs(&self.dialect.dirs(&self.work_dir, "*"), &self.work_dir)? {
+        let listing = self.dialect.dirs(&self.work_dir, "*");
+        let names = unremoved.take(self.list_dirs(&listing, &self.work_dir))?;
+        for name in names.unwrap_or_default() {
             if name == "jobs" {
                 old_jobs.push(format!("{}/{name}", self.work_dir));
             } else if let Some(k) = older_gen_suffix(&name, "jobs.", current) {
@@ -3362,40 +3413,31 @@ impl Executor for Ssh {
         }
         let mut kept_old = false;
         for dir in &old_jobs {
-            if keep.is_empty() {
-                self.remove(dir)?;
-            } else {
-                let mut kept = false;
-                for name in self.list_dirs(&self.dialect.dirs(dir, "*"), dir)? {
-                    if keep.contains(&name) {
-                        kept = true;
-                    } else {
-                        self.remove(&format!("{dir}/{name}"))?;
-                    }
-                }
-                if kept {
-                    kept_old = true;
-                } else {
-                    self.remove(dir)?;
-                }
+            let (kept, stuck) = self.remove_jobs(dir, keep, &mut unremoved)?;
+            if kept {
+                kept_old = true;
+            } else if !stuck {
+                unremoved.note(self.remove(dir))?;
             }
         }
         if !kept_old {
             for dir in &old_clones {
-                self.remove(dir)?;
+                unremoved.note(self.remove(dir))?;
             }
         }
         let clones_now = self.clones_dir();
         // Under each clone's lock: a prune beside a worktree add removes the empty
         // `worktrees` directory under it (hgl-ai#1530). A clone in use is skipped; its
         // checkout or removal prunes under the lock.
-        for repo in self.list_dirs(&self.dialect.dirs(&clones_now, "*"), &clones_now)? {
+        let listing = self.dialect.dirs(&clones_now, "*");
+        let repos = unremoved.take(self.list_dirs(&listing, &clones_now))?;
+        for repo in repos.unwrap_or_default() {
             let clone = format!("{clones_now}/{repo}");
-            if let Some(_guard) = self.try_lock_clone(&clone)? {
-                let _ = self.git(&clone, &["worktree", "prune"])?;
+            if let Some(_guard) = unremoved.take(self.try_lock_clone(&clone))?.flatten() {
+                unremoved.take(self.git(&clone, &["worktree", "prune"]))?;
             }
         }
-        Ok(())
+        unremoved.into_result()
     }
 
     fn cargo_cache_slots(&self) -> Result<Vec<String>, HostError> {
@@ -3560,10 +3602,10 @@ mod tests {
             ps.contains("catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }"),
             "{ps}"
         );
-        assert_eq!(
-            Dialect::Posix.remove(p),
-            "rm -rf 'C:/w/jobs/1/build'",
-            "POSIX removes the link itself"
+        let sh = Dialect::Posix.remove(p);
+        assert!(
+            sh.starts_with("rm -rf 'C:/w/jobs/1/build' "),
+            "POSIX removes the link itself: {sh}"
         );
     }
 

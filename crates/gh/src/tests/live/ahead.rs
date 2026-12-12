@@ -1,16 +1,23 @@
 //! Scripted PRs, real commits and JetStream. The parked builder lets the test
 //! choose which runs have started and when verdicts arrive.
+use super::git_http::GitHttp;
 use super::*;
 use crate::builds::{
     VerdictState,
     ahead::{Queue, Report, Target},
 };
+use crate::forge::http::{Method, Reply};
+use crate::testutil::forgejo::{Fixture, Hook};
 use hgl_ai_build::store as runs;
 use hgl_ai_proto::build::{BuildStatus, Summary, builder_inbox};
 
+#[path = "ahead/coordinator.rs"]
+mod coordinator;
+
 struct Rig {
-    r: GateRig,
     s: crate::Settings,
+    git: GitHttp,
+    r: GateRig,
     main: String,
     b: String,
     c: String,
@@ -25,40 +32,52 @@ impl Rig {
             super::train::parked_builder(&r).await;
         }
         let mut s = settings();
-        s.clone_url = r._tmp.path().join("origin.git").display().to_string();
         s.gates.entry("demo".into()).or_default().verdicts = vec![r.name.into()];
         let b = commit_on(&r.seed, "b", &r.m1, "b.txt", "b");
         let c = commit_on(&r.seed, "c", &r.m1, "c.txt", "c");
         // All three heads diverge from main, so even B needs a synthetic base.
         let main = commit_on(&r.seed, "main", &r.m1, "main.txt", "main");
-        Self { r, s, main, b, c }
-    }
-
-    fn forge(&self, main: &str) -> FakeGh {
-        let mut gh = FakeGh::default().on(
-            "git/ref/heads/main",
-            &serde_json::json!({"object":{"sha":main}}).to_string(),
-        );
-        for (pr, head) in [(7, &self.r.head), (8, &self.b), (9, &self.c)] {
-            gh = gh.on(&format!("pulls/{pr}"), &pull(pr, head));
+        let git = GitHttp::start(r._tmp.path().join("origin.git")).await;
+        Self {
+            s,
+            git,
+            r,
+            main,
+            b,
+            c,
         }
-        gh
     }
 
-    async fn poll(&self, queue: &mut Queue, gh: &FakeGh, list: &str) -> crate::Result<Report> {
-        let forge = crate::forge::for_repo(gh, &self.s, "demo")?;
+    fn forge(&self, main: &str) -> Fixture {
+        let mut fx = Fixture::with_clone_url("demo", &self.git.url);
+        fx.s.gates.clone_from(&self.s.gates);
+        fx.api.set(|r| {
+            r.main = main.into();
+            for (pr, head) in [(7, &self.r.head), (8, &self.b), (9, &self.c)] {
+                r.pull(pr, head);
+            }
+        });
+        fx
+    }
+
+    async fn poll(&self, queue: &mut Queue, fx: &Fixture, list: &str) -> crate::Result<Report> {
         let targets: Vec<Target> = list
             .split_whitespace()
             .map(|x| x.parse().unwrap())
             .collect();
-        Box::pin(queue.poll(
-            &forge,
-            &self.s,
-            &self.r.b,
-            &controller_builds(),
-            "demo",
-            &targets,
-        ))
+        Box::pin(fx.run(async {
+            let forge = crate::forge::for_repo(&fx.gh, &fx.s, "demo")?;
+            queue
+                .poll(
+                    &forge,
+                    &fx.s,
+                    &self.r.b,
+                    &controller_builds(),
+                    "demo",
+                    &targets,
+                )
+                .await
+        }))
         .await
     }
 
@@ -69,15 +88,16 @@ impl Rig {
     }
 
     async fn gate(&self, main: &str, pr: u64) -> VerdictState {
-        Box::pin(crate::builds::gate(
-            &self.forge(main),
-            &self.s,
+        let fx = self.forge(main);
+        Box::pin(fx.run(crate::builds::gate(
+            &fx.gh,
+            &fx.s,
             &self.r.b,
             &controller_builds(),
             "demo",
             pr,
             None,
-        ))
+        )))
         .await
         .unwrap()
         .2
@@ -109,12 +129,6 @@ impl Rig {
         git(&self.r.seed, &["push", "--force", "origin", "main"]);
         git(&self.r.seed, &["rev-parse", "HEAD"])
     }
-}
-
-fn pull(pr: u64, head: &str) -> String {
-    fixture("pr-open.json")
-        .replace(HEAD, head)
-        .replace("\"number\": 7", &format!("\"number\": {pr}"))
 }
 
 #[tokio::test]
@@ -184,25 +198,17 @@ async fn order_sensitive_merge_builds_the_landing_but_stops_its_follower() {
 #[tokio::test]
 async fn a_push_closure_or_draft_during_projection_invalidates_the_suffix() {
     let t = Rig::start(false).await;
-    let original = pull(7, &t.r.head);
-    for (second, reason) in [
-        (pull(7, &t.c), "head changed"),
-        (original.replace("\"open\"", "\"closed\""), "not open"),
-        (
-            original.replace("\"draft\": false", "\"draft\": true"),
-            "draft",
-        ),
-    ] {
-        let gh = FakeGh::default()
-            .on(
-                "git/ref/heads/main",
-                &serde_json::json!({"object":{"sha":t.main}}).to_string(),
-            )
-            .once("pulls/7", &original)
-            .on("pulls/7", &second)
-            .on("pulls/8", &pull(8, &t.b));
+    for reason in ["head changed", "not open", "draft"] {
+        let fx = t.forge(&t.main);
+        let pushed = t.c.clone();
+        fx.api.change_on_read("pulls/7", 2, move |r| match reason {
+            "head changed" => r.pulls.get_mut(&7).unwrap().head = pushed,
+            "not open" => r.issue(7).closed = true,
+            "draft" => r.pulls.get_mut(&7).unwrap().draft = true,
+            _ => unreachable!(),
+        });
         let report = t
-            .poll(&mut Queue::default(), &gh, &format!("7@{} 8", t.r.head))
+            .poll(&mut Queue::default(), &fx, &format!("7@{} 8", t.r.head))
             .await
             .unwrap();
         assert_eq!(report.stopped, Some(format!("demo #7: {reason}")));
@@ -217,9 +223,13 @@ async fn missing_pr_keeps_the_prefix_and_only_a_definitive_stop_replaces_the_que
     let t = Rig::start(false).await;
     t.ask("7 8 9").await;
     let jobs = t.jobs().await;
-    let failed = t
-        .forge(&t.main)
-        .fail("pulls/123456", "gh: Server Error (HTTP 502)");
+    let failed = t.forge(&t.main);
+    failed.api.on(
+        Method::Get,
+        "pulls/123456",
+        1,
+        Hook::Fail(Reply::new(502, "Server Error")),
+    );
     assert!(
         t.poll(&mut Queue::default(), &failed, "7 123456 9")
             .await
@@ -228,9 +238,7 @@ async fn missing_pr_keeps_the_prefix_and_only_a_definitive_stop_replaces_the_que
     for job in &jobs {
         assert_eq!(t.run(job).await.status, BuildStatus::Queued);
     }
-    let missing = t
-        .forge(&t.main)
-        .fail("pulls/123456", "gh: Not Found (HTTP 404)");
+    let missing = t.forge(&t.main);
     let report = t
         .poll(&mut Queue::default(), &missing, "7 123456 9")
         .await
@@ -250,16 +258,8 @@ async fn missing_pr_keeps_the_prefix_and_only_a_definitive_stop_replaces_the_que
 async fn replacing_a_blocked_list_with_its_prefix_fences_the_old_waiter() {
     let t = Rig::start(false).await;
     let mut waiting = Queue::default();
-    let draft = FakeGh::default()
-        .on(
-            "git/ref/heads/main",
-            &serde_json::json!({"object":{"sha":t.main}}).to_string(),
-        )
-        .on("pulls/7", &pull(7, &t.r.head))
-        .on(
-            "pulls/8",
-            &pull(8, &t.b).replace("\"draft\": false", "\"draft\": true"),
-        );
+    let draft = t.forge(&t.main);
+    draft.api.set(|r| r.pulls.get_mut(&8).unwrap().draft = true);
     let first = t.poll(&mut waiting, &draft, "7 8").await.unwrap();
     assert_eq!(first.stopped.as_deref(), Some("demo #8: draft"));
     assert_eq!(first.positions.len(), 1);
@@ -279,18 +279,12 @@ async fn moved_main_preserves_the_queue_even_when_the_first_merge_conflicted() {
     t.ask("7").await;
     let job = t.jobs().await.pop().unwrap();
     let conflicting = commit_on(&t.r.seed, "other", &t.r.m1, "g.txt", "conflict");
-    let gh = FakeGh::default()
-        .once(
-            "git/ref/heads/main",
-            &serde_json::json!({"object":{"sha":conflicting}}).to_string(),
-        )
-        .on(
-            "git/ref/heads/main",
-            &serde_json::json!({"object":{"sha":t.main}}).to_string(),
-        )
-        .on("pulls/7", &pull(7, &t.r.head));
+    let fx = t.forge(&conflicting);
+    let main = t.main.clone();
+    fx.api
+        .change_on_read("branches/main", 2, move |r| r.main = main);
     assert!(matches!(
-        t.poll(&mut Queue::default(), &gh, "7").await,
+        t.poll(&mut Queue::default(), &fx, "7").await,
         Err(Error::Locked(reason)) if reason.contains("main moved")
     ));
     assert_eq!(t.run(&job).await.status, BuildStatus::Queued);
@@ -302,8 +296,8 @@ async fn moved_main_preserves_the_queue_even_when_the_first_merge_conflicted() {
 async fn repeated_and_concurrent_queues_share_dispatch_and_replacement_stops_only_obsolete_jobs() {
     let t = Rig::start(false).await;
     let mut waiting = Queue::default();
-    let gh = t.forge(&t.main);
-    let (first, second) = tokio::join!(t.poll(&mut waiting, &gh, "7 8 9"), t.ask("7 8 9"));
+    let fx = t.forge(&t.main);
+    let (first, second) = tokio::join!(t.poll(&mut waiting, &fx, "7 8 9"), t.ask("7 8 9"));
     assert_eq!(first.unwrap().positions.len(), 3);
     assert_eq!(second.positions.len(), 3);
     t.ask("7 8 9").await;
@@ -317,7 +311,7 @@ async fn repeated_and_concurrent_queues_share_dispatch_and_replacement_stops_onl
         assert_eq!(run.reason.as_deref(), Some(runs::CANCELLED));
     }
     assert!(matches!(
-        t.poll(&mut waiting, &gh, "7 8 9").await,
+        t.poll(&mut waiting, &fx, "7 8 9").await,
         Err(Error::Locked(_))
     ));
     let now = t.jobs().await;
@@ -438,18 +432,13 @@ async fn replacement_names_each_obsolete_running_build_and_leaves_it_to_finish()
 #[tokio::test]
 async fn stale_draft_closed_and_conflicting_positions_end_the_prefix() {
     let mut t = Rig::start(false).await;
-    for (field, replacement) in [
-        ("\"draft\": false", "\"draft\": true"),
-        ("\"open\"", "\"closed\""),
-    ] {
-        let gh = FakeGh::default()
-            .on(
-                "git/ref/heads/main",
-                &serde_json::json!({"object":{"sha":t.main}}).to_string(),
-            )
-            .on("pulls/7", &pull(7, &t.r.head).replace(field, replacement));
-        let report = t.poll(&mut Queue::default(), &gh, "7 8 9").await.unwrap();
-        assert!(report.stopped.unwrap().contains("#7"));
+    let draft = t.forge(&t.main);
+    draft.api.set(|r| r.pulls.get_mut(&7).unwrap().draft = true);
+    let closed = t.forge(&t.main);
+    closed.api.set(|r| r.issue(7).closed = true);
+    for (fx, reason) in [(draft, "draft"), (closed, "not open")] {
+        let report = t.poll(&mut Queue::default(), &fx, "7 8 9").await.unwrap();
+        assert_eq!(report.stopped, Some(format!("demo #7: {reason}")));
     }
     assert!(
         t.ask(&format!("7@{} 8", t.b))

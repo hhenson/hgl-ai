@@ -30,7 +30,7 @@ use serde::de::DeserializeOwned;
 use crate::{
     Bus, BusError, HUB_API_PREFIX, InboxNote, MAX_NOTE_BYTES, Result, SendReceipt,
     check_inbox_seat, check_kv_key, keys, kv_read, list_json, list_json_strict, live_entry,
-    missing, nats, publish_error, put_json,
+    missing, nats, publish_error, put_json, reader,
 };
 
 /// One message of a stream, as a feed or a history read returns it.
@@ -837,7 +837,7 @@ impl Bus {
         let mut config = pull::Config {
             deliver_policy: DeliverPolicy::ByStartTime { start_time: start },
             ack_policy: AckPolicy::None,
-            inactive_threshold: Duration::from_secs(30),
+            inactive_threshold: reader::READER_IDLE,
             memory_storage: true,
             ..Default::default()
         };
@@ -845,8 +845,7 @@ impl Bus {
             [filter] => config.filter_subject = filter.clone(),
             _ => config.filter_subjects = filters,
         }
-        let consumer = s
-            .create_consumer(config)
+        let consumer = reader::open(&s, config)
             .await
             .map_err(|e| nats(&format!("reading {stream}"), e))?;
         loop {

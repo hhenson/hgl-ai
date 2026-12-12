@@ -3560,9 +3560,9 @@ admin_token_file = "{d}/admin.token"
         let remote = td.path().join("remote.git");
         let work = td.path().join("work");
         let work_root = td.path().join("wr");
-        let cfg_file = td.path().join("cfg.toml");
-        std::fs::write(&cfg_file, "").unwrap();
-        let sys = crate::sys::RealSystem::new(crate::env::Env::from_process(cfg_file).unwrap());
+        // Not `Env::from_process`, which reads the host's install profile (hgl-ai#1871).
+        let sys =
+            crate::sys::RealSystem::new(crate::sys::fake::env(td.path(), crate::env::Os::Linux));
         let g = |dir: &Path, args: &[&str]| -> String {
             let out = std::process::Command::new("git")
                 .args([

@@ -1,5 +1,7 @@
 use super::*;
 #[cfg(feature = "integration-tests")]
+use crate::tests::trees_of;
+#[cfg(feature = "integration-tests")]
 use crate::{Deps, Service};
 #[cfg(feature = "integration-tests")]
 use hgl_ai_bridge::{CapMethod, Options, Statvfs, holder, testing};
@@ -9,7 +11,7 @@ use hgl_ai_config::{Binding, SeatConfig};
 use hgl_ai_proto::screen::{ScreenMode, ScreenRule};
 use hgl_ai_proto::{Role, Runtime, parse_stamp, utc_now_stamp};
 #[cfg(feature = "integration-tests")]
-use hgl_ai_tree::{Git, Trees};
+use hgl_ai_tree::Git;
 #[cfg(feature = "integration-tests")]
 use std::os::unix::fs::PermissionsExt;
 #[cfg(feature = "integration-tests")]
@@ -153,7 +155,7 @@ printf '%s\n' '{"type":"result","subtype":"success","result":"```json\n{\"rule\"
         credential_file: "unused".into(),
         bindings,
     });
-    let trees = Trees::new(&cfg, Git::default()).unwrap();
+    let trees = trees_of(&cfg, Git::default());
     let deps = Deps {
         closed: Arc::new(hgl_ai_tree::stale::Unknown),
         pr: Arc::new(hgl_ai_tree::stale::Unknown),

@@ -440,6 +440,32 @@ async fn ask_answer_converse_and_refuse_forgery() {
         assert_eq!(b.get(missing).await.status(), 404, "{missing}");
     }
 
+    // The Screen rules page's API prints the listing the CLI prints, read as the console's
+    // user: the fixed list, the rule without counts, redacted.
+    let rule: hgl_ai_proto::screen::ScreenRule = serde_json::from_value(json!({
+        "id": "progress", "kinds": ["note"], "roles": ["implementor"],
+        "when": "Routine progress token=synthetic-secret.", "action": "close",
+        "cites": "hgl-ai#185", "expires": "20300101T000000Z",
+    }))
+    .unwrap();
+    admin.screen_rule_update(&rule, 0, None).await.unwrap();
+    let listing: Value = b.get("/api/screen-rules").await.json().await.unwrap();
+    let text = listing["text"].as_str().unwrap();
+    assert_eq!(listing["rules"], 1, "{listing}");
+    assert!(
+        text.contains("## Always the main controller, at once"),
+        "{text}"
+    );
+    assert!(text.contains("### progress (shadow, active)"), "{text}");
+    assert!(
+        !text.contains("Counts"),
+        "no count is read, so none is shown: {text}"
+    );
+    assert!(
+        !listing.to_string().contains("synthetic-secret"),
+        "a credential reached the page: {listing}"
+    );
+
     // The page's API counts open questions by priority, read as the console's user.
     let mut snap = serde_json::Value::Null;
     for _ in 0..150 {

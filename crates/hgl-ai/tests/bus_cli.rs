@@ -202,7 +202,8 @@ impl Hub {
             .env_remove("HGL_AI_NOTE_ENDPOINT")
             .env_remove("HGL_AI_NOTE_TOKEN")
             .env_remove("HGL_AI_TASK_DIR")
-            .env_remove("HGL_AI_ROLE");
+            .env_remove("HGL_AI_ROLE")
+            .env(hgl_ai_config::install::TEST_BUNDLED_PROFILE, "1");
         c
     }
 
@@ -352,7 +353,9 @@ async fn tree_remove_deregisters_missing_and_forget_is_admin_scoped() {
         cfg.save(&hub.config).unwrap();
         let g = git(&hub.dir.0);
         remote(&g, &hub.dir.0, "demo");
-        let trees = Trees::new(&cfg, g).unwrap();
+        // `Trees::new` reads the host's install profile (hgl-ai#1871).
+        let layout = hgl_ai_tree::Layout::new(cfg.work_root().unwrap()).unwrap();
+        let trees = Trees::with(layout, &cfg.host, &cfg.github, g);
         let seat = Seat::new("w1").unwrap();
         let task = |issue| TaskKey {
             repo: "demo".into(),

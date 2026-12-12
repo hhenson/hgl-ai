@@ -67,6 +67,7 @@ pub(crate) struct BumpRepo {
 
 impl BumpRepo {
     pub(crate) fn resolve(s: &Settings, repo: &str) -> Result<Self> {
+        s.ensure_not_tap(repo)?;
         Self::from_resolved(s.resolved_repo(repo))
     }
 
@@ -409,42 +410,6 @@ pub struct PublicationPlan {
     base: Option<String>,
     target: Option<TargetIdentity>,
     public_target: Option<TargetIdentity>,
-}
-
-/// A newer import may even have removed the selected entry. Only a landed
-/// version or a merged PR can recover it. Open PRs still require the active import.
-pub async fn recover_config(
-    gh: &exec::GhCli,
-    settings: &Settings,
-    repo: &str,
-    name: Option<&str>,
-    record: &crate::release_back::version::VersionRecord,
-    active: &mut crate::release::Config,
-    revision: u64,
-) -> Result<u64> {
-    if record.done
-        || record.rest.get("revision").and_then(|v| v.as_u64()) == Some(revision)
-        || record.rest.get("name").and_then(|v| v.as_str()) != Some(name.unwrap_or(repo))
-    {
-        return Ok(revision);
-    }
-    if record.landed.is_none() {
-        let Some(pr) = record.rest.get("pr").and_then(|v| v.as_u64()) else {
-            return Ok(revision);
-        };
-        if !forge::for_repo(gh, settings, repo)?
-            .pull_identity(repo, pr)
-            .await?
-            .pr
-            .merged
-        {
-            return Ok(revision);
-        }
-    }
-    // Never pair recovered content with a later revision if the journal
-    // changes between this read and acquiring the bump lock.
-    let plan = PublicationPlan::load(gh, settings, repo, record, active, revision).await?;
-    Ok(plan.revision.unwrap_or(revision))
 }
 
 impl PublicationPlan {

@@ -11,7 +11,8 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-const REVIEW: &str = "repo='demo'\n[[step]]\nname='review-step'\nrun='echo verified-review-step'\n";
+const REVIEW: &str =
+    "repo='demo'\n[[step]]\nname='review-step'\non=['main']\nrun='echo verified-review-step'\n";
 const PLUGIN: &str = "hgl_jetbrains_plugin";
 const PLUGIN_RECIPE_HEAD: &str = "abcdef0123456789abcdef0123456789abcdef01";
 
@@ -29,7 +30,7 @@ async fn forge(head: &str, other: &str) -> (String, Arc<AtomicU8>) {
     let state = head_state.clone();
     let recipe = json!({
         "type": "file", "encoding": "base64", "sha": "a".repeat(40),
-        "content": "cmVwbz0nZGVtbycKW1tzdGVwXV0KbmFtZT0ncmV2aWV3LXN0ZXAnCnJ1bj0nZWNobyB2ZXJpZmllZC1yZXZpZXctc3RlcCcK"
+        "content": "cmVwbz0nZGVtbycKW1tzdGVwXV0KbmFtZT0ncmV2aWV3LXN0ZXAnCm9uPVsnbWFpbiddCnJ1bj0nZWNobyB2ZXJpZmllZC1yZXZpZXctc3RlcCcK"
     });
     let recipe_path = format!("/api/v1/repos/fixture/demo/contents/recipes/demo.toml?ref={head}");
     tokio::spawn(async move {
@@ -95,6 +96,7 @@ fn seat_imports_only_its_current_forge_recipe_and_runs_the_review_step() {
     let (assigner, _) = cred(&mut registry, "assigner", users::Role::Controller);
     let (seat_credential, seat_cred) = cred(&mut registry, "seat", users::Role::Seat);
     let (writer, _) = cred(&mut registry, "review-writer", users::Role::ReviewRecipe);
+    let (_, builder_cred) = cred(&mut registry, "builder", users::Role::Builder);
     let store = d.0.join("jetstream");
     std::fs::create_dir(&store).unwrap();
     let hub = hgl_ai_test_hub::HubOptions::conf(nats::render_conf(
@@ -197,6 +199,7 @@ fn seat_imports_only_its_current_forge_recipe_and_runs_the_review_step() {
         "seq": assignment,
     }))
     .unwrap();
+    hgl_ai_tree::write_task(&task_dir, &task).unwrap();
     let task = Arc::new(Mutex::new(task));
     let handler = Turn {
         notes,
@@ -285,6 +288,40 @@ fn seat_imports_only_its_current_forge_recipe_and_runs_the_review_step() {
         .trim()
         .strip_prefix("review-recipe.demo revision ")
         .unwrap();
+    // A registered builder on a separate account has a different work root.
+    // With the trial off the turn still runs the pinned recipe locally.
+    let mut builder = cfg.clone();
+    builder.paths.work_root = d.0.join("builder-work").display().to_string();
+    builder.paths.data_dir = d.0.join("builder-data").display().to_string();
+    builder.builder.credential = Some(builder_cred.display().to_string());
+    builder.builder.rust = false;
+    builder.builder.toolchains = vec!["git".into()];
+    let builder_config = d.0.join("builder.toml");
+    builder.save(&builder_config).unwrap();
+    cfg.builder.user = Some("fixture-builder".into());
+    cfg.save(&path).unwrap();
+    assert!(!cfg.builder.worktree);
+    let snapshots = cfg.work_root().unwrap().join("snapshots");
+    assert!(!snapshots.exists());
+    let log = d.0.join("builder.log");
+    let _builder = Daemon(
+        hgl(&builder_config, &["builder", "run"])
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    until(
+        "the host builder to register",
+        60,
+        &|| std::fs::read_to_string(&log).unwrap_or_default(),
+        || {
+            rt.block_on(admin.builders())
+                .unwrap()
+                .iter()
+                .any(|b| b.label == cfg.host && b.ready())
+        },
+    );
     let result = command(
         &[
             "--json",
@@ -307,7 +344,12 @@ fn seat_imports_only_its_current_forge_recipe_and_runs_the_review_step() {
     let summary: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(summary["status"], "pass", "{summary}");
     assert_eq!(summary["head"], head, "{summary}");
+    assert!(summary["builder_job"].is_null(), "{summary}");
+    assert!(summary["worktree"].is_null(), "{summary}");
+    assert!(!snapshots.exists());
+    assert!(!builder.work_root().unwrap().join("snapshots").exists());
     assert_eq!(summary["steps"][0]["name"], "review-step", "{summary}");
+    assert_eq!(summary["steps"][0]["status"], "pass", "{summary}");
     rt.block_on(async {
         let review = admin
             .build_get("review-recipe.demo")
@@ -345,7 +387,7 @@ async fn pull_forge(head: &str) -> String {
     });
     let recipe = json!({
         "type": "file", "encoding": "base64", "sha": "a".repeat(40),
-        "content": "cmVwbz0nZGVtbycKW1tzdGVwXV0KbmFtZT0ncmV2aWV3LXN0ZXAnCnJ1bj0nZWNobyB2ZXJpZmllZC1yZXZpZXctc3RlcCcK"
+        "content": "cmVwbz0nZGVtbycKW1tzdGVwXV0KbmFtZT0ncmV2aWV3LXN0ZXAnCm9uPVsnbWFpbiddCnJ1bj0nZWNobyB2ZXJpZmllZC1yZXZpZXctc3RlcCcK"
     });
     let recipe_path = format!("/api/v1/repos/fixture/demo/contents/recipes/demo.toml?ref={head}");
     let mut plugin_pull = pull.clone();
@@ -353,7 +395,7 @@ async fn pull_forge(head: &str) -> String {
     plugin_pull["head"]["sha"] = json!(PLUGIN_RECIPE_HEAD);
     let mut plugin_recipe = recipe.clone();
     plugin_recipe["content"] = json!(
-        "cmVwbz0naGdsX2pldGJyYWluc19wbHVnaW4nCltbc3RlcF1dCm5hbWU9J3Jldmlldy1zdGVwJwpydW49J2VjaG8gdmVyaWZpZWQtcmV2aWV3LXN0ZXAnCg=="
+        "cmVwbz0naGdsX2pldGJyYWluc19wbHVnaW4nCltbc3RlcF1dCm5hbWU9J3Jldmlldy1zdGVwJwpvbj1bJ21haW4nXQpydW49J2VjaG8gdmVyaWZpZWQtcmV2aWV3LXN0ZXAnCg=="
     );
     let plugin_recipe_path = format!(
         "/source/api/v1/repos/recipe-owner/hgl-ai/contents/recipes/{PLUGIN}.toml?ref={PLUGIN_RECIPE_HEAD}"
