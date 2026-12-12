@@ -1018,7 +1018,7 @@ async fn committed(
     let mut out = Vec::new();
     for mut builder in builders.into_iter().filter(|b| b.platform == platform) {
         // No other lane is chosen for a new job.
-        if builder.state != "active" || !builder.power.awake() {
+        if !matches!(builder.state.as_str(), "active" | "draining") || !builder.power.awake() {
             out.push(builder);
             continue;
         }

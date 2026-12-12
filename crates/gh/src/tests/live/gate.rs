@@ -729,6 +729,20 @@ async fn a_gate_job_passes_a_builder_whose_queue_fills_it() {
         ),
         "{third}"
     );
+    // Both drain: the queued jobs still count, so a change warm on neither goes to the
+    // shorter queue.
+    for lane in [&mut holder, &mut peer] {
+        lane.state = "draining".into();
+        r.b.builder_put(lane).await.unwrap();
+    }
+    let fourth = request(6).await;
+    assert!(
+        fourth.ends_with(
+            "of spare (queue fallback, no active builder can serve it and this one is \
+             draining, load 1/1)"
+        ),
+        "{fourth}"
+    );
     r.stop().await;
 }
 

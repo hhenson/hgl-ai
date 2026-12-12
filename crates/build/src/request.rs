@@ -75,6 +75,8 @@ pub fn why(
     let holds = |b: &BuilderRecord| change.is_some_and(|slot| b.change_slots.contains(slot));
     let kind = if label.is_some() {
         "explicit choice"
+    } else if chosen.state == "draining" {
+        "queue fallback, no active builder can serve it and this one is draining"
     } else if chosen.ready() {
         "free capacity"
     } else {
@@ -680,6 +682,10 @@ needs = ["step:smoke"]
         let both = [lane.clone(), active];
         assert_eq!(pick(&both, &needs(&["a"], &["b"])), Ok(Some("busy".into())));
         assert_eq!(pick(&both, &needs(&["b"], &[])), Ok(Some("waiting".into())));
+        assert_eq!(
+            why(&both, &both[0], None, None),
+            "queue fallback, no active builder can serve it and this one is draining, load 0/4"
+        );
         assert!(pick(&both, &needs(&["c"], &[])).is_err());
         let plain = SdkNeeds::default();
         assert_eq!(pick(&both, &plain), Ok(Some("busy".into())));
