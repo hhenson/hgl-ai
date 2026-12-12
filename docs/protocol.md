@@ -230,7 +230,8 @@ in numeric order.
 A controller's `note` to `operator` beginning `Land: REPO#PR head SHA` is a landing request;
 its body carries the receipts and other evidence. Cite full build IDs, or unique six-hex
 suffixes on a `Builds:` line. Before publication the bridge or CLI checks every cited pass
-against a builder verdict and the Git tree of the head merged onto live main. The operator repeats
+against a builder verdict or the winning run's protected builder completion. The built
+tree must match the Git tree of the head merged onto live main. The operator repeats
 `hgl-ai land verify-builds REPO PR HEAD BUILD...` before a hand landing. It reports
 each `base_sha` for diagnosis. With `--tree TREE` in place of build IDs it reads
 the open ask at that head and requires the validated tree even for an ask with no builds. A projected base is valid when the trees match (BUILD-15).

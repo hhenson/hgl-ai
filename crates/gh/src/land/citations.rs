@@ -8,8 +8,9 @@ use hgl_ai_bus::Bus;
 use hgl_ai_proto::{
     Kind, Note, Seat,
     build::{
-        BuildStatus, Platform, Summary, VerdictWord, check_build_id, cold_full_verdict_key,
-        cold_verdict_key, full_verdict_key, verdict_key,
+        BuildCompletion, BuildStatus, Platform, RunRecord, Summary, VerdictWord, check_build_id,
+        cold_full_verdict_key, cold_verdict_key, completion_delivery_key, completion_digest,
+        full_verdict_key, run_key, verdict_key,
     },
     check_head,
 };
@@ -104,7 +105,7 @@ fn sha(value: Option<&str>) -> &str {
 /// A seat may write run summaries. Use the summary to find the builder's
 /// protected verdict and bind the pass, tree and build ID to that evidence.
 /// The job can originate on another PR or a projected base.
-async fn confirmed(bus: &Bus, run: &Summary) -> Result<bool> {
+async fn verdict_confirms(bus: &Bus, run: &Summary) -> Result<bool> {
     let (Some(pr), Some(head), Some(base), Some(recipe)) =
         (run.issue, &run.head, &run.base, run.recipe_rev)
     else {
@@ -133,6 +134,40 @@ async fn confirmed(bus: &Bus, run: &Summary) -> Result<bool> {
         }
     }
     Ok(false)
+}
+
+/// Non-gate jobs need no verdict. Follow the winning run's provenance to
+/// the exact builder-written bytes and reject displaced deliveries.
+async fn completion_confirms(bus: &Bus, record: &RunRecord, revision: u64) -> Result<bool> {
+    let Some(proof) = &record.completion else {
+        return Ok(false);
+    };
+    if record.handoff.is_some() || proof.completion_rev == 0 || proof.completion_rev >= revision {
+        return Ok(false);
+    }
+    let key = completion_delivery_key(proof.delivery);
+    let Some(entry) = bus.build_get_revision(&key, proof.completion_rev).await? else {
+        return Ok(false);
+    };
+    if completion_digest(&entry.value) != proof.digest {
+        return Ok(false);
+    }
+    let Ok(completion) = serde_json::from_slice::<BuildCompletion>(&entry.value) else {
+        return Ok(false);
+    };
+    if completion.check().is_err()
+        || completion.delivery != proof.delivery
+        || completion.summary != record.summary
+    {
+        return Ok(false);
+    }
+    let run = &completion.summary;
+    if let Some(movement) = bus.build_movement(&run.id).await?
+        && !movement.owns_delivery(&completion.job, &run.host, completion.delivery)
+    {
+        return Ok(false);
+    }
+    Ok(bus.build_revision(&run_key(&run.id)).await? == revision)
 }
 
 pub async fn verify(
@@ -170,13 +205,17 @@ pub async fn verify(
                 continue;
             }
         };
-        let Some(run) = store::run_get(bus, &id)
-            .await
-            .map_err(|_| invalid(format!("cannot read build {id}")))?
-        else {
+        let Some(entry) = bus.build_get(&run_key(&id)).await? else {
             errors.push(format!("unknown build {id}"));
             continue;
         };
+        let record: RunRecord = serde_json::from_slice(&entry.value)
+            .map_err(|_| invalid(format!("cannot read build {id}")))?;
+        let run = &record.summary;
+        if run.id != id {
+            errors.push(format!("{id} build summary ID differs from its key"));
+            continue;
+        }
         let detail = format!(
             "{id} tree {} base_sha {} {}",
             sha(run.tree.as_deref()),
@@ -190,8 +229,12 @@ pub async fn verify(
             || run.dirty
         {
             errors.push(detail);
-        } else if !Box::pin(confirmed(bus, &run)).await? {
-            errors.push(format!("{detail} no matching builder verdict"));
+        } else if !Box::pin(completion_confirms(bus, &record, entry.revision)).await?
+            && !Box::pin(verdict_confirms(bus, run)).await?
+        {
+            errors.push(format!(
+                "{detail} no matching builder verdict or completion"
+            ));
         } else {
             builds.push(detail);
         }

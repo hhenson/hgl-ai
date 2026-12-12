@@ -619,3 +619,89 @@ async fn land_citations_require_the_live_merge_tree_and_accept_a_projected_base(
     );
     t.r.stop().await;
 }
+
+#[tokio::test]
+async fn a_non_gate_citation_needs_the_winning_unfenced_builder_completion() {
+    use crate::land::citations::verify;
+    use hgl_ai_proto::build::{
+        BUILD_COMPLETION_VERSION, BuildCompletion, BuildMove, CompletionProvenance, RunRecord,
+        completion_delivery_key, completion_digest, move_key, run_key,
+    };
+
+    let t = Rig::start(false).await;
+    let report = t.ask("7").await;
+    let bus = &t.r.b;
+    let mut job = t.jobs().await.remove(0);
+    job.verdict = None;
+    job.at_ready = false;
+    job.issue = 0;
+    let mut summary = t.run(&job).await;
+    summary.issue = None;
+    summary.status = BuildStatus::Pass;
+    summary.tree = Some(report.positions[0].tree.clone());
+    summary.base_sha.clone_from(&job.base);
+    let delivery = 42;
+    let completion = BuildCompletion {
+        v: BUILD_COMPLETION_VERSION,
+        delivery,
+        job: job.clone(),
+        summary: summary.clone(),
+    };
+    completion.check().unwrap();
+    let bytes = serde_json::to_vec(&completion).unwrap();
+    let proof = CompletionProvenance {
+        delivery,
+        completion_rev: bus
+            .build_put(&completion_delivery_key(delivery), &bytes)
+            .await
+            .unwrap(),
+        digest: completion_digest(&bytes),
+    };
+    let key = run_key(&job.id);
+    let gh = t.queue_forge(false);
+    let forge = crate::forge::for_repo(&gh, &t.s, "demo").unwrap();
+    let ids = [job.id.clone()].into_iter().collect();
+    let check = || verify(&forge, &t.s, bus, "demo", 7, &t.r.head, &ids);
+    let mut record = RunRecord {
+        summary,
+        completion: None,
+        handoff: None,
+    };
+    // Orphan protected bytes and a seat-written pass are insufficient.
+    bus.build_put(&key, &serde_json::to_vec(&record).unwrap())
+        .await
+        .unwrap();
+    assert!(check().await.is_err());
+    let mut wrong = proof.clone();
+    wrong.digest = "0".repeat(64);
+    record.completion = Some(wrong);
+    bus.build_put(&key, &serde_json::to_vec(&record).unwrap())
+        .await
+        .unwrap();
+    assert!(check().await.is_err());
+    record.completion = Some(proof);
+    bus.build_put(&key, &serde_json::to_vec(&record).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(check().await.unwrap().tree, report.positions[0].tree);
+    let handoff = BuildMove {
+        through: delivery,
+        job: job.clone(),
+        from: Some(record.summary.host),
+        to: Some("spare".into()),
+    };
+    bus.state_put(
+        &move_key(&job.id),
+        &serde_json::to_string(&handoff).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        check()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("no matching builder verdict or completion")
+    );
+    t.r.stop().await;
+}
