@@ -223,6 +223,32 @@ mod family { fn unit() { Command::new("unit"); } }
 }
 
 #[test]
+fn an_integration_gate_masks_only_what_it_attributes() {
+    let tests = "#[cfg(test)]\nmod tests { fn unit() { std::process::Command::new(\"x\"); } }\n";
+    let gate = "#[cfg(feature = \"integration-tests\")]";
+    let counted = "process\tcrates/demo/src/lib.rs\t1\tTODO\n";
+    for (above, expected) in [
+        (
+            format!("#![doc = \"demo\"]\n{gate}\nmod live {{}}\n"),
+            counted,
+        ),
+        (format!("/*\n{gate}\n*/\n"), counted),
+        (format!("const GATE: &str = r#\"\n{gate}\n\"#;\n"), counted),
+        (
+            "#![doc = \"demo\"]\n#![cfg(feature = \"integration-tests\")]\n".to_owned(),
+            "\n",
+        ),
+    ] {
+        let repo = Fixture::new();
+        repo.init();
+        repo.write("crates/demo/src/lib.rs", &format!("{above}{tests}"));
+        repo.stage();
+        let (stdout, _) = assert_output(repo.check(COMMAND, &["--print"]), 0, &[]);
+        assert_eq!(stdout, expected, "{above}");
+    }
+}
+
+#[test]
 fn named_watchdogs_are_ignored() {
     let repo = Fixture::new();
     repo.init();

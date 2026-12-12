@@ -11,9 +11,9 @@ use crate::{
         rust_files,
     },
     rust_source::{
-        Span, cfg_predicate, cfg_spans, mask, matching_delimiter, module_decls, module_dir,
-        path_attr, predicate_args, production_files, retain_spans, rust_construct_end, skip_space,
-        split_predicates, strip_comments,
+        Span, cfg_predicate, cfg_spans, cfg_spans_in, mask, matching_delimiter, module_decls,
+        module_dir, path_attr, predicate_args, production_files, retain_spans, rust_construct_end,
+        skip_space, split_predicates, strip_comments,
     },
 };
 
@@ -90,30 +90,34 @@ pub(crate) fn feature_only(expression: &str) -> bool {
     }
 }
 
-pub(crate) fn inner_cfg(code: &str) -> Option<&str> {
+/// Whether a leading `#![cfg(...)]` puts the whole file in the integration tier.
+/// `code` has comments and literals blanked; `text` keeps the literals at the same offsets.
+pub(crate) fn integration_only_file(code: &str, text: &str) -> bool {
     let mut pos = skip_space(code, 0);
-    loop {
-        let rest = &code[pos..];
-        let end = if rest.starts_with("//") {
-            rest.find('\n').map_or(rest.len(), |n| n + 1)
-        } else if rest.starts_with("/*") {
-            rest.find("*/").map_or(rest.len(), |n| n + 2)
-        } else {
+    while let Some(attr) = re!(r"^#\s*!\s*\[").find(&code[pos..]) {
+        let bracket = pos + attr.end() - 1;
+        let Some(end) = matching_delimiter(code, bracket, b'[', b']') else {
             break;
         };
-        pos = skip_space(code, pos + end);
+        if let Some(cfg) = re!(r"^\s*cfg\s*\(").find(&code[bracket + 1..end]) {
+            let opening = bracket + cfg.end();
+            if matching_delimiter(code, opening, b'(', b')')
+                .is_some_and(|closing| feature_only(cfg_predicate(&text[opening + 1..closing])))
+            {
+                return true;
+            }
+        }
+        pos = skip_space(code, end + 1);
     }
-    let attr = re!(r"^#\s*!\s*\[").find(&code[pos..])?;
-    let opening = pos + attr.end() + code[pos + attr.end()..].find('(')?;
-    let closing = matching_delimiter(code, opening, b'(', b')')?;
-    Some(cfg_predicate(&code[opening + 1..closing]))
+    false
 }
 
-fn integration_spans(code: &str) -> Vec<Span> {
-    if inner_cfg(code).is_some_and(feature_only) {
-        return vec![(0, code.len())];
+fn integration_spans(raw: &str) -> Vec<Span> {
+    let (text, code) = strip_comments(raw);
+    if integration_only_file(&code, &text) {
+        return vec![(0, raw.len())];
     }
-    cfg_spans(code, feature_only)
+    cfg_spans_in(&code, &text, feature_only)
 }
 
 fn without_watchdogs(code: &str) -> String {

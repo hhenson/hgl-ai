@@ -261,12 +261,18 @@ pub(crate) fn cfg_predicate(inside: &str) -> &str {
 }
 
 pub(crate) fn cfg_spans(code: &str, keep: impl Fn(&str) -> bool) -> Vec<Span> {
+    cfg_spans_in(code, code, keep)
+}
+
+/// Finds attributes and their items in `code` and reads each predicate from `text`,
+/// which has the same offsets.
+pub(crate) fn cfg_spans_in(code: &str, text: &str, keep: impl Fn(&str) -> bool) -> Vec<Span> {
     re!(r"(?m)^[ \t]*#\s*\[\s*cfg\s*\(")
         .find_iter(code)
         .filter_map(|attr| {
             let opening = attr.end() - 1;
             let closing = matching_delimiter(code, opening, b'(', b')')?;
-            if !keep(cfg_predicate(&code[opening + 1..closing])) {
+            if !keep(cfg_predicate(&text[opening + 1..closing])) {
                 return None;
             }
             let bracket = attr.start() + attr.as_str().find('[')?;
