@@ -434,6 +434,31 @@ impl GhCli {
         }
     }
 
+    /// Read-only repository commands resolve the executor separately for each
+    /// profile. A non-GitHub target never touches another profile's login.
+    pub fn for_repo(s: &crate::Settings, repo: &str, launch: GhLaunch) -> Result<Self> {
+        if !s.github_serves(repo) {
+            return Ok(Self::no_github());
+        }
+        let resolved = s.resolved_repo(repo);
+        let host = host_for_resolved(&resolved)?;
+        let gh = Self {
+            launch,
+            ..Self::default()
+        };
+        let Some(path) = s.role_credential_for(repo).token_file else {
+            return Ok(gh);
+        };
+        let path = path
+            .to_str()
+            .ok_or_else(|| crate::invalid("token file path is not UTF-8"))?;
+        let gh = gh.with_token_file(
+            &hgl_ai_config::expand(path).map_err(|e| crate::invalid(e.to_string()))?,
+        )?;
+        let token = gh.token.clone().unwrap_or_default();
+        Ok(gh.with_host_token(host, token))
+    }
+
     /// Pin an explicit token to its issuing hostname, clearing cached ETags.
     pub fn with_host_token(mut self, host: impl Into<String>, token: impl Into<String>) -> Self {
         self.token = Some(token.into());

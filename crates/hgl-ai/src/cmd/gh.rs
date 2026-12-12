@@ -678,28 +678,11 @@ pub(super) fn repo_gh(
     repo: &str,
     launch: GhLaunch,
 ) -> anyhow::Result<GhCli> {
-    if !s.github_serves(repo) {
-        return Ok(GhCli::no_github());
+    let mut gh = GhCli::for_repo(s, repo, launch).map_err(lift)?;
+    if s.github_serves(repo) {
+        gh.merge_token_file = cfg.github.merge_token_file.clone();
     }
-    let host = github_host(s, repo)?;
-    let gh = GhCli {
-        launch,
-        merge_token_file: cfg.github.merge_token_file.clone(),
-        ..GhCli::default()
-    };
-    Ok(match s.role_credential_for(repo).token_file {
-        Some(p) => {
-            let p = p
-                .to_str()
-                .ok_or_else(|| anyhow::anyhow!("token file path is not UTF-8"))?;
-            let gh = gh
-                .with_token_file(&hgl_ai_config::expand(p)?)
-                .map_err(lift)?;
-            let token = gh.token.clone().unwrap_or_default();
-            gh.with_host_token(host, token)
-        }
-        None => gh,
-    })
+    Ok(gh)
 }
 
 /// The `gh` host of a GitHub-served repository: its profile's API host (the public host for
@@ -1267,7 +1250,7 @@ async fn run_github_inner(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     }
     let gh = match args.cmd.as_ref() {
         // A full or unread repository must refuse before any forge request.
-        Cmd::PickWorker { repo, .. } => repo_gh(&cfg, &s, repo, GhLaunch::Operator)?,
+        Cmd::PickWorker { .. } => GhCli::no_github(),
         // Bot requests use the owner's gh login, including when polling the queue.
         Cmd::Bot { .. } => GhCli {
             launch: GhLaunch::Operator,
@@ -1311,10 +1294,17 @@ async fn run_github_inner(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         }
         Cmd::PickWorker { repo, issue, .. } => {
             let bus = Bus::connect(&cfg).await?;
-            let result =
-                hgl_ai_gh::routing::worker::recommend(&ReadOnly(gh), &bus, &cfg, &s, &repo, issue)
-                    .await
-                    .map_err(lift)?;
+            let dispatch = hgl_ai_gh::cap::Dispatch::new(&s, &bus, GhLaunch::Operator);
+            let result = hgl_ai_gh::routing::worker::recommend_with(
+                &dispatch.adapters(),
+                &bus,
+                &cfg,
+                &s,
+                &repo,
+                issue,
+            )
+            .await
+            .map_err(lift)?;
             if ctx.json {
                 println!("{}", serde_json::to_string(&result)?);
             } else {

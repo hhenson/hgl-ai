@@ -733,9 +733,11 @@ where
                     .as_deref()
                     .is_some_and(|h| table::hold_active(h, Utc::now()))
             });
-            let caps = if let Some(round) = observed
-                .filter(|_| !s.open_pr_caps.is_empty() || !s.implementor_pool.seats.is_empty())
-            {
+            let caps = if let Some(round) = observed.filter(|_| {
+                !s.open_pr_caps.is_empty()
+                    || !s.implementor_pool.seats.is_empty()
+                    || s.implementor_pool.free_when == hgl_ai_config::FreeWhen::Clean
+            }) {
                 match Box::pin(capacity.publish(
                     &crate::forge::by_repo(gh, s, b),
                     b,

@@ -202,7 +202,7 @@ pub(crate) fn round_limit(
                         && row
                             .pulls
                             .iter()
-                            .filter(|other| other.branch == p.branch)
+                            .filter(|other| !other.draft && other.branch == p.branch)
                             .count()
                             == 1
                 })
@@ -532,14 +532,32 @@ pub async fn recommend(
     repo: &str,
     issue: u64,
 ) -> Result<Recommendation> {
+    recommend_with(
+        &crate::forge::by_repo(gh, settings, bus),
+        bus,
+        cfg,
+        settings,
+        repo,
+        issue,
+    )
+    .await
+}
+
+pub async fn recommend_with<F: Forge>(
+    forge_for: &impl Fn(&str) -> Result<F>,
+    bus: &hgl_ai_bus::Bus,
+    cfg: &Config,
+    settings: &Settings,
+    repo: &str,
+    issue: u64,
+) -> Result<Recommendation> {
     hgl_ai_proto::build::check_repo(repo).map_err(|_| invalid("invalid repository name"))?;
     if issue == 0 || !settings.repos.iter().any(|r| r.eq_ignore_ascii_case(repo)) {
         return Err(invalid("issue must be in a configured repository"));
     }
     let key = hgl_ai_proto::repo_key(repo);
     let hosts = bus.hosts().await?;
-    let forge_for = crate::forge::by_repo(gh, settings, bus);
-    let (snapshot, work) = crate::cap::refresh(&forge_for, bus, settings, &hosts, &key).await?;
+    let (snapshot, work) = crate::cap::refresh(forge_for, bus, settings, &hosts, &key).await?;
     let cap = match crate::cap::check_limit(settings, &snapshot, &key) {
         Ok(cap) => cap,
         Err(reason) => {
@@ -601,7 +619,7 @@ pub async fn recommend(
     };
     let availability = inspect(pool, &hosts, &trees);
     let mut waiting = waiting_on_review(
-        &forge_for,
+        forge_for,
         settings,
         pool,
         availability.iter().map(|c| &c.tasks),
@@ -1119,6 +1137,14 @@ mod tests {
                 pool,
                 &s.models,
             );
+            if when == FreeWhen::Ready {
+                let row = snapshot.repos.get_mut("demo").unwrap();
+                let mut draft = row.pulls[0].clone();
+                draft.number += 1;
+                draft.draft = true;
+                draft.ready = false;
+                row.pulls.push(draft);
+            }
             let refusal = round_limit(&s, &seat, &snapshot, &work);
             assert_eq!(result.seat == Some(seat.clone()), free);
             assert_eq!(result.candidates[1].holds, refusal);

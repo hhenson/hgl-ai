@@ -593,14 +593,13 @@ async fn check_target(
             }
             if held_by.is_empty() {
                 let settings = hgl_ai_gh::Settings::from_config(cfg)?;
-                let gh = super::gh::repo_gh(
-                    cfg,
+                let dispatch = hgl_ai_gh::cap::Dispatch::new(
                     &settings,
-                    &task.repo,
+                    bus,
                     hgl_ai_gh::exec::GhLaunch::Operator,
-                )?;
+                );
                 if let Some(why) = Box::pin(hgl_ai_gh::cap::assignment(
-                    &hgl_ai_gh::forge::by_repo(&gh, &settings, bus),
+                    &dispatch.adapters(),
                     bus,
                     &settings,
                     &hosts,

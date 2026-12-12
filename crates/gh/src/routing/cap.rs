@@ -9,9 +9,49 @@ use hgl_ai_proto::{
     HostRecord, Kind, Note, Role, Seat, TaskClass, TreeRecord, check_head, repo_key,
 };
 
+use crate::exec::{GhCli, GhLaunch, ReadOnly};
 use crate::forge::{Forge, Round};
 use crate::gate::land_check::{self as check, Facts, Shared, Status};
 use crate::{Result, Settings, store};
+
+/// Resolve lazily so work in one repository neither needs nor inherits
+/// another repository's executor. Each adapter also sees hub thread resolutions.
+pub struct Dispatch<'a> {
+    settings: &'a Settings,
+    bus: &'a Bus,
+    launch: GhLaunch,
+    readers: BTreeMap<String, std::sync::OnceLock<Result<ReadOnly<GhCli>>>>,
+}
+
+impl<'a> Dispatch<'a> {
+    pub fn new(settings: &'a Settings, bus: &'a Bus, launch: GhLaunch) -> Self {
+        let readers = settings
+            .repos
+            .iter()
+            .map(|r| (repo_key(r), std::sync::OnceLock::new()))
+            .collect();
+        Self {
+            settings,
+            bus,
+            launch,
+            readers,
+        }
+    }
+
+    pub fn adapters<'b>(&'b self) -> impl Fn(&str) -> Result<crate::forge::Adapter<'b, ReadOnly<GhCli>>> + 'b {
+        move |repo| {
+            let cell = self
+                .readers
+                .get(&repo_key(repo))
+                .ok_or_else(|| crate::invalid("unknown dispatch repository"))?;
+            let gh = cell
+                .get_or_init(|| GhCli::for_repo(self.settings, repo, self.launch).map(ReadOnly))
+                .as_ref()
+                .map_err(|_| crate::invalid("could not read dispatch repository credential"))?;
+            Ok(crate::forge::for_repo(gh, self.settings, repo)?.with_hub(Some(self.bus)))
+        }
+    }
+}
 
 /// A missing build is an ordinary wait. A failed read is not evidence that no build
 /// failed. Let land check decide which families, delta bases and findings qualify.
