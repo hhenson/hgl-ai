@@ -1518,6 +1518,12 @@ async fn a_draft_is_opened_with_the_wip_prefix_and_keeps_it_on_retitle() {
         .await
         .unwrap();
     assert_eq!(fx.fake.state.lock().unwrap().title, "WIP: Batch 2");
+    // A literal prefix is part of the title, marked again like any other.
+    forge
+        .retitle_pull_request("alpha", 7, "WIP: investigate")
+        .await
+        .unwrap();
+    assert_eq!(fx.fake.state.lock().unwrap().title, "WIP: WIP: investigate");
     fx.fake.set(|s| s.title = "Batch".into());
     forge
         .retitle_pull_request("alpha", 7, "Batch 3")

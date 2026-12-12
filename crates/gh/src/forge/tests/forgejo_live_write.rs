@@ -309,6 +309,14 @@ async fn live_forgejo_writes_and_thread_resolve() {
         .unwrap();
     let dp = forge.fetch_pr("alpha", d).await.unwrap();
     assert_eq!((dp.title.as_str(), dp.draft), ("Still a draft", true));
+    // A draft retitled to a title that itself starts with the prefix reads back as
+    // written, and writing what was read changes nothing.
+    let literal = "WIP: investigate";
+    for title in [literal, literal] {
+        forge.retitle_pull_request("alpha", d, title).await.unwrap();
+        let dp = forge.fetch_pr("alpha", d).await.unwrap();
+        assert_eq!((dp.title.as_str(), dp.draft), (literal, true));
+    }
 
     // Comments.
     let posted = forge

@@ -635,13 +635,14 @@ impl ForgeWrite for ForgejoForge<'_> {
         crate::forge::closing::warn_pr_retitle(&self.full(repo), number, title);
         let api = self.repo_api(repo)?;
         let current = self.pr_value(repo, number, MAX_JSON).await?;
-        // A draft stays a draft: its prefix is kept.
+        // A draft stays a draft: its mark goes before the whole title, as on open, so a
+        // title that itself starts with the prefix reads back as given.
         let draft = current.get("draft").and_then(Value::as_bool) == Some(true)
             || current
                 .get("title")
                 .and_then(Value::as_str)
                 .is_some_and(|t| t.starts_with(DRAFT_PREFIX));
-        let title = if draft && !title.starts_with(DRAFT_PREFIX) {
+        let title = if draft {
             format!("{DRAFT_PREFIX}{title}")
         } else {
             title.to_owned()
