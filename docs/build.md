@@ -333,7 +333,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     draining or retired, busy of slots, free disk, tool versions). The sender picks a ready
     one, the one holding the change's build slot first, then the least busy
     (`--builder LABEL` to choose); with none ready, the holder first, and an unreachable
-    one holds the job until it is back. A job no ready builder holds the slot of builds
+    one holds the job until it is back. If no active builder can serve the job, a
+    draining builder queues it until resume. The gate follows that same request
+    through the drain and handover. A job no ready builder holds the slot of builds
     cold, and its summary says so.
     Builders also advertise their `[builder.sdk]` key names, not paths (hgl-ai#1690;
     `builder list` shows them). The sender, `build compare` and the gate place a job only
@@ -394,7 +396,7 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   Each waiting job shows as `queued` with `queue_position` (1 next) and
   why it waits in `reason`, e.g. `3/3 slots busy` or, during a handover, `3/3 slots
   busy, 2 by outgoing PID N`; `build status` and `build list` show it, and the builder record's `waiting`
-  (`builder list`: `queued N (why)`) counts them. A builder that stops, drains, hands over
+  (`builder list`: `queued N (why)`) counts them. A builder that stops, retires, hands over
   or sleeps returns the jobs it has not started to its inbox. A job the hub still counts as
   handed out that no process of the lane holds (one a former process took and did not
   return) is older than any job taken since: nothing newer starts until it comes back,
@@ -486,7 +488,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     `build log` requests up to 64 KiB of a summary-named file over the hub. The builder
     must be running and retain the run.
   - `hgl-ai builder drain|retire|resume LABEL` sets `HGL_STATE/builder.<label>`;
-    `mode = drain` drains every builder. A shutdown cancels running builds and returns
+    `mode = drain` drains every builder. A drained lane records queued jobs and
+    starts none. For binary deploys use `client install --builder-only --wait`
+    directly. The A/B handover lets running jobs finish without a manual drain.
+    A shutdown cancels running builds and returns
     their jobs to the inbox. A replaced binary does not: the builder takes no new job,
     lets the running ones finish and publish, then exits 75 and the service manager
     starts the new binary (hgl-ai#1136); a Linux builder with two units hands over to

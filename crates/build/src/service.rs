@@ -1488,8 +1488,9 @@ async fn lane_loop(
         // With the outgoing builder's running builds: `concurrency` for both processes. The
         // incoming one never waits for them to end: their steps count in its step pool
         // through the pools' ledger (hgl-ai#1530).
-        // A lane that takes no job now (drained, retired or asleep) holds none either.
-        let accepting = lane.gate() == Gate::Active && lane.power_awake.load(Ordering::SeqCst);
+        // Drain pauses starts, but still records deliveries in the bounded queue.
+        // Retirement, sleep and process handover give the deliveries back.
+        let accepting = lane.gate() != Gate::Retired && lane.power_awake.load(Ordering::SeqCst);
         if !accepting {
             release(&mut held).await;
         }
@@ -1533,8 +1534,9 @@ async fn lane_loop(
                 next_handover_check = tokio::time::Instant::now() + Duration::from_millis(500);
             }
         }
+        let paused = lane.gate() != Gate::Active;
         let order = held_order(&held);
-        let places = places(&held, &order);
+        let places = places(&held, &order, paused);
         lane.set_waiting(
             places.iter().map(|p| p.1).max().unwrap_or_default() as usize,
             waiting.as_deref(),
@@ -1543,13 +1545,22 @@ async fn lane_loop(
             .iter()
             .find(|&&seq| held[&seq].submission.share.is_some())
             .or_else(|| order.first().filter(|_| waiting.is_none()))
-            .and_then(|seq| held.remove(seq));
+            .filter(|_| !paused);
+        // A submission can see a drain before the next heartbeat, even while
+        // this lane is in a pull. Check before starting, including subscribers.
+        if next.is_some() {
+            let gate = Box::pin(read_gate(&bus, &lane.label)).await;
+            if gate != Gate::Active {
+                *lane.gate.lock().unwrap_or_else(|e| e.into_inner()) = gate;
+                continue;
+            }
+        }
         let Some(Held {
             d,
             job,
             mut submission,
             ..
-        }) = next
+        }) = next.and_then(|seq| held.remove(seq))
         else {
             if let Some(why) = &waiting {
                 record_queued(&bus, &lane, &mut held, &places, why).await;
@@ -2084,13 +2095,16 @@ async fn reconcile_runs(
 }
 
 async fn read_gate(bus: &Bus, label: &str) -> Gate {
-    let mode = bus.state_get("mode").await.ok().flatten();
-    let own = bus.state_get(&gate_key(label)).await.ok().flatten();
+    let Ok(own) = bus.state_get(&gate_key(label)).await else {
+        return Gate::Draining;
+    };
     match own.as_ref().map(|e| e.value.trim()) {
         Some("retire") => Gate::Retired,
         Some("drain") => Gate::Draining,
-        _ if mode.as_ref().is_some_and(|m| m.value.trim() == "drain") => Gate::Draining,
-        _ => Gate::Active,
+        _ => match bus.state_get("mode").await {
+            Ok(mode) if mode.as_ref().is_none_or(|m| m.value.trim() != "drain") => Gate::Active,
+            _ => Gate::Draining,
+        },
     }
 }
 
@@ -3286,14 +3300,18 @@ async fn submit(
 }
 
 /// Rank the actual start order, one place per eligible identity. Subscribers
-/// of running or completed work have no queue place.
-fn places(held: &std::collections::BTreeMap<u64, Held>, order: &[u64]) -> Vec<(u64, u32, u64)> {
+/// of running or completed work need a place only while starts are paused.
+fn places(
+    held: &std::collections::BTreeMap<u64, Held>,
+    order: &[u64],
+    paused: bool,
+) -> Vec<(u64, u32, u64)> {
     let mut leaders = std::collections::BTreeMap::new();
     let mut n = 0;
     let mut places = Vec::new();
     for &seq in order {
         let sub = &held[&seq].submission;
-        if sub.share.is_some() {
+        if !paused && sub.share.is_some() {
             continue;
         }
         let (place, leader) = if let Some(key) = &sub.key {
@@ -3364,8 +3382,8 @@ async fn accept(
         let _ = d.term().await;
         return None;
     }
-    // A delivery already in the pull can arrive after the lane starts draining.
-    if lane.gate() != Gate::Active {
+    // A delivery already in the pull can arrive after the lane retires.
+    if lane.gate() == Gate::Retired {
         let _ = d.nak(Duration::from_secs(5)).await;
         return None;
     }

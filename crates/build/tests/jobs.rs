@@ -4988,8 +4988,40 @@ async fn a_job_a_former_process_took_runs_before_a_later_one() {
         .unwrap();
 }
 
+/// A request sent immediately after drain sees the gate before the lane's next
+/// heartbeat. Its detached sender can already read the job's place on the hub.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_drain_records_new_builds_and_starts_them_on_resume() {
+    let Some(r) = Rig::start().await else { return };
+    store::recipe_put(&r.bus, &queue_recipe(&r.root), None)
+        .await
+        .unwrap();
+    until("the builder did not register", || async {
+        r.bus.builders().await.unwrap().iter().any(|b| b.ready())
+    })
+    .await;
+    let gate = service::gate_key("lab1");
+    r.bus.state_put(&gate, "drain").await.unwrap();
+    let j = step_job(&r, "20261212-120001-aaaaaa", "quick");
+    let builders = r.bus.builders().await.unwrap();
+    let b = hgl_ai_build::request::choose(&builders, r.lane.exec.platform(), None, None).unwrap();
+    assert_eq!(b.state, "draining");
+    hgl_ai_build::request::send(&r.bus, Seat::new("w1").unwrap(), &b, &j)
+        .await
+        .unwrap();
+    until("the drain did not record the job", || async {
+        queued(&r, &j.id).await == Some((1, "the builder is draining".into()))
+    })
+    .await;
+    assert!(marks(&r).is_empty());
+    r.bus.state_del(&gate).await.unwrap();
+    assert_eq!(r.receipt(&j.id).await.status, BuildStatus::Pass);
+    assert_eq!(marks(&r), [format!("quick {}", j.id)]);
+    r.stop().await;
+}
+
 /// hgl-ai#1530 r23, on a handover (two slots, no pool). The outgoing builder runs X1 and
-/// X2 and holds A, sent after them; drained, it returns A, which a former process then
+/// X2 and holds A, sent after them. Retirement returns A, which a former process then
 /// takes. The incoming builder holds B, sent later. B waits for A when X1 ends and is
 /// acknowledged (its run marker goes before its ack) and frees a slot, and after X2 ends
 /// and the outgoing builder exits. When A comes back, A runs before B.
@@ -5039,10 +5071,10 @@ async fn a_handover_keeps_a_later_job_behind_an_older_one_held_elsewhere() {
     })
     .await;
 
-    // Drained, the outgoing builder returns A (its own record stops counting it), and a
+    // Retired, the outgoing builder returns A (its own record stops counting it), and a
     // former process takes it.
     let gate = service::gate_key("lab1");
-    r.bus.state_put(&gate, "drain").await.unwrap();
+    r.bus.state_put(&gate, "retire").await.unwrap();
     until("the outgoing builder did not return A", || async {
         waiting(&r).await.is_none()
     })
