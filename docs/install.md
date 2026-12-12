@@ -159,6 +159,31 @@ Once, before the first release:
 4. Set the repository secret `TAP_APP_PRIVATE_KEY` to the App's private key.
 5. Set `[github.tap] pr_author` to the App's bot login, for example
    `[github.tap] pr_author = "<app-slug>[bot]"`.
+6. For tap verification set `[github.tap] api_token_file` to the fleet App's
+   tap-only grant. For landing also set `push_token_file` to the release App's
+   tap-only grant. Configure two distinct runtime files in the signer
+   configuration for [manual refresh](release-back-install.md#manual-publication).
+   Install both Apps on the tap. Give the fleet grant Contents and Pull requests
+   write, Checks and Commit statuses read, and the release grant Contents write.
+
+Before `gh bump` and `gh release publish`, [refresh and install the grants](release-back-install.md#manual-publication).
+Both commands check each required installation grant against the configured tap
+before source writes. Refresh again before retrying after expiry (one hour). Scheduled
+release-back ticks refresh only source grants. The tap verifier rereads its
+files after each wait.
+
+A Homebrew target's `checks` lists required GitHub Actions check run names.
+Same-named commit statuses and other Apps' checks cannot satisfy them.
+With `merge = true` or the bump merge option the command verifies the formula
+and checks, then advances tap `main` only from the verified base to that head.
+If another change lands first, rerun the release. The command updates a stale
+PR branch and verifies the new head before trying again. Publication at R
+uses the named configuration revision and merge choice recorded by the bump.
+If that revision has expired from hub history, publication reads `release.toml`
+from the recorded base on the working fork.
+If the command reports an incomplete tap landing, inspect the recorded base
+and head against tap history. A retry can confirm an exact head still on
+`main`. If it has moved on without a recorded readback, stop for owner review.
 
 Re-run the same command after an interruption. If main advances before the
 bump lands, close the obsolete bump PR and rerun to plan from the new base.
@@ -189,8 +214,9 @@ hgl-ai gh release publish REPO [--history squash] [--once]
 It releases the version commit back, records R, stores the publication intent, pushes
 the tag at R with the owner's credential, adopts the tag's run or, with none after 10
 minutes, starts the workflow on the tag, and verifies the assets and the tap PR at R.
-Only the tag push uses the owner's credential; the reads, the workflow start and the
-verification use the fleet App's token from `[release] api_token_file`.
+Only the tag push uses the owner's credential. Source repository reads and the workflow
+start use the fleet App's token from `[release] api_token_file`. The tap uses the
+separate grants in the [tap App checklist](#tap-app-checklist).
 Exit 3 means waiting; run it again. A version whose candidate cannot pass is superseded
 by the owner alone, and is never tagged:
 
