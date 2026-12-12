@@ -2962,6 +2962,43 @@ fn follow_takes_only_a_pushed_branch_named_for_the_task() {
     );
 }
 
+/// hgl-ai#1859: turn end registers only the task's own branch, clean and at its pushed head.
+#[test]
+fn a_turn_end_registers_only_the_tasks_clean_pushed_branch() {
+    let e = env();
+    let mut c = e
+        .trees
+        .create(&seat("w1"), &task(231), &implement("Old"))
+        .unwrap();
+    let src = c.dir.join("src");
+    let before = read_task(&c.dir).unwrap();
+    let register = |file: &mut _| e.trees.register_pushed_branch(&c.dir, file);
+    // Still on the recorded branch.
+    assert_eq!(register(&mut c.file).unwrap(), None);
+    // Pushed and clean, but not named for this task.
+    e.git
+        .run(&src, ["checkout", "-b", "codex/q999-other"])
+        .unwrap();
+    e.git
+        .run(&src, ["push", "origin", "codex/q999-other"])
+        .unwrap();
+    assert_eq!(register(&mut c.file).unwrap(), None);
+    // The task's name: not on origin, then pushed with a commit left over, then dirty.
+    let branch = "codex/q231-next";
+    e.git.run(&src, ["checkout", "-b", branch]).unwrap();
+    assert!(register(&mut c.file).is_err());
+    e.git.run(&src, ["push", "origin", branch]).unwrap();
+    commit(&e.git, &src, "x", "x", "x");
+    assert!(register(&mut c.file).is_err());
+    e.git.run(&src, ["push", "origin", branch]).unwrap();
+    std::fs::write(src.join("untracked"), "u").unwrap();
+    assert_eq!(register(&mut c.file).unwrap(), None);
+    assert_eq!(read_task(&c.dir).unwrap(), before);
+    std::fs::remove_file(src.join("untracked")).unwrap();
+    assert_eq!(register(&mut c.file).unwrap().as_deref(), Some(branch));
+    assert_eq!(read_task(&c.dir).unwrap().branch.as_deref(), Some(branch));
+}
+
 #[test]
 fn set_branch_re_points_a_clean_pushed_checkout_and_refuses_the_rest() {
     let e = env();

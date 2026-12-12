@@ -8,7 +8,10 @@ use hgl_ai_proto::{EVENTS_PREFIX, Event, EventKind, STREAM_EVENTS, TickEvent};
 
 fn event(id: &str, kind: EventKind) -> Event {
     let ending = match kind {
-        EventKind::Failed => Some(hgl_ai_proto::EventEnding::Crashed { exit: Some(2) }),
+        EventKind::Failed => Some(hgl_ai_proto::EventEnding::Crashed {
+            exit: Some(2),
+            why: None,
+        }),
         EventKind::AllowanceSpent => Some(hgl_ai_proto::EventEnding::AllowanceSpent),
         _ => None,
     };
@@ -537,7 +540,10 @@ async fn a_failed_run_event_carries_its_task_note_and_progress(layout: Layout) {
             kind: Kind::Assign,
             from: Seat::new("claude").unwrap(),
         }),
-        ending: Some(hgl_ai_proto::EventEnding::Crashed { exit: Some(2) }),
+        ending: Some(hgl_ai_proto::EventEnding::Crashed {
+            exit: Some(2),
+            why: None,
+        }),
         progress: Some("turn 3: two files edited, nothing pushed".into()),
         retry: Some(hgl_ai_proto::EventRetry {
             cause: "network".into(),
