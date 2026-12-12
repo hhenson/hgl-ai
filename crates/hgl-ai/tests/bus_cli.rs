@@ -3290,7 +3290,7 @@ async fn delegated_forgejo_landing_reaches_the_gate_without_github() {
     let fixture = std::sync::Arc::new(sequence::Fixture::default());
     // The forge reports a merge at a different head. Only a real pull read can
     // give this refusal. The helper's PATH contains no gh executable.
-    fixture.pull(7, &"3".repeat(40), Some(&"4".repeat(40)));
+    fixture.pull_into("main", 7, &"3".repeat(40), Some(&"4".repeat(40)));
     sequence::configure_forge(&hub, &sequence::serve(fixture).await);
     let mut cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
     assert!(cfg.github.token_file.is_none() && cfg.github.merge_token_file.is_none());

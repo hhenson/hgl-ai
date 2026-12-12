@@ -458,6 +458,28 @@ fn bind_landing_credentials(
     Ok(())
 }
 
+/// Pin sync can start or resume a second gated landing in this process. Check
+/// its own target against the installed inventory before either landing starts.
+fn bind_operation_credentials(
+    cfg: &hgl_ai_config::Config,
+    s: &mut Settings,
+    operation: &Operation,
+) -> anyhow::Result<()> {
+    let (repo, _, _) = operation.target();
+    bind_landing_credentials(cfg, s, repo)?;
+    let sync_pins = match operation {
+        Operation::Land(a) => !a.no_pins,
+        Operation::TrainFront(_) => true,
+        Operation::Once(_) => false,
+    };
+    if sync_pins && s.pin_sources().contains(&repo) {
+        let wrapper = s.wrapper.clone();
+        authorize_repo(cfg, &wrapper)?;
+        bind_landing_credentials(cfg, s, &wrapper)?;
+    }
+    Ok(())
+}
+
 pub(super) async fn receive(
     cfg: &hgl_ai_config::Config,
     s: &mut Settings,
@@ -488,7 +510,7 @@ pub(super) async fn receive(
         why = signals.stop(start + MAX_HELPER_TIME) => return Err(why.into()),
         r = rx => r??,
     };
-    bind_landing_credentials(cfg, s, repo)?;
+    bind_operation_credentials(cfg, s, &request.operation)?;
     let ctx = Ctx {
         config_path: None,
         json: request.json,
@@ -505,7 +527,7 @@ pub(super) async fn receive(
             } else {
                 repo_gh_checked(cfg, s, repo, GhLaunch::Unattended).await?
             };
-            Ok::<_, anyhow::Error>((gh, Arc::new(Bus::connect(cfg).await?)))
+            Ok::<_, anyhow::Error>((gh.for_landing(s), Arc::new(Bus::connect(cfg).await?)))
         } => r?,
     };
     eprintln!("landing helper checking the landing lock for {repo} #{pr}");
@@ -644,8 +666,7 @@ mod tests {
         assert!(authorize_repo(&cfg, "--config").is_err());
     }
 
-    #[test]
-    fn forgejo_receiver_binds_only_its_installed_lander_to_the_target() {
+    fn forgejo_config() -> hgl_ai_config::Config {
         let mut cfg: hgl_ai_config::Config = toml::from_str(
             r#"
 host = "test"
@@ -686,6 +707,12 @@ other = "/nonexistent/other.token"
         )
         .unwrap();
         cfg.paths.data_dir = "/nonexistent/hgl-ai-test".into();
+        cfg
+    }
+
+    #[test]
+    fn forgejo_receiver_binds_only_its_installed_lander_to_the_target() {
+        let mut cfg = forgejo_config();
         assert!(cfg.github.token_file.is_none() && cfg.github.merge_token_file.is_none());
         let mut s = Settings::from_config(&cfg).unwrap();
         assert!(s.role_credential_for("alpha").landing_token_file.is_none());
@@ -711,6 +738,50 @@ other = "/nonexistent/other.token"
         assert!(check(&cfg).is_err());
         cfg.forge_install.as_mut().unwrap().credential = None;
         assert!(check(&cfg).is_err());
+    }
+
+    #[test]
+    fn pin_sync_authorizes_the_wrapper_separately() {
+        let mut cfg = forgejo_config();
+        cfg.github.wrapper = "wrapper".into();
+        cfg.github.pins = vec![hgl_ai_config::Pin {
+            path: "alpha".into(),
+            repo: Some("alpha".into()),
+            from: None,
+            submodule: None,
+        }];
+        let land = || Args::parse_from(["test", "alpha", "7", HEAD]).land;
+        let bind = |cfg: &hgl_ai_config::Config, operation: &Operation| {
+            let mut s = Settings::from_config(cfg).unwrap();
+            bind_operation_credentials(cfg, &mut s, operation)?;
+            Ok::<_, anyhow::Error>(s)
+        };
+        let op = Operation::Land(land());
+        assert!(bind(&cfg, &op).is_err(), "wrapper outside allowlist");
+        cfg.github.repos.push("wrapper".into());
+        assert!(bind(&cfg, &op).is_err(), "wrapper on another profile");
+        let forge = cfg.forge.as_mut().unwrap();
+        forge
+            .repos
+            .insert("wrapper".into(), forge.repos["alpha"].clone());
+        let s = bind(&cfg, &op).unwrap();
+        for repo in ["alpha", "wrapper"] {
+            assert_eq!(
+                s.role_credential_for(repo).landing_token_file,
+                Some("/nonexistent/lander.token".into())
+            );
+        }
+        assert!(s.role_credential_for("beta").landing_token_file.is_none());
+        let mut no_pins = land();
+        no_pins.no_pins = true;
+        for operation in [Operation::Once(land().gate), Operation::Land(no_pins)] {
+            let s = bind(&cfg, &operation).unwrap();
+            assert!(
+                s.role_credential_for("wrapper")
+                    .landing_token_file
+                    .is_none()
+            );
+        }
     }
 
     #[test]

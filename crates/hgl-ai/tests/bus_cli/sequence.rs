@@ -28,12 +28,16 @@ pub(super) struct Fixture {
 }
 
 impl Fixture {
-    pub(super) fn pull(&self, pr: u64, head: &str, merge: Option<&str>) {
+    fn pull(&self, pr: u64, head: &str, merge: Option<&str>) {
+        self.pull_into("trunk", pr, head, merge);
+    }
+
+    pub(super) fn pull_into(&self, base: &str, pr: u64, head: &str, merge: Option<&str>) {
         self.pulls.lock().unwrap().insert(pr, json!({
             "number": pr, "state": if merge.is_some() { "closed" } else { "open" },
             "merged": merge.is_some(), "merge_commit_sha": merge, "draft": false, "mergeable": true,
             "head": {"ref":format!("codex/q7-item-{pr}"), "sha":head, "repo":{"full_name":"example/alpha"}},
-            "base": {"ref":"trunk", "repo":{"full_name":"example/alpha"}}
+            "base": {"ref":base, "repo":{"full_name":"example/alpha"}}
         }));
     }
 }
