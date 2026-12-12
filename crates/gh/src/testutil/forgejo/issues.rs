@@ -6,7 +6,14 @@ pub(crate) struct Issue {
     pub labels: Vec<u64>,
     pub comments: Vec<Value>,
     pub timeline: Vec<Value>,
+    /// RFC 3339 times; the defaults stand for an issue opened and last changed long ago.
+    pub created: Option<String>,
+    pub updated: Option<String>,
+    /// Closed at this time; open while `None`.
+    pub closed: Option<String>,
 }
+
+const LONG_AGO: &str = "2026-12-06T09:00:00Z";
 
 impl Repo {
     pub fn issue(&mut self, n: u64) -> &mut Issue {
@@ -21,11 +28,18 @@ impl Repo {
             .collect()
     }
 
+    fn issue_open(&self, n: u64) -> bool {
+        self.issues[&n].closed.is_none() && self.pulls.get(&n).is_none_or(|p| p.merged.is_none())
+    }
+
     fn issue_json(&self, n: u64) -> Value {
         let pull = self.pulls.contains_key(&n);
-        json!({"id":n, "number":n, "state":"open", "title":self.issues[&n].title,
-            "created_at":"2026-12-06T09:00:00Z", "updated_at":"2026-12-06T09:00:00Z",
-            "assignees":[],
+        let i = &self.issues[&n];
+        let created = i.created.as_deref().unwrap_or(LONG_AGO);
+        json!({"id":n, "number":n, "state":if self.issue_open(n) {"open"} else {"closed"},
+            "title":i.title, "created_at":created,
+            "updated_at":i.updated.as_deref().or(i.closed.as_deref()).unwrap_or(created),
+            "closed_at":i.closed, "assignees":[],
             "body":"", "labels": self.issue_labels(n), "user":{"login":"octo"},
             "pull_request":pull.then(|| json!({})), "repository":{"full_name":self.full},
             "html_url":format!("https://forge.example.test/{}/issues/{n}",self.full)})
@@ -55,8 +69,18 @@ impl Repo {
                     .filter(|n| {
                         self.pulls.contains_key(n) == (query(req.url, "type") == Some("pulls"))
                     })
-                    .filter(|n| self.pulls.get(n).is_none_or(|p| p.merged.is_none()))
+                    .filter(|n| match query(req.url, "state").unwrap_or("open") {
+                        "open" => self.issue_open(**n),
+                        "closed" => !self.issue_open(**n),
+                        "all" => true,
+                        state => panic!("unexpected issue state {state}"),
+                    })
                     .map(|n| self.issue_json(*n))
+                    // Forgejo's `since`: the items updated at or after it.
+                    .filter(|v| {
+                        query(req.url, "since")
+                            .is_none_or(|since| v["updated_at"].as_str().unwrap() >= since)
+                    })
                     .collect(),
             ),
             (_, ["issues", id, rest @ ..]) => {

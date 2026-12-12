@@ -4,6 +4,7 @@ use super::*;
 pub(crate) struct Pull {
     pub head: String,
     pub merged: Option<String>,
+    pub draft: bool,
     pub title: String,
     pub body: Option<String>,
     pub branch: Option<String>,
@@ -62,7 +63,7 @@ impl Repo {
         json!({
             "id": n, "number": n, "state": if merged.is_some() { "closed" } else { "open" },
             // Forgejo marks a pull request whose title has the WIP prefix as a draft.
-            "merged": merged.is_some(), "mergeable": true, "draft": p.title.starts_with("WIP: "),
+            "merged": merged.is_some(), "mergeable": true, "draft": p.draft || p.title.starts_with("WIP: "),
             "merge_commit_sha": merged, "title": p.title, "body": p.body.as_deref().unwrap_or("A change."),
             "html_url": format!("{web}/{}/pulls/{n}", self.full),
             "head": {"ref": branch, "sha": head, "repo": {"full_name": self.full}},
