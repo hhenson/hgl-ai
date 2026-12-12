@@ -348,6 +348,10 @@ pub fn parse_land_pull(v: &Value) -> Result<super::LandPull> {
         base: text(&v["base"]["ref"], "base.ref")?,
         head: head.to_ascii_lowercase(),
         branch: text(&v["head"]["ref"], "head.ref")?,
+        head_repo: v["head"]["repo"]["full_name"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
         author: v["user"]["login"].as_str().map(str::to_owned),
         labels,
     })

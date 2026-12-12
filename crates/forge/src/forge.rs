@@ -746,6 +746,8 @@ pub struct LandPull {
     pub head: String,
     /// The head branch.
     pub branch: String,
+    /// `owner/repo` of the head branch; `None` when the forge does not say.
+    pub head_repo: Option<String>,
     /// Who opened it; `None` when the forge does not say.
     pub author: Option<String>,
     /// Its label names, complete.

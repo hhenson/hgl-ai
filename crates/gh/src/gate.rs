@@ -27,7 +27,7 @@
 
 mod carry;
 pub(crate) mod generated;
-mod owner_questions;
+pub(crate) mod owner_questions;
 pub(crate) mod signoff;
 pub(crate) mod stack;
 

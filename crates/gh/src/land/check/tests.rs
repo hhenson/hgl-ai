@@ -78,7 +78,9 @@ fn shared(repo: &str) -> Shared {
             Vec::new()
         },
         owner_question_labels: vec!["needs-owner".into()],
+        hosted: Hosted::default(),
         holds: Ok(Holds::default()),
+        controller_hosts: Ok(vec!["hub".into()]),
         mode: Ok(Some("normal\n".into())),
         asks: Ok(Vec::new()),
     }
@@ -112,6 +114,7 @@ fn facts(r: &Recorded, case: &Case) -> Facts {
             base: "main".into(),
             head: case.head.clone(),
             branch: case.branch.clone(),
+            head_repo: None,
             author: Some(case.author.clone()),
             labels: case.labels.clone(),
         }),
@@ -139,6 +142,9 @@ fn facts(r: &Recorded, case: &Case) -> Facts {
                     .collect(),
             )
         }),
+        threads: Ok(Threads::default()),
+        owner_question: Ok(None),
+        rest: Rest::default(),
     }
 }
 
@@ -249,6 +255,26 @@ fn each_removed_prerequisite_is_named() {
         });
         refused(&f, 4, Status::Fails, &format!("{at} newer findings"));
 
+        let mut f = base.clone();
+        f.threads = Ok(Threads {
+            other: 0,
+            bot_at_head: 1,
+        });
+        refused(
+            &f,
+            4,
+            Status::Fails,
+            &format!("{at} bot P1 thread at the head"),
+        );
+
+        let mut f = base.clone();
+        f.rest.predecessor = Ok(Some(1));
+        refused(&f, 5, Status::Missing, &format!("{at} stacked"));
+
+        let mut f = base.clone();
+        f.rest.checks = Ok(vec![check("ci", "completed", Some("failure"))]);
+        refused(&f, 5, Status::Fails, &format!("{at} hosted check failed"));
+
         if !c.verdicts.is_empty() {
             let mut f = base.clone();
             f.verdicts = Ok(Verdicts::States(vec![(
@@ -279,6 +305,10 @@ fn each_removed_prerequisite_is_named() {
         let mut f = base.clone();
         f.pull.as_mut().unwrap().author = Some("HHenson".into());
         refused(&f, 7, Status::Fails, &format!("{at} the owner's"));
+
+        let mut f = base.clone();
+        f.owner_question = Ok(Some("an owner question is open".into()));
+        refused(&f, 7, Status::Fails, &format!("{at} owner question"));
 
         let ask = |head: &str| LandAsk {
             repo: repo_key(&c.repo),
@@ -656,10 +686,15 @@ fn the_pull_request_read_needs_no_github_merge_state() {
         "user": {"login": "hgl-bot"},
         "labels": [{"name": "ready"}],
         "base": {"ref": "main"},
-        "head": {"ref": "topic", "sha": "8914ee7624e3f702e54848a56990f5420405d3cd"},
+        "head": {
+            "ref": "topic",
+            "sha": "8914ee7624e3f702e54848a56990f5420405d3cd",
+            "repo": {"full_name": "hhenson/hgl-ai"},
+        },
     });
     let pull = crate::forge::parse_land_pull(&forgejo).unwrap();
     assert_eq!(pull.head, "8914ee7624e3f702e54848a56990f5420405d3cd");
+    assert_eq!(pull.head_repo.as_deref(), Some("hhenson/hgl-ai"));
     assert_eq!(pull.labels, ["ready"]);
     assert_eq!(pull.author.as_deref(), Some("hgl-bot"));
     for (pointer, value) in [
@@ -697,4 +732,240 @@ fn records_are_bounded_and_redacted_and_json_matches() {
     assert_eq!(json["outcome"], "fails");
     assert_eq!(json["lines"][6]["status"], "fails");
     assert_eq!(json["lines"].as_array().unwrap().len(), 9);
+}
+
+fn check(name: &str, status: &str, conclusion: Option<&str>) -> CheckRun {
+    CheckRun {
+        id: 1,
+        name: name.into(),
+        status: status.into(),
+        conclusion: conclusion.map(String::from),
+        commit_status: false,
+    }
+}
+
+/// Item 4 reads the forge's review threads as the gate counts them; an unread list is
+/// missing (PR #1829 review, finding 2).
+#[test]
+fn review_threads_hold_the_head() {
+    let r = recorded();
+    for c in &r.cases {
+        let base = facts(&r, c);
+        let mut f = base.clone();
+        f.threads = Ok(Threads {
+            other: 1,
+            bot_at_head: 0,
+        });
+        let report = refused(&f, 4, Status::Fails, "another's unresolved thread");
+        assert!(line(&report, 4).record.contains("1 from others"));
+        let mut f = base.clone();
+        f.threads = Err("HTTP 502".into());
+        let report = refused(&f, 4, Status::Missing, "threads not read");
+        assert!(line(&report, 4).record.contains("not read"));
+    }
+}
+
+/// Item 7 holds on the gate's owner-question scope, not only the pull request's labels
+/// (finding 3).
+#[test]
+fn owner_questions_in_scope_hold_it() {
+    let r = recorded();
+    let base = facts(&r, case(&r, "hgl_core", 425));
+    let mut f = base.clone();
+    f.owner_question = Ok(Some(
+        "an owner-question label is present on the PR or an associated issue".into(),
+    ));
+    let report = refused(&f, 7, Status::Fails, "a label on a closing issue");
+    assert!(line(&report, 7).record.contains("associated issue"));
+    let mut f = base;
+    f.owner_question = Err("reading owner-question labels".into());
+    refused(&f, 7, Status::Missing, "scope not read");
+}
+
+/// Item 5 is the rest of the landing gate too: the tier label, the stack and the hosted
+/// checks; each unread record is missing (finding 4).
+#[test]
+fn the_rest_of_the_gate() {
+    let r = recorded();
+    let base = facts(&r, case(&r, "hgl-ai", 1749));
+    let with = |edit: &dyn Fn(&mut Facts), hosted: Hosted| {
+        let mut f = base.clone();
+        edit(&mut f);
+        let mut s = shared(&f.repo);
+        s.hosted = hosted;
+        super::report(&f, &Ok(Vec::new()), &s)
+    };
+    let status = |edit: &dyn Fn(&mut Facts), hosted: Hosted| line(&with(edit, hosted), 5).status;
+    let none = Hosted::default;
+
+    // The tier label.
+    assert_eq!(
+        with(&|f| f.rest.tier = Some(Ok(LandingTier::Labeled(2))), none()).outcome,
+        Outcome::Ready
+    );
+    let report = with(&|f| f.rest.tier = Some(Ok(LandingTier::Missing(2))), none());
+    assert_eq!(line(&report, 5).status, Status::Fails);
+    assert!(line(&report, 5).record.contains("missing tier label"));
+    let low = LandingTier::TooLow {
+        label: 1,
+        minimum: 3,
+    };
+    assert_eq!(
+        status(&|f| f.rest.tier = Some(Ok(low)), none()),
+        Status::Fails
+    );
+    assert_eq!(
+        status(&|f| f.rest.tier = Some(Ok(LandingTier::Moved)), none()),
+        Status::Missing
+    );
+    assert_eq!(
+        status(&|f| f.rest.tier = Some(Err("HTTP 502".into())), none()),
+        Status::Missing
+    );
+
+    // The stack.
+    let report = with(&|f| f.rest.predecessor = Ok(Some(1700)), none());
+    assert_eq!(line(&report, 5).status, Status::Missing);
+    assert!(line(&report, 5).record.contains("stacked on #1700"));
+    assert_eq!(
+        status(&|f| f.rest.predecessor = Err("HTTP 502".into()), none()),
+        Status::Missing
+    );
+
+    // Hosted checks: failed, a required one absent, one not done, not read.
+    let required = || Hosted {
+        required: vec!["ci".into()],
+        ..Hosted::default()
+    };
+    let green = |f: &mut Facts| f.rest.checks = Ok(vec![check("ci", "completed", Some("success"))]);
+    assert_eq!(with(&green, required()).outcome, Outcome::Ready);
+    let report = with(&|_| {}, required());
+    assert_eq!(line(&report, 5).status, Status::Missing);
+    assert!(
+        line(&report, 5)
+            .record
+            .contains("required checks missing: ci")
+    );
+    let pending = |f: &mut Facts| f.rest.checks = Ok(vec![check("ci", "in_progress", None)]);
+    assert_eq!(status(&pending, required()), Status::Missing);
+    let failed = |f: &mut Facts| {
+        f.rest.checks = Ok(vec![check("ci", "completed", Some("failure"))]);
+    };
+    assert_eq!(status(&failed, required()), Status::Fails);
+    assert_eq!(
+        status(&|f| f.rest.checks = Err("HTTP 502".into()), none()),
+        Status::Missing
+    );
+
+    // Advisory after the local verdicts: hosted checks hold nothing, unless the local
+    // verdicts are skipped.
+    let advisory = || Hosted {
+        advisory: true,
+        ..required()
+    };
+    assert_eq!(with(&failed, advisory()).outcome, Outcome::Ready);
+    let skipped = |f: &mut Facts| {
+        failed(f);
+        f.verdicts = Ok(Verdicts::Skipped);
+    };
+    assert_eq!(status(&skipped, advisory()), Status::Fails);
+
+    // Relaxed paths: the optional checks are not waited for once the required ones pass,
+    // and not when the file list was not read.
+    let relaxed = || Hosted {
+        relax_paths: vec![Regex::new("^crates/").unwrap()],
+        relax_required: vec!["ci".into()],
+        relax_optional: vec![Regex::new("^slow$").unwrap()],
+        ..required()
+    };
+    let slow = |f: &mut Facts| {
+        f.rest.checks = Ok(vec![
+            check("ci", "completed", Some("success")),
+            check("slow", "queued", None),
+        ]);
+    };
+    let crates_only = |f: &mut Facts| {
+        slow(f);
+        f.changes = Ok(vec![ChangedPath {
+            path: "crates/gh/src/lib.rs".into(),
+            previous_path: None,
+            status: "modified".into(),
+        }]);
+    };
+    assert_eq!(with(&crates_only, relaxed()).outcome, Outcome::Ready);
+    let docs_too = |f: &mut Facts| {
+        crates_only(f);
+        f.changes.as_mut().unwrap().push(ChangedPath {
+            path: "docs/roles.md".into(),
+            previous_path: None,
+            status: "modified".into(),
+        });
+    };
+    assert_eq!(status(&docs_too, relaxed()), Status::Missing);
+    let unread = |f: &mut Facts| {
+        slow(f);
+        f.changes = Err("unread".into());
+    };
+    assert_eq!(status(&unread, relaxed()), Status::Missing);
+}
+
+/// An unread file list is missing for item 3 even with a sign-off at the head (finding 5).
+#[test]
+fn an_unread_file_list_is_missing_even_when_signed() {
+    let r = recorded();
+    let mut f = facts(&r, case(&r, "hgl_core", 425));
+    assert!(!f.evidence.signoffs.is_empty());
+    f.changes = Err("git diff failed".into());
+    let report = refused(&f, 3, Status::Missing, "unread with a sign-off");
+    assert!(line(&report, 3).record.contains("unknown"));
+}
+
+/// A hold on the controller's host stops it; one on another host does not; an unknown
+/// controller host is missing (finding 6).
+#[test]
+fn a_hold_on_the_controllers_host() {
+    let r = recorded();
+    let f = facts(&r, &r.cases[0]);
+    let with = |hosts: Read<Vec<String>>| {
+        let mut s = shared(&f.repo);
+        s.holds = Holds::parse(Some(
+            r#"{"next":2,"holds":[{"id":1,"host":"hub","reason":"r","by":"o","at":"x"}]}"#,
+        ));
+        s.controller_hosts = hosts;
+        super::report(&f, &Ok(Vec::new()), &s)
+    };
+    let report = with(Ok(vec!["hub".into()]));
+    assert_eq!(line(&report, 7).status, Status::Missing);
+    assert!(
+        line(&report, 7)
+            .record
+            .contains("the controller's host hub")
+    );
+    assert_eq!(with(Ok(vec!["builder".into()])).outcome, Outcome::Ready);
+    assert_eq!(line(&with(Ok(Vec::new())), 7).status, Status::Missing);
+    assert_eq!(line(&with(Err("hub".into())), 7).status, Status::Missing);
+}
+
+/// The controller's hosts are the live hosts that serve its seat.
+#[test]
+fn controller_hosts_from_live_records() {
+    let host = |name: &str, seat: &str| -> HostRecord {
+        serde_json::from_value(serde_json::json!({
+            "host": name,
+            "seats": [{
+                "seat": seat,
+                "role": "controller",
+                "runtime": "claude",
+                "family": "claude",
+                "model": "m",
+            }],
+            "updated_at": "20261212T000000Z",
+            "memcap_gb": 1,
+            "work_root_free_gb": 1,
+        }))
+        .expect("a host record")
+    };
+    let controller = Seat::new("controller").unwrap();
+    let hosts = [host("hub", "controller"), host("builder", "w1")];
+    assert_eq!(controller_hosts(&hosts, &controller), ["hub"]);
 }

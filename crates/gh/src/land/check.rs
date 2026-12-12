@@ -13,12 +13,15 @@ use hgl_ai_proto::dispatch_hold::{self, Holds};
 use hgl_ai_proto::{
     Family, HostRecord, Note, ReceiptKind, Role, Seat, Verdict, check_head, repo_key,
 };
+use regex::Regex;
 use serde::Serialize;
 
 use super::queue::{self, LandAsk};
 use crate::builds::{LandingTrees, Requests, VerdictState};
-use crate::forge::{ChangedPath, Forge, LandPull};
+use crate::forge::{ChangedPath, CheckRun, Forge, LandPull};
 use crate::gate::signoff::{self, SignoffNeed};
+use crate::gate::{owner_questions, stack};
+use crate::tier::{self, LandingTier};
 use crate::train::history::{self, Prediction};
 use crate::{Error, Result, Settings};
 
@@ -365,6 +368,59 @@ pub enum Verdicts {
 
 type Read<T> = std::result::Result<T, String>;
 
+/// The review threads that hold a landing, as the gate counts them: unresolved threads from
+/// others, and the review bot's open P0/P1 threads at the head.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Threads {
+    pub other: u64,
+    pub bot_at_head: u64,
+}
+
+/// The rest of the landing gate at the head on `main` ([`crate::gate::decide`]), besides
+/// the local build verdicts.
+#[derive(Debug, Clone)]
+pub struct Rest {
+    /// The tier label check; `None`: the repository and branch are not tiered.
+    pub tier: Option<Read<LandingTier>>,
+    /// An open pull request this one is stacked on and that has not landed.
+    pub predecessor: Read<Option<u64>>,
+    /// The hosted checks at the head.
+    pub checks: Read<Vec<CheckRun>>,
+}
+
+impl Default for Rest {
+    fn default() -> Rest {
+        Rest {
+            tier: None,
+            predecessor: Ok(None),
+            checks: Ok(Vec::new()),
+        }
+    }
+}
+
+/// The hosted check rules of `[github.gate.<repo>]`, as the gate applies them.
+#[derive(Debug, Clone, Default)]
+pub struct Hosted {
+    /// `hosted = "advisory"` with local verdicts required: hosted checks hold nothing.
+    pub advisory: bool,
+    pub required: Vec<String>,
+    pub relax_paths: Vec<Regex>,
+    pub relax_required: Vec<String>,
+    pub relax_optional: Vec<Regex>,
+}
+
+impl Hosted {
+    pub fn of(rules: &crate::GateRules) -> Hosted {
+        Hosted {
+            advisory: rules.hosted_advisory_after_builds(),
+            required: rules.required_checks.clone(),
+            relax_paths: rules.relax_paths.clone(),
+            relax_required: rules.relax_required.clone(),
+            relax_optional: rules.relax_optional.clone(),
+        }
+    }
+}
+
 /// What one pull request's prerequisites are judged on. `Err` is why a record was not read.
 #[derive(Debug, Clone)]
 pub struct Facts {
@@ -382,6 +438,13 @@ pub struct Facts {
     /// The review bases of delta receipts that are on `main`.
     pub bases_on_main: BTreeSet<String>,
     pub verdicts: Read<Verdicts>,
+    /// The forge's review threads (item 4).
+    pub threads: Read<Threads>,
+    /// With the owner bar, why an owner question holds it: a label on an associated issue
+    /// or an open hub question in the gate's scope (item 7). `Ok(None)`: none, or no bar.
+    pub owner_question: Read<Option<String>>,
+    /// The rest of the gate (item 5).
+    pub rest: Rest,
 }
 
 impl Facts {
@@ -401,7 +464,10 @@ pub struct Shared {
     pub owner_bar: bool,
     pub signoff_paths: Vec<String>,
     pub owner_question_labels: Vec<String>,
+    pub hosted: Hosted,
     pub holds: Read<Holds>,
+    /// The live hosts that serve the controller seat.
+    pub controller_hosts: Read<Vec<String>>,
     /// The hub's `mode`; `None`: unset.
     pub mode: Read<Option<String>>,
     pub asks: Read<Vec<LandAsk>>,
@@ -555,7 +621,14 @@ fn signoff_line(f: &Facts, head: &str, need: &SignoffNeed, shared: &Shared) -> L
         }
         SignoffNeed::Every => "needed: the owner bar, every pull request".to_string(),
         SignoffNeed::Path { file, prefix } => format!("needed: {file} is under {prefix}"),
-        SignoffNeed::Unknown(e) => format!("needed: the changed files were not read ({e})"),
+        // An unread record is missing, a sign-off or not: the read must be whole.
+        SignoffNeed::Unknown(e) => {
+            return Line::new(
+                3,
+                Status::Missing,
+                format!("the changed files were not read ({e}): whether it is needed is unknown"),
+            );
+        }
     };
     match signers(&f.evidence, head).last() {
         Some(s) => Line::new(
@@ -595,78 +668,203 @@ fn findings_line(f: &Facts, head: &str, clean: Option<&Review>) -> Line {
             answered += 1;
         }
     }
+    // The forge's review threads, as the gate counts them (ROLE-11).
+    let mut fails = Vec::new();
+    let mut unread = None;
+    match &f.threads {
+        Err(e) => unread = Some(format!("review threads not read: {e}")),
+        Ok(t) if t.other + t.bot_at_head > 0 => fails.push(format!(
+            "unresolved review threads: {} from others, {} bot P0/P1 at the head",
+            t.other, t.bot_at_head
+        )),
+        Ok(_) => {}
+    }
     if !open.is_empty() {
         let since = match clean {
             Some(c) => format!("newer than the clean receipt seq {}", c.seq),
             None => "and no clean receipt after them".into(),
         };
-        return Line::new(
-            4,
-            Status::Fails,
+        fails.insert(
+            0,
             format!("findings at the head {since}: {}", open.join(", ")),
         );
     }
+    if !fails.is_empty() {
+        fails.extend(unread);
+        return Line::new(4, Status::Fails, fails.join("; "));
+    }
+    if let Some(unread) = unread {
+        return Line::new(4, Status::Missing, unread);
+    }
     if answered == 0 {
-        Line::new(4, Status::Holds, "no findings at the head")
+        Line::new(
+            4,
+            Status::Holds,
+            "no findings at the head; no unresolved review thread",
+        )
     } else {
         Line::new(
             4,
             Status::Holds,
             format!(
-                "{answered} finding notes at the head are older than the clean receipt or withdrawn"
+                "{answered} finding notes at the head are older than the clean receipt or withdrawn; no unresolved review thread"
             ),
         )
     }
 }
 
-fn gate_line(f: &Facts) -> Line {
-    let main = match &f.main {
-        Ok(m) => m,
-        Err(e) => return Line::new(5, Status::Missing, format!("main not read: {e}")),
-    };
+/// What one item found: what fails it, what it misses, and what holds.
+#[derive(Default)]
+struct Found {
+    fails: Vec<String>,
+    missing: Vec<String>,
+    held: Vec<String>,
+}
+
+impl Found {
+    fn line(mut self, item: u8) -> Line {
+        if !self.fails.is_empty() {
+            self.fails.extend(self.missing);
+            Line::new(item, Status::Fails, self.fails.join("; "))
+        } else if !self.missing.is_empty() {
+            Line::new(item, Status::Missing, self.missing.join("; "))
+        } else {
+            Line::new(item, Status::Holds, self.held.join("; "))
+        }
+    }
+}
+
+fn verdicts_found(f: &Facts, main: &str, out: &mut Found) {
     let states = match &f.verdicts {
-        Err(e) => return Line::new(5, Status::Missing, format!("verdicts not read: {e}")),
+        Err(e) => return out.missing.push(format!("verdicts not read: {e}")),
         Ok(Verdicts::NoneRequired) => {
-            return Line::new(5, Status::Holds, "no local build verdict is required");
+            return out.held.push("no local build verdict is required".into());
         }
         Ok(Verdicts::Skipped) => {
-            return Line::new(
-                5,
-                Status::Holds,
-                "not needed: every changed path matches verdicts_skip_paths",
+            return out.held.push(
+                "local verdicts not needed: every changed path matches verdicts_skip_paths".into(),
             );
         }
         Ok(Verdicts::States(states)) => states,
     };
     if states.is_empty() {
-        return Line::new(5, Status::Missing, "no verdict read");
+        return out.missing.push("no verdict read".into());
     }
-    let mut failed = Vec::new();
-    let mut open = Vec::new();
     let mut passed = Vec::new();
     for (name, state) in states {
         match state {
             VerdictState::Pass(v) => passed.push(format!("{name} pass {v}")),
-            VerdictState::Fail(v) => failed.push(format!("{name} fail {v}")),
-            VerdictState::Building(d) => open.push(format!("{name} building: {d}")),
-            VerdictState::NotRun(d) => open.push(format!("{name} not run: {d}")),
-            VerdictState::Missing(d) => open.push(format!(
+            VerdictState::Fail(v) => out.fails.push(format!("{name} fail {v}")),
+            VerdictState::Building(d) => out.missing.push(format!("{name} building: {d}")),
+            VerdictState::NotRun(d) => out.missing.push(format!("{name} not run: {d}")),
+            VerdictState::Missing(d) => out.missing.push(format!(
                 "{name} none for the head on main {main}{}",
                 d.as_ref().map(|d| format!(": {d}")).unwrap_or_default()
             )),
         }
     }
-    if !failed.is_empty() {
-        Line::new(5, Status::Fails, failed.join("; "))
-    } else if !open.is_empty() {
-        Line::new(5, Status::Missing, open.join("; "))
-    } else {
-        Line::new(
-            5,
-            Status::Holds,
-            format!("on main {main}: {}", passed.join("; ")),
-        )
+    out.held
+        .push(format!("on main {main}: {}", passed.join("; ")));
+}
+
+/// The tier label and the stack, as [`crate::gate::decide`] judges them.
+fn tier_and_stack_found(f: &Facts, out: &mut Found) {
+    match &f.rest.tier {
+        None => {}
+        Some(Err(e)) => out.missing.push(format!("tier not read: {e}")),
+        Some(Ok(LandingTier::Labeled(label))) => out.held.push(format!("tier-{label} label")),
+        Some(Ok(LandingTier::RecordedBump)) => out.held.push("a recorded release bump".into()),
+        Some(Ok(LandingTier::Missing(minimum))) => out
+            .fails
+            .push(format!("missing tier label (minimum tier-{minimum})")),
+        Some(Ok(LandingTier::TooLow { label, minimum })) => out
+            .fails
+            .push(format!("tier-{label} is below computed tier-{minimum}")),
+        Some(Ok(LandingTier::Moved)) => out
+            .missing
+            .push("the pull request or main moved while the tier was read".into()),
     }
+    match &f.rest.predecessor {
+        Err(e) => out.missing.push(format!("stack not read: {e}")),
+        Ok(Some(n)) => out.missing.push(format!("stacked on #{n} (not landed)")),
+        Ok(None) => out.held.push("not stacked".into()),
+    }
+}
+
+/// The hosted checks at the head, as [`crate::gate::decide`] judges them for a merge.
+fn checks_found(f: &Facts, rules: &Hosted, out: &mut Found) {
+    let skipped = matches!(f.verdicts, Ok(Verdicts::Skipped));
+    // The gate drops the local verdicts it skips, and hosted checks hold again.
+    if rules.advisory && !skipped {
+        return out
+            .held
+            .push("hosted checks advisory after the local verdicts".into());
+    }
+    let checks = match &f.rest.checks {
+        Ok(c) => c,
+        Err(e) => return out.missing.push(format!("hosted checks not read: {e}")),
+    };
+    let failed: Vec<&str> = checks
+        .iter()
+        .filter(|c| c.failed())
+        .map(|c| c.name.as_str())
+        .collect();
+    if !failed.is_empty() {
+        out.fails
+            .push(format!("hosted checks failed: {}", failed.join(",")));
+    }
+    let mut required: Vec<&str> = rules.required.iter().map(String::as_str).collect();
+    if skipped {
+        required.extend(rules.relax_required.iter().map(String::as_str));
+    }
+    let absent: Vec<&str> = required
+        .into_iter()
+        .filter(|n| !checks.iter().any(|c| c.name == *n))
+        .collect();
+    if !absent.is_empty() {
+        out.missing
+            .push(format!("required checks missing: {}", absent.join(",")));
+    }
+    // Only relaxed paths changed and every `relax_required` check passed: the
+    // `relax_optional` checks are not waited for. An unread file list relaxes nothing.
+    let relaxed = !rules.relax_paths.is_empty()
+        && f.changes.as_ref().is_ok_and(|files| {
+            !files.is_empty()
+                && files
+                    .iter()
+                    .all(|c| rules.relax_paths.iter().any(|r| r.is_match(&c.path)))
+        })
+        && rules
+            .relax_required
+            .iter()
+            .all(|n| checks.iter().any(|c| c.name == *n && c.passed()));
+    let optional = |n: &str| relaxed && rules.relax_optional.iter().any(|r| r.is_match(n));
+    let open: Vec<&str> = checks
+        .iter()
+        .filter(|c| !c.passed() && !c.failed() && !optional(&c.name))
+        .map(|c| c.name.as_str())
+        .collect();
+    if !open.is_empty() {
+        out.missing
+            .push(format!("checks not done: {}", open.join(",")));
+    }
+    out.held.push(format!(
+        "hosted checks {}/{} passed",
+        checks.iter().filter(|c| c.passed()).count(),
+        checks.len()
+    ));
+}
+
+fn gate_line(f: &Facts, shared: &Shared) -> Line {
+    let main = match &f.main {
+        Ok(m) => m,
+        Err(e) => return Line::new(5, Status::Missing, format!("main not read: {e}")),
+    };
+    let mut found = Found::default();
+    verdicts_found(f, main, &mut found);
+    tier_and_stack_found(f, &mut found);
+    checks_found(f, &shared.hosted, &mut found);
+    found.line(5)
 }
 
 fn merges_line(f: &Facts) -> Line {
@@ -711,16 +909,43 @@ fn holds_line(f: &Facts, shared: &Shared) -> Line {
             }
         }
     }
+    // The gate's owner-question scope: the pull request, its closing and registered task
+    // issues, and the hub's open owner questions.
+    match &f.owner_question {
+        Err(e) => missing.push(format!("owner-question scope not read: {e}")),
+        Ok(Some(why)) => fails.push(why.clone()),
+        Ok(None) => {}
+    }
     match &shared.holds {
         Err(e) => missing.push(format!("dispatch holds not read: {e}")),
         Ok(h) => {
             // A hold has no repository scope (`dispatch_hold::Hold`: a host and seats): the
-            // ones that stop a landing hold every seat, or the controller.
+            // ones that stop a landing hold every seat, the controller's host, or the
+            // controller.
             for hold in &h.holds {
-                if hold.host.is_none() && hold.seats.is_empty() {
-                    missing.push(format!("dispatch hold #{} on every seat", hold.id));
-                } else if hold.seats.contains(&shared.controller) {
+                if hold.seats.contains(&shared.controller) {
                     missing.push(format!("dispatch hold #{} on the controller", hold.id));
+                    continue;
+                }
+                if !hold.seats.is_empty() {
+                    continue;
+                }
+                match (hold.host.as_deref(), &shared.controller_hosts) {
+                    (None, _) => {
+                        missing.push(format!("dispatch hold #{} on every seat", hold.id));
+                    }
+                    (Some(host), Err(e)) => missing.push(format!(
+                        "dispatch hold #{} on host {host}; the controller's host not read: {e}",
+                        hold.id
+                    )),
+                    (Some(host), Ok(hosts)) if hosts.is_empty() => missing.push(format!(
+                        "dispatch hold #{} on host {host}; no live host serves the controller",
+                        hold.id
+                    )),
+                    (Some(host), Ok(hosts)) if hosts.iter().any(|h| h == host) => missing.push(
+                        format!("dispatch hold #{} on the controller's host {host}", hold.id),
+                    ),
+                    (Some(_), Ok(_)) => {}
                 }
             }
         }
@@ -737,8 +962,11 @@ fn holds_line(f: &Facts, shared: &Shared) -> Line {
     } else if !missing.is_empty() {
         Line::new(7, Status::Missing, missing.join("; "))
     } else {
-        held.insert(0, "no hold, needs-owner or freeze label".into());
-        held.push("no dispatch hold on every seat or the controller".into());
+        held.insert(
+            0,
+            "no hold, needs-owner or freeze label; no owner question in scope".into(),
+        );
+        held.push("no dispatch hold on every seat, the controller's host or the controller".into());
         Line::new(7, Status::Holds, held.join("; "))
     }
 }
@@ -793,7 +1021,7 @@ pub fn judge(f: &Facts, shared: &Shared) -> Vec<Line> {
         receipt,
         signoff_line(f, &head, &need, shared),
         findings_line(f, &head, clean),
-        gate_line(f),
+        gate_line(f, shared),
         merges_line(f),
         holds_line(f, shared),
         ask_line(f, &head, shared),
@@ -949,8 +1177,11 @@ async fn ancestor(dir: &std::path::Path, base: &str, main: &str) -> bool {
 }
 
 /// Read the controller's notes (and the coordinator's) once, as the gate reads receipts.
-async fn read_evidence(bus: &Bus, s: &Settings) -> Result<BTreeMap<(String, u64), Evidence>> {
-    let seats = Seats::from_hosts(&bus.hosts().await?);
+async fn read_evidence(
+    bus: &Bus,
+    s: &Settings,
+    seats: &Seats,
+) -> Result<BTreeMap<(String, u64), Evidence>> {
     let mut read = vec![s.controller.clone()];
     if s.coord_seat != s.controller && !s.coord_seat.is_reserved() {
         read.push(s.coord_seat.clone());
@@ -965,12 +1196,43 @@ async fn read_evidence(bus: &Bus, s: &Settings) -> Result<BTreeMap<(String, u64)
             None => break,
         }
     }
-    Ok(evidence(notes, &s.owner, &s.controller, &seats))
+    Ok(evidence(notes, &s.owner, &s.controller, seats))
+}
+
+/// The live hosts that serve `controller`.
+pub fn controller_hosts(hosts: &[HostRecord], controller: &Seat) -> Vec<String> {
+    hosts
+        .iter()
+        .filter(|h| h.seats.iter().any(|r| r.seat == *controller))
+        .map(|h| h.host.clone())
+        .collect()
+}
+
+/// The gate's pull request for its owner-question and tier reads, from the `land check`
+/// read: the fields those reads use, none of GitHub's merge-state fields.
+fn gate_pr(p: &LandPull) -> crate::gate::Pr {
+    crate::gate::Pr {
+        number: p.number,
+        state: p.state.clone(),
+        merged: p.merged,
+        head: p.head.clone(),
+        branch: p.branch.clone(),
+        head_repo: p.head_repo.clone(),
+        base: p.base.clone(),
+        draft: p.draft,
+        ..Default::default()
+    }
+}
+
+/// As [`crate::gate::decide`]: `hgl-ai` and release bumps carry a tier label.
+fn tiered(repo: &str, branch: &str) -> bool {
+    repo.eq_ignore_ascii_case(tier::LANDING_REPO) || branch.starts_with("release-bump/")
 }
 
 /// Everything about one pull request but the shared reads.
 struct Gather<'a, F> {
     forge: &'a F,
+    s: &'a Settings,
     bus: &'a Bus,
     repo: &'a str,
     rules: crate::GateRules,
@@ -1033,6 +1295,9 @@ impl<F: Forge> Gather<'_, F> {
             }
         };
         let verdicts = self.verdicts(pr, head.as_deref(), &changes).await;
+        let threads = self.threads(pr, head.as_deref()).await;
+        let owner_question = Box::pin(self.owner_question(&pull)).await;
+        let rest = Box::pin(self.rest(pr, head.as_deref(), &pull)).await;
         Ok(Facts {
             repo: repo.to_owned(),
             pr,
@@ -1045,7 +1310,90 @@ impl<F: Forge> Gather<'_, F> {
             evidence,
             bases_on_main,
             verdicts,
+            threads,
+            owner_question,
+            rest,
         })
+    }
+
+    /// The review threads that hold the head, as the gate counts them.
+    async fn threads(&self, pr: u64, head: Option<&str>) -> Read<Threads> {
+        let head = head.ok_or("no head")?;
+        let list = self
+            .forge
+            .review_threads(self.repo, pr)
+            .await
+            .map_err(|e| reason(&e))?;
+        let t = crate::gate::unresolved_threads(&list, &self.s.review_bot);
+        Ok(Threads {
+            other: t.other,
+            bot_at_head: t.bot_at(head),
+        })
+    }
+
+    /// With the owner bar, the gate's owner-question check over its whole scope.
+    async fn owner_question(&self, pull: &Read<LandPull>) -> Read<Option<String>> {
+        if !self.rules.owner_bar {
+            return Ok(None);
+        }
+        let p = pull.as_ref().map_err(Clone::clone)?;
+        owner_questions::check(
+            self.forge,
+            self.s,
+            Some(self.bus),
+            self.repo,
+            &gate_pr(p),
+            &self.rules.owner_question_labels,
+            None,
+        )
+        .await
+        .map(|q| q.map(|q| q.reason().to_owned()))
+        .map_err(|e| reason(&e))
+    }
+
+    /// The tier label, the stack and the hosted checks at the head on `main`.
+    async fn rest(&self, pr: u64, head: Option<&str>, pull: &Read<LandPull>) -> Rest {
+        let at: Read<(&str, &str)> = match (&self.main, head) {
+            (Err(e), _) => Err(format!("main not read: {e}")),
+            (_, None) => Err("no head".into()),
+            (Ok(main), Some(head)) => Ok((main.as_str(), head)),
+        };
+        let checks = match &at {
+            Err(e) => Err(e.clone()),
+            Ok((_, head)) => self
+                .forge
+                .commit_checks(self.repo, head)
+                .await
+                .map_err(|e| reason(&e)),
+        };
+        let predecessor = match &at {
+            Err(e) => Err(e.clone()),
+            Ok((main, head)) => stack::predecessor(self.forge, self.repo, pr, head, main, None)
+                .await
+                .map_err(|e| reason(&e)),
+        };
+        let tier = match (pull, &at) {
+            (Ok(p), _) if !tiered(self.repo, &p.branch) => None,
+            (Err(e), _) | (_, Err(e)) => Some(Err(e.clone())),
+            (Ok(p), Ok((main, _))) => Some(
+                Box::pin(tier::for_landing_with_forge(
+                    self.forge,
+                    self.s,
+                    self.repo,
+                    &gate_pr(p),
+                    main,
+                    Some(self.bus),
+                    None,
+                ))
+                .await
+                .map_err(|e| reason(&e)),
+            ),
+        };
+        Rest {
+            tier,
+            predecessor,
+            checks,
+        }
     }
 
     async fn verdicts(
@@ -1112,6 +1460,7 @@ pub async fn check<F: Forge>(
     }
     let asked = asked.map(str::to_ascii_lowercase);
     let rules = s.gate_rules(repo);
+    let hosts = bus.hosts().await?;
     let holds = bus.state_get(dispatch_hold::KEY).await?.map(|e| e.value);
     let mode = bus.state_get("mode").await?.map(|e| e.value);
     let asks = queue::history(bus, s).await?;
@@ -1121,13 +1470,15 @@ pub async fn check<F: Forge>(
         owner_bar: rules.owner_bar,
         signoff_paths: rules.signoff_paths.clone(),
         owner_question_labels: rules.owner_question_labels.clone(),
+        hosted: Hosted::of(&rules),
         holds: Holds::parse(holds.as_deref()),
+        controller_hosts: Ok(controller_hosts(&hosts, &s.controller)),
         mode: Ok(mode),
         asks: Ok(asks),
     };
     let target = forge.land_pull(repo, pr).await?;
     let open = forge.open_pr_heads(repo).await?;
-    let evidence = read_evidence(bus, s).await?;
+    let evidence = read_evidence(bus, s, &Seats::from_hosts(&hosts)).await?;
 
     let url = s.clone_url_for(repo);
     let auth = crate::forge::fetch_auth(forge.git_read_token(), s, repo);
@@ -1166,6 +1517,7 @@ pub async fn check<F: Forge>(
     };
     let gather = Gather {
         forge,
+        s,
         bus,
         repo,
         main,
