@@ -1343,6 +1343,11 @@ holds a review request on the PR, and is not its implementor, is review-done:
 dropped with no escalation or re-route (hgl-ai#695). Reviewers still send
 receipts.
 
+A `review` request carries `review`, stamped at send from the pull request's
+receipts (hgl-ai#1798): `round`, `earlier` (the reviewer's latest receipt head, round 2
+on) and `findings` (receipt sequence, reviewer, link, bounded text). The sender cannot
+set it, a merge-only request has none, and no other kind may carry it.
+
 A pre-check sendback carries `sendback_class: "precheck"`. It goes to the current
 author and carries no task difficulty. Review sendbacks omit this field and
 have their own ROLE-15 accounting. Answer each reported rule in the next Ready

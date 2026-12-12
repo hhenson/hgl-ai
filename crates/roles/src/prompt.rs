@@ -314,6 +314,65 @@ fn author_checklist(value: &str, revision: u64, repo: Option<(&str, &str)>) -> R
     Ok(text)
 }
 
+/// What a reviewer is told about its round, from the request's stamp in `task.json`
+/// (hgl-ai#1798, docs/roles.md "Review rounds"): the same text for every repository. A tree
+/// without a stamp (a request sent before stamping) is told no round, never round 2.
+fn review_rounds(t: &TaskFile) -> String {
+    let Some(stamp) = t.stamp.as_ref().filter(|stamp| stamp.validate().is_ok()) else {
+        return "This review request carries no round: read docs/roles.md, Review rounds.\n".into();
+    };
+    let head = t.head.as_deref().unwrap_or("?");
+    let mut s = String::new();
+    match stamp.earlier.as_deref() {
+        None => s.push_str(
+            "This is your first review of this pull request. Read the whole diff and report \
+             every finding now, each with its file and line and P1, P2 or P3. A finding you \
+             could have made now and make in a later round is a review fault.\n",
+        ),
+        Some(earlier) => {
+            let _ = writeln!(
+                s,
+                "This is round {}. You reviewed `{earlier}`. Check each finding listed below \
+                 against `git diff {earlier} {head}`, and that diff for regressions. Do not \
+                 review the rest again. A new finding outside that diff: P1, report it; P2 or \
+                 P3, file it as a follow-up issue and name the issue in the receipt; it does \
+                 not hold the pull request.",
+                stamp.round
+            );
+            if stamp.round >= 3 {
+                s.push_str(
+                    "After round 2 a P2 outside the fix's diff is a follow-up issue, by the \
+                     owner's rule.\n",
+                );
+            }
+            s.push_str(
+                "If the fix went beyond the findings, say so in the receipt and review what \
+                 was added in full (hgl-ai#118).\n",
+            );
+            if !t.earlier_fetched {
+                let _ = writeln!(
+                    s,
+                    "The commit `{earlier}` is not in this checkout (the remote no longer has it): \
+                     `git diff` against it fails. The round is still {}; check the findings against \
+                     the current diff.",
+                    stamp.round
+                );
+            }
+            for f in &stamp.findings {
+                let _ = writeln!(
+                    s,
+                    "- Findings receipt {} by {} ({}): {}",
+                    f.seq,
+                    f.reviewer,
+                    single_line(&f.link, hgl_ai_proto::review_stamp::MAX_FINDING_LINK),
+                    single_line(&f.text, hgl_ai_proto::review_stamp::MAX_FINDING_TEXT),
+                );
+            }
+        }
+    }
+    s
+}
+
 /// One delivered note: stream sequence, delivery count, the note.
 pub type Item<'a> = (u64, u64, &'a Note);
 
@@ -457,10 +516,11 @@ pub fn build(c: &Context, notes: &[Item]) -> String {
                 "Post each receipt's findings as a PR review comment at the exact head \
                  and send the receipt note. Put only the PROTO-19 JSON object from the \
                  skill's Reviewer section in the body file. Use the seat, family and model above. \
-                 If note send rejects the receipt, correct the body and resend it. \
-                 For a focused re-review (hgl-ai#118), check \
-                 the findings and the diff since the last reviewed head.\n",
+                 If note send rejects the receipt, correct the body and resend it.\n",
             );
+            if let Some(t) = c.task.filter(|t| t.review) {
+                s.push_str(&review_rounds(t));
+            }
             if c.task.is_none() {
                 s.push_str(
                     "This turn has no task record, so the bridge stamps no head on your receipt: \
@@ -643,6 +703,8 @@ mod tests {
             } else {
                 vec![]
             },
+            stamp: None,
+            earlier_fetched: false,
             sessions: BTreeMap::new(),
             seq: None,
             handoff_seq: None,
@@ -1298,7 +1360,11 @@ note = "console phases"
         )));
         assert!(p.contains("does NOT merge onto main (conflicts: src/x.rs)"));
         assert!(p.contains("PR review comment at the exact head and send the receipt note"));
-        assert!(p.contains("check the findings and the diff since the last reviewed head"));
+        assert!(
+            p.contains("carries no round"),
+            "a tree with no stamp is told no round, never round 2: {p}"
+        );
+        assert!(!p.contains("This is round"), "{p}");
         assert!(p.contains("Never request `@codex review`; the bot is advisory"));
         assert!(!p.contains("Run local builds in the foreground"));
         assert!(!p.contains("PC-10 Restart:"));
@@ -1308,6 +1374,112 @@ note = "console phases"
             assert!(prompt.contains("Put only the PROTO-19 JSON object"));
             assert!(prompt.contains("correct the body and resend it"));
         }
+    }
+
+    fn review_prompt(stamp: Option<hgl_ai_proto::ReviewStamp>, fetched: bool) -> String {
+        let s = seat("r1");
+        let mut t = task(true);
+        t.stamp = stamp;
+        t.earlier_fetched = fetched;
+        let n = Note::new(seat("claude"), seat("r1"), Kind::Note, "x");
+        let mut c = ctx(Some(&t), &s);
+        c.role = Role::Reviewer;
+        build(&c, &[(1, 1, &n)])
+    }
+
+    fn round(n: u32) -> hgl_ai_proto::ReviewStamp {
+        use hgl_ai_proto::{ReviewStamp, StampedFinding};
+        if n == 1 {
+            return ReviewStamp {
+                round: 1,
+                earlier: None,
+                findings: vec![],
+            };
+        }
+        ReviewStamp {
+            round: n,
+            earlier: Some("d".repeat(40)),
+            findings: vec![StampedFinding::new(
+                41,
+                seat("r1"),
+                "https://forge.example/o/r/pulls/7",
+                "src/x.rs:4 P2 leaks\n\u{1b}[31mred",
+            )],
+        }
+    }
+
+    /// hgl-ai#1798: the prompt states the round's rule, the same in every repository.
+    #[test]
+    fn the_prompt_states_the_round_one_rule_without_a_diff_to_check() {
+        let p = review_prompt(Some(round(1)), false);
+        assert!(
+            p.contains(
+                "This is your first review of this pull request. Read the whole diff and report \
+                 every finding now, each with its file and line and P1, P2 or P3. A finding you \
+                 could have made now and make in a later round is a review fault."
+            ),
+            "{p}"
+        );
+        assert!(!p.contains("This is round"), "{p}");
+        assert!(!p.contains("git diff"), "{p}");
+    }
+
+    #[test]
+    fn the_prompt_names_round_two_the_earlier_head_the_diff_and_the_findings() {
+        let p = review_prompt(Some(round(2)), true);
+        let earlier = "d".repeat(40);
+        let head = "a".repeat(40);
+        assert!(
+            p.contains(&format!(
+                "This is round 2. You reviewed `{earlier}`. Check each finding listed below \
+                 against `git diff {earlier} {head}`, and that diff for regressions. Do not \
+                 review the rest again. A new finding outside that diff: P1, report it; P2 or \
+                 P3, file it as a follow-up issue and name the issue in the receipt; it does \
+                 not hold the pull request."
+            )),
+            "{p}"
+        );
+        assert!(
+            p.contains("review what was added in full (hgl-ai#118)"),
+            "{p}"
+        );
+        assert!(!p.contains("After round 2 a P2"), "{p}");
+        assert!(!p.contains("is not in this checkout"), "{p}");
+        // Receipt text reaches the prompt on one line, with the control characters escaped.
+        assert!(
+            p.contains("- Findings receipt 41 by r1 (https://forge.example/o/r/pulls/7): src/x.rs:4 P2 leaks"),
+            "{p}"
+        );
+        assert!(!p.contains('\u{1b}'), "{p}");
+    }
+
+    #[test]
+    fn round_three_adds_the_follow_up_rule_and_a_gone_earlier_head_is_said() {
+        let p = review_prompt(Some(round(3)), false);
+        assert!(p.contains("This is round 3."), "{p}");
+        assert!(
+            p.contains(
+                "After round 2 a P2 outside the fix's diff is a follow-up issue, by the owner's rule."
+            ),
+            "{p}"
+        );
+        assert!(
+            p.contains(&format!(
+                "The commit `{}` is not in this checkout",
+                "d".repeat(40)
+            )),
+            "{p}"
+        );
+        assert!(p.contains("The round is still 3"), "{p}");
+    }
+
+    #[test]
+    fn a_stamp_that_does_not_validate_is_not_shown_as_a_round() {
+        let mut bad = round(2);
+        bad.earlier = Some("abc".into());
+        let p = review_prompt(Some(bad), true);
+        assert!(p.contains("carries no round"), "{p}");
+        assert!(!p.contains("This is round"), "{p}");
     }
 
     /// hgl-ai#876 r5: the reply instruction names who fills the headers — the bridge in a
