@@ -295,12 +295,8 @@ async fn exercise_responder(race_assign: bool) {
     bus.tree_del_of(&tree).await.unwrap();
 
     // A hold racing the claim blocks it and is reported once; clearing it resumes the item.
-    bus.state_put(
-        "dispatch.hold",
-        r#"{"next":2,"holds":[{"id":1,"reason":"maintenance","by":"controller","at":"20261207T175939Z"}]}"#,
-    )
-    .await
-    .unwrap();
+    let hold = r#"{"next":2,"holds":[{"id":1,"reason":"maintenance","by":"controller","at":"20261207T175939Z"}]}"#;
+    bus.state_put("dispatch.hold", hold).await.unwrap();
     for _ in 0..2 {
         assert!(matches!(
             responder.pass(false).await,
@@ -316,6 +312,44 @@ async fn exercise_responder(race_assign: bool) {
         let snapshot = json!({"observed":chrono::Utc::now().timestamp(),"cadence_secs":300,
             "through":end,"pending":[],"repos":{"alpha":{"main":MERGE,"count":0,"cap":1,"pulls":[],"tasks":[]}}});
         bus.state_put("caps", &snapshot.to_string()).await.unwrap();
+        // Force a capacity refusal before racing for the reopened slot, regardless
+        // of which publisher wins the race below.
+        let mut other = Note::new(
+            controller_seat.clone(),
+            Seat::new("w2").unwrap(),
+            Kind::Assign,
+            "other work",
+        );
+        other.repo = Some("alpha".into());
+        other.issue = 9;
+        bus.send(&other).await.unwrap();
+        assert!(matches!(
+            responder.pass(false).await,
+            Outcome::Blocked { ref codes, .. } if codes == &["dispatch_capacity"]
+        ));
+        bus.state_put("dispatch.hold", hold).await.unwrap();
+        other.kind = Kind::Closed;
+        bus.send(&other).await.unwrap();
+        assert!(matches!(
+            responder.pass(false).await,
+            Outcome::Blocked { ref codes, .. } if codes == &["dispatch_hold"]
+        ));
+        bus.state_put("dispatch.hold", "{}").await.unwrap();
+        bus.state_put("mode", "drain").await.unwrap();
+        assert!(matches!(
+            responder.pass(false).await,
+            Outcome::Blocked { ref codes, .. } if codes == &["drain"]
+        ));
+        bus.state_put("mode", "normal").await.unwrap();
+        fixture.parent.lock().unwrap()["state"] = json!("closed");
+        assert_eq!(responder.pass(false).await, Outcome::Complete);
+        assert!(
+            inbox(&bus, "w1")
+                .await
+                .iter()
+                .all(|n| n.note.kind != Kind::Assign)
+        );
+        fixture.parent.lock().unwrap()["state"] = json!("open");
         let assign = cli(args(&[
             "note",
             "send",
@@ -337,7 +371,7 @@ async fn exercise_responder(race_assign: bool) {
         all.extend(inbox(&bus, "w2").await);
         let starts = all
             .iter()
-            .filter(|n| n.note.kind == Kind::Assign)
+            .filter(|n| n.note.kind == Kind::Assign && n.note.issue != other.issue)
             .collect::<Vec<_>>();
         assert_eq!(starts.len(), 1, "{automatic:?} {}", err(&manual));
         if starts[0].note.recipient == w1 {
@@ -413,7 +447,10 @@ async fn exercise_responder(race_assign: bool) {
         intent["delivery"] = json!({"state":"claimed"})
     })
     .await;
+    // Even under a new hold, finish recording a start the broker already accepted.
+    bus.state_put("dispatch.hold", hold).await.unwrap();
     assert_eq!(responder.pass(false).await, queued);
+    bus.state_put("dispatch.hold", "{}").await.unwrap();
     assert_eq!(
         inbox(&bus, "w1").await.len(),
         2,

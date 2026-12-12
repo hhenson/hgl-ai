@@ -706,9 +706,9 @@ fn repo_refusal(
     check_limit(s, snapshot, repo).err()
 }
 
-pub enum Admission {
+pub enum Admission<R = String> {
     Sent(hgl_ai_bus::SendReceipt),
-    Refused(String),
+    Refused(R),
 }
 
 /// All assignment publishers take the same hub lease in the process that
@@ -721,6 +721,27 @@ impl Dispatch<'_> {
         second_task: Option<&str>,
         publish: impl Future<Output = hgl_ai_bus::Result<hgl_ai_bus::SendReceipt>>,
     ) -> Result<Admission> {
+        self.guarded(
+            note,
+            over_cap,
+            second_task,
+            std::convert::identity,
+            std::future::ready(Ok(None)),
+            publish,
+        )
+        .await
+    }
+
+    /// A sequence has its own blockers to recheck once capacity is available.
+    pub(crate) async fn guarded<R>(
+        &self,
+        note: &Note,
+        over_cap: Option<&str>,
+        second_task: Option<&str>,
+        refused: impl FnOnce(String) -> R,
+        recheck: impl Future<Output = Result<Option<R>>>,
+        publish: impl Future<Output = hgl_ai_bus::Result<hgl_ai_bus::SendReceipt>>,
+    ) -> Result<Admission<R>> {
         if note.kind != Kind::Assign {
             return Err(crate::invalid("dispatch requires an assignment"));
         }
@@ -745,7 +766,10 @@ impl Dispatch<'_> {
             ))
             .await?
             {
-                return Ok(Admission::Refused(why));
+                return Ok(Admission::Refused(refused(why)));
+            }
+            if let Some(reason) = recheck.await? {
+                return Ok(Admission::Refused(reason));
             }
             if !reasons.is_empty() {
                 self.bus

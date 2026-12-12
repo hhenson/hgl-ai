@@ -22,6 +22,7 @@ use sha2::{Digest, Sha256};
 
 use super::intent::{self, Delivery, Intent};
 use super::{Binding, Block, LandingProof, Phase, Sequence, TaskSequence, Verdict, digest, key};
+use crate::cap::Admission;
 use crate::forge::Forge;
 use crate::{Result, Settings, invalid, state};
 
@@ -309,6 +310,12 @@ pub async fn serve<F: Forge>(
     }
 }
 
+enum ClaimStop {
+    Blocked(Vec<Reported>),
+    Complete,
+    Changed,
+}
+
 impl<F: Forge> TaskSequence<'_, F> {
     async fn load(&self) -> Result<Option<(Sequence, u64)>> {
         let (entry, revision) = self.bus.state_last(&key(self.task)).await?;
@@ -370,10 +377,16 @@ impl<F: Forge> TaskSequence<'_, F> {
         holder: &str,
         lease: &mut Lease,
     ) -> Result<Option<Outcome>> {
-        let Some(status) = Box::pin(self.status(settings, now)).await? else {
+        let Some((mut sequence, revision)) = self.load().await? else {
             return Ok(Some(Outcome::Unregistered));
         };
-        let Some((mut sequence, revision)) = self.load().await? else {
+        if matches!(
+            sequence.intent.as_ref().map(|i| &i.delivery),
+            Some(Delivery::Claimed)
+        ) {
+            return Box::pin(self.deliver(settings, sequence, revision, now, lease)).await;
+        }
+        let Some(status) = Box::pin(self.status(settings, now)).await? else {
             return Ok(Some(Outcome::Unregistered));
         };
         if revision != status.revision {
@@ -383,9 +396,7 @@ impl<F: Forge> TaskSequence<'_, F> {
         let current = sequence.plan.items[index].clone();
         if let Some(intent) = sequence.intent.clone() {
             match intent.delivery {
-                Delivery::Claimed => {
-                    return Box::pin(self.deliver(settings, sequence, revision, now, lease)).await;
-                }
+                Delivery::Claimed => unreachable!("claims reconciled before reading status"),
                 Delivery::Ambiguous { since } => {
                     let reason = Reported {
                         code: "delivery_ambiguous".into(),
@@ -523,6 +534,65 @@ impl<F: Forge> TaskSequence<'_, F> {
         }
     }
 
+    /// Recheck only unsent claims, after capacity is available and before
+    /// confirming both leases. A retained start is already committed.
+    async fn check_claim(
+        &self,
+        settings: &Settings,
+        sequence: &Sequence,
+        revision: u64,
+        now: DateTime<Utc>,
+    ) -> Result<Option<ClaimStop>> {
+        let started = sequence.intent.as_ref().expect("claimed intent");
+        let Some(status) = Box::pin(self.status(settings, now)).await? else {
+            return Ok(Some(ClaimStop::Changed));
+        };
+        if status.revision != revision {
+            return Ok(Some(ClaimStop::Changed));
+        }
+        if status.phase == Phase::ParentClosed {
+            return Ok(Some(ClaimStop::Complete));
+        }
+        let dispatch = if status.phase == Phase::Unbound {
+            // The claim already moved the predecessor to the completed
+            // prefix. Evaluate its successor against that same proof.
+            let proof = sequence.completed.last().expect("claim has a predecessor");
+            let prior = self
+                .forge
+                .pull_identity(&self.task.repo, proof.binding.pr)
+                .await?;
+            Box::pin(self.due_dispatch(
+                settings,
+                now,
+                &started.recipient,
+                &status.current,
+                proof,
+                Some(&prior.pr.branch),
+            ))
+            .await
+        } else {
+            status.dispatch
+        };
+        if let Verdict::Blocked { reasons } = dispatch.verdict {
+            return Ok(Some(ClaimStop::Blocked(
+                reasons.iter().map(Reported::from).collect(),
+            )));
+        }
+        if dispatch.start != Some(started.start) || dispatch.item != started.item {
+            return Ok(Some(ClaimStop::Blocked(vec![Reported {
+                code: "assignment_changed".into(),
+                reference: started.item.clone(),
+                since: utc_stamp(now),
+                detail: "the current start no longer matches the claim".into(),
+                clears: "reconcile the assignment and recheck the item".into(),
+            }])));
+        }
+        if self.bus.state_last(&key(self.task)).await?.1 != revision {
+            return Ok(Some(ClaimStop::Changed));
+        }
+        Ok(None)
+    }
+
     /// Publish a claimed start once: reconcile its message ID with the retained notes first.
     async fn deliver(
         &self,
@@ -559,46 +629,56 @@ impl<F: Forge> TaskSequence<'_, F> {
                     return Ok(None);
                 }
                 let note = self.instruction(&sequence, &started)?;
-                // Reconfirm the sequence lease inside the global dispatch lease.
-                // A blocked start remains claimed and retries on the next observation.
+                let recheck = Box::pin(self.check_claim(settings, &sequence, revision, now));
                 let publish = async {
                     lease.refresh().await?;
                     self.bus.send_with_id(&note, &started.message_id).await
                 };
-                if note.kind == Kind::Assign {
+                let attempt = if note.kind == Kind::Assign {
                     let dispatch = crate::cap::Dispatch::new(
                         settings,
                         self.bus,
                         crate::exec::GhLaunch::Unattended,
                     );
-                    match Box::pin(dispatch.send(&note, None, None, publish)).await? {
-                        crate::cap::Admission::Sent(receipt) => receipt.seq,
-                        crate::cap::Admission::Refused(why) => {
-                            let reason = Reported {
-                                code: "dispatch_capacity".into(),
-                                reference: started.item.clone(),
-                                since: utc_stamp(now),
-                                detail: why,
-                                clears: "retry when capacity is available".into(),
-                            };
-                            self.record(
-                                settings,
-                                &started.sender,
-                                now,
-                                &sequence,
-                                &started.item,
-                                sequence.completed.last(),
-                                vec![reason],
-                            )
-                            .await?;
-                            return Ok(Some(Outcome::Blocked {
-                                item: started.item,
-                                codes: vec!["dispatch_capacity".into()],
-                            }));
-                        }
-                    }
+                    let refused = |why| {
+                        ClaimStop::Blocked(vec![Reported {
+                            code: "dispatch_capacity".into(),
+                            reference: started.item.clone(),
+                            since: utc_stamp(now),
+                            detail: why,
+                            clears: "retry when capacity is available".into(),
+                        }])
+                    };
+                    Box::pin(dispatch.guarded(&note, None, None, refused, recheck, publish)).await?
+                } else if let Some(stop) = recheck.await? {
+                    Admission::Refused(stop)
                 } else {
-                    publish.await?.seq
+                    Admission::Sent(publish.await?)
+                };
+                match attempt {
+                    Admission::Sent(receipt) => receipt.seq,
+                    Admission::Refused(ClaimStop::Changed) => return Ok(None),
+                    Admission::Refused(ClaimStop::Complete) => {
+                        self.clear().await?;
+                        return Ok(Some(Outcome::Complete));
+                    }
+                    Admission::Refused(ClaimStop::Blocked(reasons)) => {
+                        let codes = reasons.iter().map(|r| r.code.clone()).collect();
+                        self.record(
+                            settings,
+                            &started.sender,
+                            now,
+                            &sequence,
+                            &started.item,
+                            sequence.completed.last(),
+                            reasons,
+                        )
+                        .await?;
+                        return Ok(Some(Outcome::Blocked {
+                            item: started.item,
+                            codes,
+                        }));
+                    }
                 }
             }
         };
