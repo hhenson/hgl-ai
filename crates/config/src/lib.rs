@@ -2828,6 +2828,8 @@ anchor = "x"
         for spec in &expected.spec_repos {
             expected.gate.get_mut(spec).unwrap().owner_bar = true;
         }
+        expected.gate.get_mut("hgl_core").unwrap().signoff_paths =
+            vec!["spec/".into(), "hgl/".into()];
         assert_eq!(cfg.github, expected);
         let saved = toml::to_string(&cfg).unwrap();
         let reloaded: Config = toml::from_str(&saved).unwrap();

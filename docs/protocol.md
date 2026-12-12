@@ -237,6 +237,13 @@ is merged, closed or no longer at that head. `--json` includes the ask sequence,
 age, redacted body and 30-minute overdue flag. The controller's status report names every
 overdue ask.
 
+An architect's note whose first line is `Signoff: REPO#PR` is a sign-off at a full head: the
+note's head field, or else the first full head after the reference on that line (both given
+and different: neither counts). A first line `Findings:`, `Signoff withheld:` or `Sign-off
+withheld:` with the same reference is an objection at that head; a later sign-off by the same
+seat withdraws it. `hgl-ai land check REPO PR [HEAD]` reads these, besides typed receipts, and
+only from a seat every live record of which has the architect role (hgl-ai#1761).
+
 #### Ordered tasks
 
 Use the controller or console hub credential to register a sequence on an open Forgejo
@@ -287,15 +294,40 @@ ID `sequence-start/<digest>/g<generation>/<item>/<seat>`. When the predecessor's
 `landed` note ended the seat's tree (`HGL_ENDED` names that note), the start is an
 `assign` with base set to the landed merge. A live tree on another branch gets a
 task-addressed `note`. A tree still on the landed branch waits as
-`predecessor_cleanup`. The intent records `claimed`, then `queued` with the broker
-sequence, then `admitted` when a tree or turn takes that note, or when the item's
-PR is bound. Recovery looks for the message ID in the retained notes before it
-publishes. The holder refreshes the lease immediately before publishing. A claim
-older than the notes stream's retention and absent from it becomes a
-`delivery_ambiguous` block. Switching the responder on again sends a new generation
-once. The responder binds the started item's PR from the coordinator's `# taskpr`
-row. A queue edit keeps the claimed item. A change of seat moves an unpublished
-start to the new seat with a new generation. `sequence start` is the controller's
+`predecessor_cleanup`.
+
+Before sending, the holder checks retained notes for the claimed ID and publishes
+a uniquely identified empty `hgl.notes._fence` marker outside every inbox.
+A second CAS records `publishing` with the `HGL_NOTES` creation time and marker
+sequence, invalidating older edits. JetStream accepts the start only immediately
+after that marker (`Nats-Expected-Last-Sequence` and `Nats-Expected-Last-Msg-Id`).
+Recreating the stream and reusing the sequence cannot reproduce the marker ID.
+Recovery and transfers close the position before reading it, advancing an idle
+stream with another marker. A different message proves the send lost only on
+the original stream. A matching recipient and ID, even on a legacy claim, become
+`queued` with its broker sequence, then `admitted` when a tree or turn takes the
+note or the item's PR is bound. The responder binds the PR from the coordinator's
+`# taskpr` row.
+
+A seat change takes the delivery lease. Retry a busy edit with the current
+revision. A retained start stays with its original recipient. An unpublished
+start moves as a task note to the new seat's existing tree. An unadmitted
+queued start lost to expiry becomes a `delivery_ambiguous` block. Claims use
+hub time at claim and lookup completion. A missing legacy claim has no reliable
+age and also blocks. The bridge records the latest admitted sequence start's
+message ID and sequence in `task.json` and `HGL_TREES`. An uncertain send
+with missing history needs both values or a validated successor PR to prove
+admission. Check the original seat before
+switching the responder on again to retry. Both recovery and retry try to bind
+an existing successor PR before declaring expiry or sending a fresh generation.
+
+For rollout, drain older publishers and upgrade bridges and sequence readers
+before enabling the new writers. Regenerate the
+hub's `nats.conf` for its current users or accounts layout and reload NATS or
+restart it with the regenerated config. Both layouts add console write access
+to `$KV.HGL_LOCKS.sequence-start.*` for transfers and ambiguous retries.
+
+`sequence start` is the controller's
 manual takeover through the same lease and claim. A manual successor `bind` uses the
 same CAS, so only one start is possible. The final item produces no work note.
 
@@ -872,7 +904,7 @@ standing Ready while it is retained.
 | `coord.gate.<repo>` | acting train passes | JSON array, at most 64: the gate's last result per pull request (head, base, word, retry, approved, building, one-line reason and line, redacted and bounded). Written under the landing lock; the `# car` lines are made from it. |
 | `train.<repo>` | acting train passes | Console mirror (and legacy migration source) of `landing.<repo>.t`, written under the same landing fence so the `viewer` user's `train.*` watch stays current without letting a superseded holder overwrite it. `train.order.<repo>` is the separate preferred order beside it. |
 | `coord.routing` | coordinator service | Note cursor, pending review route and controller digest. The coordinator saves progress under `lock.coord.routing`. |
-| `coord.atready` | coordinator service | Note cursor, and per pull request (`<repo>#<pr>`) the head whose gate builds a Ready asked, its `main`, verdict names and the names settled, and the heads whose queued builds a newer Ready ordered stopped until each is confirmed stopped, started or ended. Claimed by compare-and-set before the ask, and asked again by the next look if still unasked after 60 s; dropped when every verdict is settled or 48 h after the ask (BUILD-15). |
+| `coord.atready` | coordinator service | Note cursor, and per pull request (`<repo>#<pr>`) the head whose gate builds a Ready asked, its `main`, verdict names and the names settled. Obsolete builds are found by a look from the dispatch intents and the forge, whatever head the claim names, and not recorded here; a stored `stopping` list of an earlier release is read and dropped. Claimed by compare-and-set before the ask, and asked again by the next look if still unasked after 60 s; dropped when every verdict is settled or 48 h after the ask (BUILD-15). |
 | `landed.log` | controller | `<UTC> <repo> #<pr> <merge sha>` per merge, followed by a tab and the review record JSON. Readers also accept older four-field rows. |
 | `hold` | coordinator, controller | The coordinator alerts the controller and holds until reset at 20% of the GraphQL limit or the configured point floor, whichever is higher. Defer every call that can wait. |
 | `mode` | controller | `normal` (default) or `drain`: finish in-flight work, take nothing new. |

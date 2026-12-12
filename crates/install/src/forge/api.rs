@@ -355,6 +355,62 @@ mod tests {
 mod live {
     use super::*;
 
+    /// A listener another may bind the same address alongside (`SO_REUSEPORT`). The restart
+    /// binds its replacement while the old listener is still open, so the address is never
+    /// free for another test's ephemeral bind to take (hgl-ai#1819).
+    fn shared_listener(addr: std::net::SocketAddr) -> std::net::TcpListener {
+        use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+        let std::net::SocketAddr::V4(addr) = addr else {
+            unreachable!("the live test binds IPv4 loopback only");
+        };
+        // SAFETY: every call gets a live file descriptor and a correctly sized option or
+        // address; the descriptor is owned from creation, so a failed assertion unwinds with
+        // it closed.
+        unsafe {
+            let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+            assert!(fd >= 0, "socket: {}", std::io::Error::last_os_error());
+            let fd = OwnedFd::from_raw_fd(fd);
+            let on: libc::c_int = 1;
+            let len = std::mem::size_of_val(&on) as libc::socklen_t;
+            for option in [libc::SO_REUSEADDR, libc::SO_REUSEPORT] {
+                let rc = libc::setsockopt(
+                    fd.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    option,
+                    (&raw const on).cast(),
+                    len,
+                );
+                assert_eq!(
+                    rc,
+                    0,
+                    "setsockopt {option}: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+            let mut sin: libc::sockaddr_in = std::mem::zeroed();
+            sin.sin_family = libc::AF_INET as libc::sa_family_t;
+            sin.sin_port = addr.port().to_be();
+            sin.sin_addr = libc::in_addr {
+                s_addr: u32::from_ne_bytes(addr.ip().octets()),
+            };
+            #[cfg(target_os = "macos")]
+            {
+                sin.sin_len = std::mem::size_of::<libc::sockaddr_in>() as u8;
+            }
+            let rc = libc::bind(
+                fd.as_raw_fd(),
+                (&raw const sin).cast(),
+                std::mem::size_of_val(&sin) as libc::socklen_t,
+            );
+            assert_eq!(rc, 0, "bind {addr}: {}", std::io::Error::last_os_error());
+            let rc = libc::listen(fd.as_raw_fd(), 128);
+            assert_eq!(rc, 0, "listen: {}", std::io::Error::last_os_error());
+            let rc = libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
+            assert_eq!(rc, 0, "fd flags: {}", std::io::Error::last_os_error());
+            std::net::TcpListener::from(fd)
+        }
+    }
+
     /// A server that answers one request on a kept-alive connection, then resets it as a killed
     /// process's kernel would.
     fn serve_then_reset(
@@ -401,17 +457,19 @@ mod live {
     #[tokio::test]
     async fn the_transport_reads_a_server_that_was_killed_and_started_again() {
         for round in 0..20 {
-            let a = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let port = a.local_addr().unwrap().port();
+            let a = shared_listener((std::net::Ipv4Addr::LOCALHOST, 0).into());
+            let addr = a.local_addr().unwrap();
             let (tx, rx) = std::sync::mpsc::channel();
             let killed = serve_then_reset(a, rx);
-            let client = Client::new(&format!("http://127.0.0.1:{port}")).unwrap();
+            let client = Client::new(&format!("http://{addr}")).unwrap();
             let first = client.send(Req::get("/version", "t")).await.unwrap();
             assert_eq!(first.status, 200);
+            // The replacement is bound before the old listener is dropped, so the address is
+            // never free for another test's ephemeral bind to take (hgl-ai#1819).
+            let b = shared_listener(addr);
             tx.send(()).unwrap();
             killed.join().unwrap();
             // The new process listens at once, and answers what it is asked.
-            let b = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
             let (tx2, rx2) = std::sync::mpsc::channel();
             let second_server = serve_then_reset(b, rx2);
             let second = client

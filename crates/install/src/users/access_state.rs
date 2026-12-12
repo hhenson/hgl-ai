@@ -113,6 +113,10 @@ pub(super) fn rows() -> Vec<Row> {
         row(all(KV_HOSTS), [RW, RW, RW, R, No, No, No, No, No]),
         row(all(KV_TREES), [RW, RW, RW, R, No, R, No, No, No]),
         row(all(KV_LOCKS), [RW, RW, RW, R, No, No, No, No, No]),
+        row(
+            keys(KV_LOCKS, hgl_ai_proto::SEQUENCE_LEASE_KEYS),
+            [No, No, No, W, No, No, No, No, No],
+        ),
         row(all(KV_ENDED), [RW, RW, RW, R, No, No, No, No, No]),
     ]
 }
