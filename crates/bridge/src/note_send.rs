@@ -208,7 +208,7 @@ impl Endpoint {
                 _ = stop.changed() => break,
                 accepted = self.listener.accept() => match accepted {
                     Ok((stream, _)) if in_flight.len() < MAX_IN_FLIGHT => {
-                        in_flight.push(Box::pin(self.exchange(stream, handler, stop.clone())));
+                        in_flight.push(Box::pin(self.serve_exchange(stream, handler, stop.clone())));
                     }
                     Ok(_) => {
                         // More connections than a turn ever makes: refuse by closing.
@@ -224,7 +224,7 @@ impl Endpoint {
         while in_flight.next().await.is_some() {}
     }
 
-    async fn exchange<H: Handler + ?Sized>(
+    async fn serve_exchange<H: Handler + ?Sized>(
         &self,
         stream: TcpStream,
         handler: &H,
