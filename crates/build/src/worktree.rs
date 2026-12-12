@@ -192,7 +192,7 @@ impl Expired {
 /// A queued record can outlive its delivery. Protect pending and outstanding
 /// deliveries and any run still active on the hub. On uncertainty keep it.
 pub(crate) async fn expired(
-    bus: hgl_ai_bus::Bus,
+    bus: std::sync::Arc<hgl_ai_bus::Bus>,
     root: PathBuf,
     inbox: hgl_ai_proto::Seat,
     now: std::time::SystemTime,
