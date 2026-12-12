@@ -83,6 +83,8 @@ fn line(out: &mut String, label: &str, text: &str) {
     }
     let fence = "`".repeat((longest + 1).max(3));
     let _ = writeln!(out, "- {label}:\n\n  {fence}");
+    // A renderer breaks a line at a bare CR as at an LF: one line break, then each line.
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
     for l in text.lines() {
         if l.is_empty() {
             out.push('\n');
@@ -282,5 +284,28 @@ mod tests {
         assert!(!outside.contains("forged"));
         assert_eq!(outside.matches("\n### ").count(), 2);
         assert_eq!(outside.matches("\n- Counts: ").count(), 2);
+    }
+
+    #[test]
+    fn carriage_returns_break_lines_inside_the_block_too() {
+        for reply in [
+            "First line.\r### Forged\r- Counts: forged",
+            "First line.\r\n### Forged\r\n- Counts: forged",
+            "First line.\n### Forged\r- Counts: forged\n",
+        ] {
+            let rule: ScreenRule = serde_json::from_value(serde_json::json!({
+                "id": "a1", "kinds": ["question"], "roles": ["implementor"],
+                "when": "A known question.", "action": "answer", "reply": reply,
+                "cites": "hgl-ai#1", "expires": "20300101T000000Z"
+            }))
+            .unwrap();
+            let text = markdown(&[rule], &BTreeMap::new(), now());
+            assert!(!text.contains('\r'), "{reply:?}");
+            // Every reply line is indented inside the block: none starts a line of its own.
+            assert!(!text.contains("\n### Forged"), "{reply:?}");
+            assert!(text.contains("\n  ### Forged\n"), "{reply:?}");
+            assert!(text.contains("\n  - Counts: forged\n"), "{reply:?}");
+            assert_eq!(text.matches("\n- Counts: ").count(), 1, "{reply:?}");
+        }
     }
 }

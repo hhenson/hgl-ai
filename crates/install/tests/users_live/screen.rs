@@ -446,14 +446,55 @@ async fn console_reads_rules_and_counts_but_not_intake_or_writes_on_both_layouts
             console.screen_rules().await.unwrap(),
             std::slice::from_ref(&rule)
         );
-        let counts = console.screen_rule_counts().await.unwrap();
+        let counts = hub
+            .bus("screen-rules")
+            .await
+            .screen_rule_counts()
+            .await
+            .unwrap();
         assert_eq!(counts["progress"].decisions, 1);
-        // A kept tally takes only the records written after it.
+        // The console counts the log by new records, not by key: no key listing or log
+        // read, and only a consumer in the filtered create form.
         let mut tally = hgl_ai_bus::RuleTally::default();
         console.screen_rule_tally(&mut tally).await.unwrap();
         assert_eq!(tally.counts(), &counts);
-        hub.bus("screen")
+        unanswered(
+            &raw,
+            vec![
+                (
+                    format!("{api}.DIRECT.GET.KV_HGL_SCREEN.$KV.HGL_SCREEN.log.7"),
+                    serde_json::json!({}),
+                ),
+                (
+                    format!("{api}.CONSUMER.CREATE.KV_HGL_SCREEN"),
+                    serde_json::json!({"stream_name": "KV_HGL_SCREEN", "config": {}}),
+                ),
+                (
+                    format!("{api}.CONSUMER.CREATE.KV_HGL_SCREEN.x.$KV.HGL_SCREEN.intake.>"),
+                    serde_json::json!({
+                        "stream_name": "KV_HGL_SCREEN",
+                        "config": {"name": "x", "filter_subject": "$KV.HGL_SCREEN.intake.>"}
+                    }),
+                ),
+            ],
+        )
+        .await;
+        // A record with a lower note sequence, written later, is still counted once.
+        let screen = hub.bus("screen").await;
+        screen
+            .screen_log_put(&hgl_ai_proto::screen::ScreenLog {
+                seq: 3,
+                rule: Some("progress".into()),
+                action: hgl_ai_proto::screen::ScreenAction::Close,
+                reply: String::new(),
+                mode: hgl_ai_proto::screen::ScreenMode::Shadow,
+                model: "none".into(),
+            })
             .await
+            .unwrap();
+        console.screen_rule_tally(&mut tally).await.unwrap();
+        assert_eq!(tally.counts()["progress"].decisions, 2);
+        screen
             .screen_log_put(&hgl_ai_proto::screen::ScreenLog {
                 seq: 9,
                 rule: Some("progress".into()),
@@ -465,10 +506,10 @@ async fn console_reads_rules_and_counts_but_not_intake_or_writes_on_both_layouts
             .await
             .unwrap();
         console.screen_rule_tally(&mut tally).await.unwrap();
-        assert_eq!(tally.counts()["progress"].decisions, 2);
-        assert_eq!(tally.counts()["progress"].shadow, 2);
+        assert_eq!(tally.counts()["progress"].decisions, 3);
+        assert_eq!(tally.counts()["progress"].shadow, 3);
         console.screen_rule_tally(&mut tally).await.unwrap();
-        assert_eq!(tally.counts()["progress"].decisions, 2);
+        assert_eq!(tally.counts()["progress"].decisions, 3);
         assert!(console.screen_rule_update(&rule, 1, None).await.is_err());
         assert!(
             console

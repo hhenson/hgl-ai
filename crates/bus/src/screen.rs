@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use async_nats::jetstream::{
     self,
+    consumer::{AckPolicy, DeliverPolicy, pull},
     context::{Publish, PublishErrorKind},
     message::StreamMessage,
     stream::{DirectGetErrorKind, LastRawMessageErrorKind, Stream},
@@ -31,17 +32,54 @@ pub struct ScreenRuleEntry {
     pub decision_at: Option<String>,
 }
 
-/// The decision-log records counted so far and their totals per rule, kept by a caller
-/// that refreshes them ([`Bus::screen_rule_tally`]).
+/// The totals per rule of the decision-log records counted so far, and the stream
+/// sequence of the last record read, kept by a caller that refreshes them
+/// ([`Bus::screen_rule_tally`]).
 #[derive(Default)]
 pub struct RuleTally {
-    seen: std::collections::BTreeSet<u64>,
+    cursor: u64,
     counts: BTreeMap<String, RuleCounts>,
 }
 
 impl RuleTally {
     pub fn counts(&self) -> &BTreeMap<String, RuleCounts> {
         &self.counts
+    }
+
+    fn apply(&mut self, prefix: &str, message: &jetstream::Message) -> Result<()> {
+        let info = message
+            .info()
+            .map_err(|e| nats("reading the screen log", e))?;
+        let (stream_sequence, at) = (info.stream_sequence, info.published);
+        if let Some(seq) = message
+            .subject
+            .strip_prefix(prefix)
+            .and_then(|key| key.parse::<u64>().ok())
+            && crate::kv_read::is_put(message.headers.as_ref())
+        {
+            let key = format!("log.{seq}");
+            let entry: ScreenLog =
+                serde_json::from_slice(&message.payload).map_err(|e| nats(&key, e))?;
+            entry.validate()?;
+            if entry.seq != seq {
+                return Err(nats(&key, "record sequence differs from key"));
+            }
+            let at = chrono::DateTime::from_timestamp(at.unix_timestamp(), at.nanosecond())
+                .ok_or_else(|| nats(&key, "invalid time"))?;
+            self.add(&entry, at);
+        }
+        self.cursor = stream_sequence;
+        Ok(())
+    }
+
+    fn add(&mut self, entry: &ScreenLog, at: chrono::DateTime<chrono::Utc>) {
+        let Some(rule) = &entry.rule else { return };
+        let counts = self.counts.entry(rule.clone()).or_default();
+        counts.decisions += 1;
+        if entry.mode == ScreenMode::Shadow {
+            counts.shadow += 1;
+            counts.first_shadow = Some(counts.first_shadow.map_or(at, |first| first.min(at)));
+        }
     }
 }
 
@@ -349,23 +387,12 @@ impl Bus {
     /// What the model's log holds for each rule: decisions, those made in shadow, and
     /// when the first of those was logged. Delivery-stage records name no rule.
     pub async fn screen_rule_counts(&self) -> Result<BTreeMap<String, RuleCounts>> {
-        let mut tally = RuleTally::default();
-        self.screen_rule_tally(&mut tally).await?;
-        Ok(tally.counts)
-    }
-
-    /// Bring `tally` up to date: one key listing, then one read for each log record it
-    /// has not counted. Records are written once (`screen_log_put` creates only), so a
-    /// counted sequence is never read again and the work of a refresh follows the new
-    /// records, not the retained log. A failed read leaves `tally` as it was.
-    pub async fn screen_rule_tally(&self, tally: &mut RuleTally) -> Result<()> {
         let kv = self.screen_kv().await?;
         let seqs: Vec<u64> = kv
             .keys("log.")
             .await?
             .iter()
             .filter_map(|key| key.parse().ok())
-            .filter(|seq| !tally.seen.contains(seq))
             .collect();
         let kv = &kv;
         let entries: Vec<Option<(ScreenLog, chrono::DateTime<chrono::Utc>)>> =
@@ -385,17 +412,82 @@ impl Bus {
                 .buffer_unordered(16)
                 .try_collect()
                 .await?;
+        let mut counts: BTreeMap<String, RuleCounts> = BTreeMap::new();
         for (entry, at) in entries.into_iter().flatten() {
-            tally.seen.insert(entry.seq);
             let Some(rule) = entry.rule else { continue };
-            let counts = tally.counts.entry(rule).or_default();
+            let counts = counts.entry(rule).or_default();
             counts.decisions += 1;
             if entry.mode == ScreenMode::Shadow {
                 counts.shadow += 1;
                 counts.first_shadow = Some(counts.first_shadow.map_or(at, |first| first.min(at)));
             }
         }
-        Ok(())
+        Ok(counts)
+    }
+
+    /// Bring `tally` up to date from the log records written after it, in stream order,
+    /// whatever their keys: one ephemeral pull consumer started after the last record
+    /// counted, so the work follows the new records and not the retained log. Records
+    /// are written once (`screen_log_put` creates only), so none is counted twice. A
+    /// failure leaves `tally` consistent with its cursor; the next call resumes.
+    pub async fn screen_rule_tally(&self, tally: &mut RuleTally) -> Result<()> {
+        let kv = self.screen_kv().await?;
+        let stream = kv.stream().await?;
+        let what = "reading the screen log";
+        let prefix = format!("$KV.{KV_SCREEN}.log.");
+        let consumer = stream
+            .create_consumer(pull::Config {
+                // Named, so the create is the filtered form `CONSUMER.CREATE.<stream>.<name>.<filter>`
+                // a role's grant can hold to the log keys.
+                name: Some(counter_name()),
+                description: Some("hgl-ai screen log counter".into()),
+                filter_subject: format!("{prefix}>"),
+                deliver_policy: if tally.cursor == 0 {
+                    DeliverPolicy::All
+                } else {
+                    DeliverPolicy::ByStartSequence {
+                        start_sequence: tally.cursor + 1,
+                    }
+                },
+                ack_policy: AckPolicy::None,
+                inactive_threshold: crate::READER_IDLE,
+                memory_storage: true,
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| nats(what, e))?;
+        let mut remaining = consumer.cached_info().num_pending;
+        let subject = format!(
+            "{}.CONSUMER.MSG.NEXT.KV_{KV_SCREEN}.{}",
+            kv.api,
+            consumer.cached_info().name
+        );
+        self.guarded(&subject, async {
+            while remaining > 0 {
+                let count = remaining.min(crate::READ_BATCH as u64);
+                let mut received = 0;
+                let mut batch = consumer
+                    .fetch()
+                    .max_messages(count as usize)
+                    .messages()
+                    .await
+                    .map_err(|e| nats(what, e))?;
+                while let Some(message) = tokio::time::timeout(crate::CONNECT_TIMEOUT, batch.next())
+                    .await
+                    .map_err(|e| nats(what, e))?
+                {
+                    let message = message.map_err(|e| nats(what, e))?;
+                    received += 1;
+                    tally.apply(&prefix, &message)?;
+                }
+                if received < count {
+                    break;
+                }
+                remaining -= received;
+            }
+            Ok(())
+        })
+        .await
     }
 
     /// The decision log can be read by a role with access to that key alone.
@@ -442,6 +534,17 @@ impl Bus {
         )
         .await
     }
+}
+
+/// A name no other counter of this process or another is likely to take.
+fn counter_name() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default();
+    format!(
+        "screen-log-{}-{nanos}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )
 }
 
 fn message_time(key: &str, m: &StreamMessage) -> Result<chrono::DateTime<chrono::Utc>> {

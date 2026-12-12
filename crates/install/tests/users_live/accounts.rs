@@ -175,6 +175,53 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                             assert_eq!(pull(&c, 2).await.len(), 2, "a batch: {what}");
                         }
                     }
+                    Target::KeyPulls { bucket, keys } => {
+                        // New records through a filtered pull consumer, and nothing else:
+                        // no key lookup, no unfiltered or other-filter consumer.
+                        let s = js.get_stream(format!("KV_{bucket}")).await.expect(&what);
+                        let c = s
+                            .create_consumer(consumer::pull::Config {
+                                name: Some("keypulls".into()),
+                                ack_policy: consumer::AckPolicy::None,
+                                filter_subject: format!("$KV.{bucket}.{keys}"),
+                                inactive_threshold: Duration::from_secs(30),
+                                ..Default::default()
+                            })
+                            .await
+                            .expect(&what);
+                        assert!(!pull(&c, 2).await.is_empty(), "{what}");
+                        let p = hgl_ai_proto::HUB_API_PREFIX;
+                        let sn = format!("KV_{bucket}");
+                        let other = serde_json::json!({
+                            "stream_name": sn,
+                            "config": {"name": "x", "filter_subject": format!("$KV.{bucket}.intake.>")}
+                        });
+                        unanswered(
+                            &conn,
+                            vec![
+                                (
+                                    format!("{p}.CONSUMER.CREATE.{sn}"),
+                                    serde_json::json!({"stream_name": sn, "config": {}}),
+                                ),
+                                (
+                                    format!("{p}.CONSUMER.CREATE.{sn}.x.$KV.{bucket}.intake.>"),
+                                    other,
+                                ),
+                                (
+                                    format!(
+                                        "{p}.DIRECT.GET.{sn}.$KV.{bucket}.{}",
+                                        sample(keys, "seed")
+                                    ),
+                                    serde_json::json!({}),
+                                ),
+                                (
+                                    format!("{p}.STREAM.MSG.GET.{sn}"),
+                                    serde_json::json!({"seq": 1}),
+                                ),
+                            ],
+                        )
+                        .await;
+                    }
                     Target::DirectKeys { bucket, .. } => {
                         let store = js.get_key_value(bucket).await.expect(&what);
                         assert_eq!(
