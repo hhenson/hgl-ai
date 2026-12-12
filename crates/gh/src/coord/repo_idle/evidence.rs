@@ -33,7 +33,13 @@ impl Fleet {
     }
 
     /// Only idle implementors enter the report. A transferred task belongs to its current tree.
-    pub fn seats(&self, s: &Settings, repo: &str) -> Seats {
+    pub fn seats(
+        &self,
+        s: &Settings,
+        repo: &str,
+        snapshot: &hgl_ai_proto::capacity::Snapshot,
+        work: &crate::cap::Work,
+    ) -> Seats {
         let mut seats = Seats::default();
         let pool = &s.implementor_pool;
         for h in &self.hosts {
@@ -41,7 +47,7 @@ impl Fleet {
                 if r.role != Role::Implementor
                     || pool.exclude.contains(&r.seat)
                     || r.turn.is_some()
-                    || !worker::assigned_tasks(&r.seat, &self.trees).is_empty()
+                    || worker::round_limit(s, &r.seat, snapshot, work).is_some()
                 {
                     continue;
                 }

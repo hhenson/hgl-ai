@@ -45,7 +45,8 @@ pub use forge_install::{
     InstallTarget, SeatAccess, parse_version,
 };
 pub use github::{
-    ImplementorPool, Pin, REVIEW_SET_LIMIT, ReleaseWatch, RepoGate, ReviewPool, Tap, is_small,
+    FreeWhen, ImplementorPool, Pin, REVIEW_SET_LIMIT, ReleaseWatch, RepoGate, ReviewPool, Tap,
+    is_small,
 };
 pub use owner::{Owner, OwnerTimeZone};
 pub use release::{CommitIdentity, ReleaseCheck, ReleaseConfig, ReleaseRepoConfig};

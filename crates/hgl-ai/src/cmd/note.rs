@@ -89,6 +89,9 @@ struct SendArgs {
     /// Assign above the repository cap and record the reason in decisions.log.
     #[arg(long, value_name = "REASON")]
     over_cap: Option<String>,
+    /// Assign over the seat's task limit and record why in decisions.log.
+    #[arg(long, value_name = "REASON")]
+    second_task: Option<String>,
     /// Markdown body.
     #[arg(long, value_name = "TEXT")]
     body: Option<String>,
@@ -504,6 +507,7 @@ async fn guarded_send<T>(
     bus: &Bus,
     note: &Note,
     over_cap: Option<&str>,
+    second_task: Option<&str>,
     publish: impl Future<Output = anyhow::Result<T>>,
 ) -> anyhow::Result<T> {
     let lock = if note.kind == Kind::Assign && note.task().is_some() {
@@ -520,7 +524,7 @@ async fn guarded_send<T>(
         None
     };
     let result = async {
-        check_target(cfg, bus, note, over_cap).await?;
+        check_target(cfg, bus, note, over_cap, second_task).await?;
         if let Some(lock) = &lock {
             lock.confirm("assign").await?;
         }
@@ -538,7 +542,33 @@ async fn check_target(
     bus: &Bus,
     note: &Note,
     over_cap: Option<&str>,
+    second_task: Option<&str>,
 ) -> anyhow::Result<()> {
+    if note.priority == NotePriority::High {
+        if note.sender == note.recipient {
+            bail!("high priority cannot be sent to yourself");
+        }
+        let controller = cfg.controller()?;
+        let local_triage = note.sender.as_str() == "triage"
+            || cfg
+                .seats
+                .iter()
+                .any(|s| s.name == note.sender && s.role == hgl_ai_proto::Role::Triage);
+        let triage = if local_triage || note.sender == controller {
+            local_triage
+        } else {
+            bus.hosts()
+                .await?
+                .iter()
+                .flat_map(|h| &h.seats)
+                .any(|s| s.seat == note.sender && s.role == hgl_ai_proto::Role::Triage)
+        };
+        if !note.may_prioritize(&controller, triage, &note.recipient) {
+            bail!(
+                "high priority is reserved for the controller and triage assignments, never self-sent"
+            );
+        }
+    }
     if matches!(note.kind, Kind::Assign | Kind::Review) {
         let hosts = bus.hosts().await?;
         if hgl_ai_proto::HostRecord::sleeping_seat(&hosts, &note.recipient) {
@@ -570,38 +600,19 @@ async fn check_target(
                     hgl_ai_gh::exec::GhLaunch::Operator,
                 )?;
                 if let Some(why) = Box::pin(hgl_ai_gh::cap::assignment(
-                    &gh, bus, &settings, &hosts, note, over_cap,
+                    &|repo| hgl_ai_gh::forge::for_repo(&gh, &settings, repo),
+                    bus,
+                    &settings,
+                    &hosts,
+                    note,
+                    over_cap,
+                    second_task,
                 ))
                 .await?
                 {
                     return Err(NotReady(why).into());
                 }
             }
-        }
-    }
-    if note.priority == NotePriority::High {
-        if note.sender == note.recipient {
-            bail!("high priority cannot be sent to yourself");
-        }
-        let controller = cfg.controller()?;
-        let local_triage = note.sender.as_str() == "triage"
-            || cfg
-                .seats
-                .iter()
-                .any(|s| s.name == note.sender && s.role == hgl_ai_proto::Role::Triage);
-        let triage = if local_triage || note.sender == controller {
-            local_triage
-        } else {
-            bus.hosts()
-                .await?
-                .iter()
-                .flat_map(|h| &h.seats)
-                .any(|s| s.seat == note.sender && s.role == hgl_ai_proto::Role::Triage)
-        };
-        if !note.may_prioritize(&controller, triage, &note.recipient) {
-            bail!(
-                "high priority is reserved for the controller and triage assignments, never self-sent"
-            );
         }
     }
     Ok(())
@@ -673,8 +684,8 @@ fn send_output(ctx: &Ctx, seq: u64, duplicate: bool) {
 }
 
 async fn send(ctx: &Ctx, mut a: SendArgs) -> anyhow::Result<i32> {
-    if a.over_cap.is_some() && a.kind != Kind::Assign {
-        bail!("--over-cap is only for assign");
+    if (a.over_cap.is_some() || a.second_task.is_some()) && a.kind != Kind::Assign {
+        bail!("--over-cap and --second-task are only for assign");
     }
     let body = match (a.body.take(), a.body_file.take()) {
         (Some(b), _) => b,
@@ -777,6 +788,7 @@ async fn send_in_turn(ctx: &Ctx, a: SendArgs, turn: TurnSend, body: String) -> a
             bus,
             &note,
             a.over_cap.as_deref(),
+            a.second_task.as_deref(),
             publish,
         ))
         .await?
@@ -866,6 +878,7 @@ async fn send_outside_turn(ctx: &Ctx, a: SendArgs, body: String) -> anyhow::Resu
         &bus,
         &note,
         a.over_cap.as_deref(),
+        a.second_task.as_deref(),
         async { Ok(bus.send(&note).await?) },
     ))
     .await?;
@@ -1492,6 +1505,7 @@ mod tests {
             base: None,
             class: None,
             over_cap: None,
+            second_task: None,
             body: Some("body".into()),
             body_file: None,
         }

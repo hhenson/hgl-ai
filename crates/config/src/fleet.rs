@@ -305,9 +305,10 @@ pub fn render(cfg: &crate::Config) -> String {
     } else {
         let _ = write!(
             s,
-            "- Worker pool: {}; free below {} active tasks",
+            "- Worker pool: {}; free below {} active task{}",
             seats(&pool.seats),
-            pool.max_active
+            pool.max_active,
+            if pool.max_active == 1 { "" } else { "s" }
         );
         if !pool.exclude.is_empty() {
             let _ = write!(s, "; excluded {}", seats(&pool.exclude));

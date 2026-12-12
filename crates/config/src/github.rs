@@ -7,6 +7,30 @@ use std::collections::BTreeMap;
 use hgl_ai_proto::Seat;
 use serde::{Deserialize, Serialize};
 
+/// When an assigned task stops occupying an implementor slot.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FreeWhen {
+    Ready,
+    #[default]
+    Clean,
+    Closed,
+}
+
+fn free_when<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<FreeWhen, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Setting {
+        When(FreeWhen),
+        Legacy(bool),
+    }
+    Ok(match Setting::deserialize(deserializer)? {
+        Setting::When(value) => value,
+        Setting::Legacy(true) => FreeWhen::Closed,
+        Setting::Legacy(false) => FreeWhen::Ready,
+    })
+}
+
 /// Seats considered by the read-only implementation assignment picker and the
 /// coordinator's idle-seat alert.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -18,8 +42,9 @@ pub struct ImplementorPool {
     pub exclude: Vec<Seat>,
     /// A seat is free below this many active tasks. Zero disables recommendations.
     pub max_active: usize,
-    /// Include tasks whose pull request is waiting on review.
-    pub count_in_review: bool,
+    /// Read count_in_review for one transition release. Write only free_when.
+    #[serde(alias = "count_in_review", deserialize_with = "free_when")]
+    pub free_when: FreeWhen,
     pub prefer_balanced: bool,
     /// Additional model slugs treated as balanced or frontier by the picker.
     pub balanced_models: Vec<String>,
@@ -31,8 +56,8 @@ impl Default for ImplementorPool {
         Self {
             seats: Vec::new(),
             exclude: Vec::new(),
-            max_active: 2,
-            count_in_review: false,
+            max_active: 1,
+            free_when: FreeWhen::Clean,
             prefer_balanced: false,
             balanced_models: Vec::new(),
             frontier_models: Vec::new(),
@@ -719,12 +744,23 @@ mod tests {
     #[test]
     fn implementor_pool_load_settings_default_and_round_trip() {
         let old: ImplementorPool = toml::from_str(r#"seats = ["w1"]"#).unwrap();
-        assert_eq!(old.max_active, 2);
-        assert!(!old.count_in_review);
+        assert_eq!(old.max_active, 1);
+        assert_eq!(old.free_when, FreeWhen::Clean);
+        let ready: ImplementorPool = toml::from_str("count_in_review = false").unwrap();
+        assert_eq!(ready.free_when, FreeWhen::Ready);
+        assert!(
+            toml::to_string(&ready)
+                .unwrap()
+                .contains("free_when = \"ready\"")
+        );
+        assert!(
+            toml::from_str::<ImplementorPool>("count_in_review = false\nfree_when = \"closed\"")
+                .is_err()
+        );
         let explicit: ImplementorPool =
             toml::from_str("max_active = 3\ncount_in_review = true").unwrap();
         assert_eq!(explicit.max_active, 3);
-        assert!(explicit.count_in_review);
+        assert_eq!(explicit.free_when, FreeWhen::Closed);
         assert_eq!(
             toml::from_str::<ImplementorPool>(&toml::to_string(&explicit).unwrap()).unwrap(),
             explicit

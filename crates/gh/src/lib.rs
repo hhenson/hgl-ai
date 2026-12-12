@@ -33,7 +33,7 @@ pub mod builds;
 pub mod buildwatch;
 pub use hgl_ai_release::bump;
 pub mod candidates;
-pub mod cap;
+pub use routing::cap;
 pub mod coord;
 pub mod disk_watch;
 pub mod fleet_priority;

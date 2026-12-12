@@ -9,9 +9,8 @@ use hgl_ai_proto::{
     HostRecord, Kind, Note, Role, Seat, TaskClass, TreeRecord, check_head, repo_key,
 };
 
-use crate::exec::Gh;
-use crate::forge::{self, Forge, Round};
-use crate::land::check::{self, Facts, Shared, Status};
+use crate::forge::{Forge, Round};
+use crate::gate::land_check::{self as check, Facts, Shared, Status};
 use crate::{Result, Settings, store};
 
 /// A missing build is an ordinary wait. A failed read is not evidence that no build
@@ -70,7 +69,7 @@ pub(crate) fn counted(f: &Facts, shared: &Shared) -> (bool, String) {
     (true, format!("{reason} at {head}"))
 }
 
-pub fn implementor(s: &Settings, hosts: &[HostRecord], seat: &Seat) -> bool {
+fn implementor(s: &Settings, hosts: &[HostRecord], seat: &Seat) -> bool {
     let mut records = hosts
         .iter()
         .flat_map(|h| &h.seats)
@@ -113,7 +112,7 @@ fn fold(pending: &mut Vec<Assignment>, seq: u64, note: &Note) {
         Kind::Closed | Kind::Landed => pending.retain(|a| {
             a.task != task || !(note.recipient.is_broadcast() || a.seat == note.recipient)
         }),
-        Kind::Ready | Kind::Done => pending.retain(|a| a.task != task || a.seat != note.sender),
+        // Ready and Done do not end a task. Only a tree or an explicit end supersedes it.
         _ => {}
     }
 }
@@ -134,14 +133,15 @@ impl Work {
     ) -> Result<Self> {
         let trees = bus.trees_strict().await?;
         let mut live = Vec::new();
-        for t in trees.iter().filter(|t| !t.review) {
-            if !crate::state::current_trees(&trees, &t.task.repo, t.task.issue).contains(&t) {
-                continue;
-            }
+        for t in trees.iter().filter(|t| {
+            !t.review
+                && (implementor(s, hosts, &t.seat)
+                    || !hosts
+                        .iter()
+                        .flat_map(|h| &h.seats)
+                        .any(|r| r.seat == t.seat))
+        }) {
             let seq = t.handoff_seq.max(t.seq);
-            pending.retain(|a| {
-                a.task != t.task || (a.seat != t.seat && seq.is_some_and(|n| n < a.seq))
-            });
             if bus
                 .ended_get(&t.seat, &t.task)
                 .await?
@@ -150,6 +150,20 @@ impl Work {
                 live.push(t.clone());
             }
         }
+        // An ended tree cannot supersede a new assignment, even if it remains registered.
+        let trees = live;
+        let live: Vec<_> = trees
+            .iter()
+            .filter(|t| crate::state::current_trees(&trees, &t.task.repo, t.task.issue).contains(t))
+            .cloned()
+            .collect();
+        pending.retain(|a| {
+            !live.iter().any(|t| {
+                t.task == a.task
+                    && (t.seat == a.seat
+                        || t.handoff_seq.max(t.seq).is_some_and(|seq| seq >= a.seq))
+            })
+        });
         let mut queued = Vec::new();
         for a in pending.iter().filter(|a| implementor(s, hosts, &a.seat)) {
             if bus
@@ -230,9 +244,9 @@ pub(crate) struct History {
 }
 
 impl History {
-    pub(crate) async fn publish(
+    pub(crate) async fn publish<F: Forge>(
         &mut self,
-        gh: &impl Gh,
+        forge_for: &impl Fn(&str) -> Result<F>,
         bus: &Bus,
         s: &Settings,
         round: &Round,
@@ -280,10 +294,8 @@ impl History {
                 continue;
             };
             let cap = s.open_pr_caps.get(repo).copied();
-            if cap.is_none() {
-                continue;
-            }
-            let forge = forge::for_repo(gh, s, repo)?;
+
+            let forge = forge_for(repo)?;
             let (shared, facts) = Box::pin(check::round_facts(
                 &forge,
                 s,
@@ -312,7 +324,17 @@ impl History {
                 } else {
                     (true, "no review yet".into())
                 };
+                let comments = p
+                    .conversation
+                    .gap
+                    .as_ref()
+                    .map_or(&p.conversation.read, |g| &g.after);
+                let trusted = crate::bot::by_note_authors(comments, &s.note_authors);
                 row.pulls.push(Pull {
+                    ready: !p.draft
+                        && !p.cross_repository
+                        && check_head(&p.head).is_ok()
+                        && crate::bot::ready_mark(&trusted, &p.head).at.is_some(),
                     number: p.number,
                     head: p.head.clone(),
                     branch: (!p.cross_repository).then(|| p.branch.clone()),
@@ -336,8 +358,8 @@ impl History {
 
 /// The picker and assignment path recheck any release against the current head.
 /// A push or a new review can consume a slot between coordinator rounds.
-pub(crate) async fn refresh(
-    gh: &impl Gh,
+pub(crate) async fn refresh<F: Forge>(
+    forge_for: &impl Fn(&str) -> Result<F>,
     bus: &Bus,
     s: &Settings,
     hosts: &[HostRecord],
@@ -348,9 +370,7 @@ pub(crate) async fn refresh(
         .await?
         .and_then(|v| Snapshot::read(&v.value, UtcClock.now_secs()))
         .unwrap_or_default();
-    if s.open_pr_caps.contains_key(repo) && !snapshot.repos.contains_key(repo) {
-        return Ok((snapshot, Work::default()));
-    }
+
     let mut tail = Vec::new();
     while let (page, Some(last)) = bus
         .read_note_history_page(snapshot.through + 1, 1000)
@@ -358,7 +378,20 @@ pub(crate) async fn refresh(
     {
         for n in page {
             fold(&mut snapshot.pending, n.seq, &n.note);
-            if n.note.recipient == s.controller || n.note.recipient == s.coord_seat {
+            if n.note.kind == Kind::Receipt && hgl_ai_proto::build::is_build_address(&n.note.sender)
+            {
+                if let Ok(b) = serde_json::from_str::<hgl_ai_proto::build::Summary>(&n.note.body)
+                    && b.status == hgl_ai_proto::build::BuildStatus::Fail
+                    && let Some(row) = snapshot.repos.get_mut(&b.repo)
+                    && b.base_sha == row.main
+                    && let Some(pr) = row.pulls.iter_mut().find(|p| {
+                        p.clean && Some(p.number) == b.issue && Some(&p.head) == b.head.as_ref()
+                    })
+                {
+                    pr.clean = false;
+                    pr.reason = format!("gate failed at {}", pr.head);
+                }
+            } else if n.note.recipient == s.controller || n.note.recipient == s.coord_seat {
                 tail.push(n);
             }
         }
@@ -372,12 +405,12 @@ pub(crate) async fn refresh(
         &check::Seats::from_hosts(hosts),
     );
     for (name, row) in &mut snapshot.repos {
-        if name != repo {
+        if name != repo && !work.trees.iter().any(|t| t.task.repo == *name) {
             continue;
         }
         if row.pulls.iter().any(|p| p.clean) {
             let current = async {
-                let forge = forge::for_repo(gh, s, name)?;
+                let forge = forge_for(name)?;
                 let main = forge.main_head(name).await?;
                 let pulls = forge.open_pulls(name).await?;
                 Ok::<_, crate::Error>((main, pulls))
@@ -466,13 +499,14 @@ pub(crate) fn check_limit(
         .transpose()
 }
 
-pub async fn assignment(
-    gh: &impl Gh,
+pub async fn assignment<F: Forge>(
+    forge_for: &impl Fn(&str) -> Result<F>,
     bus: &Bus,
     s: &Settings,
     hosts: &[HostRecord],
     note: &Note,
     over_cap: Option<&str>,
+    second_task: Option<&str>,
 ) -> Result<Option<String>> {
     let Some(task) = note.task() else {
         return Ok(None);
@@ -481,11 +515,13 @@ pub async fn assignment(
         return Ok(None);
     }
     let repo = repo_key(&task.repo);
-    if !s.open_pr_caps.contains_key(&repo) {
-        return Ok(None);
-    }
-    let (snapshot, work) = refresh(gh, bus, s, hosts, &repo).await?;
-    if let Some(a) = work.pending.iter().find(|a| a.task == task) {
+
+    let (snapshot, work) = refresh(forge_for, bus, s, hosts, &repo).await?;
+    if let Some(a) = work
+        .pending
+        .iter()
+        .find(|a| a.task.issue == task.issue && a.task.repo == repo)
+    {
         return Ok((a.seat != note.recipient)
             .then(|| format!("task {repo}#{} is already held by {}", task.issue, a.seat)));
     }
@@ -494,6 +530,16 @@ pub async fn assignment(
         && let Err(why) = check_limit(s, &snapshot, &repo)
     {
         return Ok(Some(why));
+    }
+    if second_task.is_none()
+        && let Some(why) =
+            crate::routing::worker::assign_limit(forge_for, s, &note.recipient, &snapshot, &work)
+                .await?
+    {
+        return Ok(Some(why));
+    }
+    if let Some(reason) = second_task {
+        record(bus, note, "second-task", reason).await?;
     }
     if let Some(reason) = over_cap {
         record(bus, note, "over-cap", reason).await?;
@@ -571,6 +617,7 @@ mod tests {
             head: "a".repeat(40),
             branch: Some("work".into()),
             reason: "draft".into(),
+            ready: false,
             clean: false,
             exempt: false,
         });

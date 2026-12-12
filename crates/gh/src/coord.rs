@@ -733,8 +733,18 @@ where
                     .as_deref()
                     .is_some_and(|h| table::hold_active(h, Utc::now()))
             });
-            let caps = if let Some(round) = observed.filter(|_| !s.open_pr_caps.is_empty()) {
-                match Box::pin(capacity.publish(gh, b, s, round, o.interval)).await {
+            let caps = if let Some(round) = observed
+                .filter(|_| !s.open_pr_caps.is_empty() || !s.implementor_pool.seats.is_empty())
+            {
+                match Box::pin(capacity.publish(
+                    &|repo| crate::forge::for_repo(gh, s, repo),
+                    b,
+                    s,
+                    round,
+                    o.interval,
+                ))
+                .await
+                {
                     Ok(caps) => Some(caps),
                     Err(e) if o.once => return Err(e),
                     Err(e) => {

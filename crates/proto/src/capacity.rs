@@ -39,6 +39,7 @@ pub struct Pull {
     pub head: String,
     /// Only local head branches bind an implementor tree.
     pub branch: Option<String>,
+    pub ready: bool,
     pub clean: bool,
     pub exempt: bool,
     pub reason: String,

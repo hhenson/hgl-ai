@@ -302,6 +302,9 @@ repository per day.
   policy shows counted and clean totals. After two intervals the row expires.
   `pick-worker` and `assign` include assignments since the observation. Dispatch
   holds the hub lease `lock.dispatch.assign` through publication.
+  Each implementor holds one task until clean by default. Set `max_active` and
+  `free_when` (`ready`, `clean` or `closed`) in `[github.implementor_pool]`.
+  `--second-task REASON` logs a seat exception independently of `--over-cap`.
 - On each complete PR observation the coordinator checks each repository in
   `[fleet.open_prs]`. Below cap, a free implementor in the configured pool starts
   a repository incident. Optional `[fleet.intake_seats]` entries narrow the pool

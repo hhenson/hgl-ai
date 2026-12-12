@@ -244,16 +244,18 @@ pub(super) async fn round<I: Inventory>(
     let mut fleet = None;
     let mut last_error = None;
     for (repo, &cap) in &s.open_pr_caps {
-        let open = round
-            .and_then(|(snapshot, _)| snapshot.repos.get(repo))
-            .filter(|r| r.cap == Some(cap) && r.available())
-            .map(|r| r.count);
-        let capacity = if let Some(open) = open.filter(|_| !draining) {
+        let capacity = if let Some((snapshot, work)) = round
+            && let Some(row) = snapshot.repos.get(repo)
+            && row.cap == Some(cap)
+            && row.available()
+            && !draining
+        {
+            let open = row.count;
             let fleet = match &fleet {
                 Some(f) => f,
                 None => fleet.insert(Fleet::read(bus).await?),
             };
-            let seats = fleet.seats(s, repo);
+            let seats = fleet.seats(s, repo, snapshot, work);
             (!seats.free.is_empty()).then_some(Capacity {
                 open,
                 cap,

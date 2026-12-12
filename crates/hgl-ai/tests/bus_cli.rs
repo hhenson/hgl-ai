@@ -4024,6 +4024,42 @@ async fn assign_and_pick_worker_refuse_held_task_naming_seat_and_allow_after_end
     assert!(rec.seat.is_some(), "expected free seat after end: {rec:?}");
     assert!(rec.held_by.is_empty());
     ok(&send_assign("w2"));
+    // An assign in transit occupies the seat before its bridge has created a tree.
+    ok(&send_assign("w2"));
+    let next = [
+        "note",
+        "send",
+        "--from",
+        "controller",
+        "--to",
+        "w2",
+        "--kind",
+        "assign",
+        "--repo",
+        "demo",
+        "--issue",
+        "468",
+        "--body",
+        "next",
+    ];
+    let refused = hub.run(&next);
+    assert_eq!(refused.status.code(), Some(3));
+    assert!(
+        err(&refused).contains("w2: holds demo#467"),
+        "{}",
+        err(&refused)
+    );
+    let mut bypass = next.to_vec();
+    bypass.extend(["--second-task", "paired follow-up"]);
+    ok(&hub.run(&bypass));
+    assert!(
+        bus.state_get("decisions.log")
+            .await
+            .unwrap()
+            .unwrap()
+            .value
+            .contains("--second-task paired follow-up")
+    );
 }
 
 #[cfg(feature = "integration-tests")]

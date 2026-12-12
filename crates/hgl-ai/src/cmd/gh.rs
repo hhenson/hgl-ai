@@ -1319,6 +1319,9 @@ async fn run_github_inner(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 if let Some(cap) = &result.cap {
                     println!("{cap}");
                 }
+                for why in result.candidates.iter().filter_map(|c| c.holds.as_ref()) {
+                    println!("{why}");
+                }
                 if let Some(seat) = &result.seat {
                     println!(
                         "{seat}: {} (snapshot; recheck before assigning)",

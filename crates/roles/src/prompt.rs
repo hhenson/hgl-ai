@@ -1213,7 +1213,7 @@ note = "console phases"
             "- Ticks: every 1h (`[console] status_every`); status post every 3h (tick step 7 decides from `hgl-ai status list`).",
             "- Open-PR caps: demo 4; other repositories uncapped.",
             "  - class simple, work docs, 22:00-06:00 Asia/Dubai: seats w2; models m-light (off-peak metered)",
-            "- Worker pool: w1, w2; free below 2 active tasks; excluded w3.",
+            "- Worker pool: w1, w2; free below 1 active task; excluded w3.",
             "  - demo: tier1 r1; fallback r2",
             "family other than the author's (ROLE-11)",
             "owner bar, also excluding the signing architect's family: spec",
