@@ -2863,8 +2863,36 @@ async fn a_shared_label_on_another_host_is_not_taken_over() {
     r.stop().await;
 }
 
+/// The interval the service reports its lease went unconfirmed, from the error a
+/// partitioned builder stops with (`... was not refreshed for 2.414123056s (no answer)`).
+fn unconfirmed(e: &str) -> Duration {
+    let text = e
+        .split("was not refreshed for ")
+        .nth(1)
+        .unwrap_or_else(|| panic!("no unconfirmed interval in {e:?}"));
+    let secs = text
+        .split(' ')
+        .next()
+        .and_then(|t| t.strip_suffix('s'))
+        .unwrap_or_else(|| panic!("no seconds in {text:?}"));
+    Duration::from_secs_f64(
+        secs.parse()
+            .unwrap_or_else(|_| panic!("bad seconds in {text:?}")),
+    )
+}
+
 /// Finding 3: cut off from the hub, a builder stops before its lease can expire and
 /// another take it: no refresh confirmed for half the bucket's `max_age` ends it.
+///
+/// hgl-ai#1582: the stop path is on the service's own deadlines, not on the hub's
+/// request timeout. After the cut it takes the refresh's half-`max_age` deadline (2 s
+/// here), the inbox read in flight, the running step's kill, and the cancelled job's hub
+/// writes bounded by `HUB_SIGNALS`; unit tests hold the stop budget under paused time
+/// (hgl-ai#305, hgl-ai#1699) and the deadline arithmetically
+/// (`a_lease_unconfirmed_for_half_its_max_age_stops_the_lane`), which covers the upper
+/// bound this live run cannot assert without a loaded host stretching it. Both waits here
+/// are generous watchdogs (AGENTS.md): a host loaded by the rest of `--test jobs` must
+/// make the test slower, not fail it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_partitioned_builder_stops_before_its_lease_expires() {
     let Some(mut r) = Rig::start_with(Opts {
@@ -2876,37 +2904,38 @@ async fn a_partitioned_builder_stops_before_its_lease_expires() {
     else {
         return;
     };
-    let slow = "repo = \"demo\"\n[[step]]\nname = \"check\"\nrun = \"sleep 30\"\nmemcap_gb = 1\ntime = \"2m\"\n";
+    let slow = "repo = \"demo\"\n[[step]]\nname = \"check\"\nrun = \"echo started; sleep 30\"\nmemcap_gb = 1\ntime = \"2m\"\n";
     store::recipe_put(&r.bus, slow, None).await.unwrap();
     let job = r.job("20261127-140000-bbbbbb", &r.heads[0]);
+    // The child's own marker in the step's log, on this host: the launcher makes the log
+    // before it spawns, so its existence alone could cut the hub before the step runs.
+    // Unlike the hub's running record, a line the child wrote cannot be lost to a slow
+    // hub write when the rest of `--test jobs` loads the machine.
+    let step_log = r
+        .root
+        .join("work/builder/logs/lab1")
+        .join(&job.id)
+        .join("check.log");
     r.send(&job).await;
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        let running = store::run_get(&r.bus, &job.id)
-            .await
-            .unwrap()
-            .is_some_and(|s| s.steps.iter().any(|x| x.status.as_str() == "running"));
-        if running {
-            break;
-        }
-        assert!(Instant::now() < deadline, "the step did not start");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    until("the step did not start", || async {
+        std::fs::read_to_string(&step_log).is_ok_and(|text| text.contains("started"))
+    })
+    .await;
     r.cut
         .as_ref()
         .unwrap()
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    let cut_at = Instant::now();
     let svc = r.svc.take().unwrap();
-    match tokio::time::timeout(Duration::from_secs(25), svc).await {
-        Ok(Ok(Err(e))) => assert!(e.to_string().contains("not refreshed"), "{e}"),
+    match tokio::time::timeout(Duration::from_secs(60), svc).await {
+        Ok(Ok(Err(e))) => {
+            let e = e.to_string();
+            assert!(e.contains("not refreshed"), "{e}");
+            // It stopped on the lease's half-`max_age` deadline, not earlier: a loaded
+            // host can only make the stop later, never this interval shorter.
+            assert!(unconfirmed(&e) >= Duration::from_secs(2), "{e}");
+        }
         other => panic!("a partitioned builder went on: {other:?}"),
     }
-    assert!(
-        cut_at.elapsed() < Duration::from_secs(25),
-        "{:?}",
-        cut_at.elapsed()
-    );
     // The queued write could not land: the build is marked to run again after a restart.
     assert!(
         r.root
