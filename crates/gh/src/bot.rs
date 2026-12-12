@@ -290,6 +290,64 @@ pub fn note_header(first: &str) -> Option<(NoteState, Option<&str>)> {
     Some((note_line(first)?, declared_head(first)))
 }
 
+/// The stamped header `hgl-ai note send` prints for a Ready or Blocked comment
+/// (`repo#issue head=<full head> main=<sha> family=<f> model=<m> runtime=<r>`): its head.
+static STAMPED_HEAD: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?im)(?:^|\s)head=([0-9a-f]{40})\s.*\bfamily=\S+\s+model=\S+").unwrap()
+});
+
+/// Why a comment with the stamped header for a pull request's head is not read as Ready
+/// there (hgl-ai#1905).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unread {
+    /// Its first line is not a note line (`[family] (seat) Ready ...`).
+    NoNoteLine,
+    /// Its first line is a Ready with no `at <head>` naming the head (8 or more characters).
+    NoHead,
+}
+
+impl Unread {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::NoNoteLine => "its first line is not a note line",
+            Self::NoHead => "its Ready line has no `at <head>` for this head",
+        }
+    }
+}
+
+/// The latest of `notes` (note authors' comments) that carries the stamped header for `head`
+/// and is not read as Ready at it, when later than the Ready standing at `head` (`ready_at`).
+/// A comment whose first line is another note (`Blocked`, `Approved`) is read as that note.
+pub fn unread_stamped<'a>(
+    notes: &'a [Comment],
+    head: &str,
+    ready_at: Option<&str>,
+) -> Option<(&'a Comment, Unread)> {
+    notes
+        .iter()
+        .filter(|c| ready_at.is_none_or(|at| c.created_at.as_str() > at))
+        .filter(|c| {
+            STAMPED_HEAD
+                .captures_iter(&c.body)
+                .any(|m| m[1].eq_ignore_ascii_case(head))
+        })
+        .filter_map(|c| {
+            let first = c.body.lines().next().unwrap_or_default().trim();
+            let why = match note_header(first) {
+                None => Unread::NoNoteLine,
+                Some((NoteState::Ready, Some(token)))
+                    if token.len() >= READY_HEAD_MIN && names_head(token, head) =>
+                {
+                    return None;
+                }
+                Some((NoteState::Ready, _)) => Unread::NoHead,
+                Some(_) => return None,
+            };
+            Some((c, why))
+        })
+        .max_by(|a, b| a.0.created_at.cmp(&b.0.created_at))
+}
+
 /// Whether `token` (a declared head) names `head`: its prefix in full, in any letter case.
 fn names_head(token: &str, head: &str) -> bool {
     head.get(..token.len())
@@ -716,5 +774,85 @@ mod tests {
         assert!(!is_note_author("fleet-bot-2", &fleet));
         assert!(!is_note_author("", &fleet));
         assert!(!is_note_author("fleet-bot", &[]));
+    }
+}
+
+#[cfg(test)]
+mod unread_tests {
+    use super::*;
+
+    const HEAD: &str = "1f461fa77bba922fe81383df4c475feb58b7c233";
+
+    fn c(body: &str, at: &str) -> Comment {
+        Comment {
+            author: "hgl-bot".into(),
+            body: body.into(),
+            created_at: at.into(),
+            updated_at: at.into(),
+        }
+    }
+
+    fn stamped(head: &str) -> String {
+        format!(
+            "hgl-ai#9 head={head} main={} family=claude model=claude-opus-5-5 runtime=claude",
+            "b".repeat(40)
+        )
+    }
+
+    /// hgl-ai#1905: a stamped header for the head is reported when the comment is not read
+    /// as Ready there, with the reason; a comment read as Ready or as another note is not.
+    #[test]
+    fn a_stamped_comment_not_read_as_ready_is_named_with_its_reason() {
+        let t = "2026-12-12T10:00:00Z";
+        let header_first = c(&format!("{}\n\nchecks pass", stamped(HEAD)), t);
+        let (got, why) = unread_stamped(std::slice::from_ref(&header_first), HEAD, None).unwrap();
+        assert_eq!((got, why), (&header_first, Unread::NoNoteLine));
+        assert_eq!(ready_mark(&[header_first], HEAD).at, None);
+
+        let no_head = c(&format!("[claude] (w3) Ready\n{}", stamped(HEAD)), t);
+        assert_eq!(
+            unread_stamped(std::slice::from_ref(&no_head), HEAD, None).map(|u| u.1),
+            Some(Unread::NoHead)
+        );
+        let short = c(&format!("[claude] Ready at 1f461fa\n{}", stamped(HEAD)), t);
+        assert_eq!(
+            unread_stamped(std::slice::from_ref(&short), HEAD, None).map(|u| u.1),
+            Some(Unread::NoHead)
+        );
+
+        for read in [
+            format!(
+                "[claude] (w3) Ready: hgl-ai#9 at {HEAD} (family claude, model m)\n{}",
+                stamped(HEAD)
+            ),
+            format!(
+                "[claude] (w3) Blocked: hgl-ai#9 at {HEAD}\n{}",
+                stamped(HEAD)
+            ),
+            // A header for another head, or a body with no stamped header, is not this check's.
+            format!("{}\n", stamped(&"2".repeat(40))),
+            format!("head={HEAD} and nothing else"),
+        ] {
+            assert_eq!(unread_stamped(&[c(&read, t)], HEAD, None), None, "{read}");
+        }
+    }
+
+    /// Only a comment later than the standing Ready counts, and the latest is named.
+    #[test]
+    fn only_a_stamped_comment_after_the_standing_ready_is_named() {
+        let early = c(&stamped(HEAD), "2026-12-12T10:00:00Z");
+        let late = c(&stamped(HEAD), "2026-12-12T12:00:00Z");
+        let notes = [late.clone(), early.clone()];
+        assert_eq!(unread_stamped(&notes, HEAD, None).unwrap().0, &late);
+        assert_eq!(
+            unread_stamped(&notes, HEAD, Some("2026-12-12T11:00:00Z"))
+                .unwrap()
+                .0,
+            &late
+        );
+        assert_eq!(
+            unread_stamped(&notes, HEAD, Some("2026-12-12T12:00:00Z")),
+            None
+        );
     }
 }

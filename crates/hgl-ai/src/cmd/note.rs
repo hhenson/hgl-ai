@@ -715,11 +715,19 @@ async fn send_in_turn(ctx: &Ctx, a: SendArgs, turn: TurnSend, body: String) -> a
                 "family": sent.family,
                 "model": sent.model,
                 "runtime": sent.runtime,
+                "comment_head": sent.comment_head(),
             })
         );
     } else {
         send_output(ctx, sent.seq, sent.duplicate);
-        println!("stamped {}", sent.stamped());
+        match sent.comment_head() {
+            // The coordinator reads Ready only from this first line (hgl-ai#1905).
+            Some(head) => {
+                println!("post the pull request comment starting with these lines, as printed:");
+                println!("{head}");
+            }
+            None => println!("stamped {}", sent.stamped()),
+        }
     }
     super::audit::note(&sent.note);
     Ok(EXIT_OK)

@@ -211,6 +211,7 @@ mod live_tests;
 
 #[cfg(test)]
 pub(crate) mod testutil {
+    pub(crate) mod forgejo;
     use super::*;
 
     /// Settings of a host named `test`, with explicit submodule pins for the pin fixtures.

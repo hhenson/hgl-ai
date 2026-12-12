@@ -245,10 +245,18 @@ pub(crate) async fn land_acquired<G: Gh>(
         }
         other => other,
     };
-    lock.release().await;
+    let pinned = o.sync_pins && s.pin_sources().contains(&repo);
+    // Pin sync and train advancement can reacquire this lock. Wait before
+    // continuing those operations, but let the helper drain the final release.
+    if held.as_ref().is_ok_and(|(l, _)| l.outcome.is_landed())
+        && (pinned || front.is_some() || o.gate.tool_made)
+    {
+        lock.release().await;
+    } else {
+        lock.release_on_exit().await;
+    }
     let (Landing { outcome, mut after }, what) = held?;
     let approved = outcome.approved();
-    let pinned = o.sync_pins && s.pin_sources().contains(&repo);
     // What is said of the record is said when this returns, after the pins (r5's finding
     // 16 on #257).
     let kept_line =
@@ -866,7 +874,7 @@ pub async fn merge_once<G: Gh>(
     let who = holder(s, &format!("merge-if-clean {repo}#{number}"));
     let lock = LandLock::acquire(bus, repo, &who, o.lock_wait).await?;
     let held = merge_locked(gh, s, bus, repo, number, head, o, &lock).await;
-    lock.release().await;
+    lock.release_on_exit().await;
     held
 }
 

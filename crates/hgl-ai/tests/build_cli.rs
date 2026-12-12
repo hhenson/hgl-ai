@@ -1416,6 +1416,60 @@ fn builder_runs_a_remote_build_through_the_hub() {
     assert_eq!(String::from_utf8_lossy(&o.stdout), "", "{}", text(&o));
 }
 
+/// A seat with a private home and a separate builder account can run the
+/// imported recipe on its edits without staging anything for that account.
+#[cfg(feature = "integration-tests")]
+#[test]
+fn separate_builder_user_turn_builds_locally_without_snapshots() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let Some(hub) = Hub::start("private-seat") else {
+        return;
+    };
+    let init = hub.run(&["init"]);
+    assert!(init.status.success(), "{}", text(&init));
+    let mut cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
+    cfg.builder.user = Some("fixture-builder".into());
+    assert!(!cfg.builder.worktree);
+    let home = hub.dir.0.join("seat-home");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let work = home.join("work");
+    cfg.paths.work_root = work.display().to_string();
+    cfg.save(&hub.config).unwrap();
+    let task = work.join("w1/demo-7");
+    let src = task.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    git(&src, &["init", "--quiet", "-b", "main"]);
+    git(
+        &src,
+        &["commit", "--quiet", "--allow-empty", "-m", "initial"],
+    );
+    std::fs::write(src.join("main.c"), "local edit").unwrap();
+    let recipe = task.join("demo.toml");
+    std::fs::write(&recipe, RECIPE).unwrap();
+    let import = hub.run(&["build", "recipe", "import", recipe.to_str().unwrap()]);
+    assert!(import.status.success(), "{}", text(&import));
+    assert!(!work.join("snapshots").exists());
+    let output = hub
+        .cmd(&["--json", "build", "run", "demo", "--steps", "prepare"])
+        .env("HGL_AI_TASK_DIR", &task)
+        .env("HGL_AI_TURN", "foreground")
+        .env("HGL_AI_SEAT", "w1")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", text(&output));
+    let run: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(run["status"], "pass", "{run}");
+    assert_eq!(run["steps"][0]["status"], "pass", "{run}");
+    assert_eq!(run["dirty"], true, "{run}");
+    assert!(
+        run["builder_job"].is_null() && run["worktree"].is_null(),
+        "{run}"
+    );
+    assert!(run["tree"].is_null() && run["reused"].is_null(), "{run}");
+    assert!(!work.join("snapshots").exists());
+}
+
 /// B2b's opt-in path: a dirty task snapshot goes only to its own host builder, returns an
 /// id without waiting, and ends with a task-addressed receipt after the bundle is consumed.
 #[cfg(feature = "integration-tests")]
@@ -1428,6 +1482,7 @@ fn worktree_submission_and_turn_platform_run_return_for_a_session_receipt() {
     assert!(o.status.success(), "{}", text(&o));
     let mut cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
     cfg.builder.worktree = true;
+    cfg.builder.dedupe = true;
     cfg.save(&hub.config).unwrap();
 
     let remotes = hub.dir.0.join("remotes");
@@ -1549,6 +1604,47 @@ fn worktree_submission_and_turn_platform_run_return_for_a_session_receipt() {
     assert_eq!(summary["status"], "pass", "{summary}");
     assert_eq!(summary["worktree"], true);
     assert_eq!(summary["head"], snapshot);
+    assert_eq!(summary["source_head"], pushed);
+    assert_eq!(
+        summary["tree"],
+        git(&src, &["rev-parse", &format!("{snapshot}^{{tree}}")])
+    );
+    assert_eq!(submitted["tree"], summary["tree"]);
+    let rejected = |dir: &Path, seat: &str| {
+        hub.cmd(&["build", "run", "demo", "--steps", "snapshot", "--dir"])
+            .arg(dir)
+            .env("HGL_AI_TASK_DIR", &task)
+            .env("HGL_AI_SEAT", seat)
+            .env("HGL_AI_TURN", "trial")
+            .output()
+            .unwrap()
+    };
+    let origin = git(&src, &["remote", "get-url", "origin"]);
+    git(&src, &["remote", "set-url", "origin", "other.git"]);
+    let nested = src.join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    for dir in [&src, &nested] {
+        let mismatch = rejected(dir, "w1");
+        assert!(
+            !mismatch.status.success() && text(&mismatch).contains("checkout belongs to other"),
+            "{}",
+            text(&mismatch)
+        );
+    }
+    git(&src, &["remote", "set-url", "origin", &origin]);
+    // The caller has staged a bundle when the envelope check rejects notify.
+    let invalid = rejected(&src, "owner");
+    assert!(
+        !invalid.status.success() && text(&invalid).contains("notify"),
+        "{}",
+        text(&invalid)
+    );
+    let leftovers = std::fs::read_dir(hub.dir.0.join("work/snapshots"))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name() != format!("{id}.bundle").as_str())
+        .count();
+    assert_eq!(leftovers, 0);
     let staged = hub
         .dir
         .0
@@ -1573,6 +1669,36 @@ fn worktree_submission_and_turn_platform_run_return_for_a_session_receipt() {
         );
         std::thread::sleep(Duration::from_millis(100));
     }
+
+    // Reusing the finished run's hidden --id with a different plan must
+    // yield a fresh submission, even though the snapshot is identical.
+    let o = hub
+        .cmd(&[
+            "--json", "build", "run", "demo", "--steps", "pushed", "--id", id, "--dir",
+        ])
+        .arg(&src)
+        .env("HGL_AI_TASK_DIR", &task)
+        .env("HGL_AI_SEAT", "w1")
+        .env("HGL_AI_TURN", "trial")
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", text(&o));
+    let changed: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(changed["head"], snapshot);
+    let fresh = changed["id"].as_str().unwrap();
+    assert_ne!(fresh, id);
+    let o = hub.run(&["--json", "build", "wait", fresh, "--timeout", "60s"]);
+    assert!(o.status.success(), "{}", text(&o));
+    let result: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(result["id"], fresh);
+    assert!(
+        result["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|step| step["name"] == "pushed" && step["status"] == "pass"),
+        "{result}"
+    );
 
     // A pushed --platform request in a turn uses the same non-waiting session receipt flow.
     let o = hub
@@ -1617,7 +1743,7 @@ fn worktree_submission_and_turn_platform_run_return_for_a_session_receipt() {
             Duration::ZERO,
         ))
         .unwrap();
-    assert_eq!(notes.len(), 2, "{notes:?}");
+    assert_eq!(notes.len(), 3, "{notes:?}");
     for note in notes {
         let note = note.note;
         assert_eq!(note.kind, hgl_ai_proto::Kind::Receipt);

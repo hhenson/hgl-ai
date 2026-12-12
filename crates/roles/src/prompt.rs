@@ -543,7 +543,7 @@ pub fn build(c: &Context, notes: &[Item]) -> String {
                 " When resolving merge conflicts, keep the merge commit separate from other fixes.\n",
             );
             s.push_str(
-                "The bridge sets the sender, the task and the head of your notes; `hgl-ai note send` prints the stamped header to use in the Ready comment. A note about another issue names it in the body.\n",
+                "The bridge sets the sender, the task and the head of your notes; `hgl-ai note send --kind ready` prints the first lines of the Ready comment; post them at its top as printed. A note about another issue names it in the body.\n",
             );
             if let Some(checklist) = c.author_checklist {
                 s.push_str(checklist);
@@ -932,7 +932,7 @@ mod tests {
             "You are seat `w1` (implementor) on host `build-1`, running codex with gpt model `gpt-6.1-sol`.",
             "Task: hgl-compiler#980 on branch `codex/q980-fix` from origin/main",
             "The controller is seat `boss`.",
-            "`hgl-ai note send`",
+            "`hgl-ai note send --kind ready` prints the first lines of the Ready comment",
             "Run local builds in the foreground",
             "keep the merge commit separate from other fixes",
             "answer each item by ID in the Ready body with `n/a` or what you ran",

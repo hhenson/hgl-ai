@@ -70,7 +70,8 @@ In practice:
   sign-offs and builder verdicts are not on it. A rule is in `act` only after
   its shadow record (200 decisions or 7 days) and an owner thread that names it
   (`screen rule act`); `screen rule list --markdown` prints what the owner
-  reads. Only the controller receives a digest.
+  reads, and the console shows it at `/screen-rules`, without the counts
+  (hgl-ai#1826). Only the controller receives a digest.
 - **ROLE-3 — Triage** (seat `triage`). Owns intake: labels and slices new
   issues, folds duplicates, keeps the claimable backlog ordered, and batches
   questions for the owner into one labelled list. Gives every task its class
@@ -179,7 +180,8 @@ In practice:
   GPT-written code when no Gemini reviewer is available; Sol rounds and the architect's
   final review for Astra-written compiler changes) replace the independent-family
   requirement for those cases only.
-  The sign-off family counts among the author families. When the optional review
+  The gate needs evidence of an implementation family before adding the signer's
+  family to the review exclusions, including for carried receipts. When the optional review
   bot is configured, its open P0 and P1 threads at the landing head or along the
   verified receipt-carry chain also block. Set `[github] review_bot = ""` to
   disable it. The coordinator sends the open threads at the current head to the

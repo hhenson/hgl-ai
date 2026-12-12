@@ -1,0 +1,11 @@
+# Merge this table into each gate configuration for the hgl-ai Forgejo cutover.
+# Keep the other repositories' tables and any stricter local policy.
+[github.gate.hgl-ai]
+review_receipt = true
+checks = ["lint", "test (ubuntu-latest)", "web"]
+hosted = "advisory"
+verdicts = ["macos", "linux"]
+# No hosted fallback on Forgejo. The recipe has steps that run on every path.
+verdicts_skip_paths = []
+train = false
+coordinator_lands = false

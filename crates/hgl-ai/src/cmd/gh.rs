@@ -642,9 +642,23 @@ pub(crate) async fn repo_gh_checked(
         let host = github_host(s, repo)?;
         hgl_ai_gh::exec::check_auth_on(&gh, &host)
             .await
-            .map_err(lift)?;
+            .map_err(|e| sign_in_refused(cfg, repo, e))?;
     }
     Ok(gh)
+}
+
+/// A configuration with no `[forge]` table resolves every repository to GitHub. That is a
+/// valid GitHub setup, and on a forge-served fleet the wrong route: a sign-in refusal keeps
+/// its own cause and remedy and names the table as a possible cause (hgl-ai#1894).
+fn sign_in_refused(cfg: &hgl_ai_config::Config, repo: &str, e: hgl_ai_gh::Error) -> anyhow::Error {
+    match e {
+        hgl_ai_gh::Error::Auth(m) if cfg.forge.is_none() => lift(hgl_ai_gh::Error::Auth(format!(
+            "{m}. {repo} resolves to GitHub because this configuration has no `[forge]` table; \
+             if another forge serves {repo}, give the configuration a `[forge]` default profile \
+             for it instead"
+        ))),
+        e => lift(e),
+    }
 }
 
 pub(super) fn configured_gh(
@@ -2027,6 +2041,93 @@ local = "/nonexistent/local.token"
         std::fs::write(&p, text).unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
         p
+    }
+
+    /// A `gh` that is signed in nowhere.
+    struct SignedOut;
+
+    impl hgl_ai_gh::exec::Gh for SignedOut {
+        async fn exec(
+            &self,
+            _args: Vec<String>,
+            _stdin: Option<Vec<u8>>,
+        ) -> hgl_ai_gh::Result<hgl_ai_gh::exec::Output> {
+            Ok(hgl_ai_gh::exec::Output {
+                ok: false,
+                stdout: String::new(),
+                stderr: "You are not logged into any GitHub hosts. To log in, run: gh auth login"
+                    .into(),
+            })
+        }
+    }
+
+    /// A `gh` that cannot be run.
+    struct Missing;
+
+    impl hgl_ai_gh::exec::Gh for Missing {
+        async fn exec(
+            &self,
+            _args: Vec<String>,
+            _stdin: Option<Vec<u8>>,
+        ) -> hgl_ai_gh::Result<hgl_ai_gh::exec::Output> {
+            Err(hgl_ai_gh::Error::Invalid("no such file".into()))
+        }
+    }
+
+    /// [`repo_gh_checked`]'s sign-in check with `gh`.
+    async fn signed_in(
+        cfg: &hgl_ai_config::Config,
+        s: &Settings,
+        repo: &str,
+        gh: &impl hgl_ai_gh::exec::Gh,
+    ) -> anyhow::Result<()> {
+        if !s.github_serves(repo) {
+            return Ok(());
+        }
+        let host = github_host(s, repo)?;
+        hgl_ai_gh::exec::check_auth_on(gh, &host)
+            .await
+            .map_err(|e| sign_in_refused(cfg, repo, e))
+    }
+
+    /// hgl-ai#1894: with no `[forge]` table a repository resolves to GitHub by default. A
+    /// refusal keeps its own cause and remedy (signed out, or `gh` not runnable) and names
+    /// the table as a possible cause. With the table, a repository it sends to GitHub is
+    /// refused as before, and one on another forge asks `gh` nothing.
+    #[tokio::test]
+    async fn a_sign_in_refusal_keeps_its_remedy_and_names_a_missing_forge_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let fleet = secret(dir.path(), "fleet.token", "fleet-gh");
+        let mut legacy = hgl_ai_config::Config::new("test");
+        assert!(legacy.forge.is_none());
+        legacy.github.repos = vec!["alpha".into()];
+        legacy.paths.data_dir = "/nonexistent/hgl-ai-test".into();
+        let s = Settings::from_config(&legacy).unwrap();
+        let e = signed_in(&legacy, &s, "alpha", &SignedOut)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("is not signed in to github.com"), "{e}");
+        assert!(e.contains("gh auth login"), "{e}");
+        assert!(e.contains("no `[forge]` table"), "{e}");
+        assert!(e.contains("if another forge serves alpha"), "{e}");
+        let e = signed_in(&legacy, &s, "alpha", &Missing)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("cannot run the GitHub CLI"), "{e}");
+        assert!(!e.contains("not signed in"), "{e}");
+        assert!(e.contains("no `[forge]` table"), "{e}");
+
+        let cfg = mixed_fleet(&fleet, None);
+        let s = Settings::from_config(&cfg).unwrap();
+        let e = signed_in(&cfg, &s, "beta", &SignedOut)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("gh auth login"), "{e}");
+        assert!(!e.contains("[forge]"), "{e}");
+        signed_in(&cfg, &s, "alpha", &SignedOut).await.unwrap();
     }
 
     #[test]

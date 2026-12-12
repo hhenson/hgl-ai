@@ -998,6 +998,7 @@ async fn train_build_request_recovers_each_interrupted_dispatch() {
         });
         b.state_put(&slot, &intent.to_string()).await.unwrap();
         let job = BuildJob {
+            worktree_trigger: None,
             at_ready: false,
             train_base: Vec::new(),
             v: BUILD_VERSION,
@@ -6252,6 +6253,7 @@ async fn author_merge_keeps_position_only_after_new_ready() {
         train_merge: None,
         train_ready_at: None,
         comment_gap: false,
+        unread_ready: None,
         url: String::new(),
         review_url: None,
     };

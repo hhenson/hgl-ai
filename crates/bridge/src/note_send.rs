@@ -89,15 +89,45 @@ pub struct Sent {
 }
 
 impl Sent {
-    /// The header a Ready or Blocked comment uses, e.g.
-    /// `hgl-ai#475 head=<sha> main=<sha> family=gpt model=<model>`.
-    pub fn stamped(&self) -> String {
-        let mut s = match (&self.note.repo, self.note.issue) {
+    /// The first lines of a Ready or Blocked comment on the pull request, posted as printed
+    /// (hgl-ai#1905): the note line the coordinator reads, then [`Sent::stamped`], e.g.
+    /// `[codex] (w1) Ready: hgl-ai#475 at <full head> (family gpt, model <model>)`.
+    /// `None` for another kind, or a Ready with no head.
+    pub fn comment_head(&self) -> Option<String> {
+        let action = match self.note.kind {
+            Kind::Ready => "Ready",
+            Kind::Blocked => "Blocked",
+            _ => return None,
+        };
+        if self.note.kind == Kind::Ready && self.note.head.is_none() {
+            return None;
+        }
+        let mut line = format!("[{}] ({}) {action}:", self.runtime, self.note.sender);
+        let target = self.target();
+        if !target.is_empty() {
+            let _ = write!(line, " {target}");
+        }
+        if let Some(head) = &self.note.head {
+            let _ = write!(line, " at {head}");
+        }
+        let _ = write!(line, " (family {}, model {})", self.family, self.model);
+        Some(format!("{line}\n{}", self.stamped()))
+    }
+
+    /// `repo#issue`, `repo`, `#issue` or nothing.
+    fn target(&self) -> String {
+        match (&self.note.repo, self.note.issue) {
             (Some(repo), issue) if issue > 0 => format!("{repo}#{issue}"),
             (Some(repo), _) => repo.clone(),
             (None, issue) if issue > 0 => format!("#{issue}"),
             (None, _) => String::new(),
-        };
+        }
+    }
+
+    /// The header a Ready or Blocked comment uses, e.g.
+    /// `hgl-ai#475 head=<sha> main=<sha> family=gpt model=<model>`.
+    pub fn stamped(&self) -> String {
+        let mut s = self.target();
         if let Some(head) = &self.note.head {
             let _ = write!(s, " head={head}");
         }
@@ -363,6 +393,54 @@ fn token_from(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sent(kind: Kind, head: Option<&str>) -> Sent {
+        let mut note = Note::new(
+            Seat::new("w1").unwrap(),
+            Seat::new("controller").unwrap(),
+            kind,
+            "[codex] Ready",
+        );
+        note.repo = Some("demo".into());
+        note.issue = 7;
+        note.head = head.map(str::to_string);
+        Sent {
+            seq: 1,
+            duplicate: false,
+            note,
+            main: Some("b".repeat(40)),
+            family: "gpt".into(),
+            model: "gpt-6.2-sol".into(),
+            runtime: "codex".into(),
+        }
+    }
+
+    /// hgl-ai#1905: the comment head is the note line at the full head, then the stamped
+    /// header; only Ready and Blocked have one, and a Ready only with its head.
+    #[test]
+    fn a_ready_comment_head_is_the_note_line_then_the_stamped_header() {
+        let head = "a".repeat(40);
+        let ready = sent(Kind::Ready, Some(&head));
+        assert_eq!(
+            ready.comment_head().unwrap(),
+            format!(
+                "[codex] (w1) Ready: demo#7 at {head} (family gpt, model gpt-6.2-sol)\n{}",
+                ready.stamped()
+            )
+        );
+        assert!(
+            ready
+                .stamped()
+                .starts_with(&format!("demo#7 head={head} main="))
+        );
+        let blocked = sent(Kind::Blocked, None).comment_head().unwrap();
+        assert!(
+            blocked.starts_with("[codex] (w1) Blocked: demo#7 (family gpt"),
+            "{blocked}"
+        );
+        assert_eq!(sent(Kind::Ready, None).comment_head(), None);
+        assert_eq!(sent(Kind::Done, Some(&head)).comment_head(), None);
+    }
 
     #[test]
     fn a_review_request_has_no_active_import_variant() {

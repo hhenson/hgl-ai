@@ -133,8 +133,11 @@ Use the JSON body below for `receipt`.
   to them.
 - A new commit voids every verdict. Inside a turn the bridge sets the sender, the task
   (repository and issue), the head and the Ready authorship; never pass or restate them,
-  and a note about another issue names it in the body. `note send` prints the stamped
-  header (`repo#issue`, head, main and model) to use in the Ready or Blocked comment.
+  and a note about another issue names it in the body. For `ready` and `blocked`,
+  `note send` prints the comment's first lines: the note line (`[runtime] (seat) Ready:
+  repo#issue at <full head>`) and the stamped header (head, main and model). Post them as
+  printed at the top of the pull request comment: the coordinator reads Ready only from
+  that first line, and alerts the controller once for a comment it cannot read.
 - A turn with no task record (the controller's and triage's inbox turns) names its target
   with `--repo`, `--issue` and, when the operation has one, `--head`. The bridge sets the
   sender there too. Outside a turn, `--from` picks the sender, and it is validated and
