@@ -1,0 +1,110 @@
+# hgl_std: the standard library's tests on the hgraph target (Linux).
+# Import: hgl-ai build recipe import recipes/hgl_std.toml
+#
+# The compiler step is recipes/hgl_core.toml's, verbatim: the same hgl-compiler
+# and hgl_core pins and the same cached release build under
+# $XDG_CACHE_HOME/hgl-ai/hgl_core (one lock), so a builder compiles each pin
+# once for Core and the standard library together. Move the pins and the step
+# with Core's; the recipes tests fail when they differ. Its env file keeps
+# Core's name (hgl-core-compiler.env) for that reason, and it also carries
+# HGL_UNSUPPORTED_CASES, which this recipe does not read.
+#
+# The compiler carries core, so the library names only its own roots: `hgl`
+# (STD-16) and `tests` (STD-29). HGL_HGRAPH_SDK comes from the compiler step's
+# env file (the SDK of the pin's HGRAPH_TAG, under the builder's sdk table);
+# HGL_HGRAPH_DEPS comes from the same table.
+repo = "hgl_std"
+env = { CARGO_TERM_COLOR = "never", HGL_NATIVE_CACHE = "$HGL_AI_BUILD_DIR/native-cache" }
+# Files no step reads. Any other path no step names runs every step (hgl-ai#1742).
+inert = [".github/**", "AGENTS.md", "LICENSE", "README.md", "spec/**"]
+
+[[git]]
+name = "compiler"
+repo = "hgl-compiler"
+rev = "480102a3367ea6571e01cf2f44638ab769ae3036"
+cargo = true
+
+[[git]]
+name = "core"
+repo = "hgl_core"
+# The spec/hgl_core gitlink at the compiler pin above.
+rev = "8817cc670aba4a7930d8765315ffa8b512088792"
+
+[[step]]
+name = "compiler"
+run = '''
+set -eu
+git_local() {
+  GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -c protocol.allow=never -c protocol.file.allow=always "$@"
+}
+PIN=$(git_local --git-dir="$HGL_AI_GIT_COMPILER" rev-parse HEAD)
+if [ "${HGL_AI_BUILD_COLD:-0}" = 1 ]; then
+  cache="$HGL_AI_BUILD_DIR/compiler-cache"
+else
+  cache="${XDG_CACHE_HOME:-${HOME:?HOME is not set}/.cache}/hgl-ai/hgl_core"
+fi
+t="$cache/compiler-release-$PIN"
+mkdir -p "$cache"
+exec 9>"$t.lock"
+flock -w 1800 9
+if [ ! -f "$t/.complete" ]; then
+  rm -rf "$t"
+  src="$HGL_AI_BUILD_DIR/hgl-compiler-src"
+  rm -rf "$src"
+  printf 'Cloning pinned compiler %s from the builder mirror\n' "$PIN"
+  git_local clone --quiet --no-local --template= -- "$HGL_AI_GIT_COMPILER" "$src"
+  git_local -C "$src" checkout --quiet --detach "$PIN"
+  git_local -C "$src" config submodule.spec/hgl_core.url "$HGL_AI_GIT_CORE"
+  git_local -C "$src" submodule update --init --quiet spec/hgl_core
+  mkdir -p "$t/bin"
+  (
+    cd "$src"
+    CARGO_TARGET_DIR="$HGL_AI_BUILD_DIR/hgl-compiler-target" cargo build --release --locked --bin hgl
+  )
+  cp "$HGL_AI_BUILD_DIR/hgl-compiler-target/release/hgl" "$t/bin/hgl"
+  cp "$src/HGRAPH_TAG" "$t/HGRAPH_TAG"
+  cp "$src/crates/hgl_hgraph/ci/unsupported_cases.toml" "$t/unsupported_cases.toml"
+  rm -rf "$src" "$HGL_AI_BUILD_DIR/hgl-compiler-target"
+  touch "$t/.complete"
+fi
+tag=$(cat -- "$t/HGRAPH_TAG")
+sdk="$HGL_SDK_HGRAPH_SDKS/hgraph-sdk-$tag"
+[ -f "$sdk/hgl-sdk.txt" ] || { echo "no hgraph SDK $tag under $HGL_SDK_HGRAPH_SDKS" >&2; exit 1; }
+{
+  printf 'HGL_BIN=%s\n' "$t/bin/hgl"
+  printf 'HGL_HGRAPH_SDK=%s\n' "$sdk"
+  printf 'HGL_UNSUPPORTED_CASES=%s\n' "$t/unsupported_cases.toml"
+} > "$HGL_AI_BUILD_DIR/hgl-core-compiler.env"
+'''
+platforms = ["linux"]
+paths = ["hgl/**", "tests/**/*.hgl", "recipes/**"]
+cargo_group = "compiler"
+memcap_gb = 8
+time = "30m"
+parser = "lines"
+patterns = { error = ['^error(\[[A-Za-z0-9]+\])?: .+$', '^cargo: error: .+$'], warning = ['^warning: .+$'] }
+needs = ["tool:cargo", "tool:git", "tool:flock", "sdk:hgraph-sdks", "sdk:hgraph-deps", "git:compiler", "git:core"]
+
+[[step]]
+name = "tests-cpp"
+run = '''
+set -eu
+env_file="$HGL_AI_BUILD_DIR/hgl-core-compiler.env"
+[ -f "$env_file" ] || { echo "tests-cpp: $env_file missing" >&2; exit 1; }
+hgl=$(sed -n 's/^HGL_BIN=//p' "$env_file" | head -n 1)
+sdk=$(sed -n 's/^HGL_HGRAPH_SDK=//p' "$env_file" | head -n 1)
+[ -x "$hgl" ] || { echo "tests-cpp: missing hgl at $hgl" >&2; exit 1; }
+[ -f "$sdk/hgl-sdk.txt" ] || { echo "tests-cpp: missing SDK at $sdk" >&2; exit 1; }
+export HGL_HGRAPH_SDK="$sdk"
+export PATH="$HGL_SDK_HGRAPH_DEPS/bin:$PATH"
+"$hgl" test hgl tests --target hgraph
+'''
+platforms = ["linux"]
+paths = ["hgl/**", "tests/**/*.hgl", "recipes/**"]
+# hgl-ai#1722: one CMake job at a time.
+env = { CXX = "g++-15", CMAKE_BUILD_PARALLEL_LEVEL = "1", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", LD_LIBRARY_PATH = "$HGL_SDK_HGRAPH_DEPS/lib" }
+cargo_group = "tests-cpp"
+memcap_gb = 16
+time = "40m"
+parser = "hgl-test"
+needs = ["step:compiler", "sdk:hgraph-deps", "tool:g++-15"]
