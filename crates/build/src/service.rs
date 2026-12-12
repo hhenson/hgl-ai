@@ -31,7 +31,9 @@ use tokio::sync::{Notify, mpsc, watch};
 
 use crate::cache::{Cache, Lease};
 use crate::driver::{self, Meta, Options};
-use crate::exec::{Cancel, CargoPaths, Checkout, Executor, HostError, Prep, Probe, Workspace, ssh};
+use crate::exec::{
+    Cancel, CargoPaths, Checkout, Executor, HostError, Prep, Probe, Unremoved, Workspace, ssh,
+};
 use crate::live::{self, Live};
 use crate::orphan;
 use crate::preflight;
@@ -1181,6 +1183,8 @@ async fn lane_loop(
             let mut probe_tick = None;
             let mut sweep_tick = None;
             let mut recipes = None;
+            // The cleanup failures last logged.
+            let mut reported = BTreeSet::new();
             let mut recovered = false;
             let mut taken_over = lane.conn.is_none();
             let mut adopted = false;
@@ -1306,25 +1310,29 @@ async fn lane_loop(
                     // holds open on Windows) must not hold the lane's queue (hgl-ai#1250).
                     let l = lane.clone();
                     let done = blocking(move || clean_leftovers(&l)).await;
-                    let why = done.as_ref().err().map(|e| {
-                        hgl_ai_proto::redact::single_line(
-                            &format!("leftovers not cleaned up: {e:?}"),
-                            200,
-                        )
-                    });
+                    let failed = done.err().map(leftover_lines);
+                    let why = failed.as_ref().map(leftover_reason);
                     let was = std::mem::replace(
                         &mut *lane.leftovers.lock().unwrap_or_else(|e| e.into_inner()),
                         why.clone(),
                     );
-                    match why {
+                    match failed {
                         None => {
                             lane.cleaned.store(true, Ordering::SeqCst);
+                            reported.clear();
                             if was.is_some() {
                                 tracing::info!(builder = %lane.label, "leftovers cleaned up");
                             }
                         }
-                        Some(why) if was.as_ref() != Some(&why) => {
-                            tracing::warn!(builder = %lane.label, "{why}; jobs are taken meanwhile and the cleanup retried each heartbeat")
+                        // The record has room for a summary; the log names each one.
+                        Some(failed) if failed != reported => {
+                            let n = failed.len();
+                            for (i, line) in failed.iter().enumerate() {
+                                let line = hgl_ai_proto::redact::single_line(line, 1000);
+                                tracing::warn!(builder = %lane.label, "leftover {}/{n}: {line}", i + 1);
+                            }
+                            tracing::warn!(builder = %lane.label, "{n} leftover failures; jobs are taken meanwhile and the cleanup retried each heartbeat");
+                            reported = failed;
                         }
                         Some(_) => {}
                     }
@@ -2249,6 +2257,25 @@ fn read_remote_owner(logs: &Path) -> Option<(i128, u64, u64)> {
     Some((locks, lease_gen, root_gen))
 }
 
+/// The failures of a cleanup pass, one each, in an order of their own: the passes read
+/// directories in any order.
+fn leftover_lines(e: HostError) -> BTreeSet<String> {
+    match e {
+        HostError::Failed(why) => why.lines().map(str::to_string).collect(),
+        HostError::Unreachable(why) => [format!("unreachable: {why}")].into(),
+    }
+}
+
+/// The builder record's `reason` for `failed`; the count leads, to survive shortening.
+fn leftover_reason(failed: &BTreeSet<String>) -> String {
+    let first = failed.first().map_or("", String::as_str);
+    let count = match failed.len() {
+        1 => String::new(),
+        n => format!("{n} failures, first: "),
+    };
+    hgl_ai_proto::redact::single_line(&format!("leftovers not cleaned up: {count}{first}"), 200)
+}
+
 /// One pass over the leftovers of an earlier run of this builder: the job directories no
 /// process of the lane uses, then the cache slots ([`Cache::clean`]). A pass may run beside
 /// this process's builds: it keeps every job directory recorded in use, and holds the
@@ -2284,7 +2311,10 @@ fn clean_leftovers(lane: &Lane) -> Result<(), HostError> {
         }
         None => Ok(()),
     };
-    jobs.and(cache)
+    let mut failed = Unremoved::default();
+    failed.note(jobs)?;
+    failed.note(cache)?;
+    failed.into_result()
 }
 
 /// Until the lane's remote is reachable; `false` when cancelled first.
@@ -3996,6 +4026,30 @@ mod tests {
     use hgl_ai_proto::build::StepSummary;
 
     use super::*;
+
+    /// r25 on #1851: every failure of a pass is kept, however long, and in any order; the
+    /// record's reason is bounded and counts them.
+    #[test]
+    fn leftover_failures_are_compared_whole() {
+        let long = "x".repeat(5000);
+        let lines = |why: String| leftover_lines(HostError::Failed(why));
+        let a = lines(format!("removing /a/{long}\nremoving /b\nremoving /c"));
+        assert_eq!(a.len(), 3);
+        assert_eq!(
+            a,
+            lines(format!("removing /c\nremoving /b\nremoving /a/{long}"))
+        );
+        assert_ne!(
+            a,
+            lines(format!("removing /a/{long}\nremoving /b\nremoving /d"))
+        );
+        let reason = leftover_reason(&a);
+        assert!(
+            reason.starts_with("leftovers not cleaned up: 3 failures, first: removing /a/"),
+            "{reason}"
+        );
+        assert!(reason.chars().count() <= 200, "{reason}");
+    }
 
     /// hgl-ai#1582: a lane stops a lease unconfirmed for half its `max_age` — before the
     /// bucket can expire it and another builder take the label — whatever the heartbeat.
