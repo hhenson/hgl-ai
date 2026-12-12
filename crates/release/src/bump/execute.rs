@@ -546,7 +546,28 @@ async fn run<G: Gh, L: LockAcquire, P: LandingProgress>(
             saved = None;
         }
     }
-    let (mut r, resumed) = if let Some(r) = saved.filter(|r| !r.done) {
+    // A reopened PR on the same base still owns its deterministic branch.
+    // Restore the verified head before delegating, even if a prior run marked
+    // the closed intent done. Never regenerate the timestamp on that branch.
+    let cancelled = fork
+        && saved.as_ref().is_some_and(|r| {
+            r.done
+                && r.landed.is_none()
+                && r.name == name
+                && r.base == latest
+                && r.extra.get("cancelled") == Some(&Value::Bool(true))
+        });
+    if cancelled
+        && let Some(r) = &mut saved
+        && let Some(n) = r.pr
+    {
+        let pr = bump_pull(forge, repo, n, r, &full, &author.login).await?;
+        if pr.state == "open" && !pr.merged {
+            r.done = false;
+            r.extra.remove("cancelled");
+        }
+    }
+    let (mut r, resumed) = if let Some(r) = saved.take_if(|r| !r.done) {
         if r.name != name
             || (r.revision != req.revision
                 && !recovering_merge
@@ -564,9 +585,18 @@ async fn run<G: Gh, L: LockAcquire, P: LandingProgress>(
                 "tap merge choice differs from the recorded release",
             ));
         }
+        if cancelled {
+            guard.check("restoring reopened release intent").await?;
+            journal.save(&r).await?;
+        }
         (r, true)
     } else {
         let plan = plan_snapshot(forge, author.public.as_ref(), req).await?;
+        if cancelled && saved.is_some_and(|r| r.base == plan.main && r.next == plan.next) {
+            return Err(invalid(
+                "bump PR closed without merging; reopen it to resume this version",
+            ));
+        }
         let r = Record {
             name: name.into(),
             base: plan.main,

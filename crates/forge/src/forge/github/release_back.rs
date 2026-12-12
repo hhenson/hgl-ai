@@ -177,6 +177,37 @@ impl<G: Gh> GithubProvider<G> {
         Ok(Some((value, next_link)))
     }
 
+    pub(in crate::forge) async fn release_blocked(&self, repo: &str) -> Result<bool> {
+        let url = format!(
+            "{}/repos/{}/{repo}/issues?state=open&labels=release-blocker&per_page=1",
+            self.api_base, self.owner
+        );
+        let (items, next) = self
+            .get_page(&url)
+            .await?
+            .ok_or_else(|| invalid("missing GitHub release blockers"))?;
+        let items = items
+            .as_array()
+            .ok_or_else(|| invalid("invalid GitHub release blockers"))?;
+        Ok(!items.is_empty() || next.is_some())
+    }
+
+    pub(in crate::forge) async fn pull_identity(
+        &self,
+        repo: &str,
+        number: u64,
+    ) -> Result<crate::forge::PullIdentity> {
+        let url = format!(
+            "{}/repos/{}/{repo}/pulls/{number}",
+            self.api_base, self.owner
+        );
+        let (raw, _) = self
+            .get_page(&url)
+            .await?
+            .ok_or_else(|| invalid("missing GitHub version PR"))?;
+        super::reads::parse_pull_identity(&raw, number)
+    }
+
     async fn fetch_pr_comments(&self, repo: &str, number: u64) -> Result<Vec<String>> {
         let mut bodies = Vec::new();
         let over_cap = || invalid("GitHub comments pagination incomplete: page limit reached");
@@ -479,5 +510,85 @@ impl ReleasePublicPort for GithubPublicProvider {
                     .map(str::to_string),
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::forge::release_back::providers_from_settings;
+    use hgl_ai_config::{Config, Forge, ForgeProfile, ForgeProvider, ReleaseConfig};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    #[tokio::test]
+    async fn named_working_profile_checks_versions_with_its_own_token() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = format!("http://{}", listener.local_addr().unwrap());
+        let token = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(token.path(), "working-token").unwrap();
+        let mut cfg = Config::new("fixture");
+        cfg.github.repos = vec!["alpha".into()];
+        cfg.forge = Some(Forge {
+            default_profile: Some("working".into()),
+            profiles: BTreeMap::from([(
+                "working".into(),
+                ForgeProfile {
+                    provider: ForgeProvider::Github,
+                    owner: "team".into(),
+                    web_base: host.clone(),
+                    api_base: format!("{host}/api/v3"),
+                    clone_url: format!("{host}/{{owner}}/{{repo}}.git"),
+                },
+            )]),
+            ..Default::default()
+        });
+        cfg.release = Some(ReleaseConfig {
+            credentials: BTreeMap::from([("working".into(), token.path().display().to_string())]),
+            ..Default::default()
+        });
+        let settings = crate::Settings::from_config(&cfg).unwrap();
+        let fork = providers_from_settings(&settings, None, None).fork;
+        let head = "a".repeat(40);
+        let pull = serde_json::json!({
+            "number": 7, "state":"closed", "merged":false, "merge_commit_sha":null,
+            "draft":false, "mergeable":null, "mergeable_state":"unknown",
+            "head":{"sha":head,"ref":"bump","repo":{"full_name":"team/alpha"}},
+            "base":{"ref":"main","repo":{"full_name":"team/alpha"}}
+        })
+        .to_string();
+        let server = tokio::spawn(async move {
+            let issues = "issues?state=open&labels=release-blocker&per_page=1";
+            for (path, body) in [(issues, "[]"), (issues, "[{}]"), ("pulls/7", pull.as_str())] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut lines = BufReader::new(&mut stream).lines();
+                assert_eq!(
+                    lines.next_line().await.unwrap().unwrap(),
+                    format!("GET /api/v3/repos/team/alpha/{path} HTTP/1.1")
+                );
+                let mut authenticated = false;
+                while let Some(line) = lines.next_line().await.unwrap() {
+                    if line.is_empty() {
+                        break;
+                    }
+                    authenticated |=
+                        line.eq_ignore_ascii_case("authorization: Bearer working-token");
+                }
+                assert!(authenticated);
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        fork.check_version_blockers("alpha").await.unwrap();
+        let err = fork.check_version_blockers("alpha").await.unwrap_err();
+        assert!(err.to_string().contains("release-blocker"), "{err}");
+        assert!(
+            fork.closed_version_pull("alpha", 7, "bump", &head)
+                .await
+                .unwrap()
+        );
+        server.await.unwrap();
     }
 }

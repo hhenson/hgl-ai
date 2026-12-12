@@ -858,17 +858,27 @@ async fn fork_bump_recovers_the_version_branch_and_hands_off_only_the_verified_m
     assert_eq!(cancelled["done"], true);
     assert_eq!(cancelled["cancelled"], true);
     assert!(cancelled["landed"].is_null());
-    // Replay the pending snapshot for the independent merge-recovery case.
-    b.build_update("bump.tool", &reserved.value, retired.revision)
-        .await
-        .unwrap();
-    *closed.lock().unwrap() = false;
+    // Reopening an unchanged-base PR must restore the original intent.
     fleet.0.lock().unwrap().tag_taken = false;
+    let err = Box::pin(CURRENT.scope(http.clone(), run()))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("reopen it"), "{err}");
+    assert_eq!(
+        b.build_get("bump.tool").await.unwrap().unwrap().revision,
+        retired.revision
+    );
+    *closed.lock().unwrap() = false;
     *blocked.lock().unwrap() = true;
     let error = Box::pin(CURRENT.scope(http.clone(), run()))
         .await
         .unwrap_err();
     assert!(error.to_string().contains("release-blocker"), "{error}");
+    let restored = b.build_get("bump.tool").await.unwrap().unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&restored.value).unwrap(),
+        serde_json::from_slice::<Value>(&reserved.value).unwrap()
+    );
     *blocked.lock().unwrap() = false;
     let error = Box::pin(CURRENT.scope(
         http.clone(),

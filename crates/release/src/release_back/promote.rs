@@ -595,9 +595,6 @@ async fn pass_held(
             "release-back tick already handled".into(),
         ));
     }
-    if rec.attempt.is_none() {
-        super::version::retire_closed(fork_port, store, repo, lease).await?;
-    }
     let mut pass = Pass {
         lease,
         store,

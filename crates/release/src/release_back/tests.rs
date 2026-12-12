@@ -1057,6 +1057,9 @@ async fn bound_version_commit_caps_m_until_confirmed_or_superseded() {
     store.set_bump(
         "delta",
         BumpBinding {
+            name: None,
+            base: None,
+            head: None,
             pr: None,
             target: None,
             public_target: None,
@@ -1107,6 +1110,9 @@ async fn bound_version_commit_caps_m_until_confirmed_or_superseded() {
     store.set_bump(
         "delta",
         BumpBinding {
+            name: None,
+            base: None,
+            head: None,
             pr: None,
             target: None,
             public_target: None,
@@ -1129,6 +1135,9 @@ async fn bound_version_commit_caps_m_until_confirmed_or_superseded() {
     store.set_bump(
         "delta",
         BumpBinding {
+            name: None,
+            base: None,
+            head: None,
             pr: None,
             target: None,
             public_target: None,
@@ -1755,6 +1764,9 @@ async fn live_nats_bus_store_round_trips_records_bumps_and_intake() {
     assert!(!r2.message.contains("Fixes #88"));
 
     let bump_bytes = serde_json::to_vec(&BumpBinding {
+        name: None,
+        base: None,
+        head: None,
         pr: None,
         target: None,
         public_target: None,

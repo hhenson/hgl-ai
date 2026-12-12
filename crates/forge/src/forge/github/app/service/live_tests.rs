@@ -139,6 +139,23 @@ async fn fixture_signers_refresh_both_files_and_refuse_a_broader_fleet_grant() {
         "fixture-installation-fleet-1"
     );
     assert!(signer.publication_token("unconfigured").await.is_err());
+
+    let alias = dir.path().join("alias");
+    std::os::unix::fs::symlink(dir.path(), &alias).unwrap();
+    signer
+        .publications
+        .insert(second.clone(), alias.join("publication"));
+    // The exchange still accepts the second repository. Neither grant may
+    // be refreshed while its destination aliases the other.
+    for name in [repo, second] {
+        let err = signer.publication_token(name).await.unwrap_err();
+        assert!(err.to_string().contains("distinct"), "{err}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(&publication).unwrap(),
+        "fixture-installation-fleet-0"
+    );
+    signer.publications.insert(second.clone(), other);
     // Verification mints and validates both tokens without publishing either. A failed tick
     // leaves both old files alone; a redelivery gets an entirely fresh pair.
     for (generation, verify, overscope) in [

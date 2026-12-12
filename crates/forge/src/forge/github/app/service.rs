@@ -185,6 +185,21 @@ impl ReleaseCredentials {
                 "configure a separate absolute publication token path for a release repository",
             ));
         }
+        // Atomic replacement follows parent symlinks, but replaces the final
+        // directory entry itself. Resolve on this signer before minting and
+        // write through the same resolved parent.
+        let path = token_destination(path)?;
+        for (name, other) in &self.publications {
+            if name != repo && token_destination(other)? == path {
+                return Err(invalid("publication token destinations must be distinct"));
+            }
+        }
+        if path == token_destination(&self.api_file)? || path == token_destination(&self.push_file)?
+        {
+            return Err(invalid(
+                "publication token destination overlaps a release credential",
+            ));
+        }
         let token = self
             .apps
             .fleet
@@ -195,7 +210,7 @@ impl ReleaseCredentials {
                 &[repo.to_owned()],
             )
             .await?;
-        write_token(path, &token)
+        write_token(&path, &token)
     }
 
     /// systemd Accept=yes supplies an already-connected AF_UNIX socket as stdin.
@@ -268,6 +283,16 @@ impl ReleaseCredentials {
         }
         Ok(())
     }
+}
+
+fn token_destination(path: &Path) -> Result<PathBuf> {
+    let invalid_path = || invalid("cannot resolve runtime token destination");
+    let parent = path.parent().ok_or_else(invalid_path)?;
+    let name = path.file_name().ok_or_else(invalid_path)?;
+    Ok(parent
+        .canonicalize()
+        .map_err(|_| invalid_path())?
+        .join(name))
 }
 
 fn write_token(path: &Path, token: &str) -> Result<()> {

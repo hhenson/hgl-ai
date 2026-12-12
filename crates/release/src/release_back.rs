@@ -627,9 +627,12 @@ async fn prepare_release_for_pass(
     let base_fork_commit = baseline_state.base_fork_commit;
     let preserved_baseline = baseline_state.baseline;
 
-    let bump = store.load_bump(&repo).await?;
-    if let Some(bump) = &bump {
-        bump.check_git(&fork_ep, &public_ep)?;
+    let mut bump = store.load_bump(&repo).await?;
+    if let Some(binding) = &bump {
+        binding.check_git(&fork_ep, &public_ep)?;
+        if binding.closed_unmerged(fork_port, &repo).await? {
+            bump = None;
+        }
     }
     let (fork_commit, version) =
         choose_target_commit(&ws, &base_fork_commit, &fork_main, bump.as_ref()).await?;

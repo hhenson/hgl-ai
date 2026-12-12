@@ -101,6 +101,12 @@ pub struct BumpBinding {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<GitPin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_target: Option<GitPin>,
@@ -119,6 +125,26 @@ pub struct BumpBinding {
 }
 
 impl BumpBinding {
+    /// The watcher can read the owner's bump journal but cannot change it.
+    /// Verify closure against this snapshot on every pass so reopening the
+    /// same PR restores the reservation without losing the planned head.
+    pub(super) async fn closed_unmerged(
+        &self,
+        fork: &dyn super::ReleaseForgePort,
+        repo: &str,
+    ) -> Result<bool> {
+        if self.done || self.superseded || self.landed.is_some() {
+            return Ok(false);
+        }
+        let (Some(number), Some(name), Some(base), Some(head)) =
+            (self.pr, &self.name, &self.base, &self.head)
+        else {
+            return Ok(false);
+        };
+        let branch = format!("release-bump/{name}/{}/{base}", self.next);
+        fork.closed_version_pull(repo, number, &branch, head).await
+    }
+
     pub(super) fn check_git(&self, fork: &GitEndpoint, public: &GitEndpoint) -> Result<()> {
         if !self.done
             && !self.superseded
