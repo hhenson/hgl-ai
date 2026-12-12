@@ -4,7 +4,7 @@
 #
 # Compiler pin: hgl-compiler main at 480102a3367ea6571e01cf2f44638ab769ae3036
 # (2026.12.12, HGRAPH_TAG 0.9.35), so Core pull requests are gated against the
-# current compiler. Its spec/hgl_core gitlink is the core pin below.
+# current compiler. Its Core spec gitlink is the core pin below.
 #
 # The compiler step builds hgl with --release (hgl-ai#1723): the rejection
 # cases run about 7x faster than on a debug build, for a few seconds more to
