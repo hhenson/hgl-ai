@@ -2,7 +2,7 @@ use super::*;
 
 #[tokio::test]
 async fn mixed_case_train_order_cannot_displace_a_bump() {
-    use crate::{release::ReleaseLock, train};
+    use crate::{release::ReleaseLock, testutil::forgejo::Fixture, train};
 
     let Some(h) = hub() else { return };
     let (a, b) = (bus(&h).await, bus(&h).await);
@@ -10,14 +10,16 @@ async fn mixed_case_train_order_cannot_displace_a_bump() {
         .await
         .unwrap();
     let epoch = a.build_revision("landing.tool").await.unwrap();
-    let edit = train::edit_order(
-        &FakeGh::default(),
-        &settings(),
-        &b,
-        "Tool",
-        train::OrderEdit::Set(vec![12]),
-    )
-    .await;
+    let fx = Fixture::new(&["tool"]);
+    let edit = fx
+        .run(train::edit_order(
+            &fx.gh,
+            &fx.s,
+            &b,
+            "Tool",
+            train::OrderEdit::Set(vec![12]),
+        ))
+        .await;
     assert!(matches!(edit, Err(Error::Invalid(msg)) if msg.contains("Use tool")));
     let alias = LandLock::acquire_named(&b, "lock.land.Tool", "other", Duration::ZERO).await;
     assert!(matches!(alias, Err(Error::Invalid(_))));
