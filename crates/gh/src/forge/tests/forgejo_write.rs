@@ -20,7 +20,8 @@ use crate::forge::forgejo::findings::{self, ThreadKey};
 use crate::forge::http::{Boxed, Method, Reply, Request as HttpRequest, Transport};
 use crate::forge::write::conformance::{self as wc, Fact, Harness, Run};
 use crate::forge::{
-    BranchMerge, ForgeWrite, GitlinkCommit, NewPullRequest, Rerun, ThreadReply, ThreadResolution,
+    BranchMerge, CommentOutcome, ForgeWrite, GitlinkCommit, NewPullRequest, PostedComment, Rerun,
+    ThreadReply, ThreadResolution,
 };
 use crate::thread_resolve::{self, Asker, Request};
 
@@ -74,6 +75,8 @@ struct State {
     /// A submitted review is recorded as still pending.
     review_pending: bool,
     comment_status: u16,
+    /// How an accepted comment is answered; [`Answer::Status`] is `comment_status`'s.
+    comment_answer: Answer,
     comment_time: Option<&'static str>,
     writes: Vec<(String, Option<Value>)>,
     reviews_reads: usize,
@@ -115,6 +118,7 @@ impl Fake {
                 review_as_approval: false,
                 review_pending: false,
                 comment_status: 201,
+                comment_answer: Answer::Ok,
                 comment_time: Some("2026-12-03T10:00:00Z"),
                 writes: Vec::new(),
                 reviews_reads: 0,
@@ -346,7 +350,14 @@ impl Fake {
                     c["created_at"] = json!(t);
                 }
                 s.issue_comments.push(c.clone());
-                Ok(Self::json(201, c))
+                match s.comment_answer {
+                    Answer::Lost => Err(Error::Response {
+                        what: "forge request".into(),
+                        msg: "reading the reply failed".into(),
+                    }),
+                    Answer::Truncated => Ok(Reply::new(201, "{\"id\":")),
+                    _ => Ok(Self::json(201, c)),
+                }
             }
             (Method::Post, p) if p == format!("{R}/issues/7/labels") => {
                 let name = b["labels"][0].as_str().unwrap().to_owned();
@@ -1450,6 +1461,38 @@ async fn labels_are_by_name_and_a_numeric_name_is_never_an_id() {
     forge.remove_label("alpha", 7, "ready").await.unwrap();
     assert_eq!(deletes(&fx), before);
     assert_eq!(fx.fake.state.lock().unwrap().issue_labels, ["tier-2"]);
+}
+
+/// hgl-ai#1838: the success status settles a comment, so a body that does not read is
+/// `Posted` with no time. A transport lost after the write is an error, and the retry reads
+/// the comment back instead of writing it again.
+#[tokio::test]
+async fn an_unreadable_comment_answer_is_posted_and_a_lost_one_is_read_back_on_retry() {
+    let fx = Fx::new();
+    let forge = fx.forge(None);
+    let s = settings();
+    let writes = || fx.fake.writes().len();
+
+    fx.fake.set(|f| f.comment_answer = Answer::Truncated);
+    let posted = forge
+        .post_comment_unless_declined("alpha", 7, "findings")
+        .await
+        .unwrap();
+    assert_eq!(
+        posted,
+        CommentOutcome::Posted(PostedComment { created_at: None })
+    );
+    assert_eq!(writes(), 1);
+
+    fx.fake.set(|f| f.comment_answer = Answer::Lost);
+    let post = async || {
+        let text = "[claude] Approved: read in full";
+        crate::verdict::post_once(&forge, &s, "alpha", 7, "Approved", HEAD, text).await
+    };
+    assert!(matches!(post().await, Err(Error::Response { .. })));
+    assert_eq!(writes(), 2);
+    post().await.unwrap();
+    assert_eq!(writes(), 2);
 }
 
 #[tokio::test]

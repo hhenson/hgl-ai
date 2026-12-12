@@ -163,7 +163,7 @@ fn operation_marker(action: &str, repo: &str, number: u64, head: &str, body: &st
 /// timeout) finds what the first attempt made instead of posting a second comment. Two
 /// verdicts at different heads, or of different kinds, never stand for one another, whatever
 /// their text says.
-async fn post_once(
+pub(crate) async fn post_once(
     forge: &impl Forge,
     s: &Settings,
     repo: &str,

@@ -17,7 +17,10 @@
 use serde_json::{Value, json};
 
 use super::findings::{self, Resolved};
-use super::{Conversation, ForgejoForge, MAX_JSON, check_sha, parse_review, resp, sha_at, str_at};
+use super::{
+    Conversation, DRAFT_PREFIX, ForgejoForge, MAX_JSON, check_sha, parse_review, resp, sha_at,
+    str_at,
+};
 use crate::forge::Fence;
 use crate::forge::http::{Method, Reply, Request};
 use crate::forge::{
@@ -27,8 +30,6 @@ use crate::forge::{
 };
 use crate::{Error, Result, invalid};
 
-/// Forgejo's default work-in-progress prefix: a pull request so titled is a draft.
-const DRAFT_PREFIX: &str = "WIP: ";
 /// Longest reply taken (Forgejo's own limit is larger).
 const MAX_REPLY: usize = 32 * 1024;
 

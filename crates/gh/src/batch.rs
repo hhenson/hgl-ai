@@ -679,5 +679,7 @@ pub async fn drop<G: Gh>(
     result
 }
 
+#[cfg(all(test, feature = "integration-tests"))]
+mod draft_title_tests;
 #[cfg(test)]
 mod tests;
