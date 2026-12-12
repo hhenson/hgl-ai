@@ -98,8 +98,9 @@ impl Identity {
         {
             return None;
         }
-        // The trigger the builder gives the job (PR or main) changes which steps run.
-        let pr = job.issue > 0 || job.base.is_some();
+        // Selection and admission must agree even when the task number is
+        // only attribution for a foreground run.
+        let trigger = crate::selection::job_trigger(job, job.base.clone());
         // One lane only (hgl-ai#1662 slice 1): what makes a pass on one lane true of
         // another (architecture, SDKs, tools known only as present) is not verified, so
         // the label is part of every identity. Sharing across lanes is hgl-ai#1747.
@@ -111,12 +112,10 @@ impl Identity {
         let text = serde_json::json!({
             // Earlier records did not verify the prepared tree.
             "v": 2,
-            // Naming every step bypasses path filtering on a base build.
-            "unfiltered": job.base.is_some() && job.steps.is_some(),
+            "trigger": trigger,
             "repo": job.repo,
             "head": job.head,
             "base": job.base,
-            "pr": pr,
             "recipe": recipe_rev,
             "steps": plan,
             "keep_going": job.keep_going,
@@ -249,6 +248,13 @@ fn decide(
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Match {
+    Hit(String, ReuseKind),
+    /// Leader already visible on a miss. Its failure cannot answer this request.
+    Miss(Option<String>),
+}
+
 /// Check a new delivery before assigning it a place in the lane. This read
 /// grants no permission to run or publish. Admission checks again at claim.
 pub(crate) async fn matching<H: Hub>(
@@ -256,20 +262,20 @@ pub(crate) async fn matching<H: Hub>(
     me: &Me,
     identity: &Identity,
     policy: &Policy,
-) -> Result<Option<(String, ReuseKind)>, StoreError> {
+) -> Result<Match, StoreError> {
     if !policy.dedupe {
-        return Ok(None);
+        return Ok(Match::Miss(None));
     }
     let Some((a, _)) = hub.read(&identity.key()).await? else {
-        return Ok(None);
+        return Ok(Match::Miss(None));
     };
     if a.identity != identity.as_str() || a.v != ADMISSION_VERSION {
-        return Ok(None);
+        return Ok(Match::Miss(Some(a.leader)));
     }
     Ok(match decide(&a, me, policy, hub.now(), None, false) {
-        Step::Lead => None,
-        Step::Follow => Some((a.leader, ReuseKind::Attached)),
-        Step::Answer(how) => Some((a.leader, how)),
+        Step::Lead => Match::Miss(Some(a.leader)),
+        Step::Follow => Match::Hit(a.leader, ReuseKind::Attached),
+        Step::Answer(how) => Match::Hit(a.leader, how),
     })
 }
 

@@ -1084,6 +1084,7 @@ mod tests {
 
     fn sample_job(id: &str, notify: Option<&str>) -> BuildJob {
         BuildJob {
+            worktree_trigger: None,
             at_ready: false,
             v: BUILD_VERSION,
             id: id.into(),

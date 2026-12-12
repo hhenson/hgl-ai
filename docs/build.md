@@ -361,7 +361,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   untouched; a builder of another OS user needs only read access to the source (git
   `upload-pack` applies no `safe.directory` check). It builds in the change's slot like any job, and never gives
   a verdict: `verdict` and `full` are refused, no `HGL_VERDICTS` key is written, and the
-  summary says `worktree` (text `+worktree`). Worktree jobs carry job format version 3.
+  summary says `worktree` (text `+worktree`). Worktree jobs use version 3 by default.
+  Version 4 carries the foreground trigger separately from the task number so
+  older builders refuse it. Pinned review runs use the full trigger.
   In a bridge turn, `build run` without `--platform` submits this snapshot to the
   builder labelled `cfg.host`. Without that builder or a task the managed path refuses
   the request. With `[builder] worktree = true` or `--detach` it returns the recorded
@@ -374,8 +376,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   Every newly created staging parent, including an absent work root, is made mode 0755;
   the staging directory is traversable and the published bundle mode 0444 regardless of the
   seat's umask. The builder fetches it read-only and removes that exact bundle on a terminal
-  outcome, retaining it across retries. Changed gitlinks and dirty submodules are
-  refused because the bundle contains only the pinned submodule commits. Ordinary `request::send` does not write `HGL_BUILD/run.<id>`; the builder
+  outcome, retaining it across retries. A rejected submission removes the
+  bundle. After an uncertain acknowledgement the builder sweeps unused bundles
+  a day after the notes retention period. Changed gitlinks and dirty submodules
+  are refused. The builder verifies all checked-out pins recursively. Ordinary `request::send` does not write `HGL_BUILD/run.<id>`; the builder
   does (hgl-ai#1530). It takes the jobs in its inbox as they arrive, up to 64 beyond its
   running builds. It ranks manual and landing jobs before at-Ready jobs, then by stream
   sequence within each class. Identical waiting jobs share one place (BUILD-26).
@@ -640,7 +644,7 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
 - **BUILD-26 — Admission (hgl-ai#1662).** Identical non-gate builder jobs on
   one lane share one execution, whatever client sent them. At inbox acceptance and
   again at claim, before checkout, the lane computes the job's identity from the lane's label, repository, head,
-  `base` commit, PR or main trigger, recipe revision, the effective step plan,
+  `base` commit, execution trigger, recipe revision, the effective step plan,
   `keep_going`, `cold`, worktree, and the lane's platform, arch, executor, image, SDK
   prefixes and the versions of its configured tools and of the tools the plan needs. A
   lane admits nothing before it has probed its configured tools. Requester, seat, issue
@@ -652,6 +656,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   rank and id. A subscriber to running work or a recent pass needs no slot. Until
   the leader's claim resolves, its subscribers wait for that decision. The durable
   inbox retains every delivery until publication, so a restart repeats admission.
+  During handover the incoming lane rechecks held identities for new leaders
+  until the outgoing process releases its last slot.
   A subscriber that needs to run returns to the inbox for a slot.
 
   The builder checks the requested snapshot commit or prepared merge tree, the

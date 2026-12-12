@@ -1126,11 +1126,16 @@ async fn a_builder_receipt_resumes_the_existing_task_session() {
     stop(tx, j).await;
 }
 
-/// Opted-in worktree staging is inside the real turn's writable profile roots.
+/// Both foreground and detached turns stage inside the real writable profile.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn worktree_snapshot_root_is_writable_in_the_codex_profile() {
+    check_snapshot_root(false).await;
+    check_snapshot_root(true).await;
+}
+
+async fn check_snapshot_root(detached: bool) {
     let mut h = harness();
-    h.cfg.builder.worktree = true;
+    h.cfg.builder.worktree = detached;
     let root = h.root.join("work/snapshots");
     let write = cfg!(target_os = "macos")
         .then(|| format!("printf granted > '{}/probe'\n", root.display()))

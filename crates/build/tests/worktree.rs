@@ -625,6 +625,105 @@ fn a_submitted_snapshot_survives_later_edits_and_cannot_be_replaced() {
     rig.ex.cleanup(&ws).unwrap();
 }
 
+/// A clean index and worktree can still be missing the contents of a gitlink.
+#[test]
+fn a_skipped_nested_submodule_cannot_supply_a_tested_tree() {
+    use hgl_ai_build::{Recipe, driver, exec};
+    use hgl_ai_proto::build::BuildStatus;
+    let rig = Rig::new();
+    let add = |cwd: &Path, url: &Path| {
+        git(
+            cwd,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "--quiet",
+                url.to_str().unwrap(),
+                "dep",
+            ],
+        );
+    };
+    let middle = rig.root.join("middle");
+    git(
+        &rig.root,
+        &["clone", "--quiet", rig.origin.to_str().unwrap(), "middle"],
+    );
+    add(&middle, &rig.origin);
+    git(
+        &middle,
+        &[
+            "config",
+            "-f",
+            ".gitmodules",
+            "submodule.dep.update",
+            "none",
+        ],
+    );
+    git(
+        &middle,
+        &["commit", "--quiet", "-am", "skip nested dependency"],
+    );
+    add(&rig.seat, &middle);
+    git(&rig.seat, &["add", "-A"]);
+    git(&rig.seat, &["commit", "--quiet", "-m", "pinned dependency"]);
+    let src = rig.seat.display().to_string();
+    let ws = exec::Workspace {
+        src,
+        build: rig.root.join("build").display().to_string(),
+        tmp: rig.root.join("tmp").display().to_string(),
+        job: None,
+        clone: None,
+        base_sha: None,
+        slot: false,
+    };
+    let meta = driver::Meta {
+        repo: "demo".into(),
+        builder_job: true,
+        head: Some(git(&rig.seat, &["rev-parse", "HEAD"])),
+        ..Default::default()
+    };
+    let opts = driver::Options {
+        log_dir: rig.root.join("logs"),
+        ..Default::default()
+    };
+    let recipe = Recipe::parse("repo='demo'\n[[step]]\nname='check'\nrun='true'\n").unwrap();
+    let run = || {
+        driver::drive(
+            &rig.ex,
+            &ws,
+            &recipe,
+            &meta,
+            &opts,
+            &exec::Cancel::default(),
+            &mut |_| {},
+        )
+        .summary
+    };
+    assert!(
+        git(
+            &rig.seat,
+            &["status", "--porcelain", "--ignore-submodules=none"]
+        )
+        .is_empty()
+    );
+    assert!(
+        git(&rig.seat, &["submodule", "status", "--recursive"])
+            .lines()
+            .any(|l| l.starts_with('-'))
+    );
+    let missing = run();
+    assert_eq!(missing.status, BuildStatus::NotRun, "{missing:?}");
+    assert!(missing.tree.is_none());
+    assert!(
+        missing
+            .reason
+            .unwrap()
+            .contains("verify the prepared checkout")
+    );
+}
+
 #[test]
 fn a_dirty_or_locally_advanced_submodule_is_refused() {
     let rig = Rig::new();
@@ -654,6 +753,10 @@ fn a_dirty_or_locally_advanced_submodule_is_refused() {
     assert!(stage().unwrap_err().contains("submodule"));
     git(&dep, &["add", "extra"]);
     git(&dep, &["commit", "--quiet", "-m", "unpublished pin"]);
+    assert!(stage().unwrap_err().contains("submodule"));
+    std::fs::remove_dir_all(&dep).unwrap();
+    assert!(stage().unwrap_err().contains("submodule"));
+    std::fs::write(&dep, "a file instead").unwrap();
     assert!(stage().unwrap_err().contains("submodule"));
 }
 

@@ -230,7 +230,8 @@ fn checkout_repo(exec: &dyn Executor, ws: &Workspace) -> Option<String> {
     repo_from_url(out.stdout.trim())
 }
 
-fn repo_from_url(url: &str) -> Option<String> {
+/// A known origin name can be checked before exporting a worktree.
+pub fn repo_from_url(url: &str) -> Option<String> {
     if url.lines().count() != 1 {
         return None;
     }
@@ -282,7 +283,7 @@ fn step_rejection_reason(
 /// Why a checkout of `checkout` must not run a recipe for `recipe_repo` recorded as
 /// `meta_repo`'s build (hgl-ai#887). Both repositories are named, so the operator can
 /// tell which side the wrong one is. `None` when they agree.
-fn repository_mismatch(meta_repo: &str, recipe_repo: &str, checkout: &str) -> Option<String> {
+pub fn repository_mismatch(meta_repo: &str, recipe_repo: &str, checkout: &str) -> Option<String> {
     if meta_repo == checkout && recipe_repo == checkout {
         return None;
     }
@@ -357,6 +358,22 @@ fn verify_input(
     ])?
     .is_empty()
         || read(&["--no-replace-objects", "write-tree"])? != tree
+    {
+        return Err(fail());
+    }
+    // A clean superproject may have skipped initialization (update=none).
+    // A space means the submodule is present at the index commit. Git uses
+    // '-', '+' or 'U' for an absent, mismatched or conflicted checkout.
+    let modules = exec.git(
+        &ws.src,
+        &["--no-replace-objects", "submodule", "status", "--recursive"],
+    )?;
+    if !modules.ok
+        || modules
+            .stdout
+            .trim_start_matches('\u{feff}')
+            .lines()
+            .any(|line| !line.starts_with(' '))
     {
         return Err(fail());
     }

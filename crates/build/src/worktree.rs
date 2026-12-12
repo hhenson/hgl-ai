@@ -63,8 +63,9 @@ pub fn stage(src: &Path, work_root: &Path, id: &str) -> Result<Snapshot, String>
     // even an unchanged pin can hide dirty or untracked files. Check the private
     // index (including newly added gitlinks), overriding any ignore setting.
     let changed_link = |raw: String| {
-        raw.lines()
-            .any(|line| line.split_ascii_whitespace().nth(1) == Some("160000"))
+        raw.lines().any(|line| {
+            line.starts_with(":160000 ") || line.split_ascii_whitespace().nth(1) == Some("160000")
+        })
     };
     if changed_link(run_index(&[
         "diff-index",
@@ -151,6 +152,38 @@ pub fn stage(src: &Path, work_root: &Path, id: &str) -> Result<Snapshot, String>
         tree,
         source,
     })
+}
+
+/// Unconfirmed publishes can leave a bundle without a delivery. A day beyond
+/// the stream's retention, no new delivery can claim it. Keep even then if
+/// the hub still shows a nonterminal job or cannot confirm its state.
+pub(crate) async fn sweep(bus: &hgl_ai_bus::Bus, root: &Path, now: std::time::SystemTime) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(id) = name.to_str().and_then(|s| s.strip_suffix(".bundle")) else {
+            continue;
+        };
+        if check_build_id(id).is_err() || !entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        let Ok(modified) = entry.metadata().and_then(|m| m.modified()) else {
+            continue;
+        };
+        if now.duration_since(modified).unwrap_or_default() < hgl_ai_bus::ENDED_MAX_AGE {
+            continue;
+        }
+        match crate::store::run_get(bus, id).await {
+            Ok(Some(s)) if !s.status.is_final() => continue,
+            Err(_) => return,
+            _ => {}
+        }
+        if let Err(e) = std::fs::remove_file(entry.path()) {
+            tracing::warn!("removing expired worktree bundle for {id}: {e}");
+        }
+    }
 }
 
 /// A published job removes only the exact bundle this submission path staged for its id.

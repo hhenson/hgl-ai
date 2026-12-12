@@ -1277,6 +1277,9 @@ async fn lane_loop(
                     .take()
                     .is_some_and(|not_after| UtcClock.now_secs() <= not_after);
                 if (!recovered || scheduled) && ready && !adopted && lane.awake(&bus).await {
+                    if let Some(root) = lane.snapshot_root.as_deref() {
+                        crate::worktree::sweep(&bus, root, std::time::SystemTime::now()).await;
+                    }
                     let timeout = recovered.then_some(lane.turn_timeout);
                     match reconcile_runs(&bus, &lane, &lease, chrono::Utc::now(), timeout).await {
                         Ok(()) => recovered = true,
@@ -1425,6 +1428,8 @@ async fn lane_loop(
     let mut held = std::collections::BTreeMap::<u64, Held>::new();
     // Bridge only the gap from dispatch to the claim's admission CAS.
     let mut starting = Starting::new();
+    let mut draining = lane.outgoing().is_some();
+    let mut next_handover_check = tokio::time::Instant::now();
     let mut awaiting_probe = lane.admission.dedupe && !settings.toolchains.is_empty();
     // Jobs handed back at the held limit, by stream sequence, until pulled again or aged
     // out of the stream: still this lane's to account for, not older jobs elsewhere
@@ -1481,6 +1486,15 @@ async fn lane_loop(
             awaiting_probe = false;
             for h in held.values_mut().filter(|h| h.submission.key.is_none()) {
                 h.submission = submit(&bus, &lane, &settings, &h.job, &starting).await;
+            }
+        }
+        // A predecessor can register its slot before its admission CAS.
+        // Check through its last release, including a quick terminal result.
+        if draining {
+            draining = lane.outgoing().is_some();
+            if !draining || tokio::time::Instant::now() >= next_handover_check {
+                recheck_handover(&bus, &mut held).await;
+                next_handover_check = tokio::time::Instant::now() + Duration::from_millis(500);
             }
         }
         let order = held_order(&held);
@@ -2631,8 +2645,6 @@ async fn execute_job(
                 .map(|pool| pool.build(&job.repo, stored.revision)),
             only: job.steps.clone(),
             keep_going: job.keep_going,
-            // Remote builder jobs carry no external workflow event or tag trigger, so they
-            // classify as PR (`verdict`, `issue > 0`, or `base`) or `main` (`Trigger::Full`).
             // A full PR verdict still skips main/release-only steps while running every
             // PR-applicable step regardless of changed paths (hgl-ai#1385).
             trigger: crate::selection::job_trigger(job, ws.base_sha.clone()),
@@ -3122,6 +3134,50 @@ struct Submission {
     revision: Option<u64>,
     share: Option<Share>,
     starting: Option<watch::Sender<()>>,
+    handover: Option<HandoverCheck>,
+}
+
+struct HandoverCheck {
+    previous: Option<String>,
+}
+
+/// While the outgoing process drains, read each eligible held key once per
+/// poll. The claim still verifies identity, evidence and the leader's budget.
+async fn recheck_handover(bus: &Bus, held: &mut std::collections::BTreeMap<u64, Held>) {
+    use crate::admit::{BusHub, Hub};
+    let mut hub = BusHub {
+        bus,
+        show: |_| async {},
+    };
+    let mut leaders = std::collections::BTreeMap::new();
+    for h in held.values_mut() {
+        let sub = &mut h.submission;
+        if sub.share.is_some() {
+            continue;
+        }
+        let (Some(check), Some(key)) = (&sub.handover, &sub.key) else {
+            continue;
+        };
+        if let std::collections::btree_map::Entry::Vacant(slot) = leaders.entry(key) {
+            let leader = hub
+                .read(key)
+                .await
+                .ok()
+                .flatten()
+                .filter(|(a, _)| {
+                    a.v == hgl_ai_proto::build::ADMISSION_VERSION
+                        && hgl_ai_proto::build::admission_key(&a.identity) == *key
+                })
+                .map(|(a, _)| a.leader);
+            slot.insert(leader);
+        }
+        if let Some(leader) = &leaders[key]
+            && leader != &h.job.id
+            && Some(leader) != check.previous.as_ref()
+        {
+            sub.share = Some(Share::Attached(leader.clone()));
+        }
+    }
 }
 
 /// The inbox delivery is durable until publication, including through handover.
@@ -3149,6 +3205,8 @@ async fn submit(
         bus,
         show: |_| async {},
     };
+    let draining = lane.outgoing().is_some();
+    let mut handover = None;
     let share = if let Some((leader, rx)) = starting.get(&key)
         && leader != &job.id
         && rx.has_changed().is_ok()
@@ -3156,14 +3214,23 @@ async fn submit(
         Some(Share::Starting(leader.clone(), rx.clone()))
     } else {
         match admit::matching(&mut hub, &me, &identity, &lane.admission).await {
-            Ok(Some((id, hgl_ai_proto::build::ReuseKind::Attached))) => Some(Share::Attached(id)),
-            Ok(Some(_)) => Some(Share::Pass),
-            Ok(None) | Err(_) => None,
+            Ok(admit::Match::Hit(id, hgl_ai_proto::build::ReuseKind::Attached)) => {
+                Some(Share::Attached(id))
+            }
+            Ok(admit::Match::Hit(..)) => Some(Share::Pass),
+            Ok(admit::Match::Miss(previous)) => {
+                if draining {
+                    handover = Some(HandoverCheck { previous });
+                }
+                None
+            }
+            Err(_) => None,
         }
     };
     Submission {
         key: Some(key),
         revision: Some(stored.revision),
+        handover,
         share,
         starting: None,
     }

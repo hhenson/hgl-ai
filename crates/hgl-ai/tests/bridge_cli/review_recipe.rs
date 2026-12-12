@@ -11,7 +11,8 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-const REVIEW: &str = "repo='demo'\n[[step]]\nname='review-step'\nrun='echo verified-review-step'\n";
+const REVIEW: &str =
+    "repo='demo'\n[[step]]\nname='review-step'\non=['main']\nrun='echo verified-review-step'\n";
 const PLUGIN: &str = "hgl_jetbrains_plugin";
 const PLUGIN_RECIPE_HEAD: &str = "abcdef0123456789abcdef0123456789abcdef01";
 
@@ -29,7 +30,7 @@ async fn forge(head: &str, other: &str) -> (String, Arc<AtomicU8>) {
     let state = head_state.clone();
     let recipe = json!({
         "type": "file", "encoding": "base64", "sha": "a".repeat(40),
-        "content": "cmVwbz0nZGVtbycKW1tzdGVwXV0KbmFtZT0ncmV2aWV3LXN0ZXAnCnJ1bj0nZWNobyB2ZXJpZmllZC1yZXZpZXctc3RlcCcK"
+        "content": "cmVwbz0nZGVtbycKW1tzdGVwXV0KbmFtZT0ncmV2aWV3LXN0ZXAnCm9uPVsnbWFpbiddCnJ1bj0nZWNobyB2ZXJpZmllZC1yZXZpZXctc3RlcCcK"
     });
     let recipe_path = format!("/api/v1/repos/fixture/demo/contents/recipes/demo.toml?ref={head}");
     tokio::spawn(async move {
@@ -350,6 +351,7 @@ fn seat_imports_only_its_current_forge_recipe_and_runs_the_review_step() {
         .trim()
     );
     assert_eq!(summary["steps"][0]["name"], "review-step", "{summary}");
+    assert_eq!(summary["steps"][0]["status"], "pass", "{summary}");
     rt.block_on(async {
         let review = admin
             .build_get("review-recipe.demo")
@@ -387,7 +389,7 @@ async fn pull_forge(head: &str) -> String {
     });
     let recipe = json!({
         "type": "file", "encoding": "base64", "sha": "a".repeat(40),
-        "content": "cmVwbz0nZGVtbycKW1tzdGVwXV0KbmFtZT0ncmV2aWV3LXN0ZXAnCnJ1bj0nZWNobyB2ZXJpZmllZC1yZXZpZXctc3RlcCcK"
+        "content": "cmVwbz0nZGVtbycKW1tzdGVwXV0KbmFtZT0ncmV2aWV3LXN0ZXAnCm9uPVsnbWFpbiddCnJ1bj0nZWNobyB2ZXJpZmllZC1yZXZpZXctc3RlcCcK"
     });
     let recipe_path = format!("/api/v1/repos/fixture/demo/contents/recipes/demo.toml?ref={head}");
     let mut plugin_pull = pull.clone();
@@ -395,7 +397,7 @@ async fn pull_forge(head: &str) -> String {
     plugin_pull["head"]["sha"] = json!(PLUGIN_RECIPE_HEAD);
     let mut plugin_recipe = recipe.clone();
     plugin_recipe["content"] = json!(
-        "cmVwbz0naGdsX2pldGJyYWluc19wbHVnaW4nCltbc3RlcF1dCm5hbWU9J3Jldmlldy1zdGVwJwpydW49J2VjaG8gdmVyaWZpZWQtcmV2aWV3LXN0ZXAnCg=="
+        "cmVwbz0naGdsX2pldGJyYWluc19wbHVnaW4nCltbc3RlcF1dCm5hbWU9J3Jldmlldy1zdGVwJwpvbj1bJ21haW4nXQpydW49J2VjaG8gdmVyaWZpZWQtcmV2aWV3LXN0ZXAnCg=="
     );
     let plugin_recipe_path = format!(
         "/source/api/v1/repos/recipe-owner/hgl-ai/contents/recipes/{PLUGIN}.toml?ref={PLUGIN_RECIPE_HEAD}"

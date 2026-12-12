@@ -19,7 +19,8 @@ use hgl_ai_gh::exec::GhLaunch;
 use hgl_ai_proto::Seat;
 use hgl_ai_proto::build::{
     BUILD_VERSION, BuildJob, BuildStatus, COLD_BUILD_VERSION, Platform, StepStatus, Summary,
-    VerdictValue, VerdictWord, WORKTREE_BUILD_VERSION, check_build_id, new_build_id, reply_seat,
+    TRIGGER_BUILD_VERSION, VerdictValue, VerdictWord, WORKTREE_BUILD_VERSION, check_build_id,
+    new_build_id, reply_seat,
 };
 use hgl_ai_tree::Git;
 use hgl_ai_tree::layout::{CLONES, INBOX, SALVAGE, SNAPSHOTS, parse_task_dir_name};
@@ -1211,7 +1212,6 @@ async fn run_worktree(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         (a.pr_base.is_some(), "--pr-base"),
         (a.log_dir.is_some(), "--log-dir"),
         (a.build_dir.is_some(), "--build-dir"),
-        (a.timeout.is_some(), "--timeout"),
     ] {
         if given {
             bail!("{what} is not used by a host-builder worktree run");
@@ -1240,6 +1240,13 @@ async fn run_worktree(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
             task.issue
         );
     }
+    if git_out(&src, &["rev-parse", "--show-prefix"]).is_some_and(|s| s.is_empty())
+        && let Some(url) = git_out(&src, &["remote", "get-url", "origin"])
+        && let Some(checkout) = driver::repo_from_url(&url)
+        && let Some(why) = driver::repository_mismatch(&repo, &stored.recipe.repo, &checkout)
+    {
+        return Err(NotReady(why).into());
+    }
     let issue = task.issue;
     let builders = bus.builders().await?;
     let steps = revision_steps(
@@ -1258,10 +1265,22 @@ async fn run_worktree(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         eprintln!("{line}");
     }
     // Staged once a builder is chosen; `head` and `source` are the snapshot's.
+    let worktree_trigger = if a.recipe_rev.is_some() {
+        Some(Trigger::Full)
+    } else if !cfg.builder.worktree {
+        Some(local_trigger(None, false))
+    } else {
+        None
+    };
     let mut job = BuildJob {
+        v: if worktree_trigger.is_some() {
+            TRIGGER_BUILD_VERSION
+        } else {
+            WORKTREE_BUILD_VERSION
+        },
+        worktree_trigger,
         at_ready: false,
         train_base: Vec::new(),
-        v: WORKTREE_BUILD_VERSION,
         id: id.clone(),
         repo: repo.clone(),
         head: String::new(),
@@ -1304,13 +1323,33 @@ async fn run_worktree(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         hgl_ai_build::worktree::stage(&src, &cfg.work_root()?, &id).map_err(anyhow::Error::msg)?;
     job.head = snapshot.head.clone();
     job.source = Some(snapshot.source.display().to_string());
-    // A failed publish can be a lost acknowledgement. Only terminal builder
-    // cleanup may retire the bundle once publication has been attempted.
-    hgl_ai_build::request::send(&bus, seat, &b, &job).await?;
+    let discard = hgl_ai_build::worktree::ConsumedSnapshot::of(snapshot.source.parent(), &job);
+    let note = hgl_ai_build::request::note(seat, &b, &job)?;
+    job.check(&note).map_err(anyhow::Error::msg)?;
+    // Cancellation during publish is ambiguous too. From here only a
+    // confirmed rejection can retire the input before the builder does.
+    discard.retain();
+    match bus.send_tracked(&note).await {
+        Ok(_) => {}
+        Err(hgl_ai_bus::NoteSendError::Rejected(e)) => {
+            drop(hgl_ai_build::worktree::ConsumedSnapshot::of(
+                snapshot.source.parent(),
+                &job,
+            ));
+            return Err(e.into());
+        }
+        Err(hgl_ai_bus::NoteSendError::Unconfirmed(e)) => {
+            bail!(
+                "build {id} may have been submitted to {}: {e}. Check `hgl-ai build status {id}`",
+                b.label
+            );
+        }
+    }
     await_record(&bus, &job, &b.label).await?;
     if foreground {
-        let Some(s) = wait_remote(&bus, &id, None, None).await? else {
-            bail!("build {id} has not ended");
+        let Some(s) = wait_remote(&bus, &id, Some(&b.label), a.timeout).await? else {
+            eprintln!("hgl-ai: build {id} has not ended; `hgl-ai build wait {id}`");
+            return Ok(EXIT_FAIL);
         };
         print_summary(ctx, &s);
         return Ok(s.status.exit_code());
@@ -1384,6 +1423,7 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     let id = new_build_id();
     let reply = reply_seat(&id)?;
     let mut job = BuildJob {
+        worktree_trigger: None,
         at_ready: false,
         train_base: Vec::new(),
         v: if a.cold {
@@ -1559,6 +1599,19 @@ async fn recorded_within<F: std::future::Future<Output = anyhow::Result<bool>>>(
     )))
 }
 
+async fn with_progress<T>(
+    receipt: impl Future<Output = T>,
+    progress: impl Future<Output = ()>,
+    budget: Duration,
+) -> T {
+    tokio::pin!(receipt);
+    tokio::select! {
+        biased;
+        answer = &mut receipt => answer,
+        _ = tokio::time::timeout(budget, progress) => receipt.await,
+    }
+}
+
 /// Wait for the receipt of `id`, or the hub's final summary of it. With `builder`, give up
 /// when its record is gone for three checks in a row (the job stays in its inbox).
 async fn wait_remote(
@@ -1574,24 +1627,6 @@ async fn wait_remote(
     let mut seen = 0;
     let mut shown = None;
     loop {
-        if let Some(s) = store::run_get(bus, id).await?
-            && !s.status.is_final()
-        {
-            let state = (s.host, s.status, s.queue_position, s.reason);
-            if shown.as_ref() != Some(&state) {
-                let place = state
-                    .2
-                    .map(|n| format!(", position {n}"))
-                    .unwrap_or_default();
-                let why = state
-                    .3
-                    .as_deref()
-                    .map(|s| format!(" ({})", hgl_ai_proto::redact::single_line(s, 240)))
-                    .unwrap_or_default();
-                eprintln!("build {id} on {}: {}{place}{why}", state.0, state.1);
-                shown = Some(state);
-            }
-        }
         let left = deadline.map(|d| d.saturating_duration_since(Instant::now()));
         if left.is_some_and(|l| l.is_zero()) {
             return Ok(None);
@@ -1599,7 +1634,30 @@ async fn wait_remote(
         let step = left.unwrap_or(Duration::MAX).min(Duration::from_secs(30));
         // Only the builder's receipt of this build counts; another note on the address
         // (a stray or a forged one) is passed over once, the hub's copy standing in.
-        let received = bus.next_build_reply(&reply, seen, step).await?;
+        // Progress is advisory. An unavailable KV lookup cannot delay the
+        // receipt, consume extra wait time, or fail the wait.
+        let progress = async {
+            if let Ok(Some(s)) = store::run_get(bus, id).await
+                && !s.status.is_final()
+            {
+                let state = (s.host, s.status, s.queue_position, s.reason);
+                if shown.as_ref() != Some(&state) {
+                    let place = state
+                        .2
+                        .map(|n| format!(", position {n}"))
+                        .unwrap_or_default();
+                    let why = state
+                        .3
+                        .as_deref()
+                        .map(|s| format!(" ({})", hgl_ai_proto::redact::single_line(s, 240)))
+                        .unwrap_or_default();
+                    eprintln!("build {id} on {}: {}{place}{why}", state.0, state.1);
+                    shown = Some(state);
+                }
+            }
+        };
+        let received =
+            with_progress(bus.next_build_reply(&reply, seen, step), progress, step).await?;
         let quiet_poll = received.is_none();
         let moved = hgl_ai_build::request::movement(bus, id).await?;
         if let Some((reply, msg_id)) = received {
@@ -1709,6 +1767,7 @@ async fn compare(ctx: &Ctx, a: CompareArgs) -> anyhow::Result<i32> {
             None => {
                 let id = new_build_id();
                 let job = BuildJob {
+                    worktree_trigger: None,
                     at_ready: false,
                     train_base: Vec::new(),
                     v: if cold {
@@ -3229,6 +3288,23 @@ mod tests {
         assert_eq!(s.status, BuildStatus::Stopped);
         assert_eq!(s.steps[1].status, StepStatus::Stopped);
         assert_eq!(s.reason.as_deref(), Some("the build's process is gone"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn progress_cannot_delay_a_receipt_or_run_past_the_wait_budget() {
+        let budget = Duration::from_secs(3);
+        let start = tokio::time::Instant::now();
+        let received = with_progress(async { 7 }, std::future::pending(), budget).await;
+        assert_eq!(received, 7);
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let receipt = async { rx.await.unwrap_err() };
+        let progress = async {
+            std::future::pending::<()>().await;
+            drop(tx);
+        };
+        with_progress(receipt, progress, budget).await;
+        assert_eq!(start.elapsed(), budget);
     }
 
     /// hgl-ai#1530: a job sent and not waited for counts as sent only once the hub records

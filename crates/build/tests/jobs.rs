@@ -349,6 +349,7 @@ impl Rig {
 
     fn job(&self, id: &str, head: &str) -> BuildJob {
         BuildJob {
+            worktree_trigger: None,
             at_ready: false,
             train_base: Vec::new(),
             v: BUILD_VERSION,
@@ -4405,6 +4406,116 @@ async fn waiting(r: &Rig) -> Option<(u32, String)> {
         .find(|b| b.label == "lab1")
         .and_then(|b| b.waiting)
         .map(|w| (w.jobs, w.reason))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restart_sweeps_only_expired_unclaimed_bundles() {
+    let Some(mut r) = Rig::start().await else {
+        return;
+    };
+    r.halt().await;
+    let root = r.root.join("work/snapshots");
+    std::fs::create_dir_all(&root).unwrap();
+    let expired = root.join("20261211-150000-aaaaaa.bundle");
+    let recent = root.join("20261211-150001-bbbbbb.bundle");
+    let unrelated = root.join("other.bundle");
+    for path in [&expired, &unrelated] {
+        std::fs::File::create(path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+    }
+    std::fs::write(&recent, "recent").unwrap();
+    let (stop, svc) = r.second();
+    r.stop = stop;
+    r.svc = Some(svc);
+    until("an unclaimed expired bundle remained", || async {
+        !expired.exists()
+    })
+    .await;
+    assert!(recent.exists() && unrelated.exists());
+    r.stop().await;
+}
+
+/// A registered outgoing slot may still be waiting for its admission CAS
+/// when its successor reads the inbox. Delay visibility of that record until
+/// the successor has ranked the repeat. No pass window can rescue a miss.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn handover_attaches_a_held_job_when_the_outgoing_admission_appears() {
+    use hgl_ai_proto::build::ADMISSION_PREFIX;
+    let Some(r) = Rig::start_with(Opts {
+        dedupe: true,
+        concurrency: Some(1),
+        ..Opts::default()
+    })
+    .await
+    else {
+        return;
+    };
+    let go = r.root.join("go");
+    let _release = GoOnDrop(go.clone());
+    store::recipe_put(&r.bus, &queue_recipe(&r.root), None)
+        .await
+        .unwrap();
+    until("the lane did not probe git", || async {
+        r.lane.record().toolchains.contains_key("git")
+    })
+    .await;
+    let leader = step_job(&r, "20261211-140000-aaaaaa", "long");
+    r.send(&leader).await;
+    until("the outgoing step did not start", || async {
+        marks(&r).len() == 1
+    })
+    .await;
+    let keys = r.bus.build_keys(ADMISSION_PREFIX).await.unwrap();
+    assert_eq!(keys.len(), 1);
+    let key = &keys[0];
+    let record = r.bus.build_get(key).await.unwrap().unwrap();
+    r.bus.build_del(key).await.unwrap();
+
+    let mut cfg = r.cfg.clone();
+    cfg.builder.reuse_pass_hours = 0;
+    let (stop, _hup, incoming) = r.incoming(&cfg, None);
+    let _ = r.hup.send(true);
+    until("the incoming builder did not take the label", || async {
+        r.bus
+            .builders()
+            .await
+            .unwrap()
+            .iter()
+            .any(|b| b.outgoing.is_some() && b.toolchains.contains_key("git"))
+    })
+    .await;
+    let repeat = step_job(&r, "20261211-140001-bbbbbb", "long");
+    r.send(&repeat).await;
+    until("the incoming builder did not rank the repeat", || async {
+        queued(&r, &repeat.id)
+            .await
+            .is_some_and(|p| p.1.contains("outgoing PID"))
+    })
+    .await;
+    r.bus.build_put(key, &record.value).await.unwrap();
+    until("the repeat stayed in the queue after admission", || async {
+        store::run_get(&r.bus, &repeat.id)
+            .await
+            .unwrap()
+            .is_some_and(|s| {
+                s.status == BuildStatus::Running
+                    && s.reason.is_some_and(|why| why.contains(&leader.id))
+            })
+    })
+    .await;
+    std::fs::write(go, "").unwrap();
+    assert_eq!(r.receipt(&leader.id).await.status, BuildStatus::Pass);
+    assert_eq!(r.receipt(&repeat.id).await.reused.unwrap().from, leader.id);
+    assert_eq!(marks(&r).len(), 2);
+    let _ = stop.send(true);
+    tokio::time::timeout(Duration::from_secs(60), incoming)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    r.stop().await;
 }
 
 /// A pass answers even while a different build fills the lane. Two fresh

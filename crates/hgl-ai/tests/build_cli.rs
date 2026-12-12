@@ -1558,20 +1558,67 @@ fn worktree_submission_and_turn_platform_run_return_for_a_session_receipt() {
     // The foreground mode in a managed turn must go through that same lane.
     cfg.builder.worktree = false;
     cfg.save(&hub.config).unwrap();
+    let rejected = |extra: &[&str]| {
+        hub.cmd(&["build", "run", "demo", "--steps", "snapshot", "--dir"])
+            .arg(&src)
+            .args(extra)
+            .env("HGL_AI_TASK_DIR", &task)
+            .env("HGL_AI_SEAT", "w1")
+            .env("HGL_AI_TURN", "foreground")
+            .output()
+            .unwrap()
+    };
+    let origin = git(&src, &["remote", "get-url", "origin"]);
+    git(&src, &["remote", "set-url", "origin", "other.git"]);
+    let mismatch = rejected(&[]);
+    assert!(
+        !mismatch.status.success() && text(&mismatch).contains("checkout belongs to other"),
+        "{}",
+        text(&mismatch)
+    );
+    git(&src, &["remote", "set-url", "origin", &origin]);
+    // The caller has staged a bundle when the envelope check rejects notify.
+    let invalid = rejected(&["--notify", "owner"]);
+    assert!(
+        !invalid.status.success() && text(&invalid).contains("notify"),
+        "{}",
+        text(&invalid)
+    );
+    let leftovers = std::fs::read_dir(hub.dir.0.join("work/snapshots"))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name() != format!("{id}.bundle").as_str())
+        .count();
+    assert_eq!(leftovers, 0);
     let foreground = hub
         .cmd(&[
-            "--json", "build", "run", "demo", "--steps", "snapshot", "--dir",
+            "--json",
+            "build",
+            "run",
+            "demo",
+            "--steps",
+            "snapshot",
+            "--timeout",
+            "60s",
+            "--dir",
         ])
         .arg(&src)
         .env("HGL_AI_TASK_DIR", &task)
         .env("HGL_AI_SEAT", "w1")
         .env("HGL_AI_TURN", "foreground")
+        .env_remove("GITHUB_EVENT_NAME")
+        .env_remove("GITHUB_REF")
         .output()
         .unwrap();
     assert!(foreground.status.success(), "{}", text(&foreground));
     let result: serde_json::Value = serde_json::from_slice(&foreground.stdout).unwrap();
     assert_eq!(result["builder_job"], true);
     assert_eq!(result["tree"], summary["tree"]);
+    assert!(
+        result["reused"].is_null(),
+        "the PR trigger differs from foreground: {result}"
+    );
+    assert_eq!(result["steps"][0]["status"], "pass", "{result}");
     assert_eq!(result["status"], "pass");
     cfg.builder.worktree = true;
     cfg.save(&hub.config).unwrap();

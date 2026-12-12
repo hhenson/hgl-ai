@@ -130,6 +130,7 @@ async fn a_lane_serves_only_as_a_builder_user() {
         ));
         let id = "20261206-120000-aaaaaa";
         let job = BuildJob {
+            worktree_trigger: None,
             at_ready: false,
             train_base: Vec::new(),
             v: BUILD_VERSION,
@@ -207,6 +208,7 @@ async fn request_send_succeeds_without_a_seat_run_write_grant() {
             .unwrap();
         let id = "20261207-120000-aaaaaa";
         let job = BuildJob {
+            worktree_trigger: None,
             at_ready: false,
             train_base: Vec::new(),
             v: BUILD_VERSION,
@@ -451,6 +453,7 @@ async fn ordinary_build_and_run_grants_stay_compatible_with_additive_rules() {
             .unwrap();
         let id = "20261207-120001-bbbbbb";
         let job = BuildJob {
+            worktree_trigger: None,
             at_ready: false,
             train_base: Vec::new(),
             v: BUILD_VERSION,
@@ -503,6 +506,7 @@ async fn ordinary_build_and_run_grants_stay_compatible_with_additive_rules() {
 
 fn b2c2_job(id: &str, repo: &str, notify: Option<&str>) -> BuildJob {
     BuildJob {
+        worktree_trigger: None,
         at_ready: false,
         train_base: Vec::new(),
         v: BUILD_VERSION,

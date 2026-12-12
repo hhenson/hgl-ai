@@ -108,6 +108,7 @@ impl Hub for Fake {
 
 fn job(id: &str) -> BuildJob {
     BuildJob {
+        worktree_trigger: None,
         at_ready: false,
         train_base: Vec::new(),
         v: BUILD_VERSION,
@@ -275,7 +276,7 @@ async fn submission_hits_are_rechecked_and_cannot_take_a_slot() {
     run(&mut hub, "a", "lab1", &j).await;
     assert_eq!(
         matching(&mut hub, &sub, &identity, &POLICY).await.unwrap(),
-        Some(("a".into(), ReuseKind::Attached))
+        Match::Hit("a".into(), ReuseKind::Attached)
     );
     let disabled = Policy {
         dedupe: false,
@@ -285,13 +286,13 @@ async fn submission_hits_are_rechecked_and_cannot_take_a_slot() {
         matching(&mut hub, &sub, &identity, &disabled)
             .await
             .unwrap(),
-        None
+        Match::Miss(None)
     );
     let mut s = summary("a", "lab1", BuildStatus::Pass, hub.now());
     conclude(&mut hub, &identity.key(), &s).await.unwrap();
     assert_eq!(
         matching(&mut hub, &sub, &identity, &POLICY).await.unwrap(),
-        Some(("a".into(), ReuseKind::Pass))
+        Match::Hit("a".into(), ReuseKind::Pass)
     );
     tokio::time::advance(POLICY.reuse_pass.unwrap()).await;
     assert_eq!(
@@ -309,12 +310,27 @@ async fn submission_hits_are_rechecked_and_cannot_take_a_slot() {
     conclude(&mut hub, &identity.key(), &s).await.unwrap();
     assert_eq!(
         matching(&mut hub, &sub, &identity, &POLICY).await.unwrap(),
-        None
+        Match::Miss(Some("a".into()))
     );
     assert_eq!(
         run(&mut hub, "b", "lab1", &job("b")).await,
         Outcome::Run(Some(identity.key()))
     );
+}
+
+#[test]
+fn a_foreground_trigger_is_part_of_the_snapshot_identity() {
+    use hgl_ai_proto::build::Trigger;
+    let mut j = job("a");
+    j.worktree = true;
+    let pr = ident(&j);
+    j.worktree_trigger = Some(Trigger::Full);
+    let main = ident(&j);
+    assert_ne!(pr, main);
+    j.issue = 0;
+    assert_eq!(main, ident(&j));
+    j.worktree_trigger = Some(Trigger::Nightly);
+    assert_ne!(main, ident(&j));
 }
 
 #[test]
