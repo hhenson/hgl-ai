@@ -381,7 +381,8 @@ async fn console_reads_screen_rules_by_key_and_nothing_else_on_both_layouts() {
         }"#,
         )
         .unwrap();
-        hub.bus("screen-rules")
+        let revision = hub
+            .bus("screen-rules")
             .await
             .screen_rule_update(&rule, 0, None)
             .await
@@ -423,7 +424,8 @@ async fn console_reads_screen_rules_by_key_and_nothing_else_on_both_layouts() {
             std::slice::from_ref(&rule),
             "accounts: {accounts}"
         );
-        assert!(console.screen_rule_update(&rule, 1, None).await.is_err());
+        // At the current revision only the grant can refuse the write.
+        denied(console.screen_rule_update(&rule, revision, None).await);
 
         let raw = hub.raw("console").await;
         let api = if accounts {
