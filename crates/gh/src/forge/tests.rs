@@ -4983,3 +4983,72 @@ mod forgejo;
 mod forgejo_land;
 mod forgejo_live_write;
 mod forgejo_write;
+
+// #1782: preserve mixed-case application on GitHub until Forgejo can resolve the ID (#1837).
+#[tokio::test]
+async fn github_renames_mixed_case_legacy_objects() {
+    let mut s = settings();
+    s.repos = vec!["demo".into()];
+    s.work_labels.insert(
+        "demo".into(),
+        serde_json::from_str(r#"{"ready":"Up next"}"#).unwrap(),
+    );
+    let list = "/labels?per_page=100";
+    for apply in [false, true] {
+        let gh = FakeGh::default()
+            .on(
+                list,
+                r#"[{"name":"CODEX"},{"name":"priority"},{"name":"codex-ready"}]"#,
+            )
+            .on("-X PATCH", "{}");
+        let plan = crate::labels::migrate(&gh, &s, "demo", apply)
+            .await
+            .unwrap();
+        assert_eq!(
+            plan.iter()
+                .map(|r| (r.from, r.to.as_str()))
+                .collect::<Vec<_>>(),
+            [("codex", "Up next"), ("codex-ready", "pr-ready")]
+        );
+        let calls = gh.calls();
+        assert_eq!(calls.len(), if apply { 3 } else { 1 });
+        if apply {
+            assert!(calls[1].ends_with("/labels/codex -f new_name=Up next"));
+            assert!(calls[2].ends_with("/labels/codex-ready -f new_name=pr-ready"));
+        }
+    }
+    let gh = FakeGh::default().on(list, r#"[{"name":"Up next"},{"name":"pr-ready"}]"#);
+    assert!(
+        crate::labels::migrate(&gh, &s, "demo", true)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(gh.calls().len(), 1);
+}
+
+// #1782: the GitHub provider rejects a malformed success body (#1838).
+#[tokio::test]
+async fn github_refuses_a_truncated_comment_answer() {
+    let gh = FakeGh::default().on("-X POST", "{\"id\":");
+    let forge = GithubForge::new(&gh, "hhenson");
+    assert!(forge.post_comment("alpha", 7, "Approved").await.is_err());
+    assert_eq!(gh.sent_bodies("issues/7/comments"), ["Approved"]);
+}
+
+// #1782: a missing continuation is an error, unlike a missing branch guess (#1839).
+#[tokio::test]
+async fn github_refuses_a_missing_second_issue_labels_page() {
+    let next = "https://api.github.com/repos/hhenson/alpha/issues/980/labels?page=2";
+    let gh = FakeGh::default().fail(next, "gh: Not Found (HTTP 404)").on(
+        "issues/980/labels?",
+        &format!("HTTP/2 200\nLink: <{next}>; rel=\"next\"\n\n[]"),
+    );
+    let forge = GithubForge::new(&gh, "hhenson");
+    assert!(
+        forge
+            .issue_labels(&IssueRef::new("hhenson/alpha", 980))
+            .await
+            .is_err()
+    );
+}

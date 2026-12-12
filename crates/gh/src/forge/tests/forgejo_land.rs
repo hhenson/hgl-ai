@@ -6,617 +6,26 @@
 //! landing (`gh land` / `gh merge-if-clean`) use live isolated JetStream and a GitHub that
 //! fails every call (FORGE-13).
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use super::*;
 use crate::forge::forgejo::ForgejoForge;
-use crate::forge::http::{Boxed, Method, Reply, Request, Transport};
+use crate::forge::http::{Method, Reply};
 #[cfg(feature = "integration-tests")]
 use crate::forge::{
     BranchPull, BranchPulls, CommentRecord, HeadCommit, IssueSummary, OpenPull, OpenPullEvidence,
     PullIdentity,
+};
+use crate::testutil::forgejo::{
+    Fake, Hook,
+    git::{Repos, git, git_ok},
 };
 
 const WEB: &str = "https://forge.example.test/forge";
 const API: &str = "https://forge.example.test/forge/api/v1";
 const TOKEN: &str = "tok-forgejo-lander";
 const OWNER_LOGIN: &str = "org-alpha";
-
-// ---------------------------------------------------------------------------------------
-// Git: the forge's repository and the second host's, both local and bare
-// ---------------------------------------------------------------------------------------
-
-fn git(dir: &Path, args: &[&str]) -> String {
-    let out = std::process::Command::new("git")
-        .current_dir(dir)
-        .args(args)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_AUTHOR_NAME", "t")
-        .env("GIT_AUTHOR_EMAIL", "t@example.test")
-        .env("GIT_COMMITTER_NAME", "t")
-        .env("GIT_COMMITTER_EMAIL", "t@example.test")
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "git {args:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8(out.stdout).unwrap().trim().to_owned()
-}
-
-fn git_ok(dir: &Path, args: &[&str]) -> bool {
-    std::process::Command::new("git")
-        .current_dir(dir)
-        .args(args)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .output()
-        .unwrap()
-        .status
-        .success()
-}
-
-struct Repos {
-    _root: tempfile::TempDir,
-    work: PathBuf,
-    forge: PathBuf,
-    mirror: PathBuf,
-    /// `main` before any landing.
-    base: String,
-}
-
-impl Repos {
-    /// `main` at one commit; pull requests 7 and 8 each change their own file on it.
-    fn new() -> Self {
-        let root = tempfile::tempdir().unwrap();
-        let work = root.path().join("work");
-        let forge = root.path().join("forge.git");
-        let mirror = root.path().join("second-host.git");
-        std::fs::create_dir_all(&work).unwrap();
-        git(&work, &["init", "-q", "-b", "main"]);
-        std::fs::write(work.join("a.txt"), "a\n").unwrap();
-        git(&work, &["add", "."]);
-        git(&work, &["commit", "-q", "-m", "base"]);
-        let base = git(&work, &["rev-parse", "HEAD"]);
-        git(root.path(), &["init", "-q", "--bare", "forge.git"]);
-        git(
-            &work,
-            &[
-                "push",
-                "-q",
-                forge.to_str().unwrap(),
-                "main:refs/heads/main",
-            ],
-        );
-        git(root.path(), &["init", "-q", "--bare", "second-host.git"]);
-        git(
-            &work,
-            &[
-                "push",
-                "-q",
-                mirror.to_str().unwrap(),
-                "main:refs/heads/main",
-            ],
-        );
-        let r = Self {
-            _root: root,
-            work,
-            forge,
-            mirror,
-            base,
-        };
-        r.pull(7, "b.txt");
-        r.pull(8, "c.txt");
-        r
-    }
-
-    /// A commit on `main`'s base that adds `file`, as pull request `n`'s head.
-    fn pull(&self, n: u64, file: &str) -> String {
-        self.pull_with(n, file, &format!("{n}\n"))
-    }
-
-    /// As [`Self::pull`], `file` holding `text` (`file` may be in a directory).
-    fn pull_with(&self, n: u64, file: &str, text: &str) -> String {
-        self.pull_with_message(n, file, text, &format!("change {n}"))
-    }
-
-    /// As [`Self::pull_with`], with an explicit commit message.
-    fn pull_with_message(&self, n: u64, file: &str, text: &str, message: &str) -> String {
-        git(&self.work, &["checkout", "-q", "--detach", &self.base]);
-        let at = self.work.join(file);
-        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
-        std::fs::write(at, text).unwrap();
-        git(&self.work, &["add", "."]);
-        git(&self.work, &["commit", "-q", "-m", message]);
-        let head = git(&self.work, &["rev-parse", "HEAD"]);
-        let spec = format!("{head}:refs/pull/{n}/head");
-        git(
-            &self.work,
-            &["push", "-q", "-f", self.forge.to_str().unwrap(), &spec],
-        );
-        head
-    }
-
-    /// A new commit on pull request `n`'s head (a push after review).
-    fn push_to_pull(&self, n: u64) -> String {
-        let head = self
-            .at(&self.forge, &format!("refs/pull/{n}/head"))
-            .unwrap();
-        git(
-            &self.work,
-            &["fetch", "-q", self.forge.to_str().unwrap(), &head],
-        );
-        git(&self.work, &["checkout", "-q", "--detach", &head]);
-        std::fs::write(self.work.join(format!("late-{n}.txt")), "late\n").unwrap();
-        git(&self.work, &["add", "."]);
-        git(&self.work, &["commit", "-q", "-m", "late push"]);
-        let new = git(&self.work, &["rev-parse", "HEAD"]);
-        let spec = format!("{new}:refs/pull/{n}/head");
-        git(
-            &self.work,
-            &["push", "-q", "-f", self.forge.to_str().unwrap(), &spec],
-        );
-        new
-    }
-
-    /// Another commit on the forge's `main` (someone else's landing).
-    fn advance_main(&self) -> String {
-        let main = self.at(&self.forge, "refs/heads/main").unwrap();
-        git(
-            &self.work,
-            &["fetch", "-q", self.forge.to_str().unwrap(), &main],
-        );
-        git(&self.work, &["checkout", "-q", "--detach", &main]);
-        std::fs::write(self.work.join("other.txt"), "other\n").unwrap();
-        git(&self.work, &["add", "."]);
-        git(&self.work, &["commit", "-q", "-m", "other landing"]);
-        let new = git(&self.work, &["rev-parse", "HEAD"]);
-        let spec = format!("{new}:refs/heads/main");
-        git(
-            &self.work,
-            &["push", "-q", self.forge.to_str().unwrap(), &spec],
-        );
-        new
-    }
-
-    fn at(&self, repo: &Path, r: &str) -> Option<String> {
-        let out = std::process::Command::new("git")
-            .current_dir(repo)
-            .args(["rev-parse", "--verify", "-q", &format!("{r}^{{commit}}")])
-            .output()
-            .unwrap();
-        out.status
-            .success()
-            .then(|| String::from_utf8(out.stdout).unwrap().trim().to_owned())
-    }
-
-    fn head(&self, n: u64) -> String {
-        self.at(&self.forge, &format!("refs/pull/{n}/head"))
-            .unwrap()
-    }
-
-    fn main(&self) -> String {
-        self.at(&self.forge, "refs/heads/main").unwrap()
-    }
-
-    fn mirror_main(&self) -> String {
-        self.at(&self.mirror, "refs/heads/main").unwrap()
-    }
-
-    fn staged(&self, n: u64) -> Option<String> {
-        self.at(&self.mirror, &format!("refs/landing/{n}"))
-    }
-
-    fn parents(&self, repo: &Path, c: &str) -> Vec<String> {
-        git(repo, &["rev-list", "--parents", "-n", "1", c])
-            .split_whitespace()
-            .skip(1)
-            .map(str::to_owned)
-            .collect()
-    }
-
-    /// Commits `main` gained since `base`, first-parent: the landings made.
-    fn landings(&self) -> usize {
-        git(
-            &self.forge,
-            &[
-                "rev-list",
-                "--first-parent",
-                "--count",
-                &format!("{}..main", self.base),
-            ],
-        )
-        .parse()
-        .unwrap()
-    }
-}
-
-// ---------------------------------------------------------------------------------------
-// A stateful Forgejo over the forge's Git
-// ---------------------------------------------------------------------------------------
-
-type Hook = Box<dyn FnOnce() + Send>;
-
-#[derive(Default)]
-struct Pull {
-    merged: Option<String>,
-    comments: Vec<Value>,
-    body: Option<String>,
-    branch: Option<String>,
-}
-
-struct State {
-    owner: String,
-    archived: bool,
-    pulls: std::collections::BTreeMap<u64, Pull>,
-    /// Review threads (Forgejo reviews with one code comment each) by pull request.
-    reviews: Vec<(u64, Value, Value)>,
-    /// The reviews list claims one more than it gives (a list cut short).
-    reviews_short: bool,
-    /// The repository read (the landing's admission, before each write) this many times.
-    repo_reads: usize,
-    on_repo_read: Vec<(usize, Hook)>,
-    reviews_reads: usize,
-    on_reviews_read: Vec<(usize, Hook)>,
-    main_reads: usize,
-    /// Run right after the `n`th read of `main` is answered.
-    after_main_read: Vec<(usize, Hook)>,
-    /// Marking merged fails (HTTP 500, nothing marked) this many more times.
-    mark_fails: usize,
-    marks: usize,
-    updates: Vec<String>,
-    next: u64,
-}
-
-struct Fake {
-    repos: Arc<Repos>,
-    state: Mutex<State>,
-}
-
-impl Fake {
-    fn new(repos: Arc<Repos>, owner: &str) -> Arc<Self> {
-        let mut pulls = std::collections::BTreeMap::new();
-        pulls.insert(7, Pull::default());
-        pulls.insert(8, Pull::default());
-        Arc::new(Self {
-            repos,
-            state: Mutex::new(State {
-                owner: owner.into(),
-                archived: false,
-                pulls,
-                reviews: Vec::new(),
-                reviews_short: false,
-                repo_reads: 0,
-                on_repo_read: Vec::new(),
-                reviews_reads: 0,
-                on_reviews_read: Vec::new(),
-                main_reads: 0,
-                after_main_read: Vec::new(),
-                mark_fails: 0,
-                marks: 0,
-                updates: Vec::new(),
-                next: 500,
-            }),
-        })
-    }
-
-    fn set(&self, f: impl FnOnce(&mut State)) {
-        f(&mut self.state.lock().unwrap());
-    }
-
-    /// Run `hook` when the repository has been read `n` times (before landing write `n`).
-    fn on_repo_read(&self, n: usize, hook: impl FnOnce() + Send + 'static) {
-        self.set(|s| s.on_repo_read.push((n, Box::new(hook))));
-    }
-
-    #[cfg(feature = "integration-tests")]
-    fn on_reviews_read(&self, n: usize, hook: impl FnOnce() + Send + 'static) {
-        self.set(|s| s.on_reviews_read.push((n, Box::new(hook))));
-    }
-
-    /// A review thread on pull request `n` by `login`: its first comment's ID.
-    fn thread(&self, n: u64, login: &str) -> u64 {
-        let head = self.repos.head(n);
-        let mut id = 0;
-        self.set(|s| {
-            s.next += 2;
-            let review = json!({"id": s.next, "comments_count": 1, "state": "COMMENT",
-                "user": {"login": login}, "commit_id": head});
-            let comment = json!({"id": s.next + 1, "path": "b.txt", "position": 1,
-                "original_position": 0, "body": "Please change this.",
-                "user": {"login": login}, "created_at": "2026-12-04T09:00:00Z",
-                "original_commit_id": head, "commit_id": head});
-            s.reviews.push((n, review, comment));
-            id = s.next + 1;
-        });
-        id
-    }
-
-    fn merged(&self, n: u64) -> Option<String> {
-        self.state.lock().unwrap().pulls[&n].merged.clone()
-    }
-
-    fn json(status: u16, v: Value) -> Reply {
-        Reply {
-            status,
-            body: v.to_string(),
-            ..Reply::default()
-        }
-    }
-
-    fn page(items: Vec<Value>, total: usize) -> Reply {
-        Reply::new(200, Value::Array(items).to_string())
-            .with_header("x-total-count", total.to_string())
-    }
-
-    fn run_hooks(hooks: &mut Vec<(usize, Hook)>, count: usize) -> Vec<Hook> {
-        let (due, rest): (Vec<_>, Vec<_>) = std::mem::take(hooks)
-            .into_iter()
-            .partition(|(n, _)| *n == count);
-        *hooks = rest;
-        due.into_iter().map(|(_, h)| h).collect()
-    }
-
-    fn pull_json(&self, s: &State, n: u64) -> Value {
-        let head = self.repos.head(n);
-        let main = self.repos.main();
-        let merged = s.pulls[&n].merged.clone();
-        let body = s.pulls[&n]
-            .body
-            .clone()
-            .unwrap_or_else(|| "A change.".to_owned());
-        let branch = s.pulls[&n]
-            .branch
-            .clone()
-            .unwrap_or_else(|| format!("codex/q{n}"));
-        json!({
-            "number": n, "state": if merged.is_some() { "closed" } else { "open" },
-            "merged": merged.is_some(), "mergeable": true, "draft": false,
-            "merge_commit_sha": merged, "title": "A change", "body": body,
-            "html_url": format!("{WEB}/{}/alpha/pulls/{n}", s.owner),
-            "head": {"ref": branch, "sha": head,
-                     "repo": {"full_name": format!("{}/alpha", s.owner)}},
-            "base": {"ref": "main", "sha": main,
-                     "repo": {"full_name": format!("{}/alpha", s.owner)}},
-            "labels": [], "user": {"login": "hgl-bot"},
-            "changed_files": 1, "additions": 1, "deletions": 0,
-            "merged_at": merged.as_ref().map(|_| "2026-12-04T10:00:00Z"),
-            "merge_base": self.repos.base,
-        })
-    }
-
-    /// A commit as Forgejo gives it: its ID, commit message, and parents.
-    fn commit_json(&self, sha: &str) -> Value {
-        let parents = self.repos.parents(&self.repos.forge, sha);
-        let msg = git(&self.repos.forge, &["log", "-1", "--format=%B", sha]);
-        json!({
-            "sha": sha,
-            "commit": {"message": msg.trim_end_matches('\n')},
-            "parents": parents.iter().map(|p| json!({"sha": p})).collect::<Vec<_>>(),
-        })
-    }
-
-    fn read(&self, url: &str) -> Reply {
-        let (path, query) = url.split_once('?').unwrap_or((url, ""));
-        let q = |k: &str| {
-            query
-                .split('&')
-                .find_map(|kv| kv.strip_prefix(&format!("{k}=")))
-                .map(str::to_owned)
-        };
-        let r = format!("repos/{}/alpha", self.state.lock().unwrap().owner);
-        if path == format!("{r}/pulls") {
-            let s = self.state.lock().unwrap();
-            let open: Vec<Value> = s
-                .pulls
-                .iter()
-                .filter(|(_, p)| p.merged.is_none())
-                .map(|(n, _)| self.pull_json(&s, *n))
-                .collect();
-            let len = open.len();
-            return Self::page(open, len);
-        }
-        if path == format!("{r}/commits") {
-            let (from, not) = (q("sha").unwrap(), q("not").unwrap());
-            if !git_ok(
-                &self.repos.forge,
-                &["cat-file", "-e", &format!("{from}^{{commit}}")],
-            ) || !git_ok(
-                &self.repos.forge,
-                &["cat-file", "-e", &format!("{not}^{{commit}}")],
-            ) {
-                return Self::json(404, json!({"message": "not found"}));
-            }
-            let list = git(&self.repos.forge, &["rev-list", &from, &format!("^{not}")]);
-            let all: Vec<Value> = list
-                .lines()
-                .filter(|l| !l.is_empty())
-                .map(|c| self.commit_json(c))
-                .collect();
-            let total = all.len();
-            let limit: usize = q("limit").and_then(|l| l.parse().ok()).unwrap_or(50);
-            return Self::page(all.into_iter().take(limit).collect(), total);
-        }
-        if let Some(sha) = path.strip_prefix(&format!("{r}/git/commits/")) {
-            if !git_ok(
-                &self.repos.forge,
-                &["cat-file", "-e", &format!("{sha}^{{commit}}")],
-            ) {
-                return Self::json(404, json!({"message": "not found"}));
-            }
-            return Self::json(200, self.commit_json(sha));
-        }
-        if let Some(file) = path.strip_prefix(&format!("{r}/contents/")) {
-            // As Forgejo's contents API: a file's blob id and base64 content.
-            let spec = format!("{}:{file}", q("ref").unwrap());
-            if !git_ok(&self.repos.forge, &["cat-file", "-e", &spec]) {
-                return Self::json(404, json!({"message": "not found"}));
-            }
-            let content = std::process::Command::new("git")
-                .current_dir(&self.repos.forge)
-                .args(["cat-file", "blob", &spec])
-                .output()
-                .unwrap()
-                .stdout;
-            use base64::Engine as _;
-            return Self::json(
-                200,
-                json!({"type": "file", "encoding": "base64",
-                    "sha": git(&self.repos.forge, &["rev-parse", &spec]),
-                    "content": base64::engine::general_purpose::STANDARD.encode(content)}),
-            );
-        }
-        if path == r {
-            let hooks = {
-                let mut s = self.state.lock().unwrap();
-                s.repo_reads += 1;
-                let n = s.repo_reads;
-                Self::run_hooks(&mut s.on_repo_read, n)
-            };
-            hooks.into_iter().for_each(|h| h());
-            let s = self.state.lock().unwrap();
-            return Self::json(200, json!({"full_name": r, "archived": s.archived}));
-        }
-        if path == format!("{r}/branches/main") {
-            let reply = Self::json(
-                200,
-                json!({"name": "main", "commit": {"id": self.repos.main()}}),
-            );
-            let hooks = {
-                let mut s = self.state.lock().unwrap();
-                s.main_reads += 1;
-                let n = s.main_reads;
-                Self::run_hooks(&mut s.after_main_read, n)
-            };
-            hooks.into_iter().for_each(|h| h());
-            return reply;
-        }
-        let rest = path
-            .strip_prefix(&format!("{r}/pulls/"))
-            .unwrap_or_default();
-        let parts: Vec<&str> = rest.split('/').collect();
-        let n: u64 = parts.first().and_then(|p| p.parse().ok()).unwrap_or(0);
-        if n == 0 || !self.state.lock().unwrap().pulls.contains_key(&n) {
-            if let Some(rest) = path.strip_prefix(&format!("{r}/issues/")) {
-                let n: u64 = rest.split('/').next().unwrap().parse().unwrap();
-                let s = self.state.lock().unwrap();
-                let list = s
-                    .pulls
-                    .get(&n)
-                    .map(|p| p.comments.clone())
-                    .unwrap_or_default();
-                let len = list.len();
-                return Self::page(list, len);
-            }
-            return Self::json(599, json!({"unscripted": path}));
-        }
-        match parts.as_slice() {
-            [_] => {
-                let s = self.state.lock().unwrap();
-                Self::json(200, self.pull_json(&s, n))
-            }
-            [_, "reviews"] => {
-                let hooks = {
-                    let mut s = self.state.lock().unwrap();
-                    s.reviews_reads += 1;
-                    let c = s.reviews_reads;
-                    Self::run_hooks(&mut s.on_reviews_read, c)
-                };
-                hooks.into_iter().for_each(|h| h());
-                let s = self.state.lock().unwrap();
-                let list: Vec<Value> = s
-                    .reviews
-                    .iter()
-                    .filter(|(p, _, _)| *p == n)
-                    .map(|(_, r, _)| r.clone())
-                    .collect();
-                let total = list.len() + usize::from(s.reviews_short);
-                Self::page(list, total)
-            }
-            [_, "reviews", id, "comments"] => {
-                let s = self.state.lock().unwrap();
-                let list: Vec<Value> = s
-                    .reviews
-                    .iter()
-                    .filter(|(_, r, _)| {
-                        r["id"].as_u64().map(|n| n.to_string()).as_deref() == Some(*id)
-                    })
-                    .map(|(_, _, c)| c.clone())
-                    .collect();
-                Self::json(200, Value::Array(list))
-            }
-            _ => Self::json(599, json!({"unscripted": path})),
-        }
-    }
-
-    fn write(&self, method: Method, path: &str, body: Option<&Value>) -> Reply {
-        let r = format!("repos/{}/alpha", self.state.lock().unwrap().owner);
-        let rest = path.strip_prefix(&format!("{r}/")).unwrap_or_default();
-        let parts: Vec<&str> = rest.split('/').collect();
-        match (method, parts.as_slice()) {
-            (Method::Post, ["pulls", n, "merge"]) => {
-                let n: u64 = n.parse().unwrap();
-                let body = body.unwrap();
-                assert_eq!(body["Do"], "manually-merged");
-                let id = body["MergeCommitID"].as_str().unwrap().to_owned();
-                let mut s = self.state.lock().unwrap();
-                if s.mark_fails > 0 {
-                    s.mark_fails -= 1;
-                    return Self::json(500, json!({"message": "internal"}));
-                }
-                // As Forgejo: the commit must be in the base branch.
-                if !git_ok(
-                    &self.repos.forge,
-                    &["merge-base", "--is-ancestor", &id, "main"],
-                ) {
-                    return Self::json(405, json!({"message": "Wrong commit ID"}));
-                }
-                s.marks += 1;
-                s.pulls.get_mut(&n).unwrap().merged = Some(id);
-                Self::json(200, json!({}))
-            }
-            (Method::Post, ["pulls", n, "update"]) => {
-                self.state.lock().unwrap().updates.push((*n).to_owned());
-                Self::json(200, json!({}))
-            }
-            (Method::Post, ["issues", n, "comments"]) => {
-                let n: u64 = n.parse().unwrap();
-                let mut s = self.state.lock().unwrap();
-                s.next += 1;
-                let c = json!({"id": s.next, "body": body.unwrap()["body"],
-                    "user": {"login": "hgl-bot"}, "created_at": "2026-12-04T10:00:01Z"});
-                s.pulls.get_mut(&n).unwrap().comments.push(c.clone());
-                Self::json(201, c)
-            }
-            _ => Self::json(599, json!({"unscripted": path})),
-        }
-    }
-}
-
-/// The URL relative to the API base, its query kept.
-fn rel_query(url: &str) -> String {
-    url.strip_prefix(&format!("{API}/"))
-        .unwrap_or(url)
-        .to_owned()
-}
-
-fn rel(url: &str) -> String {
-    rel_query(url).split('?').next().unwrap().to_owned()
-}
-
-impl Transport for Fake {
-    fn send<'a>(&'a self, request: Request<'a>) -> Boxed<'a, Result<Reply>> {
-        Box::pin(async move {
-            Ok(match request.method {
-                Method::Get => self.read(&rel_query(request.url)),
-                method => self.write(method, &rel(request.url), request.body),
-            })
-        })
-    }
-}
 
 struct Fx {
     repos: Arc<Repos>,
@@ -636,7 +45,7 @@ impl Fx {
         let dir = tempfile::tempdir().unwrap();
         let tok = write_secret_file(dir.path(), "lander.tok", TOKEN);
         Self {
-            fake: Fake::new(repos.clone(), owner),
+            fake: Fake::new(repos.clone(), owner, API),
             repos,
             owner: owner.into(),
             _dir: dir,
@@ -858,10 +267,12 @@ async fn main_moved_to_an_ancestor_of_the_merge_is_still_refused() {
     let head = fx.repos.head(7);
     let h = head.clone();
     // Right after the last check of `main` (its second read), before the push.
-    fx.fake.set(move |s| {
-        s.after_main_read.push((
-            2,
-            Box::new(move || {
+    fx.fake.on(
+        Method::Get,
+        "branches/main",
+        2,
+        Hook::After(Box::new(move |reply| {
+            {
                 let spec = format!("{h}:refs/heads/main");
                 git(
                     &repos.work,
@@ -871,9 +282,10 @@ async fn main_moved_to_an_ancestor_of_the_merge_is_still_refused() {
                     &repos.work,
                     &["push", "-q", repos.forge.to_str().unwrap(), &spec],
                 );
-            }),
-        ))
-    });
+            };
+            Ok(reply)
+        })),
+    );
     let err = merge(&fx.forge(), &fx.target(7), &fx.repos.base)
         .await
         .unwrap_err();
@@ -945,7 +357,12 @@ async fn stopped_after_main_moved_the_landing_is_finished_once() {
         if stop_at_mirror {
             std::fs::write(&lock, "").unwrap();
         } else {
-            fx.fake.set(|s| s.mark_fails = 1);
+            fx.fake.on(
+                Method::Post,
+                "pulls/7/merge",
+                1,
+                Hook::Fail(Reply::new(500, "{}")),
+            );
         }
         let err = merge(&fx.forge(), &fx.target(7), &base).await.unwrap_err();
         assert!(
@@ -984,7 +401,7 @@ async fn stopped_after_main_moved_the_landing_is_finished_once() {
                 .unwrap()
         );
         assert_eq!(fx.repos.landings(), 1);
-        assert_eq!(fx.fake.state.lock().unwrap().marks, 1);
+        assert_eq!(fx.fake.state().marks, 1);
     }
 }
 
@@ -1107,7 +524,7 @@ async fn a_second_host_failing_after_main_moved_names_it_and_the_restart_finishe
         );
         assert_eq!(assert_landed_once(&fx, 7, &base), moved, "{case}");
         assert_eq!(fx.repos.landings(), 1, "{case}");
-        assert_eq!(fx.fake.state.lock().unwrap().marks, 1, "{case}");
+        assert_eq!(fx.fake.state().marks, 1, "{case}");
     }
 }
 
@@ -1323,14 +740,14 @@ async fn the_branch_update_is_asked_at_the_expected_head_only() {
     let fx = Fx::new();
     let head = fx.repos.head(7);
     fx.forge().update_branch("alpha", 7, &head).await.unwrap();
-    assert_eq!(fx.fake.state.lock().unwrap().updates, ["7"]);
+    assert_eq!(fx.fake.state().updates, ["7"]);
     let err = fx
         .forge()
         .update_branch("alpha", 7, &"9".repeat(40))
         .await
         .unwrap_err();
     assert!(err.to_string().contains("moved"), "{err}");
-    assert_eq!(fx.fake.state.lock().unwrap().updates.len(), 1);
+    assert_eq!(fx.fake.state().updates.len(), 1);
 }
 
 /// The lander's credential never appears in an error (PC-4).
@@ -1682,7 +1099,12 @@ async fn a_change_lands_through_forgejo_with_github_failing_and_a_stopped_landin
     let base = fx.repos.base.clone();
     let head = fx.repos.head(7);
     // The first attempt stops after `main` moved: the mark is refused.
-    fx.fake.set(|st| st.mark_fails = 1);
+    fx.fake.on(
+        Method::Post,
+        "pulls/7/merge",
+        1,
+        Hook::Fail(Reply::new(500, "{}")),
+    );
     let lock = LandLock::acquire(&bus, "alpha", "forgejo-land", Duration::from_secs(10))
         .await
         .unwrap();
@@ -1747,7 +1169,7 @@ async fn a_change_lands_through_forgejo_with_github_failing_and_a_stopped_landin
     let _ = attempt().await;
     assert_eq!(logged(&bus, 7).await, [moved]);
     assert_eq!(fx.repos.landings(), 1);
-    assert_eq!(fx.fake.state.lock().unwrap().marks, 1);
+    assert_eq!(fx.fake.state().marks, 1);
     lock.release().await;
 }
 
@@ -1811,9 +1233,14 @@ async fn an_owner_thread_without_a_record_blocks_the_landing() {
             let fx = Fx::owned(&s.owner);
             let head = fx.repos.head(7);
             let (fake, owner) = (Arc::downgrade(&fx.fake), s.owner.clone());
-            fx.fake.on_reviews_read(1, move || {
-                fake.upgrade().unwrap().thread(7, &owner);
-            });
+            fx.fake.on(
+                Method::Get,
+                "pulls/7/reviews",
+                1,
+                Hook::Before(Box::new(move || {
+                    fake.upgrade().unwrap().thread(7, &owner);
+                })),
+            );
             let lock = LandLock::acquire(&bus, "alpha", "forgejo-land", Duration::from_secs(10))
                 .await
                 .unwrap();
@@ -1851,12 +1278,15 @@ async fn a_head_pushed_in_the_last_window_is_reported_and_left_open() {
     let pushed = Arc::new(Mutex::new(String::new()));
     let p = pushed.clone();
     // Right after the last check of `main` (its second read), before the push.
-    fx.fake.set(move |s| {
-        s.after_main_read.push((
-            2,
-            Box::new(move || *p.lock().unwrap() = repos.push_to_pull(7)),
-        ))
-    });
+    fx.fake.on(
+        Method::Get,
+        "branches/main",
+        2,
+        Hook::After(Box::new(move |reply| {
+            *p.lock().unwrap() = repos.push_to_pull(7);
+            Ok(reply)
+        })),
+    );
     let target = LandingTarget::from_full(&format!("{OWNER_LOGIN}/alpha"), 7, &reviewed).unwrap();
     let err = merge(&fx.forge(), &target, &base)
         .await
@@ -2147,14 +1577,8 @@ async fn pr_body_closing_keywords_guard_land_at_head() {
 async fn pr_body_edited_after_check_refuses_before_moving_main() {
     let fx = Fx::new();
     let fake_for_hook = fx.fake.clone();
-    fx.fake.set(|s| {
-        s.on_repo_read.push((
-            2,
-            Box::new(move || {
-                let mut guard = fake_for_hook.state.lock().unwrap();
-                guard.pulls.get_mut(&7).unwrap().body = Some("does not close #1039".into());
-            }),
-        ));
+    fx.fake.on_repo_read(2, move || {
+        fake_for_hook.state().pulls.get_mut(&7).unwrap().body = Some("does not close #1039".into());
     });
     let m = merge(&fx.forge(), &fx.target(7), &fx.repos.base)
         .await
@@ -2263,19 +1687,9 @@ async fn gate_to_lander_refuses_when_sole_body_declaration_is_removed_before_mai
         let p = st.pulls.get_mut(&7).unwrap();
         p.branch = Some("feature/no-task".into());
         p.body = Some("Closes-task: #1039\nSummary.".into());
-        st.on_repo_read.push((
-            2,
-            Box::new(move || {
-                fake_for_hook
-                    .state
-                    .lock()
-                    .unwrap()
-                    .pulls
-                    .get_mut(&7)
-                    .unwrap()
-                    .body = Some("Summary.".into());
-            }),
-        ));
+    });
+    fx.fake.on_repo_read(2, move || {
+        fake_for_hook.state().pulls.get_mut(&7).unwrap().body = Some("Summary.".into());
     });
     let split_forge = split_over(&fx, fx.forge());
     split_forge
