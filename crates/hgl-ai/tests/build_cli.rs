@@ -3812,13 +3812,18 @@ cat "$dir/$reply"
         assert!(o.status.success(), "{}", text(&o));
         let o = hub.run(&["build", "recipe", "import", beta_file.to_str().unwrap()]);
         assert!(o.status.success(), "{}", text(&o));
-        configure_legacy_gh(&hub, beta_v1);
-        let o = recipe_command(&hub, None, &["--json", "build", "recipe", "check", "beta"]);
-        assert!(o.status.success(), "{}", text(&o));
-        let parsed: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
-        assert_eq!(parsed["recipes"][0]["sources"][0]["head"], LEGACY_HEAD);
+        // With no source configuration the check reads through its own config. A host's
+        // default recipe source (#1802) takes precedence, so only a host without one
+        // can show that; the unit tests cover the default's selection.
         let legacy_reads = hub.dir.0.join("legacy-reads");
-        std::fs::remove_file(&legacy_reads).unwrap();
+        if !Path::new("/etc/hgl-ai/recipe-source.toml").exists() {
+            configure_legacy_gh(&hub, beta_v1);
+            let o = recipe_command(&hub, None, &["--json", "build", "recipe", "check", "beta"]);
+            assert!(o.status.success(), "{}", text(&o));
+            let parsed: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+            assert_eq!(parsed["recipes"][0]["sources"][0]["head"], LEGACY_HEAD);
+            std::fs::remove_file(&legacy_reads).unwrap();
+        }
 
         let parent_sha = "1".repeat(40);
         let merge_sha = "2222222233333333444444445555555566666666";
