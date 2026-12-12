@@ -284,8 +284,10 @@ pub(super) async fn import(ctx: &Ctx, args: ImportArgs) -> anyhow::Result<i32> {
         release::Config::parse(&repo, &text).map_err(lift)?;
         None
     } else {
-        let bus = Bus::connect(&ctx.load_config()?).await?;
-        release::import_config(&bus, &repo, &text, false)
+        let cfg = ctx.load_config()?;
+        let settings = Settings::from_config(&cfg)?;
+        let bus = Bus::connect(&cfg).await?;
+        release::import_config(&bus, &settings, &HubLocks, &repo, &text, false)
             .await
             .map_err(|error| match error {
                 Error::Bus(BusError::Conflict { .. }) => {

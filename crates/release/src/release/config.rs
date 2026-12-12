@@ -1,8 +1,9 @@
 use hgl_ai_bus::{Bus, BusError};
 use serde_json::Value;
 
+use super::{LockAcquire, ReleaseLock};
 pub use crate::forge::version_only::{Config, Entry};
-use crate::{Result, bump, invalid};
+use crate::{Result, Settings, bump, guard::LeaseCheck, invalid};
 
 pub fn config_key(repo: &str) -> String {
     format!("release.{}", hgl_ai_proto::repo_key(repo))
@@ -11,6 +12,8 @@ pub fn config_key(repo: &str) -> String {
 /// Import a release configuration explicitly, or validate it in a dry run.
 pub async fn import_config(
     bus: &Bus,
+    settings: &Settings,
+    locks: &impl LockAcquire,
     repo: &str,
     text: &str,
     dry_run: bool,
@@ -28,14 +31,31 @@ pub async fn import_config(
         return Ok(Some(entry.revision));
     }
     let expected = before.map_or(0, |entry| entry.revision);
-    let revision = match bus.build_update(&key, bytes, expected).await {
-        Err(conflict @ BusError::Conflict { .. }) => match bus.build_get(&key).await? {
-            Some(entry) if entry.value == bytes => entry.revision,
-            _ => return Err(conflict.into()),
-        },
-        result => result?,
-    };
-    Ok(Some(revision))
+    // Keep the original CAS revision across the wait. A landed import
+    // and the first tag push (including Git preparation) hold this lease too.
+    let lock = locks
+        .acquire_landing(
+            bus,
+            settings,
+            &hgl_ai_proto::repo_key(repo),
+            "release import",
+            std::time::Duration::from_secs(5),
+        )
+        .await?;
+    let result = async {
+        lock.confirm("importing the release configuration").await?;
+        let revision = match bus.build_update(&key, bytes, expected).await {
+            Err(conflict @ BusError::Conflict { .. }) => match bus.build_get(&key).await? {
+                Some(entry) if entry.value == bytes => entry.revision,
+                _ => return Err(conflict.into()),
+            },
+            result => result?,
+        };
+        Ok(Some(revision))
+    }
+    .await;
+    lock.release().await;
+    result
 }
 
 /// Resolve a named release from the active import and display its selected adapters.

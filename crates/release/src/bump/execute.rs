@@ -925,7 +925,13 @@ impl<G: Gh> Operation<'_, G> {
         } = *self;
         let deadline = self.deadline()?;
         let tag_lock = locks
-            .acquire_landing(bus, s, repo, "release tag and workflows", Duration::ZERO)
+            .acquire_landing(
+                bus,
+                s,
+                &hgl_ai_proto::repo_key(repo),
+                "release tag and workflows",
+                Duration::ZERO,
+            )
             .await?;
         let release_guard = Guard::new(Some(bus), Some(&tag_lock));
         // The inner client already checks the bump lease and hub hold. Check

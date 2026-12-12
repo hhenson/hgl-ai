@@ -136,7 +136,7 @@ impl Gh for Github {
         tag: &str,
         commit: &str,
         _main: &str,
-        _guard: crate::guard::Guard<'_>,
+        guard: crate::guard::Guard<'_>,
     ) -> Result<()> {
         assert_eq!(self.1, "hhenson");
         let full = format!("{}/{}", resolved.owner, resolved.repo);
@@ -144,6 +144,16 @@ impl Gh for Github {
             (full.as_str(), tag, commit),
             ("hhenson/tool", "v1.2.4", MERGE)
         );
+        // The revision check has already passed. Try a real import in
+        // the preparation window between the fetch and the Git push.
+        let bus = guard.bus().unwrap();
+        let key = release::config_key("tool");
+        let before = bus.build_get(&key).await?.unwrap().revision;
+        let changed = CONFIG.replace("10m", "12m");
+        let result = super::import_config(bus, "Tool", &changed).await;
+        assert!(matches!(result, Err(Error::Locked(_))), "{result:?}");
+        assert_eq!(bus.build_get(&key).await?.unwrap().revision, before);
+        guard.check("pushing owner-authorised tag").await?;
         let mut r = self.0.lock().unwrap();
         r.pushes += 1;
         Err(lost())
@@ -360,7 +370,7 @@ async fn owner_release_recovers_lost_replies_without_duplicate_refs_pr_tag_tap_o
 async fn recover() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
-    let rev = release::import_config(&b, "tool", CONFIG, false)
+    let rev = super::import_config(&b, "tool", CONFIG)
         .await
         .unwrap()
         .unwrap();
@@ -562,9 +572,7 @@ async fn recover() {
     let changed = CONFIG
         .replace("kind=\"tag\"", "kind=\"none\"")
         .replace("name=\"tap\"", "name=\"other\"");
-    release::import_config(&b, "tool", &changed, false)
-        .await
-        .unwrap();
+    super::import_config(&b, "tool", &changed).await.unwrap();
     let (active, revision) = release::load(&b, "tool").await.unwrap();
     let retry = || bump::Execution {
         merge: None,
@@ -590,9 +598,7 @@ async fn recover() {
     assert!(error.to_string().contains("run 5"), "{error}");
     // Once tagged, even removing the release cannot change its recorded merge.
     let removed = CONFIG.replace("[[release]]", "[[release]]\nname=\"other\"");
-    release::import_config(&b, "tool", &removed, false)
-        .await
-        .unwrap();
+    super::import_config(&b, "tool", &removed).await.unwrap();
     let (active, revision) = release::load(&b, "tool").await.unwrap();
     let retry = || bump::Execution {
         merge: None,
@@ -705,9 +711,7 @@ async fn assets_only_release_loses_landing_lease_during_verification() {
     let mut s = settings();
     s.repos.push("tool".into());
     let config = CONFIG.replace("[[release.target]]\nname=\"tap\"\nkind=\"homebrew-tap\"\nrepo=\"packages\"\nformula=\"tool\"\nflow=\"workflow-pr\"\n", "");
-    release::import_config(&b, "tool", &config, false)
-        .await
-        .unwrap();
+    super::import_config(&b, "tool", &config).await.unwrap();
     let (config, revision) = release::load(&b, "tool").await.unwrap();
     let checkpoint = json!({
         "name":"tool", "base":BASE, "current":"1.2.3", "next":"1.2.4", "tag":"v1.2.4",
@@ -767,7 +771,7 @@ async fn missing_workflow_variables_and_secrets_refuse_before_any_tag_push() {
 async fn refused() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
-    let rev = release::import_config(&b, "tool", CONFIG, false)
+    let rev = super::import_config(&b, "tool", CONFIG)
         .await
         .unwrap()
         .unwrap();
@@ -812,7 +816,7 @@ async fn fork_bump_recovers_the_version_branch_and_hands_off_only_the_verified_m
 
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
-    let rev = release::import_config(&b, "tool", CONFIG, false)
+    let rev = super::import_config(&b, "tool", CONFIG)
         .await
         .unwrap()
         .unwrap();
@@ -1060,7 +1064,7 @@ async fn fork_bump_recovers_the_version_branch_and_hands_off_only_the_verified_m
     assert!(pending.landed.is_none());
     assert_eq!(pending.rest["pr"], 7);
     let changed = CONFIG.replace("[[release]]", "[[release]]\nname=\"other\"");
-    let revision = release::import_config(&b, "tool", &changed, false)
+    let revision = super::import_config(&b, "tool", &changed)
         .await
         .unwrap()
         .unwrap();

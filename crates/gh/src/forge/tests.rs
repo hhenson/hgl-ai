@@ -3497,10 +3497,17 @@ esac
     };
     let bus: Bus = crate::live_tests::bus(&h).await;
     let cfg_parsed = crate::release::Config::parse("beta", release_toml).unwrap();
-    let revision = crate::release::import_config(&bus, "beta", release_toml, false)
-        .await
-        .unwrap()
-        .unwrap();
+    let revision = crate::release::import_config(
+        &bus,
+        &settings(),
+        &crate::lock::HubLocks,
+        "beta",
+        release_toml,
+        false,
+    )
+    .await
+    .unwrap()
+    .unwrap();
     let make_exec = |repo_name: &'static str| crate::bump::Execution {
         repo: repo_name,
         name: None,
@@ -3773,10 +3780,17 @@ flow="workflow-pr"
 "#;
     let tap_hub = crate::live_tests::hub().unwrap();
     let tap_bus: Bus = crate::live_tests::bus(&tap_hub).await;
-    let tap_rev = crate::release::import_config(&tap_bus, "beta", tap_release_toml, false)
-        .await
-        .unwrap()
-        .unwrap();
+    let tap_rev = crate::release::import_config(
+        &tap_bus,
+        &settings(),
+        &crate::lock::HubLocks,
+        "beta",
+        tap_release_toml,
+        false,
+    )
+    .await
+    .unwrap()
+    .unwrap();
     let tap_cfg = crate::release::Config::parse("beta", tap_release_toml).unwrap();
     let tap_release_content = json!({
         "type": "file",
@@ -3879,10 +3893,17 @@ repo="tap-other"
 formula="beta"
 flow="workflow-pr"
 "#;
-    let rev = crate::release::import_config(&bus, "beta", release_toml, false)
-        .await
-        .unwrap()
-        .unwrap();
+    let rev = crate::release::import_config(
+        &bus,
+        &settings(),
+        &crate::lock::HubLocks,
+        "beta",
+        release_toml,
+        false,
+    )
+    .await
+    .unwrap()
+    .unwrap();
     let cfg_parsed = crate::release::Config::parse("beta", release_toml).unwrap();
 
     let b64 = |text: &str| base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
@@ -4521,10 +4542,17 @@ branch="{bad_branch}"
         // Fresh plan path: reject before journalling, creating a PR, or pushing a tag.
         let lock_hub = crate::live_tests::hub().unwrap();
         let lock_bus: Bus = crate::live_tests::bus(&lock_hub).await;
-        let lock_rev = crate::release::import_config(&lock_bus, "beta", &lock_release_toml, false)
-            .await
-            .unwrap()
-            .unwrap();
+        let lock_rev = crate::release::import_config(
+            &lock_bus,
+            &settings(),
+            &crate::lock::HubLocks,
+            "beta",
+            &lock_release_toml,
+            false,
+        )
+        .await
+        .unwrap()
+        .unwrap();
         std::fs::write(&main_sha_path, MAIN).unwrap();
         std::fs::write(&release_json_path, content_blob(&lock_release_toml)).unwrap();
         std::fs::write(&log_path, "").unwrap();
