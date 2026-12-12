@@ -160,6 +160,7 @@ pub fn role_services(role: Role) -> Vec<Service> {
 /// (hgl-ai#833), and the forge doctor's change log (hgl-ai#1062).
 pub const WRITE_NARROWED: &[&str] = &[
     "authors.>",
+    hgl_ai_proto::capacity::KEY,
     "idle-intake.>",
     "idle-intake-ack.>",
     "controller.runbook",

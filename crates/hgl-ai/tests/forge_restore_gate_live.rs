@@ -367,7 +367,13 @@ off_host_dir = "{dumps}"
     let b = f.backup.as_ref().unwrap();
     let cfg_path = root.join("config.toml");
     std::fs::write(&cfg_path, "").unwrap();
-    let sys = RealSystem::new(Env::from_process(cfg_path).unwrap());
+    let sys = RealSystem::new(
+        Env::with_profile(
+            cfg_path,
+            hgl_ai_config::install::InstallProfile::legacy().clone(),
+        )
+        .unwrap(),
+    );
 
     for d in ["data", "repos", "tokens", "custom/conf", "log", "backup"] {
         std::fs::create_dir_all(data.join(d)).unwrap();
@@ -637,6 +643,7 @@ off_host_dir = "{dumps}"
     // Verify `hgl-ai state get` reads the restored anchor from the authenticated hub cleanly.
     let hgl_ai_bin = env!("CARGO_BIN_EXE_hgl-ai");
     let state_out = tokio::process::Command::new(hgl_ai_bin)
+        .env(hgl_ai_config::install::TEST_BUNDLED_PROFILE, "1")
         .args([
             "--config",
             &cli_cfg_path.display().to_string(),
@@ -657,6 +664,7 @@ off_host_dir = "{dumps}"
 
     // First CLI `hgl-ai forge reconcile` fails at `ensure_repo_unarchived` (injected 503 after acquiring lease):
     let first_cli = tokio::process::Command::new(hgl_ai_bin)
+        .env(hgl_ai_config::install::TEST_BUNDLED_PROFILE, "1")
         .args([
             "--config",
             &cli_cfg_path.display().to_string(),
@@ -679,6 +687,7 @@ off_host_dir = "{dumps}"
     // Immediate retry (no wait!) must NOT collide with a leaked landing lease, must connect to the
     // authenticated JetStream hub, and must use distinct `api_base` + `clone_url` (never `web_base`)!
     let retry_cli = tokio::process::Command::new(hgl_ai_bin)
+        .env(hgl_ai_config::install::TEST_BUNDLED_PROFILE, "1")
         .args([
             "--config",
             &cli_cfg_path.display().to_string(),
@@ -866,6 +875,7 @@ off_host_dir = "{dumps}"
         .unwrap();
 
     let landed_cli = tokio::process::Command::new(hgl_ai_bin)
+        .env(hgl_ai_config::install::TEST_BUNDLED_PROFILE, "1")
         .args([
             "--config",
             &cli_cfg_path.display().to_string(),

@@ -27,7 +27,10 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                         js.get_stream(stream).await.expect(&what);
                     }
                     Target::Keys { bucket, keys }
-                        if matches!(keys.as_str(), "idle-intake.>" | "idle-intake-ack.>") =>
+                        if matches!(
+                            keys.as_str(),
+                            "idle-intake.>" | "idle-intake-ack.>" | hgl_ai_proto::capacity::KEY
+                        ) =>
                     {
                         let store = js.get_key_value(bucket).await.expect(&what);
                         for key in [sample(keys, "seed"), "seed.a".into()] {

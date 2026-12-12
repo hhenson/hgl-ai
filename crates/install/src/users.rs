@@ -444,8 +444,9 @@ mod tests {
         assert!(!builder.publish_deny.iter().any(|d| d.contains("verdict")));
         assert!(builder.publish_deny.iter().any(|d| d == "hgl.owner.>"));
         assert!(builder.publish_allow.iter().any(|a| a == "$KV.HGL_STATE.>"));
-        for role in [Role::Seat, Role::Lander, Role::Builder] {
+        for role in [Role::Seat, Role::Controller, Role::Lander, Role::Builder] {
             let p = permissions(role).unwrap();
+            assert!(p.publish_deny.iter().any(|d| d == "$KV.HGL_STATE.caps"));
             assert!(
                 p.publish_deny
                     .iter()
@@ -989,6 +990,11 @@ mod tests {
                 role != Role::Coord,
                 "{account}"
             );
+            assert_eq!(
+                deny.iter().any(|d| d.ends_with("$KV.HGL_STATE.caps")),
+                role != Role::Coord,
+                "{account}"
+            );
             let writes_runbook = role == Role::Lander;
             assert_eq!(
                 deny.iter().any(|d| d.ends_with("controller.runbook")),
@@ -1061,6 +1067,7 @@ mod tests {
         assert_eq!(
             writes(Role::Seat),
             [
+                "$KV.HGL_BUILD.landing.>",
                 "$KV.HGL_BUILD.run.>",
                 "$KV.HGL_ENDED.>",
                 "$KV.HGL_HOSTS.>",
@@ -1087,7 +1094,7 @@ mod tests {
         );
         let mut lander = writes(Role::Seat);
         lander.splice(
-            0..0,
+            1..1,
             [
                 "$KV.HGL_BUILD.recipe.>".into(),
                 "$KV.HGL_BUILD.release-back-epoch.>".into(),
@@ -1120,7 +1127,7 @@ mod tests {
         // The controller's account is a seat's plus review imports (hgl-ai#866); unlike the
         // controller bridge it holds no release authority, and no active recipe write.
         let mut controller = writes(Role::Seat);
-        controller.insert(0, "$KV.HGL_BUILD.review-recipe.>".into());
+        controller.insert(1, "$KV.HGL_BUILD.review-recipe.>".into());
         // It resolves review threads: FORGE-5's finding records (hgl-ai#833).
         let at = controller
             .iter()
@@ -1171,6 +1178,7 @@ mod tests {
         // build-recovery notices.
         coord.extend([
             "$KV.HGL_STATE.idle-intake.>".into(),
+            "$KV.HGL_STATE.caps".into(),
             "hgl.events.decision-routing".into(),
             "hgl.events.not-run".into(),
             "hgl.events.question".into(),

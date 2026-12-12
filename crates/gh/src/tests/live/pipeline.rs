@@ -48,6 +48,7 @@ fn info(number: u64, head: &str, ready: bool) -> PrInfo {
         train_merge: None,
         train_ready_at: None,
         comment_gap: false,
+        unread_ready: None,
         url: String::new(),
         review_url: None,
     }
@@ -734,6 +735,7 @@ async fn a_build_reads_as_the_gate_would_take_it() {
         }
         if let Some(status) = run {
             let job = BuildJob {
+                worktree_trigger: None,
                 at_ready: false,
                 train_base: Vec::new(),
                 v: hgl_ai_proto::build::BUILD_VERSION,

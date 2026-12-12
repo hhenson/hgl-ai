@@ -1,5 +1,5 @@
 //! Builder admission (docs/build.md BUILD-26, hgl-ai#1662): identical non-gate jobs share
-//! one execution. Before a claimed job checks out, its builder reads the admission record
+//! one execution. At inbox acceptance and again at claim, the lane reads the record
 //! of the job's identity (`HGL_BUILD/completion.admit.<digest>`, builder-written only):
 //! it runs as the leader, follows the leader still running, or answers from the leader's
 //! recent pass. Every change of a record is a compare-and-set on the revision read, so
@@ -98,8 +98,9 @@ impl Identity {
         {
             return None;
         }
-        // The trigger the builder gives the job (PR or main) changes which steps run.
-        let pr = job.issue > 0 || job.base.is_some();
+        // Selection and admission must agree even when the task number is
+        // only attribution for a pinned worktree review.
+        let trigger = crate::selection::job_trigger(job, job.base.clone());
         // One lane only (hgl-ai#1662 slice 1): what makes a pass on one lane true of
         // another (architecture, SDKs, tools known only as present) is not verified, so
         // the label is part of every identity. Sharing across lanes is hgl-ai#1747.
@@ -109,11 +110,12 @@ impl Identity {
             .map(|(k, v)| format!("{k}={v}"))
             .collect();
         let text = serde_json::json!({
-            "v": 1,
+            // Earlier records did not verify the prepared tree.
+            "v": 2,
+            "trigger": trigger,
             "repo": job.repo,
             "head": job.head,
             "base": job.base,
-            "pr": pr,
             "recipe": recipe_rev,
             "steps": plan,
             "keep_going": job.keep_going,
@@ -140,6 +142,19 @@ impl Identity {
     }
 }
 
+/// The admission record a successor saw when it accepted a job during drain.
+/// A different leader on that same identity started while this job waited.
+#[derive(Debug, Clone)]
+pub(crate) struct HandoverCheck {
+    pub previous: Option<String>,
+}
+
+impl HandoverCheck {
+    pub fn newer(&self, leader: &str) -> bool {
+        self.previous.as_deref() != Some(leader)
+    }
+}
+
 /// The job being admitted.
 #[derive(Debug, Clone)]
 pub struct Me {
@@ -147,6 +162,9 @@ pub struct Me {
     pub label: String,
     /// How long its execution may take: its steps' time limits and a margin.
     pub budget: Duration,
+    /// Only a job selected for execution may reserve or take over a record.
+    pub has_slot: bool,
+    pub(crate) handover: Option<HandoverCheck>,
 }
 
 /// What the claiming builder does with the job.
@@ -198,15 +216,30 @@ fn decide(
     me: &Me,
     policy: &Policy,
     now: DateTime<Utc>,
-    followed: Option<&str>,
+    attached: bool,
     gone: bool,
 ) -> Step {
     if a.leader == me.id {
         return Step::Lead;
     }
     if let Some(s) = &a.ended {
-        // The run it attached to decides it, pass or fail.
-        if judged(s) && followed == Some(a.leader.as_str()) {
+        if !s.builder_job
+            || s.reused.is_some()
+            || s.id != a.leader
+            || !s
+                .tree
+                .as_deref()
+                .is_some_and(|t| hgl_ai_proto::check_head(t).is_ok())
+            || !s
+                .checkout_sha
+                .as_deref()
+                .is_some_and(|t| hgl_ai_proto::check_head(t).is_ok())
+            || (s.base.is_none() && s.checkout_sha != s.head)
+            || (s.worktree && s.source_head.is_none())
+        {
+            return Step::Lead;
+        }
+        if judged(s) && attached {
             return Step::Answer(ReuseKind::Attached);
         }
         let ended = s.ended_at.as_deref().and_then(hgl_ai_proto::parse_stamp);
@@ -228,6 +261,37 @@ fn decide(
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Match {
+    Hit(String, ReuseKind),
+    /// Leader already visible on a miss. Its failure cannot answer this request.
+    Miss(Option<String>),
+}
+
+/// Check a new delivery before assigning it a place in the lane. This read
+/// grants no permission to run or publish. Admission checks again at claim.
+pub(crate) async fn matching<H: Hub>(
+    hub: &mut H,
+    me: &Me,
+    identity: &Identity,
+    policy: &Policy,
+) -> Result<Match, StoreError> {
+    if !policy.dedupe {
+        return Ok(Match::Miss(None));
+    }
+    let Some((a, _)) = hub.read(&identity.key()).await? else {
+        return Ok(Match::Miss(None));
+    };
+    if a.identity != identity.as_str() || a.v != ADMISSION_VERSION {
+        return Ok(Match::Miss(Some(a.leader)));
+    }
+    Ok(match decide(&a, me, policy, hub.now(), false, false) {
+        Step::Lead => Match::Miss(Some(a.leader)),
+        Step::Follow => Match::Hit(a.leader, ReuseKind::Attached),
+        Step::Answer(how) => Match::Hit(a.leader, how),
+    })
+}
+
 fn lead(identity: &Identity, me: &Me, now: DateTime<Utc>) -> Admission {
     let until = now + chrono::Duration::from_std(me.budget).unwrap_or(chrono::Duration::days(1));
     Admission {
@@ -241,7 +305,8 @@ fn lead(identity: &Identity, me: &Me, now: DateTime<Utc>) -> Admission {
     }
 }
 
-/// Admit `me` under `identity`. `Ok(None)`: `cancelled` turned true while it followed.
+/// Admit `me` under `identity`. `Ok(None)` means cancellation or a subscriber
+/// that now needs an execution slot. Its delivery must return to the inbox.
 /// `attached`: the leader an earlier attempt of this job attached to
 /// ([`restore_attached`]); its result still decides the job.
 pub async fn admit<H: Hub>(
@@ -257,9 +322,16 @@ pub async fn admit<H: Hub>(
     // The leader followed, whether this attempt showed it, and how many reads in a row
     // its builder was missing.
     let mut followed: Option<String> = attached;
+    let mut handover = me.handover.as_ref();
     let mut shown = false;
     let mut absent = 0;
     loop {
+        // Following a leader consumes the intake observation, including
+        // when the attachment came from the queue or a previous attempt.
+        // Losing that leader must admit us afresh under BUILD-26.
+        if followed.is_some() {
+            handover = None;
+        }
         let read = hub.read(&key).await?;
         // The leader it attached to is no longer the record's (it ended and another job
         // leads now, or the record was swept). Its failure still answers the job. Its
@@ -284,17 +356,22 @@ pub async fn admit<H: Hub>(
                 return Ok(Some(Outcome::Run(None)));
             }
             Some((a, revision)) => {
-                if followed.as_deref() != Some(a.leader.as_str()) {
+                let following = followed.as_ref() == Some(&a.leader);
+                if !following {
                     absent = 0;
                 }
                 let gone = absent >= ABSENT_READS;
+                // Before the first attachment, catch a leader that started
+                // and ended between queue polls on the read fencing the CAS.
+                let late = handover.is_some_and(|h| h.newer(&a.leader));
                 (
-                    decide(a, me, policy, now, followed.as_deref(), gone),
+                    decide(a, me, policy, now, following || late, gone),
                     *revision,
                 )
             }
         };
         match step {
+            Step::Lead if !me.has_slot => return Ok(None),
             Step::Lead => {
                 if hub.write(&key, &lead(identity, me, now), revision).await? {
                     return Ok(Some(Outcome::Run(Some(key))));
@@ -365,6 +442,7 @@ pub fn answer(mut own: Summary, leader: &Summary, how: ReuseKind, now: DateTime<
     own.recipe_rev = leader.recipe_rev;
     own.checkout_sha = leader.checkout_sha.clone();
     own.tree = leader.tree.clone();
+    own.source_head = leader.source_head.clone();
     own.base_sha = leader.base_sha.clone();
     own.slot = leader.slot;
     own.log_dir = leader.log_dir.clone();

@@ -104,6 +104,7 @@ impl NotePriority {
 pub mod build;
 
 /// Capability rows on the hub (hgl-ai#1069).
+pub mod capacity;
 pub mod caps;
 pub use caps::*;
 

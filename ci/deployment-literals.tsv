@@ -53,14 +53,14 @@ crates/config/src/github.rs	chatgpt-codex-connector	1	deployment	Review-bot iden
 crates/config/src/github.rs	controller	1	deployment	Configured controller recipient/seat binding remains hard-coded; replace through role bindings (#855)
 crates/config/src/github.rs	coord	1	deployment	Configured coord recipient/seat binding remains hard-coded; replace through role bindings (#855)
 crates/config/src/github.rs	hgl-ai	2	deployment	Fleet repository, landing target or branch policy moves to the resolved fleet/release configuration (#442/#847/#835)
-crates/config/src/github.rs	hgl-compiler	3	deployment	Legacy fleet/profile default is replaced by the shared named-profile resolver (#847)
+crates/config/src/github.rs	hgl-compiler	2	deployment	Legacy fleet/profile default is replaced by the shared named-profile resolver (#847)
 crates/config/src/github.rs	hgl-project	2	deployment	Legacy fleet/profile default is replaced by the shared named-profile resolver (#847)
 crates/config/src/github.rs	hgl-runtime	1	deployment	Legacy fleet/profile default is replaced by the shared named-profile resolver (#847)
 crates/config/src/github.rs	hgl_core	3	deployment	Legacy fleet/profile default is replaced by the shared named-profile resolver (#847)
 crates/config/src/github.rs	hgl_spec	3	deployment	Legacy fleet/profile default is replaced by the shared named-profile resolver (#847)
 crates/config/src/github.rs	hgl_std	1	deployment	Legacy fleet/profile default is replaced by the shared named-profile resolver (#847)
 crates/config/src/github.rs	hgraph	2	deployment	Legacy fleet/profile default is replaced by the shared named-profile resolver (#847)
-crates/config/src/github.rs	homebrew-hgraph	2	deployment	Legacy fleet/profile default is replaced by the shared named-profile resolver (#847)
+crates/config/src/github.rs	homebrew-hgraph	1	deployment	Legacy fleet/profile default is replaced by the shared named-profile resolver (#847)
 crates/config/src/github.rs	readthedocs.org	1	deployment	Legacy fleet/profile default is replaced by the shared named-profile resolver (#847)
 crates/config/src/lib.rs	codex/	1	deployment	Fleet repository, landing target or branch policy moves to the resolved fleet/release configuration (#442/#847/#835)
 crates/config/src/lib.rs	controller	2	protocol	controller is a protocol role or documentation label in crates/config/src/lib.rs; only routing identities are deployment settings
@@ -70,7 +70,6 @@ crates/config/src/lib.rs	hgl-project	2	deployment	Legacy fleet/profile default i
 crates/config/src/lib.rs	hgl_core	1	deployment	Legacy fleet/profile default is replaced by the shared named-profile resolver (#847)
 crates/config/src/lib.rs	hgl_spec	1	deployment	Legacy fleet/profile default is replaced by the shared named-profile resolver (#847)
 crates/config/src/lib.rs	hhenson	1	deployment	Legacy fleet/profile default is replaced by the shared named-profile resolver (#847)
-crates/config/src/lib.rs	homebrew-hgraph	1	deployment	Legacy fleet/profile default is replaced by the shared named-profile resolver (#847)
 crates/console/src/auth.rs	accounts.google.com	2	deployment	Console sign-in endpoint, issuer or credential default moves to an independent login profile (#849)
 crates/console/src/auth.rs	appleid.apple.com	1	deployment	Console sign-in endpoint, issuer or credential default moves to an independent login profile (#849)
 crates/console/src/decisions.rs	controller	2	protocol	controller is a protocol role or documentation label in crates/console/src/decisions.rs; only routing identities are deployment settings
@@ -225,7 +224,6 @@ docs/design.md	hgl_spec	4	deployment	Operator guidance embeds a deployment value
 docs/design.md	hgl_std	2	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 docs/design.md	hgraph	5	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 docs/design.md	hhenson	4	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
-docs/design.md	homebrew-hgraph	2	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 docs/design.md	ntfy.sh	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 docs/design.md	r1	3	protocol	r1 is an existing quoted protocol/documentation example in docs/design.md, not a deployment route
 docs/design.md	r2	2	protocol	r2 is an existing quoted protocol/documentation example in docs/design.md, not a deployment route
@@ -344,10 +342,10 @@ docs/roles.md	gemini-4-neon	1	deployment	Operator guidance embeds a deployment v
 docs/roles.md	gpt-6-luna	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 docs/roles.md	gpt-6.2-astra	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 docs/roles.md	gpt-6.2-sol	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
-docs/roles.md	hgl-compiler	2	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
+docs/roles.md	hgl-compiler	3	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 docs/roles.md	hgl_core	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 docs/roles.md	hgl_spec	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
-docs/roles.md	hgraph	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
+docs/roles.md	hgraph	2	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 docs/roles.md	r1	1	protocol	r1 is an existing quoted protocol/documentation example in docs/roles.md, not a deployment route
 docs/roles.md	triage	1	protocol	triage is a protocol role or documentation label in docs/roles.md; only routing identities are deployment settings
 docs/roles.md	w1	1	protocol	w1 is an existing quoted protocol/documentation example in docs/roles.md, not a deployment route
@@ -403,7 +401,7 @@ recipes/hgraph.toml	openssl	1	provenance	Upstream owner of the OpenSSL 3.5.9 rel
 recipes/hgraph.toml	simdjson	1	provenance	Upstream owner of the simdjson v4.6.4 source archive (codeload tarball), pinned by its sha256 in the [[source]] entry; the macOS wheel stages it (#1101)
 recipes/hgraph.toml	~/sdk/hgraph-python	1	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
 release.toml	homebrew-hgraph	1	deployment	Release destination, package target or repository policy moves to the selected public profile (#825/#835/#836)
-skill/SKILL.md	GitHub	5	deployment	Operational guidance still names the old forge provider; generate provider-neutral instructions (#856)
+skill/SKILL.md	GitHub	4	deployment	Operational guidance still names the old forge provider; generate provider-neutral instructions (#856)
 skill/SKILL.md	claude-opus-5-5	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 skill/SKILL.md	controller	2	protocol	controller is a protocol role or documentation label in skill/SKILL.md; only routing identities are deployment settings
 skill/SKILL.md	gemini-4-neon	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)

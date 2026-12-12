@@ -6,8 +6,9 @@ use hgl_ai_bus::{Bus, BusError, TickClock};
 use hgl_ai_proto::{Kind, Note, Seat};
 use serde::{Deserialize, Serialize};
 
-use crate::forge::{Round, intake::Inventory};
+use crate::forge::intake::Inventory;
 use crate::{Error, Result, Settings, invalid};
+use hgl_ai_proto::capacity::Snapshot;
 
 mod evidence;
 use evidence::{Fleet, Seats};
@@ -183,7 +184,7 @@ impl<C: TickClock> Check<'_, C> {
                 ""
             };
             let body = format!(
-                "[coord] Idle intake for {repo} since {since}. Open PRs: {} of {}.{escalation}\n{detail}Controller acknowledgement: hgl-ai state put {ack} {incident}",
+                "[coord] Idle intake for {repo} since {since}. At coordinator observation: {} of {} counted.{escalation}\n{detail}Controller acknowledgement: hgl-ai state put {ack} {incident}",
                 capacity.open, capacity.cap,
             );
             let published = datetime(self.clock)?;
@@ -221,7 +222,7 @@ async fn acknowledged(bus: &Bus, key: &str, id: u64) -> Result<bool> {
 pub(super) async fn round<I: Inventory>(
     bus: &Bus,
     s: &Settings,
-    round: Option<&Round>,
+    round: Option<&(Snapshot, crate::cap::Work)>,
     clock: &impl TickClock,
     cadence: Duration,
     inventory: impl Fn(&str) -> Result<I>,
@@ -243,16 +244,18 @@ pub(super) async fn round<I: Inventory>(
     let mut fleet = None;
     let mut last_error = None;
     for (repo, &cap) in &s.open_pr_caps {
-        let open = round
-            .and_then(|r| r.repo(repo))
-            .filter(|r| r.complete && r.pulls.is_some())
-            .map(|r| r.listed);
-        let capacity = if let Some(open) = open.filter(|&n| n < cap as usize && !draining) {
+        let capacity = if let Some((snapshot, work)) = round
+            && let Some(row) = snapshot.repos.get(repo)
+            && row.cap == Some(cap)
+            && row.available()
+            && !draining
+        {
+            let open = row.count;
             let fleet = match &fleet {
                 Some(f) => f,
                 None => fleet.insert(Fleet::read(bus).await?),
             };
-            let seats = fleet.seats(s, repo);
+            let seats = fleet.seats(s, repo, snapshot, work);
             (!seats.free.is_empty()).then_some(Capacity {
                 open,
                 cap,

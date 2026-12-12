@@ -29,7 +29,7 @@ fn relabel_keeps_existing_checkouts_and_refuses_busy_clients() {
     std::fs::write(&path, &config_text).unwrap();
     let o = hgl(&path, &["init"]).output().unwrap();
     assert!(o.status.success(), "{}", err(&o));
-    let trees = Trees::new(&cfg, g).unwrap();
+    let trees = trees_of(&cfg, g);
     let task = |issue| TaskKey {
         repo: "demo".into(),
         issue,

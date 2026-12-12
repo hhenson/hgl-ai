@@ -136,6 +136,70 @@ async fn eof_on_the_request_keeps_the_intent_and_the_late_merge_lands_once() {
     lands_once(&b, &s, Lander::Controller).await;
 }
 
+#[tokio::test]
+async fn same_patch_survives_interruption_after_dispatch_before_acknowledgement() {
+    let Some((_h, b, s)) = setup().await else {
+        return;
+    };
+    let lock = crate::lock::LandLock::acquire(&b, "alpha", "first", Duration::ZERO)
+        .await
+        .unwrap();
+    let gh = scripted(answer(true, PENDING, ""), Some(PENDING), &open());
+    let target = crate::forge::LandingTarget::new(&s, "alpha", 7, HEAD).unwrap();
+    let forge = crate::forge::for_repo(&gh, &s, "alpha").unwrap();
+    let main = "0a".repeat(20);
+    let mut prior = Progress::intent(HEAD);
+    prior.same_patch = true;
+    crate::intent::change(
+        &b,
+        &lock,
+        "alpha",
+        7,
+        &crate::intent::Change::Write(Box::new(prior.clone())),
+    )
+    .await
+    .unwrap();
+    let (submission, _) = crate::merge::approved_request_with(
+        &forge,
+        &target,
+        &main,
+        Some(&b),
+        Some(&lock),
+        Some(&prior),
+        None,
+        "",
+        &[],
+        &[],
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        submission.asked,
+        crate::merge::Asked::Accepted { .. }
+    ));
+    // Stop before intent::sent records the accepted request.
+    lock.release().await;
+    let pending = record(&b).await.unwrap();
+    assert!(!pending.sent && !pending.pre_dispatch && pending.same_patch);
+
+    // The retry sees an exact review and the PR still open. Its refusal
+    // cannot change the marker of the first request, which completes late.
+    let retry = scripted(
+        answer(false, "", "gh: Validation Failed (HTTP 422)"),
+        None,
+        &open(),
+    );
+    let out = land::merge_once(&retry, &s, &b, "alpha", 7, HEAD, &opts(Lander::Controller))
+        .await
+        .unwrap();
+    assert_eq!(out.outcome.kind(), G::Blocked, "{}", out.outcome.line);
+    assert_eq!(posts(&retry, "merge-async"), 1);
+    assert!(record(&b).await.unwrap().same_patch);
+    lands_once(&b, &s, Lander::Controller).await;
+    let log = b.state_get(state::KEY_LANDED).await.unwrap().unwrap().value;
+    assert!(log.contains("same-patch"), "{log}");
+}
+
 /// Rows 4 and 2a (r6's probe 2): accepted and still pending; then a retry whose request is
 /// rate limited, and one refused 4xx. The intent stays, `sent` with its uuid; the rate
 /// limit is the caller's. The late merge lands once.

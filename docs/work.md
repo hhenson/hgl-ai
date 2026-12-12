@@ -57,8 +57,12 @@ preserve label history. If both names exist, resolve the collision before applyi
    fixing its race without widening the timeout (HPH, 2026-11-29, "I dislike realtime
    tests in unit testing ... split these kinds of tests into an integration test
    that we can run when we explicitly touch that code", hgl-ai#342).
-6. Push the branch (Git reaches the forge) and open the pull request on the forge: what changed, the rule ids, the checks with counts, and
-   `Closes #N` (in another repository `Part of hhenson/hgl-compiler#N`). Where Core and
+6. Push the branch and open the pull request on the forge. Include what changed,
+   the rule ids, the checks with counts, and
+   `Closes #N` for this repository's issues, one keyword per issue. Forgejo acts only on
+   the first `#N` or `owner/repo#N` after a keyword (`Fixes #1, #2` closes `#1` alone);
+   `repo#N` and full URLs close nothing. In another repository write
+   `Part of hhenson/hgl-compiler#N`. Where Core and
    the compiler both change, Core's pull request comes first and the compiler pins it.
 7. Answer each open P0 and P1 review finding at the current head: fix it in the change
    or link a follow-up issue. There is no review bot (design.md §12.10 F).
@@ -94,9 +98,11 @@ findings, and a `done` note.
   On hgl-ai a clean reviewer receipt carries through merges of `main` that change no
   file the pull request changed and have no conflict outside documentation files once
   the checks pass at the new head
-  (ROLE-10, ROLE-11). A conflict resolved outside `docs/**` and `*.md`, or main's change
-  to a file the pull request changed, gets a
-  review of the resolution if a clean receipt covers the work before the merge.
+  (ROLE-10, ROLE-11). In every repository, [ROLE-11 trial E](roles.md#2-gates)
+  also lets a review carry over shared files when Git merges automatically,
+  the patch stays identical and the exact landing tree passes the gate.
+  Other overlaps and resolutions outside `docs/**` and `*.md` get a focused
+  review if a clean receipt covers the work before the merge.
   Otherwise the whole change needs review. A change in files a repository's recipe
   declares as generated carries too, when the step that checks them passed in a gate
   build of the tree that lands (ROLE-11, hgl-ai#1750).

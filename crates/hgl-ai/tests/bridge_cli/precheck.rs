@@ -90,13 +90,21 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":2,"output_tokens
         std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
     )
     .unwrap();
+    let log_path = root.join("precheck.log");
+    let logs = || std::fs::read_to_string(&log_path).unwrap_or_default();
     let start = || {
+        let mut cmd = hgl(&config_path, &["bridge", "run", "--seat", "precheck"]);
+        isolate_runtime(&mut cmd, root);
+        let log = std::fs::File::options()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .unwrap();
         Daemon(
-            hgl(&config_path, &["bridge", "run", "--seat", "precheck"])
-                .env("PATH", &path)
+            cmd.env("PATH", &path)
                 .env("HGL_AI_HUB_CREDENTIAL", &host_path)
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
+                .stderr(log)
                 .spawn()
                 .unwrap(),
         )
@@ -127,7 +135,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":2,"output_tokens
                 }
             })
             .await
-            .unwrap();
+            .unwrap_or_else(|_| panic!("no reply for run {}:\n{}", id.digest, logs()));
         }
     };
 
@@ -145,7 +153,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":2,"output_tokens
     coord.precheck_request_create(&second).await.unwrap();
     reply(second.id.clone()).await;
     reply(first.id.clone()).await;
-    stop_bridge(daemon, &String::new);
+    stop_bridge(daemon, &logs);
     assert!(
         coord
             .precheck_reply_get(&started.id)

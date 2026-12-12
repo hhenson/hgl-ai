@@ -335,13 +335,14 @@ pub(crate) async fn predict_with_token(
 /// contains `base`, else the clean merge's; `None` when they conflict. Merged as the
 /// builder does (base checked out, head merged in): order-sensitive attributes such as
 /// `merge=union` give another tree the other way round.
-pub(crate) async fn merged_tree(
+/// Read with `auth`: a forge's profile header, or GitHub's credential.
+pub(crate) async fn merged_tree_as(
     url: &str,
     head: &str,
     base: &str,
-    token: Option<&str>,
+    auth: GitRead<'_>,
 ) -> Result<Option<String>> {
-    let dir = fetch_commits(url, &[head, base], token).await?;
+    let dir = fetch_commits_as(url, &[head, base], auth).await?;
     match merge_tree(dir.path(), base, head).await? {
         Prediction::Clean(tree) => Ok(Some(tree)),
         _ => Ok(None),
@@ -1309,18 +1310,37 @@ mod tests {
         repo.git(&["merge", "-q", "--no-ff", "-m", "land ahead", &ahead]);
         let m2 = repo.git(&["rev-parse", "HEAD"]);
         let url = repo.0.path().to_str().unwrap();
-        let built = merged_tree(url, &car, &ahead, None).await.unwrap();
+        let built = merged_tree_as(url, &car, &ahead, GitRead::Github(None))
+            .await
+            .unwrap();
         assert_eq!(
             built,
             Some(repo.git(&["rev-parse", &format!("{car}^{{tree}}")]))
         );
-        assert_eq!(merged_tree(url, &car, &m2, None).await.unwrap(), built);
-        assert_eq!(merged_tree(url, &car, &m1, None).await.unwrap(), built);
+        assert_eq!(
+            merged_tree_as(url, &car, &m2, GitRead::Github(None))
+                .await
+                .unwrap(),
+            built
+        );
+        assert_eq!(
+            merged_tree_as(url, &car, &m1, GitRead::Github(None))
+                .await
+                .unwrap(),
+            built
+        );
         let m3 = repo.commit("unrelated", "u\n");
-        let moved = merged_tree(url, &car, &m3, None).await.unwrap();
+        let moved = merged_tree_as(url, &car, &m3, GitRead::Github(None))
+            .await
+            .unwrap();
         assert!(moved.is_some() && moved != built);
         let conflict = repo.commit("b", "main\n");
-        assert_eq!(merged_tree(url, &car, &conflict, None).await.unwrap(), None);
+        assert_eq!(
+            merged_tree_as(url, &car, &conflict, GitRead::Github(None))
+                .await
+                .unwrap(),
+            None
+        );
     }
 
     /// Codex on #632: with `merge=union` the merge order shows in the tree. The landing
@@ -1336,7 +1356,9 @@ mod tests {
         repo.git(&["switch", "-q", "main"]);
         let base = repo.commit("u", "x\nbase\n");
         let url = repo.0.path().to_str().unwrap();
-        let tree = merged_tree(url, &car, &base, None).await.unwrap();
+        let tree = merged_tree_as(url, &car, &base, GitRead::Github(None))
+            .await
+            .unwrap();
         repo.git(&["merge", "-q", "--no-edit", &car]);
         assert_eq!(
             std::fs::read_to_string(repo.0.path().join("u")).unwrap(),
