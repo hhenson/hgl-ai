@@ -233,7 +233,19 @@ impl<G: Gh> Service<'_, G> {
             }
             self.verify_draft(b, &[&b.tip]).await?;
             self.verify_members(&main, &b.members, false).await?;
-            return Ok(b.clone());
+            // `small` is not recorded: count the recorded heads again, so a repeated open
+            // reports the same small members as the first.
+            let url = self.settings.clone_url_for(self.repo);
+            let git = Git::fetch(&url, &main, &b.members, self.gh.git_read_token()).await?;
+            let mut batch = b.clone();
+            batch.small = small_members(
+                &git,
+                &main,
+                &batch.members,
+                self.settings.small_lines(self.repo),
+            )
+            .await?;
+            return Ok(batch);
         }
         let trees = self.bus.trees().await?;
         let input = if let Some(b) = &existing {
@@ -523,14 +535,23 @@ async fn small_members(
     members: &[Member],
     limit: u64,
 ) -> Result<Vec<(u64, u64)>> {
-    let mut small = Vec::new();
+    let mut counts = Vec::with_capacity(members.len());
     for member in members {
         let changes = git.member_changes(main, member).await?;
-        if hgl_ai_config::github::is_small(changes.additions, changes.deletions, limit) {
-            small.push((member.pr, changes.lines()));
-        }
+        counts.push((member.pr, changes.additions, changes.deletions));
     }
-    Ok(small)
+    Ok(small_among(&counts, limit))
+}
+
+/// The `(pr, additions, deletions)` rows that are small under `limit`, as (pr, changed lines).
+fn small_among(counts: &[(u64, u64, u64)], limit: u64) -> Vec<(u64, u64)> {
+    counts
+        .iter()
+        .filter(|(_, additions, deletions)| {
+            hgl_ai_config::github::is_small(*additions, *deletions, limit)
+        })
+        .map(|(pr, additions, deletions)| (*pr, additions.saturating_add(*deletions)))
+        .collect()
 }
 
 fn prefix(repo: &str) -> String {
