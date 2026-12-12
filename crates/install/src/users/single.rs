@@ -430,13 +430,15 @@ pub fn permissions(role: Role) -> Option<Permissions> {
             "$JS.API.DIRECT.GET.{screen_bucket}.$KV.{KV_SCREEN}.{}",
             hgl_ai_proto::SCREEN_RULE_KEYS
         ));
-        // The log by new records: pull consumers in the filtered create form only.
+        // The log by new records: its one counter consumer, in the filtered create form,
+        // and no other consumer's pull.
+        let counter = hgl_ai_proto::SCREEN_LOG_COUNTER;
         allow.extend([
             format!(
-                "$JS.API.CONSUMER.CREATE.{screen_bucket}.*.$KV.{KV_SCREEN}.{}",
+                "$JS.API.CONSUMER.CREATE.{screen_bucket}.{counter}.$KV.{KV_SCREEN}.{}",
                 hgl_ai_proto::SCREEN_LOG_KEYS
             ),
-            format!("$JS.API.CONSUMER.MSG.NEXT.{screen_bucket}.*"),
+            format!("$JS.API.CONSUMER.MSG.NEXT.{screen_bucket}.{counter}"),
         ]);
     } else {
         deny.extend([

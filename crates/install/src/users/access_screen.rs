@@ -1,6 +1,6 @@
 use hgl_ai_proto::{
-    KV_PRECHECK, KV_PRECHECK_REQUESTS, KV_PRECHECK_RUNS, KV_SCREEN, SCREEN_LOG_KEYS,
-    SCREEN_RULE_KEYS,
+    KV_PRECHECK, KV_PRECHECK_REQUESTS, KV_PRECHECK_RUNS, KV_SCREEN, SCREEN_LOG_COUNTER,
+    SCREEN_LOG_KEYS, SCREEN_RULE_KEYS,
     precheck::{RUN_CLAIM_KEYS, RUN_REPLY_KEYS, RUN_REQUEST_KEYS},
 };
 
@@ -27,6 +27,7 @@ pub(super) fn rows() -> Vec<Row> {
             Target::KeyPulls {
                 bucket: KV_SCREEN.into(),
                 keys: SCREEN_LOG_KEYS.into(),
+                consumer: SCREEN_LOG_COUNTER.into(),
             },
             [No, No, No, R, No, No, No, No, No],
         ),

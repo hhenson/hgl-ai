@@ -175,13 +175,18 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                             assert_eq!(pull(&c, 2).await.len(), 2, "a batch: {what}");
                         }
                     }
-                    Target::KeyPulls { bucket, keys } => {
-                        // New records through a filtered pull consumer, and nothing else:
-                        // no key lookup, no unfiltered or other-filter consumer.
+                    Target::KeyPulls {
+                        bucket,
+                        keys,
+                        consumer: counter,
+                    } => {
+                        // New records through its one filtered pull consumer, and nothing
+                        // else: no key lookup, no unfiltered, other-named or other-filter
+                        // consumer, no pull of a consumer it did not make.
                         let s = js.get_stream(format!("KV_{bucket}")).await.expect(&what);
                         let c = s
                             .create_consumer(consumer::pull::Config {
-                                name: Some("keypulls".into()),
+                                name: Some(counter.clone()),
                                 ack_policy: consumer::AckPolicy::None,
                                 filter_subject: format!("$KV.{bucket}.{keys}"),
                                 inactive_threshold: Duration::from_secs(30),
@@ -196,9 +201,38 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                             "stream_name": sn,
                             "config": {"name": "x", "filter_subject": format!("$KV.{bucket}.intake.>")}
                         });
+                        // A consumer of another purpose on the same stream.
+                        let foreign = admin
+                            .get_stream(&sn)
+                            .await
+                            .unwrap()
+                            .create_consumer(consumer::pull::Config {
+                                name: Some("foreign".into()),
+                                ack_policy: consumer::AckPolicy::None,
+                                filter_subject: format!("$KV.{bucket}.>"),
+                                ..Default::default()
+                            })
+                            .await
+                            .unwrap();
+                        assert!(!pull(&foreign, 1).await.is_empty());
                         unanswered(
                             &conn,
                             vec![
+                                (
+                                    format!("{p}.CONSUMER.MSG.NEXT.{sn}.foreign"),
+                                    serde_json::json!({"batch": 1, "expires": 1_000_000_000}),
+                                ),
+                                (
+                                    format!("{p}.CONSUMER.DELETE.{sn}.foreign"),
+                                    serde_json::json!({}),
+                                ),
+                                (
+                                    format!("{p}.CONSUMER.CREATE.{sn}.x.$KV.{bucket}.{keys}"),
+                                    serde_json::json!({
+                                        "stream_name": sn,
+                                        "config": {"name": "x", "filter_subject": format!("$KV.{bucket}.{keys}")}
+                                    }),
+                                ),
                                 (
                                     format!("{p}.CONSUMER.CREATE.{sn}"),
                                     serde_json::json!({"stream_name": sn, "config": {}}),

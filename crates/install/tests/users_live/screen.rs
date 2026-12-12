@@ -456,11 +456,39 @@ async fn console_reads_rules_and_counts_but_not_intake_or_writes_on_both_layouts
         // The console counts the log by new records, not by key: no key listing or log
         // read, and only a consumer in the filtered create form.
         let mut tally = hgl_ai_bus::RuleTally::default();
-        console.screen_rule_tally(&mut tally).await.unwrap();
+        refresh(&console, &mut tally).await;
         assert_eq!(tally.counts(), &counts);
+        // A consumer of another purpose on the stream, holding intake: the console may
+        // not pull it, delete it or make one like it.
+        js.get_stream("KV_HGL_SCREEN")
+            .await
+            .unwrap()
+            .create_consumer(jetstream::consumer::pull::Config {
+                name: Some("foreign-intake".into()),
+                ack_policy: jetstream::consumer::AckPolicy::None,
+                filter_subject: "$KV.HGL_SCREEN.intake.>".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
         unanswered(
             &raw,
             vec![
+                (
+                    format!("{api}.CONSUMER.MSG.NEXT.KV_HGL_SCREEN.foreign-intake"),
+                    serde_json::json!({"batch": 1, "expires": 1_000_000_000}),
+                ),
+                (
+                    format!("{api}.CONSUMER.DELETE.KV_HGL_SCREEN.foreign-intake"),
+                    serde_json::json!({}),
+                ),
+                (
+                    format!("{api}.CONSUMER.CREATE.KV_HGL_SCREEN.other.$KV.HGL_SCREEN.log.>"),
+                    serde_json::json!({
+                        "stream_name": "KV_HGL_SCREEN",
+                        "config": {"name": "other", "filter_subject": "$KV.HGL_SCREEN.log.>"}
+                    }),
+                ),
                 (
                     format!("{api}.DIRECT.GET.KV_HGL_SCREEN.$KV.HGL_SCREEN.log.7"),
                     serde_json::json!({}),
@@ -492,7 +520,7 @@ async fn console_reads_rules_and_counts_but_not_intake_or_writes_on_both_layouts
             })
             .await
             .unwrap();
-        console.screen_rule_tally(&mut tally).await.unwrap();
+        refresh(&console, &mut tally).await;
         assert_eq!(tally.counts()["progress"].decisions, 2);
         screen
             .screen_log_put(&hgl_ai_proto::screen::ScreenLog {
@@ -505,10 +533,10 @@ async fn console_reads_rules_and_counts_but_not_intake_or_writes_on_both_layouts
             })
             .await
             .unwrap();
-        console.screen_rule_tally(&mut tally).await.unwrap();
+        refresh(&console, &mut tally).await;
         assert_eq!(tally.counts()["progress"].decisions, 3);
         assert_eq!(tally.counts()["progress"].shadow, 3);
-        console.screen_rule_tally(&mut tally).await.unwrap();
+        refresh(&console, &mut tally).await;
         assert_eq!(tally.counts()["progress"].decisions, 3);
         assert!(console.screen_rule_update(&rule, 1, None).await.is_err());
         assert!(
@@ -524,5 +552,24 @@ async fn console_reads_rules_and_counts_but_not_intake_or_writes_on_both_layouts
                 .await
                 .is_err()
         );
+    }
+}
+
+/// Bring `tally` up to date. The hub refuses to make the counter consumer again until the
+/// last one has expired, so a read right after another waits for that (a generous watchdog,
+/// not a deadline).
+async fn refresh(console: &Bus, tally: &mut hgl_ai_bus::RuleTally) {
+    let watchdog = Instant::now() + Duration::from_secs(60);
+    loop {
+        match console.screen_rule_tally(tally).await {
+            Ok(()) => return,
+            Err(e) => {
+                assert!(
+                    Instant::now() < watchdog,
+                    "the counter never came back: {e}"
+                );
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
     }
 }

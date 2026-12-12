@@ -11,8 +11,8 @@ use async_nats::jetstream::{
 };
 use futures::{StreamExt, TryStreamExt};
 use hgl_ai_proto::{
-    HUB_API_PREFIX, KEY_DECISIONS, KV_SCREEN, KV_STATE, KV_THREADS, Note, STREAM_NOTES,
-    parse_stamp,
+    HUB_API_PREFIX, KEY_DECISIONS, KV_SCREEN, KV_STATE, KV_THREADS, Note, SCREEN_LOG_COUNTER,
+    STREAM_NOTES, parse_stamp,
     screen::{ScreenLog, ScreenMode, ScreenRule, check_rule_id, listing::RuleCounts},
 };
 use serde::Serialize;
@@ -82,6 +82,9 @@ impl RuleTally {
         }
     }
 }
+
+/// How long the counter consumer lives without a pull; a read after it is made again.
+pub const COUNTER_IDLE: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub struct ScreenAnswer {
     pub seq: u64,
@@ -435,11 +438,14 @@ impl Bus {
         let stream = kv.stream().await?;
         let what = "reading the screen log";
         let prefix = format!("$KV.{KV_SCREEN}.log.");
+        // One counter at a time. A role cannot delete a consumer, so the earlier one
+        // expires on its own after `COUNTER_IDLE`; until then this create is refused, as
+        // its start differs, and the caller reads again after that.
         let consumer = stream
             .create_consumer(pull::Config {
                 // Named, so the create is the filtered form `CONSUMER.CREATE.<stream>.<name>.<filter>`
-                // a role's grant can hold to the log keys.
-                name: Some(counter_name()),
+                // a role's grant can hold to this consumer and the log keys.
+                name: Some(SCREEN_LOG_COUNTER.into()),
                 description: Some("hgl-ai screen log counter".into()),
                 filter_subject: format!("{prefix}>"),
                 deliver_policy: if tally.cursor == 0 {
@@ -450,7 +456,7 @@ impl Bus {
                     }
                 },
                 ack_policy: AckPolicy::None,
-                inactive_threshold: crate::READER_IDLE,
+                inactive_threshold: COUNTER_IDLE,
                 memory_storage: true,
                 ..Default::default()
             })
@@ -534,17 +540,6 @@ impl Bus {
         )
         .await
     }
-}
-
-/// A name no other counter of this process or another is likely to take.
-fn counter_name() -> String {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let nanos = chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default();
-    format!(
-        "screen-log-{}-{nanos}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    )
 }
 
 fn message_time(key: &str, m: &StreamMessage) -> Result<chrono::DateTime<chrono::Utc>> {

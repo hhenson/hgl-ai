@@ -77,7 +77,7 @@ pub struct App {
     pub(crate) disk_write: tokio::sync::Mutex<()>,
     /// The decision-log records the Screen rules page has counted; one refresh at a time
     /// reads only the records after them (hgl-ai#1786).
-    pub(crate) rule_tally: tokio::sync::Mutex<hgl_ai_bus::RuleTally>,
+    pub(crate) rule_tally: tokio::sync::Mutex<rules::Counted>,
     /// The state kept on the hub has been taken back.
     pub(crate) restored: std::sync::atomic::AtomicBool,
     /// Writes queued state to the hub; ends once [`Auth::detach`] drops its queue.
