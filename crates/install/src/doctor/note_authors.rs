@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use hgl_ai_config::{Config, ForgeProvider};
+use hgl_ai_config::Config;
 use hgl_ai_forge::http::Transport;
 
 use super::Check;
@@ -42,7 +42,8 @@ pub(super) async fn checks(
         let Ok(resolved) = cfg.resolve_forge_repo(repo) else {
             continue;
         };
-        if resolved.provider != ForgeProvider::Forgejo {
+        // GitHub's note author is configured beside its token; this check is the forges'.
+        if resolved.provider.is_github() {
             continue;
         }
         let Some(file) = cfg.profile_token_file(&resolved) else {
@@ -114,6 +115,7 @@ pub(super) async fn checks(
 
 #[cfg(test)]
 mod tests {
+    use hgl_ai_config::ForgeProvider;
     use hgl_ai_forge::http::{Boxed, Reply, Request};
 
     use super::super::Level;
