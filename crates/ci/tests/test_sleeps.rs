@@ -126,6 +126,8 @@ fn a_row_rises_above_the_merge_base_only_with_a_new_exception_reason() {
         1,
         &["sleep 2 rises above 1 at the merge base"],
     );
+    repo.write(BASE, &row(path, 2, "exception: "));
+    assert_output(repo.check(COMMAND, &[]), 1, &["sleep 2 rises above 1"]);
     repo.write(BASE, &row(path, 2, "exception: hang guard"));
     assert_output(repo.check(COMMAND, &[]), 0, &["test-sleeps: pass"]);
 
@@ -137,6 +139,10 @@ fn a_row_rises_above_the_merge_base_only_with_a_new_exception_reason() {
     repo.write(path, &calls(3));
     repo.write(BASE, &row(path, 3, "exception: hang guard"));
     assert_output(repo.check(COMMAND, &[]), 1, &["sleep 3 rises above 2"]);
+    repo.write(BASE, &row(path, 3, "exception:  Hang  guard "));
+    assert_output(repo.check(COMMAND, &[]), 1, &["sleep 3 rises above 2"]);
+    repo.write(BASE, &row(path, 3, "exception: a second guard"));
+    assert_output(repo.check(COMMAND, &[]), 0, &["test-sleeps: pass"]);
 
     // A new file needs the reason too; a renamed one keeps its count.
     repo.write(path, &calls(2));
@@ -259,5 +265,79 @@ fn production_files_outside_test_roots_count_only_their_tests() {
             ("crates/demo/src/bin/tool/main.rs", tested),
         ]),
         ["sleep crates/demo/src/bin/tool/main.rs 1"]
+    );
+}
+
+#[test]
+fn only_an_event_wait_that_gates_the_retry_exempts_a_state_loop() {
+    let spins = r#"
+async fn ready() { while !path.exists() { std::future::ready(()).await; } }
+async fn branch() { while !path.exists() { if first { events.recv().await; } } }
+async fn other() { loop { if path.exists() { break; } flush().await; } }
+async fn lock() { while !path.exists() { state.read().await; } }
+"#;
+    let gated = r#"
+async fn changed() { while !path.exists() { watcher.changed().await; } }
+fn blocked() { loop { if path.exists() { break; } events.recv(); } }
+fn condvar() { while !flag.load(SeqCst) { guard = ready.wait(guard).unwrap(); } }
+async fn proxy() { loop { let n = socket.read(&mut buffer).await; if stop.load(SeqCst) { break; } } }
+async fn armed() { loop { let saw = seen.notified(); tokio::pin!(saw); if flag.load(SeqCst) { break; } saw.await; } }
+"#;
+    assert_eq!(
+        counted(&[
+            ("crates/demo/tests/gated.rs", gated),
+            ("crates/demo/tests/spins.rs", spins),
+        ]),
+        ["poll crates/demo/tests/spins.rs 4"]
+    );
+}
+
+#[test]
+fn gates_that_need_a_test_build_count_whatever_else_they_need() {
+    let lib = r#"
+#[cfg(all(feature = "integration-tests", target_arch = "x86_64"))]
+fn live() { thread::SLEEP(tick); }
+#[cfg(all(test, target_arch = "x86_64"))]
+fn unit() { thread::SLEEP(tick); }
+#[cfg(any(feature = "integration-tests", unix))]
+fn shipped() { thread::SLEEP(tick); }
+"#;
+    assert_eq!(
+        counted(&[("crates/demo/src/lib.rs", lib)]),
+        ["sleep crates/demo/src/lib.rs 2"]
+    );
+}
+
+#[test]
+fn a_wrapped_shell_sleep_is_still_a_command() {
+    let scripts = r##"
+const ENV: &str = "env SLEEP 2";
+const COMMAND: &str = "command SLEEP 2";
+const OPTIONS: &str = "do /usr/bin/env -i A=1 nice -n 5 SLEEP 2; done";
+const ECHO: &str = "echo env SLEEP 2";
+const PROSE: &str = "the command SLEEP 2";
+"##;
+    assert_eq!(
+        counted(&[("crates/demo/tests/scripts.rs", scripts)]),
+        ["sleep crates/demo/tests/scripts.rs 3"]
+    );
+}
+
+#[test]
+fn listed_cases_are_not_retries_however_they_are_bound() {
+    let cases = r#"
+async fn listed() { for _ in [false, true] { tokio::task::yield_now().await; } }
+async fn borrowed() { for _case in &[1, 2] { tokio::task::yield_now().await; } }
+"#;
+    let retries = r#"
+async fn repeated() { for _ in [(); 100] { tokio::task::yield_now().await; } }
+async fn until() { for _ in [1, 2] { if done() { break; } tokio::task::yield_now().await; } }
+"#;
+    assert_eq!(
+        counted(&[
+            ("crates/demo/tests/cases.rs", cases),
+            ("crates/demo/tests/retries.rs", retries),
+        ]),
+        ["poll crates/demo/tests/retries.rs 2"]
     );
 }

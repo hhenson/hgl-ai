@@ -76,8 +76,31 @@ fn compiled_under_test(expression: &str) -> bool {
         .any(|os| holds(expression, true, &[], os) && !holds(expression, false, &[], os))
 }
 
-/// Whether some platform compiles the item in a test configuration, with or
-/// without the test features, and not in production.
+/// Whether the predicate needs `test` or a test feature, whatever its other
+/// conditions (a target, say) turn out to be.
+fn requires_test(expression: &str) -> bool {
+    let expression = expression.trim();
+    if expression == "test"
+        || re!(r#"^feature\s*=\s*"(?:integration-tests|test-util)"$"#).is_match(expression)
+    {
+        return true;
+    }
+    let Some(call) = re!(r"^(all|any)\s*\(").captures(expression) else {
+        return false;
+    };
+    let Some(args) = predicate_args(expression, &call) else {
+        return false;
+    };
+    let mut parts = split_predicates(args).into_iter();
+    if &call[1] == "all" {
+        parts.any(requires_test)
+    } else {
+        parts.all(requires_test)
+    }
+}
+
+/// Whether the item is test code: it needs a test configuration, or some platform
+/// compiles it only in one.
 pub(crate) fn test_gated(expression: &str) -> bool {
     const FEATURES: [&[&str]; 4] = [
         &[],
@@ -85,12 +108,13 @@ pub(crate) fn test_gated(expression: &str) -> bool {
         &["test-util"],
         &["integration-tests", "test-util"],
     ];
-    PLATFORMS.iter().any(|os| {
-        !holds(expression, false, &[], os)
-            && FEATURES.iter().any(|features| {
-                holds(expression, true, features, os) || holds(expression, false, features, os)
-            })
-    })
+    requires_test(expression)
+        || PLATFORMS.iter().any(|os| {
+            !holds(expression, false, &[], os)
+                && FEATURES.iter().any(|features| {
+                    holds(expression, true, features, os) || holds(expression, false, features, os)
+                })
+        })
 }
 
 pub(crate) fn feature_only(expression: &str) -> bool {

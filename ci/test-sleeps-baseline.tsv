@@ -7,7 +7,7 @@ sleep	crates/bridge/src/launch_tests.rs	7	present when the ratchet started (hgl-
 timeout	crates/bridge/src/launch_tests.rs	2	present when the ratchet started (hgl-ai#1941)
 timeout	crates/bridge/src/lock.rs	1	present when the ratchet started (hgl-ai#1941)
 sleep	crates/build/src/admit/tests.rs	9	present when the ratchet started (hgl-ai#1941)
-poll	crates/build/src/admit/tests.rs	2	present when the ratchet started (hgl-ai#1941)
+poll	crates/build/src/admit/tests.rs	1	present when the ratchet started (hgl-ai#1941)
 timeout	crates/build/src/admit/tests.rs	2	present when the ratchet started (hgl-ai#1941)
 timeout	crates/build/src/driver/admission.rs	1	present when the ratchet started (hgl-ai#1941)
 timeout	crates/build/src/driver/scripted.rs	1	present when the ratchet started (hgl-ai#1941)

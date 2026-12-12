@@ -25,7 +25,7 @@ const CHECK: CountCheck = CountCheck {
 };
 
 /// The reason that lets a row stand above the merge base, once, under review.
-const EXCEPTION: &str = "exception: ";
+const EXCEPTION: &str = "exception:";
 
 /// Items of a production file that only tests compile.
 fn test_spans(code: &str, text: &str) -> Vec<Span> {
@@ -136,15 +136,41 @@ fn probes_state(condition: &str) -> bool {
     .is_match(condition)
 }
 
+/// Whether each retry waits for an event: a blocking or awaited receive in the
+/// loop's condition or directly in its body. A wait in a branch or a nested block,
+/// and any other await, leave the loop spinning.
+fn event_gated(header: &str, block: &str) -> Result<bool> {
+    let wait = re!(
+        r"\.\s*(?:recv|wait|wait_while)\s*\(|\.\s*(?:notified|changed|next|next_line|next_message|accept|join_next|wait_for|acquire|acquire_owned)\s*\([^;{}]*\)\s*\.\s*await\b|\.\s*(?:read|read_exact|read_buf|read_line)\s*\(\s*&mut\b[^;{}]*\)\s*\.\s*await\b"
+    );
+    let direct = |at: usize| {
+        let before = &block[..at];
+        before.matches('{').count() == before.matches('}').count() + 1
+    };
+    if wait.is_match(header) || wait.find_iter(block).any(|found| direct(found.start())) {
+        return Ok(true);
+    }
+    // A notification made first, so that no signal is lost, and awaited later.
+    for made in re!(r"\blet\s+(?:mut\s+)?(\w+)\s*=[^;{}]*\.\s*(?:notified|changed)\s*\(\s*\)\s*;")
+        .captures_iter(block)
+    {
+        let awaited = Regex::new(&format!(r"\b{}\s*\.\s*await\b", &made[1]))?;
+        if awaited.find_iter(block).any(|found| direct(found.start())) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Whether the loop, its keyword and header given, re-checks a state until it holds.
-fn rechecks(code: &str, keyword: &str, header: &str, body: Span) -> bool {
+fn rechecks(code: &str, keyword: &str, header: &str, body: Span) -> Result<bool> {
     let block = &code[body.0..=body.1];
     if keyword == "while" && re!(r"\bInstant\s*::\s*now\b|\.\s*elapsed\s*\(").is_match(header) {
-        return true;
+        return Ok(true);
     }
-    // A body that blocks on an event re-checks only when that event arrives.
-    if re!(r"\.\s*await\b|\.\s*(?:wait|wait_while|recv)\s*\(").is_match(block) {
-        return false;
+    // Such a loop re-checks only when the event arrives.
+    if event_gated(header, block)? {
+        return Ok(false);
     }
     if keyword == "while" {
         // `while let` drains a queue or a lock guard; only some probes make it a poll.
@@ -154,21 +180,34 @@ fn rechecks(code: &str, keyword: &str, header: &str, body: Span) -> bool {
             probes_state(header) || re!(r"\.\s*lock\s*\(").is_match(header)
         };
         if polls {
-            return true;
+            return Ok(true);
         }
     }
-    re!(r"\b(?:if|match)\b").find_iter(block).any(|exit| {
+    Ok(re!(r"\b(?:if|match)\b").find_iter(block).any(|exit| {
         let condition = body.0 + exit.end();
         block_body(code, condition).is_some_and(|(open, end)| {
             probes_state(&code[condition..open])
                 && re!(r"\b(?:break|return)\b").is_match(&code[open..end])
         })
-    })
+    }))
+}
+
+/// Whether a `for` retries: it discards its item or walks a range. One that walks
+/// a written list to the end is a set of cases.
+fn retries(header: &str, separator: regex::Match<'_>, block: &str) -> bool {
+    let iterated = header[separator.end()..].trim_start();
+    // `[x; n]` repeats; `[a, b]` lists.
+    if re!(r"^(?:&\s*|vec\s*!\s*)?\[[^;]*\]").is_match(iterated)
+        && !re!(r"\b(?:break|return)\b").is_match(block)
+    {
+        return false;
+    }
+    header.trim_start().starts_with('_') || iterated.contains("..")
 }
 
 /// Loops that retry: by waiting (sleep, yield or tick) or by re-checking a state.
 /// A `for` over listed cases is not one. A wait counts for its innermost retry loop.
-fn polling_loops(code: &str) -> Vec<usize> {
+fn polling_loops(code: &str) -> Result<Vec<usize>> {
     let mut loops = Vec::new();
     let mut polling = BTreeSet::new();
     for keyword in re!(r"\b(?:loop|while|for)\b").find_iter(code) {
@@ -181,11 +220,11 @@ fn polling_loops(code: &str) -> Vec<usize> {
             let Some(separator) = re!(r"\bin\b").find(header) else {
                 continue;
             };
-            if !header.trim_start().starts_with('_') && !header[separator.end()..].contains("..") {
+            if !retries(header, separator, &code[body.0..=body.1]) {
                 continue;
             }
         }
-        if rechecks(code, keyword.as_str(), header, body) {
+        if rechecks(code, keyword.as_str(), header, body)? {
             polling.insert(keyword.start());
         }
         loops.push((keyword.start(), body.1));
@@ -201,7 +240,7 @@ fn polling_loops(code: &str) -> Vec<usize> {
             .max();
         polling.extend(innermost);
     }
-    polling.into_iter().collect()
+    Ok(polling.into_iter().collect())
 }
 
 fn defines(code: &str, name_at: usize) -> bool {
@@ -219,10 +258,11 @@ fn child_sleeps(text: &str, code: &str) -> Vec<usize> {
             found.push(at);
         }
         for word in re!(r"\bsleep[ \t]+").find_iter(&literal) {
-            // A command starts the script or a line, follows an operator or a
-            // keyword, or is named by its path. Prose does none of these.
+            // A command starts the script or a line, or follows an operator or a
+            // keyword, possibly through a wrapper such as `env`; or it is named by
+            // its path. Prose does none of these.
             let command = re!(
-                r#"(?:(?:(?m:^)|[;&|({)`]|(?:=|-c|\btrap)\s*["']|\b(?:do|then|else|exec|nohup|setsid|while|until|if)\b)[ \t]*|(?:/usr)?/bin/)\z"#
+                r#"(?:(?:(?m:^)|[;&|({)`]|(?:=|-c|\btrap)\s*["']|\b(?:do|then|else|while|until|if)\b)[ \t]*(?:(?:(?:/usr)?/bin/)?\b(?:env|command|builtin|exec|nohup|setsid|nice|sudo|time|timeout|stdbuf)(?:[ \t]+(?:-\S+|\w+=\S*|\d[\d.]*[smhd]?))*[ \t]+)*(?:(?:/usr)?/bin/)?|(?:/usr)?/bin/)\z"#
             )
             .is_match(&literal[..word.start()]);
             let duration = re!(
@@ -284,7 +324,7 @@ fn scan(root: &Path) -> Result<Counts> {
         timeout.extend(lines(clock_checks(&code).into_iter().collect()));
         for (kind, at) in [
             ("sleep", sleep),
-            ("poll", lines(polling_loops(&code))),
+            ("poll", lines(polling_loops(&code)?)),
             ("timeout", timeout),
         ] {
             if let Some(&first) = at.iter().min() {
@@ -311,6 +351,17 @@ fn rows(text: &str) -> Rows {
             Some((key, (count, fields.next()?.to_owned())))
         })
         .collect()
+}
+
+/// The explanation of an `exception:` reason, with spacing and case ignored.
+fn exception(reason: &str) -> Option<String> {
+    let explained: String = reason
+        .trim()
+        .strip_prefix(EXCEPTION)?
+        .split_whitespace()
+        .collect::<String>()
+        .to_lowercase();
+    (!explained.is_empty()).then_some(explained)
 }
 
 /// A baseline row edited upwards passes the count check, so rows are also held to
@@ -340,10 +391,11 @@ fn against_merge_base(root: &Path, reference: Option<&str>) -> Result<Vec<String
                 .and_then(|old| before.get(&(kind.clone(), old.clone())))
         });
         let limit = was.map_or(0, |row| row.0);
-        let excepted = reason.starts_with(EXCEPTION) && was.is_none_or(|row| row.1 != reason);
+        let excepted = exception(&reason)
+            .is_some_and(|new| was.is_none_or(|row| exception(&row.1) != Some(new)));
         if count > limit && !excepted {
             errors.push(format!(
-                "{path}: {kind} {count} rises above {limit} at the merge base; a count never rises unless its row has a new `{EXCEPTION}` reason"
+                "{path}: {kind} {count} rises above {limit} at the merge base; a count never rises unless its row has a new `{EXCEPTION} <why>` reason"
             ));
         }
     }
