@@ -450,6 +450,8 @@ struct SeatState<D> {
     set_gather: HashMap<(String, u64), Instant>,
     /// Notes whose end the hub could not answer or record, looked at again then.
     deferred: Vec<(Arc<D>, Instant)>,
+    /// Clean assignments in `deferred` retry only their completion writes.
+    finishing_assigns: HashMap<TaskKey, u64>,
     /// Failed preparations in a row, per target: the retry backs off.
     prep_failures: HashMap<Target, u32>,
     /// The dispatch hold as last read (hgl-ai#1154).
@@ -477,6 +479,7 @@ impl<D> SeatState<D> {
             busy: HashMap::new(),
             set_gather: HashMap::new(),
             deferred: Vec::new(),
+            finishing_assigns: HashMap::new(),
             prep_failures: HashMap::new(),
             hold: Default::default(),
             hold_deferred: Default::default(),

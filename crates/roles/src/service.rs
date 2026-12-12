@@ -150,7 +150,7 @@ impl<B: BusApi> RoleService<B> for Service {
         seat: &'a Seat,
         task: &'a TaskKey,
         seq: u64,
-    ) -> BoxFuture<'a, ()> {
+    ) -> BoxFuture<'a, hgl_ai_bridge::Result<()>> {
         self.finish_assign(host, seat, task, seq).boxed()
     }
 

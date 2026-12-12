@@ -49,7 +49,7 @@ pub trait RoleService<B: BusApi>: Send + Sync + 'static {
         seat: &'a Seat,
         task: &'a TaskKey,
         seq: u64,
-    ) -> BoxFuture<'a, ()>;
+    ) -> BoxFuture<'a, crate::Result<()>>;
     fn role9_block<'a>(
         &'a self,
         bus: &'a B,

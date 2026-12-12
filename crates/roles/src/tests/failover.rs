@@ -549,9 +549,23 @@ async fn refusal_after_tool_activity_keeps_the_author() {
     stop(tx, j).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn registry_outage_after_clean_turn_does_not_repeat_agent() {
-    let h = harness();
+    check_assignment_repair(false, false).await;
+    check_assignment_repair(false, true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn task_write_failure_after_clean_turn_does_not_repeat_agent() {
+    check_assignment_repair(true, false).await;
+    check_assignment_repair(true, true).await;
+}
+
+/// Stop between the two markers or let the seat repair them in place.
+/// After ACK loss a different host must see the completed assignment (#1613).
+async fn check_assignment_repair(disk_failure: bool, restart: bool) {
+    let mut h = harness();
+    h.opts.hub_retry = Duration::from_millis(200);
     let flag = h.root.join("release-clean");
     h.script(
         "codex",
@@ -561,14 +575,61 @@ async fn registry_outage_after_clean_turn_does_not_repeat_agent() {
             fixture("codex-ok.jsonl")
         ),
     );
+    let dir = h.work().join("w1/demo-984");
+    let tmp = dir.join("task.json.tmp");
+    let key = "build-1.w1.demo-984";
+    let assign = note(Kind::Assign, "w1", 984, "Original");
     let (tx, j) = h.start(&["w1"]);
-    let seq = h.bus.push("w1", note(Kind::Assign, "w1", 984, "Original"));
-    eventually("started", || !h.calls("codex").is_empty()).await;
-    h.bus.set_tree_put_down(true);
+    let seq = h.bus.push("w1", assign.clone());
+    paused_until("started", || !h.calls("codex").is_empty()).await;
+    if disk_failure {
+        std::fs::create_dir(&tmp).unwrap();
+    } else {
+        h.bus.set_tree_put_down(true);
+    }
     std::fs::write(flag, "").unwrap();
-    eventually("clean turn acked", || h.bus.events(seq) == [Ev::Ack]).await;
+    let local = || hgl_ai_tree::read_task(&dir).unwrap().assign_done_seq;
+    let registered = || h.bus.trees()[key].assign_done_seq;
+    paused_until("one completion write succeeded", || {
+        local() == Some(seq) || registered() == Some(seq)
+    })
+    .await;
+    let (tx, j) = if restart {
+        stop_paused(tx, j).await;
+        assert_eq!(h.bus.events(seq), [Ev::Nak(h.opts.nak_delay)]);
+        h.start(&["w1"])
+    } else {
+        h.bus.redeliver("w1", seq, assign.clone());
+        (tx, j)
+    };
+    settle(h.opts.hub_retry * 3).await;
+    assert_eq!(local(), (!disk_failure).then_some(seq));
+    assert_eq!(registered(), disk_failure.then_some(seq));
+    assert!(!h.bus.events(seq).contains(&Ev::Ack));
+    h.bus.lose_ack_reply(seq);
+    if disk_failure {
+        std::fs::remove_dir(tmp).unwrap();
+    } else {
+        h.bus.set_tree_put_down(false);
+    }
+    paused_until("completion repaired and ack attempted", || {
+        h.bus.events(seq).contains(&Ev::Ack)
+    })
+    .await;
+    assert_eq!((local(), registered()), (Some(seq), Some(seq)));
+    assert_eq!(h.bus.acked_delivery(seq), Some(2));
+    stop_paused(tx, j).await;
+
+    let other = h.other_host("build-2");
+    let (tx, j) = h.start_with(&other, &["w1"]);
+    h.bus.redeliver("w1", seq, assign);
+    paused_until("settled on the new host", || {
+        h.bus.events(seq).iter().filter(|e| **e == Ev::Ack).count() == 2
+    })
+    .await;
     assert_eq!(h.calls("codex").len(), 1);
-    stop(tx, j).await;
+    assert!(!h.root.join("build-2/work/w1/demo-984").exists());
+    stop_paused(tx, j).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

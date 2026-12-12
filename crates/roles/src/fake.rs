@@ -912,6 +912,9 @@ impl Registry for FakeBus {
         Ok(())
     }
     async fn tree_merge(&self, rec: &TreeRecord) -> Result<TreeRecord> {
+        if self.0.tree_put_down.load(Ordering::SeqCst) {
+            return Err(no_responders());
+        }
         let gate = g(&self.0.merge_gate).clone();
         if let Some(s) = gate {
             self.0.merges_held.fetch_add(1, Ordering::SeqCst);

@@ -107,6 +107,31 @@ impl<B: BusApi> Bridge<B> {
             st.deferred.push((d, Instant::now() + self.opts.hub_retry));
             return;
         }
+        // A clean turn can only retry persistence. A later durable end
+        // supersedes it even if cleanup already removed the tree.
+        if d.note().kind == Kind::Assign
+            && let Some(task) = d.note().task()
+            && st.finishing_assigns.get(&task) == Some(&seq)
+        {
+            let result = match self.bus.ended_get(seat.name(), &task).await {
+                Ok(Some(end)) if end > seq => Ok(()),
+                Ok(_) => {
+                    self.roles
+                        .mark_assign_done(self, seat.name(), &task, seq)
+                        .await
+                }
+                Err(e) => Err(e.into()),
+            };
+            if let Err(e) = result {
+                tracing::warn!(seat = %seat.name(), %task, seq, "repairing completed assign: {e}");
+                st.deferred.push((d, Instant::now() + self.opts.hub_retry));
+            } else {
+                st.finishing_assigns.remove(&task);
+                self.release(seat, st, [crate::inbox_record::PendingRelease::ack(d)])
+                    .await;
+            }
+            return;
+        }
         // The watchdog record may list this delivery from an earlier pass: drop it there
         // before any path below acknowledges it (hgl-ai#731). Adopt the previous bridge's
         // durable release record first so any saved ack or terminate decision runs without
@@ -295,7 +320,7 @@ impl<B: BusApi> Bridge<B> {
                     }
                 }
                 Err(e) => {
-                    tracing::warn!(target: "hgl_ai_bridge", seat = %seat.name(), seq, %task, "reading {}: {e}; held, looked at again in {:?}", hgl_ai_proto::KV_TREES, self.opts.hub_retry);
+                    tracing::warn!(target: "hgl_ai_bridge", seat = %seat.name(), seq, %task, "checking assignment: {e}; held, looked at again in {:?}", self.opts.hub_retry);
                     st.deferred.push((d, Instant::now() + self.opts.hub_retry));
                 }
             }
@@ -424,8 +449,8 @@ impl<B: BusApi> Bridge<B> {
         task: &TaskKey,
         seq: u64,
         ended: Option<u64>,
-        st: &SeatState<B::Delivery>,
-    ) -> std::result::Result<Option<String>, BusError> {
+        st: &mut SeatState<B::Delivery>,
+    ) -> Result<Option<String>> {
         let live = |tree_seq: Option<u64>| ended.is_none_or(|e| tree_seq.is_some_and(|s| s > e));
         if let Some(r) = st.running.as_ref()
             && r.target
@@ -451,11 +476,30 @@ impl<B: BusApi> Bridge<B> {
                 p.seq()
             )));
         }
+        let recs = self.bus.trees().await?;
+        let records = recs.iter().filter(|r| {
+            r.seat == *seat.name() && r.task == *task && !r.review && live(r.handoff_seq.max(r.seq))
+        });
         if let Some(dir) = self.roles.existing(seat.name(), task, false)
             && let Some(file) = self.roles.read_task(&dir)
             && live(file.handoff_seq.max(file.seq))
         {
-            if file.assign_done_seq.is_some_and(|done| done >= seq) {
+            let local = file.assign_done_seq.is_some_and(|done| done >= seq);
+            let registered = records
+                .clone()
+                .any(|r| r.assign_done_seq.is_some_and(|done| done >= seq));
+            // A restart can find either half of the completion. An unfinished
+            // local tree alone cannot authorize a rerun on this host (#1613).
+            if local || (registered && (file.seq == Some(seq) || file.handoff_seq == Some(seq))) {
+                if local != registered
+                    && let Err(e) = self
+                        .roles
+                        .mark_assign_done(self, seat.name(), task, seq)
+                        .await
+                {
+                    st.finishing_assigns.insert(task.clone(), seq);
+                    return Err(e);
+                }
                 return Ok(Some(format!(
                     "seat {} already completed assign seq {}",
                     seat.name(),
@@ -473,17 +517,8 @@ impl<B: BusApi> Bridge<B> {
                     seat.name()
                 )));
             }
-            // The same unfinished assign retrying after a crash or failure: let it run.
-            return Ok(None);
         }
-        let recs = self.bus.trees().await?;
-        for rec in recs
-            .iter()
-            .filter(|r| r.seat == *seat.name() && r.task == *task && !r.review)
-        {
-            if !live(rec.handoff_seq.max(rec.seq)) {
-                continue;
-            }
+        for rec in records {
             if rec.assign_done_seq.is_some_and(|done| done >= seq) {
                 return Ok(Some(format!(
                     "seat {} already completed assign seq {} on {}",
