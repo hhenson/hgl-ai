@@ -226,9 +226,7 @@ impl<G: Gh + Send> VersionPublicPort for GhVersionPort<'_, G> {
                 )
                 .await?;
                 // Any event: a run by push and one by hand on the tag's ref are both adopted.
-                for run in runs.iter().filter(|r| {
-                    r["head_branch"] == tag && r["head_sha"] == commit && r["workflow_id"] == id
-                }) {
+                for run in publish::tag_runs(&runs, tag, commit, id, None)? {
                     out.push(ReleaseRun {
                         id: run["id"]
                             .as_u64()
@@ -373,6 +371,35 @@ mod tests {
             owner.calls().is_empty(),
             "runs are read with the fleet App's token"
         );
+    }
+
+    #[tokio::test]
+    async fn unresolved_run_is_not_absence_for_dispatch() {
+        let s = settings();
+        let config = config();
+        let owner = FakeGh::default();
+        for missing in ["head_branch", "workflow_id"] {
+            let mut run = json!({"id":1, "workflow_id":7, "head_branch":"v1", "head_sha":R,
+                "event":"workflow_dispatch", "status":"in_progress"});
+            run.as_object_mut().unwrap().remove(missing);
+            let page = json!({"total_count":1, "workflow_runs":[run]});
+            let gh = workflows(FakeGh::default()).on("workflows/7/runs?", &page.to_string());
+            let port = GhVersionPort::new(
+                &owner,
+                &gh,
+                &s,
+                sources(&config),
+                Guard::new(None, None),
+                Duration::ZERO,
+                s.resolved_repo("hgl-ai"),
+            )
+            .unwrap();
+            let error = port.release_runs("hgl-ai", "v1", R).await.unwrap_err();
+            assert!(
+                error.to_string().contains("unresolved tag workflow"),
+                "{error}"
+            );
+        }
     }
 
     /// The manual start goes to the tag's ref, carries the intent's id and R, and is sent with

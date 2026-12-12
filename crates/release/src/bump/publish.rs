@@ -267,6 +267,35 @@ pub async fn release_variables_at_main(
     super::preflight::missing(&required, &variables, &secrets)
 }
 
+/// A push of main and the tag can share a commit. Discard only a known
+/// mismatch. An unresolved row could be the failed or pending tag run.
+pub(super) fn tag_runs<'a>(
+    runs: &'a [Value],
+    tag: &str,
+    commit: &str,
+    workflow: u64,
+    event: Option<&str>,
+) -> Result<Vec<&'a Value>> {
+    let mut selected = Vec::new();
+    for run in runs {
+        if run["head_sha"] != commit || event.is_some_and(|e| run["event"] != e) {
+            continue;
+        }
+        let branch = run["head_branch"]
+            .as_str()
+            .filter(|b| *b == tag || hgl_ai_proto::check_branch(b).is_ok());
+        let id = run["workflow_id"].as_u64().filter(|id| *id > 0);
+        if branch.is_some_and(|b| b != tag) || id.is_some_and(|id| id != workflow) {
+            continue;
+        }
+        if branch.is_none() || id.is_none() {
+            return Err(invalid("unresolved tag workflow run identity"));
+        }
+        selected.push(run);
+    }
+    Ok(selected)
+}
+
 pub(super) async fn watch<G: Gh>(
     gh: &G,
     api: &str,
@@ -285,16 +314,7 @@ pub(super) async fn watch<G: Gh>(
                 ),
             )
             .await?;
-            // A push of main and the tag may use the same SHA. Require the tag run.
-            let runs: Vec<_> = runs
-                .iter()
-                .filter(|run| {
-                    run["event"] == "push"
-                        && run["head_branch"] == tag
-                        && run["head_sha"] == commit
-                        && run["workflow_id"] == id
-                })
-                .collect();
+            let runs = tag_runs(&runs, tag, commit, id, Some("push"))?;
             if let Some(run) = runs
                 .iter()
                 .find(|r| r["status"] == "completed" && r["conclusion"] != "success")
@@ -776,7 +796,22 @@ mod tests {
         let last = |status, conclusion| {
             json!({"total_count":2,"workflow_runs":[row(2,status,conclusion)]}).to_string()
         };
+        let malformed = |key: &str, value: Value| {
+            let mut failed = row(2, "completed", "failure");
+            failed[key] = value;
+            let body = json!({"total_count":2, "workflow_runs":[failed]});
+            (
+                gh().on("&page=2", &body.to_string()),
+                "unresolved tag workflow",
+            )
+        };
         for (reader, reason) in [
+            malformed("head_branch", Value::Null),
+            malformed("head_branch", json!("")),
+            malformed("head_branch", json!(3)),
+            malformed("workflow_id", Value::Null),
+            malformed("workflow_id", json!("4")),
+            malformed("workflow_id", json!(0)),
             (gh().fail("&page=2", "untrusted"), "could not read all"),
             (
                 gh().on("&page=2", &last("completed", "failure")),
