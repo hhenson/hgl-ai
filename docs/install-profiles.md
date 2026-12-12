@@ -592,8 +592,8 @@ older hub too), then rerun `hgl-ai server install`; until then `doctor` on the h
 `hub inboxes`. Rerun `hgl-ai client install` to replace the running bridge and
 builder processes, which keep using the shared inbox until replaced.
 
-A change to a role's grants (hgl-ai#1861 adds `HGL_TURNS` reads for `controller` and
-`coord`) takes effect when the upgraded binary rewrites `nats.conf`: rerun `hgl-ai
+A change to a role's grants (hgl-ai#1861 adds `HGL_TURNS` reads for two roles of
+the table below) takes effect when the upgraded binary rewrites `nats.conf`: rerun `hgl-ai
 server install` on the hub.
 
 `doctor` checks the role boundaries (hgl-ai#141):
