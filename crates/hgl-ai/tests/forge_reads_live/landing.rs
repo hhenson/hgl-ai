@@ -42,6 +42,13 @@ fn builder_coverage() {
             if matches!(name, "deployment-literals" | "structure") {
                 assert!(step.paths.is_none(), "{name} must cover every path");
             }
+            if platform == Platform::Linux && name == "test" {
+                assert!(
+                    step.run_for(platform)
+                        .unwrap()
+                        .contains("export HGL_AI_OOM_TESTS=1")
+                );
+            }
         }
     }
 }
@@ -52,9 +59,16 @@ struct Drill {
     bus: Bus,
     mirror: PathBuf,
     helper_config: PathBuf,
+    lander_token: PathBuf,
     base: String,
     pr: u64,
     head: String,
+}
+
+struct Landing {
+    pr: u64,
+    head: String,
+    merge: String,
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -94,7 +108,9 @@ fn account(root: &Path, name: &str, role: hgl_ai_config::ForgeRole) -> PathBuf {
         &scope_list(role),
         "--raw",
     ]);
-    let file = root.join(format!("{name}.token"));
+    let home = root.join(format!("{name}-home"));
+    std::fs::create_dir(&home).unwrap();
+    let file = home.join(format!("{name}.token"));
     std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -245,6 +261,7 @@ off_host_dir = "{}"
         .unwrap();
         Self {
             fleet,
+            lander_token: file,
             helper_config,
             client,
             bus,
@@ -290,14 +307,59 @@ off_host_dir = "{}"
         reply.status
     }
 
+    // Both accounts can push a branch. The same fast-forward must fail on main.
+    async fn push_refused(&self, token: &str, control: &str) {
+        let web = self.client.base().strip_suffix("/api/v1").unwrap();
+        let url = format!("{web}/acme/{REPO}.git");
+        let dir = tempfile::tempdir_in(self.fleet.dir.path()).unwrap();
+        let remote = |args: &[&str]| {
+            Command::new("git")
+                .current_dir(dir.path())
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env("GIT_CONFIG_COUNT", "1")
+                .env("GIT_CONFIG_KEY_0", format!("http.{web}/.extraHeader"))
+                .env(
+                    "GIT_CONFIG_VALUE_0",
+                    format!("Authorization: token {token}"),
+                )
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        ok(&remote(&["init", "--bare"]));
+        ok(&remote(&["fetch", &url, &self.head]));
+        assert_eq!(git(dir.path(), &["rev-parse", "FETCH_HEAD^"]), self.base);
+        let push = |branch: &str| {
+            remote(&[
+                "push",
+                "--porcelain",
+                &url,
+                &format!("{}:refs/heads/{branch}", self.head),
+            ])
+        };
+        ok(&push(control));
+        let denied = push("main");
+        refused(denied, "protected");
+        assert_eq!(self.main().await, self.base);
+    }
+
     async fn pull(&self) -> Value {
         self.get(&format!("pulls/{}", self.pr)).await
     }
 
-    async fn acknowledged_once(&self, merged: &str) {
-        let pull = self.pull().await;
-        assert_eq!(pull["merged"], true);
-        assert_eq!(pull["merge_commit_sha"], merged);
+    async fn landing(&self) -> Landing {
+        Landing {
+            pr: self.pr,
+            head: self.head.clone(),
+            merge: self.main().await,
+        }
+    }
+
+    // One broadcast per PR and a separate author note for each helper request.
+    async fn acknowledged_once(&self, helper: &Landing, operator: Option<&Landing>) {
+        let merged = &operator.unwrap_or(helper).merge;
         let snapshot = self.bus.state_get("main").await.unwrap().unwrap().value;
         assert!(
             snapshot
@@ -311,23 +373,51 @@ off_host_dir = "{}"
             .unwrap()
             .unwrap()
             .value;
-        assert_eq!(log.lines().count(), 1);
-        assert!(log.contains(&format!(" {REPO} #{} {merged}", self.pr)));
-        let comments = self.get(&format!("issues/{}/comments", self.pr)).await;
-        assert_eq!(comments.as_array().unwrap().len(), 1);
-        assert_eq!(comments[0]["user"]["login"], "service-bot");
-        assert!(comments[0]["body"].as_str().unwrap().contains("Landed"));
+        let records = std::iter::once(helper).chain(operator).collect::<Vec<_>>();
+        assert_eq!(log.lines().count(), records.len());
+        for r in &records {
+            let pull = self.get(&format!("pulls/{}", r.pr)).await;
+            assert_eq!(pull["merged"], true);
+            assert_eq!(pull["merge_commit_sha"], r.merge);
+            assert!(
+                log.lines()
+                    .any(|l| l.split_whitespace().skip(1).take(3).eq([
+                        REPO,
+                        &format!("#{}", r.pr),
+                        &r.merge
+                    ]))
+            );
+            let comments = self.get(&format!("issues/{}/comments", r.pr)).await;
+            assert_eq!(comments.as_array().unwrap().len(), 1);
+            assert_eq!(comments[0]["user"]["login"], "service-bot");
+            assert!(comments[0]["body"].as_str().unwrap().contains("Landed"));
+        }
+        let author = Seat::new("w1").unwrap();
         let notes = self
             .bus
-            .read_notes(&[Seat::broadcast()], 1, 100, Duration::ZERO)
+            .read_notes(&[Seat::broadcast(), author.clone()], 1, 100, Duration::ZERO)
             .await
             .unwrap();
         let landed: Vec<_> = notes
             .iter()
             .filter(|n| n.note.kind == Kind::Landed)
             .collect();
-        assert_eq!(landed.len(), 1);
-        assert_eq!(landed[0].note.base.as_deref(), Some(merged));
+        assert_eq!(landed.len(), records.len() + 1);
+        let check = |r: &Landing, recipient: Seat| {
+            let mut found = landed
+                .iter()
+                .map(|n| &n.note)
+                .filter(|n| n.recipient == recipient && n.pr == Some(r.pr));
+            let note = found.next().expect("missing landed note");
+            assert_eq!(note.repo.as_deref(), Some(REPO));
+            assert_eq!(note.head.as_ref(), Some(&r.head));
+            assert_eq!(note.base.as_ref(), Some(&r.merge));
+            assert!(found.next().is_none(), "duplicate landed note");
+        };
+        check(helper, author);
+        for record in records {
+            check(record, Seat::broadcast());
+        }
         assert!(self.fleet.launches().is_empty());
     }
 
@@ -343,38 +433,44 @@ off_host_dir = "{}"
         ])
     }
 
-    fn helper(&self) -> Output {
-        let mut child = self
-            .fleet
-            .command(
-                &self.helper_config,
-                &[
-                    "gh",
-                    "approve-and-merge",
-                    REPO,
-                    &self.pr.to_string(),
-                    &self.head,
-                    &self.base,
-                ],
-            )
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+    fn helper_command(&self) -> Command {
+        self.fleet.command(
+            &self.helper_config,
+            &[
+                "gh",
+                "approve-and-merge",
+                REPO,
+                &self.pr.to_string(),
+                &self.head,
+                &self.base,
+            ],
+        )
+    }
+
+    fn request(&self) -> Value {
         let gate = json!({
             "repo":REPO, "pr":self.pr, "head":self.head, "triaged":false,
             "hygiene_read":false, "no_update":false, "dry_run":false,
             "seats":["w1"], "no_comment":false
         });
-        let request = json!({
+        json!({
             "operation":{"Land":{
                 "gate":gate, "timeout":Duration::from_secs(180),
                 "interval":Duration::from_secs(60), "no_pins":false
             }},
             "json":false
-        });
-        serde_json::to_writer(child.stdin.take().unwrap(), &request).unwrap();
+        })
+    }
+
+    fn helper(&self) -> Output {
+        let mut child = self
+            .helper_command()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        serde_json::to_writer(child.stdin.take().unwrap(), &self.request()).unwrap();
         child.wait_with_output().unwrap()
     }
 
@@ -442,13 +538,80 @@ async fn protected_landing_needs_independent_review_even_with_passing_builds() {
         .fleet
         .run(&["gh", "land", REPO, &d.pr.to_string(), &d.head, "--dry-run"]));
     ok(&d.helper());
-    let merged = d.main().await;
-    assert_eq!(git(&d.mirror, &["rev-parse", "main"]), merged);
+    let first = d.landing().await;
+    ok(&d.helper());
+    assert_eq!(git(&d.mirror, &["rev-parse", "main"]), first.merge);
     assert_eq!(
         git(&d.mirror, &["show", "-s", "--format=%P", "main"]),
         format!("{} {}", d.base, d.head)
     );
-    d.acknowledged_once(&merged).await;
+    d.acknowledged_once(&first, None).await;
+}
+
+// The fixture user owns the token and runs the real helper. Only the caller
+// moves to a subordinate UID. It must see the file, fail to open it, and send
+// its request through the pipe before the helper can land anything.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn separate_caller_cannot_read_the_lander_token() {
+    use std::os::unix::fs::PermissionsExt;
+    let caller = || {
+        let mut cmd = Command::new("unshare");
+        cmd.env_clear().env("PATH", "/usr/bin:/bin").args([
+            "--map-root-user",
+            "--map-auto",
+            "--setuid",
+            "1",
+            "--setgid",
+            "1",
+        ]);
+        cmd
+    };
+    match caller().args(["id", "-u"]).output() {
+        Ok(o) if o.status.success() => assert_eq!(ok(&o).trim(), "1"),
+        result => {
+            let why = result.map(|o| text(&o)).unwrap_or_else(|e| e.to_string());
+            eprintln!("SKIPPED two-UID landing rehearsal: {why}");
+            return;
+        }
+    }
+    let Some(fleet) = Fleet::start().await else {
+        return;
+    };
+    let d = Drill::start(fleet).await;
+    d.passing_builds().await;
+    d.receipt().await;
+    let home = d.lander_token.parent().unwrap();
+    // Allow traversal from the inherited working directory. A denied open
+    // must be due to the private file, not an unsearchable parent.
+    std::fs::set_permissions(home, std::fs::Permissions::from_mode(0o711)).unwrap();
+    let mut initiator = caller()
+        .current_dir(home)
+        .args([
+            "sh",
+            "-ec",
+            r#"
+            test "$(id -u)" = 1
+            test "$(stat -c %u:%a lander.token)" = 0:600
+            test -s lander.token && test ! -r lander.token || exit 1
+            if ( : < lander.token ) 2>/dev/null; then exit 1; fi
+            printf '%s' "$1"
+        "#,
+            "caller",
+            &d.request().to_string(),
+        ])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let result = d
+        .helper_command()
+        .stdin(initiator.stdout.take().unwrap())
+        .output()
+        .unwrap();
+    assert!(initiator.wait().unwrap().success());
+    ok(&result);
+    d.acknowledged_once(&d.landing().await, None).await;
+    eprintln!("PASSED two-UID landing rehearsal");
 }
 
 #[tokio::test]
@@ -506,18 +669,17 @@ async fn protected_landing_and_restart_without_github() {
     ok(&d.land());
     assert_eq!(d.main().await, merged);
     assert_eq!(git(&d.mirror, &["rev-parse", "main"]), merged);
-    d.acknowledged_once(&merged).await;
+    d.acknowledged_once(&d.landing().await, None).await;
 }
 
 #[tokio::test]
-async fn moved_head_and_operator_rollback() {
+async fn moved_head_after_receipt_is_refused() {
     let Some(fleet) = Fleet::start().await else {
         return;
     };
-    let mut d = Drill::start(fleet).await;
+    let d = Drill::start(fleet).await;
     d.passing_builds().await;
     d.receipt().await;
-    let admin = &d.fleet.forge_token;
     let change = json!({
         "branch":"codex/docs", "message":"another change",
         "files":[{"operation":"create","path":"docs/more.md","content":"R3VpZGUK"}]
@@ -527,26 +689,70 @@ async fn moved_head_and_operator_rollback() {
         Req::with(
             "POST",
             format!("{API}/contents"),
-            admin,
+            &d.fleet.forge_token,
             &change.to_string(),
         ),
     )
     .await;
     let started = Instant::now();
-    let next = loop {
+    loop {
         let pr = d.pull().await;
-        if pr["head"]["sha"] != d.head && pr["mergeable"] == true {
-            break pr["head"]["sha"].as_str().unwrap().to_owned();
+        if pr["head"]["sha"]
+            .as_str()
+            .is_some_and(|head| head != d.head)
+        {
+            break;
         }
         assert!(
             started.elapsed() < Duration::from_secs(120),
             "waiting for the new head"
         );
         std::thread::sleep(Duration::from_millis(200));
-    };
+    }
     refused(d.helper(), "target changed after dispatch");
     refused(d.land(), "head moved");
-    d.head = next;
+    assert_eq!(d.main().await, d.base);
+    assert!(d.bus.state_get("landed.log").await.unwrap().is_none());
+    assert!(d.fleet.launches().is_empty());
+}
+
+#[tokio::test]
+async fn operator_rollback_preserves_the_lander_record() {
+    let Some(fleet) = Fleet::start().await else {
+        return;
+    };
+    let mut d = Drill::start(fleet).await;
+    // Finish a landing before changing the protection. Its
+    // record, notes and comment must survive the handover and the retry.
+    d.passing_builds().await;
+    d.receipt().await;
+    ok(&d.helper());
+    let first = d.landing().await;
+    d.acknowledged_once(&first, None).await;
+    d.base = first.merge.clone();
+    let admin = &d.fleet.forge_token;
+    let post = |path: &str, body: Value| {
+        Req::with("POST", format!("{API}/{path}"), admin, &body.to_string())
+    };
+    let followup = json!({
+        "branch":"main","new_branch":"codex/followup","message":"follow up",
+        "files":[{"operation":"create","path":"docs/next.md","content":"TmV4dAo="}]
+    });
+    send(&d.client, post("contents", followup)).await;
+    let pull = send(
+        &d.client,
+        post(
+            "pulls",
+            json!({
+                "base":"main","head":"codex/followup","title":"Follow up"
+            }),
+        ),
+    )
+    .await;
+    d.pr = pull["number"].as_u64().unwrap();
+    d.head = pull["head"]["sha"].as_str().unwrap().into();
+    assert_ne!(d.pr, first.pr);
+    d.push_refused(admin, "operator-control").await;
     assert_eq!(d.merge(admin).await, 405);
     assert_eq!(d.main().await, d.base);
     // Replace both allowlists together, then try the two identities again.
@@ -560,12 +766,13 @@ async fn moved_head_and_operator_rollback() {
         ),
     )
     .await;
-    let lander = std::fs::read_to_string(d.fleet.dir.path().join("lander.token")).unwrap();
+    let lander = std::fs::read_to_string(&d.lander_token).unwrap();
+    d.push_refused(&lander, "lander-control").await;
     assert_eq!(d.merge(&lander).await, 405);
     assert_eq!(d.merge(admin).await, 200);
-    let merged = d.main().await;
-    assert_ne!(merged, d.base);
+    let second = d.landing().await;
+    assert_ne!(second.merge, d.base);
     ok(&d.land());
     ok(&d.land());
-    d.acknowledged_once(&merged).await;
+    d.acknowledged_once(&first, Some(&second)).await;
 }

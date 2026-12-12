@@ -190,15 +190,18 @@ The [recipe](../recipes/hgl-ai.toml) supplies this FORGE-5 coverage.
 | Required check | Builder verdicts | Recipe steps |
 | --- | --- | --- |
 | `lint` | Linux and macOS | `deployment-literals`, `structure`, `test-time`, `timer-loops`, `fmt`, `clippy` |
-| `test (ubuntu-latest)` | Linux, plus macOS on supported steps | `test-workspace`, `test` and path-selected integration steps |
+| `test (ubuntu-latest)` | Linux, plus macOS on supported steps | `test-workspace`, `test` with `HGL_AI_OOM_TESTS=1` on Linux, and path-selected integration steps |
 | `web` | Linux and macOS | `web` checks types, tests and the checked-in build |
 | Every path, including docs and workflows | Linux and macOS | `deployment-literals` and `structure` have no path filter |
 
 Keep `verdicts_skip_paths` empty. Both verdicts must pass for the head on
 current main under the active recipe before hosted checks become advisory.
 The Linux `forge-reads-integration` step rehearses the gate, restart and
-rollback on disposable services. Verify OS account separation and a missing
-receipt refusal through the installed helper before switching protection.
+rollback on disposable services. Run it with subordinate UID and GID mappings
+for `unshare --map-auto`. Require `PASSED two-UID landing rehearsal` in the
+log before cutover. A skip leaves caller access to the token unverified.
+Also verify account separation and a missing receipt refusal through the
+installed helper before switching protection.
 
 Set `train_wait_minutes` in the same table to change the 20-minute limit
 for a front car waiting on a merge-only Ready. With coordinator landing,

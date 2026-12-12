@@ -185,6 +185,8 @@ name = "test"
 # The live tests use nats-server from PATH and skip without it.
 # Builders also run this imported recipe against checkouts predating the runner.
 run = """
+# Match the hosted Linux job, including the cap and nested turn OOM cases.
+if [ "$(uname -s)" = Linux ]; then export HGL_AI_OOM_TESTS=1; fi
 if [ ! -f crates/ci/Cargo.toml ] && [ -f recipes/hgl-ai.toml ] && ! grep -Fq 'hgl-ai-ci' recipes/hgl-ai.toml; then
   cargo test --workspace --locked --message-format=json
 else
@@ -529,7 +531,7 @@ needs = ["tool:cargo", "tool:forgejo", "tool:git", "tool:sqlite3", "tool:nats-se
 [[step]]
 name = "forge-reads-integration"
 # Profile reads and the protected landing rehearsal on loopback Forgejo and JetStream.
-run = "cargo test -p hgl-ai --locked --features integration-tests --test forge_reads_live"
+run = "cargo test -p hgl-ai --locked --features integration-tests --test forge_reads_live -- --show-output"
 platforms = ["linux"]
 paths = ["crates/hgl-ai/**", "crates/forge/**", "crates/release/**", "crates/gh/**", "crates/config/**", "crates/test-hub/**", "crates/install/**", "crates/build/**", "crates/bus/**", "crates/proto/**", "examples/forge-landing.toml", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
 memcap_gb = 8
