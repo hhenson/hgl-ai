@@ -340,7 +340,7 @@ name = "fetch-integration"
 # `cargo build -p hgl-ai --locked && HGL_AI_TEST_HGL_AI_BIN=<target>/debug/hgl-ai cargo test
 # -p hgl-ai-build --locked --features integration-tests --lib exec::toolchain::live::mac --
 # --include-ignored`.
-run = "cargo test -p hgl-ai-build --locked --features integration-tests --lib -- exec::fetch:: exec::toolchain:: exec::source::"
+run = "cargo test -p hgl-ai-build --locked --features integration-tests --lib -- exec::fetch:: exec::toolchain:: exec::source:: exec::local::tests::podman"
 platforms = ["linux", "macos"]
 paths = ["crates/build/src/exec/**", "crates/seatbelt/**", "crates/cap/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
 cargo_group = "hub"
@@ -400,6 +400,26 @@ fi
 """
 platforms = ["linux", "macos"]
 paths = ["crates/hgl-ai/**", "crates/install/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
+memcap_gb = 8
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo"]
+
+[[step]]
+name = "release-profile-override-integration"
+# Anyone can select a Cargo feature for a release build, so the fixtures' install-profile
+# override is compiled only into dev-profile builds (hgl-ai#1871): the release half of
+# that test (the `test` step has the dev half). An older checkout has neither.
+run = """
+if [ -f recipes/hgl-ai.toml ] && ! grep -Fq 'release-profile-override-integration' recipes/hgl-ai.toml; then
+  echo 'skipped: no test-profile override in this checkout'
+else
+  cargo test --release --locked -p hgl-ai-config --all-features --lib test_profile
+fi
+"""
+platforms = ["linux", "macos"]
+paths = ["crates/config/**", "Cargo.toml", "Cargo.lock", ".cargo/**", "recipes/hgl-ai.toml"]
+cargo_group = "checks"
 memcap_gb = 8
 time = "10m"
 parser = "lines"
