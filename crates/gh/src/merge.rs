@@ -360,6 +360,7 @@ mod tests {
     use crate::forge::github::{
         APPROVAL_BODY, GithubForge, GithubOwnerReview, merge_failure_reason as failure_reason,
     };
+    use crate::testutil::forgejo::Fixture;
     use serde_json::{Value, json};
 
     pub(crate) async fn approve_and_merge<G: Gh>(
@@ -677,65 +678,107 @@ mod tests {
 
     #[tokio::test]
     async fn a_predecessor_opened_since_the_gate_prevents_merge_dispatch() {
-        let target = LandingTarget::from_full("o/r", 7, HEAD).unwrap();
-        let peer = "c".repeat(40);
-        let gh = FakeGh::default()
-            .on(
-                "/reviews?",
-                &json!([{"user":{"login":"o"}, "state":"APPROVED", "commit_id":HEAD}]).to_string(),
-            )
-            .on(
-                "pulls?state=open",
-                &json!([{"number":8, "head":{"sha":peer}}]).to_string(),
-            )
-            .on(
-                &format!("compare/{OTHER}...{HEAD}"),
-                &json!({"ahead_by":2,"commits":[{"sha":peer},{"sha":HEAD}]}).to_string(),
-            );
-        let forge = GithubForge::new(&gh, "o");
-        let (submission, _) = approved_request(&forge, &target, OTHER, None, None, None, "")
-            .await
-            .unwrap();
-        assert!(
-            matches!(submission.asked, Asked::Done(Merge::Refused { why, .. }) if why == "stacked on #8 (not landed)")
-        );
-        assert_eq!(calls(&gh, "-X PUT"), 0);
+        let fx = Fixture::new(&["r"]);
+        let target = LandingTarget::from_full(&fx.s.full("r"), 7, HEAD).unwrap();
+        fx.api.set(|r| {
+            let peer = "c".repeat(40);
+            r.main = OTHER.into();
+            r.pull(8, &peer);
+            r.pull(7, HEAD);
+            r.commit(HEAD, &peer);
+            r.reviews.push((
+                7,
+                json!({"id":1,"user":{"login":fx.s.owner},"state":"APPROVED","commit_id":HEAD}),
+                Value::Null,
+            ));
+        });
+        fx.run(async {
+            let forge = crate::forge::for_repo(&fx.gh,&fx.s,"r").unwrap();
+            let (submission, _) = approved_request(&forge, &target, OTHER, None, None, None, "")
+                .await.unwrap();
+            assert!(matches!(submission.asked, Asked::Done(Merge::Refused { why, .. }) if why == "stacked on #8 (not landed)"));
+        }).await;
+        fx.api.assert_read_only();
     }
 
     #[tokio::test]
     async fn owner_signoff_requires_a_current_explicit_owner_approval() {
-        let target = LandingTarget::from_full("o/r", 7, HEAD).unwrap();
-        for (login, commit, body, accepted) in [
-            ("o", HEAD, "agreed", true),
-            ("other", HEAD, "agreed", false),
-            ("o", OTHER, "agreed", false),
-            ("o", HEAD, APPROVAL_BODY, false),
+        let fx = Fixture::new(&["r"]);
+        let target = LandingTarget::from_full(&fx.s.full("r"), 7, HEAD).unwrap();
+        fx.api.state().pull(7, HEAD);
+        for (login, commit, accepted) in [
+            (&*fx.s.owner, HEAD, true),
+            ("other", HEAD, false),
+            (&*fx.s.owner, OTHER, false),
         ] {
-            let gh = FakeGh::default().on(
-                "/reviews?",
-                &json!([{"user":{"login":login},"commit_id":commit,"state":"APPROVED","body":body}]).to_string(),
-            );
-            let forge = GithubForge::new(&gh, "o");
-            assert_eq!(owner_signoff(&forge, &target).await.unwrap(), accepted);
+            fx.api.state().reviews = vec![(
+                7,
+                json!({"id":1,"user":{"login":login},"commit_id":commit,"state":"APPROVED","body":"agreed"}),
+                Value::Null,
+            )];
+            fx.run(async {
+                let forge = crate::forge::for_repo(&fx.gh, &fx.s, "r").unwrap();
+                assert_eq!(owner_signoff(&forge, &target).await.unwrap(), accepted);
+            })
+            .await;
         }
+    }
+
+    // Only GitHub posts and filters a synthetic owner approval (#1782).
+    #[tokio::test]
+    async fn github_gate_approval_is_not_explicit_signoff() {
+        let target = LandingTarget::from_full("o/r", 7, HEAD).unwrap();
+        let gh = FakeGh::default().on("/reviews?", &json!([{"user":{"login":"o"},"commit_id":HEAD,"state":"APPROVED","body":APPROVAL_BODY}]).to_string());
+        assert!(
+            !owner_signoff(&GithubForge::new(&gh, "o"), &target)
+                .await
+                .unwrap()
+        );
     }
 
     #[tokio::test]
     async fn owner_changes_request_survives_a_push_until_resolved() {
-        let target = MergeRequest::new("o/r", 7, HEAD).unwrap();
-        let change = json!({"user":{"login":"o"}, "commit_id":OTHER, "state":"CHANGES_REQUESTED"});
+        let fx = Fixture::new(&["r"]);
+        let target = LandingTarget::from_full(&fx.s.full("r"), 7, HEAD).unwrap();
+        fx.api.set(|r| {
+            r.pull(7, HEAD);
+            for (id, login, commit, state) in [
+                (1, &*fx.s.owner, OTHER, "REQUEST_CHANGES"),
+                (2, "outside", HEAD, "APPROVED"),
+                (3, &*fx.s.owner, HEAD, "COMMENT"),
+            ] {
+                r.reviews.push((
+                    7,
+                    json!({"id":id,"user":{"login":login},"commit_id":commit,"state":state}),
+                    Value::Null,
+                ));
+            }
+        });
+        fx.run(async {
+            let forge = crate::forge::for_repo(&fx.gh,&fx.s,"r").unwrap();
+            let result = approve_and_merge_with_forge(&forge, &target, OTHER, None, None, soon(MS), MS).await.unwrap();
+            assert!(matches!(result, Merge::Refused { .. }));
+            for (state, commit, dismissed, expected) in [
+                ("REQUEST_CHANGES", OTHER, true, ReviewState::Dismissed),
+                ("APPROVED", OTHER, false, ReviewState::Approved),
+                ("APPROVED", HEAD, false, ReviewState::Approved),
+            ] {
+                fx.api.state().reviews.push((7,json!({"id":4,"user":{"login":fx.s.owner},"commit_id":commit,"state":state,"dismissed":dismissed}),Value::Null));
+                assert_eq!(forge.latest_owner_review(&target).await.unwrap().unwrap().state, expected);
+                assert_eq!(owner_signoff(&forge,&target).await.unwrap(), commit == HEAD);
+                fx.api.state().reviews.pop();
+            }
+        }).await;
+        fx.api.assert_read_only();
+    }
+
+    #[tokio::test]
+    async fn github_owner_review_for_landing_after_changes_requested() {
         let mut reviews = vec![
-            change,
+            json!({"user":{"login":"o"}, "commit_id":OTHER, "state":"CHANGES_REQUESTED"}),
             json!({"user":{"login":"outside"}, "commit_id":HEAD, "state":"APPROVED"}),
             json!({"user":{"login":"o"}, "commit_id":HEAD, "state":"COMMENTED"}),
         ];
-        let gh = FakeGh::default().on("/reviews?", &json!(reviews).to_string());
-        let result = approve_and_merge(&gh, &target, OTHER, None, None, soon(MS), MS)
-            .await
-            .unwrap();
-        assert!(matches!(result, Merge::Refused { .. }));
-        assert_eq!(calls(&gh, "-X"), 0);
-
         let landing_target = LandingTarget::from_full("o/r", 7, HEAD).unwrap();
         for (state, commit, want) in [
             ("DISMISSED", OTHER, GithubOwnerReview::Needed),

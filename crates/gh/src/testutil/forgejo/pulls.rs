@@ -3,6 +3,9 @@ use super::*;
 #[derive(Default)]
 pub(crate) struct Pull {
     pub head: String,
+    pub base: Option<String>,
+    pub head_repo: Option<String>,
+    pub author: Option<String>,
     pub merged: Option<String>,
     pub title: String,
     pub body: Option<String>,
@@ -28,6 +31,49 @@ impl Repo {
             },
         );
         self.pulls.get_mut(&n).unwrap()
+    }
+
+    /// The open gate case, with the same task and reviews as pr-open.json.
+    pub fn gate_pull(&mut self) {
+        let pr = crate::testutil::json("pr-open.json");
+        self.main = pr["base"]["sha"].as_str().unwrap().into();
+        let p = self.pull(7, pr["head"]["sha"].as_str().unwrap());
+        p.branch = Some(pr["head"]["ref"].as_str().unwrap().into());
+        p.title = pr["title"].as_str().unwrap().into();
+        p.files = crate::testutil::json("pr-files.json")
+            .as_array()
+            .unwrap()
+            .clone();
+        p.diff = crate::testutil::fixture("pr.diff");
+        self.issue(7).comments = crate::testutil::json("comments-clean.json")
+            .as_array()
+            .unwrap()
+            .clone();
+        self.issue(980);
+    }
+
+    /// Give the pull a one-file diff and populate both sides of its comparison.
+    pub fn change_file(&mut self, n: u64, path: &str, before: &str, after: &str) {
+        let head = self.head(n);
+        let base = self.merge_base(&head).unwrap().to_owned();
+        self.file(&base, path, before);
+        self.file(&head, path, after);
+        self.pulls.get_mut(&n).unwrap().files = vec![json!({"filename":path,"status":"changed",
+            "additions":after.lines().count(),"deletions":before.lines().count()})];
+    }
+
+    pub fn closes(&mut self, n: u64, issue: u64) {
+        let full = self.full.clone();
+        self.pulls
+            .get_mut(&n)
+            .unwrap()
+            .body
+            .get_or_insert_default()
+            .push_str(&format!("Closes #{issue}\n"));
+        self.issue(issue)
+            .timeline
+            .push(json!({"id":1, "ref_action":"closes",
+            "ref_issue":{"number":n, "repository":{"full_name":full}}}));
     }
 
     pub(super) fn head(&self, n: u64) -> String {
@@ -58,9 +104,9 @@ impl Repo {
             "merged": merged.is_some(), "mergeable": true, "draft": false,
             "merge_commit_sha": merged, "title": p.title, "body": p.body.as_deref().unwrap_or("A change."),
             "html_url": format!("{web}/{}/pulls/{n}", self.full),
-            "head": {"ref": branch, "sha": head, "repo": {"full_name": self.full}},
-            "base": {"ref": "main", "sha": main, "repo": {"full_name": self.full}},
-            "labels": self.issue_labels(n), "user": {"login": if self.local.is_some() {"hgl-bot"} else {"octo"}},
+            "head": {"ref": branch, "sha": head, "repo": {"full_name": p.head_repo.as_ref().unwrap_or(&self.full)}},
+            "base": {"ref": "main", "sha": p.base.as_ref().unwrap_or(&main), "repo": {"full_name": self.full}},
+            "labels": self.issue_labels(n), "user": {"login": p.author.as_deref().unwrap_or(if self.local.is_some() {"hgl-bot"} else {"octo"})},
             "changed_files": p.files.len(), "additions": stats("additions"), "deletions": stats("deletions"),
             "merged_at": merged.as_ref().map(|_| "2026-12-04T10:00:00Z"),
             "merge_base": self.merge_base(&head),

@@ -3,6 +3,8 @@ use super::*;
 #[derive(Default)]
 pub(crate) struct Issue {
     pub title: String,
+    pub closed: bool,
+    pub updated: Option<String>,
     pub labels: Vec<u64>,
     pub comments: Vec<Value>,
     pub timeline: Vec<Value>,
@@ -21,10 +23,36 @@ impl Repo {
             .collect()
     }
 
+    pub fn set_labels(&mut self, n: u64, names: &[&str]) {
+        let ids = names
+            .iter()
+            .map(|name| {
+                if let Some((&id, _)) = self.labels.iter().find(|(_, label)| label == name) {
+                    return id;
+                }
+                self.next += 1;
+                self.labels.insert(self.next, (*name).into());
+                self.next
+            })
+            .collect();
+        self.issue(n).labels = ids;
+    }
+
+    fn closed(&self, n: u64) -> bool {
+        self.issues[&n].closed || self.pulls.get(&n).is_some_and(|p| p.merged.is_some())
+    }
+
+    fn updated(&self, n: u64) -> &str {
+        self.issues[&n]
+            .updated
+            .as_deref()
+            .unwrap_or("2026-12-06T09:00:00Z")
+    }
+
     fn issue_json(&self, n: u64) -> Value {
         let pull = self.pulls.contains_key(&n);
-        json!({"id":n, "number":n, "state":"open", "title":self.issues[&n].title,
-            "created_at":"2026-12-06T09:00:00Z", "updated_at":"2026-12-06T09:00:00Z",
+        json!({"id":n, "number":n, "state":if self.closed(n) {"closed"} else {"open"}, "title":self.issues[&n].title,
+            "created_at":"2026-12-06T09:00:00Z", "updated_at":self.updated(n),
             "assignees":[],
             "body":"", "labels": self.issue_labels(n), "user":{"login":"octo"},
             "pull_request":pull.then(|| json!({})), "repository":{"full_name":self.full},
@@ -48,17 +76,30 @@ impl Repo {
                 *name = req.body.unwrap()["name"].as_str().unwrap().into();
                 ok(json!({"id":id,"name":name}))
             }
-            (Method::Get, ["issues"]) => self.page(
-                req,
-                self.issues
+            (Method::Get, ["issues"]) => {
+                let parse = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap();
+                let since = query(req.url, "since").map(parse);
+                let items = self
+                    .issues
                     .keys()
-                    .filter(|n| {
-                        self.pulls.contains_key(n) == (query(req.url, "type") == Some("pulls"))
+                    .copied()
+                    .filter(|n| match query(req.url, "type") {
+                        Some("issues") => !self.pulls.contains_key(n),
+                        Some("pulls") => self.pulls.contains_key(n),
+                        None => true,
+                        other => panic!("unexpected issue type {other:?}"),
                     })
-                    .filter(|n| self.pulls.get(n).is_none_or(|p| p.merged.is_none()))
-                    .map(|n| self.issue_json(*n))
-                    .collect(),
-            ),
+                    .filter(|&n| match query(req.url, "state").unwrap_or("open") {
+                        "open" => !self.closed(n),
+                        "closed" => self.closed(n),
+                        "all" => true,
+                        state => panic!("unexpected issue state {state}"),
+                    })
+                    .filter(|&n| since.is_none_or(|t| parse(self.updated(n)) >= t))
+                    .map(|n| self.issue_json(n))
+                    .collect();
+                self.page(req, items)
+            }
             (_, ["issues", id, rest @ ..]) => {
                 let n = id.parse::<u64>().unwrap();
                 let Some(issue) = self.issues.get(&n) else {
@@ -98,6 +139,44 @@ impl Repo {
                 }
             }
             _ => panic!("unexpected request {req:?}"),
+        }
+    }
+}
+#[tokio::test]
+async fn issue_filters_precede_pagination_and_include_closed_pulls() {
+    let fx = Fixture::new(&["alpha"]);
+    fx.api.set(|r| {
+        r.issue(1).updated = Some("2026-12-04T01:00:00Z".into());
+        r.issue(2).closed = true;
+        r.pull(3, &"b".repeat(40)).merged = Some("c".repeat(40));
+        r.issue(4);
+    });
+    for (query, expected) in [
+        (
+            "state=all&type=issues&since=2026-12-05T00:00:00Z&limit=1",
+            vec![2],
+        ),
+        ("state=closed&type=pulls", vec![3]),
+        ("state=open&type=issues", vec![1, 4]),
+        ("state=all", vec![1, 2, 3, 4]),
+    ] {
+        let reply = fx.get(&format!("issues?{query}")).await;
+        let list: Vec<Value> = serde_json::from_str(&reply.body).unwrap();
+        assert_eq!(
+            list.iter()
+                .map(|v| v["number"].as_u64().unwrap())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        for row in list {
+            assert_eq!(
+                row["state"],
+                if matches!(row["number"].as_u64(), Some(2 | 3)) {
+                    "closed"
+                } else {
+                    "open"
+                }
+            );
         }
     }
 }

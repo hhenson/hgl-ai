@@ -853,9 +853,31 @@ pub(crate) fn is_pin_branch(s: &Settings, branch: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::exec::fake::FakeGh;
-    use crate::testutil::settings;
-    use serde_json::json;
+    use crate::testutil::{forgejo::Fixture, settings};
+
+    fn pins() -> Fixture {
+        let fx = Fixture::new(&["hgl-project", "hgl-compiler"]);
+        let mut compiler = fx.api.repo(&fx.s.full("hgl-compiler"));
+        compiler.main = sha('c');
+        compiler.gitlink(&sha('c'), "spec/hgl_spec", &sha('5'));
+        compiler.gitlink(&sha('c'), "spec/hgl_core", &sha('6'));
+        drop(compiler);
+        fx
+    }
+
+    async fn dry(fx: &Fixture) -> Result<Synced> {
+        let result = fx
+            .run(Box::pin(sync(
+                &fx.gh,
+                &fx.s,
+                None,
+                &PinOpts::default(),
+                true,
+            )))
+            .await;
+        fx.api.assert_read_only();
+        result
+    }
 
     fn sha(c: char) -> String {
         c.to_string().repeat(40)
@@ -901,38 +923,26 @@ mod tests {
 
     #[tokio::test]
     async fn sync_without_configured_pins_or_submodules_is_current() {
-        let mut s = settings();
-        s.pins.clear();
-        let gh = crate::exec::ReadOnly(FakeGh::default());
-        let r = sync(&gh, &s, None, &PinOpts::default(), true)
-            .await
-            .unwrap();
+        let mut fx = pins();
+        fx.s.pins.clear();
+        let r = dry(&fx).await.unwrap();
         assert!(matches!(&r, Synced::Current(l) if l == "no pins configured"));
-        assert!(gh.0.calls().is_empty());
+        assert!(fx.api.calls().is_empty());
 
-        let mut s = settings();
-        s.pins.truncate(1);
-        let git_ref = |c: char| json!({"object": {"sha": sha(c)}}).to_string();
-        let gh = crate::exec::ReadOnly(
-            FakeGh::default()
-                .on("hgl-project/git/ref/heads/main", &git_ref('a'))
-                .on("hgl-compiler/git/ref/heads/main", &git_ref('c'))
-                .on(
-                    &format!("hgl-project/contents/hgl-compiler?ref={}", sha('a')),
-                    &json!({"type": "file"}).to_string(),
-                ),
-        );
-        let r = sync(&gh, &s, None, &PinOpts::default(), true)
-            .await
-            .unwrap();
+        let mut fx = pins();
+        fx.s.pins.truncate(1);
+        fx.api
+            .state()
+            .file(&sha('a'), "hgl-compiler", "ordinary file");
+        let r = dry(&fx).await.unwrap();
         assert!(
             matches!(&r, Synced::Current(l) if l == "hgl-project has none of the configured submodules"),
             "{r:?}"
         );
-        let calls = gh.0.calls();
+        let calls = fx.api.calls();
         assert_eq!(calls.len(), 3, "{calls:?}");
         assert!(
-            !calls.iter().any(|call| call.contains("/pulls")),
+            !calls.iter().any(|call| call.path.contains("/pulls")),
             "no pull request lookup or creation: {calls:?}"
         );
     }
@@ -1013,29 +1023,22 @@ mod tests {
         s.pins.push(pin);
         let old = sha('a');
         let new = format!("{}b", "a".repeat(39));
-        let main = "hgl-project/git/ref/heads/main";
-        let git_ref = |sha: &str| json!({"object": {"sha": sha}}).to_string();
-        let sub = |c| json!({"type": "submodule", "sha": sha(c)}).to_string();
-
+        let main = "hgl-project/branches/main";
         for (right_at_old, main_after) in [('b', new.as_str()), ('c', &old), ('c', &new)] {
-            let gh = FakeGh::default()
-                .on("hgl-compiler/git/ref/heads/main", &git_ref(&sha('c')))
-                .once(main, &git_ref(&old))
-                .on(main, &git_ref(main_after))
-                .on(&format!("hgl-project/contents/left?ref={old}"), &sub('c'))
-                .on(
-                    &format!("hgl-project/contents/right?ref={old}"),
-                    &sub(right_at_old),
-                )
-                .on(&format!("hgl-project/contents/left?ref={new}"), &sub('b'))
-                .on(&format!("hgl-project/contents/right?ref={new}"), &sub('c'))
-                // A mutable ref sees left before the push and right after it.
-                .on("hgl-project/contents/left?ref=main", &sub('c'))
-                .on("hgl-project/contents/right?ref=main", &sub('c'))
-                .on("hgl-project/pulls?head=", "[]");
-            let r = sync(&gh, &s, None, &PinOpts::default(), true)
-                .await
-                .unwrap();
+            let mut fx = pins();
+            fx.s.pins.clone_from(&s.pins);
+            fx.api.set(|r| {
+                r.gitlink(&old, "left", &sha('c'));
+                r.gitlink(&old, "right", &sha(right_at_old));
+                r.gitlink(&new, "left", &sha('b'));
+                r.gitlink(&new, "right", &sha('c'));
+                r.commit(&new, &old);
+            });
+            // A mutable ref would see left before the push and right after it.
+            let next = main_after.to_owned();
+            fx.api
+                .change_on_read("contents/right", 1, move |r| r.main = next);
+            let r = dry(&fx).await.unwrap();
             match (right_at_old, main_after == old) {
                 ('b', _) => assert!(matches!(r, Synced::Would(_)), "{r:?}"),
                 (_, true) => assert!(matches!(r, Synced::Current(_)), "{r:?}"),
@@ -1045,19 +1048,22 @@ mod tests {
                     "{r:?}"
                 ),
             }
-            let calls = gh.calls();
-            let reads: Vec<_> = calls.iter().filter(|c| c.contains("/contents/")).collect();
+            let calls = fx.api.calls();
+            let reads: Vec<_> = calls
+                .iter()
+                .filter(|c| c.path.contains("/contents/"))
+                .collect();
             assert_eq!(reads.len(), 2, "{calls:?}");
             for path in ["left", "right"] {
                 assert!(
                     reads
                         .iter()
-                        .any(|c| c.ends_with(&format!("/{path}?ref={old}"))),
+                        .any(|c| c.url.ends_with(&format!("/{path}?ref={old}"))),
                     "{reads:?}"
                 );
             }
             assert_eq!(
-                calls.iter().filter(|c| c.ends_with(main)).count(),
+                calls.iter().filter(|c| c.path.ends_with(main)).count(),
                 if right_at_old == 'b' { 1 } else { 2 },
                 "{calls:?}"
             );
@@ -1066,80 +1072,46 @@ mod tests {
 
     #[tokio::test]
     async fn existing_pr_must_match_every_wanted_pin() {
-        let s = settings();
-        let sub = |c: char| format!("{{\"type\":\"submodule\",\"sha\":\"{}\"}}", sha(c));
         let make = |other: char| {
-            FakeGh::default()
-                .on(
-                    "hgl-compiler/git/ref/heads/main",
-                    &format!("{{\"object\":{{\"sha\":\"{}\"}}}}", sha('c')),
-                )
-                .on(
-                    "hgl-project/git/ref/heads/main",
-                    &json!({"object": {"sha": sha('a')}}).to_string(),
-                )
-                .on("hgl-compiler/contents/spec/hgl_spec", &sub('5'))
-                .on("hgl-compiler/contents/spec/hgl_core", &sub('6'))
-                .on("hgl-project/contents/hgl-compiler?ref=aaaaaaaa", &sub('b'))
-                .on("hgl-project/contents/hgl_spec?ref=aaaaaaaa", &sub('5'))
-                .on("hgl-project/contents/hgl_core?ref=aaaaaaaa", &sub('6'))
-                .on(
-                    "hgl-project/pulls?head=",
-                    &json!([{"number": 7, "base": {"ref": "main"}, "head": {
-                        "ref": "codex/pins-compiler-cccccccc", "sha": sha('d'),
-                        "repo": {"full_name": s.full("hgl-project")}}}])
-                    .to_string(),
-                )
-                .on("hgl-project/contents/hgl-compiler?ref=dddddddd", &sub('c'))
-                .on("hgl-project/contents/hgl_spec?ref=dddddddd", &sub(other))
-                .on("hgl-project/contents/hgl_core?ref=dddddddd", &sub('6'))
+            let fx = pins();
+            fx.api.set(|r| {
+                r.pull(7, &sha('d')).branch = Some("codex/pins-compiler-cccccccc".into());
+                for (at, compiler, spec) in [('a', 'b', '5'), ('d', 'c', other)] {
+                    r.gitlink(&sha(at), "hgl-compiler", &sha(compiler));
+                    r.gitlink(&sha(at), "hgl_spec", &sha(spec));
+                    r.gitlink(&sha(at), "hgl_core", &sha('6'));
+                }
+            });
+            fx
         };
-        let matching = sync(&make('5'), &s, None, &PinOpts::default(), true)
-            .await
-            .unwrap();
+        let matching = dry(&make('5')).await.unwrap();
         assert!(
             matching
                 .line()
                 .contains("would land the open pin pull request")
         );
-        let stale = sync(&make('4'), &s, None, &PinOpts::default(), true)
-            .await
-            .unwrap_err();
+        let stale = dry(&make('4')).await.unwrap_err();
         assert!(stale.to_string().contains("stale or missing pin hgl_spec"));
     }
 
     #[tokio::test]
     async fn dry_run_reads_only() {
-        let s = settings();
-        let sub = |c: char| format!("{{\"type\":\"submodule\",\"sha\":\"{}\"}}", sha(c));
-        let gh = crate::exec::ReadOnly(
-            FakeGh::default()
-                .on(
-                    "hgl-compiler/git/ref/heads/main",
-                    &format!("{{\"object\":{{\"sha\":\"{}\"}}}}", sha('c')),
-                )
-                .on(
-                    "hgl-project/git/ref/heads/main",
-                    &json!({"object": {"sha": sha('a')}}).to_string(),
-                )
-                .on("hgl-compiler/contents/spec/hgl_spec", &sub('5'))
-                .on("hgl-compiler/contents/spec/hgl_core", &sub('6'))
-                .on("hgl-project/contents/hgl-compiler", &sub('b'))
-                .on("hgl-project/contents/hgl_spec", &sub('5'))
-                .on("hgl-project/contents/hgl_core", &sub('6'))
-                .on("hgl-project/pulls?head=", "[]"),
-        );
-        let r = sync(&gh, &s, None, &PinOpts::default(), true)
-            .await
-            .unwrap();
+        let fx = pins();
+        fx.api.set(|r| {
+            r.gitlink(&sha('a'), "hgl-compiler", &sha('b'));
+            r.gitlink(&sha('a'), "hgl_spec", &sha('5'));
+            r.gitlink(&sha('a'), "hgl_core", &sha('6'));
+        });
+        let r = dry(&fx).await.unwrap();
         assert!(
             matches!(&r, Synced::Would(l) if l.contains("would open \"Pin the compiler at cccccccc\"")),
             "{r:?}"
         );
         assert!(
-            gh.0.calls()
+            fx.api
+                .calls()
                 .iter()
-                .any(|c| c.contains("contents/spec/hgl_spec?ref=cccccccc"))
+                .any(|c| c.url.contains("contents/spec/hgl_spec?ref=cccccccc"))
         );
     }
 }

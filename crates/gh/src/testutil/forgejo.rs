@@ -68,6 +68,22 @@ impl Fixture {
         }
     }
 
+    /// A linked issue can name the same repository under a different owner.
+    pub fn add_external(&mut self, full: &str) {
+        let repo = Repo {
+            full: full.into(),
+            next: 500,
+            ..Repo::default()
+        };
+        assert!(
+            Arc::get_mut(&mut self.api)
+                .unwrap()
+                .repos
+                .insert(full.into(), Mutex::new(repo))
+                .is_none()
+        );
+    }
+
     /// Keep task-local provider construction and the no-gh assertion together.
     pub async fn run<F: Future>(&self, f: F) -> F::Output {
         let result = forge::test_transport::CURRENT
@@ -175,7 +191,7 @@ fn missing() -> Reply {
     Reply::new(404, r#"{"message":"not found"}"#)
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct Call {
     pub method: Method,
     pub path: String,
@@ -275,6 +291,42 @@ impl Fake {
                 .insert((method.as_str().into(), path, n), hook)
                 .is_none()
         );
+    }
+
+    pub fn edit_reply(&self, path: &str, n: usize, edit: impl FnOnce(&mut Value) + Send + 'static) {
+        self.on(
+            Method::Get,
+            path,
+            n,
+            Hook::After(Box::new(move |mut reply| {
+                assert_eq!(reply.status, 200);
+                let mut value = serde_json::from_str(&reply.body).unwrap();
+                edit(&mut value);
+                reply.body = value.to_string();
+                Ok(reply)
+            })),
+        );
+    }
+
+    pub fn change_on_read(
+        self: &Arc<Self>,
+        path: &str,
+        n: usize,
+        change: impl FnOnce(&mut Repo) + Send + 'static,
+    ) {
+        let api = Arc::downgrade(self);
+        self.on(
+            Method::Get,
+            path,
+            n,
+            Hook::Before(Box::new(move || api.upgrade().unwrap().set(change))),
+        );
+    }
+
+    pub fn assert_read_only(&self) {
+        for call in self.calls() {
+            assert_eq!(call.method, Method::Get, "{call:?}");
+        }
     }
 
     pub fn on_repo_read(&self, n: usize, hook: impl FnOnce() + Send + 'static) {
