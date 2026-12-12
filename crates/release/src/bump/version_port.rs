@@ -247,19 +247,13 @@ impl<G: Gh + Send> VersionPublicPort for GhVersionPort<'_, G> {
             let mut out = Vec::new();
             for (name, id) in self.release.trigger.workflows.iter().zip(ids.iter()) {
                 let id = *id;
-                let page: Value = get(
+                let runs = crate::exec::actions::workflow_runs(
                     self.app,
                     &format!("{api}/actions/workflows/{id}/runs?head_sha={commit}&per_page=100"),
-                    4 << 20,
                 )
                 .await?;
-                let runs = page["workflow_runs"]
-                    .as_array()
-                    .ok_or_else(|| invalid("invalid release workflow runs response"))?;
                 // Any event: a run by push and one by hand on the tag's ref are both adopted.
-                for run in runs.iter().filter(|r| {
-                    r["head_branch"] == tag && r["head_sha"] == commit && r["workflow_id"] == id
-                }) {
+                for run in publish::tag_runs(&runs, tag, commit, id, None)? {
                     out.push(ReleaseRun {
                         id: run["id"]
                             .as_u64()
@@ -495,13 +489,25 @@ mod tests {
         let s = settings();
         let config = config();
         let release = sources(&config);
-        let runs = json!({"workflow_runs": [
-            {"id": 1, "workflow_id": 7, "head_branch": "2026.12.1", "head_sha": R, "event": "push", "status": "completed", "conclusion": "failure"},
+        let first = json!({"total_count":4,"workflow_runs": [
+            {"id": 1, "workflow_id": 7, "head_branch": "2026.12.1", "head_sha": R, "event": "push", "status": "completed", "conclusion": "failure"}
+        ]});
+        let runs = json!({"total_count":4,"workflow_runs":[
             {"id": 2, "workflow_id": 7, "head_branch": "2026.12.1", "head_sha": R, "event": "workflow_dispatch", "status": "in_progress", "conclusion": null},
             {"id": 3, "workflow_id": 7, "head_branch": "main", "head_sha": R, "event": "push", "status": "completed", "conclusion": "success"},
             {"id": 4, "workflow_id": 8, "head_branch": "2026.12.1", "head_sha": R, "event": "push", "status": "completed", "conclusion": "success"}
         ]});
-        let gh = workflows(FakeGh::default()).on("workflows/7/runs?head_sha=", &runs.to_string());
+        let next = format!(
+            "{}/repos/{}/actions/workflows/7/runs?head_sha={R}&per_page=100&page=2",
+            crate::exec::GITHUB_API_BASE,
+            s.full("hgl-ai")
+        );
+        let gh = workflows(FakeGh::default())
+            .once(
+                "workflows/7/runs?head_sha=",
+                &format!("HTTP/2 200 OK\r\nLink: <{next}>; rel=next\r\n\r\n{first}"),
+            )
+            .on(&next, &runs.to_string());
         let owner = FakeGh::default().on("user", r#"{"login":"owner-login"}"#);
         let port = GhVersionPort::new(
             &owner,
@@ -520,6 +526,35 @@ mod tests {
             owner.calls().is_empty(),
             "runs are read with the fleet App's token"
         );
+    }
+
+    #[tokio::test]
+    async fn unresolved_run_is_not_absence_for_dispatch() {
+        let s = settings();
+        let config = config();
+        let owner = FakeGh::default();
+        for missing in ["head_branch", "workflow_id"] {
+            let mut run = json!({"id":1, "workflow_id":7, "head_branch":"v1", "head_sha":R,
+                "event":"workflow_dispatch", "status":"in_progress"});
+            run.as_object_mut().unwrap().remove(missing);
+            let page = json!({"total_count":1, "workflow_runs":[run]});
+            let gh = workflows(FakeGh::default()).on("workflows/7/runs?", &page.to_string());
+            let port = GhVersionPort::new(
+                &owner,
+                &gh,
+                &s,
+                (sources(&config), 1),
+                Guard::new(None, None),
+                Duration::ZERO,
+                s.resolved_repo("hgl-ai"),
+            )
+            .unwrap();
+            let error = port.release_runs("hgl-ai", "v1", R).await.unwrap_err();
+            assert!(
+                error.to_string().contains("unresolved tag workflow"),
+                "{error}"
+            );
+        }
     }
 
     /// The manual start goes to the tag's ref, carries the intent's id and R, and is sent with

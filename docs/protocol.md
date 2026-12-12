@@ -5,16 +5,17 @@ this repository.
 
 ## 1. Records
 
-- **PROTO-1 — GitHub is the record.** Issues, pull requests, reviews, checks
-  and merges live on GitHub. A `ready`, `blocked`, `sendback`, `approved` or
-  `landed` note also gets one GitHub comment, posted once by its sender. Only
+- **PROTO-1 — The forge is the record.** Issues, pull requests, reviews, checks
+  and merges live on the forge, the fleet's Forgejo (design.md §12). GitHub is only
+  the public mirror and the release target. A `ready`, `blocked`, `sendback`,
+  `approved` or `landed` note also gets one forge comment, posted once by its sender. Only
   comments by `[github] note_authors` and `owner` are read as these notes. A
   `blocked` note the bridge sends (a stale tree, hgl-ai#55) stays on the bus.
 - **PROTO-2 — The bus is transport.** NATS JetStream carries notes and shared
   state between agents and hosts. History is bounded (14 days); nothing that
   decides something lives only on the bus.
 - **PROTO-3 — No fabricated owner words.** A note is agent traffic. It never
-  states an owner decision unless it quotes the GitHub record that holds it. The one
+  states an owner decision unless it quotes the forge record that holds it. The one
   exception is a note from `owner`, which only the console can send (OWN-5); quote it
   by its handle and date (OWN-10).
 
@@ -215,7 +216,7 @@ in numeric order.
 | `assign` | controller or triage → seat | Take this issue. Carries `repo`, `issue`, optional `base` and `class` (`simple`, `standard` or `complex`; PROTO-21). The bridge creates the worktree first (§5). |
 | `ready` | implementor → controller or coordinator | Pull request at `head` passes the author's checks. From an implementor tree, `ready_authors` stamps the tree's task and `task.json` families read at send time. |
 | `blocked` | any → controller | Cannot proceed; states the question or dependency. |
-| `question` / `answer` | any ↔ any | Clarification; no GitHub comment unless it settles something. |
+| `question` / `answer` | any ↔ any | Clarification; no forge comment unless it settles something. |
 | `review` | controller or coordinator → reviewer | Review `repo#issue` at `head`. The bridge creates a review worktree. A review request is only a `review`: a `note` whose first line opens with `Review request` (after an optional `[runtime]` tag) is refused at send, since it leaves the reviewer's task at its earlier head (hgl-ai#1709). |
 | `receipt` | reviewer or desk → controller, reviewer → coordinator | Gate result at `head` (§7). |
 | `sendback` | controller or coordinator → implementor | Findings at `head`; fix with new commits. The controller may set `class` to move the task up (ROLE-15). |
@@ -228,10 +229,22 @@ in numeric order.
 | `tick` | console → controller | A status report is due (`[console] status_every`). |
 
 A controller's `note` to `operator` beginning `Land: REPO#PR head SHA` is a landing request;
-its body carries the receipts and other evidence. `hgl-ai land pending` folds these retained
+its body carries the receipts and other evidence. Cite full build IDs, or unique six-hex
+suffixes on a `Builds:` line. Before publication the bridge or CLI checks every cited
+pass. Gate jobs require a matching recorded verdict. Non-gate jobs can use the
+winning run's protected builder completion. The built tree must match the Git tree
+of the head merged onto live main. The operator repeats
+`hgl-ai land verify-builds REPO PR HEAD BUILD...` before a hand landing. It reports
+each `base_sha` for diagnosis. With `--tree TREE` in place of build IDs it reads
+the open ask at that head and requires the validated tree even for an ask with no builds. A projected base is valid when the trees match (BUILD-15).
+`hgl-ai land pending` folds these retained
 notes oldest first, without consuming the operator's inbox. Exact duplicates keep their first
-ask time, a different head replaces the prior ask, and a controller `Land update:` naming the
-same pull request and `withdrawn` clears it. A `landed` note at the asked head also clears it;
+ask time and a different head replaces the prior ask. To withdraw, the controller sends
+`Land update: REPO#PR head SHA. Land ask is withdrawn.` on the first line. A bare
+`Land update: REPO#PR withdrawn` applies to the current ask unless the envelope names a
+head. All supplied heads must be valid and match the ask. In `Land ask SEQ is withdrawn.`,
+`SEQ` must match the original ask sequence. Put explanations on later lines.
+A `landed` note at the asked head also clears it;
 the command reads each remaining pull request through its configured forge and drops one that
 is merged, closed or no longer at that head. `--json` includes the ask sequence, exact head,
 age, redacted body and 30-minute overdue flag. The controller's status report names every
@@ -385,7 +398,7 @@ Senders with the pool redirect Readys and structured review receipts to the
 coordinator. The coordinator validates against the current PR round and forwards exceptions with the original sender, kind and head. It sends the
 controller a digest of routine routes and clean landing candidates after each round.
 A Ready can return to the prior reviewer after a clean receipt and a matching
-Ready comment from a configured GitHub author when its first-parent chain reaches
+Ready comment from a configured note author when its first-parent chain reaches
 the reviewed head through merge commits only. The tip merges current main or the
 train's requested predecessor; every intermediate merged base is contained in
 current main. No `(merge only)` marker is required. The coordinator requests
@@ -396,7 +409,7 @@ A forwarded Ready opens with the reason the controller must arrange review, the
 round number and prior reviewer when known. The original body follows, or its
 stream sequence if the body will not fit. The digest records the same handoff.
 A `ready` or receipt at a head the pull request has left is dropped with one digest
-line, once GitHub has the same pull request open into `main` (on the branch the `ready`
+line, once the forge has the same pull request open into `main` (on the branch the `ready`
 was matched through) at another head and the repository still routes automatically. A
 findings receipt whose sendback check finds such a push is dropped the same way.
 Neither drop applies on `hgl-ai` to a receipt whose review carries to the current head
@@ -409,7 +422,7 @@ that review, to the same reviewer when ROLE-11 and the pool allow. A request is 
 until its reviewer sends a receipt at its head after it; a forwarded receipt counts at the
 original's place, which its `Nats-Msg-Id` `coord-routing-<seq>` names even after the original
 has expired. A pending drop or sendback for a repository that no longer routes
-automatically forwards the note to the controller without reading GitHub.
+automatically forwards the note to the controller without reading the forge.
 The controller handles findings following any earlier sendback so it can apply ROLE-15.
 The controller also handles `hgl_spec`, `hgl_core`, and repositories in `github.spec_repos`.
 A pool can set `tier1`, `tier2` and `tier3` reviewer lists. The coordinator computes
@@ -422,7 +435,7 @@ reviewer already has two other PRs, the Ready goes to the controller. The contro
 also gets Readys after two distinct heads received reviews and Readys for PRs labeled
 `risk-high`.
 
-For an automatic pool, a standing Ready from an allowed GitHub author is checked
+For an automatic pool, a standing Ready from an allowed note author is checked
 against retained review requests at the exact PR head. After 30 minutes the
 coordinator alerts the controller when a Ready still stands without a review
 request. An escalation leaves the watchdog active. The alert is sent once per
@@ -531,7 +544,7 @@ standing Ready while it is retained.
   note is held. Every create makes the tree at the task head fetched from origin in that
   create, else at the base when the branch is not on origin (TREE-START); nothing local
   chooses the commit. A new task keyed to an open PR uses its head branch. Before a turn,
-  a clean tree on a different branch may adopt it only when GitHub identifies an open
+  a clean tree on a different branch may adopt it only when the forge identifies an open
   task PR and origin confirms its exact head; or when the recorded branch's PR has
   merged with none open on it, and the branch is pushed and named `<prefix>q<issue>-*`
   (a task's next PR, hgl-ai#1094). At turn end the bridge also registers, without PR
@@ -866,10 +879,10 @@ standing Ready while it is retained.
   registered architect role and family, including when the architect authored
   the PR. Sign-off applies to the recorded head and can carry through
   verified, conflict-free ROLE-11 merges that leave the PR's own diff unchanged.
-  An explicit GitHub approval from the owner at the current head also satisfies the gate.
+  An explicit forge approval from the owner at the current head also satisfies the gate.
   Independent review still applies when `review_receipt` is enabled.
 
-  The owner-question gate covers the PR, GitHub closing references, explicit
+  The owner-question gate covers the PR, the forge's closing references, explicit
   `--closes`, and, for same-repository PRs, registered and recorded task
   bindings and issue numbers from the branch. A configured label or an open
   `HGL_THREADS` question blocks landing. Failed reads block landing. If only
@@ -918,7 +931,7 @@ standing Ready while it is retained.
 | `hold` | coordinator, controller | The coordinator alerts the controller and holds until reset at 20% of the GraphQL limit or the configured point floor, whichever is higher. Defer every call that can wait. |
 | `mode` | controller | `normal` (default) or `drain`: finish in-flight work, take nothing new. |
 | `dispatch.hold` | `hgl-ai hold` (operator, controller) | JSON `{"next","holds":[{"id","host","seats","reason","by","at"}]}`, written by compare-and-set (hgl-ai#1154). A hold covers a seat when its `host` (if any) serves it and it names the seat or, naming none, any seat but the controller. A covered seat's bridge delivers no notes and starts no turns: queued notes stay unacked, kept alive and in order, and are looked at once it clears; a turn killed under it is held, not naked. A value that does not parse, or cannot be read, holds every seat but the controller. Each bridge reads it again every 15 s while held, and before each turn. |
-| `backlog` | coordinator service | Open issues by label, the claimable queue, and `# unassigned REPO NUMBER` for open ready-labelled issues without a GitHub assignee (docs/owner.md §3). Every 15 min. |
+| `backlog` | coordinator service | Open issues by label, the claimable queue, and `# unassigned REPO NUMBER` for open ready-labelled issues without a forge assignee (docs/owner.md §3). Every 15 min. |
 | `dispatch.idle` | coordinator service | JSON observation time and idle start per seat, with delivery flags for the controller and owner alerts. |
 | `tasks` | coordinator service | The last note about each task with a worktree: rows `REPO ISSUE KIND SENDER RECIPIENT AT`, tab-separated, sorted; then `# tree HOST SEAT REPO ISSUE implement\|review CREATED KIND SENDER RECIPIENT AT` per worktree (no path; the newest note about the task that the seat sent or got, or that went to `all`; `-` with none). Read from the notes stream every 10 s; written when it changes. |
 | `sequence.<digest>` | controller, console, coordinator | Revisioned plan for one parent task, with its seat, ordered items, priority source, current PR/head binding, proofs for predecessors, generation, responder switch and the current item's start intent. |
@@ -932,13 +945,15 @@ standing Ready while it is retained.
 | `landing.<repo>.e` | the landing lock | The epoch: JSON `{"holder","at","generation","locks"}`, written when the lock is taken; its sequence is the holder's fence token. Never a record; scans skip it. |
 | `landing.<repo>.p` | the landing lock | The fence check's probe. Never written on a hub that fences. |
 | `botreq.<digest>` | owner bot worker | An explicit exact-head bot request intent. The owner worker uses it for recovery and removes it after recording the request. |
+| `gate.ahead.<repo>` | gate requester | Coordinator ownership, ordered targets and optional head pins, dispatch pairs and superseded running build IDs. Replaced under `lock.gate.ahead.<repo>` with a revision check (BUILD-15). |
+| `coord.ahead.<repo>` | coordinator service | Clean queue, H1 revision, main, recipe, platforms, skip paths, projections and active flag. Failed heads retain the notes generation and receipt sequence, handled build IDs and pending notices across restarts. Under the same lease, checkpoint failures before notification and the queue after dispatch. An unchanged clean list leaves a manual `--ahead` replacement in place. |
 | `gate.build.<digest>` | gate requester, builder for expiry | Shared dispatch intent for repo, head, main, active recipe revision and platform. Revision-checked creation selects the build ID and originating PR verdict key. A stable message ID makes dispatch recoverable. |
 | `train.build.<repo>.<pr>.<name>` | older train clients, builder for cleanup | Legacy request slot. Gate clients can resume a matching dispatch. |
 | `coord.disk` | coordinator service | JSON `{"hosts": {host: {level, last_alert}}, "pending": [...]}`: each low host's level and the disk reports (PROTO-26) not yet published, each anchored to the status subject's last sequence. |
 | `coord.fleet-health` | coordinator service | JSON `{"next": N, "active": {incident key: {note_id, since, notified}}}`: the fleet-health faults seen on the last tick, each with the id of its one controller note. A fault absent from a tick is removed, so its return is a new fault (hgl-ai#1423). |
-| `coord.alerts` | coordinator service | JSON array of pending alert notes and delivery metadata, saved before `prs` advances. Retries run during holds and GitHub read failures. The queue retains at most 100 entries within the state byte limit and reports oldest-entry drops. Five failed sends replace an alert with a dead-letter note for the controller. |
+| `coord.alerts` | coordinator service | JSON array of pending alert notes and delivery metadata, saved before `prs` advances. Retries run during holds and forge read failures. The queue retains at most 100 entries within the state byte limit and reports oldest-entry drops. Five failed sends replace an alert with a dead-letter note for the controller. |
 | `coord.intake` | coordinator service | JSON scan time, recent opening event IDs, and any pending triage note. The cursor and pending note are written together before delivery. |
-| `verdict.<repo>.<pr>.<name>.<pair>` (also in `HGL_VERDICTS` during migration) | builder service (`builder` hub user only) | `<head> <main> pass\|fail\|not-run\|running <build id> <builder> r<recipe rev>[@<delivery>] [until=<UTC>\|tree=<40 hex>] [scope=full] [reason]`: a gate build of `head` merged onto the `main` commit, on the platform `name` names, under recipe revision `rev`; `<pair>` is 24 hex digits of SHA-256 over `<head> <main> r<rev>` (docs/build.md BUILD-15). `pass` and `fail` are final in their key; `until` bounds `running`. On `pass` and `fail`, optional `tree` identifies the prepared checkout’s root tree, and `scope=full` marks a full verdict: every step ran, none left out by path, in the key whose `<pair>` is over `<head> <main> r<rev> full` (hgl-ai#1073). A cold comparison verdict uses `<head> <main> r<rev> cold`, or `cold full` for a cold full build, so it sits beside and never displaces the warm verdict (hgl-ai#1066). The gate reads only the key of the pull request's head, the current `main` and the current recipe. Purged by a builder once GitHub reports the pull request merged or closed; swept 15 days after the hub wrote it. |
+| `verdict.<repo>.<pr>.<name>.<pair>` (also in `HGL_VERDICTS` during migration) | builder service (`builder` hub user only) | `<head> <main> pass\|fail\|not-run\|running <build id> <builder> r<recipe rev>[@<delivery>] [until=<UTC>\|tree=<40 hex>] [scope=full] [reason]`: a gate build of `head` merged onto the `main` commit, on the platform `name` names, under recipe revision `rev`; `<pair>` is 24 hex digits of SHA-256 over `<head> <main> r<rev>` (docs/build.md BUILD-15). `pass` and `fail` are final in their key; `until` bounds `running`. On `pass` and `fail`, optional `tree` identifies the prepared checkout’s root tree, and `scope=full` marks a full verdict: every step ran, none left out by path, in the key whose `<pair>` is over `<head> <main> r<rev> full` (hgl-ai#1073). A cold comparison verdict uses `<head> <main> r<rev> cold`, or `cold full` for a cold full build, so it sits beside and never displaces the warm verdict (hgl-ai#1066). The gate reads only the key of the pull request's head, the current `main` and the current recipe. Purged by a builder once the forge reports the pull request merged or closed; swept 15 days after the hub wrote it. |
 
 The coordinator records every stamped Ready directly into its addressed number and stamped
 task ledger before routing filters or cursor advancement, without a head or PR lookup. Each
@@ -965,7 +980,7 @@ then open departures waiting for a Ready. Fields: `repo`, `pr`, `position`, `car
 (`platform`, `state`, `builder`, `job`), `since` (this state at this head),
 `ready`, `gate`; absent ones are unknown. The coordinator writes the lines in
 the same write as the table, before the round's train pass, from that round's read
-and the hub state the previous pass left, with no further GitHub call. What a pass
+and the hub state the previous pass left, with no further forge call. What a pass
 does shows from the next round. A gate result and a verdict count only at the
 current head and base, a receipt only at the current head. Lines that cannot be
 made stay as they were. A reader of the rows skips them.
@@ -984,7 +999,7 @@ so the `# pr`, `# taskpr` and `# tree` lines are invisible to older readers.
 
 Intake scans open issues and PRs across `[github].repos` every 15 minutes under
 `hold`. The first scan looks back 15 minutes. Later scans resume from the saved
-time with a 15-minute overlap to catch updates during pagination. GitHub
+time with a 15-minute overlap to catch updates during pagination. Forge
 readiness labels, assignees, review requests, assignment notes and registered
 work suppress duplicate intake. A same-repository PR with a registered
 implementor branch is attributed to the fleet. Other PRs are flagged for
@@ -1001,7 +1016,9 @@ key moved and the record, token included, still its own (a rewrite whose answer 
 never saw) takes that revision once, so only another record, or none, is a lost
 lease.
 `builder.<label>` is held by the one process serving that builder (`docs/build.md`).
-`lock.land.<repo>` is the landing lock: `gh land`,
+`lock.land.<repo>` requires the lowercase repository key. Other spellings are
+refused before lease acquisition so they cannot replace the same build epoch.
+`gh land`,
 `gh merge-if-clean` and `gh release watch` hold it from before the gate until
 the merge, `landed.log`, `main` and the `landed` notes are done.
 
@@ -1021,6 +1038,13 @@ PUT pins the same head and obeys repository rules. An observed racing push
 triggers dismissal of the gate's identified approval for the old commit.
 Only the approval, merge, and dismissal of that stale approval use the
 owner's token. Reads and bookkeeping use the bot.
+
+Every landing lock first installs its epoch in `HGL_BUILD/landing.<repo>` (lowercase
+repository), using the revision read before lease confirmation. Release imports and
+the bump report with its status cursor check this epoch and their target revision
+against one `HGL_BUILD` stream sequence. A publish asserts that sequence with
+`Nats-Expected-Last-Sequence`. A conflict requires a fresh snapshot of both keys.
+Thus a successor fences those writes before it can prepare a tag or move main.
 
 The landing lock fences the landing record (hgl-ai#123, the fencing design). Taking it
 writes the epoch `landing.<repo>.e`; that write's sequence is the holder's token. A lease
@@ -1052,8 +1076,8 @@ replacing hub stores. `hgl-ai doctor` fails a hub below the floor (`hub version`
 epoch, probe and train keys fit wherever a record key does. `landed.log` and `main` are global
 keys, not fenced. `landed.log` gains a line (from a confirmed merge) and
 is trimmed in one compare-and-set, with nothing written when the line is there. `main` is
-written at the revision read before GitHub was read (a deleted key's included). The hold
-and the lease are checked before each GitHub request for it. A conflict on either reads
+written at the revision read before the forge was read (a deleted key's included). The hold
+and the lease are checked before each forge request for it. A conflict on either reads
 again and recomputes, so a late writer leaves a true value.
 
 One landing verdict decides what a landing may do (`landing::verdict`, the rules in
@@ -1067,7 +1091,7 @@ then writes nothing: the record may be the next holder's. `I` is the head the
 record's intent names, else the head asked for; the claims are the record's merge and
 every `landed.log` line for the pull request. A failed read is `PARTIAL` only with a merge
 evidenced, else the error. A record that cannot be read, or two different merges claimed,
-is `BLOCKED` before anything GitHub shows. Merged at another head or base is `BLOCKED`.
+is `BLOCKED` before anything the forge shows. Merged at another head or base is `BLOCKED`.
 Merged as intended with no merge commit shown yet is `WAIT`, whatever the merge request
 said. Merged as intended with every claim naming its merge commit is confirmed: its
 record's steps are finished, or it landed earlier, or (no record, no line) it is adopted at
@@ -1090,13 +1114,13 @@ request was accepted, recorded before it is polled; merged. `by` is its owner,
 sends the merge request, writes the merge and runs the steps after it. The controller
 takes over the coordinator's intent at the head it lands (`by` only) on entry, before its
 gate; a takeover not written stops it. Never the reverse. Another lander's merged landing
-is `BLOCKED` before any GitHub call; a merge with no record and no `landed.log` line is
+is `BLOCKED` before any forge call; a merge with no record and no `landed.log` line is
 adopted by the controller's commands only. Only a 4xx answer read to the merge request is
-a refusal, its status as `gh` reports GitHub's; a success that says `failed` with an id is
+a refusal, its status as the provider reports it; a success that says `failed` with an id is
 accepted as that id and polled; only HTTP 409 naming this head adopts a
 pending request, and only as pending (its poll gives its result). EOF, a timeout, 5xx or
 an unclear status makes the intent sent; a queued request is not a failure. A refusal
-deletes the intent only when it is this attempt's and not sent, or when GitHub failed the
+deletes the intent only when it is this attempt's and not sent, or when the forge failed the
 very request it records; an intent from an earlier attempt, or one whose earlier request
 got no answer, is kept. Refused credentials and a rate limit (HTTP 429 included), on the
 request or its poll, go to the caller with the intent kept. An intent at a pull request
@@ -1107,7 +1131,7 @@ never evidence; so is a comparison without its `files` list.
 
 Every record write is fenced by the landing lock (above): a record changed by another
 holder stops the attempt, the record as it is. A record the hub's claims disagree with, or
-one that cannot be read, is never deleted or rewritten by a tool. Every GitHub call a
+one that cannot be read, is never deleted or rewritten by a tool. Every forge call a
 landing makes under its lock, reads included, comes after the lease is confirmed and the
 hold read (crates/gh/src/guard.rs); a hold raised or a lease lost after that check does not
 stop the one call that follows. A paginated read is one call per page, each checked; a next page that cannot be followed
@@ -1115,17 +1139,17 @@ stop the one call that follows. A paginated read is one call per page, each chec
 pin sync's and a dry run's reads are hold-checked the same way. The hold is read again
 right before the intent is written. A call the check stops is a failed read, so the result is
 `PARTIAL` when a merge is evidenced and `HOLD` otherwise; an approved gate's HOLD stays
-approved. A merge GitHub reported or showed as intended stays evidence through a failed
+approved. A merge the forge reported or showed as intended stays evidence through a failed
 read, a lost lease or a hold to the deadline: `PARTIAL`, naming a lost lock as such. A
-record change that fails (fenced, refused, unanswered) is the error at once; GitHub is not
+record change that fails (fenced, refused, unanswered) is the error at once; the forge is not
 asked again over it. Hub writes are not held, since they
-record what GitHub answered (`sent`, `uuid`, the merge, a step). An intent read from the
+record what the forge answered (`sent`, `uuid`, the merge, a step). An intent read from the
 store is treated as sent. Row 2 (delete after a refusal) applies only to the intent this
 invocation wrote, after its own first request got a 4xx. Row 6 applies only when a poll of
 the recorded id said failed and the read after it shows the pull request open; a later
 request's answer naming that id is not a poll. A pin source's intent owes the pins (`pins`,
 from configuration, whatever the command). `PINS` is marked only on evidence read from
-GitHub: the wrapper's `main` pins the repository at the record's merge or a descendant.
+the forge: the wrapper's `main` pins the repository at the record's merge or a descendant.
 A record is retired only when it says it may go: a valid Merged record (a head and a merge
 of 40 hex digits), every step done, and `PINS` when it owes the pins. Configuration
 requires lower-case repository names. Commands use the lower-case name for records,
@@ -1151,12 +1175,12 @@ then, for `gh land`, the pins) is recorded in `landing.<repo>.<pr>` as it is don
 The same command run again finds the pull request merged and does only the steps
 not done: no second `landed.log` line, the notes with their first `created_at` and body
 (recorded before the first is sent), no second comment. It reports success only when all are done. A step after the merge
-that fails (pins that did not land, a GitHub error, a failed hub write, a lost landing
+that fails (pins that did not land, a forge error, a failed hub write, a lost landing
 lock) gives `PARTIAL` (exit 3): the merge commit, the steps not done, the error, and
 "run the same command again to finish"; the record is kept. Without `--json` the
 lines of the steps done follow it. An unreachable hub is still exit 10. Before it
 reads the pins, `gh pins sync` (and so `gh land`) finishes the landing of any pin pull
-request (its branch the pin branch) that GitHub shows merged as its record intended;
+request (its branch the pin branch) that the forge shows merged as its record intended;
 it is not left behind pins that read current. One another sync finished first
 is done, and the sync goes on to the pins. Its dry run reads the hub for them too. A pull
 request found merged at the head asked for with neither a record nor a `landed.log`
@@ -1166,6 +1190,12 @@ landing fails; a repository with no `main` (HTTP 404) is left out with a warning
 `HGL_ENDED/<seat>.<repo>-<issue>` holds `{"seq", "ended_at"}`: the stream
 sequence of the note that ended the task for the seat. A later end replaces an
 earlier one; a record outlives the notes stream by a day.
+
+`HGL_ENDED/<seat>.<repo>-<issue>.assign` records the latest clean assignment
+sequence with the same format, retention and compare-and-set rule. It leaves the
+task open. A successor uses it to finish a pending tree registration after
+handover. Upgrade all bridges that can serve a seat before relying on this
+recovery during a registry outage.
 
 ## 9. Host record
 

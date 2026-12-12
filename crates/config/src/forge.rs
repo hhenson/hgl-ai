@@ -642,6 +642,12 @@ impl Config {
             legacy_profile(&self.github).map_err(ConfigError::Invalid)?;
             return Ok(());
         };
+        let tap = &self.github.tap.repo;
+        if forge.repositories.contains_key(tap) {
+            return Err(ConfigError::Invalid(format!(
+                "forge.repositories.{tap}: the tap is a publication target only"
+            )));
+        }
         forge.validate().map_err(ConfigError::Invalid)?;
         for (repo, repository) in &forge.repositories {
             if self
@@ -874,7 +880,8 @@ required_approvals = 1
         .unwrap();
         fleet.validate().unwrap();
         let forge = fleet.forge.as_ref().unwrap();
-        assert_eq!(forge.repositories.len(), 11);
+        assert_eq!(forge.repositories.len(), 10);
+        assert!(!forge.repositories.contains_key(&fleet.github.tap.repo));
         assert!(forge.repositories.values().all(|repo| repo.adopt));
         assert_eq!(
             forge.repositories["hgl_spec"].protection.required_approvals,

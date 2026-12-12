@@ -30,16 +30,10 @@ impl TapAccess {
         land: bool,
     ) -> Result<Self> {
         let tap = &settings.tap;
-        if !target.repo.eq_ignore_ascii_case(&tap.repo)
-            || settings.release_profile.as_ref().is_some_and(|profile| {
-                !target.owner.eq_ignore_ascii_case(&profile.owner)
-                    || target.api_base.trim_end_matches('/')
-                        != profile.api_base.trim_end_matches('/')
-            })
-        {
-            return Err(invalid(
-                "tap target differs from the configured tap or release profile",
-            ));
+        // The caller resolves the public source. Preflight checks the singleton
+        // installation grant on that route, including the source's owner.
+        if !target.repo.eq_ignore_ascii_case(&tap.repo) || !target.provider.is_github() {
+            return Err(invalid("tap target differs from the configured GitHub tap"));
         }
         if land
             && !tap

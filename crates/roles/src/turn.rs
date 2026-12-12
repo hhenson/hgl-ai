@@ -4,7 +4,6 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
 
 use hgl_ai_config::RetryCause;
 #[cfg(test)]
@@ -364,6 +363,8 @@ pub(crate) struct Execution<'a, B: BusApi> {
     pub trees: &'a Arc<hgl_ai_tree::Trees>,
     pub deps: &'a Deps,
     pub review_importer: Option<&'a dyn crate::ReviewImporter>,
+    pub assignments: Option<crate::AssignmentPublisher>,
+    pub land_check: Option<std::sync::Arc<dyn crate::LandCheck>>,
 }
 
 impl<B: BusApi> Execution<'_, B> {
@@ -595,6 +596,35 @@ impl<B: BusApi> Execution<'_, B> {
                         .filter(|n| file.handoff_seq.is_none_or(|h| *n > h))
                         .collect()
                 };
+                // After a restart a follow-up can precede redelivery. Before
+                // republishing this tree, recover any completion that only
+                // reached the registry (#1613).
+                let check_done =
+                    !made && !*review && file.assign_done_seq < file.handoff_seq.max(file.seq);
+                if check_done {
+                    let key = hgl_ai_proto::tree_key(self.trees.host(), &name, task, false);
+                    let registered = match self.bus.tree_record(&key).await {
+                        Ok(rec) => rec,
+                        Err(e) => {
+                            return Outcome::PrepFailed(format!(
+                                "checking assignment completion: {e}"
+                            ));
+                        }
+                    };
+                    if let Some(rec) = registered
+                        && rec.key() == key
+                        && rec.seq == file.seq
+                        && rec.created_at == file.created_at
+                        && rec.assign_done_seq > file.assign_done_seq
+                    {
+                        file.assign_done_seq = rec.assign_done_seq;
+                        if let Err(e) = hgl_ai_tree::write_task(&dir, &file) {
+                            return Outcome::PrepFailed(format!(
+                                "repairing assignment completion: {e}"
+                            ));
+                        }
+                    }
+                }
                 if !newer.is_empty() {
                     let recs = self.tree_records(task).await;
                     let own = hgl_ai_proto::tree_key(self.trees.host(), &name, task, false);
@@ -1030,6 +1060,7 @@ impl<B: BusApi> Execution<'_, B> {
             model: r.model.clone(),
             runtime: r.runtime.as_str().to_string(),
             controller: controller_seat,
+            land_check: self.land_check.clone(),
             triage: seat.config().role == Role::Triage,
             handed_on: Default::default(),
         };
@@ -1172,6 +1203,7 @@ impl<B: BusApi> Execution<'_, B> {
             let (send_stop, send_stopped) = watch::channel(false);
             let handler = crate::note_send::TurnHandler {
                 context: &turn_send,
+                assignments: self.assignments.map(|publish| (self.cfg, publish)),
                 bus: self.bus,
                 review: self.review_importer.zip(file.as_ref().filter(|file| {
                     sandbox.is_some()
@@ -1195,8 +1227,9 @@ impl<B: BusApi> Execution<'_, B> {
             };
             let _ = send_stop.send(true);
             if serving {
-                // Let exchanges already in flight answer before the port closes.
-                let _ = tokio::time::timeout(Duration::from_secs(5), &mut serve).await;
+                // The endpoint bounds ordinary exchanges and drains assignments
+                // through the broker acknowledgement, including on turn exit.
+                serve.await;
             }
             run
         };
