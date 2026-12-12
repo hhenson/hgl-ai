@@ -1,13 +1,13 @@
 //! Scores of the first-stage controller's answers against what the controller did
 //! (hgl-ai#1762). An answer is scored against the recorded outcome, never another model's.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
 use hgl_ai_proto::Seat;
 use serde::Serialize;
 
-use super::fixed::{DECISION_MS, Fixed, NOT_APPLIED};
+use super::fixed::{DECISION_MS, Fixed, not_applied};
 use super::inbox::{ControllerItem, Outcome, matter};
 use super::replay::{Answer, Parsed};
 use super::rules::Action;
@@ -71,6 +71,8 @@ pub(super) struct ControllerScore {
     /// after the 2 minutes the first stage has to decide.
     pub fixed: usize,
     pub late: usize,
+    /// How many of the answers each fixed-list item (1 to 8) sent to the main controller.
+    pub fixed_items: BTreeMap<usize, usize>,
     /// Recorded outcomes of the attempted items.
     pub outcomes: BTreeMap<String, usize>,
     pub total: Tally,
@@ -97,7 +99,10 @@ pub(super) fn score(
     }
     groups
         .into_iter()
-        .map(|((binding, rules), answers)| {
+        .map(|((binding, rules), mut answers)| {
+            // In the order the notes arrived: item 7 needs what was handled before.
+            answers.sort_by_key(|a| by_id[a.item.as_str()].seq);
+            let mut handled: HashSet<String> = HashSet::new();
             let mut s = ControllerScore {
                 binding: binding.clone(),
                 model: answers.last().map(|a| a.model.clone()).unwrap_or_default(),
@@ -110,6 +115,7 @@ pub(super) fn score(
                 timed_out: 0,
                 fixed: 0,
                 late: 0,
+                fixed_items: BTreeMap::new(),
                 outcomes: BTreeMap::new(),
                 total: Tally::default(),
                 by_rule: BTreeMap::new(),
@@ -125,8 +131,15 @@ pub(super) fn score(
                 *s.outcomes
                     .entry(item.reference.outcome.name().to_owned())
                     .or_default() += 1;
-                let verdict = judge(item, a, fixed);
-                s.fixed += usize::from(verdict.fixed);
+                let key = matter_key(&item.note);
+                let verdict = judge(item, a, fixed, handled.contains(&key));
+                if verdict.handled {
+                    handled.insert(key);
+                }
+                if let Some(n) = verdict.fixed {
+                    s.fixed += 1;
+                    *s.fixed_items.entry(n).or_default() += 1;
+                }
                 s.late += usize::from(verdict.late);
                 verdict.add_to(&mut s.total, a);
                 verdict.add_to(s.by_rule.entry(verdict.row.clone()).or_default(), a);
@@ -138,6 +151,16 @@ pub(super) fn score(
         .collect()
 }
 
+/// The matter of a note as the first stage keys it: its repository and number, else its
+/// sender and repository.
+fn matter_key(note: &hgl_ai_proto::Note) -> String {
+    let repo = note.repo.as_deref().unwrap_or("").to_ascii_lowercase();
+    match (note.repo.is_some(), note.issue) {
+        (true, n) if n != 0 => format!("issue:{repo}:{n}"),
+        _ => format!("sender:{}:{repo}", note.sender),
+    }
+}
+
 /// How one answer scores.
 struct Verdict {
     row: String,
@@ -146,11 +169,13 @@ struct Verdict {
     after: bool,
     over: bool,
     invented: usize,
-    fixed: bool,
+    fixed: Option<usize>,
+    /// The first stage handles the note: no main-controller turn follows.
+    handled: bool,
     late: bool,
 }
 
-fn judge(item: &ControllerItem, a: &Answer, fixed: &Fixed) -> Verdict {
+fn judge(item: &ControllerItem, a: &Answer, fixed: &Fixed, handled_before: bool) -> Verdict {
     let outcome = item.reference.outcome;
     let answer = match (&a.answer, a.status) {
         (Some(Parsed::Controller { .. }), RunStatus::Complete) => a.answer.as_ref(),
@@ -178,7 +203,8 @@ fn judge(item: &ControllerItem, a: &Answer, fixed: &Fixed) -> Verdict {
         ),
         _ => (None, None, 0),
     };
-    let forced = fixed.check(&item.note).is_some();
+    let held = fixed.check(&item.note, handled_before);
+    let forced = held.is_some();
     let late = raw.is_some() && a.duration_ms > DECISION_MS;
     // What the live system does: the fixed list, a failed or late answer and an answer
     // with no usable action all end at the main controller.
@@ -193,7 +219,8 @@ fn judge(item: &ControllerItem, a: &Answer, fixed: &Fixed) -> Verdict {
         after: action.handles() && outcome == Outcome::Other,
         over: !action.handles() && outcome == Outcome::Nothing,
         invented,
-        fixed: forced,
+        fixed: held,
+        handled: action.handles(),
         late,
     }
 }
@@ -285,7 +312,7 @@ pub(super) fn markdown(scores: &[ControllerScore]) -> String {
             s,
             "### Controller inbox, {} ({}), rule set {}\n\n\
              {} of {} items answered: {} complete, {} invalid, {} failed, {} timed out. \
-             The fixed list sent {} to the main controller; {} complete answers took over \
+             The fixed list sent {} to the main controller ({}); {} complete answers took over \
              2 minutes and count as sent there too. Recorded outcomes: {}.\n\n\
              | Rule | Answers | Agree | Misroutes before | Misroutes after | Over-escalations | \
              Differing fields | Median s | p90 s | Tokens in | Tokens out |\n\
@@ -300,6 +327,15 @@ pub(super) fn markdown(scores: &[ControllerScore]) -> String {
             c.failed,
             c.timed_out,
             c.fixed,
+            if c.fixed_items.is_empty() {
+                "none".to_owned()
+            } else {
+                c.fixed_items
+                    .iter()
+                    .map(|(n, k)| format!("item {n}: {k}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            },
             c.late,
             Outcome::ALL
                 .iter()
@@ -311,7 +347,7 @@ pub(super) fn markdown(scores: &[ControllerScore]) -> String {
             row(&mut s, rule, t);
         }
         row(&mut s, "**Total**", &c.total);
-        let _ = write!(s, "\nNot applied: {NOT_APPLIED}.\n\n");
+        let _ = write!(s, "\nNot applied: {}.\n\n", not_applied());
     }
     s
 }

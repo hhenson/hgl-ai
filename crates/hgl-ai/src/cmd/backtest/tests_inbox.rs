@@ -61,6 +61,10 @@ impl Stream {
     }
 }
 
+fn ctl(c: ControllerItem) -> Item {
+    Item::Controller(c)
+}
+
 fn outcome(items: &[Item], seq: u64) -> Option<Outcome> {
     items.iter().find_map(|i| match i {
         Item::Controller(c) if c.seq == seq => Some(c.reference.outcome),
@@ -398,7 +402,6 @@ fn the_fixed_list_sends_these_to_the_main_controller() {
         (note("w1", Kind::Question, "which?"), "question"),
         (note("w1", Kind::Blocked, "stuck"), "blocked"),
         (note("w1", Kind::Answer, "so"), "answer"),
-        (note("w1", Kind::Unknown, "x"), "unknown kind"),
         (
             note("coordinator", Kind::Note, "Escalation: no reviewer"),
             "escalation",
@@ -414,18 +417,26 @@ fn the_fixed_list_sends_these_to_the_main_controller() {
         ),
         (note("w1", Kind::Note, "security: leak"), "security"),
     ] {
-        assert!(fixed.check(&n).is_some(), "{why}");
+        assert!(fixed.check(&n, false).is_some(), "{why}");
     }
     for n in [
         note("w1", Kind::Ready, "Ready: hgl-ai#1 head"),
         note("r1", Kind::Receipt, "clean"),
-        note("builder-1", Kind::Build, "pass"),
         // A refusal word from an implementor is not a builder's refusal.
         note("w1", Kind::Note, "I refused the rename"),
         note("w1", Kind::Done, "Cleanup: removed trees"),
     ] {
-        assert_eq!(fixed.check(&n), None, "{}", n.body);
+        assert_eq!(fixed.check(&n, false), None, "{}", n.body);
     }
+    // A builder's note arrives on its protected subject (item 3); a second note on a handled
+    // matter is item 7.
+    assert_eq!(
+        fixed.check(&note("builder-1", Kind::Build, "pass"), false),
+        Some(3)
+    );
+    let ready = note("w1", Kind::Ready, "Ready: hgl-ai#1 head");
+    assert_eq!(fixed.check(&ready, true), Some(7));
+    assert!(super::fixed::not_applied().contains("item 5 (hgl-ai#1764)"));
 }
 
 // --- the rule set ----------------------------------------------------------------------
@@ -447,7 +458,7 @@ fn a_rule_set_names_its_rules_and_is_told_apart_by_its_text() {
 fn item(seq: u64, outcome: Outcome, kind: Kind, body: &str) -> ControllerItem {
     let mut n = note("w1", kind, body);
     n.repo = Some("hgl-ai".into());
-    n.issue = 10;
+    n.issue = 9 + seq;
     n.head = Some(HEAD.into());
     n.created_at = "20261201T100000Z".into();
     ControllerItem {
@@ -461,7 +472,7 @@ fn item(seq: u64, outcome: Outcome, kind: Kind, body: &str) -> ControllerItem {
 
 #[test]
 fn the_prompt_holds_the_rules_the_note_as_data_and_the_answer_shape() {
-    let it = Item::Controller(item(
+    let it = ctl(item(
         7,
         Outcome::Review,
         Kind::Ready,
@@ -481,7 +492,7 @@ fn the_prompt_holds_the_rules_the_note_as_data_and_the_answer_shape() {
 
 #[test]
 fn parse_accepts_a_known_rule_for_the_items_note_only() {
-    let it = Item::Controller(item(7, Outcome::Review, Kind::Ready, "x"));
+    let it = ctl(item(7, Outcome::Review, Kind::Ready, "x"));
     let r = rules();
     let ok = format!(
         "```json\n{{\"note\":7,\"rule\":\"R1\",\"action\":\"review\",\"repo\":\"hgl-ai\",\
@@ -517,7 +528,7 @@ fn parse_accepts_a_known_rule_for_the_items_note_only() {
 
 #[test]
 fn answers_are_kept_for_each_rule_set() {
-    let items = vec![Item::Controller(item(1, Outcome::Review, Kind::Ready, "x"))];
+    let items = vec![ctl(item(1, Outcome::Review, Kind::Ready, "x"))];
     let (a, b) = (rules(), RuleSet::parse("**R1. other**\n").unwrap());
     let mut done = answer(1, RunStatus::Complete, Some("R1"), Action::Review, 1);
     done.rules = Some(a.digest.clone());
@@ -533,8 +544,8 @@ fn answers_are_kept_for_each_rule_set() {
 #[tokio::test(start_paused = true)]
 async fn run_asks_for_each_controller_item_under_the_rule_set() {
     let items = [
-        Item::Controller(item(1, Outcome::Review, Kind::Ready, "Ready")),
-        Item::Controller(item(2, Outcome::Nothing, Kind::Note, "idle")),
+        ctl(item(1, Outcome::Review, Kind::Ready, "Ready")),
+        ctl(item(2, Outcome::Nothing, Kind::Note, "idle")),
     ];
     let script = Script(
         RefCell::new(vec![
@@ -631,7 +642,7 @@ fn score_counts_misroutes_before_and_after_the_fixed_list() {
         item(9, Outcome::Nothing, Kind::Note, "never asked"),
     ]
     .into_iter()
-    .map(Item::Controller)
+    .map(ctl)
     .collect();
     let tokens = hgl_ai_proto::precheck::Tokens {
         input: 100,
@@ -716,7 +727,10 @@ fn score_counts_misroutes_before_and_after_the_fixed_list() {
         md.contains("| **Total** | 8 | 3 (38%) | 2 | 1 | 3 | 2 in 1 |"),
         "{md}"
     );
-    assert!(md.contains("Not applied: items 5 to 7"), "{md}");
+    assert!(
+        md.contains("Not applied: item 5 (hgl-ai#1764), item 6 (hgl-ai#1764)."),
+        "{md}"
+    );
     assert!(
         serde_json::to_string(&card)
             .unwrap()

@@ -211,7 +211,8 @@ the controller received. Nothing is run until the operator runs a binding.
   An answer names a rule of the file, and every action but `batch` and `wake` needs one.
   Answers record the file's digest: another rule set asks again and scores apart.
 - `score` prints one table for each binding and rule set, a row for each rule and a total.
-  The fixed list of hgl-ai#1751 is applied in code before scoring: a note it sends to the main
+  The fixed list of hgl-ai#1751 (`hgl_ai_proto::screen::fixed`, the table the first stage uses)
+  is applied in code before scoring: a note it sends to the main
   controller, a failed answer and one over 2 minutes count as `wake`. Misroutes are shown
   before and after it: an answer that handles a note whose outcome is `other` (before: or one
   the fixed list sends to the main controller). Over-escalations are `batch` or `wake` where
@@ -219,9 +220,13 @@ the controller received. Nothing is run until the operator runs a binding.
   the note does not hold (a head must be 40 hex digits and in the note). Agree maps `close` to
   `nothing`, `answer` to `reply`, `review`, `sendback` and `land-ask` to themselves, and
   `batch` or `wake` to `other`. Turn time and tokens are the recorded ones.
-- Limits: the fixed list's items 5 to 7 (an owner-written pull request, a third round or a
-  dispute, a second note on a handled matter) need the forge or earlier decisions and are not
-  applied. A decision line is not a note, so it reads as `nothing`. Matching is by number, so
+- Limits: the fixed list's items 5 and 6 (an owner-written pull request, a third round or a
+  dispute) need the forge and the review rounds and are not applied (hgl-ai#1764). Item 7 (a
+  second note on a matter the first stage handled) is applied in the order the notes arrived,
+  from the actions the answers took. The archive keeps no broker subject: a note from a
+  `builder-` seat is read as arriving on its builder subject, and a coordinator build-recovery
+  notice as an ordinary coordinator note. A decision line is not a note, so it reads as
+  `nothing`. Matching is by number, so
   a bare `#N` on the first line that names another matter, or a task number the controller
   reuses, links the wrong notes.
 
