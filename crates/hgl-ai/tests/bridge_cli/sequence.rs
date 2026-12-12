@@ -107,7 +107,7 @@ fn a_transferred_assign_runs_once_in_the_existing_tree() {
                       "target_branch":"main","acknowledged_at":utc_now_stamp()}],
         "intent":{"item":"B","generation":1,"recipient":"w2","sender":sender,
                   "start":"assign","message_id":"sequence-start/fixture/g1/B/w2",
-                  "claimed_at":utc_now_stamp(),"by":"coord","delivery":{"state":"claimed"}}
+                  "claimed_at":utc_now_stamp(),"hub_claim":true,"by":"coord","delivery":{"state":"claimed"}}
     });
     let rev = rt
         .block_on(bus.state_create(&key(&task), &record.to_string()))

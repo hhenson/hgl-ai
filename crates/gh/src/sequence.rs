@@ -392,32 +392,30 @@ impl<F: Forge> TaskSequence<'_, F> {
                 StartEdit::RetryAmbiguous => sequence.responder = true,
             }
             sequence.generation += 1;
-            if let Some(intent) = sequence.intent.as_mut() {
-                if let Some(delivery) = self
-                    .observe_queued(intent, sequence.binding.as_ref(), Utc::now())
-                    .await?
-                {
-                    intent.delivery = delivery;
-                }
-                if intent.outstanding() {
-                    intent.delivery = intent.reconcile_delivery(self.bus, &mut lease).await?;
-                }
-                // Only an explicit retry can release a start outside retention.
-                if intent.delivery == Delivery::Claimed || (retry && intent.outstanding()) {
-                    intent.recipient = sequence.plan.seat.clone();
-                    // Both edits require the destination's live implementor tree.
-                    // Its bridge would drop a second assignment as a duplicate.
-                    intent.start = Start::Note;
-                    intent.generation = sequence.generation;
-                    intent.message_id = intent::message_id(
-                        &digest(self.task),
-                        intent.generation,
-                        &intent.item,
-                        &intent.recipient,
-                    );
-                    intent.claimed_at = utc_stamp(intent::hub_time(&mut lease).await?);
-                    intent.delivery = Delivery::Claimed;
-                }
+            if let Some(intent) = sequence.intent.as_mut()
+                && intent.outstanding()
+            {
+                intent.delivery = intent.reconcile_delivery(self.bus, &mut lease).await?;
+            }
+            self.observe_start(&mut sequence, Utc::now()).await?;
+            // Only an explicit retry can release a start outside retention.
+            if let Some(intent) = sequence.intent.as_mut()
+                && (intent.delivery == Delivery::Claimed || (retry && intent.outstanding()))
+            {
+                intent.recipient = sequence.plan.seat.clone();
+                // Both edits require the destination's live implementor tree.
+                // Its bridge would drop a second assignment as a duplicate.
+                intent.start = Start::Note;
+                intent.generation = sequence.generation;
+                intent.message_id = intent::message_id(
+                    &digest(self.task),
+                    intent.generation,
+                    &intent.item,
+                    &intent.recipient,
+                );
+                intent.claimed_at = utc_stamp(intent::hub_time(&mut lease).await?);
+                intent.hub_claim = true;
+                intent.delivery = Delivery::Claimed;
             }
             lease.refresh().await?;
             self.save(&sequence, revision).await
@@ -494,13 +492,24 @@ impl<F: Forge> TaskSequence<'_, F> {
 
     /// Bind the current item, refresh its open PR's head, or adopt the immediate successor.
     /// A successor adoption records the predecessor's proof and new binding in one CAS.
-    pub async fn bind(&self, revision: u64, item: &str, mut binding: Binding) -> Result<u64> {
-        binding.check(self.task)?;
-        binding.head.make_ascii_lowercase();
+    pub async fn bind(&self, revision: u64, item: &str, binding: Binding) -> Result<u64> {
         let mut sequence = self
             .edit_at(revision)
             .await?
             .ok_or_else(|| invalid("register the sequence first"))?;
+        self.prepare_binding(&mut sequence, item, binding).await?;
+        self.save(&sequence, revision).await
+    }
+
+    /// Validate an adoption against the plan that will be committed with it.
+    async fn prepare_binding(
+        &self,
+        sequence: &mut Sequence,
+        item: &str,
+        mut binding: Binding,
+    ) -> Result<()> {
+        binding.check(self.task)?;
+        binding.head.make_ascii_lowercase();
         let current = sequence.completed.len();
         let next = item != sequence.plan.items[current].id;
         if next
@@ -579,7 +588,7 @@ impl<F: Forge> TaskSequence<'_, F> {
             self.keep_parent_open(&pull)?;
         }
         sequence.binding = Some(binding);
-        self.save(&sequence, revision).await
+        Ok(())
     }
 
     /// Read-only. A confirmed item stays current until an explicit successor adoption.

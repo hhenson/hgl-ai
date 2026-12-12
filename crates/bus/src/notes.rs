@@ -78,26 +78,35 @@ impl Bus {
             .await
     }
 
-    /// The stream sequence never rolls back when retained notes expire.
-    pub async fn notes_tail_seq(&self) -> Result<u64> {
+    /// Stream creation time (nanoseconds) and tail from the same broker snapshot.
+    /// Expiry preserves the sequence, but recreating HGL_NOTES can reuse it.
+    pub async fn notes_tail(&self) -> Result<(String, u64)> {
         let stream = self
             .js
             .get_stream(STREAM_NOTES)
             .await
             .map_err(|e| missing(STREAM_NOTES, e))?;
-        Ok(stream.cached_info().state.last_sequence)
+        let info = stream.cached_info();
+        Ok((
+            info.created.unix_timestamp_nanos().to_string(),
+            info.state.last_sequence,
+        ))
     }
 
     /// Close the position for a possibly in-flight send before deciding whether it
     /// committed. Only an idle stream needs a marker. Its leading underscore makes
     /// it impossible for this subject to be a seat or broadcast inbox.
-    pub async fn close_note_position(&self, after: u64) -> Result<()> {
-        let tail = self.notes_tail_seq().await?;
-        if tail < after {
-            return Err(nats(
-                "closing note position",
-                "notes stream moved backwards",
-            ));
+    /// Only return negative evidence for the stream that authorized the send.
+    pub async fn close_note_position(
+        &self,
+        created: Option<&str>,
+        after: u64,
+        recipient: &Seat,
+        msg_id: &str,
+    ) -> Result<Option<bool>> {
+        let (stream, tail) = self.notes_tail().await?;
+        if tail < after || created.is_some_and(|id| id != stream) {
+            return Ok(None);
         }
         if tail == after {
             let subject = format!("{SUBJECT_PREFIX}._fence");
@@ -109,13 +118,18 @@ impl Bus {
                 .await
                 .map_err(|e| publish_error(&subject, e))?;
             if ack.sequence <= after {
-                return Err(nats(
-                    "closing note position",
-                    "notes stream moved backwards",
-                ));
+                return Ok(None);
             }
         }
-        Ok(())
+        let seq = after
+            .checked_add(1)
+            .ok_or_else(|| nats("closing note position", "invalid tail"))?;
+        let found = self.note_id_at(seq, recipient, msg_id).await?;
+        // Bracket the raw lookup: the stream can change even after the marker.
+        if created != Some(stream.as_str()) || self.notes_tail().await?.0 != stream {
+            return Ok(None);
+        }
+        Ok(found)
     }
 
     /// Inspect an exact stream position. `None` is missing history, distinct from

@@ -290,12 +290,14 @@ task-addressed `note`. A tree still on the landed branch waits as
 `predecessor_cleanup`.
 
 Before sending, the holder checks retained notes for the claimed ID and uses a
-second CAS to record `publishing` with the current `HGL_NOTES` tail. This invalidates
+second CAS to record `publishing` with the `HGL_NOTES` creation time and tail
+from one broker snapshot. This invalidates
 older edits. JetStream accepts the send only at the next stream position
 (`Nats-Expected-Last-Sequence`). Recovery and transfers close that position before
 reading it, advancing an idle stream with an empty `hgl.notes._fence` marker
-outside every inbox. A late send cannot commit after that. A different message
-proves the send lost. Missing history blocks delivery. A matching start becomes
+outside every inbox. A late send cannot commit there after that. A different
+message proves the send lost only on the same stream. A recreated stream or
+unknown stream identity counts as missing history. A matching start becomes
 `queued` with its broker sequence, then `admitted` when a tree or turn takes the
 note or the item's PR is bound. The responder binds the PR from the coordinator's
 `# taskpr` row.
@@ -303,13 +305,15 @@ note or the item's PR is bound. The responder binds the PR from the coordinator'
 A seat change takes the delivery lease. Retry a busy edit with the current
 revision. A retained start stays with its original recipient. An unpublished
 start moves as a task note to the new seat's existing tree. An unadmitted
-queued start lost to expiry becomes a `delivery_ambiguous` block, as does a
-missing claim near retention. Claims use hub time at lookup completion with
-12 hours of margin for legacy client clocks. Check the original seat before
-switching the responder on again. That explicit retry checks the old ID and
-known admission evidence before sending a fresh generation to the current tree.
+queued start lost to expiry becomes a `delivery_ambiguous` block. Claims use
+hub time at claim and lookup completion. A missing legacy claim has no reliable
+age and also blocks. Recovery keeps the possible sequence of an uncertain send
+to check for an exact tree or turn admission. Check the original seat before
+switching the responder on again to retry. Both recovery and retry try to bind
+an existing successor PR before declaring expiry or sending a fresh generation.
 
-For rollout, drain older publishers before enabling transfers. Regenerate the
+For rollout, drain older publishers and upgrade sequence readers before enabling
+the new writers. Regenerate the
 hub's `nats.conf` for its current users or accounts layout and reload NATS or
 restart it with the regenerated config. Both layouts add console write access
 to `$KV.HGL_LOCKS.sequence-start.*` for transfers and ambiguous retries.

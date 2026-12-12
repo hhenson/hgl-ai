@@ -385,19 +385,11 @@ impl<F: Forge> TaskSequence<'_, F> {
         }
         let index = sequence.completed.len();
         let current = sequence.plan.items[index].clone();
+        if self.observe_start(&mut sequence, now).await? {
+            self.save(&sequence, revision).await?;
+            return Ok(None);
+        }
         if let Some(intent) = sequence.intent.clone() {
-            if let Some(observed) = self
-                .observe_queued(&intent, sequence.binding.as_ref(), now)
-                .await?
-            {
-                sequence
-                    .intent
-                    .as_mut()
-                    .expect("intent read above")
-                    .delivery = observed;
-                self.save(&sequence, revision).await?;
-                return Ok(None);
-            }
             match intent.delivery {
                 Delivery::Claimed | Delivery::Publishing { .. } => {
                     return self.deliver(sequence, revision, now, lease).await;
@@ -434,9 +426,6 @@ impl<F: Forge> TaskSequence<'_, F> {
                 Delivery::Queued { .. } | Delivery::Admitted { .. } => {}
             }
             if sequence.binding.is_none() {
-                if self.adopt_pull(&sequence, revision, &current.id).await? {
-                    return Ok(None);
-                }
                 self.clear().await?;
                 let seq = intent.queued_seq().expect("delivered intent");
                 return Ok(Some(match intent.delivery {
@@ -484,6 +473,7 @@ impl<F: Forge> TaskSequence<'_, F> {
                     start,
                     class,
                     claimed_at: utc_stamp(intent::hub_time(lease).await?),
+                    hub_claim: true,
                     by: holder.into(),
                     delivery: Delivery::Claimed,
                 });
@@ -549,9 +539,11 @@ impl<F: Forge> TaskSequence<'_, F> {
             // The reservation CAS invalidates any pending edit of this revision.
             // If an edit already won, we cannot send. If we stall after the CAS,
             // the editor can close this exact stream position before transferring.
-            let after = self.bus.notes_tail_seq().await?;
-            sequence.intent.as_mut().expect("claimed intent").delivery =
-                Delivery::Publishing { after };
+            let (stream_created, after) = self.bus.notes_tail().await?;
+            sequence.intent.as_mut().expect("claimed intent").delivery = Delivery::Publishing {
+                after,
+                stream_created: Some(stream_created),
+            };
             lease.refresh().await?;
             revision = self.save(&sequence, revision).await?;
             lease.refresh().await?;
@@ -601,24 +593,44 @@ impl<F: Forge> TaskSequence<'_, F> {
         ))
     }
 
-    /// Missing history cannot undo admission. Keep the original sequence through
-    /// ambiguity so a late heartbeat or binding can also stop an explicit retry.
-    pub(super) async fn observe_queued(
+    /// Adopt a successor before declaring expiry or releasing a retry. The
+    /// caller commits the observation and any plan change in the same CAS.
+    pub(super) async fn observe_start(
         &self,
-        intent: &Intent,
-        binding: Option<&Binding>,
+        sequence: &mut Sequence,
         now: DateTime<Utc>,
-    ) -> Result<Option<Delivery>> {
+    ) -> Result<bool> {
+        let Some(intent) = sequence.intent.as_ref() else {
+            return Ok(false);
+        };
+        if matches!(
+            intent.delivery,
+            Delivery::Claimed | Delivery::Publishing { .. }
+        ) {
+            return Ok(false);
+        }
+        let item = intent.item.clone();
+        let adopted = sequence.binding.is_none() && self.adopt_pull(sequence, &item).await?;
+        let intent = sequence.intent.as_mut().expect("current item");
         let seq = match intent.delivery {
             Delivery::Queued { seq, .. } | Delivery::Ambiguous { seq: Some(seq), .. } => seq,
-            _ => return Ok(None),
+            Delivery::Ambiguous { seq: None, .. } if sequence.binding.is_some() => {
+                // A legacy claim has no broker sequence to mark admitted.
+                sequence.intent = None;
+                return Ok(true);
+            }
+            _ => return Ok(adopted),
         };
-        if let Some(evidence) = self.admission(intent, seq, binding).await? {
-            return Ok(Some(Delivery::Admitted {
+        if let Some(evidence) = self
+            .admission(intent, seq, sequence.binding.as_ref())
+            .await?
+        {
+            intent.delivery = Delivery::Admitted {
                 seq,
                 at: utc_stamp(now),
                 evidence,
-            }));
+            };
+            return Ok(true);
         }
         if matches!(intent.delivery, Delivery::Queued { .. })
             && self
@@ -627,12 +639,14 @@ impl<F: Forge> TaskSequence<'_, F> {
                 .await?
                 != Some(true)
         {
-            return Ok(Some(Delivery::Ambiguous {
+            intent.delivery = Delivery::Ambiguous {
                 since: utc_stamp(now),
                 seq: Some(seq),
-            }));
+                candidate: false,
+            };
+            return Ok(true);
         }
-        Ok(None)
+        Ok(adopted)
     }
 
     /// Evidence that the seat's bridge took the queued start: a tree made or handed off by
@@ -646,18 +660,35 @@ impl<F: Forge> TaskSequence<'_, F> {
         if let Some(binding) = binding {
             return Ok(Some(format!("PR #{} bound", binding.pr)));
         }
+        // An uncertain slot might have been occupied by unrelated traffic.
+        // A later handoff or turn alone cannot establish that this start ran.
+        let exact = matches!(
+            started.delivery,
+            Delivery::Ambiguous {
+                candidate: true,
+                ..
+            }
+        );
         let (trees, hosts) = tokio::try_join!(self.bus.trees(), self.bus.hosts())?;
         if let Some(tree) = trees.iter().find(|tree| {
             tree.seat == started.recipient
                 && tree.task == *self.task
                 && !tree.review
-                && tree.seq.max(tree.handoff_seq) >= Some(seq)
+                && if exact {
+                    [tree.seq, tree.handoff_seq, tree.assign_done_seq].contains(&Some(seq))
+                } else {
+                    tree.seq.max(tree.handoff_seq) >= Some(seq)
+                }
         }) {
             return Ok(Some(format!(
                 "HGL_TREES {}/{} at note #{}",
                 tree.host,
                 tree.seat,
-                tree.seq.max(tree.handoff_seq).unwrap_or(seq)
+                if exact {
+                    seq
+                } else {
+                    tree.seq.max(tree.handoff_seq).unwrap_or(seq)
+                }
             )));
         }
         Ok(hosts
@@ -666,7 +697,9 @@ impl<F: Forge> TaskSequence<'_, F> {
             .filter(|seat| seat.seat == started.recipient)
             .filter_map(|seat| seat.turn.as_ref())
             .find(|turn| {
-                turn.task.as_ref() == Some(self.task) && !turn.review && turn.through >= Some(seq)
+                turn.task.as_ref() == Some(self.task)
+                    && !turn.review
+                    && (turn.through == Some(seq) || (!exact && turn.through > Some(seq)))
             })
             .map(|turn| {
                 format!(
@@ -678,7 +711,7 @@ impl<F: Forge> TaskSequence<'_, F> {
 
     /// Bind the started item's pull request from the coordinator's PR table (`# taskpr`),
     /// the writer's normal path, so its landing also needs no controller turn.
-    async fn adopt_pull(&self, sequence: &Sequence, revision: u64, item: &str) -> Result<bool> {
+    async fn adopt_pull(&self, sequence: &mut Sequence, item: &str) -> Result<bool> {
         let Some(table) = self.bus.state_get(state::KEY_PRS).await? else {
             return Ok(false);
         };
@@ -700,8 +733,8 @@ impl<F: Forge> TaskSequence<'_, F> {
         }
         let pull = self.forge.pull_identity(&self.task.repo, pr).await?;
         match self
-            .bind(
-                revision,
+            .prepare_binding(
+                sequence,
                 item,
                 Binding {
                     pr,
@@ -710,7 +743,7 @@ impl<F: Forge> TaskSequence<'_, F> {
             )
             .await
         {
-            Ok(_) => Ok(true),
+            Ok(()) => Ok(true),
             Err(crate::Error::Invalid(reason)) => {
                 tracing::info!(task = %self.task, pr, "not binding the started item: {reason}");
                 Ok(false)
