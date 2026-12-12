@@ -223,7 +223,7 @@ fn current(ask: &LandAsk, pr: &forge::PullSource) -> bool {
     pr.state == "open" && pr.head.eq_ignore_ascii_case(&ask.head)
 }
 
-fn missing(error: &Error) -> bool {
+pub(crate) fn missing(error: &Error) -> bool {
     matches!(error, Error::BoundedReadNotFound)
         || matches!(error, Error::Response { msg, .. } if msg.contains("HTTP 404"))
         || super::exec::is_not_found(error)

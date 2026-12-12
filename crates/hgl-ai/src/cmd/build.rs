@@ -15,6 +15,7 @@ use hgl_ai_build::recipe::{Recipe, sdk_var};
 use hgl_ai_build::{preflight, store, summary};
 use hgl_ai_bus::Bus;
 use hgl_ai_config::Config;
+use hgl_ai_gh::builds::ahead;
 use hgl_ai_gh::exec::GhLaunch;
 use hgl_ai_proto::Seat;
 use hgl_ai_proto::build::{
@@ -110,7 +111,11 @@ enum Cmd {
     Gate {
         #[arg(value_parser = crate::cmd::repo_arg)]
         repo: String,
-        pr: u64,
+        #[arg(required_unless_present = "ahead", conflicts_with = "ahead")]
+        pr: Option<u64>,
+        /// Ask for each PR on the clean merges before it, in landing order.
+        #[arg(long, value_name = "PR[@HEAD]", num_args = 1..)]
+        ahead: Vec<ahead::Target>,
         /// Wait until every verdict is judged or did not run.
         #[arg(long)]
         wait: bool,
@@ -364,9 +369,10 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         Cmd::Gate {
             repo,
             pr,
+            ahead,
             wait,
             timeout,
-        } => gate(ctx, &repo, pr, wait, timeout).await,
+        } => gate(ctx, &repo, pr, &ahead, wait, timeout).await,
     }
 }
 
@@ -1796,7 +1802,8 @@ async fn compare(ctx: &Ctx, a: CompareArgs) -> anyhow::Result<i32> {
 async fn gate(
     ctx: &Ctx,
     repo: &str,
-    pr: u64,
+    pr: Option<u64>,
+    ahead: &[ahead::Target],
     wait: bool,
     timeout: Duration,
 ) -> anyhow::Result<i32> {
@@ -1809,56 +1816,117 @@ async fn gate(
     // each round, as `gh land` does.
     let deadline = Instant::now() + timeout;
     let mut shown = String::new();
+    let mut queue = ahead::Queue::default();
+    let subject = pr.map_or_else(|| format!("{repo} --ahead"), |n| format!("{repo} #{n}"));
     loop {
-        let (head, main, states) = hgl_ai_gh::builds::gate(&gh, &s, &bus, &builds, repo, pr, None)
-            .await
-            .map_err(super::gh::lift)?;
-        let mut lines = format!(
-            "{repo} #{pr} head {} on main {}\n",
-            &head[..12],
-            &main[..12]
-        );
-        if states.is_empty() {
-            lines.push_str("local-verdicts-skipped:paths-only\n");
-        }
-        for (n, st) in &states {
-            let l = match st {
-                VerdictState::Pass(v) => format!("{n} pass: {v}"),
-                VerdictState::Fail(v) => format!("{n} FAIL: {v}"),
-                VerdictState::NotRun(w) => format!("{n} NOT RUN: {w}"),
-                VerdictState::Building(w) => format!("{n} building: {w}"),
-                VerdictState::Missing(w) => {
-                    format!("{n} missing: {}", w.as_deref().unwrap_or("none"))
-                }
-            };
-            lines.push_str(&l);
+        let mut lines = String::new();
+        let mut states = Vec::new();
+        let mut stopped = None;
+        let rows = if let Some(pr) = pr {
+            let (head, main, states) =
+                hgl_ai_gh::builds::gate(&gh, &s, &bus, &builds, repo, pr, None)
+                    .await
+                    .map_err(super::gh::lift)?;
+            vec![(
+                format!("{subject} head {} on main {}", &head[..12], &main[..12]),
+                states,
+            )]
+        } else {
+            let forge = hgl_ai_gh::forge::for_repo(&gh, &s, repo).map_err(super::gh::lift)?;
+            let report = Box::pin(queue.poll(&forge, &s, &bus, &builds, repo, ahead))
+                .await
+                .map_err(super::gh::lift)?;
+            stopped = report.stopped;
+            for id in report.still_running {
+                lines.push_str(&format!(
+                    "{repo} superseded build {id} is running and will finish\n"
+                ));
+            }
+            report
+                .positions
+                .into_iter()
+                .map(|p| {
+                    (
+                        format!(
+                            "{repo} #{} head {} on main {} tree {}",
+                            p.pr, p.head, p.base, p.tree
+                        ),
+                        p.states,
+                    )
+                })
+                .collect()
+        };
+        for (title, row) in rows {
+            lines.push_str(&title);
             lines.push('\n');
+            if row.is_empty() {
+                lines.push_str("local-verdicts-skipped:paths-only\n");
+            }
+            for (n, st) in &row {
+                let l = match st {
+                    VerdictState::Pass(v) => format!("{n} pass: {v}"),
+                    VerdictState::Fail(v) => format!("{n} FAIL: {v}"),
+                    VerdictState::NotRun(w) => format!("{n} NOT RUN: {w}"),
+                    VerdictState::Building(w) => format!("{n} building: {w}"),
+                    VerdictState::Missing(w) => {
+                        format!("{n} missing: {}", w.as_deref().unwrap_or("none"))
+                    }
+                };
+                lines.push_str(&l);
+                lines.push('\n');
+            }
+            states.extend(row);
+        }
+        if let Some(reason) = &stopped {
+            lines.push_str(&format!("blocked: {reason}\n"));
         }
         if lines != shown {
             print!("{lines}");
             shown = lines;
         }
-        let failed = states
-            .iter()
-            .any(|(_, st)| matches!(st, VerdictState::Fail(_) | VerdictState::NotRun(_)));
-        let open = states
-            .iter()
-            .any(|(_, st)| matches!(st, VerdictState::Building(_)));
-        if failed {
-            return Ok(EXIT_FAIL);
-        }
-        if states
-            .iter()
-            .all(|(_, st)| matches!(st, VerdictState::Pass(_)))
-        {
-            return Ok(EXIT_OK);
-        }
-        if !wait || !open || Instant::now() >= deadline {
-            return Err(
-                NotReady(format!("{repo} #{pr}: local build verdicts not all judged")).into(),
-            );
+        if let Some(code) = gate_result(
+            &states,
+            stopped.is_some(),
+            wait && Instant::now() < deadline,
+        ) {
+            if code == super::EXIT_NOT_READY && stopped.is_none() {
+                return Err(
+                    NotReady(format!("{subject}: local build verdicts not all judged")).into(),
+                );
+            }
+            return Ok(code);
         }
         tokio::time::sleep(Duration::from_secs(30)).await;
+    }
+}
+
+/// A blocked follower prevents success but does not shorten the wait for
+/// builds already requested for the valid prefix.
+fn gate_result(
+    states: &[hgl_ai_gh::gate::VerdictResult],
+    blocked: bool,
+    can_wait: bool,
+) -> Option<i32> {
+    use hgl_ai_gh::gate::VerdictState;
+    if states
+        .iter()
+        .any(|(_, st)| matches!(st, VerdictState::Fail(_) | VerdictState::NotRun(_)))
+    {
+        Some(EXIT_FAIL)
+    } else if can_wait
+        && states
+            .iter()
+            .any(|(_, st)| matches!(st, VerdictState::Building(_)))
+    {
+        None
+    } else if blocked
+        || !states
+            .iter()
+            .all(|(_, st)| matches!(st, VerdictState::Pass(_)))
+    {
+        Some(super::EXIT_NOT_READY)
+    } else {
+        Some(EXIT_OK)
     }
 }
 
@@ -2893,6 +2961,51 @@ mod tests {
     struct RunCli {
         #[command(flatten)]
         a: RunArgs,
+    }
+
+    #[test]
+    fn blocked_queue_waits_for_the_prefix_and_preserves_its_failure() {
+        use hgl_ai_gh::gate::VerdictState::*;
+        let result = |state, blocked, wait| gate_result(&[("gate".into(), state)], blocked, wait);
+        assert_eq!(result(Building("A".into()), true, true), None);
+        assert_eq!(
+            result(Building("A".into()), true, false),
+            Some(super::super::EXIT_NOT_READY)
+        );
+        assert_eq!(
+            result(Pass("A".into()), true, true),
+            Some(super::super::EXIT_NOT_READY)
+        );
+        assert_eq!(result(Fail("A".into()), true, true), Some(EXIT_FAIL));
+        assert_eq!(result(Pass("A".into()), false, true), Some(EXIT_OK));
+    }
+
+    #[test]
+    fn gate_takes_one_pr_or_a_nonempty_ordered_queue() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct BuildCli {
+            #[command(flatten)]
+            args: Args,
+        }
+        let parse = |args: &[&str]| {
+            BuildCli::try_parse_from(
+                ["build", "gate", "demo"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )
+        };
+        assert!(parse(&["7", "--wait"]).is_ok());
+        assert!(parse(&["--ahead", "7", &format!("8@{}", "a".repeat(40)), "--wait"]).is_ok());
+        for bad in [
+            &[][..],
+            &["--ahead"],
+            &["7", "--ahead", "8"],
+            &["--ahead", "0"],
+            &["--ahead", "8@short"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
     }
 
     fn run_args(args: &[&str]) -> RunArgs {
