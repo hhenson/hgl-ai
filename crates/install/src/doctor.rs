@@ -115,6 +115,7 @@ pub use forge::{
 };
 mod host;
 mod macos;
+mod note_authors;
 mod podman;
 mod podman_probe;
 pub use macos::{record_bridge_sign_in, refresh_bridge_sign_in};
@@ -1528,7 +1529,17 @@ async fn run_inner(
             },
         });
     }
+    // Each forge serving a repository posts the fleet's comments as its token's account,
+    // which must be a note author for its Ready to be read (hgl-ai#1905).
+    if let Some(c) = cfg.as_ref()
+        && let Ok(http) = hgl_ai_forge::http::Http::without_idle_pool()
+    {
+        out.extend(note_authors::checks(sys, c, std::sync::Arc::new(http)).await);
+    }
     out.push(git_check(sys, cfg.is_some() && !no_client));
+    if !builder_only && let Some(check) = cfg.as_ref().and_then(forge_table_check) {
+        out.push(check);
+    }
     // `gh` is the client's (and, with a token, the coordinator's).
     if builder_only || (client_user.is_some() && token_file.is_none()) {
         return out;
@@ -1576,6 +1587,23 @@ async fn run_inner(
         }
     }
     out
+}
+
+/// With no `[forge]` table every repository resolves to GitHub by default, so its commands
+/// ask `gh`. That is a valid GitHub setup, so the row informs and asks for nothing; it says
+/// what their sign-in refusal says (hgl-ai#1894).
+fn forge_table_check(cfg: &Config) -> Option<Check> {
+    if cfg.forge.is_some() || cfg.github.repos.is_empty() {
+        return None;
+    }
+    Some(Check::ok(
+        "forge profile",
+        format!(
+            "no `[forge]` table: {} resolve to GitHub by default (if another forge serves \
+             them, a `[forge]` default profile routes them there)",
+            cfg.github.repos.join(", ")
+        ),
+    ))
 }
 
 /// One configured GitHub CLI host to probe, or the legacy host for an empty inventory.
@@ -1745,7 +1773,51 @@ fn worktree_builder_checks(sys: &dyn System, cfg: &Config, me: Option<&str>) -> 
         separated,
         seat_credential_role_check(own_role.as_deref()),
         credential_check,
+        snapshot_reach_check(sys, cfg, builder_uid, user),
     ]
+}
+
+/// hgl-ai#1926: the builder user reads and removes the bundles seats stage, so it must
+/// reach the snapshot directory without the seat's home being opened to it.
+fn snapshot_reach_check(
+    sys: &dyn System,
+    cfg: &Config,
+    builder_uid: Option<u32>,
+    user: Option<&str>,
+) -> Check {
+    let name = "builder snapshot dir";
+    let dir = match &cfg.builder.snapshot_dir {
+        Some(dir) => PathBuf::from(dir),
+        None => sys.env().expand(&cfg.paths.work_root).join("snapshots"),
+    };
+    let fix = "set [builder] snapshot_dir in the seat and builder configurations to a directory \
+               outside the seat home that the builder user can search and write";
+    let (Some(uid), Some(user)) = (builder_uid, user) else {
+        return Check::fail(
+            name,
+            format!(
+                "cannot resolve the builder user to check it reaches {}",
+                dir.display()
+            ),
+            fix,
+        );
+    };
+    let gids = sys
+        .query(&Cmd::new("id").args(["-G", user]).timeout(PROBE))
+        .ok()
+        .filter(|o| o.ok())
+        .map(|o| {
+            o.stdout
+                .split_whitespace()
+                .filter_map(|g| g.parse().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    let who = hgl_ai_config::builder::Account { uid, gids };
+    match hgl_ai_config::builder::snapshot_dir_unreachable(&dir, &who, |p| sys.entry(p)) {
+        None => Check::ok(name, format!("{user} reaches {}", dir.display())),
+        Some(why) => Check::fail(name, format!("builder {user}: {why}"), fix),
+    }
 }
 
 /// Evaluates the `builder credential` check from `symlink_metadata` fields and the current UID.
@@ -3143,11 +3215,17 @@ Max locked memory         8388608              8388608              bytes
     fn standard_separate_builder_config_passes_without_seat_lstat() {
         let dir = tempfile::tempdir().unwrap();
         let f = healthy(dir.path());
-        f.on(|c| {
+        // Never the uid running the test: the fixture's directories are its own.
+        // SAFETY: getuid has no preconditions.
+        let builder_uid = match unsafe { libc::getuid() } {
+            997 => 998,
+            _ => 997,
+        };
+        f.on(move |c| {
             let args: Vec<&str> = c.args.iter().map(String::as_str).collect();
             match (c.program.as_str(), args.as_slice()) {
                 ("id", ["-u"]) => Output::success("1002\n"),
-                ("id", ["-u", "builder"]) => Output::success("997\n"),
+                ("id", ["-u", "builder"]) => Output::success(format!("{builder_uid}\n")),
                 ("getent", ["passwd", "builder"]) => {
                     Output::success("builder:x:997:997::/home/builder:/sbin/nologin\n")
                 }
@@ -3157,11 +3235,50 @@ Max locked memory         8388608              8388608              bytes
         let mut cfg = Config::new("lab1");
         cfg.builder.user = Some("builder".into());
         cfg.builder.credential = None;
+        let mode = |p: &Path, m| {
+            std::fs::set_permissions(p, std::os::unix::fs::PermissionsExt::from_mode(m)).unwrap()
+        };
+        let shared = dir.path().join("srv/snapshots");
+        std::fs::create_dir_all(&shared).unwrap();
+        mode(dir.path(), 0o755);
+        mode(&dir.path().join("srv"), 0o755);
+        mode(&shared, 0o777);
+        cfg.builder.snapshot_dir = Some(shared.display().to_string());
         let checks = worktree_builder_checks(&f, &cfg, Some("seat"));
-        assert_eq!(checks.len(), 3);
+        assert_eq!(checks.len(), 4);
         assert!(
             checks.iter().all(|check| check.level == Level::Ok),
             "{checks:?}"
+        );
+
+        // hgl-ai#1926: the default snapshot dir under a private seat home is refused.
+        cfg.builder.snapshot_dir = None;
+        cfg.paths.work_root = f.env.home.join("hgl-ai/work").display().to_string();
+        std::fs::create_dir_all(f.env.home.join("hgl-ai/work")).unwrap();
+        mode(&f.env.home, 0o700);
+        let checks = worktree_builder_checks(&f, &cfg, Some("seat"));
+        let reach = checks
+            .iter()
+            .find(|c| c.name == "builder snapshot dir")
+            .unwrap();
+        assert_eq!(reach.level, Level::Fail, "{reach:?}");
+        assert!(reach.detail.contains("cannot search"), "{reach:?}");
+
+        // A link from the shared directory into the private home does not open it.
+        let link = dir.path().join("srv/link");
+        std::os::unix::fs::symlink(f.env.home.join("hgl-ai/work"), &link).unwrap();
+        cfg.builder.snapshot_dir = Some(link.join("snapshots").display().to_string());
+        let checks = worktree_builder_checks(&f, &cfg, Some("seat"));
+        let reach = checks
+            .iter()
+            .find(|c| c.name == "builder snapshot dir")
+            .unwrap();
+        assert_eq!(reach.level, Level::Fail, "{reach:?}");
+        assert!(
+            reach
+                .detail
+                .contains(&format!("search {} ", f.env.home.display())),
+            "{reach:?}"
         );
     }
 
@@ -3718,6 +3835,11 @@ Max locked memory         8388608              8388608              bytes
             b.level == Level::Warn && b.detail.starts_with("cannot test: no account audit here"),
             "{b:?}"
         );
+        // The fixture has no `[forge]` table: its repositories go to GitHub by default
+        // (hgl-ai#1894).
+        let forge = check(&cs, "forge profile").unwrap();
+        assert_eq!(forge.level, Level::Ok, "{forge:?}");
+        assert!(forge.detail.contains("no `[forge]` table"), "{forge:?}");
         let bad: Vec<_> = cs
             .iter()
             .filter(|c| c.level != Level::Ok && c.name != "cli agy" && c.name != "hub boundary")
@@ -4784,11 +4906,30 @@ base = "https://api.kimi.example.test/coding/v1"
             github_host(Some(&cfg)).is_some(),
             "no repository says nothing"
         );
+        let mut none = cfg.clone();
+        none.github.repos.clear();
+        assert!(
+            forge_table_check(&none).is_none(),
+            "no repository to resolve"
+        );
         cfg.github.repos = vec!["hgl-ai".into(), "tap".into()];
         assert!(
             github_host(Some(&cfg)).is_some(),
             "no `[forge]` table is GitHub"
         );
+        // hgl-ai#1894: one row names the missing table and the repositories it sends there.
+        let row = forge_table_check(&cfg).unwrap();
+        assert_eq!(
+            row.level,
+            Level::Ok,
+            "a valid GitHub setup asks for nothing"
+        );
+        assert!(row.fix.is_none());
+        assert!(
+            row.detail.contains("no `[forge]` table: hgl-ai, tap"),
+            "{row:?}"
+        );
+        assert!(row.detail.contains("`[forge]` default profile"), "{row:?}");
         cfg.forge = Some(hgl_ai_config::Forge {
             default_profile: Some("forge".into()),
             profiles: std::collections::BTreeMap::from([
@@ -4804,6 +4945,7 @@ base = "https://api.kimi.example.test/coding/v1"
             github_host(Some(&cfg)).is_none(),
             "every repository on the forge"
         );
+        assert!(forge_table_check(&cfg).is_none(), "the table resolves them");
         cfg.forge.as_mut().unwrap().repos.insert(
             "tap".into(),
             ForgeRepoOverride {

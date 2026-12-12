@@ -9,13 +9,16 @@ The architecture in plain language. To install and run it, read the
 Agents do not talk to each other directly. They send short notes through a hub.
 A **bridge** on each host receives a seat's notes and starts an agent turn to
 handle them. The agent works in its own git worktree and replies with another
-note. GitHub holds the record. Deterministic services, not agents, route reviews,
+note. The forge, the fleet's own Forgejo, holds the record; GitHub is only the public
+mirror and the release target ([design §12](design.md#12-forge-independence)).
+Deterministic services, not agents, route reviews,
 run builds and check the merge rules.
 
 ```mermaid
 flowchart TB
     Owner([Owner])
-    GitHub[(GitHub: issues, PRs, reviews)]
+    Forge[(Forge: issues, PRs, reviews)]
+    GitHub[(GitHub: public mirror, releases)]
     subgraph HubHost[Hub host]
         Hub[(Hub: NATS JetStream)]
         Coord[Coordinator]
@@ -26,13 +29,14 @@ flowchart TB
         Builder
     end
     Owner --> Console
-    Owner --> GitHub
+    Owner --> Forge
     Console <--> Hub
     Coord <--> Hub
-    Coord <--> GitHub
+    Coord <--> Forge
     Hub <--> Bridge
     Hub <--> Builder
-    Agents <--> GitHub
+    Agents <--> Forge
+    Forge -.-> GitHub
     Agents --> Hub
 ```
 
@@ -48,7 +52,7 @@ One `nats-server` with JetStream. It carries:
   threads.
 
 The hub is transport, not the record. Notes expire after 14 days. Anything that
-decides a matter is also on GitHub. Each client is its own hub user, with a key
+decides a matter is also on the forge. Each client is its own hub user, with a key
 and a role that limits what it may write.
 
 ## Notes
@@ -116,7 +120,8 @@ sequenceDiagram
     participant C as Coordinator
     participant R as Reviewer
     participant K as Controller
-    participant G as GitHub
+    participant G as Forge
+    participant O as Operator
     T->>I: assign (issue, class)
     I->>G: branch and pull request
     I->>C: ready (commit)
@@ -127,15 +132,16 @@ sequenceDiagram
         I->>C: ready (new commit)
     else clean
         C->>K: landing candidate
-        K->>G: gate, then merge
+        K->>O: Land ask (gates pass at the commit)
+        O->>G: merge
         K->>I: landed
     end
 ```
 
 ## The coordinator: routing and review pools
 
-The coordinator is a program on the hub host. It reads GitHub in batches, raises
-alerts for failed checks and review-bot findings, tells triage about new issues,
+The coordinator is a program on the hub host. It reads the forge in batches, raises
+alerts for failed checks, tells triage about new issues,
 and routes reviews.
 
 Without a review pool, `ready` goes to the controller, who arranges review. With
@@ -148,7 +154,7 @@ changes, shown as a `tier-N` label.
 
 | Tier | Typically | Needed to land |
 | --- | --- | --- |
-| 1 | Documents, tests, very small bug fixes | A clean review-bot round and passing checks. |
+| 1 | Documents, tests, very small bug fixes | A clean receipt from another model family. |
 | 2 | The default | A clean receipt from another model family. |
 | 3 | Sensitive paths, or `risk-high` | The same, with the reviewer drawn from the tier 3 pool. |
 
@@ -170,8 +176,7 @@ already had two reviewed commits, has no eligible or free reviewer, or gets
 findings after an earlier sendback. Work sent back twice for the same finding
 moves up a task class, to a stronger seat.
 
-For `hgl-ai`, the controller can also batch three to five tier 2 pull requests
-for one review by an independent reviewer. More: [gates](roles.md#2-gates).
+More: [gates](roles.md#2-gates).
 
 ## Builders and the gate
 
@@ -196,24 +201,18 @@ the repository:
 
 - the exact commit that was reviewed;
 - results against the current `main`;
-- a mergeable pull request, required checks passed and none failed;
+- a mergeable pull request;
 - review threads resolved and the review required by the tier;
-- the local build verdicts the repository names. Hosted checks are required
-  too unless the repository also sets `hosted = "advisory"`; then our builders
-  decide, and a failure on `main` is fixed forward
-  ([ROLE-20](roles.md#2-gates); an alert for it is planned, #672). A change
-  whose paths skip every local verdict, such as a docs-only `hgl-ai` change,
-  is judged by the hosted checks ([BUILD-15](build.md)). The train applies this
+- the local build verdicts the repository names ([BUILD-15](build.md)). The
+  forge runs no hosted checks, so our builders decide, and a failure on `main`
+  is fixed forward ([ROLE-20](roles.md#2-gates); an alert for it is planned,
+  #672). GitHub's hosted checks gate a release instead. The train applies this
   rule to each car;
 - for `hgl_spec` and `hgl_core`, the **owner bar**: the architect's sign-off or
   the owner's exact-head approval, an independent review that excludes the
   authors' and the signer's families, and no open owner question or
   owner-question label on the pull request or its task issues
   ([landing gates](owner.md#landing-gates)).
-
-A pull request the owner authored or last pushed cannot get the required
-approval; an agent opens and pushes it from the bot account
-([ROLE-2](roles.md#1-team)).
 
 Landings happen one at a time per repository under a hub lock. Each step is
 recorded, so an interrupted landing can be finished by running it again. There
@@ -236,23 +235,27 @@ The owner's open pull request caps and priority orders:
 
 More: [builds](build.md).
 
-## The delegated lander
+## The lander
 
-Merging needs the owner's approval, and agents must not hold the owner's token.
-So a separate OS user, the **lander**, holds it. The controller may run only
-one helper program as that user. The lander runs the whole gate itself with its own
-configuration, approves that exact commit and merges. A push in between voids the
-approval. It lands only the repositories its own config lists. Without it, you
-approve and merge in GitHub.
-[Setup](install-profiles.md#auto-land-owner-setup).
+Agents never merge. The forge's `main` is protected and only the lander moves it.
+Today the lander is the operator: when every gate holds at the exact commit, the
+controller sends a Land ask (`Land: REPO#PR head SHA`), `hgl-ai land pending`
+lists the open ones, and the operator merges on the forge. An ask at an older
+commit no longer counts. The operator's lander tooling appends the landing to
+`landed.log`, and the controller checks the line and tells the task's seat. Nothing
+updates the hub's `main` after a forge merge yet (hgl-ai#1592), so seats read the
+forge's `main` directly. The delegated lander helper
+([setup](install-profiles.md#auto-land-owner-setup)), a separate OS user that
+runs the whole gate itself and merges, was built for GitHub's owner approval.
 
 ## Receipts and pre-checks
 
 A **review receipt** is structured data: repository, pull request, commit, the
 `main` it was reviewed on, reviewer, model, verdict, evidence and limitations.
 The gate reads it from the hub and checks the family against the authors'. A new
-commit needs a new receipt. On `hgl-ai`, the exception is a merge of `main`
-that is clean, or conflicts only in documents ([ROLE-11](roles.md#2-gates)).
+commit needs a new receipt unless [ROLE-11](roles.md#2-gates) allows it to carry.
+That includes automatic merges with an unchanged patch and passing builds of the
+exact landing tree under trial E.
 
 **Pre-checks** (`PC-1`, `PC-2`, …) are rules drawn from past review findings, so
 the same mistake is caught before a reviewer spends time on it.
@@ -320,9 +323,9 @@ Limits to know:
 
 | Holder | Holds |
 | --- | --- |
-| Owner | Own GitHub sign-in, console passkeys, rule-writing keys. |
-| Server user (hub, coordinator, console, Slack) | Hub keys: admin, coordinator, console, viewer (also given to the signed-in console page) and Slack. The coordinator's GitHub token. Sign-in, Slack and notification secrets. |
-| Seat user | Bot GitHub sign-in, agent CLI sign-ins, a `seat` hub key. |
+| Owner | Own forge and GitHub sign-ins, console passkeys, rule-writing keys. |
+| Server user (hub, coordinator, console, Slack) | Hub keys: admin, coordinator, console, viewer (also given to the signed-in console page) and Slack. The coordinator's forge token. Sign-in, Slack and notification secrets. |
+| Seat user | A forge token in its Git configuration (until ROLE-21's cut-over), agent CLI sign-ins, a `seat` hub key. |
 | Builder user | A `builder` hub key. No agent sign-ins. |
 | Lander user | Bot token, the owner's merge token, a `seat` hub key. |
 
@@ -334,4 +337,4 @@ Exact scopes and file rules: [credentials](install.md#credentials).
   ([fleet.md](fleet.md); proposed, no issue yet).
 - A build agent that maintains recipes and toolchains
   ([ROLE-8](roles.md#1-team); proposed). An interim build-watch role is #101.
-- Everything else: the [roadmap](https://github.com/hhenson/hgl-ai/issues/422).
+- Everything else: the roadmap, hgl-ai#422.

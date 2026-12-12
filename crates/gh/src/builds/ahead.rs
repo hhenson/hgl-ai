@@ -34,12 +34,13 @@ impl std::str::FromStr for Target {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Position {
     pub pr: u64,
     pub head: String,
     pub base: String,
     pub tree: String,
+    #[serde(skip)]
     pub states: Vec<VerdictResult>,
     parts: Vec<String>,
     skip: bool,
@@ -62,6 +63,7 @@ impl Position {
 pub struct Report {
     pub positions: Vec<Position>,
     pub stopped: Option<String>,
+    pin_changed: bool,
     /// Obsolete builds that already started and will finish (hgl-ai#1755).
     pub still_running: Vec<String>,
 }
@@ -109,6 +111,7 @@ async fn project(
         match current_head(forge, repo, pr, target.expected.as_deref()).await? {
             Head::Current(head) => heads.push((pr, head)),
             Head::Blocked(reason) => {
+                report.pin_changed = true;
                 report.stopped = Some(reason);
                 break;
             }
@@ -177,6 +180,7 @@ async fn project(
 async fn revalidate(forge: &impl Forge, repo: &str, main: &str, report: &mut Report) -> Result<()> {
     for (i, pos) in report.positions.iter().enumerate() {
         if let Head::Blocked(reason) = current_head(forge, repo, pos.pr, Some(&pos.head)).await? {
+            report.pin_changed = true;
             report.positions.truncate(i);
             report.stopped = Some(reason);
             break;
@@ -192,6 +196,8 @@ async fn revalidate(forge: &impl Forge, repo: &str, main: &str, report: &mut Rep
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Record {
+    #[serde(default)]
+    coordinator: bool,
     /// Include pins and blocked followers, even when the buildable prefix
     /// has exactly the same pairs as a different request.
     #[serde(default)]
@@ -232,54 +238,85 @@ impl Queue {
         )
         .await?;
         let result = async {
-            let key = format!("gate.ahead.{repo}");
-            let (entry, revision) = bus.state_last(&key).await?;
-            if self.revision.is_some_and(|r| r != revision) {
-                return Err(Error::Locked(format!("{repo}: --ahead queue replaced")));
-            }
-            let previous: Record = entry
-                .map(|e| serde_json::from_str(&e.value))
-                .transpose()
-                .map_err(|_| invalid("unreadable build queue"))?
-                .unwrap_or_default();
             let main = forge.main_head(repo).await?;
             let mut report = project(forge, s, repo, &main, targets).await?;
-            let recipe = store::recipe_get(bus, repo, None)
-                .await
-                .map_err(store_err)?
-                .ok_or_else(|| invalid(format!("no recipe for {repo} on the hub")))?
-                .revision;
+            let recipe = recipe(bus, repo).await?;
             revalidate(forge, repo, &main, &mut report).await?;
-            let mut pairs = BTreeSet::new();
-            for pos in report.positions.iter().filter(|p| !p.skip) {
-                for name in &names {
-                    if let Some(platform) = verdict_platform(name) {
-                        pairs.insert(pos.want(repo, name, recipe).pair(platform));
-                    }
+            let request = Replacement {
+                bus,
+                repo,
+                builds,
+                lock: &lock,
+                names,
+                recipe,
+            };
+            self.replace(&request, targets, &mut report).await?;
+            Ok(report)
+        }
+        .await;
+        lock.release().await;
+        result
+    }
+
+    async fn replace(
+        &mut self,
+        request: &Replacement<'_>,
+        targets: &[Target],
+        report: &mut Report,
+    ) -> Result<()> {
+        let Replacement {
+            bus,
+            repo,
+            builds,
+            lock,
+            ref names,
+            recipe,
+        } = *request;
+        let key = format!("gate.ahead.{repo}");
+        let (entry, revision) = bus.state_last(&key).await?;
+        if self.revision.is_some_and(|r| r != revision) {
+            return Err(Error::Locked(format!("{repo}: --ahead queue replaced")));
+        }
+        let previous: Record = entry
+            .map(|e| serde_json::from_str(&e.value))
+            .transpose()
+            .map_err(|_| invalid("unreadable build queue"))?
+            .unwrap_or_default();
+        let mut pairs = BTreeSet::new();
+        for pos in report.positions.iter().filter(|p| !p.skip) {
+            for name in names {
+                if let Some(platform) = verdict_platform(name) {
+                    pairs.insert(pos.want(repo, name, recipe).pair(platform));
                 }
             }
-            // Cancel before forgetting, record before sending. After interruption
-            // the next call retries cancellations and resumes each dispatch by ID.
-            let removed = previous.pairs.difference(&pairs).map(|pair| (pair, None));
-            let pending = previous
-                .running
-                .iter()
-                .filter(|(pair, _)| !pairs.contains(*pair))
-                .map(|(pair, id)| (pair, Some(id.as_str())));
-            let mut running = BTreeMap::new();
-            for (pair, expected) in removed.chain(pending) {
-                if let Some(id) = cancel_obsolete(bus, repo, pair, expected, &lock).await? {
-                    report.still_running.push(id.clone());
-                    running.insert(pair.clone(), id);
-                }
+        }
+        // Cancel before forgetting, record before sending. After interruption
+        // the next call retries cancellations and resumes each dispatch by ID.
+        let removed = previous.pairs.difference(&pairs).map(|pair| (pair, None));
+        let pending = previous
+            .running
+            .iter()
+            .filter(|(pair, _)| !pairs.contains(*pair))
+            .map(|(pair, id)| (pair, Some(id.as_str())));
+        let mut running = BTreeMap::new();
+        for (pair, expected) in removed.chain(pending) {
+            if let Some(id) = cancel_obsolete(bus, repo, pair, expected, lock).await? {
+                report.still_running.push(id.clone());
+                running.insert(pair.clone(), id);
             }
-            lock.confirm("replace build queue").await?;
-            self.revision = Some(if previous.targets == targets && previous.pairs == pairs {
+        }
+        lock.confirm("replace build queue").await?;
+        self.revision = Some(
+            if previous.targets == targets
+                && previous.pairs == pairs
+                && previous.coordinator == builds.at_ready
+            {
                 revision
             } else {
                 bus.state_replace(
                     &key,
                     &serde_json::to_string(&Record {
+                        coordinator: builds.at_ready,
                         targets: targets.to_vec(),
                         pairs,
                         running,
@@ -288,35 +325,53 @@ impl Queue {
                     revision,
                 )
                 .await?
-            });
-            for pos in report.positions.iter_mut().filter(|p| !p.skip) {
-                let mut scoped = builds.ahead(&pos.parts);
-                scoped.at_ready = true;
-                scoped.asked = builds.asked.clone();
-                let trees = LandingTrees::new(String::new(), None);
-                trees
-                    .seen
-                    .lock()
-                    .unwrap()
-                    .insert((pos.head.clone(), pos.base.clone()), Some(pos.tree.clone()));
-                for name in &names {
-                    let state = Box::pin(verdict_for(
-                        bus,
-                        Requests::Ahead(&scoped, &lock),
-                        Some(&trees),
-                        &pos.want(repo, name, recipe),
-                    ))
-                    .await?;
-                    pos.states.push((name.clone(), state));
-                }
+            },
+        );
+        for pos in report.positions.iter_mut().filter(|p| !p.skip) {
+            let mut scoped = builds.ahead(&pos.parts);
+            scoped.at_ready = true;
+            scoped.asked = builds.asked.clone();
+            let trees = LandingTrees::new(String::new(), None);
+            trees
+                .seen
+                .lock()
+                .unwrap()
+                .insert((pos.head.clone(), pos.base.clone()), Some(pos.tree.clone()));
+            for name in names {
+                let state = Box::pin(verdict_for(
+                    bus,
+                    Requests::Ahead(&scoped, lock),
+                    Some(&trees),
+                    &pos.want(repo, name, recipe),
+                ))
+                .await?;
+                pos.states.push((name.clone(), state));
             }
-            Ok(report)
         }
-        .await;
-        lock.release().await;
-        result
+        Ok(())
     }
 }
+
+struct Replacement<'a> {
+    bus: &'a Bus,
+    repo: &'a str,
+    builds: &'a GateBuilds,
+    lock: &'a LandLock,
+    names: Vec<String>,
+    recipe: u64,
+}
+
+async fn recipe(bus: &Bus, repo: &str) -> Result<u64> {
+    Ok(store::recipe_get(bus, repo, None)
+        .await
+        .map_err(store_err)?
+        .ok_or_else(|| invalid(format!("no recipe for {repo} on the hub")))?
+        .revision)
+}
+
+mod coordinator;
+pub use coordinator::Coordinator;
+pub(super) use coordinator::managed;
 
 /// Only a queued job owned by this repository's --ahead request may be
 /// cancelled. If the builder wins the start CAS, report its ID instead.

@@ -9,7 +9,7 @@ pub(super) struct WritePause {
 
 #[cfg(feature = "integration-tests")]
 impl Bus {
-    /// Pause one real note publish or state CAS after all caller checks, before
+    /// Pause one real note publish or state/build CAS after all caller checks, before
     /// submitting it. The two barrier crossings signal arrival and resumption.
     pub fn pause_write_fixture(&self, target: &str, skip: usize) -> Arc<tokio::sync::Barrier> {
         let barrier = Arc::new(tokio::sync::Barrier::new(2));

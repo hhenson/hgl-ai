@@ -1,5 +1,5 @@
 //! Live tests against a real `nats-server -js` on an ephemeral loopback port with a
-//! temporary store; GitHub is scripted. Runs in the `integration-tests` tier and fails
+//! temporary store and a scripted forge. Runs in the `integration-tests` tier and fails
 //! when `nats-server` is not on `PATH`.
 
 use std::process::Command;
@@ -710,12 +710,18 @@ mod disk;
 mod fleet_health;
 #[path = "tests/live/forge_findings.rs"]
 mod forge_findings;
+#[path = "tests/live/forge_gate.rs"]
+mod forge_gate;
 #[path = "tests/live/forge_routing.rs"]
 mod forge_routing;
 #[path = "tests/live/forge_write.rs"]
 mod forge_write;
+#[path = "tests/live/forgejo.rs"]
+mod forgejo;
 #[path = "tests/live/gate.rs"]
 mod gate;
+#[path = "tests/live/git_http.rs"]
+mod git_http;
 #[path = "tests/live/inbox_held.rs"]
 mod inbox_held;
 #[path = "tests/live/intake.rs"]
@@ -738,6 +744,8 @@ mod pipeline_live;
 mod precheck;
 #[path = "tests/live/ready_checks.rs"]
 mod ready_checks;
+#[path = "tests/live/ready_comment.rs"]
+mod ready_comment;
 #[path = "tests/live/retarget.rs"]
 mod retarget;
 #[path = "tests/live/routing.rs"]

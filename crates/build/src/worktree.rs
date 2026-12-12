@@ -9,12 +9,15 @@ use hgl_ai_tree::Git;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snapshot {
     pub head: String,
+    pub source_head: String,
+    pub tree: String,
     pub source: PathBuf,
 }
 
-pub fn staged_path(work_root: &Path, id: &str) -> Result<PathBuf, String> {
+/// The bundle of build `id` in the snapshot directory `dir` (`Config::snapshot_dir`).
+pub fn staged_path(dir: &Path, id: &str) -> Result<PathBuf, String> {
     check_build_id(id).map_err(|e| e.to_string())?;
-    Ok(work_root.join("snapshots").join(format!("{id}.bundle")))
+    Ok(dir.join(format!("{id}.bundle")))
 }
 
 struct Scratch(PathBuf);
@@ -27,12 +30,12 @@ impl Drop for Scratch {
 
 /// Commit `src` as it stands through a private index, then export that otherwise
 /// unreferenced commit through a temporary repository and ref. Neither the checkout's real
-/// index nor any of its refs is written.
-pub fn stage(src: &Path, work_root: &Path, id: &str) -> Result<Snapshot, String> {
+/// index nor any of its refs is written. The bundle goes in the snapshot directory `dir`.
+pub fn stage(src: &Path, dir: &Path, id: &str) -> Result<Snapshot, String> {
     use std::os::unix::fs::PermissionsExt as _;
 
-    let source = staged_path(work_root, id)?;
-    let root = hgl_ai_tree::layout::ensure_snapshot_root(work_root).map_err(|e| e.to_string())?;
+    let source = staged_path(dir, id)?;
+    let root = hgl_ai_tree::layout::ensure_snapshot_root(dir).map_err(|e| e.to_string())?;
     let source = root.join(source.file_name().expect("a bundle file name"));
     let scratch = root.join(format!(".{id}.{}.tmp", std::process::id()));
     std::fs::create_dir(&scratch)
@@ -57,6 +60,30 @@ pub fn stage(src: &Path, work_root: &Path, id: &str) -> Result<Snapshot, String>
     };
     run_index(&["read-tree", &head])?;
     run_index(&["add", "-A"])?;
+    // Git stores only the gitlink. A different pin may be local to the seat, and
+    // even an unchanged pin can hide dirty or untracked files. Check the private
+    // index (including newly added gitlinks), overriding any ignore setting.
+    let changed_link = |raw: String| {
+        raw.lines().any(|line| {
+            line.starts_with(":160000 ") || line.split_ascii_whitespace().nth(1) == Some("160000")
+        })
+    };
+    if changed_link(run_index(&[
+        "diff-index",
+        "--cached",
+        "--raw",
+        "--no-renames",
+        "--ignore-submodules=none",
+        &head,
+        "--",
+    ])?) || changed_link(run_index(&[
+        "diff-files",
+        "--raw",
+        "--ignore-submodules=none",
+        "--",
+    ])?) {
+        return Err("cannot snapshot a changed or dirty submodule; commit and push its pin and clean its checkout first".into());
+    }
     let tree = run_index(&["write-tree"])?;
     // The same tree on the same HEAD is the same commit, whoever stages it and when:
     // a builder admits identical snapshots as one build (BUILD-26, hgl-ai#1662).
@@ -117,12 +144,102 @@ pub fn stage(src: &Path, work_root: &Path, id: &str) -> Result<Snapshot, String>
     .map_err(|e| format!("exporting the worktree snapshot: {e}"))?;
     std::fs::set_permissions(&bundle, std::fs::Permissions::from_mode(0o444))
         .map_err(|e| format!("making the worktree snapshot read-only: {e}"))?;
-    std::fs::rename(&bundle, &source)
+    // Never replace an earlier submission still waiting for this path.
+    std::fs::hard_link(&bundle, &source)
         .map_err(|e| format!("publishing worktree snapshot {}: {e}", source.display()))?;
     Ok(Snapshot {
         head: snapshot,
+        source_head: head,
+        tree,
         source,
     })
+}
+
+/// A scan reads only as far as the inbox tail it captured. Let it finish
+/// across pulls and maintenance ticks even when that takes many hub reads.
+/// Dropping the lane cancels its scan. Only the lane removes files.
+#[derive(Default)]
+pub(crate) struct Sweep(tokio::task::JoinSet<Vec<Expired>>);
+
+impl Sweep {
+    pub fn start(&mut self, scan: impl Future<Output = Vec<Expired>> + Send + 'static) {
+        if self.0.is_empty() {
+            self.0.spawn(scan);
+        }
+    }
+
+    pub fn completed(&mut self) -> Option<Vec<Expired>> {
+        self.0.try_join_next()?.ok()
+    }
+}
+
+pub(crate) struct Expired {
+    id: String,
+    path: PathBuf,
+    modified: std::time::SystemTime,
+}
+
+impl Expired {
+    pub fn remove_unclaimed(self, keep: &std::collections::BTreeSet<String>) {
+        if !keep.contains(&self.id)
+            && std::fs::symlink_metadata(&self.path)
+                .is_ok_and(|m| m.is_file() && m.modified().ok() == Some(self.modified))
+        {
+            drop(ConsumedSnapshot(Some(self.path)));
+        }
+    }
+}
+
+/// A queued record can outlive its delivery. Protect pending and outstanding
+/// deliveries and any run still active on the hub. On uncertainty keep it.
+pub(crate) async fn expired(
+    bus: std::sync::Arc<hgl_ai_bus::Bus>,
+    root: PathBuf,
+    inbox: hgl_ai_proto::Seat,
+    now: std::time::SystemTime,
+) -> Vec<Expired> {
+    let mut expired = Vec::new();
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return expired;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(id) = name.to_str().and_then(|s| s.strip_suffix(".bundle")) else {
+            continue;
+        };
+        if check_build_id(id).is_err() || !entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        let Ok(modified) = entry.metadata().and_then(|m| m.modified()) else {
+            continue;
+        };
+        if now.duration_since(modified).unwrap_or_default() < hgl_ai_bus::ENDED_MAX_AGE {
+            continue;
+        }
+        expired.push(Expired {
+            id: id.to_owned(),
+            path: entry.path(),
+            modified,
+        });
+    }
+    if expired.is_empty() {
+        return expired;
+    }
+    let Ok(keep) = bus.builder_snapshot_ids(&inbox).await else {
+        return Vec::new();
+    };
+    let mut unclaimed = Vec::new();
+    for bundle in expired {
+        if keep.contains(&bundle.id) {
+            continue;
+        }
+        match crate::store::run_get(&bus, &bundle.id).await {
+            Ok(Some(s)) if crate::orphan::active(s.status) => continue,
+            Err(_) => break,
+            _ => unclaimed.push(bundle),
+        }
+    }
+    unclaimed
 }
 
 /// A published job removes only the exact bundle this submission path staged for its id.
@@ -168,18 +285,60 @@ impl Drop for ConsumedSnapshot {
 mod tests {
     use super::*;
 
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_inbox_scan_survives_pulls_and_the_next_sweep_tick() {
+        let mut sweep = Sweep::default();
+        let (finish, scan) = tokio::sync::oneshot::channel();
+        let (done, completed) = tokio::sync::oneshot::channel();
+        sweep.start(async move {
+            let files = scan.await.unwrap();
+            done.send(()).unwrap();
+            files
+        });
+        for _ in 0..3 {
+            tokio::time::advance(std::time::Duration::from_secs(5)).await;
+            assert!(sweep.completed().is_none());
+            sweep.start(std::future::pending());
+        }
+        assert!(finish.send(Vec::new()).is_ok());
+        completed.await.unwrap();
+        assert!(sweep.completed().is_some());
+        assert!(sweep.0.is_empty());
+    }
+
+    #[test]
+    fn cleanup_rechecks_local_ownership_and_replacement_after_the_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snapshot.bundle");
+        std::fs::write(&path, "original").unwrap();
+        let modified = path.metadata().unwrap().modified().unwrap();
+        let bundle = || Expired {
+            id: "snapshot".into(),
+            path: path.clone(),
+            modified,
+        };
+        bundle().remove_unclaimed(&["snapshot".to_string()].into());
+        assert!(path.exists());
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+        bundle().remove_unclaimed(&Default::default());
+        assert!(path.exists());
+    }
+
     #[test]
     fn terminal_cleanup_removes_only_the_jobs_own_staged_bundle() {
         let tmp = tempfile::tempdir().unwrap();
         let mut job: BuildJob = serde_json::from_value(serde_json::json!({
             "v": 3, "id": "20261207-120000-abcdef", "repo": "demo",
             "head": "a".repeat(40), "issue": 7, "worktree": true,
-            "source": staged_path(tmp.path(), "20261207-120000-abcdef")
+            "source": staged_path(&tmp.path().join("snapshots"), "20261207-120000-abcdef")
                 .unwrap().display().to_string(),
             "reply_to": "r-20261207-120000-abcdef", "requester": "w1",
         }))
         .unwrap();
-        let path = staged_path(tmp.path(), &job.id).unwrap();
+        let path = staged_path(&tmp.path().join("snapshots"), &job.id).unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, b"bundle").unwrap();
         drop(ConsumedSnapshot::of(Some(path.parent().unwrap()), &job));
