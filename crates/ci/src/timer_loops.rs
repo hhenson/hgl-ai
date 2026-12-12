@@ -44,6 +44,11 @@ const ALLOWED_WAITS: &[(&str, &str, &str)] = &[
         "bridge inbox fetch retry backoff",
     ),
     (
+        "crates/bus/src/reader.rs",
+        "past_the_limit",
+        "bounded reader open backoff at the consumer limit",
+    ),
+    (
         "crates/roles/src/precheck.rs",
         "serve",
         "bridge precheck seat lease refresh",
