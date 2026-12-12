@@ -207,6 +207,9 @@ pub struct RepoGate {
     /// the landing and to `build gate`.
     #[serde(default = "yes", skip_serializing_if = "is_yes")]
     pub at_ready: bool,
+    /// Project the clean receipt queue and ask for its gate builds (BUILD-15).
+    #[serde(default = "yes", skip_serializing_if = "is_yes")]
+    pub ahead: bool,
     /// Advisory checks are reported once all configured local build verdicts pass.
     #[serde(default, skip_serializing_if = "HostedChecks::is_required")]
     pub hosted: HostedChecks,
@@ -318,6 +321,7 @@ impl Default for RepoGate {
             verdicts_skip_paths: Vec::new(),
             verdicts: Vec::new(),
             at_ready: true,
+            ahead: true,
             hosted: HostedChecks::Required,
             checks: Vec::new(),
             relax_paths: Vec::new(),
@@ -686,6 +690,10 @@ mod tests {
     #[test]
     fn gate_builds_start_at_ready_unless_turned_off() {
         let on: RepoGate = toml::from_str("verdicts = [\"linux\"]").unwrap();
+        assert!(on.ahead && RepoGate::default().ahead);
+        assert!(!toml::to_string(&on).unwrap().contains("ahead"));
+        let disabled: RepoGate = toml::from_str("ahead = false").unwrap();
+        assert!(!disabled.ahead && disabled.at_ready);
         assert!(on.at_ready && RepoGate::default().at_ready);
         assert!(!toml::to_string(&on).unwrap().contains("at_ready"));
         let off: RepoGate = toml::from_str("at_ready = false").unwrap();

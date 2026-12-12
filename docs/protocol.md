@@ -930,6 +930,8 @@ standing Ready while it is retained.
 | `landing.<repo>.e` | the landing lock | The epoch: JSON `{"holder","at","generation","locks"}`, written when the lock is taken; its sequence is the holder's fence token. Never a record; scans skip it. |
 | `landing.<repo>.p` | the landing lock | The fence check's probe. Never written on a hub that fences. |
 | `botreq.<digest>` | owner bot worker | An explicit exact-head bot request intent. The owner worker uses it for recovery and removes it after recording the request. |
+| `gate.ahead.<repo>` | gate requester | Ordered targets and optional head pins, dispatch pairs and superseded running build IDs. Replaced under `lock.gate.ahead.<repo>` with a revision check (BUILD-15). |
+| `coord.ahead.<repo>` | coordinator service | Last completed clean queue, main, recipe, projected trees and active flag. Failed heads retain the receipt sequence and handled build IDs across restarts. Written under the same lease after dispatch. |
 | `gate.build.<digest>` | gate requester, builder for expiry | Shared dispatch intent for repo, head, main, active recipe revision and platform. Revision-checked creation selects the build ID and originating PR verdict key. A stable message ID makes dispatch recoverable. |
 | `train.build.<repo>.<pr>.<name>` | older train clients, builder for cleanup | Legacy request slot. Gate clients can resume a matching dispatch. |
 | `coord.disk` | coordinator service | JSON `{"hosts": {host: {level, last_alert}}, "pending": [...]}`: each low host's level and the disk reports (PROTO-26) not yet published, each anchored to the status subject's last sequence. |

@@ -8,6 +8,9 @@ use crate::builds::{
 use hgl_ai_build::store as runs;
 use hgl_ai_proto::build::{BuildStatus, Summary, builder_inbox};
 
+#[path = "ahead/coordinator.rs"]
+mod coordinator;
+
 struct Rig {
     r: GateRig,
     s: crate::Settings,

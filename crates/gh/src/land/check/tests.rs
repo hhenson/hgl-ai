@@ -208,6 +208,44 @@ fn every_recorded_land_ask_is_eligible() {
     }
 }
 
+#[test]
+fn ahead_matches_the_land_report_except_for_the_gate_and_asks() {
+    let r = recorded();
+    let mut cases = 0;
+    for c in &r.cases {
+        let base = facts(&r, c);
+        let shared = shared(&c.repo);
+        for item in 0..=7 {
+            let mut f = base.clone();
+            match item {
+                0 => {}
+                1 => f.pull.as_mut().unwrap().draft = true,
+                2 => f.evidence.reviews.clear(),
+                3 => f.evidence.signoffs.clear(),
+                4 => f.threads = Err("unknown".into()),
+                5 => f.verdicts = Err("not built".into()),
+                6 => f.merges = Ok(Merge::Conflict(vec!["changed".into()])),
+                7 => f.pull.as_mut().unwrap().labels.push("hold".into()),
+                _ => unreachable!(),
+            }
+            let report = alone(&f);
+            let expected = report
+                .lines
+                .iter()
+                .filter(|l| matches!(l.item, 1..=4 | 6..=7))
+                .all(|l| l.status == Status::Holds);
+            assert_eq!(
+                ahead_sequence(&f, &shared).is_some(),
+                expected,
+                "{}",
+                report.text()
+            );
+            cases += 1;
+        }
+    }
+    assert_eq!(cases, 120);
+}
+
 /// Each prerequisite removed in turn: not eligible, and the line names it.
 #[test]
 fn each_removed_prerequisite_is_named() {

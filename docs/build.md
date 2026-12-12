@@ -630,6 +630,13 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     projected bases up to the first conflict or invalid PR (optionally pinned as `PR@HEAD`),
     behind landing jobs, and on replacement cancels obsolete queued jobs and names
     running ones left to finish (hgl-ai#1755).
+  - **Clean queue** (hgl-ai#1848). Unless `[github.gate.<repo>] ahead = false`, the
+    coordinator orders PRs passing Land items 1–4 and 6–7 by clean receipt. With two
+    or more it asks as `--ahead` does. Replacements include a lone survivor. When
+    only the first lands and the remaining trees match, existing jobs continue.
+    A failure of the current projected tree goes to the Ready author and removes
+    that PR until a later clean receipt. Recompute the suffix before judging its
+    failures. This neither changes the landing gate nor sends a Land ask.
   - `hgl-ai build compare REPO PR NAME --head SHA --base SHA [--builder LABEL] [--timeout
     DUR]` is the nightly stale-cache guard (hgl-ai#1066). It uses the current recipe,
     asks for either the warm or cold gate build that is missing or expired, follows one

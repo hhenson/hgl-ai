@@ -379,11 +379,26 @@ impl LandingTrees {
 /// reuse, so the gate builds again as it would without this. Git is read only when a
 /// candidate exists.
 async fn same_tree(bus: &Bus, trees: &LandingTrees, w: &Want<'_>) -> Result<Option<VerdictState>> {
+    let found = tree_verdicts(bus, w, false).await?;
+    if found.is_empty() {
+        return Ok(None);
+    }
+    let Some(tree) = trees.of(w.head, w.main).await else {
+        return Ok(None);
+    };
+    Ok(reuse(&found, &tree))
+}
+
+async fn tree_verdicts(
+    bus: &Bus,
+    w: &Want<'_>,
+    include_own: bool,
+) -> Result<Vec<(String, VerdictValue)>> {
     let prefix = format!("{}{}.", verdict_prefix(w.repo, w.pr), w.name);
     let own = w.key();
     let mut found = Vec::new();
     for key in bus.verdict_keys(&prefix).await? {
-        if key == own || key[prefix.len()..].contains('.') {
+        if (!include_own && key == own) || key[prefix.len()..].contains('.') {
             continue;
         }
         let Some(e) = bus.verdict_get(&key).await? else {
@@ -405,13 +420,7 @@ async fn same_tree(bus: &Bus, trees: &LandingTrees, w: &Want<'_>) -> Result<Opti
             found.push((raw, v));
         }
     }
-    if found.is_empty() {
-        return Ok(None);
-    }
-    let Some(tree) = trees.of(w.head, w.main).await else {
-        return Ok(None);
-    };
-    Ok(reuse(&found, &tree))
+    Ok(found)
 }
 
 /// The reused state among judged `found` values for `tree`: a `pass` when no `fail` of the
