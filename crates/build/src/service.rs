@@ -4135,7 +4135,7 @@ where
         .with_power(sleep_grace, cfg)
         .with_host_id(host_id.clone())
         .with_cargo_cache(&cache_index, cfg.builder.cargo_cache_gib)
-        .with_snapshots(work_root.join("snapshots"))
+        .with_snapshots(cfg.snapshot_dir().map_err(|e| err(&e))?)
         .with_admission(crate::admit::Policy::from_config(&cfg.builder));
         if let Some(gib) = cfg.builder.step_memory_gib {
             let pool = driver::admission::Host::native(
@@ -4811,6 +4811,14 @@ mod tests {
             lanes[0].snapshot_root.as_deref(),
             Some(dir.path().join("work/snapshots").as_path())
         );
+        // hgl-ai#1926: a configured directory outside the seat home replaces the default.
+        let shared = dir.path().join("shared/snapshots");
+        cfg.builder.snapshot_dir = Some(shared.display().to_string());
+        let lanes = configured_lanes(&cfg, "ssh".into(), false, |_, _, _, _, _| {
+            unreachable!("no remote")
+        })
+        .unwrap();
+        assert_eq!(lanes[0].snapshot_root.as_deref(), Some(shared.as_path()));
     }
 
     #[tokio::test(start_paused = true)]

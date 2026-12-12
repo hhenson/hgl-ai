@@ -524,9 +524,12 @@ fn production_snapshot_stages_the_worktree_without_changing_it() {
     std::fs::write(rig.seat.join("ignored"), "not in the snapshot\n").unwrap();
     let before = rig.seat_state();
     let files_before = worktree_fingerprint(&rig.seat);
-    let snapshot =
-        hgl_ai_build::worktree::stage(&rig.seat, &rig.root.join("work"), "20261207-120000-abcdef")
-            .unwrap();
+    let snapshot = hgl_ai_build::worktree::stage(
+        &rig.seat,
+        &rig.root.join("work/snapshots"),
+        "20261207-120000-abcdef",
+    )
+    .unwrap();
     assert!(
         !snapshot
             .source
@@ -570,7 +573,7 @@ fn production_snapshot_stages_the_worktree_without_changing_it() {
 #[test]
 fn identical_worktrees_stage_as_one_commit() {
     let rig = Rig::new();
-    let work = rig.root.join("work");
+    let work = rig.root.join("work/snapshots");
     let stage = |id: &str| {
         hgl_ai_build::worktree::stage(&rig.seat, &work, id)
             .unwrap()
@@ -823,7 +826,7 @@ fn separate_builder_user_fetches_seat_snapshot_read_only() {
         unsafe { libc::umask(0o077) };
         let snapshot = hgl_ai_build::worktree::stage(
             &rig.seat,
-            &rig.root.join("work"),
+            &rig.root.join("work/snapshots"),
             "20261207-120000-abcdef",
         )
         .unwrap();
@@ -843,7 +846,7 @@ fn separate_builder_user_fetches_seat_snapshot_read_only() {
         assert_eq!(worktree_fingerprint(&rig.seat), files_before);
         let second = hgl_ai_build::worktree::stage(
             &rig.seat,
-            &rig.root.join("work"),
+            &rig.root.join("work/snapshots"),
             "20261207-120000-abcdee",
         )
         .unwrap();

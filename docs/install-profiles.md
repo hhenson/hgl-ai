@@ -1260,11 +1260,18 @@ local builds in the turn and needs no shared directory or change to home permiss
 Explicit `--platform` builds still use the builder queue.
 
 For the one-host worktree-builder trial, set `worktree = true` in that host's seat
-configuration's `[builder]`, and use the same absolute `paths.work_root` in the seat and
-builder configurations so both name `<work_root>/snapshots`. Leave it false on every other
-host. On an opted-in host with seats, seat-side doctor fails unless the builder's effective UID
-differs, the seat credential lacks the builder role, and the builder's credential path is
-unreadable by the seat (a private builder home suffices; no seat-side `lstat` is required).
+configuration's `[builder]`, and set the same absolute `[builder] snapshot_dir` in the seat
+and builder configurations (default `<work_root>/snapshots`). The builder user must search
+every directory down to it and write it; seats write it too. Where `work_root` is under a
+private seat home, put it outside, e.g. a directory group-owned by a group both users
+share, mode 2770 (no sticky bit: the builder removes seat-owned bundles); do not open the
+seat home (hgl-ai#1926). Leave `worktree` false on every other host. On an opted-in host
+with seats, seat-side doctor fails unless the builder's effective UID differs, the seat
+credential lacks the builder role, the builder's credential path is unreadable by the seat
+(a private builder home suffices; no seat-side `lstat` is required), and the builder
+user's owner, group and mode bits reach the snapshot directory, symlinks resolved, and
+let it write there (no sticky bit unless the builder owns it); `config check` refuses the
+same directory.
 Builder-only doctor verifies its regular mode-0600 credential and ownership. The service check
 warns when an unprivileged seat cannot query the other user's manager; run doctor as the
 builder too, rather than treating that warning as proof the service is running.

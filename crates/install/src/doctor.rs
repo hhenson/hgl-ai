@@ -1752,7 +1752,51 @@ fn worktree_builder_checks(sys: &dyn System, cfg: &Config, me: Option<&str>) -> 
         separated,
         seat_credential_role_check(own_role.as_deref()),
         credential_check,
+        snapshot_reach_check(sys, cfg, builder_uid, user),
     ]
+}
+
+/// hgl-ai#1926: the builder user reads and removes the bundles seats stage, so it must
+/// reach the snapshot directory without the seat's home being opened to it.
+fn snapshot_reach_check(
+    sys: &dyn System,
+    cfg: &Config,
+    builder_uid: Option<u32>,
+    user: Option<&str>,
+) -> Check {
+    let name = "builder snapshot dir";
+    let dir = match &cfg.builder.snapshot_dir {
+        Some(dir) => PathBuf::from(dir),
+        None => sys.env().expand(&cfg.paths.work_root).join("snapshots"),
+    };
+    let fix = "set [builder] snapshot_dir in the seat and builder configurations to a directory \
+               outside the seat home that the builder user can search and write";
+    let (Some(uid), Some(user)) = (builder_uid, user) else {
+        return Check::fail(
+            name,
+            format!(
+                "cannot resolve the builder user to check it reaches {}",
+                dir.display()
+            ),
+            fix,
+        );
+    };
+    let gids = sys
+        .query(&Cmd::new("id").args(["-G", user]).timeout(PROBE))
+        .ok()
+        .filter(|o| o.ok())
+        .map(|o| {
+            o.stdout
+                .split_whitespace()
+                .filter_map(|g| g.parse().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    let who = hgl_ai_config::builder::Account { uid, gids };
+    match hgl_ai_config::builder::snapshot_dir_unreachable(&dir, &who, |p| sys.entry(p)) {
+        None => Check::ok(name, format!("{user} reaches {}", dir.display())),
+        Some(why) => Check::fail(name, format!("builder {user}: {why}"), fix),
+    }
 }
 
 /// Evaluates the `builder credential` check from `symlink_metadata` fields and the current UID.
@@ -3150,11 +3194,17 @@ Max locked memory         8388608              8388608              bytes
     fn standard_separate_builder_config_passes_without_seat_lstat() {
         let dir = tempfile::tempdir().unwrap();
         let f = healthy(dir.path());
-        f.on(|c| {
+        // Never the uid running the test: the fixture's directories are its own.
+        // SAFETY: getuid has no preconditions.
+        let builder_uid = match unsafe { libc::getuid() } {
+            997 => 998,
+            _ => 997,
+        };
+        f.on(move |c| {
             let args: Vec<&str> = c.args.iter().map(String::as_str).collect();
             match (c.program.as_str(), args.as_slice()) {
                 ("id", ["-u"]) => Output::success("1002\n"),
-                ("id", ["-u", "builder"]) => Output::success("997\n"),
+                ("id", ["-u", "builder"]) => Output::success(format!("{builder_uid}\n")),
                 ("getent", ["passwd", "builder"]) => {
                     Output::success("builder:x:997:997::/home/builder:/sbin/nologin\n")
                 }
@@ -3164,11 +3214,50 @@ Max locked memory         8388608              8388608              bytes
         let mut cfg = Config::new("lab1");
         cfg.builder.user = Some("builder".into());
         cfg.builder.credential = None;
+        let mode = |p: &Path, m| {
+            std::fs::set_permissions(p, std::os::unix::fs::PermissionsExt::from_mode(m)).unwrap()
+        };
+        let shared = dir.path().join("srv/snapshots");
+        std::fs::create_dir_all(&shared).unwrap();
+        mode(dir.path(), 0o755);
+        mode(&dir.path().join("srv"), 0o755);
+        mode(&shared, 0o777);
+        cfg.builder.snapshot_dir = Some(shared.display().to_string());
         let checks = worktree_builder_checks(&f, &cfg, Some("seat"));
-        assert_eq!(checks.len(), 3);
+        assert_eq!(checks.len(), 4);
         assert!(
             checks.iter().all(|check| check.level == Level::Ok),
             "{checks:?}"
+        );
+
+        // hgl-ai#1926: the default snapshot dir under a private seat home is refused.
+        cfg.builder.snapshot_dir = None;
+        cfg.paths.work_root = f.env.home.join("hgl-ai/work").display().to_string();
+        std::fs::create_dir_all(f.env.home.join("hgl-ai/work")).unwrap();
+        mode(&f.env.home, 0o700);
+        let checks = worktree_builder_checks(&f, &cfg, Some("seat"));
+        let reach = checks
+            .iter()
+            .find(|c| c.name == "builder snapshot dir")
+            .unwrap();
+        assert_eq!(reach.level, Level::Fail, "{reach:?}");
+        assert!(reach.detail.contains("cannot search"), "{reach:?}");
+
+        // A link from the shared directory into the private home does not open it.
+        let link = dir.path().join("srv/link");
+        std::os::unix::fs::symlink(f.env.home.join("hgl-ai/work"), &link).unwrap();
+        cfg.builder.snapshot_dir = Some(link.join("snapshots").display().to_string());
+        let checks = worktree_builder_checks(&f, &cfg, Some("seat"));
+        let reach = checks
+            .iter()
+            .find(|c| c.name == "builder snapshot dir")
+            .unwrap();
+        assert_eq!(reach.level, Level::Fail, "{reach:?}");
+        assert!(
+            reach
+                .detail
+                .contains(&format!("search {} ", f.env.home.display())),
+            "{reach:?}"
         );
     }
 
