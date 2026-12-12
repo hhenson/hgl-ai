@@ -536,7 +536,10 @@ async fn a_crash_publishes_one_failed_event_with_its_task_and_no_second_run() {
     );
     assert_eq!(
         e.ending,
-        Some(hgl_ai_proto::EventEnding::Crashed { exit: Some(2) })
+        Some(hgl_ai_proto::EventEnding::Crashed {
+            exit: Some(2),
+            why: None,
+        })
     );
     assert!(
         e.progress.as_deref().is_some_and(|p| !p.trim().is_empty()),
@@ -590,7 +593,10 @@ async fn a_listed_network_error_is_retried_by_its_rule_then_failed() {
     assert!(second.retry.is_none(), "the retries are spent");
     assert_eq!(
         second.ending,
-        Some(hgl_ai_proto::EventEnding::Crashed { exit: Some(1) })
+        Some(hgl_ai_proto::EventEnding::Crashed {
+            exit: Some(1),
+            why: None,
+        })
     );
     stop_paused(tx, j).await;
 }
@@ -657,7 +663,10 @@ async fn a_controller_batch_carries_failed_runs_and_advances_its_cursor() {
             from: seat("claude"),
         }),
         turn: None,
-        ending: Some(hgl_ai_proto::EventEnding::Crashed { exit: Some(2) }),
+        ending: Some(hgl_ai_proto::EventEnding::Crashed {
+            exit: Some(2),
+            why: None,
+        }),
         progress: Some("two files edited, nothing pushed".into()),
         retry: None,
         tick: None,
@@ -801,7 +810,10 @@ async fn a_controller_batch_pages_failed_events_oldest_first() {
             }),
             note: None,
             turn: None,
-            ending: Some(hgl_ai_proto::EventEnding::Crashed { exit: Some(2) }),
+            ending: Some(hgl_ai_proto::EventEnding::Crashed {
+                exit: Some(2),
+                why: None,
+            }),
             progress: Some("two files edited".into()),
             retry: None,
             tick: None,
@@ -878,7 +890,10 @@ async fn a_cursor_read_error_leaves_committed_pages_pending_without_rewind() {
             repo: "demo".into(),
             issue,
         });
-        event.ending = Some(hgl_ai_proto::EventEnding::Crashed { exit: Some(2) });
+        event.ending = Some(hgl_ai_proto::EventEnding::Crashed {
+            exit: Some(2),
+            why: None,
+        });
         h.bus.push_event(event);
     }
     let (tx, j) = h.start(&["claude"]);
@@ -1193,4 +1208,70 @@ async fn a_turn_gets_a_private_note_send_endpoint() {
     assert_eq!(token.len(), 64, "{token}");
     assert!(token.chars().all(|c| c.is_ascii_hexdigit()), "{token}");
     stop(tx, j).await;
+}
+
+/// hgl-ai#1864: a Claude turn that ends well but leaves its task with nobody is a
+/// `failed` event. An assigned task needs a note, an owner question or a pending build;
+/// any turn needs one when the runtime stopped background tasks it left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_claude_turn_that_leaves_no_handoff_is_a_failed_event() {
+    let ok = format!("cat '{}'", fixture("claude-ok.jsonl"));
+    let stopped = format!(
+        "echo 'Background tasks still running 10m after the last turn; stopping them.' >&2; {ok}"
+    );
+    // A note sent as `hgl-ai note send` does, through the turn's endpoint.
+    let send = |to: &str, kind: &str, body: &str, then: &str| {
+        format!(
+            r#"bash -c 'exec 3<>"/dev/tcp/${{HGL_AI_NOTE_ENDPOINT%:*}}/${{HGL_AI_NOTE_ENDPOINT#*:}}" || exit 1
+printf "{{\"token\":\"%s\",\"draft\":{{\"to\":\"{to}\",\"kind\":\"{kind}\",\"body\":\"{body}\"}}}}\n" "$HGL_AI_NOTE_TOKEN" >&3
+read -r reply <&3; case $reply in *\"ok\"*) ;; *) echo "$reply" >&2; exit 1;; esac' && {then}"#
+        )
+    };
+    let ready = send("claude", "note", "Ready: demo#24 head abc", &stopped);
+    let blocked = send("claude", "blocked", "No SDK", &ok);
+    let aside = send("r1", "note", "Ready: for your information", &ok);
+    let progress = send("claude", "note", "Still looking", &ok);
+    // More audited actions before the Ready than the turn record keeps.
+    let long = format!(
+        r#"i=0; while [ $i -lt 200 ]; do echo '{{"kind":"status","at":"20260101T000000Z"}}' >> "$HGL_AI_TASK_DIR/turn-audit.jsonl"; i=$((i+1)); done; {}"#,
+        send("claude", "note", "Ready: demo#28", &ok)
+    );
+    let pending = format!(r#"echo build > "$HGL_AI_TASK_DIR/turn-pending"; {ok}"#);
+    let silent = "no handoff: the turn ended with no handoff note, owner question or pending build";
+    let cut = "no handoff: the runtime stopped background tasks the turn left running";
+    for (issue, kind, body, why) in [
+        (20, Kind::Assign, &ok, Some(silent)),
+        (21, Kind::Sendback, &ok, Some(silent)),
+        (22, Kind::Question, &ok, None),
+        (23, Kind::Question, &stopped, Some(cut)),
+        (24, Kind::Assign, &ready, None),
+        (25, Kind::Assign, &pending, None),
+        (26, Kind::Assign, &blocked, None),
+        (27, Kind::Assign, &aside, Some(silent)),
+        (28, Kind::Assign, &long, None),
+        (29, Kind::Sendback, &progress, Some(silent)),
+    ] {
+        let mut h = harness();
+        h.cfg.seats[0].binding = h.cfg.seats[1].binding.clone();
+        h.cfg.seats[0].fallback.clear();
+        h.script("claude", body);
+        let (tx, j) = h.start(&["w1"]);
+        let a = h.bus.push("w1", note(kind, "w1", issue, "Work"));
+        eventually("the note is settled", || h.bus.events(a) == [Ev::Ack]).await;
+        let endings: Vec<_> = h
+            .bus
+            .failed_events()
+            .into_iter()
+            .map(|e| e.ending)
+            .collect();
+        let want = why.map(|why| {
+            Some(hgl_ai_proto::EventEnding::Crashed {
+                exit: None,
+                why: Some(why.into()),
+            })
+        });
+        assert_eq!(endings, want.into_iter().collect::<Vec<_>>(), "{issue}");
+        assert_eq!(h.calls("claude").len(), 1, "{issue}");
+        stop(tx, j).await;
+    }
 }
