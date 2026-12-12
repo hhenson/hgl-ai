@@ -778,6 +778,123 @@ async fn assets_only_release_loses_landing_lease_during_verification() {
                 .is_none()
         );
     }
+
+    // Also displace the holder at its last lease check, after the tag
+    // read. On success inspect the durable verdict *before* release.
+    for displace in [true, false] {
+        let locks = CheckpointLocks { bus: &b, displace };
+        let gh = client("hhenson", "never");
+        let opts = bump::Execution {
+            merge: None,
+            ..options(&config, revision)
+        };
+        let hooks = bump::Hooks::new(
+            &locks,
+            &crate::progress::HubProgress,
+            async |_, _, _| panic!("unexpected review"),
+            async |_, _| panic!("repeated landing"),
+        );
+        let result = Box::pin(bump::execute(&gh, &fleet, &fleet, &s, &b, opts, hooks)).await;
+        if displace {
+            assert!(matches!(result, Err(Error::LeaseLost(_))), "{result:?}");
+            assert_eq!(
+                b.build_get("bump.tool").await.unwrap().unwrap().revision,
+                rev
+            );
+            assert!(
+                b.owner_event_last(&hgl_ai_owner::event::status_subject())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        } else {
+            assert!(
+                matches!(result, Ok(bump::Outcome::Released(_))),
+                "{result:?}"
+            );
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CheckpointLocks<'a> {
+    bus: &'a hgl_ai_bus::Bus,
+    displace: bool,
+}
+
+struct CheckpointLock<'a>(crate::lock::LandLock, Option<CheckpointLocks<'a>>);
+
+impl<'b> release::LockAcquire for CheckpointLocks<'b> {
+    type Lock = CheckpointLock<'b>;
+
+    async fn acquire_landing(
+        &self,
+        bus: &hgl_ai_bus::Bus,
+        s: &crate::Settings,
+        repo: &str,
+        what: &str,
+        wait: Duration,
+    ) -> Result<Self::Lock> {
+        Ok(CheckpointLock(
+            crate::lock::HubLocks
+                .acquire_landing(bus, s, repo, what, wait)
+                .await?,
+            Some(*self),
+        ))
+    }
+    async fn acquire_named(
+        &self,
+        bus: &hgl_ai_bus::Bus,
+        s: &crate::Settings,
+        name: &str,
+        what: &str,
+        wait: Duration,
+    ) -> Result<Self::Lock> {
+        Ok(CheckpointLock(
+            crate::lock::HubLocks
+                .acquire_named(bus, s, name, what, wait)
+                .await?,
+            None,
+        ))
+    }
+}
+
+impl crate::guard::LeaseCheck for CheckpointLock<'_> {
+    fn confirm<'a>(
+        &'a self,
+        before: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            if let Some(test) = self.1
+                && test.displace
+                && before == "recording the release report"
+            {
+                let key = "lock.land.tool";
+                let holder = test.bus.lock_get(key).await?.unwrap().holder;
+                test.bus
+                    .lock_take_over(key, "successor", &holder)
+                    .await?
+                    .release()
+                    .await?;
+            }
+            self.0.confirm(before).await
+        })
+    }
+}
+
+impl release::ReleaseLock for CheckpointLock<'_> {
+    async fn release(self) {
+        if let Some(test) = self.1
+            && !test.displace
+        {
+            let entry = test.bus.build_get("bump.tool").await.unwrap().unwrap();
+            let record: Value = serde_json::from_slice(&entry.value).unwrap();
+            assert_eq!(record["report"]["commit"], MERGE);
+            assert!(record["status_after"].is_u64());
+            assert_eq!(record["done"], false);
+        }
+        self.0.release().await;
+    }
 }
 
 #[tokio::test]

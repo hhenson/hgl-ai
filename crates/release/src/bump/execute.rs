@@ -740,17 +740,9 @@ async fn run<G: Gh, L: LockAcquire, P: LandingProgress>(
             tag: r.tag,
         });
     }
-    r.report = Some(
-        operation
-            .publish(&mut journal, &mut r, pr, merged, hooks.locks)
-            .await?,
-    );
-    r.status_after = Some(
-        bus.owner_event_last(&hgl_ai_owner::event::status_subject())
-            .await?
-            .map_or(0, |m| m.seq),
-    );
-    journal.save(&r).await?;
+    operation
+        .publish(&mut journal, &mut r, pr, merged, hooks.locks)
+        .await?;
     finish_status(&mut journal, r, s, guard).await
 }
 
@@ -923,7 +915,7 @@ impl<G: Gh> Operation<'_, G> {
         pr: u64,
         merged: String,
         locks: &L,
-    ) -> Result<Report> {
+    ) -> Result<()> {
         let Self {
             gh,
             target,
@@ -1028,11 +1020,7 @@ impl<G: Gh> Operation<'_, G> {
             )
             .await?;
             confirm_tag(gh, &refpath, &merged).await?;
-            guard.confirm_lock("recording the release report").await?;
-            release_guard
-                .confirm_lock("recording the release report")
-                .await?;
-            Ok::<_, Error>(Report {
+            r.report = Some(Report {
                 repo: repo.into(),
                 release: r.name.clone(),
                 version: r.next.clone(),
@@ -1041,7 +1029,19 @@ impl<G: Gh> Operation<'_, G> {
                 pr,
                 assets,
                 taps,
-            })
+            });
+            // Commit the verdict and the replay cursor together before a
+            // successor can acquire the landing lease and advance main.
+            r.status_after = Some(
+                bus.owner_event_last(&hgl_ai_owner::event::status_subject())
+                    .await?
+                    .map_or(0, |m| m.seq),
+            );
+            guard.confirm_lock("recording the release report").await?;
+            release_guard
+                .confirm_lock("recording the release report")
+                .await?;
+            journal.save(r).await
         }
         .await;
         tag_lock.release().await;
