@@ -581,6 +581,7 @@ async fn same_patch_carries_a_review_across_two_merges_only_after_a_fresh_signof
     );
     // PC-10: resume a trial E intent left before its first submission.
     // The forge definitively refuses it and still shows the PR open.
+    s.pins.clear();
     let mut prior = crate::progress::Progress::intent(&head);
     prior.same_patch = true;
     crate::progress::put_for_test(&b, "alpha", 7, &prior)
