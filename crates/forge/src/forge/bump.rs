@@ -27,7 +27,7 @@ impl StagedVersion {
 /// latter has its own role credential, independent of the public executor.
 pub fn working<'a, G: Gh>(
     gh: &'a G,
-    s: &crate::Settings,
+    s: &'a crate::Settings,
     repo: &str,
     fork: bool,
 ) -> Result<Adapter<'a, G>> {

@@ -35,8 +35,8 @@ impl Scope {
     fn permissions(self) -> Value {
         match self {
             Self::ReleasePush => json!({"contents": "write"}),
-            // runs_at reads Actions runs/jobs; item_state and replies use issue endpoints.
             Self::Publication => publication_permissions(),
+            // runs_at reads Actions runs/jobs; item_state and replies use issue endpoints.
             Self::FleetReplies => json!({"actions": "read", "issues": "write"}),
         }
     }
