@@ -11,9 +11,9 @@ use crate::{
         rust_files,
     },
     rust_source::{
-        Span, cfg_spans, mask, matching_delimiter, module_decls, module_dir, path_attr,
-        predicate_args, production_files, retain_spans, rust_construct_end, skip_space,
-        split_predicates, strip_comments,
+        Span, cfg_predicate, cfg_spans, cfg_spans_in, mask, matching_delimiter, module_decls,
+        module_dir, path_attr, predicate_args, production_files, retain_spans, rust_construct_end,
+        skip_space, split_predicates, strip_comments,
     },
 };
 
@@ -33,10 +33,25 @@ const WATCHDOGS: &[&str] = &[
     "stop",
 ];
 
-fn compiled_under_test(expression: &str) -> bool {
+/// The `target_os` values the workspace supports; both are `unix`.
+const PLATFORMS: &[&str] = &["linux", "macos"];
+
+fn holds(expression: &str, test: bool, features: &[&str], os: &str) -> bool {
     let expression = expression.trim();
     if expression == "test" {
+        return test;
+    }
+    if let Some(feature) = re!(r#"^feature\s*=\s*"([^"]*)"$"#).captures(expression) {
+        return features.contains(&&feature[1]);
+    }
+    if expression == "unix" {
         return true;
+    }
+    if let Some(family) = re!(r#"^target_family\s*=\s*"([^"]*)"$"#).captures(expression) {
+        return &family[1] == "unix";
+    }
+    if let Some(target) = re!(r#"^target_os\s*=\s*"([^"]*)"$"#).captures(expression) {
+        return &target[1] == os;
     }
     let Some(call) = re!(r"^(not|all|any)\s*\(").captures(expression) else {
         return false;
@@ -44,11 +59,62 @@ fn compiled_under_test(expression: &str) -> bool {
     let Some(args) = predicate_args(expression, &call) else {
         return false;
     };
+    let mut parts = split_predicates(args).into_iter();
     match &call[1] {
-        "not" => !compiled_under_test(args),
-        "all" => split_predicates(args).into_iter().all(compiled_under_test),
-        _ => split_predicates(args).into_iter().any(compiled_under_test),
+        "not" => parts
+            .next()
+            .is_some_and(|part| !holds(part, test, features, os)),
+        "all" => parts.all(|part| holds(part, test, features, os)),
+        _ => parts.any(|part| holds(part, test, features, os)),
     }
+}
+
+/// Whether some supported platform compiles the item only for its tests.
+fn compiled_under_test(expression: &str) -> bool {
+    PLATFORMS
+        .iter()
+        .any(|os| holds(expression, true, &[], os) && !holds(expression, false, &[], os))
+}
+
+/// Whether the predicate needs `test` or a test feature, whatever its other
+/// conditions (a target, say) turn out to be.
+fn requires_test(expression: &str) -> bool {
+    let expression = expression.trim();
+    if expression == "test"
+        || re!(r#"^feature\s*=\s*"(?:integration-tests|test-util)"$"#).is_match(expression)
+    {
+        return true;
+    }
+    let Some(call) = re!(r"^(all|any)\s*\(").captures(expression) else {
+        return false;
+    };
+    let Some(args) = predicate_args(expression, &call) else {
+        return false;
+    };
+    let mut parts = split_predicates(args).into_iter();
+    if &call[1] == "all" {
+        parts.any(requires_test)
+    } else {
+        parts.all(requires_test)
+    }
+}
+
+/// Whether the item is test code: it needs a test configuration, or some platform
+/// compiles it only in one.
+pub(crate) fn test_gated(expression: &str) -> bool {
+    const FEATURES: [&[&str]; 4] = [
+        &[],
+        &["integration-tests"],
+        &["test-util"],
+        &["integration-tests", "test-util"],
+    ];
+    requires_test(expression)
+        || PLATFORMS.iter().any(|os| {
+            !holds(expression, false, &[], os)
+                && FEATURES.iter().any(|features| {
+                    holds(expression, true, features, os) || holds(expression, false, features, os)
+                })
+        })
 }
 
 pub(crate) fn feature_only(expression: &str) -> bool {
@@ -70,30 +136,39 @@ pub(crate) fn feature_only(expression: &str) -> bool {
     }
 }
 
-pub(crate) fn inner_cfg(code: &str) -> Option<&str> {
-    let mut pos = skip_space(code, 0);
-    loop {
-        let rest = &code[pos..];
-        let end = if rest.starts_with("//") {
-            rest.find('\n').map_or(rest.len(), |n| n + 1)
-        } else if rest.starts_with("/*") {
-            rest.find("*/").map_or(rest.len(), |n| n + 2)
-        } else {
-            break;
-        };
-        pos = skip_space(code, pos + end);
-    }
-    let attr = re!(r"^#\s*!\s*\[").find(&code[pos..])?;
-    let opening = pos + attr.end() + code[pos + attr.end()..].find('(')?;
-    let closing = matching_delimiter(code, opening, b'(', b')')?;
-    Some(&code[opening + 1..closing])
+/// Whether a leading `#![cfg(...)]` puts the whole file in the integration tier.
+/// `code` has comments and literals blanked; `text` keeps the literals at the same offsets.
+pub(crate) fn integration_only_file(code: &str, text: &str) -> bool {
+    file_cfg(code, text, feature_only)
 }
 
-fn without_integration(code: &str) -> String {
-    if inner_cfg(code).is_some_and(feature_only) {
-        return mask(code, &[(0, code.len())]);
+/// Whether a leading `#![cfg(...)]` of the file has a predicate `keep` accepts.
+pub(crate) fn file_cfg(code: &str, text: &str, keep: impl Fn(&str) -> bool) -> bool {
+    let mut pos = skip_space(code, 0);
+    while let Some(attr) = re!(r"^#\s*!\s*\[").find(&code[pos..]) {
+        let bracket = pos + attr.end() - 1;
+        let Some(end) = matching_delimiter(code, bracket, b'[', b']') else {
+            break;
+        };
+        if let Some(cfg) = re!(r"^\s*cfg\s*\(").find(&code[bracket + 1..end]) {
+            let opening = bracket + cfg.end();
+            if matching_delimiter(code, opening, b'(', b')')
+                .is_some_and(|closing| keep(cfg_predicate(&text[opening + 1..closing])))
+            {
+                return true;
+            }
+        }
+        pos = skip_space(code, end + 1);
     }
-    mask(code, &cfg_spans(code, feature_only))
+    false
+}
+
+fn integration_spans(raw: &str) -> Vec<Span> {
+    let (text, code) = strip_comments(raw);
+    if integration_only_file(&code, &text) {
+        return vec![(0, raw.len())];
+    }
+    cfg_spans_in(&code, &text, feature_only)
 }
 
 fn without_watchdogs(code: &str) -> String {
@@ -135,7 +210,7 @@ fn test_binary(path: &str) -> bool {
     re!(r"^crates/[^/]+/tests/[^/]+\.rs$").is_match(path)
 }
 
-fn test_modules(path: &str, text: &str, raw: &str) -> Vec<String> {
+pub(crate) fn test_modules(path: &str, text: &str, raw: &str) -> Vec<String> {
     let base = if test_binary(path) {
         parent(path)
     } else {
@@ -182,11 +257,14 @@ fn unit_test_files(
     let mut pending = Vec::new();
     for path in files {
         let raw = read(root, path)?;
-        let test = if production.contains_key(path) {
-            without_integration(&retain_spans(&raw, cfg_spans(&raw, compiled_under_test)))
+        let selected = if production.contains_key(path) {
+            retain_spans(&raw, cfg_spans(&raw, compiled_under_test))
         } else {
-            without_integration(&raw)
+            raw.clone()
         };
+        // Spans from the original: selecting test code can blank an integration
+        // attribute stacked above it.
+        let test = mask(&selected, &integration_spans(&raw));
         if (production.contains_key(path) && !test.trim().is_empty()) || test_binary(path) {
             pending.push(path.clone());
         }

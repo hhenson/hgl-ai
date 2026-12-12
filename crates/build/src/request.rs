@@ -35,8 +35,7 @@ pub async fn owns_delivery(
 
 /// The builder of `platform` to send to: `label` if given, else a ready one, the one that
 /// holds the build slot of `change` first (hgl-ai#1065), then the least busy, else a
-/// reachable one, else any active one (the job waits for it). A job no ready builder holds
-/// the slot of builds cold, and its summary says so.
+/// reachable one, else any active one. A draining lane queues work as a last resort.
 pub fn choose(
     builders: &[BuilderRecord],
     platform: Platform,
@@ -51,9 +50,11 @@ pub fn choose(
     if label.is_some() {
         return c.first().map(|b| (*b).clone());
     }
-    c.retain(|b| b.state == "active");
+    // A drain can mask a comparison lane's state. It still requires an explicit label.
+    c.retain(|b| b.state == "active" || (b.state == "draining" && b.image_digest.is_none()));
     c.sort_by_key(|b| {
         (
+            b.state == "draining",
             !b.ready(),
             !change.is_some_and(|slot| b.change_slots.contains(slot)),
             !b.reachable,
@@ -207,11 +208,18 @@ pub fn choose_serving(
             }
         }
     }
+    let mut draining = None;
     for tier in tiers {
         let c: Vec<_> = builders.iter().filter(|b| tier(b)).cloned().collect();
         if let Some(b) = choose(&c, platform, label, change) {
-            return Ok(Some(b));
+            if b.state != "draining" {
+                return Ok(Some(b));
+            }
+            draining.get_or_insert(b);
         }
+    }
+    if draining.is_some() {
+        return Ok(draining);
     }
     if choose(builders, platform, label, change).is_none() {
         return Ok(None);
@@ -311,6 +319,7 @@ pub fn queued(job: &BuildJob, b: &BuilderRecord) -> Summary {
         worktree: job.worktree,
         queued_ms: None,
         queue_position: None,
+        source_head: None,
         checkout_sha: None,
         tree: None,
         v: BUILD_VERSION,
@@ -454,6 +463,7 @@ needs = ["sdk:linux-sdk"]
 
     fn job() -> BuildJob {
         BuildJob {
+            worktree_trigger: None,
             at_ready: false,
             train_base: Vec::new(),
             v: BUILD_VERSION,
@@ -657,6 +667,28 @@ needs = ["step:smoke"]
         let full = builder("mac192", 4, Some(&["hgraph-sdks"]));
         let chosen = choose_serving(&[full, free], Platform::Macos, None, None, &soft);
         assert_eq!(chosen.unwrap().unwrap().label, "mac256");
+    }
+
+    #[test]
+    fn a_drain_queues_only_when_no_active_lane_can_serve_the_request() {
+        let mut lane = builder("waiting", 0, Some(&["a", "b"]));
+        lane.state = "draining".into();
+        let active = builder("busy", 4, Some(&["a"]));
+        let pick = |bs: &[BuilderRecord], n: &SdkNeeds| {
+            choose_serving(bs, Platform::Macos, None, None, n).map(|b| b.map(|b| b.label))
+        };
+        let both = [lane.clone(), active];
+        assert_eq!(pick(&both, &needs(&["a"], &["b"])), Ok(Some("busy".into())));
+        assert_eq!(pick(&both, &needs(&["b"], &[])), Ok(Some("waiting".into())));
+        assert!(pick(&both, &needs(&["c"], &[])).is_err());
+        let plain = SdkNeeds::default();
+        assert_eq!(pick(&both, &plain), Ok(Some("busy".into())));
+        assert_eq!(pick(&both[..1], &plain), Ok(Some("waiting".into())));
+        lane.image_digest = Some("comparison".into());
+        assert_eq!(pick(&[lane.clone()], &plain), Ok(None));
+        lane.image_digest = None;
+        lane.state = "retired".into();
+        assert_eq!(pick(&[lane], &plain), Ok(None));
     }
 
     /// hgl-ai#1690 r25: soft keys never refuse a job; a builder that has them is preferred.

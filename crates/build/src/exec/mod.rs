@@ -223,6 +223,38 @@ pub enum HostError {
     Failed(String),
 }
 
+/// What one cleanup pass could not do: each step is tried, then all are reported, one
+/// failure a line.
+#[derive(Default)]
+pub(crate) struct Unremoved(Vec<String>);
+
+impl Unremoved {
+    /// Keep a failed step's reason: `None` then. An unreachable host ends the pass.
+    pub(crate) fn take<T>(&mut self, done: Result<T, HostError>) -> Result<Option<T>, HostError> {
+        match done {
+            Ok(v) => Ok(Some(v)),
+            Err(HostError::Failed(why)) => {
+                self.0.push(why);
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// [`Self::take`] of a removal: `false` where it failed.
+    pub(crate) fn note(&mut self, removed: Result<(), HostError>) -> Result<bool, HostError> {
+        Ok(self.take(removed)?.is_some())
+    }
+
+    pub(crate) fn into_result(self) -> Result<(), HostError> {
+        if self.0.is_empty() {
+            Ok(())
+        } else {
+            Err(HostError::Failed(self.0.join("\n")))
+        }
+    }
+}
+
 impl From<HostError> for Prep {
     fn from(e: HostError) -> Prep {
         match e {
@@ -245,6 +277,12 @@ pub trait Executor: Send + Sync {
     /// (`HGL_SDK_<NAME>`); `needs` only requires one.
     fn sdk_names(&self) -> Vec<String>;
     fn has_tool(&self, tool: &str) -> Result<bool, HostError>;
+    /// Why an installed `tool:` cannot run where steps do, such as a sandbox that denies
+    /// what it writes (hgl-ai#1842). Its step is not run; the other steps still are.
+    /// A probe writes to `log`, is bounded in time and ends when `cancel` fires.
+    fn tool_blocked(&self, _tool: &str, _log: &Path, _cancel: &Cancel) -> Option<String> {
+        None
+    }
     /// Run Git on this executor's host.
     fn git(&self, cwd: &str, args: &[&str]) -> Result<Out, HostError>;
     /// Check out `c` in a job directory of its own.

@@ -9,6 +9,7 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
     let Some(hub) = Hub::accounts() else { return };
     let admin = seeded(&hub).await;
     let rows = access_table();
+    let mut expected_caps = "seed";
     for (role, who) in ROLE_USERS {
         let (conn, js) = hub.js_of(who).await;
         for row in &rows {
@@ -27,13 +28,21 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                         js.get_stream(stream).await.expect(&what);
                     }
                     Target::Keys { bucket, keys }
-                        if matches!(keys.as_str(), "idle-intake.>" | "idle-intake-ack.>") =>
+                        if matches!(
+                            keys.as_str(),
+                            "idle-intake.>" | "idle-intake-ack.>" | hgl_ai_proto::capacity::KEY
+                        ) =>
                     {
                         let store = js.get_key_value(bucket).await.expect(&what);
                         for key in [sample(keys, "seed"), "seed.a".into()] {
+                            let expected = if key == hgl_ai_proto::capacity::KEY {
+                                expected_caps
+                            } else {
+                                "seed"
+                            };
                             assert_eq!(
                                 store.get(&key).await.expect(&what).as_deref(),
-                                Some(&b"seed"[..]),
+                                Some(expected.as_bytes()),
                                 "{what}: {key}"
                             );
                         }
@@ -344,6 +353,10 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                 assert!(stored(&admin, &subject).await, "{what}");
             }
         }
+        // The coordinator writes the exact caps key, shared by subsequent readers.
+        if role == Role::Coord {
+            expected_caps = "ok";
+        }
         // `doctor`'s `telemetry consumers` check lists the telemetry streams' consumers
         // (hgl-ai#105); only roles with access to all of them run it.
         if !matches!(
@@ -380,6 +393,11 @@ async fn check_write_rows(roles: &[(Role, &str)]) {
     let Some(hub) = Hub::accounts() else { return };
     let admin = seeded(&hub).await;
     let tick_subject = hgl_ai_proto::EventKind::Tick.subject();
+    let caps_subject = format!(
+        "$KV.{}.{}",
+        hgl_ai_proto::KV_STATE,
+        hgl_ai_proto::capacity::KEY
+    );
     let usage_dispatch_subject = format!(
         "$KV.{}.{}",
         hgl_ai_proto::KV_STATE,
@@ -399,6 +417,9 @@ async fn check_write_rows(roles: &[(Role, &str)]) {
         // The backup durable needs seeded ticks to exercise the pull reply route.
         let tick_before = last_stored_sequence(&admin, &tick_subject).await;
         let usage_dispatch_before = last_stored_sequence(&admin, &usage_dispatch_subject).await;
+        let caps_before = last_stored_sequence(&admin, &caps_subject)
+            .await
+            .expect("seeded caps");
         let decisions_before = admin
             .get_key_value(hgl_ai_proto::KV_STATE)
             .await
@@ -446,7 +467,14 @@ async fn check_write_rows(roles: &[(Role, &str)]) {
         let denied: Vec<String> = patterns
             .iter()
             .map(|p| sample(p, &token))
-            .filter(|s| !mine.iter().any(|m| matches(m, s)))
+            .filter(|s| {
+                // The caps row narrows even a bucket-wide state write grant.
+                if s == &caps_subject {
+                    role != Role::Coord
+                } else {
+                    !mine.iter().any(|m| matches(m, s))
+                }
+            })
             .collect();
         assert!(!denied.is_empty(), "{who}");
 
@@ -608,6 +636,9 @@ async fn check_write_rows(roles: &[(Role, &str)]) {
             } else if s == &tick_subject {
                 let after = last_stored_sequence(&admin, s).await;
                 assert_eq!(after, tick_before, "{who} ({role}) wrote {s}");
+            } else if s == &caps_subject {
+                let after = last_stored_sequence(&admin, s).await;
+                assert_eq!(after, Some(caps_before), "{who} ({role}) wrote {s}");
             } else if s == &usage_dispatch_subject {
                 let after = last_stored_sequence(&admin, s).await;
                 assert_eq!(after, usage_dispatch_before, "{who} ({role}) wrote {s}");

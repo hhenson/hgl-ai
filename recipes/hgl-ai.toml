@@ -78,6 +78,27 @@ parser = "lines"
 needs = ["tool:cargo", "tool:git"]
 
 [[step]]
+name = "test-sleeps"
+# The test sleep ratchet (hgl-ai#1941): no sleep, polling loop or time-out in test code
+# beyond the counted baseline, and no baseline count above the merge base without a new
+# `exception:` reason. The base is chosen as for `structure`.
+run = """
+if [ ! -f crates/ci/Cargo.toml ] && [ -f recipes/hgl-ai.toml ] && ! grep -Fq 'hgl-ai-ci' recipes/hgl-ai.toml; then
+  echo 'skipped: no Rust test-sleep ratchet in this checkout'
+else
+  cargo test --locked -p hgl-ai-ci --features integration-tests --test test_sleeps &&
+  cargo run --locked -p hgl-ai-ci -- test-sleeps
+fi
+"""
+platforms = ["linux", "macos"]
+paths = ["crates/**", "ci/**", "recipes/**", "Cargo.*", ".cargo/**"]
+cargo_group = "checks"
+memcap_gb = 4
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo", "tool:git"]
+
+[[step]]
 name = "timer-loops"
 # The production timer-loop and timer-unit ratchet (design/components/scheduler.md, hgl-ai#1396):
 # no production job loop or timer-unit generator outside the Q3-option-a allowlist beyond the
@@ -185,6 +206,8 @@ name = "test"
 # The live tests use nats-server from PATH and skip without it.
 # Builders also run this imported recipe against checkouts predating the runner.
 run = """
+# Match the hosted Linux job, including the cap and nested turn OOM cases.
+if [ "$(uname -s)" = Linux ]; then export HGL_AI_OOM_TESTS=1; fi
 if [ ! -f crates/ci/Cargo.toml ] && [ -f recipes/hgl-ai.toml ] && ! grep -Fq 'hgl-ai-ci' recipes/hgl-ai.toml; then
   cargo test --workspace --locked --message-format=json
 else
@@ -204,7 +227,7 @@ needs = ["tool:cargo"]
 
 [[step]]
 name = "tree-integration"
-run = "cargo test -p hgl-ai-tree --locked --features integration-tests a_stale_index_lock_does_not_stop_the_removal"
+run = "cargo test -p hgl-ai-tree --locked --features integration-tests -- a_stale_index_lock_does_not_stop_the_removal a_turn_end_registers_only_the_tasks_clean_pushed_branch"
 platforms = ["linux", "macos"]
 paths = ["crates/tree/**", "crates/config/**", "crates/proto/**", "crates/bus/**", ".cargo/config.toml", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
 memcap_gb = 8
@@ -338,7 +361,7 @@ name = "fetch-integration"
 # `cargo build -p hgl-ai --locked && HGL_AI_TEST_HGL_AI_BIN=<target>/debug/hgl-ai cargo test
 # -p hgl-ai-build --locked --features integration-tests --lib exec::toolchain::live::mac --
 # --include-ignored`.
-run = "cargo test -p hgl-ai-build --locked --features integration-tests --lib -- exec::fetch:: exec::toolchain:: exec::source::"
+run = "cargo test -p hgl-ai-build --locked --features integration-tests --lib -- exec::fetch:: exec::toolchain:: exec::source:: exec::local::tests::podman"
 platforms = ["linux", "macos"]
 paths = ["crates/build/src/exec/**", "crates/seatbelt/**", "crates/cap/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
 cargo_group = "hub"
@@ -398,6 +421,26 @@ fi
 """
 platforms = ["linux", "macos"]
 paths = ["crates/hgl-ai/**", "crates/install/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
+memcap_gb = 8
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo"]
+
+[[step]]
+name = "release-profile-override-integration"
+# Anyone can select a Cargo feature for a release build, so the fixtures' install-profile
+# override is compiled only into dev-profile builds (hgl-ai#1871): the release half of
+# that test (the `test` step has the dev half). An older checkout has neither.
+run = """
+if [ -f recipes/hgl-ai.toml ] && ! grep -Fq 'release-profile-override-integration' recipes/hgl-ai.toml; then
+  echo 'skipped: no test-profile override in this checkout'
+else
+  cargo test --release --locked -p hgl-ai-config --all-features --lib test_profile
+fi
+"""
+platforms = ["linux", "macos"]
+paths = ["crates/config/**", "Cargo.toml", "Cargo.lock", ".cargo/**", "recipes/hgl-ai.toml"]
+cargo_group = "checks"
 memcap_gb = 8
 time = "10m"
 parser = "lines"
@@ -528,15 +571,15 @@ needs = ["tool:cargo", "tool:forgejo", "tool:git", "tool:sqlite3", "tool:nats-se
 
 [[step]]
 name = "forge-reads-integration"
-# A Forgejo and a GitHub repository, each read with its own profile token: a loopback
-# Forgejo, a NATS JetStream hub and a scripted gh (hgl-ai#1220).
-run = "cargo test -p hgl-ai --locked --features integration-tests --test forge_reads_live"
+# Profile reads and the protected landing rehearsal on loopback Forgejo and JetStream.
+run = "cargo test -p hgl-ai --locked --features integration-tests --test forge_reads_live -- --show-output"
+env = { HGL_AI_REQUIRE_TWO_UID = "1" }
 platforms = ["linux"]
-paths = ["crates/hgl-ai/**", "crates/forge/**", "crates/release/**", "crates/gh/**", "crates/config/**", "crates/test-hub/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
+paths = ["crates/hgl-ai/**", "crates/forge/**", "crates/release/**", "crates/gh/**", "crates/config/**", "crates/test-hub/**", "crates/install/**", "crates/build/**", "crates/bus/**", "crates/proto/**", "examples/forge-landing.toml", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
 memcap_gb = 8
 time = "15m"
 parser = "lines"
-needs = ["tool:cargo", "tool:forgejo", "tool:git", "tool:nats-server"]
+needs = ["tool:cargo", "tool:forgejo", "tool:git", "tool:nats-server", "tool:podman"]
 
 [[step]]
 name = "web"

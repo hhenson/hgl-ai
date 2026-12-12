@@ -36,6 +36,10 @@ name = "structure"
 required-features = ["integration-tests"]
 
 [[test]]
+name = "test_sleeps"
+required-features = ["integration-tests"]
+
+[[test]]
 name = "test_time"
 required-features = ["integration-tests"]
 

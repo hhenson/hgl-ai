@@ -236,6 +236,10 @@ pub trait System {
     }
     /// Permission bits (`0o777` mask).
     fn mode(&self, p: &Path) -> io::Result<u32>;
+    /// One path unfollowed: a symlink's target, or owner, group and mode bits.
+    fn entry(&self, p: &Path) -> io::Result<hgl_ai_config::builder::Entry> {
+        hgl_ai_config::builder::Entry::of(p)
+    }
     /// Find an executable on the environment's `PATH`.
     fn which(&self, name: &str) -> Option<PathBuf>;
     /// Find an executable on another `PATH` (another user's).
@@ -545,6 +549,9 @@ impl System for DryRun<'_> {
     }
     fn mode(&self, p: &Path) -> io::Result<u32> {
         self.inner.mode(p)
+    }
+    fn entry(&self, p: &Path) -> io::Result<hgl_ai_config::builder::Entry> {
+        self.inner.entry(p)
     }
     fn which(&self, name: &str) -> Option<PathBuf> {
         self.inner.which(name)
@@ -1119,6 +1126,8 @@ pub(crate) mod fake {
         pub confirms: std::cell::Cell<bool>,
         /// How often [`System::sleep`] was asked for; nothing waits.
         pub slept: std::cell::Cell<u32>,
+        /// Run at each [`System::sleep`]: what another process does while this one waits.
+        pub on_sleep: RefCell<Option<Box<dyn Fn()>>>,
         /// Paths outside the fake's root that exist (installed system units).
         pub present: std::rc::Rc<RefCell<std::collections::BTreeSet<PathBuf>>>,
         /// Paths outside the fake's root this process may read.
@@ -1154,6 +1163,7 @@ pub(crate) mod fake {
                 same_dirs: RefCell::new(Vec::new()),
                 confirms: std::cell::Cell::new(true),
                 slept: Default::default(),
+                on_sleep: RefCell::new(None),
                 present: Default::default(),
                 readable: RefCell::new(std::collections::BTreeSet::new()),
                 secrets: RefCell::new(std::collections::VecDeque::new()),
@@ -1236,6 +1246,19 @@ pub(crate) mod fake {
             self.guard(p);
             file_mode(p)
         }
+        /// Outside the fake root, a root-owned 0755 directory: the host's own `/`, `/tmp`.
+        fn entry(&self, p: &Path) -> io::Result<hgl_ai_config::builder::Entry> {
+            if !p.starts_with(&self.root) {
+                return Ok(hgl_ai_config::builder::Entry::Dir(
+                    hgl_ai_config::builder::Stat {
+                        uid: 0,
+                        gid: 0,
+                        mode: 0o755,
+                    },
+                ));
+            }
+            hgl_ai_config::builder::Entry::of(p)
+        }
         fn which(&self, name: &str) -> Option<PathBuf> {
             self.which_on(&self.env.path_var, name)
         }
@@ -1298,6 +1321,9 @@ pub(crate) mod fake {
         }
         fn sleep(&self, _d: Duration) {
             self.slept.set(self.slept.get() + 1);
+            if let Some(f) = self.on_sleep.borrow().as_ref() {
+                f();
+            }
         }
         fn write(&self, p: &Path, data: &[u8], mode: u32) -> io::Result<()> {
             self.guard(p);

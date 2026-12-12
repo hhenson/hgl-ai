@@ -260,9 +260,8 @@ pub fn resolve(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Begun {
     pub change: Change,
-    /// Written now: a refusal of this attempt's request deletes it (row 2). An intent found
-    /// there, a previous attempt's, may have a request in even when it is not `sent` (the
-    /// attempt may have stopped between its request and recording it): kept (row 2a).
+    /// Written by this attempt. A recovered intent can still prove no earlier
+    /// request went out if it retains its pre-dispatch marker.
     pub fresh: bool,
 }
 
@@ -276,12 +275,14 @@ pub fn begin(
     head: &str,
     branch: &str,
     pins: bool,
+    same_patch: bool,
     record: Option<&Progress>,
 ) -> std::result::Result<Begun, String> {
     let fresh = |mut p: Progress| {
         // The branch, so a scan of records can tell a pin landing without GitHub.
         p.branch = Some(branch.to_string()).filter(|b| !b.is_empty());
         p.pins = pins;
+        p.same_patch = same_patch;
         Begun {
             change: Change::Write(Box::new(p)),
             fresh: true,
@@ -309,6 +310,11 @@ pub fn begin(
             let mut n = p.clone();
             n.by = by;
             n.pins |= pins;
+            // A crash can leave sent=false after the forge accepted a request.
+            // Only replace the evidence while dispatch is known not to have begun.
+            if p.pre_dispatch && !p.sent {
+                n.same_patch = same_patch;
+            }
             if n == *p {
                 return Ok(kept(Change::Keep));
             }
@@ -320,6 +326,18 @@ pub fn begin(
         // Not after a MERGE verdict (rules 1, 6); never rewritten (row 18).
         (s, _) => Err(format!("its landing record is {s:?}; left as it is")),
     }
+}
+
+/// Fence the last point before submission. Once this write succeeds, even
+/// losing the acknowledgement cannot let a retry change the carry marker.
+pub(crate) fn dispatch(p: &Progress) -> Change {
+    if !p.pre_dispatch || p.sent {
+        return Change::Keep;
+    }
+    let mut p = p.clone();
+    p.pre_dispatch = false;
+    p.updated_at = hgl_ai_proto::utc_now_stamp();
+    Change::Write(Box::new(p))
 }
 
 /// A bare failed status can complete an earlier answer for the same request.
@@ -359,6 +377,7 @@ pub fn sent(p: &Progress, res: &Merge, fresh: bool, failure: Option<&mut String>
     }
     let mut p = p.clone();
     p.sent = true;
+    p.pre_dispatch = false;
     p.uuid = uuid;
     if let Some(why) = failure {
         p.record_failure(res.uuid(), why);
@@ -393,11 +412,10 @@ pub(crate) fn failed_poll(p: &Progress, res: &Merge, refused: bool) -> Change {
     }
 }
 
-/// Rows 2, 2a and 6, on the verdict REFUSED only (rule 9: open, nothing claimed): the
-/// intent goes when it is `fresh` (this attempt's) and no request of it may be in, or when
-/// GitHub failed the very request it records (`uuid`); a refusal or failure of another
-/// request says nothing about the recorded one.
-pub fn refused(p: &Progress, res: &Merge, fresh: bool) -> Change {
+/// Rows 2, 2a and 6, after read-back confirms refusal. A definitive refusal
+/// retires the first submission even if a prior attempt wrote the intent.
+/// An uncertain earlier submission still needs its own recorded poll result.
+pub fn refused(p: &Progress, res: &Merge, first_request: bool) -> Change {
     match res {
         // Row 6: a poll of the recorded request said it failed (and the read after it shows
         // the pull request open: this verdict). A PUT's answer naming that id is not a poll.
@@ -405,7 +423,7 @@ pub fn refused(p: &Progress, res: &Merge, fresh: bool) -> Change {
         // Row 2: this invocation's own first request refused (HTTP 4xx): nothing of the
         // intent is in. A success that says `failed` is no refusal: its id is recorded and
         // only its poll's failure retires the intent (row 6; r5's finding 8 on #257).
-        Merge::Refused { .. } if fresh && !p.sent => Change::Delete,
+        Merge::Refused { .. } if first_request && !p.sent => Change::Delete,
         _ => Change::Keep,
     }
 }
@@ -419,6 +437,7 @@ pub fn merged(p: Option<&Progress>, m: &LandedMerge, by: Lander) -> Change {
         rec.branch = p.branch.clone();
         rec.pins = p.pins;
         rec.hosted_advisory = p.hosted_advisory.clone();
+        rec.same_patch = p.same_patch;
     }
     Change::Write(Box::new(rec))
 }
@@ -685,6 +704,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn same_patch_marker_follows_the_unsent_attempt_after_restart() {
+        for carried in [true, false] {
+            let mut prior = intent(C, false);
+            prior.same_patch = carried;
+            let retry = |record: &Progress| {
+                begin(C, HEAD, "codex/b", false, !carried, Some(record)).unwrap()
+            };
+            let begun = retry(&prior);
+            assert!(!begun.fresh);
+            let Change::Write(updated) = begun.change else {
+                panic!("retry must persist the changed proof")
+            };
+            assert_eq!(updated.same_patch, !carried);
+            // Dispatch accepted, acknowledgement write interrupted. The
+            // durable record still has sent=false, as do legacy intents.
+            let Change::Write(in_flight) = dispatch(&prior) else {
+                panic!("dispatch must be durable before submission")
+            };
+            assert!(!in_flight.sent && !in_flight.pre_dispatch);
+            assert_eq!(retry(&in_flight).change, Change::Keep);
+            assert_eq!(in_flight.same_patch, carried);
+            prior.sent = true;
+            assert_eq!(retry(&prior).change, Change::Keep);
+        }
+    }
+
     /// Rows 1, 8 and 12 at the merge request.
     #[test]
     fn the_intent_written_before_the_request() {
@@ -696,22 +742,23 @@ mod tests {
         let fresh = |c: std::result::Result<Begun, String>| c.unwrap().fresh;
         // The pins a pin source owes, from configuration, in the fresh intent (the fencing
         // design, section 4).
-        match begin(C, HEAD, "codex/b", true, None).map(|b| b.change) {
+        match begin(C, HEAD, "codex/b", true, false, None).map(|b| b.change) {
             Ok(Change::Write(p)) => assert!(p.pins),
             c => panic!("{c:?}"),
         }
         // Row 1: written now, fresh.
         assert_eq!(
-            w(begin(C, HEAD, "codex/b", false, None)),
+            w(begin(C, HEAD, "codex/b", false, false, None)),
             Some((HEAD.into(), C, false, None))
         );
-        assert!(fresh(begin(C, HEAD, "codex/b", false, None)));
+        assert!(fresh(begin(C, HEAD, "codex/b", false, false, None)));
         // An intent found there, not sent: a previous attempt's, never fresh (finding 4 of
         // r5 on #241: its request may be in).
         assert!(!fresh(begin(
             C,
             HEAD,
             "codex/b",
+            false,
             false,
             Some(&intent(C, false))
         )));
@@ -720,23 +767,34 @@ mod tests {
             HEAD,
             "codex/b",
             false,
+            false,
             Some(&intent(K, false))
         )));
         // A record there, the owner's: kept as it is, `sent` and `uuid` with it.
         let mut sent = intent(K, true);
         sent.uuid = Some("u-1".into());
-        assert_eq!(w(begin(K, HEAD, "codex/b", false, Some(&sent))), None);
+        assert_eq!(
+            w(begin(K, HEAD, "codex/b", false, false, Some(&sent))),
+            None
+        );
         // Row 12: the controller rewrites `by` only.
         assert_eq!(
-            w(begin(C, HEAD, "codex/b", false, Some(&sent))),
+            w(begin(C, HEAD, "codex/b", false, false, Some(&sent))),
             Some((HEAD.into(), C, true, Some("u-1".into())))
         );
         // Never the reverse.
-        assert!(begin(K, HEAD, "codex/b", false, Some(&intent(C, false))).is_err());
+        assert!(begin(K, HEAD, "codex/b", false, false, Some(&intent(C, false))).is_err());
         // Row 8: at another head, a fresh intent.
         let other = "b".repeat(40);
         assert_eq!(
-            w(begin(K, &other, "codex/b", false, Some(&intent(C, true)))),
+            w(begin(
+                K,
+                &other,
+                "codex/b",
+                false,
+                false,
+                Some(&intent(C, true))
+            )),
             Some((other.clone(), K, false, None))
         );
         // Row 18: a merged or unreadable record is not rewritten.
@@ -746,11 +804,12 @@ mod tests {
                 HEAD,
                 "codex/b",
                 false,
+                false,
                 Some(&Progress::recorded(HEAD, Some(M)))
             )
             .is_err()
         );
-        assert!(begin(C, HEAD, "codex/b", false, Some(&Progress::default())).is_err());
+        assert!(begin(C, HEAD, "codex/b", false, false, Some(&Progress::default())).is_err());
     }
 
     #[test]
@@ -883,7 +942,7 @@ mod tests {
             Change::Write(p) => assert_eq!((p.sent, p.uuid), (true, None)),
             c => panic!("{c:?}"),
         }
-        // Row 2: refused, new and this attempt's: deleted. Recovered (not fresh): kept.
+        // Row 2: first request refused, including after a confirmed unsent restart.
         // Row 2a: sent: kept. Row 6: its own poll failed: retired.
         assert_eq!(super::refused(&new, &refused, true), Change::Delete);
         // r5's finding 8 on #257: an answer to the request (not a poll) that says `failed`

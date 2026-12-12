@@ -133,6 +133,8 @@ pub(crate) enum Requests<'a> {
     Landing(Option<&'a GateBuilds>),
     Train(Option<(&'a GateBuilds, &'a LandLock)>),
     Ahead(&'a GateBuilds, &'a LandLock),
+    /// Read-only ahead poll. An unfinished dispatch needs the writer back.
+    InspectAhead,
 }
 
 /// The gate builds one `gh land`, `gh merge-if-clean` or `build gate` has asked for. While
@@ -230,6 +232,7 @@ impl GateBuilds {
 
     fn job(&self, w: &Want<'_>, id: &str) -> Result<BuildJob> {
         Ok(BuildJob {
+            worktree_trigger: None,
             at_ready: self.at_ready,
             train_base: self.ahead.clone().unwrap_or_default(),
             v: BUILD_VERSION,
@@ -341,26 +344,47 @@ fn alive(builders: &[BuilderRecord], label: &str) -> bool {
         .any(|b| b.label == label && b.power.awake() && b.state != "retired")
 }
 
-/// Takes queued jobs: active and reachable.
-fn taking(builders: &[BuilderRecord], label: &str) -> bool {
-    builders
-        .iter()
-        .any(|b| b.label == label && b.power.awake() && b.state == "active" && b.reachable)
+/// A drain keeps its queue, including across a scheduled remote outage.
+fn keeps_queue(builders: &[BuilderRecord], label: &str) -> bool {
+    builders.iter().any(|b| {
+        b.label == label
+            && b.power.awake()
+            && (b.state == "draining" || (b.state == "active" && b.reachable))
+    })
 }
 
 /// The trees that would land, read from the repository's remote once per (head, base)
 /// (hgl-ai#600). One gate evaluation shares one across its verdict names.
 pub(crate) struct LandingTrees {
     url: String,
-    token: Option<String>,
+    /// `None`: the repository's credential cannot be read, so no tree is read.
+    auth: Option<crate::forge::FetchAuth>,
     seen: Mutex<BTreeMap<(String, String), Option<String>>>,
 }
 
 impl LandingTrees {
     pub(crate) fn new(url: String, token: Option<&str>) -> LandingTrees {
+        let auth = crate::forge::FetchAuth::Github(token.map(String::from));
         LandingTrees {
             url,
-            token: token.map(String::from),
+            auth: Some(auth),
+            seen: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// The trees read from `repo`'s own remote with its Git read credential: another
+    /// forge's profile header, never GitHub's `token` (hgl-ai#1894).
+    pub(crate) fn for_repo(s: &crate::Settings, repo: &str, token: Option<&str>) -> LandingTrees {
+        let auth = if s.github_serves(repo) {
+            Some(crate::forge::FetchAuth::Github(token.map(String::from)))
+        } else {
+            crate::forge::git_read_header(s, repo)
+                .ok()
+                .map(crate::forge::FetchAuth::Header)
+        };
+        LandingTrees {
+            url: s.clone_url_for(repo),
+            auth,
             seen: Mutex::new(BTreeMap::new()),
         }
     }
@@ -377,10 +401,15 @@ impl LandingTrees {
         {
             return t.clone();
         }
-        let tree = crate::train::history::merged_tree(&self.url, head, base, self.token.as_deref())
-            .await
-            .ok()
-            .flatten();
+        let tree = match &self.auth {
+            Some(auth) => {
+                crate::train::history::merged_tree_as(&self.url, head, base, auth.git_read())
+                    .await
+                    .ok()
+                    .flatten()
+            }
+            None => None,
+        };
         self.seen
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -397,11 +426,26 @@ impl LandingTrees {
 /// reuse, so the gate builds again as it would without this. Git is read only when a
 /// candidate exists.
 async fn same_tree(bus: &Bus, trees: &LandingTrees, w: &Want<'_>) -> Result<Option<VerdictState>> {
+    let found = tree_verdicts(bus, w, false).await?;
+    if found.is_empty() {
+        return Ok(None);
+    }
+    let Some(tree) = trees.of(w.head, w.main).await else {
+        return Ok(None);
+    };
+    Ok(reuse(&found, &tree))
+}
+
+async fn tree_verdicts(
+    bus: &Bus,
+    w: &Want<'_>,
+    include_own: bool,
+) -> Result<Vec<(String, VerdictValue)>> {
     let prefix = format!("{}{}.", verdict_prefix(w.repo, w.pr), w.name);
     let own = w.key();
     let mut found = Vec::new();
     for key in bus.verdict_keys(&prefix).await? {
-        if key == own || key[prefix.len()..].contains('.') {
+        if (!include_own && key == own) || key[prefix.len()..].contains('.') {
             continue;
         }
         let Some(e) = bus.verdict_get(&key).await? else {
@@ -423,13 +467,7 @@ async fn same_tree(bus: &Bus, trees: &LandingTrees, w: &Want<'_>) -> Result<Opti
             found.push((raw, v));
         }
     }
-    if found.is_empty() {
-        return Ok(None);
-    }
-    let Some(tree) = trees.of(w.head, w.main).await else {
-        return Ok(None);
-    };
-    Ok(reuse(&found, &tree))
+    Ok(found)
 }
 
 /// The reused state among judged `found` values for `tree`: a `pass` when no `fail` of the
@@ -685,7 +723,7 @@ pub(crate) async fn observe(
             .map_or_else(Observed::missing, |v| judged_of(&v)));
     }
     let queued = status == Some(BuildStatus::Queued);
-    if !alive(&builders, &label) || (queued && !taking(&builders, &label)) {
+    if !alive(&builders, &label) || (queued && !keeps_queue(&builders, &label)) {
         return Ok(Observed::missing());
     }
     let running = status == Some(BuildStatus::Running)
@@ -1044,7 +1082,7 @@ async fn resolve(
         Requests::Train(Some((builds, lock))) | Requests::Ahead(builds, lock) => {
             (Some(builds), Some(lock))
         }
-        Requests::Train(None) => (None, None),
+        Requests::Train(None) | Requests::InspectAhead => (None, None),
     };
     let train = matches!(requests, Requests::Train(_));
     let entry = bus.state_get(pair).await?;
@@ -1210,7 +1248,7 @@ async fn resolve(
         } else if run
             .as_ref()
             .is_some_and(|s| s.status == BuildStatus::Queued)
-            && !taking(&builders, label)
+            && !keeps_queue(&builders, label)
         {
             avoid = Some(label);
             lost = Some(format!(
@@ -1250,6 +1288,11 @@ async fn resolve(
                     key: pair.into(),
                     expected: revision,
                 }));
+            }
+            if !d.sent && !moved && matches!(requests, Requests::InspectAhead) {
+                // Recover by the same ID even if the builder is still live.
+                // dispatch() checks whether the publish actually made it.
+                return Ok(VerdictState::Missing(None));
             }
             if !d.sent
                 && !moved
@@ -1534,7 +1577,7 @@ pub async fn gate<G: crate::exec::Gh>(
     {
         return Ok((p.head, main, out));
     }
-    let trees = LandingTrees::new(s.clone_url_for(repo), gh.git_read_token());
+    let trees = LandingTrees::for_repo(s, repo, gh.git_read_token());
     for name in rules.verdicts {
         let st = verdict_state_with(
             Some(bus),

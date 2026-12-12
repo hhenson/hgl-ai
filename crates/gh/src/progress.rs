@@ -51,6 +51,10 @@ pub struct Progress {
     /// later refusal deletes the intent (the addendum's row 2a). Never cleared.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sent: bool,
+    /// Positive proof that no merge submission has started. Cleared durably
+    /// before dispatch. Older records lack this proof even when `sent` is false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) pre_dispatch: bool,
     /// The id GitHub gave the accepted request, to poll.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uuid: Option<String>,
@@ -83,6 +87,9 @@ pub struct Progress {
     /// Bounded report of advisory hosted checks from the gate at merge time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hosted_advisory: Option<String>,
+    /// The gate relied on trial E. Retain this through confirmation and restart.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub same_patch: bool,
     /// Task resolved before notifying its trees, which may disappear before a retry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<u64>,
@@ -99,6 +106,7 @@ impl Progress {
             done: Vec::new(),
             by,
             sent: false,
+            pre_dispatch: true,
             uuid: None,
             last_failure: None,
             retired: false,
@@ -108,6 +116,7 @@ impl Progress {
             landed_body: None,
             config_revisions: Vec::new(),
             hosted_advisory: None,
+            same_patch: false,
             task: None,
             updated_at: hgl_ai_proto::utc_now_stamp(),
         }
@@ -149,6 +158,7 @@ impl Progress {
     pub fn set_merged(&mut self, m: &LandedMerge) {
         self.head = m.head().to_string();
         self.merge = Some(m.merge().to_string());
+        self.pre_dispatch = false;
         self.updated_at = hgl_ai_proto::utc_now_stamp();
     }
 
@@ -370,9 +380,10 @@ mod tests {
         assert_eq!(serde_json::from_str::<Progress>(&text).unwrap(), p);
         assert!(text.contains("\"by\":\"controller\""), "{text}");
         assert!(!text.contains("sent") && !text.contains("uuid"), "{text}");
-        // A record written before `by`, `sent` and `uuid`: the controller's, not sent.
+        // Legacy records are the controller's. They cannot prove no dispatch.
         let old: Progress =
             serde_json::from_str("{\"head\":\"h\",\"done\":[],\"updated_at\":\"t\"}").unwrap();
+        assert!(!old.pre_dispatch);
         assert_eq!(
             (old.by, old.sent, old.uuid),
             (Lander::Controller, false, None)

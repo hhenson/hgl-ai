@@ -717,11 +717,19 @@ pub fn install(sys: &dyn System, o: &SystemOpts) -> Result<Option<String>> {
     if let Some(port) = o.websocket_port {
         inner = inner.arg("--websocket-port").arg(port.to_string());
     }
+    // This install's handoff id: user changes wait from the server step until this
+    // install's own last step, `server user apply --handoff`, ends it (hgl-ai#1624).
+    let handoff = crate::token::generate()?[..16].to_string();
+    inner = inner.args(["--handoff", &handoff]);
     // `sudo -u USER env ... hgl-ai server install ...`: written as `sudo` + those words.
-    let installed = root.attempt(
-        &format!("the server side's configuration, credentials and nats.conf, as {user}"),
-        inner,
-    )??;
+    let why = format!("the server side's configuration, credentials and nats.conf, as {user}");
+    let installed = if o.print_only {
+        // A refused or failed server step stops the script before any unit is published.
+        root.script.push(format!("# {why}\nsudo {inner} || exit 1"));
+        crate::Output::success("")
+    } else {
+        root.attempt(&why, inner)??
+    };
     if o.print_only && o.console {
         // A reinstall can have private settings only the server account can read.
         if !exists && let Some(url) = &o.console_url {
@@ -902,10 +910,37 @@ mv -f "$t" "$1""#;
         &[(hgl_ai_config::CREDENTIAL_ENV, admin.display().to_string())],
     )
     .arg("init");
-    root.step(
-        &format!("provision the streams and buckets as {user}'s admin hub user"),
-        Cmd::new(init.program.clone()).args(init.args.iter().cloned()),
-    )?;
+    let why = format!("provision the streams and buckets as {user}'s admin hub user");
+    if o.print_only {
+        // A failed provisioning stops the script before the handoff ends.
+        root.script.push(format!("# {why}\nsudo {init} || exit 1"));
+    } else {
+        root.step(
+            &why,
+            Cmd::new(init.program.clone()).args(init.args.iter().cloned()),
+        )?;
+    }
+    // The server step left the registry marked `installing`, so user changes have waited
+    // since it ended: under the lock, the hub confirms serving the registry, pending
+    // removals finish, and the mark goes (hgl-ai#1624).
+    let apply = sudo_as(user, &layout, &path, &exe, &[]).args([
+        "server",
+        "user",
+        "apply",
+        "--handoff",
+        &handoff,
+    ]);
+    let why = format!("the hub serves the hub-user registry, under its lock, as {user}");
+    if o.print_only {
+        // As the wait above: the script stops here, before the other services, when the
+        // lock times out or the hub does not take the file.
+        root.script.push(format!("# {why}\nsudo {apply} || exit 1"));
+    } else {
+        root.step(
+            &why,
+            Cmd::new(apply.program.clone()).args(apply.args.iter().cloned()),
+        )?;
+    }
     if o.coord && o.keep_token {
         root.note("the coordinator's GitHub token: kept (--keep-token)");
     } else if o.coord {
@@ -1462,6 +1497,8 @@ mod tests {
             "#   tailscale serve --bg --https=9443 --set-path /telemetry/view http://127.0.0.1:5130",
             "# wait until the hub answers at the server side's configured address\nsudo -u hgl-ai env -i HOME=/var/lib/hgl-ai",
             "/usr/local/bin/hgl-ai server wait --timeout 60 || exit 1\n# provision",
+            " init || exit 1\n# the hub serves the hub-user registry",
+            " server user apply --handoff ",
             "HGL_AI_HUB_CREDENTIAL=/var/lib/hgl-ai/.config/hgl-ai/hub-users/hub-admin.cred",
             " init",
             "sudo systemctl restart hgl-ai-console.service",
@@ -1666,6 +1703,89 @@ mod tests {
             "the token step runs as the server user: {runs:?}"
         );
         assert!(f.output().contains("Next, on this host, as yourself:"));
+    }
+
+    /// hgl-ai#1624: the server user's registry step after the hub starts must pass;
+    /// a lock that stays held or a hub that does not take the file stops the install
+    /// before provisioning and the other services.
+    #[test]
+    fn a_failed_registry_apply_stops_before_provisioning() {
+        let d = tempfile::tempdir().unwrap();
+        let f = fake(d.path(), Os::Linux, true);
+        let base = f.respond.replace(Box::new(|_| Output::success("")));
+        f.on(move |c| {
+            if c.program == "sudo" && c.args.windows(3).any(|w| w == ["server", "user", "apply"]) {
+                Output::failure(1, "another hub-user change still holds hub-users.lock")
+            } else {
+                base(c)
+            }
+        });
+        *f.secrets.borrow_mut() = ["ghp_secret".to_string()].into();
+        assert!(install(&f, &opts(false)).is_err());
+        let runs = f.runs();
+        let apply = runs
+            .iter()
+            .position(|r| r.contains(" server user apply"))
+            .expect("the registry step ran");
+        // The install's own handoff id, from its server step to its last step.
+        let id = |r: &str| r.split_once("--handoff ").map(|(_, t)| t[..16].to_string());
+        let child = runs
+            .iter()
+            .find(|r| r.contains(" server install "))
+            .and_then(|r| id(r))
+            .expect("the server step carries a handoff id");
+        assert_eq!(id(&runs[apply]), Some(child));
+        assert!(
+            runs[..apply]
+                .iter()
+                .any(|r| r == "sudo systemctl restart hgl-ai-hub.service"),
+            "after the hub starts: {runs:?}"
+        );
+        assert_eq!(apply, runs.len() - 1, "nothing after it ran: {runs:?}");
+    }
+
+    /// hgl-ai#1624, round 4: a failed provisioning stops the install before its last
+    /// step, so the handoff mark stays and user changes keep waiting; the printed script
+    /// stops there too.
+    #[test]
+    fn a_failed_init_never_ends_the_handoff() {
+        let d = tempfile::tempdir().unwrap();
+        let f = fake(d.path(), Os::Linux, true);
+        let base = f.respond.replace(Box::new(|_| Output::success("")));
+        f.on(move |c| {
+            if c.program == "sudo" && c.args.last().is_some_and(|a| a == "init") {
+                Output::failure(1, "provisioning the hub")
+            } else {
+                base(c)
+            }
+        });
+        *f.secrets.borrow_mut() = ["ghp_secret".to_string()].into();
+        assert!(install(&f, &opts(false)).is_err());
+        let runs = f.runs();
+        assert!(
+            runs.last().is_some_and(|r| r.ends_with(" init")),
+            "{runs:?}"
+        );
+        assert!(
+            !runs.iter().any(|r| r.contains(" server user apply")),
+            "{runs:?}"
+        );
+
+        let script = install(&fake(d.path(), Os::Linux, false), &opts(true))
+            .unwrap()
+            .unwrap();
+        let init = script.find(" init || exit 1\n").expect("guarded init");
+        let apply = script.find(" server user apply --handoff ").unwrap();
+        assert!(init < apply, "{script}");
+        // Round 5: a refused server step (an active handoff) stops the script before any
+        // unit is published, so it neither restarts the hub nor runs its own apply.
+        let step = script.find(" server install --same-user").unwrap();
+        let end = step + script[step..].find('\n').unwrap();
+        assert!(script[step..end].ends_with(" || exit 1"), "{script}");
+        let unit = script
+            .find("/etc/systemd/system/hgl-ai-hub.service")
+            .unwrap();
+        assert!(end < unit, "{script}");
     }
 
     #[test]

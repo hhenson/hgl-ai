@@ -242,6 +242,7 @@ const RECIPE: &str = include_str!("../../../recipes/hgl-ai.toml");
 const MIGRATED: &[&str] = &[
     "deployment-literals",
     "structure",
+    "test-sleeps",
     "test-time",
     "timer-loops",
     "test-workspace",

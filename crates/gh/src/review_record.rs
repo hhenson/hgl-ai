@@ -22,6 +22,8 @@ pub use report::post_status;
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ReviewRecord {
     pub tier: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub carried: Option<String>,
     pub batch: Option<u64>,
     pub rounds: usize,
     pub reviewer_turns: usize,
@@ -190,6 +192,7 @@ pub(crate) async fn landed_line<F: Forge>(
 ) -> Result<String> {
     let mut record = ReviewRecord {
         tier: merge.review_tier,
+        carried: merge.same_patch.then(|| "same-patch".into()),
         ..ReviewRecord::default()
     };
     let Some(at) = merge.merged_at else {

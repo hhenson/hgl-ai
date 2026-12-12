@@ -118,8 +118,10 @@ async fn collect(ctx: &Ctx, runtimes: &[Runtime], dry_run: bool) -> anyhow::Resu
             Collected::Record(mut r) => {
                 r.label = labels.get(&r.account).cloned();
                 let key = r.key();
+                let put = bus.usage_put(&r).await;
                 // This host's other logins of the runtime are no longer current, whether
-                // or not this observation was the newest of the login.
+                // or not this observation was the newest of the login. After the put, as
+                // the bridge does: a login of the same second is ordered by its write.
                 let replaced = match bus.usage_supersede(&r).await {
                     Ok(keys) => keys,
                     Err(e) => {
@@ -136,7 +138,7 @@ async fn collect(ctx: &Ctx, runtimes: &[Runtime], dry_run: bool) -> anyhow::Resu
                 } else {
                     format!("; replaced {}", replaced.join(", "))
                 };
-                match bus.usage_put(&r).await {
+                match put {
                     Ok(UsagePut::Written { revision, .. }) => (
                         format!(
                             "{key}: {} bucket{}, written{note}",

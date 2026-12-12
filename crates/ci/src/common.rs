@@ -220,6 +220,17 @@ impl CountCheck {
         print: bool,
         scan: impl FnOnce() -> Result<Counts>,
     ) -> Result<u8> {
+        self.run_judged(root, print, scan, || Ok(Vec::new()))
+    }
+
+    /// `run`, with the errors `judge` adds once the baseline has parsed.
+    pub(crate) fn run_judged(
+        &self,
+        root: &Path,
+        print: bool,
+        scan: impl FnOnce() -> Result<Counts>,
+        judge: impl FnOnce() -> Result<Vec<String>>,
+    ) -> Result<u8> {
         if print {
             let found = scan()?;
             let mut rows = Vec::new();
@@ -235,7 +246,8 @@ impl CountCheck {
         }
         let entries = self.parse(&optional(root, self.baseline)?)?;
         let found = scan()?;
-        let errors = self.compare(&entries, &found);
+        let mut errors = self.compare(&entries, &found);
+        errors.extend(judge()?);
         for error in &errors {
             eprintln!("{error}");
         }

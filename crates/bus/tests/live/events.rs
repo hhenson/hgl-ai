@@ -702,6 +702,28 @@ async fn sidecars_match_notes_and_usage_and_fail_best_effort(layout: Layout) {
         }
     }
 
+    // hgl-ai#1587: a digit-leading seat's Ready and a digit-leading host's usage keep
+    // their events.
+    let mut ready = Note::new(seat("9w"), seat("controller"), Kind::Ready, "ready");
+    ready.created_at = "20261205T041300Z".into();
+    ready.repo = Some("hgl-ai".into());
+    ready.issue = 1587;
+    ready.head = Some("f53393f1a64070639cdb34a8ad9ef0a752ce3101".into());
+    bus.send(&ready).await.unwrap();
+    let digit_ready = Event::for_note(&ready).unwrap();
+    bus.publish_hub_event(&digit_ready).await.unwrap();
+    assert_eq!(
+        bus.event_find(&digit_ready.id).await.unwrap(),
+        Some(digit_ready)
+    );
+    let mut digit_host = usage("9host", "20261205T041300Z");
+    digit_host.account = hgl_ai_proto::account_fingerprint("digit-host");
+    bus.usage_put(&digit_host).await.unwrap();
+    let id = Event::for_usage(&digit_host).id;
+    let found = bus.event_find(&id).await.unwrap().expect("the usage event");
+    assert_eq!(found.by, "9host");
+    assert_eq!(found.usage, Some(digit_host));
+
     let mut invalid = sidecar.clone();
     invalid.by = "INVALID".into();
     let before = hgl_ai_bus::event_publish_failure_count();

@@ -265,7 +265,13 @@ pub trait ForgeWrite: Forge {
     ) -> impl Future<Output = Result<()>> + Send;
 
     /// Post a comment, or report that the forge declined this identity (nothing written).
-    /// Any other failure is an error. Once-only is the caller's: it reads the comments back.
+    /// Any other failure is an error that leaves the outcome unknown: the comment may be
+    /// stored. Once-only is the caller's: a retry reads the comments back first.
+    ///
+    /// What settles `Posted` is the provider's (hgl-ai#1838). Forgejo's success status does,
+    /// so a body that then does not read is `Posted` with no time. GitHub's answer is read
+    /// through `gh`, so one that does not read is an error. A transport lost after the write
+    /// is an error on both.
     fn post_comment_unless_declined(
         &self,
         repo: &str,

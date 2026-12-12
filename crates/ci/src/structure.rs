@@ -389,7 +389,7 @@ fn scan(root: &Path, groups: &BTreeMap<String, String>) -> Result<Scan> {
     Ok(result)
 }
 
-fn merge_base(root: &Path, reference: Option<&str>) -> Result<(String, String)> {
+pub(crate) fn merge_base(root: &Path, reference: Option<&str>) -> Result<(String, String)> {
     let refs = reference.map_or_else(|| vec!["origin/main", "main"], |r| vec![r]);
     for candidate in refs {
         let found = git_output(root, &["merge-base", "HEAD", candidate])?;
@@ -401,20 +401,20 @@ fn merge_base(root: &Path, reference: Option<&str>) -> Result<(String, String)> 
         }
     }
     bail!(
-        "no merge base with {}; the check needs one (CRATE-5)",
+        "no merge base with {}; the check needs one",
         reference.unwrap_or("origin/main or main")
     )
 }
 
 #[derive(Default)]
-struct Diff {
-    moved: BTreeMap<String, String>,
+pub(crate) struct Diff {
+    pub(crate) moved: BTreeMap<String, String>,
     added: BTreeSet<String>,
     removed: BTreeSet<String>,
     modified: BTreeSet<String>,
 }
 
-fn renames(root: &Path, commit: &str) -> Result<Diff> {
+pub(crate) fn renames(root: &Path, commit: &str) -> Result<Diff> {
     let output = git(
         root,
         &[

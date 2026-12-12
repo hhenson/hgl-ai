@@ -24,6 +24,7 @@ use super::intent::{self, Delivery, Intent};
 use super::{
     Binding, Block, LandingProof, Phase, Sequence, TaskSequence, Verdict, digest, key, lease_name,
 };
+use crate::cap::Admission;
 use crate::forge::Forge;
 use crate::{Result, Settings, invalid, state};
 
@@ -228,6 +229,7 @@ pub fn wake_keys() -> Vec<&'static str> {
     vec![
         state::KEY_LANDED,
         state::KEY_PRS,
+        hgl_ai_proto::capacity::KEY,
         dispatch_hold::KEY,
         "mode",
         usage_dispatch::KEY,
@@ -306,6 +308,12 @@ pub async fn serve<F: Forge>(
     }
 }
 
+enum ClaimStop {
+    Blocked(Vec<Reported>),
+    Complete,
+    Changed,
+}
+
 impl<F: Forge> TaskSequence<'_, F> {
     async fn load(&self) -> Result<Option<(Sequence, u64)>> {
         let (entry, revision) = self.bus.state_last(&key(self.task)).await?;
@@ -374,10 +382,16 @@ impl<F: Forge> TaskSequence<'_, F> {
         holder: &str,
         lease: &mut Lease,
     ) -> Result<Option<Outcome>> {
-        let Some(status) = Box::pin(self.status(settings, now)).await? else {
+        let Some((mut sequence, revision)) = self.load().await? else {
             return Ok(Some(Outcome::Unregistered));
         };
-        let Some((mut sequence, revision)) = self.load().await? else {
+        if matches!(
+            sequence.intent.as_ref().map(|i| &i.delivery),
+            Some(Delivery::Claimed | Delivery::Publishing { .. })
+        ) {
+            return Box::pin(self.deliver(settings, sequence, revision, now, lease)).await;
+        }
+        let Some(status) = Box::pin(self.status(settings, now)).await? else {
             return Ok(Some(Outcome::Unregistered));
         };
         if revision != status.revision {
@@ -392,7 +406,7 @@ impl<F: Forge> TaskSequence<'_, F> {
         if let Some(intent) = sequence.intent.clone() {
             match intent.delivery {
                 Delivery::Claimed | Delivery::Publishing { .. } => {
-                    return self.deliver(sequence, revision, now, lease).await;
+                    unreachable!("claims reconciled before reading status")
                 }
                 Delivery::Ambiguous { since, .. } => {
                     let reason = Reported {
@@ -517,9 +531,79 @@ impl<F: Forge> TaskSequence<'_, F> {
         }
     }
 
+    /// Only an unbound, unsent claim needs eligibility checks. Read the parent
+    /// after the predecessor, owner-question labels and other dispatch inputs.
+    async fn check_claim(
+        &self,
+        settings: &Settings,
+        sequence: &Sequence,
+        revision: u64,
+        now: DateTime<Utc>,
+    ) -> Result<Option<ClaimStop>> {
+        let started = sequence.intent.as_ref().expect("claimed intent");
+        let proof = sequence.completed.last().expect("claim has a predecessor");
+        let prior = self
+            .forge
+            .pull_identity(&self.task.repo, proof.binding.pr)
+            .await?;
+        let dispatch = Box::pin(self.due_dispatch(
+            settings,
+            now,
+            &started.recipient,
+            &sequence.plan.items[sequence.completed.len()],
+            proof,
+            Some(&prior.pr.branch),
+        ))
+        .await;
+        let Some(status) = Box::pin(self.status(settings, now)).await? else {
+            return Ok(Some(ClaimStop::Changed));
+        };
+        if status.revision != revision {
+            return Ok(Some(ClaimStop::Changed));
+        }
+        if status.phase == Phase::ParentClosed {
+            return Ok(Some(ClaimStop::Complete));
+        }
+        let dispatch = if status.phase == Phase::Unbound {
+            dispatch
+        } else {
+            status.dispatch
+        };
+        if let Verdict::Blocked { reasons } = dispatch.verdict {
+            return Ok(Some(ClaimStop::Blocked(
+                reasons.iter().map(Reported::from).collect(),
+            )));
+        }
+        if dispatch.start != Some(started.start) || dispatch.item != started.item {
+            return Ok(Some(ClaimStop::Blocked(vec![Reported {
+                code: "assignment_changed".into(),
+                reference: started.item.clone(),
+                since: utc_stamp(now),
+                detail: "the current start no longer matches the claim".into(),
+                clears: "reconcile the assignment and recheck the item".into(),
+            }])));
+        }
+        Ok(None)
+    }
+
+    async fn check_hub_gates(
+        &self,
+        settings: &Settings,
+        recipient: &Seat,
+        revision: u64,
+    ) -> Result<Option<ClaimStop>> {
+        if self.bus.state_last(&key(self.task)).await?.1 != revision {
+            return Ok(Some(ClaimStop::Changed));
+        }
+        let blocks = self.publication_blocks(settings, recipient, Utc::now).await;
+        Ok((!blocks.is_empty())
+            .then(|| ClaimStop::Blocked(blocks.iter().map(Reported::from).collect())))
+    }
+
     /// Publish a claimed start once: reconcile its message ID with the retained notes first.
     async fn deliver(
         &self,
+        settings: &Settings,
         mut sequence: Sequence,
         revision: u64,
         now: DateTime<Utc>,
@@ -535,23 +619,100 @@ impl<F: Forge> TaskSequence<'_, F> {
         let mut revision = revision;
         let mut delivery = started.reconcile_delivery(self.bus, lease).await?;
         if delivery == Delivery::Claimed {
+            if sequence.binding.is_some() {
+                // A manual bind already started this item. Retire only the
+                // unpublished claim at the revision whose binding we saw.
+                sequence.intent = None;
+                self.save(&sequence, revision).await?;
+                return Ok(None);
+            }
             let note = self.instruction(&sequence, &started)?;
-            // The reservation CAS invalidates any pending edit of this revision.
-            // If an edit already won, we cannot send. If we stall after the CAS,
-            // the editor can close this exact stream position before transferring.
-            let position = self.bus.reserve_note_position().await?;
-            sequence.intent.as_mut().expect("claimed intent").delivery = Delivery::Publishing {
-                after: position.after,
-                stream_created: Some(position.stream_created.clone()),
+            let recheck = Box::pin(self.check_claim(settings, &sequence, revision, now));
+            let hub_gates = Box::pin(self.check_hub_gates(settings, &started.recipient, revision));
+            let publish = async {
+                // Only reserve the broker position after both guards pass.
+                // The CAS fences edits and lets a transfer close this position.
+                let position = self.bus.reserve_note_position().await?;
+                let mut publishing = sequence.clone();
+                publishing.intent.as_mut().expect("claimed intent").delivery =
+                    Delivery::Publishing {
+                        after: position.after,
+                        stream_created: Some(position.stream_created.clone()),
+                    };
+                lease.refresh().await?;
+                revision = self.save(&publishing, revision).await?;
+                lease.refresh().await?;
+                // The reservation CAS can stall after the first gate read.
+                // Leave Publishing intact on refusal so the next pass fences
+                // and reconciles this exact position before it retries.
+                if let Some(stop) = self
+                    .check_hub_gates(settings, &started.recipient, revision)
+                    .await?
+                {
+                    return Ok(Admission::Refused(stop));
+                }
+                Ok(Admission::Sent(
+                    self.bus
+                        .send_with_id_after(&note, &started.message_id, &position)
+                        .await?,
+                ))
             };
-            lease.refresh().await?;
-            revision = self.save(&sequence, revision).await?;
-            lease.refresh().await?;
-            let seq = self
-                .bus
-                .send_with_id_after(&note, &started.message_id, &position)
+            let attempt = if note.kind == Kind::Assign {
+                let dispatch = crate::cap::Dispatch::new(
+                    settings,
+                    self.bus,
+                    crate::exec::GhLaunch::Unattended,
+                );
+                let refused = |why| {
+                    ClaimStop::Blocked(vec![Reported {
+                        code: "dispatch_capacity".into(),
+                        reference: started.item.clone(),
+                        since: utc_stamp(now),
+                        detail: why,
+                        clears: "retry when capacity is available".into(),
+                    }])
+                };
+                Box::pin(dispatch.guarded(
+                    &note,
+                    None,
+                    None,
+                    refused,
+                    (recheck, hub_gates),
+                    publish,
+                ))
                 .await?
-                .seq;
+            } else if let Some(stop) = recheck.await? {
+                Admission::Refused(stop)
+            } else if let Some(stop) = hub_gates.await? {
+                Admission::Refused(stop)
+            } else {
+                publish.await?
+            };
+            let seq = match attempt {
+                Admission::Sent(receipt) => receipt.seq,
+                Admission::Refused(ClaimStop::Changed) => return Ok(None),
+                Admission::Refused(ClaimStop::Complete) => {
+                    self.clear().await?;
+                    return Ok(Some(Outcome::Complete));
+                }
+                Admission::Refused(ClaimStop::Blocked(reasons)) => {
+                    let codes = reasons.iter().map(|r| r.code.clone()).collect();
+                    self.record(
+                        settings,
+                        &started.sender,
+                        now,
+                        &sequence,
+                        &started.item,
+                        sequence.completed.last(),
+                        reasons,
+                    )
+                    .await?;
+                    return Ok(Some(Outcome::Blocked {
+                        item: started.item,
+                        codes,
+                    }));
+                }
+            };
             delivery = Delivery::Queued {
                 seq,
                 at: utc_stamp(now),
