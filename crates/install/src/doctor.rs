@@ -425,18 +425,28 @@ async fn run_inner(
                 "give each client its own hub user: docs/install-profiles.md, Hub users",
             )
         } else {
-            let n = c.server.as_ref().map(|_| {
+            let reg = c.server.as_ref().map(|_| {
                 crate::users::Registry::load(sys, &env.expand(&c.paths.data_dir))
-                    .map(|r| r.users.len())
-                    .unwrap_or(0)
+                    .unwrap_or_default()
             });
-            Check::ok(
-                "hub auth",
-                match n {
-                    Some(n) => format!("hub users ({n} registered)"),
-                    None => "hub user".to_string(),
-                },
-            )
+            match reg {
+                // A removal the hub has not confirmed serving: the old credential may
+                // still work (hgl-ai#1623).
+                Some(r) if !r.revoking.is_empty() => Check::warn(
+                    "hub auth",
+                    format!(
+                        "hub users ({} registered); removal not confirmed by the hub: {}",
+                        r.users.len(),
+                        r.revoking.join(", ")
+                    ),
+                    "finish each with `hgl-ai server user remove <name>` on the hub host",
+                ),
+                Some(r) => Check::ok(
+                    "hub auth",
+                    format!("hub users ({} registered)", r.users.len()),
+                ),
+                None => Check::ok("hub auth", "hub user"),
+            }
         });
         let mut health_cfg = c.clone();
         health_cfg.hub.token_file = env.expand(shown).display().to_string();
@@ -5340,6 +5350,32 @@ base = "https://api.kimi.example.test/coding/v1"
         assert_eq!(auth.level, Level::Warn);
         assert!(auth.detail.contains("publish as the owner"), "{auth:?}");
         assert!(!any_fail(&cs));
+    }
+
+    /// hgl-ai#1623: on the hub host, a removal the hub has not confirmed is a warning.
+    #[tokio::test]
+    async fn warns_on_an_unconfirmed_hub_user_removal() {
+        let d = tempfile::tempdir().unwrap();
+        let f = healthy(d.path());
+        let mut cfg = crate::load_config(&f, &f.env).unwrap().unwrap();
+        cfg.server = Some(hgl_ai_config::Server {
+            auth: hgl_ai_config::HubAuth::Users,
+            ..Default::default()
+        });
+        crate::save_config(&f, &f.env, &cfg).unwrap();
+        let auth = |cs: &[Check]| cs.iter().find(|c| c.name == "hub auth").cloned().unwrap();
+        assert_eq!(auth(&run(&f, &FakeHub::up()).await).level, Level::Ok);
+        let data = f.env.expand(&cfg.paths.data_dir);
+        let mut reg = crate::users::Registry::default();
+        reg.revoke("gone");
+        reg.save(&f, &data).unwrap();
+        let w = auth(&run(&f, &FakeHub::up()).await);
+        assert_eq!(w.level, Level::Warn);
+        assert!(w.detail.contains("not confirmed by the hub: gone"), "{w:?}");
+        assert!(
+            w.fix.as_deref().unwrap().contains("server user remove"),
+            "{w:?}"
+        );
     }
 
     #[tokio::test]

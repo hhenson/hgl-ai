@@ -338,6 +338,10 @@ pub async fn install(sys: &dyn System, hub: &impl Hub, o: &ServerOpts) -> Result
 
     let shown = env.contract(&token_path);
     let conf = data_dir.join("nats.conf");
+    // Held through the hub's start on the new file, like every registry writer's.
+    let _registry = (srv.auth == HubAuth::Users)
+        .then(|| lock_registry(sys, &data_dir))
+        .transpose()?;
     // The credentials the hub's own services use, and whether this host's client
     // credential changed (its bridge then restarts).
     let mut creds = ServiceCreds::default();
@@ -425,6 +429,12 @@ pub async fn install(sys: &dyn System, hub: &impl Hub, o: &ServerOpts) -> Result
                 reg.users.len(),
                 env.contract(&users::registry_path(&data_dir))
             ));
+            for n in &reg.revoking {
+                sys.say(&format!(
+                    "hub user {n}: its removal is not confirmed yet; finish it with \
+                     `hgl-ai server user remove {n}`"
+                ));
+            }
             nats::render_conf_ws(
                 &srv.listen,
                 srv.port,
@@ -693,6 +703,50 @@ fn hub_config(sys: &dyn System) -> Result<(Config, hgl_ai_config::Server)> {
     Ok((cfg, srv))
 }
 
+/// `<data_dir>/hub-users.lock`: one writer of the registry at a time, from its load
+/// through the hub serving the result (hgl-ai#1624).
+const REGISTRY_LOCK: &str = "hub-users.lock";
+/// How long a registry change waits for another to finish: a reload with its probe, or
+/// a restart.
+const REGISTRY_WAIT: Duration = Duration::from_secs(300);
+const REGISTRY_POLL: Duration = Duration::from_secs(1);
+
+/// Wait for and hold the registry lock until the guard drops.
+fn lock_registry(sys: &dyn System, data_dir: &Path) -> Result<Box<dyn std::any::Any>> {
+    sys.mkdir(data_dir).map_err(io_at(data_dir))?;
+    let p = data_dir.join(REGISTRY_LOCK);
+    let mut waited = Duration::ZERO;
+    loop {
+        match sys.lock_exclusive(&p) {
+            Ok(guard) => return Ok(guard),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(e) => return Err(io_at(&p)(e)),
+        }
+        let shown = sys.env().contract(&p);
+        if waited >= REGISTRY_WAIT {
+            return Err(other(format!(
+                "another hub-user change still holds {shown} after {} s: nothing changed; \
+                 rerun once it finishes",
+                REGISTRY_WAIT.as_secs()
+            )));
+        }
+        if waited.is_zero() {
+            sys.say(&format!("waiting for another hub-user change ({shown})"));
+        }
+        sys.sleep(REGISTRY_POLL);
+        waited += REGISTRY_POLL;
+    }
+}
+
+/// The hub serves `reg` (or has no users to serve): no removed user is pending any more.
+fn confirm_revoked(sys: &dyn System, data_dir: &Path, reg: &mut Registry) -> Result<()> {
+    if reg.revoking.is_empty() {
+        return Ok(());
+    }
+    reg.revoking.clear();
+    reg.save(sys, data_dir)
+}
+
 /// How [`apply_users`] made the hub serve the new registry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UsersApplied {
@@ -814,6 +868,7 @@ pub async fn user_add(
     let (cfg, srv) = hub_config(sys)?;
     let env = sys.env();
     let data_dir = env.expand(&cfg.paths.data_dir);
+    let _registry = lock_registry(sys, &data_dir)?;
     let mut reg = Registry::load(sys, &data_dir)?;
     let cred = match nkey {
         Some(k) => {
@@ -869,6 +924,7 @@ pub async fn user_add(
     };
     reg.save(sys, &data_dir)?;
     let applied = apply_users(sys, &cfg, &srv, &reg)?;
+    confirm_revoked(sys, &data_dir, &mut reg)?;
     let _ = hub;
     Ok(UserAdded {
         cred,
@@ -876,20 +932,35 @@ pub async fn user_add(
     })
 }
 
-/// `hgl-ai server user remove NAME`: the hub refuses its credential from then on.
+/// `hgl-ai server user remove NAME`: the hub refuses its credential from then on. The
+/// removal stays pending in the registry until the hub serves it, so a rerun after an
+/// interruption or an unapplied change finishes it (hgl-ai#1623).
 pub fn user_remove(sys: &dyn System, name: &str) -> Result<bool> {
     let (cfg, srv) = hub_config(sys)?;
     let env = sys.env();
     let data_dir = env.expand(&cfg.paths.data_dir);
+    let _registry = lock_registry(sys, &data_dir)?;
     let mut reg = Registry::load(sys, &data_dir)?;
-    if !reg.remove(name) {
+    if reg.remove(name) {
+        reg.revoke(name);
+        reg.save(sys, &data_dir)?;
+    } else if reg.is_revoking(name) {
+        sys.say(&format!(
+            "hub user {name}: finishing its unconfirmed removal"
+        ));
+    } else {
         return Ok(false);
     }
-    reg.save(sys, &data_dir)?;
     let cred = users::cred_path(&env.config_dir(), name);
     sys.remove_file(&cred).map_err(io_at(&cred))?;
     sys.say(&format!("removed hub user {name}"));
-    apply_users(sys, &cfg, &srv, &reg)?;
+    apply_users(sys, &cfg, &srv, &reg).map_err(|e| {
+        other(format!(
+            "{e}; the removal of hub user {name} stays pending: rerun \
+             `hgl-ai server user remove {name}` to finish it"
+        ))
+    })?;
+    confirm_revoked(sys, &data_dir, &mut reg)?;
     Ok(true)
 }
 
@@ -1816,6 +1887,157 @@ mod tests {
                 .is_err(),
             "not a hub host"
         );
+    }
+
+    /// The registry's key of `name`, and whether the hub's file grants it.
+    fn key_of(f: &Fake, name: &str) -> String {
+        user_list(f)
+            .unwrap()
+            .into_iter()
+            .find(|u| u.name == name)
+            .unwrap()
+            .nkey
+    }
+
+    fn served(f: &Fake, key: &str) -> bool {
+        std::fs::read_to_string(f.env.home.join(".local/share/hgl-ai/nats.conf"))
+            .unwrap()
+            .contains(key)
+    }
+
+    /// hgl-ai#1623: a removal stopped right after the registry save, or one the hub did not
+    /// take, stays pending; a rerun finishes it.
+    #[tokio::test]
+    async fn an_interrupted_revocation_is_finished_by_a_rerun() {
+        let d = tempfile::tempdir().unwrap();
+        let f = fake(d.path(), Os::Linux);
+        let hub = FakeHub::up();
+        install(&f, &hub, &ServerOpts::default()).await.unwrap();
+        let data = f.env.home.join(".local/share/hgl-ai");
+        let cred = user_add(&f, &hub, "gone", Role::Seat, None, false)
+            .await
+            .unwrap()
+            .cred
+            .unwrap();
+        let key = key_of(&f, "gone");
+        assert!(served(&f, &key));
+
+        // Stopped right after the save: the credential cannot be removed.
+        std::fs::remove_file(&cred).unwrap();
+        std::fs::create_dir_all(cred.join("held")).unwrap();
+        assert!(user_remove(&f, "gone").is_err());
+        let reg = Registry::load(&f, &data).unwrap();
+        assert!(reg.get("gone").is_none());
+        assert_eq!(reg.revoking, ["gone"]);
+        assert!(served(&f, &key), "the hub still takes the old key");
+        // The pending removal survives another writer that does not reach the hub.
+        let other = Registry::load(&f, &data).unwrap();
+        other.save(&f, &data).unwrap();
+        assert_eq!(Registry::load(&f, &data).unwrap().revoking, ["gone"]);
+
+        std::fs::remove_dir_all(&cred).unwrap();
+        std::fs::write(&cred, "stale copy").unwrap();
+        assert!(user_remove(&f, "gone").unwrap(), "the rerun finishes it");
+        assert!(f.output().contains("finishing its unconfirmed removal"));
+        assert!(!cred.exists());
+        assert!(!served(&f, &key));
+        assert!(Registry::load(&f, &data).unwrap().revoking.is_empty());
+        assert!(!user_remove(&f, "gone").unwrap(), "nothing left to do");
+
+        // The hub does not take the new file: pending, named in the error.
+        user_add(&f, &hub, "b", Role::Seat, None, false)
+            .await
+            .unwrap();
+        let key = key_of(&f, "b");
+        f.serves.set(false);
+        let err = user_remove(&f, "b").unwrap_err().to_string();
+        assert!(err.contains("not applied"), "{err}");
+        assert!(
+            err.contains("rerun `hgl-ai server user remove b` to finish it"),
+            "{err}"
+        );
+        assert_eq!(Registry::load(&f, &data).unwrap().revoking, ["b"]);
+        f.serves.set(true);
+        assert!(user_remove(&f, "b").unwrap());
+        assert!(!served(&f, &key));
+        assert!(Registry::load(&f, &data).unwrap().revoking.is_empty());
+
+        // Any change the hub confirms serving confirms the pending removal too.
+        user_add(&f, &hub, "c", Role::Seat, None, false)
+            .await
+            .unwrap();
+        f.serves.set(false);
+        assert!(user_remove(&f, "c").is_err());
+        f.serves.set(true);
+        user_add(&f, &hub, "d", Role::Seat, None, false)
+            .await
+            .unwrap();
+        assert!(Registry::load(&f, &data).unwrap().revoking.is_empty());
+    }
+
+    /// hgl-ai#1624: every registry writer holds one lock from the load through the hub
+    /// serving the result, so a change overlapping another waits for it instead of saving
+    /// a stale copy; both changes hold in the hub's file.
+    #[tokio::test]
+    async fn registry_writers_take_turns_and_both_changes_hold() {
+        let d = tempfile::tempdir().unwrap();
+        let f = fake(d.path(), Os::Linux);
+        let hub = FakeHub::up();
+        install(&f, &hub, &ServerOpts::default()).await.unwrap();
+        let data = f.env.home.join(".local/share/hgl-ai");
+        user_add(&f, &hub, "a", Role::Seat, None, false)
+            .await
+            .unwrap();
+        let a = key_of(&f, "a");
+
+        // Another process holds the lock: each writer waits, then gives up untouched.
+        let before = Registry::load(&f, &data).unwrap();
+        let held = lock_registry(&f, &data).unwrap();
+        let waits = (REGISTRY_WAIT.as_secs() / REGISTRY_POLL.as_secs()) as u32;
+        let busy = "another hub-user change still holds";
+        let err = user_add(&f, &hub, "x", Role::Seat, None, false)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(busy), "{err}");
+        assert_eq!(f.slept.get(), waits);
+        let err = user_remove(&f, "a").unwrap_err().to_string();
+        assert!(err.contains(busy), "{err}");
+        let err = install(&f, &hub, &ServerOpts::default())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(busy), "{err}");
+        assert_eq!(Registry::load(&f, &data).unwrap(), before);
+        assert!(f.output().contains("waiting for another hub-user change"));
+        drop(held);
+
+        // A remove of `a` starts while an add of `b` reloads the hub: it waits for the add.
+        let mut g = fake(d.path(), Os::Linux);
+        g.held_locks = f.held_locks.clone();
+        let during = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let seen = during.clone();
+        f.on(move |c| {
+            if c.program == "systemctl" && seen.borrow().is_none() {
+                *seen.borrow_mut() = Some(user_remove(&g, "a").map_err(|e| e.to_string()));
+            }
+            match c.program.as_str() {
+                "id" => Output::success("1000\n"),
+                _ => Output::success(""),
+            }
+        });
+        user_add(&f, &hub, "b", Role::Seat, None, false)
+            .await
+            .unwrap();
+        let err = during.borrow_mut().take().unwrap().unwrap_err();
+        assert!(err.contains(busy), "{err}");
+        assert!(user_remove(&f, "a").unwrap(), "once the add is done");
+        let b = key_of(&f, "b");
+        assert!(served(&f, &b), "the add holds");
+        assert!(!served(&f, &a), "the removal holds");
+        let reg = Registry::load(&f, &data).unwrap();
+        assert!(reg.get("a").is_none() && reg.get("b").is_some());
+        assert!(reg.revoking.is_empty());
     }
 
     #[tokio::test]

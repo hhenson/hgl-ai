@@ -631,6 +631,11 @@ hgl-ai server user list
 hgl-ai server user remove build-1                  # the hub refuses it from then on
 ```
 
+Registry changes (`server install`, `server user add|remove`) take turns under
+`<data_dir>/hub-users.lock`, held until the hub serves the result. A removal the
+hub has not confirmed stays pending in `hub-users.toml` (`revoking`); `doctor`
+warns about it, and a rerun of `server user remove NAME` finishes it.
+
 Generate the `screen-rules` credential in the owner's OS account on the hub host.
 Keep the seed in that account's private configuration. Only the public key goes
 to the server user. [NATS `nk` commands](https://github.com/nats-io/nkeys/blob/main/nk/README.md)

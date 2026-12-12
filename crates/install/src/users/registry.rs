@@ -137,6 +137,11 @@ pub struct User {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Registry {
+    /// Users removed here whose removal the hub has not yet confirmed serving: kept
+    /// until it does, so that a rerun of `server user remove` finishes the revocation
+    /// (hgl-ai#1623). Before `user`: TOML puts plain keys ahead of its tables.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub revoking: Vec<String>,
     #[serde(default, rename = "user")]
     pub users: Vec<User>,
     /// A public key with no rights, new at each write of `nats.conf` and never stored:
@@ -239,6 +244,18 @@ impl Registry {
         let before = self.users.len();
         self.users.retain(|u| u.name != name);
         self.users.len() != before
+    }
+
+    /// Hold the removal of `name` pending until the hub confirms it.
+    pub fn revoke(&mut self, name: &str) {
+        if !self.is_revoking(name) {
+            self.revoking.push(name.to_string());
+            self.revoking.sort();
+        }
+    }
+
+    pub fn is_revoking(&self, name: &str) -> bool {
+        self.revoking.iter().any(|n| n == name)
     }
 }
 
