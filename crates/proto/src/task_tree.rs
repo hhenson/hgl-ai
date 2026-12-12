@@ -72,6 +72,9 @@ pub struct TaskFile {
     /// (hgl-ai#467): a redelivery of that assignment after a lost ack starts no second turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assign_done_seq: Option<u64>,
+    /// The last sequence start admitted here, including its broker message ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequence_start: Option<Box<crate::SequenceAdmission>>,
     /// Implementor trees: the local branch when it differs from the remote branch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_branch: Option<String>,

@@ -5,6 +5,7 @@ import { Decisions } from "./Decisions";
 import { Conversations, Questions, Status, ThreadPage } from "./OwnerPages";
 import { Overview } from "./Overview";
 import { Runbook } from "./Runbook";
+import { ScreenRules } from "./ScreenRules";
 import { Schedules } from "./Schedules";
 import { TurnDetail, Turns } from "./Turns";
 import { OwnerDrafts } from "./OwnerDrafts";
@@ -61,6 +62,9 @@ export function App({ store }: { store: Store }) {
         break;
       case "/runbook":
         content = <Runbook />;
+        break;
+      case "/screen-rules":
+        content = <ScreenRules />;
         break;
       case "/schedules":
         content = <Schedules csrf={signedIn.csrf} />;

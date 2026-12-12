@@ -104,6 +104,7 @@ async fn setup(b: &Bus) -> (crate::Settings, Seat, Seat, Seat) {
         seq: Some(1),
         handoff_seq: Some(1),
         assign_done_seq: None,
+        sequence_start: None,
     })
     .await
     .unwrap();

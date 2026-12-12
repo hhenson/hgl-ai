@@ -33,6 +33,10 @@ mod precheck;
 mod relabel;
 
 #[cfg(feature = "integration-tests")]
+#[path = "bridge_cli/sequence.rs"]
+mod sequence;
+
+#[cfg(feature = "integration-tests")]
 #[path = "bridge_cli/review_recipe.rs"]
 mod review_recipe;
 
@@ -201,6 +205,15 @@ esac
 fn isolate(c: &mut Command, dir: &Path) {
     c.env("GIT_CONFIG_GLOBAL", dir.join("gitconfig"))
         .env("GIT_CONFIG_NOSYSTEM", "1");
+}
+
+#[cfg(feature = "integration-tests")]
+fn isolate_runtime(c: &mut Command, dir: &Path) {
+    // An empty runtime directory avoids shared host systemd-run / user.control contention
+    // across concurrent Linux integration builds (hgl-ai#1301).
+    let runtime = dir.join("runtime");
+    std::fs::create_dir_all(&runtime).unwrap();
+    c.env("XDG_RUNTIME_DIR", runtime);
 }
 
 #[test]
