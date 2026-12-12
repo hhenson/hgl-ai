@@ -51,13 +51,20 @@ pub struct Others {
     /// they acknowledge its job ([`RELEASED_FIRST`]): only those prove the job is still
     /// handed out, while the stream keeps it.
     pub released_first: Vec<u64>,
+    /// Delivery guards for subscribers count toward inbox credit, never slots.
+    subscribers: BTreeSet<String>,
 }
 
 impl Others {
     /// The outgoing process, where one runs anything: its PID and its runs.
     pub fn outgoing(&self) -> Option<(u32, u32)> {
-        let pid = self.runs.values().copied().max()?;
-        Some((pid, self.runs.len() as u32))
+        let pid = self
+            .runs
+            .iter()
+            .filter(|(id, _)| !self.subscribers.contains(*id))
+            .map(|(_, pid)| *pid)
+            .max()?;
+        Some((pid, (self.runs.len() - self.subscribers.len()) as u32))
     }
 
     /// Runs of a process that acknowledges a job before it releases the run (an older
@@ -93,6 +100,15 @@ impl Live {
 
     /// Hold run `id` for this process, the job delivered at stream sequence `seq`.
     pub fn register(self: &Arc<Self>, id: &str, seq: u64) -> io::Result<Run> {
+        self.register_job(id, seq, false)
+    }
+
+    pub(crate) fn register_job(
+        self: &Arc<Self>,
+        id: &str,
+        seq: u64,
+        subscriber: bool,
+    ) -> io::Result<Run> {
         hgl_ai_proto::build::check_build_id(id)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
         let path = self.dir.join(id);
@@ -109,7 +125,11 @@ impl Live {
                 }
             }
         };
-        lock.rewrite(&self.content(&[], seq))?;
+        let mut content = self.content(&[], seq);
+        if subscriber {
+            content.extend_from_slice(b"# subscriber\n");
+        }
+        lock.rewrite(&content)?;
         self.own
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -207,6 +227,8 @@ impl Live {
                             if let Ok(seq) = seq.trim().parse() {
                                 out.released_first.push(seq);
                             }
+                        } else if line == "# subscriber" {
+                            out.subscribers.insert(id.clone());
                         } else if !line.starts_with('#') {
                             out.dirs.insert(line.to_owned());
                         }
@@ -259,6 +281,21 @@ mod tests {
 
     const A: &str = "20261205-100000-aaaaaa";
     const B: &str = "20261205-100001-bbbbbb";
+
+    #[test]
+    fn subscribers_keep_inbox_credit_without_occupying_an_outgoing_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let logs = dir.path().join("lane");
+        let (outgoing, incoming) = (Live::new(&logs), Live::new(&logs));
+        let leader = outgoing.register(A, 1).unwrap();
+        let _sub = outgoing.register_job(B, 2, true).unwrap();
+        let seen = incoming.others().unwrap();
+        assert_eq!(seen.outgoing(), Some((std::process::id(), 1)));
+        assert_eq!(seen.legacy(), 0);
+        assert_eq!(seen.released_first.len(), 2);
+        drop(leader);
+        assert_eq!(incoming.others().unwrap().outgoing(), None);
+    }
 
     /// Two registries on one directory stand for two processes: each sees the other's
     /// runs and directories, never its own, and a released run is gone for both.

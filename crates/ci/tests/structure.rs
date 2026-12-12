@@ -473,3 +473,45 @@ fn recipe_checks_farm_symlink_contents_resolved_targets_and_directories() {
         assert!(stderr.contains(diagnostic), "{stderr}");
     }
 }
+
+#[test]
+fn gh_fake_includes_test_code_and_rejects_listed_and_unlisted_growth() {
+    let repo = Fixture::new();
+    repo.init();
+    let a = "crates/demo/src/lib.rs";
+    let b = "crates/demo/tests/live.rs";
+    let one = "#[cfg(test)] fn t() { FakeGh::default(); } // FakeGh\n";
+    repo.write(a, one);
+    repo.write(b, r#"const NAME: &str = "FakeGh";"#);
+    for exempt in [
+        "crates/release/tests/t.rs",
+        "crates/forge/src/exec.rs",
+        "crates/forge/src/exec/test_fake.rs",
+    ] {
+        repo.write(exempt, one);
+    }
+    repo.write(BASE, HEADER);
+    branch(&repo);
+    let rows =
+        format!("{HEADER}# GitHub test runner ratchet (hgl-ai#1773).\ngh-fake\t{a}\t1\tlegacy\n");
+    repo.write(BASE, &rows);
+    check(&repo, 0, &["gh-fake 1", "structure: pass"]);
+    repo.write(a, &one.repeat(2));
+    check(
+        &repo,
+        1,
+        &[
+            "baseline gh-fake 1, counted 2",
+            "gh-fake: total 2 rises above 1",
+        ],
+    );
+    repo.write(a, one);
+    repo.write(b, one);
+    check(
+        &repo,
+        1,
+        &["live.rs:1: gh-fake counted 1 with no baseline entry"],
+    );
+    repo.write(BASE, &format!("{rows}gh-fake\t{b}\t1\tlegacy\n"));
+    check(&repo, 1, &["gh-fake: total 2 rises above 1"]);
+}

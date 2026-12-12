@@ -29,6 +29,30 @@ fn parse_lines<T: DeserializeOwned>(
     Ok(out)
 }
 
+/// Refuse a path inside a git work tree. Archives, corpora and answers hold note and forge
+/// text, which must not reach a tracked tree: write them outside the repository. The check
+/// resolves symbolic links in the part of the path that exists.
+pub(super) fn outside_work_tree(path: &Path) -> anyhow::Result<()> {
+    let mut resolved =
+        std::path::absolute(path).with_context(|| format!("resolving {}", path.display()))?;
+    let base = loop {
+        match resolved.canonicalize() {
+            Ok(real) => break real,
+            Err(_) if resolved.pop() => {}
+            Err(_) => break resolved,
+        }
+    };
+    if let Some(tree) = base.ancestors().find(|a| a.join(".git").exists()) {
+        bail!(
+            "{} is inside the git work tree {}: write note and forge text outside it \
+             (for example under $HGL_AI_TASK_DIR)",
+            path.display(),
+            tree.display()
+        );
+    }
+    Ok(())
+}
+
 /// Replace `path` with one JSON line per value: written beside it, then renamed over it,
 /// so a reader or a crash sees the old file or the new one, never a part.
 pub(super) fn write_lines<T: Serialize>(path: &Path, values: &[T]) -> anyhow::Result<()> {

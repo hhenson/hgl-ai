@@ -312,6 +312,23 @@ pub fn inbox_check_key(seat: &Seat) -> String {
     format!("coord.inbox.{seat}")
 }
 
+/// A caller retaining an input for delivery may discard it only on rejection.
+#[derive(Debug, thiserror::Error)]
+pub enum NoteSendError {
+    #[error(transparent)]
+    Rejected(#[from] BusError),
+    #[error(transparent)]
+    Unconfirmed(BusError),
+}
+
+impl NoteSendError {
+    fn into_error(self) -> BusError {
+        match self {
+            Self::Rejected(e) | Self::Unconfirmed(e) => e,
+        }
+    }
+}
+
 /// What a send returned: the stream sequence (the bus receipt id) and whether
 /// JetStream dropped it as a duplicate (PROTO-9).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -720,6 +737,26 @@ impl Bus {
         expected: Option<NoteFence<'_>>,
         origin: Option<(&Seat, &str)>,
     ) -> Result<SendReceipt> {
+        self.publish_tracked(note, msg_id, expected, origin)
+            .await
+            .map_err(NoteSendError::into_error)
+    }
+
+    /// As [`Self::send`], preserving whether an error leaves delivery possible.
+    pub async fn send_tracked(
+        &self,
+        note: &Note,
+    ) -> std::result::Result<SendReceipt, NoteSendError> {
+        self.publish_tracked(note, &note.msg_id(), None, None).await
+    }
+
+    async fn publish_tracked(
+        &self,
+        note: &Note,
+        msg_id: &str,
+        expected: Option<NoteFence<'_>>,
+        origin: Option<(&Seat, &str)>,
+    ) -> std::result::Result<SendReceipt, NoteSendError> {
         let payload = encode_note(note)?;
         let subject = note.subject();
         let mut publish = Publish::build().message_id(msg_id);
@@ -755,30 +792,49 @@ impl Bus {
         }
         #[cfg(feature = "integration-tests")]
         self.before_write(&subject).await;
+        // Once the client accepts the publish, losing or failing to decode
+        // its ack is ambiguous. An explicit server rejection is conclusive.
+        let mut submitted = false;
         let ack = self
             .guarded(&subject, async {
-                self.js
+                let pending = self
+                    .js
                     .send_publish(subject.clone(), publish)
                     .await
-                    .map_err(|e| publish_error(&subject, e))?
-                    .await
-                    .map_err(|e| match expected {
-                        Some(NoteFence::Stream(position))
-                            if matches!(
-                                e.kind(),
-                                jetstream::context::PublishErrorKind::WrongLastSequence
-                                    | jetstream::context::PublishErrorKind::WrongLastMessageId
-                            ) =>
-                        {
-                            BusError::Conflict {
-                                key: STREAM_NOTES.into(),
-                                expected: position.after,
-                            }
-                        }
-                        _ => publish_error(&subject, e),
-                    })
+                    .map_err(|e| publish_error(&subject, e))?;
+                submitted = true;
+                pending.await.map_err(|e| {
+                    use std::error::Error as _;
+                    if let Some(NoteFence::Stream(position)) = expected
+                        && matches!(
+                            e.kind(),
+                            jetstream::context::PublishErrorKind::WrongLastSequence
+                                | jetstream::context::PublishErrorKind::WrongLastMessageId
+                        )
+                    {
+                        submitted = false;
+                        return BusError::Conflict {
+                            key: STREAM_NOTES.into(),
+                            expected: position.after,
+                        };
+                    }
+                    if e.kind() == jetstream::context::PublishErrorKind::StreamNotFound
+                        || e.source()
+                            .is_some_and(|cause| cause.is::<jetstream::Error>())
+                    {
+                        submitted = false;
+                    }
+                    publish_error(&subject, e)
+                })
             })
-            .await?;
+            .await
+            .map_err(|e| {
+                if submitted && !matches!(e, BusError::Denied { .. }) {
+                    NoteSendError::Unconfirmed(e)
+                } else {
+                    NoteSendError::Rejected(e)
+                }
+            })?;
         Ok(SendReceipt {
             seq: ack.sequence,
             duplicate: ack.duplicate,

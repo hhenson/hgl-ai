@@ -102,9 +102,8 @@ pub(super) async fn eligible_receipts(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::exec::fake::FakeGh;
-    use crate::forge::github::GithubForge;
-    use serde_json::json;
+    use crate::forge::{self, http::Method};
+    use crate::testutil::forgejo::{Fixture, Hook};
 
     #[tokio::test]
     async fn a_diverged_tip_still_blocks_on_a_shared_unlanded_commit_on_later_pages() {
@@ -114,61 +113,65 @@ mod tests {
             "c".repeat(40),
             "d".repeat(40),
         );
-        let first_page = |body, path: &str| {
-            format!(
-                "HTTP/2.0 200 OK\nLink: <https://api.github.com/{path}>; rel=\"next\"\n\n{body}"
-            )
-        };
-        let gh = FakeGh::default()
-            .on(
-                "pulls?state=open",
-                &first_page(json!([{"number":9,"head":{"sha":head}}]), "pull-page-2"),
-            )
-            .on(
-                "pull-page-2",
-                &json!([{"number":4,"head":{"sha":peer}}]).to_string(),
-            )
-            .on(
-                &format!("{main}...{head}"),
-                &json!({"ahead_by":2,"commits":[{"sha":shared},{"sha":head}]}).to_string(),
-            )
-            .on(
-                &format!("{main}...{peer}"),
-                &first_page(
-                    json!({"ahead_by":2,"commits":[{"sha":shared}]}),
-                    "commit-page-2",
-                ),
-            )
-            .on(
-                "commit-page-2",
-                &json!({"ahead_by":2,"commits":[{"sha":peer}]}).to_string(),
+        let fx = Fixture::new(&["r"]);
+        fx.api.set(|r| {
+            r.main = main.clone();
+            r.pull(9, &head);
+            r.pull(4, &peer);
+            r.commit(&head, &shared);
+            r.commit(&peer, &shared);
+            r.commit(&shared, &main);
+            r.page_size = Some(1);
+        });
+        fx.run(async {
+            let forge = forge::for_repo(&fx.gh, &fx.s, "r").unwrap();
+            assert_eq!(
+                predecessor(&forge, "r", 9, &head, &main, None)
+                    .await
+                    .unwrap(),
+                Some(4)
             );
-        let forge = GithubForge::new(&gh, "o");
-        assert_eq!(
-            predecessor(&forge, "r", 9, &head, &main, None)
-                .await
-                .unwrap(),
-            Some(4)
-        );
+        })
+        .await;
+        let calls = fx.api.calls();
+        for route in [
+            "pulls?state=open".to_string(),
+            format!("commits?sha={peer}"),
+        ] {
+            assert!(
+                calls
+                    .iter()
+                    .any(|c| c.url.contains(&route) && c.url.contains("page=2")),
+                "{route}"
+            );
+        }
     }
 
     #[tokio::test]
     async fn incomplete_history_cannot_clear_a_stack() {
         let (main, head, other) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
-        let gh = FakeGh::default()
-            .on(
-                "pulls?state=open",
-                &json!([{"number":4,"head":{"sha":other}}]).to_string(),
-            )
-            .on(
-                "compare/",
-                &json!({"ahead_by":2,"commits":[{"sha":head}]}).to_string(),
-            );
-        let forge = GithubForge::new(&gh, "o");
-        assert!(
-            predecessor(&forge, "r", 9, &head, &main, None)
-                .await
-                .is_err()
+        let fx = Fixture::new(&["r"]);
+        fx.api.set(|r| {
+            r.main = main.clone();
+            r.pull(4, &other);
+            r.commit(&head, &main);
+        });
+        fx.api.on(
+            Method::Get,
+            "commits",
+            1,
+            Hook::After(Box::new(|reply| {
+                Ok(forge::http::Reply::new(200, reply.body).with_header("x-total-count", "2"))
+            })),
         );
+        fx.run(async {
+            let forge = forge::for_repo(&fx.gh, &fx.s, "r").unwrap();
+            assert!(
+                predecessor(&forge, "r", 9, &head, &main, None)
+                    .await
+                    .is_err()
+            );
+        })
+        .await;
     }
 }
