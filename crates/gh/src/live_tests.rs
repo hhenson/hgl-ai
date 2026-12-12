@@ -716,6 +716,8 @@ mod forge_routing;
 mod forge_write;
 #[path = "tests/live/gate.rs"]
 mod gate;
+#[path = "tests/live/git_http.rs"]
+mod git_http;
 #[path = "tests/live/inbox_held.rs"]
 mod inbox_held;
 #[path = "tests/live/intake.rs"]

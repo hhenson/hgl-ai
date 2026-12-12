@@ -163,7 +163,7 @@ fn operation_marker(action: &str, repo: &str, number: u64, head: &str, body: &st
 /// timeout) finds what the first attempt made instead of posting a second comment. Two
 /// verdicts at different heads, or of different kinds, never stand for one another, whatever
 /// their text says.
-async fn post_once(
+pub(crate) async fn post_once(
     forge: &impl Forge,
     s: &Settings,
     repo: &str,
@@ -360,94 +360,93 @@ pub async fn verdict<G: Gh>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::exec::fake::FakeGh;
-    use crate::testutil::{fixture, settings};
+    use crate::forge::http::Method;
+    use crate::testutil::forgejo::{Fixture, Hook};
+    use serde_json::json;
 
     const HEAD: &str = "1f461fa77bba922fe81383df4c475feb58b7c233";
 
-    fn writes(gh: &FakeGh) -> usize {
-        gh.calls().iter().filter(|c| c.contains("-X POST")).count()
+    fn pull() -> Fixture {
+        let fx = Fixture::new(&["alpha"]);
+        fx.api
+            .set(|r| r.pull(7, HEAD).branch = Some("codex/980-format-patterns".into()));
+        fx
     }
 
-    /// The forge kept the comment but the answer was lost (a truncated response). The retry
-    /// of the same operation finds it and posts no second one; an operation is its action
-    /// and exact head, never the text around it.
+    fn writes(fx: &Fixture) -> Vec<String> {
+        fx.api
+            .calls()
+            .into_iter()
+            .filter(|c| c.method == Method::Post)
+            .map(|c| {
+                assert_eq!(
+                    c.path,
+                    format!("repos/{}/issues/7/comments", fx.s.full("alpha"))
+                );
+                c.body.unwrap()["body"].as_str().unwrap().to_owned()
+            })
+            .collect()
+    }
+
+    async fn post(fx: &Fixture, action: &str, head: &str, text: &str) -> Result<()> {
+        fx.run(async {
+            let forge = crate::forge::for_repo(&fx.gh, &fx.s, "alpha").unwrap();
+            post_once(&forge, &fx.s, "alpha", 7, action, head, text).await
+        })
+        .await
+    }
+
+    /// Drop the transport after persistence. A malformed success body alone is
+    /// provider-specific (#1838) and stays covered in the GitHub provider tests.
     #[tokio::test]
     async fn a_retry_after_a_lost_answer_finds_the_comment_the_first_attempt_made() {
-        let s = settings();
+        let fx = pull();
         let other_head = "2".repeat(40);
-        // The same caller-supplied first line at two heads: the text is identical.
         let text = "[claude] Approved: read in full";
-        let first = FakeGh::default()
-            .on("issues/7/comments?", "[]")
-            .on("-X POST", "{\"id\":");
-        let forge = crate::forge::for_repo(&first, &s, "alpha").unwrap();
-        let attempt = post_once(&forge, &s, "alpha", 7, "Approved", HEAD, text).await;
-        assert!(attempt.is_err());
-        assert_eq!(writes(&first), 1);
-        let posted = first.sent_bodies("issues/7/comments").pop().unwrap();
+        fx.api.on(
+            Method::Post,
+            "issues/7/comments",
+            1,
+            Hook::After(Box::new(|reply| {
+                assert_eq!(reply.status, 201);
+                Err(crate::invalid("truncated response"))
+            })),
+        );
+        assert!(post(&fx, "Approved", HEAD, text).await.is_err());
+        let bodies = writes(&fx);
+        assert_eq!(bodies.len(), 1);
+        let posted = &bodies[0];
         assert!(posted.starts_with(text), "{posted}");
         assert!(posted.contains(&format!("hgl-ai-op:Approved:alpha#7:{HEAD}")));
 
-        // The forge persisted it: the retry reads it back and writes nothing.
-        let ours = serde_json::json!([{"user": {"login": s.note_authors[0]}, "body": posted}]);
-        let script = |login: &str| {
-            let list = serde_json::json!([{"user": {"login": login}, "body": posted}]);
-            FakeGh::default()
-                .on("issues/7/comments?", &list.to_string())
-                .on("-X POST", "{}")
-        };
-        let retry = FakeGh::default()
-            .on("issues/7/comments?", &ours.to_string())
-            .on("-X POST", "{}");
-        let forge = crate::forge::for_repo(&retry, &s, "alpha").unwrap();
-        post_once(&forge, &s, "alpha", 7, "Approved", HEAD, text)
-            .await
-            .unwrap();
-        assert_eq!(writes(&retry), 0);
+        post(&fx, "Approved", HEAD, text).await.unwrap();
+        assert_eq!(writes(&fx).len(), 1);
 
-        // Not the same operation: another head with identical text, another action at the
-        // same head, a marker from anyone but a note author.
-        for (login, action, head) in [
-            (s.note_authors[0].as_str(), "Approved", other_head.as_str()),
-            (s.note_authors[0].as_str(), "Sent back", HEAD),
-            ("stranger", "Approved", HEAD),
-        ] {
-            let gh = script(login);
-            let forge = crate::forge::for_repo(&gh, &s, "alpha").unwrap();
-            post_once(&forge, &s, "alpha", 7, action, head, text)
-                .await
-                .unwrap();
-            assert_eq!(writes(&gh), 1, "{login} {action} {head}");
-        }
-        // Other findings at the same head and action are another sendback, which a retry of
-        // the first does not stand for.
-        let gh = script(s.note_authors[0].as_str());
-        let forge = crate::forge::for_repo(&gh, &s, "alpha").unwrap();
-        post_once(
-            &forge,
-            &s,
-            "alpha",
-            7,
-            "Approved",
-            HEAD,
-            "[claude] Approved: other findings",
-        )
-        .await
-        .unwrap();
-        assert_eq!(writes(&gh), 1);
-        // A marker quoted before the footer is not the footer.
-        let marker = posted.lines().next_back().unwrap().to_string();
+        let ours = fx.s.note_authors[0].as_str();
+        let marker = posted.lines().next_back().unwrap();
         let quoted = format!("{marker}\nand something after it");
-        let list = serde_json::json!([{"user": {"login": s.note_authors[0]}, "body": quoted}]);
-        let gh = FakeGh::default()
-            .on("issues/7/comments?", &list.to_string())
-            .on("-X POST", "{}");
-        let forge = crate::forge::for_repo(&gh, &s, "alpha").unwrap();
-        post_once(&forge, &s, "alpha", 7, "Approved", HEAD, text)
-            .await
-            .unwrap();
-        assert_eq!(writes(&gh), 1);
+        for (login, action, head, previous, body) in [
+            (ours, "Approved", other_head.as_str(), posted, text),
+            (ours, "Sent back", HEAD, posted, text),
+            ("stranger", "Approved", HEAD, posted, text),
+            (
+                ours,
+                "Approved",
+                HEAD,
+                posted,
+                "[claude] Approved: other findings",
+            ),
+            (ours, "Approved", HEAD, &quoted, text),
+        ] {
+            let other = pull();
+            other.api.set(|r| {
+                r.issue(7)
+                    .comments
+                    .push(json!({"id":1,"user":{"login":login},"body":previous}))
+            });
+            post(&other, action, head, body).await.unwrap();
+            assert_eq!(writes(&other).len(), 1, "{login} {action} {head}");
+        }
     }
 
     #[test]
@@ -479,16 +478,10 @@ mod tests {
     /// path-shaped body neither rewrites nor drops text.
     #[tokio::test]
     async fn a_normal_one_line_body_is_posted_unchanged() {
-        let s = settings();
+        let fx = pull();
         let text = "[claude] Sent back: one finding at src/lib.rs:10";
-        let gh = FakeGh::default()
-            .on("issues/7/comments?", "[]")
-            .on("-X POST", "{}");
-        let forge = crate::forge::for_repo(&gh, &s, "alpha").unwrap();
-        post_once(&forge, &s, "alpha", 7, "Sent back", HEAD, text)
-            .await
-            .unwrap();
-        let posted = gh.sent_bodies("issues/7/comments").pop().unwrap();
+        post(&fx, "Sent back", HEAD, text).await.unwrap();
+        let posted = writes(&fx).pop().unwrap();
         assert!(posted.starts_with(text), "{posted}");
     }
 
@@ -506,58 +499,72 @@ mod tests {
 
     #[tokio::test]
     async fn exact_head_or_nothing() {
-        let s = settings();
-        let gh = crate::exec::ReadOnly(FakeGh::default().on("pulls/7", &fixture("pr-open.json")));
-        let r = verdict(&gh, &s, None, "alpha", 7, HEAD, &opts(Kind::Approved))
+        let fx = pull();
+        let s = &fx.s;
+        let gh = crate::exec::ReadOnly(fx.gh.clone());
+        fx.run(async {
+            let r = verdict(&gh, s, None, "alpha", 7, HEAD, &opts(Kind::Approved))
+                .await
+                .unwrap();
+            assert_eq!(
+                r,
+                VerdictOutcome::Would("would comment on alpha#7 and send approved for alpha-7 at 1f461fa7 to the author's seat".into())
+            );
+            let moved = verdict(
+                &gh,
+                s,
+                None,
+                "alpha",
+                7,
+                &"e".repeat(40),
+                &opts(Kind::Sendback),
+            )
             .await
             .unwrap();
-        assert_eq!(
-            r,
-            VerdictOutcome::Would("would comment on alpha#7 and send approved for alpha-7 at 1f461fa7 to the author's seat".into())
-        );
-        let moved = verdict(
-            &gh,
-            &s,
-            None,
-            "alpha",
-            7,
-            &"e".repeat(40),
-            &opts(Kind::Sendback),
-        )
-        .await
-        .unwrap();
-        assert!(matches!(moved, VerdictOutcome::Refused(l) if l.contains("head moved")));
-        let merged =
-            crate::exec::ReadOnly(FakeGh::default().on("pulls/7", &fixture("pr-merged.json")));
-        assert!(matches!(
-            verdict(&merged, &s, None, "alpha", 7, HEAD, &opts(Kind::Approved))
-                .await
-                .unwrap(),
-            VerdictOutcome::Refused(_)
-        ));
-        assert!(
-            verdict(&gh, &s, None, "alpha", 7, HEAD, &opts(Kind::Landed))
-                .await
-                .is_err()
-        );
-        let mut up = opts(Kind::Sendback);
-        up.class = Some(TaskClass::Complex);
-        up.issue = Some(980);
-        assert_eq!(
-            verdict(&gh, &s, None, "alpha", 7, HEAD, &up).await.unwrap(),
-            VerdictOutcome::Would("would comment on alpha#7 and send sendback (class complex) for alpha-980 at 1f461fa7 to the author's seat".into())
-        );
-        up.kind = Kind::Approved;
-        assert!(verdict(&gh, &s, None, "alpha", 7, HEAD, &up).await.is_err());
+            assert!(matches!(moved, VerdictOutcome::Refused(l) if l.contains("head moved")));
+            fx.api.set(|r| r.pulls.get_mut(&7).unwrap().merged = Some("2".repeat(40)));
+            assert!(matches!(
+                verdict(&gh, s, None, "alpha", 7, HEAD, &opts(Kind::Approved))
+                    .await
+                    .unwrap(),
+                VerdictOutcome::Refused(_)
+            ));
+            fx.api.set(|r| r.pulls.get_mut(&7).unwrap().merged = None);
+            assert!(
+                verdict(&gh, s, None, "alpha", 7, HEAD, &opts(Kind::Landed))
+                    .await
+                    .is_err()
+            );
+            let mut up = opts(Kind::Sendback);
+            up.class = Some(TaskClass::Complex);
+            up.issue = Some(980);
+            assert_eq!(
+                verdict(&gh, s, None, "alpha", 7, HEAD, &up).await.unwrap(),
+                VerdictOutcome::Would("would comment on alpha#7 and send sendback (class complex) for alpha-980 at 1f461fa7 to the author's seat".into())
+            );
+            up.kind = Kind::Approved;
+            assert!(verdict(&gh, s, None, "alpha", 7, HEAD, &up).await.is_err());
+        })
+        .await;
+        assert!(fx.api.calls().iter().all(|c| c.method == Method::Get));
     }
 
     #[tokio::test]
     async fn a_sensitive_head_branch_is_refused_without_echoing_it() {
-        let s = settings();
+        let fx = pull();
         let secret = format!("ghp_{}", "z".repeat(36));
-        let pr = fixture("pr-open.json").replace("codex/980-format-patterns", &secret);
-        let gh = FakeGh::default().on("pulls/7", &pr);
-        let outcome = verdict(&gh, &s, None, "alpha", 7, HEAD, &opts(Kind::Sendback))
+        fx.api
+            .set(|r| r.pulls.get_mut(&7).unwrap().branch = Some(secret));
+        let outcome = fx
+            .run(verdict(
+                &fx.gh,
+                &fx.s,
+                None,
+                "alpha",
+                7,
+                HEAD,
+                &opts(Kind::Sendback),
+            ))
             .await
             .unwrap();
         assert_eq!(
