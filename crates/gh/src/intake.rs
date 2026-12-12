@@ -346,7 +346,9 @@ mod tests {
         assert_eq!(pages("alpha", "page=2"), 1, "{lists:?}");
         assert_eq!(pages("beta", "page=2"), 0, "{lists:?}");
 
-        // GitHub's allowance reserve pauses a scan (hgl-ai#1782: Forgejo meters no reads).
+        // GitHub states the same scan as GraphQL cursors: a second cursor for alpha, and no
+        // further page once beta's updates are old. Its allowance reserve pauses a scan, which
+        // Forgejo cannot state (it meters no reads). Both stay on the fake for hgl-ai#1782.
         let mut s = crate::testutil::settings();
         s.repos = vec!["alpha".into(), "beta".into()];
         let mut first = empty_intake(2);
@@ -354,6 +356,43 @@ mod tests {
             "pageInfo": { "hasNextPage": true, "endCursor": "second" },
             "nodes": [intake_node(10, old, recent)]
         });
+        // No third page needed for this repository once we reach old updates.
+        first["data"]["r2"]["items"] = json!({
+            "pageInfo": { "hasNextPage": true, "endCursor": "old-issues" },
+            "nodes": [intake_node(11, old, old)]
+        });
+        let mut reopened = intake_node(15, old, recent);
+        reopened["timelineItems"]["nodes"] = json!([{ "id": "reopen", "createdAt": recent }]);
+        first["data"]["r3"]["items"]["nodes"] = json!([reopened]);
+        let mut second = empty_intake(1);
+        second["data"]["r0"]["items"]["nodes"] = json!([intake_node(12, recent, recent)]);
+        let gh = crate::exec::fake::FakeGh::default()
+            .on("after0=second", &second.to_string())
+            .on("query Intake", &first.to_string());
+        let round = Round::load(None, now).await.unwrap();
+        let result = crate::forge::FleetReads::changed_since(
+            &crate::forge::for_fleet(&gh, &s).unwrap(),
+            round.from().unwrap(),
+        )
+        .await
+        .unwrap();
+        let mut out = Vec::new();
+        round
+            .finish(None, &s, result.items.unwrap(), &mut out)
+            .await
+            .unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.starts_with("would send to triage\n"));
+        assert!(!out.contains("#10"), "an update alone is not an opening");
+        assert!(!out.contains("#11"));
+        assert!(out.contains("alpha#12 [new issue]"), "{out}");
+        assert!(out.contains("beta#15 [reopened PR]"), "{out}");
+        let calls = gh.calls();
+        assert_eq!(calls.len(), 2);
+        assert!(calls[0].contains("repo3=beta"));
+        assert!(calls[1].contains("after0=second"));
+        assert!(!calls[1].contains("old-issues"));
+
         first["data"]["rateLimit"]["remaining"] = json!(s.hold_below);
         let gh = crate::exec::fake::FakeGh::default().on("query Intake", &first.to_string());
         let result = crate::forge::FleetReads::changed_since(

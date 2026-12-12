@@ -1293,6 +1293,28 @@ mod tests {
             1,
             "the round fails at its first backlog read"
         );
+
+        // GitHub fails the same round on a GraphQL `errors` body inside a successful command
+        // (a different parse path; hgl-ai#1782).
+        let gh = FakeGh::default()
+            .on("auth status", "")
+            .on(
+                "query Backlog",
+                "{\"errors\":[{\"message\":\"Something went wrong\"}]}",
+            )
+            .on("graphql", &fixture("coord-batch.json"));
+        let e = Box::pin(run(&gh, &three(), None, &ONCE_DRY, &mut Vec::new()))
+            .await
+            .unwrap_err();
+        assert!(matches!(&e, Error::Response { .. }), "{e}");
+        assert_eq!(
+            gh.calls()
+                .iter()
+                .filter(|c| c.contains("query Backlog"))
+                .count(),
+            1,
+            "the round fails at its first backlog read"
+        );
     }
 
     #[tokio::test]
