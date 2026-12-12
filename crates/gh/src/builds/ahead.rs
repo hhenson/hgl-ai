@@ -4,18 +4,12 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use hgl_ai_bus::{Bus, BusError};
-use hgl_ai_proto::build::{MAX_TRAIN_BASE, verdict_platform};
+use hgl_ai_proto::build::{BuildStatus, MAX_TRAIN_BASE, check_build_id, verdict_platform};
 
 use super::{Dispatch, GateBuilds, LandingTrees, Requests, Want, store, store_err, verdict_for};
 use crate::forge::{self, Forge};
 use crate::train::history::{self, GitRead, Prediction, Projection};
 use crate::{Error, Result, Settings, gate::VerdictResult, invalid, lock::LandLock};
-
-#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(super) enum Ownership {
-    Owned,
-    Stopping,
-}
 
 #[derive(Clone, Debug)]
 pub struct Target {
@@ -68,6 +62,8 @@ impl Position {
 pub struct Report {
     pub positions: Vec<Position>,
     pub stopped: Option<String>,
+    /// Obsolete builds that already started and will finish (hgl-ai#1755).
+    pub still_running: Vec<String>,
 }
 
 async fn project(
@@ -198,12 +194,12 @@ impl Queue {
                     }
                 }
             }
-            // Stop before forgetting, record before sending. After interruption the
-            // next call finds every owed stop and the normal per-pair dispatch CAS
-            // resumes any send with its original ID.
+            // Cancel before forgetting, record before sending. After interruption
+            // the next call retries cancellations and resumes each dispatch by ID.
             for pair in previous.difference(&pairs) {
-                lock.confirm("stop obsolete gate build").await?;
-                stop(bus, repo, pair).await?;
+                if let Some(id) = cancel_obsolete(bus, repo, pair, &lock).await? {
+                    report.still_running.push(id);
+                }
             }
             lock.confirm("replace build queue").await?;
             self.revision = Some(if previous == pairs {
@@ -245,24 +241,58 @@ impl Queue {
     }
 }
 
-async fn stop(bus: &Bus, repo: &str, pair: &str) -> Result<()> {
+/// Only a queued job owned by this repository's --ahead request may be
+/// cancelled. If the builder wins the start CAS, report its ID instead.
+async fn cancel_obsolete(
+    bus: &Bus,
+    repo: &str,
+    pair: &str,
+    lock: &LandLock,
+) -> Result<Option<String>> {
     for _ in 0..16 {
         let Some(entry) = bus.state_get(pair).await? else {
-            return Ok(());
+            return Ok(None);
         };
-        let mut d: Dispatch = serde_json::from_str(&entry.value)
+        let d: Dispatch = serde_json::from_str(&entry.value)
             .map_err(|_| invalid("unreadable gate build request"))?;
-        if d.queue.is_none() || d.repo.as_deref() != Some(repo) {
-            return Ok(());
+        if !d.asked_ahead || d.repo.as_deref() != Some(repo) {
+            return Ok(None);
         }
-        if d.queue == Some(Ownership::Owned) {
-            d.queue = Some(Ownership::Stopping);
-            match super::save_dispatch(bus, pair, &d, entry.revision, None).await {
-                Err(Error::Bus(BusError::Conflict { .. })) => continue,
-                result => result?,
-            };
+        let id = d.asked.id;
+        check_build_id(&id)?;
+        let Some(run) = store::run_get(bus, &id).await.map_err(store_err)? else {
+            return Ok(None);
+        };
+        if run.status.is_final() {
+            return Ok(None);
         }
-        return store::supersede(bus, &d.asked.id).await.map_err(store_err);
+        if run.repo != repo
+            || run.head.as_ref() != Some(&d.asked.head)
+            || run.base.as_ref() != Some(&d.asked.main)
+            || run.issue != d.pr
+        {
+            return Err(invalid(format!("build {id} differs from its dispatch")));
+        }
+        // A landing may have taken over an interrupted dispatch while we
+        // read the run. Recheck ownership before acting on that job ID.
+        if bus
+            .state_get(pair)
+            .await?
+            .is_none_or(|e| e.revision != entry.revision)
+        {
+            continue;
+        }
+        if run.status != BuildStatus::Queued {
+            return Ok(Some(id));
+        }
+        lock.confirm("cancel obsolete queued build").await?;
+        match store::cancel_queued(bus, &id).await {
+            Ok(_) => return Ok(None),
+            Err(
+                store::StoreError::Bus(BusError::Conflict { .. }) | store::StoreError::Other(_),
+            ) => continue,
+            Err(e) => return Err(store_err(e)),
+        }
     }
     Err(invalid("gate build kept changing during queue replacement"))
 }

@@ -285,8 +285,6 @@ pub async fn recipe_history(bus: &Bus, repo: &str) -> Result<Vec<(u64, i64)>, St
 
 pub const ABANDONED: &str = "abandoned after builder restart";
 pub const CANCELLED: &str = "cancelled while queued";
-pub const SUPERSEDED: &str = "superseded by a newer build gate --ahead queue";
-const STOP_PREFIX: &str = "gate.stop.";
 /// The queued run revision written when a builder stops an unfinished job on shutdown.
 pub const SHUTDOWN_REQUEUE: &str = "stopped by the builder's shutdown; the job is queued again";
 pub const CARGO_CACHE_MISS: &str =
@@ -335,38 +333,6 @@ pub async fn cancel_queued(bus: &Bus, id: &str) -> Result<Summary, StoreError> {
     let cancelled = crate::driver::not_run(s, CANCELLED);
     run_update(bus, &cancelled, revision).await?;
     Ok(cancelled)
-}
-
-/// The gate has claimed this --ahead dispatch for stopping. Race the
-/// queued-to-running CAS, then address the running job by ID, even across a
-/// handoff or restart. Only its builder can publish the final result.
-pub async fn supersede(bus: &Bus, id: &str) -> Result<(), StoreError> {
-    hgl_ai_proto::build::check_build_id(id).map_err(|e| StoreError::Other(e.to_string()))?;
-    for _ in 0..16 {
-        match run_revision(bus, id).await? {
-            Some((s, _)) if s.status.is_final() => return Ok(()),
-            Some((s, revision)) if s.status == BuildStatus::Queued => {
-                let cancelled = crate::driver::not_run(s, CANCELLED);
-                match run_update(bus, &cancelled, revision).await {
-                    Err(StoreError::Bus(BusError::Conflict { .. })) => continue,
-                    result => return result,
-                }
-            }
-            _ => {
-                bus.state_put(&format!("{STOP_PREFIX}{id}"), SUPERSEDED)
-                    .await?;
-                return Ok(());
-            }
-        }
-    }
-    Err(StoreError::Other(format!("build {id} kept changing")))
-}
-
-pub async fn superseded(bus: &Bus, id: &str) -> Result<bool, StoreError> {
-    Ok(bus
-        .state_get(&format!("{STOP_PREFIX}{id}"))
-        .await?
-        .is_some())
 }
 
 pub async fn run_revision(bus: &Bus, id: &str) -> Result<Option<(Summary, u64)>, StoreError> {
@@ -777,12 +743,7 @@ pub async fn verdicts_sweep(
     ended: Option<&PrEnded>,
 ) -> Result<usize, StoreError> {
     let mut n = 0;
-    for key in bus
-        .state_keys("gate.build.")
-        .await?
-        .into_iter()
-        .chain(bus.state_keys(STOP_PREFIX).await?)
-    {
+    for key in bus.state_keys("gate.build.").await? {
         if let Some(e) = bus.state_get(&key).await?
             && now - e.created > max_age
         {

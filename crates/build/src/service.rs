@@ -1632,43 +1632,20 @@ async fn lane_loop(
             let snapshot =
                 crate::worktree::ConsumedSnapshot::of(lane.snapshot_root.as_deref(), &job);
             let d = Arc::new(d);
-            // The shutdown token also bounds publication. A superseded job
-            // cancels execution alone and publishes its final result normally.
-            let budget = StopBudget::new(&cancel);
-            let execution = if job.at_ready {
-                Cancel::default()
-            } else {
-                cancel.clone()
-            };
-            let _shutdown = job.at_ready.then(|| {
-                let execution = execution.clone();
-                cancel.hook(move || execution.cancel())
-            });
             let keep = {
                 let d = d.clone();
-                let superseded = budget.superseded.clone();
-                let watch = job
-                    .at_ready
-                    .then(|| (bus.clone(), job.id.clone(), execution.clone()));
                 tokio::spawn(async move {
                     loop {
-                        let delay = if watch.is_some() {
-                            Duration::from_secs(5)
-                        } else {
-                            KEEPALIVE
-                        };
-                        tokio::time::sleep(delay).await;
+                        tokio::time::sleep(KEEPALIVE).await;
                         let _ = d.in_progress().await;
-                        if let Some((bus, id, execution)) = &watch
-                            && !execution.is_cancelled()
-                            && matches!(store::superseded(bus, id).await, Ok(true))
-                        {
-                            superseded.store(true, Ordering::SeqCst);
-                            execution.cancel();
-                        }
                     }
                 })
             };
+            // The job's hub writes after a cancellation share one budget, from the
+            // cancellation, to the last: the wake renewals, the claim, the verdict's, the
+            // forwarder's, the requeue and the final publication. Registered before the
+            // first of them.
+            let budget = StopBudget::new(&cancel);
             // A redelivered job that ended before (its receipt not yet published):
             // publish that result, build nothing again.
             let out = match claim {
@@ -1680,7 +1657,7 @@ async fn lane_loop(
                     } else {
                         let at = d.note.created_at.clone();
                         Box::pin(run_job(
-                            &bus, &lane, &settings, &job, &execution, &budget, d.seq, &run, &at,
+                            &bus, &lane, &settings, &job, &cancel, &budget, d.seq, &run, &at,
                         ))
                         .await
                     }
@@ -2390,13 +2367,6 @@ async fn execute_job(
         ));
     }
     s0.recipe_rev = Some(stored.revision);
-    if job.at_ready {
-        match store::superseded(bus, &job.id).await {
-            Ok(true) => return Some(superseded(s0)),
-            Ok(false) => {}
-            Err(_) => return None,
-        }
-    }
     match store::verdict_exists(bus, job, stored.revision).await {
         Ok(true) => return Some(driver::not_run(s0, "gate verdict already recorded")),
         Ok(false) => {}
@@ -2440,9 +2410,6 @@ async fn execute_job(
     let mut started: Option<Summary> = None;
     loop {
         if cancel.is_cancelled() {
-            if budget.superseded.load(Ordering::SeqCst) {
-                return Some(superseded(started.unwrap_or(s0)));
-            }
             return stopped_at_deadline(lane, started);
         }
         // A retry checks out in a directory of its own (`<id>-r1`): the first attempt's
@@ -2504,9 +2471,6 @@ async fn execute_job(
                 }
                 retried = true;
                 if !wait_reachable(lane, cancel).await {
-                    if budget.superseded.load(Ordering::SeqCst) {
-                        return Some(superseded(s0));
-                    }
                     return None;
                 }
                 continue;
@@ -2650,9 +2614,6 @@ async fn execute_job(
                     keep,
                 });
         }
-        if budget.superseded.load(Ordering::SeqCst) {
-            return Some(superseded(driven.summary));
-        }
         if driven.unreachable {
             if retried {
                 return Some(driver::not_run(
@@ -2662,9 +2623,6 @@ async fn execute_job(
             }
             retried = true;
             if !wait_reachable(lane, cancel).await {
-                if budget.superseded.load(Ordering::SeqCst) {
-                    return Some(superseded(driven.summary));
-                }
                 return stopped_at_deadline(lane, Some(driven.summary));
             }
             started = Some(driven.summary);
@@ -2894,15 +2852,6 @@ fn stop_at_deadline(mut s: Summary) -> Summary {
     s
 }
 
-fn superseded(s: Summary) -> Summary {
-    let mut s = stop_at_deadline(s);
-    if s.status != BuildStatus::Fail {
-        s.status = BuildStatus::Stopped;
-        s.reason = Some(store::SUPERSEDED.into());
-    }
-    s
-}
-
 /// A gate build only on a builder of the platform its verdict names: no builder speaks
 /// for another platform.
 fn check_verdict(lane: &Lane, job: &BuildJob) -> Result<(), String> {
@@ -2983,7 +2932,6 @@ fn requeued(log_dir: &Path, _idle: &orphan::Idle) -> bool {
 /// each write. Before cancellation a write runs as it is. A clone shares the deadline.
 #[derive(Clone)]
 struct StopBudget {
-    superseded: Arc<AtomicBool>,
     at: Arc<std::sync::OnceLock<tokio::time::Instant>>,
     cancelled: watch::Receiver<bool>,
     _hook: Arc<crate::exec::Hook>,
@@ -3001,7 +2949,6 @@ impl StopBudget {
             })
         };
         StopBudget {
-            superseded: Arc::default(),
             at,
             cancelled,
             _hook: Arc::new(hook),

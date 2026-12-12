@@ -167,13 +167,13 @@ async fn repeated_and_concurrent_queues_share_dispatch_and_replacement_stops_onl
     t.ask("7 8 9").await;
     let jobs = t.jobs().await;
     assert_eq!(jobs.len(), 3);
-    let mut running = t.run(&jobs[2]).await;
-    running.status = BuildStatus::Running;
-    runs::run_put(&t.r.b, &running).await.unwrap();
-    t.ask("7 9").await;
+    assert!(t.ask("7 9").await.still_running.is_empty());
     assert_eq!(t.run(&jobs[0]).await.status, BuildStatus::Queued);
-    assert_eq!(t.run(&jobs[1]).await.status, BuildStatus::NotRun);
-    assert!(runs::superseded(&t.r.b, &jobs[2].id).await.unwrap());
+    for old in &jobs[1..] {
+        let run = t.run(old).await;
+        assert_eq!(run.status, BuildStatus::NotRun);
+        assert_eq!(run.reason.as_deref(), Some(runs::CANCELLED));
+    }
     assert!(matches!(
         t.poll(&mut waiting, &gh, "7 8 9").await,
         Err(Error::Locked(_))
@@ -191,6 +191,30 @@ async fn repeated_and_concurrent_queues_share_dispatch_and_replacement_stops_onl
     assert!(!promoted.at_ready);
     t.ask("9").await;
     assert_eq!(t.run(&promoted).await.status, BuildStatus::Queued);
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn replacement_names_each_obsolete_running_build_and_leaves_it_to_finish() {
+    let t = Rig::start(false).await;
+    t.ask("7 8 9").await;
+    let jobs = t.jobs().await;
+    for job in &jobs {
+        let mut run = t.run(job).await;
+        run.status = BuildStatus::Running;
+        runs::run_put(&t.r.b, &run).await.unwrap();
+    }
+    let mut reported = t.ask("7 9").await.still_running;
+    reported.sort();
+    let mut expected = [jobs[1].id.clone(), jobs[2].id.clone()];
+    expected.sort();
+    assert_eq!(reported, expected);
+    for job in &jobs {
+        assert_eq!(t.run(job).await.status, BuildStatus::Running);
+    }
+    // Reinstating the list attaches to both jobs still running.
+    t.ask("7 8 9").await;
+    assert_eq!(t.jobs().await.len(), 4);
     t.r.stop().await;
 }
 
@@ -226,31 +250,20 @@ async fn stale_draft_closed_and_conflicting_positions_end_the_prefix() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn live_builder_checks_the_synthetic_base_and_stops_a_running_follower() {
+async fn live_builder_checks_the_synthetic_base_and_builds_the_projected_tree() {
     let t = Rig::start(true).await;
-    let recipe = GATE_RECIPE.replace(
-        "test -f g.txt -o -f bad.txt && test ! -f bad.txt",
-        "if test -f b.txt; then exec sleep 300; fi; test -f g.txt",
-    );
-    runs::recipe_put(&t.r.b, &recipe, None).await.unwrap();
     let report = t.ask("7 8").await;
     let pos = &report.positions[1];
     let key =
         hgl_ai_proto::build::verdict_key("demo", 8, t.r.name, &t.b, &pos.base, t.r.rev().await);
-    let id = tokio::time::timeout(Duration::from_secs(120), async {
+    let run = tokio::time::timeout(Duration::from_secs(120), async {
         loop {
             if let Some(entry) = t.r.b.verdict_get(&key).await.unwrap() {
                 let v = hgl_ai_proto::build::VerdictValue::parse(&entry.value).unwrap();
                 let id = v.id.unwrap();
                 let run = runs::run_get(&t.r.b, &id).await.unwrap().unwrap();
-                assert!(!run.status.is_final(), "{run:?}");
-                if run
-                    .steps
-                    .iter()
-                    .any(|s| s.status == hgl_ai_proto::build::StepStatus::Running)
-                {
-                    assert_eq!(run.base_sha.as_ref(), Some(&pos.base));
-                    break id;
+                if run.status.is_final() {
+                    break run;
                 }
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -258,19 +271,10 @@ async fn live_builder_checks_the_synthetic_base_and_stops_a_running_follower() {
     })
     .await
     .unwrap();
-    t.ask("7").await;
-    let stopped = tokio::time::timeout(Duration::from_secs(90), async {
-        loop {
-            let run = runs::run_get(&t.r.b, &id).await.unwrap().unwrap();
-            if run.status.is_final() {
-                break run;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await
-    .unwrap();
-    assert_eq!(stopped.status, BuildStatus::Stopped);
-    assert_eq!(stopped.reason.as_deref(), Some(runs::SUPERSEDED));
+    assert_eq!(run.status, BuildStatus::Pass, "{run:?}");
+    assert_eq!(run.base_sha.as_ref(), Some(&pos.base));
+    assert_eq!(run.tree.as_ref(), Some(&pos.tree));
+    let main = t.land(&t.main, &t.r.head);
+    assert!(matches!(t.gate(&main, 8).await, VerdictState::Pass(raw) if raw.contains(&run.id)));
     t.r.stop().await;
 }

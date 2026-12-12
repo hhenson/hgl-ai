@@ -78,8 +78,8 @@ struct Dispatch {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     at_ready: bool,
     /// Owned by build gate --ahead, separately from the coordinator's Ready asks.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    queue: Option<ahead::Ownership>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    asked_ahead: bool,
     /// The repository `pr` belongs to. The key is a hash of repository, head, `main` and
     /// recipe, so without it two repositories' same-numbered pull requests at one head
     /// could not be told apart when a build is found by its dispatch.
@@ -896,7 +896,7 @@ async fn pending_legacy(
                     pr: Some(job.issue),
                     name: job.verdict,
                     at_ready: job.at_ready,
-                    queue: None,
+                    asked_ahead: false,
                     repo: Some(job.repo),
                 }));
             }
@@ -1140,7 +1140,7 @@ async fn resolve(
                     return Ok(VerdictState::NotRun(reason));
                 }
                 store::CARGO_CACHE_MISS => avoid = Some(label),
-                store::ABANDONED | store::CANCELLED | store::SUPERSEDED => {}
+                store::ABANDONED | store::CANCELLED => {}
                 _ if moved || train || memory.as_ref().is_some_and(|a| a.id == id) => {
                     return Ok(VerdictState::NotRun(reason));
                 }
@@ -1150,15 +1150,6 @@ async fn resolve(
                 _ => attempts = 0,
             }
             lost = Some(format!("{id} on {label}: {reason}"));
-        } else if dispatch
-            .as_ref()
-            .is_some_and(|d| d.queue == Some(ahead::Ownership::Stopping))
-        {
-            // Complete an interrupted stop before replacing its dispatch.
-            if builds.is_some() {
-                store::supersede(bus, id).await.map_err(store_err)?;
-            }
-            lost = Some(format!("{id} superseded"));
         } else if run.as_ref().is_none_or(|s| !s.status.is_final())
             && builders
                 .iter()
@@ -1193,7 +1184,7 @@ async fn resolve(
             // A landing never waits behind a build asked at Ready (hgl-ai#1741): one not yet
             // started is cancelled and asked again as the landing's, ahead of them in the
             // builder's queue. One that has started is waited for as it is.
-            if (d.at_ready && d.sent || d.queue.is_some())
+            if (d.at_ready && d.sent || d.asked_ahead)
                 && builds.is_some_and(|b| !b.at_ready)
                 && run
                     .as_ref()
@@ -1213,10 +1204,10 @@ async fn resolve(
                     Err(e) => Err(store_err(e)),
                 };
             }
-            if d.queue.is_some() && builds.is_some_and(|b| !b.at_ready) {
+            if d.asked_ahead && builds.is_some_and(|b| !b.at_ready) {
                 // A landing takes ownership by CAS against a queue replacement.
                 let mut taken = dispatch.expect("observed request");
-                taken.queue = None;
+                taken.asked_ahead = false;
                 save_dispatch(bus, pair, &taken, revision, lock).await?;
                 return Err(Error::Bus(BusError::Conflict {
                     key: pair.into(),
@@ -1233,7 +1224,7 @@ async fn resolve(
                     .expect("live builder");
                 // Whoever sends it decides its place in the queue: a landing's is never an
                 // at-Ready build, and a Ready never makes a landing's one.
-                let at_ready = (d.at_ready || d.queue.is_some()) && builds.at_ready;
+                let at_ready = (d.at_ready || d.asked_ahead) && builds.at_ready;
                 if !builds
                     .dispatch(bus, &origin, lock, builder, id, true, at_ready)
                     .await?
@@ -1265,7 +1256,7 @@ async fn resolve(
                         pr: Some(origin.pr),
                         name: Some(origin.name.into()),
                         at_ready: d.at_ready,
-                        queue: d.queue,
+                        asked_ahead: d.asked_ahead,
                         repo: Some(origin.repo.into()),
                     };
                     save_dispatch(bus, pair, &promoted, 0, lock).await?;
@@ -1397,7 +1388,7 @@ async fn resolve(
         sent: false,
         exhausted: false,
         at_ready: builds.at_ready && !matches!(requests, Requests::Ahead(..)),
-        queue: matches!(requests, Requests::Ahead(..)).then_some(ahead::Ownership::Owned),
+        asked_ahead: matches!(requests, Requests::Ahead(..)),
         repo: Some(w.repo.into()),
     };
     let revision = save_dispatch(bus, pair, &d, revision, lock).await?;

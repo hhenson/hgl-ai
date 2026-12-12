@@ -1837,6 +1837,9 @@ async fn gate(
                 .await
                 .map_err(super::gh::lift)?;
             stopped = report.stopped;
+            for id in report.still_running {
+                println!("{repo} superseded build {id} is running and will finish");
+            }
             report
                 .positions
                 .into_iter()

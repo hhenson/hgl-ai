@@ -620,7 +620,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     1 one failed or did not run, 3 still building or missing.
     `hgl-ai build gate REPO --ahead PR... [--wait]` asks in landing order on successive
     projected bases up to the first conflict or invalid PR (optionally pinned as `PR@HEAD`),
-    behind landing jobs, and stops obsolete queued and running requests on replacement.
+    behind landing jobs, and on replacement cancels obsolete queued jobs and names
+    running ones left to finish (hgl-ai#1755).
   - `hgl-ai build compare REPO PR NAME --head SHA --base SHA [--builder LABEL] [--timeout
     DUR]` is the nightly stale-cache guard (hgl-ai#1066). It uses the current recipe,
     asks for either the warm or cold gate build that is missing or expired, follows one
