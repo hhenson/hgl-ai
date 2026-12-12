@@ -5,7 +5,7 @@ use std::path::Path;
 use hgl_ai_bus::Bus;
 use hgl_ai_proto::repo_key;
 
-use super::{Pr, signoff};
+use super::{Pr, carry, signoff};
 use crate::land::check::{self, Evidence, Seats};
 use crate::{GateRules, Result, Settings};
 
@@ -48,7 +48,18 @@ impl<'a> Reviews<'a> {
         if self.rules.owner_bar {
             let changes = signoff::changes_in(git, main, &pr.head).await?;
             if signoff::needed(true, &self.rules.signoff_paths, Ok(&changes)).required() {
-                excluded.extend(check::signers(ev, &pr.head).iter().map(|s| s.family));
+                let merge = if ev.signoffs.iter().any(|s| s.head != pr.head) {
+                    carry::main_merge(git, &pr.head, main, &self.rules.global_paths, true)
+                        .await
+                        .map_err(crate::invalid)?
+                } else {
+                    None
+                };
+                excluded.extend(
+                    check::applicable_signers(ev, &pr.head, merge.as_ref())
+                        .iter()
+                        .map(|s| s.family),
+                );
             }
         }
         let bases = check::bases_on_main(git, main, ev).await;

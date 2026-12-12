@@ -25,7 +25,7 @@
 //! The decision is [`decide`], a pure function over [`Facts`] that names the next fact it
 //! needs; [`evaluate`] fetches facts until it decides, and acts unless it is a dry run.
 
-mod carry;
+pub(crate) mod carry;
 pub(crate) mod clean;
 pub(crate) mod generated;
 pub(crate) mod owner_questions;

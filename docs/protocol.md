@@ -243,6 +243,11 @@ and different: neither counts). A first line `Findings:`, `Signoff withheld:` or
 withheld:` with the same reference is an objection at that head; a later sign-off by the same
 seat withdraws it. `hgl-ai land check REPO PR [HEAD]` reads these, besides typed receipts, and
 only from a seat every live record of which has the architect role (hgl-ai#1761).
+When the head merges current `main` into the reviewed parent, `land check` uses the
+gate's Git proof and names the parent on each carried line (hgl-ai#1789). Changes
+on `main` to global paths or shared files block carry, except shared documentation
+for reviews. A carried sign-off also requires identical file changes and objects.
+The build verdicts still apply to the exact merge tree.
 
 #### Ordered tasks
 

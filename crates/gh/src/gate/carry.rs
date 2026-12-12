@@ -54,14 +54,6 @@ pub(super) async fn from_remote_declared(
     policy: Policy,
     generated: &[String],
 ) -> Proof<Option<Chain>> {
-    let declared: BTreeSet<&[u8]> = if policy == Policy::Review {
-        generated.iter().map(|g| g.as_bytes()).collect()
-    } else {
-        BTreeSet::new()
-    };
-    // Documentation carries by ruling; a declared file carries only with a passing check.
-    let allowed = |path: &[u8]| documentation(path) || declared.contains(path);
-    let mut relied: BTreeSet<Vec<u8>> = BTreeSet::new();
     let mut wanted = vec![head];
     wanted.extend_from_slice(bases);
     let scratch = fetch_commits(url, &wanted, token)
@@ -76,6 +68,87 @@ pub(super) async fn from_remote_declared(
     rev_list.extend_from_slice(bases);
     let base_history = success(git, &rev_list).await?;
     let base_history: BTreeSet<_> = base_history.lines().collect();
+    prove(git, head, bases, &base_history, verdicts, policy, generated).await
+}
+
+/// Git proof for the specific head and main inspected by `land check`. A review
+/// may survive a documentation conflict. A sign-off also needs identical objects.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MainMerge {
+    pub head: String,
+    pub main: String,
+    pub parent: String,
+    pub signoff: bool,
+}
+
+/// Use the gate's proof in the caller's scratch. Only the immediate parent and
+/// present main qualify here. No generated-file exception without its build proof.
+pub(crate) async fn main_merge(
+    git: &Path,
+    head: &str,
+    main: &str,
+    global_paths: &[String],
+    check_signoff: bool,
+) -> Proof<Option<MainMerge>> {
+    let parents = success(
+        git,
+        &["show", "-s", "--no-notes", "--format=%P", head, "--"],
+    )
+    .await?;
+    let [parent, merged] = parents.split_whitespace().collect::<Vec<_>>()[..] else {
+        return Ok(None);
+    };
+    if merged != main {
+        return Ok(None);
+    }
+    let bases = [main];
+    let history = BTreeSet::from(bases);
+    // Prove what can carry from this parent. The caller still requires its actual
+    // independent receipt or sign-off, including any delta base and later findings.
+    let candidate = BTreeMap::from([(parent, Verdict::Clean)]);
+    let proof = |policy| prove(git, head, &bases, &history, &candidate, policy, &[]);
+    if proof(Policy::Review).await?.is_none() {
+        return Ok(None);
+    }
+    if !global_paths.is_empty() {
+        let base = success(git, &["merge-base", parent, main]).await?;
+        if changed_paths(git, base.trim(), main)
+            .await?
+            .iter()
+            .any(|path| {
+                global_paths
+                    .iter()
+                    .any(|prefix| path.starts_with(prefix.as_bytes()))
+            })
+        {
+            return Ok(None);
+        }
+    }
+    Ok(Some(MainMerge {
+        head: head.into(),
+        main: main.into(),
+        parent: parent.into(),
+        signoff: check_signoff && proof(Policy::Signoff).await?.is_some(),
+    }))
+}
+
+async fn prove(
+    git: &Path,
+    head: &str,
+    bases: &[&str],
+    base_history: &BTreeSet<&str>,
+    verdicts: &BTreeMap<&str, Verdict>,
+    policy: Policy,
+    generated: &[String],
+) -> Proof<Option<Chain>> {
+    let declared: BTreeSet<&[u8]> = if policy == Policy::Review {
+        generated.iter().map(|g| g.as_bytes()).collect()
+    } else {
+        BTreeSet::new()
+    };
+    // Documentation carries by ruling; a declared file carries only with a passing check.
+    let allowed = |path: &[u8]| documentation(path) || declared.contains(path);
+    let mut relied: BTreeSet<Vec<u8>> = BTreeSet::new();
     let mut commit = head.to_string();
     let mut ancestors = Vec::new();
     loop {
@@ -450,6 +523,56 @@ mod tests {
                     c.generated.into_iter().collect(),
                 )
             })
+        }
+    }
+
+    #[cfg(feature = "integration-tests")]
+    #[tokio::test]
+    async fn land_check_uses_the_gate_in_existing_git_scratch() {
+        let repo = History::new();
+        let reviewed = repo.commit("spec/rule", "rule");
+        let main = repo.advance_main("shared/config", "main");
+        repo.git(&["merge", "--no-edit", "main"]);
+        let head = repo.git(&["rev-parse", "HEAD"]);
+        let git = &repo.0.path().join(".git");
+        let proof = main_merge(git, &head, &main, &[], true)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(proof.parent, reviewed);
+        assert!(proof.signoff);
+        assert!(
+            main_merge(git, &head, &main, &["shared/".into()], true)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let next = repo.advance_main("more", "later");
+        assert!(
+            main_merge(git, &head, &next, &[], true)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let edit = repo.commit("code", "added");
+        assert!(
+            main_merge(git, &edit, &main, &[], true)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        for file in ["docs/rule.md", "code.rs"] {
+            let repo = History::new();
+            repo.commit(file, "pr");
+            let main = repo.advance_main(file, "main");
+            repo.git(&["merge", "--no-edit", "-Xours", "main"]);
+            let head = repo.git(&["rev-parse", "HEAD"]);
+            let proof = main_merge(&repo.0.path().join(".git"), &head, &main, &[], true)
+                .await
+                .unwrap();
+            assert_eq!(proof.is_some(), file == "docs/rule.md");
+            assert!(!proof.is_some_and(|m| m.signoff));
         }
     }
 

@@ -20,7 +20,7 @@ use super::queue::{self, LandAsk};
 use crate::builds::{LandingTrees, Requests, VerdictState};
 use crate::forge::{ChangedPath, CheckRun, Forge, LandPull};
 use crate::gate::signoff::{self, SignoffNeed};
-use crate::gate::{owner_questions, stack};
+use crate::gate::{carry, owner_questions, stack};
 use crate::tier::{self, LandingTier};
 use crate::train::history::{self, Prediction};
 use crate::{Error, Result, Settings};
@@ -374,6 +374,7 @@ type Read<T> = std::result::Result<T, String>;
 pub struct Threads {
     pub other: u64,
     pub bot_at_head: u64,
+    pub bot_at_parent: u64,
 }
 
 /// The rest of the landing gate at the head on `main` ([`crate::gate::decide`]), besides
@@ -435,6 +436,8 @@ pub struct Facts {
     pub merges: Read<Merge>,
     pub authors: Read<Vec<Family>>,
     pub evidence: Evidence,
+    /// Git proof for the immediate parent, independent of the notes it may carry.
+    pub carry: Read<Option<carry::MainMerge>>,
     /// The review bases of delta receipts that are on `main`.
     pub bases_on_main: BTreeSet<String>,
     pub verdicts: Read<Verdicts>,
@@ -448,6 +451,12 @@ pub struct Facts {
 }
 
 impl Facts {
+    fn main_merge(&self) -> Option<&carry::MainMerge> {
+        self.carry.as_ref().ok()?.as_ref().filter(|m| {
+            self.head() == Some(m.head.as_str()) && self.main.as_deref() == Ok(m.main.as_str())
+        })
+    }
+
     /// The full head judged: the one asked, else the one read.
     pub fn head(&self) -> Option<&str> {
         self.asked
@@ -492,7 +501,7 @@ fn sign_off_need(f: &Facts, shared: &Shared) -> SignoffNeed {
 }
 
 /// The sign-offs at `head` that no later objection at `head` stands against.
-pub(crate) fn signers<'a>(ev: &'a Evidence, head: &str) -> Vec<&'a Signed> {
+fn signers<'a>(ev: &'a Evidence, head: &str) -> Vec<&'a Signed> {
     ev.signoffs
         .iter()
         .filter(|s| s.head == head)
@@ -502,6 +511,30 @@ pub(crate) fn signers<'a>(ev: &'a Evidence, head: &str) -> Vec<&'a Signed> {
                 .any(|o| o.head == head && o.seq > s.seq)
         })
         .collect()
+}
+
+/// Fresh signatures take precedence. An objection at the new head needs a new signature.
+pub(crate) fn applicable_signers<'a>(
+    ev: &'a Evidence,
+    head: &str,
+    merge: Option<&carry::MainMerge>,
+) -> Vec<&'a Signed> {
+    let direct = signers(ev, head);
+    if direct.is_empty()
+        && !ev.objections.iter().any(|o| o.head == head)
+        && let Some(m) = merge.filter(|m| m.signoff)
+    {
+        return signers(ev, &m.parent);
+    }
+    direct
+}
+
+fn provenance(source: &str, head: &str) -> String {
+    if source == head {
+        String::new()
+    } else {
+        format!("carried from {source}: merge of main, no shared file; ")
+    }
 }
 
 fn pull_line(f: &Facts) -> Line {
@@ -557,7 +590,7 @@ pub(crate) fn clean_at<'a>(
 }
 
 /// Item 2 and the clean receipt it found.
-fn receipt_line<'a>(f: &'a Facts, head: &str, need: &SignoffNeed) -> (Line, Option<&'a Review>) {
+fn receipt_line<'a>(f: &'a Facts, head: &str, signers: &[&Signed]) -> (Line, Option<&'a Review>) {
     let authors = match &f.authors {
         Ok(a) if a.is_empty() => {
             return (
@@ -574,15 +607,29 @@ fn receipt_line<'a>(f: &'a Facts, head: &str, need: &SignoffNeed) -> (Line, Opti
         }
     };
     let mut excluded: BTreeSet<Family> = authors.iter().copied().collect();
-    if need.required() {
-        excluded.extend(signers(&f.evidence, head).iter().map(|s| s.family));
-    }
-    if let Some(r) = clean_at(&f.evidence, head, &excluded, &f.bases_on_main) {
+    excluded.extend(signers.iter().map(|s| s.family));
+    let clean = |at: &str| clean_at(&f.evidence, at, &excluded, &f.bases_on_main);
+    let receipt = clean(head).or_else(|| {
+        let parent = &f.main_merge()?.parent;
+        let r = clean(parent)?;
+        // A receipt from the parent cannot answer findings on the new head.
+        if f.evidence
+            .reviews
+            .iter()
+            .any(|n| !n.clean && n.head == head)
+            || !open_findings(&f.evidence, parent, Some(r)).0.is_empty()
+        {
+            return None;
+        }
+        Some(r)
+    });
+    if let Some(r) = receipt {
         let line = Line::new(
             2,
             Status::Holds,
             format!(
-                "clean receipt from {} ({}) seq {}; excluded families {}",
+                "{}clean receipt from {} ({}) seq {}; excluded families {}",
+                provenance(&r.head, head),
                 r.reviewer,
                 r.family,
                 r.seq,
@@ -613,10 +660,20 @@ fn receipt_line<'a>(f: &'a Facts, head: &str, need: &SignoffNeed) -> (Line, Opti
             names(excluded.iter().copied())
         )
     };
+    let record = match &f.carry {
+        Err(e) => format!("{record}; carry not verified: {e}"),
+        _ => record,
+    };
     (Line::new(2, Status::Missing, record), None)
 }
 
-fn signoff_line(f: &Facts, head: &str, need: &SignoffNeed, shared: &Shared) -> Line {
+fn signoff_line(
+    f: &Facts,
+    head: &str,
+    need: &SignoffNeed,
+    shared: &Shared,
+    signed: Option<&Signed>,
+) -> Line {
     let why = match need {
         SignoffNeed::Off => return Line::new(3, Status::Holds, "not needed: no owner bar"),
         SignoffNeed::NotNeeded => {
@@ -640,22 +697,30 @@ fn signoff_line(f: &Facts, head: &str, need: &SignoffNeed, shared: &Shared) -> L
             );
         }
     };
-    match signers(&f.evidence, head).last() {
+    match signed {
         Some(s) => Line::new(
             3,
             Status::Holds,
-            format!("{why}; signed by {} ({}) seq {}", s.seat, s.family, s.seq),
+            format!(
+                "{}{why}; signed by {} ({}) seq {}",
+                provenance(&s.head, head),
+                s.seat,
+                s.family,
+                s.seq
+            ),
         ),
         None => Line::new(
             3,
             Status::Missing,
-            format!("{why}; no architect sign-off at the head"),
+            match &f.carry {
+                Err(e) => format!("{why}; sign-off carry not verified: {e}"),
+                _ => format!("{why}; no architect sign-off at the head"),
+            },
         ),
     }
 }
 
-fn findings_line(f: &Facts, head: &str, clean: Option<&Review>) -> Line {
-    let ev = &f.evidence;
+fn open_findings(ev: &Evidence, head: &str, clean: Option<&Review>) -> (Vec<String>, usize) {
     let after_clean = |seq: u64| clean.is_none_or(|c| seq > c.seq);
     let mut open = Vec::new();
     let mut answered = 0;
@@ -678,11 +743,21 @@ fn findings_line(f: &Facts, head: &str, clean: Option<&Review>) -> Line {
             answered += 1;
         }
     }
+    (open, answered)
+}
+
+fn findings_line(f: &Facts, head: &str, clean: Option<&Review>, signed: Option<&Signed>) -> Line {
+    let (open, answered) = open_findings(&f.evidence, head, clean.filter(|r| r.head == head));
+    let carried = clean.is_some_and(|r| r.head != head) || signed.is_some_and(|s| s.head != head);
     // The forge's review threads, as the gate counts them (ROLE-11).
     let mut fails = Vec::new();
     let mut unread = None;
     match &f.threads {
         Err(e) => unread = Some(format!("review threads not read: {e}")),
+        Ok(t) if carried && t.bot_at_parent > 0 => fails.push(format!(
+            "unresolved bot P0/P1 threads at carried commit: {}",
+            t.bot_at_parent
+        )),
         Ok(t) if t.other + t.bot_at_head > 0 => fails.push(format!(
             "unresolved review threads: {} from others, {} bot P0/P1 at the head",
             t.other, t.bot_at_head
@@ -1027,12 +1102,18 @@ pub fn judge(f: &Facts, shared: &Shared) -> Vec<Line> {
         return lines;
     };
     let need = sign_off_need(f, shared);
-    let (receipt, clean) = receipt_line(f, &head, &need);
+    let signers = if need.required() {
+        applicable_signers(&f.evidence, &head, f.main_merge())
+    } else {
+        Vec::new()
+    };
+    let signed = signers.last().copied();
+    let (receipt, clean) = receipt_line(f, &head, &signers);
     vec![
         first,
         receipt,
-        signoff_line(f, &head, &need, shared),
-        findings_line(f, &head, clean),
+        signoff_line(f, &head, &need, shared, signed),
+        findings_line(f, &head, clean, signed),
         gate_line(f, shared),
         merges_line(f),
         holds_line(f, shared),
@@ -1310,7 +1391,28 @@ impl<F: Forge> Gather<'_, F> {
             }
         };
         let verdicts = self.verdicts(pr, head.as_deref(), &changes).await;
-        let threads = self.threads(pr, head.as_deref()).await;
+        let carry = match (&self.git, &self.main, head.as_deref()) {
+            (Ok(dir), Ok(main), Some(head))
+                if evidence.reviews.iter().any(|r| r.clean && r.head != head)
+                    || evidence.signoffs.iter().any(|s| s.head != head) =>
+            {
+                Box::pin(carry::main_merge(
+                    dir.path(),
+                    head,
+                    main,
+                    &self.rules.global_paths,
+                    self.rules.owner_bar && !evidence.signoffs.is_empty(),
+                ))
+                .await
+            }
+            _ => Ok(None),
+        };
+        let parent = carry
+            .as_ref()
+            .ok()
+            .and_then(|m| m.as_ref())
+            .map(|m| m.parent.as_str());
+        let threads = self.threads(pr, head.as_deref(), parent).await;
         let owner_question = Box::pin(self.owner_question(&pull)).await;
         let rest = Box::pin(self.rest(pr, head.as_deref(), &pull)).await;
         Ok(Facts {
@@ -1323,6 +1425,7 @@ impl<F: Forge> Gather<'_, F> {
             merges,
             authors,
             evidence,
+            carry,
             bases_on_main,
             verdicts,
             threads,
@@ -1332,7 +1435,7 @@ impl<F: Forge> Gather<'_, F> {
     }
 
     /// The review threads that hold the head, as the gate counts them.
-    async fn threads(&self, pr: u64, head: Option<&str>) -> Read<Threads> {
+    async fn threads(&self, pr: u64, head: Option<&str>, parent: Option<&str>) -> Read<Threads> {
         let head = head.ok_or("no head")?;
         let list = self
             .forge
@@ -1343,6 +1446,7 @@ impl<F: Forge> Gather<'_, F> {
         Ok(Threads {
             other: t.other,
             bot_at_head: t.bot_at(head),
+            bot_at_parent: parent.map_or(0, |p| t.bot_at(p)),
         })
     }
 

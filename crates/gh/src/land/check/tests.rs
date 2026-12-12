@@ -23,6 +23,8 @@ struct Case {
     pr: u64,
     head: String,
     main: String,
+    #[serde(default)]
+    parents: Vec<String>,
     branch: String,
     author: String,
     labels: Vec<String>,
@@ -132,6 +134,7 @@ fn facts(r: &Recorded, case: &Case) -> Facts {
         merges: Ok(Merge::Clean),
         authors: Ok(case.authors.iter().map(|a| family(a)).collect()),
         evidence,
+        carry: Ok(None),
         bases_on_main: BTreeSet::new(),
         verdicts: Ok(if case.verdicts.is_empty() {
             Verdicts::NoneRequired
@@ -260,6 +263,7 @@ fn each_removed_prerequisite_is_named() {
         f.threads = Ok(Threads {
             other: 0,
             bot_at_head: 1,
+            bot_at_parent: 0,
         });
         refused(
             &f,
@@ -512,6 +516,106 @@ fn two_ready_in_one_repository() {
     let report = super::report(&a, &Ok(vec![b]), &shared("hgl-ai"));
     assert_eq!(report.outcome, Outcome::Ready, "\n{}", report.text());
     assert!(line(&report, 9).record.contains("#1733"));
+}
+
+fn merge_cases() -> Recorded {
+    serde_json::from_str(include_str!("fixtures/merges.json")).unwrap()
+}
+
+/// Substitute a proven merge of just the reviewed commit and present main.
+/// Keep the recorded authors, reviews, files, and signing policy.
+fn merge_only(r: &Recorded, c: &Case) -> Facts {
+    let mut variant = c.clone();
+    variant.head = OTHER.into();
+    let mut f = facts(r, &variant);
+    let parent = f
+        .evidence
+        .reviews
+        .iter()
+        .find(|n| n.clean)
+        .unwrap()
+        .head
+        .clone();
+    f.carry = Ok(Some(carry::MainMerge {
+        head: variant.head,
+        main: variant.main,
+        parent,
+        signoff: true,
+    }));
+    f
+}
+
+#[test]
+fn recorded_asks_and_their_merge_only_variants() {
+    let r = merge_cases();
+    assert_eq!(r.cases.len(), 3);
+    for c in &r.cases {
+        // The actual asks merged other branches (#430 and #424) or ended in
+        // an edit (#1551, whose exact-head JSON was a plain, misbound note).
+        assert_ne!(c.parents.get(1), Some(&c.main));
+        refused(&facts(&r, c), 2, Status::Missing, "no main-only proof");
+        let f = merge_only(&r, c);
+        let parent = &f.main_merge().unwrap().parent;
+        let report = alone(&f);
+        assert_eq!(report.outcome.exit_code(), 0, "{}", report.text());
+        let source = format!("carried from {parent}: merge of main, no shared file");
+        assert!(line(&report, 2).record.starts_with(&source));
+        assert_eq!(line(&report, 3).record.starts_with(&source), c.pr == 430);
+        let mut stale = f.clone();
+        stale.asked = Some(c.head.clone());
+        refused(&stale, 2, Status::Missing, "proof for another head");
+        let mut stale = f.clone();
+        stale.main = Ok(c.head.clone());
+        refused(&stale, 2, Status::Missing, "proof for another main");
+        let mut delta = f.clone();
+        delta.evidence.reviews[0].review_base = Some(c.head.clone());
+        refused(&delta, 2, Status::Missing, "unlanded delta base");
+        delta.bases_on_main.insert(c.head.clone());
+        assert_eq!(alone(&delta).outcome, Outcome::Ready);
+        let mut blocked = f.clone();
+        blocked.threads.as_mut().unwrap().bot_at_parent = 1;
+        refused(&blocked, 4, Status::Fails, "P1 at the carried parent");
+        let mut findings = f.evidence.reviews[0].clone();
+        findings.clean = false;
+        findings.seq += 1;
+        let mut blocked = f.clone();
+        blocked.evidence.reviews.push(findings.clone());
+        refused(&blocked, 2, Status::Missing, "newer findings on the parent");
+        findings.head = OTHER.into();
+        findings.seq = 1;
+        let mut blocked = f.clone();
+        blocked.evidence.reviews.push(findings);
+        refused(
+            &blocked,
+            4,
+            Status::Fails,
+            "parent cannot clear head findings",
+        );
+    }
+}
+
+#[test]
+fn carried_signatures_exclude_the_signer_and_need_identical_objects() {
+    let r = merge_cases();
+    let base = merge_only(&r, case(&r, "hgl_core", 430));
+    let mut f = base.clone();
+    f.carry.as_mut().unwrap().as_mut().unwrap().signoff = false;
+    let report = refused(&f, 3, Status::Missing, "rule file changed");
+    assert_eq!(line(&report, 2).status, Status::Holds);
+    let mut f = base.clone();
+    f.evidence.signoffs[0].family = f.evidence.reviews[0].family;
+    refused(&f, 2, Status::Missing, "signing family cannot review");
+    let mut f = base.clone();
+    f.evidence.objections.push(Objection {
+        head: OTHER.into(),
+        seq: 1,
+        seat: "architect".into(),
+    });
+    refused(&f, 3, Status::Missing, "withheld at new head");
+    let mut f = base;
+    f.carry = Err("unreadable Git history".into());
+    let report = refused(&f, 2, Status::Missing, "proof failed");
+    assert!(line(&report, 3).record.contains("unreadable Git history"));
 }
 
 type Unread = fn(&mut Facts);
@@ -802,6 +906,7 @@ fn review_threads_hold_the_head() {
         f.threads = Ok(Threads {
             other: 1,
             bot_at_head: 0,
+            bot_at_parent: 0,
         });
         let report = refused(&f, 4, Status::Fails, "another's unresolved thread");
         assert!(line(&report, 4).record.contains("1 from others"));
