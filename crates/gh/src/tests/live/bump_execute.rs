@@ -570,6 +570,7 @@ async fn recover() {
         assert!(error.contains(msg), "{error}");
         assert!(!error.contains("ghp_"));
     }
+    gh.0.lock().unwrap().wrong_formula = false;
     let report = run_bump(&gh, &fleet, &s, &b, options(entry, rev), never_land)
         .await
         .unwrap();
