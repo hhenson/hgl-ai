@@ -55,9 +55,9 @@ enum Cmd {
     },
     /// The fleet's builders, their health and tools confirmed missing for active recipes.
     List,
-    /// Take no new jobs on builder LABEL; running ones finish.
+    /// Queue new jobs on builder LABEL without starting them. Running jobs finish.
     Drain { label: String },
-    /// Drain builder LABEL and drop it from the list until `resume`.
+    /// Stop accepting jobs and drop builder LABEL from the list until `resume`.
     Retire { label: String },
     /// Take jobs again.
     Resume { label: String },

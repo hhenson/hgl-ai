@@ -294,6 +294,51 @@ async fn owner_bar_accepts_an_architect_author_and_requires_review_outside_every
 }
 
 #[tokio::test]
+async fn exact_signoff_and_review_need_an_implementation_family_on_the_bound_task() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let s = owner_bar();
+    let gh = github();
+    register_seats(&b, &s).await;
+    bind_pr_task(&b, "alpha").await;
+    send_receipt(
+        &s,
+        &b,
+        "architect",
+        "architect",
+        HEAD,
+        ReceiptKind::Signoff,
+        Family::Claude,
+    )
+    .await;
+    send_receipt(
+        &s,
+        &b,
+        "r3",
+        "r3",
+        HEAD,
+        ReceiptKind::Review,
+        Family::Gemini,
+    )
+    .await;
+
+    let result = evaluate(&gh, &s, &b, HEAD).await;
+    assert_eq!(result.kind(), gate::Kind::Blocked, "{}", result.line);
+    assert!(
+        result.line.contains("no author family known"),
+        "{}",
+        result.line
+    );
+    crate::authors::record(&b, "alpha", 980, [980], [Family::Gpt])
+        .await
+        .unwrap();
+    assert_eq!(
+        evaluate(&gh, &s, &b, HEAD).await.kind(),
+        gate::Kind::WouldMerge
+    );
+}
+
+#[tokio::test]
 async fn disjoint_train_merge_carries_signoff_and_preserves_reviewer_independence() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
@@ -367,7 +412,6 @@ async fn disjoint_train_merge_carries_signoff_and_preserves_reviewer_independenc
     rules.owner_bar = true;
     rules.review_receipt = true;
     s.receipt_carry_url.clone_from(&s.clone_url);
-    register_pr_author(&b, repo).await;
     bind_pr_task(&b, repo).await;
     send(
         &s,
@@ -388,6 +432,13 @@ async fn disjoint_train_merge_carries_signoff_and_preserves_reviewer_independenc
         .unwrap()
     );
     send(&s, "r3", &signed, ReceiptKind::Review, Family::Gemini).await;
+    // Bound task, signed by Claude, independently reviewed by Gemini, no implementor yet.
+    assert!(
+        !gate::has_carried_receipt(&gh, &s, &b, repo, 7, &head, &main)
+            .await
+            .unwrap()
+    );
+    register_pr_author(&b, repo).await;
     assert!(
         fx.run(gate::has_carried_receipt(
             &fx.gh, &fx.s, &b, repo, 7, &head, &main

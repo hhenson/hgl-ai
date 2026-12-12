@@ -69,6 +69,7 @@ pub(super) async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     let (repo, name) = bump::parse_selector(&selector).map_err(lift)?;
     let cfg = ctx.load_config()?;
     let settings = Settings::from_config(&cfg)?;
+    settings.ensure_not_tap(&repo).map_err(lift)?;
     let bus = Bus::connect(&cfg).await?;
     let (mut file, mut revision) = release::load(&bus, &repo).await.map_err(lift)?;
     if !args.dry_run && bump::released_back(&settings, &repo) {
@@ -287,7 +288,11 @@ pub(super) async fn import(ctx: &Ctx, args: ImportArgs) -> anyhow::Result<i32> {
         release::Config::parse(&repo, &text).map_err(lift)?;
         None
     } else {
-        let bus = Bus::connect(&ctx.load_config()?).await?;
+        let cfg = ctx.load_config()?;
+        Settings::from_config(&cfg)?
+            .ensure_not_tap(&repo)
+            .map_err(lift)?;
+        let bus = Bus::connect(&cfg).await?;
         release::import_config(&bus, &repo, &text, false)
             .await
             .map_err(|error| match error {

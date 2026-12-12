@@ -710,6 +710,8 @@ mod disk;
 mod fleet_health;
 #[path = "tests/live/forge_findings.rs"]
 mod forge_findings;
+#[path = "tests/live/forge_gate.rs"]
+mod forge_gate;
 #[path = "tests/live/forge_routing.rs"]
 mod forge_routing;
 #[path = "tests/live/forge_write.rs"]
@@ -742,6 +744,8 @@ mod pipeline_live;
 mod precheck;
 #[path = "tests/live/ready_checks.rs"]
 mod ready_checks;
+#[path = "tests/live/ready_comment.rs"]
+mod ready_comment;
 #[path = "tests/live/retarget.rs"]
 mod retarget;
 #[path = "tests/live/routing.rs"]

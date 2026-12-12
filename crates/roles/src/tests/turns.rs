@@ -1,5 +1,42 @@
 use super::*;
 
+#[tokio::test(start_paused = true)]
+async fn pinned_launch_and_recorded_author_use_the_same_family() {
+    let mut h = harness();
+    h.cfg.seats[0].binding = Binding {
+        runtime: Runtime::Agy,
+        profile: None,
+        family: Some(Family::Gemini),
+        model: Some("claude-test-frontier".into()),
+        tier: None,
+        effort: Some("high".into()),
+    };
+    assert!(h.cfg.validate().is_err());
+    h.cfg.seats[0].binding.family = Some(Family::Claude);
+    h.cfg.validate().unwrap();
+    h.script("agy", &format!("cat '{}'", fixture("agy-ok.jsonl")));
+    let (tx, j) = h.start(&["w1"]);
+    let seq = h
+        .bus
+        .push("w1", note(Kind::Assign, "w1", 14, "Pinned model"));
+    paused_until("assignment completed", || h.bus.events(seq) == [Ev::Ack]).await;
+    let calls = h.calls("agy");
+    assert_eq!(calls.len(), 1);
+    assert!(
+        calls[0]
+            .args
+            .windows(2)
+            .any(|a| a == ["--model", "claude-test-frontier-high"])
+    );
+    let file = hgl_ai_tree::read_task(&h.work().join("w1/demo-14")).unwrap();
+    assert_eq!(file.families, [Family::Claude]);
+    assert_eq!(
+        h.bus.trees()["build-1.w1.demo-14"].families,
+        [Family::Claude]
+    );
+    stop_paused(tx, j).await;
+}
+
 /// hgl-ai#728 phase 3/4: a captured seat's turn publishes one record with its trigger,
 /// the runtime's summary and thinking, the CLI audit's semantic action and the turn id as
 /// the processes' `HGL_AI_TURN` marker. The stream's guess at the same `hgl-ai` operation
@@ -536,7 +573,10 @@ async fn a_crash_publishes_one_failed_event_with_its_task_and_no_second_run() {
     );
     assert_eq!(
         e.ending,
-        Some(hgl_ai_proto::EventEnding::Crashed { exit: Some(2) })
+        Some(hgl_ai_proto::EventEnding::Crashed {
+            exit: Some(2),
+            why: None,
+        })
     );
     assert!(
         e.progress.as_deref().is_some_and(|p| !p.trim().is_empty()),
@@ -590,7 +630,10 @@ async fn a_listed_network_error_is_retried_by_its_rule_then_failed() {
     assert!(second.retry.is_none(), "the retries are spent");
     assert_eq!(
         second.ending,
-        Some(hgl_ai_proto::EventEnding::Crashed { exit: Some(1) })
+        Some(hgl_ai_proto::EventEnding::Crashed {
+            exit: Some(1),
+            why: None,
+        })
     );
     stop_paused(tx, j).await;
 }
@@ -657,7 +700,10 @@ async fn a_controller_batch_carries_failed_runs_and_advances_its_cursor() {
             from: seat("claude"),
         }),
         turn: None,
-        ending: Some(hgl_ai_proto::EventEnding::Crashed { exit: Some(2) }),
+        ending: Some(hgl_ai_proto::EventEnding::Crashed {
+            exit: Some(2),
+            why: None,
+        }),
         progress: Some("two files edited, nothing pushed".into()),
         retry: None,
         tick: None,
@@ -697,27 +743,37 @@ async fn a_controller_batch_carries_failed_runs_and_advances_its_cursor() {
 #[tokio::test(start_paused = true)]
 async fn a_transient_failed_event_publish_failure_holds_the_note_until_confirmed() {
     let mut h = harness();
-    h.opts.hub_retry = Duration::from_millis(50);
+    h.opts.hub_retry = Duration::from_secs(1);
     h.script("codex", "echo boom >&2; exit 2");
     h.bus.fail_event_publishes(1);
     let (tx, j) = h.start(&["w1"]);
-    let a = h.bus.push(
-        "w1",
-        note(Kind::Assign, "w1", 8, "[claude] Assign: demo#8 Eight"),
-    );
+    let assign = note(Kind::Assign, "w1", 8, "[claude] Assign: demo#8 Eight");
+    let a = h.bus.push("w1", assign.clone());
     paused_until("the turn failed without a published event", || {
-        h.calls("codex").len() == 1 && h.bus.failed_events().is_empty()
+        h.bus.remaining_event_failures() == 0
     })
     .await;
-    settle(Duration::from_millis(20)).await;
+    h.bus.fail_ack(a, 1);
+    h.bus.redeliver("w1", a, assign.clone());
+    settle(Duration::from_millis(200)).await;
+    assert!(h.bus.failed_events().is_empty());
     assert!(
         h.bus.events(a).is_empty(),
         "the note is not settled before its failed event is confirmed"
     );
-    paused_until("the event published and the note settled", || {
-        h.bus.failed_events().len() == 1 && h.bus.events(a) == [Ev::Ack]
+    paused_until("terminal report confirmed but ACK failed", || {
+        h.bus.failed_events().len() == 1 && h.bus.last_ack_attempt(a) == Some(2)
     })
     .await;
+    assert!(h.bus.events(a).is_empty());
+    h.bus.deliver_again("w1", a, 3, assign.clone());
+    h.bus.deliver_again("w1", a, 4, assign);
+    paused_until("both buffered deliveries settled", || {
+        h.bus.events(a) == [Ev::Ack, Ev::Ack]
+    })
+    .await;
+    assert_eq!(h.bus.last_ack_attempt(a), Some(4));
+    assert_eq!(h.bus.failed_events().len(), 1);
     assert_eq!(
         h.calls("codex").len(),
         1,
@@ -801,7 +857,10 @@ async fn a_controller_batch_pages_failed_events_oldest_first() {
             }),
             note: None,
             turn: None,
-            ending: Some(hgl_ai_proto::EventEnding::Crashed { exit: Some(2) }),
+            ending: Some(hgl_ai_proto::EventEnding::Crashed {
+                exit: Some(2),
+                why: None,
+            }),
             progress: Some("two files edited".into()),
             retry: None,
             tick: None,
@@ -878,7 +937,10 @@ async fn a_cursor_read_error_leaves_committed_pages_pending_without_rewind() {
             repo: "demo".into(),
             issue,
         });
-        event.ending = Some(hgl_ai_proto::EventEnding::Crashed { exit: Some(2) });
+        event.ending = Some(hgl_ai_proto::EventEnding::Crashed {
+            exit: Some(2),
+            why: None,
+        });
         h.bus.push_event(event);
     }
     let (tx, j) = h.start(&["claude"]);
@@ -1126,15 +1188,27 @@ async fn a_builder_receipt_resumes_the_existing_task_session() {
     stop(tx, j).await;
 }
 
-/// Opted-in worktree staging is inside the real turn's writable profile roots.
+/// Only an opted-in turn may create or write the snapshot directory.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn worktree_snapshot_root_is_writable_in_the_codex_profile() {
+    check_snapshot_root(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_separate_builder_user_needs_no_snapshot_grant_for_a_local_turn() {
+    check_snapshot_root(false).await;
+}
+
+async fn check_snapshot_root(worktree: bool) {
     let mut h = harness();
-    h.cfg.builder.worktree = true;
+    h.cfg.builder.worktree = worktree;
+    h.cfg.builder.user = Some("fixture-builder".into());
     let root = h.root.join("work/snapshots");
-    let write = cfg!(target_os = "macos")
-        .then(|| format!("printf granted > '{}/probe'\n", root.display()))
-        .unwrap_or_default();
+    let write = if worktree && cfg!(target_os = "macos") {
+        format!("printf granted > '{}/probe'\n", root.display())
+    } else {
+        String::new()
+    };
     h.script(
         "codex",
         &format!("{write}cat '{}'", fixture("codex-ok.jsonl")),
@@ -1145,10 +1219,16 @@ async fn worktree_snapshot_root_is_writable_in_the_codex_profile() {
         note(Kind::Assign, "w1", 7, "[claude] Assign: demo#7 Seven"),
     );
     eventually("assign acked", || h.bus.events(assigned) == [Ev::Ack]).await;
-    let root = h.root.join("work/snapshots").canonicalize().unwrap();
-    let expected = format!("\"{}\"=\"write\"", root.display());
     let calls = h.calls("codex");
     assert_eq!(calls.len(), 1);
+    if !worktree {
+        assert!(!root.exists());
+        assert!(!calls[0].args.iter().any(|arg| arg.contains("/snapshots")));
+        stop(tx, j).await;
+        return;
+    }
+    let root = root.canonicalize().unwrap();
+    let expected = format!("\"{}\"=\"write\"", root.display());
     if cfg!(target_os = "macos") {
         assert_eq!(
             std::fs::read_to_string(root.join("probe")).unwrap(),
@@ -1193,4 +1273,70 @@ async fn a_turn_gets_a_private_note_send_endpoint() {
     assert_eq!(token.len(), 64, "{token}");
     assert!(token.chars().all(|c| c.is_ascii_hexdigit()), "{token}");
     stop(tx, j).await;
+}
+
+/// hgl-ai#1864: a Claude turn that ends well but leaves its task with nobody is a
+/// `failed` event. An assigned task needs a note, an owner question or a pending build;
+/// any turn needs one when the runtime stopped background tasks it left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_claude_turn_that_leaves_no_handoff_is_a_failed_event() {
+    let ok = format!("cat '{}'", fixture("claude-ok.jsonl"));
+    let stopped = format!(
+        "echo 'Background tasks still running 10m after the last turn; stopping them.' >&2; {ok}"
+    );
+    // A note sent as `hgl-ai note send` does, through the turn's endpoint.
+    let send = |to: &str, kind: &str, body: &str, then: &str| {
+        format!(
+            r#"bash -c 'exec 3<>"/dev/tcp/${{HGL_AI_NOTE_ENDPOINT%:*}}/${{HGL_AI_NOTE_ENDPOINT#*:}}" || exit 1
+printf "{{\"token\":\"%s\",\"draft\":{{\"to\":\"{to}\",\"kind\":\"{kind}\",\"body\":\"{body}\"}}}}\n" "$HGL_AI_NOTE_TOKEN" >&3
+read -r reply <&3; case $reply in *\"ok\"*) ;; *) echo "$reply" >&2; exit 1;; esac' && {then}"#
+        )
+    };
+    let ready = send("claude", "note", "Ready: demo#24 head abc", &stopped);
+    let blocked = send("claude", "blocked", "No SDK", &ok);
+    let aside = send("r1", "note", "Ready: for your information", &ok);
+    let progress = send("claude", "note", "Still looking", &ok);
+    // More audited actions before the Ready than the turn record keeps.
+    let long = format!(
+        r#"i=0; while [ $i -lt 200 ]; do echo '{{"kind":"status","at":"20260101T000000Z"}}' >> "$HGL_AI_TASK_DIR/turn-audit.jsonl"; i=$((i+1)); done; {}"#,
+        send("claude", "note", "Ready: demo#28", &ok)
+    );
+    let pending = format!(r#"echo build > "$HGL_AI_TASK_DIR/turn-pending"; {ok}"#);
+    let silent = "no handoff: the turn ended with no handoff note, owner question or pending build";
+    let cut = "no handoff: the runtime stopped background tasks the turn left running";
+    for (issue, kind, body, why) in [
+        (20, Kind::Assign, &ok, Some(silent)),
+        (21, Kind::Sendback, &ok, Some(silent)),
+        (22, Kind::Question, &ok, None),
+        (23, Kind::Question, &stopped, Some(cut)),
+        (24, Kind::Assign, &ready, None),
+        (25, Kind::Assign, &pending, None),
+        (26, Kind::Assign, &blocked, None),
+        (27, Kind::Assign, &aside, Some(silent)),
+        (28, Kind::Assign, &long, None),
+        (29, Kind::Sendback, &progress, Some(silent)),
+    ] {
+        let mut h = harness();
+        h.cfg.seats[0].binding = h.cfg.seats[1].binding.clone();
+        h.cfg.seats[0].fallback.clear();
+        h.script("claude", body);
+        let (tx, j) = h.start(&["w1"]);
+        let a = h.bus.push("w1", note(kind, "w1", issue, "Work"));
+        eventually("the note is settled", || h.bus.events(a) == [Ev::Ack]).await;
+        let endings: Vec<_> = h
+            .bus
+            .failed_events()
+            .into_iter()
+            .map(|e| e.ending)
+            .collect();
+        let want = why.map(|why| {
+            Some(hgl_ai_proto::EventEnding::Crashed {
+                exit: None,
+                why: Some(why.into()),
+            })
+        });
+        assert_eq!(endings, want.into_iter().collect::<Vec<_>>(), "{issue}");
+        assert_eq!(h.calls("claude").len(), 1, "{issue}");
+        stop(tx, j).await;
+    }
 }

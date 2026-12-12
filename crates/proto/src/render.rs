@@ -130,6 +130,12 @@ fn render_at(s: &Summary, width: usize, shown: usize) -> String {
         }
         o.push('\n');
     }
+    if let Some(source) = &s.source_head {
+        let _ = writeln!(o, "  source head {source}");
+    }
+    if let Some(tree) = &s.tree {
+        let _ = writeln!(o, "  tested tree {tree}");
+    }
     match s.slot {
         Some(SlotUse::Warm) => o.push_str("  warm: in the change's build slot\n"),
         Some(SlotUse::Cold) => {
