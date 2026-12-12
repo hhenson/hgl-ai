@@ -172,8 +172,17 @@ impl Tap<'_> {
                 head = next.to_owned();
             }
             check_pull(&pr, &full, self.branch, &head, author)?;
-            let base = sha(&pr["base"]["sha"])?;
             let main = self.target.main_head(gh).await?;
+            // PR base.sha can remain at the opening commit. Landing compares
+            // immutable trees and leases the push against this live main read.
+            let base = main.as_str();
+            let required_pr_base = if self.land {
+                None
+            } else {
+                // Verification alone still relies on the PR's file list.
+                sha(&pr["base"]["sha"])?;
+                Some(base)
+            };
             if let Some((seen, previous)) = &recovery {
                 if main == previous.head {
                     return progress.confirm(previous.clone()).await;
@@ -190,7 +199,7 @@ impl Tap<'_> {
             }
             let reported_merge = !self.land && pr["merged"] == true;
             if !landed && !reported_merge {
-                open_at(&pr, &main)?;
+                open_at(&pr, required_pr_base)?;
                 if self.land {
                     if !reads.descends(base, &head).await? {
                         if updating {
@@ -298,7 +307,7 @@ impl Tap<'_> {
             if current != base {
                 return Err(invalid("tap main moved while verifying; rerun release"));
             }
-            open_at(&latest, base)?;
+            open_at(&latest, required_pr_base)?;
             if self.land {
                 progress.save(&landing).await?;
                 // Even a failed push may have reached the server, or another command
@@ -357,8 +366,11 @@ impl Tap<'_> {
     }
 }
 
-fn open_at(pr: &Value, main: &str) -> Result<()> {
-    if pr["state"] != "open" || pr["draft"] != false || pr["base"]["sha"] != main {
+fn open_at(pr: &Value, required_base: Option<&str>) -> Result<()> {
+    if pr["state"] != "open"
+        || pr["draft"] != false
+        || required_base.is_some_and(|base| pr["base"]["sha"] != base)
+    {
         return Err(invalid(
             "tap PR closed, draft or base changed; rerun release",
         ));

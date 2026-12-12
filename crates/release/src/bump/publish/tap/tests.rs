@@ -188,12 +188,13 @@ impl Gh for Remote {
                 // GitHub may still show the PR open after the push.
                 let reported = self.case == Case::FalseMerge;
                 let changed = self.case == Case::ChangedHead && !state.checked.is_empty();
+                // The PR retains its opening base even after main and the branch advance.
                 let repo = json!({"full_name":"hhenson/packages"});
                 json!({
                     "changed_files":if self.case == Case::OtherPath {2} else {1},
                     "number":8, "user":{"login":if self.case == Case::WrongAuthor {"owner"} else {APP}},
                     "state":if reported {"closed"} else {"open"}, "merged":reported, "draft":false,
-                    "base":{"sha":main,"repo":repo,"ref":"main"},
+                    "base":{"sha":BASE,"repo":repo,"ref":"main"},
                     "head":{"sha":if changed {UPDATED} else {head},"repo":repo,"ref":"release/tool"},
                 })
             }
@@ -373,6 +374,20 @@ impl Gh for Remote {
         }
         Ok(BranchUpdated::Done)
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn stale_at_first_read_uses_live_main_despite_the_opening_base() {
+    let remote = Remote::new(Case::Clean);
+    remote.state.lock().unwrap().main = OWNER;
+    assert_eq!(remote.run().await.unwrap(), 8);
+    let (record, _) = remote.version().await;
+    assert_eq!(record.rest["tap"]["base"], OWNER);
+    assert_eq!(record.rest["tap"]["head"], UPDATED);
+    let s = remote.state.lock().unwrap();
+    assert_eq!((s.main, s.moves, s.updates), (UPDATED, 1, 1));
+    assert_eq!(s.formulas, [UPDATED]);
+    assert_eq!(s.checked, [UPDATED, UPDATED]);
 }
 
 #[tokio::test(start_paused = true)]
