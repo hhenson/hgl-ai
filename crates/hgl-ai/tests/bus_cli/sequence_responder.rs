@@ -18,6 +18,34 @@ struct Responder {
 }
 
 impl Responder {
+    async fn during(
+        &self,
+        fixture: &Fixture,
+        path: &'static str,
+        change: impl Future<Output = ()>,
+    ) -> Outcome {
+        let (entered, wait) = tokio::sync::oneshot::channel();
+        let (resume, paused) = tokio::sync::oneshot::channel();
+        *fixture.pause.lock().unwrap() = Some(Pause {
+            path,
+            entered,
+            resume: paused,
+        });
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let pass = self.pass(false);
+            tokio::pin!(pass);
+            tokio::select! {
+                result = &mut pass => panic!("expected read of {path}, got {result:?}"),
+                result = wait => result.unwrap(),
+            }
+            change.await;
+            resume.send(()).unwrap();
+            pass.await
+        })
+        .await
+        .unwrap()
+    }
+
     async fn pass(&self, manual: bool) -> Outcome {
         let resolved = self.settings.resolved_repo("alpha");
         let full_repo = resolved.full_name();
@@ -350,6 +378,49 @@ async fn exercise_responder(race_assign: bool) {
                 .all(|n| n.note.kind != Kind::Assign)
         );
         fixture.parent.lock().unwrap()["state"] = json!("open");
+        // The capacity callback reads the parent. Move main while it is
+        // paused and require the clean release to be rejected on resume.
+        *fixture.main.lock().unwrap() = Some(MERGE.into());
+        fixture.pulls.lock().unwrap().insert(
+            77,
+            json!({
+                "number":77,"state":"open","merged":false,"draft":false,"labels":[],
+                "head":{"ref":"covered","sha":REVIEWED,"repo":{"full_name":"example/alpha"}},
+                "base":{"ref":"main","repo":{"full_name":"example/alpha"}}
+            }),
+        );
+        let mut covered = tree.clone();
+        covered.seat = Seat::new("w3").unwrap();
+        covered.task.issue = 77;
+        covered.branch = Some("covered".into());
+        covered.families = vec![hgl_ai_proto::Family::Gpt];
+        bus.tree_put(&covered).await.unwrap();
+        let mut snapshot = snapshot;
+        snapshot["repos"]["alpha"]["pulls"] = json!([{
+            "number":77,"head":REVIEWED,"branch":"covered","draft":false,"ready":true,
+            "clean":true,"exempt":false,"reason":"clean",
+            "release":{"authors":["gpt"],"skipped_verdicts":false}
+        }]);
+        bus.state_put("caps", &snapshot.to_string()).await.unwrap();
+        let moved = responder
+            .during(&fixture, "/issues/7", async {
+                *fixture.main.lock().unwrap() = Some(NEXT_MERGE.into());
+            })
+            .await;
+        assert!(
+            matches!(&moved, Outcome::Blocked { codes, .. } if codes == &["dispatch_capacity"]),
+            "{moved:?}"
+        );
+        let blocked = status().await;
+        assert!(
+            blocked["recorded"]["reasons"][0]["detail"]
+                .as_str()
+                .unwrap()
+                .contains("main moved"),
+            "{blocked}"
+        );
+        *fixture.main.lock().unwrap() = Some(MERGE.into());
+
         let assign = cli(args(&[
             "note",
             "send",

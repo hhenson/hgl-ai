@@ -557,18 +557,18 @@ pub async fn recommend_with<F: Forge>(
     }
     let key = hgl_ai_proto::repo_key(repo);
     let hosts = bus.hosts().await?;
-    let (snapshot, work) = crate::cap::refresh(forge_for, bus, settings, &hosts, &key).await?;
+    let (mut snapshot, work, releases) =
+        crate::cap::observe(forge_for, bus, settings, &hosts, &key).await?;
+    let refused = |reason| Recommendation {
+        cap: None,
+        seat: None,
+        reason,
+        held_by: Vec::new(),
+        candidates: Vec::new(),
+    };
     let cap = match crate::cap::check_limit(settings, &snapshot, &key) {
         Ok(cap) => cap,
-        Err(reason) => {
-            return Ok(Recommendation {
-                cap: None,
-                seat: None,
-                reason,
-                held_by: Vec::new(),
-                candidates: Vec::new(),
-            });
-        }
+        Err(reason) => return Ok(refused(reason)),
     };
     let item = forge_for(repo)?
         .issue(repo, issue)
@@ -625,6 +625,11 @@ pub async fn recommend_with<F: Forge>(
         availability.iter().map(|c| &c.tasks),
     )
     .await?;
+    releases.confirm(forge_for, &mut snapshot).await;
+    let cap = match crate::cap::check_limit(settings, &snapshot, &key) {
+        Ok(cap) => cap,
+        Err(reason) => return Ok(refused(reason)),
+    };
     waiting.pending = &work.pending;
     waiting.snapshot = Some(&snapshot);
     Ok(Recommendation {
@@ -721,8 +726,8 @@ pub(crate) async fn merge_worker(
         });
     }
     let forge_for = crate::forge::by_repo(gh, settings, bus);
-    let (snapshot, work) =
-        crate::cap::refresh(&forge_for, bus, settings, &hosts, &task.repo).await?;
+    let (mut snapshot, work, releases) =
+        crate::cap::observe(&forge_for, bus, settings, &hosts, &task.repo).await?;
     let mut waiting = waiting_on_review(
         &forge_for,
         settings,
@@ -730,6 +735,7 @@ pub(crate) async fn merge_worker(
         availability.iter().map(|c| &c.tasks),
     )
     .await?;
+    releases.confirm(&forge_for, &mut snapshot).await;
     waiting.pending = &work.pending;
     waiting.snapshot = Some(&snapshot);
     let labels = match state::current_implementor(trees, &task.repo, task.issue)

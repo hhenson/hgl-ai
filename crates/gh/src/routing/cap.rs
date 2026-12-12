@@ -432,15 +432,15 @@ impl History {
     }
 }
 
-/// The picker and assignment path recheck any release against the current head.
-/// A push or a new review can consume a slot between coordinator rounds.
-pub(crate) async fn refresh<F: Forge>(
+/// Collect mutable Land evidence. Confirm candidate releases only once the
+/// other slow decision inputs (including legacy Ready evidence) are available.
+pub(crate) async fn observe<F: Forge>(
     forge_for: &impl Fn(&str) -> Result<F>,
     bus: &Bus,
     s: &Settings,
     hosts: &[HostRecord],
     repo: &str,
-) -> Result<(Snapshot, Work)> {
+) -> Result<(Snapshot, Work, Releases)> {
     let mut snapshot = bus
         .state_get(KEY)
         .await?
@@ -482,13 +482,12 @@ pub(crate) async fn refresh<F: Forge>(
         &check::Seats::from_hosts(hosts),
     );
     let mut unavailable = Vec::new();
-    let mut refreshed = Vec::new();
+    let mut releases = Releases::default();
     for (name, row) in &mut snapshot.repos {
         if name != repo && !work.trees.iter().any(|t| t.task.repo == *name) {
             continue;
         }
         let capped = name == repo && s.open_pr_caps.contains_key(name);
-        let mut identities = BTreeMap::new();
         if capped || row.pulls.iter().any(|p| p.clean) {
             let Ok(checked) =
                 Box::pin(refresh_inventory(forge_for, bus, s, name, row, &changes)).await
@@ -497,20 +496,9 @@ pub(crate) async fn refresh<F: Forge>(
                 unavailable.push(name.clone());
                 continue;
             };
-            identities = checked;
-        }
-        refreshed.push((name, row, identities));
-    }
-    // Cross-repository seat checks can also take time. Finish all mutable Land
-    // reads before reconfirming the identities covered by the cached merge proofs.
-    for (name, row, identities) in refreshed {
-        if !identities.is_empty()
-            && confirm_releases(forge_for, name, row, &identities)
-                .await
-                .is_err()
-        {
-            unavailable.push(name.clone());
-            continue;
+            if !checked.is_empty() {
+                releases.0.insert(name.clone(), checked);
+            }
         }
         // An absent tree alone cannot withdraw a counted task between rounds.
         // A prior reservation that was in the cursor is already handled by
@@ -534,7 +522,7 @@ pub(crate) async fn refresh<F: Forge>(
     for name in unavailable {
         snapshot.repos.remove(&name);
     }
-    Ok((snapshot, work))
+    Ok((snapshot, work, releases))
 }
 
 /// A local branch can bind a tree. A fork still has an independent PR identity.
@@ -624,27 +612,65 @@ async fn refresh_inventory<F: Forge>(
     Ok(identities)
 }
 
-async fn confirm_releases<F: Forge>(
-    forge_for: &impl Fn(&str) -> Result<F>,
-    repo: &str,
-    row: &mut Row,
-    identities: &BTreeMap<u64, LandPull>,
-) -> Result<()> {
-    let forge = forge_for(repo)?;
-    for p in row.pulls.iter_mut().filter(|p| p.clean) {
-        let current = forge.land_pull(repo, p.number).await?;
-        if identities.get(&p.number) != Some(&current) {
-            p.clean = false;
-            p.reason = format!("pull request changed at {}", p.head);
+#[derive(Default)]
+pub(crate) struct Releases(BTreeMap<String, BTreeMap<u64, LandPull>>);
+
+impl Releases {
+    /// Finish all PR reads before checking any main, including when another
+    /// repository has a slow PR. The forge has no atomic multi-ref snapshot.
+    pub(crate) async fn confirm<F: Forge>(
+        self,
+        forge_for: &impl Fn(&str) -> Result<F>,
+        snapshot: &mut Snapshot,
+    ) {
+        let mut readers = Vec::new();
+        for (repo, identities) in &self.0 {
+            let Ok(forge) = forge_for(repo) else {
+                snapshot.repos.remove(repo);
+                continue;
+            };
+            readers.push((repo, identities, forge));
+        }
+        let mut pulls = Vec::new();
+        let mut mains = Vec::new();
+        for &(repo, identities, ref forge) in &readers {
+            for (&number, expected) in identities {
+                pulls.push(
+                    async move { (repo, number, expected, forge.land_pull(repo, number).await) },
+                );
+            }
+            mains.push(async move { (repo, forge.main_head(repo).await) });
+        }
+        for (repo, number, expected, result) in futures::future::join_all(pulls).await {
+            let Ok(current) = result else {
+                snapshot.repos.remove(repo);
+                continue;
+            };
+            if &current != expected
+                && let Some(row) = snapshot.repos.get_mut(repo)
+                && let Some(p) = row.pulls.iter_mut().find(|p| p.number == number)
+            {
+                p.clean = false;
+                p.reason = format!("pull request changed at {}", p.head);
+            }
+        }
+        for (repo, main) in futures::future::join_all(mains).await {
+            let Ok(main) = main else {
+                snapshot.repos.remove(repo);
+                continue;
+            };
+            let Some(row) = snapshot.repos.get_mut(repo) else {
+                continue;
+            };
+            if row.main.as_ref() != Some(&main) {
+                for p in row.pulls.iter_mut().filter(|p| p.clean) {
+                    p.clean = false;
+                    p.reason = format!("main moved at {}", p.head);
+                }
+            }
+            row.count = row.total();
         }
     }
-    if row.main.as_ref() != Some(&forge.main_head(repo).await?) {
-        for p in row.pulls.iter_mut().filter(|p| p.clean) {
-            p.clean = false;
-            p.reason = format!("main moved at {}", p.head);
-        }
-    }
-    Ok(())
 }
 
 fn decision(snapshot: &Snapshot, repo: &str, limit: u32) -> std::result::Result<String, String> {
@@ -732,7 +758,7 @@ impl Dispatch<'_> {
         .await
     }
 
-    /// A sequence has its own blockers to recheck once capacity is available.
+    /// Read slow sequence inputs before confirming capacity for publication.
     pub(crate) async fn guarded<R>(
         &self,
         note: &Note,
@@ -754,6 +780,9 @@ impl Dispatch<'_> {
         )
         .await?;
         let result = async {
+            if let Some(reason) = recheck.await? {
+                return Ok(Admission::Refused(reason));
+            }
             let hosts = self.bus.hosts().await?;
             if let Some(why) = Box::pin(assignment(
                 &self.adapters(),
@@ -767,9 +796,6 @@ impl Dispatch<'_> {
             .await?
             {
                 return Ok(Admission::Refused(refused(why)));
-            }
-            if let Some(reason) = recheck.await? {
-                return Ok(Admission::Refused(reason));
             }
             if !reasons.is_empty() {
                 self.bus
@@ -840,7 +866,7 @@ async fn assignment<F: Forge>(
     }
     let repo = repo_key(&task.repo);
 
-    let (snapshot, work) = refresh(forge_for, bus, s, hosts, &repo).await?;
+    let (mut snapshot, work, releases) = observe(forge_for, bus, s, hosts, &repo).await?;
     if let Some(a) = work
         .pending
         .iter()
@@ -852,12 +878,26 @@ async fn assignment<F: Forge>(
     if let Some(why) = repo_refusal(s, hosts, &snapshot, &repo, note, over_cap) {
         return Ok(Some(why));
     }
-    if second_task.is_none()
+    let ready = s.implementor_pool.free_when == hgl_ai_config::FreeWhen::Ready;
+    if ready
+        && second_task.is_none()
         && let Some(why) =
             crate::routing::worker::assign_limit(forge_for, s, &note.recipient, &snapshot, &work)
                 .await?
     {
         return Ok(Some(why));
+    }
+    releases.confirm(forge_for, &mut snapshot).await;
+    if let Some(why) = repo_refusal(s, hosts, &snapshot, &repo, note, over_cap) {
+        return Ok(Some(why));
+    }
+    if !ready && second_task.is_none() {
+        return Ok(crate::routing::worker::round_limit(
+            s,
+            &note.recipient,
+            &snapshot,
+            &work,
+        ));
     }
     Ok(None)
 }

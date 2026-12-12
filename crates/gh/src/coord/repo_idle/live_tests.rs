@@ -172,6 +172,19 @@ async fn repo_caps_blockers_skipped_seats_acknowledgement_and_recurrence() {
     );
 }
 
+async fn refresh<F: crate::forge::Forge>(
+    forge_for: &impl Fn(&str) -> Result<F>,
+    bus: &Bus,
+    settings: &Settings,
+    hosts: &[HostRecord],
+    repo: &str,
+) -> Result<(Snapshot, crate::cap::Work)> {
+    let (mut snapshot, work, releases) =
+        crate::cap::observe(forge_for, bus, settings, hosts, repo).await?;
+    releases.confirm(forge_for, &mut snapshot).await;
+    Ok((snapshot, work))
+}
+
 #[tokio::test]
 async fn capacity_round_includes_pending_assignments_recovers_and_drops_incomplete_lists() {
     use crate::forge::{RateLimit, RepoRound, Round};
@@ -208,9 +221,7 @@ async fn capacity_round_includes_pending_assignments_recovers_and_drops_incomple
             .await
             .unwrap();
         assert_eq!(snapshot.repos["demo"].tasks, [99]);
-        let (read, work) = crate::cap::refresh(&forge, &bus, &settings, &[], "demo")
-            .await
-            .unwrap();
+        let (read, work) = refresh(&forge, &bus, &settings, &[], "demo").await.unwrap();
         assert_eq!(work.pending.len(), 1);
         assert!(!read.repos["demo"].available());
         history = crate::cap::History::default();
@@ -222,16 +233,14 @@ async fn capacity_round_includes_pending_assignments_recovers_and_drops_incomple
     late.pr = Some(88);
     bus.send(&late).await.unwrap();
     let host:HostRecord=serde_json::from_value(json!({"host":"test","seats":[{"seat":"worker","role":"implementor","runtime":"codex","family":"gpt","model":"test"}],"memcap_gb":10,"work_root_free_gb":20,"updated_at":"20260401T080000Z"})).unwrap();
-    let (read, held) = crate::cap::refresh(&forge, &bus, &settings, &[host], "demo")
+    let (read, held) = refresh(&forge, &bus, &settings, &[host], "demo")
         .await
         .unwrap();
     assert_eq!(held.pending.len(), 1);
     assert_eq!(read.repos["demo"].tasks, [99]);
     note.kind = Kind::Closed;
     bus.send(&note).await.unwrap();
-    let (read, _) = crate::cap::refresh(&forge, &bus, &settings, &[], "demo")
-        .await
-        .unwrap();
+    let (read, _) = refresh(&forge, &bus, &settings, &[], "demo").await.unwrap();
     assert!(read.repos["demo"].available());
     round.repos[0].complete = false;
     let (incomplete, _) = history
@@ -259,10 +268,9 @@ async fn a_new_tree_binds_a_pending_snapshot_task_to_an_existing_pull_once() {
     bus.tree_put(&serde_json::from_value(json!({"host":"test","seat":"worker","task":task,"seq":1,"path":"unused","branch":"work","created_at":"20260401T080000Z"})).unwrap()).await.unwrap();
     let pulls = json!([{"number":7,"head":{"sha":head,"ref":"work","repo":{"full_name":s.full("demo")}},"state":"open","draft":true}]);
     let gh = crate::exec::fake::FakeGh::default().on("pulls?state=open", &pulls.to_string());
-    let (read, _) =
-        crate::cap::refresh(&crate::forge::by_repo(&gh, &s, &bus), &bus, &s, &[], "demo")
-            .await
-            .unwrap();
+    let (read, _) = refresh(&crate::forge::by_repo(&gh, &s, &bus), &bus, &s, &[], "demo")
+        .await
+        .unwrap();
     assert_eq!(read.repos["demo"].count, 1);
     assert!(read.repos["demo"].tasks.is_empty());
 }
@@ -286,18 +294,24 @@ async fn clean_capacity_requires_stable_main_and_pull_through_the_land_reads() {
     )
     .await
     .unwrap();
-    let snap = json!({
+    let mut snap = json!({
         "observed":chrono::Utc::now().timestamp(),"cadence_secs":300,"through":1,"pending":[],
         "repos":{"demo":{"main":main,"cap":1,"count":0,"tasks":[],"pulls":[{
             "number":7,"head":head,"branch":"work","draft":false,"ready":true,"clean":true,
             "exempt":false,"reason":"clean","release":{"authors":["gpt"],"skipped_verdicts":false}
         }]}}
     });
+    // The seat check also has to read a later repository. Even its final
+    // pull read must finish before trusting the first repository's main.
+    snap["repos"]["other"] = snap["repos"]["demo"].clone();
+    let mut other = bus.trees_strict().await.unwrap().pop().unwrap();
+    other.task.repo = "other".into();
+    bus.tree_put(&other).await.unwrap();
     bus.state_put("caps", &snap.to_string()).await.unwrap();
-    let pull = |sha: &str| {
+    let pull = |repo: &str, sha: &str| {
         json!({
             "number":7,"state":"open","merged":false,"draft":false,"labels":[],
-            "head":{"sha":sha,"ref":"work","repo":{"full_name":s.full("demo")}},
+            "head":{"sha":sha,"ref":"work","repo":{"full_name":s.full(repo)}},
             "base":{"ref":"main"}
         })
     };
@@ -307,22 +321,36 @@ async fn clean_capacity_requires_stable_main_and_pull_through_the_land_reads() {
         (&main, &moved, false),
     ] {
         let gh = crate::exec::fake::FakeGh::default()
+            .on("other/git/ref/heads/main", &json!({"object":{"sha":main}}).to_string())
+            .on("other/pulls/7", &pull("other", &head).to_string())
+            .on("other/pulls?state=open", &json!([pull("other", &head)]).to_string())
             .once("git/ref/heads/main", &json!({"object":{"sha":main}}).to_string())
             .on("git/ref/heads/main", &json!({"object":{"sha":last_main}}).to_string())
-            .once("pulls/7", &pull(&head).to_string())
-            .on("pulls/7", &pull(last_head).to_string())
-            .on("pulls?state=open", &json!([pull(&head)]).to_string())
+            .once("pulls/7", &pull("demo", &head).to_string())
+            .on("pulls/7", &pull("demo", last_head).to_string())
+            .on("pulls?state=open", &json!([pull("demo", &head)]).to_string())
             .on("reviewThreads", r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}"#)
             .on("/check-runs?", r#"{"total_count":0,"check_runs":[]}"#)
             .on("/status?", r#"{"total_count":0,"statuses":[]}"#);
-        let (read, _) =
-            crate::cap::refresh(&crate::forge::by_repo(&gh, &s, &bus), &bus, &s, &[], "demo")
-                .await
-                .unwrap();
+        let (read, _) = refresh(&crate::forge::by_repo(&gh, &s, &bus), &bus, &s, &[], "demo")
+            .await
+            .unwrap();
         let row = &read.repos["demo"];
         assert_eq!(row.available(), free, "{}", row.pulls[0].reason);
         assert_eq!(row.pulls[0].clean, free);
         let calls = gh.calls();
+        let reads = |path: &str| {
+            calls
+                .iter()
+                .enumerate()
+                .filter_map(|(i, c)| c.contains(path).then_some(i))
+                .collect::<Vec<_>>()
+        };
+        let other = reads("other/pulls/7");
+        let demo = reads("demo/git/ref/heads/main");
+        assert_eq!(other.len(), 2);
+        assert_eq!(demo.len(), 2);
+        assert!(other[1] < demo[1]);
         let threads = calls
             .iter()
             .position(|c| c.contains("reviewThreads"))

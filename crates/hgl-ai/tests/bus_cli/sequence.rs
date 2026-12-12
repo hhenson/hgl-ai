@@ -19,12 +19,20 @@ const NEXT: &str = "3333333333333333333333333333333333333333";
 const MERGE: &str = "4444444444444444444444444444444444444444";
 const NEXT_MERGE: &str = "5555555555555555555555555555555555555555";
 
+struct Pause {
+    path: &'static str,
+    entered: tokio::sync::oneshot::Sender<()>,
+    resume: tokio::sync::oneshot::Receiver<()>,
+}
+
 #[derive(Default)]
 pub(super) struct Fixture {
     pulls: Mutex<BTreeMap<u64, Value>>,
     pub(super) parent: Mutex<Value>,
     labels: Mutex<BTreeMap<u64, Value>>,
     race: Mutex<Option<Arc<Barrier>>>,
+    pause: Mutex<Option<Pause>>,
+    main: Mutex<Option<String>>,
 }
 
 impl Fixture {
@@ -49,6 +57,15 @@ pub(super) async fn serve(fixture: Arc<Fixture>) -> String {
                 let mut line = String::new();
                 socket.read_line(&mut line).await.unwrap();
                 let path = line.split_whitespace().nth(1).unwrap();
+                let pause = fixture
+                    .pause
+                    .lock()
+                    .unwrap()
+                    .take_if(|p| path.ends_with(p.path));
+                if let Some(pause) = pause {
+                    pause.entered.send(()).unwrap();
+                    pause.resume.await.unwrap();
+                }
                 let value = if path == "/api/v1/repos/example/alpha/issues/7" {
                     let barrier = fixture.race.lock().unwrap().clone();
                     if let Some(barrier) = barrier {
@@ -58,7 +75,19 @@ pub(super) async fn serve(fixture: Arc<Fixture>) -> String {
                     }
                     Some(fixture.parent.lock().unwrap().clone())
                 } else if path.starts_with("/api/v1/repos/example/alpha/pulls?state=open") {
+                    let pulls = fixture.pulls.lock().unwrap();
+                    Some(json!(pulls.get(&77).into_iter().collect::<Vec<_>>()))
+                } else if path.ends_with("/branches/main") {
+                    fixture
+                        .main
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .map(|sha| json!({"commit":{"id":sha}}))
+                } else if path.contains("/pulls/77/reviews?") {
                     Some(json!([]))
+                } else if path.contains("/commits/") && path.contains("/status?") {
+                    Some(json!({}))
                 } else if let Some(number) = path
                     .strip_prefix("/api/v1/repos/example/alpha/issues/")
                     .and_then(|path| path.strip_suffix("/labels"))
