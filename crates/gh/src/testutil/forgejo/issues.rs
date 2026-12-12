@@ -38,7 +38,7 @@ impl Repo {
         self.issue(n).labels = ids;
     }
 
-    fn closed(&self, n: u64) -> bool {
+    pub(super) fn closed(&self, n: u64) -> bool {
         self.issues[&n].closed || self.pulls.get(&n).is_some_and(|p| p.merged.is_some())
     }
 
