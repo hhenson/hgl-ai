@@ -252,8 +252,9 @@ by the owner alone, and is never tagged:
 hgl-ai gh release supersede REPO VERSION
 ```
 
-If the tag points to the wrong commit, the owner recreates it at the commit
-that merged the version bump.
+If the tag points to the wrong commit, the owner recreates it at the release
+commit R on the public destination for a fork release-back (FORGE-17), or at
+the commit that merged the version bump for a direct release.
 
 After fixing a failure for a correctly tagged commit, use **Re-run failed jobs**
 in the original tagged run, or run `gh run rerun RUN_ID --failed`. If someone

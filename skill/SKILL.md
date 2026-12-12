@@ -84,10 +84,9 @@ hgl-ai gh approve|sendback REPO PR HEAD --body-file F   one forge comment, then 
                                         (sendback --class C --to SEAT: moves the task up a
                                         class to SEAT in one step, ROLE-15; no assign)
 hgl-ai build run REPO --platform P --head SHA --base main --issue PR [--detach]
-                                        a gate build of the head merged onto forge main;
-                                        stands in for a verdict only under docs/build.md
-                                        BUILD-15 while the deployed gate needs `gh` (#1738)
-hgl-ai build gate REPO PR               judge the gate verdicts for the current head on main
+                                        run a recipe build of the head merged onto forge main
+                                        (non-verdict; use `build gate` for BUILD-15 verdicts)
+hgl-ai build gate REPO PR               ask and judge the BUILD-15 gate verdicts for the head on forge main
 hgl-ai build gate REPO --ahead PR... [--wait]
                                         gate each PR or PR@HEAD on the clean merges before it
 hgl-ai build recipe history|export REPO the recipe revisions; the newest one's text
@@ -171,9 +170,11 @@ Use the JSON body below for `receipt`.
   `--platform P --detach`, then `build wait ID`.
   Not run (a missing SDK, tool or recipe) goes to the controller as `blocked`; never work
   around it. A recipe change is a pull request to the repository's `recipes/`.
-- Use scripted or virtual time in unit tests. Put real-time and real-process tests
-  in the path-gated integration tier (hgl-ai#305). Fix flakes by moving the test or
-  fixing its race without widening the timeout (HPH, 2026-11-29, "I dislike realtime
+- Tests wait on events or use scripted/virtual time; no sleeps or generic time-outs in
+  any tier (owner 2026-12-12, hgl-ai#1941). Put real-time and real-process tests in the
+  path-gated integration tier (hgl-ai#305). A new sleep, polling loop or deadline
+  assertion in a test is a P2 review finding; convert flaky timing tests instead of
+  widening time-outs (HPH, 2026-11-29, "I dislike realtime
   tests in unit testing ... split these kinds of tests into an integration test
   that we can run when we explicitly touch that code", hgl-ai#342).
 - Every other build, test, probe and generated program runs under
@@ -216,17 +217,28 @@ or a gate failing twice, post a terse status report: landed, in flight,
 blocked, backlog changes. Judge each receipt at its exact head on the
 current `main`. A merge needs a clean receipt from a family other than the
 author's; with no other family available nothing lands. The forge's `main` is
-protected and only the operator, as the lander, merges. Ask for one landing at a time:
-when the receipts pass at the exact head, and a gate build stands in for every verdict the
-gate names (linux and macOS for hgl-ai), send the operator
-a Land ask (a `note` to `operator` whose first line is `Land: REPO#PR head SHA`,
-docs/protocol.md §4). A gate build stands in only under docs/build.md BUILD-15:
-- full recipe: no step left out by path;
-- fetch forge `main` and pin it (`git fetch origin main && M=$(git rev-parse FETCH_HEAD)`;
-  `git ls-remote origin main` prints M); its `tree` equals `git merge-tree --write-tree M SHA`;
-- its `recipe_rev` is the newest in `build recipe history`, and `build recipe export`
-  equals `git show M:recipes/<repo>.toml` at the same M;
-- run the last two checks again, with a fresh fetch, just before the Land ask.
+protected and only the operator, as the lander, merges. Ask for one landing at a time
+only after every Land prerequisite in `skill/controller-runbook.md` tick step 9 holds at
+the exact head on current forge `main`:
+1. Request and judge the repository's BUILD-15 gate verdicts with `hgl-ai build gate REPO PR`
+   (or `hgl-ai build gate REPO --ahead PR...` for queued clean PRs; `docs/build.md` BUILD-15).
+2. Run `hgl-ai land check REPO PR HEAD`, which verifies all nine prerequisites: open
+   non-draft PR at the exact head, clean independent review receipt (or valid ROLE-11 carry),
+   architect sign-off where `owner_bar`/`signoff_paths` applies, no open findings or
+   unresolved review threads, BUILD-15 gate verdicts with required `tier-N` label and stack
+   order, clean mergeability with current forge `main`, no blocking labels (`hold`,
+   `needs-owner`, `freeze`), open owner questions, owner-authored bypass or dispatch hold,
+   no duplicate open Land ask, and batch policy.
+3. Send the operator a Land ask (a `note` to `operator` whose first line is
+   `Land: REPO#PR head SHA`, `docs/protocol.md` §4) only on `land check` exit 0.
+   If `land check` exits 3 (`missing`) or 10 (unreadable — for example on a host whose
+   configuration lacks a `[forge]` profile, hgl-ai#1894, or when a forge/hub read fails),
+   verify every missing or unreadable prerequisite directly on the forge and in hub state
+   (PR state, head, labels, review threads and mergeability on the forge; sign-off and open
+   owner questions via `hgl-ai thread list --open`; stack order against open PRs;
+   `hgl-ai land pending`) and record each blocker or manual verification with
+   `hgl-ai decision add`. Never send a Land ask from receipts and build evidence alone while
+   any other prerequisite is unverified or failing.
 
 After the merge, reconcile it (docs/roles.md ROLE-2):
 1. Check on the forge that it merged at the asked head and that `land pending` no longer
@@ -250,10 +262,16 @@ the lander's hub credential (`HGL_AI_HUB_CREDENTIAL`); no other role may write i
 Never take an owner-only action: escalate it.
 
 **Architect.** Work with the owner through the owner channel (`hgl-ai ask`, `thread`) on
-new features, refactoring and design cleanup. Write each design as a parent issue or a
-design note in its repository and ask the owner to agree it (context, options, a
-suggestion). Once agreed, split it into bounded tasks for triage in an order that keeps
-`main` working. Do not approve or merge; build only a spike that proves a design.
+new features, refactoring and design cleanup. A new-feature design (new syntax, a new kind
+of declaration, a new chapter or a new library surface) starts with a live discussion with
+the owner, not a spec PR (docs/roles.md ROLE-4): keep only a short design issue (the need,
+what is known, what is open) with no rule text or proposed chapter until the discussion's
+outcome is recorded on the design issue (if a tracked conversation is used, follow
+docs/owner.md OWN-3 and OWN-4). For refinements of agreed or proposed rules, write the
+design as a parent issue or design note in its repository and ask the owner to agree it
+(context, options, a suggestion). Once agreed, split it into bounded tasks for triage in an
+order that keeps `main` working. Do not approve or merge; build only a spike that proves a
+design.
 
 **Triage.** Label and slice new issues, fold duplicates, keep the ready
 backlog ordered, batch owner questions into one labelled list, and `assign`

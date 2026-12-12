@@ -3,8 +3,8 @@
 Status: proposed. §1, §2 (with BUILD-26), §2a, BUILD-15 and BUILD-16's role prerequisite are implemented
 (`crates/build`, `crates/gh`);
 §3, the merge queue, is not: today the controller sends the operator a Land ask once
-the gate builds pass at the exact head on current forge `main` (`docs/roles.md` ROLE-20;
-those runs write no BUILD-15 verdict), and the operator merges on the forge (`docs/roles.md` ROLE-2,
+the BUILD-15 gate verdicts pass at the exact head on current forge `main` (`docs/roles.md` ROLE-20;
+`hgl-ai build gate REPO PR`), and the operator merges on the forge (`docs/roles.md` ROLE-2,
 `docs/protocol.md` §4, §8). The forge runs no hosted checks; these builds are the pull
 request's checks. GitHub's hosted checks gate a release to the public mirror, not a pull request
 (owner decision H, `docs/design.md` §12.10). The
@@ -564,31 +564,13 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   run just linux builds for normal checkins. We can enforce full platform builds on
   our side", hgl-ai#342). Manual CI runs also include macOS. The recipe runs on
   Linux and macOS.
-  - **Stand-in on the forge.** `build gate` uses the Forgejo profile (hgl-ai#1894).
-    Where the deployed gate still needs a GitHub `gh` sign-in (hgl-ai#1738),
-    a `build run` pass stands in for each verdict the gate
-    names. That is linux and macOS for hgl-ai (ROLE-10); each other repository's gate list
-    names its own. A pass stands in only if all three of these hold:
-    1. **Full recipe.** It is
-       `hgl-ai build run REPO --platform P --head SHA --base main --issue PR`, and every
-       step passed. The only steps allowed to be skipped are those the recipe limits to
-       another trigger or platform (for example `main-release-only`); no step may be left
-       out by path. `hgl-ai build status ID` marks the steps `(full build)`.
-    2. **Current main.** Fetch forge `main` and pin its commit:
-       `git fetch origin main && M=$(git rev-parse FETCH_HEAD)`, and check that
-       `git ls-remote origin main` prints M. The `tree` in
-       `hgl-ai --json build status ID` must equal `git merge-tree --write-tree M SHA`.
-       A build of an older `main` does not count (ROLE-10).
-    3. **Current recipe.** Its `recipe_rev` is the newest revision in
-       `hgl-ai build recipe history REPO`, and `hgl-ai build recipe export REPO` is
-       identical to `git show M:recipes/<repo>.toml`, at the same M as check 2. Never
-       compare it against a local tracking ref such as `origin/main`, which can be older
-       than the forge. `hgl-ai build recipe check` is the same check, but it also needs
-       `gh` from a seat (hgl-ai#1738).
-
-    Run checks 2 and 3 again, with a fresh fetch, immediately before the Land ask.
-    A stand-in pass writes no verdict key. A new commit, a moved `main` or a new recipe
-    revision voids it, as it voids a verdict.
+  - **On the forge.** `hgl-ai build gate REPO PR` (and `hgl-ai build gate REPO --ahead PR...`
+    for queued clean pull requests on successive projected bases) reads the repository
+    through its configured `[forge]` profile with no GitHub sign-in (hgl-ai#1894), asks
+    builders for every verdict named in `[github.gate.<repo>] verdicts` on current forge
+    `main` under the active recipe, and judges the resulting `HGL_VERDICTS` keys (reusing a
+    passing verdict for an identical landing merge-tree under the same recipe). `hgl-ai build
+    recipe check` verifies that the active hub recipe matches forge `main`.
   - The builder refuses a verdict for another platform, a job without a pull request, a
     `base` that is not a commit, one limited to some steps, or one pinned to a recipe
     revision. It merges the head onto `base`, runs the current recipe with its path
