@@ -375,6 +375,30 @@ fn a_decision_belongs_to_the_last_note_it_can_answer() {
 }
 
 #[test]
+fn a_newer_note_on_one_matter_does_not_cut_off_another() {
+    let mut s = Stream::default();
+    let r = Some("hgl-ai");
+    // A note about issue 1 and its pull request 2; then a note only about 1; then a review
+    // request only about 2: the first is still the last note about 2, so it gets the review.
+    let both = s.push("1000", "r1", "controller", Kind::Receipt, r, 1, "clean");
+    s.0.last_mut().unwrap().note.pr = Some(2);
+    let issue = s.push("1002", "w1", "controller", Kind::Note, r, 1, "status");
+    s.push(
+        "1004",
+        "controller",
+        "r2",
+        Kind::Note,
+        r,
+        2,
+        "Review request: hgl-ai#2",
+    );
+    s.push("2350", "w1", "w2", Kind::Note, None, 0, "end");
+    let (items, _) = inbox::items(&s.0, &seats(), None);
+    assert_eq!(outcome(&items, both), Some(Outcome::Review));
+    assert_eq!(outcome(&items, issue), Some(Outcome::Nothing));
+}
+
+#[test]
 fn since_leaves_out_earlier_notes() {
     let mut s = Stream::default();
     s.push("1000", "w1", "controller", Kind::Note, None, 0, "early");

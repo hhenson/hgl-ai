@@ -244,20 +244,53 @@ impl Arrivals {
         out
     }
 
-    /// The sequence of the next note to the controller after `seq` on the same matter
+    /// The sequence of the next note to the controller after `seq` on one matter
     /// (`u64::MAX` if none).
-    fn next(&self, seq: u64, want: &BTreeSet<(String, u64)>, sender: &Seat) -> u64 {
-        let after = |list: &Vec<u64>| list.get(list.partition_point(|s| *s <= seq)).copied();
-        let lists: Vec<&Vec<u64>> = if want.is_empty() {
-            self.by_sender.get(sender).into_iter().collect()
-        } else {
-            want.iter().filter_map(|p| self.by_matter.get(p)).collect()
-        };
-        lists
-            .into_iter()
-            .filter_map(after)
-            .min()
+    fn next_on(&self, seq: u64, matter: &(String, u64)) -> u64 {
+        Self::after(self.by_matter.get(matter), seq)
+    }
+
+    /// The same for a note with no matter: the next note from its sender.
+    fn next_from(&self, seq: u64, sender: &Seat) -> u64 {
+        Self::after(self.by_sender.get(sender), seq)
+    }
+
+    fn after(list: Option<&Vec<u64>>, seq: u64) -> u64 {
+        list.and_then(|l| l.get(l.partition_point(|s| *s <= seq)))
+            .copied()
             .unwrap_or(u64::MAX)
+    }
+}
+
+/// How far a note's outcome reaches. Each matter the note holds has its own bound, so a newer
+/// note on one matter does not cut off a decision on another.
+enum Bound {
+    Sender(u64),
+    Matters(BTreeMap<(String, u64), u64>),
+}
+
+impl Bound {
+    fn new(arrivals: &Arrivals, seq: u64, want: &BTreeSet<(String, u64)>, sender: &Seat) -> Self {
+        if want.is_empty() {
+            Self::Sender(arrivals.next_from(seq, sender))
+        } else {
+            Self::Matters(
+                want.iter()
+                    .map(|p| (p.clone(), arrivals.next_on(seq, p)))
+                    .collect(),
+            )
+        }
+    }
+
+    /// Whether a note sent as `seq` about `matter` is before the next arrival on a matter both
+    /// share.
+    fn holds(&self, seq: u64, matter: &BTreeSet<(String, u64)>) -> bool {
+        match self {
+            Self::Sender(next) => seq <= *next,
+            Self::Matters(next) => next
+                .iter()
+                .any(|(p, next)| matter.contains(p) && seq <= *next),
+        }
     }
 }
 
@@ -314,14 +347,14 @@ pub(super) fn items(
             continue;
         }
         let want = subject(note);
-        let bound = arrivals.next(*seq, &want, &note.sender);
+        let bound = Bound::new(&arrivals, *seq, &want, &note.sender);
         let mut reference = ControllerReference {
             outcome: Outcome::Nothing,
             by: None,
         };
         for s in &sent[sent.partition_point(|s| s.seq <= *seq)..] {
             let Some(sent_at) = s.at else { continue };
-            if s.seq > bound || sent_at - at > window() {
+            if sent_at - at > window() {
                 break;
             }
             let same = if want.is_empty() {
@@ -329,7 +362,7 @@ pub(super) fn items(
             } else {
                 !want.is_disjoint(&s.matter)
             };
-            if !same {
+            if !same || !bound.holds(s.seq, &s.matter) {
                 continue;
             }
             let outcome = classify(s.note, &note.sender, &seats.operators);
