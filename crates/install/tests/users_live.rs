@@ -1106,6 +1106,25 @@ async fn ask(c: &async_nats::Client, subject: &str, body: serde_json::Value) -> 
     }
 }
 
+/// The payload a pull request on `subject` delivers within a second: `None` when nothing
+/// comes. A pulled message carries its stream subject, which `request` does not match, so
+/// this subscribes to the reply itself.
+async fn pull_once(c: &async_nats::Client, subject: &str) -> Option<String> {
+    let reply = c.new_inbox();
+    let mut replies = c.subscribe(reply.clone()).await.unwrap();
+    let body = serde_json::json!({"batch": 1, "no_wait": true}).to_string();
+    c.publish_with_reply(subject.to_string(), reply, body.into())
+        .await
+        .unwrap();
+    c.flush().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(1), replies.next())
+        .await
+        .ok()
+        .flatten()
+        .filter(|m| m.status.is_none())
+        .map(|m| String::from_utf8_lossy(&m.payload).into_owned())
+}
+
 /// Each request gets no answer (asked all at once).
 async fn unanswered(c: &async_nats::Client, asks: Vec<(String, serde_json::Value)>) {
     let answers = futures::future::join_all(

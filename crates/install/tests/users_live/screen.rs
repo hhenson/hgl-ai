@@ -365,3 +365,123 @@ async fn restricted_controller_reads_digests_and_answers_signed_by_the_screen() 
         d.ack().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn console_reads_screen_rules_by_key_and_nothing_else_on_both_layouts() {
+    for accounts in [false, true] {
+        let Some(hub) = Hub::start_layout(accounts, &[], |_, conf| conf) else {
+            return;
+        };
+        hub.bus("hub-admin").await.provision().await.unwrap();
+        let rule: hgl_ai_proto::screen::ScreenRule = serde_json::from_str(
+            r#"{
+            "id":"progress", "kinds":["note"], "roles":["implementor"],
+            "when":"The note reports routine progress.", "action":"close",
+            "cites":"hgl-ai#185", "expires":"20300101T000000Z"
+        }"#,
+        )
+        .unwrap();
+        let revision = hub
+            .bus("screen-rules")
+            .await
+            .screen_rule_update(&rule, 0, None)
+            .await
+            .unwrap();
+        hub.bus("screen")
+            .await
+            .screen_log_put(&hgl_ai_proto::screen::ScreenLog {
+                seq: 7,
+                rule: Some("progress".into()),
+                action: hgl_ai_proto::screen::ScreenAction::Close,
+                reply: String::new(),
+                mode: hgl_ai_proto::screen::ScreenMode::Shadow,
+                model: "none".into(),
+            })
+            .await
+            .unwrap();
+        let js = hub.admin_js().await;
+        js.publish("$KV.HGL_SCREEN.intake.note-9".to_owned(), "intake".into())
+            .await
+            .unwrap()
+            .await
+            .unwrap();
+        // A consumer another role made, with a record waiting.
+        js.get_stream("KV_HGL_SCREEN")
+            .await
+            .unwrap()
+            .create_consumer(jetstream::consumer::pull::Config {
+                name: Some("foreign".into()),
+                ack_policy: jetstream::consumer::AckPolicy::None,
+                filter_subject: "$KV.HGL_SCREEN.log.>".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let console = hub.bus("console").await;
+        assert_eq!(
+            console.screen_rules().await.unwrap(),
+            std::slice::from_ref(&rule),
+            "accounts: {accounts}"
+        );
+        // At the current revision only the grant can refuse the write.
+        denied(console.screen_rule_update(&rule, revision, None).await);
+
+        let raw = hub.raw("console").await;
+        let api = if accounts {
+            hgl_ai_proto::HUB_API_PREFIX
+        } else {
+            "$JS.API"
+        };
+        let stream = "KV_HGL_SCREEN";
+        let key = |key: &str| format!("{api}.DIRECT.GET.{stream}.$KV.HGL_SCREEN.{key}");
+        for allowed in ["rule._ids", "rule.progress"] {
+            let got = ask(&raw, &key(allowed), serde_json::json!({})).await;
+            assert!(
+                got.is_some_and(|value| value.contains("progress")),
+                "accounts: {accounts}: {allowed}"
+            );
+        }
+        let last = serde_json::json!({"last_by_subj": "$KV.HGL_SCREEN.log.7"});
+        let filtered = |name: &str, filter: &str| {
+            (
+                format!("{api}.CONSUMER.CREATE.{stream}.{name}.$KV.HGL_SCREEN.{filter}"),
+                serde_json::json!({
+                    "stream_name": stream,
+                    "config": {"name": name, "filter_subject": format!("$KV.HGL_SCREEN.{filter}")}
+                }),
+            )
+        };
+        unanswered(
+            &raw,
+            vec![
+                (key("log.7"), serde_json::json!({})),
+                (key("intake.note-9"), serde_json::json!({})),
+                (format!("{api}.DIRECT.GET.{stream}"), last.clone()),
+                (format!("{api}.STREAM.MSG.GET.{stream}"), last),
+                (format!("{api}.STREAM.INFO.{stream}"), serde_json::json!({})),
+                (
+                    format!("{api}.CONSUMER.CREATE.{stream}"),
+                    serde_json::json!({"stream_name": stream, "config": {}}),
+                ),
+                filtered("x", "rule.>"),
+                filtered("y", "log.>"),
+                (
+                    format!("{api}.CONSUMER.DURABLE.CREATE.{stream}.z"),
+                    serde_json::json!({"stream_name": stream, "config": {"durable_name": "z"}}),
+                ),
+            ],
+        )
+        .await;
+        let next = format!("{api}.CONSUMER.MSG.NEXT.{stream}.foreign");
+        assert_eq!(
+            pull_once(&raw, &next).await,
+            None,
+            "accounts: {accounts}: another role's consumer"
+        );
+        // The pull would have delivered: the admin's does.
+        let admin = hub.raw("hub-admin").await;
+        let next = format!("$JS.API.CONSUMER.MSG.NEXT.{stream}.foreign");
+        assert!(pull_once(&admin, &next).await.is_some());
+    }
+}

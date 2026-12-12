@@ -280,7 +280,8 @@ code goes to the main controller at once; the model never sees those notes. It
 only records suggestions today. A rule acts only once it has its shadow record
 and an owner's answer in a thread names it (`hgl-ai screen rule act`). The
 owner reads the fixed list and the rules with their counts from
-`hgl-ai screen rule list --markdown`.
+`hgl-ai screen rule list --markdown`; the console's Screen rules page beside the
+runbook shows the same list and rules without the counts (hgl-ai#1826).
 
 ## Sandboxing and isolation
 
