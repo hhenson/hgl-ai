@@ -1522,6 +1522,7 @@ async fn run_github_inner(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                         "draft_pr": batch.draft_pr, "omitted": batch.omitted,
                         "carry_candidate": batch.carry_candidate(),
                         "reviewer_families": batch.reviewer_families,
+                        "small": batch.small.iter().map(|(pr, lines)| serde_json::json!({"pr": pr, "lines": lines})).collect::<Vec<_>>(),
                     })
                 );
             } else {
@@ -1552,6 +1553,9 @@ async fn run_github_inner(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                     .map(|f| f.as_str())
                     .collect::<Vec<_>>();
                 println!("independent reviewer families {}", families.join(", "));
+                for line in batch.small_notes() {
+                    println!("{line}");
+                }
             }
             Ok(EXIT_OK)
         }
