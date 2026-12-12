@@ -247,7 +247,7 @@ async fn provision_locked(
 pub async fn install(sys: &dyn System, hub: &impl Hub, o: &ServerOpts) -> Result<Config> {
     let env = sys.env();
     // Every mode: a token hub moving to users is a registry writer too (hgl-ai#1624).
-    let (registry, existing) = locked_config(sys)?;
+    let (_install, registry, existing) = locked_install(sys)?;
     let created = existing.is_none();
     let mut cfg =
         existing.unwrap_or_else(|| env.new_config(o.host.as_deref().unwrap_or(DEFAULT_HOST)));
@@ -449,6 +449,9 @@ pub async fn install(sys: &dyn System, hub: &impl Hub, o: &ServerOpts) -> Result
                 Role::Scheduler,
                 &users::cred_path(&cdir, SCHEDULER_USER),
             )?);
+            // The server step of a system install: root starts the hub, `init` provisions
+            // it, and `server user apply` ends the handoff; user changes wait till then.
+            reg.installing = !o.services && srv.units == hgl_ai_config::Units::System;
             reg.save(sys, &data_dir)?;
             sys.say(&format!(
                 "auth: {} hub users ({})",
@@ -534,7 +537,8 @@ pub async fn install(sys: &dyn System, hub: &impl Hub, o: &ServerOpts) -> Result
         sys.say("hub: stream and buckets provisioned");
     }
     // The hub serves the file and is provisioned: the other writers' turn, and the hub's
-    // own provisioning at its next start (`run_hub`) needs the lock too.
+    // own provisioning at its next start (`run_hub`) needs the lock too. The install
+    // lock stays to the last unit change: an uninstall waits for it.
     drop(registry);
 
     if o.coord {
@@ -777,8 +781,36 @@ fn locked_config(sys: &dyn System) -> Result<(Guard, Option<Config>)> {
 
 /// Wait for and hold the registry lock until the guard drops.
 fn lock_registry(sys: &dyn System, data_dir: &Path) -> Result<Guard> {
+    lock_in(sys, data_dir, REGISTRY_LOCK, "hub-user change")
+}
+
+/// `<data_dir>/hub-install.lock`: `server install` and `server uninstall` exclude each
+/// other to their last unit change; taken before the registry lock, which an install
+/// lets go once the hub is provisioned.
+const INSTALL_LOCK: &str = "hub-install.lock";
+
+/// The install lock and the registry lock, and the configuration read under both.
+fn locked_install(sys: &dyn System) -> Result<(Guard, Guard, Option<Config>)> {
+    let env = sys.env();
+    let mut dir = data_dir_of(sys, load_config(sys, env)?.as_ref());
+    for _ in 0..3 {
+        let install = lock_in(sys, &dir, INSTALL_LOCK, "hub install or uninstall")?;
+        let (registry, cfg) = locked_config(sys)?;
+        let now = data_dir_of(sys, cfg.as_ref());
+        if now == dir {
+            return Ok((install, registry, cfg));
+        }
+        dir = now;
+    }
+    Err(other(
+        "the configured data directory keeps changing; rerun once installs finish",
+    ))
+}
+
+/// Wait for and hold `<data_dir>/<name>` until the guard drops.
+fn lock_in(sys: &dyn System, data_dir: &Path, name: &str, what: &str) -> Result<Guard> {
     sys.mkdir(data_dir).map_err(io_at(data_dir))?;
-    let p = data_dir.join(REGISTRY_LOCK);
+    let p = data_dir.join(name);
     let mut waited = Duration::ZERO;
     loop {
         match sys.lock_exclusive(&p) {
@@ -789,13 +821,44 @@ fn lock_registry(sys: &dyn System, data_dir: &Path) -> Result<Guard> {
         let shown = sys.env().contract(&p);
         if waited >= REGISTRY_WAIT {
             return Err(other(format!(
-                "another hub-user change still holds {shown} after {} s: nothing changed; \
+                "another {what} still holds {shown} after {} s: nothing changed; \
                  rerun once it finishes",
                 REGISTRY_WAIT.as_secs()
             )));
         }
         if waited.is_zero() {
-            sys.say(&format!("waiting for another hub-user change ({shown})"));
+            sys.say(&format!("waiting for another {what} ({shown})"));
+        }
+        sys.sleep(REGISTRY_POLL);
+        waited += REGISTRY_POLL;
+    }
+}
+
+/// What a user change acts on, under the registry lock: the configuration and the
+/// registry. A system install's handoff (`installing`) is waited out like the lock.
+fn locked_for_change(
+    sys: &dyn System,
+) -> Result<(Guard, Config, hgl_ai_config::Server, PathBuf, Registry)> {
+    let mut waited = Duration::ZERO;
+    loop {
+        let (guard, cfg, srv) = locked_hub_config(sys)?;
+        let data_dir = sys.env().expand(&cfg.paths.data_dir);
+        let reg = load_registry(sys, &data_dir, &srv)?;
+        if !reg.installing {
+            return Ok((guard, cfg, srv, data_dir, reg));
+        }
+        drop(guard);
+        if waited >= REGISTRY_WAIT {
+            return Err(other(format!(
+                "the system install of this hub has not finished after {} s: nothing \
+                 changed. Its last step, `hgl-ai server user apply` as the server user \
+                 once the hub runs and is provisioned, has not run; rerun the install \
+                 (or that step), then this",
+                REGISTRY_WAIT.as_secs()
+            )));
+        }
+        if waited.is_zero() {
+            sys.say("waiting for the system install of this hub to finish");
         }
         sys.sleep(REGISTRY_POLL);
         waited += REGISTRY_POLL;
@@ -983,10 +1046,8 @@ pub async fn user_add(
             "rule writer requires --nkey with a public NKey generated by the owner's account (docs/install-profiles.md, Hub users)",
         ));
     }
-    let (_registry, cfg, srv) = locked_hub_config(sys)?;
+    let (_registry, cfg, srv, data_dir, mut reg) = locked_for_change(sys)?;
     let env = sys.env();
-    let data_dir = env.expand(&cfg.paths.data_dir);
-    let mut reg = load_registry(sys, &data_dir, &srv)?;
     let cred = match nkey {
         Some(k) => {
             if matches!(role, Role::ScreenRules | Role::PrecheckRules)
@@ -1054,10 +1115,8 @@ pub async fn user_add(
 /// it; `server user apply`, or a rerun while no user has the name, finishes it
 /// (hgl-ai#1623).
 pub fn user_remove(sys: &dyn System, name: &str) -> Result<bool> {
-    let (_registry, cfg, srv) = locked_hub_config(sys)?;
+    let (_registry, cfg, srv, data_dir, mut reg) = locked_for_change(sys)?;
     let env = sys.env();
-    let data_dir = env.expand(&cfg.paths.data_dir);
-    let mut reg = load_registry(sys, &data_dir, &srv)?;
     if let Some(key) = reg.get(name).map(|u| u.nkey.clone()) {
         reg.remove(name);
         reg.revoke(name, &key);
@@ -1084,7 +1143,8 @@ pub fn user_remove(sys: &dyn System, name: &str) -> Result<bool> {
 
 /// `hgl-ai server user apply`: under the registry lock, make the hub serve the registry
 /// (reload, or restart where this user may) and finish the pending removals once it
-/// does. Changes no user. The system installer runs it after starting the hub.
+/// does. Changes no user. The system installer runs it once the hub runs and `init`
+/// has provisioned it, ending the handoff its server step began (`installing`).
 pub fn user_apply(sys: &dyn System) -> Result<()> {
     let (_registry, cfg, srv) = locked_hub_config(sys)?;
     let data_dir = sys.env().expand(&cfg.paths.data_dir);
@@ -1092,6 +1152,11 @@ pub fn user_apply(sys: &dyn System) -> Result<()> {
     let applied = apply_users(sys, &cfg, &srv, &reg)?;
     let n = reg.revoking.len();
     confirmed(sys, &data_dir, &mut reg, applied)?;
+    if reg.installing && applied != UsersApplied::NotApplied {
+        // The system install's last step: user changes go on from here.
+        reg.installing = false;
+        reg.save(sys, &data_dir)?;
+    }
     if n > 0 && applied != UsersApplied::NotApplied {
         sys.say(&format!("finished {n} pending hub-user removal(s)"));
     }
@@ -1192,7 +1257,7 @@ pub fn uninstall(sys: &dyn System, purge: bool) -> Result<()> {
     let env = sys.env();
     // A registry writer waiting behind this reads the configuration after it: with no
     // `[server]` it refuses, so no copy from before the purge is saved again.
-    let (_registry, mut cfg) = locked_config(sys)?;
+    let (_install, _registry, mut cfg) = locked_install(sys)?;
     let data_dir = data_dir_of(sys, cfg.as_ref());
     for s in [
         Service::Console,
@@ -1649,15 +1714,25 @@ mod tests {
                 Os::Linux => "systemctl restart hgl-ai-hub.service",
                 Os::MacOs => "launchctl kickstart -k system/io.github.hhenson.hgl-ai.hub",
             };
+            // The server step's handoff: a user change waits for its last step.
             let err = user_add(&f, &hub, "a", Role::Seat, None, false)
                 .await
                 .unwrap_err()
                 .to_string();
             assert!(
+                err.contains("the system install of this hub has not finished"),
+                "{err}"
+            );
+            let err = user_apply(&f).unwrap_err().to_string();
+            assert!(
                 err.contains("not applied"),
                 "{os:?}: no hub service yet: {err}"
             );
             assert!(err.contains("no hub service is installed here"), "{err}");
+            assert!(
+                Registry::load(&f, &data).unwrap().installing,
+                "still handing over"
+            );
 
             // The root step of the install wrote the system unit; the hub runs.
             f.system_files.borrow_mut().insert(
@@ -1673,6 +1748,15 @@ mod tests {
                 },
             );
             let hup = format!("signal {} 4242", libc::SIGHUP);
+            // The installer's last step: the hub serves the registry; the handoff ends.
+            user_apply(&f).unwrap();
+            assert!(!Registry::load(&f, &data).unwrap().installing);
+            assert!(
+                user_add(&f, &hub, "a", Role::Seat, None, false)
+                    .await
+                    .unwrap()
+                    .hub_restarted
+            );
             let before = f.runs().len();
             assert!(
                 user_add(&f, &hub, "b", Role::Seat, None, false)
@@ -1775,6 +1859,10 @@ mod tests {
             service::system_unit_path(&f, Service::Hub),
             "written by the root step".into(),
         );
+        // The installer's last step ran.
+        let mut reg = Registry::load(&f, &data).unwrap();
+        reg.installing = false;
+        reg.save(&f, &data).unwrap();
         // A directory where the pid file should be: it exists and cannot be read.
         std::fs::create_dir_all(crate::nats::pid_path(&data.join("nats"))).unwrap();
         let err = user_add(&f, &FakeHub::up(), "a", Role::Seat, None, false)
@@ -2519,6 +2607,135 @@ mod tests {
         assert!(err.to_string().contains("through the hub's start"), "{err}");
         assert_eq!(provisions(&hub), 0);
         drop(held);
+    }
+
+    /// hgl-ai#1624, round 3: from the end of a system install's server step through `init`
+    /// to its last step (`server user apply`), a user change waits: removing the admin
+    /// cannot land between the publication and the admin's provisioning.
+    #[tokio::test]
+    async fn a_user_change_waits_out_the_system_install_handoff() {
+        let d = tempfile::tempdir().unwrap();
+        let system = |f: &Fake| {
+            let data = f.env.home.join(".local/share/hgl-ai");
+            f.system_files.borrow_mut().insert(
+                service::system_unit_path(f, Service::Hub),
+                "written by the root step".into(),
+            );
+            f.procs.borrow_mut().insert(
+                4242,
+                crate::sys::Identity {
+                    exe: "/usr/bin/nats-server".into(),
+                    args: vec![
+                        "nats-server".into(),
+                        "-c".into(),
+                        data.join("nats.conf").into(),
+                    ],
+                },
+            );
+        };
+        let f = fake(d.path(), Os::Linux);
+        let hub = FakeHub::up();
+        let o = ServerOpts {
+            services: false,
+            brew: false,
+            units: hgl_ai_config::Units::System,
+            nats_server: Some(PathBuf::from("/usr/bin/nats-server")),
+            ..ServerOpts::default()
+        };
+        install(&f, &hub, &o).await.unwrap();
+        let data = f.env.home.join(".local/share/hgl-ai");
+        let admin = users::cred_path(&f.env.config_dir(), "hub-admin");
+        assert!(Registry::load(&f, &data).unwrap().installing);
+        // Root starts the hub.
+        system(&f);
+        std::fs::write(crate::nats::pid_path(&data.join("nats")), "4242\n").unwrap();
+
+        // A removal of the admin waits; `init` provisions with its credential meanwhile,
+        // and the installer's last step ends the handoff.
+        let mut g = fake(d.path(), Os::Linux);
+        g.held_locks = f.held_locks.clone();
+        system(&g);
+        let waits = std::rc::Rc::new(std::cell::Cell::new(0));
+        let (n, a) = (waits.clone(), admin.clone());
+        *f.on_sleep.borrow_mut() = Some(Box::new(move || {
+            assert!(
+                a.exists(),
+                "the admin's credential stays through the handoff"
+            );
+            n.set(n.get() + 1);
+            if n.get() == 3 {
+                user_apply(&g).unwrap();
+            }
+        }));
+        assert!(user_remove(&f, "hub-admin").unwrap());
+        assert_eq!(waits.get(), 3);
+        assert!(
+            f.output()
+                .contains("waiting for the system install of this hub to finish")
+        );
+        assert!(!admin.exists());
+        assert!(!Registry::load(&f, &data).unwrap().installing);
+
+        // A handoff that never ends: the change gives up and changes nothing.
+        *f.on_sleep.borrow_mut() = None;
+        install(&f, &hub, &o).await.unwrap();
+        let before = Registry::load(&f, &data).unwrap();
+        assert!(before.installing);
+        let err = user_remove(&f, "hub-admin").unwrap_err().to_string();
+        assert!(err.contains("has not finished"), "{err}");
+        assert!(err.contains("`hgl-ai server user apply`"), "{err}");
+        assert_eq!(Registry::load(&f, &data).unwrap(), before);
+        assert!(admin.exists());
+    }
+
+    /// hgl-ai#1624, round 3: an install lets the registry go once the hub is provisioned,
+    /// but an uninstall still waits for its last unit; purge then leaves none.
+    #[tokio::test]
+    async fn an_uninstall_waits_for_an_install_to_its_last_unit() {
+        let d = tempfile::tempdir().unwrap();
+        let f = fake(d.path(), Os::Linux);
+        let hub = FakeHub::up();
+        install(&f, &hub, &ServerOpts::default()).await.unwrap();
+
+        // A reinstall reaches the scheduler's unit; another process uninstalls.
+        let mut g = fake(d.path(), Os::Linux);
+        g.held_locks = f.held_locks.clone();
+        let during = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let seen = during.clone();
+        f.on(move |c| {
+            if c.args.iter().any(|a| a.contains("scheduler")) && seen.borrow().is_none() {
+                *seen.borrow_mut() = Some(uninstall(&g, true).map_err(|e| e.to_string()));
+            }
+            match (c.program.as_str(), c.args.first().map(String::as_str)) {
+                ("id", _) => Output::success("1000\n"),
+                ("loginctl", Some("show-user")) => Output::success("yes\n"),
+                _ => Output::success(""),
+            }
+        });
+        install(&f, &hub, &ServerOpts::default()).await.unwrap();
+        let err = during
+            .borrow_mut()
+            .take()
+            .expect("a scheduler unit step")
+            .unwrap_err();
+        assert!(
+            err.contains("another hub install or uninstall still holds"),
+            "{err}"
+        );
+        assert!(load_config(&f, &f.env).unwrap().unwrap().server.is_some());
+
+        // Once the install is done, the uninstall runs and no unit stays.
+        let units = [
+            Service::Hub,
+            Service::Coord,
+            Service::Scheduler,
+            Service::Console,
+        ];
+        assert!(units.iter().any(|s| service::unit_path(&f, *s).exists()));
+        uninstall(&f, true).unwrap();
+        for s in units {
+            assert!(!service::unit_path(&f, s).exists(), "{s:?}");
+        }
     }
 
     #[tokio::test]

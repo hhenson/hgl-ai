@@ -56,8 +56,8 @@ The script is quoted for `sh` and names absolute paths (no `~`):
 | its files, as the server user | `sudo -u hgl-ai env HOME=... hgl-ai server install --same-user --no-services --github-token-file /var/lib/hgl-ai/.config/hgl-ai/github.token --nats-server <chosen> ...` | same |
 | their logs | none: the journal | `install -d -o root -g wheel -m 0755 /Library/Logs/hgl-ai` |
 | units | Atomically publish rendered units mode 0644 in the system unit directory, `systemctl daemon-reload`, `enable`, `restart` | `<namespace>.*.plist`, `launchctl bootout system/...` when loaded, `bootstrap system`, `kickstart` |
-| the registry, as the server user, under its lock | `sudo -u hgl-ai env ... hgl-ai server user apply` | same |
 | provisioning, as the server user's admin hub user | `sudo -u hgl-ai env ... HGL_AI_HUB_CREDENTIAL=.../<hub>-admin.cred hgl-ai init` | same |
+| the registry, as the server user, under its lock, ending the handoff | `sudo -u hgl-ai env ... hgl-ai server user apply` | same |
 | the coordinator's GitHub token (not `--no-coord`), before it starts | `hgl-ai` (the script: its shell) reads it from your terminal without echo and pipes it to `sudo -u hgl-ai sh -c '...' sh <its home>/.config/hgl-ai/github.token`, which writes it mode 0600; nothing under `sudo` reads the terminal. Enter keeps the current one and runs nothing; `--keep-token` does not ask | same |
 | this host’s client credential, for you | The server user reads the file named by its own `hub.token_file`. Your account writes it to your configured credential path with mode 0600. | same |
 | with `--client-user NAME` | The named account receives `hub.token` in its own config directory. New directories have mode 0700 and the file has mode 0600. | same |
@@ -641,7 +641,11 @@ the lock. A removed key the hub has not confirmed stays pending in
 confirms finishes it and removes the old credential file; a token hub keeps it.
 `server user apply` does that without changing a user; a later user of the same
 name keeps its key, and the pending key itself is refused until then. The hub's
-own provisioning at start (`server run`) takes the lock too. A users hub's writer
+own provisioning at start (`server run`) takes the lock too. A system install's
+server step marks the registry `installing`; user changes wait until its last
+step, `server user apply` after `init`, clears it. `server install` and
+`server uninstall` also exclude each other through `hub-install.lock` until the
+last unit change. A users hub's writer
 refuses when `hub-users.toml` is missing rather than render an empty `nats.conf`.
 `server install` saves the configuration before `nats.conf`.
 

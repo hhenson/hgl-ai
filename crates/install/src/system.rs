@@ -893,20 +893,6 @@ mv -f "$t" "$1""#;
             service::system_log_hint(os, Service::Hub)
         )));
     }
-    // The server step's registry lock ended with it: under the lock again, the started
-    // hub serves the registry as it is now and pending removals finish (hgl-ai#1624).
-    let apply = sudo_as(user, &layout, &path, &exe, &[]).args(["server", "user", "apply"]);
-    let why = format!("the hub serves the hub-user registry, under its lock, as {user}");
-    if o.print_only {
-        // As the wait above: the script stops here, before provisioning and the other
-        // services, when the lock times out or the hub does not take the file.
-        root.script.push(format!("# {why}\nsudo {apply} || exit 1"));
-    } else {
-        root.step(
-            &why,
-            Cmd::new(apply.program.clone()).args(apply.args.iter().cloned()),
-        )?;
-    }
     let admin = layout.creds().join(format!("{}-admin.cred", o.host));
     let init = sudo_as(
         user,
@@ -920,6 +906,21 @@ mv -f "$t" "$1""#;
         &format!("provision the streams and buckets as {user}'s admin hub user"),
         Cmd::new(init.program.clone()).args(init.args.iter().cloned()),
     )?;
+    // The server step left the registry marked `installing`, so user changes have waited
+    // since it ended: under the lock, the hub confirms serving the registry, pending
+    // removals finish, and the mark goes (hgl-ai#1624).
+    let apply = sudo_as(user, &layout, &path, &exe, &[]).args(["server", "user", "apply"]);
+    let why = format!("the hub serves the hub-user registry, under its lock, as {user}");
+    if o.print_only {
+        // As the wait above: the script stops here, before the other services, when the
+        // lock times out or the hub does not take the file.
+        root.script.push(format!("# {why}\nsudo {apply} || exit 1"));
+    } else {
+        root.step(
+            &why,
+            Cmd::new(apply.program.clone()).args(apply.args.iter().cloned()),
+        )?;
+    }
     if o.coord && o.keep_token {
         root.note("the coordinator's GitHub token: kept (--keep-token)");
     } else if o.coord {
@@ -1475,8 +1476,9 @@ mod tests {
             "#   tailscale serve --bg --https=9443 'http://[::1]:9100'",
             "#   tailscale serve --bg --https=9443 --set-path /telemetry/view http://127.0.0.1:5130",
             "# wait until the hub answers at the server side's configured address\nsudo -u hgl-ai env -i HOME=/var/lib/hgl-ai",
-            "/usr/local/bin/hgl-ai server wait --timeout 60 || exit 1\n# the hub serves the hub-user registry",
-            " server user apply || exit 1\n# provision",
+            "/usr/local/bin/hgl-ai server wait --timeout 60 || exit 1\n# provision",
+            " init\n# the hub serves the hub-user registry",
+            " server user apply || exit 1\n",
             "HGL_AI_HUB_CREDENTIAL=/var/lib/hgl-ai/.config/hgl-ai/hub-users/hub-admin.cred",
             " init",
             "sudo systemctl restart hgl-ai-console.service",
