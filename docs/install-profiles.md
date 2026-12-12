@@ -247,6 +247,7 @@ verdicts = []
 
 [github.gate.hgl_core]
 owner_bar = true
+signoff_paths = ["spec/", "hgl/"]
 review_receipt = true
 train = true
 checks = []
