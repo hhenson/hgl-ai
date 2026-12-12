@@ -403,8 +403,11 @@ the check prints each problem with its fix.
 
 Versions are `YEAR.MONTH.COUNT`, for example `2026.11.1`.
 
-1. A pull request sets the version ([how to get the next one](design.md#8-release)).
-2. After it lands, you push the tag. Tagging is your only step:
+For automatic verification and optional tap landing, follow
+[Cut a release](install.md#cut-a-release) from the start. The manual procedure has three steps.
+
+1. Open a pull request to set the [next version](design.md#8-release).
+2. After it lands, push the tag.
 
 ```sh
 git fetch origin main
@@ -412,7 +415,9 @@ git tag YEAR.MONTH.COUNT origin/main && git push origin YEAR.MONTH.COUNT
 ```
 
 3. GitHub Actions builds, publishes the release and opens the Homebrew formula
-   pull request in the tap. Merge that for `brew` to see the version.
+   pull request in the public tap. Review the formula and any bottle stanza
+   against the release assets. Once checks pass, merge the PR on GitHub so
+   `brew` sees the new version.
 
 Never run `gh release create` by hand. If a run fails, see
 [cut a release](install.md#cut-a-release).

@@ -95,7 +95,6 @@ gh-bound	crates/release/src/bump/publish.rs	7	release crate's runner use (#925);
 gh-bound	crates/release/src/bump/publish/tap.rs	3	tap verification split from crates/release/src/bump/publish.rs (#1634)
 gh-bound	crates/release/src/bump/version_port.rs	3	release crate's runner use (#925); moved from crates/gh/src/bump/version_port.rs (#952)
 gh-bound	crates/release/src/release.rs	2	release crate's runner use (#923); moved from crates/gh/src/release.rs (#952)
-gh-bound	crates/release/src/tap.rs	1	release crate's runner use (#924); moved from crates/gh/src/tap.rs (#952)
 edge	coord>gate	14	coord, gate and train stay one crate; the count shows their direction (CRATE-4)
 edge	coord>train	3	coord, gate and train stay one crate; the count shows their direction (CRATE-4)
 edge	gate>coord	18	coord, gate and train stay one crate; the count shows their direction (CRATE-4)

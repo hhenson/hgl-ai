@@ -104,16 +104,6 @@ merge_users = ["hgl-lander"]
 required_statuses = ["gate"]
 require_up_to_date = true
 
-[forge.repositories.homebrew-hgraph]
-adopt = true
-teams = ["owners"]
-labels = ["ready", "priority", "claimed", "blocked", "pr-ready", "needs-owner", "complexity:simple", "complexity:standard", "complexity:complex", "risk:low", "risk:ordinary", "risk:sensitive"]
-webhooks = ["adaptor"]
-[forge.repositories.homebrew-hgraph.protection]
-merge_users = ["hgl-lander"]
-required_statuses = ["gate"]
-require_up_to_date = true
-
 [forge.repositories.hgl-ai]
 adopt = true
 teams = ["owners"]
@@ -177,7 +167,7 @@ require_up_to_date = true
 # The runtime inventory and current landing gates remain under [github]. The legacy owner,
 # web_url and clone_url keys are intentionally omitted: the resolver uses the profile above.
 [github]
-repos = ["hgl-compiler", "hgl_spec", "hgl_core", "hgl-project", "homebrew-hgraph", "hgraph", "hgraph_spec", "hgl-ai", "hgl-runtime", "hgl_std", "hgl_jetbrains_plugin"]
+repos = ["hgl-compiler", "hgl_spec", "hgl_core", "hgl-project", "hgraph", "hgraph_spec", "hgl-ai", "hgl-runtime", "hgl_std", "hgl_jetbrains_plugin"]
 branch_prefix = "codex/"
 wrapper = "hgl-project"
 spec_repos = ["hgl_spec", "hgl_core"]
@@ -233,6 +223,3 @@ hosted = "required"
 
 [github.gate.hgl-runtime]
 review_receipt = true
-
-[github.gate.homebrew-hgraph]
-checks = ["linux-formula"]

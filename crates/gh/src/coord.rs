@@ -865,6 +865,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn publication_tap_is_absent_from_fleet_reads_and_explicit_landing() {
+        let mut cfg = hgl_ai_config::Config::new("test");
+        cfg.github.repos = ["alpha", "beta", "gamma"].map(String::from).to_vec();
+        cfg.github.tap.repo = "packages".into();
+        cfg.validate().unwrap();
+        let s = Settings::from_config(&cfg).unwrap();
+        let gh = crate::exec::ReadOnly(both(&fixture("coord-batch.json")));
+        run(&gh, &s, None, &ONCE_DRY, &mut Vec::new())
+            .await
+            .unwrap();
+        let calls = gh.0.calls();
+        assert!(calls.iter().any(|c| c.contains("query Intake")));
+        assert!(calls.iter().all(|c| !c.contains(&s.tap.repo)));
+        assert!(!s.train_allowed(&s.tap.repo));
+        assert!(
+            crate::gate::fetch_pr(&gh, &s, &s.tap.repo, 7)
+                .await
+                .is_err()
+        );
+        assert!(
+            crate::land::plan(
+                &gh,
+                &s,
+                None,
+                "Packages",
+                7,
+                &"a".repeat(40),
+                &Default::default()
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(gh.0.calls(), calls);
+    }
+
+    #[tokio::test]
     async fn dry_run_once_prints_the_table() {
         let s = three();
         let gh = crate::exec::ReadOnly(both(&fixture("coord-batch.json")));

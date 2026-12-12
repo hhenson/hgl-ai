@@ -85,7 +85,8 @@ hgl-ai gh batch open REPO PR@HEAD ...   draft of 3–5 green tier 2 PRs
 hgl-ai gh batch drop REPO N PR@HEAD     send back a finding and rebuild batch N
 hgl-ai gh pins sync                     raise configured submodule pins; no-op without them
 hgl-ai gh release watch SHA             every workflow run on SHA, under the landing lock
-hgl-ai gh tap release VERSION           the Homebrew bottle flow
+hgl-ai gh tap formula --version V --checksums DIR
+hgl-ai gh tap check --rendered FILE --found FILE [--bottle FILE]
 ```
 
 Run `screen` commands with the owner's `screen-rules` NKey through

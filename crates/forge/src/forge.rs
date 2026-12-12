@@ -1663,6 +1663,8 @@ pub fn for_repo<'a, G: Gh>(
     settings: &'a Settings,
     repo: &str,
 ) -> Result<Adapter<'a, G>> {
+    // Explicit gate and land requests must not reach the legacy fallback for the tap.
+    settings.ensure_not_tap(repo)?;
     let adapter = for_resolved(
         Some(gh),
         settings.resolved_repo(repo),
