@@ -22,7 +22,7 @@ impl Responder {
         self.try_pass(manual).await.unwrap()
     }
 
-    async fn try_pass(&self, manual: bool) -> hgl_ai_gh::Result<Outcome> {
+    async fn try_pass(&self, manual: bool) -> Result<Outcome, Box<hgl_ai_gh::Error>> {
         let resolved = self.settings.resolved_repo("alpha");
         let full_repo = resolved.full_name();
         let forge =
@@ -44,6 +44,7 @@ impl Responder {
             manual,
         )
         .await
+        .map_err(Box::new)
     }
 }
 
@@ -642,12 +643,10 @@ async fn transfer(accounts: bool, responder_first: bool) {
     expire().await;
     ok(&register(pending.revision).await);
     let (_, published) = tokio::join!(publish_pause.wait(), publisher);
+    let error = published.unwrap_err();
     assert!(
-        matches!(
-            published,
-            Err(hgl_ai_gh::Error::Bus(BusError::LeaseLost { .. }))
-        ),
-        "{published:?}"
+        matches!(*error, hgl_ai_gh::Error::Bus(BusError::LeaseLost { .. })),
+        "{error:?}"
     );
     let queued = responder.pass(false).await;
     assert_eq!(responder.pass(false).await, queued);
