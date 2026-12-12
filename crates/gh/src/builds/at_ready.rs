@@ -14,13 +14,13 @@
 //!   again by whichever coordinator looks next, whatever the Ready cursor says. A Ready at
 //!   a head the pull request no longer has asks for nothing (PC-1).
 //! - **A build the pull request has left is cancelled by a look, not by a record.** Each
-//!   look reads the dispatch intents marked `at_ready` whose run is still queued: one at the
-//!   head `coord.atready` holds for its pull request is left; for any other the pull request
-//!   is read, and a build of a head it has left (closed, or at another head) is cancelled.
-//!   The intent is written before the build is sent, so a build is found whoever sent it and
-//!   whenever its sender stopped. A cancellation that failed is tried again by the next look.
-//!   It never stops a build a landing asked for, and none that has started: a builder cannot
-//!   yet be told to stop a running build (a limit, hgl-ai#1806).
+//!   look reads the dispatch intents marked `at_ready` whose run is still queued and reads
+//!   the pull request of each: a build of a head it has left (closed, or at another head) is
+//!   cancelled, though a claim may still name that head. The intent is written before the
+//!   build is sent, so a build is found whoever sent it and whenever its sender stopped. A
+//!   cancellation that failed is tried again by the next look. It never stops a build a
+//!   landing asked for (a landing marks the pair its own before it sends), and none that has
+//!   started: a builder cannot yet be told to stop a running build (a limit, hgl-ai#1806).
 //! - **A failed build goes to the author** as one note with its summary, whatever the
 //!   review says: the verdict is read by its key, so a build another command asked for
 //!   counts as well.
@@ -302,7 +302,7 @@ async fn serve(
     // Claims whose ask was not finished, whatever the cursor says: the coordinator that
     // made one may have stopped, and the Ready that made it is already behind the cursor.
     resume(&at, s, &mut ledger, &mut revision).await?;
-    cancel_obsolete(&at, &ledger).await?;
+    cancel_obsolete(&at).await?;
     check(bus, s, clock, &mut ledger, &mut revision).await
 }
 
@@ -449,16 +449,23 @@ async fn resume<P: Ports>(
     Ok(())
 }
 
-/// Cancel the queued builds asked at Ready for a head their pull request has left. Found
-/// by what the hub and the forge show now, not by a record of an event, so a build is
-/// stopped whoever sent it and whenever its sender stopped (its dispatch intent is written
-/// before the send). Per look: one listing of `gate.build.`, one run read per at-Ready
-/// dispatch not at its claim's head, one forge read per pull request with such a build still
-/// queued; none when every queued at-Ready build is at its claim's head. A cancellation that
-/// failed is left for the next look; a build started, ended or not yet made is left.
-async fn cancel_obsolete<P: Ports>(at: &Look<'_, P>, ledger: &Ledger) -> Result<()> {
-    // `<repo>#<pr>` to the (head, build id) queued and not at the head its claim holds.
-    let mut owed: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+/// Cancel the queued builds asked at Ready for a head their pull request has left (closed,
+/// or at another head), whether or not a claim still names that head. Found by what the hub
+/// and the forge show now, not by a record of an event, so a build is stopped whoever sent
+/// it and whenever its sender stopped (its dispatch intent is written before the send).
+///
+/// Reads per look: one listing of `gate.build.`, one run read per at-Ready dispatch, one
+/// forge read per pull request with such a build still queued, and one dispatch read per
+/// build to cancel. A cancellation that failed is left for the next look; a build started,
+/// ended or not yet made is left.
+///
+/// A landing's job is never cancelled: a landing takes a pair over by writing the dispatch
+/// marker (`at_ready` false) before it sends, and this look reads the run first and the
+/// dispatch again just before the cancel, cancelling only a build whose dispatch is still
+/// at Ready. A job read queued while the marker still said Ready was therefore sent at Ready.
+async fn cancel_obsolete<P: Ports>(at: &Look<'_, P>) -> Result<()> {
+    // `<repo>#<pr>` to the (dispatch key, head, build id) queued and asked at Ready.
+    let mut owed: BTreeMap<String, Vec<(String, String, String)>> = BTreeMap::new();
     for dispatch_key in at.bus.state_keys("gate.build.").await? {
         let Some(e) = at.bus.state_get(&dispatch_key).await? else {
             continue;
@@ -469,20 +476,12 @@ async fn cancel_obsolete<P: Ports>(at: &Look<'_, P>, ledger: &Ledger) -> Result<
         let (true, Some(repo), Some(pr)) = (d.at_ready, d.repo.as_deref(), d.pr) else {
             continue;
         };
-        let name = key(repo, pr);
-        if ledger
-            .prs
-            .get(&name)
-            .is_some_and(|c| c.head == d.asked.head)
-        {
-            continue;
-        }
         if let Ok(Some(run)) = store::run_get(at.bus, &d.asked.id).await
             && run.status == BuildStatus::Queued
         {
-            let build = (d.asked.head, d.asked.id);
-            let list = owed.entry(name).or_default();
-            if !list.contains(&build) {
+            let build = (dispatch_key, d.asked.head, d.asked.id);
+            let list = owed.entry(key(repo, pr)).or_default();
+            if !list.iter().any(|(_, _, id)| *id == build.2) {
                 list.push(build);
             }
         }
@@ -496,8 +495,17 @@ async fn cancel_obsolete<P: Ports>(at: &Look<'_, P>, ledger: &Ledger) -> Result<
                 continue;
             }
         };
-        for (head, id) in builds {
+        for (dispatch_key, head, id) in builds {
             if pull.open && pull.head == head {
+                continue;
+            }
+            // Still the build asked at Ready: not taken over by a landing since it was read.
+            let at_ready = match at.bus.state_get(&dispatch_key).await? {
+                Some(e) => serde_json::from_str::<Dispatch>(&e.value)
+                    .is_ok_and(|d| d.at_ready && d.asked.id == id),
+                None => false,
+            };
+            if !at_ready {
                 continue;
             }
             if let Err(e) = at.ports.cancel(at.bus, &id).await {
