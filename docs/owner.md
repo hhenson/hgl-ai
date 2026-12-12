@@ -481,7 +481,8 @@ document is published: an `AGENTS.md` in the controller seat's inbox directory.
 4. After manually landing a train car with `hgl-ai gh land`, run
    `hgl-ai gh train drop <repo> <pr>` so the train advances.
 5. For `hgl_spec` and `hgl_core`, set `owner_bar = true` and keep independent
-   review. Route review to Astra high, falling back to Carbon high. Require
+   review. For the core repository, also set `signoff_paths = ["spec/", "hgl/"]`:
+   the architect signs off only a change to rule text (owner, 2026-12-11). Route review to Astra high, falling back to Carbon high. Require
    architect sign-off or exact-head owner approval and clear every associated
    owner question. The architect can sign off on their own PR. Independent review
    excludes every author family and the family of the architect who signs off.

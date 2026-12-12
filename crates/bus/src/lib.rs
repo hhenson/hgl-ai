@@ -381,6 +381,8 @@ pub fn read_token(path: &Path) -> Result<Option<String>> {
 
 /// A connection to the hub.
 pub struct Bus {
+    #[cfg(feature = "integration-tests")]
+    pause: Mutex<Option<state::WritePause>>,
     client: async_nats::Client,
     js: jetstream::Context,
     api_prefix: &'static str,
@@ -431,6 +433,8 @@ pub use state::StateWatch;
 pub mod main_node;
 mod note_auth;
 mod notes;
+use notes::NoteFence;
+pub use notes::NotePosition;
 pub mod relabel;
 use note_auth::Intake;
 pub mod power;
@@ -528,6 +532,8 @@ impl Bus {
             reason: e.to_string(),
         })?;
         let mut bus = Bus {
+            #[cfg(feature = "integration-tests")]
+            pause: Mutex::new(None),
             js: jetstream::new(client.clone()),
             client,
             api_prefix: DEFAULT_API_PREFIX,
@@ -711,7 +717,7 @@ impl Bus {
         &self,
         note: &Note,
         msg_id: &str,
-        expected: Option<u64>,
+        expected: Option<NoteFence<'_>>,
         origin: Option<(&Seat, &str)>,
     ) -> Result<SendReceipt> {
         let payload = encode_note(note)?;
@@ -738,9 +744,17 @@ impl Bus {
             }
         }
         publish = publish.payload(payload.into());
-        if let Some(seq) = expected {
-            publish = publish.expected_last_subject_sequence(seq);
+        match expected {
+            Some(NoteFence::Subject(seq)) => publish = publish.expected_last_subject_sequence(seq),
+            Some(NoteFence::Stream(position)) => {
+                publish = publish
+                    .expected_last_sequence(position.after)
+                    .expected_last_message_id(&position.marker_id);
+            }
+            None => {}
         }
+        #[cfg(feature = "integration-tests")]
+        self.before_write(&subject).await;
         let ack = self
             .guarded(&subject, async {
                 self.js
@@ -748,7 +762,21 @@ impl Bus {
                     .await
                     .map_err(|e| publish_error(&subject, e))?
                     .await
-                    .map_err(|e| publish_error(&subject, e))
+                    .map_err(|e| match expected {
+                        Some(NoteFence::Stream(position))
+                            if matches!(
+                                e.kind(),
+                                jetstream::context::PublishErrorKind::WrongLastSequence
+                                    | jetstream::context::PublishErrorKind::WrongLastMessageId
+                            ) =>
+                        {
+                            BusError::Conflict {
+                                key: STREAM_NOTES.into(),
+                                expected: position.after,
+                            }
+                        }
+                        _ => publish_error(&subject, e),
+                    })
             })
             .await?;
         Ok(SendReceipt {

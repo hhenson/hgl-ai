@@ -14,7 +14,7 @@ pub(crate) enum OwnerQuestion {
 }
 
 impl OwnerQuestion {
-    pub(super) fn reason(self) -> &'static str {
+    pub(crate) fn reason(self) -> &'static str {
         match self {
             Self::Label => "an owner-question label is present on the PR or an associated issue",
             Self::Thread => "an owner question is open for the PR or an associated issue",
