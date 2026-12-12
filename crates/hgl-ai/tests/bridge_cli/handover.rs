@@ -56,14 +56,6 @@ fn deploy_paths(root: &Path, hub: &Hub, old_body: &str) -> (PathBuf, PathBuf, Pa
     (a, b, cfg)
 }
 
-fn isolate_runtime(c: &mut Command, dir: &Path) {
-    // An empty runtime directory avoids shared host systemd-run / user.control contention
-    // across concurrent Linux integration builds (hgl-ai#1301).
-    let runtime = dir.join("runtime");
-    std::fs::create_dir_all(&runtime).unwrap();
-    c.env("XDG_RUNTIME_DIR", runtime);
-}
-
 fn start_bridge(root: &Path, dir: &Path, p: &Path) -> Daemon {
     start_bridge_with(root, dir, p, &["--seat", "w1"])
 }
@@ -873,6 +865,7 @@ fn daemon_without_seats_logs_once_stays_idle_and_reloads_when_seats_are_added() 
     stop_bridge(daemon, &logs);
 
     // SIGHUP while idle reloads immediately when seats were added.
+    use std::os::unix::fs::PermissionsExt as _;
     let mut conf = Config::load(&cfg).unwrap();
     let seat = conf.seats.pop().unwrap();
     conf.save(&cfg).unwrap();
@@ -892,7 +885,20 @@ fn daemon_without_seats_logs_once_stays_idle_and_reloads_when_seats_are_added() 
         logs().contains("no seats configured")
     });
     conf.seats.push(seat);
-    conf.save(&cfg).unwrap();
+    // The config poll must not load the seats first: it would reload without the signal,
+    // which would then drain the serving bridge (hgl-ai#1591). So the new file arrives
+    // unreadable, and becoming readable is no change the poll sees.
+    let next = cfg.with_extension("next");
+    conf.save(&next).unwrap();
+    let mode = |p: &Path, mode| {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    mode(&next, 0o000);
+    std::fs::rename(&next, &cfg).unwrap();
+    until("the config poll rejects the new file", 15, &logs, || {
+        logs().contains("ignoring invalid configuration while idle")
+    });
+    mode(&cfg, 0o600);
     signal(&daemon, "-HUP");
     until(
         "daemon reloads on SIGHUP and serves seat",
