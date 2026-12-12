@@ -3,6 +3,7 @@ use super::*;
 #[derive(Default)]
 pub(crate) struct Issue {
     pub title: String,
+    pub closed: bool,
     pub labels: Vec<u64>,
     pub comments: Vec<Value>,
     pub timeline: Vec<Value>,
@@ -21,9 +22,13 @@ impl Repo {
             .collect()
     }
 
+    pub(super) fn closed(&self, n: u64) -> bool {
+        self.issues[&n].closed || self.pulls.get(&n).is_some_and(|p| p.merged.is_some())
+    }
+
     fn issue_json(&self, n: u64) -> Value {
         let pull = self.pulls.contains_key(&n);
-        json!({"id":n, "number":n, "state":"open", "title":self.issues[&n].title,
+        json!({"id":n, "number":n, "state":if self.closed(n) {"closed"} else {"open"}, "title":self.issues[&n].title,
             "created_at":"2026-12-06T09:00:00Z", "updated_at":"2026-12-06T09:00:00Z",
             "assignees":[],
             "body":"", "labels": self.issue_labels(n), "user":{"login":"octo"},
