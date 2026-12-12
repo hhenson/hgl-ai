@@ -302,6 +302,19 @@ repository per day.
   owner status report at 60 minutes. Seats in `[github.implementor_pool] exclude`
   raise no idle alert. Alerts wait during `hold` or `drain`.
   The console viewer needs read access to `HGL_STATE/dispatch.idle`.
+- `caps` holds the coordinator observation time, cadence, note cursor, pending assignments
+  and per-repository limits, counts, tasks without PRs and PR heads with reasons.
+  Clean PRs waiting for a gate or landing free capacity (ROLE-26). The controller
+  policy and idle report show totals at observation time. After two intervals the
+  row expires. Only the coordinator writes it. Reload the hub grants on upgrade.
+  `pick-worker` and `assign` include subsequent assignments and recheck the
+  capped repository's open PRs and mutable Land evidence. The publishing CLI,
+  bridge or sequence responder holds `lock.dispatch.assign` through broker
+  acknowledgement. A caller timeout can leave a publish in flight.
+  Each implementor holds one task until clean by default. Set `max_active` and
+  `free_when` (`ready`, `clean` or `closed`) in `[github.implementor_pool]`.
+  `--second-task REASON` overrides the seat limit independently of `--over-cap`.
+  The decision log records both reasons together as an attempt before publication.
 - On each complete PR observation the coordinator checks each repository in
   `[fleet.open_prs]`. Below cap, a free implementor in the configured pool starts
   a repository incident. Optional `[fleet.intake_seats]` entries narrow the pool
@@ -444,6 +457,7 @@ hours = "22:00-06:00"         # optional, [owner] timezone; may wrap midnight
 seats = ["w1"]                # seats and/or models, in order
 models = ["model-a"]
 note = "metered: off-peak"    # optional
+outside_cap = false           # true exempts the named seats or models for this class
 ```
 
 **Cutover.** Publish the runbook; add the seat with `headless = true`; the operator

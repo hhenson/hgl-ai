@@ -2,7 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use hgl_ai_config::{Config, ImplementorPool, TierModels};
+use hgl_ai_config::{Config, FreeWhen, ImplementorPool, TierModels};
+use hgl_ai_proto::capacity::{Assignment, Snapshot};
 use hgl_ai_proto::{
     Capability, Complexity, Family, HostRecord, Risk, Role, Seat, SeatRecord, TaskKey, Tier,
     TreeRecord,
@@ -16,6 +17,8 @@ use crate::{Result, Settings, invalid, redacted_gh_error, state};
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct Recommendation {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cap: Option<String>,
     pub seat: Option<Seat>,
     pub reason: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -33,6 +36,8 @@ pub struct Candidate {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     pub excluded_by: Option<Exclusion>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub holds: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -48,10 +53,12 @@ pub enum Exclusion {
     TaskLimit,
 }
 
+type Tasks<'a> = BTreeMap<&'a TaskKey, Option<&'a str>>;
+
 struct Availability<'a> {
     seat: &'a Seat,
     record: std::result::Result<&'a SeatRecord, Exclusion>,
-    tasks: BTreeMap<&'a TaskKey, Option<&'a str>>,
+    tasks: Tasks<'a>,
 }
 
 fn inspect<'a>(
@@ -105,10 +112,7 @@ pub(crate) fn live_implementor<'a>(
     Ok(record)
 }
 
-pub(crate) fn assigned_tasks<'a>(
-    seat: &Seat,
-    trees: &'a [TreeRecord],
-) -> BTreeMap<&'a TaskKey, Option<&'a str>> {
+pub(crate) fn assigned_tasks<'a>(seat: &Seat, trees: &'a [TreeRecord]) -> Tasks<'a> {
     let tasks: BTreeSet<_> = trees
         .iter()
         .filter(|tree| &tree.seat == seat && !tree.review)
@@ -128,7 +132,105 @@ pub(crate) fn assigned_tasks<'a>(
         .collect()
 }
 
-type Waiting<'a> = BTreeSet<(&'a str, &'a str)>;
+/// The same task decision for the picker, assignment and coordinator evidence.
+#[derive(Default, Clone)]
+struct Waiting<'a> {
+    ready: BTreeSet<(&'a str, &'a str)>,
+    snapshot: Option<&'a Snapshot>,
+    pending: &'a [Assignment],
+}
+
+impl Waiting<'_> {
+    fn limit(&self, pool: &ImplementorPool, seat: &Seat, tasks: &Tasks<'_>) -> Option<String> {
+        let mut held = Vec::new();
+        for (&task, &branch) in tasks {
+            let mut matching = self
+                .snapshot
+                .and_then(|s| s.repos.get(&task.repo))
+                .into_iter()
+                .flat_map(|r| &r.pulls)
+                .filter(|p| branch.is_some() && p.branch.as_deref() == branch);
+            let pull = matching.next().filter(|_| matching.next().is_none());
+            let free = match pool.free_when {
+                FreeWhen::Closed => false,
+                FreeWhen::Clean => pull.is_some_and(|p| p.clean),
+                FreeWhen::Ready => branch.is_some_and(|b| {
+                    self.ready
+                        .contains(&(hgl_ai_proto::repo_key(&task.repo).as_str(), b))
+                }),
+            };
+            if free {
+                continue;
+            }
+            let why = match pull {
+                Some(p) => format!(
+                    "pull request #{}: {}",
+                    p.number,
+                    hgl_ai_proto::redact::single_line(&p.reason, 160)
+                ),
+                None => "no confirmed open pull request".into(),
+            };
+            held.push(format!("{}#{} ({why})", task.repo, task.issue));
+        }
+        for a in self
+            .pending
+            .iter()
+            .filter(|a| a.seat == *seat && !tasks.contains_key(&a.task))
+        {
+            held.push(format!("{}#{} (assigned)", a.task.repo, a.task.issue));
+        }
+        if pool.max_active == 0 {
+            return Some(format!("{seat}: disabled by max_active"));
+        }
+        (held.len() >= pool.max_active).then(|| format!("{seat}: holds {}", held.join(", ")))
+    }
+}
+
+pub(crate) fn round_limit(
+    s: &Settings,
+    seat: &Seat,
+    snapshot: &Snapshot,
+    work: &crate::cap::Work,
+) -> Option<String> {
+    let ready = snapshot
+        .repos
+        .iter()
+        .flat_map(|(repo, row)| {
+            row.pulls
+                .iter()
+                .filter(|p| {
+                    p.ready
+                        && row
+                            .pulls
+                            .iter()
+                            .filter(|other| !other.draft && other.branch == p.branch)
+                            .count()
+                            == 1
+                })
+                .filter_map(move |p| Some((repo.as_str(), p.branch.as_deref()?)))
+        })
+        .collect();
+    assign_limit(s, seat, snapshot, work, ready)
+}
+
+pub(super) fn assign_limit(
+    s: &Settings,
+    seat: &Seat,
+    snapshot: &Snapshot,
+    work: &crate::cap::Work,
+    ready: BTreeSet<(&str, &str)>,
+) -> Option<String> {
+    Waiting {
+        ready,
+        snapshot: Some(snapshot),
+        pending: &work.pending,
+    }
+    .limit(
+        &s.implementor_pool,
+        seat,
+        &assigned_tasks(seat, &work.trees),
+    )
+}
 
 /// Pick in pool order, preferring a tier only when enabled.
 fn pick(
@@ -161,18 +263,10 @@ fn pick(
     let candidates = availability
         .iter()
         .map(|candidate| {
+            let holds = waiting.limit(pool, candidate.seat, &candidate.tasks);
             let excluded_by = match candidate.record {
                 Err(reason) => Some(reason),
                 Ok(record) => {
-                    let active = candidate
-                        .tasks
-                        .iter()
-                        .filter(|(task, branch)| {
-                            pool.count_in_review
-                                || branch
-                                    .is_none_or(|b| !waiting.contains(&(task.repo.as_str(), b)))
-                        })
-                        .count();
                     if requirement.is_some_and(|requirement| {
                         !requirement.permits(
                             capabilities,
@@ -182,7 +276,7 @@ fn pick(
                         )
                     }) {
                         Some(Exclusion::Capability)
-                    } else if active < pool.max_active {
+                    } else if holds.is_none() {
                         eligible.push(record);
                         None
                     } else {
@@ -196,6 +290,7 @@ fn pick(
                 family: live.map(|r| r.family),
                 model: live.map(|r| r.model.clone()),
                 excluded_by,
+                holds,
             }
         })
         .collect();
@@ -226,6 +321,7 @@ fn pick(
         _ => (None, "no eligible free seat"),
     };
     Recommendation {
+        cap: None,
         seat: record.map(|record| record.seat.clone()),
         reason: reason.to_string(),
         held_by: Vec::new(),
@@ -321,6 +417,7 @@ pub async fn live_holders(
 fn refuse_held(repo: &str, issue: u64, held_by: Vec<Seat>) -> Recommendation {
     let names: Vec<&str> = held_by.iter().map(Seat::as_str).collect();
     Recommendation {
+        cap: None,
         seat: None,
         reason: format!(
             "task {repo}#{issue} is already held by {}",
@@ -342,43 +439,19 @@ fn matches_branch(pr: &OpenPull, full: &str, branch: &str) -> bool {
             .is_some_and(|r| r.eq_ignore_ascii_case(full))
 }
 
-async fn head_still_open(
-    forge: &impl Forge,
-    repo: &str,
-    full: &str,
-    number: u64,
-    branch: &str,
-    head: &str,
-) -> Result<bool> {
-    const ERROR: &str = "could not confirm the open pull request for the worker picker";
-    let pr = forge
-        .pull_identity(repo, number)
-        .await
-        .map_err(redacted_gh_error(ERROR))?
-        .pr;
-    Ok(pr.state == "open"
-        && !pr.draft
-        && pr.branch == branch
-        && pr.head_is_on(full)
-        && pr.head == head)
-}
-
-async fn waiting_on_review<'a>(
-    gh: &impl Gh,
+pub(super) async fn collect_ready<'a: 'b, 'b, F: Forge>(
+    forge_for: &impl Fn(&str) -> Result<F>,
     settings: &Settings,
     pool: &ImplementorPool,
-    availability: &[Availability<'a>],
-) -> Result<Waiting<'a>> {
-    let mut waiting = Waiting::new();
-    if pool.count_in_review || pool.max_active == 0 {
-        return Ok(waiting);
+    assignments: impl IntoIterator<Item = &'b Tasks<'a>>,
+    releases: &mut crate::cap::Releases,
+) -> Result<()> {
+    if pool.free_when != FreeWhen::Ready || pool.max_active == 0 {
+        return Ok(());
     }
     let mut by_repo = BTreeMap::<&str, BTreeSet<&str>>::new();
-    for candidate in availability
-        .iter()
-        .filter(|c| c.tasks.len() >= pool.max_active)
-    {
-        for (task, branch) in &candidate.tasks {
+    for tasks in assignments {
+        for (task, branch) in tasks {
             if let Some(branch) = branch.filter(|b| hgl_ai_proto::check_branch(b).is_ok())
                 && settings
                     .repos
@@ -392,7 +465,7 @@ async fn waiting_on_review<'a>(
     }
     for (repo, branches) in by_repo {
         let full = settings.full(repo);
-        let forge = crate::forge::for_repo(gh, settings, repo)?;
+        let forge = forge_for(repo)?;
         let pulls = forge
             .open_pulls(repo)
             .await
@@ -416,14 +489,12 @@ async fn waiting_on_review<'a>(
                 .map(|record| record.comment)
                 .filter(|c| bot::is_note_author(&c.author, &settings.note_authors))
                 .collect();
-            if bot::ready_mark(&trusted, head).at.is_some()
-                && head_still_open(&forge, repo, &full, number, branch, head).await?
-            {
-                waiting.insert((repo, branch));
+            if bot::ready_mark(&trusted, head).at.is_some() {
+                releases.add_ready(repo, pr);
             }
         }
     }
-    Ok(waiting)
+    Ok(())
 }
 
 /// Fetch a bounded issue snapshot and live fleet state; no writes or reservations.
@@ -435,11 +506,45 @@ pub async fn recommend(
     repo: &str,
     issue: u64,
 ) -> Result<Recommendation> {
+    recommend_with(
+        &crate::forge::by_repo(gh, settings, bus),
+        bus,
+        cfg,
+        settings,
+        repo,
+        issue,
+    )
+    .await
+}
+
+pub async fn recommend_with<F: Forge>(
+    forge_for: &impl Fn(&str) -> Result<F>,
+    bus: &hgl_ai_bus::Bus,
+    cfg: &Config,
+    settings: &Settings,
+    repo: &str,
+    issue: u64,
+) -> Result<Recommendation> {
     hgl_ai_proto::build::check_repo(repo).map_err(|_| invalid("invalid repository name"))?;
     if issue == 0 || !settings.repos.iter().any(|r| r.eq_ignore_ascii_case(repo)) {
         return Err(invalid("issue must be in a configured repository"));
     }
-    let item = crate::forge::for_repo(gh, settings, repo)?
+    let key = hgl_ai_proto::repo_key(repo);
+    let hosts = bus.hosts().await?;
+    let (mut snapshot, work, mut releases) =
+        crate::cap::observe(forge_for, bus, settings, &hosts, &key).await?;
+    let refused = |reason| Recommendation {
+        cap: None,
+        seat: None,
+        reason,
+        held_by: Vec::new(),
+        candidates: Vec::new(),
+    };
+    let cap = match crate::cap::check_limit(settings, &snapshot, &key) {
+        Ok(cap) => cap,
+        Err(reason) => return Ok(refused(reason)),
+    };
+    let item = forge_for(repo)?
         .issue(repo, issue)
         .await?
         .ok_or_else(|| invalid("expected an open issue"))?;
@@ -447,10 +552,21 @@ pub async fn recommend(
         return Err(invalid("expected an open issue"));
     }
     let labels = item.labels;
-    let (hosts, trees) = tokio::try_join!(bus.hosts(), bus.trees())?;
-    let held_by = live_holders(bus, &trees, &hosts, repo, issue).await?;
+    let trees = work.trees;
+    let mut held_by = live_holders(bus, &trees, &hosts, repo, issue).await?;
+    held_by.extend(
+        work.pending
+            .iter()
+            .filter(|a| a.task.repo == key && a.task.issue == issue)
+            .map(|a| a.seat.clone()),
+    );
+    held_by.sort();
+    held_by.dedup();
     if !held_by.is_empty() {
-        return Ok(refuse_held(repo, issue, held_by));
+        return Ok(Recommendation {
+            cap,
+            ..refuse_held(repo, issue, held_by)
+        });
     }
     if settings
         .work_labels(repo)
@@ -458,6 +574,7 @@ pub async fn recommend(
         .is_none()
     {
         return Ok(Recommendation {
+            cap,
             seat: None,
             reason: "issue is not claimable".into(),
             held_by: Vec::new(),
@@ -475,15 +592,35 @@ pub async fn recommend(
         Vec::new()
     };
     let availability = inspect(pool, &hosts, &trees);
-    let waiting = waiting_on_review(gh, settings, pool, &availability).await?;
-    Ok(pick(
-        &labels,
-        &capabilities,
-        &availability,
-        &waiting,
+    collect_ready(
+        forge_for,
+        settings,
         pool,
-        &cfg.models,
-    ))
+        availability.iter().map(|c| &c.tasks),
+        &mut releases,
+    )
+    .await?;
+    let ready = releases.confirm(forge_for, &mut snapshot).await?;
+    let cap = match crate::cap::check_limit(settings, &snapshot, &key) {
+        Ok(cap) => cap,
+        Err(reason) => return Ok(refused(reason)),
+    };
+    let waiting = Waiting {
+        ready,
+        pending: &work.pending,
+        snapshot: Some(&snapshot),
+    };
+    Ok(Recommendation {
+        cap,
+        ..pick(
+            &labels,
+            &capabilities,
+            &availability,
+            &waiting,
+            pool,
+            &cfg.models,
+        )
+    })
 }
 
 /// A conflict is follow-up work for an already claimed task. Use the same pool
@@ -566,7 +703,23 @@ pub(crate) async fn merge_worker(
                 .is_ok_and(|record| reviewers.iter().any(|family| *family != record.family))
         });
     }
-    let waiting = waiting_on_review(gh, settings, pool, &availability).await?;
+    let forge_for = crate::forge::by_repo(gh, settings, bus);
+    let (mut snapshot, work, mut releases) =
+        crate::cap::observe(&forge_for, bus, settings, &hosts, &task.repo).await?;
+    collect_ready(
+        &forge_for,
+        settings,
+        pool,
+        availability.iter().map(|c| &c.tasks),
+        &mut releases,
+    )
+    .await?;
+    let ready = releases.confirm(&forge_for, &mut snapshot).await?;
+    let waiting = Waiting {
+        ready,
+        pending: &work.pending,
+        snapshot: Some(&snapshot),
+    };
     let labels = match state::current_implementor(trees, &task.repo, task.issue)
         .and_then(|tree| tree.class)
     {
@@ -622,7 +775,7 @@ mod tests {
             &labels.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
             &[],
             &inspect(&cfg.github.implementor_pool, hosts, &[]),
-            &Waiting::new(),
+            &Waiting::default(),
             &cfg.github.implementor_pool,
             &cfg.models,
         )
@@ -669,6 +822,7 @@ mod tests {
 
         let (mut cfg, mut hosts) = fixtures();
         cfg.github.implementor_pool.max_active = 1;
+        cfg.github.implementor_pool.free_when = FreeWhen::Ready;
         let mut alias = hosts[0].seats[1].clone();
         alias.seat = Seat::new("alias").unwrap();
         alias.model = "balanced-alias".into();
@@ -695,14 +849,17 @@ mod tests {
 
         let mut lander = cfg.clone();
         let lander_pool = &mut lander.github.implementor_pool;
-        lander_pool.count_in_review = true;
+        lander_pool.free_when = FreeWhen::Closed;
         lander_pool.seats.rotate_right(4); // The lander puts the alias before the balanced seat.
         let migration = PoolMigration::new(&cfg, &lander);
         let staged: PoolMigration =
             serde_json::from_slice(&serde_json::to_vec(&migration).unwrap()).unwrap();
         staged.check().unwrap();
         let trees = [tree(1)];
-        let ready = Waiting::from([("demo", "work/issue-1")]);
+        let ready = Waiting {
+            ready: BTreeSet::from([("demo", "work/issue-1")]),
+            ..Default::default()
+        };
         let compare = |source: &Config,
                        policy: &PoolPolicy,
                        hosts: &[HostRecord],
@@ -738,15 +895,15 @@ mod tests {
             generated
         };
         for (labels, trees, waiting, expected) in [
-            (&[][..], &[][..], Waiting::new(), "balanced"),
-            (&["complex"][..], &[][..], Waiting::new(), "frontier"),
+            (&[][..], &[][..], Waiting::default(), "balanced"),
+            (&["complex"][..], &[][..], Waiting::default(), "frontier"),
             (
                 &["complexity:standard", "risk:sensitive"][..],
                 &[][..],
-                Waiting::new(),
+                Waiting::default(),
                 "balanced",
             ),
-            (&[][..], &trees[..], Waiting::new(), "alias"),
+            (&[][..], &trees[..], Waiting::default(), "alias"),
             (&[][..], &trees[..], ready.clone(), "balanced"),
         ] {
             compare(
@@ -844,7 +1001,7 @@ mod tests {
                 &labels,
                 &capabilities,
                 &inspect(&cfg.github.implementor_pool, &hosts, &[]),
-                &Waiting::new(),
+                &Waiting::default(),
                 &cfg.github.implementor_pool,
                 &cfg.models,
             )
@@ -918,8 +1075,91 @@ mod tests {
     }
 
     #[test]
+    fn picker_and_idle_agree_on_ready_clean_findings_and_closed() {
+        use hgl_ai_proto::capacity::{Pull, Row};
+        let (mut cfg, hosts) = fixtures();
+        let work = crate::cap::Work {
+            trees: vec![tree(1)],
+            pending: vec![],
+        };
+        let seat = Seat::new("balanced").unwrap();
+        for (when, clean, reason, free) in [
+            (FreeWhen::Ready, false, "no review yet", true),
+            (FreeWhen::Clean, false, "no review yet", false),
+            (FreeWhen::Clean, false, "findings at head", false),
+            (FreeWhen::Clean, true, "clean, waits for: gate", true),
+            (FreeWhen::Closed, true, "clean, waits for: gate", false),
+        ] {
+            cfg.github.implementor_pool.free_when = when;
+            let s = Settings::from_config(&cfg).unwrap();
+            let pool = &s.implementor_pool;
+            let mut snapshot = Snapshot::default();
+            let pull = Pull {
+                release: None,
+                draft: false,
+                number: 7,
+                head: "1".repeat(40),
+                branch: Some("work/issue-1".into()),
+                ready: true,
+                clean,
+                reason: reason.into(),
+                exempt: false,
+            };
+            snapshot.repos.insert(
+                "demo".into(),
+                Row {
+                    pulls: vec![pull],
+                    ..Default::default()
+                },
+            );
+            let waiting = Waiting {
+                snapshot: Some(&snapshot),
+                ready: BTreeSet::from([("demo", "work/issue-1")]),
+                pending: &[],
+            };
+            let result = pick(
+                &[],
+                &[],
+                &inspect(pool, &hosts, &work.trees),
+                &waiting,
+                pool,
+                &s.models,
+            );
+            if when == FreeWhen::Ready {
+                let row = snapshot.repos.get_mut("demo").unwrap();
+                let mut draft = row.pulls[0].clone();
+                draft.number += 1;
+                draft.draft = true;
+                draft.ready = false;
+                row.pulls.push(draft);
+            }
+            let refusal = round_limit(&s, &seat, &snapshot, &work);
+            assert_eq!(result.seat == Some(seat.clone()), free);
+            assert_eq!(result.candidates[1].holds, refusal);
+            assert_eq!(refusal.is_none(), free);
+            if !free {
+                assert_eq!(
+                    refusal.unwrap(),
+                    format!("balanced: holds demo#1 (pull request #7: {reason})")
+                );
+            }
+        }
+        cfg.github.implementor_pool.free_when = FreeWhen::Clean;
+        assert!(
+            round_limit(
+                &Settings::from_config(&cfg).unwrap(),
+                &seat,
+                &Snapshot::default(),
+                &work
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
     fn idle_seat_with_one_active_task_is_free_below_limit() {
         let (mut cfg, hosts) = fixtures();
+        cfg.github.implementor_pool.max_active = 2;
         let first = tree(1);
         let mut review = tree(2);
         review.review = true;
@@ -932,7 +1172,7 @@ mod tests {
                 &[],
                 &[],
                 &inspect(&cfg.github.implementor_pool, &hosts, trees),
-                &Waiting::new(),
+                &Waiting::default(),
                 &cfg.github.implementor_pool,
                 &cfg.models,
             )
@@ -960,7 +1200,7 @@ mod tests {
             &[],
             &[],
             &inspect(&cfg.github.implementor_pool, &hosts, &trees),
-            &Waiting::new(),
+            &Waiting::default(),
             &cfg.github.implementor_pool,
             &cfg.models,
         );
@@ -971,7 +1211,7 @@ mod tests {
                 "reason": "no eligible free seat",
                 "candidates": [
                     {"seat":"frontier", "excluded_by":"in_turn"},
-                    {"seat":"balanced", "family":"gpt", "model":"gpt-test-balanced", "excluded_by":"task_limit"},
+                    {"seat":"balanced", "family":"gpt", "model":"gpt-test-balanced", "excluded_by":"task_limit","holds":"balanced: holds demo#1 (no confirmed open pull request)"},
                     {"seat":"excluded", "excluded_by":"configured_exclusion"},
                     {"seat":"reviewer", "excluded_by":"wrong_role"},
                     {"seat":"offline", "excluded_by":"no_live_record"},
@@ -983,103 +1223,209 @@ mod tests {
 
     #[tokio::test]
     async fn only_standing_trusted_ready_at_snapshot_head_frees_review_load() {
-        use crate::exec::fake::FakeGh;
+        use crate::forge::http::Method;
+        use crate::testutil::forgejo::{Fixture, Hook};
 
         let (mut cfg, hosts) = fixtures();
-        cfg.github.owner = "owner".into();
-        cfg.github.repos = vec!["demo".into()];
-        cfg.github.note_authors = vec!["fleet".into()];
-        let settings = Settings::from_config(&cfg).unwrap();
         let trees = [tree(1)];
         let head = "1".repeat(40);
         let pushed = "2".repeat(40);
-        let pull = |sha: &str| {
-            json!({"state":"open", "draft":false, "number":7, "merged":false, "merge_commit_sha":null,
-            "mergeable":null, "mergeable_state":"unknown",
-            "head":{"ref":"work/issue-1", "sha":sha, "repo":{"full_name":"owner/demo"}},
-            "base":{"ref":"main"}})
-        };
         let ready = |login: &str| {
             json!({"id":1, "user":{"login":login},
             "body":format!("[codex] Ready: demo#7 at {head}"), "created_at":"2026-01-01T00:00:00Z"})
         };
-        let sendback = json!({"id":2, "user":{"login":"owner"},
-            "body":"[codex] Sent back", "created_at":"2026-01-02T00:00:00Z"});
-        let pull_path = "repos/owner/demo/pulls?state=open";
-        let comments_path = "repos/owner/demo/issues/7/comments";
 
-        for (listed, current, comments, counts_review, expected, calls) in [
-            (&head, &head, json!([ready("fleet")]), false, "balanced", 3),
-            (&head, &head, json!([ready("fleet")]), true, "frontier", 0),
-            (
-                &head,
-                &head,
-                json!([ready("stranger")]),
-                false,
-                "frontier",
-                2,
-            ),
-            (
-                &head,
-                &head,
-                json!([ready("fleet"), sendback]),
-                false,
-                "frontier",
-                2,
-            ),
-            (
-                &pushed,
-                &pushed,
-                json!([ready("fleet")]),
-                false,
-                "frontier",
-                2,
-            ),
-            (
-                &head,
-                &pushed,
-                json!([ready("fleet")]),
-                false,
-                "frontier",
-                3,
-            ),
+        for (listed, current, trusted, sent_back, counts_review, expected, calls) in [
+            (&head, &head, "fleet", false, false, "balanced", 3),
+            (&head, &head, "fleet", false, true, "frontier", 0),
+            (&head, &head, "stranger", false, false, "frontier", 2),
+            (&head, &head, "fleet", true, false, "frontier", 2),
+            (&pushed, &pushed, "fleet", false, false, "frontier", 2),
+            (&head, &pushed, "fleet", false, false, "frontier", 3),
         ] {
+            let mut fx = Fixture::new(&["demo"]);
+            fx.s.note_authors = vec!["fleet".into(), fx.s.owner.clone()];
+            let owner = fx.s.owner.clone();
+            fx.api.set(|r| {
+                r.pull(7, listed).branch = Some("work/issue-1".into());
+                let comments = &mut r.issue(7).comments;
+                comments.push(ready(trusted));
+                if sent_back {
+                    comments.push(json!({"id":2, "user":{"login":owner},
+                        "body":"[codex] Sent back", "created_at":"2026-01-02T00:00:00Z"}));
+                }
+            });
+            // A push between the listing and the pull request's own read.
+            let api = fx.api.clone();
+            let moved = current.clone();
+            fx.api.on(
+                Method::Get,
+                "pulls/7",
+                1,
+                Hook::Before(Box::new(move || {
+                    api.set(|r| r.pulls.get_mut(&7).unwrap().head = moved)
+                })),
+            );
             cfg.github.implementor_pool.max_active = 1;
-            cfg.github.implementor_pool.count_in_review = counts_review;
+            cfg.github.implementor_pool.free_when = if counts_review {
+                FreeWhen::Closed
+            } else {
+                FreeWhen::Ready
+            };
             let pool = &cfg.github.implementor_pool;
             let candidates = inspect(pool, &hosts, &trees);
-            let gh = FakeGh::default()
-                .on(pull_path, &json!([pull(listed)]).to_string())
-                .on(comments_path, &comments.to_string())
-                .on("repos/owner/demo/pulls/7", &pull(current).to_string());
-            let waiting = waiting_on_review(&gh, &settings, pool, &candidates)
-                .await
-                .unwrap();
+            let mut releases = crate::cap::Releases::default();
+            let waiting = fx
+                .run(async {
+                    let forge = |repo: &str| crate::forge::for_repo(&fx.gh, &fx.s, repo);
+                    collect_ready(
+                        &forge,
+                        &fx.s,
+                        pool,
+                        candidates.iter().map(|c| &c.tasks),
+                        &mut releases,
+                    )
+                    .await
+                    .unwrap();
+                    Waiting {
+                        ready: releases
+                            .confirm(&forge, &mut Snapshot::default())
+                            .await
+                            .unwrap(),
+                        ..Default::default()
+                    }
+                })
+                .await;
             let result = pick(&[], &[], &candidates, &waiting, pool, &cfg.models);
             assert_eq!(result.seat.unwrap().as_str(), expected);
-            assert_eq!(gh.calls().len(), calls);
+            let full = fx.s.full("demo");
+            let paths: Vec<_> = fx.api.calls().into_iter().map(|c| c.path).collect();
+            let order = [
+                format!("repos/{full}/pulls"),
+                format!("repos/{full}/issues/7/comments"),
+                format!("repos/{full}/pulls/7"),
+            ];
+            assert_eq!(paths, order[..calls], "{expected} {trusted} {sent_back}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_ready_and_clean_pull_shares_one_final_identity_for_pick_and_assign() {
+        let (mut cfg, hosts) = fixtures();
+        cfg.github.owner = "owner".into();
+        cfg.github.repos = vec!["demo".into()];
+        cfg.github.note_authors = vec!["fleet".into()];
+        cfg.github.implementor_pool.free_when = FreeWhen::Ready;
+        cfg.github.implementor_pool.max_active = 1;
+        let settings = Settings::from_config(&cfg).unwrap();
+        let pool = &settings.implementor_pool;
+        let work = crate::cap::Work {
+            trees: vec![tree(1)],
+            ..Default::default()
+        };
+        let candidates = inspect(pool, &hosts, &work.trees);
+        let head = "1".repeat(40);
+        let main = "a".repeat(40);
+        let pull = |sha: &str| {
+            json!({
+                "number":7,"state":"open","merged":false,"draft":false,"labels":[],
+                "head":{"ref":"work/issue-1","sha":sha,"repo":{"full_name":"owner/demo"}},
+                "base":{"ref":"main"}
+            })
+        };
+        for (last, free) in [(head.clone(), true), ("2".repeat(40), false)] {
+            let gh = crate::exec::fake::FakeGh::default()
+                .on("pulls?state=open", &json!([pull(&head)]).to_string())
+                .on("issues/7/comments", &json!([{"id":1, "user":{"login":"fleet"},
+                    "body":format!("[codex] Ready: demo#7 at {head}"), "created_at":"2026-01-01T00:00:00Z"}]).to_string())
+                .on("pulls/7", &pull(&last).to_string())
+                .on("git/ref/heads/main", &json!({"object":{"sha":main}}).to_string());
+            let forge = |repo: &str| crate::forge::for_repo(&gh, &settings, repo);
+            let mut snapshot = Snapshot::default();
+            snapshot.repos.insert(
+                "demo".into(),
+                serde_json::from_value(json!({
+                    "cap":2,"main":main,"count":0,"tasks":[],"pulls":[{
+                        "number":7,"head":head,"branch":"work/issue-1","draft":false,
+                        "ready":true,"clean":true,"exempt":false,"reason":"clean"
+                    }]
+                }))
+                .unwrap(),
+            );
+            let mut releases = crate::cap::Releases::default();
+            releases.add_clean("demo", crate::forge::parse_land_pull(&pull(&head)).unwrap());
+            collect_ready(
+                &forge,
+                &settings,
+                pool,
+                candidates.iter().map(|c| &c.tasks),
+                &mut releases,
+            )
+            .await
+            .unwrap();
+            // The push happens after collecting Ready and before confirming capacity.
+            assert!(!gh.calls().iter().any(|path| path.contains("pulls/7")));
+            let ready = releases.confirm(&forge, &mut snapshot).await.unwrap();
+            assert_eq!(
+                gh.calls()
+                    .iter()
+                    .filter(|path| path.contains("pulls/7"))
+                    .count(),
+                1
+            );
+            assert!(snapshot.repos["demo"].available());
+            assert_eq!(snapshot.repos["demo"].pulls[0].clean, free);
+            let held = assign_limit(
+                &settings,
+                &Seat::new("balanced").unwrap(),
+                &snapshot,
+                &work,
+                ready.clone(),
+            );
+            assert_eq!(held.is_none(), free);
+            let waiting = Waiting {
+                ready,
+                snapshot: Some(&snapshot),
+                pending: &[],
+            };
+            let pick = pick(&[], &[], &candidates, &waiting, pool, &cfg.models);
+            assert_eq!(
+                pick.seat.unwrap().as_str(),
+                if free { "balanced" } else { "frontier" }
+            );
         }
     }
 
     #[tokio::test]
     async fn review_lookup_errors_omit_response_and_diagnostics() {
-        use crate::exec::fake::FakeGh;
+        use crate::forge::http::{Method, Reply};
+        use crate::testutil::forgejo::{Fixture, Hook};
 
-        let gh = FakeGh::default()
-            .fail("/pulls", "\x1b[31m private error and token")
-            .on(
-                "/comments",
+        let fx = Fixture::new(&["demo"]);
+        fx.api.on(
+            Method::Get,
+            "pulls",
+            1,
+            Hook::Fail(Reply::new(500, "\x1b[31m private error and token")),
+        );
+        fx.api.on(
+            Method::Get,
+            "issues/7/comments",
+            1,
+            Hook::Fail(Reply::new(
+                200,
                 r#"{"title":"private title","body":"private body"}"#,
-            );
-        let (mut cfg, _) = fixtures();
-        cfg.github.owner = "owner".into();
-        cfg.github.repos = vec!["demo".into()];
-        let settings = Settings::from_config(&cfg).unwrap();
-        let forge = crate::forge::for_repo(&gh, &settings, "demo").unwrap();
-        let errors = [
-            forge.open_pulls("demo").await.map(|_| ()),
-            forge.comment_records("demo", 7).await.map(|_| ()),
-        ];
+            )),
+        );
+        let errors = fx
+            .run(async {
+                let forge = crate::forge::for_repo(&fx.gh, &fx.s, "demo").unwrap();
+                [
+                    forge.open_pulls("demo").await.map(|_| ()),
+                    forge.comment_records("demo", 7).await.map(|_| ()),
+                ]
+            })
+            .await;
         for error in errors {
             let error = error
                 .map_err(redacted_gh_error(LIST_ERROR))

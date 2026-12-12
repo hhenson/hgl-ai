@@ -18,6 +18,34 @@ struct Responder {
 }
 
 impl Responder {
+    async fn during(
+        &self,
+        fixture: &Fixture,
+        path: &'static str,
+        change: impl Future<Output = ()>,
+    ) -> Outcome {
+        let (entered, wait) = tokio::sync::oneshot::channel();
+        let (resume, paused) = tokio::sync::oneshot::channel();
+        *fixture.pause.lock().unwrap() = Some(Pause {
+            path,
+            entered,
+            resume: paused,
+        });
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let pass = self.pass(false);
+            tokio::pin!(pass);
+            tokio::select! {
+                result = &mut pass => panic!("expected read of {path}, got {result:?}"),
+                result = wait => result.unwrap(),
+            }
+            change.await;
+            resume.send(()).unwrap();
+            pass.await
+        })
+        .await
+        .unwrap()
+    }
+
     async fn pass(&self, manual: bool) -> Outcome {
         self.try_pass(manual).await.unwrap()
     }
@@ -28,20 +56,22 @@ impl Responder {
         let forge =
             ForgejoForge::from_resolved(resolved, self.settings.role_credential_for("alpha"))
                 .unwrap();
-        TaskSequence {
-            bus: &self.bus,
-            forge: &forge,
-            task: &self.task,
-            full_repo: &full_repo,
-            target_branch: "trunk",
-            branch_prefix: &self.settings.branch_prefix,
-        }
-        .respond(
-            &self.settings,
-            chrono::Utc::now(),
-            &Seat::new("coord").unwrap(),
-            "coordinator under test",
-            manual,
+        Box::pin(
+            TaskSequence {
+                bus: &self.bus,
+                forge: &forge,
+                task: &self.task,
+                full_repo: &full_repo,
+                target_branch: "trunk",
+                branch_prefix: &self.settings.branch_prefix,
+            }
+            .respond(
+                &self.settings,
+                chrono::Utc::now(),
+                &Seat::new("coord").unwrap(),
+                "coordinator under test",
+                manual,
+            ),
         )
         .await
         .map_err(Box::new)
@@ -77,6 +107,27 @@ async fn rewrite_intent(bus: &Bus, task: &TaskKey, edit: impl FnOnce(&mut Value)
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_responder_starts_exactly_one_successor_on_live_jetstream() {
+    Box::pin(exercise_responder(Scenario::Lifecycle)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn assign_and_sequence_race_for_the_last_slot() {
+    Box::pin(exercise_responder(Scenario::Race)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn manual_binding_supersedes_an_unsent_sequence_claim() {
+    Box::pin(exercise_responder(Scenario::Bind)).await;
+}
+
+enum Scenario {
+    Lifecycle,
+    Race,
+    Bind,
+}
+
+async fn exercise_responder(scenario: Scenario) {
+    let race_assign = !matches!(scenario, Scenario::Lifecycle);
     let mut registry = Registry::default();
     let admin = registry.issue("test-admin", HubRole::Admin, false).unwrap();
     let controller = registry
@@ -123,7 +174,12 @@ async fn the_responder_starts_exactly_one_successor_on_live_jetstream() {
     ]);
     fixture.pull(41, HEAD, None);
     configure_forge(&hub, &serve(fixture.clone()).await);
-    let cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
+    let mut cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
+    if race_assign {
+        cfg.fleet.open_prs.insert("alpha".into(), 1);
+        cfg.github.implementor_pool.seats = vec![w1.clone(), Seat::new("w2").unwrap()];
+        cfg.save(&hub.config).unwrap();
+    }
     let settings = hgl_ai_gh::Settings::from_config(&cfg).unwrap();
     let controller_seat = settings.controller.clone();
     let responder = Responder {
@@ -285,12 +341,8 @@ async fn the_responder_starts_exactly_one_successor_on_live_jetstream() {
     bus.tree_del_of(&tree).await.unwrap();
 
     // A hold racing the claim blocks it and is reported once; clearing it resumes the item.
-    bus.state_put(
-        "dispatch.hold",
-        r#"{"next":2,"holds":[{"id":1,"reason":"maintenance","by":"controller","at":"20261207T175939Z"}]}"#,
-    )
-    .await
-    .unwrap();
+    let hold = r#"{"next":2,"holds":[{"id":1,"reason":"maintenance","by":"controller","at":"20261207T175939Z"}]}"#;
+    bus.state_put("dispatch.hold", hold).await.unwrap();
     for _ in 0..2 {
         assert!(matches!(
             responder.pass(false).await,
@@ -301,6 +353,240 @@ async fn the_responder_starts_exactly_one_successor_on_live_jetstream() {
     assert_eq!(told.len(), 2, "{told:?}");
     assert!(told[1].contains("item B") && told[1].contains("dispatch.hold #1"));
     bus.state_put("dispatch.hold", "{}").await.unwrap();
+
+    if race_assign {
+        let snapshot = json!({"observed":chrono::Utc::now().timestamp(),"cadence_secs":300,
+            "through":end,"pending":[],"repos":{"alpha":{"main":MERGE,"count":0,"cap":1,"pulls":[],"tasks":[]}}});
+        bus.state_put("caps", &snapshot.to_string()).await.unwrap();
+        // Force a capacity refusal before racing for the reopened slot, regardless
+        // of which publisher wins the race below.
+        let mut other = Note::new(
+            controller_seat.clone(),
+            Seat::new("w2").unwrap(),
+            Kind::Assign,
+            "other work",
+        );
+        other.repo = Some("alpha".into());
+        other.issue = 9;
+        bus.send(&other).await.unwrap();
+        assert!(matches!(
+            responder.pass(false).await,
+            Outcome::Blocked { ref codes, .. } if codes == &["dispatch_capacity"]
+        ));
+        if matches!(scenario, Scenario::Bind) {
+            // The seat started B independently while the capacity refusal
+            // left the sequence's own send unacknowledged.
+            let mut underway = tree.clone();
+            underway.branch = Some("codex/q7-item-42".into());
+            let mut manual = Note::new(
+                controller_seat.clone(),
+                w1.clone(),
+                Kind::Note,
+                "B underway",
+            );
+            manual.repo = Some("alpha".into());
+            manual.issue = 7;
+            underway.seq = Some(bus.send(&manual).await.unwrap().seq);
+            bus.tree_put(&underway).await.unwrap();
+            fixture.pull(42, NEXT, None);
+            let rev = status().await["revision"].to_string();
+            ok(&cli(args(&[
+                "--json",
+                "sequence",
+                "bind",
+                "alpha",
+                "7",
+                "B",
+                "42",
+                NEXT,
+                "--if-revision",
+                &rev,
+            ]))
+            .await);
+            assert_eq!(
+                responder.pass(false).await,
+                Outcome::Waiting {
+                    phase: Phase::Waiting
+                }
+            );
+            assert!(status().await["intent"].is_null());
+            fixture.pull(42, NEXT, Some(NEXT_MERGE));
+            bus.append_line(
+                "landed.log",
+                &format!("20261207T180000Z alpha #42 {NEXT_MERGE}"),
+            )
+            .await
+            .unwrap();
+            underway.branch = Some("codex/q7-next".into());
+            bus.tree_put(&underway).await.unwrap();
+            assert!(
+                matches!(responder.pass(false).await, Outcome::Queued {item, ..} if item == "C")
+            );
+            let starts = inbox(&bus, "w1").await;
+            assert!(
+                !starts
+                    .iter()
+                    .any(|n| n.note.body.contains("Start sequence item B"))
+            );
+            assert_eq!(
+                starts
+                    .iter()
+                    .filter(|n| n.note.body.contains("Start sequence item C"))
+                    .count(),
+                1
+            );
+            return;
+        }
+        bus.state_put("dispatch.hold", hold).await.unwrap();
+        other.kind = Kind::Closed;
+        bus.send(&other).await.unwrap();
+        assert!(matches!(
+            responder.pass(false).await,
+            Outcome::Blocked { ref codes, .. } if codes == &["dispatch_hold"]
+        ));
+        bus.state_put("dispatch.hold", "{}").await.unwrap();
+        bus.state_put("mode", "drain").await.unwrap();
+        assert!(matches!(
+            responder.pass(false).await,
+            Outcome::Blocked { ref codes, .. } if codes == &["drain"]
+        ));
+        bus.state_put("mode", "normal").await.unwrap();
+        fixture.parent.lock().unwrap()["state"] = json!("closed");
+        assert_eq!(responder.pass(false).await, Outcome::Complete);
+        assert!(
+            inbox(&bus, "w1")
+                .await
+                .iter()
+                .all(|n| n.note.kind != Kind::Assign)
+        );
+        fixture.parent.lock().unwrap()["state"] = json!("open");
+        // These changes happen inside the eligibility callback, after the
+        // first reading of their respective gates.
+        let held = responder
+            .during(&fixture, "/issues/7/labels", async {
+                bus.state_put("dispatch.hold", hold).await.unwrap();
+            })
+            .await;
+        assert!(
+            matches!(&held, Outcome::Blocked { codes, .. } if codes == &["dispatch_hold"]),
+            "{held:?}"
+        );
+        bus.state_put("dispatch.hold", "{}").await.unwrap();
+        let drained = responder
+            .during(&fixture, "/issues/7/labels", async {
+                bus.state_put("mode", "drain").await.unwrap();
+            })
+            .await;
+        assert!(
+            matches!(&drained, Outcome::Blocked { codes, .. } if codes == &["drain"]),
+            "{drained:?}"
+        );
+        bus.state_put("mode", "normal").await.unwrap();
+        let closed = responder
+            .during(&fixture, "/pulls/41", async {
+                fixture.parent.lock().unwrap()["state"] = json!("closed");
+            })
+            .await;
+        assert_eq!(closed, Outcome::Complete);
+        assert!(
+            inbox(&bus, "w1")
+                .await
+                .iter()
+                .all(|n| n.note.kind != Kind::Assign)
+        );
+        fixture.parent.lock().unwrap()["state"] = json!("open");
+        // The capacity callback reads the parent. Move main while it is
+        // paused and require the clean release to be rejected on resume.
+        *fixture.main.lock().unwrap() = Some(MERGE.into());
+        fixture.pulls.lock().unwrap().insert(
+            77,
+            json!({
+                "number":77,"state":"open","merged":false,"draft":false,"labels":[],
+                "head":{"ref":"covered","sha":REVIEWED,"repo":{"full_name":"example/alpha"}},
+                "base":{"ref":"main","repo":{"full_name":"example/alpha"}}
+            }),
+        );
+        let mut covered = tree.clone();
+        covered.seat = Seat::new("w3").unwrap();
+        covered.task.issue = 77;
+        covered.branch = Some("covered".into());
+        covered.families = vec![hgl_ai_proto::Family::Gpt];
+        bus.tree_put(&covered).await.unwrap();
+        let mut snapshot = snapshot;
+        snapshot["repos"]["alpha"]["pulls"] = json!([{
+            "number":77,"head":REVIEWED,"branch":"covered","draft":false,"ready":true,
+            "clean":true,"exempt":false,"reason":"clean",
+            "release":{"authors":["gpt"],"skipped_verdicts":false}
+        }]);
+        bus.state_put("caps", &snapshot.to_string()).await.unwrap();
+        let moved = responder
+            .during(&fixture, "/issues/7", async {
+                *fixture.main.lock().unwrap() = Some(NEXT_MERGE.into());
+            })
+            .await;
+        assert!(
+            matches!(&moved, Outcome::Blocked { codes, .. } if codes == &["dispatch_capacity"]),
+            "{moved:?}"
+        );
+        let blocked = status().await;
+        assert!(
+            blocked["recorded"]["reasons"][0]["detail"]
+                .as_str()
+                .unwrap()
+                .contains("main moved"),
+            "{blocked}"
+        );
+        *fixture.main.lock().unwrap() = Some(MERGE.into());
+
+        let assign = cli(args(&[
+            "note",
+            "send",
+            "--kind",
+            "assign",
+            "--from",
+            "controller",
+            "--to",
+            "w2",
+            "--repo",
+            "alpha",
+            "--issue",
+            "8",
+            "--body",
+            "work",
+        ]));
+        let (automatic, manual) = tokio::join!(responder.pass(false), assign);
+        let mut all = inbox(&bus, "w1").await;
+        all.extend(inbox(&bus, "w2").await);
+        let starts = all
+            .iter()
+            .filter(|n| n.note.kind == Kind::Assign && n.note.issue != other.issue)
+            .collect::<Vec<_>>();
+        assert_eq!(starts.len(), 1, "{automatic:?} {}", err(&manual));
+        if starts[0].note.recipient == w1 {
+            assert!(matches!(automatic, Outcome::Queued { .. }));
+            assert_eq!(manual.status.code(), Some(3), "{}", err(&manual));
+            assert!(err(&manual).contains("cap reached: alpha 1 of 1"));
+        } else {
+            ok(&manual);
+            assert!(
+                matches!(automatic, Outcome::Blocked { ref codes, .. } if codes == &["dispatch_capacity"])
+            );
+            let mut close = Note::new(
+                controller_seat,
+                Seat::new("w2").unwrap(),
+                Kind::Closed,
+                "withdrawn",
+            );
+            close.repo = Some("alpha".into());
+            close.issue = 8;
+            bus.send(&close).await.unwrap();
+            assert!(matches!(
+                responder.pass(false).await,
+                Outcome::Queued { .. }
+            ));
+        }
+        return;
+    }
 
     // Two consumers race: the coordinator and the controller's manual takeover.
     let manual = cli(args(&["--json", "sequence", "start", "alpha", "7"]));
@@ -350,7 +636,10 @@ async fn the_responder_starts_exactly_one_successor_on_live_jetstream() {
         intent["delivery"] = json!({"state":"claimed"})
     })
     .await;
+    // Even under a new hold, finish recording a start the broker already accepted.
+    bus.state_put("dispatch.hold", hold).await.unwrap();
     assert_eq!(responder.pass(false).await, queued);
+    bus.state_put("dispatch.hold", "{}").await.unwrap();
     assert_eq!(
         inbox(&bus, "w1").await.len(),
         2,
@@ -535,8 +824,46 @@ async fn transfer_fixture(accounts: bool) -> TransferFixture {
     bus.tree_put(&tree).await.unwrap();
     let fixture = Arc::new(Fixture::default());
     *fixture.parent.lock().unwrap() = json!({"number":7,"state":"open","labels":[]});
+    fixture.pull(41, HEAD, Some(MERGE));
+    fixture
+        .labels
+        .lock()
+        .unwrap()
+        .extend([(7, json!([])), (41, json!([]))]);
     configure_forge(&hub, &serve(fixture.clone()).await);
     let cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
+    bus.state_put(
+        hgl_ai_proto::usage_dispatch::KEY,
+        r#"{"guards":{},"reservations":[]}"#,
+    )
+    .await
+    .unwrap();
+    let seats = ["w1", "w2"].map(|seat| {
+        json!({
+            "seat":seat,"role":"implementor","runtime":"claude","family":"claude",
+            "model":"test-fable","profile":"test-profile"
+        })
+    });
+    bus.host_put(&serde_json::from_value(json!({
+        "host":"test-host","seats":seats,"memcap_gb":32,"work_root_free_gb":100,"updated_at":utc_now_stamp()
+    })).unwrap()).await.unwrap();
+    // A fresh assign for w1 follows the predecessor's confirmed cleanup.
+    let mut landed = Note::new(
+        Seat::new("controller").unwrap(),
+        Seat::broadcast(),
+        Kind::Landed,
+        "Landed: alpha#41\n",
+    );
+    landed.repo = Some("alpha".into());
+    landed.issue = 7;
+    landed.pr = Some(41);
+    landed.head = Some(HEAD.into());
+    landed.branch = Some("codex/q7-item-41".into());
+    landed.base = Some(MERGE.into());
+    let end = bus.send(&landed).await.unwrap().seq;
+    bus.ended_put(&Seat::new("w1").unwrap(), &task, end)
+        .await
+        .unwrap();
     let responder = Responder {
         bus: Bus::connect_with(&hub.url, parse_credential(&coord).unwrap())
             .await
@@ -568,6 +895,63 @@ async fn transfer_fixture(accounts: bool) -> TransferFixture {
     }
 }
 
+#[tokio::test]
+async fn publication_gates_after_reservation_preserve_one_recoverable_start() {
+    let f = transfer_fixture(false).await;
+    let key = hgl_ai_gh::sequence::key(&f.responder.task);
+    f.bus
+        .state_create(&key, &f.record.to_string())
+        .await
+        .unwrap();
+    f.bus.tree_del(&f.tree.key()).await.unwrap();
+    let hold = r#"{"next":2,"holds":[{"id":1,"reason":"maintenance","by":"controller","at":"20261207T175939Z"}]}"#;
+    for (gate, value, clear, code) in [
+        ("dispatch.hold", hold, "{}", "dispatch_hold"),
+        ("mode", "drain", "normal", "drain"),
+    ] {
+        // Stop immediately before the durable Publishing CAS, after the initial checks.
+        let pause = f.responder.bus.pause_write_fixture(&key, 0);
+        let mut publisher = Box::pin(f.responder.pass(false));
+        tokio::select! {
+            _ = pause.wait() => {}
+            result = &mut publisher => panic!("missing Publishing CAS: {result:?}"),
+        }
+        f.bus.state_put(gate, value).await.unwrap();
+        let (_, blocked) = tokio::join!(pause.wait(), publisher);
+        assert!(
+            matches!(&blocked, Outcome::Blocked {codes, ..} if codes == &[code]),
+            "{blocked:?}"
+        );
+        let saved = f.bus.state_get(&key).await.unwrap().unwrap();
+        let saved: Value = serde_json::from_str(&saved.value).unwrap();
+        assert_eq!(saved["intent"]["delivery"]["state"], "publishing");
+        assert_eq!(
+            saved["intent"]["message_id"],
+            f.record["intent"]["message_id"]
+        );
+        assert!(
+            inbox(&f.bus, "w1")
+                .await
+                .iter()
+                .all(|n| n.note.kind != Kind::Assign)
+        );
+        f.bus.state_put(gate, clear).await.unwrap();
+    }
+    let Outcome::Queued { seq, .. } = f.responder.pass(false).await else {
+        panic!("the unblocked reservation should recover")
+    };
+    let _ = f.responder.pass(false).await;
+    let notes = inbox(&f.bus, "w1").await;
+    assert_eq!(
+        notes
+            .iter()
+            .filter(|n| n.note.kind == Kind::Assign)
+            .map(|n| n.seq)
+            .collect::<Vec<_>>(),
+        [seq]
+    );
+}
+
 impl TransferFixture {
     // Capture the actual reservation between broker acceptance and the queued CAS.
     async fn publish(&self) -> (String, u64) {
@@ -576,6 +960,8 @@ impl TransferFixture {
             .state_create(&key, &self.record.to_string())
             .await
             .unwrap();
+        // The destination acquires the tree only after the original publication.
+        self.bus.tree_del(&self.tree.key()).await.unwrap();
         let pause = self.responder.bus.pause_write_fixture(&key, 1);
         let mut publisher = Box::pin(self.responder.pass(false));
         tokio::select! {
@@ -584,6 +970,7 @@ impl TransferFixture {
         }
         let pending = self.bus.state_get(&key).await.unwrap().unwrap();
         let (_, result) = tokio::join!(pause.wait(), publisher);
+        self.bus.tree_put(&self.tree).await.unwrap();
         let Outcome::Queued { seq, .. } = result else {
             panic!("expected a queued start")
         };
@@ -823,6 +1210,7 @@ async fn transfer(accounts: bool, responder_first: bool, recreate: bool) {
         bus,
         responder,
         record,
+        tree,
         ..
     } = transfer_fixture(accounts).await;
     let task = responder.task.clone();
@@ -909,11 +1297,15 @@ async fn transfer(accounts: bool, responder_first: bool, recreate: bool) {
             .bus
             .pause_write_fixture(&Seat::new("w1").unwrap().subject(), 0)
     };
+    // The editor observed w2, but its lease expired. Restore the pre-transfer
+    // state for the w1 publisher, then return the tree to w2 for the retry.
+    bus.tree_del(&tree.key()).await.unwrap();
     let mut publisher = Box::pin(responder.try_pass(false));
     tokio::select! {
         _ = publish_pause.wait() => {}
         result = &mut publisher => panic!("publisher did not pause: {result:?}"),
     }
+    bus.tree_put(&tree).await.unwrap();
     let (_, edited) = tokio::join!(edit_pause.wait(), stale_edit);
     assert!(matches!(
         edited,

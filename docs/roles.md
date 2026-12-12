@@ -96,7 +96,8 @@ In practice:
 - **ROLE-5 — Implementor** (`w1`..`wN`). One bounded issue at a time in the
   worktree its bridge made. Under the designer-slowness trial (owner 2026-12-11
   ~23:05 GST, hgl-ai#1794, item B) a seat holds one task until its pull request
-  is clean: a sendback is taken before new work, and long builds run detached.
+  is clean (`[github.implementor_pool] free_when = "clean"`). A sendback is taken
+  before new work, and long builds run detached.
   Runs formatting, lints and tests under the memory cap before `ready` with the
   exact head. Answers a `sendback` with new commits. Never force-pushes reviewed
   history unless told.
@@ -186,43 +187,41 @@ In practice:
   final review for Astra-written compiler changes, and Sol every round and the
   architect's final review for gpt-6.3-astra-written pull requests under the
   2026-12-12 trial) replace the independent-family requirement for those cases only.
-  The sign-off family counts among the author families. When the optional review
+  The gate needs evidence of an implementation family before adding the signer's
+  family to the review exclusions, including for carried receipts. When the optional review
   bot is configured, its open P0 and P1 threads at the landing head or along the
   verified receipt-carry chain also block. Set `[github] review_bot = ""` to
   disable it. The coordinator sends the open threads at the current head to the
   reviewer, who replies to each thread and sends back fixes, defers to an issue,
   or dismisses the finding. For hgl-ai a receipt carries from a first-parent
   ancestor when every intervening commit merges a commit reachable from `main`
-  with no conflict: a commit of `main`, or the head of the train car ahead once
-  that car has landed (HPH 2026-11-29, hgl-ai#231; CI still runs at the new head);
-  an empty remerge-diff (HPH 2026-11-28, hgl-ai#215). A merge carries only if
-  main's changes since the merge base touch no file the pull request changed: a
-  conflict-free merge can still change what a reviewed edit means (hgl-ai#606),
-  and such a merge needs a merge-only review. Under the designer-slowness trial
-  (owner 2026-12-11 ~23:05 GST, hgl-ai#1794, item E) a receipt also carries across
-  a merge M with first parent P (the reviewed line) and second parent B reachable
-  from `main` when all of these hold: git merges every file by itself and M's tree
-  is exactly that automatic tree, a hand resolution keeping the review; the pull
-  request's change is the same patch before and after, the patch-id of
-  `diff(merge-base(P, B), P)` equal to that of `diff(B, M)` from one pinned command
-  line (three context lines, no renames, external diff or textconv, whitespace
-  counted), and with no single merge base nothing carries; and the gate has passed
-  on the landing tree of the present head on present `main`, on every platform the
-  repository requires, the carry decided when that verdict is read.
-  Owner: "ROLE-11: a merge-only review carries when git merges every file by itself,
-  the PR diff against main has the same `git patch-id` before and after the merge,
-  and the gate passes on the exact merged tree. A hand-resolved merge or a changed
-  patch-id keeps the merge-only review." A sign-off does not carry by this rule: a
-  rule file `main` also changed is signed again. Enforcement is pending
-  (hgl-ai#1800): the gate does not implement this proof yet and `carry_same_patch`
-  does not exist; until the guard lands the controller applies the carry by hand.
-  The guard adds `[github.gate.<repo>] carry_same_patch` (default true) to end the
-  trial for one repository.
-  Any other merge edit needs review. A conflict resolved in the merge needs a
-  receipt for that merge covering the resolution only, and only when a clean
-  receipt already covers the work before the merge; an intervening non-merge
-  commit needs a fresh receipt. A findings receipt at any merge in the chain
-  requires a clean other-family receipt at that commit to carry.
+  with no conflict outside documentation files (`docs/**`, `*.md`): a commit of
+  `main`, or the head of the train car ahead once that car has landed (HPH
+  2026-11-29, hgl-ai#231; CI still runs at the new head); an empty
+  remerge-diff, or one that touches only the conflicting documentation files (HPH
+  2026-11-28, hgl-ai#215). A merge carries only if main's changes since the merge base
+  touch no file the pull request changed, documentation excepted: a conflict-free merge
+  can still change what a reviewed edit means (hgl-ai#606), and such a merge needs a
+  merge-only review unless trial E below applies. Any other merge edit needs review.
+  A conflict resolved in any other file (code, tests,
+  `Cargo.lock`, configuration) needs a receipt for that merge covering the resolution
+  only, and only when a clean receipt already covers the work before the merge; an
+  intervening non-merge commit needs a fresh receipt. A findings receipt at any merge
+  in the chain requires a clean other-family receipt at that commit to carry.
+  HPH, 2026-12-11 (hgl-ai#1794 E, trial): "ROLE-11: a merge-only review carries when
+  git merges every file by itself, the PR diff against main has the same `git patch-id`
+  before and after the merge, and the gate passes on the exact merged tree. A
+  hand-resolved merge or a changed patch-id keeps the merge-only review."
+  The gate and `land check` verify each first-parent merge against a single merge
+  base and a second parent reachable from `main`. They compare the whole PR patch
+  with three context lines and whitespace preserved (`--verbatim`). Shared global
+  paths rule out this carry. If `main` advances, the prospective landing must pass
+  the same base, patch and shared-path checks. Findings at a reviewed commit need
+  a later independent clean review there. Every required platform must pass on
+  the landing tree. Skipped or absent builds give no proof.
+  The review record in `landed.log` marks `"carried":"same-patch"`. Set
+  `[github.gate.<repo>] carry_same_patch = false` to end the trial for a repository.
+  Architect sign-off still requires identical objects for the signed changes.
   Generated files carry for every repository whose recipe declares them (hgl-ai#1721,
   hgl-ai#1750). HPH, 2026-12-11: "Owner ruling (HPH 2026-12-11): option a. When a
   reviewed PR's only difference since its review is in files the repository declares
@@ -509,15 +508,12 @@ labels and `hgl-ai gh pick-worker REPO ISSUE` before an
 implementation assignment. Configure `[github.implementor_pool]` with an allowlist,
 exclusions and optional `prefer_balanced`. Excluded seats are neither recommended nor
 idle-alerted by the coordinator. A free seat has one live implementor
-heartbeat, no running turn and fewer than `max_active` active tasks (default 2).
-Each distinct task with a current implementor tree counts once. The
-designer-slowness trial (owner 2026-12-11 ~23:05 GST, hgl-ai#1794, item B) makes
-an implementor seat hold one task until its pull request is clean: a task with a
-standing Ready at the head of its open PR counts until the pull request needs
-nobody, a sendback is taken before new work, and long builds run detached.
-Enforcement is pending (hgl-ai#1796): the picker still frees a seat at Ready
-(`count_in_review` off).
-`--json` lists every pool seat in order, with `excluded_by` naming its
+heartbeat, no running turn and fewer than `max_active` active tasks (default 1).
+Each assignment counts once. `free_when` releases a slot at a trusted Ready
+(`ready`), a clean current head under ROLE-26 (`clean`, default), or task end
+(`closed`). An unreadable PR counts. For one release `count_in_review` maps
+false to `ready` and true to `closed`. `--second-task REASON` records a seat
+exception in `decisions.log`. `--json` lists every pool seat in order, with `excluded_by` naming its
 first exclusion rule or `null` if eligible, and the live record's `family` and
 `model` when it has one (for the controller's `[[fleet.prefer]]` rows). With tier preference enabled, routine
 issues prefer a balanced model and `complexity:complex` or `risk:sensitive` issues prefer
@@ -595,12 +591,13 @@ within ROLE-11's eligibility rules.
   raised; raise priority instead. Order: P1 faults seen in the last 7 days, with the
   evidence on the issue (keep 1-2 hgl-ai slots for them); then delivery speed-up work;
   then the rest. Under the designer-slowness trial (owner 2026-12-11 ~23:05 GST,
-  hgl-ai#1794, item A) a cap counts only pull requests that still need an
-  implementor or a reviewer: a clean pull request waiting for a gate, a landing, a
-  sign-off or the owner frees its slot. The cap numbers do not change: hgl-ai 8,
-  hgl-compiler 6, hgraph 2. The count is to decide `hgl-ai gh pick-worker`,
-  `hgl-ai note send --kind assign`, the idle alert and the policy line; enforcement
-  is pending (hgl-ai#1795), so those paths do not share it yet.
+  hgl-ai#1794, item A) the caps stay at 8 for hgl-ai, 6 for hgl-compiler and 2 for hgraph.
+  `hgl-ai gh pick-worker REPO ISSUE` and `note send --kind assign` count drafts,
+  open PRs needing an implementor or reviewer and assigned tasks without an open PR.
+  A clean review at the current head frees the slot if findings are clear, the gate
+  has not failed and the head merges with main. A pending gate, sign-off or hold can wait.
+  Missing or stale capacity stops new work. `--over-cap REASON` records an exception
+  in `decisions.log`. Follow-ups and same-seat retries keep their slot.
 - **ROLE-15 — Escalate once.** A task whose work is sent back twice for the same
   finding moves up a class (simple to standard, standard to complex). The controller
   judges "the same finding" and sends that second sendback with the next class and a

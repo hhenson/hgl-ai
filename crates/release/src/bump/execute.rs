@@ -77,7 +77,14 @@ pub enum Outcome {
 }
 
 pub struct Execution<'a> {
-    pub plan: PlanOpts<'a>,
+    pub repo: &'a str,
+    pub name: Option<&'a str>,
+    pub config: &'a release::Config,
+    pub revision: u64,
+    pub today: chrono::NaiveDate,
+    pub part: Option<super::Part>,
+    pub merge: Option<&'a str>,
+    pub merge_tap: bool,
     pub interval: Duration,
 }
 
@@ -228,9 +235,20 @@ impl Journal<'_> {
     }
 
     async fn save(&mut self, record: &Record) -> Result<()> {
+        self.write(record, None).await
+    }
+
+    async fn write(
+        &mut self,
+        record: &Record,
+        fence: Option<&hgl_ai_bus::LandingBuildFence>,
+    ) -> Result<()> {
         let bytes =
             serde_json::to_vec(record).map_err(|_| invalid("cannot encode release progress"))?;
-        self.rev = self.bus.build_update(&self.key, &bytes, self.rev).await?;
+        self.rev = match fence {
+            Some(fence) => fence.update(self.bus, &self.key, &bytes, self.rev).await?,
+            None => self.bus.build_update(&self.key, &bytes, self.rev).await?,
+        };
         Ok(())
     }
 }
@@ -325,7 +343,7 @@ pub async fn execute<G: Gh, L: LockAcquire, P: LandingProgress>(
         impl AsyncFn(u64, &str) -> Result<bool>,
     >,
 ) -> Result<Outcome> {
-    let repo = opts.plan.repo;
+    let repo = opts.repo;
     super::check_repo(repo)?;
     if !s.repos.iter().any(|r| r.eq_ignore_ascii_case(repo)) {
         return Err(invalid(
@@ -399,15 +417,8 @@ async fn run<G: Gh, L: LockAcquire, P: LandingProgress>(
         impl AsyncFn(u64, &str) -> Result<bool>,
     >,
 ) -> Result<Outcome> {
-    let req = opts.plan;
-    let configuration_revision = req.revision;
-    let repo = req.repo;
-    let release = req.release;
-    if !matches!(release.trigger.kind, TriggerKind::Tag) || release.trigger.workflows.is_empty() {
-        return Err(invalid(
-            "execution supports tag triggers with monitored workflows, GitHub assets and workflow-created tap pull requests",
-        ));
-    }
+    let repo = opts.repo;
+    let name = opts.name.unwrap_or(repo);
     let forge = author.forge;
     let working = s.resolved_repo(repo);
     let full = working.full_name();
@@ -419,13 +430,15 @@ async fn run<G: Gh, L: LockAcquire, P: LandingProgress>(
         key: format!("bump.{repo}"),
         rev: 0,
     };
-    let latest = forge
-        .landing_main_head(repo)
-        .await
-        .map_err(crate::redacted_gh_error("could not read main"))?;
     let mut saved = match bus.build_get(&journal.key).await? {
         Some(entry) => {
             journal.rev = entry.revision;
+            if fork {
+                // Validate the publication fields on the same checkpoint as the bump.
+                serde_json::from_slice::<crate::release_back::version::VersionRecord>(&entry.value)
+                    .map_err(|_| invalid("invalid version record on hub"))?
+                    .validate()?;
+            }
             Some(
                 serde_json::from_slice::<Record>(&entry.value)
                     .map_err(|_| invalid("invalid release progress on hub"))?,
@@ -433,7 +446,6 @@ async fn run<G: Gh, L: LockAcquire, P: LandingProgress>(
         }
         None => None,
     };
-    let name = release.name(repo);
     if !super::config::component(name) {
         return Err(invalid("release name cannot form a safe version branch"));
     }
@@ -451,6 +463,23 @@ async fn run<G: Gh, L: LockAcquire, P: LandingProgress>(
         // Never return a prior profile's completed report/URLs as a release on the new profile.
         saved = None;
     }
+    // Publication is already verified. Replaying the status needs only
+    // the authenticated report and cursor, even if its import was replaced.
+    if let Some(r) = saved.take_if(|r| !r.done && r.report.is_some()) {
+        if r.name != name {
+            return Err(invalid("an unfinished release requires its original name"));
+        }
+        if opts.merge.is_some() || opts.merge_tap {
+            return Err(invalid(
+                "release status replay cannot merge taps. Rerun gh bump without --merge or --merge-tap",
+            ));
+        }
+        return finish_status(&mut journal, r, s, guard).await;
+    }
+    let latest = forge
+        .landing_main_head(repo)
+        .await
+        .map_err(crate::redacted_gh_error("could not read main"))?;
     if let Some(r) = &saved
         && r.done
         && r.name == name
@@ -458,24 +487,6 @@ async fn run<G: Gh, L: LockAcquire, P: LandingProgress>(
         && report.commit == latest
     {
         return Ok(Outcome::Released(report.clone()));
-    }
-    if fork
-        && let Some(r) = &saved
-        && r.name == name
-        && let Some(merged) = &r.landed
-        && (!r.done || (merged == &latest && r.extra.get("superseded") != Some(&Value::Bool(true))))
-    {
-        if let Some(merge) = req.merge
-            && !r.merge_targets.iter().any(|m| m == merge)
-        {
-            return Err(invalid(
-                "tap merge choice differs from the recorded release",
-            ));
-        }
-        return Ok(Outcome::Landed {
-            commit: merged.clone(),
-            tag: r.tag.clone(),
-        });
     }
     let mut recovering_merge = false;
     // A closed unmerged PR stays closed. Once its base is stale a fresh plan
@@ -542,18 +553,63 @@ async fn run<G: Gh, L: LockAcquire, P: LandingProgress>(
             r.extra.remove("cancelled");
         }
     }
-    let (mut r, resumed) = if let Some(r) = saved.take_if(|r| !r.done) {
+    // Only an authenticated journal can override the active import. A lost
+    // push reply leaves tag_intent set even before tagged is checkpointed.
+    let pinned;
+    let config = if let Some(r) = &saved
+        && !r.done
+    {
         if r.name != name
-            || (r.revision != req.revision
-                && !recovering_merge
-                && !r.tag_intent
-                && r.report.is_none())
+            || (r.revision != opts.revision
+                && !(r.tag_intent || recovering_merge || (fork && r.landed.is_some())))
         {
             return Err(invalid(
                 "an unfinished release requires its original named configuration and revision",
             ));
         }
-        if let Some(merge) = req.merge
+        if r.revision != opts.revision {
+            let text = forge.version_file(repo, &r.base, "release.toml").await?;
+            pinned = release::Config::parse(repo, &text)?;
+            &pinned
+        } else {
+            opts.config
+        }
+    } else {
+        opts.config
+    };
+    let release::Entry::Sources(release) = config.select(repo, Some(name))? else {
+        return Err(invalid("execution requires explicit version sources"));
+    };
+    if !matches!(release.trigger.kind, TriggerKind::Tag) || release.trigger.workflows.is_empty() {
+        return Err(invalid(
+            "execution supports tag triggers with monitored workflows, GitHub assets and workflow-created tap pull requests",
+        ));
+    }
+    let merge = if opts.merge_tap {
+        Some(release.single_tap_name()?)
+    } else {
+        opts.merge
+    };
+    if fork
+        && let Some(r) = &saved
+        && r.name == name
+        && let Some(merged) = &r.landed
+        && (!r.done || (merged == &latest && r.extra.get("superseded") != Some(&Value::Bool(true))))
+    {
+        if let Some(merge) = merge
+            && !r.merge_targets.iter().any(|m| m == merge)
+        {
+            return Err(invalid(
+                "tap merge choice differs from the recorded release",
+            ));
+        }
+        return Ok(Outcome::Landed {
+            commit: merged.clone(),
+            tag: r.tag.clone(),
+        });
+    }
+    let (mut r, resumed) = if let Some(r) = saved.take_if(|r| !r.done) {
+        if let Some(merge) = merge
             && !r.merge_targets.iter().any(|m| m == merge)
         {
             return Err(invalid(
@@ -566,6 +622,14 @@ async fn run<G: Gh, L: LockAcquire, P: LandingProgress>(
         }
         (r, true)
     } else {
+        let req = PlanOpts {
+            repo,
+            release,
+            revision: opts.revision,
+            today: opts.today,
+            part: opts.part,
+            merge,
+        };
         let plan = plan_snapshot(forge, author.public.as_ref(), req).await?;
         if cancelled && saved.is_some_and(|r| r.base == plan.main && r.next == plan.next) {
             return Err(invalid(
@@ -619,82 +683,69 @@ async fn run<G: Gh, L: LockAcquire, P: LandingProgress>(
         journal.save(&r).await?;
         (r, false)
     };
-    if r.report.is_none() {
-        let pinned_config;
-        let release = if r.revision != configuration_revision {
-            let text = forge.version_file(repo, &r.base, "release.toml").await?;
-            pinned_config = release::Config::parse(repo, &text)?;
-            let release::Entry::Sources(original) = pinned_config.select(repo, Some(&r.name))?
-            else {
-                return Err(invalid("missing recorded release sources"));
-            };
-            original
-        } else {
-            release
-        };
-        if resumed {
-            publish::validate_targets(
-                gh,
-                target,
-                s,
-                release,
-                &r,
-                r.landed.as_deref().unwrap_or(&r.base),
-                Some(forge),
-            )
-            .await?;
-        }
-        let pr = prepare(author, &full, guard, &mut journal, &mut r, repo, release).await?;
-        let operation = Operation {
+    if resumed {
+        publish::validate_targets(
             gh,
-            author: &author.login,
-            public: author.public.as_ref(),
-            forge,
             target,
             s,
-            bus,
-            guard,
             release,
-            repo,
-            full: &full,
-            api: &api,
-            interval: opts.interval,
-        };
-        let merged = operation
-            .await_landing(
-                &mut journal,
-                &mut r,
-                pr,
-                hooks.progress,
-                hooks.request_review,
-                hooks.land,
-            )
-            .await?;
-        if fork {
-            return Ok(Outcome::Landed {
-                commit: merged,
-                tag: r.tag,
-            });
-        }
-        r.report = Some(
-            operation
-                .publish(&mut journal, &mut r, pr, merged, hooks.locks)
-                .await?,
-        );
-        r.status_after = Some(
-            bus.owner_event_last(&hgl_ai_owner::event::status_subject())
-                .await?
-                .map_or(0, |m| m.seq),
-        );
-        journal.save(&r).await?;
+            &r,
+            r.landed.as_deref().unwrap_or(&r.base),
+            Some(forge),
+        )
+        .await?;
     }
+    let pr = prepare(author, &full, guard, &mut journal, &mut r, repo, release).await?;
+    let operation = Operation {
+        gh,
+        author: &author.login,
+        public: author.public.as_ref(),
+        forge,
+        target,
+        s,
+        bus,
+        guard,
+        release,
+        repo,
+        full: &full,
+        api: &api,
+        interval: opts.interval,
+    };
+    let merged = operation
+        .await_landing(
+            &mut journal,
+            &mut r,
+            pr,
+            hooks.progress,
+            hooks.request_review,
+            hooks.land,
+        )
+        .await?;
+    if fork {
+        return Ok(Outcome::Landed {
+            commit: merged,
+            tag: r.tag,
+        });
+    }
+    operation
+        .publish(&mut journal, &mut r, pr, merged, hooks.locks)
+        .await?;
+    finish_status(&mut journal, r, s, guard).await
+}
+
+async fn finish_status(
+    journal: &mut Journal<'_>,
+    mut r: Record,
+    s: &Settings,
+    guard: Guard<'_>,
+) -> Result<Outcome> {
     let report = r
         .report
         .as_ref()
         .ok_or_else(|| invalid("missing release report"))?;
     guard.check("publishing release status").await?;
     status_once(
-        bus,
+        journal.bus,
         s,
         &report.to_string(),
         r.status_after
@@ -851,7 +902,7 @@ impl<G: Gh> Operation<'_, G> {
         pr: u64,
         merged: String,
         locks: &L,
-    ) -> Result<Report> {
+    ) -> Result<()> {
         let Self {
             gh,
             target,
@@ -865,9 +916,18 @@ impl<G: Gh> Operation<'_, G> {
         } = *self;
         let deadline = self.deadline()?;
         let tag_lock = locks
-            .acquire_landing(bus, s, repo, "release tag and workflows", Duration::ZERO)
+            .acquire_landing(
+                bus,
+                s,
+                &hgl_ai_proto::repo_key(repo),
+                "release tag and workflows",
+                Duration::ZERO,
+            )
             .await?;
         let release_guard = Guard::new(Some(bus), Some(&tag_lock));
+        // The inner client already checks the bump lease and hub hold. Check
+        // the landing lease too, including on each workflow and asset page.
+        let gh = &crate::guard::Checked::new(gh, Guard::new(None, Some(&tag_lock)));
         let result = async {
             guard.check("authorising the release tag").await?;
             let refpath = format!("{api}/git/ref/tags/{}", r.tag);
@@ -918,6 +978,7 @@ impl<G: Gh> Operation<'_, G> {
                 release_guard
                     .check("pushing owner-authorised release tag")
                     .await?;
+                check_config(bus, repo, r.revision).await?;
                 gh.push_release_tag(&target.resolved, &r.tag, &merged, &tip, release_guard)
                     .await
                     .map_err(crate::redacted_gh_error(
@@ -938,14 +999,14 @@ impl<G: Gh> Operation<'_, G> {
                 release,
                 target,
                 &r.clone(),
-                &mut (journal, &mut *r),
+                &mut (&mut *journal, &mut *r),
                 &merged,
                 deadline,
                 self.interval,
             )
             .await?;
             confirm_tag(gh, &refpath, &merged).await?;
-            Ok::<_, Error>(Report {
+            r.report = Some(Report {
                 repo: repo.into(),
                 release: r.name.clone(),
                 version: r.next.clone(),
@@ -954,7 +1015,19 @@ impl<G: Gh> Operation<'_, G> {
                 pr,
                 assets,
                 taps,
-            })
+            });
+            // Commit the verdict and the replay cursor together before a
+            // successor can acquire the landing lease and advance main.
+            r.status_after = Some(
+                bus.owner_event_last(&hgl_ai_owner::event::status_subject())
+                    .await?
+                    .map_or(0, |m| m.seq),
+            );
+            guard.confirm_lock("recording the release report").await?;
+            release_guard
+                .confirm_lock("recording the release report")
+                .await?;
+            journal.write(r, Some(tag_lock.build_fence()?)).await
         }
         .await;
         tag_lock.release().await;

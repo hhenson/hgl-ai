@@ -1,12 +1,7 @@
-use std::sync::Arc;
-
-use serde_json::json;
-use tokio::sync::Notify;
-
 use super::*;
-use crate::Settings;
-use crate::exec::Gh;
-use crate::testutil::tiered_pr;
+use crate::forge::http::{Method, Reply};
+use crate::testutil::forgejo::{Fixture, Hook};
+use serde_json::json;
 
 const MAIN: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const NEXT: &str = "cccccccccccccccccccccccccccccccccccccccc";
@@ -16,124 +11,95 @@ const TOPIC: &str = "topic";
 const READY_AT: &str = "2026-11-29T18:30:01Z";
 const LATER: &str = "2026-11-29T18:35:01Z";
 
-fn settings_for_tiers() -> Settings {
-    let mut s = settings();
-    s.repos = vec!["hgl-ai".into()];
-    s
+fn batch(head: &str, comment_head: &str, author: &str, at: &str) -> Fixture {
+    let fx = Fixture::new(&["hgl-ai"]);
+    fx.api.set(|r| {
+        r.main = MAIN.into();
+        r.pull(7, head).branch = Some(TOPIC.into());
+        r.issue(7).comments.push(
+            json!({"id":1,"user":{"login":author},"created_at":at,"updated_at":at,
+            "body":format!("[codex] Ready: hgl-ai#7 at {comment_head}")}),
+        );
+        for id in 1..=3 {
+            r.labels.insert(id, format!("tier-{id}"));
+        }
+    });
+    fx
 }
 
-fn pull(s: &Settings, head: &str, labels: &[&str]) -> String {
-    let mut pr = tiered_pr(s, head, MAIN, labels);
-    pr["head"]["ref"] = TOPIC.into();
-    pr.to_string()
+fn comparison(head: &str, at: &str, path: &str, labels: &[&str]) -> Fixture {
+    let fx = batch(head, head, "octo", at);
+    fx.api.set(|r| {
+        if labels.contains(&"TIER-1") {
+            r.labels.insert(1, "TIER-1".into());
+        }
+        r.set_labels(7, labels);
+        r.change_file(7, path, "", "added");
+    });
+    fx
 }
 
-fn main_ref(sha: &str) -> String {
-    json!({"object": {"sha": sha}}).to_string()
-}
-
-fn batch(head: &str, comment_head: &str, author: &str, at: &str) -> FakeGh {
-    let snapshot = json!({"data": {
-        "rateLimit": {"remaining": 4900},
-        "r0": {"pullRequests": {"nodes": [{
-            "number": 7, "headRefOid": head, "headRefName": TOPIC, "baseRefName": "main",
-            "late": {"nodes": [{
-                "author": {"login": author}, "createdAt": at,
-                "body": format!("[codex] Ready: hgl-ai#7 at {comment_head}")
-            }]}
-        }]}}
-    }});
-    FakeGh::default()
-        .on("auth status", "")
-        .on("query Backlog", &fixture("backlog-batch.json"))
-        .on("query Intake", &empty_intake(1).to_string())
-        .on(
-            "closingIssuesReferences",
-            r#"{"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}"#,
-        )
-        .on("/events?per_page=100", "[]")
-        .on("query CoordinatorScan(", &snapshot.to_string())
-}
-
-fn comparison(gh: FakeGh, head: &str, file: &str) -> FakeGh {
-    gh.on(
-        &format!("compare/{MAIN}...{head}?per_page=1"),
-        &json!({"files": [{"filename": file, "status": "modified", "additions": 1, "deletions": 0}]}).to_string(),
-    )
-}
-
-fn writes(gh: &FakeGh) -> Vec<String> {
-    gh.calls()
+fn writes(fx: &Fixture) -> Vec<(Method, String, Option<serde_json::Value>)> {
+    fx.api
+        .calls()
         .into_iter()
-        .filter(|call| call.starts_with("api -X ") && call.contains(LABELS))
+        .filter(|c| c.method != Method::Get)
+        .map(|c| (c.method, c.path, c.body))
         .collect()
 }
 
-async fn run(gh: &impl Gh, s: &Settings, b: &Bus) -> crate::Result<()> {
+fn add(label: &str) -> (Method, String, Option<serde_json::Value>) {
+    (Method::Post, LABELS.into(), Some(json!({"labels":[label]})))
+}
+fn remove_first() -> (Method, String, Option<serde_json::Value>) {
+    (Method::Delete, format!("{LABELS}/1"), None)
+}
+fn no_tier_read(fx: &Fixture) {
+    // The scan reads reviews, but tiering also fetches the individual pull.
+    assert!(!fx.api.calls().iter().any(|c| c.path.ends_with("/pulls/7")));
+    assert!(writes(fx).is_empty());
+}
+async fn run(fx: &Fixture, b: &Bus) -> crate::Result<()> {
     let options = CoordOpts {
         once: true,
         dry_run: false,
         interval: coord::MIN_INTERVAL,
     };
-    coord::run(gh, s, Some(b), &options, &mut Vec::new()).await
+    fx.run(Box::pin(coord::run(
+        &fx.gh,
+        &fx.s,
+        Some(b),
+        &options,
+        &mut Vec::new(),
+    )))
+    .await
 }
 
 #[tokio::test]
 async fn ready_tiers_recompute_at_a_new_head_and_preserve_a_higher_tier() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
-    let s = settings_for_tiers();
-
-    let first = comparison(batch(HEAD, &HEAD[..8], "octo", READY_AT), HEAD, "README.md")
-        .on("git/ref/heads/main", &main_ref(MAIN));
-    let first = (0..3)
-        .fold(first, |gh, _| gh.once("pulls/7", &pull(&s, HEAD, &["bug"])))
-        .on("pulls/7", &pull(&s, HEAD, &["bug", "tier-1"]))
-        .once(&format!("-X POST {LABELS}"), "[]");
-    run(&first, &s, &b).await.unwrap();
-    assert_eq!(writes(&first), [format!("api -X POST {LABELS} --input -")]);
-    assert_eq!(
-        first.inputs.lock().unwrap()[0].1,
-        r#"{"labels":["tier-1"]}"#
-    );
-
+    let first = comparison(HEAD, READY_AT, "README.md", &["bug"]);
+    first.api.state().issue(7).comments[0]["body"] =
+        json!(format!("[codex] Ready: hgl-ai#7 at {}", &HEAD[..8]));
+    run(&first, &b).await.unwrap();
+    assert_eq!(writes(&first), [add("tier-1")]);
     let repeat = batch(HEAD, HEAD, "octo", READY_AT);
-    run(&repeat, &s, &b).await.unwrap();
-    assert!(!repeat.calls().iter().any(|c| c.contains("pulls/7")));
-
-    // A new head is ignored until it has its own Ready.
+    run(&repeat, &b).await.unwrap();
+    no_tier_read(&repeat);
     let waiting = batch(NEXT, HEAD, "octo", READY_AT);
-    run(&waiting, &s, &b).await.unwrap();
-    assert!(!waiting.calls().iter().any(|c| c.contains("pulls/7")));
-
-    let new = comparison(batch(NEXT, NEXT, "octo", LATER), NEXT, "src/ordinary.rs")
-        .on("git/ref/heads/main", &main_ref(MAIN));
-    let new = (0..3)
-        .fold(new, |gh, _| {
-            gh.once("pulls/7", &pull(&s, NEXT, &["TIER-1", "bug"]))
-        })
-        .once("pulls/7", &pull(&s, NEXT, &["TIER-1", "tier-2", "bug"]))
-        .on("pulls/7", &pull(&s, NEXT, &["tier-2", "bug"]))
-        .once(&format!("-X POST {LABELS}"), "[]")
-        .once(&format!("-X DELETE {LABELS}/TIER-1"), "[]");
-    run(&new, &s, &b).await.unwrap();
-    assert_eq!(
-        writes(&new),
-        [
-            format!("api -X POST {LABELS} --input -"),
-            format!("api -X DELETE {LABELS}/TIER-1"),
-        ]
-    );
-    assert_eq!(new.inputs.lock().unwrap()[0].1, r#"{"labels":["tier-2"]}"#);
-
-    let low = comparison(batch(LAST, LAST, "octo", LATER), LAST, "README.md")
-        .on("git/ref/heads/main", &main_ref(MAIN))
-        .on("pulls/7", &pull(&s, LAST, &["tier-2", "bug"]));
-    run(&low, &s, &b).await.unwrap();
+    run(&waiting, &b).await.unwrap();
+    no_tier_read(&waiting);
+    let new = comparison(NEXT, LATER, "src/ordinary.rs", &["TIER-1", "bug"]);
+    run(&new, &b).await.unwrap();
+    assert_eq!(writes(&new), [add("tier-2"), remove_first()]);
+    let low = comparison(LAST, LATER, "README.md", &["tier-2", "bug"]);
+    run(&low, &b).await.unwrap();
     assert!(
-        low.calls()
+        low.api
+            .calls()
             .iter()
-            .any(|c| c.contains(&format!("compare/{MAIN}...{LAST}")))
+            .any(|c| c.url.contains(&format!("sha={LAST}&not={MAIN}")))
     );
     assert!(writes(&low).is_empty());
 }
@@ -149,24 +115,10 @@ async fn ready_tiers_use_registered_split_pr_task() {
         tree.task.issue = 53;
         tree.branch = Some(TOPIC.into());
         b.tree_put(&tree).await.unwrap();
-        let s = settings_for_tiers();
-        let issue = json!({
-            "number": 53, "labels": [{"name": issue_label}],
-            "repository_url": format!("https://api.github.com/repos/{}", s.full("hgl-ai"))
-        });
-        let gh = comparison(batch(HEAD, HEAD, "octo", READY_AT), HEAD, "src/lib.rs")
-            .on("git/ref/heads/main", &main_ref(MAIN))
-            .on("issues/53", &issue.to_string());
-        let gh = (0..3)
-            .fold(gh, |gh, _| gh.once("pulls/7", &pull(&s, HEAD, &[])))
-            .on("pulls/7", &pull(&s, HEAD, &[expected]))
-            .once(&format!("-X POST {LABELS}"), "[]");
-        run(&gh, &s, &b).await.unwrap();
-        assert_eq!(writes(&gh), [format!("api -X POST {LABELS} --input -")]);
-        assert_eq!(
-            gh.inputs.lock().unwrap()[0].1,
-            json!({"labels":[expected]}).to_string()
-        );
+        let fx = comparison(HEAD, READY_AT, "src/lib.rs", &[]);
+        fx.api.state().set_labels(53, &[issue_label]);
+        run(&fx, &b).await.unwrap();
+        assert_eq!(writes(&fx), [add(expected)]);
     }
 }
 
@@ -174,25 +126,28 @@ async fn ready_tiers_use_registered_split_pr_task() {
 async fn ready_tiers_refuse_a_moved_head_or_main_and_foreign_ready() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
-    let s = settings_for_tiers();
     let foreign = batch(HEAD, HEAD, "outside", READY_AT);
-    run(&foreign, &s, &b).await.unwrap();
-    assert!(!foreign.calls().iter().any(|c| c.contains("pulls/7")));
-
+    run(&foreign, &b).await.unwrap();
+    no_tier_read(&foreign);
     for main_moved in [false, true] {
-        let current = pull(&s, HEAD, &[]);
-        let gh = comparison(batch(HEAD, HEAD, "octo", READY_AT), HEAD, "README.md")
-            .once("git/ref/heads/main", &main_ref(MAIN))
-            .on(
-                "git/ref/heads/main",
-                &main_ref(if main_moved { NEXT } else { MAIN }),
-            )
-            .once("pulls/7", &current)
-            .once("pulls/7", &current)
-            .on("pulls/7", &pull(&s, NEXT, &[]));
-        run(&gh, &s, &b).await.unwrap();
-        assert!(gh.calls().iter().any(|c| c.contains("compare/")));
-        assert!(writes(&gh).is_empty());
+        let fx = comparison(HEAD, READY_AT, "README.md", &[]);
+        fx.api.change_on_read("issues/7/timeline", 1, move |r| {
+            if main_moved {
+                r.commit(NEXT, MAIN);
+                r.main = NEXT.into();
+            } else {
+                r.commit(NEXT, HEAD);
+                r.pulls.get_mut(&7).unwrap().head = NEXT.into();
+            }
+        });
+        run(&fx, &b).await.unwrap();
+        assert!(
+            fx.api
+                .calls()
+                .iter()
+                .any(|c| c.path.ends_with("/pulls/7/files"))
+        );
+        assert!(writes(&fx).is_empty());
         assert!(b.state_get("coord.tiers").await.unwrap().is_none());
     }
 }
@@ -201,27 +156,26 @@ async fn ready_tiers_refuse_a_moved_head_or_main_and_foreign_ready() {
 async fn ready_tiers_resume_after_add_and_preserve_risk_and_other_labels() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
-    let s = settings_for_tiers();
-    let initial = pull(&s, HEAD, &["tier-1", "risk-high", "bug"]);
-    let staged = pull(&s, HEAD, &["tier-1", "tier-3", "risk-high", "bug"]);
-    let first = comparison(batch(HEAD, HEAD, "octo", READY_AT), HEAD, "README.md")
-        .on("git/ref/heads/main", &main_ref(MAIN));
-    // Simulate losing the response after GitHub applied the addition. The next run
-    // observes both tier labels and completes the removal.
-    let first = first.on("pulls/7", &initial).push_fail_once(
-        &format!("-X POST {LABELS}"),
-        "transport failure with untrusted response text\nsecret=never-print",
+    let initial = || comparison(HEAD, READY_AT, "README.md", &["tier-1", "risk-high", "bug"]);
+    let first = initial();
+    let s = &first.s;
+    // Lose the reply after persistence, then resume on this same repository.
+    first.api.on(
+        Method::Post,
+        LABELS,
+        1,
+        Hook::After(Box::new(|_| {
+            Err(Error::Invalid(
+                "transport failure with untrusted response text\nsecret=never-print".into(),
+            ))
+        })),
     );
-    let err = run(&first, &s, &b).await.unwrap_err();
+    let err = run(&first, &b).await.unwrap_err();
     assert_eq!(
         err.to_string(),
         "hgl-ai#7: could not write the Ready review tier label"
     );
-    assert_eq!(writes(&first), [format!("api -X POST {LABELS} --input -")]);
-    assert_eq!(
-        first.inputs.lock().unwrap()[0].1,
-        r#"{"labels":["tier-3"]}"#
-    );
+    assert_eq!(writes(&first), [add("tier-3")]);
     let saved = b.state_get("coord.tiers").await.unwrap().unwrap();
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&saved.value).unwrap(),
@@ -230,20 +184,26 @@ async fn ready_tiers_resume_after_add_and_preserve_risk_and_other_labels() {
         })
     );
 
-    let denied = comparison(batch(HEAD, HEAD, "octo", READY_AT), HEAD, "README.md")
-        .on("git/ref/heads/main", &main_ref(MAIN))
-        .on("pulls/7", &initial)
-        .push_fail_once(
-            &format!("-X POST {LABELS}"),
-            "Resource not accessible by personal access token (HTTP 403)",
+    let denied = initial();
+    denied.api.on(
+        Method::Post,
+        LABELS,
+        1,
+        Hook::Fail(Reply::new(403, "denied")),
+    );
+    assert!(run(&denied, &b).await.is_err());
+    let ignored = initial();
+    // A successful add lists the label but the next pull read still lacks it.
+    for n in 1..=3 {
+        ignored.api.on(
+            Method::Post,
+            LABELS,
+            n,
+            Hook::Fail(Reply::new(200, r#"[{"id":3,"name":"tier-3"}]"#)),
         );
-    assert!(run(&denied, &s, &b).await.is_err());
-    let ignored = comparison(batch(HEAD, HEAD, "octo", READY_AT), HEAD, "README.md")
-        .on("git/ref/heads/main", &main_ref(MAIN))
-        .on("pulls/7", &initial)
-        .on(&format!("-X POST {LABELS}"), "[]");
+    }
     assert!(matches!(
-        run(&ignored, &s, &b).await,
+        run(&ignored, &b).await,
         Err(Error::ReadyTierWrite { .. })
     ));
     assert_eq!(writes(&ignored).len(), 3);
@@ -266,14 +226,16 @@ async fn ready_tiers_resume_after_add_and_preserve_risk_and_other_labels() {
     );
     assert!(!note.body.contains("secret=never-print"));
 
-    let retry = comparison(batch(HEAD, HEAD, "octo", READY_AT), HEAD, "README.md")
-        .on("git/ref/heads/main", &main_ref(MAIN));
-    let retry = (0..3)
-        .fold(retry, |gh, _| gh.once("pulls/7", &staged))
-        .on("pulls/7", &pull(&s, HEAD, &["tier-3", "risk-high", "bug"]))
-        .once(&format!("-X DELETE {LABELS}/tier-1"), "[]");
-    run(&retry, &s, &b).await.unwrap();
-    assert_eq!(writes(&retry), [format!("api -X DELETE {LABELS}/tier-1")]);
+    run(&first, &b).await.unwrap();
+    assert_eq!(writes(&first), [add("tier-3"), remove_first()]);
+    let labels = first.api.set(|r| {
+        r.issues[&7]
+            .labels
+            .iter()
+            .map(|id| r.labels[id].clone())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(labels, ["risk-high", "bug", "tier-3"]);
     let applied = b.state_get("coord.tiers").await.unwrap().unwrap();
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&applied.value).unwrap(),
@@ -287,7 +249,8 @@ async fn ready_tiers_resume_after_add_and_preserve_risk_and_other_labels() {
 async fn ready_tier_alerts_recover_before_and_after_publish() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
-    let s = settings_for_tiers();
+    let no_ready = batch(NEXT, HEAD, "octo", READY_AT);
+    let s = &no_ready.s;
     let js = async_nats::jetstream::new(async_nats::connect(&h.url).await.unwrap());
     let stream = js.get_stream(hgl_ai_proto::STREAM_NOTES).await.unwrap();
     let mut config = stream.cached_info().config.clone();
@@ -315,8 +278,7 @@ async fn ready_tier_alerts_recover_before_and_after_publish() {
 
     tokio::time::sleep(Duration::from_millis(250)).await;
     let restarted = Bus::connect_url(&h.url, None).await.unwrap();
-    let no_ready = batch(NEXT, HEAD, "octo", READY_AT);
-    run(&no_ready, &s, &restarted).await.unwrap();
+    run(&no_ready, &restarted).await.unwrap();
     let notes = restarted
         .read_notes(std::slice::from_ref(&s.controller), 1, 10, Duration::ZERO)
         .await
@@ -341,33 +303,22 @@ async fn ready_tier_alerts_recover_before_and_after_publish() {
 async fn ready_tiers_serialize_two_coordinator_runs() {
     let Some(h) = hub() else { return };
     let (b, other_bus) = (bus(&h).await, bus(&h).await);
-    let s = settings_for_tiers();
-    let first = comparison(batch(HEAD, HEAD, "octo", READY_AT), HEAD, "README.md")
-        .on("git/ref/heads/main", &main_ref(MAIN));
-    let first = (0..3)
-        .fold(first, |gh, _| gh.once("pulls/7", &pull(&s, HEAD, &[])))
-        .on("pulls/7", &pull(&s, HEAD, &["tier-1"]))
-        .once(&format!("-X POST {LABELS}"), "[]");
-    let (read, resume) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-    let first = Before::new(first, "compare/", {
-        let (read, resume) = (read.clone(), resume.clone());
-        async move {
-            read.notify_one();
-            resume.notified().await;
-        }
-    });
+    let first = comparison(HEAD, READY_AT, "README.md", &[]);
+    let (arrived, read) = tokio::sync::oneshot::channel();
+    let (resume, wait) = tokio::sync::oneshot::channel();
+    first
+        .api
+        .on(Method::Get, "pulls/7/files", 1, Hook::Hold(arrived, wait));
     let second = batch(HEAD, HEAD, "octo", READY_AT);
-    let (one, two) = tokio::join!(run(&first, &s, &b), async {
-        read.notified().await;
-        let result = run(&second, &s, &other_bus).await;
-        resume.notify_one();
-        result
-    });
-    one.unwrap();
-    two.unwrap();
-    assert_eq!(
-        writes(&first.gh),
-        [format!("api -X POST {LABELS} --input -")]
-    );
-    assert!(!second.calls().iter().any(|c| c.contains("pulls/7")));
+    let one = run(&first, &b);
+    tokio::pin!(one);
+    tokio::select! {
+        result = &mut one => panic!("missed comparison hold: {result:?}"),
+        result = read => result.unwrap(),
+    }
+    run(&second, &other_bus).await.unwrap();
+    resume.send(()).unwrap();
+    one.await.unwrap();
+    assert_eq!(writes(&first), [add("tier-1")]);
+    no_tier_read(&second);
 }

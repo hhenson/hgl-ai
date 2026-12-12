@@ -9,6 +9,11 @@ pub(super) fn rows() -> Vec<Row> {
     vec![
         // Build runs and the repository configuration that builders and releases use.
         row(all(KV_BUILD), [R, R, R, R, No, No, No, No, No]),
+        // Every landing lock holder must fence a prior release writer.
+        row(
+            keys(KV_BUILD, "landing.>"),
+            [W, W, W, No, No, No, No, No, No],
+        ),
         row(keys(KV_BUILD, "run.>"), [W, W, W, No, No, No, No, No, No]),
         // Durable builder completion evidence (hgl-ai#1362): only builders write it;
         // existing bucket readers keep read access through `all(KV_BUILD)`.
