@@ -20,7 +20,7 @@
 //! The lease is the queue; the fence is the safety.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use hgl_ai_bus::{Bus, BusError, Lease};
@@ -42,7 +42,7 @@ pub struct LandLock {
     name: String,
     shared: Arc<Shared>,
     stop: Option<oneshot::Sender<()>>,
-    task: Option<JoinHandle<()>>,
+    task: Option<JoinHandle<LeaseRelease>>,
     /// A landing lock's fence; `None` for another named lease.
     fence: Option<Fence>,
     /// The revision that created the lease in `HGL_LOCKS`: a later holder's is greater, in
@@ -148,8 +148,61 @@ pub fn holder(s: &Settings, what: &str) -> String {
     }
 }
 
+/// What the hub confirmed when a lock was released. For a helper with several
+/// locks, an unconfirmed release takes precedence over a superseded lease.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeaseRelease {
+    Released,
+    Superseded,
+    Unconfirmed,
+}
+
+#[derive(Default)]
+struct HelperLocks {
+    tasks: TaskTracker,
+    outstanding: AtomicUsize,
+    superseded: AtomicBool,
+}
+
+impl HelperLocks {
+    fn spawn_release(
+        self: &Arc<Self>,
+        worker: impl Future<Output = LeaseRelease> + Send + 'static,
+    ) -> JoinHandle<LeaseRelease> {
+        // Count before spawning. A lost worker (including a panic) leaves its
+        // release unconfirmed even when no one awaits the join handle.
+        self.outstanding.fetch_add(1, Ordering::SeqCst);
+        let locks = self.clone();
+        self.tasks.spawn(async move {
+            let outcome = worker.await;
+            if outcome == LeaseRelease::Superseded {
+                locks.superseded.store(true, Ordering::SeqCst);
+            }
+            if outcome != LeaseRelease::Unconfirmed {
+                locks.outstanding.fetch_sub(1, Ordering::SeqCst);
+            }
+            outcome
+        })
+    }
+
+    async fn drain(&self, grace: Duration) -> LeaseRelease {
+        self.tasks.close();
+        if tokio::time::timeout(grace, self.tasks.wait())
+            .await
+            .is_err()
+            || self.outstanding.load(Ordering::SeqCst) != 0
+        {
+            LeaseRelease::Unconfirmed
+        } else if self.superseded.load(Ordering::SeqCst) {
+            LeaseRelease::Superseded
+        } else {
+            LeaseRelease::Released
+        }
+    }
+}
+
 tokio::task_local! {
-    static HELPER_LOCKS: (Arc<Bus>, TaskTracker);
+    static HELPER_LOCKS: (Arc<Bus>, Arc<HelperLocks>);
 }
 
 /// Keep the helper runtime alive until every in-flight lease create and release has
@@ -158,19 +211,10 @@ pub async fn drain_on_exit<F: Future>(
     bus: Arc<Bus>,
     grace: Duration,
     work: F,
-) -> Result<F::Output> {
-    let tasks = TaskTracker::new();
-    let result = HELPER_LOCKS.scope((bus, tasks.clone()), work).await;
-    tasks.close();
-    tokio::time::timeout(grace, tasks.wait())
-        .await
-        .map_err(|_| {
-            Error::LeaseLost(
-                "landing stopped; lease release unconfirmed, check the lease before retrying"
-                    .into(),
-            )
-        })?;
-    Ok(result)
+) -> (F::Output, LeaseRelease) {
+    let locks = Arc::new(HelperLocks::default());
+    let result = HELPER_LOCKS.scope((bus, locks.clone()), work).await;
+    (result, locks.drain(grace).await)
 }
 
 impl LandLock {
@@ -333,12 +377,13 @@ impl LandLock {
                 .try_with(Clone::clone)
                 .ok()
                 .filter(|(scoped, _)| std::ptr::eq(scoped.as_ref(), bus));
-            let attempt = if let Some((bus, tasks)) = scope {
+            let attempt = if let Some((bus, locks)) = scope {
                 let (name, holder) = (name.to_owned(), holder.to_owned());
-                tasks
+                locks
+                    .tasks
                     .clone()
                     .spawn(async move {
-                        Self::try_lease(&bus, &name, &holder, refresh, Some(&tasks)).await
+                        Self::try_lease(&bus, &name, &holder, refresh, Some(&locks)).await
                     })
                     .await
                     .expect("landing lease worker")
@@ -370,7 +415,7 @@ impl LandLock {
         name: &str,
         holder: &str,
         refresh: Duration,
-        tasks: Option<&TaskTracker>,
+        locks: Option<&Arc<HelperLocks>>,
     ) -> hgl_ai_bus::Result<Self> {
         let lease = bus.lock_acquire(name, holder).await?;
         let generation = lease.revision();
@@ -381,8 +426,8 @@ impl LandLock {
         });
         let (stop, stopped) = oneshot::channel();
         let worker = keep(shared.clone(), refresh, stopped);
-        let task = match tasks {
-            Some(tasks) => tasks.spawn(worker),
+        let task = match locks {
+            Some(locks) => locks.spawn_release(worker),
             None => tokio::spawn(worker),
         };
         Ok(LandLock {
@@ -523,15 +568,16 @@ impl LandLock {
         )))
     }
 
-    /// Stop refreshing and delete the lease if it is still ours; returns once the hub has
-    /// answered.
-    pub async fn release(mut self) {
+    /// Stop refreshing and report whether the hub confirmed release of our lease.
+    pub async fn release(mut self) -> LeaseRelease {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
-        if let Some(task) = self.task.take() {
-            let _ = task.await;
-        }
+        self.task
+            .take()
+            .expect("lease worker")
+            .await
+            .unwrap_or(LeaseRelease::Unconfirmed)
     }
 }
 
@@ -546,7 +592,7 @@ impl crate::guard::LeaseCheck for LandLock {
 
 impl crate::release::ReleaseLock for LandLock {
     async fn release(self) {
-        LandLock::release(self).await
+        LandLock::release(self).await;
     }
 }
 
@@ -597,7 +643,11 @@ impl Drop for LandLock {
 /// Refresh the lease every `every` until told to stop (or the guard is dropped), then
 /// release it. A lost lease is reported and no longer refreshed; the holder's next
 /// [`LandLock::confirm`] stops the landing.
-async fn keep(shared: Arc<Shared>, every: Duration, mut stopped: oneshot::Receiver<()>) {
+async fn keep(
+    shared: Arc<Shared>,
+    every: Duration,
+    mut stopped: oneshot::Receiver<()>,
+) -> LeaseRelease {
     let mut lost = false;
     loop {
         tokio::select! {
@@ -613,25 +663,62 @@ async fn keep(shared: Arc<Shared>, every: Duration, mut stopped: oneshot::Receiv
         }
     }
     let Some(lease) = shared.lease.lock().await.take() else {
-        return;
+        return LeaseRelease::Unconfirmed;
     };
     if lost || shared.lost.load(Ordering::SeqCst) {
-        return;
+        return LeaseRelease::Superseded;
     }
     let name = lease.name().to_string();
-    match lease.release().await {
-        Ok(true) => {}
-        Ok(false) => eprintln!("warning: {name} was no longer ours at release"),
-        Err(e) => eprintln!(
-            "warning: releasing {name}: {}; it expires on its own",
-            crate::land::status_line(&e.to_string())
-        ),
+    release_outcome(&name, lease.release().await)
+}
+
+fn release_outcome(name: &str, result: hgl_ai_bus::Result<bool>) -> LeaseRelease {
+    match result {
+        Ok(true) => LeaseRelease::Released,
+        Ok(false) => {
+            eprintln!("warning: {name} was no longer ours at release");
+            LeaseRelease::Superseded
+        }
+        Err(e) => {
+            eprintln!(
+                "warning: releasing {name}: {}; check the lease before retrying",
+                crate::land::status_line(&e.to_string())
+            );
+            LeaseRelease::Unconfirmed
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn drain_keeps_a_purge_error_even_if_other_workers_finish_cleanly() {
+        let locks = Arc::new(HelperLocks::default());
+        let task = locks.spawn_release(async {
+            release_outcome(
+                "lock.land.alpha",
+                Err(BusError::Nats("purge refused".into())),
+            )
+        });
+        assert_eq!(task.await.unwrap(), LeaseRelease::Unconfirmed);
+        drop(locks.spawn_release(async { LeaseRelease::Superseded }));
+        drop(locks.spawn_release(async { LeaseRelease::Released }));
+        assert_eq!(locks.drain(REFRESH).await, LeaseRelease::Unconfirmed);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drain_waits_for_detached_workers_and_bounds_the_grace_period() {
+        let locks = Arc::new(HelperLocks::default());
+        drop(locks.spawn_release(async { LeaseRelease::Superseded }));
+        assert_eq!(locks.drain(REFRESH).await, LeaseRelease::Superseded);
+
+        let locks = Arc::new(HelperLocks::default());
+        let worker = locks.spawn_release(std::future::pending());
+        assert_eq!(locks.drain(REFRESH).await, LeaseRelease::Unconfirmed);
+        worker.abort();
+    }
 
     /// r6's finding 5 on #254: wherever a record key fits (a pull request of one digit),
     /// so do the epoch and the probe; the longest such repository has 54 characters.

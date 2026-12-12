@@ -1,12 +1,14 @@
 //! Open operator Land asks, folded from the retained notes and reconciled with the forge.
 
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use hgl_ai_bus::StreamNote;
 use hgl_ai_proto::build::check_repo;
 use hgl_ai_proto::{Kind, Note, Seat, check_head, parse_stamp, repo_key, utc_stamp};
+use regex::Regex;
 use serde::Serialize;
 
 use super::forge::Forge;
@@ -77,17 +79,6 @@ fn pull_ref(text: &str) -> Option<(String, u64, &str)> {
     Some((repo, pr, rest))
 }
 
-fn withdrawal_head(text: &str) -> Option<&str> {
-    let mut words = text.split_whitespace();
-    if !matches!(words.next(), Some("head" | "at")) {
-        return None;
-    }
-    let head = words
-        .next()?
-        .trim_matches([',', ';', '.', '(', ')', '[', ']']);
-    check_head(head).ok().map(|()| head)
-}
-
 pub(crate) fn ask(note: &Note, controller: &Seat, operator: &Seat) -> Option<LandAsk> {
     if note.kind != Kind::Note
         || note.sender != *controller
@@ -131,7 +122,6 @@ fn withdrawal<'a>(
         || note.sender != *controller
         || note.recipient != *operator
         || note.issue == 0
-        || !note.body.to_ascii_lowercase().contains("withdrawn")
     {
         return None;
     }
@@ -139,7 +129,28 @@ fn withdrawal<'a>(
     if note.repo.as_deref().map(repo_key).as_deref() != Some(repo.as_str()) || note.issue != pr {
         return None;
     }
-    let head = note.head.as_deref().or_else(|| withdrawal_head(rest));
+    // Match the whole control line. Older updates can name a superseded build
+    // before the declaration. Its SHA does not scope the withdrawal.
+    static WITHDRAWAL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)^\s*(?:(?:head|at)\s+([0-9a-f]{40})[.,;]?\s+)?",
+            r"(?:build\s+[0-9a-f]{40}\s+was\s+superseded;\s+)?",
+            r"(?:land\s+ask(?:\s+[0-9]+)?\s+(?:is\s+)?)?withdrawn\.?$",
+        ))
+        .unwrap()
+    });
+    let control = WITHDRAWAL.captures(rest)?;
+    let explicit = control.get(1).map(|sha| sha.as_str());
+    let envelope = note.head.as_deref();
+    if let (Some(body), Some(stamp)) = (explicit, envelope)
+        && body != stamp
+    {
+        return None;
+    }
+    let head = explicit.or(envelope);
+    if let Some(sha) = head {
+        check_head(sha).ok()?;
+    }
     Some((repo, pr, head))
 }
 
@@ -462,6 +473,35 @@ mod tests {
             .is_empty(),
             "an unrelated SHA is not the withdrawal's head"
         );
+    }
+
+    #[test]
+    fn only_unambiguous_control_lines_withdraw_an_ask() {
+        for (text, envelope) in [
+            ("Land ask has not been withdrawn.".into(), None),
+            ("Still waiting.\n> Land ask is withdrawn.".into(), None),
+            ("Land ask is withdrawn?".into(), None),
+            ("head invalid. Land ask is withdrawn.".into(), None),
+            ("at invalid withdrawn".into(), Some(A)),
+            ("head withdrawn".into(), None),
+            ("withdrawn".into(), Some("invalid")),
+            ("withdrawn".into(), Some(B)),
+            (format!("head {B}. Land ask is withdrawn."), Some(A)),
+            (format!("withdrawn at {B}"), None),
+        ] {
+            let mut update = note(2, Kind::Note, &format!("Land update: alpha#7 {text}"));
+            update.note.head = envelope.map(str::to_owned);
+            let asks = fold(vec![ask_note(1, A), update], &controller(), &operator());
+            assert_eq!(asks.len(), 1, "{text}");
+            assert_eq!(asks[0].seq, 1);
+        }
+        for text in [
+            "withdrawn".into(),
+            format!("at {A}. Land ask is withdrawn."),
+        ] {
+            let update = note(2, Kind::Note, &format!("Land update: alpha#7 {text}"));
+            assert!(fold(vec![ask_note(1, A), update], &controller(), &operator()).is_empty());
+        }
     }
 
     #[test]

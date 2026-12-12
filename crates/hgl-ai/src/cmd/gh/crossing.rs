@@ -515,7 +515,10 @@ pub(super) async fn receive(
         config_path: None,
         json: request.json,
     };
-    let deadline = start + request.operation.budget();
+    let budget = request.operation.budget();
+    let deadline = start + budget;
+    // Leave one poll interval for read-back before the outer stop wins the select.
+    let poll_until = start + budget.saturating_sub(hgl_ai_gh::merge::POLL_EVERY);
     let stop = signals.stop(deadline);
     tokio::pin!(stop);
     let (gh, bus) = tokio::select! {
@@ -531,16 +534,38 @@ pub(super) async fn receive(
         } => r?,
     };
     eprintln!("landing helper checking the landing lock for {repo} #{pr}");
-    hgl_ai_gh::lock::drain_on_exit(bus.clone(), TERM_GRACE / 2, async {
+    let (result, release) = lock::drain_on_exit(bus.clone(), TERM_GRACE / 2, async {
         tokio::select! {
             biased;
             why = &mut stop => Err(why.into()),
             result = Box::pin(execute(&ctx, cfg, s, &gh, &bus, request.operation,
-                Some((main.as_bytes().try_into()?, deadline)))) => result,
+                Some((main.as_bytes().try_into()?, poll_until)))) => result,
         }
     })
-    .await
-    .map_err(lift)?
+    .await;
+    helper_result(result, release)
+}
+
+fn helper_result(result: anyhow::Result<i32>, release: lock::LeaseRelease) -> anyhow::Result<i32> {
+    use lock::LeaseRelease;
+    match release {
+        LeaseRelease::Released => result,
+        LeaseRelease::Superseded => {
+            eprintln!("warning: landing lease expired or was superseded before release");
+            result
+        }
+        LeaseRelease::Unconfirmed => {
+            // execute already reported completed work. Keep an existing failure
+            // (including PARTIAL or an interrupt) and its exit classification.
+            let cleanup = "lease release unconfirmed, check the lease before retrying";
+            match result {
+                Ok(code) => {
+                    Err(NotReady(format!("landing returned exit {code}, {cleanup}")).into())
+                }
+                Err(error) => Err(error.context(cleanup)),
+            }
+        }
+    }
 }
 
 async fn execute(
@@ -640,6 +665,28 @@ mod tests {
             json: true,
         })
         .unwrap()
+    }
+
+    #[test]
+    fn helper_reports_unconfirmed_cleanup_alongside_the_landing_result() {
+        use lock::LeaseRelease::*;
+
+        assert_eq!(helper_result(Ok(EXIT_OK), Superseded).unwrap(), EXIT_OK);
+        let error = helper_result(Ok(EXIT_OK), Unconfirmed).unwrap_err();
+        assert_eq!(
+            crate::cmd::exit_code_for(&error),
+            crate::cmd::EXIT_NOT_READY
+        );
+        assert!(error.to_string().contains("lease release unconfirmed"));
+        let partial = NotReady("PARTIAL, comment outstanding".into());
+        let error = helper_result(Err(partial.into()), Unconfirmed).unwrap_err();
+        assert_eq!(
+            crate::cmd::exit_code_for(&error),
+            crate::cmd::EXIT_NOT_READY
+        );
+        let report = format!("{error:#}");
+        assert!(report.contains("lease release unconfirmed"));
+        assert!(report.contains("PARTIAL, comment outstanding"));
     }
 
     #[test]
