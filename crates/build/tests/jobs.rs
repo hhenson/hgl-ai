@@ -4772,7 +4772,10 @@ async fn a_handover_keeps_a_later_job_behind_an_older_one_held_elsewhere() {
         queued(&r, &b.id).await == Some((1, why.to_string()))
     })
     .await;
-    // X2 ends; the outgoing builder exits. B still waits.
+    // X2 ends; the outgoing builder exits. B still waits. X2's run is released before its
+    // ack reaches the hub, so a pass in between still counts X2 as outstanding and shows one
+    // job too many (hgl-ai#1821). B does not start in that pass, and the next one corrects
+    // the record: wait for it rather than sample the window.
     std::fs::write(r.root.join("go2"), "").unwrap();
     let s = r.receipt(&x2.id).await;
     assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
@@ -4780,7 +4783,10 @@ async fn a_handover_keeps_a_later_job_behind_an_older_one_held_elsewhere() {
         .await
         .unwrap();
     assert!(matches!(ended, Ok(Ok(()))), "{ended:?}");
-    assert_eq!(queued(&r, &b.id).await, Some((1, why.to_string())));
+    until("B does not wait for A after X2 ends", || async {
+        queued(&r, &b.id).await == Some((1, why.to_string()))
+    })
+    .await;
     assert!(
         !marks(&r).iter().any(|m| m.starts_with("quick ")),
         "{:?}",
