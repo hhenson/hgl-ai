@@ -63,7 +63,8 @@ In practice:
   and wakes the main controller (`wake`; old log rows say `forward`) for
   anything else. A list fixed in code always goes to the main controller at
   once: the owner's, console's and operator's notes; questions, blocked and
-  answers; alarms; rulings, permissions, credentials and releases; owner-written
+  answers; alarms; rulings, permissions, credentials and releases; (not yet checked
+  by code, hgl-ai#1764:) owner-written
   pull requests; contested findings; a second note on a handled matter. It is
   checked before the model is asked and again on its answer. Ready, receipts,
   sign-offs and builder verdicts are not on it. A rule is in `act` only after

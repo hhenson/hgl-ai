@@ -26,43 +26,55 @@ pub struct Facts<'a> {
 pub struct Item {
     pub text: &'static str,
     applies: fn(&Facts) -> bool,
+    /// Part of the text code does not check yet, and the issue that will.
+    pub pending: Option<&'static str>,
 }
 
-/// The eight items of hgl-ai#1751, in order. Item 8 holds by construction: the first
+/// The eight items of hgl-ai#1751, in order. Items 5 and 6 need the pull request's author
+/// and review rounds, which the first-stage turn reads (hgl-ai#1764): until then code
+/// does not check them, and the listing says so (`pending`). Item 8 holds by construction: the first
 /// stage forwards a note no rule matches, a model answer that fails a check, and a
 /// note with no decision in time.
 pub const ITEMS: [Item; 8] = [
     Item {
         text: "A note from the owner, the console or the operator.",
         applies: from_owner_side,
+        pending: None,
     },
     Item {
         text: "A `question`, a `blocked` or an `answer` from any seat.",
         applies: asks,
+        pending: None,
     },
     Item {
         text: "A failed run, a soft-limit warning, an escalation from the coordinator, a builder's refusal or recovery notice.",
         applies: alarm,
+        pending: None,
     },
     Item {
         text: "Anything that asks for a ruling, a permission, a credential, a deploy, a release or a force-merge, and anything marked security.",
         applies: needs_ruling,
+        pending: None,
     },
     Item {
         text: "Any note about a pull request the owner wrote.",
         applies: |f| f.owner_pr,
+        pending: Some("hgl-ai#1764"),
     },
     Item {
         text: "A third round of findings on one pull request, two verdicts that disagree at one head, and an author who disputes a finding.",
         applies: |f| f.contested,
+        pending: Some("hgl-ai#1764"),
     },
     Item {
         text: "A second note on a matter the first stage already handled. A seat that disagrees reaches the main controller by replying.",
         applies: |f| f.handled_before,
+        pending: None,
     },
     Item {
         text: "A note no rule matches with a clear answer, a model answer that fails a check, and a note with no decision after 2 minutes.",
         applies: |_| false,
+        pending: Some("the 2-minute clause: hgl-ai#1766"),
     },
 ];
 

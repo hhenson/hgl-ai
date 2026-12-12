@@ -97,7 +97,8 @@ pub(super) fn mandatory(note: &Note, cfg: &Config, arrival: &Arrival) -> bool {
             operators: &cfg.controller.operators,
             handled_before: arrival.handled_before,
             // Read from the pull request's author and its review rounds by the
-            // first-stage turn (hgl-ai#1764); not known to this check yet.
+            // first-stage turn (hgl-ai#1764). Not checked yet: the listing and docs say so
+            // (items 5 and 6 are `pending`), so nothing claims otherwise.
             owner_pr: false,
             contested: false,
         })

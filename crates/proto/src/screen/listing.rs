@@ -83,7 +83,11 @@ pub fn markdown(
          Fixed in code; no rule, setting or model answer changes it.\n\n",
     );
     for (i, item) in fixed::ITEMS.iter().enumerate() {
-        let _ = writeln!(out, "{}. {}", i + 1, item.text);
+        let _ = write!(out, "{}. {}", i + 1, item.text);
+        if let Some(issue) = item.pending {
+            let _ = write!(out, " *Not yet checked by code: {issue}.*");
+        }
+        out.push('\n');
     }
     let _ = write!(
         out,
@@ -200,6 +204,15 @@ mod tests {
         for item in fixed::ITEMS {
             assert!(text.contains(item.text), "{}", item.text);
         }
+        // What code does not check yet is said in the list, not promised.
+        let pending: Vec<usize> = fixed::ITEMS
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item.pending.is_some())
+            .map(|(i, _)| i + 1)
+            .collect();
+        assert_eq!(pending, [5, 6, 8]);
+        assert_eq!(text.matches("Not yet checked by code").count(), 3);
         assert!(text.contains(fixed::NEVER));
         for rule in &rules {
             assert!(

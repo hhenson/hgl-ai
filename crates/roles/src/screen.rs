@@ -198,7 +198,8 @@ impl Screen<'_> {
                     })?
             }
         };
-        if log.action == ScreenAction::Answer {
+        // Every handled action marks its matter, so a later note on it is fixed-list item 7.
+        if !matches!(log.action, ScreenAction::Wake | ScreenAction::Defer) {
             self.bus.screen_mark_answered(&matter, delivery.seq).await?;
         }
         digest.opened.get_or_insert_with(Utc::now);

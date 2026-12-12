@@ -250,6 +250,10 @@ async fn live_screen_checks_forward_cases_and_quota_without_holding_originals() 
     receipt.head = Some("a".repeat(40));
     let mut findings = receipt.clone();
     findings.body = "Later findings".into();
+    // A handled note makes a later note of the same sender and repository a follow-up
+    // (item 7), so the case that is handled has a repository of its own.
+    let mut quota_sample = note(Kind::Note, "quota sample");
+    quota_sample.repo = Some("quota".into());
     let mut alien = note(Kind::Note, "Routine update");
     alien.sender = seat("unknown");
     let cases = [
@@ -283,11 +287,7 @@ async fn live_screen_checks_forward_cases_and_quota_without_holding_originals() 
             ScreenAction::Wake,
             "claude-test-first",
         ),
-        (
-            note(Kind::Note, "quota sample"),
-            ScreenAction::Close,
-            "claude-test-fallback",
-        ),
+        (quota_sample, ScreenAction::Close, "claude-test-fallback"),
         (
             note(Kind::Note, "broken sample"),
             ScreenAction::Wake,
@@ -408,6 +408,88 @@ async fn live_screen_checks_forward_cases_and_quota_without_holding_originals() 
             .unwrap()
             .is_empty()
     );
+}
+
+/// Fixed-list item 7: a later note on a matter the first stage handled goes to the main
+/// controller, whichever action it took. A wake handled nothing.
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn live_a_follow_up_after_each_handled_action_is_fixed_list_item_7() {
+    let hub = Broker::start().await;
+    let bus = hub.bus().await;
+    let controller = seat("tier-two");
+    bus.provision_for(Default::default(), Some(&controller))
+        .await
+        .unwrap();
+    let bridge = scripted_bridge(hub.dir(), hub.bus().await, true);
+    let usage = UsageQueues::new();
+    let screen = Screen {
+        bridge: &bridge,
+        bus: &bus,
+        controller: controller.clone(),
+        usage: &usage,
+        cadence: CADENCE,
+    };
+    let mut intake = bus.inbox(&Seat::screen()).await.unwrap();
+    let cases = [
+        (ScreenAction::Close, "", true),
+        (ScreenAction::Answer, "Use the existing step.", true),
+        (ScreenAction::Review, "", true),
+        (ScreenAction::Sendback, "", true),
+        (ScreenAction::LandAsk, "", true),
+        (ScreenAction::Batch, "", true),
+        (ScreenAction::Wake, "", false),
+    ];
+    for (n, (action, reply, handled)) in cases.into_iter().enumerate() {
+        // One matter for each action: a repository and issue of its own.
+        let mut first = note(Kind::Note, "routine progress");
+        first.repo = Some("test".into());
+        first.issue = 100 + n as u64;
+        let matter = policy::matter(&first);
+        let seq = bus.send(&first).await.unwrap().seq;
+        let delivery = intake
+            .fetch(1, Duration::from_secs(2))
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(delivery.seq, seq);
+        let saved = ScreenLog {
+            seq,
+            rule: (action != ScreenAction::Wake).then(|| "progress".into()),
+            action,
+            reply: reply.into(),
+            mode: ScreenMode::Shadow,
+            model: "saved-model".into(),
+        };
+        bus.screen_log_put(&saved).await.unwrap();
+        let (mut digest, revision) = bus
+            .screen_digest_get()
+            .await
+            .unwrap()
+            .unwrap_or_else(|| (Digest::default(), 0));
+        screen
+            .record(&mut digest, revision, &delivery)
+            .await
+            .unwrap();
+        delivery.ack().await.unwrap();
+
+        let mut next = first.clone();
+        next.body = "more on it".into();
+        bus.send(&next).await.unwrap();
+        let later = intake
+            .fetch(1, Duration::from_secs(2))
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(
+            screen.forced(&later, &matter).await,
+            Some(handled),
+            "{action:?}"
+        );
+        later.ack().await.unwrap();
+    }
 }
 
 #[cfg(feature = "integration-tests")]

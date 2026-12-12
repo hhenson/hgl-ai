@@ -419,8 +419,9 @@ standing Ready while it is retained.
   console or an operator; a `question`, `blocked` or `answer`; a failed run,
   soft-limit warning, coordinator escalation or builder refusal; a request for
   a ruling, permission, credential, deploy, release or force-merge, or
-  anything marked security; a pull request the owner wrote; a contested
-  finding; a second note on a handled matter. It is checked before the model
+  anything marked security; a second note on a handled matter; and, not yet
+  checked by code (hgl-ai#1764), a pull request the owner wrote and a contested
+  finding. It is checked before the model
   is asked and again on its answer. A note over 8 KiB, with secret-shaped
   text, or ten minutes old also wakes it. Ready, receipts, sign-offs, builder
   verdicts and notes on the specification repositories are not on the list. For
