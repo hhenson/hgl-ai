@@ -64,7 +64,7 @@ struct Asked {
 
 /// Dispatch intent shared across commands. Older train slots omit the originating
 /// PR and verdict name, which are implicit in their key.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Dispatch {
     asked: Asked,
     sent: bool,
@@ -1230,6 +1230,20 @@ async fn resolve(
                 // Whoever sends it decides its place in the queue: a landing's is never an
                 // at-Ready build, and a Ready never makes a landing's one.
                 let at_ready = (d.at_ready || d.asked_ahead) && builds.at_ready;
+                let mut d = d.clone();
+                let took_over = d.at_ready && !at_ready;
+                d.at_ready &= at_ready;
+                d.low_priority = at_ready;
+                d.repo.get_or_insert_with(|| w.repo.into());
+                d.pr.get_or_insert(w.pr);
+                d.name.get_or_insert_with(|| w.name.into());
+                // A landing takes the pair over before it sends: a look of the at-Ready
+                // rule (hgl-ai#1809) that finds the job queued never finds the marker
+                // still at Ready, so it never cancels a landing's job.
+                let mut revision = revision;
+                if took_over {
+                    revision = save_dispatch(bus, pair, &d, revision, lock).await?;
+                }
                 if !builds
                     .dispatch(bus, &origin, lock, builder, id, true, at_ready)
                     .await?
@@ -1238,13 +1252,7 @@ async fn resolve(
                         "waiting for a free slot on {label}"
                     ))));
                 }
-                let mut d = dispatch.expect("observed request");
                 d.sent = true;
-                d.at_ready &= at_ready;
-                d.low_priority = at_ready;
-                d.repo.get_or_insert_with(|| w.repo.into());
-                d.pr.get_or_insert(w.pr);
-                d.name.get_or_insert_with(|| w.name.into());
                 save_dispatch(bus, pair, &d, revision, lock).await?;
                 return Ok(VerdictState::Building(format!(
                     "asked {} of {}",
