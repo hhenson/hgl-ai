@@ -2755,8 +2755,25 @@ mod tests {
         std::fs::write(&bin, "A's nats-server").unwrap();
         std::fs::write(bin.with_extension("sha256"), "A's receipt").unwrap();
         let commands = f.cmds.borrow().len();
+        // B's own artifact lock, pinning another release.
+        let lock = d.path().join("b-versions.toml");
+        std::fs::write(
+            &lock,
+            format!(
+                "artifact_sources = 'b-mirrors.toml'\nnats = '9.9.9'\n[nats_sha256]\n\
+                 linux-amd64 = '{}'\n",
+                "0".repeat(64)
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            d.path().join("b-mirrors.toml"),
+            "nats_url = 'https://mirror.example/{asset}'\n",
+        )
+        .unwrap();
         let own_release = ServerOpts {
             nats_server: None,
+            artifact_lock: Some(lock.display().to_string()),
             ..step("b")
         };
         for o in [step("b"), step("a"), own_release, ServerOpts::default()] {
@@ -2806,7 +2823,15 @@ mod tests {
             );
             n.set(n.get() + 1);
             match n.get() {
-                1 => user_apply(&g, Some("b")).unwrap(),
+                1 => {
+                    // The same saved plan run again meanwhile: its server step is
+                    // refused, so it never reaches its own `apply --handoff a`.
+                    let replay =
+                        futures::executor::block_on(install(&g, &FakeHub::up(), &step("a")));
+                    let err = replay.unwrap_err().to_string();
+                    assert!(err.contains("still handing over (handoff a)"), "{err}");
+                    user_apply(&g, Some("b")).unwrap();
+                }
                 2 => user_apply(&g, Some("a")).unwrap(),
                 _ => {}
             }
@@ -2816,6 +2841,12 @@ mod tests {
         assert!(!admin.exists());
         assert_eq!(marked(&f), None);
         *f.on_sleep.borrow_mut() = None;
+
+        // Reusing the ID once its install has finished is fine.
+        install(&f, &hub, &step("a")).await.unwrap();
+        assert_eq!(marked(&f).as_deref(), Some("a"));
+        user_apply(&f, Some("a")).unwrap();
+        assert_eq!(marked(&f), None);
 
         // A stopped install is taken over: the new id holds, the old one no longer ends it.
         install(&f, &hub, &step("c")).await.unwrap();
