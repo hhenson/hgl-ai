@@ -28,6 +28,8 @@ struct Snapshot {
     /// After a landing we can have two exact keys for one tree: the
     /// retained dispatch's base and the base the gate now sees.
     live_bases: BTreeMap<u64, String>,
+    #[serde(default)]
+    live_positions: Vec<Position>,
     names: Vec<String>,
     skip_paths: Vec<String>,
     queue_revision: u64,
@@ -47,12 +49,15 @@ struct Failure {
     seen: BTreeSet<String>,
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 struct Notice {
     name: String,
     raw: String,
     base: String,
     tree: String,
+    base_main: Option<String>,
+    ahead: Vec<Part>,
 }
 
 impl Failure {
@@ -285,6 +290,16 @@ impl Replacement<'_> {
             } else {
                 old.live_bases.clone()
             };
+            next.live_positions = if landing {
+                report.positions.clone()
+            } else if changed {
+                Vec::new()
+            } else {
+                old.live_positions.clone()
+            };
+            for p in &mut next.live_positions {
+                p.states.clear();
+            }
             if landing {
                 // Keep following the original dispatches, including for lost
                 // builders and exact-pair failures after the first PR lands.
@@ -300,10 +315,12 @@ impl Replacement<'_> {
                     .find(|c| c.pr == pr)
                     .expect("target from list");
                 let pos = report.positions.iter().find(|p| p.pr == pr && !p.skip);
+                let live = next.live_positions.iter().find(|p| p.pr == pr);
                 let notices = if let Some(pos) = pos {
                     Box::pin(self.inspect(
                         pos,
                         next.live_bases.get(&pr).map(String::as_str),
+                        live,
                         &mut retry,
                     ))
                     .await?
@@ -349,6 +366,11 @@ impl Replacement<'_> {
                             author: &author,
                             head: &c.head,
                             main: &n.base,
+                            base_parts: n
+                                .base_main
+                                .as_deref()
+                                .filter(|_| !n.ahead.is_empty())
+                                .map(|main| (main, n.ahead.as_slice())),
                         };
                         at_ready::tell(self.bus, round.s, repo, pr, &n.name, &failure, &n.raw)
                             .await?;
@@ -396,6 +418,7 @@ impl Replacement<'_> {
         &self,
         pos: &Position,
         live_base: Option<&str>,
+        live: Option<&Position>,
         retry: &mut bool,
     ) -> Result<BTreeMap<String, Notice>> {
         let mut notices = BTreeMap::new();
@@ -420,6 +443,13 @@ impl Replacement<'_> {
                     && v.head == pos.head
                     && v.tree.as_ref() == Some(&pos.tree)
                 {
+                    let (base_main, ahead) = if v.main == pos.base {
+                        (pos.base_main.clone(), pos.ahead.clone())
+                    } else if let Some(lp) = live.filter(|lp| v.main == lp.base) {
+                        (lp.base_main.clone(), lp.ahead.clone())
+                    } else {
+                        (None, Vec::new())
+                    };
                     let id = v.id.unwrap_or_else(|| raw.clone());
                     notices.insert(
                         id,
@@ -428,6 +458,8 @@ impl Replacement<'_> {
                             raw,
                             base: v.main,
                             tree: pos.tree.clone(),
+                            base_main,
+                            ahead,
                         },
                     );
                 }

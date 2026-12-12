@@ -22,33 +22,90 @@ use crate::forge::{self, Forge};
 use crate::train::history::{self, Prediction};
 use crate::{Result, Settings, invalid};
 
-/// Short hashes in prose can be commits or note sequences. Only the
-/// Builds field accepts abbreviated IDs. Full IDs count anywhere.
-pub fn citations(body: &str) -> BTreeSet<String> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuildsLine {
+    /// No `Builds:` line was present.
+    Missing,
+    /// `Builds: none` (no build IDs on any `Builds:` line).
+    None,
+    /// At least one `Builds:` line cited build IDs.
+    Ids,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AskCitations {
+    pub ask: queue::LandAsk,
+    pub builds: BuildsLine,
+    pub ids: BTreeSet<String>,
+}
+
+fn builds_line_value(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start();
+    let prefix = trimmed.get(..6)?;
+    if !prefix.eq_ignore_ascii_case("builds") {
+        return None;
+    }
+    trimmed[6..].trim_start().strip_prefix(':')
+}
+
+fn scan_citations(body: &str, strict: bool) -> Result<(BuildsLine, BTreeSet<String>)> {
     static ID: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)\b(?:[0-9]{8}-[0-9]{6}-[0-9a-f]{6}|[0-9a-f]{6})\b").unwrap()
     });
     let mut ids = BTreeSet::new();
+    let mut saw_ids = false;
+    let mut saw_none = false;
     for line in body.lines() {
         let lower = line.to_ascii_lowercase();
-        let builds = lower
-            .trim_start()
-            .strip_prefix("builds")
-            .is_some_and(|rest| rest.trim_start().starts_with(':'));
+        let builds_val = builds_line_value(line);
+        let builds = builds_val.is_some();
+        let mut line_has_ids = false;
         for m in ID.find_iter(&lower) {
             let id = m.as_str();
             if id.len() == 22 || builds {
                 ids.insert(id.to_owned());
             }
+            if builds {
+                line_has_ids = true;
+            }
+        }
+        if let Some(val) = builds_val {
+            let is_none = val
+                .trim()
+                .trim_end_matches('.')
+                .eq_ignore_ascii_case("none");
+            if strict && !line_has_ids && !is_none {
+                return Err(invalid("Builds: line must cite build IDs or `none`"));
+            }
+            if strict && is_none && line_has_ids {
+                return Err(invalid("Builds: `none` cannot be combined with build IDs"));
+            }
+            saw_ids |= line_has_ids;
+            saw_none |= is_none;
         }
     }
-    ids
+    if strict && saw_none && saw_ids {
+        return Err(invalid("Builds: `none` cannot be combined with build IDs"));
+    }
+    let builds = if saw_ids {
+        BuildsLine::Ids
+    } else if saw_none {
+        BuildsLine::None
+    } else {
+        BuildsLine::Missing
+    };
+    Ok((builds, ids))
 }
 
-pub fn from_note(
-    note: &Note,
-    controller: &Seat,
-) -> Result<Option<(queue::LandAsk, BTreeSet<String>)>> {
+/// Short hashes in prose can be commits or note sequences. Only the
+/// Builds field accepts abbreviated IDs. Full IDs count anywhere.
+pub fn citations(body: &str) -> BTreeSet<String> {
+    scan_citations(body, false)
+        .expect("non-strict citation scan cannot fail")
+        .1
+}
+
+pub fn from_note(note: &Note, controller: &Seat) -> Result<Option<AskCitations>> {
     if note.kind != Kind::Note
         || note.sender != *controller
         || note.recipient.as_str() != "operator"
@@ -58,8 +115,70 @@ pub fn from_note(
     }
     let ask = queue::ask(note, controller, &note.recipient)
         .ok_or_else(|| invalid("Land: expected REPO#PR head SHA matching the note target"))?;
-    let ids = citations(&ask.body);
-    Ok((!ids.is_empty()).then_some((ask, ids)))
+    let (builds, ids) = scan_citations(&ask.body, true)?;
+    Ok(Some(AskCitations { ask, builds, ids }))
+}
+
+/// Fast check before contacting the hub or forge: a repository whose gate
+/// names verdicts always requires a `Builds:` line, and `Builds: none`
+/// requires `verdicts_skip_paths` to be configured.
+pub fn check_builds_line(s: &Settings, parsed: &AskCitations) -> Result<()> {
+    let rules = s.gate_rules(&parsed.ask.repo);
+    if rules.verdicts.is_empty() {
+        return Ok(());
+    }
+    match parsed.builds {
+        BuildsLine::Missing => Err(invalid(format!(
+            "refused: {}#{} requires a `Builds:` line (or `Builds: none` when verdicts are skipped)",
+            parsed.ask.repo, parsed.ask.pr
+        ))),
+        BuildsLine::None if rules.verdicts_skip_paths.is_empty() => Err(invalid(format!(
+            "refused: {}#{} requires gate build verdicts on a `Builds:` line",
+            parsed.ask.repo, parsed.ask.pr
+        ))),
+        BuildsLine::None | BuildsLine::Ids => Ok(()),
+    }
+}
+
+pub async fn verify_ask(
+    forge: &impl Forge,
+    s: &Settings,
+    bus: &Bus,
+    parsed: &AskCitations,
+) -> Result<Option<Verified>> {
+    check_builds_line(s, parsed)?;
+    let rules = s.gate_rules(&parsed.ask.repo);
+    if rules.verdicts.is_empty() && parsed.ids.is_empty() {
+        return Ok(None);
+    }
+    if !rules.verdicts.is_empty() && parsed.builds == BuildsLine::None {
+        let main = forge.main_head(&parsed.ask.repo).await?;
+        let skipped = crate::gate::skip_local_verdicts_with_forge(
+            forge,
+            &parsed.ask.repo,
+            &main,
+            &parsed.ask.head,
+            &rules.verdicts_skip_paths,
+        )
+        .await?;
+        if !skipped {
+            return Err(invalid(format!(
+                "refused: {}#{} requires gate build verdicts on a `Builds:` line (`Builds: none` is accepted only when every changed path matches `verdicts_skip_paths`)",
+                parsed.ask.repo, parsed.ask.pr
+            )));
+        }
+    }
+    Box::pin(verify(
+        forge,
+        s,
+        bus,
+        &parsed.ask.repo,
+        parsed.ask.pr,
+        &parsed.ask.head,
+        &parsed.ids,
+    ))
+    .await
+    .map(Some)
 }
 
 fn resolve(id: &str, keys: &[String]) -> Result<String> {
@@ -281,10 +400,11 @@ mod tests {
         );
         note.repo = Some("demo".into());
         note.issue = 7;
-        let (ask, ids) = from_note(&note, &controller).unwrap().unwrap();
-        assert_eq!(ask.head, HEAD);
+        let parsed = from_note(&note, &controller).unwrap().unwrap();
+        assert_eq!(parsed.ask.head, HEAD);
+        assert_eq!(parsed.builds, BuildsLine::Ids);
         assert_eq!(
-            ids,
+            parsed.ids,
             BTreeSet::from([
                 ID.into(),
                 "654321".into(),
@@ -299,6 +419,147 @@ mod tests {
         note.sender = controller.clone();
         note.body = format!("Land update: demo#7 head {HEAD}. Build {ID} withdrawn.");
         assert!(from_note(&note, &controller).unwrap().is_none());
+    }
+
+    #[test]
+    fn land_ask_requires_a_builds_line_when_the_gate_names_verdicts() {
+        let controller = Seat::new("controller").unwrap();
+        let mut cfg = hgl_ai_config::Config::new("test");
+        cfg.github.repos = vec!["hgl-compiler".into(), "hgl-ai".into(), "docs-only".into()];
+        let mut s = Settings::from_config(&cfg).unwrap();
+        s.gates.insert(
+            "hgl-compiler".into(),
+            hgl_ai_config::github::RepoGate {
+                verdicts: vec!["linux".into(), "mac".into()],
+                ..Default::default()
+            },
+        );
+        s.gates.insert(
+            "hgl-ai".into(),
+            hgl_ai_config::github::RepoGate {
+                verdicts: vec!["linux".into(), "mac".into()],
+                verdicts_skip_paths: vec![r"^docs/".into()],
+                ..Default::default()
+            },
+        );
+        s.gates.insert("docs-only".into(), Default::default());
+
+        let make_note = |repo: &str, pr: u64, body: String| {
+            let mut note = Note::new(
+                controller.clone(),
+                Seat::new("operator").unwrap(),
+                Kind::Note,
+                body,
+            );
+            note.repo = Some(repo.into());
+            note.issue = pr;
+            note
+        };
+
+        // The two asks from hgl-ai#1542 cited six-hex suffixes in prose without a Builds: line.
+        let compiler_ask = make_note(
+            "hgl-compiler",
+            1449,
+            format!(
+                "Land: hgl-compiler#1449 head {HEAD}\nReceipts clean. Builds 2333a1 and 1c9cff passed.\n"
+            ),
+        );
+        let parsed = from_note(&compiler_ask, &controller).unwrap().unwrap();
+        assert_eq!(parsed.builds, BuildsLine::Missing);
+        assert!(parsed.ids.is_empty());
+        assert!(check_builds_line(&s, &parsed).is_err());
+
+        let hgl_ai_ask = make_note(
+            "hgl-ai",
+            1541,
+            format!(
+                "Land: hgl-ai#1541 head {HEAD}\nClean receipt; mac 02e064 and linux e8e233 passed.\n"
+            ),
+        );
+        let parsed = from_note(&hgl_ai_ask, &controller).unwrap().unwrap();
+        assert_eq!(parsed.builds, BuildsLine::Missing);
+        assert!(parsed.ids.is_empty());
+        assert!(check_builds_line(&s, &parsed).is_err());
+
+        // Bulleted, differently-prefixed, or prose full-ID asks still lack a Builds: line.
+        for body in [
+            format!("Land: hgl-ai#1541 head {HEAD}\n- Builds: 02e064, e8e233\n"),
+            format!("Land: hgl-ai#1541 head {HEAD}\nGate builds: 02e064, e8e233\n"),
+            format!("Land: hgl-ai#1541 head {HEAD}\nEvidence {ID}\n"),
+        ] {
+            let parsed = from_note(&make_note("hgl-ai", 1541, body), &controller)
+                .unwrap()
+                .unwrap();
+            assert_eq!(parsed.builds, BuildsLine::Missing);
+            assert!(check_builds_line(&s, &parsed).is_err());
+        }
+
+        // Empty or non-ID Builds: lines are malformed.
+        for bad in [
+            format!("Land: hgl-ai#1541 head {HEAD}\nBuilds:\n"),
+            format!("Land: hgl-ai#1541 head {HEAD}\nBuilds: passed\n"),
+            format!("Land: hgl-ai#1541 head {HEAD}\nBuilds: none\nBuilds: 02e064\n"),
+        ] {
+            assert!(from_note(&make_note("hgl-ai", 1541, bad), &controller).is_err());
+        }
+
+        // Builds: none is rejected at check_builds_line when verdicts_skip_paths is empty,
+        // and accepted by check_builds_line (subject to path verification) when configured.
+        let none_compiler = from_note(
+            &make_note(
+                "hgl-compiler",
+                1449,
+                format!("Land: hgl-compiler#1449 head {HEAD}\nBuilds: none\n"),
+            ),
+            &controller,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(none_compiler.builds, BuildsLine::None);
+        assert!(check_builds_line(&s, &none_compiler).is_err());
+
+        let none_hgl_ai = from_note(
+            &make_note(
+                "hgl-ai",
+                1541,
+                format!("Land: hgl-ai#1541 head {HEAD}\nBuilds: none\n"),
+            ),
+            &controller,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(none_hgl_ai.builds, BuildsLine::None);
+        assert!(check_builds_line(&s, &none_hgl_ai).is_ok());
+
+        // Format compatible with the future producer in hgl-ai#1765 item 3.
+        let producer = from_note(
+            &make_note(
+                "hgl-ai",
+                1541,
+                format!(
+                    "Land: hgl-ai#1541 head {HEAD} onto main {HEAD}\nBuilds: linux {ID}, mac 20261212-160000-1c9cff\n"
+                ),
+            ),
+            &controller,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(producer.builds, BuildsLine::Ids);
+        assert_eq!(
+            producer.ids,
+            BTreeSet::from([ID.into(), "20261212-160000-1c9cff".into()])
+        );
+        assert!(check_builds_line(&s, &producer).is_ok());
+
+        // A repository with no configured verdicts does not require a Builds: line.
+        let no_verdicts = from_note(
+            &make_note("docs-only", 3, format!("Land: docs-only#3 head {HEAD}\n")),
+            &controller,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(no_verdicts.builds, BuildsLine::Missing);
+        assert!(check_builds_line(&s, &no_verdicts).is_ok());
     }
 
     #[test]

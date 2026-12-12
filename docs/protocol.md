@@ -229,9 +229,11 @@ in numeric order.
 | `tick` | console → controller | A status report is due (`[console] status_every`). |
 
 A controller's `note` to `operator` beginning `Land: REPO#PR head SHA` is a landing request;
-its body carries the receipts and other evidence. Cite full build IDs, or unique six-hex
-suffixes on a `Builds:` line. Before publication the bridge or CLI checks every cited
-pass. Gate jobs require a matching recorded verdict. Non-gate jobs can use the
+its body carries the receipts and other evidence. Where the repository's gate names local
+verdicts, the ask must include a line starting with `Builds:` listing each build (`Builds:
+<platform> <id>, ...`, full build IDs or unique six-hex suffixes), or `Builds: none` only
+when every changed path matches `verdicts_skip_paths`. Full build IDs anywhere in the body
+and six-hex suffixes on a `Builds:` line are checked before publication by the bridge or CLI. Gate jobs require a matching recorded verdict. Non-gate jobs can use the
 winning run's protected builder completion. The built tree must match the Git tree
 of the head merged onto live main. The operator repeats
 `hgl-ai land verify-builds REPO PR HEAD BUILD...` before a hand landing. It reports
