@@ -119,8 +119,7 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                         if bucket != hgl_ai_proto::KV_PRECHECK || role == Role::PrecheckRules {
                             assert_eq!(get(private).await, None, "{what}");
                         }
-                        let stream_info = (!matches!(role, Role::ScreenRules | Role::Console)
-                            || bucket != KV_SCREEN)
+                        let stream_info = (role != Role::ScreenRules || bucket != KV_SCREEN)
                             && role != Role::ForgeBackup
                             && (role != Role::Scheduler
                                 || (bucket != hgl_ai_proto::KV_LOCKS
@@ -174,85 +173,6 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                                 .expect(&what);
                             assert_eq!(pull(&c, 2).await.len(), 2, "a batch: {what}");
                         }
-                    }
-                    Target::KeyPulls {
-                        bucket,
-                        keys,
-                        consumer: counter,
-                    } => {
-                        // New records through its one filtered pull consumer, and nothing
-                        // else: no key lookup, no unfiltered, other-named or other-filter
-                        // consumer, no pull of a consumer it did not make.
-                        let s = js.get_stream(format!("KV_{bucket}")).await.expect(&what);
-                        let c = s
-                            .create_consumer(consumer::pull::Config {
-                                name: Some(counter.clone()),
-                                ack_policy: consumer::AckPolicy::None,
-                                filter_subject: format!("$KV.{bucket}.{keys}"),
-                                inactive_threshold: Duration::from_secs(30),
-                                ..Default::default()
-                            })
-                            .await
-                            .expect(&what);
-                        assert!(!pull(&c, 2).await.is_empty(), "{what}");
-                        let p = hgl_ai_proto::HUB_API_PREFIX;
-                        let sn = format!("KV_{bucket}");
-                        let other = serde_json::json!({
-                            "stream_name": sn,
-                            "config": {"name": "x", "filter_subject": format!("$KV.{bucket}.intake.>")}
-                        });
-                        // A consumer of another purpose on the same stream.
-                        let foreign = admin
-                            .get_stream(&sn)
-                            .await
-                            .unwrap()
-                            .create_consumer(consumer::pull::Config {
-                                name: Some("foreign".into()),
-                                ack_policy: consumer::AckPolicy::None,
-                                filter_subject: format!("$KV.{bucket}.>"),
-                                ..Default::default()
-                            })
-                            .await
-                            .unwrap();
-                        assert!(!pull(&foreign, 1).await.is_empty());
-                        let next = format!("{p}.CONSUMER.MSG.NEXT.{sn}.foreign");
-                        assert_eq!(pull_once(&conn, &next).await, None, "{what}");
-                        unanswered(
-                            &conn,
-                            vec![
-                                (
-                                    format!("{p}.CONSUMER.DELETE.{sn}.foreign"),
-                                    serde_json::json!({}),
-                                ),
-                                (
-                                    format!("{p}.CONSUMER.CREATE.{sn}.x.$KV.{bucket}.{keys}"),
-                                    serde_json::json!({
-                                        "stream_name": sn,
-                                        "config": {"name": "x", "filter_subject": format!("$KV.{bucket}.{keys}")}
-                                    }),
-                                ),
-                                (
-                                    format!("{p}.CONSUMER.CREATE.{sn}"),
-                                    serde_json::json!({"stream_name": sn, "config": {}}),
-                                ),
-                                (
-                                    format!("{p}.CONSUMER.CREATE.{sn}.x.$KV.{bucket}.intake.>"),
-                                    other,
-                                ),
-                                (
-                                    format!(
-                                        "{p}.DIRECT.GET.{sn}.$KV.{bucket}.{}",
-                                        sample(keys, "seed")
-                                    ),
-                                    serde_json::json!({}),
-                                ),
-                                (
-                                    format!("{p}.STREAM.MSG.GET.{sn}"),
-                                    serde_json::json!({"seq": 1}),
-                                ),
-                            ],
-                        )
-                        .await;
                     }
                     Target::DirectKeys { bucket, .. } => {
                         let store = js.get_key_value(bucket).await.expect(&what);

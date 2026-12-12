@@ -75,9 +75,6 @@ pub struct App {
     pub(crate) disk_sending: Mutex<std::collections::HashSet<u64>>,
     /// Held across each snapshot, hub write and memory update of `disk`: one writer at a time.
     pub(crate) disk_write: tokio::sync::Mutex<()>,
-    /// The decision-log records the Screen rules page has counted; one refresh at a time
-    /// reads only the records after them (hgl-ai#1786).
-    pub(crate) rule_tally: tokio::sync::Mutex<rules::Counted>,
     /// The state kept on the hub has been taken back.
     pub(crate) restored: std::sync::atomic::AtomicBool,
     /// Writes queued state to the hub; ends once [`Auth::detach`] drops its queue.
@@ -119,7 +116,6 @@ impl App {
             disk: Mutex::default(),
             disk_sending: Mutex::default(),
             disk_write: tokio::sync::Mutex::new(()),
-            rule_tally: tokio::sync::Mutex::default(),
             restored: std::sync::atomic::AtomicBool::new(false),
             persisting: Mutex::default(),
             #[cfg(test)]

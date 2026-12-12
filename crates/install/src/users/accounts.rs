@@ -77,17 +77,6 @@ impl Target {
                         out.push(api(&format!("STREAM.INFO.{s}")));
                     }
                 }
-                Target::KeyPulls {
-                    bucket,
-                    keys,
-                    consumer,
-                } => {
-                    let s = kv(bucket);
-                    out.push(api(&format!(
-                        "CONSUMER.CREATE.{s}.{consumer}.$KV.{bucket}.{keys}"
-                    )));
-                    out.push(api_stream(&format!("CONSUMER.MSG.NEXT.{s}.{consumer}")));
-                }
                 Target::Stream(s) => {
                     out.push(api(&format!("STREAM.INFO.{s}")));
                     out.push(api(&format!("STREAM.MSG.GET.{s}")));

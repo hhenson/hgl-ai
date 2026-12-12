@@ -441,7 +441,7 @@ async fn ask_answer_converse_and_refuse_forgery() {
     }
 
     // The Screen rules page's API prints the listing the CLI prints, read as the console's
-    // user: the fixed list, the rule and its counts, redacted.
+    // user: the fixed list, the rule without counts, redacted.
     let rule: hgl_ai_proto::screen::ScreenRule = serde_json::from_value(json!({
         "id": "progress", "kinds": ["note"], "roles": ["implementor"],
         "when": "Routine progress token=synthetic-secret.", "action": "close",
@@ -457,6 +457,10 @@ async fn ask_answer_converse_and_refuse_forgery() {
         "{text}"
     );
     assert!(text.contains("### progress (shadow, active)"), "{text}");
+    assert!(
+        !text.contains("Counts"),
+        "no count is read, so none is shown: {text}"
+    );
     assert!(
         !listing.to_string().contains("synthetic-secret"),
         "a credential reached the page: {listing}"

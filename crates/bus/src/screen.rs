@@ -4,15 +4,14 @@ use std::collections::BTreeMap;
 
 use async_nats::jetstream::{
     self,
-    consumer::{AckPolicy, DeliverPolicy, pull},
     context::{Publish, PublishErrorKind},
     message::StreamMessage,
     stream::{DirectGetErrorKind, LastRawMessageErrorKind, Stream},
 };
 use futures::{StreamExt, TryStreamExt};
 use hgl_ai_proto::{
-    HUB_API_PREFIX, KEY_DECISIONS, KV_SCREEN, KV_STATE, KV_THREADS, Note, SCREEN_LOG_COUNTER,
-    STREAM_NOTES, parse_stamp,
+    HUB_API_PREFIX, KEY_DECISIONS, KV_SCREEN, KV_STATE, KV_THREADS, Note, STREAM_NOTES,
+    parse_stamp,
     screen::{ScreenLog, ScreenMode, ScreenRule, check_rule_id, listing::RuleCounts},
 };
 use serde::Serialize;
@@ -31,133 +30,6 @@ pub struct ScreenRuleEntry {
     /// When the rule was written, if its decision-log entry still needs recording.
     pub decision_at: Option<String>,
 }
-
-/// The totals per rule of the decision-log records counted so far, and the stream
-/// sequence of the last record read, kept by a caller that refreshes them
-/// ([`Bus::screen_rule_tally`]).
-#[derive(Clone, Default)]
-pub struct RuleTally {
-    cursor: u64,
-    counts: BTreeMap<String, RuleCounts>,
-}
-
-impl RuleTally {
-    pub fn counts(&self) -> &BTreeMap<String, RuleCounts> {
-        &self.counts
-    }
-
-    fn apply(&mut self, prefix: &str, message: &jetstream::Message) -> Result<()> {
-        let info = message
-            .info()
-            .map_err(|e| nats("reading the screen log", e))?;
-        let (stream_sequence, at) = (info.stream_sequence, info.published);
-        if let Some(seq) = message
-            .subject
-            .strip_prefix(prefix)
-            .and_then(|key| key.parse::<u64>().ok())
-            && crate::kv_read::is_put(message.headers.as_ref())
-        {
-            let key = format!("log.{seq}");
-            let entry: ScreenLog =
-                serde_json::from_slice(&message.payload).map_err(|e| nats(&key, e))?;
-            entry.validate()?;
-            if entry.seq != seq {
-                return Err(nats(&key, "record sequence differs from key"));
-            }
-            let at = chrono::DateTime::from_timestamp(at.unix_timestamp(), at.nanosecond())
-                .ok_or_else(|| nats(&key, "invalid time"))?;
-            self.add(&entry, at);
-        }
-        self.cursor = stream_sequence;
-        Ok(())
-    }
-
-    fn add(&mut self, entry: &ScreenLog, at: chrono::DateTime<chrono::Utc>) {
-        let Some(rule) = &entry.rule else { return };
-        let counts = self.counts.entry(rule.clone()).or_default();
-        counts.decisions += 1;
-        if entry.mode == ScreenMode::Shadow {
-            counts.shadow += 1;
-            counts.first_shadow = Some(counts.first_shadow.map_or(at, |first| first.min(at)));
-        }
-    }
-}
-
-const COUNTING: &str = "reading the screen log";
-
-fn counter_shared() -> BusError {
-    nats(
-        COUNTING,
-        "the log counter is in use by another read; read again after it expires",
-    )
-}
-
-/// A counter made for one [`RuleTally`] and not yet read ([`Bus::screen_rule_counter`]).
-pub struct RuleCounter<'a> {
-    bus: &'a Bus,
-    consumer: jetstream::consumer::PullConsumer,
-    subject: String,
-    prefix: String,
-    /// The tally's position when the counter was made.
-    cursor: u64,
-}
-
-impl RuleCounter<'_> {
-    /// Read every record pending for the counter into `tally`.
-    ///
-    /// Two creates that overlap share one consumer, and the check at create cannot tell:
-    /// neither has pulled yet. So what is read must prove the counter was this caller's
-    /// alone: every pending record, numbered by the consumer from one without a gap. A
-    /// read that shared it fails and leaves `tally` as it was.
-    pub async fn read(self, tally: &mut RuleTally) -> Result<()> {
-        if tally.cursor != self.cursor {
-            return Err(nats(COUNTING, "the counter was made for another position"));
-        }
-        let pending = self.consumer.cached_info().num_pending;
-        let mut next = tally.clone();
-        let mut read = 0;
-        self.bus
-            .guarded(&self.subject, async {
-                while read < pending {
-                    let count = (pending - read).min(crate::READ_BATCH as u64);
-                    let before = read;
-                    let mut batch = self
-                        .consumer
-                        .fetch()
-                        .max_messages(count as usize)
-                        .messages()
-                        .await
-                        .map_err(|e| nats(COUNTING, e))?;
-                    while let Some(message) =
-                        tokio::time::timeout(crate::CONNECT_TIMEOUT, batch.next())
-                            .await
-                            .map_err(|e| nats(COUNTING, e))?
-                    {
-                        let message = message.map_err(|e| nats(COUNTING, e))?;
-                        let info = message.info().map_err(|e| nats(COUNTING, e))?;
-                        if info.consumer_sequence != read + 1 {
-                            return Err(counter_shared());
-                        }
-                        read += 1;
-                        next.apply(&self.prefix, &message)?;
-                    }
-                    if read - before < count {
-                        break;
-                    }
-                }
-                Ok(())
-            })
-            .await?;
-        if read != pending {
-            return Err(counter_shared());
-        }
-        *tally = next;
-        Ok(())
-    }
-}
-
-/// How long the counter consumer lives without a pull; a read after it is made again.
-pub const COUNTER_IDLE: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub struct ScreenAnswer {
     pub seq: u64,
@@ -499,64 +371,6 @@ impl Bus {
             }
         }
         Ok(counts)
-    }
-
-    /// Bring `tally` up to date from the log records written after it, in stream order,
-    /// whatever their keys: one ephemeral pull consumer started after the last record
-    /// counted, so the work follows the new records and not the retained log. Records
-    /// are written once (`screen_log_put` creates only), so none is counted twice. A
-    /// failure leaves `tally` as it was; the next call reads again.
-    pub async fn screen_rule_tally(&self, tally: &mut RuleTally) -> Result<()> {
-        self.screen_rule_counter(tally).await?.read(tally).await
-    }
-
-    /// The first half of [`Bus::screen_rule_tally`]: make the counter for `tally`.
-    pub async fn screen_rule_counter(&self, tally: &RuleTally) -> Result<RuleCounter<'_>> {
-        let kv = self.screen_kv().await?;
-        let stream = kv.stream().await?;
-        let prefix = format!("$KV.{KV_SCREEN}.log.");
-        // One counter at a time. A role cannot delete a consumer, so the earlier one
-        // expires on its own after `COUNTER_IDLE`; until then this read fails (the create
-        // is refused when its start differs, or finds a used counter) and the caller
-        // reads again after that.
-        let consumer = stream
-            .create_consumer(pull::Config {
-                // Named, so the create is the filtered form `CONSUMER.CREATE.<stream>.<name>.<filter>`
-                // a role's grant can hold to this consumer and the log keys.
-                name: Some(SCREEN_LOG_COUNTER.into()),
-                description: Some("hgl-ai screen log counter".into()),
-                filter_subject: format!("{prefix}>"),
-                deliver_policy: if tally.cursor == 0 {
-                    DeliverPolicy::All
-                } else {
-                    DeliverPolicy::ByStartSequence {
-                        start_sequence: tally.cursor + 1,
-                    }
-                },
-                ack_policy: AckPolicy::None,
-                inactive_threshold: COUNTER_IDLE,
-                memory_storage: true,
-                ..Default::default()
-            })
-            .await
-            .map_err(|e| nats(COUNTING, e))?;
-        // The same create returns a counter that is already there. One that has delivered
-        // was another read's: its position is not this tally's.
-        if consumer.cached_info().delivered.consumer_sequence != 0 {
-            return Err(counter_shared());
-        }
-        let subject = format!(
-            "{}.CONSUMER.MSG.NEXT.KV_{KV_SCREEN}.{}",
-            kv.api,
-            consumer.cached_info().name
-        );
-        Ok(RuleCounter {
-            bus: self,
-            consumer,
-            subject,
-            prefix,
-            cursor: tally.cursor,
-        })
     }
 
     /// The decision log can be read by a role with access to that key alone.

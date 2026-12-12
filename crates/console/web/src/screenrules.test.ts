@@ -31,6 +31,8 @@ it("shows the generated listing, its rule count and that it is read-only", () =>
   expect(html).toContain("<h3>R1 (shadow, active)</h3>");
   expect(html).toContain("<li>A question for the owner.</li>");
   expect(html).toContain("the page is read-only");
+  expect(html).toContain("<code>hgl-ai screen rule list --markdown</code> prints them");
+  expect(html).toContain("hgl-ai#1826");
   expect(html).not.toContain("truncated");
 });
 

@@ -367,7 +367,7 @@ async fn restricted_controller_reads_digests_and_answers_signed_by_the_screen() 
 }
 
 #[tokio::test]
-async fn console_reads_rules_and_counts_but_not_intake_or_writes_on_both_layouts() {
+async fn console_reads_screen_rules_by_key_and_nothing_else_on_both_layouts() {
     for accounts in [false, true] {
         let Some(hub) = Hub::start_layout(accounts, &[], |_, conf| conf) else {
             return;
@@ -398,233 +398,88 @@ async fn console_reads_rules_and_counts_but_not_intake_or_writes_on_both_layouts
             })
             .await
             .unwrap();
-        // Intake is the screen's: written by seats, read by the screen alone.
         let js = hub.admin_js().await;
         js.publish("$KV.HGL_SCREEN.intake.note-9".to_owned(), "intake".into())
             .await
             .unwrap()
             .await
             .unwrap();
+        // A consumer another role made, with a record waiting.
+        js.get_stream("KV_HGL_SCREEN")
+            .await
+            .unwrap()
+            .create_consumer(jetstream::consumer::pull::Config {
+                name: Some("foreign".into()),
+                ack_policy: jetstream::consumer::AckPolicy::None,
+                filter_subject: "$KV.HGL_SCREEN.log.>".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
         let console = hub.bus("console").await;
+        assert_eq!(
+            console.screen_rules().await.unwrap(),
+            std::slice::from_ref(&rule),
+            "accounts: {accounts}"
+        );
+        assert!(console.screen_rule_update(&rule, 1, None).await.is_err());
+
         let raw = hub.raw("console").await;
         let api = if accounts {
             hgl_ai_proto::HUB_API_PREFIX
         } else {
             "$JS.API"
         };
-        // The same direct get answers for a rule and not for an intake record, nor for
-        // the bucket's records by subject filter.
-        assert!(
-            ask(
-                &raw,
-                &format!("{api}.DIRECT.GET.KV_HGL_SCREEN.$KV.HGL_SCREEN.rule.progress"),
-                serde_json::json!({}),
+        let stream = "KV_HGL_SCREEN";
+        let key = |key: &str| format!("{api}.DIRECT.GET.{stream}.$KV.HGL_SCREEN.{key}");
+        for allowed in ["rule._ids", "rule.progress"] {
+            let got = ask(&raw, &key(allowed), serde_json::json!({})).await;
+            assert!(
+                got.is_some_and(|value| value.contains("progress")),
+                "accounts: {accounts}: {allowed}"
+            );
+        }
+        let last = serde_json::json!({"last_by_subj": "$KV.HGL_SCREEN.log.7"});
+        let filtered = |name: &str, filter: &str| {
+            (
+                format!("{api}.CONSUMER.CREATE.{stream}.{name}.$KV.HGL_SCREEN.{filter}"),
+                serde_json::json!({
+                    "stream_name": stream,
+                    "config": {"name": name, "filter_subject": format!("$KV.HGL_SCREEN.{filter}")}
+                }),
             )
-            .await
-            .is_some_and(|rule| rule.contains("progress")),
-            "accounts: {accounts}"
-        );
+        };
         unanswered(
             &raw,
             vec![
+                (key("log.7"), serde_json::json!({})),
+                (key("intake.note-9"), serde_json::json!({})),
+                (format!("{api}.DIRECT.GET.{stream}"), last.clone()),
+                (format!("{api}.STREAM.MSG.GET.{stream}"), last),
+                (format!("{api}.STREAM.INFO.{stream}"), serde_json::json!({})),
                 (
-                    format!("{api}.DIRECT.GET.KV_HGL_SCREEN.$KV.HGL_SCREEN.intake.note-9"),
-                    serde_json::json!({}),
+                    format!("{api}.CONSUMER.CREATE.{stream}"),
+                    serde_json::json!({"stream_name": stream, "config": {}}),
                 ),
+                filtered("x", "rule.>"),
+                filtered("y", "log.>"),
                 (
-                    format!("{api}.DIRECT.GET.KV_HGL_SCREEN"),
-                    serde_json::json!({"last_by_subj": "$KV.HGL_SCREEN.intake.note-9"}),
-                ),
-                (
-                    format!("{api}.STREAM.MSG.GET.KV_HGL_SCREEN"),
-                    serde_json::json!({"last_by_subj": "$KV.HGL_SCREEN.intake.note-9"}),
+                    format!("{api}.CONSUMER.DURABLE.CREATE.{stream}.z"),
+                    serde_json::json!({"stream_name": stream, "config": {"durable_name": "z"}}),
                 ),
             ],
         )
         .await;
+        let next = format!("{api}.CONSUMER.MSG.NEXT.{stream}.foreign");
         assert_eq!(
-            console.screen_rules().await.unwrap(),
-            std::slice::from_ref(&rule)
-        );
-        let counts = hub
-            .bus("screen-rules")
-            .await
-            .screen_rule_counts()
-            .await
-            .unwrap();
-        assert_eq!(counts["progress"].decisions, 1);
-        // The console counts the log by new records, not by key: no key listing or log
-        // read, and only a consumer in the filtered create form.
-        let mut tally = hgl_ai_bus::RuleTally::default();
-        refresh(&console, &mut tally).await;
-        assert_eq!(tally.counts(), &counts);
-        // A second, independent tally (another console, or a restart) starts from the
-        // beginning too, never from the first one's position.
-        let mut second = hgl_ai_bus::RuleTally::default();
-        refresh(&console, &mut second).await;
-        assert_eq!(second.counts(), &counts);
-        // A consumer of another purpose on the stream, holding intake: the console may
-        // not pull it, delete it or make one like it.
-        js.get_stream("KV_HGL_SCREEN")
-            .await
-            .unwrap()
-            .create_consumer(jetstream::consumer::pull::Config {
-                name: Some("foreign-intake".into()),
-                ack_policy: jetstream::consumer::AckPolicy::None,
-                filter_subject: "$KV.HGL_SCREEN.intake.>".into(),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-        let foreign = format!("{api}.CONSUMER.MSG.NEXT.KV_HGL_SCREEN.foreign-intake");
-        assert_eq!(
-            pull_once(&raw, &foreign).await,
+            pull_once(&raw, &next).await,
             None,
-            "accounts: {accounts}"
+            "accounts: {accounts}: another role's consumer"
         );
-        unanswered(
-            &raw,
-            vec![
-                (
-                    format!("{api}.CONSUMER.DELETE.KV_HGL_SCREEN.foreign-intake"),
-                    serde_json::json!({}),
-                ),
-                (
-                    format!("{api}.CONSUMER.CREATE.KV_HGL_SCREEN.other.$KV.HGL_SCREEN.log.>"),
-                    serde_json::json!({
-                        "stream_name": "KV_HGL_SCREEN",
-                        "config": {"name": "other", "filter_subject": "$KV.HGL_SCREEN.log.>"}
-                    }),
-                ),
-                (
-                    format!("{api}.DIRECT.GET.KV_HGL_SCREEN.$KV.HGL_SCREEN.log.7"),
-                    serde_json::json!({}),
-                ),
-                (
-                    format!("{api}.CONSUMER.CREATE.KV_HGL_SCREEN"),
-                    serde_json::json!({"stream_name": "KV_HGL_SCREEN", "config": {}}),
-                ),
-                (
-                    format!("{api}.CONSUMER.CREATE.KV_HGL_SCREEN.x.$KV.HGL_SCREEN.intake.>"),
-                    serde_json::json!({
-                        "stream_name": "KV_HGL_SCREEN",
-                        "config": {"name": "x", "filter_subject": "$KV.HGL_SCREEN.intake.>"}
-                    }),
-                ),
-            ],
-        )
-        .await;
-        // A record with a lower note sequence, written later, is still counted once.
-        let screen = hub.bus("screen").await;
-        screen
-            .screen_log_put(&hgl_ai_proto::screen::ScreenLog {
-                seq: 3,
-                rule: Some("progress".into()),
-                action: hgl_ai_proto::screen::ScreenAction::Close,
-                reply: String::new(),
-                mode: hgl_ai_proto::screen::ScreenMode::Shadow,
-                model: "none".into(),
-            })
-            .await
-            .unwrap();
-        refresh(&console, &mut tally).await;
-        assert_eq!(tally.counts()["progress"].decisions, 2);
-        screen
-            .screen_log_put(&hgl_ai_proto::screen::ScreenLog {
-                seq: 9,
-                rule: Some("progress".into()),
-                action: hgl_ai_proto::screen::ScreenAction::Close,
-                reply: String::new(),
-                mode: hgl_ai_proto::screen::ScreenMode::Shadow,
-                model: "none".into(),
-            })
-            .await
-            .unwrap();
-        refresh(&console, &mut tally).await;
-        assert_eq!(tally.counts()["progress"].decisions, 3);
-        assert_eq!(tally.counts()["progress"].shadow, 3);
-        refresh(&console, &mut tally).await;
-        assert_eq!(tally.counts()["progress"].decisions, 3);
-        // Two identical creates that overlap: both counters exist before either pulls, so
-        // they share one consumer. Each tally gets the full history or stays as it was.
-        let full = tally.counts().clone();
-        let mut a = hgl_ai_bus::RuleTally::default();
-        let mut b = hgl_ai_bus::RuleTally::default();
-        let first = counter(&console, &a).await;
-        let second = console.screen_rule_counter(&b).await.unwrap();
-        let (ra, rb) = tokio::join!(first.read(&mut a), second.read(&mut b));
-        assert!(ra.is_err() || rb.is_err(), "one consumer, read by one");
-        for (result, tally) in [(ra, &a), (rb, &b)] {
-            match result {
-                Ok(()) => assert_eq!(tally.counts(), &full),
-                Err(_) => assert!(tally.counts().is_empty()),
-            }
-        }
-        refresh(&console, &mut a).await;
-        refresh(&console, &mut b).await;
-        assert_eq!((a.counts(), b.counts()), (&full, &full));
-        // A split: the other reader takes the first record between this one's create and
-        // its pull, so this one is sent only the rest.
-        let mut c = hgl_ai_bus::RuleTally::default();
-        let split = counter(&console, &c).await;
-        let next = format!("{api}.CONSUMER.MSG.NEXT.KV_HGL_SCREEN.screen-log-counter");
-        assert!(pull_once(&raw, &next).await.is_some());
-        assert!(split.read(&mut c).await.is_err());
-        assert!(c.counts().is_empty());
-        refresh(&console, &mut c).await;
-        assert_eq!(c.counts(), &full);
-        assert!(console.screen_rule_update(&rule, 1, None).await.is_err());
-        assert!(
-            console
-                .screen_log_put(&hgl_ai_proto::screen::ScreenLog {
-                    seq: 8,
-                    rule: None,
-                    action: hgl_ai_proto::screen::ScreenAction::Wake,
-                    reply: String::new(),
-                    mode: hgl_ai_proto::screen::ScreenMode::Shadow,
-                    model: "none".into(),
-                })
-                .await
-                .is_err()
-        );
-    }
-}
-
-/// Bring `tally` up to date. The hub refuses to make the counter consumer again until the
-/// last one has expired, so a read right after another waits for that (a generous watchdog,
-/// not a deadline).
-async fn refresh(console: &Bus, tally: &mut hgl_ai_bus::RuleTally) {
-    let watchdog = Instant::now() + Duration::from_secs(60);
-    loop {
-        match console.screen_rule_tally(tally).await {
-            Ok(()) => return,
-            Err(e) => {
-                assert!(
-                    Instant::now() < watchdog,
-                    "the counter never came back: {e}"
-                );
-                tokio::time::sleep(Duration::from_millis(500)).await;
-            }
-        }
-    }
-}
-
-/// A counter for `tally`, waiting for the last one to expire as [`refresh`] does.
-async fn counter<'a>(
-    console: &'a Bus,
-    tally: &hgl_ai_bus::RuleTally,
-) -> hgl_ai_bus::RuleCounter<'a> {
-    let watchdog = Instant::now() + Duration::from_secs(60);
-    loop {
-        match console.screen_rule_counter(tally).await {
-            Ok(counter) => return counter,
-            Err(e) => {
-                assert!(
-                    Instant::now() < watchdog,
-                    "the counter never came back: {e}"
-                );
-                tokio::time::sleep(Duration::from_millis(500)).await;
-            }
-        }
+        // The pull would have delivered: the admin's does.
+        let admin = hub.raw("hub-admin").await;
+        let next = format!("$JS.API.CONSUMER.MSG.NEXT.{stream}.foreign");
+        assert!(pull_once(&admin, &next).await.is_some());
     }
 }

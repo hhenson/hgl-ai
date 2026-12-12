@@ -121,10 +121,6 @@ pub const SCREEN_RULE_KEYS: &str = "rule.>";
 
 pub const SCREEN_LOG_KEYS: &str = "log.>";
 
-/// The one consumer on `HGL_SCREEN` the console may create and pull: its counter of
-/// new log records (hgl-ai#1786). Made for each read; it expires when idle.
-pub const SCREEN_LOG_COUNTER: &str = "screen-log-counter";
-
 /// Owner words (OWN-5).
 pub const OWNER_PREFIX: &str = "hgl.owner";
 

@@ -194,15 +194,6 @@ pub enum Target {
     /// Direct key access without pull consumers: `STREAM.INFO` (when `keys == ">"`),
     /// `DIRECT.GET` for reads, and `$KV.<bucket>.<keys>` for writes.
     DirectKeys { bucket: String, keys: String },
-    /// The keys of `bucket` matching `keys`, read only through the one pull consumer
-    /// `consumer`, made in the filtered create form for those keys: new records in stream
-    /// order, no key lookup, no other consumer, none pulled that it did not make. The
-    /// stream's info is a row of its own.
-    KeyPulls {
-        bucket: String,
-        keys: String,
-        consumer: String,
-    },
     /// A stream read through any pull consumer, with acknowledgement, and by sequence.
     Stream(String),
     /// A stream read through the one durable consumer `consumer` only.

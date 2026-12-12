@@ -419,34 +419,19 @@ pub fn permissions(role: Role) -> Option<Permissions> {
         ]);
     }
     let screen_bucket = kv(KV_SCREEN);
+    deny.extend([
+        format!("$JS.API.STREAM.INFO.{screen_bucket}"),
+        format!("$JS.API.STREAM.MSG.GET.{screen_bucket}"),
+        format!("$JS.API.DIRECT.GET.{screen_bucket}"),
+    ]);
     if role == Role::Console {
-        // The owner's rule listing (hgl-ai#1786): the console reads the rules and the
-        // decision log by key, and lists them with stream info. Intake stays closed.
-        deny.extend([
-            format!("$JS.API.STREAM.MSG.GET.{screen_bucket}"),
-            format!("$JS.API.DIRECT.GET.{screen_bucket}"),
-        ]);
+        // The owner's rule listing (hgl-ai#1786): the rules by key and nothing else.
         allow.push(format!(
             "$JS.API.DIRECT.GET.{screen_bucket}.$KV.{KV_SCREEN}.{}",
             hgl_ai_proto::SCREEN_RULE_KEYS
         ));
-        // The log by new records: its one counter consumer, in the filtered create form,
-        // and no other consumer's pull.
-        let counter = hgl_ai_proto::SCREEN_LOG_COUNTER;
-        allow.extend([
-            format!(
-                "$JS.API.CONSUMER.CREATE.{screen_bucket}.{counter}.$KV.{KV_SCREEN}.{}",
-                hgl_ai_proto::SCREEN_LOG_KEYS
-            ),
-            format!("$JS.API.CONSUMER.MSG.NEXT.{screen_bucket}.{counter}"),
-        ]);
     } else {
-        deny.extend([
-            format!("$JS.API.STREAM.INFO.{screen_bucket}"),
-            format!("$JS.API.STREAM.MSG.GET.{screen_bucket}"),
-            format!("$JS.API.DIRECT.GET.{screen_bucket}"),
-            format!("$JS.API.DIRECT.GET.{screen_bucket}.>"),
-        ]);
+        deny.push(format!("$JS.API.DIRECT.GET.{screen_bucket}.>"));
     }
     // The canary: its three reads only (`canary_legacy`), not the wildcards' consumer
     // state (r6 on #192).

@@ -96,10 +96,11 @@ fn line(out: &mut String, label: &str, text: &str) {
 }
 
 /// The document: the fixed list, what the first stage never does, then each rule in
-/// ID order. Text from a rule is one line by validation.
+/// ID order. Text from a rule is one line by validation. Without `counts` (they were
+/// not read) no rule has a `Counts` line: a count is never shown as zero unread.
 pub fn markdown(
     rules: &[ScreenRule],
-    counts: &BTreeMap<String, RuleCounts>,
+    counts: Option<&BTreeMap<String, RuleCounts>>,
     now: DateTime<Utc>,
 ) -> String {
     let mut out = String::from(
@@ -156,16 +157,18 @@ pub fn markdown(
         if let Some(reason) = &rule.shadow_reason {
             line(&mut out, "Back in shadow because", reason);
         }
-        let counts = counts.get(&rule.id).copied().unwrap_or_default();
-        line(
-            &mut out,
-            "Counts",
-            &format!(
-                "{} decisions; {}; {MISROUTES}",
-                counts.decisions,
-                counts.record(now)
-            ),
-        );
+        if let Some(counts) = counts {
+            let counts = counts.get(&rule.id).copied().unwrap_or_default();
+            line(
+                &mut out,
+                "Counts",
+                &format!(
+                    "{} decisions; {}; {MISROUTES}",
+                    counts.decisions,
+                    counts.record(now)
+                ),
+            );
+        }
     }
     out
 }
@@ -225,7 +228,7 @@ mod tests {
                 first_shadow: Some(now() - chrono::Duration::days(2)),
             },
         );
-        let text = markdown(&rules, &counts, now());
+        let text = markdown(&rules, Some(&counts), now());
         for item in fixed::ITEMS {
             assert!(text.contains(item.text), "{}", item.text);
         }
@@ -265,7 +268,7 @@ mod tests {
         second.id = "b2".into();
         second.action = super::super::ScreenAction::Close;
         second.reply = String::new();
-        let text = markdown(&[answering, second], &BTreeMap::new(), now());
+        let text = markdown(&[answering, second], Some(&BTreeMap::new()), now());
         // Fenced with more backticks than the longest run in the reply.
         let open = text.find("  `````\n").expect("a five-backtick fence");
         let close = text[open + 8..]
@@ -299,7 +302,7 @@ mod tests {
                 "cites": "hgl-ai#1", "expires": "20300101T000000Z"
             }))
             .unwrap();
-            let text = markdown(&[rule], &BTreeMap::new(), now());
+            let text = markdown(&[rule], Some(&BTreeMap::new()), now());
             assert!(!text.contains('\r'), "{reply:?}");
             // Every reply line is indented inside the block: none starts a line of its own.
             assert!(!text.contains("\n### Forged"), "{reply:?}");
@@ -307,5 +310,20 @@ mod tests {
             assert!(text.contains("\n  - Counts: forged\n"), "{reply:?}");
             assert_eq!(text.matches("\n- Counts: ").count(), 1, "{reply:?}");
         }
+    }
+
+    #[test]
+    fn without_counts_read_there_is_no_counts_line() {
+        let rules = rules();
+        let text = markdown(&rules, None, now());
+        assert!(!text.contains("Counts"), "{text}");
+        assert!(!text.contains("decisions"), "{text}");
+        // The rest is the same document.
+        let counted = markdown(&rules, Some(&BTreeMap::new()), now());
+        let without: Vec<&str> = counted
+            .lines()
+            .filter(|l| !l.starts_with("- Counts: "))
+            .collect();
+        assert_eq!(without, text.lines().collect::<Vec<_>>());
     }
 }
