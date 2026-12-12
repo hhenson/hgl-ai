@@ -245,7 +245,8 @@ impl Bus {
 
     /// Delete every usage record of `account`, whatever its runtime (`hgl-ai usage forget`).
     /// A host still holding the login writes its record again at its next collection. The
-    /// label and the history stay. Returns the keys deleted.
+    /// label and the history stay. Returns the keys deleted; a key still live after the
+    /// retries is a [`BusError::Conflict`].
     pub async fn usage_forget(&self, account: &str) -> Result<Vec<String>> {
         check_account(account)?;
         let store = self.store(&self.usage, KV_USAGE).await?;
@@ -257,8 +258,12 @@ impl Bus {
         let mut gone = Vec::new();
         for key in names {
             let subject = self.kv_subject(KV_USAGE, &key);
+            // Gone, by this call or another: a key still live when the retries run out is
+            // a conflict, never a quiet success.
+            let mut settled = false;
             for attempt in 0..APPEND_ATTEMPTS {
                 let Some(e) = live_entry(store, &key).await? else {
+                    settled = true;
                     break;
                 };
                 // The history keeps what the KV loses: a winner whose writer has not yet
@@ -293,11 +298,15 @@ impl Bus {
                 match res {
                     Ok(()) => {
                         gone.push(key.clone());
+                        settled = true;
                         break;
                     }
                     Err(BusError::Conflict { .. }) => tokio::time::sleep(backoff(attempt)).await,
                     Err(err) => return Err(err),
                 }
+            }
+            if !settled {
+                return Err(conflict(&key, 0));
             }
         }
         Ok(gone)
