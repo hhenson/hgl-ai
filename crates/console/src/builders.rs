@@ -544,6 +544,7 @@ mod tests {
             worktree: false,
             queued_ms: None,
             queue_position: None,
+            source_head: None,
             checkout_sha: None,
             tree: None,
             v: BUILD_VERSION,

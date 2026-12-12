@@ -288,7 +288,10 @@ pub fn evidence(
     seats: &Seats,
 ) -> BTreeMap<(String, u64), Evidence> {
     let mut out: BTreeMap<(String, u64), Evidence> = BTreeMap::new();
-    for StreamNote { seq, note, .. } in notes {
+    for StreamNote {
+        seq, note, msg_id, ..
+    } in notes
+    {
         if let Some(r) = crate::gate::bound_receipt(owner, &note, note.recipient == *controller) {
             let entry = out.entry((repo_key(&r.repo), r.pr)).or_default();
             let head = r.head.to_ascii_lowercase();
@@ -298,7 +301,7 @@ pub fn evidence(
                         != Some(false) =>
                 {
                     entry.reviews.push(Review {
-                        seq,
+                        seq: crate::state::review_sequence(seq, msg_id.as_deref()),
                         reviewer: r.reviewer.to_string(),
                         family: r.family,
                         head,
@@ -379,6 +382,7 @@ pub struct Threads {
     pub other: u64,
     pub bot_at_head: u64,
     pub bot_at_parent: u64,
+    pub bot_on_patch: u64,
 }
 
 /// The rest of the landing gate at the head on `main` ([`crate::gate::decide`]), besides
@@ -442,6 +446,8 @@ pub struct Facts {
     pub evidence: Evidence,
     /// Git proof for the immediate parent, independent of the notes it may carry.
     pub carry: Read<Option<carry::MainMerge>>,
+    /// A review-only proof, judged together with the landing verdicts.
+    pub same_patch: Read<Option<carry::SamePatch>>,
     /// The review bases of delta receipts that are on `main`.
     pub bases_on_main: BTreeSet<String>,
     pub verdicts: Read<Verdicts>,
@@ -616,7 +622,7 @@ fn receipt_line<'a>(f: &'a Facts, head: &str, signers: &[&Signed]) -> (Line, Opt
     let mut excluded: BTreeSet<Family> = authors.iter().copied().collect();
     excluded.extend(signers.iter().map(|s| s.family));
     let clean = |at: &str| clean_at(&f.evidence, at, &excluded, &f.bases_on_main);
-    let receipt = clean(head).or_else(|| {
+    let ordinary = clean(head).or_else(|| {
         let parent = &f.main_merge()?.parent;
         let r = clean(parent)?;
         // A receipt from the parent cannot answer findings on the new head.
@@ -630,13 +636,38 @@ fn receipt_line<'a>(f: &'a Facts, head: &str, signers: &[&Signed]) -> (Line, Opt
         }
         Some(r)
     });
+    let patch = f.same_patch.as_ref().ok().and_then(Option::as_ref);
+    let receipt = ordinary.or_else(|| {
+        let proof = patch?;
+        let Verdicts::States(states) = f.verdicts.as_ref().ok()? else {
+            return None;
+        };
+        if !proof.passed(head, f.main.as_deref().ok()?, states) {
+            return None;
+        }
+        let r = clean(proof.reviewed())?;
+        for at in std::iter::once(head).chain(proof.ancestors.iter().map(String::as_str)) {
+            if !open_findings(&f.evidence, at, (at == r.head).then_some(r))
+                .0
+                .is_empty()
+            {
+                return None;
+            }
+        }
+        Some(r)
+    });
     if let Some(r) = receipt {
+        let source = if ordinary.is_none() {
+            format!("{}; ", patch.expect("selected patch proof").line())
+        } else {
+            provenance(&r.head, head)
+        };
         let line = Line::new(
             2,
             Status::Holds,
             format!(
                 "{}clean receipt from {} ({}) seq {}; excluded families {}",
-                provenance(&r.head, head),
+                source,
                 r.reviewer,
                 r.family,
                 r.seq,
@@ -666,6 +697,13 @@ fn receipt_line<'a>(f: &'a Facts, head: &str, signers: &[&Signed]) -> (Line, Opt
             "no clean receipt at the head from a family other than {}",
             names(excluded.iter().copied())
         )
+    };
+    let record = match &f.same_patch {
+        Err(e) => format!("{record}; same patch not verified: {e}"),
+        Ok(Some(_)) => format!(
+            "{record}; same patch needs passing builds of the landing tree and no open findings"
+        ),
+        Ok(None) => record,
     };
     let record = match &f.carry {
         Err(e) => format!("{record}; carry not verified: {e}"),
@@ -761,6 +799,20 @@ fn findings_line(f: &Facts, head: &str, clean: Option<&Review>, signed: Option<&
     let mut unread = None;
     match &f.threads {
         Err(e) => unread = Some(format!("review threads not read: {e}")),
+        Ok(t)
+            if t.bot_on_patch > 0
+                && clean.is_some_and(|r| {
+                    r.head != head
+                        && f.same_patch
+                            .as_ref()
+                            .is_ok_and(|p| p.as_ref().is_some_and(|p| p.reviewed() == r.head))
+                }) =>
+        {
+            fails.push(format!(
+                "unresolved bot P0/P1 threads on same-patch chain: {}",
+                t.bot_on_patch
+            ))
+        }
         Ok(t) if carried && t.bot_at_parent > 0 => fails.push(format!(
             "unresolved bot P0/P1 threads at carried commit: {}",
             t.bot_at_parent
@@ -1443,7 +1495,64 @@ impl<F: Forge> Gather<'_, F> {
             .ok()
             .and_then(|m| m.as_ref())
             .map(|m| m.parent.as_str());
-        let threads = self.threads(pr, head.as_deref(), parent).await;
+        let same_patch = match (&self.git, &self.main, head.as_deref(), &authors) {
+            (Ok(dir), Ok(main), Some(head), Ok(authors))
+                if self.rules.carry_same_patch
+                    && !self.rules.verdicts.is_empty()
+                    && !authors.is_empty()
+                    && evidence.reviews.iter().any(|r| r.clean && r.head != head) =>
+            {
+                let mut excluded: BTreeSet<_> = authors.iter().copied().collect();
+                if signoff::needed(
+                    self.rules.owner_bar,
+                    &self.rules.signoff_paths,
+                    changes.as_deref().map_err(String::as_str),
+                )
+                .required()
+                {
+                    excluded.extend(
+                        applicable_signers(
+                            &evidence,
+                            head,
+                            carry.as_ref().ok().and_then(Option::as_ref),
+                        )
+                        .iter()
+                        .map(|s| s.family),
+                    );
+                }
+                let mut reviews: Vec<_> = evidence.reviews.iter().collect();
+                reviews.sort_by_key(|r| r.seq);
+                let candidates = carry::latest_verdicts(reviews.into_iter().filter_map(|r| {
+                    let at = r.head.as_str();
+                    if !r.clean {
+                        Some((at, Verdict::Findings))
+                    } else if !excluded.contains(&r.family)
+                        && r.review_base
+                            .as_ref()
+                            .is_none_or(|b| bases_on_main.contains(b))
+                    {
+                        Some((at, Verdict::Clean))
+                    } else {
+                        None
+                    }
+                }));
+                if parent.is_some_and(|p| candidates.get(p) == Some(&Verdict::Clean)) {
+                    Ok(None)
+                } else {
+                    Box::pin(carry::same_patch(
+                        dir.path(),
+                        head,
+                        main,
+                        &self.rules.global_paths,
+                        &candidates,
+                    ))
+                    .await
+                }
+            }
+            _ => Ok(None),
+        };
+        let patch = same_patch.as_ref().ok().and_then(Option::as_ref);
+        let threads = self.threads(pr, head.as_deref(), parent, patch).await;
         let owner_question = Box::pin(self.owner_question(&pull)).await;
         let (verdicts, rest) = if include_gate {
             (
@@ -1464,6 +1573,7 @@ impl<F: Forge> Gather<'_, F> {
             authors,
             evidence,
             carry,
+            same_patch,
             bases_on_main,
             verdicts,
             threads,
@@ -1473,7 +1583,13 @@ impl<F: Forge> Gather<'_, F> {
     }
 
     /// The review threads that hold the head, as the gate counts them.
-    async fn threads(&self, pr: u64, head: Option<&str>, parent: Option<&str>) -> Read<Threads> {
+    async fn threads(
+        &self,
+        pr: u64,
+        head: Option<&str>,
+        parent: Option<&str>,
+        patch: Option<&carry::SamePatch>,
+    ) -> Read<Threads> {
         let head = head.ok_or("no head")?;
         let list = self
             .forge
@@ -1485,6 +1601,7 @@ impl<F: Forge> Gather<'_, F> {
             other: t.other,
             bot_at_head: t.bot_at(head),
             bot_at_parent: parent.map_or(0, |p| t.bot_at(p)),
+            bot_on_patch: patch.map_or(0, |p| p.ancestors.iter().map(|at| t.bot_at(at)).sum()),
         })
     }
 

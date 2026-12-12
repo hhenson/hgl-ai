@@ -2963,6 +2963,7 @@ fn follow_takes_only_a_pushed_branch_named_for_the_task() {
 }
 
 /// hgl-ai#1859: turn end registers only the task's own branch, clean and at its pushed head.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn a_turn_end_registers_only_the_tasks_clean_pushed_branch() {
     let e = env();

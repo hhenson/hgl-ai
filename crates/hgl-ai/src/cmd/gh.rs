@@ -10,7 +10,7 @@ use hgl_ai_gh::exec::{GhCli, GhLaunch, ReadOnly};
 use hgl_ai_gh::gate::GateBuilds;
 use hgl_ai_gh::gate::{Kind, Opts};
 use hgl_ai_gh::land::{LandOpts, Landing};
-use hgl_ai_gh::{Settings, batch, bot, coord, land, lock, pins, release, tap, tier, verdict};
+use hgl_ai_gh::{Settings, batch, coord, land, lock, pins, release, tap, tier, verdict};
 use hgl_ai_proto::Seat;
 
 use super::{Ctx, EXIT_OK, NotReady};
@@ -569,22 +569,6 @@ enum ReleaseCmd {
 
 #[derive(clap::Subcommand)]
 enum TapCmd {
-    /// The bottle flow: after the tap pull request is reviewed clean, build and check the bottle and add its stanza.
-    Release {
-        version: String,
-        /// The tap pull request (default: the open one from `<branch_prefix><formula>-VERSION`).
-        #[arg(long)]
-        pr: Option<u64>,
-        /// The reviewed tap commit (default: the pull request's head).
-        #[arg(long)]
-        sha: Option<String>,
-        #[arg(long)]
-        skip_review_wait: bool,
-        #[arg(long)]
-        trailer: Option<String>,
-        #[arg(long)]
-        dry_run: bool,
-    },
     /// Render `Formula/hgl-ai.rb` for a release from its `.sha256` files (needs no configuration).
     Formula {
         #[arg(long)]
@@ -658,9 +642,23 @@ pub(crate) async fn repo_gh_checked(
         let host = github_host(s, repo)?;
         hgl_ai_gh::exec::check_auth_on(&gh, &host)
             .await
-            .map_err(lift)?;
+            .map_err(|e| sign_in_refused(cfg, repo, e))?;
     }
     Ok(gh)
+}
+
+/// A configuration with no `[forge]` table resolves every repository to GitHub. That is a
+/// valid GitHub setup, and on a forge-served fleet the wrong route: a sign-in refusal keeps
+/// its own cause and remedy and names the table as a possible cause (hgl-ai#1894).
+fn sign_in_refused(cfg: &hgl_ai_config::Config, repo: &str, e: hgl_ai_gh::Error) -> anyhow::Error {
+    match e {
+        hgl_ai_gh::Error::Auth(m) if cfg.forge.is_none() => lift(hgl_ai_gh::Error::Auth(format!(
+            "{m}. {repo} resolves to GitHub because this configuration has no `[forge]` table; \
+             if another forge serves {repo}, give the configuration a `[forge]` default profile \
+             for it instead"
+        ))),
+        e => lift(e),
+    }
 }
 
 pub(super) fn configured_gh(
@@ -691,6 +689,7 @@ pub(super) fn repo_gh(
     repo: &str,
     launch: GhLaunch,
 ) -> anyhow::Result<GhCli> {
+    s.ensure_not_tap(repo).map_err(lift)?;
     if !s.github_serves(repo) {
         return Ok(GhCli::no_github());
     }
@@ -957,9 +956,6 @@ fn audit_gh(cmd: &Cmd) -> Option<GhAudit> {
         } => a("pins", "", 0, None),
         // Bump and release import are dispatched before `run_github`; their audit happens
         // where they run (see `run`).
-        Cmd::Tap {
-            cmd: TapCmd::Release { dry_run, .. },
-        } if !*dry_run => a("tap", "", 0, None),
         _ => None,
     }
 }
@@ -1266,6 +1262,28 @@ async fn run_github_inner(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     }
     let cfg = ctx.load_config()?;
     let s = Settings::from_config(&cfg)?;
+    // Train and release watch bypass repo_gh. Reject overrides before
+    // authentication or opening a hub connection, even for read-only commands.
+    match args.cmd.as_ref() {
+        Cmd::Train {
+            cmd:
+                Some(
+                    TrainCmd::Status { repo }
+                    | TrainCmd::Drop { repo, .. }
+                    | TrainCmd::Order { repo, .. },
+                ),
+            ..
+        }
+        | Cmd::Train {
+            repo: Some(repo), ..
+        } => s.ensure_not_tap(repo).map_err(lift)?,
+        Cmd::Release {
+            cmd: ReleaseCmd::Watch { repo, .. },
+        } => s
+            .ensure_not_tap(repo.as_deref().unwrap_or(&s.release.repo))
+            .map_err(lift)?,
+        _ => {}
+    }
     if let Cmd::Labels {
         cmd: LabelsCmd::Show { repo, .. },
     } = args.cmd.as_ref()
@@ -1793,42 +1811,7 @@ async fn run_github_inner(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 Err(NotReady(release::verdict_line(false, &sha)).into())
             }
         }
-        Cmd::Tap {
-            cmd:
-                TapCmd::Release {
-                    version,
-                    pr,
-                    sha,
-                    skip_review_wait,
-                    trailer,
-                    dry_run,
-                },
-        } => {
-            let o = tap::TapOpts {
-                pr,
-                sha,
-                skip_review_wait,
-                trailer,
-                dry_run,
-                ..tap::TapOpts::default()
-            };
-            let r = if dry_run {
-                tap::release(&ReadOnly(gh), &s, &bot::CodexBot, &version, &o).await
-            } else {
-                tap::release(&gh, &s, &bot::CodexBot, &version, &o).await
-            }
-            .map_err(lift)?;
-            match r {
-                tap::TapOutcome::Pushed(l) | tap::TapOutcome::Would(l) => {
-                    println!("{l}");
-                    Ok(EXIT_OK)
-                }
-                tap::TapOutcome::Stop(l) => Err(NotReady(l).into()),
-            }
-        }
-        Cmd::Tap {
-            cmd: TapCmd::Formula { .. } | TapCmd::Check { .. },
-        } => unreachable!("handled before the configuration is read"),
+        Cmd::Tap { .. } => unreachable!("handled before the configuration is read"),
         Cmd::Approve(a) => verdict(&cfg, &s, gh, a, hgl_ai_proto::Kind::Approved).await,
         Cmd::Sendback(a) => verdict(&cfg, &s, gh, a, hgl_ai_proto::Kind::Sendback).await,
         Cmd::Signoff(a) => signoff(&cfg, &s, gh, a).await,
@@ -2004,6 +1987,41 @@ fn tap_check(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn tap_overrides_fail_before_authentication_or_hub_access() {
+        use clap::Parser;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut cfg = hgl_ai_config::Config::new("test");
+        cfg.github.tap.repo = "packages".into();
+        cfg.save(&path).unwrap();
+        let ctx = Ctx {
+            config_path: Some(path),
+            json: false,
+        };
+        for command in [
+            "train packages",
+            "train status Packages",
+            "train drop packages 7",
+            "train order packages show",
+            "train order packages set 7",
+            "release watch SHA --repo packages --dry-run",
+            "bump packages --dry-run",
+        ] {
+            let argv = ["hgl-ai", "gh"]
+                .into_iter()
+                .chain(command.split_whitespace());
+            let crate::Command::Gh(args) = crate::Cli::try_parse_from(argv).unwrap().command else {
+                unreachable!()
+            };
+            let err = run(&ctx, args).await.unwrap_err();
+            assert!(
+                err.to_string().contains("publication target"),
+                "{command}: {err:#}"
+            );
+        }
+    }
+
     /// A fleet of `alpha` on Forgejo and `beta` on GitHub (hgl-ai#1220).
     fn mixed_fleet(
         github_token: &Path,
@@ -2055,6 +2073,93 @@ local = "/nonexistent/local.token"
         p
     }
 
+    /// A `gh` that is signed in nowhere.
+    struct SignedOut;
+
+    impl hgl_ai_gh::exec::Gh for SignedOut {
+        async fn exec(
+            &self,
+            _args: Vec<String>,
+            _stdin: Option<Vec<u8>>,
+        ) -> hgl_ai_gh::Result<hgl_ai_gh::exec::Output> {
+            Ok(hgl_ai_gh::exec::Output {
+                ok: false,
+                stdout: String::new(),
+                stderr: "You are not logged into any GitHub hosts. To log in, run: gh auth login"
+                    .into(),
+            })
+        }
+    }
+
+    /// A `gh` that cannot be run.
+    struct Missing;
+
+    impl hgl_ai_gh::exec::Gh for Missing {
+        async fn exec(
+            &self,
+            _args: Vec<String>,
+            _stdin: Option<Vec<u8>>,
+        ) -> hgl_ai_gh::Result<hgl_ai_gh::exec::Output> {
+            Err(hgl_ai_gh::Error::Invalid("no such file".into()))
+        }
+    }
+
+    /// [`repo_gh_checked`]'s sign-in check with `gh`.
+    async fn signed_in(
+        cfg: &hgl_ai_config::Config,
+        s: &Settings,
+        repo: &str,
+        gh: &impl hgl_ai_gh::exec::Gh,
+    ) -> anyhow::Result<()> {
+        if !s.github_serves(repo) {
+            return Ok(());
+        }
+        let host = github_host(s, repo)?;
+        hgl_ai_gh::exec::check_auth_on(gh, &host)
+            .await
+            .map_err(|e| sign_in_refused(cfg, repo, e))
+    }
+
+    /// hgl-ai#1894: with no `[forge]` table a repository resolves to GitHub by default. A
+    /// refusal keeps its own cause and remedy (signed out, or `gh` not runnable) and names
+    /// the table as a possible cause. With the table, a repository it sends to GitHub is
+    /// refused as before, and one on another forge asks `gh` nothing.
+    #[tokio::test]
+    async fn a_sign_in_refusal_keeps_its_remedy_and_names_a_missing_forge_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let fleet = secret(dir.path(), "fleet.token", "fleet-gh");
+        let mut legacy = hgl_ai_config::Config::new("test");
+        assert!(legacy.forge.is_none());
+        legacy.github.repos = vec!["alpha".into()];
+        legacy.paths.data_dir = "/nonexistent/hgl-ai-test".into();
+        let s = Settings::from_config(&legacy).unwrap();
+        let e = signed_in(&legacy, &s, "alpha", &SignedOut)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("is not signed in to github.com"), "{e}");
+        assert!(e.contains("gh auth login"), "{e}");
+        assert!(e.contains("no `[forge]` table"), "{e}");
+        assert!(e.contains("if another forge serves alpha"), "{e}");
+        let e = signed_in(&legacy, &s, "alpha", &Missing)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("cannot run the GitHub CLI"), "{e}");
+        assert!(!e.contains("not signed in"), "{e}");
+        assert!(e.contains("no `[forge]` table"), "{e}");
+
+        let cfg = mixed_fleet(&fleet, None);
+        let s = Settings::from_config(&cfg).unwrap();
+        let e = signed_in(&cfg, &s, "beta", &SignedOut)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("gh auth login"), "{e}");
+        assert!(!e.contains("[forge]"), "{e}");
+        signed_in(&cfg, &s, "alpha", &SignedOut).await.unwrap();
+    }
+
     #[test]
     fn a_repository_command_carries_only_its_own_credential() {
         let dir = tempfile::tempdir().unwrap();
@@ -2074,6 +2179,7 @@ local = "/nonexistent/local.token"
         let s = Settings::from_config(&cfg).unwrap();
         let beta = repo_gh(&cfg, &s, "beta", GhLaunch::Operator).unwrap();
         assert_eq!(beta.token.as_deref(), Some("fleet-gh"));
+        assert!(repo_gh(&cfg, &s, &s.tap.repo, GhLaunch::Operator).is_err());
         let own = secret(dir.path(), "own.token", "profile-gh");
         let cfg = mixed_fleet(&fleet, Some(&own));
         let s = Settings::from_config(&cfg).unwrap();
@@ -2387,18 +2493,6 @@ wrapper = "beta"
         assert!(!recorded(&Ok(EXIT_OK), true), "a dry run");
         assert!(!recorded(&Ok(4), false), "a failed gate");
         assert!(!recorded(&Err(anyhow::anyhow!("failed")), false));
-        let tap = |dry_run| Cmd::Tap {
-            cmd: TapCmd::Release {
-                version: "1.0.0".into(),
-                pr: None,
-                sha: None,
-                skip_review_wait: false,
-                trailer: None,
-                dry_run,
-            },
-        };
-        assert!(audit_gh(&tap(true)).is_none(), "tap release --dry-run");
-        assert_eq!(audit_gh(&tap(false)).map(|a| a.op), Some("tap"));
         // Bump and import are dispatched before `run_github`; their audit is there, so
         // this second one must not record them again.
         assert!(audit_gh(&Cmd::Bump(bump::Args::for_test(false))).is_none());
@@ -2460,6 +2554,21 @@ wrapper = "beta"
         assert_eq!(field(socket, "SocketUser="), field(watch, "User="));
         assert_eq!(field(socket, "SocketMode="), "0600");
         assert_eq!(field(fleet, "StandardInput="), "socket");
+    }
+
+    #[test]
+    fn tap_only_renders_and_checks_local_files() {
+        use clap::Parser;
+        let parse = |args: &[&str]| {
+            crate::Cli::try_parse_from(
+                ["hgl-ai", "gh", "tap"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )
+        };
+        assert!(parse(&["release", "1.2.3"]).is_err());
+        assert!(parse(&["formula", "--version", "2026.12.1", "--checksums", "sums"]).is_ok());
+        assert!(parse(&["check", "--rendered", "expected", "--found", "actual"]).is_ok());
     }
 
     #[test]

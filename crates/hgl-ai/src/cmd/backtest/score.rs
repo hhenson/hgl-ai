@@ -9,7 +9,10 @@ use regex::Regex;
 use serde::Serialize;
 
 use super::corpus::{Item, TriageItem, rank};
+use super::fixed::Fixed;
+use super::inbox::ControllerItem;
 use super::replay::{Answer, Parsed};
+use super::score_inbox::{self, ControllerScore};
 use crate::cmd::precheck::judgement::RunStatus;
 
 const CLASSES: [TaskClass; 3] = [TaskClass::Simple, TaskClass::Standard, TaskClass::Complex];
@@ -17,6 +20,7 @@ const CLASSES: [TaskClass; 3] = [TaskClass::Simple, TaskClass::Standard, TaskCla
 #[derive(Debug, Default, PartialEq, Serialize)]
 pub(super) struct Scorecard {
     pub triage: Vec<TriageScore>,
+    pub controller: Vec<ControllerScore>,
 }
 
 #[derive(Debug, PartialEq, Serialize)]
@@ -43,11 +47,19 @@ pub(super) struct TriageScore {
 }
 
 /// Score every binding with answers. The last answer of a binding for an item counts.
-pub(super) fn score(items: &[Item], answers: &[Answer]) -> Scorecard {
+pub(super) fn score(items: &[Item], answers: &[Answer], fixed: &Fixed) -> Scorecard {
     let triage: HashMap<&str, &TriageItem> = items
         .iter()
-        .map(|i| match i {
-            Item::Triage(t) => (t.id.as_str(), t),
+        .filter_map(|i| match i {
+            Item::Triage(t) => Some((t.id.as_str(), t)),
+            Item::Controller(_) => None,
+        })
+        .collect();
+    let controller: Vec<&ControllerItem> = items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Controller(c) => Some(c),
+            Item::Triage(_) => None,
         })
         .collect();
     let mut latest: BTreeMap<(&Seat, &str), &Answer> = BTreeMap::new();
@@ -115,6 +127,7 @@ pub(super) fn score(items: &[Item], answers: &[Answer]) -> Scorecard {
         .collect();
     Scorecard {
         triage: triage_scores,
+        controller: score_inbox::score(&controller, answers, fixed),
     }
 }
 
@@ -179,6 +192,12 @@ pub(super) fn invented(answer: &str, input: &str) -> usize {
 
 /// The scorecard as markdown, for docs/calibration.md.
 pub(super) fn markdown(card: &Scorecard) -> String {
+    let mut s = triage_markdown(card);
+    s.push_str(&score_inbox::markdown(&card.controller));
+    s
+}
+
+fn triage_markdown(card: &Scorecard) -> String {
     let mut s = String::new();
     if card.triage.is_empty() {
         return s;
@@ -226,13 +245,13 @@ pub(super) fn markdown(card: &Scorecard) -> String {
     s
 }
 
-fn share(n: usize, of: usize) -> String {
+pub(super) fn share(n: usize, of: usize) -> String {
     if of == 0 {
         return "—".into();
     }
     format!("{n} ({}%)", (n * 100 + of / 2) / of)
 }
 
-fn seconds(ms: Option<u64>) -> String {
+pub(super) fn seconds(ms: Option<u64>) -> String {
     ms.map_or("—".into(), |ms| format!("{:.0}", ms as f64 / 1000.0))
 }

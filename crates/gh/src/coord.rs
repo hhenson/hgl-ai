@@ -34,6 +34,7 @@ mod harvest;
 mod idle;
 mod repo_idle;
 mod tiers;
+mod unread_ready;
 
 pub use fleet_health::watch as watch_fleet_health;
 pub use harvest::watch as watch_harvest;
@@ -140,6 +141,8 @@ async fn publish(
         .map_or_else(Default::default, |e| (e.value, e.revision));
     let prev = Table::parse(&previous_table).rows;
     let trees = b.trees().await?;
+    let unread = unread_ready::reports(s, &previous_table, infos, pending);
+    pending.extend(unread);
     let queue = alerts::stage(
         b,
         s,
@@ -149,6 +152,7 @@ async fn publish(
     )
     .await?;
     let mut rendered = t.render();
+    rendered.push_str(&unread_ready::lines(&previous_table, infos, round));
     for (repo, issue, pr) in table::task_prs(&trees, infos) {
         rendered.push_str(&format!("# taskpr\t{repo}\t{issue}\t{pr}\n"));
     }
@@ -801,12 +805,149 @@ mod tests {
     use super::*;
     use crate::exec::fake::FakeGh;
     use crate::forge::github::round::read_batch;
+    use crate::forge::http::{Method, Reply};
+    use crate::testutil::forgejo::{Fixture, Hook, Repo};
     use crate::testutil::{empty_intake, fixture, settings};
+    use serde_json::{Value, json};
 
     fn three() -> Settings {
         let mut s = settings();
         s.repos = ["alpha", "beta", "gamma"].map(String::from).to_vec();
         s
+    }
+
+    /// The three repositories on Forgejo.
+    fn forgejo_three() -> Fixture {
+        Fixture::new(&["alpha", "beta", "gamma"])
+    }
+
+    /// The open pull requests of `coord-batch.json` as Forgejo serves them; gamma does not
+    /// answer the round's first read.
+    fn coord_batch(fx: &Fixture) {
+        let bot = fx.s.review_bot.clone();
+        let state = |head: &str, findings: Value, status: &str| {
+            format!(
+                "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {} -->\n",
+                json!({"code_review":{"commit_sha":head,"has_any_findings":findings,
+                    "has_unresolved_findings":findings,"status":status},
+                    "security_review":{"commit_sha":null,"has_any_findings":null,
+                    "has_unresolved_findings":null,"status":null}})
+            )
+        };
+        let comment = |id: u64, login: &str, body: String, at: &str| json!({"id":id,"user":{"login":login},"body":body,"created_at":at,"updated_at":at});
+        let review = |id: u64, login: &str, head: &str| {
+            json!({"id":id,"state":"COMMENT","user":{"login":login},"commit_id":head,
+                "comments_count":0,"body":""})
+        };
+        let status =
+            |id: u64, state: &str| json!({"id":id,"context":format!("c{id}"),"status":state});
+        let pull =
+            |r: &mut Repo, n: u64, head: &str, comments: Vec<Value>, statuses: Vec<Value>| {
+                r.pull(n, head).branch = Some(format!("codex/{n}-x"));
+                r.issue(n).comments = comments;
+                if !statuses.is_empty() {
+                    r.statuses.insert(head.into(), statuses);
+                }
+            };
+        let (h11, h12, h13, h14) = (
+            "1".repeat(40),
+            "2".repeat(40),
+            "3".repeat(40),
+            "4".repeat(40),
+        );
+        fx.api.set(|r| {
+            pull(
+                r,
+                11,
+                &h11,
+                vec![
+                    comment(
+                        101,
+                        "octo",
+                        "[codex] (worker 1) Ready: alpha#11 at 11111111\n\nAll checks pass.".into(),
+                        "2026-01-05T09:00:00Z",
+                    ),
+                    comment(
+                        102,
+                        &bot,
+                        state(&h11, Value::Null, "completed"),
+                        "2026-01-05T09:01:00Z",
+                    ),
+                ],
+                vec![
+                    status(1, "success"),
+                    status(2, "success"),
+                    status(3, "success"),
+                ],
+            );
+            r.reviews.push((11, review(8, &bot, &h11), Value::Null));
+            r.reviews.push((11, review(7, "octo", &h11), Value::Null));
+            pull(
+                r,
+                12,
+                &h12,
+                vec![
+                    comment(
+                        104,
+                        &bot,
+                        state(&h12, false.into(), "completed"),
+                        "2026-01-05T09:02:00Z",
+                    ),
+                    comment(
+                        103,
+                        "octo",
+                        "[claude] Approved at 22222222.".into(),
+                        "2026-01-05T09:30:00Z",
+                    ),
+                ],
+                vec![
+                    status(1, "success"),
+                    status(2, "failure"),
+                    status(3, "success"),
+                ],
+            );
+            r.reviews.push((12, review(9, &bot, &h12), Value::Null));
+            pull(
+                r,
+                13,
+                &h13,
+                vec![comment(
+                    105,
+                    &bot,
+                    state(&h13, true.into(), "completed"),
+                    "2026-01-05T09:03:00Z",
+                )],
+                vec![status(1, "pending")],
+            );
+            pull(r, 14, &h14, Vec::new(), Vec::new());
+            r.pulls.get_mut(&14).unwrap().draft = true;
+        });
+        let (h3, h5) = ("a3".repeat(20), "b5".repeat(20));
+        {
+            let r = &mut *fx.api.repo(&fx.s.full("beta"));
+            pull(r, 3, &h3, vec![
+                comment(106, &bot, state(&"9".repeat(40), false.into(), "completed"), "2026-01-05T08:00:00Z"),
+                comment(107, &bot, "You have reached your Codex usage limits for code reviews. You can see your limits in the Codex usage dashboard.".into(), "2026-01-05T08:05:00Z"),
+            ], vec![status(1, "success")]);
+            pull(
+                r,
+                5,
+                &h5,
+                vec![comment(
+                    108,
+                    &bot,
+                    state(&h5, Value::Null, "running"),
+                    "2026-01-05T10:00:00Z",
+                )],
+                vec![status(1, "pending")],
+            );
+        }
+        fx.api.on(
+            Method::Get,
+            &format!("repos/{}", fx.s.full("gamma")),
+            1,
+            Hook::Fail(Reply::new(404, r#"{"message":"not found"}"#)),
+        );
     }
 
     const ONCE_DRY: CoordOpts = CoordOpts {
@@ -861,11 +1002,50 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dry_run_once_prints_the_table() {
-        let s = three();
+    async fn publication_tap_is_absent_from_fleet_reads_and_explicit_landing() {
+        let mut cfg = hgl_ai_config::Config::new("test");
+        cfg.github.repos = ["alpha", "beta", "gamma"].map(String::from).to_vec();
+        cfg.github.tap.repo = "packages".into();
+        cfg.validate().unwrap();
+        let s = Settings::from_config(&cfg).unwrap();
         let gh = crate::exec::ReadOnly(both(&fixture("coord-batch.json")));
+        run(&gh, &s, None, &ONCE_DRY, &mut Vec::new())
+            .await
+            .unwrap();
+        let calls = gh.0.calls();
+        assert!(calls.iter().any(|c| c.contains("query Intake")));
+        assert!(calls.iter().all(|c| !c.contains(&s.tap.repo)));
+        assert!(!s.train_allowed(&s.tap.repo));
+        assert!(
+            crate::gate::fetch_pr(&gh, &s, &s.tap.repo, 7)
+                .await
+                .is_err()
+        );
+        assert!(
+            crate::land::plan(
+                &gh,
+                &s,
+                None,
+                "Packages",
+                7,
+                &"a".repeat(40),
+                &Default::default()
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(gh.0.calls(), calls);
+    }
+
+    #[tokio::test]
+    async fn dry_run_once_prints_the_table() {
+        let fx = forgejo_three();
+        coord_batch(&fx);
+        let gh = crate::exec::ReadOnly(fx.gh.clone());
         let mut out = Vec::new();
-        run(&gh, &s, None, &ONCE_DRY, &mut out).await.unwrap();
+        fx.run(Box::pin(run(&gh, &fx.s, None, &ONCE_DRY, &mut out)))
+            .await
+            .unwrap();
         let text = String::from_utf8(out).unwrap();
         let want = Table::parse(&fixture("coord-batch.prs"));
         let got = Table::parse(&text);
@@ -879,36 +1059,181 @@ mod tests {
                 .map(|r| (&r.repo, r.number, r.bot, r.checks))
                 .collect::<Vec<_>>()
         );
-        assert_eq!(got.rate, want.rate);
-        let call = &gh.0.calls()[1];
+        // Forgejo meters no reads: the table publishes no allowance.
+        assert_eq!(got.rate, None);
+        // Every configured repository was asked, gamma included.
+        let gamma = format!("repos/{}", fx.s.full("gamma"));
         assert!(
-            call.contains("-f owner=hhenson") && call.contains("-f r2=gamma"),
-            "{call}"
+            fx.api
+                .calls()
+                .iter()
+                .any(|c| c.method == Method::Get && c.path == gamma),
+            "{:?}",
+            fx.api.calls().iter().map(|c| &c.url).collect::<Vec<_>>()
         );
+    }
+
+    /// The open issues of `backlog-batch.json` as Forgejo serves them, with beta's three
+    /// issues closed on `today`.
+    fn backlog_batch(fx: &Fixture, today: &str) {
+        type Row = (u64, &'static str, &'static str, &'static [&'static str]);
+        let issues: [(&str, &[Row]); 3] = [
+            (
+                "alpha",
+                &[
+                    (
+                        101,
+                        "Fix the parser\tfor tabs",
+                        "2026-01-01T10:00:00Z",
+                        &["codex"],
+                    ),
+                    (
+                        102,
+                        "Claimed already",
+                        "2026-01-02T09:00:00Z",
+                        &["codex", "codex-claimed"],
+                    ),
+                    (
+                        105,
+                        "Priority work",
+                        "2026-01-03T08:00:00Z",
+                        &["codex-priority", "codex"],
+                    ),
+                    (
+                        107,
+                        "Document the loop",
+                        "2026-01-04T12:00:00Z",
+                        &["codex", "documentation"],
+                    ),
+                    (108, "First", "2026-01-04T13:00:00Z", &["good first issue"]),
+                    (109, "Second", "2026-01-04T14:00:00Z", &["good first issue"]),
+                    (110, "Unlabelled", "2026-01-04T15:00:00Z", &[]),
+                    (111, "Unlabelled", "2026-01-04T15:00:00Z", &[]),
+                    (112, "Unlabelled", "2026-01-04T15:00:00Z", &[]),
+                ],
+            ),
+            (
+                "beta",
+                &[
+                    (
+                        3,
+                        "Opened with alpha 101",
+                        "2026-01-01T10:00:00Z",
+                        &["codex"],
+                    ),
+                    (
+                        4,
+                        "Waits on another issue",
+                        "2026-01-02T00:00:00Z",
+                        &["codex", "codex-blocked"],
+                    ),
+                    (
+                        6,
+                        "Waits on the owner",
+                        "2026-01-05T00:00:00Z",
+                        &["codex-priority", "needs-owner"],
+                    ),
+                    (
+                        8,
+                        "Priority without codex",
+                        "2026-01-06T00:00:00Z",
+                        &["codex-priority"],
+                    ),
+                    (9, "Unlabelled", "2026-01-04T15:00:00Z", &[]),
+                ],
+            ),
+            (
+                "gamma",
+                &[
+                    (
+                        20,
+                        "Ready at a head",
+                        "2025-12-31T23:00:00Z",
+                        &["codex", "codex-ready"],
+                    ),
+                    (
+                        21,
+                        "Line one\r\nline two",
+                        "2026-01-01T10:00:00Z",
+                        &["codex"],
+                    ),
+                    (22, "Unlabelled", "2026-01-04T15:00:00Z", &[]),
+                ],
+            ),
+        ];
+        for (repo, list) in issues {
+            let mut r = fx.api.repo(&fx.s.full(repo));
+            for &(n, title, created, labels) in list {
+                let mut ids = Vec::new();
+                for name in labels {
+                    let id = match r.labels.iter().find(|(_, l)| l == name) {
+                        Some((id, _)) => *id,
+                        None => {
+                            let id = r.labels.len() as u64 + 1;
+                            r.labels.insert(id, (*name).into());
+                            id
+                        }
+                    };
+                    ids.push(id);
+                }
+                let issue = r.issue(n);
+                issue.title = title.into();
+                issue.created = Some(created.into());
+                issue.labels = ids;
+            }
+            if repo == "beta" {
+                for n in [30, 31, 32] {
+                    let issue = r.issue(n);
+                    issue.created = Some("2026-01-04T15:00:00Z".into());
+                    issue.closed_at = Some(format!("{today}T00:00:00Z"));
+                }
+            }
+        }
     }
 
     #[tokio::test]
     async fn dry_run_once_prints_the_backlog_and_samples() {
-        let s = three();
-        let gh = crate::exec::ReadOnly(both(&fixture("coord-batch.json")));
-        let mut out = Vec::new();
-        run(&gh, &s, None, &ONCE_DRY, &mut out).await.unwrap();
-        let text = String::from_utf8(out).unwrap();
-        let calls = gh.0.calls();
-        assert_eq!(calls.len(), 4, "{calls:?}");
-        assert!(calls[2].contains("query=query Backlog("), "{}", calls[2]);
-        assert!(calls[3].contains("query=query Intake("), "{}", calls[3]);
-        assert!(!text.contains("[coord] Intake"), "{text}");
+        let fx = forgejo_three();
+        coord_batch(&fx);
+        // A number is a pull request or an issue on one forge: beta#3 is the issue here.
+        fx.api.repo(&fx.s.full("beta")).pulls.remove(&3);
         let today = Utc::now().format("%Y-%m-%d").to_string();
+        backlog_batch(&fx, &today);
+        let gh = crate::exec::ReadOnly(fx.gh.clone());
+        let mut out = Vec::new();
+        fx.run(Box::pin(run(&gh, &fx.s, None, &ONCE_DRY, &mut out)))
+            .await
+            .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        // The backlog's issue lists, then intake's.
+        let calls: Vec<String> = fx
+            .api
+            .calls()
+            .into_iter()
+            .filter(|c| c.path.ends_with("/issues"))
+            .map(|c| c.url)
+            .collect();
+        let intake = calls
+            .iter()
+            .position(|u| u.contains("state=open&type=issues&since="))
+            .unwrap_or_else(|| panic!("{calls:?}"));
         assert!(
-            calls[2].contains(&format!(
-                "-f opened1=repo:hhenson/beta is:issue created:{today}"
-            )) && calls[2].contains(&format!(
-                "-f closed2=repo:hhenson/gamma is:issue closed:{today}"
-            )),
-            "{}",
-            calls[2]
+            calls[..intake]
+                .iter()
+                .any(|u| u.contains("state=open&type=issues") && !u.contains("since=")),
+            "{calls:?}"
         );
+        assert!(!text.contains("[coord] Intake"), "{text}");
+        for repo in ["beta", "gamma"] {
+            let day = format!(
+                "repos/{}/issues?state=all&type=issues&since={today}T00:00:00Z",
+                fx.s.full(repo)
+            );
+            assert!(
+                calls[..intake].iter().any(|u| u.contains(&day)),
+                "{calls:?}"
+            );
+        }
         let want = backlog::Backlog::parse(&fixture("backlog-batch.backlog"));
         let got = backlog::Backlog::parse(&text);
         assert_eq!(
@@ -983,7 +1308,34 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_backlog_round_fails_once() {
-        let s = three();
+        let fx = forgejo_three();
+        coord_batch(&fx);
+        fx.api.on(
+            Method::Get,
+            "issues",
+            1,
+            Hook::Fail(Reply::new(500, r#"{"message":"Something went wrong"}"#)),
+        );
+        let e = fx
+            .run(Box::pin(run(
+                &fx.gh,
+                &fx.s,
+                None,
+                &ONCE_DRY,
+                &mut Vec::new(),
+            )))
+            .await
+            .unwrap_err();
+        assert!(matches!(&e, Error::Response { .. }), "{e}");
+        let backlog = format!("repos/{}/issues", fx.s.full("alpha"));
+        assert_eq!(
+            fx.api.calls().iter().filter(|c| c.path == backlog).count(),
+            1,
+            "the round fails at its first backlog read"
+        );
+
+        // GitHub fails the same round on a GraphQL `errors` body inside a successful command
+        // (a different parse path; hgl-ai#1782).
         let gh = FakeGh::default()
             .on("auth status", "")
             .on(
@@ -991,10 +1343,18 @@ mod tests {
                 "{\"errors\":[{\"message\":\"Something went wrong\"}]}",
             )
             .on("graphql", &fixture("coord-batch.json"));
-        let e = run(&gh, &s, None, &ONCE_DRY, &mut Vec::new())
+        let e = Box::pin(run(&gh, &three(), None, &ONCE_DRY, &mut Vec::new()))
             .await
             .unwrap_err();
         assert!(matches!(&e, Error::Response { .. }), "{e}");
+        assert_eq!(
+            gh.calls()
+                .iter()
+                .filter(|c| c.contains("query Backlog"))
+                .count(),
+            1,
+            "the round fails at its first backlog read"
+        );
     }
 
     #[tokio::test]

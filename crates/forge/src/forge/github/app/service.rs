@@ -452,14 +452,23 @@ mod tests {
         let maps = &mut cfg.release.as_mut().unwrap().repos;
         maps.remove("hgl_std");
         maps.get_mut("hgl_core").unwrap().checks[0].job = " ".into();
-        maps.insert("homebrew-hgraph".into(), Default::default());
+        // A GitHub-served working repository is still excluded from release-back.
+        cfg.github.repos.push("legacy".into());
+        cfg.forge.as_mut().unwrap().repos.insert(
+            "legacy".into(),
+            hgl_ai_config::ForgeRepoOverride {
+                profile: Some("github".into()),
+                owner: None,
+            },
+        );
+        maps.insert("legacy".into(), Default::default());
         let error = ReleaseCredentials::verify_rollout(&cfg)
             .unwrap_err()
             .to_string();
         for expected in [
             "missing [release.repos.hgl_std]",
             "release.repos.hgl_core.checks",
-            "homebrew-hgraph: GitHub-served",
+            "legacy: GitHub-served",
         ] {
             assert!(error.contains(expected), "{error}");
         }

@@ -20,6 +20,7 @@ use crate::bot::{self, Comment, NoteState};
 use crate::exec::Gh;
 use crate::forge::{self, CommentOutcome, Forge, ForgeWrite};
 use crate::lock::LandLock;
+use crate::state::{forwarded_from, review_sequence};
 use crate::table::PrInfo;
 use crate::{Error, Result, Settings, invalid, redacted_gh_error, short, state, verdict};
 pub use checks::{CheckRequest, Judgement, JudgementEvaluation, JudgementResult, ready_digest};
@@ -320,7 +321,7 @@ impl History {
                 // A forwarded copy is the original with another recipient: it answers
                 // only what the original answered, so it keeps the original's sequence,
                 // whether or not the original is still retained.
-                let seq = forwarded_from(id).map_or(item.seq, |source| source.min(item.seq));
+                let seq = review_sequence(item.seq, id);
                 let seq = *past.originals.entry(original(n)).or_insert(seq);
                 let review = (head, n.sender.clone());
                 // An answer to a superseded request does not finish another round.
@@ -441,13 +442,6 @@ impl History {
 /// The `Nats-Msg-Id` of what the coordinator sends for the input at `seq`.
 pub(crate) fn routed_id(seq: u64) -> String {
     format!("coord-routing-{seq}")
-}
-
-/// The input sequence a coordinator output names in its `Nats-Msg-Id`. Any publisher can
-/// set the header, so the caller caps it at the note's own sequence: a forged one can
-/// only make a receipt older, which leaves a request out.
-fn forwarded_from(id: Option<&str>) -> Option<u64> {
-    id?.strip_prefix("coord-routing-")?.parse().ok()
 }
 
 /// A validated receipt's identity apart from its recipient and redundant task fields.
@@ -3340,6 +3334,7 @@ async fn comment<G: Gh>(
 mod tests {
     mod tiers;
     use super::*;
+    use crate::testutil::forgejo::Fixture;
     use hgl_ai_config::ReviewPool;
     use hgl_ai_proto::ReviewReceipt;
 
@@ -3877,7 +3872,14 @@ mod tests {
                 Some("r1"),
             ),
         ] {
-            let (mut s, mut infos) = (crate::testutil::settings(), Vec::new());
+            let fx = Fixture::new(&["alpha"]);
+            fx.api.set(|r| {
+                for (id, name) in (1..).zip(labels) {
+                    r.labels.insert(id, name.to_string());
+                    r.issue(980).labels.push(id);
+                }
+            });
+            let (mut s, mut infos) = (fx.s.clone(), Vec::new());
             let mut f = facts(
                 &mut s,
                 &mut infos,
@@ -3896,14 +3898,13 @@ mod tests {
                 capability("r1", Complexity::Standard, Risk::Ordinary),
                 capability("r2", Complexity::Complex, Risk::Sensitive),
             ];
-            let issue = serde_json::json!({
-                "number": 980,
-                "state": "open",
-                "labels": labels.iter().map(|name| serde_json::json!({"name": name})).collect::<Vec<_>>(),
-                "repository_url": format!("https://api.github.com/repos/{}", f.settings.full("alpha")),
-            });
-            let gh = crate::exec::fake::FakeGh::default().on("issues/980", &issue.to_string());
-            let action = f.plan(&gh, &ready(980, &head)).await.unwrap();
+            let action = fx.run(f.plan(&fx.gh, &ready(980, &head))).await.unwrap();
+            let calls = fx.api.calls();
+            assert_eq!(calls.len(), 1, "{labels:?}");
+            assert_eq!(
+                calls[0].path,
+                format!("repos/{}/issues/980", f.settings.full("alpha"))
+            );
             match (action, expected) {
                 (Action::Review { to, .. }, Some(expected)) => {
                     assert_eq!(to.as_str(), expected, "{labels:?}")
@@ -3921,9 +3922,11 @@ mod tests {
     /// still allowed and its head has not moved.
     #[tokio::test]
     async fn a_first_review_carries_its_seats_and_a_set_member_keeps_its_reviewer() {
-        let gh = crate::exec::fake::FakeGh::default();
+        let fx = Fixture::new(&["alpha"]);
+        let gh = fx.gh.clone();
+        fx.run(async {
         let (old, head) = ("a".repeat(40), "b".repeat(40));
-        let (mut s, mut infos) = (crate::testutil::settings(), Vec::new());
+        let (mut s, mut infos) = (fx.s.clone(), Vec::new());
         let mut f = facts(
             &mut s,
             &mut infos,
@@ -3999,6 +4002,10 @@ mod tests {
             f.plan(&gh, &n).await.unwrap(),
             Action::Review { first: None, .. }
         ));
+        })
+        .await;
+        // As with GitHub's unscripted runner: nothing is read from the forge.
+        assert!(fx.api.calls().is_empty());
     }
 
     #[test]
@@ -4030,73 +4037,83 @@ mod tests {
 
     #[tokio::test]
     async fn reviewer_cap_counts_distinct_prs_and_keeps_the_prior_reviewer() {
-        let gh = crate::exec::fake::FakeGh::default();
-        let (old, head) = ("a".repeat(40), "b".repeat(40));
-        let (mut s, mut infos) = (crate::testutil::settings(), Vec::new());
-        let mut f = facts(
-            &mut s,
-            &mut infos,
-            &[
-                (7, &head, "codex/q980-fix"),
-                (8, &head, "other"),
-                (9, &head, "next"),
-            ],
-            &[(980, "codex/q980-fix")],
-        );
-        let r1 = Seat::new("r1").unwrap();
-        let r2 = Seat::new("r2").unwrap();
-        let key = |issue| TaskKey {
-            repo: "alpha".into(),
-            issue,
-        };
-        let n = ready(980, &head);
-        let history = &mut f.history.pulls;
-        let first = history.entry(key(8)).or_default();
-        first.reviews.insert((old.clone(), r1.clone()), 1);
-        first.reviews.insert((head.clone(), r1.clone()), 2);
-        history
-            .entry(key(7))
-            .or_default()
-            .reviews
-            .insert((old.clone(), r1.clone()), 3);
-        f.history.keep_current(&f.pulls);
-        assert_eq!(f.history.load(&r1, "alpha", 7), 1);
-        assert!(matches!(f.plan(&gh, &n).await.unwrap(), Action::Review { to, .. } if to == r1));
+        let fx = Fixture::new(&["alpha"]);
+        let gh = fx.gh.clone();
+        fx.run(async {
+            let (old, head) = ("a".repeat(40), "b".repeat(40));
+            let (mut s, mut infos) = (fx.s.clone(), Vec::new());
+            let mut f = facts(
+                &mut s,
+                &mut infos,
+                &[
+                    (7, &head, "codex/q980-fix"),
+                    (8, &head, "other"),
+                    (9, &head, "next"),
+                ],
+                &[(980, "codex/q980-fix")],
+            );
+            let r1 = Seat::new("r1").unwrap();
+            let r2 = Seat::new("r2").unwrap();
+            let key = |issue| TaskKey {
+                repo: "alpha".into(),
+                issue,
+            };
+            let n = ready(980, &head);
+            let history = &mut f.history.pulls;
+            let first = history.entry(key(8)).or_default();
+            first.reviews.insert((old.clone(), r1.clone()), 1);
+            first.reviews.insert((head.clone(), r1.clone()), 2);
+            history
+                .entry(key(7))
+                .or_default()
+                .reviews
+                .insert((old.clone(), r1.clone()), 3);
+            f.history.keep_current(&f.pulls);
+            assert_eq!(f.history.load(&r1, "alpha", 7), 1);
+            assert!(
+                matches!(f.plan(&gh, &n).await.unwrap(), Action::Review { to, .. } if to == r1)
+            );
 
-        // The second PR still has a review on its previous head.
-        f.history
-            .pulls
-            .entry(key(9))
-            .or_default()
-            .older_pending
-            .insert(r1.clone());
-        assert!(matches!(
-            f.plan(&gh, &n).await.unwrap(),
-            Action::Forward {
-                ready: Some(ReadyHandoff {
-                    pr: 7,
-                    reason: ReadyReason::PriorReviewerFull,
+            // The second PR still has a review on its previous head.
+            f.history
+                .pulls
+                .entry(key(9))
+                .or_default()
+                .older_pending
+                .insert(r1.clone());
+            assert!(matches!(
+                f.plan(&gh, &n).await.unwrap(),
+                Action::Forward {
+                    ready: Some(ReadyHandoff {
+                        pr: 7,
+                        reason: ReadyReason::PriorReviewerFull,
+                        ..
+                    }),
                     ..
-                }),
-                ..
-            }
-        ));
-        f.history.pulls.remove(&key(7));
-        assert!(matches!(f.plan(&gh, &n).await.unwrap(), Action::Review { to, .. } if to == r2));
+                }
+            ));
+            f.history.pulls.remove(&key(7));
+            assert!(
+                matches!(f.plan(&gh, &n).await.unwrap(), Action::Review { to, .. } if to == r2)
+            );
 
-        // The receipt releases only the matching request at the matching head.
-        let first = f.history.pulls.get_mut(&key(8)).unwrap();
-        first
-            .receipts
-            .insert((old, r1.clone()), (4, Verdict::Clean));
-        assert_eq!(f.history.load(&r1, "alpha", 7), 2);
-        f.history
-            .pulls
-            .get_mut(&key(8))
-            .unwrap()
-            .receipts
-            .insert((head, r1.clone()), (5, Verdict::Clean));
-        assert_eq!(f.history.load(&r1, "alpha", 7), 1);
+            // The receipt releases only the matching request at the matching head.
+            let first = f.history.pulls.get_mut(&key(8)).unwrap();
+            first
+                .receipts
+                .insert((old, r1.clone()), (4, Verdict::Clean));
+            assert_eq!(f.history.load(&r1, "alpha", 7), 2);
+            f.history
+                .pulls
+                .get_mut(&key(8))
+                .unwrap()
+                .receipts
+                .insert((head, r1.clone()), (5, Verdict::Clean));
+            assert_eq!(f.history.load(&r1, "alpha", 7), 1);
+        })
+        .await;
+        // As with GitHub's unscripted runner: nothing is read from the forge.
+        assert!(fx.api.calls().is_empty());
     }
 
     #[test]
@@ -4235,9 +4252,13 @@ mod tests {
 
     #[tokio::test]
     async fn third_round_counts_distinct_heads_with_matching_receipts() {
-        let gh = crate::exec::fake::FakeGh::default().on("git/commits/", "{}");
+        let fx = Fixture::new(&["alpha"]);
+        let gh = fx.gh.clone();
+        fx.run(async {
         let [first, second, current] = ["a".repeat(40), "b".repeat(40), "c".repeat(40)];
-        let (mut s, mut infos) = (crate::testutil::settings(), Vec::new());
+        // The current head is no merge, so no merge-only review is due.
+        fx.api.set(|r| r.commit(&current, &second));
+        let (mut s, mut infos) = (fx.s.clone(), Vec::new());
         let mut f = facts(
             &mut s,
             &mut infos,
@@ -4376,6 +4397,8 @@ mod tests {
                 .round,
             Some(3)
         );
+        })
+        .await;
     }
 
     #[test]
@@ -4397,14 +4420,31 @@ mod tests {
 
     #[tokio::test]
     async fn consecutive_main_merges_route_as_one_merge_delta() {
-        for (status, merge_only) in [("ahead", true), ("diverged", false)] {
-            let gh = crate::exec::fake::FakeGh::default();
+        for merge_only in [true, false] {
+            let fx = Fixture::new(&["alpha"]);
             let prior = "a".repeat(40);
             let intermediate = "b".repeat(40);
             let tip = "c".repeat(40);
             let old_main = "d".repeat(40);
             let main = "e".repeat(40);
-            let (mut s, mut infos) = (crate::testutil::settings(), Vec::new());
+            fx.api.set(|r| {
+                r.main = main.clone();
+                r.parents
+                    .insert(tip.clone(), vec![intermediate.clone(), main.clone()]);
+                r.parents
+                    .insert(intermediate.clone(), vec![prior.clone(), old_main.clone()]);
+                // Ahead: the earlier main is on main. Diverged: both sides of one root.
+                let root = "0".repeat(40);
+                r.commit(&prior, &root);
+                if merge_only {
+                    r.commit(&main, &old_main);
+                    r.commit(&old_main, &root);
+                } else {
+                    r.commit(&main, &root);
+                    r.commit(&old_main, &root);
+                }
+            });
+            let (mut s, mut infos) = (fx.s.clone(), Vec::new());
             let mut f = facts(
                 &mut s,
                 &mut infos,
@@ -4424,24 +4464,15 @@ mod tests {
             past.prior_clean = Some((reviewer.clone(), prior.clone(), None));
             past.earlier
                 .insert(reviewer.clone(), EarlierReview { seq: 1 });
-            let gh = gh
-                .on(
-                    &format!("git/commits/{tip}"),
-                    &serde_json::json!({"sha": tip, "parents": [{"sha": intermediate}, {"sha": main}]}).to_string(),
-                )
-                .on(
-                    &format!("git/commits/{intermediate}"),
-                    &serde_json::json!({"sha": intermediate, "parents": [{"sha": prior}, {"sha": old_main}]}).to_string(),
-                )
-                .on(
-                    "git/ref/heads/main",
-                    &serde_json::json!({"object": {"sha": main}}).to_string(),
-                )
-                .on(
-                    &format!("compare/{old_main}...{main}"),
-                    &serde_json::json!({"status": status}).to_string(),
-                );
-            let action = f.plan(&gh, &ready(980, &tip)).await.unwrap();
+            let action = fx.run(f.plan(&fx.gh, &ready(980, &tip))).await.unwrap();
+            // The ancestry of the earlier main was asked of the forge.
+            assert!(
+                fx.api.calls().iter().any(|c| c
+                    .url
+                    .contains(&format!("commits?sha={old_main}&not={main}"))),
+                "{:?}",
+                fx.api.calls().iter().map(|c| &c.url).collect::<Vec<_>>()
+            );
             if merge_only {
                 assert!(matches!(
                     action,
@@ -4465,9 +4496,11 @@ mod tests {
 
     #[tokio::test]
     async fn risk_high_ready_is_forwarded_at_the_matching_head() {
-        let gh = crate::exec::fake::FakeGh::default();
+        let fx = Fixture::new(&["alpha"]);
+        let gh = fx.gh.clone();
+        fx.run(async {
         let head = "a".repeat(40);
-        let (mut s, mut infos) = (crate::testutil::settings(), Vec::new());
+        let (mut s, mut infos) = (fx.s.clone(), Vec::new());
         let mut flagged;
         let mut f = facts(
             &mut s,
@@ -4485,32 +4518,42 @@ mod tests {
             f.plan(&gh, &ready(980, &"b".repeat(40))).await.unwrap(),
             Action::Superseded { pr: 7, .. }
         ));
+        })
+        .await;
+        // As with GitHub's unscripted runner: nothing is read from the forge.
+        assert!(fx.api.calls().is_empty());
     }
 
     /// hgl-ai#219 r6: a seat holding the tree of an old pull request sends a `ready` for
     /// another task whose pull request the batch does not have yet.
     #[tokio::test]
     async fn superseded_ready_must_name_the_pull_requests_task() {
-        let gh = crate::exec::fake::FakeGh::default();
-        let (old, new) = ("a".repeat(40), "b".repeat(40));
-        let (mut s, mut infos) = (crate::testutil::settings(), Vec::new());
-        let f = facts(
-            &mut s,
-            &mut infos,
-            &[(7, &new, "codex/q980-fix")],
-            &[(980, "codex/q980-fix"), (999, "codex/q999-next")],
-        );
-        assert!(matches!(
-            f.plan(&gh, &ready(999, &"c".repeat(40))).await.unwrap(),
-            Action::Forward { to, .. } if to.as_str() == "controller"
-        ));
-        // The task, or the pull request's number, named: superseded on its branch.
-        for issue in [980, 7] {
+        let fx = Fixture::new(&["alpha"]);
+        let gh = fx.gh.clone();
+        fx.run(async {
+            let (old, new) = ("a".repeat(40), "b".repeat(40));
+            let (mut s, mut infos) = (fx.s.clone(), Vec::new());
+            let f = facts(
+                &mut s,
+                &mut infos,
+                &[(7, &new, "codex/q980-fix")],
+                &[(980, "codex/q980-fix"), (999, "codex/q999-next")],
+            );
             assert!(matches!(
-                f.plan(&gh, &ready(issue, &old)).await.unwrap(),
-                Action::Superseded { pr: 7, branch: Some(b), .. } if b == "codex/q980-fix"
+                f.plan(&gh, &ready(999, &"c".repeat(40))).await.unwrap(),
+                Action::Forward { to, .. } if to.as_str() == "controller"
             ));
-        }
+            // The task, or the pull request's number, named: superseded on its branch.
+            for issue in [980, 7] {
+                assert!(matches!(
+                    f.plan(&gh, &ready(issue, &old)).await.unwrap(),
+                    Action::Superseded { pr: 7, branch: Some(b), .. } if b == "codex/q980-fix"
+                ));
+            }
+        })
+        .await;
+        // As with GitHub's unscripted runner: nothing is read from the forge.
+        assert!(fx.api.calls().is_empty());
     }
 
     /// hgl-ai#219 r6: r2's second opinion, answered after r1's review was requested,
@@ -4526,137 +4569,150 @@ mod tests {
 
     #[tokio::test]
     async fn retarget_picks_the_review_still_out_at_the_previous_head() {
-        let gh = crate::exec::fake::FakeGh::default().on("git/commits/", "{}");
-        let (old, new) = ("a".repeat(40), "b".repeat(40));
-        let (mut s, mut infos) = (crate::testutil::settings(), Vec::new());
-        let mut f = facts(
-            &mut s,
-            &mut infos,
-            &[(7, &new, "codex/q980-fix")],
-            &[(980, "codex/q980-fix")],
-        );
-        let (r1, r2) = (Seat::new("r1").unwrap(), Seat::new("r2").unwrap());
-        let key = TaskKey {
-            repo: "alpha".into(),
-            issue: 7,
-        };
-        let past = f.history.pulls.entry(key.clone()).or_default();
-        past.reviews.insert((old.clone(), r1.clone()), 10);
-        past.reviews.insert((old.clone(), r2.clone()), 11);
-        past.receipts
-            .insert((old.clone(), r2.clone()), (12, Verdict::Clean));
-        f.history.keep_current(&f.pulls);
-        assert_eq!(
-            f.history.pulls[&key].outstanding,
-            Some((r1.clone(), old.clone()))
-        );
-        match f.plan(&gh, &ready(980, &new)).await.unwrap() {
-            Action::Review {
-                pr: 7,
-                to,
-                retargets,
-                ..
-            } => {
-                assert_eq!(to, r1);
-                assert_eq!(retargets, Some((r1, old)));
+        let fx = Fixture::new(&["alpha"]);
+        let gh = fx.gh.clone();
+        fx.run(async {
+            let (old, new) = ("a".repeat(40), "b".repeat(40));
+            // The new head is no merge, so no merge-only review is due.
+            fx.api.set(|r| r.commit(&new, &old));
+            let (mut s, mut infos) = (fx.s.clone(), Vec::new());
+            let mut f = facts(
+                &mut s,
+                &mut infos,
+                &[(7, &new, "codex/q980-fix")],
+                &[(980, "codex/q980-fix")],
+            );
+            let (r1, r2) = (Seat::new("r1").unwrap(), Seat::new("r2").unwrap());
+            let key = TaskKey {
+                repo: "alpha".into(),
+                issue: 7,
+            };
+            let past = f.history.pulls.entry(key.clone()).or_default();
+            past.reviews.insert((old.clone(), r1.clone()), 10);
+            past.reviews.insert((old.clone(), r2.clone()), 11);
+            past.receipts
+                .insert((old.clone(), r2.clone()), (12, Verdict::Clean));
+            f.history.keep_current(&f.pulls);
+            assert_eq!(
+                f.history.pulls[&key].outstanding,
+                Some((r1.clone(), old.clone()))
+            );
+            match f.plan(&gh, &ready(980, &new)).await.unwrap() {
+                Action::Review {
+                    pr: 7,
+                    to,
+                    retargets,
+                    ..
+                } => {
+                    assert_eq!(to, r1);
+                    assert_eq!(retargets, Some((r1, old)));
+                }
+                other => panic!("{other:?}"),
             }
-            other => panic!("{other:?}"),
-        }
+        })
+        .await;
     }
 
     /// hgl-ai#1798: the pool's request carries the round, the earlier head and the findings
     /// for every repository, from the same history `hgl-ai note send --kind review` reads.
     #[tokio::test]
     async fn the_pools_request_carries_the_round_the_earlier_head_and_the_findings() {
-        let gh = crate::exec::fake::FakeGh::default();
-        let (old, head) = ("a".repeat(40), "b".repeat(40));
-        let (mut s, mut infos) = (crate::testutil::settings(), Vec::new());
-        let mut f = facts(
-            &mut s,
-            &mut infos,
-            &[(7, &head, "codex/q980-fix")],
-            &[(980, "codex/q980-fix")],
-        );
-        let (r1, r2) = (Seat::new("r1").unwrap(), Seat::new("r2").unwrap());
-        let n = ready(980, &head);
-        let key = TaskKey {
-            repo: "alpha".into(),
-            issue: 7,
-        };
-        let plan = |stamp: Option<hgl_ai_proto::ReviewStamp>| match stamp {
-            Some(stamp) => stamp,
-            None => panic!("the request has no stamp"),
-        };
-        // Nobody has reviewed: round 1, nothing earlier.
-        let Action::Review { stamp, .. } = f.plan(&gh, &n).await.unwrap() else {
-            panic!("a review");
-        };
-        let first = plan(stamp);
-        assert_eq!(
-            (first.round, first.earlier, first.findings.len()),
-            (1, None, 0)
-        );
+        let fx = Fixture::new(&["alpha"]);
+        let gh = fx.gh.clone();
+        fx.run(async {
+            let (old, head) = ("a".repeat(40), "b".repeat(40));
+            let (mut s, mut infos) = (fx.s.clone(), Vec::new());
+            let mut f = facts(
+                &mut s,
+                &mut infos,
+                &[(7, &head, "codex/q980-fix")],
+                &[(980, "codex/q980-fix")],
+            );
+            let (r1, r2) = (Seat::new("r1").unwrap(), Seat::new("r2").unwrap());
+            let n = ready(980, &head);
+            let key = TaskKey {
+                repo: "alpha".into(),
+                issue: 7,
+            };
+            let plan = |stamp: Option<hgl_ai_proto::ReviewStamp>| match stamp {
+                Some(stamp) => stamp,
+                None => panic!("the request has no stamp"),
+            };
+            // Nobody has reviewed: round 1, nothing earlier.
+            let Action::Review { stamp, .. } = f.plan(&gh, &n).await.unwrap() else {
+                panic!("a review");
+            };
+            let first = plan(stamp);
+            assert_eq!(
+                (first.round, first.earlier, first.findings.len()),
+                (1, None, 0)
+            );
 
-        // r1's findings at `old`, then the sendback: r1 again is round 2 with them.
-        let body = serde_json::json!({
-            "repo": "alpha", "pr": 7, "head": old, "main": "9".repeat(40),
-            "reviewer": "r1", "family": "claude", "model": "m", "verdict": "findings",
-            "evidence": "src/x.rs:4 P2 leaks", "limitations": "unit",
+            // r1's findings at `old`, then the sendback: r1 again is round 2 with them.
+            let body = serde_json::json!({
+                "repo": "alpha", "pr": 7, "head": old, "main": "9".repeat(40),
+                "reviewer": "r1", "family": "claude", "model": "m", "verdict": "findings",
+                "evidence": "src/x.rs:4 P2 leaks", "limitations": "unit",
+            })
+            .to_string();
+            let mut receipt = Note::new(
+                r1.clone(),
+                f.settings.controller.clone(),
+                Kind::Receipt,
+                body,
+            );
+            receipt.repo = Some("alpha".into());
+            receipt.issue = 7;
+            receipt.head = Some(old.clone());
+            f.history
+                .stamps
+                .record(&StreamNote::new(41, receipt), None, f.settings, &f.hosts);
+            f.history
+                .pulls
+                .entry(key.clone())
+                .or_default()
+                .earlier
+                .insert(r1.clone(), EarlierReview { seq: 41 });
+            let action = f.plan(&gh, &n).await.unwrap();
+            let Action::Review { to, stamp, .. } = &action else {
+                panic!("a review: {action:?}");
+            };
+            assert_eq!(to, &r1);
+            let stamp = plan(stamp.clone());
+            assert_eq!((stamp.round, stamp.earlier.as_ref()), (2, Some(&old)));
+            assert_eq!(stamp.findings.len(), 1);
+            assert_eq!(stamp.findings[0].seq, 41);
+            let note = review_note(&f.settings.coord_seat, &action, &n, "https://x/pulls/7");
+            assert_eq!(note.review.as_ref(), Some(&stamp));
+            note.validate().unwrap();
+            assert!(
+                note.body
+                    .contains(&format!("Round 2. Earlier reviewed head: {old}.\n")),
+                "{}",
+                note.body
+            );
+            // Restart: the planned action is the outbox's entry, and sends the same note again;
+            // an entry written before stamps (with `earlier`, without `stamp`) still reads.
+            let kept: Action =
+                serde_json::from_str(&serde_json::to_string(&action).unwrap()).unwrap();
+            let again = review_note(&f.settings.coord_seat, &kept, &n, "https://x/pulls/7");
+            assert_eq!(
+                (again.review.as_ref(), &again.body),
+                (Some(&stamp), &note.body)
+            );
+            let mut old_entry = serde_json::to_value(&action).unwrap();
+            let review = old_entry["Review"].as_object_mut().unwrap();
+            review.remove("stamp");
+            review.insert("earlier".into(), serde_json::json!(old));
+            let legacy: Action = serde_json::from_value(old_entry).unwrap();
+            assert!(matches!(legacy, Action::Review { stamp: None, .. }));
+            // A reviewer new to the pull request is in round 1 whenever it is asked.
+            let joiner = f.history.stamps.stamp(&key, &r2, &head, "l");
+            assert_eq!((joiner.round, joiner.earlier), (1, None));
         })
-        .to_string();
-        let mut receipt = Note::new(
-            r1.clone(),
-            f.settings.controller.clone(),
-            Kind::Receipt,
-            body,
-        );
-        receipt.repo = Some("alpha".into());
-        receipt.issue = 7;
-        receipt.head = Some(old.clone());
-        f.history
-            .stamps
-            .record(&StreamNote::new(41, receipt), None, f.settings, &f.hosts);
-        f.history
-            .pulls
-            .entry(key.clone())
-            .or_default()
-            .earlier
-            .insert(r1.clone(), EarlierReview { seq: 41 });
-        let action = f.plan(&gh, &n).await.unwrap();
-        let Action::Review { to, stamp, .. } = &action else {
-            panic!("a review: {action:?}");
-        };
-        assert_eq!(to, &r1);
-        let stamp = plan(stamp.clone());
-        assert_eq!((stamp.round, stamp.earlier.as_ref()), (2, Some(&old)));
-        assert_eq!(stamp.findings.len(), 1);
-        assert_eq!(stamp.findings[0].seq, 41);
-        let note = review_note(&f.settings.coord_seat, &action, &n, "https://x/pulls/7");
-        assert_eq!(note.review.as_ref(), Some(&stamp));
-        note.validate().unwrap();
-        assert!(
-            note.body
-                .contains(&format!("Round 2. Earlier reviewed head: {old}.\n")),
-            "{}",
-            note.body
-        );
-        // Restart: the planned action is the outbox's entry, and sends the same note again;
-        // an entry written before stamps (with `earlier`, without `stamp`) still reads.
-        let kept: Action = serde_json::from_str(&serde_json::to_string(&action).unwrap()).unwrap();
-        let again = review_note(&f.settings.coord_seat, &kept, &n, "https://x/pulls/7");
-        assert_eq!(
-            (again.review.as_ref(), &again.body),
-            (Some(&stamp), &note.body)
-        );
-        let mut old_entry = serde_json::to_value(&action).unwrap();
-        let review = old_entry["Review"].as_object_mut().unwrap();
-        review.remove("stamp");
-        review.insert("earlier".into(), serde_json::json!(old));
-        let legacy: Action = serde_json::from_value(old_entry).unwrap();
-        assert!(matches!(legacy, Action::Review { stamp: None, .. }));
-        // A reviewer new to the pull request is in round 1 whenever it is asked.
-        let joiner = f.history.stamps.stamp(&key, &r2, &head, "l");
-        assert_eq!((joiner.round, joiner.earlier), (1, None));
+        .await;
+        // As with GitHub's unscripted runner: nothing is read from the forge.
+        assert!(fx.api.calls().is_empty());
     }
 
     #[test]

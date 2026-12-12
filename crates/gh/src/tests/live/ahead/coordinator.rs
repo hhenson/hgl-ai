@@ -4,27 +4,20 @@ use hgl_ai_proto::{Family, Verdict};
 use serde_json::{Value, json};
 
 impl Rig {
-    fn queue_forge(&self, landed: bool) -> FakeGh {
-        self.scripted(FakeGh::default(), landed)
+    fn queue_forge(&self, landed: bool) -> Fixture {
+        let fx = self.forge(&self.main);
+        if landed {
+            fx.api.state().pulls.get_mut(&7).unwrap().merged = Some(self.main.clone());
+        }
+        fx
     }
 
-    fn scripted(&self, gh: FakeGh, landed: bool) -> FakeGh {
-        let mut gh = gh
-            .on("git/ref/heads/main", &json!({"object":{"sha":self.main}}).to_string())
-            .on("reviewThreads", r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}"#);
-        let mut open = Vec::new();
-        for (pr, head) in [(9, &self.c), (8, &self.b), (7, &self.r.head)] {
-            let mut p: Value = serde_json::from_str(&pull(pr, head)).unwrap();
-            p["labels"] = json!([]);
-            if landed && pr == 7 {
-                p["merged"] = json!(true);
-                p["state"] = json!("closed");
-            } else {
-                open.push(p.clone());
-            }
-            gh = gh.on(&format!("pulls/{pr}"), &p.to_string());
-        }
-        gh.on("pulls?state=open", &json!(open).to_string())
+    async fn look(&self, coordinator: &mut Coordinator, fx: &Fixture) -> crate::Result<()> {
+        fx.run(async {
+            let forge = crate::forge::for_repo(&fx.gh, &fx.s, "demo")?;
+            Box::pin(coordinator.look(&forge, &fx.s, &self.r.b, &fx.s.coord_seat, "demo")).await
+        })
+        .await
     }
 
     async fn review(&self, pr: u64, head: &str, verdict: Verdict) {
@@ -47,13 +40,15 @@ impl Rig {
         n.repo = Some(r.repo);
         n.head = Some(r.head);
         n.issue = pr;
-        bus.send(&n).await.unwrap();
+        // Identical reviews in the same second must be distinct deliveries.
+        let (_, _, last) = bus.notes_window().await.unwrap();
+        bus.send_with_id(&n, &format!("review-{pr}-after-{last}"))
+            .await
+            .unwrap();
     }
 
     async fn reconcile(&self, coordinator: &mut Coordinator, landed: bool) -> crate::Result<()> {
-        let gh = self.queue_forge(landed);
-        let forge = crate::forge::for_repo(&gh, &self.s, "demo")?;
-        Box::pin(coordinator.look(&forge, &self.s, &self.r.b, &self.s.coord_seat, "demo")).await
+        self.look(coordinator, &self.queue_forge(landed)).await
     }
 
     async fn race(
@@ -64,23 +59,18 @@ impl Rig {
         reads: usize,
         change: &str,
     ) {
-        let mut p: Value = serde_json::from_str(&pull(pr, head)).unwrap();
-        p["labels"] = json!([]);
-        let path = format!("pulls/{pr}");
-        let mut gh = FakeGh::default();
-        for _ in 0..reads {
-            gh = gh.once(&path, &p.to_string());
-        }
-        if change == "draft" {
-            p["draft"] = json!(true);
-        } else {
-            p["labels"] = json!([{"name": "hold"}]);
-        }
-        let gh = self.scripted(gh.on(&path, &p.to_string()), false);
-        let forge = crate::forge::for_repo(&gh, &self.s, "demo").unwrap();
-        let result =
-            Box::pin(coordinator.look(&forge, &self.s, &self.r.b, &self.s.coord_seat, "demo"))
-                .await;
+        let fx = self.queue_forge(false);
+        assert_eq!(fx.api.state().pulls[&pr].head, head);
+        let draft = change == "draft";
+        fx.api
+            .change_on_read(&format!("pulls/{pr}"), reads + 1, move |r| {
+                if draft {
+                    r.pulls.get_mut(&pr).unwrap().draft = true;
+                } else {
+                    r.set_labels(pr, &["hold"]);
+                }
+            });
+        let result = self.look(coordinator, &fx).await;
         assert!(matches!(result, Err(crate::Error::Locked(_))), "{result:?}");
     }
 
@@ -534,10 +524,25 @@ async fn legacy_and_second_platform_failures_wait_for_the_author_and_one_new_rec
     t.r.stop().await;
 }
 
+async fn verify(
+    fx: &Fixture,
+    bus: &Bus,
+    pr: u64,
+    head: &str,
+    ids: &std::collections::BTreeSet<String>,
+) -> crate::Result<crate::land::citations::Verified> {
+    fx.run(async {
+        let forge = crate::forge::for_repo(&fx.gh, &fx.s, "demo")?;
+        Box::pin(crate::land::citations::verify(
+            &forge, &fx.s, bus, "demo", pr, head, ids,
+        ))
+        .await
+    })
+    .await
+}
+
 #[tokio::test]
 async fn land_citations_require_the_live_merge_tree_and_accept_a_projected_base() {
-    use crate::land::citations::verify;
-
     let mut t = Rig::start(false).await;
     let report = t.ask("7 8").await;
     let jobs = t.jobs().await;
@@ -563,15 +568,14 @@ async fn land_citations_require_the_live_merge_tree_and_accept_a_projected_base(
 
     t.main = t.land(&t.main, &t.r.head);
     assert_ne!(t.main, pos.base);
-    let gh = t.queue_forge(true);
-    let forge = crate::forge::for_repo(&gh, &t.s, "demo").unwrap();
-    let empty = verify(&forge, &t.s, bus, "demo", 8, &t.b, &Default::default())
+    let fx = t.queue_forge(true);
+    let empty = verify(&fx, bus, 8, &t.b, &Default::default())
         .await
         .unwrap();
     assert_eq!(empty.tree, pos.tree);
     assert!(empty.builds.is_empty());
     let untrusted = [good.clone()].into_iter().collect();
-    let err = verify(&forge, &t.s, bus, "demo", 8, &t.b, &untrusted)
+    let err = verify(&fx, bus, 8, &t.b, &untrusted)
         .await
         .unwrap_err()
         .to_string();
@@ -582,7 +586,7 @@ async fn land_citations_require_the_live_merge_tree_and_accept_a_projected_base(
     let ids = [good.clone(), "2333a1".into(), run.id.clone()]
         .into_iter()
         .collect();
-    let err = verify(&forge, &t.s, bus, "demo", 8, &t.b, &ids)
+    let err = verify(&fx, bus, 8, &t.b, &ids)
         .await
         .unwrap_err()
         .to_string();
@@ -591,27 +595,16 @@ async fn land_citations_require_the_live_merge_tree_and_accept_a_projected_base(
     }
     assert!(!err.contains(&good));
     let ids = [good].into_iter().collect();
-    let verified = verify(&forge, &t.s, bus, "demo", 8, &t.b, &ids)
-        .await
-        .unwrap();
+    let verified = verify(&fx, bus, 8, &t.b, &ids).await.unwrap();
     assert_eq!(verified.tree, pos.tree);
     assert!(verified.text().contains(&format!("base_sha {}", pos.base)));
-    let moved = FakeGh::default()
-        .once(
-            "git/ref/heads/main",
-            &json!({"object":{"sha":t.main}}).to_string(),
-        )
-        .on(
-            "git/ref/heads/main",
-            &json!({"object":{"sha":t.c}}).to_string(),
-        )
-        .on(
-            "pulls/8",
-            &pull(8, &t.b).replace("\"number\": 8", "\"labels\": [], \"number\": 8"),
-        );
-    let moved = crate::forge::for_repo(&moved, &t.s, "demo").unwrap();
+    let moved = t.queue_forge(true);
+    let changed = t.c.clone();
+    moved
+        .api
+        .change_on_read("branches/main", 2, move |r| r.main = changed);
     assert!(
-        verify(&moved, &t.s, bus, "demo", 8, &t.b, &ids)
+        verify(&moved, bus, 8, &t.b, &ids)
             .await
             .unwrap_err()
             .to_string()
@@ -650,7 +643,6 @@ async fn write_completion(
 
 #[tokio::test]
 async fn a_passing_gate_completion_cannot_override_another_runs_final_failure() {
-    use crate::land::citations::verify;
     use hgl_ai_proto::build::{RunRecord, reply_seat, run_key};
 
     let t = Rig::start(false).await;
@@ -685,10 +677,9 @@ async fn a_passing_gate_completion_cannot_override_another_runs_final_failure() 
     bus.build_put(&run_key(&job.id), &serde_json::to_vec(&record).unwrap())
         .await
         .unwrap();
-    let gh = t.queue_forge(false);
-    let forge = crate::forge::for_repo(&gh, &t.s, "demo").unwrap();
+    let fx = t.queue_forge(false);
     let ids = [job.id.clone()].into_iter().collect();
-    let error = verify(&forge, &t.s, bus, "demo", 7, &t.r.head, &ids)
+    let error = verify(&fx, bus, 7, &t.r.head, &ids)
         .await
         .unwrap_err()
         .to_string();
@@ -701,7 +692,6 @@ async fn a_passing_gate_completion_cannot_override_another_runs_final_failure() 
 
 #[tokio::test]
 async fn a_non_gate_citation_needs_the_winning_unfenced_builder_completion() {
-    use crate::land::citations::verify;
     use hgl_ai_proto::build::{BuildMove, RunRecord, move_key, run_key};
 
     let t = Rig::start(false).await;
@@ -719,10 +709,9 @@ async fn a_non_gate_citation_needs_the_winning_unfenced_builder_completion() {
     let delivery = 42;
     let proof = write_completion(bus, &job, &summary, delivery).await;
     let key = run_key(&job.id);
-    let gh = t.queue_forge(false);
-    let forge = crate::forge::for_repo(&gh, &t.s, "demo").unwrap();
+    let fx = t.queue_forge(false);
     let ids = [job.id.clone()].into_iter().collect();
-    let check = || verify(&forge, &t.s, bus, "demo", 7, &t.r.head, &ids);
+    let check = || verify(&fx, bus, 7, &t.r.head, &ids);
     let mut record = RunRecord {
         summary,
         completion: None,

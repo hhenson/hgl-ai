@@ -12,6 +12,7 @@ use super::train::parked_builder;
 use super::*;
 use crate::builds::at_ready::{self, Clock, Ports, Pull};
 use crate::builds::{GateBuilds, VerdictState};
+use crate::testutil::forgejo::Fixture;
 
 struct Scripted(Mutex<DateTime<Utc>>);
 
@@ -36,20 +37,26 @@ type Before<'a> =
     Box<dyn FnOnce() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'a>> + 'a>;
 
 struct TestPorts<'a> {
-    gh: &'a FakeGh,
+    fx: &'a Fixture,
     s: &'a crate::Settings,
     before: Mutex<Option<Before<'a>>>,
     /// Cancellations that fail, as a hub that does not answer.
     cancel_fails: &'a AtomicUsize,
 }
 
+async fn read_pull(fx: &Fixture, repo: &str, pr: u64) -> crate::Result<Pull> {
+    let p = fx
+        .run(crate::gate::fetch_pr(&fx.gh, &fx.s, repo, pr))
+        .await?;
+    Ok(Pull {
+        open: !p.merged && p.state == "open",
+        head: p.head,
+    })
+}
+
 impl Ports for TestPorts<'_> {
     async fn pull(&self, repo: &str, pr: u64) -> crate::Result<Pull> {
-        let p = crate::gate::fetch_pr(self.gh, self.s, repo, pr).await?;
-        Ok(Pull {
-            open: !p.merged && p.state == "open",
-            head: p.head,
-        })
+        read_pull(self.fx, repo, pr).await
     }
 
     async fn gate(
@@ -64,8 +71,18 @@ impl Ports for TestPorts<'_> {
         if let Some(before) = before {
             before().await;
         }
-        let (_, main, states) =
-            crate::builds::gate(self.gh, self.s, bus, builds, repo, pr, Some(head)).await?;
+        let (_, main, states) = self
+            .fx
+            .run(crate::builds::gate(
+                &self.fx.gh,
+                self.s,
+                bus,
+                builds,
+                repo,
+                pr,
+                Some(head),
+            ))
+            .await?;
         Ok((main, states))
     }
 
@@ -96,7 +113,10 @@ impl Rig {
         let r = GateRig::start(false).await?;
         parked_builder(&r).await;
         let mut s = settings();
-        s.repos = vec!["demo".into()];
+        s.repos = vec!["demo".into(), "other".into()];
+        for repo in ["demo", "other"] {
+            crate::testutil::on_forgejo(&mut s, repo, r._tmp.path());
+        }
         s.gates.entry("demo".into()).or_default().verdicts = vec![r.name.into()];
         Some(Rig {
             r,
@@ -106,13 +126,20 @@ impl Rig {
         })
     }
 
-    /// GitHub with the pull request at `head` and `main` at `main`.
-    fn forge(&self, head: &str, main: &str) -> FakeGh {
-        let pr = fixture("pr-open.json").replace(HEAD, head);
-        FakeGh::default().on("pulls/7", &pr).on(
-            "git/ref/heads/main",
-            &format!("{{\"object\":{{\"sha\":\"{main}\"}}}}"),
-        )
+    /// A separate Forgejo snapshot for each concurrent view of the pull request.
+    fn forge(&self, head: &str, main: &str) -> Fixture {
+        let fx = Fixture::new(&["demo", "other"]);
+        fx.api.set(|r| {
+            r.main = main.into();
+            r.pull(7, head);
+        });
+        fx
+    }
+
+    fn closed_forge(&self, head: &str) -> Fixture {
+        let fx = self.forge(head, &self.r.m1);
+        fx.api.set(|r| r.issue(7).closed = true);
+        fx
     }
 
     /// A `ready` note from `w1` to the controller, as the clock stands.
@@ -130,9 +157,9 @@ impl Rig {
         self.r.b.send(&n).await.unwrap();
     }
 
-    async fn look(&self, gh: &FakeGh) {
+    async fn look(&self, fx: &Fixture) {
         let ports = TestPorts {
-            gh,
+            fx,
             s: &self.s,
             cancel_fails: &self.cancel_fails,
             before: Mutex::new(None),
@@ -253,10 +280,10 @@ async fn two_coordinators_and_a_restart_ask_once() {
     let Some(t) = Rig::start().await else { return };
     let (h1, m1) = (t.r.head.clone(), t.r.m1.clone());
     t.ready(&h1, "[codex] Ready").await;
-    let gh = t.forge(&h1, &m1);
+    let fx = t.forge(&h1, &m1);
     // Two looks at once: the lease and the claim leave one build.
     let ports = TestPorts {
-        gh: &gh,
+        fx: &fx,
         s: &t.s,
         cancel_fails: &t.cancel_fails,
         before: Mutex::new(None),
@@ -287,10 +314,10 @@ async fn two_coordinators_and_a_restart_ask_once() {
         .await
         .unwrap();
     // Within the minute its coordinator may still be in the ask: nothing is asked again.
-    t.look(&gh).await;
+    t.look(&fx).await;
     assert!(!t.ledger().await.contains("\"asked\":true"));
     t.clock.advance(TimeDelta::seconds(61));
-    t.look(&gh).await;
+    t.look(&fx).await;
     assert_eq!(t.jobs().await.len(), 1);
     assert!(t.ledger().await.contains("\"asked\":true"));
     t.r.stop().await;
@@ -302,18 +329,18 @@ async fn two_coordinators_and_a_restart_ask_once() {
 async fn a_claim_left_unasked_is_asked_once_whatever_the_cursor_says() {
     let Some(t) = Rig::start().await else { return };
     let (h1, m1) = (t.r.head.clone(), t.r.m1.clone());
-    let gh = t.forge(&h1, &m1);
+    let fx = t.forge(&h1, &m1);
     let at = hgl_ai_proto::utc_stamp(t.clock.now());
     t.put_ledger(serde_json::json!({
         "cursor": 1_000_000,
         "prs": {"demo#7": {"head": h1, "author": "w1", "at": at}},
     }))
     .await;
-    t.look(&gh).await;
+    t.look(&fx).await;
     assert!(t.jobs().await.is_empty(), "inside the minute");
     t.clock.advance(TimeDelta::seconds(61));
-    t.look(&gh).await;
-    t.look(&gh).await;
+    t.look(&fx).await;
+    t.look(&fx).await;
     assert_eq!(t.jobs().await.len(), 1);
     assert!(t.ledger().await.contains("\"asked\":true"));
     // A claim at a head the pull request has left is not asked at all.
@@ -336,9 +363,9 @@ async fn a_claim_left_unasked_is_asked_once_whatever_the_cursor_says() {
 async fn a_build_sent_before_a_restart_is_still_stopped_by_a_newer_ready() {
     let Some(t) = Rig::start().await else { return };
     let (h1, m1) = (t.r.head.clone(), t.r.m1.clone());
-    let gh = t.forge(&h1, &m1);
+    let fx = t.forge(&h1, &m1);
     let ports = TestPorts {
-        gh: &gh,
+        fx: &fx,
         s: &t.s,
         cancel_fails: &t.cancel_fails,
         before: Mutex::new(None),
@@ -399,8 +426,8 @@ async fn a_landing_goes_ahead_of_a_build_asked_at_ready_and_never_loses_one_it_a
     let Some(t) = Rig::start().await else { return };
     let (h1, m1) = (t.r.head.clone(), t.r.m1.clone());
     t.ready(&h1, "[codex] Ready").await;
-    let gh = t.forge(&h1, &m1);
-    t.look(&gh).await;
+    let fx = t.forge(&h1, &m1);
+    t.look(&fx).await;
     let at_ready_id = t.jobs().await[0].0.id.clone();
     // The landing asks for the pair still queued at Ready: that build is taken over, so
     // the landing's is a job a builder starts before every one asked at Ready.
@@ -451,9 +478,9 @@ async fn a_failed_build_goes_to_the_author_once_whatever_the_review_says() {
     let Some(t) = Rig::start().await else { return };
     let (h1, m1) = (t.r.head.clone(), t.r.m1.clone());
     t.ready(&h1, "[codex] Ready").await;
-    let gh = t.forge(&h1, &m1);
-    t.look(&gh).await;
-    t.look(&gh).await;
+    let fx = t.forge(&h1, &m1);
+    t.look(&fx).await;
+    t.look(&fx).await;
     assert!(t.notes_to("w1").await.is_empty(), "nothing has failed yet");
     // The builder's summary and verdict: the step `check` failed.
     let jobs = t.jobs().await;
@@ -472,7 +499,7 @@ async fn a_failed_build_goes_to_the_author_once_whatever_the_review_says() {
     let value = format!("{h1} {m1} fail {id} parked r{rev} step check failed");
     t.r.b.state_put(&key, &value).await.unwrap();
     let mut loser = OnPull::new(TestPorts {
-        gh: &gh,
+        fx: &fx,
         s: &t.s,
         before: Mutex::new(None),
         cancel_fails: &t.cancel_fails,
@@ -483,8 +510,8 @@ async fn a_failed_build_goes_to_the_author_once_whatever_the_review_says() {
         .unwrap();
     assert!(t.notes_to("w1").await.is_empty());
     assert!(t.ledger().await.contains("demo#7"));
-    t.look(&gh).await;
-    t.look(&gh).await;
+    t.look(&fx).await;
+    t.look(&fx).await;
     let told = t.notes_to("w1").await;
     assert_eq!(told.len(), 1, "{told:?}");
     assert_eq!(told[0].sender.as_str(), t.s.coord_seat.as_str());
@@ -502,22 +529,22 @@ async fn a_repository_may_turn_it_off_and_an_old_ready_is_left_alone() {
         return;
     };
     let (h1, m1) = (t.r.head.clone(), t.r.m1.clone());
-    let gh = t.forge(&h1, &m1);
+    let fx = t.forge(&h1, &m1);
     // Off for the repository: no build.
     t.s.gates.get_mut("demo").unwrap().at_ready = false;
     t.ready(&h1, "[codex] Ready").await;
-    t.look(&gh).await;
+    t.look(&fx).await;
     assert!(t.jobs().await.is_empty());
     // On again after the window: that Ready is older than it, and is the controller's to
     // start by hand.
     t.s.gates.get_mut("demo").unwrap().at_ready = true;
     t.clock.advance(TimeDelta::hours(7));
-    t.look(&gh).await;
+    t.look(&fx).await;
     assert!(t.jobs().await.is_empty());
     // One at the head and in the window is asked; its record goes after the window of
     // scripted time, build or not.
     t.ready(&h1, "[codex] Ready now").await;
-    t.look(&gh).await;
+    t.look(&fx).await;
     assert_eq!(t.jobs().await.len(), 1);
     assert!(
         t.r.b
@@ -529,7 +556,7 @@ async fn a_repository_may_turn_it_off_and_an_old_ready_is_left_alone() {
             .contains("demo#7")
     );
     t.clock.advance(TimeDelta::hours(49));
-    t.look(&gh).await;
+    t.look(&fx).await;
     let kept = t.r.b.state_get(at_ready::KEY).await.unwrap().unwrap().value;
     assert!(!kept.contains("demo#7"), "{kept}");
     t.r.stop().await;
@@ -564,17 +591,17 @@ async fn an_obsolete_cancel_never_reaches_another_repositorys_build_at_the_same_
     let h2 = commit_on(&t.r.seed, "feature", &m1, "g.txt", "two\n");
     t.ready(&h2, "[codex] Ready two").await;
     // The other repository's pull request is read as its own: still open at that head.
-    let forge = FakeGh::default()
-        .on(
-            "/other/pulls/7",
-            &fixture("pr-open.json").replace(HEAD, &h1),
-        )
-        .on("pulls/7", &fixture("pr-open.json").replace(HEAD, &h2))
-        .on(
-            "git/ref/heads/main",
-            &format!("{{\"object\":{{\"sha\":\"{m1}\"}}}}"),
-        );
+    let forge = t.forge(&h2, &m1);
+    let other = forge.s.full("other");
+    forge.api.repo(&other).pull(7, &h1);
     t.look(&forge).await;
+    assert!(
+        forge
+            .api
+            .calls()
+            .iter()
+            .any(|c| c.path == format!("repos/{other}/pulls/7"))
+    );
     let jobs = t.jobs().await;
     assert_eq!(jobs[0].1.as_ref().unwrap().status, BuildStatus::NotRun);
     let theirs = hgl_ai_build::store::run_get(&t.r.b, &job.id)
@@ -589,18 +616,14 @@ async fn an_obsolete_cancel_never_reaches_another_repositorys_build_at_the_same_
 /// process went away after the send.
 /// Its pull requests are read from the forge as it stood (`.0`) until the gate has run, and
 /// as it stands later (`.1`) after.
-struct ErrAfterSend<'a>(TestPorts<'a>, &'a FakeGh, std::sync::atomic::AtomicBool);
+struct ErrAfterSend<'a>(TestPorts<'a>, &'a Fixture, std::sync::atomic::AtomicBool);
 
 impl Ports for ErrAfterSend<'_> {
     async fn pull(&self, repo: &str, pr: u64) -> crate::Result<Pull> {
         if !self.2.load(Ordering::SeqCst) {
             return self.0.pull(repo, pr).await;
         }
-        let p = crate::gate::fetch_pr(self.1, self.0.s, repo, pr).await?;
-        Ok(Pull {
-            open: !p.merged && p.state == "open",
-            head: p.head,
-        })
+        read_pull(self.1, repo, pr).await
     }
 
     async fn gate(
@@ -643,7 +666,7 @@ async fn an_older_ask_that_sends_and_stops_is_cancelled_by_another_coordinators_
     // The older ask comes out of the gate and sends; its process ends with nothing written.
     let late = t.forge(&h1, &m1);
     let ports = TestPorts {
-        gh: &late,
+        fx: &late,
         s: &t.s,
         cancel_fails: &t.cancel_fails,
         before: Mutex::new(None),
@@ -654,8 +677,8 @@ async fn an_older_ask_that_sends_and_stops_is_cancelled_by_another_coordinators_
     assert_eq!(jobs.len(), 2);
     assert!(jobs.iter().all(|(_, run)| queued(run)));
     // Another coordinator's look.
-    let gh = t.forge(&h2, &m1);
-    t.look(&gh).await;
+    let fx = t.forge(&h2, &m1);
+    t.look(&fx).await;
     let jobs = t.jobs().await;
     let by_head = |h: &str| jobs.iter().find(|(j, _)| j.head == h).unwrap();
     assert_eq!(by_head(&h1).1.as_ref().unwrap().status, BuildStatus::NotRun);
@@ -681,14 +704,14 @@ async fn an_older_ask_whose_gate_fails_after_the_send_is_cancelled_by_a_look() {
     t.clock.advance(TimeDelta::seconds(61));
     let (old, new) = (t.forge(&h1, &m1), t.forge(&h2, &m1));
     let newer = TestPorts {
-        gh: &new,
+        fx: &new,
         s: &t.s,
         cancel_fails: &t.cancel_fails,
         before: Mutex::new(None),
     };
     let older = ErrAfterSend(
         TestPorts {
-            gh: &old,
+            fx: &old,
             s: &t.s,
             cancel_fails: &t.cancel_fails,
             before: Mutex::new(None),
@@ -798,12 +821,11 @@ impl Ports for OnPull<'_> {
     }
 }
 
-fn pulls_read(gh: &FakeGh) -> usize {
-    gh.calls
-        .lock()
-        .unwrap()
+fn pulls_read(fx: &Fixture) -> usize {
+    fx.api
+        .calls()
         .iter()
-        .filter(|c| c.contains("pulls/7"))
+        .filter(|c| c.path.ends_with("/pulls/7"))
         .count()
 }
 
@@ -833,7 +855,7 @@ async fn a_look_reads_the_forge_once_for_a_queued_build_and_leaves_an_open_head(
     assert_eq!(pulls_read(&back), 1);
     assert!(queued(&t.jobs().await[0].1));
     // Nothing queued is left: no read.
-    let closed = closed_forge(&h1);
+    let closed = t.closed_forge(&h1);
     t.look(&closed).await;
     assert_eq!(pulls_read(&closed), 1);
     assert_eq!(
@@ -844,15 +866,6 @@ async fn a_look_reads_the_forge_once_for_a_queued_build_and_leaves_an_open_head(
     t.look(&after).await;
     assert_eq!(pulls_read(&after), 0);
     t.r.stop().await;
-}
-
-fn closed_forge(head: &str) -> FakeGh {
-    FakeGh::default().on(
-        "pulls/7",
-        &fixture("pr-open.json")
-            .replace(HEAD, head)
-            .replace("\"state\": \"open\"", "\"state\": \"closed\""),
-    )
 }
 
 /// The pull request moves to another head, or closes, with no newer Ready: the claim still
@@ -888,7 +901,7 @@ async fn a_head_move_or_a_closure_cancels_the_build_its_claim_still_names() {
     let jobs = t.jobs().await;
     assert_eq!(jobs.len(), 2);
     assert!(queued(&jobs[1].1));
-    t.look(&closed_forge(&h2)).await;
+    t.look(&t.closed_forge(&h2)).await;
     assert_eq!(
         t.jobs().await[1].1.as_ref().unwrap().status,
         BuildStatus::NotRun
@@ -908,7 +921,7 @@ async fn a_look_never_cancels_a_build_a_landing_took_over() {
     t.look(&t.forge(&h1, &m1)).await;
     let key = t.r.b.state_keys("gate.build.").await.unwrap().remove(0);
     // The landing writes its marker between the look's read of the run and its cancel.
-    let gh = t.forge(&"2".repeat(40), &m1);
+    let fx = t.forge(&"2".repeat(40), &m1);
     let (b, dkey) = (&t.r.b, key.clone());
     let during = async move {
         let e = b.state_get(&dkey).await.unwrap().unwrap();
@@ -917,7 +930,7 @@ async fn a_look_never_cancels_a_build_a_landing_took_over() {
         b.state_put(&dkey, &d.to_string()).await.unwrap();
     };
     let ports = OnPull::new(TestPorts {
-        gh: &gh,
+        fx: &fx,
         s: &t.s,
         cancel_fails: &t.cancel_fails,
         before: Mutex::new(None),
@@ -929,7 +942,7 @@ async fn a_look_never_cancels_a_build_a_landing_took_over() {
     assert!(queued(&t.jobs().await[0].1), "the landing's job is kept");
     drop(ports);
     // And every later look.
-    t.look(&gh).await;
+    t.look(&fx).await;
     assert!(queued(&t.jobs().await[0].1));
     t.r.stop().await;
 }
@@ -980,7 +993,7 @@ async fn a_ledger_with_a_stopping_list_loads() {
 /// An at-Ready sender made its run and stopped before it marked the intent sent: the pair
 /// is queued and unsent, and the pull request has moved on. Returns the rig, the intent's key,
 /// and a forge showing the pull request elsewhere.
-async fn queued_unsent(t: &Rig) -> (String, FakeGh) {
+async fn queued_unsent(t: &Rig) -> (String, Fixture) {
     let (h1, m1) = (t.r.head.clone(), t.r.m1.clone());
     t.ready(&h1, "[codex] Ready").await;
     t.look(&t.forge(&h1, &m1)).await;
@@ -999,10 +1012,10 @@ async fn queued_unsent(t: &Rig) -> (String, FakeGh) {
 async fn a_takeover_after_the_look_read_the_dispatch_leaves_the_adopted_job() {
     let Some(t) = Rig::start().await else { return };
     let (h1, m1) = (t.r.head.clone(), t.r.m1.clone());
-    let (key, gh) = queued_unsent(&t).await;
+    let (key, fx) = queued_unsent(&t).await;
     let t_ref = &t;
     let ports = OnPull::new(TestPorts {
-        gh: &gh,
+        fx: &fx,
         s: &t.s,
         cancel_fails: &t.cancel_fails,
         before: Mutex::new(None),
@@ -1022,7 +1035,7 @@ async fn a_takeover_after_the_look_read_the_dispatch_leaves_the_adopted_job() {
         serde_json::from_str(&t.r.b.state_get(&key).await.unwrap().unwrap().value).unwrap();
     assert!(d.get("at_ready").is_none(), "{d}");
     drop(ports);
-    t.look(&gh).await;
+    t.look(&fx).await;
     assert!(queued(&t.jobs().await[0].1));
     t.r.stop().await;
 }
@@ -1034,10 +1047,10 @@ async fn a_takeover_after_the_look_read_the_dispatch_leaves_the_adopted_job() {
 async fn a_takeover_after_the_look_fenced_the_dispatch_asks_its_own_job() {
     let Some(t) = Rig::start().await else { return };
     let (h1, m1) = (t.r.head.clone(), t.r.m1.clone());
-    let (_key, gh) = queued_unsent(&t).await;
+    let (_key, fx) = queued_unsent(&t).await;
     let t_ref = &t;
     let ports = OnPull::new(TestPorts {
-        gh: &gh,
+        fx: &fx,
         s: &t.s,
         cancel_fails: &t.cancel_fails,
         before: Mutex::new(None),
@@ -1058,7 +1071,7 @@ async fn a_takeover_after_the_look_fenced_the_dispatch_asks_its_own_job() {
         "the landing's own job"
     );
     drop(ports);
-    t.look(&gh).await;
+    t.look(&fx).await;
     assert!(queued(&t.jobs().await[1].1));
     t.r.stop().await;
 }

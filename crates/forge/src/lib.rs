@@ -150,6 +150,7 @@ pub fn short(sha: &str) -> &str {
 pub struct GateRules {
     /// A clean review receipt from another family is required (ROLE-11).
     pub receipt: bool,
+    pub carry_same_patch: bool,
     pub owner_bar: bool,
     /// Under `owner_bar`, the path prefixes whose change needs the sign-off; empty: every
     /// change ([`hgl_ai_config::github::RepoGate::signoff_paths`]).
@@ -471,6 +472,7 @@ impl Settings {
         global_paths.extend(r.global_paths.iter().cloned());
         GateRules {
             receipt: r.review_receipt,
+            carry_same_patch: r.carry_same_patch,
             owner_bar: r.owner_bar,
             signoff_paths: r.signoff_paths,
             owner_question_labels: r.owner_question_labels,
@@ -523,6 +525,14 @@ impl Settings {
             .cloned()
             .unwrap_or_default()
             .auto_land_block_labels
+    }
+
+    /// Reject explicit working-repository overrides before any hub or forge access.
+    pub fn ensure_not_tap(&self, repo: &str) -> Result<()> {
+        if repo.eq_ignore_ascii_case(&self.tap.repo) {
+            return Err(invalid("the tap is a publication target only"));
+        }
+        Ok(())
     }
 
     /// Whether the train is allowed to operate on this configured repository.

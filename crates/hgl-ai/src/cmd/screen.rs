@@ -126,7 +126,10 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             RuleCmd::List { markdown: true, .. } => {
                 let rules = bus.screen_rules().await?;
                 let counts = bus.screen_rule_counts().await?;
-                print!("{}", listing::markdown(&rules, &counts, chrono::Utc::now()));
+                print!(
+                    "{}",
+                    listing::markdown(&rules, Some(&counts), chrono::Utc::now())
+                );
             }
             RuleCmd::List { .. } => {
                 let rules = bus.screen_rules().await?;

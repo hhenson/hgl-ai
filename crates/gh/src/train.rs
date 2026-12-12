@@ -6324,8 +6324,7 @@ mod tests {
 
     #[tokio::test]
     async fn external_departure_authenticates_the_latest_note() {
-        use crate::exec::fake::FakeGh;
-        let settings = crate::testutil::settings();
+        use crate::testutil::forgejo::Fixture;
         let head = "a".repeat(40);
         let ahead = "b".repeat(40);
         let car = Car {
@@ -6345,45 +6344,37 @@ mod tests {
             unproven: false,
             tool_merges: vec![],
         };
+        let departed = async |author: &str, body: &str, car: &Car| {
+            let fx = Fixture::new(&["alpha"]);
+            fx.api.set(|r| {
+                r.issue(7).comments = vec![serde_json::json!(
+                    {"id":1,"user":{"login":author},"created_at":"2026-11-29T01:00:00Z","body":body}
+                )];
+            });
+            let result = fx
+                .run(external_departure(&fx.gh, &fx.s, "alpha", car))
+                .await
+                .unwrap();
+            let calls = fx.api.calls();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(
+                calls[0].path,
+                format!("repos/{}/issues/7/comments", fx.s.full("alpha"))
+            );
+            result
+        };
+        let settings = crate::testutil::settings();
+        let author = settings.note_authors[0].clone();
         let own = format!(
             "[{}] Sent back: alpha#7 at {} merge {}",
             settings.controller_runtime, head, ahead
         );
-        let comment = |author: &str, body: &str| {
-            serde_json::json!([{"user":{"login":author},"created_at":"2026-11-29T01:00:00Z","body":body}]).to_string()
-        };
-        let gh = FakeGh::default().on("comments?", &comment(&settings.note_authors[0], &own));
-        assert!(
-            !external_departure(&gh, &settings, "alpha", &car)
-                .await
-                .unwrap()
-        );
+        assert!(!departed(&author, &own, &car).await);
         let mut reset_car = car.clone();
         reset_car.asked = None;
-        let gh = FakeGh::default().on(
-            "comments?",
-            &comment(&settings.note_authors[0], &format!("  {own}")),
-        );
-        assert!(
-            !external_departure(&gh, &settings, "alpha", &reset_car)
-                .await
-                .unwrap()
-        );
-        let gh = FakeGh::default().on("comments?", &comment("foreign", "[codex] Blocked: alpha#7"));
-        assert!(
-            !external_departure(&gh, &settings, "alpha", &car)
-                .await
-                .unwrap()
-        );
-        let gh = FakeGh::default().on(
-            "comments?",
-            &comment(&settings.note_authors[0], "[codex] Blocked: alpha#7"),
-        );
-        assert!(
-            external_departure(&gh, &settings, "alpha", &car)
-                .await
-                .unwrap()
-        );
+        assert!(!departed(&author, &format!("  {own}"), &reset_car).await);
+        assert!(!departed("foreign", "[codex] Blocked: alpha#7", &car).await);
+        assert!(departed(&author, "[codex] Blocked: alpha#7", &car).await);
     }
 
     #[test]
@@ -6717,7 +6708,7 @@ mod tests {
 
     #[tokio::test]
     async fn infrastructure_ready_survives_approval_at_own_and_an_unread_batch_gap() {
-        use crate::{bot::NoteState, exec::fake::FakeGh};
+        use crate::{bot::NoteState, testutil::forgejo::Fixture};
         use serde_json::json;
         let settings = crate::testutil::settings();
         let (mut infos, _, _) = crate::table::parse_batch(
@@ -6773,18 +6764,37 @@ mod tests {
             (json!([ready, sent_back("stranger"), approved]), true),
             (json!([approved]), false),
         ] {
-            let gh = FakeGh::default().on("issues/11/comments?", &comments.to_string());
+            let fx = Fixture::new(&["alpha"]);
+            fx.api.set(|r| {
+                r.issue(11).comments = comments
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .zip(1..)
+                    .map(|(c, id)| {
+                        let mut c = c.clone();
+                        c["id"] = id.into();
+                        c
+                    })
+                    .collect();
+            });
             let mut incomplete = info.clone();
-            complete_departed_ready(
-                &gh,
-                &settings,
+            fx.run(complete_departed_ready(
+                &fx.gh,
+                &fx.s,
                 "alpha",
                 std::slice::from_mut(&mut incomplete),
                 &left,
-            )
+            ))
             .await
             .unwrap();
             assert_eq!(ready_candidate(&incomplete, &left).is_some(), stands);
+            let calls = fx.api.calls();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(
+                calls[0].path,
+                format!("repos/{}/issues/11/comments", fx.s.full("alpha"))
+            );
         }
         info.row.head = "b".repeat(40);
         assert!(!missing_carried_ready(info, &left));
