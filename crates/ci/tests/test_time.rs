@@ -135,6 +135,41 @@ fn unit() { tokio::time::Instant::now(); std::time::Instant::now(); }
 }
 
 #[test]
+fn counts_platform_unit_modules_and_excludes_platform_integration() {
+    let repo = Fixture::new();
+    repo.init();
+    repo.write(
+        "crates/demo/src/lib.rs",
+        r#"
+#[cfg(unix)]
+fn production() { Command::new("production"); }
+#[cfg(not(unix))]
+fn elsewhere() { Command::new("production"); }
+#[cfg(all(test, unix))]
+mod unix_unit;
+#[cfg(all(test, target_os = "macos"))]
+mod macos_unit { fn unit() { Command::new("unit"); } }
+#[cfg(all(test, feature = "integration-tests", unix))]
+mod live;
+#[cfg(all(unix, feature = "integration-tests"))]
+fn live_case() { Command::new("live"); }
+"#,
+    );
+    let unit = "crates/demo/src/unix_unit.rs";
+    repo.write(unit, "fn unit() { Command::new(\"unit\"); }\n");
+    repo.write(
+        "crates/demo/src/live.rs",
+        "fn live() { Command::new(\"live\"); }\n",
+    );
+    repo.stage();
+    let (stdout, _) = assert_output(repo.check(COMMAND, &["--print"]), 0, &[]);
+    assert_eq!(
+        stdout,
+        format!("process\tcrates/demo/src/lib.rs\t1\tTODO\nprocess\t{unit}\t1\tTODO\n")
+    );
+}
+
+#[test]
 fn named_watchdogs_are_ignored() {
     let repo = Fixture::new();
     repo.init();

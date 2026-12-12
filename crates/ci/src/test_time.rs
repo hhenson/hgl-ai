@@ -33,10 +33,19 @@ const WATCHDOGS: &[&str] = &[
     "stop",
 ];
 
-fn compiled_under_test(expression: &str) -> bool {
+/// The `target_os` values the workspace supports; both are `unix`.
+const PLATFORMS: &[&str] = &["linux", "macos"];
+
+fn holds(expression: &str, test: bool, os: &str) -> bool {
     let expression = expression.trim();
     if expression == "test" {
+        return test;
+    }
+    if expression == "unix" {
         return true;
+    }
+    if let Some(target) = re!(r#"^target_os\s*=\s*"([^"]*)"$"#).captures(expression) {
+        return &target[1] == os;
     }
     let Some(call) = re!(r"^(not|all|any)\s*\(").captures(expression) else {
         return false;
@@ -44,11 +53,19 @@ fn compiled_under_test(expression: &str) -> bool {
     let Some(args) = predicate_args(expression, &call) else {
         return false;
     };
+    let mut parts = split_predicates(args).into_iter();
     match &call[1] {
-        "not" => !compiled_under_test(args),
-        "all" => split_predicates(args).into_iter().all(compiled_under_test),
-        _ => split_predicates(args).into_iter().any(compiled_under_test),
+        "not" => !holds(args, test, os),
+        "all" => parts.all(|part| holds(part, test, os)),
+        _ => parts.any(|part| holds(part, test, os)),
     }
+}
+
+/// Whether some supported platform compiles the item only for its tests.
+fn compiled_under_test(expression: &str) -> bool {
+    PLATFORMS
+        .iter()
+        .any(|os| holds(expression, true, os) && !holds(expression, false, os))
 }
 
 pub(crate) fn feature_only(expression: &str) -> bool {
