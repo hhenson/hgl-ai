@@ -5107,7 +5107,7 @@ async fn a_drain_during_the_running_claim_keeps_the_job_queued() {
 /// X2 and holds A, sent after them. Retirement returns A, which a former process then
 /// takes. The incoming builder holds B, sent later. B waits for A when X1 ends and is
 /// acknowledged (its run marker goes before its ack) and frees a slot, and after X2 ends
-/// and the outgoing builder exits. When A comes back, A runs before B.
+/// and the outgoing builder exits. When A comes back, it gets the first slot.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_handover_keeps_a_later_job_behind_an_older_one_held_elsewhere() {
     let Some(mut r) = Rig::start_with(Opts {
@@ -5172,7 +5172,8 @@ async fn a_handover_keeps_a_later_job_behind_an_older_one_held_elsewhere() {
     assert!(took[0].note.body.contains(&a.id), "{:?}", took[0].note);
     r.bus.state_del(&gate).await.unwrap();
 
-    let (in_stop, _in_hup, incoming) = r.incoming(&cfg, None);
+    r.settings.wait_for_outgoing = true;
+    let (lane, in_stop, incoming) = lane_holding(&r, 2);
     let _ = r.hup.send(true);
     until("the incoming builder did not take the label", || async {
         r.bus
@@ -5216,6 +5217,7 @@ async fn a_handover_keeps_a_later_job_behind_an_older_one_held_elsewhere() {
         queued(&r, &b.id).await == Some((1, why.to_string()))
     })
     .await;
+    assert_eq!(lane.first_dispatch.get(), None);
     assert!(
         !marks(&r).iter().any(|m| m.starts_with("quick ")),
         "{:?}",
@@ -5227,10 +5229,14 @@ async fn a_handover_keeps_a_later_job_behind_an_older_one_held_elsewhere() {
         let s = r.receipt(id).await;
         assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
     }
-    let quick: Vec<String> = marks(&r)
+    // Both slots are free. The lane must dispatch A first, but independent
+    // checkouts and input verification can put either shell at the marks file first.
+    assert_eq!(lane.first_dispatch.get(), Some(&a.id));
+    let mut quick: Vec<String> = marks(&r)
         .into_iter()
         .filter(|m| m.starts_with("quick "))
         .collect();
+    quick.sort();
     assert_eq!(
         quick,
         [format!("quick {}", a.id), format!("quick {}", b.id)]
