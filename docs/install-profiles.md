@@ -197,9 +197,10 @@ The [recipe](../recipes/hgl-ai.toml) supplies this FORGE-5 coverage.
 Keep `verdicts_skip_paths` empty. Both verdicts must pass for the head on
 current main under the active recipe before hosted checks become advisory.
 The Linux `forge-reads-integration` step rehearses the gate, restart and
-rollback on disposable services. Run it with subordinate UID and GID mappings
-for `unshare --map-auto`. Require `PASSED two-UID landing rehearsal` in the
-log before cutover. A skip leaves caller access to the token unverified.
+rollback on disposable services. It runs the caller with
+`podman unshare unshare --setuid 1`. The recipe sets `HGL_AI_REQUIRE_TWO_UID=1`
+so an unavailable caller fails the step. Check the Linux verdict log at the
+landing head for `PASSED two-UID landing rehearsal`.
 Also verify account separation and a missing receipt refusal through the
 installed helper before switching protection.
 

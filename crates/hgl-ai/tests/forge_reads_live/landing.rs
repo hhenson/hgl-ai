@@ -565,26 +565,29 @@ async fn protected_landing_needs_independent_review_even_with_passing_builds() {
 async fn separate_caller_cannot_read_the_lander_token() {
     use std::os::unix::fs::PermissionsExt;
     let caller = || {
-        let mut cmd = Command::new("unshare");
-        // --map-root-user denies setgroups, which --setgid would call.
-        // Keep the caller's groups. Mode 0600 isolates by UID alone.
-        cmd.env_clear().env("PATH", "/usr/bin:/bin").args([
-            "--map-root-user",
-            "--map-auto",
-            "--setuid",
-            "1",
-        ]);
+        let mut cmd = Command::new("podman");
+        cmd.env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .args(["unshare", "unshare", "--setuid", "1"]);
         cmd
+    };
+    let unavailable = |why: &str| {
+        assert!(
+            std::env::var_os("HGL_AI_REQUIRE_TWO_UID").is_none(),
+            "FAILED two-UID landing rehearsal: {why}"
+        );
+        eprintln!("SKIPPED two-UID landing rehearsal: {why}");
     };
     match caller().args(["id", "-u"]).output() {
         Ok(o) if o.status.success() => assert_eq!(ok(&o).trim(), "1"),
         result => {
             let why = result.map(|o| text(&o)).unwrap_or_else(|e| e.to_string());
-            eprintln!("SKIPPED two-UID landing rehearsal: {why}");
+            unavailable(why.trim());
             return;
         }
     }
     let Some(fleet) = Fleet::start().await else {
+        unavailable("missing Forgejo or JetStream");
         return;
     };
     let d = Drill::start(fleet).await;
