@@ -140,13 +140,22 @@ impl ForgejoForge<'_> {
         Ok(out)
     }
 
+    /// The ID of the label `name` names, matched ignoring ASCII case as `labels::migrate`
+    /// folds it. Two labels that differ only in case are ambiguous: refused, not guessed at.
     async fn label_id(&self, repo: &str, name: &str) -> Result<Option<u64>> {
-        Ok(self
-            .label_ids(repo)
-            .await?
-            .into_iter()
-            .find(|(n, _)| n == name)
-            .map(|(_, id)| id))
+        let mut found = None;
+        for (n, id) in self.label_ids(repo).await? {
+            if !n.eq_ignore_ascii_case(name) {
+                continue;
+            }
+            if found.is_some() {
+                return Err(invalid(format!(
+                    "{repo}: more than one label matches {name} ignoring case"
+                )));
+            }
+            found = Some(id);
+        }
+        Ok(found)
     }
 
     async fn comment(&self, repo: &str, number: u64, body: &str) -> Result<CommentOutcome> {
@@ -547,12 +556,20 @@ impl ForgeWrite for ForgejoForge<'_> {
     }
 
     async fn repo_label_names(&self, repo: &str) -> Result<Vec<String>> {
-        Ok(self
-            .label_ids(repo)
-            .await?
-            .into_iter()
-            .map(|(n, _)| n)
-            .collect())
+        let known = self.label_ids(repo).await?;
+        // A case clash makes the migration's plan ambiguous: refused here, so a plan that
+        // reads it writes nothing, rather than failing partway through its renames.
+        for (i, (a, _)) in known.iter().enumerate() {
+            if let Some((b, _)) = known[i + 1..]
+                .iter()
+                .find(|(b, _)| a.eq_ignore_ascii_case(b))
+            {
+                return Err(invalid(format!(
+                    "{repo}: labels {a} and {b} differ only in case"
+                )));
+            }
+        }
+        Ok(known.into_iter().map(|(n, _)| n).collect())
     }
 
     async fn rename_label(&self, repo: &str, from: &str, to: &str) -> Result<()> {
