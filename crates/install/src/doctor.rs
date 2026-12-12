@@ -1508,6 +1508,9 @@ async fn run_inner(
         });
     }
     out.push(git_check(sys, cfg.is_some() && !no_client));
+    if !builder_only && let Some(check) = cfg.as_ref().and_then(forge_table_check) {
+        out.push(check);
+    }
     // `gh` is the client's (and, with a token, the coordinator's).
     if builder_only || (client_user.is_some() && token_file.is_none()) {
         return out;
@@ -1555,6 +1558,22 @@ async fn run_inner(
         }
     }
     out
+}
+
+/// With no `[forge]` table every repository resolves to GitHub by default, so its commands
+/// ask `gh`; say so, as their sign-in refusal does (hgl-ai#1894).
+fn forge_table_check(cfg: &Config) -> Option<Check> {
+    if cfg.forge.is_some() || cfg.github.repos.is_empty() {
+        return None;
+    }
+    Some(Check::warn(
+        "forge profile",
+        format!(
+            "no `[forge]` table: {} resolve to GitHub only by that default",
+            cfg.github.repos.join(", ")
+        ),
+        "give the configuration a `[forge]` default profile for the forge that serves them",
+    ))
 }
 
 /// One configured GitHub CLI host to probe, or the legacy host for an empty inventory.
@@ -3697,9 +3716,17 @@ Max locked memory         8388608              8388608              bytes
             b.level == Level::Warn && b.detail.starts_with("cannot test: no account audit here"),
             "{b:?}"
         );
+        // The fixture has no `[forge]` table: its repositories go to GitHub by default
+        // (hgl-ai#1894).
+        let forge = check(&cs, "forge profile").unwrap();
+        assert_eq!(forge.level, Level::Warn, "{forge:?}");
+        assert!(forge.detail.contains("no `[forge]` table"), "{forge:?}");
         let bad: Vec<_> = cs
             .iter()
-            .filter(|c| c.level != Level::Ok && c.name != "cli agy" && c.name != "hub boundary")
+            .filter(|c| {
+                c.level != Level::Ok
+                    && !["cli agy", "hub boundary", "forge profile"].contains(&c.name.as_str())
+            })
             .collect();
         assert!(bad.is_empty(), "{bad:?}");
         assert!(!any_fail(&cs));
@@ -4763,11 +4790,25 @@ base = "https://api.kimi.example.test/coding/v1"
             github_host(Some(&cfg)).is_some(),
             "no repository says nothing"
         );
+        let mut none = cfg.clone();
+        none.github.repos.clear();
+        assert!(
+            forge_table_check(&none).is_none(),
+            "no repository to resolve"
+        );
         cfg.github.repos = vec!["hgl-ai".into(), "tap".into()];
         assert!(
             github_host(Some(&cfg)).is_some(),
             "no `[forge]` table is GitHub"
         );
+        // hgl-ai#1894: one row names the missing table and the repositories it sends there.
+        let row = forge_table_check(&cfg).unwrap();
+        assert_eq!(row.level, Level::Warn);
+        assert!(
+            row.detail.contains("no `[forge]` table: hgl-ai, tap"),
+            "{row:?}"
+        );
+        assert!(row.fix.unwrap().contains("`[forge]` default profile"));
         cfg.forge = Some(hgl_ai_config::Forge {
             default_profile: Some("forge".into()),
             profiles: std::collections::BTreeMap::from([
@@ -4783,6 +4824,7 @@ base = "https://api.kimi.example.test/coding/v1"
             github_host(Some(&cfg)).is_none(),
             "every repository on the forge"
         );
+        assert!(forge_table_check(&cfg).is_none(), "the table resolves them");
         cfg.forge.as_mut().unwrap().repos.insert(
             "tap".into(),
             ForgeRepoOverride {
