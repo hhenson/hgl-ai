@@ -287,18 +287,33 @@ ID `sequence-start/<digest>/g<generation>/<item>/<seat>`. When the predecessor's
 `landed` note ended the seat's tree (`HGL_ENDED` names that note), the start is an
 `assign` with base set to the landed merge. A live tree on another branch gets a
 task-addressed `note`. A tree still on the landed branch waits as
-`predecessor_cleanup`. The intent records `claimed`, then `queued` with the broker
-sequence, then `admitted` when a tree or turn takes that note, or when the item's
-PR is bound. Recovery looks for the message ID in the retained notes before it
-publishes. The holder refreshes the lease immediately before publishing. A claim
-older than the notes stream's retention and absent from it becomes a
-`delivery_ambiguous` block. Switching the responder on again sends a new generation
-once. The responder binds the started item's PR from the coordinator's `# taskpr`
-row. A queue edit keeps the claimed item. A seat change takes the same lease as
-delivery. Retry a busy edit with the current revision. A retained start stays
-with its original recipient. Only a recent, unpublished claim moves to the new
-seat with a new generation. An ambiguous start stays blocked until an explicit
-retry, which checks the old ID again before targeting the current seat.
+`predecessor_cleanup`.
+
+Before sending, the holder checks retained notes for the claimed ID and uses a
+second CAS to record `publishing` with the current `HGL_NOTES` tail. This invalidates
+older edits. JetStream accepts the send only at the next stream position
+(`Nats-Expected-Last-Sequence`). Recovery and transfers close that position before
+reading it, advancing an idle stream with an empty `hgl.notes._fence` marker
+outside every inbox. A late send cannot commit after that. A different message
+proves the send lost. Missing history blocks delivery. A matching start becomes
+`queued` with its broker sequence, then `admitted` when a tree or turn takes the
+note or the item's PR is bound. The responder binds the PR from the coordinator's
+`# taskpr` row.
+
+A seat change takes the delivery lease. Retry a busy edit with the current
+revision. A retained start stays with its original recipient. An unpublished
+start moves as a task note to the new seat's existing tree. An unadmitted
+queued start lost to expiry becomes a `delivery_ambiguous` block, as does a
+missing claim near retention. Claims use hub time at lookup completion with
+12 hours of margin for legacy client clocks. Check the original seat before
+switching the responder on again. That explicit retry checks the old ID and
+known admission evidence before sending a fresh generation to the current tree.
+
+For rollout, drain older publishers before enabling transfers. Regenerate the
+hub's `nats.conf` for its current users or accounts layout and reload NATS or
+restart it with the regenerated config. Both layouts add console write access
+to `$KV.HGL_LOCKS.sequence-start.*` for transfers and ambiguous retries.
+
 `sequence start` is the controller's
 manual takeover through the same lease and claim. A manual successor `bind` uses the
 same CAS, so only one start is possible. The final item produces no work note.

@@ -33,6 +33,10 @@ mod precheck;
 mod relabel;
 
 #[cfg(feature = "integration-tests")]
+#[path = "bridge_cli/sequence.rs"]
+mod sequence;
+
+#[cfg(feature = "integration-tests")]
 #[path = "bridge_cli/review_recipe.rs"]
 mod review_recipe;
 

@@ -1,5 +1,11 @@
 use super::*;
 
+#[derive(Clone, Copy)]
+pub(super) enum NoteFence {
+    Subject(u64),
+    Stream(u64),
+}
+
 fn shadow_inbox_ready(
     filter_subjects: &[String],
     max_ack_pending: i64,
@@ -59,6 +65,81 @@ impl Bus {
     /// Send a note keyed by its source event when the note contents alone are not unique.
     pub async fn send_with_id(&self, note: &Note, msg_id: &str) -> Result<SendReceipt> {
         self.publish_note(note, msg_id, None, None).await
+    }
+
+    /// Broker-enforced single position for a publish, including a delayed request.
+    pub async fn send_with_id_after(
+        &self,
+        note: &Note,
+        msg_id: &str,
+        after: u64,
+    ) -> Result<SendReceipt> {
+        self.publish_note(note, msg_id, Some(NoteFence::Stream(after)), None)
+            .await
+    }
+
+    /// The stream sequence never rolls back when retained notes expire.
+    pub async fn notes_tail_seq(&self) -> Result<u64> {
+        let stream = self
+            .js
+            .get_stream(STREAM_NOTES)
+            .await
+            .map_err(|e| missing(STREAM_NOTES, e))?;
+        Ok(stream.cached_info().state.last_sequence)
+    }
+
+    /// Close the position for a possibly in-flight send before deciding whether it
+    /// committed. Only an idle stream needs a marker. Its leading underscore makes
+    /// it impossible for this subject to be a seat or broadcast inbox.
+    pub async fn close_note_position(&self, after: u64) -> Result<()> {
+        let tail = self.notes_tail_seq().await?;
+        if tail < after {
+            return Err(nats(
+                "closing note position",
+                "notes stream moved backwards",
+            ));
+        }
+        if tail == after {
+            let subject = format!("{SUBJECT_PREFIX}._fence");
+            let ack = self
+                .js
+                .publish(subject.clone(), bytes::Bytes::new())
+                .await
+                .map_err(|e| publish_error(&subject, e))?
+                .await
+                .map_err(|e| publish_error(&subject, e))?;
+            if ack.sequence <= after {
+                return Err(nats(
+                    "closing note position",
+                    "notes stream moved backwards",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Inspect an exact stream position. `None` is missing history, distinct from
+    /// evidence that a different message occupied the position.
+    pub async fn note_id_at(
+        &self,
+        seq: u64,
+        recipient: &Seat,
+        msg_id: &str,
+    ) -> Result<Option<bool>> {
+        let stream = self
+            .js
+            .get_stream_no_info(STREAM_NOTES)
+            .await
+            .map_err(|e| missing(STREAM_NOTES, e))?;
+        Ok(self
+            .stream_raw(STREAM_NOTES, &stream, seq, None)
+            .await?
+            .map(|m| {
+                m.subject.as_str() == recipient.subject()
+                    && m.headers
+                        .get(async_nats::header::NATS_MESSAGE_ID)
+                        .is_some_and(|id| id.as_str() == msg_id)
+            }))
     }
 
     /// Forward a routing result. For an attributed Ready or Receipt, attest to

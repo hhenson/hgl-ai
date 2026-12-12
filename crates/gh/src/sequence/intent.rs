@@ -2,7 +2,7 @@
 //! published once under a stable message ID, then observed queued and admitted.
 
 use chrono::{DateTime, Utc};
-use hgl_ai_bus::{Bus, NOTES_MAX_AGE};
+use hgl_ai_bus::{Bus, Lease, NOTES_DUPLICATE_WINDOW, NOTES_MAX_AGE};
 use hgl_ai_proto::{Kind, Note, Seat, TaskClass, TaskKey, parse_stamp, utc_stamp};
 use serde::{Deserialize, Serialize};
 
@@ -25,6 +25,9 @@ pub enum Start {
 pub enum Delivery {
     /// Persisted before publishing. Recovery reconciles the message ID before any resend.
     Claimed,
+    /// Only a send conditional on this stream tail is authorized. The next
+    /// holder closes that position before it can replace the authorization.
+    Publishing { after: u64 },
     /// The broker accepted the note at this stream sequence.
     Queued { seq: u64, at: String },
     /// The seat's bridge took the note into a tree or turn.
@@ -34,7 +37,12 @@ pub enum Delivery {
         evidence: String,
     },
     /// Not retained and too old to resend safely: a visible delivery block.
-    Ambiguous { since: String },
+    Ambiguous {
+        since: String,
+        /// Preserve a known queued sequence for a late admission check.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seq: Option<u64>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -72,7 +80,7 @@ impl Intent {
     pub fn outstanding(&self) -> bool {
         matches!(
             self.delivery,
-            Delivery::Claimed | Delivery::Ambiguous { .. }
+            Delivery::Claimed | Delivery::Publishing { .. } | Delivery::Ambiguous { .. }
         )
     }
 
@@ -81,25 +89,47 @@ impl Intent {
     pub(super) async fn reconcile_delivery(
         &self,
         bus: &Bus,
-        now: DateTime<Utc>,
+        lease: &mut Lease,
     ) -> Result<Delivery> {
+        if let Delivery::Publishing { after } = self.delivery {
+            // Resolve even a timed-out publish by its one possible position.
+            // Once closed, neither an old process nor a delayed broker request
+            // can turn this negative observation into a publication.
+            let seq = after
+                .checked_add(1)
+                .ok_or_else(|| invalid("invalid note position"))?;
+            bus.close_note_position(after).await?;
+            return Ok(
+                match bus
+                    .note_id_at(seq, &self.recipient, &self.message_id)
+                    .await?
+                {
+                    Some(true) => Delivery::Queued {
+                        seq,
+                        at: utc_stamp(Utc::now()),
+                    },
+                    Some(false) => Delivery::Claimed,
+                    None => Delivery::Ambiguous {
+                        since: utc_stamp(Utc::now()),
+                        seq: None,
+                    },
+                },
+            );
+        }
         if let Some(sent) = bus
             .retained_note(Some(&self.recipient), 1, &self.message_id)
             .await?
         {
             return Ok(Delivery::Queued {
                 seq: sent.seq,
-                at: utc_stamp(now),
+                at: utc_stamp(Utc::now()),
             });
         }
-        let claimed = parse_stamp(&self.claimed_at).expect("validated intent");
-        if self.delivery == Delivery::Claimed
-            && (now - claimed)
-                .to_std()
-                .is_ok_and(|age| age >= NOTES_MAX_AGE)
-        {
+        let now = hub_time(lease).await?;
+        if self.delivery == Delivery::Claimed && !within_retention(&self.claimed_at, now) {
             return Ok(Delivery::Ambiguous {
                 since: utc_stamp(now),
+                seq: None,
             });
         }
         Ok(self.delivery.clone())
@@ -111,6 +141,22 @@ impl Intent {
             _ => None,
         }
     }
+}
+
+pub(super) async fn hub_time(lease: &mut Lease) -> Result<DateTime<Utc>> {
+    DateTime::from_timestamp(lease.refresh_timestamp().await?, 0)
+        .ok_or_else(|| invalid("invalid hub timestamp"))
+}
+
+/// Legacy claims used a caller's clock. Allow the same maximum skew as a signed
+/// note, and measure elapsed time at the broker *after* the retained-ID scan.
+fn within_retention(claimed_at: &str, hub_now: DateTime<Utc>) -> bool {
+    let Some(claimed) = parse_stamp(claimed_at) else {
+        return false;
+    };
+    let skew = (NOTES_DUPLICATE_WINDOW.as_secs() / 2) as i64;
+    let age = (hub_now - claimed).num_seconds();
+    (-skew..NOTES_MAX_AGE.as_secs() as i64 - skew).contains(&age)
 }
 
 /// Stable across retries, restarts and racing publishers for the same claim.
@@ -248,11 +294,31 @@ mod tests {
     }
 
     #[test]
-    fn only_claimed_or_ambiguous_starts_are_outstanding() {
+    fn retention_is_measured_at_scan_completion_with_room_for_clock_skew() {
+        let stamp = "20261207T180000Z";
+        let claimed = parse_stamp(stamp).unwrap();
+        let horizon =
+            chrono::Duration::from_std(NOTES_MAX_AGE - NOTES_DUPLICATE_WINDOW / 2).unwrap();
+        assert!(within_retention(
+            stamp,
+            claimed + horizon - chrono::Duration::seconds(1)
+        ));
+        assert!(!within_retention(stamp, claimed + horizon));
+        assert!(!within_retention(
+            stamp,
+            claimed - chrono::Duration::days(1)
+        ));
+    }
+
+    #[test]
+    fn unconfirmed_starts_are_outstanding() {
         let mut start = intent(Start::Assign);
+        assert!(start.outstanding());
+        start.delivery = Delivery::Publishing { after: 1 };
         assert!(start.outstanding());
         start.delivery = Delivery::Ambiguous {
             since: "20261207T180000Z".into(),
+            seq: None,
         };
         assert!(start.outstanding());
         start.delivery = Delivery::Queued {

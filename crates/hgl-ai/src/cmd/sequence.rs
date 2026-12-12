@@ -143,11 +143,12 @@ fn print_status(ctx: &Ctx, status: Option<Status>) -> anyhow::Result<()> {
     if let Some(intent) = &status.intent {
         let delivery = match &intent.delivery {
             Delivery::Claimed => "claimed, not yet published".to_string(),
+            Delivery::Publishing { after } => format!("publishing after note #{after}"),
             Delivery::Queued { seq, at } => format!("queued at note #{seq} ({at})"),
             Delivery::Admitted { seq, evidence, .. } => {
                 format!("admitted from note #{seq} ({})", single_line(evidence, 200))
             }
-            Delivery::Ambiguous { since } => format!("delivery ambiguous since {since}"),
+            Delivery::Ambiguous { since, .. } => format!("delivery ambiguous since {since}"),
         };
         println!(
             "Start of {} to {} by {}: {delivery}",

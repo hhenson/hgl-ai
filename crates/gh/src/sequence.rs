@@ -392,12 +392,22 @@ impl<F: Forge> TaskSequence<'_, F> {
                 StartEdit::RetryAmbiguous => sequence.responder = true,
             }
             sequence.generation += 1;
-            if let Some(intent) = sequence.intent.as_mut().filter(|i| i.outstanding()) {
-                let now = Utc::now();
-                intent.delivery = intent.reconcile_delivery(self.bus, now).await?;
+            if let Some(intent) = sequence.intent.as_mut() {
+                if let Some(delivery) = self
+                    .observe_queued(intent, sequence.binding.as_ref(), Utc::now())
+                    .await?
+                {
+                    intent.delivery = delivery;
+                }
+                if intent.outstanding() {
+                    intent.delivery = intent.reconcile_delivery(self.bus, &mut lease).await?;
+                }
                 // Only an explicit retry can release a start outside retention.
                 if intent.delivery == Delivery::Claimed || (retry && intent.outstanding()) {
                     intent.recipient = sequence.plan.seat.clone();
+                    // Both edits require the destination's live implementor tree.
+                    // Its bridge would drop a second assignment as a duplicate.
+                    intent.start = Start::Note;
                     intent.generation = sequence.generation;
                     intent.message_id = intent::message_id(
                         &digest(self.task),
@@ -405,7 +415,7 @@ impl<F: Forge> TaskSequence<'_, F> {
                         &intent.item,
                         &intent.recipient,
                     );
-                    intent.claimed_at = utc_stamp(now);
+                    intent.claimed_at = utc_stamp(intent::hub_time(&mut lease).await?);
                     intent.delivery = Delivery::Claimed;
                 }
             }

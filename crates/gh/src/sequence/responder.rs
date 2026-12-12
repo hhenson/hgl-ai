@@ -345,7 +345,14 @@ impl<F: Forge> TaskSequence<'_, F> {
                     break;
                 }
                 Ok(None) => {}
-                Err(crate::Error::Bus(BusError::Conflict { .. })) => {}
+                Err(crate::Error::Bus(BusError::Conflict { .. })) => {
+                    // A concurrent note can occupy our reserved position. Only
+                    // the current holder may start another attempt.
+                    if let Err(e) = lease.refresh().await {
+                        result = Err(e.into());
+                        break;
+                    }
+                }
                 Err(e) => {
                     result = Err(e);
                     break;
@@ -379,16 +386,31 @@ impl<F: Forge> TaskSequence<'_, F> {
         let index = sequence.completed.len();
         let current = sequence.plan.items[index].clone();
         if let Some(intent) = sequence.intent.clone() {
+            if let Some(observed) = self
+                .observe_queued(&intent, sequence.binding.as_ref(), now)
+                .await?
+            {
+                sequence
+                    .intent
+                    .as_mut()
+                    .expect("intent read above")
+                    .delivery = observed;
+                self.save(&sequence, revision).await?;
+                return Ok(None);
+            }
             match intent.delivery {
-                Delivery::Claimed => {
+                Delivery::Claimed | Delivery::Publishing { .. } => {
                     return self.deliver(sequence, revision, now, lease).await;
                 }
-                Delivery::Ambiguous { since } => {
+                Delivery::Ambiguous { since, .. } => {
                     let reason = Reported {
                         code: "delivery_ambiguous".into(),
                         reference: intent.message_id.clone(),
                         since,
-                        detail: "the start is not retained and too old to resend safely".into(),
+                        detail: format!(
+                            "the start for {} is no longer verifiable",
+                            intent.recipient
+                        ),
                         clears: "check the seat, then switch the responder on again to resend \
                                  or adopt the item's pull request"
                             .into(),
@@ -409,22 +431,7 @@ impl<F: Forge> TaskSequence<'_, F> {
                         codes: vec!["delivery_ambiguous".into()],
                     }));
                 }
-                Delivery::Queued { seq, .. } => {
-                    if let Some(evidence) = self
-                        .admission(&intent, seq, sequence.binding.as_ref())
-                        .await?
-                    {
-                        let started = sequence.intent.as_mut().expect("intent read above");
-                        started.delivery = Delivery::Admitted {
-                            seq,
-                            at: utc_stamp(now),
-                            evidence,
-                        };
-                        self.save(&sequence, revision).await?;
-                        return Ok(None);
-                    }
-                }
-                Delivery::Admitted { .. } => {}
+                Delivery::Queued { .. } | Delivery::Admitted { .. } => {}
             }
             if sequence.binding.is_none() {
                 if self.adopt_pull(&sequence, revision, &current.id).await? {
@@ -476,7 +483,7 @@ impl<F: Forge> TaskSequence<'_, F> {
                     sender: sender.clone(),
                     start,
                     class,
-                    claimed_at: utc_stamp(now),
+                    claimed_at: utc_stamp(intent::hub_time(lease).await?),
                     by: holder.into(),
                     delivery: Delivery::Claimed,
                 });
@@ -535,12 +542,24 @@ impl<F: Forge> TaskSequence<'_, F> {
             .state_get(&blocks_key(self.task))
             .await?
             .map(|entry| entry.revision);
-        let mut delivery = started.reconcile_delivery(self.bus, now).await?;
+        let mut revision = revision;
+        let mut delivery = started.reconcile_delivery(self.bus, lease).await?;
         if delivery == Delivery::Claimed {
             let note = self.instruction(&sequence, &started)?;
-            // The fence: only the lease's current holder publishes.
+            // The reservation CAS invalidates any pending edit of this revision.
+            // If an edit already won, we cannot send. If we stall after the CAS,
+            // the editor can close this exact stream position before transferring.
+            let after = self.bus.notes_tail_seq().await?;
+            sequence.intent.as_mut().expect("claimed intent").delivery =
+                Delivery::Publishing { after };
             lease.refresh().await?;
-            let seq = self.bus.send_with_id(&note, &started.message_id).await?.seq;
+            revision = self.save(&sequence, revision).await?;
+            lease.refresh().await?;
+            let seq = self
+                .bus
+                .send_with_id_after(&note, &started.message_id, after)
+                .await?
+                .seq;
             delivery = Delivery::Queued {
                 seq,
                 at: utc_stamp(now),
@@ -580,6 +599,40 @@ impl<F: Forge> TaskSequence<'_, F> {
             proof,
             index + 1 == sequence.plan.items.len(),
         ))
+    }
+
+    /// Missing history cannot undo admission. Keep the original sequence through
+    /// ambiguity so a late heartbeat or binding can also stop an explicit retry.
+    pub(super) async fn observe_queued(
+        &self,
+        intent: &Intent,
+        binding: Option<&Binding>,
+        now: DateTime<Utc>,
+    ) -> Result<Option<Delivery>> {
+        let seq = match intent.delivery {
+            Delivery::Queued { seq, .. } | Delivery::Ambiguous { seq: Some(seq), .. } => seq,
+            _ => return Ok(None),
+        };
+        if let Some(evidence) = self.admission(intent, seq, binding).await? {
+            return Ok(Some(Delivery::Admitted {
+                seq,
+                at: utc_stamp(now),
+                evidence,
+            }));
+        }
+        if matches!(intent.delivery, Delivery::Queued { .. })
+            && self
+                .bus
+                .note_id_at(seq, &intent.recipient, &intent.message_id)
+                .await?
+                != Some(true)
+        {
+            return Ok(Some(Delivery::Ambiguous {
+                since: utc_stamp(now),
+                seq: Some(seq),
+            }));
+        }
+        Ok(None)
     }
 
     /// Evidence that the seat's bridge took the queued start: a tree made or handed off by

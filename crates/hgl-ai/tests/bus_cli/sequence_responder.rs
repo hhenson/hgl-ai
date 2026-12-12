@@ -1,6 +1,6 @@
 //! hgl-ai#1466: the coordinator responder against live JetStream and a scripted Forgejo.
 
-use hgl_ai_bus::StreamNote;
+use hgl_ai_bus::{BusError, StreamNote};
 use hgl_ai_gh::forge::forgejo::ForgejoForge;
 use hgl_ai_gh::sequence::responder::{blocks_key, purge_superseded};
 use hgl_ai_gh::sequence::{Outcome, Phase, TaskSequence};
@@ -19,6 +19,10 @@ struct Responder {
 
 impl Responder {
     async fn pass(&self, manual: bool) -> Outcome {
+        self.try_pass(manual).await.unwrap()
+    }
+
+    async fn try_pass(&self, manual: bool) -> hgl_ai_gh::Result<Outcome> {
         let resolved = self.settings.resolved_repo("alpha");
         let full_repo = resolved.full_name();
         let forge =
@@ -40,7 +44,6 @@ impl Responder {
             manual,
         )
         .await
-        .unwrap()
     }
 }
 
@@ -475,7 +478,12 @@ async fn the_responder_starts_exactly_one_successor_on_live_jetstream() {
 async fn a_transfer_keeps_one_start_across_both_inboxes() {
     for accounts in [false, true] {
         for responder_first in [false, true] {
-            transfer(accounts, responder_first).await;
+            tokio::time::timeout(
+                Duration::from_secs(90),
+                Box::pin(transfer(accounts, responder_first)),
+            )
+            .await
+            .unwrap();
         }
     }
 }
@@ -533,7 +541,7 @@ async fn transfer(accounts: bool, responder_first: bool) {
         "completed":[{"binding":{"pr":41,"head":HEAD},"merge":MERGE,
                       "target_branch":"trunk","acknowledged_at":utc_now_stamp()}],
         "intent":{"item":"B","generation":1,"recipient":"w1","sender":"coord",
-                  "start":"note","message_id":"sequence-start/fixture/g1/B/w1",
+                  "start":"assign","message_id":"sequence-start/fixture/g1/B/w1",
                   "claimed_at":utc_now_stamp(),"by":"coord","delivery":{"state":"claimed"}}
     });
     plan["seat"] = json!("w2");
@@ -561,46 +569,86 @@ async fn transfer(accounts: bool, responder_first: bool) {
             .await
         }
     };
-    let mut rev = bus.state_create(&key, &record.to_string()).await.unwrap();
-    if responder_first {
-        // Pause a real pass inside status with the lease held and the old ID still
-        // unpublished. Without the lease on register the transfer succeeds here.
-        let pause = Arc::new(Barrier::new(2));
-        *fixture.pause_next_parent.lock().unwrap() = Some(pause.clone());
-        let race = async {
-            pause.wait().await;
-            let result = register(rev).await;
-            pause.wait().await;
-            result
-        };
-        let (outcome, busy) = tokio::time::timeout(Duration::from_secs(60), async {
-            tokio::join!(Box::pin(responder.pass(false)), race)
-        })
+    // An absence near retention is unsafe even if the caller's clock is behind.
+    let mut expired = record.clone();
+    expired["intent"]["claimed_at"] = json!(utc_stamp(
+        chrono::Utc::now() - chrono::Duration::hours(14 * 24 - 1)
+    ));
+    let expired_rev = bus.state_create(&key, &expired.to_string()).await.unwrap();
+    ok(&register(expired_rev).await);
+    let saved: Value =
+        serde_json::from_str(&bus.state_get(&key).await.unwrap().unwrap().value).unwrap();
+    assert_eq!(saved["intent"]["delivery"]["state"], "ambiguous");
+    assert_eq!(saved["intent"]["recipient"], "w1");
+
+    // Pause the editor after refresh, just before committing its absence decision.
+    let rev = bus.state_put(&key, &record.to_string()).await.unwrap();
+    let console = Bus::connect_with(&hub.url, parse_credential(&console).unwrap())
         .await
         .unwrap();
-        assert_eq!(busy.status.code(), Some(3), "{busy:?}");
-        assert!(String::from_utf8_lossy(&busy.stderr).contains("coordinator under test"));
-        assert!(matches!(outcome, Outcome::Queued { .. }));
-        // Lose the queued write. The retry must find the old publication.
-        rev = bus.state_put(&key, &record.to_string()).await.unwrap();
-    } else {
-        // An expired claim cannot silently become a fresh publish on transfer.
-        let mut expired = record.clone();
-        expired["intent"]["claimed_at"] =
-            json!(utc_stamp(chrono::Utc::now() - chrono::Duration::days(15)));
-        let expired_rev = bus
-            .state_replace(&key, &expired.to_string(), rev)
-            .await
-            .unwrap();
-        ok(&register(expired_rev).await);
-        let saved: Value =
-            serde_json::from_str(&bus.state_get(&key).await.unwrap().unwrap().value).unwrap();
-        assert_eq!(saved["intent"]["delivery"]["state"], "ambiguous");
-        assert_eq!(saved["intent"]["recipient"], "w1");
-        // Replay with a recent, genuinely unpublished claim.
-        rev = bus.state_put(&key, &record.to_string()).await.unwrap();
+    let forge = ForgejoForge::from_resolved(
+        responder.settings.resolved_repo("alpha"),
+        responder.settings.role_credential_for("alpha"),
+    )
+    .unwrap();
+    let editor = TaskSequence {
+        bus: &console,
+        forge: &forge,
+        task: &task,
+        full_repo: "example/alpha",
+        target_branch: "trunk",
+        branch_prefix: "codex/",
+    };
+    let edit_pause = console.pause_write_fixture(&key, 0);
+    let mut stale_edit = Box::pin(editor.register(rev, serde_json::from_value(plan).unwrap()));
+    tokio::select! {
+        _ = edit_pause.wait() => {}
+        result = &mut stale_edit => panic!("editor did not pause: {result:?}"),
     }
-    ok(&register(rev).await);
+    let lease = key.replacen("sequence.", "sequence-start.", 1);
+    let expire = || async {
+        let snapshot = bus.lock_snapshot(&lease).await.unwrap().unwrap();
+        assert!(snapshot.release_unchanged().await.unwrap());
+    };
+    expire().await;
+
+    // Either stop after publishing but before the queued CAS (unknown outcome),
+    // or between the publisher's last lease refresh and the actual send.
+    let publish_pause = if responder_first {
+        responder.bus.pause_write_fixture(&key, 1)
+    } else {
+        responder
+            .bus
+            .pause_write_fixture(&Seat::new("w1").unwrap().subject(), 0)
+    };
+    let mut publisher = Box::pin(responder.try_pass(false));
+    tokio::select! {
+        _ = publish_pause.wait() => {}
+        result = &mut publisher => panic!("publisher did not pause: {result:?}"),
+    }
+    let (_, edited) = tokio::join!(edit_pause.wait(), stale_edit);
+    assert!(matches!(
+        edited,
+        Err(hgl_ai_gh::Error::Bus(BusError::Conflict { .. }))
+    ));
+    let pending = bus.state_get(&key).await.unwrap().unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&pending.value).unwrap()["intent"]["delivery"]["state"],
+        "publishing"
+    );
+    let busy = register(pending.revision).await;
+    assert_eq!(busy.status.code(), Some(3), "{busy:?}");
+    assert!(String::from_utf8_lossy(&busy.stderr).contains("coordinator under test"));
+    expire().await;
+    ok(&register(pending.revision).await);
+    let (_, published) = tokio::join!(publish_pause.wait(), publisher);
+    assert!(
+        matches!(
+            published,
+            Err(hgl_ai_gh::Error::Bus(BusError::LeaseLost { .. }))
+        ),
+        "{published:?}"
+    );
     let queued = responder.pass(false).await;
     assert_eq!(responder.pass(false).await, queued);
     let old = inbox(&bus, "w1").await;
@@ -638,4 +686,48 @@ async fn transfer(accounts: bool, responder_first: bool) {
         start.msg_id.as_deref()
     );
     assert_eq!(saved["intent"]["delivery"]["seq"], start.seq);
+    if responder_first {
+        // Simulate retention passing while the original seat is offline.
+        nats_for(&hub, &admin)
+            .await
+            .get_stream(STREAM_NOTES)
+            .await
+            .unwrap()
+            .delete_message(start.seq)
+            .await
+            .unwrap();
+        assert!(matches!(responder.pass(false).await,
+            Outcome::Blocked { ref codes, .. } if codes == &["delivery_ambiguous"]));
+        assert!(inbox(&bus, "w2").await.is_empty());
+        let blocked = bus.state_get(&key).await.unwrap().unwrap();
+        let retry_pause = console.pause_write_fixture(&key, 0);
+        let mut stale_retry = Box::pin(editor.switch(blocked.revision, true));
+        tokio::select! {
+            _ = retry_pause.wait() => {}
+            result = &mut stale_retry => panic!("retry did not pause: {result:?}"),
+        }
+        expire().await;
+        editor.switch(blocked.revision, true).await.unwrap();
+        let retry = responder.pass(false).await;
+        let (_, retried) = tokio::join!(retry_pause.wait(), stale_retry);
+        assert!(matches!(
+            retried,
+            Err(hgl_ai_gh::Error::Bus(BusError::Conflict { .. }))
+        ));
+        assert_eq!(responder.pass(false).await, retry);
+        let new = inbox(&bus, "w2").await;
+        assert_eq!(new.len(), 1);
+        assert_eq!(new[0].note.kind, Kind::Note);
+        assert_ne!(new[0].msg_id, start.msg_id);
+        assert_eq!(
+            retry,
+            Outcome::Queued {
+                item: "B".into(),
+                seq: new[0].seq
+            }
+        );
+    } else {
+        assert_eq!(start.note.kind, Kind::Note);
+        assert_eq!(start.note.task(), Some(task));
+    }
 }
