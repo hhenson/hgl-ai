@@ -21,7 +21,7 @@ inert = [".github/**", "AGENTS.md", "LICENSE", "README.md", "spec/**"]
 [[git]]
 name = "compiler"
 repo = "hgl-compiler"
-rev = "272b26838db76e7602dba8117adf488c49656084"
+rev = "480102a3367ea6571e01cf2f44638ab769ae3036"
 cargo = true
 
 [[git]]
