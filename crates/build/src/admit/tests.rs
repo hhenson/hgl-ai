@@ -149,6 +149,7 @@ fn ident(j: &BuildJob) -> Identity {
 
 fn me(id: &str, label: &str) -> Me {
     Me {
+        handover: None,
         has_slot: true,
         id: id.into(),
         label: label.into(),
@@ -316,6 +317,52 @@ async fn submission_hits_are_rechecked_and_cannot_take_a_slot() {
         run(&mut hub, "b", "lab1", &job("b")).await,
         Outcome::Run(Some(identity.key()))
     );
+}
+
+/// A second outgoing slot still drains, so no last-release poll intervenes.
+#[tokio::test(start_paused = true)]
+async fn the_claim_observes_a_leader_that_started_and_ended_between_polls() {
+    let policy = Policy {
+        reuse_pass: None,
+        ..POLICY
+    };
+    for verdict in [BuildStatus::Pass, BuildStatus::Fail] {
+        let mut hub = Fake::new();
+        let identity = ident(&job("a"));
+        let mut repeat = me("b", "lab1");
+        let Match::Miss(previous) = matching(&mut hub, &repeat, &identity, &policy)
+            .await
+            .unwrap()
+        else {
+            panic!("expected an empty record");
+        };
+        repeat.handover = Some(HandoverCheck { previous });
+        run(&mut hub, "a", "lab1", &job("a")).await;
+        let judged = summary("a", "lab1", verdict, hub.now());
+        conclude(&mut hub, &identity.key(), &judged).await.unwrap();
+        let answer = admit(&mut hub, &repeat, &identity, &policy, None, || false)
+            .await
+            .unwrap();
+        assert!(
+            matches!(answer, Some(Outcome::Answer(s, ReuseKind::Attached)) if s.id == "a" && s.status == verdict)
+        );
+        // The same result was already visible to a later request. Neither
+        // a failure nor a pass outside the reuse policy may answer it.
+        let mut later = me("c", "lab1");
+        let Match::Miss(previous) = matching(&mut hub, &later, &identity, &policy)
+            .await
+            .unwrap()
+        else {
+            panic!("a new request got a stale answer");
+        };
+        later.handover = Some(HandoverCheck { previous });
+        assert_eq!(
+            admit(&mut hub, &later, &identity, &policy, None, || false)
+                .await
+                .unwrap(),
+            Some(Outcome::Run(Some(identity.key())))
+        );
+    }
 }
 
 #[test]

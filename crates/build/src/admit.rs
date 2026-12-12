@@ -142,6 +142,19 @@ impl Identity {
     }
 }
 
+/// The admission record a successor saw when it accepted a job during drain.
+/// A different leader on that same identity started while this job waited.
+#[derive(Debug, Clone)]
+pub(crate) struct HandoverCheck {
+    pub previous: Option<String>,
+}
+
+impl HandoverCheck {
+    pub fn newer(&self, leader: &str) -> bool {
+        self.previous.as_deref() != Some(leader)
+    }
+}
+
 /// The job being admitted.
 #[derive(Debug, Clone)]
 pub struct Me {
@@ -151,6 +164,7 @@ pub struct Me {
     pub budget: Duration,
     /// Only a job selected for execution may reserve or take over a record.
     pub has_slot: bool,
+    pub(crate) handover: Option<HandoverCheck>,
 }
 
 /// What the claiming builder does with the job.
@@ -225,8 +239,10 @@ fn decide(
         {
             return Step::Lead;
         }
-        // The run it attached to decides it, pass or fail.
-        if judged(s) && followed == Some(a.leader.as_str()) {
+        // Even a leader that started and ended between queue polls decides
+        // its subscriber. Check on the same read that fences a new claim.
+        let late = me.handover.as_ref().is_some_and(|h| h.newer(&a.leader));
+        if judged(s) && (followed == Some(a.leader.as_str()) || late) {
             return Step::Answer(ReuseKind::Attached);
         }
         let ended = s.ended_at.as_deref().and_then(hgl_ai_proto::parse_stamp);

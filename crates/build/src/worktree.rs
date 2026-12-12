@@ -154,10 +154,17 @@ pub fn stage(src: &Path, work_root: &Path, id: &str) -> Result<Snapshot, String>
     })
 }
 
-/// Unconfirmed publishes can leave a bundle without a delivery. A day beyond
-/// the stream's retention, no new delivery can claim it. Keep even then if
-/// the hub still shows a nonterminal job or cannot confirm its state.
-pub(crate) async fn sweep(bus: &hgl_ai_bus::Bus, root: &Path, now: std::time::SystemTime) {
+/// A queued record can outlive its delivery. Protect the lane's held and
+/// running jobs, the stream's pending and outstanding deliveries, and any
+/// run still active on the hub. On uncertainty leave the bundle in place.
+pub(crate) async fn sweep(
+    bus: &hgl_ai_bus::Bus,
+    root: &Path,
+    inbox: &hgl_ai_proto::Seat,
+    mut keep: std::collections::BTreeSet<String>,
+    now: std::time::SystemTime,
+) {
+    let mut checked_inbox = false;
     let Ok(entries) = std::fs::read_dir(root) else {
         return;
     };
@@ -175,8 +182,18 @@ pub(crate) async fn sweep(bus: &hgl_ai_bus::Bus, root: &Path, now: std::time::Sy
         if now.duration_since(modified).unwrap_or_default() < hgl_ai_bus::ENDED_MAX_AGE {
             continue;
         }
+        if !checked_inbox {
+            let Ok(ids) = bus.builder_snapshot_ids(inbox).await else {
+                return;
+            };
+            keep.extend(ids);
+            checked_inbox = true;
+        }
+        if keep.contains(id) {
+            continue;
+        }
         match crate::store::run_get(bus, id).await {
-            Ok(Some(s)) if !s.status.is_final() => continue,
+            Ok(Some(s)) if crate::orphan::active(s.status) => continue,
             Err(_) => return,
             _ => {}
         }

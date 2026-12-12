@@ -288,10 +288,38 @@ impl Bus {
     /// Undelivered build requests on this inbox's own subject. A durable's pending
     /// count also includes broadcasts and administrative notes.
     pub async fn builder_pending_jobs(&self, inbox: &Seat) -> Result<Vec<(BuildJob, String)>> {
+        self.builder_inbox_jobs(inbox, false).await
+    }
+
+    /// Worktree inputs still eligible for delivery or redelivery. The ack floor
+    /// is conservative when deliveries finish out of order. Reading the stream
+    /// also excludes requests that have expired since the durable last pulled.
+    pub async fn builder_snapshot_ids(
+        &self,
+        inbox: &Seat,
+    ) -> Result<std::collections::BTreeSet<String>> {
+        Ok(self
+            .builder_inbox_jobs(inbox, true)
+            .await?
+            .into_iter()
+            .filter_map(|(job, _)| job.worktree.then_some(job.id))
+            .collect())
+    }
+
+    async fn builder_inbox_jobs(
+        &self,
+        inbox: &Seat,
+        include_delivered: bool,
+    ) -> Result<Vec<(BuildJob, String)>> {
         let (stream, info) = self.inbox_consumer(inbox).await?;
-        if info.as_ref().is_some_and(|i| i.num_pending == 0) {
-            return Ok(Vec::new());
-        }
+        let mut seq = match info {
+            Some(i) if include_delivered && i.num_ack_pending > 0 => {
+                i.ack_floor.stream_sequence + 1
+            }
+            Some(i) if i.num_pending == 0 => return Ok(Vec::new()),
+            Some(i) => i.delivered.stream_sequence + 1,
+            None => 1,
+        };
         let subject = inbox.subject();
         let last = self
             .guarded(
@@ -305,7 +333,6 @@ impl Bus {
                 },
             )
             .await?;
-        let mut seq = info.map_or(1, |i| i.delivered.stream_sequence + 1);
         let mut jobs = Vec::new();
         while seq <= last {
             let Some(msg) = self

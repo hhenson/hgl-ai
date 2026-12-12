@@ -1153,6 +1153,9 @@ async fn lane_loop(
         ))),
         _ => None,
     };
+    // The inbox loop sweeps between pulls, when it knows all deliveries
+    // still held locally even if the stream has just expired them.
+    let (sweep_snapshots, mut snapshot_sweeps) = mpsc::channel(1);
     // Heartbeat: gate, takeover (remote), probe, record.
     let hb = {
         let (bus, lane, settings, mut stop, lost, lease) = (
@@ -1277,8 +1280,8 @@ async fn lane_loop(
                     .take()
                     .is_some_and(|not_after| UtcClock.now_secs() <= not_after);
                 if (!recovered || scheduled) && ready && !adopted && lane.awake(&bus).await {
-                    if let Some(root) = lane.snapshot_root.as_deref() {
-                        crate::worktree::sweep(&bus, root, std::time::SystemTime::now()).await;
+                    if lane.snapshot_root.is_some() {
+                        let _ = sweep_snapshots.try_send(());
                     }
                     let timeout = recovered.then_some(lane.turn_timeout);
                     match reconcile_runs(&bus, &lane, &lease, chrono::Utc::now(), timeout).await {
@@ -1448,6 +1451,24 @@ async fn lane_loop(
             break;
         }
         while jobs.try_join_next().is_some() {}
+        if snapshot_sweeps.try_recv().is_ok()
+            && let Some(root) = lane.snapshot_root.as_deref()
+            && let Ok(other) = lane.runs.others()
+        {
+            let mut keep: BTreeSet<_> = other.runs.into_keys().collect();
+            keep.extend(held.values().map(|h| h.job.id.clone()));
+            keep.extend(
+                running
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .keys()
+                    .cloned(),
+            );
+            let sweep =
+                crate::worktree::sweep(&bus, root, &lane.inbox, keep, std::time::SystemTime::now());
+            // An unavailable hub leaves cleanup for the next maintenance tick.
+            let _ = tokio::time::timeout(HUB_SIGNALS, sweep).await;
+        }
         lane.refresh_outgoing(false);
         // With the outgoing builder's running builds: `concurrency` for both processes. The
         // incoming one never waits for them to end: their steps count in its step pool
@@ -2825,6 +2846,7 @@ fn identity(
     };
     let identity = admit::Identity::of(job, stored.revision, &names, &facts)?;
     let me = admit::Me {
+        handover: None,
         has_slot: true,
         id: job.id.clone(),
         label: lane.label.clone(),
@@ -2868,7 +2890,9 @@ async fn admit(
     };
     let key = identity.key();
     me.has_slot = submission.share.is_none();
-    if !me.has_slot && submission.key.as_deref() != Some(key.as_str()) {
+    if submission.key.as_deref() == Some(key.as_str()) {
+        me.handover.clone_from(&submission.handover);
+    } else if !me.has_slot {
         return Admitted::Retry;
     }
     let mut hub = admit::BusHub {
@@ -3134,11 +3158,7 @@ struct Submission {
     revision: Option<u64>,
     share: Option<Share>,
     starting: Option<watch::Sender<()>>,
-    handover: Option<HandoverCheck>,
-}
-
-struct HandoverCheck {
-    previous: Option<String>,
+    handover: Option<crate::admit::HandoverCheck>,
 }
 
 /// While the outgoing process drains, read each eligible held key once per
@@ -3173,7 +3193,7 @@ async fn recheck_handover(bus: &Bus, held: &mut std::collections::BTreeMap<u64, 
         }
         if let Some(leader) = &leaders[key]
             && leader != &h.job.id
-            && Some(leader) != check.previous.as_ref()
+            && check.newer(leader)
         {
             sub.share = Some(Share::Attached(leader.clone()));
         }
@@ -3220,7 +3240,7 @@ async fn submit(
             Ok(admit::Match::Hit(..)) => Some(Share::Pass),
             Ok(admit::Match::Miss(previous)) => {
                 if draining {
-                    handover = Some(HandoverCheck { previous });
+                    handover = Some(admit::HandoverCheck { previous });
                 }
                 None
             }

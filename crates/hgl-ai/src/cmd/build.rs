@@ -1240,8 +1240,8 @@ async fn run_worktree(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
             task.issue
         );
     }
-    if git_out(&src, &["rev-parse", "--show-prefix"]).is_some_and(|s| s.is_empty())
-        && let Some(url) = git_out(&src, &["remote", "get-url", "origin"])
+    // A private index stages the enclosing repository even from a subdirectory.
+    if let Some(url) = git_out(&src, &["remote", "get-url", "origin"])
         && let Some(checkout) = driver::repo_from_url(&url)
         && let Some(why) = driver::repository_mismatch(&repo, &stored.recipe.repo, &checkout)
     {
@@ -1345,15 +1345,17 @@ async fn run_worktree(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
             );
         }
     }
-    await_record(&bus, &job, &b.label).await?;
+    let record = await_record(&bus, &job, &b.label);
     if foreground {
-        let Some(s) = wait_remote(&bus, &id, Some(&b.label), a.timeout).await? else {
+        let result = wait_remote(&bus, &id, Some(&b.label), None);
+        let Some(s) = wait_foreground(a.timeout, record, result).await? else {
             eprintln!("hgl-ai: build {id} has not ended; `hgl-ai build wait {id}`");
             return Ok(EXIT_FAIL);
         };
         print_summary(ctx, &s);
         return Ok(s.status.exit_code());
     }
+    record.await?;
     if ctx.json {
         println!(
             "{}",
@@ -1597,6 +1599,23 @@ async fn recorded_within<F: std::future::Future<Output = anyhow::Result<bool>>>(
         "no builder recorded it within {}s: it is neither queued nor running on the hub",
         RECORD_WAIT.as_secs()
     )))
+}
+
+/// One timeout from publication covers both the first durable record and
+/// the subsequent receipt. The record lookup also keeps its own shorter cap.
+async fn wait_foreground(
+    timeout: Option<Duration>,
+    record: impl Future<Output = anyhow::Result<()>>,
+    result: impl Future<Output = anyhow::Result<Option<Summary>>>,
+) -> anyhow::Result<Option<Summary>> {
+    let wait = async {
+        record.await?;
+        result.await
+    };
+    match timeout {
+        Some(limit) => tokio::time::timeout(limit, wait).await.unwrap_or(Ok(None)),
+        None => wait.await,
+    }
 }
 
 async fn with_progress<T>(
@@ -3288,6 +3307,30 @@ mod tests {
         assert_eq!(s.status, BuildStatus::Stopped);
         assert_eq!(s.steps[1].status, StepStatus::Stopped);
         assert_eq!(s.reason.as_deref(), Some("the build's process is gone"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn foreground_record_and_receipt_share_one_timeout() {
+        let budget = Duration::from_secs(1);
+        for recorded in [false, true] {
+            let start = tokio::time::Instant::now();
+            let receipt_polled = std::cell::Cell::new(false);
+            let record = recorded_within("20261210-080000-aaaaaa", "lab1", || async {
+                Ok(recorded && start.elapsed() >= RECORD_POLL)
+            });
+            let result = async {
+                receipt_polled.set(true);
+                std::future::pending().await
+            };
+            assert!(
+                wait_foreground(Some(budget), record, result)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(receipt_polled.get(), recorded);
+            assert_eq!(start.elapsed(), budget);
+        }
     }
 
     #[tokio::test(start_paused = true)]

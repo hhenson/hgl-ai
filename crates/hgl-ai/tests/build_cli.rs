@@ -1558,9 +1558,9 @@ fn worktree_submission_and_turn_platform_run_return_for_a_session_receipt() {
     // The foreground mode in a managed turn must go through that same lane.
     cfg.builder.worktree = false;
     cfg.save(&hub.config).unwrap();
-    let rejected = |extra: &[&str]| {
+    let rejected = |dir: &Path, extra: &[&str]| {
         hub.cmd(&["build", "run", "demo", "--steps", "snapshot", "--dir"])
-            .arg(&src)
+            .arg(dir)
             .args(extra)
             .env("HGL_AI_TASK_DIR", &task)
             .env("HGL_AI_SEAT", "w1")
@@ -1570,15 +1570,19 @@ fn worktree_submission_and_turn_platform_run_return_for_a_session_receipt() {
     };
     let origin = git(&src, &["remote", "get-url", "origin"]);
     git(&src, &["remote", "set-url", "origin", "other.git"]);
-    let mismatch = rejected(&[]);
-    assert!(
-        !mismatch.status.success() && text(&mismatch).contains("checkout belongs to other"),
-        "{}",
-        text(&mismatch)
-    );
+    let nested = src.join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    for dir in [&src, &nested] {
+        let mismatch = rejected(dir, &[]);
+        assert!(
+            !mismatch.status.success() && text(&mismatch).contains("checkout belongs to other"),
+            "{}",
+            text(&mismatch)
+        );
+    }
     git(&src, &["remote", "set-url", "origin", &origin]);
     // The caller has staged a bundle when the envelope check rejects notify.
-    let invalid = rejected(&["--notify", "owner"]);
+    let invalid = rejected(&src, &["--notify", "owner"]);
     assert!(
         !invalid.status.success() && text(&invalid).contains("notify"),
         "{}",

@@ -4419,21 +4419,64 @@ async fn a_restart_sweeps_only_expired_unclaimed_bundles() {
     let expired = root.join("20261211-150000-aaaaaa.bundle");
     let recent = root.join("20261211-150001-bbbbbb.bundle");
     let unrelated = root.join("other.bundle");
-    for path in [&expired, &unrelated] {
+    let stale = root.join("20261211-150002-cccccc.bundle");
+    let retained = root.join("20261211-150003-dddddd.bundle");
+    for path in [&expired, &unrelated, &stale, &retained] {
         std::fs::File::create(path)
             .unwrap()
             .set_modified(std::time::UNIX_EPOCH)
             .unwrap();
     }
     std::fs::write(&recent, "recent").unwrap();
+
+    // Both queued records survive. Only the second delivery can return
+    // after a restart, even though neither was acknowledged.
+    let mut former = r.bus.inbox(&r.lane.inbox).await.unwrap();
+    let mut deliveries = Vec::new();
+    for path in [&stale, &retained] {
+        let id = path.file_stem().unwrap().to_str().unwrap();
+        let job = worktree_job(&r, id, &r.heads[1], &path.canonicalize().unwrap());
+        send_pr(&r, &job).await;
+        let d = former
+            .fetch(1, Duration::from_secs(60))
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert!(d.note.body.contains(id));
+        let mut summary = hgl_ai_build::request::queued(&job, &r.lane.record());
+        summary.queue_position = Some(1);
+        assert!(
+            store::run_put_queued(&r.bus, &summary, &job, d.seq)
+                .await
+                .unwrap()
+        );
+        deliveries.push(d);
+    }
+    r.age_out_notes_below(deliveries[1].seq).await;
+    let ids = r.bus.builder_snapshot_ids(&r.lane.inbox).await.unwrap();
+    assert_eq!(
+        ids.into_iter().collect::<Vec<_>>(),
+        ["20261211-150003-dddddd"]
+    );
+    drop(deliveries);
+    drop(former);
     let (stop, svc) = r.second();
     r.stop = stop;
     r.svc = Some(svc);
     until("an unclaimed expired bundle remained", || async {
-        !expired.exists()
+        !expired.exists() && !stale.exists()
     })
     .await;
-    assert!(recent.exists() && unrelated.exists());
+    assert!(recent.exists() && unrelated.exists() && retained.exists());
+    assert_eq!(
+        store::run_get(&r.bus, "20261211-150002-cccccc")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        BuildStatus::Queued
+    );
     r.stop().await;
 }
 
@@ -4442,10 +4485,19 @@ async fn a_restart_sweeps_only_expired_unclaimed_bundles() {
 /// the successor has ranked the repeat. No pass window can rescue a miss.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn handover_attaches_a_held_job_when_the_outgoing_admission_appears() {
+    late_admission(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_leader_ends_while_another_outgoing_slot_keeps_draining() {
+    late_admission(true).await;
+}
+
+async fn late_admission(two_slots: bool) {
     use hgl_ai_proto::build::ADMISSION_PREFIX;
     let Some(r) = Rig::start_with(Opts {
         dedupe: true,
-        concurrency: Some(1),
+        concurrency: Some(if two_slots { 2 } else { 1 }),
         ..Opts::default()
     })
     .await
@@ -4454,9 +4506,15 @@ async fn handover_attaches_a_held_job_when_the_outgoing_admission_appears() {
     };
     let go = r.root.join("go");
     let _release = GoOnDrop(go.clone());
-    store::recipe_put(&r.bus, &queue_recipe(&r.root), None)
-        .await
-        .unwrap();
+    let hold = r.root.join("release-other");
+    let _unblock = GoOnDrop(hold.clone());
+    let recipe = format!(
+        "{}\n[[step]]\nname='other'\nmemcap_gb=1\ntime='2m'\nrun='touch {} && while [ ! -e {} ]; do sleep 0.1; done'\n",
+        queue_recipe(&r.root),
+        r.root.join("holding").display(),
+        hold.display()
+    );
+    store::recipe_put(&r.bus, &recipe, None).await.unwrap();
     until("the lane did not probe git", || async {
         r.lane.record().toolchains.contains_key("git")
     })
@@ -4472,6 +4530,15 @@ async fn handover_attaches_a_held_job_when_the_outgoing_admission_appears() {
     let key = &keys[0];
     let record = r.bus.build_get(key).await.unwrap().unwrap();
     r.bus.build_del(key).await.unwrap();
+    let mut other = step_job(&r, "20261211-140002-cccccc", "other");
+    if two_slots {
+        other.head = r.heads[0].clone();
+        r.send(&other).await;
+        until("second step did not start", || async {
+            r.root.join("holding").exists()
+        })
+        .await;
+    }
 
     let mut cfg = r.cfg.clone();
     cfg.builder.reuse_pass_hours = 0;
@@ -4495,20 +4562,27 @@ async fn handover_attaches_a_held_job_when_the_outgoing_admission_appears() {
     })
     .await;
     r.bus.build_put(key, &record.value).await.unwrap();
-    until("the repeat stayed in the queue after admission", || async {
-        store::run_get(&r.bus, &repeat.id)
-            .await
-            .unwrap()
-            .is_some_and(|s| {
-                s.status == BuildStatus::Running
-                    && s.reason.is_some_and(|why| why.contains(&leader.id))
-            })
-    })
-    .await;
+    if !two_slots {
+        until("the repeat stayed in the queue after admission", || async {
+            store::run_get(&r.bus, &repeat.id)
+                .await
+                .unwrap()
+                .is_some_and(|s| {
+                    s.status == BuildStatus::Running
+                        && s.reason.is_some_and(|why| why.contains(&leader.id))
+                })
+        })
+        .await;
+    }
+    // With two slots, let this leader finish without waiting for a poll.
     std::fs::write(go, "").unwrap();
     assert_eq!(r.receipt(&leader.id).await.status, BuildStatus::Pass);
     assert_eq!(r.receipt(&repeat.id).await.reused.unwrap().from, leader.id);
     assert_eq!(marks(&r).len(), 2);
+    if two_slots {
+        std::fs::write(hold, "").unwrap();
+        assert_eq!(r.receipt(&other.id).await.status, BuildStatus::Pass);
+    }
     let _ = stop.send(true);
     tokio::time::timeout(Duration::from_secs(60), incoming)
         .await
