@@ -427,6 +427,39 @@ impl GitWorkspace {
     }
 }
 
+/// Drain output while writing input. Dropping the wait future on timeout
+/// also drops the child, which is configured with kill_on_drop.
+async fn communicate<T>(
+    mut pipe: impl tokio::io::AsyncWrite + Unpin,
+    input: &[u8],
+    wait: impl Future<Output = std::io::Result<T>>,
+    subcmd: &str,
+) -> Result<T> {
+    let write = async move {
+        pipe.write_all(input)
+            .await
+            .map_err(|_| Error::Invalid(format!("writing stdin for git {subcmd} failed")))
+    };
+    let read = async {
+        wait.await
+            .map_err(|_| Error::Invalid(format!("git {subcmd} failed")))
+    };
+    tokio::time::timeout(GIT_TIMEOUT, async { tokio::try_join!(write, read) })
+        .await
+        .map_err(|_| Error::Invalid(format!("git {subcmd} timed out")))?
+        .map(|((), output)| output)
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn stalled_patch_input_is_bounded_by_the_git_deadline() {
+    let (pipe, _unread) = tokio::io::duplex(1);
+    let err = communicate(pipe, b"patch", async { Ok(()) }, "patch-id")
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("git patch-id timed out"));
+}
+
 async fn exec_with_timeout(
     mut cmd: tokio::process::Command,
     stdin: Option<&[u8]>,
@@ -437,15 +470,8 @@ async fn exec_with_timeout(
         let mut child = cmd
             .spawn()
             .map_err(|_| Error::Invalid(format!("could not run git {subcmd}")))?;
-        if let Some(mut pipe) = child.stdin.take() {
-            pipe.write_all(input)
-                .await
-                .map_err(|_| Error::Invalid(format!("writing stdin for git {subcmd} failed")))?;
-        }
-        tokio::time::timeout(GIT_TIMEOUT, child.wait_with_output())
-            .await
-            .map_err(|_| Error::Invalid(format!("git {subcmd} timed out")))?
-            .map_err(|_| Error::Invalid(format!("git {subcmd} failed")))
+        let pipe = child.stdin.take().expect("stdin configured as piped");
+        communicate(pipe, input, child.wait_with_output(), subcmd).await
     } else {
         cmd.stdin(Stdio::null());
         tokio::time::timeout(GIT_TIMEOUT, cmd.output())
