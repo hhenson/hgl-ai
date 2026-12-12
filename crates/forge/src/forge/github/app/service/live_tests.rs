@@ -73,15 +73,17 @@ async fn fixture_signers_refresh_both_files_and_refuse_a_broader_fleet_grant() {
     let release = cfg.release.as_mut().unwrap();
     assert_eq!(release.repos.keys().cloned().collect::<Vec<_>>(), expected);
     assert!(cfg.scheduler.schedules.is_empty());
-    let push = dir.path().join("push");
-    let api = dir.path().join("api");
+    let watcher = dir.path().join("watcher");
+    let push = watcher.join("push");
+    let api = watcher.join("api");
     release
         .credentials
         .insert("github".into(), push.display().to_string());
     release.api_token_file = Some(api.display().to_string());
 
     let publication = dir.path().join("publication");
-    let other = dir.path().join("other");
+    let other_dir = dir.path().join("other");
+    let other = other_dir.join("publication");
     let repo = &expected[0];
     let second = &expected[1];
     for name in [repo, second] {
@@ -121,6 +123,18 @@ async fn fixture_signers_refresh_both_files_and_refuse_a_broader_fleet_grant() {
         );
     }
     for (generation, name) in [repo, second].into_iter().enumerate() {
+        // The first repository can refresh before the watcher starts or
+        // the second repository's private directory is provisioned.
+        if name == second {
+            assert!(!watcher.exists() && !other_dir.exists());
+            let err = signer.publication_token(second).await.unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("missing publication token directory"),
+                "{err}"
+            );
+            std::fs::create_dir(&other_dir).unwrap();
+        }
         signer.http = Box::new(Exchange {
             repos: vec![name.clone()],
             owner: signer.profile.owner.clone(),
@@ -155,6 +169,14 @@ async fn fixture_signers_refresh_both_files_and_refuse_a_broader_fleet_grant() {
         std::fs::read_to_string(&publication).unwrap(),
         "fixture-installation-fleet-0"
     );
+    std::fs::create_dir(&watcher).unwrap();
+    for file in ["api", "push"] {
+        signer
+            .publications
+            .insert(second.clone(), alias.join("watcher").join(file));
+        let err = signer.publication_token(second).await.unwrap_err();
+        assert!(err.to_string().contains("overlaps"), "{err}");
+    }
     signer.publications.insert(second.clone(), other);
     // Verification mints and validates both tokens without publishing either. A failed tick
     // leaves both old files alone; a redelivery gets an entirely fresh pair.

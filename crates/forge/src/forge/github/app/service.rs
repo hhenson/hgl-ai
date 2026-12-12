@@ -188,14 +188,17 @@ impl ReleaseCredentials {
         // Atomic replacement follows parent symlinks, but replaces the final
         // directory entry itself. Resolve on this signer before minting and
         // write through the same resolved parent.
-        let path = token_destination(path)?;
+        let path = token_destination(path)?
+            .ok_or_else(|| invalid("missing publication token directory"))?;
+        let overlaps = |other: &Path| -> Result<bool> {
+            Ok(token_destination(other)?.as_ref() == Some(&path))
+        };
         for (name, other) in &self.publications {
-            if name != repo && token_destination(other)? == path {
+            if name != repo && overlaps(other)? {
                 return Err(invalid("publication token destinations must be distinct"));
             }
         }
-        if path == token_destination(&self.api_file)? || path == token_destination(&self.push_file)?
-        {
+        if overlaps(&self.api_file)? || overlaps(&self.push_file)? {
             return Err(invalid(
                 "publication token destination overlaps a release credential",
             ));
@@ -285,14 +288,17 @@ impl ReleaseCredentials {
     }
 }
 
-fn token_destination(path: &Path) -> Result<PathBuf> {
+/// Only the selected directory must exist. The watcher runtime directory
+/// and other repositories' directories may be absent between refreshes.
+fn token_destination(path: &Path) -> Result<Option<PathBuf>> {
     let invalid_path = || invalid("cannot resolve runtime token destination");
     let parent = path.parent().ok_or_else(invalid_path)?;
     let name = path.file_name().ok_or_else(invalid_path)?;
-    Ok(parent
-        .canonicalize()
-        .map_err(|_| invalid_path())?
-        .join(name))
+    match parent.canonicalize() {
+        Ok(parent) => Ok(Some(parent.join(name))),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(invalid_path()),
+    }
 }
 
 fn write_token(path: &Path, token: &str) -> Result<()> {
