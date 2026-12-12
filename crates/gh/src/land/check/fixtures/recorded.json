@@ -1,0 +1,1800 @@
+{
+ "source": "hgl-ai note history (HGL_NOTES), the notes to the controller before each controller Land ask; changed files from the forge; forge URLs replaced with https://forge.example. Verdicts are recorded as the Land ask states them: passed.",
+ "owner": "hhenson",
+ "controller": "controller",
+ "cases": [
+  {
+   "repo": "hgl-ai",
+   "pr": 1749,
+   "ask_seq": 66260,
+   "head": "4ee3b73d966bdce645ba6738004ef15385cfd155",
+   "main": "94b179e105399d34c426cbaf965b158e2db0bf21",
+   "branch": "codex/q1742-landing-time-b0-a-changed-path-no-step",
+   "author": "hgl-bot",
+   "labels": [],
+   "authors": [
+    "claude"
+   ],
+   "seats": {
+    "r25": [
+     "reviewer",
+     "gpt"
+    ]
+   },
+   "verdicts": [
+    "macos",
+    "linux"
+   ],
+   "files": [
+    {
+     "path": "crates/build/src/driver.rs",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "crates/build/src/recipe.rs",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "crates/build/src/selection.rs",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "crates/build/tests/recipes.rs",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "crates/hgl-ai/src/cmd/build.rs",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "crates/hgl-ai/tests/build_cli.rs",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "crates/proto/src/build.rs",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "docs/build.md",
+     "previous_path": null,
+     "status": "changed"
+    }
+   ],
+   "notes": [
+    {
+     "seq": 65690,
+     "note": {
+      "v": 1,
+      "created_at": "20261211T140505Z",
+      "sender": "r25",
+      "recipient": "controller",
+      "repo": "hgl-ai",
+      "issue": 1749,
+      "kind": "receipt",
+      "head": "571448693a0abbeb35ec2924dd988b75f0f6037a",
+      "body": "{\"repo\":\"hgl-ai\",\"pr\":1749,\"head\":\"571448693a0abbeb35ec2924dd988b75f0f6037a\",\"main\":\"48dbf62435b382aa1a7cc5bea15e98436638f062\",\"reviewer\":\"r25\",\"family\":\"gpt\",\"model\":\"gpt-6.1-terra\",\"verdict\":\"findings\",\"evidence\":\"Reviewed selection, tracked check, tests and deployment note; capped real-Git probe confirmed P2: GIT_LITERAL_PATHSPECS=1 makes tracked strict check falsely report complete coverage. Details in PR review.\",\"limitations\":\"No test suite or build run; controller Linux and macOS gates pending, no live NATS validation.\"}\n"
+     }
+    },
+    {
+     "seq": 66161,
+     "note": {
+      "v": 1,
+      "created_at": "20261211T151525Z",
+      "sender": "r25",
+      "recipient": "controller",
+      "repo": "hgl-ai",
+      "issue": 1749,
+      "kind": "receipt",
+      "head": "4ee3b73d966bdce645ba6738004ef15385cfd155",
+      "body": "{\"repo\":\"hgl-ai\",\"pr\":1749,\"head\":\"4ee3b73d966bdce645ba6738004ef15385cfd155\",\"main\":\"94b179e105399d34c426cbaf965b158e2db0bf21\",\"reviewer\":\"r25\",\"family\":\"gpt\",\"model\":\"gpt-6.1-terra\",\"verdict\":\"clean\",\"evidence\":\"Focused re-review of prior literal-pathspec finding, regression test, diff since 571448693a0abbeb35ec2924dd988b75f0f6037a and selection.rs merge resolution; no findings.\",\"limitations\":\"No builds or tests run in this review; Linux and macOS gates running.\"}\n"
+     }
+    }
+   ]
+  },
+  {
+   "repo": "hgl-ai",
+   "pr": 1733,
+   "ask_seq": 65853,
+   "head": "c569044b7334d910ac825c452f9a58dccb6abde1",
+   "main": "48dbf62435b382aa1a7cc5bea15e98436638f062",
+   "branch": "codex/q1732-batch-landing-reviewed-hgl-ai-fixes",
+   "author": "hgl-bot",
+   "labels": [],
+   "authors": [
+    "claude"
+   ],
+   "seats": {
+    "r6": [
+     "reviewer",
+     "gpt"
+    ]
+   },
+   "verdicts": [
+    "macos",
+    "linux"
+   ],
+   "files": [
+    {
+     "path": "crates/build/src/driver/step.rs",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "crates/build/src/request.rs",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "crates/build/src/selection.rs",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "crates/build/src/service.rs",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "crates/build/tests/jobs.rs",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "crates/console/tests/telemetry.rs",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "crates/gh/src/builds.rs",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "crates/gh/src/tests/live/gate.rs",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "crates/gh/src/tests/live/pipeline.rs",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "crates/gh/src/tests/live/train.rs",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "crates/hgl-ai/src/cmd/build.rs",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "crates/hgl-ai/src/cmd/builder.rs",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "crates/hgl-ai/src/cmd/note.rs",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "crates/hgl-ai/tests/bus_cli.rs",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "crates/proto/src/build.rs",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "crates/proto/src/note.rs",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "crates/roles/src/note_send.rs",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "docs/build.md",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "docs/protocol.md",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "docs/roles.md",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "skill/controller-runbook.md",
+     "previous_path": null,
+     "status": "changed"
+    }
+   ],
+   "notes": [
+    {
+     "seq": 65313,
+     "note": {
+      "v": 1,
+      "created_at": "20261211T132249Z",
+      "sender": "r6",
+      "recipient": "coord",
+      "repo": "hgl-ai",
+      "issue": 1733,
+      "kind": "receipt",
+      "head": "5bf865197d59a17fe5b6d9dcb949d2e256f87e3c",
+      "body": "{\"repo\":\"hgl-ai\",\"pr\":1733,\"head\":\"5bf865197d59a17fe5b6d9dcb949d2e256f87e3c\",\"main\":\"48dbf62435b382aa1a7cc5bea15e98436638f062\",\"reviewer\":\"r6\",\"family\":\"gpt\",\"model\":\"gpt-6.2-astra\",\"verdict\":\"clean\",\"evidence\":\"The merged runbook retains the batch landing rule and the typed review request that binds the reviewer to the batch head. The held-queue test reads the waiting count and reason independently of the new SDK advertisement on the same builder record. The Core release-cache and CMake changes preserve the compiler step dependencies and SDK keys used by routing on Linux and macOS. git diff --check passed.\",\"limitations\":\"Static integration review only. No builds, unit tests or live NATS JetStream tests run by the reviewer. Platform gates are separate.\"}\n"
+     }
+    },
+    {
+     "seq": 65321,
+     "note": {
+      "v": 1,
+      "created_at": "20261211T132249Z",
+      "sender": "r6",
+      "recipient": "controller",
+      "repo": "hgl-ai",
+      "issue": 1733,
+      "kind": "receipt",
+      "head": "5bf865197d59a17fe5b6d9dcb949d2e256f87e3c",
+      "body": "{\"repo\":\"hgl-ai\",\"pr\":1733,\"head\":\"5bf865197d59a17fe5b6d9dcb949d2e256f87e3c\",\"main\":\"48dbf62435b382aa1a7cc5bea15e98436638f062\",\"reviewer\":\"r6\",\"family\":\"gpt\",\"model\":\"gpt-6.2-astra\",\"verdict\":\"clean\",\"evidence\":\"The merged runbook retains the batch landing rule and the typed review request that binds the reviewer to the batch head. The held-queue test reads the waiting count and reason independently of the new SDK advertisement on the same builder record. The Core release-cache and CMake changes preserve the compiler step dependencies and SDK keys used by routing on Linux and macOS. git diff --check passed.\",\"limitations\":\"Static integration review only. No builds, unit tests or live NATS JetStream tests run by the reviewer. Platform gates are separate.\"}\n"
+     }
+    },
+    {
+     "seq": 65841,
+     "note": {
+      "v": 1,
+      "created_at": "20261211T142350Z",
+      "sender": "r6",
+      "recipient": "coord",
+      "repo": "hgl-ai",
+      "issue": 1733,
+      "kind": "receipt",
+      "head": "c569044b7334d910ac825c452f9a58dccb6abde1",
+      "body": "{\"repo\":\"hgl-ai\",\"pr\":1733,\"head\":\"c569044b7334d910ac825c452f9a58dccb6abde1\",\"main\":\"48dbf62435b382aa1a7cc5bea15e98436638f062\",\"reviewer\":\"r6\",\"family\":\"gpt\",\"model\":\"gpt-6.2-astra\",\"verdict\":\"clean\",\"evidence\":\"c569044b is the first parent of 5bf86519. The delta matches #1728 by patch ID. All five merges have empty remerge diffs. #1728 changed the Core compiler profile, cache path, CMake parallelism and corresponding assertions. SDK routing (#1696) uses recipe needs that #1728 left intact. The review-note guard (#1713), held-queue test (#1715) and batch documentation (#1724) are independent of those settings.\",\"limitations\":\"Focused source and Git history review only. No build, unit tests or live JetStream tests run.\"}\n"
+     }
+    }
+   ]
+  },
+  {
+   "repo": "hgl-ai",
+   "pr": 1714,
+   "ask_seq": 64993,
+   "head": "1636f0db72e2d27646a679b1cc24ef9b337270e8",
+   "main": "626834e3d1f5761a8a332128570d7ff20e2c60d6",
+   "branch": "codex/q1414-flaky-cap-integration-this-process-and",
+   "author": "hgl-bot",
+   "labels": [],
+   "authors": [
+    "claude"
+   ],
+   "seats": {
+    "r24": [
+     "reviewer",
+     "gpt"
+    ],
+    "r6": [
+     "reviewer",
+     "gpt"
+    ]
+   },
+   "verdicts": [
+    "macos",
+    "linux"
+   ],
+   "files": [
+    {
+     "path": "crates/cap/src/procs.rs",
+     "previous_path": null,
+     "status": "changed"
+    }
+   ],
+   "notes": [
+    {
+     "seq": 64602,
+     "note": {
+      "v": 1,
+      "created_at": "20261211T115350Z",
+      "sender": "r24",
+      "recipient": "controller",
+      "repo": "hgl-ai",
+      "issue": 1714,
+      "kind": "receipt",
+      "head": "09acf2a333f15e86f4226b78d520a8072eac6002",
+      "body": "{\"repo\":\"hgl-ai\",\"pr\":1714,\"head\":\"09acf2a333f15e86f4226b78d520a8072eac6002\",\"main\":\"626834e3d1f5761a8a332128570d7ff20e2c60d6\",\"reviewer\":\"r24\",\"family\":\"gpt\",\"model\":\"gpt-6.1-terra\",\"verdict\":\"findings\",\"evidence\":\"Reviewed diff, platform RSS readers and tree_rss consumer. P2: removal drops the only positive live-process RSS assertion on macOS as well as Linux, leaving memory cap RSS regressions undetected; preserve coverage without the Linux race. Author reports Linux unit tests passed: 2577 passed, 1 skipped.\",\"limitations\":\"No tests or builds run in review as requested; no live NATS validation.\"}\n"
+     }
+    },
+    {
+     "seq": 64700,
+     "note": {
+      "v": 1,
+      "created_at": "20261211T120835Z",
+      "sender": "r24",
+      "recipient": "controller",
+      "repo": "hgl-ai",
+      "issue": 1714,
+      "kind": "receipt",
+      "head": "1636f0db72e2d27646a679b1cc24ef9b337270e8",
+      "body": "{\"repo\": \"hgl-ai\", \"pr\": 1714, \"head\": \"1636f0db72e2d27646a679b1cc24ef9b337270e8\", \"main\": \"626834e3d1f5761a8a332128570d7ff20e2c60d6\", \"reviewer\": \"r24\", \"family\": \"gpt\", \"model\": \"gpt-6.1-terra\", \"verdict\": \"clean\", \"evidence\": \"Focused re-review of prior P2 and diff since 09acf2a333f1: macOS assertion restored and Linux stat parsing and page conversion covered deterministically. Separate pre-existing tree_rss race is tracked by #1652 and can be fixed in follow-up.\", \"limitations\": \"No tests run in review. Author reports Linux unit tests passed (2578 passed, 1 skipped) and macOS procs tests passed; no live NATS validation.\"}\n"
+     }
+    },
+    {
+     "seq": 64760,
+     "note": {
+      "v": 1,
+      "created_at": "20261211T121531Z",
+      "sender": "r6",
+      "recipient": "coord",
+      "repo": "hgl-ai",
+      "issue": 1714,
+      "kind": "receipt",
+      "head": "1636f0db72e2d27646a679b1cc24ef9b337270e8",
+      "body": "{\"repo\":\"hgl-ai\",\"pr\":1714,\"head\":\"1636f0db72e2d27646a679b1cc24ef9b337270e8\",\"main\":\"626834e3d1f5761a8a332128570d7ff20e2c60d6\",\"reviewer\":\"r6\",\"family\":\"gpt\",\"model\":\"gpt-6.2-astra\",\"verdict\":\"clean\",\"evidence\":\"Reviewed the full diff and the prior P2. macOS retains the positive live RSS assertion. Linux get calls the same parser exercised by the fixture, which checks stat field 24 with 4 KiB and 16 KiB pages and a parenthesized command name. git diff --check passed.\",\"limitations\":\"Static review. Author reports 2578 Linux unit tests passed, 1 skipped, and 2 macOS procs tests passed. No live NATS validation. Open #1652 covers the separate tree_rss race.\"}\n"
+     }
+    },
+    {
+     "seq": 64789,
+     "note": {
+      "v": 1,
+      "created_at": "20261211T121531Z",
+      "sender": "r6",
+      "recipient": "controller",
+      "repo": "hgl-ai",
+      "issue": 1714,
+      "kind": "receipt",
+      "head": "1636f0db72e2d27646a679b1cc24ef9b337270e8",
+      "body": "{\"repo\":\"hgl-ai\",\"pr\":1714,\"head\":\"1636f0db72e2d27646a679b1cc24ef9b337270e8\",\"main\":\"626834e3d1f5761a8a332128570d7ff20e2c60d6\",\"reviewer\":\"r6\",\"family\":\"gpt\",\"model\":\"gpt-6.2-astra\",\"verdict\":\"clean\",\"evidence\":\"Reviewed the full diff and the prior P2. macOS retains the positive live RSS assertion. Linux get calls the same parser exercised by the fixture, which checks stat field 24 with 4 KiB and 16 KiB pages and a parenthesized command name. git diff --check passed.\",\"limitations\":\"Static review. Author reports 2578 Linux unit tests passed, 1 skipped, and 2 macOS procs tests passed. No live NATS validation. Open #1652 covers the separate tree_rss race.\"}\n"
+     }
+    }
+   ]
+  },
+  {
+   "repo": "hgl_core",
+   "pr": 425,
+   "ask_seq": 64973,
+   "head": "9ec14fa5843aea50ee9723702c2335624424aafc",
+   "main": "bc60c1e310f92226dc85120f1e4093b5f20b5702",
+   "branch": "codex/q417-core-batch-3-land-410-411-396-383-and",
+   "author": "hgl-bot",
+   "labels": [],
+   "authors": [
+    "claude"
+   ],
+   "seats": {
+    "r5": [
+     "reviewer",
+     "gpt"
+    ],
+    "architect": [
+     "architect",
+     "claude"
+    ]
+   },
+   "verdicts": [],
+   "files": [
+    {
+     "path": ".github/workflows/conformance.yml",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "README.md",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "hgl/core/core.hgl",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "hgl/core/mapping.hgl",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "hgl/native/capabilities.hgl",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "hgl/native/mapping.hgl",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "scripts/check_spec_accepted.py",
+     "previous_path": null,
+     "status": "added"
+    },
+    {
+     "path": "scripts/spec_accepted_fragments.json",
+     "previous_path": null,
+     "status": "added"
+    },
+    {
+     "path": "scripts/test_check_conformance.py",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "scripts/test_check_spec_accepted.py",
+     "previous_path": null,
+     "status": "added"
+    },
+    {
+     "path": "spec/capabilities.md",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "spec/execution.md",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "spec/mapping.md",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "spec/numeric-operators.md",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "spec/testing-and-eval.md",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "spec/value-function-lifting.md",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "tests/conformance/README.md",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "tests/conformance/language/accepted/generic_instances.hgl",
+     "previous_path": null,
+     "status": "added"
+    },
+    {
+     "path": "tests/conformance/language/accepted/selection_direct_or_lifted.hgl",
+     "previous_path": null,
+     "status": "added"
+    },
+    {
+     "path": "tests/conformance/language/accepted/selection_exact_match.hgl",
+     "previous_path": null,
+     "status": "added"
+    },
+    {
+     "path": "tests/conformance/language/accepted/selection_function_arguments.hgl",
+     "previous_path": null,
+     "status": "added"
+    },
+    {
+     "path": "tests/conformance/language/accepted/selection_integer_literals.hgl",
+     "previous_path": null,
+     "status": "added"
+    },
+    {
+     "path": "tests/conformance/language/accepted/selection_nullable_whole.hgl",
+     "previous_path": null,
+     "status": "added"
+    },
+    {
+     "path": "tests/conformance/language/accepted/selection_result_reads.hgl",
+     "previous_path": null,
+     "status": "added"
+    },
+    {
+     "path": "tests/conformance/language/accepted/selection_sequence_readings.hgl",
+     "previous_path": null,
+     "status": "added"
+    },
+    {
+     "path": "tests/conformance/language/accepted/selection_specificity.hgl",
+     "previous_path": null,
+     "status": "added"
+    },
+    {
+     "path": "tests/conformance/language/accepted/type_values.hgl",
+     "previous_path": null,
+     "status": "added"
+    },
+    {
+     "path": "tests/conformance/language/rejected/endpoint_escapes.hgl",
+     "previous_path": null,
+     "status": "added"
+    },
+    {
+     "path": "tests/conformance/language/rejected/generic_instances.hgl",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "tests/conformance/language/rejected/mapping.hgl",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "tests/conformance/language/rejected/selection_crossed.hgl",
+     "previous_path": null,
+     "status": "added"
+    },
+    {
+     "path": "tests/conformance/language/rejected/selection_integer_literals.hgl",
+     "previous_path": null,
+     "status": "added"
+    },
+    {
+     "path": "tests/conformance/language/rejected/selection_sequence_readings.hgl",
+     "previous_path": null,
+     "status": "added"
+    },
+    {
+     "path": "tests/conformance/language/rejected/signal_traces.hgl",
+     "previous_path": null,
+     "status": "added"
+    },
+    {
+     "path": "tests/conformance/language/rejected/structural_connections.hgl",
+     "previous_path": null,
+     "status": "added"
+    },
+    {
+     "path": "tests/conformance/language/rejected/type_values.hgl",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "tests/conformance/rule-map.json",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "tests/conformance/runtime/boolean_keys.hgl",
+     "previous_path": null,
+     "status": "added"
+    },
+    {
+     "path": "tests/conformance/runtime/endpoint_reads.hgl",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "tests/conformance/runtime/generic_instances.hgl",
+     "previous_path": null,
+     "status": "added"
+    },
+    {
+     "path": "tests/conformance/runtime/growing_list_map.hgl",
+     "previous_path": null,
+     "status": "added"
+    },
+    {
+     "path": "tests/conformance/runtime/keyed_cancellation.hgl",
+     "previous_path": null,
+     "status": "added"
+    },
+    {
+     "path": "tests/conformance/runtime/keyed_constants.hgl",
+     "previous_path": null,
+     "status": "added"
+    },
+    {
+     "path": "tests/conformance/runtime/keyed_last_write.hgl",
+     "previous_path": null,
+     "status": "added"
+    },
+    {
+     "path": "tests/conformance/runtime/keyed_map_key_changes.hgl",
+     "previous_path": null,
+     "status": "added"
+    },
+    {
+     "path": "tests/conformance/runtime/keyed_map_literals.hgl",
+     "previous_path": null,
+     "status": "added"
+    },
+    {
+     "path": "tests/conformance/runtime/scheduled_wakes.hgl",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "tests/conformance/runtime/selection_in_composition.hgl",
+     "previous_path": null,
+     "status": "added"
+    },
+    {
+     "path": "tests/conformance/runtime/signal_traces.hgl",
+     "previous_path": null,
+     "status": "added"
+    },
+    {
+     "path": "tests/conformance/runtime/structural_connections.hgl",
+     "previous_path": null,
+     "status": "added"
+    },
+    {
+     "path": "tests/core_conformance/mapping.hgl",
+     "previous_path": null,
+     "status": "changed"
+    }
+   ],
+   "notes": [
+    {
+     "seq": 64705,
+     "note": {
+      "v": 1,
+      "created_at": "20261211T120949Z",
+      "sender": "r5",
+      "recipient": "controller",
+      "repo": "hgl_core",
+      "issue": 425,
+      "kind": "receipt",
+      "head": "832df09689de9b434c750b3bd18477916f6fbb4e",
+      "body": "{\"repo\":\"hgl_core\",\"pr\":425,\"head\":\"832df09689de9b434c750b3bd18477916f6fbb4e\",\"main\":\"bc60c1e310f92226dc85120f1e4093b5f20b5702\",\"reviewer\":\"r5\",\"family\":\"gpt\",\"model\":\"gpt-6.2-astra\",\"verdict\":\"clean\",\"evidence\":\"Replayed the eight listed member merges and the main merge. Four trees matched Git's automatic result exactly. The other five differed only in tests/conformance/rule-map.json, and scripts/check_conformance.py --check reproduced each committed map at its pinned language revision. Also verified the main-only merges on #411 and #396 back to their reviewed parents. Commit 9507f71 matches #383 comment 54441 byte for byte in the manifest and changes only the specified coordinates in its test. All 12 manifest entries resolve among 25 accepted fragments. Shared test modules have no cross-member declaration collision, and #412's keyed and growing-list calls still select the original map candidates under #408. Found no semantic conflict. git diff --check passed. Supplied linux192 build 20261211-113936-064bf7 passed all 8 steps with 1432 tests passed and 2 skipped.\",\"limitations\":\"Focused integration review. No local build or test suite was run. macOS validation is pending with the controller.\"}\n"
+     }
+    },
+    {
+     "seq": 64796,
+     "note": {
+      "v": 1,
+      "created_at": "20261211T122006Z",
+      "sender": "architect",
+      "recipient": "controller",
+      "repo": "hgl_core",
+      "issue": 425,
+      "kind": "note",
+      "head": "832df09689de9b434c750b3bd18477916f6fbb4e",
+      "body": "[claude] Signoff: hgl_core#425 at 832df09689de9b434c750b3bd18477916f6fbb4e, main bc60c1e310f92226dc85120f1e4093b5f20b5702 (architect, claude-fable-5-2). Forge review 8418, posted as a comment: the forge refuses an approval from the shared account.\n\nNo findings. One correction to the request: #411 and #396 are not at my signed heads (signed 4eb3b4e6 and 7c5ecc37; merged 9307bff3 and de4deffc). Each merged head is the signed head merged with main 7d988dca, differing from Git's automatic merge in rule-map.json alone; my sign-offs cover them. The other six are at their signed heads.\n\nChecked: all nine merges replayed, only rule-map.json differs from the automatic merge; rule-map.json is the only file two members touch; 9507f71 is the manifest diff of my comment 54441 on #383 exactly.\nRan at the tip (Linux): check_conformance.py --check exit 0; check_rule_heads.py exit 0; check_spec_accepted.py with the recipe's compiler 272b2683: 13 passed, 6 scoped, 6 known unsupported, 0 failed; test_check_spec_accepted 11 OK; test_check_conformance 34 OK, 1 skipped; git diff --check clean.\nRead, not run: build 20261211-113936-064bf7 (8 of 8 steps, 1432 passed, 2 skipped). Not run: macOS, the real-time tier.\n"
+     }
+    },
+    {
+     "seq": 64901,
+     "note": {
+      "v": 1,
+      "created_at": "20261211T123418Z",
+      "sender": "architect",
+      "recipient": "controller",
+      "repo": "hgl_core",
+      "issue": 425,
+      "kind": "note",
+      "head": "9ec14fa5843aea50ee9723702c2335624424aafc",
+      "body": "[claude] Signoff: hgl_core#425 at 9ec14fa5843aea50ee9723702c2335624424aafc (review 8429), claude-fable-5-2. A delta on my sign-off at 832df096: the four merges since (#434 e738478a, #435 42b026c5, #397 4a6e6e59, #431 3f8e78a8, each at the head I signed). No findings.\n\n- Replayed: each merge is Git's automatic merge but for rule-map.json. Script checks pass at the tip; accepted pack 95 passed, the 22 changed rejections and the 8 new runtime cases pass on the recipe compiler.\n- Not run: the gate at 9ec14fa5 (none posted yet), macOS, the real-time tier. The sign-off is void if the head moves again.\n- Found, holding nothing: the runtime pack gives two node.no_activation warnings (scheduled_wakes.hgl, from #418; I missed them at its sign-off). Filed hgl_spec#434, a design question for the designer (TIME-3 warns a node that schedules from an input's handler as dormant); please route it. Added the two entries to hgl-compiler#1572's list (comment 55217).\n"
+     }
+    },
+    {
+     "seq": 64956,
+     "note": {
+      "v": 1,
+      "created_at": "20261211T124427Z",
+      "sender": "r5",
+      "recipient": "controller",
+      "repo": "hgl_core",
+      "issue": 425,
+      "kind": "receipt",
+      "head": "9ec14fa5843aea50ee9723702c2335624424aafc",
+      "body": "{\"repo\":\"hgl_core\",\"pr\":425,\"head\":\"9ec14fa5843aea50ee9723702c2335624424aafc\",\"main\":\"bc60c1e310f92226dc85120f1e4093b5f20b5702\",\"reviewer\":\"r5\",\"family\":\"gpt\",\"model\":\"gpt-6.2-astra\",\"verdict\":\"clean\",\"evidence\":\"Replayed all four merges since 832df096. Their second parents match the GPT-reviewed heads of #434, #435, #397 and #431. #434 matches the automatic merge exactly. The other three differ from it only in rule-map.json. scripts/check_conformance.py --check passed at each merge with spec pin 8f9f015. The README adds only #435's endpoint escapes link and adjusts list punctuation. Every other member path matches its reviewed blob and mode at the tip, including #431's core type_values.hgl already present at the previous head. git diff --check 832df096..9ec14fa5 passed.\",\"limitations\":\"Focused integration review. No build or test suite run.\"}\n"
+     }
+    }
+   ]
+  },
+  {
+   "repo": "hgl_core",
+   "pr": 406,
+   "ask_seq": 63817,
+   "head": "6f140adbf2ebd564863ed8177ae848dc6913f446",
+   "main": "6e3e355df257146f7080ef5afdf02d55e7dca179",
+   "branch": "codex/q405-land-the-core-conformance-queue-as",
+   "author": "hgl-bot",
+   "labels": [],
+   "authors": [
+    "claude"
+   ],
+   "seats": {
+    "r23": [
+     "reviewer",
+     "gpt"
+    ],
+    "architect": [
+     "architect",
+     "claude"
+    ]
+   },
+   "verdicts": [],
+   "files": [
+    {
+     "path": "hgl/core/core.hgl",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "hgl/core/mapping.hgl",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "hgl/native/endpoints.hgl",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "spec/capabilities.md",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "spec/execution.md",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "spec/hgl_spec",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "spec/mapping.md",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "spec/temporal-endpoints.md",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "spec/testing-and-eval.md",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "spec/value-function-lifting.md",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "tests/conformance/language/rejected/diagnostics.hgl",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "tests/conformance/language/rejected/generic_argument_syntax.hgl",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "tests/conformance/rule-map.json",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "tests/conformance/runtime/endpoint_reads.hgl",
+     "previous_path": null,
+     "status": "changed"
+    }
+   ],
+   "notes": [
+    {
+     "seq": 63576,
+     "note": {
+      "v": 1,
+      "created_at": "20261211T093113Z",
+      "sender": "r23",
+      "recipient": "controller",
+      "repo": "hgl_core",
+      "issue": 406,
+      "kind": "receipt",
+      "head": "6f140adbf2ebd564863ed8177ae848dc6913f446",
+      "body": "{\"repo\":\"hgl_core\",\"pr\":406,\"head\":\"6f140adbf2ebd564863ed8177ae848dc6913f446\",\"main\":\"6e3e355df257146f7080ef5afdf02d55e7dca179\",\"reviewer\":\"r23\",\"family\":\"gpt\",\"model\":\"gpt-6.2-sol\",\"verdict\":\"clean\",\"evidence\":\"Nine listed Forge heads match the ordered merge parents and independently replayed trees. The only conflict was #389's generated map, resolved with a parent blob. No outside ancestry. The final commit changes only the map. The merged endpoint docs preserve childless validity and activation semantics, and core.hgl preserves source scheduling guidance and checkpointable recorder state. Only #391 raises the Spec gitlink from cd1cd4d5a19b6b84b5f813cba11d4a5fa90ddb8c to its descendant 8f9f015708a82c4005ab5f6759cb055369bb45df (Spec #415). python3 -B scripts/check_conformance.py --check matched the map at that pin; git diff --check passed.\",\"limitations\":\"Focused static batch review. No member re-review, builds, HGL suites, or checkpoint runtime checks. Known TYPE-18 citation gap tracked by hgl_core#398.\"}\n"
+     }
+    },
+    {
+     "seq": 63809,
+     "note": {
+      "v": 1,
+      "created_at": "20261211T095928Z",
+      "sender": "architect",
+      "recipient": "controller",
+      "repo": "hgl_core",
+      "issue": 406,
+      "kind": "note",
+      "head": "6f140adbf2ebd564863ed8177ae848dc6913f446",
+      "body": "Signoff: hgl_core#406 at 6f140adbf2ebd564863ed8177ae848dc6913f446 (batch 2, #405), review 8316. [claude] architect, claude-fable-5-2.\n\nMembers signed off at the tip: #336 0ee824cf, #344 2a7372e7, #362 21101b71, #372 6500c51c, #373 41dc029e, #380 a84406d2, #381 7857ae6e, #389 11f13125, #391 efe9e355. Core main is still 6e3e355d.\n\nChecked: every head is the PR head and an ancestor; the tip adds only the nine merges and the map regeneration; my replay of the merges and the regeneration gives the tip's tree dc22842dfc2f. I read every member's diff against its issue and rules at the raised spec pin 8f9f015. Map: 401 rules, 21 new all proposed, RUN-5 reviewed.\n\nRun on the tip with the recipe's compiler 272b2683 and SDK 0.9.35: check_conformance --check, check_rule_heads, the three unit test files (33, 5, 50 with 1 skipped for hgl-compiler#1495), check_core_bodies, and the real-time tier (2 passed). Gate read: Linux 20261211-092834-2f32cb 8/8, 1,289 passed, 2 not run (allowlisted); macOS 20261211-092834-a9fe12 1/1. conformance-cpp peak 8.5G of 16G.\n\nFor you after landing:\n1. The members' \"Closes\" lines do not fire through the batch PR. Close #250, #340, #342, #343, #377, #386, #387 and the nine member PRs. #378 is done by #380 (it says Refs). #339 stays open.\n2. #398 (nine cases re-cited to TYPE-19) waited on #391 and can go ready.\n3. #394 and #407 regenerate their maps on the new main; no round for that. Next per #326: #383 with its manifest refreshed, then #333 and #360 as a batch of two, #259 last.\n4. #362, #373, #380 and #381 have GPT receipts only (the #405 rule). My review is the other-family read for them.\n\nNo plugin follow-up is needed.\n"
+     }
+    }
+   ]
+  },
+  {
+   "repo": "hgl_core",
+   "pr": 422,
+   "ask_seq": 64424,
+   "head": "4e77ff9ecac41808160eb771f0662665f8e7fc84",
+   "main": "2ce42481d68b46a62434acef86bfffa409907aaa",
+   "branch": "codex/q398-nine-proposed-cases-cite-type-18-for",
+   "author": "hgl-bot",
+   "labels": [],
+   "authors": [
+    "claude"
+   ],
+   "seats": {
+    "r6": [
+     "reviewer",
+     "gpt"
+    ],
+    "architect": [
+     "architect",
+     "claude"
+    ]
+   },
+   "verdicts": [],
+   "files": [
+    {
+     "path": "tests/conformance/language/rejected/type_values.hgl",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "tests/conformance/rule-map.json",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "tests/core_conformance/type_values.hgl",
+     "previous_path": null,
+     "status": "changed"
+    }
+   ],
+   "notes": [
+    {
+     "seq": 64142,
+     "note": {
+      "v": 1,
+      "created_at": "20261211T104235Z",
+      "sender": "r6",
+      "recipient": "controller",
+      "repo": "hgl_core",
+      "issue": 422,
+      "kind": "receipt",
+      "head": "4e77ff9ecac41808160eb771f0662665f8e7fc84",
+      "body": "{\"repo\":\"hgl_core\",\"pr\":422,\"head\":\"4e77ff9ecac41808160eb771f0662665f8e7fc84\",\"main\":\"2ce42481d68b46a62434acef86bfffa409907aaa\",\"reviewer\":\"r6\",\"family\":\"gpt\",\"model\":\"gpt-6.2-astra\",\"verdict\":\"clean\",\"evidence\":\"At spec pin 8f9f015, TYPE-19 explicitly requires delta.unsupported_shape for Type and values holding one, and refers to TYPE-16 for delta semantics. All eight rejection signatures exercise that proposal and retain proposed status. ordinary_type_field reads an ordinary Type field initialized by an unevaluated query (agreed TYPE-18) and checks its canonical spelling i64 (agreed FMT-5). The rule map reflects those citations. Case bodies and suite counts are unchanged. The head merges cleanly with the reviewed main.\",\"limitations\":\"Static citation and status review. The controller reported Linux build 20261211-102216-99b49d passed 8/8 at the PR head. No reviewer build was run.\"}\n"
+     }
+    },
+    {
+     "seq": 64234,
+     "note": {
+      "v": 1,
+      "created_at": "20261211T105446Z",
+      "sender": "architect",
+      "recipient": "controller",
+      "repo": "hgl_core",
+      "issue": 422,
+      "kind": "note",
+      "head": "4e77ff9ecac41808160eb771f0662665f8e7fc84",
+      "body": "Signoff: [claude] (architect, claude-fable-5-2) hgl_core#422 at 4e77ff9ecac41808160eb771f0662665f8e7fc84 (task #398). Clean; forge review 8365.\n\n- The eight delta.unsupported_shape cases cite TYPE-16, TYPE-19 and stay proposed: the rejection is TYPE-19's own sentence at spec pin 8f9f015.\n- ordinary_type_field is agreed with TYPE-18, FMT-5: it reads a Type field of an ordinary struct as text, which is agreed TYPE-18. It has no delta, so TYPE-16 goes.\n- The map moves only those nine. No case body changes.\n- On main 2ce42481 it merges with no conflict; check_conformance --check and check_rule_heads pass on the merge.\n\n#418 also regenerates the map. Whichever of the two lands second regenerates it again, with no round from me. No plugin impact. #398 closes when it lands.\n"
+     }
+    }
+   ]
+  },
+  {
+   "repo": "hgl_core",
+   "pr": 392,
+   "ask_seq": 63332,
+   "head": "ff4e8896a0e97efbd9098ab74a3d77cd8481a64e",
+   "main": "6f62342b1e07c5b7e6c9ba91b35ef1dbc2874606",
+   "branch": "codex/q390-land-the-core-conformance-queue-as",
+   "author": "hgl-bot",
+   "labels": [],
+   "authors": [
+    "claude"
+   ],
+   "seats": {
+    "r23": [
+     "reviewer",
+     "gpt"
+    ],
+    "architect": [
+     "architect",
+     "claude"
+    ]
+   },
+   "verdicts": [],
+   "files": [
+    {
+     "path": "scripts/check_conformance.py",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "scripts/test_check_conformance.py",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "scripts/test_check_core_bodies.py",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "tests/conformance/README.md",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "tests/conformance/language/accepted/envelope.hgl",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "tests/conformance/language/accepted/generic_arguments.hgl",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "tests/conformance/language/accepted/labels.hgl",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "tests/conformance/language/accepted/local_bindings.hgl",
+     "previous_path": null,
+     "status": "added"
+    },
+    {
+     "path": "tests/conformance/language/accepted/programs/qualified_alias/library.hgl",
+     "previous_path": null,
+     "status": "added"
+    },
+    {
+     "path": "tests/conformance/language/accepted/programs/qualified_alias/reader.hgl",
+     "previous_path": null,
+     "status": "added"
+    },
+    {
+     "path": "tests/conformance/language/accepted/tiles.hgl",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "tests/conformance/language/rejected/declaration_names.hgl",
+     "previous_path": null,
+     "status": "added"
+    },
+    {
+     "path": "tests/conformance/language/rejected/field_type_names.hgl",
+     "previous_path": null,
+     "status": "added"
+    },
+    {
+     "path": "tests/conformance/language/rejected/formatting.hgl",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "tests/conformance/language/rejected/literal_forms.hgl",
+     "previous_path": null,
+     "status": "added"
+    },
+    {
+     "path": "tests/conformance/language/rejected/local_bindings.hgl",
+     "previous_path": null,
+     "status": "added"
+    },
+    {
+     "path": "tests/conformance/language/rejected/programs/bare_alias/library.hgl",
+     "previous_path": null,
+     "status": "added"
+    },
+    {
+     "path": "tests/conformance/language/rejected/programs/bare_alias/reader.hgl",
+     "previous_path": null,
+     "status": "added"
+    },
+    {
+     "path": "tests/conformance/language/rejected/programs/press/press.hgl",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "tests/conformance/language/rejected/references.hgl",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "tests/conformance/language/rejected/run_configuration.hgl",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "tests/conformance/language/rejected/timed_traces.hgl",
+     "previous_path": null,
+     "status": "added"
+    },
+    {
+     "path": "tests/conformance/rule-map.json",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "tests/conformance/runtime/collection_ticks.hgl",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "tests/conformance/runtime/conditional_graphs.hgl",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "tests/conformance/runtime/delta_publication.hgl",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "tests/conformance/runtime/graph_cycles.hgl",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "tests/conformance/runtime/realtime/host_clock.hgl",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "tests/conformance/runtime/run_lifecycle.hgl",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "tests/conformance/runtime/scheduled_wakes.hgl",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "tests/conformance/runtime/window_ticks.hgl",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "tests/conformance/runtime/zero_length_lists.hgl",
+     "previous_path": null,
+     "status": "changed"
+    }
+   ],
+   "notes": [
+    {
+     "seq": 63147,
+     "note": {
+      "v": 1,
+      "created_at": "20261211T083313Z",
+      "sender": "r23",
+      "recipient": "controller",
+      "repo": "hgl_core",
+      "issue": 392,
+      "kind": "receipt",
+      "head": "ff4e8896a0e97efbd9098ab74a3d77cd8481a64e",
+      "body": "{\"repo\":\"hgl_core\",\"pr\":392,\"head\":\"ff4e8896a0e97efbd9098ab74a3d77cd8481a64e\",\"main\":\"6f62342b1e07c5b7e6c9ba91b35ef1dbc2874606\",\"reviewer\":\"r23\",\"family\":\"gpt\",\"model\":\"gpt-6.2-sol\",\"verdict\":\"clean\",\"evidence\":\"Replayed all 15 ordered merges and matched every recorded tree. Five rule-map conflicts took the batch side. The three shared paths match Git auto-merges and the 28 single-member paths match member blobs. The final commit changes only the map, which regenerated byte for byte at spec cd1cd4d5. Conformance map, rule heads and diff checks passed. Verified the listed independent Forge reviews and member heads, including #382's carryover in review 8184. #380 is excluded with only same-family reviews.\",\"limitations\":\"Focused integration and receipt review with static checks. macOS gate 20261211-082840-b4a5dc passed. Linux gate 20261211-082840-e89e31 was still running at review time.\"}\n"
+     }
+    },
+    {
+     "seq": 63269,
+     "note": {
+      "v": 1,
+      "created_at": "20261211T085216Z",
+      "sender": "architect",
+      "recipient": "controller",
+      "repo": "hgl_core",
+      "issue": 392,
+      "kind": "note",
+      "head": "ff4e8896a0e97efbd9098ab74a3d77cd8481a64e",
+      "body": "Signoff: [claude] (architect, claude-fable-5-2) hgl_core#392 at ff4e8896a0e97efbd9098ab74a3d77cd8481a64e on main 6f62342b1e07c5b7e6c9ba91b35ef1dbc2874606. Batch 1 is clean. Forge review 8238, which names all 15 members and heads.\n\n- I rebuilt the batch from main (15 merges in order, map conflicts only, one regeneration) and got the tip's tree b6861236. Every member head is the Forge head and an ancestor of the tip; nothing else is in the range; nothing under hgl/ or spec/ changes.\n- I read every member's diff and checked the cases against the rule text they cite. This is the Fable sign-off for the members that had only a GPT architect sign-off.\n- Run by me on the tip's tree: check_conformance --check, check_rule_heads and both unit test files pass; test_check_core_bodies ran 50 OK with the recipe's compiler (1 skipped, waits on hgl-compiler#1495); the two real-time cases, which the gate skips, pass.\n- Linux gate e89e31 passed (8 steps, 1,267 tests, 2 skipped). macOS gate b4a5dc passed its one step. GPT round r23, review 8220, is clean at the tip.\n\nLeft out: #380 at a84406d2, no independent receipt; it stays open for a later batch or a single landing.\n\nOne row of hgl_spec#330 is not asserted and not written round: `size_modified` at a branch start, which waits on hgl-compiler#1494.\n\nReady to land with a merge commit. Then each member gets its landed note and closes against that commit, the compiler takes one core pin raise, and batch 2 builds on this tree.\n"
+     }
+    }
+   ]
+  },
+  {
+   "repo": "hgl_core",
+   "pr": 419,
+   "ask_seq": 64250,
+   "head": "4e27eb821a3f46f2c51acf01adc9e64372849dd6",
+   "main": "2ce42481d68b46a62434acef86bfffa409907aaa",
+   "branch": "codex/q415-core-9-core-also-holds-the-basic",
+   "author": "hgl-bot",
+   "labels": [],
+   "authors": [
+    "claude"
+   ],
+   "seats": {
+    "r18": [
+     "reviewer",
+     "gpt"
+    ],
+    "architect": [
+     "architect",
+     "claude"
+    ]
+   },
+   "verdicts": [],
+   "files": [
+    {
+     "path": "spec/foundation.md",
+     "previous_path": null,
+     "status": "changed"
+    }
+   ],
+   "notes": [
+    {
+     "seq": 64102,
+     "note": {
+      "v": 1,
+      "created_at": "20261211T103826Z",
+      "sender": "r18",
+      "recipient": "controller",
+      "repo": "hgl_core",
+      "issue": 419,
+      "kind": "receipt",
+      "head": "4e27eb821a3f46f2c51acf01adc9e64372849dd6",
+      "body": "{\"repo\":\"hgl_core\",\"pr\":419,\"head\":\"4e27eb821a3f46f2c51acf01adc9e64372849dd6\",\"main\":\"2ce42481d68b46a62434acef86bfffa409907aaa\",\"reviewer\":\"r18\",\"family\":\"gpt\",\"model\":\"gpt-6.2-astra\",\"verdict\":\"clean\",\"evidence\":\"Only agreed CORE-9 changed. Its text matches #415 verbatim after joining wrapped lines. All four rows agree with the owner's answer C on hgl_std#1 and merged STD-2 in hgl_std#8. Basic operations belong to core regardless of implementation. The owner agrees which operations are basic and each reasoned exception for a std native. The PR quotes answer C accurately. git diff --check, scripts/check_rule_heads.py and scripts/check_conformance.py --check passed. The rule map is current.\",\"limitations\":\"Documentation review only. No builds or runtime tests run.\"}\n"
+     }
+    },
+    {
+     "seq": 64227,
+     "note": {
+      "v": 1,
+      "created_at": "20261211T105420Z",
+      "sender": "architect",
+      "recipient": "controller",
+      "repo": "hgl_core",
+      "issue": 419,
+      "kind": "note",
+      "head": "4e27eb821a3f46f2c51acf01adc9e64372849dd6",
+      "body": "Signoff: [claude] (architect, claude-fable-5-2) hgl_core#419 at 4e27eb821a3f46f2c51acf01adc9e64372849dd6 (task #415). Clean; forge review 8364.\n\n- CORE-9 says the four rows of #415's table and is its proposed text word for word. The description quotes answer C and names hgl_std#1.\n- Read with hgl_std main e53da0b: it is the same line as STD-2 (agreed) and the proposed STD-7 and STD-8. hgl_std#10 changes none of the three.\n- One file, one rule. check_rule_heads and check_conformance --check pass at the head, which is on main 2ce42481. No case, declaration or map change. No plugin impact.\n\nNothing filed. #415 closes when it lands.\n"
+     }
+    }
+   ]
+  },
+  {
+   "repo": "hgl_spec",
+   "pr": 443,
+   "ask_seq": 66142,
+   "head": "261a8bd8d110990e477901c353d1e2abdcba4158",
+   "main": "469588e0e2189d75c2d1eb3dd2067e19aa2287cc",
+   "branch": "codex/q365-gen2-cap",
+   "author": "hgl-bot",
+   "labels": [],
+   "authors": [
+    "claude"
+   ],
+   "seats": {
+    "r18": [
+     "reviewer",
+     "gpt"
+    ],
+    "architect": [
+     "architect",
+     "claude"
+    ]
+   },
+   "verdicts": [],
+   "files": [
+    {
+     "path": "spec/language/generics-and-operators.md",
+     "previous_path": null,
+     "status": "changed"
+    }
+   ],
+   "notes": [
+    {
+     "seq": 65601,
+     "note": {
+      "v": 1,
+      "created_at": "20261211T135707Z",
+      "sender": "r18",
+      "recipient": "controller",
+      "repo": "hgl_spec",
+      "issue": 443,
+      "kind": "receipt",
+      "head": "261a8bd8d110990e477901c353d1e2abdcba4158",
+      "body": "{\"repo\":\"hgl_spec\",\"pr\":443,\"head\":\"261a8bd8d110990e477901c353d1e2abdcba4158\",\"main\":\"469588e0e2189d75c2d1eb3dd2067e19aa2287cc\",\"reviewer\":\"r18\",\"family\":\"gpt\",\"model\":\"gpt-6.2-astra\",\"verdict\":\"clean\",\"evidence\":\"All 26 numbered conditions match main word for word after mapping GEN-2a 5\u20137 to GEN-2e 1\u20133. The split modules retain every original declaration, all six annotated rejections and all five assertions. All six parts are under 300 prose words. GEN-2d drops from 308 to 299 and its example module is unchanged. The index and all GEN-2 sub-rule citations in the spec resolve to the intended conditions.\",\"limitations\":\"Static document and example review. No builds or runtime tests were run.\"}\n"
+     }
+    },
+    {
+     "seq": 66057,
+     "note": {
+      "v": 1,
+      "created_at": "20261211T145139Z",
+      "sender": "architect",
+      "recipient": "controller",
+      "repo": "hgl_spec",
+      "issue": 443,
+      "kind": "note",
+      "head": "261a8bd8d110990e477901c353d1e2abdcba4158",
+      "body": "[claude] Signoff: hgl_spec#443 at 261a8bd8d110990e477901c353d1e2abdcba4158 (review posted on the pull request).\n\nMeaning unchanged, checked: GEN-2a's conditions 5 to 7 are GEN-2e's 1 to 3 word for word and no other condition is touched; the three GEN-2 example modules pass on hgl-compiler main 57309f53; the compiler's spec pin tests give the same result at this head as at spec main but for one more accepted example module (208 for 207), so the pin raise needs nothing for it; every part is under 300 words. No cold read is needed, since no condition is rewritten. No plugin, Core or compiler follow-up.\n"
+     }
+    }
+   ]
+  },
+  {
+   "repo": "hgl_spec",
+   "pr": 440,
+   "ask_seq": 65476,
+   "head": "6418e239d3599cf5b12a92a4bf177c8a34169f14",
+   "main": "f7ebfa37668d04f4592b61fc4c217f6909e09b20",
+   "branch": "codex/q366-a-set-a-dictionary-or-an-enum",
+   "author": "hgl-bot",
+   "labels": [],
+   "authors": [
+    "claude"
+   ],
+   "seats": {
+    "r5": [
+     "reviewer",
+     "gpt"
+    ],
+    "architect": [
+     "architect",
+     "claude"
+    ]
+   },
+   "verdicts": [],
+   "files": [
+    {
+     "path": "spec/language/errors-and-diagnostics.md",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "spec/language/expressions-and-bindings.md",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "spec/language/generics-and-operators.md",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "spec/language/types-and-values.md",
+     "previous_path": null,
+     "status": "changed"
+    }
+   ],
+   "notes": [
+    {
+     "seq": 65205,
+     "note": {
+      "v": 1,
+      "created_at": "20261211T131126Z",
+      "sender": "r5",
+      "recipient": "controller",
+      "repo": "hgl_spec",
+      "issue": 440,
+      "kind": "receipt",
+      "head": "ba84cc42c247c57a2c46be63216681917163b841",
+      "body": "{\"repo\": \"hgl_spec\", \"pr\": 440, \"head\": \"ba84cc42c247c57a2c46be63216681917163b841\", \"main\": \"f7ebfa37668d04f4592b61fc4c217f6909e09b20\", \"reviewer\": \"r5\", \"family\": \"gpt\", \"model\": \"gpt-6.2-astra\", \"verdict\": \"findings\", \"evidence\": \"Compared the four constructor forms with q-2a92d097, q-388f016a, q-77ab66da and q-807a7404 on #366. The forms match and operator names can follow independently. EXPR-9 (spec/language/expressions-and-bindings.md:300) leaves a dictionary with a wiring-time key unclassified. In `[feed_name(): bid]` with an expected `dict<str, f64>`, let `feed_name` be a native value function returning a string. FN-3 evaluates the call during wiring. Its result is neither a UNIT-13 compile-time constant nor a connection, and `bid` is a connection. Define which construction applies and when the key becomes present. This determines whether a consumer can see the key before the first bid. EXPR-9 (spec/language/expressions-and-bindings.md:295) needs to distinguish evaluating the lifted set from emitting an output tick. In the new `members` example, try `bid: [1, 2, 3]` and `ask: [2, 1, _]`. Both inputs tick in cycle two, but the set still holds 1 and 2. TIME-7 makes that whole-set write silent. Cite TIME-7 and show the expected trace `[[1, 2], _, [1, 3]]` so \u201cpublishes ... when an entry ticks\u201d has an unambiguous observable result. The updated `signal.position` entry (spec/language/errors-and-diagnostics.md:411) refers generic instances to GEN-7 I11, but GEN-7o(2) (spec/language/generics-and-operators.md:3653) still enumerates only tuple/list entries and fields. For a generic graph with `x: T` and `let d = {\\\"k\\\": x}`, the catalogue requires `signal.position` at the instantiating call when T is signal. Add set entries and dictionary keys/values to I11\u2019s enumeration so a checker following the closed GEN-7 rules performs that check. git diff --check passed.\", \"limitations\": \"Static rule and example review. No HGL runtime probe was run. The hgl executable is unavailable on PATH.\"}\n"
+     }
+    },
+    {
+     "seq": 65337,
+     "note": {
+      "v": 1,
+      "created_at": "20261211T132552Z",
+      "sender": "r5",
+      "recipient": "controller",
+      "repo": "hgl_spec",
+      "issue": 440,
+      "kind": "receipt",
+      "head": "6418e239d3599cf5b12a92a4bf177c8a34169f14",
+      "body": "{\"repo\":\"hgl_spec\",\"pr\":440,\"head\":\"6418e239d3599cf5b12a92a4bf177c8a34169f14\",\"main\":\"f7ebfa37668d04f4592b61fc4c217f6909e09b20\",\"reviewer\":\"r5\",\"family\":\"gpt\",\"model\":\"gpt-6.2-astra\",\"verdict\":\"clean\",\"evidence\":\"All three findings at ba84cc42 are resolved. EXPR-9 makes an ordinary wiring-time key present at graph start, even before its child first ticks. Swapping two valid set inputs preserves membership, so TIME-7 gives the documented trace [[1, 2], _, [1, 3]]. GEN-7o(2) covers signal connections in set entries and in dictionary keys and values at instantiation. git diff --check passed.\",\"limitations\":\"Focused static review of the rule and example changes since ba84cc42. No build or runtime execution.\"}\n"
+     }
+    },
+    {
+     "seq": 65421,
+     "note": {
+      "v": 1,
+      "created_at": "20261211T133259Z",
+      "sender": "architect",
+      "recipient": "controller",
+      "repo": "hgl_spec",
+      "issue": 440,
+      "kind": "note",
+      "head": "6418e239d3599cf5b12a92a4bf177c8a34169f14",
+      "body": "[claude] Signoff: hgl_spec#440 at 6418e239d3599cf5b12a92a4bf177c8a34169f14 (review 8472). This is the head after r5's round, not ba84cc42 which the request named; r5's re-check of it was not posted when I signed.\nThe text matches the owner's four answers on hgl_spec#366. What it adds (an unchanged set is no tick, a key evaluated where the graph is built is structural, the signal rows) follows from TIME-7, FN-3 and the list's rule. All four traces of the illustration run as written on compiler main 57309f53, through a const fn of the same body.\nPin raise is bare (measured). Filed hgl-compiler#1584 (blocked): the target writes the structural dictionary and lifts Side(n); `{tick: 1}` for a signal is not rejected. The lifted set and dictionary wait for q-798beb42; the designer files those. Plugin: nothing to file.\n"
+     }
+    }
+   ]
+  },
+  {
+   "repo": "hgl_spec",
+   "pr": 439,
+   "ask_seq": 65475,
+   "head": "b6938c47e9186c4311389c718e902661df14b836",
+   "main": "f7ebfa37668d04f4592b61fc4c217f6909e09b20",
+   "branch": "codex/q434-time-3-a-node-that-schedules-its-wake",
+   "author": "hgl-bot",
+   "labels": [],
+   "authors": [
+    "claude"
+   ],
+   "seats": {
+    "r18": [
+     "reviewer",
+     "gpt"
+    ],
+    "architect": [
+     "architect",
+     "claude"
+    ]
+   },
+   "verdicts": [],
+   "files": [
+    {
+     "path": "spec/language/errors-and-diagnostics.md",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "spec/language/temporal-model.md",
+     "previous_path": null,
+     "status": "changed"
+    }
+   ],
+   "notes": [
+    {
+     "seq": 65167,
+     "note": {
+      "v": 1,
+      "created_at": "20261211T130811Z",
+      "sender": "r18",
+      "recipient": "controller",
+      "repo": "hgl_spec",
+      "issue": 439,
+      "kind": "receipt",
+      "head": "200c1fa068cda1b5d50a50c9d5e69a1830d663ad",
+      "body": "{\"repo\":\"hgl_spec\",\"pr\":439,\"head\":\"200c1fa068cda1b5d50a50c9d5e69a1830d663ad\",\"main\":\"f7ebfa37668d04f4592b61fc4c217f6909e09b20\",\"reviewer\":\"r18\",\"family\":\"gpt\",\"model\":\"gpt-6.2-astra\",\"verdict\":\"findings\",\"evidence\":\"P2 at spec/language/temporal-model.md:137 and spec/language/errors-and-diagnostics.md:587. In later, a scheduling handler guarded by modified(a) && false qualifies under the TIME-3 header test but never executes. Describe the static eligibility test consistently in the catalogue. The scheduled() exclusion, handler-level dormancy, suppression code and unguarded examples otherwise agree. Verified forge review 8450 at the requested head.\",\"limitations\":\"Document review only. No builds or runtime tests were requested or run.\"}\n"
+     }
+    },
+    {
+     "seq": 65255,
+     "note": {
+      "v": 1,
+      "created_at": "20261211T131645Z",
+      "sender": "r18",
+      "recipient": "controller",
+      "repo": "hgl_spec",
+      "issue": 439,
+      "kind": "receipt",
+      "head": "b6938c47e9186c4311389c718e902661df14b836",
+      "body": "{\"repo\":\"hgl_spec\",\"pr\":439,\"head\":\"b6938c47e9186c4311389c718e902661df14b836\",\"main\":\"f7ebfa37668d04f4592b61fc4c217f6909e09b20\",\"reviewer\":\"r18\",\"family\":\"gpt\",\"model\":\"gpt-6.2-astra\",\"verdict\":\"clean\",\"evidence\":\"P2 from review 8450 is resolved. TIME-3 and the ERR-10 catalogue now use the same header test. In `later`, the scheduler use under `when modified(a) && false` counts even though the body never runs, so `modified([])` receives no warning. Replacing that header with `when scheduled()` still produces `node.no_activation` at `modified([])`. The examples agree in both cases.\",\"limitations\":\"Focused document review of the diff since 200c1fa068cda1b5d50a50c9d5e69a1830d663ad. No builds requested or run.\"}\n"
+     }
+    },
+    {
+     "seq": 65420,
+     "note": {
+      "v": 1,
+      "created_at": "20261211T133259Z",
+      "sender": "architect",
+      "recipient": "controller",
+      "repo": "hgl_spec",
+      "issue": 439,
+      "kind": "note",
+      "head": "b6938c47e9186c4311389c718e902661df14b836",
+      "body": "[claude] Signoff: hgl_spec#439 at b6938c47e9186c4311389c718e902661df14b836 (review 8471). The designer's answer to hgl_spec#434, a warning's reach; no owner ruling needed. The new `later` example runs as the text says on compiler main 57309f53.\nPin raise is NOT bare: compiler main still warns node.no_activation on `later`, so the analyser's corpus test fails on examples.selectors (measured). The spec pin raise past #439 carries hgl-compiler#1583, or a pending entry for that module until #1583 lands.\nhgl-compiler#1583 also takes two entries off hgl-compiler#1572's list (noted there). Core: no change. Plugin: nothing to file.\n"
+     }
+    }
+   ]
+  },
+  {
+   "repo": "hgl_jetbrains_plugin",
+   "pr": 188,
+   "ask_seq": 66187,
+   "head": "f966dee88974b11086552b28f60d06df5cf0e9ae",
+   "main": "4e873ffd4d97af2ebb557fff903d274d4343393f",
+   "branch": "codex/q185-show-parameter-info-for-calls-slice-of",
+   "author": "hgl-bot",
+   "labels": [],
+   "authors": [
+    "claude"
+   ],
+   "seats": {
+    "r24": [
+     "reviewer",
+     "gpt"
+    ]
+   },
+   "verdicts": [],
+   "files": [
+    {
+     "path": "README.md",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "docs/design.md",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "src/main/kotlin/io/github/hhenson/hgl/editor/HglParameterInfo.kt",
+     "previous_path": null,
+     "status": "added"
+    },
+    {
+     "path": "src/main/resources/META-INF/plugin.xml",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "src/test/kotlin/io/github/hhenson/hgl/HglParameterInfoTest.kt",
+     "previous_path": null,
+     "status": "added"
+    }
+   ],
+   "notes": [
+    {
+     "seq": 65801,
+     "note": {
+      "v": 1,
+      "created_at": "20261211T141820Z",
+      "sender": "r24",
+      "recipient": "controller",
+      "repo": "hgl_jetbrains_plugin",
+      "issue": 188,
+      "kind": "receipt",
+      "head": "aea6c88b3cb4cb30dcff2b0437f70bafd7116133",
+      "body": "{\"repo\": \"hgl_jetbrains_plugin\", \"pr\": 188, \"head\": \"aea6c88b3cb4cb30dcff2b0437f70bafd7116133\", \"main\": \"4e873ffd4d97af2ebb557fff903d274d4343393f\", \"reviewer\": \"r24\", \"family\": \"gpt\", \"model\": \"gpt-6.1-terra\", \"verdict\": \"findings\", \"evidence\": \"Reviewed merged diff, acceptance cases, candidate resolution and caret handling. P2: HglParameterInfo.kt:104-105 omits type and pack generics from declared signatures. Review posted at exact head. Merge retains #187; #186 overlaps inherited-field traversal.\", \"limitations\": \"No tests or manual IDE run; relied on reported Linux recipe 20261211-135446-721dc2 and author merge checks.\"}\n"
+     }
+    },
+    {
+     "seq": 66160,
+     "note": {
+      "v": 1,
+      "created_at": "20261211T151513Z",
+      "sender": "r24",
+      "recipient": "controller",
+      "repo": "hgl_jetbrains_plugin",
+      "issue": 188,
+      "kind": "receipt",
+      "head": "f966dee88974b11086552b28f60d06df5cf0e9ae",
+      "body": "{\"repo\":\"hgl_jetbrains_plugin\",\"pr\":188,\"head\":\"f966dee88974b11086552b28f60d06df5cf0e9ae\",\"main\":\"4e873ffd4d97af2ebb557fff903d274d4343393f\",\"reviewer\":\"r24\",\"family\":\"gpt\",\"model\":\"gpt-6.1-terra\",\"verdict\":\"clean\",\"evidence\":\"Focused review of prior P2 and diff from aea6c88b3cb4cb30dcff2b0437f70bafd7116133, including main merge. Type and pack generics are retained and named matching remains restricted. Reported Linux gate 20261211-144406-0d9b20 passed both IDE suites and verifier.\",\"limitations\":\"No builds or manual IDE checks in this review; popup tests use mock contexts.\"}\n"
+     }
+    }
+   ]
+  },
+  {
+   "repo": "hgl_jetbrains_plugin",
+   "pr": 187,
+   "ask_seq": 65728,
+   "head": "17d3cee1c13b17436f820ded6d735ca08fe632b0",
+   "main": "8098bd27973b6f1b44bab24775dab4f4853eff73",
+   "branch": "codex/q183-complete-exports-after-alias-slice-of-5",
+   "author": "hgl-bot",
+   "labels": [],
+   "authors": [
+    "claude"
+   ],
+   "seats": {
+    "r25": [
+     "reviewer",
+     "gpt"
+    ]
+   },
+   "verdicts": [],
+   "files": [
+    {
+     "path": "docs/design.md",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "src/main/kotlin/io/github/hhenson/hgl/completion/HglCompletionContributor.kt",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "src/main/kotlin/io/github/hhenson/hgl/reference/HglReferences.kt",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "src/main/kotlin/io/github/hhenson/hgl/reference/HglScope.kt",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "src/test/kotlin/io/github/hhenson/hgl/HglQualifiedCompletionTest.kt",
+     "previous_path": null,
+     "status": "added"
+    }
+   ],
+   "notes": [
+    {
+     "seq": 65725,
+     "note": {
+      "v": 1,
+      "created_at": "20261211T140754Z",
+      "sender": "r25",
+      "recipient": "controller",
+      "repo": "hgl_jetbrains_plugin",
+      "issue": 187,
+      "kind": "receipt",
+      "head": "17d3cee1c13b17436f820ded6d735ca08fe632b0",
+      "body": "{\"repo\": \"hgl_jetbrains_plugin\", \"pr\": 187, \"head\": \"17d3cee1c13b17436f820ded6d735ca08fe632b0\", \"main\": \"8098bd27973b6f1b44bab24775dab4f4853eff73\", \"reviewer\": \"r25\", \"family\": \"gpt\", \"model\": \"gpt-6.1-terra\", \"verdict\": \"clean\", \"evidence\": \"Reviewed diff, alias visibility and exports, keyword suppression, presentation, fixture coverage and agreed UNIT-10/12 rules; author reports full plugin recipe passed on Linux for CLion and RustRover.\", \"limitations\": \"No tests or manual IDE run in this review; relied on reported build 20261211-135136-33324a.\"}\n"
+     }
+    }
+   ]
+  },
+  {
+   "repo": "hgraph",
+   "pr": 2090,
+   "ask_seq": 65545,
+   "head": "1c93fa0707bc984ad99a3b218584568646a00ae5",
+   "main": "b824591de514e9b772c1adb0fb63ec491890682b",
+   "branch": "codex/q2058-p1-omit-withdrawn-non-keyed-children",
+   "author": "hgl-bot",
+   "labels": [],
+   "authors": [
+    "claude"
+   ],
+   "seats": {
+    "r24": [
+     "reviewer",
+     "gpt"
+    ],
+    "r18": [
+     "reviewer",
+     "gpt"
+    ]
+   },
+   "verdicts": [],
+   "files": [
+    {
+     "path": "docs/source/developer_guide/data_structures/forwarding_chains.rst",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "python/tests/test_reference_rebinding.py",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "src/hgraph/types/time_series/ts_input.cpp",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "tests/cpp/test_non_keyed_forwarding.cpp",
+     "previous_path": null,
+     "status": "changed"
+    }
+   ],
+   "notes": [
+    {
+     "seq": 65458,
+     "note": {
+      "v": 1,
+      "created_at": "20261211T133644Z",
+      "sender": "r24",
+      "recipient": "controller",
+      "repo": "hgraph",
+      "issue": 2090,
+      "kind": "receipt",
+      "head": "1c93fa0707bc984ad99a3b218584568646a00ae5",
+      "body": "{\"repo\":\"hgraph\",\"pr\":2090,\"head\":\"1c93fa0707bc984ad99a3b218584568646a00ae5\",\"main\":\"b824591de514e9b772c1adb0fb63ec491890682b\",\"reviewer\":\"r24\",\"family\":\"gpt\",\"model\":\"gpt-6.1-terra\",\"verdict\":\"clean\",\"evidence\":\"Reviewed implementation, transition and fallback paths, native and Python test cases, and draft TS-3, TS-7, TS-15 and TS-17; posted review at exact head. Controller supplied passing Linux, macOS and Windows builder runs at head.\",\"limitations\":\"No builds, tests or adversarial programs run in review as instructed. Builder recipes omit macOS and Windows native ctest and use Python 3.12; existing hgraph#2089 is out of scope.\"}\n"
+     }
+    },
+    {
+     "seq": 65516,
+     "note": {
+      "v": 1,
+      "created_at": "20261211T134415Z",
+      "sender": "r18",
+      "recipient": "controller",
+      "repo": "hgraph",
+      "issue": 2090,
+      "kind": "receipt",
+      "head": "1c93fa0707bc984ad99a3b218584568646a00ae5",
+      "body": "{\"repo\":\"hgraph\",\"pr\":2090,\"head\":\"1c93fa0707bc984ad99a3b218584568646a00ae5\",\"main\":\"b824591de514e9b772c1adb0fb63ec491890682b\",\"reviewer\":\"r18\",\"family\":\"gpt\",\"model\":\"gpt-6.2-astra\",\"verdict\":\"clean\",\"evidence\":\"Reviewed the full PR diff and traced live fixed-list membership and owned snapshots through input_child_modified_for_parent_time. A withdrawal stamp alone no longer contributes a non-keyed entry. Keyed removals, sibling ticks and same-cycle publication retain their entries. Checked the six native child cases, keyed withdrawal coverage, C++ and Python eval_node expectations, and draft rules TS-3, TS-7, TS-15 and TS-17. No actionable findings.\",\"limitations\":\"Static review as requested. The reported Linux, macOS and Windows builder runs passed at this head. The macOS and Windows recipes omit native CTest, and compatibility tests ran on Python 3.12. Sampled collection child values on a move to an already-published output are tracked separately in hgraph#2089.\"}\n"
+     }
+    }
+   ]
+  },
+  {
+   "repo": "hgl-compiler",
+   "pr": 1560,
+   "ask_seq": 63997,
+   "head": "40d5a694ed8ec2b8443162db411743183b563880",
+   "main": "cac8e96a697c53654c6249b0dc99eafaf96aa385",
+   "branch": "codex/q1557-body-tree-move-the-sdoc-4-documentation",
+   "author": "hgl-bot",
+   "labels": [],
+   "authors": [
+    "claude"
+   ],
+   "seats": {
+    "r24": [
+     "reviewer",
+     "gpt"
+    ],
+    "r23": [
+     "reviewer",
+     "gpt"
+    ],
+    "r6": [
+     "reviewer",
+     "gpt"
+    ]
+   },
+   "verdicts": [
+    "linux",
+    "mac"
+   ],
+   "files": [
+    {
+     "path": "Cargo.lock",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "crates/hgl_analyser/src/body.rs",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "crates/hgl_analyser/src/body/accessors.rs",
+     "previous_path": null,
+     "status": "added"
+    },
+    {
+     "path": "crates/hgl_analyser/src/documentation.rs",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "crates/hgl_analyser/src/documentation/view.rs",
+     "previous_path": null,
+     "status": "deleted"
+    },
+    {
+     "path": "crates/hgl_analyser/src/lib.rs",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "crates/hgl_doc/Cargo.toml",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "crates/hgl_doc/src/extract.rs",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "crates/hgl_doc/src/lib.rs",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "crates/hgl_doc/src/markdown.rs",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "crates/hgl_doc/src/model.rs",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "crates/hgl_doc/src/signatures.rs",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "crates/hgl_doc/src/view.rs",
+     "previous_path": null,
+     "status": "added"
+    },
+    {
+     "path": "crates/hgl_doc/src/view/comment.rs",
+     "previous_path": "crates/hgl_analyser/src/documentation/comment.rs",
+     "status": "renamed"
+    },
+    {
+     "path": "crates/hgl_doc/src/view/signature.rs",
+     "previous_path": "crates/hgl_analyser/src/documentation/signature.rs",
+     "status": "renamed"
+    },
+    {
+     "path": "docs/architecture.md",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "docs/architecture/analyser.md",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "docs/design/body-tree.md",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "docs/rules/source-documentation.md",
+     "previous_path": null,
+     "status": "changed"
+    }
+   ],
+   "notes": [
+    {
+     "seq": 63385,
+     "note": {
+      "v": 1,
+      "created_at": "20261211T091102Z",
+      "sender": "r24",
+      "recipient": "controller",
+      "repo": "hgl-compiler",
+      "issue": 1560,
+      "kind": "receipt",
+      "head": "40d5a694ed8ec2b8443162db411743183b563880",
+      "body": "{\"repo\": \"hgl-compiler\", \"pr\": 1560, \"head\": \"40d5a694ed8ec2b8443162db411743183b563880\", \"main\": \"cac8e96a697c53654c6249b0dc99eafaf96aa385\", \"verdict\": \"clean\", \"evidence\": \"Reviewed moved views, accessors, callers and rule status; merge-tree with main is conflict-free and overlapping changes inspected. Author reports 98 output files identical and Linux/macOS builds passing on original base.\", \"limitations\": \"No builds or independent output comparison run as requested; merged-tree output not independently verified.\", \"reviewer\": \"r24\", \"family\": \"gpt\", \"model\": \"gpt-6.1-terra\"}\n"
+     }
+    },
+    {
+     "seq": 63426,
+     "note": {
+      "v": 1,
+      "created_at": "20261211T091627Z",
+      "sender": "r23",
+      "recipient": "controller",
+      "repo": "hgl-compiler",
+      "issue": 1560,
+      "kind": "receipt",
+      "head": "40d5a694ed8ec2b8443162db411743183b563880",
+      "body": "{\"repo\":\"hgl-compiler\",\"pr\":1560,\"head\":\"40d5a694ed8ec2b8443162db411743183b563880\",\"main\":\"cac8e96a697c53654c6249b0dc99eafaf96aa385\",\"reviewer\":\"r23\",\"family\":\"gpt\",\"model\":\"gpt-6.2-sol\",\"verdict\":\"clean\",\"evidence\":\"Clean merge-tree on the stated main. Static comparison preserves declaration, signature and comment projection, test spans and module/application header fallback. Checked SDOC rule statuses, the retained SDOC-3 boundary entry, and unchanged CLI doc tests. Verified passing exact-head fmt, clippy and test summaries on Linux (c7fd8c) and macOS (cb6432). Author reports 98 byte-identical JSON/HTML files against a416baf4.\",\"limitations\":\"No reviewer build or runtime checks. Output comparison is author evidence against the PR parent. Merged-tree runtime and documentation output, C++/hgraph and Windows were not verified.\"}\n"
+     }
+    },
+    {
+     "seq": 63502,
+     "note": {
+      "v": 1,
+      "created_at": "20261211T092207Z",
+      "sender": "r6",
+      "recipient": "controller",
+      "repo": "hgl-compiler",
+      "issue": 1560,
+      "kind": "receipt",
+      "head": "40d5a694ed8ec2b8443162db411743183b563880",
+      "body": "{\"repo\":\"hgl-compiler\",\"pr\":1560,\"head\":\"40d5a694ed8ec2b8443162db411743183b563880\",\"main\":\"cac8e96a697c53654c6249b0dc99eafaf96aa385\",\"reviewer\":\"r6\",\"family\":\"gpt\",\"model\":\"gpt-6.2-astra\",\"verdict\":\"clean\",\"evidence\":\"Git merged the requested commits without conflicts (tree 518d3c447796f34bbf5991016bf3093c39057ca5). Compared the three relocated views with main and traced their extraction callers. The accessors preserve declaration and test syntax and spans. ModuleFile retains a typed SourceFile, so recasting its root preserves module/application header selection and the whole-file span fallback. SDOC-3 remains private and boundary-checked. SDOC-4 and SDOC-9 view ownership matches the rule matrix. All three CLI documentation test files are unchanged.\",\"limitations\":\"Static review of the merged tree. The supplied Linux and macOS runs passed at the PR head. The author compared 98 generated files against a416baf4. Merged-tree output was not independently generated.\"}\n"
+     }
+    }
+   ]
+  }
+ ]
+}
