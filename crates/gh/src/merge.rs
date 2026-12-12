@@ -273,19 +273,16 @@ impl PollSchedule {
         }
     }
 
-    /// The hold read and provider share the tick's remaining budget. Give expiry
-    /// priority even when a reply becomes ready at the same time.
+    /// The hold read and provider share the tick's remaining budget.
     async fn within_budget<F: Future>(&self, call: F) -> Option<F::Output> {
         match self {
             Self::Until { deadline, .. } => {
                 if Instant::now() >= *deadline {
                     return None;
                 }
-                tokio::select! {
-                    biased;
-                    _ = tokio::time::sleep_until(*deadline) => None,
-                    result = call => (Instant::now() < *deadline).then_some(result),
-                }
+                let result = tokio::time::timeout_at(*deadline, call).await.ok()?;
+                // A ready reply can win the timeout race at the deadline.
+                (Instant::now() < *deadline).then_some(result)
             }
             #[cfg(test)]
             Self::Ticks(_) => Some(call.await),
@@ -1077,6 +1074,19 @@ mod tests {
             );
             assert_eq!(calls(&gh, POLL), 0);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reply_ready_at_the_deadline_is_too_late() {
+        let deadline = soon(POLL_EVERY);
+        let schedule = PollSchedule::Until {
+            deadline,
+            every: POLL_EVERY,
+        };
+        let reply = schedule
+            .within_budget(tokio::time::sleep_until(deadline))
+            .await;
+        assert_eq!(reply, None);
     }
 
     #[tokio::test(start_paused = true)]
