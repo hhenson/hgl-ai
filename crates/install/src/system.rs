@@ -896,10 +896,17 @@ mv -f "$t" "$1""#;
     // The server step's registry lock ended with it: under the lock again, the started
     // hub serves the registry as it is now and pending removals finish (hgl-ai#1624).
     let apply = sudo_as(user, &layout, &path, &exe, &[]).args(["server", "user", "apply"]);
-    root.step(
-        &format!("the hub serves the hub-user registry, under its lock, as {user}"),
-        Cmd::new(apply.program.clone()).args(apply.args.iter().cloned()),
-    )?;
+    let why = format!("the hub serves the hub-user registry, under its lock, as {user}");
+    if o.print_only {
+        // As the wait above: the script stops here, before provisioning and the other
+        // services, when the lock times out or the hub does not take the file.
+        root.script.push(format!("# {why}\nsudo {apply} || exit 1"));
+    } else {
+        root.step(
+            &why,
+            Cmd::new(apply.program.clone()).args(apply.args.iter().cloned()),
+        )?;
+    }
     let admin = layout.creds().join(format!("{}-admin.cred", o.host));
     let init = sudo_as(
         user,
@@ -1469,7 +1476,7 @@ mod tests {
             "#   tailscale serve --bg --https=9443 --set-path /telemetry/view http://127.0.0.1:5130",
             "# wait until the hub answers at the server side's configured address\nsudo -u hgl-ai env -i HOME=/var/lib/hgl-ai",
             "/usr/local/bin/hgl-ai server wait --timeout 60 || exit 1\n# the hub serves the hub-user registry",
-            " server user apply\n# provision",
+            " server user apply || exit 1\n# provision",
             "HGL_AI_HUB_CREDENTIAL=/var/lib/hgl-ai/.config/hgl-ai/hub-users/hub-admin.cred",
             " init",
             "sudo systemctl restart hgl-ai-console.service",
@@ -1674,6 +1681,37 @@ mod tests {
             "the token step runs as the server user: {runs:?}"
         );
         assert!(f.output().contains("Next, on this host, as yourself:"));
+    }
+
+    /// hgl-ai#1624: the server user's registry step after the hub starts must pass;
+    /// a lock that stays held or a hub that does not take the file stops the install
+    /// before provisioning and the other services.
+    #[test]
+    fn a_failed_registry_apply_stops_before_provisioning() {
+        let d = tempfile::tempdir().unwrap();
+        let f = fake(d.path(), Os::Linux, true);
+        let base = f.respond.replace(Box::new(|_| Output::success("")));
+        f.on(move |c| {
+            if c.program == "sudo" && c.args.windows(3).any(|w| w == ["server", "user", "apply"]) {
+                Output::failure(1, "another hub-user change still holds hub-users.lock")
+            } else {
+                base(c)
+            }
+        });
+        *f.secrets.borrow_mut() = ["ghp_secret".to_string()].into();
+        assert!(install(&f, &opts(false)).is_err());
+        let runs = f.runs();
+        let apply = runs
+            .iter()
+            .position(|r| r.contains(" server user apply"))
+            .expect("the registry step ran");
+        assert!(
+            runs[..apply]
+                .iter()
+                .any(|r| r == "sudo systemctl restart hgl-ai-hub.service"),
+            "after the hub starts: {runs:?}"
+        );
+        assert_eq!(apply, runs.len() - 1, "nothing after it ran: {runs:?}");
     }
 
     #[test]

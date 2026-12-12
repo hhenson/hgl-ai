@@ -236,6 +236,15 @@ impl Registry {
         if let Some(u) = self.users.iter().find(|u| u.nkey == nkey && u.name != name) {
             return Err(other(format!("that key is already hub user {}", u.name)));
         }
+        // Its removal may not be finished: an old credential file of it may remain, and
+        // the hub may not have confirmed anything yet (hgl-ai#1623).
+        if let Some(r) = self.revoking.iter().find(|r| r.nkey == nkey) {
+            return Err(other(format!(
+                "that key's removal from hub user {} is not finished; run \
+                 `hgl-ai server user apply` first",
+                r.name
+            )));
+        }
         let user = User {
             name: name.to_string(),
             role,
@@ -243,8 +252,6 @@ impl Registry {
             created_at: hgl_ai_proto::utc_now_stamp(),
         };
         self.users.retain(|u| u.name != name);
-        // A key registered again is meant to work: its pending removal is void.
-        self.revoking.retain(|r| r.nkey != nkey);
         self.users.push(user);
         self.users.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(())

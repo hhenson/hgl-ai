@@ -167,16 +167,7 @@ pub async fn run_hub(
         .kill_on_drop(true)
         .spawn()
         .map_err(io_at(nats_server))?;
-    let started = Instant::now();
-    let provisioning = async {
-        loop {
-            match hub.provision(cfg, sys).await {
-                Ok(()) => return Ok(()),
-                Err(e) if started.elapsed() >= wait => return Err(Error::Bus(e)),
-                Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
-            }
-        }
-    };
+    let provisioning = provision_locked(hub, cfg, sys, wait);
     let startup = tokio::select! {
         status = nats.wait() => {
             let status = status.map_err(|e| other(format!("waiting for nats-server: {e}")))?;
@@ -212,13 +203,51 @@ pub async fn run_hub(
     }
 }
 
+/// Provision as the admin under the registry lock, retrying until `wait` (hgl-ai#1624).
+/// nats-server already runs, so a writer that restarted this hub confirms its change
+/// first; a writer that would remove the admin's credential waits for the provisioning.
+async fn provision_locked(
+    hub: &impl Hub,
+    cfg: &Config,
+    sys: &dyn System,
+    wait: Duration,
+) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + wait;
+    let data_dir = sys.env().expand(&cfg.paths.data_dir);
+    sys.mkdir(&data_dir).map_err(io_at(&data_dir))?;
+    let lock = data_dir.join(REGISTRY_LOCK);
+    let _registry = loop {
+        match sys.lock_exclusive(&lock) {
+            Ok(guard) => break guard,
+            Err(e) if e.kind() != std::io::ErrorKind::WouldBlock => {
+                return Err(io_at(&lock)(e));
+            }
+            Err(_) if tokio::time::Instant::now() >= deadline => {
+                return Err(other(format!(
+                    "another hub-user change held {} through the hub's start; nothing \
+                     was provisioned",
+                    sys.env().contract(&lock)
+                )));
+            }
+            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
+    };
+    loop {
+        match hub.provision(cfg, sys).await {
+            Ok(()) => return Ok(()),
+            Err(e) if tokio::time::Instant::now() >= deadline => return Err(Error::Bus(e)),
+            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
+    }
+}
+
 /// Install `nats-server`, its configuration, the clients' credentials and the hub
 /// service; start it, provision the stream and buckets, install the coordinator and
 /// console services, and print the client command.
 pub async fn install(sys: &dyn System, hub: &impl Hub, o: &ServerOpts) -> Result<Config> {
     let env = sys.env();
     // Every mode: a token hub moving to users is a registry writer too (hgl-ai#1624).
-    let (_registry, existing) = locked_config(sys)?;
+    let (registry, existing) = locked_config(sys)?;
     let created = existing.is_none();
     let mut cfg =
         existing.unwrap_or_else(|| env.new_config(o.host.as_deref().unwrap_or(DEFAULT_HOST)));
@@ -444,14 +473,15 @@ pub async fn install(sys: &dyn System, hub: &impl Hub, o: &ServerOpts) -> Result
         }
     };
 
+    // The configuration first: a stop between the two writes leaves it naming the
+    // auth mode of the registry, and the next writer publishes from it (hgl-ai#1623).
+    save_config(sys, env, &cfg)?;
+    let verb = if created { "created" } else { "updated" };
+    sys.say(&format!("config: {} ({verb})", env.config_path.display()));
     sys.mkdir(&store).map_err(io_at(&store))?;
     sys.write(&conf, text.as_bytes(), token::MODE)
         .map_err(io_at(&conf))?;
     sys.say(&format!("nats.conf: {}", env.contract(&conf)));
-
-    save_config(sys, env, &cfg)?;
-    let verb = if created { "created" } else { "updated" };
-    sys.say(&format!("config: {} ({verb})", env.config_path.display()));
     if o.console
         && let Some(console) = &cfg.console
         && let Some(ws) = nats::websocket_of(&cfg)
@@ -503,6 +533,9 @@ pub async fn install(sys: &dyn System, hub: &impl Hub, o: &ServerOpts) -> Result
         hub.provision(&admin_cfg, sys).await.map_err(Error::Bus)?;
         sys.say("hub: stream and buckets provisioned");
     }
+    // The hub serves the file and is provisioned: the other writers' turn, and the hub's
+    // own provisioning at its next start (`run_hub`) needs the lock too.
+    drop(registry);
 
     if o.coord {
         let spec =
@@ -769,6 +802,24 @@ fn lock_registry(sys: &dyn System, data_dir: &Path) -> Result<Guard> {
     }
 }
 
+/// The registry a users hub's writer changes: it must exist, since `nats.conf` is
+/// rendered from it and an empty one would lock every user out.
+fn load_registry(
+    sys: &dyn System,
+    data_dir: &Path,
+    srv: &hgl_ai_config::Server,
+) -> Result<Registry> {
+    let p = users::registry_path(data_dir);
+    if srv.auth == HubAuth::Users && !sys.exists(&p) {
+        return Err(other(format!(
+            "no hub-user registry at {}: nats.conf is left as it is; restore the file, \
+             or rerun `hgl-ai server install` to issue the hub's own users again",
+            sys.env().contract(&p)
+        )));
+    }
+    Registry::load(sys, data_dir)
+}
+
 /// Remove the credential files the pending removals left: the file of a name with no
 /// user any more, or one that still holds the revoked key. A later user's file stays.
 fn drop_revoked_creds(sys: &dyn System, reg: &Registry) -> Result<()> {
@@ -782,8 +833,29 @@ fn drop_revoked_creds(sys: &dyn System, reg: &Registry) -> Result<()> {
     Ok(())
 }
 
-/// The hub serves `reg` (or has no users to serve): every pending removal is finished,
-/// its leftover credential file first.
+/// After [`apply_users`]: only a hub confirmed serving `reg` finishes its pending
+/// removals. Not applied (a token hub, perhaps one whose move to users stopped part
+/// way, or a dry run) keeps them.
+fn confirmed(
+    sys: &dyn System,
+    data_dir: &Path,
+    reg: &mut Registry,
+    applied: UsersApplied,
+) -> Result<()> {
+    if applied != UsersApplied::NotApplied {
+        return finish_revocations(sys, data_dir, reg);
+    }
+    if !sys.dry_run() && !reg.revoking.is_empty() {
+        sys.say(
+            "pending hub-user removals stay pending until the hub serves hub users; \
+             `hgl-ai server user apply` then finishes them",
+        );
+    }
+    Ok(())
+}
+
+/// The hub serves `reg`: every pending removal is finished, its leftover credential
+/// file first.
 fn finish_revocations(sys: &dyn System, data_dir: &Path, reg: &mut Registry) -> Result<()> {
     if reg.revoking.is_empty() {
         return Ok(());
@@ -914,7 +986,7 @@ pub async fn user_add(
     let (_registry, cfg, srv) = locked_hub_config(sys)?;
     let env = sys.env();
     let data_dir = env.expand(&cfg.paths.data_dir);
-    let mut reg = Registry::load(sys, &data_dir)?;
+    let mut reg = load_registry(sys, &data_dir, &srv)?;
     let cred = match nkey {
         Some(k) => {
             if matches!(role, Role::ScreenRules | Role::PrecheckRules)
@@ -969,7 +1041,7 @@ pub async fn user_add(
     };
     reg.save(sys, &data_dir)?;
     let applied = apply_users(sys, &cfg, &srv, &reg)?;
-    finish_revocations(sys, &data_dir, &mut reg)?;
+    confirmed(sys, &data_dir, &mut reg, applied)?;
     let _ = hub;
     Ok(UserAdded {
         cred,
@@ -985,7 +1057,7 @@ pub fn user_remove(sys: &dyn System, name: &str) -> Result<bool> {
     let (_registry, cfg, srv) = locked_hub_config(sys)?;
     let env = sys.env();
     let data_dir = env.expand(&cfg.paths.data_dir);
-    let mut reg = Registry::load(sys, &data_dir)?;
+    let mut reg = load_registry(sys, &data_dir, &srv)?;
     if let Some(key) = reg.get(name).map(|u| u.nkey.clone()) {
         reg.remove(name);
         reg.revoke(name, &key);
@@ -1000,13 +1072,13 @@ pub fn user_remove(sys: &dyn System, name: &str) -> Result<bool> {
     let cred = users::cred_path(&env.config_dir(), name);
     sys.remove_file(&cred).map_err(io_at(&cred))?;
     sys.say(&format!("removed hub user {name}"));
-    apply_users(sys, &cfg, &srv, &reg).map_err(|e| {
+    let applied = apply_users(sys, &cfg, &srv, &reg).map_err(|e| {
         other(format!(
             "{e}; the removal of hub user {name} stays pending: \
              `hgl-ai server user apply` finishes it"
         ))
     })?;
-    finish_revocations(sys, &data_dir, &mut reg)?;
+    confirmed(sys, &data_dir, &mut reg, applied)?;
     Ok(true)
 }
 
@@ -1016,11 +1088,11 @@ pub fn user_remove(sys: &dyn System, name: &str) -> Result<bool> {
 pub fn user_apply(sys: &dyn System) -> Result<()> {
     let (_registry, cfg, srv) = locked_hub_config(sys)?;
     let data_dir = sys.env().expand(&cfg.paths.data_dir);
-    let mut reg = Registry::load(sys, &data_dir)?;
-    apply_users(sys, &cfg, &srv, &reg)?;
+    let mut reg = load_registry(sys, &data_dir, &srv)?;
+    let applied = apply_users(sys, &cfg, &srv, &reg)?;
     let n = reg.revoking.len();
-    finish_revocations(sys, &data_dir, &mut reg)?;
-    if n > 0 && !sys.dry_run() {
+    confirmed(sys, &data_dir, &mut reg, applied)?;
+    if n > 0 && applied != UsersApplied::NotApplied {
         sys.say(&format!("finished {n} pending hub-user removal(s)"));
     }
     Ok(())
@@ -2270,6 +2342,183 @@ mod tests {
             !users::registry_path(&data).exists(),
             "the purged registry is not saved again"
         );
+    }
+
+    /// hgl-ai#1623, round 2: a move to users stopped between its writes leaves the
+    /// configuration naming users, so the next writer publishes and confirms; a
+    /// configuration that says token keeps every pending removal.
+    #[tokio::test]
+    async fn a_move_to_users_stopped_between_its_writes_is_finished_by_the_next_writer() {
+        let d = tempfile::tempdir().unwrap();
+        let f = fake(d.path(), Os::Linux);
+        let home = f.env.home.clone();
+        std::fs::create_dir_all(home.join(".config/hgl-ai")).unwrap();
+        std::fs::write(
+            home.join(".config/hgl-ai/config.toml"),
+            "host = \"hub\"\n[server]\nlisten = \"192.0.2.10\"\nport = 4222\nstore_dir = \"~/.local/share/hgl-ai/nats\"\nnats_version = \"2.15.3\"\n",
+        )
+        .unwrap();
+        let hub = FakeHub::up();
+        install(&f, &hub, &ServerOpts::default()).await.unwrap();
+        let conf = home.join(".local/share/hgl-ai/nats.conf");
+        let token_conf = std::fs::read_to_string(&conf).unwrap();
+        assert!(token_conf.contains("token: "));
+
+        // `install --users` stops after the configuration, before nats.conf.
+        std::fs::remove_file(&conf).unwrap();
+        std::fs::create_dir_all(conf.join("held")).unwrap();
+        let users = ServerOpts {
+            users: true,
+            ..ServerOpts::default()
+        };
+        assert!(install(&f, &hub, &users).await.is_err());
+        let cfg = load_config(&f, &f.env).unwrap().unwrap();
+        assert_eq!(cfg.server.unwrap().auth, HubAuth::Users);
+        std::fs::remove_dir_all(&conf).unwrap();
+        std::fs::write(&conf, &token_conf).unwrap();
+
+        let key = key_of(&f, SCHEDULER_USER);
+        assert!(user_remove(&f, SCHEDULER_USER).unwrap());
+        assert!(!served(&f, "token: "), "the users' file is published");
+        assert!(!served(&f, &key));
+        assert!(pending(&f).is_empty(), "the hub confirmed it");
+
+        // The configuration says token, yet nats.conf serves users: nothing confirms.
+        user_add(&f, &hub, "staged", Role::Seat, None, false)
+            .await
+            .unwrap();
+        let staged = key_of(&f, "staged");
+        set_auth(&f, HubAuth::Token);
+        assert!(user_remove(&f, "staged").unwrap());
+        user_apply(&f).unwrap();
+        assert_eq!(pending(&f), ["staged"]);
+        assert!(
+            f.output()
+                .contains("stay pending until the hub serves hub users")
+        );
+        set_auth(&f, HubAuth::Users);
+        user_apply(&f).unwrap();
+        assert!(pending(&f).is_empty());
+        assert!(!served(&f, &staged));
+    }
+
+    /// hgl-ai#1623, round 2: a key whose removal is not finished cannot be registered
+    /// again, under any name, until `apply` finishes it.
+    #[tokio::test]
+    async fn a_key_pending_removal_is_not_registered_again() {
+        let d = tempfile::tempdir().unwrap();
+        let f = fake(d.path(), Os::Linux);
+        let hub = FakeHub::up();
+        install(&f, &hub, &ServerOpts::default()).await.unwrap();
+        let data = f.env.home.join(".local/share/hgl-ai");
+        let cred = user_add(&f, &hub, "a", Role::Seat, None, false)
+            .await
+            .unwrap()
+            .cred
+            .unwrap();
+        let a = key_of(&f, "a");
+        // Stopped after the save of a's removal.
+        let mut reg = Registry::load(&f, &data).unwrap();
+        reg.remove("a");
+        reg.revoke("a", &a);
+        reg.save(&f, &data).unwrap();
+        for name in ["b", "a"] {
+            let err = user_add(&f, &hub, name, Role::Seat, Some(&a), false)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("removal from hub user a is not finished"),
+                "{err}"
+            );
+        }
+        assert_eq!(pending(&f), ["a"]);
+        assert!(cred.exists());
+        user_apply(&f).unwrap();
+        assert!(!cred.exists(), "the file holding its seed is gone first");
+        user_add(&f, &hub, "b", Role::Seat, Some(&a), false)
+            .await
+            .unwrap();
+        assert!(served(&f, &a));
+    }
+
+    /// hgl-ai#1623, round 2: a users hub whose registry is gone keeps its nats.conf; no
+    /// writer renders an empty one.
+    #[tokio::test]
+    async fn a_users_hub_without_its_registry_keeps_nats_conf() {
+        let d = tempfile::tempdir().unwrap();
+        let f = fake(d.path(), Os::Linux);
+        let hub = FakeHub::up();
+        install(&f, &hub, &ServerOpts::default()).await.unwrap();
+        let data = f.env.home.join(".local/share/hgl-ai");
+        let conf = data.join("nats.conf");
+        let before = std::fs::read_to_string(&conf).unwrap();
+        std::fs::remove_file(users::registry_path(&data)).unwrap();
+        let errs = [
+            user_apply(&f).unwrap_err(),
+            user_add(&f, &hub, "x", Role::Seat, None, false)
+                .await
+                .unwrap_err(),
+            user_remove(&f, SCHEDULER_USER).unwrap_err(),
+        ];
+        for e in errs {
+            assert!(e.to_string().contains("no hub-user registry"), "{e}");
+        }
+        assert_eq!(std::fs::read_to_string(&conf).unwrap(), before);
+        assert!(!users::registry_path(&data).exists());
+    }
+
+    /// hgl-ai#1624, round 2: the hub's own provisioning at start takes the registry lock:
+    /// it waits for a writer that restarted it, and a writer waits for it.
+    #[tokio::test(start_paused = true)]
+    async fn the_hubs_start_provisions_under_the_registry_lock() {
+        let d = tempfile::tempdir().unwrap();
+        let f = fake(d.path(), Os::Linux);
+        install(&f, &FakeHub::up(), &ServerOpts::default())
+            .await
+            .unwrap();
+        let cfg = load_config(&f, &f.env).unwrap().unwrap();
+        let data = f.env.home.join(".local/share/hgl-ai");
+        let lock = data.join(REGISTRY_LOCK);
+        let wait = Duration::from_secs(HUB_WAIT_SECS);
+        let provisions = |h: &FakeHub| {
+            h.calls
+                .borrow()
+                .iter()
+                .filter(|c| **c == "provision")
+                .count()
+        };
+
+        // A writer holds the lock across the start: provisioning waits for it.
+        let hub = FakeHub::up();
+        let held = lock_registry(&f, &data).unwrap();
+        let writer = async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            assert_eq!(provisions(&hub), 0, "not while the writer holds it");
+            drop(held);
+        };
+        let (r, ()) = tokio::join!(provision_locked(&hub, &cfg, &f, wait), writer);
+        r.unwrap();
+        assert_eq!(provisions(&hub), 1);
+
+        // While provisioning retries, the lock is held: a writer waits for it.
+        let down = FakeHub::down();
+        let writer = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            f.lock_exclusive(&lock).err().map(|e| e.kind())
+        };
+        let (r, meanwhile) = tokio::join!(provision_locked(&down, &cfg, &f, wait), writer);
+        assert!(r.is_err());
+        assert_eq!(meanwhile, Some(std::io::ErrorKind::WouldBlock));
+        assert!(f.lock_exclusive(&lock).is_ok(), "released after");
+
+        // Held past the hub's wait: nothing is provisioned.
+        let hub = FakeHub::up();
+        let held = lock_registry(&f, &data).unwrap();
+        let err = provision_locked(&hub, &cfg, &f, wait).await.unwrap_err();
+        assert!(err.to_string().contains("through the hub's start"), "{err}");
+        assert_eq!(provisions(&hub), 0);
+        drop(held);
     }
 
     #[tokio::test]

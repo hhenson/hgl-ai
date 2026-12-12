@@ -638,8 +638,12 @@ hub serves the result: `server install` (any auth mode), `server uninstall`,
 and `server user add|remove|apply`. Each reads its configuration once it holds
 the lock. A removed key the hub has not confirmed stays pending in
 `hub-users.toml` (`revoking`, with its key) and `doctor` warns. Any change the hub
-confirms finishes it and removes the old credential file. `server user apply`
-does that without changing a user; a later user of the same name keeps its key.
+confirms finishes it and removes the old credential file; a token hub keeps it.
+`server user apply` does that without changing a user; a later user of the same
+name keeps its key, and the pending key itself is refused until then. The hub's
+own provisioning at start (`server run`) takes the lock too. A users hub's writer
+refuses when `hub-users.toml` is missing rather than render an empty `nats.conf`.
+`server install` saves the configuration before `nats.conf`.
 
 Generate the `screen-rules` credential in the owner's OS account on the hub host.
 Keep the seed in that account's private configuration. Only the public key goes
