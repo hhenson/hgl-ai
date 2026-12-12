@@ -601,11 +601,19 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     `build gate` does, for the head the pull request still has (PC-1), marking each job
     `at_ready`. `HGL_STATE/coord.atready` claims the head by compare-and-set before the
     ask, so a redelivered Ready, two coordinators or a restart start one build (PC-10,
-    PC-11). A Ready older than 6 h is left to the controller. A Ready at a newer head
-    cancels the older head's builds this rule sent while they are queued (found by their
-    dispatch intents, which name the repository; a cancellation that failed is kept and
-    retried, and the stop is kept 10 min past an older ask that had not finished, which
-    cancels its own build when it comes out of the gate); it stops none a
+    PC-11). A Ready older than 6 h is left to the controller. Each look cancels a queued
+    `at_ready` build of a head its pull request has left (closed, or at another head), even
+    when `coord.atready` still names that head: the builds are found by their dispatch
+    intents, which name the repository and are written before the send, so one is cancelled
+    whoever sent it and whenever its sender stopped. Reads per look: one listing of
+    `gate.build.*`, one run read per `at_ready` dispatch, one forge read per pull request
+    with such a build still queued (none without one), and, per build to
+    cancel, one dispatch read and one compare-and-swap write of it (as sent). A landing marks
+    the pair its own (`at_ready` false) before it sends; the look's swap and a landing's
+    marker write are fenced against each other by the dispatch's revision, so whichever comes
+    first wins: a landing's job is never cancelled, and one that finds the at-Ready build
+    sent and queued cancels it and asks as its own.
+    A failed cancellation is tried again by the next look. It stops none a
     landing asked for, and none that a builder has started (a running build is not yet
     stopped: hgl-ai#1806). A builder starts the jobs it holds that are not `at_ready`
     first, so a landing's build is never behind one asked at Ready; a landing that finds
@@ -618,6 +626,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     each verdict for the head on the present `main` and asks for the missing or lost ones.
     `--wait` asks again each 30 s round, up to `--timeout` (default 2h). Exit 0 all pass,
     1 one failed or did not run, 3 still building or missing.
+    `hgl-ai build gate REPO --ahead PR... [--wait]` asks in landing order on successive
+    projected bases up to the first conflict or invalid PR (optionally pinned as `PR@HEAD`),
+    behind landing jobs, and on replacement cancels obsolete queued jobs and names
+    running ones left to finish (hgl-ai#1755).
   - `hgl-ai build compare REPO PR NAME --head SHA --base SHA [--builder LABEL] [--timeout
     DUR]` is the nightly stale-cache guard (hgl-ai#1066). It uses the current recipe,
     asks for either the warm or cold gate build that is missing or expired, follows one

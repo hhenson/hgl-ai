@@ -63,6 +63,7 @@ pub struct Job {
     pub set_trees: Vec<(u64, TaskKey, Create)>,
     /// (seq, delivery count, note)
     pub notes: Vec<(u64, u64, Note)>,
+    pub sequence_start: Option<Box<hgl_ai_proto::SequenceAdmission>>,
     pub tick_notes: Vec<(u64, u64, Note)>,
     /// Resolved build summaries for protected build receipts and coordinator recovery notices.
     pub resolved_receipts: std::collections::HashMap<u64, hgl_ai_proto::build::Summary>,
@@ -89,12 +90,24 @@ pub enum Ending {
     StartFailed { why: String },
     /// The controller ended the turn through its soft-limit answer.
     ControllerEnded { reason: String },
+    /// The runtime ended well but left nothing to wake anyone (hgl-ai#1864).
+    NoHandoff { why: String },
 }
 
 impl Ending {
     pub fn event(&self) -> hgl_ai_proto::EventEnding {
         match self {
-            Ending::Crashed { exit } => hgl_ai_proto::EventEnding::Crashed { exit: *exit },
+            Ending::Crashed { exit } => hgl_ai_proto::EventEnding::Crashed {
+                exit: *exit,
+                why: None,
+            },
+            Ending::NoHandoff { why } => hgl_ai_proto::EventEnding::Crashed {
+                exit: None,
+                why: Some(hgl_ai_proto::redact::single_line(
+                    why,
+                    hgl_ai_proto::EVENT_WHY_MAX,
+                )),
+            },
             Ending::Limit(limit) => hgl_ai_proto::EventEnding::Limit { limit: *limit },
             Ending::StartFailed { why } => hgl_ai_proto::EventEnding::StartFailed {
                 why: hgl_ai_proto::redact::single_line(why, hgl_ai_proto::EVENT_WHY_MAX),
@@ -115,6 +128,7 @@ impl Ending {
             Ending::Limit(limit) => format!("stopped at the {limit}"),
             Ending::StartFailed { why } => format!("could not start: {why}"),
             Ending::ControllerEnded { reason } => format!("controller ended: {reason}"),
+            Ending::NoHandoff { why } => why.clone(),
         }
     }
 }

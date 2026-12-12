@@ -19,6 +19,8 @@ pub const SCHEDULE_TRIGGER_PREFIX: &str = "schedule.trigger.";
 /// Ordered plans attached to parent tasks. The controller and owner write them.
 pub const SEQUENCE_PREFIX: &str = "sequence.";
 pub const SEQUENCE_STATE_KEYS: &str = "sequence.>";
+/// A seat transfer takes the same per-task lease as the sequence responder.
+pub const SEQUENCE_LEASE_KEYS: &str = "sequence-start.*";
 
 pub const KV_STATE: &str = "HGL_STATE";
 

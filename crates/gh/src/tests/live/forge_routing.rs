@@ -279,6 +279,7 @@ async fn hosts_and_trees(b: &Bus, repos: &[&str]) {
             seq: Some(1),
             handoff_seq: Some(1),
             assign_done_seq: None,
+            sequence_start: None,
         })
         .await
         .unwrap();

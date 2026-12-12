@@ -301,10 +301,13 @@ pub fn soft_limit_batch_lines(events: &[(u64, DateTime<Utc>, Event)], max: usize
 
 fn ending_text(ending: &hgl_ai_proto::EventEnding) -> String {
     match ending {
-        hgl_ai_proto::EventEnding::Crashed { exit: Some(code) } => {
+        hgl_ai_proto::EventEnding::Crashed { why: Some(why), .. } => why.clone(),
+        hgl_ai_proto::EventEnding::Crashed {
+            exit: Some(code), ..
+        } => {
             format!("crashed (exit {code})")
         }
-        hgl_ai_proto::EventEnding::Crashed { exit: None } => "crashed".into(),
+        hgl_ai_proto::EventEnding::Crashed { exit: None, .. } => "crashed".into(),
         hgl_ai_proto::EventEnding::Limit { limit } => format!("stopped at the {limit}"),
         hgl_ai_proto::EventEnding::StartFailed { why } => {
             format!("could not start: {why}")

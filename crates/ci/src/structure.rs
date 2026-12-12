@@ -8,10 +8,10 @@ use regex::Match;
 
 use crate::{
     common::{
-        at, git, git_output, key_union, line_of, nul_fields, optional, parent, positive, report,
-        rust_files, tracked,
+        at, git, git_output, key_union, line_of, nul_fields, optional, parent, positive, read,
+        report, rust_files, tracked,
     },
-    rust_source::{Source, crate_of, production_files, skip_space},
+    rust_source::{Source, crate_of, production_files, skip_space, strip_comments},
     scripts,
 };
 
@@ -23,6 +23,7 @@ const COUNTS: &[&str] = &[
     "link-header",
     "provider-branch",
     "gh-bound",
+    "gh-fake",
     "edge",
     "seat-vendor",
     "role-name",
@@ -31,6 +32,7 @@ const COUNTS: &[&str] = &[
 ];
 const FILE_COUNTS: &[&str] = &["http-client", "link-header"];
 const BRIDGE_BASELINE: &str = "# Bridge, roles and seats ratchet (hgl-ai#1022).";
+const FAKE_BASELINE: &str = "# GitHub test runner ratchet (hgl-ai#1773).";
 const BRIDGE_CRATES: &[&str] = &["crates/bridge/", "crates/roles/", "crates/seats/"];
 const PROVIDER_PATHS: &[&str] = &[
     "crates/config/",
@@ -256,8 +258,56 @@ fn seed_bridge_counts(root: &Path, commit: &str, base: &mut Baseline) -> Result<
     Ok(())
 }
 
-fn scan(root: &Path, groups: &BTreeMap<String, String>) -> Result<Scan> {
+// Include inline tests, test-only modules and integration harnesses. On the introducing
+// change the merge base has no rows yet, so measure its actual source with the same rule.
+fn fake_counts(root: &Path, revision: Option<&str>) -> Result<Scan> {
     let mut result = Scan::default();
+    let mut args = vec!["grep", "-lzF", "FakeGh"];
+    args.extend(revision);
+    args.extend(["--", "*.rs"]);
+    let output = git_output(root, &args)?;
+    if output.status.code() == Some(1) {
+        return Ok(result);
+    }
+    if !output.status.success() {
+        bail!(
+            "scanning for the GitHub test runner: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    for name in nul_fields(&String::from_utf8(output.stdout)?) {
+        let path = if revision.is_some() {
+            name.split_once(':').context("missing revision")?.1
+        } else {
+            name
+        };
+        if path == "crates/forge/src/exec.rs"
+            || starts_with_any(path, &["crates/release/", "crates/forge/src/exec/"])
+        {
+            continue;
+        }
+        let text = match revision {
+            Some(commit) => at(root, commit, path)?.context("missing merge-base source")?,
+            None => read(root, path)?,
+        };
+        let (_, code) = strip_comments(&text);
+        let mut uses = re!(r"\bFakeGh\b").find_iter(&code);
+        if let Some(first) = uses.next() {
+            result
+                .counts
+                .entry("gh-fake")
+                .or_default()
+                .insert(path.into(), 1 + uses.count());
+            result
+                .lines
+                .insert(("gh-fake", path.into()), line_of(&code, first.start()));
+        }
+    }
+    Ok(result)
+}
+
+fn scan(root: &Path, groups: &BTreeMap<String, String>) -> Result<Scan> {
+    let mut result = fake_counts(root, None)?;
     let grouped_crates: BTreeSet<_> = groups.keys().filter_map(|key| crate_of(key)).collect();
     for (path, src) in production_files(root, &rust_files(root)?, None)? {
         let Source { no_comments, code } = &src;
@@ -608,6 +658,18 @@ pub(crate) fn run(root: &Path, reference: Option<&str>, print: bool) -> Result<u
         errors.push(format!("{BASELINE}: missing bridge ratchet header"));
     }
     let changes = if let Some(mut base) = base {
+        if before
+            .as_ref()
+            .is_some_and(|text| !text.lines().any(|line| line == FAKE_BASELINE))
+        {
+            if target_text
+                .as_ref()
+                .is_some_and(|text| text.lines().any(|line| line == FAKE_BASELINE))
+            {
+                errors.push(format!("{BASELINE}: the merge base predates the gh-fake ratchet but {reference} has it; update the branch onto {reference}"));
+            }
+            base.counts.extend(fake_counts(root, Some(&commit))?.counts);
+        }
         if before.is_some_and(|text| !text.lines().any(|line| line == BRIDGE_BASELINE)) {
             if target_text.is_some_and(|text| text.lines().any(|line| line == BRIDGE_BASELINE)) {
                 errors.push(format!("{BASELINE}: the merge base {} predates the bridge ratchet but {reference} has it; update the branch onto {reference}", &commit[..12]));

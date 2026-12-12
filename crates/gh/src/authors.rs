@@ -189,6 +189,19 @@ pub(crate) async fn authors(
         return Err(invalid(TASK_UNKNOWN));
     }
     let trees = bus.trees().await?;
+    from_ledger(bus, repo, branch, closes, ledger, &trees).await
+}
+
+/// The families of `ledger`, its tasks (with `closes` and the trees on `branch`) and those
+/// tasks' ledgers and trees.
+async fn from_ledger(
+    bus: &Bus,
+    repo: &str,
+    branch: &str,
+    closes: Option<u64>,
+    ledger: Ledger,
+    trees: &[TreeRecord],
+) -> Result<Vec<Family>> {
     let mut tasks = ledger.tasks;
     tasks.extend(closes);
     tasks.extend(
@@ -209,6 +222,49 @@ pub(crate) async fn authors(
             .filter(|tree| {
                 !tree.review && tree.task.repo == repo && tasks.contains(&tree.task.issue)
             })
+            .flat_map(|tree| tree.families.iter().copied()),
+    );
+    Ok(families.into_iter().collect())
+}
+
+/// [`authors`]; for a pull request whose own ledger names no task (its Ready a plain note on
+/// the forge, hgl-ai#1761), the tasks of the implementor trees the bridges registered on its
+/// branch, with those tasks' ledgers and trees. No tree: [`TASK_UNKNOWN`]. The trees are read
+/// strictly on both paths: one unreadable record fails the read (an [`invalid`] error), so a
+/// partial author set never passes for a whole one.
+pub(crate) async fn authors_or_branch_tasks(
+    bus: &Bus,
+    repo: &str,
+    pr: u64,
+    branch: &str,
+) -> Result<Vec<Family>> {
+    let ledger = read(bus, repo, pr).await?;
+    let trees = bus
+        .trees_strict()
+        .await
+        .map_err(|e| invalid(format!("tree records not read whole: {e}")))?;
+    if !ledger.tasks.is_empty() {
+        return from_ledger(bus, repo, branch, None, ledger, &trees).await;
+    }
+    let mine = |tree: &&TreeRecord| !tree.review && tree.task.repo == repo;
+    let tasks: BTreeSet<u64> = trees
+        .iter()
+        .filter(mine)
+        .filter(|tree| !branch.is_empty() && tree.branch.as_deref() == Some(branch))
+        .map(|tree| tree.task.issue)
+        .collect();
+    if tasks.is_empty() {
+        return Err(invalid(TASK_UNKNOWN));
+    }
+    let mut families = BTreeSet::new();
+    for task in &tasks {
+        families.extend(read(bus, repo, *task).await?.families);
+    }
+    families.extend(
+        trees
+            .iter()
+            .filter(mine)
+            .filter(|tree| tasks.contains(&tree.task.issue))
             .flat_map(|tree| tree.families.iter().copied()),
     );
     Ok(families.into_iter().collect())

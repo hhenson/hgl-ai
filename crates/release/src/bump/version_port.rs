@@ -7,7 +7,9 @@ use serde_json::{Value, json};
 
 use super::{BumpRepo, Release, execute, get, publish};
 use crate::release_back::port::BoxFuture;
-use crate::release_back::version::{PublicationProof, ReleaseRun, VersionPublicPort};
+use crate::release_back::version::{
+    PublicationProof, ReleaseRun, TapJournal, VersionPublicPort, VersionRecord,
+};
 use crate::{Result, Settings, exec::Gh, guard::Guard, invalid};
 
 /// [`VersionPublicPort`] over `gh` for one public repository. The owner's client makes only
@@ -16,11 +18,14 @@ use crate::{Result, Settings, exec::Gh, guard::Guard, invalid};
 pub struct GhVersionPort<'a, G: Gh> {
     owner: &'a G,
     app: &'a G,
+    working: Option<&'a G>,
     settings: &'a Settings,
     release: &'a Release,
+    revision: u64,
     guard: Guard<'a>,
     interval: Duration,
     target: BumpRepo,
+    expected: Option<(String, String)>,
 }
 
 impl<'a, G: Gh> GhVersionPort<'a, G> {
@@ -29,7 +34,7 @@ impl<'a, G: Gh> GhVersionPort<'a, G> {
         owner: &'a G,
         app: &'a G,
         settings: &'a Settings,
-        release: &'a Release,
+        (release, revision): (&'a Release, u64),
         guard: Guard<'a>,
         interval: Duration,
         public: crate::forge::ResolvedRepo,
@@ -37,12 +42,27 @@ impl<'a, G: Gh> GhVersionPort<'a, G> {
         Ok(Self {
             owner,
             app,
+            working: None,
             settings,
             release,
+            revision,
             guard,
             interval,
             target: BumpRepo::from_resolved(public)?,
+            expected: None,
         })
+    }
+
+    /// Carry the selected bump through every pass, including a wait for release back.
+    pub fn for_bump(mut self, commit: String, tag: String) -> Self {
+        self.expected = Some((commit, tag));
+        self
+    }
+
+    /// Use the working profile for blocker reads, including during a resumed publication.
+    pub fn with_working(mut self, working: &'a G) -> Self {
+        self.working = Some(working);
+        self
     }
 
     fn api(&self, repo: &str) -> Result<String> {
@@ -50,6 +70,29 @@ impl<'a, G: Gh> GhVersionPort<'a, G> {
             return Err(invalid("the version port serves another repository"));
         }
         Ok(self.target.api())
+    }
+
+    async fn working_blockers(&self, repo: &str) -> Result<()> {
+        if super::released_back(self.settings, repo) {
+            let client = self
+                .working
+                .ok_or_else(|| invalid("missing working forge client"))?;
+            let working = crate::forge::for_repo(client, self.settings, repo)?;
+            working.check_release_blockers(repo).await?;
+        }
+        Ok(())
+    }
+
+    fn recorded(&self, repo: &str, record: &VersionRecord) -> Result<execute::Record> {
+        self.api(repo)?;
+        let r: execute::Record = serde_json::from_value(json!(record))
+            .map_err(|_| invalid("incomplete bump record for publication"))?;
+        if r.name != self.release.name(repo) || r.revision != self.revision {
+            return Err(invalid(
+                "publication requires the original named release revision",
+            ));
+        }
+        Ok(r)
     }
 
     async fn workflow_id(&self, repo: &str, workflow: &str) -> Result<u64> {
@@ -69,7 +112,20 @@ fn field(v: &Value, key: &str) -> String {
     v[key].as_str().unwrap_or_default().to_string()
 }
 
-impl<G: Gh> VersionPublicPort for GhVersionPort<'_, G> {
+impl<G: Gh + Send> VersionPublicPort for GhVersionPort<'_, G> {
+    fn check_record(&self, record: &VersionRecord) -> Result<()> {
+        if let Some((commit, tag)) = &self.expected
+            && (record.landed.as_ref() != Some(commit) || &record.tag != tag)
+        {
+            return Err(invalid("the recorded bump changed before publication"));
+        }
+        Ok(())
+    }
+
+    fn before_release_back<'a>(&'a self, repo: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(self.working_blockers(repo))
+    }
+
     fn login(&self) -> BoxFuture<'_, Result<String>> {
         Box::pin(async move {
             let user: Value = get(self.owner, &self.target.user_endpoint(), 16 << 10).await?;
@@ -78,6 +134,34 @@ impl<G: Gh> VersionPublicPort for GhVersionPort<'_, G> {
                 .filter(|l| !l.is_empty())
                 .map(str::to_owned)
                 .ok_or_else(|| invalid("GitHub returned no login"))
+        })
+    }
+
+    fn preflight<'a>(
+        &'a self,
+        repo: &'a str,
+        record: &'a VersionRecord,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let r = self.recorded(repo, record)?;
+            for target in &self.release.targets {
+                if let super::Target::HomebrewTap { name, repo, .. } = target {
+                    let tap = publish::resolve_authorized_tap(
+                        self.app,
+                        &self.target,
+                        self.settings,
+                        repo,
+                    )?;
+                    crate::forge::github::app::TapAccess::preflight(
+                        self.app,
+                        self.settings,
+                        &tap.resolved,
+                        r.merge_targets.contains(name),
+                    )
+                    .await?;
+                }
+            }
+            Ok(())
         })
     }
 
@@ -102,6 +186,30 @@ impl<G: Gh> VersionPublicPort for GhVersionPort<'_, G> {
                 return Err(invalid("release tag does not name a commit"));
             }
             Ok(Some(execute::sha(&found["object"]["sha"])?.to_string()))
+        })
+    }
+
+    fn preflight_tag<'a>(
+        &'a self,
+        repo: &'a str,
+        record: &'a VersionRecord,
+        commit: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let api = self.api(repo)?;
+            let planned = self.recorded(repo, record)?;
+            publish::validate_targets(
+                self.app,
+                &self.target,
+                self.settings,
+                self.release,
+                &planned,
+                commit,
+                None,
+            )
+            .await?;
+            publish::preflight(self.app, &api, self.release, commit).await?;
+            self.working_blockers(repo).await
         })
     }
 
@@ -198,13 +306,12 @@ impl<G: Gh> VersionPublicPort for GhVersionPort<'_, G> {
     fn verify_publication<'a>(
         &'a self,
         repo: &'a str,
-        version: &'a str,
-        tag: &'a str,
+        record: &'a VersionRecord,
         commit: &'a str,
+        journal: &'a mut dyn TapJournal,
     ) -> BoxFuture<'a, Result<PublicationProof>> {
         Box::pin(async move {
-            self.api(repo)?;
-            let record = execute::Record::for_publication(self.release.name(repo), version, tag);
+            let record = self.recorded(repo, record)?;
             let timeout = hgl_ai_config::parse_duration(&self.release.trigger.timeout)
                 .ok_or_else(|| invalid("invalid release timeout"))?;
             let deadline = tokio::time::Instant::now() + timeout;
@@ -215,8 +322,8 @@ impl<G: Gh> VersionPublicPort for GhVersionPort<'_, G> {
                 self.release,
                 &self.target,
                 &record,
+                journal,
                 commit,
-                &[],
                 deadline,
                 self.interval,
             )
@@ -245,6 +352,136 @@ mod tests {
         r
     }
 
+    fn recorded(land: bool) -> VersionRecord {
+        serde_json::from_value(json!({
+            "name":"hgl-ai", "revision":7, "next":"1", "tag":"1", "base":R,
+            "current":"0", "created":"fixture", "tag_intent":false,"tagged":false,
+            "merge_targets":if land { vec!["tap"] } else { vec![] }
+        }))
+        .unwrap()
+    }
+
+    const GRANTS: &str = "installation/repositories?per_page=2";
+    const VALID: &str =
+        r#"{"total_count":1,"repositories":[{"full_name":"hhenson/homebrew-hgraph"}]}"#;
+
+    #[tokio::test]
+    async fn publication_requires_the_checked_revision_and_recorded_choice_before_source_writes() {
+        let gh = FakeGh::default().on(GRANTS, VALID);
+        let mut s = settings();
+        let api = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(api.path(), "fixture-fleet").unwrap();
+        let cfg = config();
+        let preflight = async |s: &Settings,
+                               record: &VersionRecord,
+                               config: &crate::release::Config,
+                               revision| {
+            let port = GhVersionPort::new(
+                &gh,
+                &gh,
+                s,
+                (sources(config), revision),
+                Guard::new(None, None),
+                Duration::from_secs(1),
+                s.resolved_repo("hgl-ai"),
+            )
+            .unwrap();
+            port.preflight("hgl-ai", record).await
+        };
+        let source = BumpRepo::resolve(&s, "hgl-ai").unwrap();
+        let verification: execute::Record = serde_json::from_value(json!(recorded(false))).unwrap();
+        let error =
+            publish::validate_targets(&gh, &source, &s, sources(&cfg), &verification, R, None)
+                .await
+                .unwrap_err();
+        assert!(error.to_string().contains("api_token_file"));
+        assert!(preflight(&s, &recorded(false), &cfg, 7).await.is_err());
+        s.tap.api_token_file = Some(api.path().display().to_string());
+        preflight(&s, &recorded(false), &cfg, 7).await.unwrap();
+        s.tap.pr_author = Some("tap[bot]".into());
+        assert!(
+            preflight(&s, &recorded(true), &cfg, 7)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("push_token_file")
+        );
+        let newer = crate::release::Config::parse(
+            "hgl-ai",
+            &include_str!("../../../../release.toml").replace("merge = false", "merge = true"),
+        )
+        .unwrap();
+        assert!(
+            preflight(&s, &recorded(false), &newer, 8)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("revision")
+        );
+        s.tap.repo = "different".into();
+        assert!(preflight(&s, &recorded(false), &cfg, 7).await.is_err());
+        assert_eq!(gh.calls().len(), 1);
+        assert!(gh.calls()[0].ends_with(GRANTS));
+    }
+
+    #[tokio::test]
+    async fn both_publication_paths_probe_expired_grants_before_source_writes() {
+        let cfg = config();
+        let mut s = settings();
+        let api = tempfile::NamedTempFile::new().unwrap();
+        let push = tempfile::NamedTempFile::new().unwrap();
+        let fleet = "fixture-tap-fleet-grant";
+        let release = "fixture-tap-release-grant";
+        std::fs::write(api.path(), fleet).unwrap();
+        std::fs::write(push.path(), release).unwrap();
+        s.tap.api_token_file = Some(api.path().display().to_string());
+        s.tap.push_token_file = Some(push.path().display().to_string());
+        s.tap.pr_author = Some("tap[bot]".into());
+
+        for land in [false, true] {
+            for at_r in [false, true] {
+                // Verification needs the fleet grant. For landing let that grant
+                // pass, then reject the still-readable release grant.
+                let gh = if land {
+                    FakeGh::default().once(GRANTS, VALID)
+                } else {
+                    FakeGh::default()
+                }
+                .fail(GRANTS, "expired installation token (HTTP 401)");
+                let record = recorded(land);
+                let error = if at_r {
+                    let port = GhVersionPort::new(
+                        &gh,
+                        &gh,
+                        &s,
+                        (sources(&cfg), 7),
+                        Guard::new(None, None),
+                        Duration::from_secs(1),
+                        s.resolved_repo("hgl-ai"),
+                    )
+                    .unwrap();
+                    port.preflight("hgl-ai", &record).await.unwrap_err()
+                } else {
+                    let source = BumpRepo::resolve(&s, "hgl-ai").unwrap();
+                    let bump = serde_json::from_value(json!(record)).unwrap();
+                    publish::validate_targets(&gh, &source, &s, sources(&cfg), &bump, R, None)
+                        .await
+                        .unwrap_err()
+                };
+                assert!(error.to_string().contains("Refresh the grants"), "{error}");
+                let calls = gh.recorded_tokens();
+                assert!(calls.iter().all(
+                    |(args, _)| args.starts_with("api --method GET ") && args.ends_with(GRANTS)
+                ));
+                assert_eq!(calls.len(), if land { 2 } else { 1 });
+                assert_eq!(calls[0].1.as_deref(), Some(fleet));
+                if land {
+                    assert_eq!(calls[1].1.as_deref(), Some(release));
+                }
+            }
+        }
+    }
+
     fn workflows(gh: FakeGh) -> FakeGh {
         gh.on(
             "actions/workflows?per_page=100",
@@ -270,7 +507,7 @@ mod tests {
             &owner,
             &gh,
             &s,
-            release,
+            (release, 1),
             Guard::new(None, None),
             Duration::from_millis(1),
             s.resolved_repo("hgl-ai"),
@@ -298,7 +535,7 @@ mod tests {
             &owner,
             &gh,
             &s,
-            release,
+            (release, 1),
             Guard::new(None, None),
             Duration::from_millis(1),
             s.resolved_repo("hgl-ai"),

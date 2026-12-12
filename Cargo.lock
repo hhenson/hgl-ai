@@ -1532,6 +1532,7 @@ name = "hgl-ai-gh"
 version = "2026.12.7"
 dependencies = [
  "async-nats",
+ "axum",
  "base64 0.22.1",
  "chrono",
  "hex",
@@ -1675,6 +1676,7 @@ dependencies = [
  "hgl-ai-bus",
  "hgl-ai-config",
  "hgl-ai-forge",
+ "hgl-ai-install",
  "hgl-ai-owner",
  "hgl-ai-proto",
  "hgl-ai-test-hub",
