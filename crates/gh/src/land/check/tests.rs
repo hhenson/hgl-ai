@@ -351,8 +351,9 @@ fn mode_and_dispatch_holds() {
         line(&with(Err("unreadable".into()), none), 7).status,
         Status::Missing
     );
+    // A hold of every seat exempts the controller (`Hold::covers`).
     let every = r#"{"next":2,"holds":[{"id":1,"reason":"maintenance","by":"operator","at":"x"}]}"#;
-    assert_eq!(line(&with(Ok(None), every), 7).status, Status::Missing);
+    assert_eq!(with(Ok(None), every).outcome, Outcome::Ready);
     let controller =
         r#"{"next":2,"holds":[{"id":1,"seats":["controller"],"reason":"r","by":"o","at":"x"}]}"#;
     assert_eq!(line(&with(Ok(None), controller), 7).status, Status::Missing);
@@ -920,30 +921,53 @@ fn an_unread_file_list_is_missing_even_when_signed() {
     assert!(line(&report, 3).record.contains("unknown"));
 }
 
-/// A hold on the controller's host stops it; one on another host does not; an unknown
-/// controller host is missing (finding 6).
+/// A hold stops it only where `Hold::covers` holds the controller on one of its live hosts:
+/// a host-only hold exempts the controller, and a hold naming it on another host does not
+/// cover it. An unresolved controller host fails closed only for a hold that names it.
 #[test]
 fn a_hold_on_the_controllers_host() {
     let r = recorded();
     let f = facts(&r, &r.cases[0]);
-    let with = |hosts: Read<Vec<String>>| {
+    let with = |hold: &str, hosts: Read<Vec<String>>| {
         let mut s = shared(&f.repo);
-        s.holds = Holds::parse(Some(
-            r#"{"next":2,"holds":[{"id":1,"host":"hub","reason":"r","by":"o","at":"x"}]}"#,
-        ));
+        s.holds = Holds::parse(Some(&format!(
+            r#"{{"next":2,"holds":[{{"id":1,{hold}"reason":"r","by":"o","at":"x"}}]}}"#
+        )));
         s.controller_hosts = hosts;
         super::report(&f, &Ok(Vec::new()), &s)
     };
-    let report = with(Ok(vec!["hub".into()]));
+    let hub = || Ok(vec!["hub".to_string()]);
+    let builder = || Ok(vec!["builder".to_string()]);
+
+    // Host only: the controller is not held, wherever it runs or whether that is known.
+    let host_only = r#""host":"hub","#;
+    assert_eq!(with(host_only, hub()).outcome, Outcome::Ready);
+    assert_eq!(with(host_only, Ok(Vec::new())).outcome, Outcome::Ready);
+    assert_eq!(with(host_only, Err("hub".into())).outcome, Outcome::Ready);
+
+    // The controller named on its own host: held; on another host: not.
+    let named = r#""host":"hub","seats":["controller"],"#;
+    let report = with(named, hub());
     assert_eq!(line(&report, 7).status, Status::Missing);
     assert!(
         line(&report, 7)
             .record
-            .contains("the controller's host hub")
+            .contains("on the controller at its host hub")
     );
-    assert_eq!(with(Ok(vec!["builder".into()])).outcome, Outcome::Ready);
-    assert_eq!(line(&with(Ok(Vec::new())), 7).status, Status::Missing);
-    assert_eq!(line(&with(Err("hub".into())), 7).status, Status::Missing);
+    assert_eq!(with(named, builder()).outcome, Outcome::Ready);
+    // Its host unknown or unread: missing.
+    assert_eq!(
+        line(&with(named, Ok(Vec::new())), 7).status,
+        Status::Missing
+    );
+    assert_eq!(
+        line(&with(named, Err("hub".into())), 7).status,
+        Status::Missing
+    );
+
+    // Another seat on the controller's host: not held.
+    let other = r#""host":"hub","seats":["w32"],"#;
+    assert_eq!(with(other, hub()).outcome, Outcome::Ready);
 }
 
 /// The controller's hosts are the live hosts that serve its seat.

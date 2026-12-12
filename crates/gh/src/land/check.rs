@@ -919,33 +919,35 @@ fn holds_line(f: &Facts, shared: &Shared) -> Line {
     match &shared.holds {
         Err(e) => missing.push(format!("dispatch holds not read: {e}")),
         Ok(h) => {
-            // A hold has no repository scope (`dispatch_hold::Hold`: a host and seats): the
-            // ones that stop a landing hold every seat, the controller's host, or the
-            // controller.
+            // A hold has no repository scope (`dispatch_hold::Hold`: a host and seats). A
+            // landing stops where a hold covers the controller, as `Hold::covers` scopes it on
+            // the controller's live hosts: the controller is held only when named, and a
+            // named host must be one of its hosts. An unresolved host fails closed only for a
+            // hold that would cover the controller there.
+            let c = &shared.controller;
             for hold in &h.holds {
-                if hold.seats.contains(&shared.controller) {
-                    missing.push(format!("dispatch hold #{} on the controller", hold.id));
-                    continue;
-                }
-                if !hold.seats.is_empty() {
-                    continue;
-                }
-                match (hold.host.as_deref(), &shared.controller_hosts) {
-                    (None, _) => {
-                        missing.push(format!("dispatch hold #{} on every seat", hold.id));
+                let Some(host) = hold.host.as_deref() else {
+                    if hold.covers("", c, c) {
+                        missing.push(format!("dispatch hold #{} on the controller", hold.id));
                     }
-                    (Some(host), Err(e)) => missing.push(format!(
-                        "dispatch hold #{} on host {host}; the controller's host not read: {e}",
+                    continue;
+                };
+                if !hold.covers(host, c, c) {
+                    continue;
+                }
+                match &shared.controller_hosts {
+                    Err(e) => missing.push(format!(
+                        "dispatch hold #{} on the controller at host {host}; the controller's host not read: {e}",
                         hold.id
                     )),
-                    (Some(host), Ok(hosts)) if hosts.is_empty() => missing.push(format!(
-                        "dispatch hold #{} on host {host}; no live host serves the controller",
+                    Ok(hosts) if hosts.is_empty() => missing.push(format!(
+                        "dispatch hold #{} on the controller at host {host}; no live host serves the controller",
                         hold.id
                     )),
-                    (Some(host), Ok(hosts)) if hosts.iter().any(|h| h == host) => missing.push(
-                        format!("dispatch hold #{} on the controller's host {host}", hold.id),
+                    Ok(hosts) if hosts.iter().any(|h| hold.covers(h, c, c)) => missing.push(
+                        format!("dispatch hold #{} on the controller at its host {host}", hold.id),
                     ),
-                    (Some(_), Ok(_)) => {}
+                    Ok(_) => {}
                 }
             }
         }
@@ -966,7 +968,7 @@ fn holds_line(f: &Facts, shared: &Shared) -> Line {
             0,
             "no hold, needs-owner or freeze label; no owner question in scope".into(),
         );
-        held.push("no dispatch hold on every seat, the controller's host or the controller".into());
+        held.push("no dispatch hold covers the controller".into());
         Line::new(7, Status::Holds, held.join("; "))
     }
 }
