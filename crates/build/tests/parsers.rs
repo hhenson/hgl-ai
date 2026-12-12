@@ -685,5 +685,5 @@ fn repository_recipes_validate() {
             n += 1;
         }
     }
-    assert_eq!(n, 5);
+    assert_eq!(n, 6);
 }
