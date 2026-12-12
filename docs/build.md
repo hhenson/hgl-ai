@@ -148,7 +148,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   see `HGL_SDK_NAME`); `tool:NAME` by a command on `PATH`; `step:NAME` by that earlier step
   passing; `source:NAME` by a staged `[[source]]`; `git:NAME` by a staged `[[git]]`.
   A missing prerequisite is
-  *not run*, not a failure.
+  *not run*, not a failure. A `tool:podman` on `PATH` whose `podman info` fails where
+  the Linux step runs, as in a seat's turn sandbox, leaves its step *not run* with that
+  error and stops no other step (hgl-ai#1842).
 - `[[git]]` names a fleet repository (`repo`) and a full commit SHA (`rev`). The
   builder fetches each selected pin through its checkout transport into a job-local
   bare repository. Steps that need it receive `HGL_AI_GIT_NAME` with the mirror path

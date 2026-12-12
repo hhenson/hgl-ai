@@ -9,6 +9,10 @@ use crate::{CommitIdentity, ConfigError, Result};
 
 const EXAMPLE: &str = include_str!("../examples/install.toml");
 
+/// Set on a test fixture's command: [`InstallProfile::load`] returns the bundled profile.
+#[cfg(feature = "test-profile")]
+pub const TEST_BUNDLED_PROFILE: &str = "HGL_AI_TEST_BUNDLED_PROFILE";
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Account {
@@ -96,6 +100,12 @@ impl InstallProfile {
     }
 
     pub fn load() -> Result<Self> {
+        // Test builds only: a fixture's binary reads no host profile, which a sandbox that
+        // leaves root unmapped cannot pass the ownership check on (hgl-ai#1871).
+        #[cfg(feature = "test-profile")]
+        if std::env::var_os(TEST_BUNDLED_PROFILE).is_some() {
+            return Ok(Self::legacy().clone());
+        }
         // On macOS /etc is an OS symlink to /private/etc.
         let base = if cfg!(target_os = "macos") {
             "/private/etc"

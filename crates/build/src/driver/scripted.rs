@@ -25,6 +25,9 @@ impl<F: Fn(&StepSpec, &Path, &Cancel) -> StepRun + Send + Sync> Executor for Scr
     fn has_tool(&self, _: &str) -> Result<bool, HostError> {
         Ok(true)
     }
+    fn tool_blocked(&self, tool: &str) -> Option<String> {
+        (tool == "sandboxed").then(|| "denied here".into())
+    }
     fn prepare(&self, _: &Checkout) -> Result<Workspace, Prep> {
         unreachable!()
     }
@@ -455,6 +458,32 @@ fn missing_need_interrupts_sibling_even_before_its_hook_registers() {
         result.summary.steps[2].reason.as_deref(),
         Some("missing did not run")
     );
+}
+
+/// hgl-ai#1842: a tool that cannot run here leaves its step not run; without
+/// `keep_going` the other steps still run, and its dependents are skipped.
+#[test]
+fn a_blocked_tool_leaves_its_step_not_run_and_the_rest_run() {
+    let build = Build::new(&[
+        ("image", &["tool:sandboxed"]),
+        ("dependent", &["image"]),
+        ("other", &[]),
+    ]);
+    let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
+        assert_eq!(step.name, "other");
+        pass()
+    });
+    let result = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+    assert_eq!(result.status, BuildStatus::NotRun);
+    assert_eq!(
+        statuses(&result),
+        [StepStatus::NotRun, StepStatus::Skipped, StepStatus::Pass]
+    );
+    assert_eq!(
+        result.steps[0].reason.as_deref(),
+        Some("needs tool:sandboxed: denied here")
+    );
+    assert!(result.steps[0].log.is_none());
 }
 
 #[test]

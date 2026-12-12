@@ -226,7 +226,13 @@ role = "builder"
     .unwrap();
     f.validate().unwrap();
     let s = f.server.as_ref().unwrap();
-    let sys = RealSystem::new(Env::from_process(root.join("config.toml")).unwrap());
+    let sys = RealSystem::new(
+        Env::with_profile(
+            root.join("config.toml"),
+            hgl_ai_config::install::InstallProfile::legacy().clone(),
+        )
+        .unwrap(),
+    );
 
     // The profile's own app.ini, with secrets the forge generates.
     for d in ["data", "repos", "tokens", "custom/conf", "log"] {

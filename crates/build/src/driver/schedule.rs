@@ -135,12 +135,19 @@ impl<'a> Schedule<'a> {
                     st.status = StepStatus::Skipped;
                     st.reason = Some(format!("needs step {}, which did not pass", dep.name));
                 }
-                (Ok(spec), None) => {
-                    st.log = Some(ctx.log(step).display().to_string());
-                    st.changed_paths = ctx.changed.get(&index).map(|offer| offer.count);
-                    self.slots[index].prepared = Some((spec, st));
-                    return true;
-                }
+                (Ok(spec), None) => match ctx.blocked(step) {
+                    // Not run, and unlike a missing need it stops nothing (hgl-ai#1842).
+                    Some(why) => {
+                        st.status = StepStatus::NotRun;
+                        st.reason = Some(why);
+                    }
+                    None => {
+                        st.log = Some(ctx.log(step).display().to_string());
+                        st.changed_paths = ctx.changed.get(&index).map(|offer| offer.count);
+                        self.slots[index].prepared = Some((spec, st));
+                        return true;
+                    }
+                },
             }
         }
         self.slots[index].summary = Some(st);

@@ -436,6 +436,29 @@ impl Local {
         [self.clones_dir(), self.jobs_dir(), self.cargo_cache_dir()]
     }
 
+    /// Podman writes under `XDG_RUNTIME_DIR` before any command, which a seat's turn
+    /// sandbox holds read-only: ask it for anything, and report its last error line.
+    fn podman_blocked(&self, podman: &Path) -> Option<String> {
+        let mut cmd = Command::new(podman);
+        cmd.args(["info", "--format", "{{.Host.Arch}}"]);
+        let why = match self
+            .launcher
+            .start("tool", &[])
+            .and_then(|l| l.capture(&cmd))
+        {
+            Ok(o) if o.status.success() => return None,
+            Ok(o) => String::from_utf8_lossy(&o.stderr)
+                .lines()
+                .rfind(|l| !l.trim().is_empty())
+                .map_or_else(|| o.status.to_string(), |l| l.trim().to_string()),
+            Err(e) => e.to_string(),
+        };
+        Some(format!(
+            "`podman info` failed here ({why}); run this step on a builder \
+             (`build run --platform linux`)"
+        ))
+    }
+
     fn capture_git(&self, cmd: &Command) -> std::io::Result<std::process::Output> {
         let roots = self.git_roots();
         let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
@@ -1201,6 +1224,13 @@ impl Executor for Local {
         Ok(find_on_path(tool).is_some())
     }
 
+    fn tool_blocked(&self, tool: &str) -> Option<String> {
+        if tool != "podman" || self.platform != Platform::Linux {
+            return None;
+        }
+        self.podman_blocked(&find_on_path(tool)?)
+    }
+
     fn git(&self, cwd: &str, args: &[&str]) -> Result<Out, HostError> {
         // As `hgl_ai_tree::Git` runs it: its program and environment, none of the
         // caller's repository variables, no prompt, the C locale.
@@ -1859,6 +1889,32 @@ mod tests {
         assert!(is_dir(&dir));
         assert!(!is_dir(&link));
         assert!(!is_dir(&fixture.path().join("absent")));
+    }
+
+    /// hgl-ai#1842: a podman that cannot start is reported with its error and the builder
+    /// route; one that answers blocks nothing.
+    #[cfg(all(unix, feature = "integration-tests"))]
+    #[test]
+    fn a_podman_that_cannot_start_blocks_its_step_with_its_error() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let fixture = tempfile::tempdir().unwrap();
+        let local = Local::new(fixture.path().into(), BTreeMap::new(), Git::default());
+        let podman = |name: &str, script: &str| {
+            let path = fixture.path().join(name);
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            local.podman_blocked(&path)
+        };
+        assert_eq!(podman("works", "#!/bin/sh\necho amd64\n"), None);
+        let why = podman(
+            "sandboxed",
+            "#!/bin/sh\necho warning >&2\necho 'chmod: read-only file system' >&2\nexit 1\n",
+        )
+        .unwrap();
+        assert!(
+            why.contains("(chmod: read-only file system)") && why.contains("on a builder"),
+            "{why}"
+        );
     }
 
     fn record(nonce: &str, roots: &[&Path]) -> crate::exec::record::Record {

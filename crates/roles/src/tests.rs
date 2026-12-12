@@ -105,6 +105,13 @@ struct Call {
     stdin: String,
 }
 
+/// [`Trees::new`] without the host's install profile, which a turn sandbox cannot read
+/// (hgl-ai#1871).
+pub(crate) fn trees_of(cfg: &Config, git: Git) -> Trees {
+    let layout = Layout::new(cfg.work_root().unwrap()).unwrap();
+    Trees::with(layout, &cfg.host, &cfg.github, git)
+}
+
 /// Scripted turns share call counters, gates and a local bare remote across tasks.
 pub(super) fn scripted_seat(
     work: &Path,
@@ -114,7 +121,13 @@ pub(super) fn scripted_seat(
     use hgl_ai_seatbelt::{Launch, Mode, Network, Role};
     // Use only the test's shared state and canned CLI output, including when the
     // developer running the suite has no service account or runtime logins.
-    let profile = hgl_ai_config::install::InstallProfile::load().map_err(std::io::Error::other)?;
+    // Only macOS reads the profile's namespaces; elsewhere the host's is not needed, and
+    // a turn sandbox cannot read it (hgl-ai#1871).
+    let profile = if cfg!(target_os = "macos") {
+        hgl_ai_config::install::InstallProfile::load().map_err(std::io::Error::other)?
+    } else {
+        hgl_ai_config::install::InstallProfile::legacy().clone()
+    };
     let mode = if hgl_ai_seatbelt::is_console_developer(profile.namespaces())? {
         Mode::SingleUser
     } else {

@@ -176,7 +176,7 @@ async fn cli_removal_waits_for_report_before_deregistering() {
     let mut cli_cfg = h.cfg.clone();
     cli_cfg.paths.data_dir = h.root.join("other-data").display().to_string();
     assert_ne!(cli_cfg.data_dir().unwrap(), h.cfg.data_dir().unwrap());
-    let cli_trees = Trees::new(&cli_cfg, h.git.clone()).unwrap();
+    let cli_trees = trees_of(&cli_cfg, h.git.clone());
     let root = cli_trees.layout().root().to_path_buf();
     let cli = tokio::spawn(async move { FileLock::registry(&root, key).await.unwrap() });
     // The report holds the real registry lock, so the CLI's patient retries cannot take
@@ -210,7 +210,7 @@ async fn report_checks_tree_after_taking_registry_file_lock() {
     use hgl_ai_tree::Registry;
 
     let h = harness();
-    let trees = Trees::new(&h.cfg, h.git.clone()).unwrap();
+    let trees = trees_of(&h.cfg, h.git.clone());
     for issue in [41, 42] {
         let task = TaskKey {
             repo: "demo".into(),
@@ -259,7 +259,7 @@ async fn report_checks_tree_after_taking_registry_file_lock() {
         repo: "demo".into(),
         issue: 42,
     };
-    let trees = Trees::new(&h.cfg, h.git.clone()).unwrap();
+    let trees = trees_of(&h.cfg, h.git.clone());
     trees.remove(&seat("w1"), &task, false).unwrap().unwrap();
     h.bus.tree_del(key).await.unwrap();
     drop(held);

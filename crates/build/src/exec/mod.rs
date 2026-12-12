@@ -245,6 +245,11 @@ pub trait Executor: Send + Sync {
     /// (`HGL_SDK_<NAME>`); `needs` only requires one.
     fn sdk_names(&self) -> Vec<String>;
     fn has_tool(&self, tool: &str) -> Result<bool, HostError>;
+    /// Why an installed `tool:` cannot run where steps do, such as a sandbox that denies
+    /// what it writes (hgl-ai#1842). Its step is not run; the other steps still are.
+    fn tool_blocked(&self, _tool: &str) -> Option<String> {
+        None
+    }
     /// Run Git on this executor's host.
     fn git(&self, cwd: &str, args: &[&str]) -> Result<Out, HostError>;
     /// Check out `c` in a job directory of its own.

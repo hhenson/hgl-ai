@@ -34,6 +34,17 @@ impl StepContext<'_> {
         self.opts.log_dir.join(format!("{}.log", step.name))
     }
 
+    /// The first `tool:` need the executor cannot use here, as the step's reason.
+    pub fn blocked(&self, step: &Step) -> Option<String> {
+        step.needs().iter().find_map(|need| match need {
+            Need::Tool(t) => self
+                .exec
+                .tool_blocked(t)
+                .map(|why| format!("needs {need}: {why}")),
+            _ => None,
+        })
+    }
+
     pub fn prepare(&self, index: usize, step: &Step) -> Result<StepSpec, HostError> {
         let exec = self.exec;
         if step

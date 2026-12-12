@@ -9,6 +9,10 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+# For dev-dependencies only: never enable it in a normal dependency (hgl-ai#1871).
+test-profile = []
+
 [dependencies]
 nkeys = "0.4"
 hgl-ai-proto.workspace = true
