@@ -87,6 +87,12 @@ enum UserCmd {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Make the hub serve the registry and finish removals it has not confirmed; changes
+    /// no user.
+    Apply {
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(clap::Args)]
@@ -428,6 +434,9 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                         println!("{}\t{}\t{}", u.name, u.role, u.created_at);
                     }
                 }
+            }
+            UserCmd::Apply { dry_run } => {
+                server::user_apply(pick(dry_run)).map_err(lift)?;
             }
             UserCmd::Remove { name, dry_run } => {
                 if !server::user_remove(pick(dry_run), &name).map_err(lift)? {

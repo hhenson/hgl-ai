@@ -56,6 +56,7 @@ The script is quoted for `sh` and names absolute paths (no `~`):
 | its files, as the server user | `sudo -u hgl-ai env HOME=... hgl-ai server install --same-user --no-services --github-token-file /var/lib/hgl-ai/.config/hgl-ai/github.token --nats-server <chosen> ...` | same |
 | their logs | none: the journal | `install -d -o root -g wheel -m 0755 /Library/Logs/hgl-ai` |
 | units | Atomically publish rendered units mode 0644 in the system unit directory, `systemctl daemon-reload`, `enable`, `restart` | `<namespace>.*.plist`, `launchctl bootout system/...` when loaded, `bootstrap system`, `kickstart` |
+| the registry, as the server user, under its lock | `sudo -u hgl-ai env ... hgl-ai server user apply` | same |
 | provisioning, as the server user's admin hub user | `sudo -u hgl-ai env ... HGL_AI_HUB_CREDENTIAL=.../<hub>-admin.cred hgl-ai init` | same |
 | the coordinator's GitHub token (not `--no-coord`), before it starts | `hgl-ai` (the script: its shell) reads it from your terminal without echo and pipes it to `sudo -u hgl-ai sh -c '...' sh <its home>/.config/hgl-ai/github.token`, which writes it mode 0600; nothing under `sudo` reads the terminal. Enter keeps the current one and runs nothing; `--keep-token` does not ask | same |
 | this host’s client credential, for you | The server user reads the file named by its own `hub.token_file`. Your account writes it to your configured credential path with mode 0600. | same |
@@ -629,12 +630,16 @@ hgl-ai server user add build-2 --role seat --nkey U...   # a host's own key; no 
 hgl-ai server user add lab1-builder --role builder # its builder: [builder] credential
 hgl-ai server user list
 hgl-ai server user remove build-1                  # the hub refuses it from then on
+hgl-ai server user apply                           # finish removals the hub has not confirmed
 ```
 
-Registry changes (`server install`, `server user add|remove`) take turns under
-`<data_dir>/hub-users.lock`, held until the hub serves the result. A removal the
-hub has not confirmed stays pending in `hub-users.toml` (`revoking`); `doctor`
-warns about it, and a rerun of `server user remove NAME` finishes it.
+Registry changes take turns under `<data_dir>/hub-users.lock`, held until the
+hub serves the result: `server install` (any auth mode), `server uninstall`,
+and `server user add|remove|apply`. Each reads its configuration once it holds
+the lock. A removed key the hub has not confirmed stays pending in
+`hub-users.toml` (`revoking`, with its key) and `doctor` warns. Any change the hub
+confirms finishes it and removes the old credential file. `server user apply`
+does that without changing a user; a later user of the same name keeps its key.
 
 Generate the `screen-rules` credential in the owner's OS account on the hub host.
 Keep the seed in that account's private configuration. Only the public key goes

@@ -893,6 +893,13 @@ mv -f "$t" "$1""#;
             service::system_log_hint(os, Service::Hub)
         )));
     }
+    // The server step's registry lock ended with it: under the lock again, the started
+    // hub serves the registry as it is now and pending removals finish (hgl-ai#1624).
+    let apply = sudo_as(user, &layout, &path, &exe, &[]).args(["server", "user", "apply"]);
+    root.step(
+        &format!("the hub serves the hub-user registry, under its lock, as {user}"),
+        Cmd::new(apply.program.clone()).args(apply.args.iter().cloned()),
+    )?;
     let admin = layout.creds().join(format!("{}-admin.cred", o.host));
     let init = sudo_as(
         user,
@@ -1461,7 +1468,8 @@ mod tests {
             "#   tailscale serve --bg --https=9443 'http://[::1]:9100'",
             "#   tailscale serve --bg --https=9443 --set-path /telemetry/view http://127.0.0.1:5130",
             "# wait until the hub answers at the server side's configured address\nsudo -u hgl-ai env -i HOME=/var/lib/hgl-ai",
-            "/usr/local/bin/hgl-ai server wait --timeout 60 || exit 1\n# provision",
+            "/usr/local/bin/hgl-ai server wait --timeout 60 || exit 1\n# the hub serves the hub-user registry",
+            " server user apply\n# provision",
             "HGL_AI_HUB_CREDENTIAL=/var/lib/hgl-ai/.config/hgl-ai/hub-users/hub-admin.cred",
             " init",
             "sudo systemctl restart hgl-ai-console.service",

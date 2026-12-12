@@ -425,23 +425,34 @@ async fn run_inner(
                 "give each client its own hub user: docs/install-profiles.md, Hub users",
             )
         } else {
-            let reg = c.server.as_ref().map(|_| {
-                crate::users::Registry::load(sys, &env.expand(&c.paths.data_dir))
-                    .unwrap_or_default()
-            });
+            let reg = c
+                .server
+                .as_ref()
+                .map(|_| crate::users::Registry::load(sys, &env.expand(&c.paths.data_dir)));
             match reg {
+                Some(Err(e)) => Check::warn(
+                    "hub auth",
+                    format!(
+                        "cannot read the hub-user registry, so pending removals are unchecked: {e}"
+                    ),
+                    "check hub-users.toml in the server's data directory",
+                ),
                 // A removal the hub has not confirmed serving: the old credential may
                 // still work (hgl-ai#1623).
-                Some(r) if !r.revoking.is_empty() => Check::warn(
+                Some(Ok(r)) if !r.revoking.is_empty() => Check::warn(
                     "hub auth",
                     format!(
                         "hub users ({} registered); removal not confirmed by the hub: {}",
                         r.users.len(),
-                        r.revoking.join(", ")
+                        r.revoking
+                            .iter()
+                            .map(|r| format!("{} ({})", r.name, crate::users::fingerprint(&r.nkey)))
+                            .collect::<Vec<_>>()
+                            .join(", ")
                     ),
-                    "finish each with `hgl-ai server user remove <name>` on the hub host",
+                    "`hgl-ai server user apply` on the hub host finishes them",
                 ),
-                Some(r) => Check::ok(
+                Some(Ok(r)) => Check::ok(
                     "hub auth",
                     format!("hub users ({} registered)", r.users.len()),
                 ),
@@ -5367,15 +5378,24 @@ base = "https://api.kimi.example.test/coding/v1"
         assert_eq!(auth(&run(&f, &FakeHub::up()).await).level, Level::Ok);
         let data = f.env.expand(&cfg.paths.data_dir);
         let mut reg = crate::users::Registry::default();
-        reg.revoke("gone");
+        let key = nkeys::KeyPair::new_user().public_key();
+        reg.revoke("gone", &key);
         reg.save(&f, &data).unwrap();
         let w = auth(&run(&f, &FakeHub::up()).await);
         assert_eq!(w.level, Level::Warn);
-        assert!(w.detail.contains("not confirmed by the hub: gone"), "{w:?}");
         assert!(
-            w.fix.as_deref().unwrap().contains("server user remove"),
+            w.detail.contains("not confirmed by the hub: gone ("),
             "{w:?}"
         );
+        assert!(
+            w.fix.as_deref().unwrap().contains("server user apply"),
+            "{w:?}"
+        );
+        // A registry that cannot be read is not an empty one.
+        std::fs::write(crate::users::registry_path(&data), "user = 1\n").unwrap();
+        let w = auth(&run(&f, &FakeHub::up()).await);
+        assert_eq!(w.level, Level::Warn);
+        assert!(w.detail.contains("pending removals are unchecked"), "{w:?}");
     }
 
     #[tokio::test]

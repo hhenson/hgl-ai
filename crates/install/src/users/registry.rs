@@ -133,15 +133,23 @@ pub struct User {
     pub created_at: String,
 }
 
+/// A removal the hub has not confirmed: the key it may still accept, and whose it was.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Revoked {
+    pub name: String,
+    pub nkey: String,
+}
+
 /// `<data_dir>/hub-users.toml`
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Registry {
-    /// Users removed here whose removal the hub has not yet confirmed serving: kept
-    /// until it does, so that a rerun of `server user remove` finishes the revocation
-    /// (hgl-ai#1623). Before `user`: TOML puts plain keys ahead of its tables.
+    /// Keys removed here that the hub has not yet confirmed no longer serving: kept
+    /// until a change it confirms, which finishes them (hgl-ai#1623). Each is bound to
+    /// the key it revokes, so a later user of the same name is not touched.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub revoking: Vec<String>,
+    pub revoking: Vec<Revoked>,
     #[serde(default, rename = "user")]
     pub users: Vec<User>,
     /// A public key with no rights, new at each write of `nats.conf` and never stored:
@@ -235,6 +243,8 @@ impl Registry {
             created_at: hgl_ai_proto::utc_now_stamp(),
         };
         self.users.retain(|u| u.name != name);
+        // A key registered again is meant to work: its pending removal is void.
+        self.revoking.retain(|r| r.nkey != nkey);
         self.users.push(user);
         self.users.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(())
@@ -246,16 +256,20 @@ impl Registry {
         self.users.len() != before
     }
 
-    /// Hold the removal of `name` pending until the hub confirms it.
-    pub fn revoke(&mut self, name: &str) {
-        if !self.is_revoking(name) {
-            self.revoking.push(name.to_string());
-            self.revoking.sort();
+    /// Hold the removal of `name`'s key `nkey` pending until the hub confirms it.
+    pub fn revoke(&mut self, name: &str, nkey: &str) {
+        let r = Revoked {
+            name: name.to_string(),
+            nkey: nkey.to_string(),
+        };
+        if !self.revoking.contains(&r) {
+            self.revoking.push(r);
         }
     }
 
+    /// Whether a removal of a key of `name` is pending.
     pub fn is_revoking(&self, name: &str) -> bool {
-        self.revoking.iter().any(|n| n == name)
+        self.revoking.iter().any(|r| r.name == name)
     }
 }
 
