@@ -277,7 +277,9 @@ pub(crate) fn cfg_spans_in(code: &str, text: &str, keep: impl Fn(&str) -> bool) 
             }
             let bracket = attr.start() + attr.as_str().find('[')?;
             let end = matching_delimiter(code, bracket, b'[', b']')? + 1;
-            Some((attr.start(), rust_construct_end(code, end)?))
+            // From the `#`: blanked text before it may close a comment in the source.
+            let hash = attr.start() + attr.as_str().find('#')?;
+            Some((hash, rust_construct_end(code, end)?))
         })
         .collect()
 }

@@ -249,6 +249,29 @@ fn an_integration_gate_masks_only_what_it_attributes() {
 }
 
 #[test]
+fn a_gate_on_a_comments_closing_line_leaves_the_comment_closed() {
+    let repo = Fixture::new();
+    repo.init();
+    let gated = r#"
+/*
+*/ #[cfg(feature = "integration-tests")]
+fn live() { Command::new("live"); }
+fn unit() { Command::new("unit"); }
+"#;
+    repo.write(
+        "crates/demo/src/lib.rs",
+        &format!("#[cfg(test)]\nmod tests {{{gated}}}\n"),
+    );
+    repo.write("crates/demo/tests/root.rs", gated);
+    repo.stage();
+    let (stdout, _) = assert_output(repo.check(COMMAND, &["--print"]), 0, &[]);
+    assert_eq!(
+        stdout,
+        "process\tcrates/demo/src/lib.rs\t1\tTODO\nprocess\tcrates/demo/tests/root.rs\t1\tTODO\n"
+    );
+}
+
+#[test]
 fn named_watchdogs_are_ignored() {
     let repo = Fixture::new();
     repo.init();
