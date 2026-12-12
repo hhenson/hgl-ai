@@ -62,6 +62,7 @@ fn host(name: &str, at: DateTime<Utc>, seats: Vec<SeatRecord>) -> HostRecord {
         min_free_gb: None,
         free_measured: true,
         accounts_capable: true,
+        seat_builds: None,
     }
 }
 

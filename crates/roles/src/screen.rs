@@ -198,7 +198,8 @@ impl Screen<'_> {
                     })?
             }
         };
-        if log.action == ScreenAction::Answer {
+        // Every handled action marks its matter, so a later note on it is fixed-list item 7.
+        if !matches!(log.action, ScreenAction::Wake | ScreenAction::Defer) {
             self.bus.screen_mark_answered(&matter, delivery.seq).await?;
         }
         digest.opened.get_or_insert_with(Utc::now);
@@ -225,7 +226,11 @@ impl Screen<'_> {
             let action = match row.action {
                 ScreenAction::Close => "would close",
                 ScreenAction::Answer => "would answer",
-                ScreenAction::Forward => "forward",
+                ScreenAction::Review => "would ask for review",
+                ScreenAction::Sendback => "would send back",
+                ScreenAction::LandAsk => "would ask to land",
+                ScreenAction::Batch => "would batch",
+                ScreenAction::Wake => "wake",
                 ScreenAction::Defer => {
                     return Err(BridgeError::Invalid(
                         "delivery rule in shadow digest".into(),
@@ -274,24 +279,42 @@ impl Screen<'_> {
         if policy::age(delivery.published_at, Utc::now()) >= CADENCE {
             return forward;
         }
-        policy::check(seq, &context, &current, proposal, model).unwrap_or(forward)
+        // The fixed list again, on the answer: nothing the model said can undo it.
+        let Some(fixed) = self.forced(delivery, matter).await else {
+            return forward;
+        };
+        policy::check(seq, &context, &current, fixed, proposal, model).unwrap_or(forward)
+    }
+
+    /// The fixed list's verdict (hgl-ai#1751): whether the note goes to the main
+    /// controller at once. `None` when the records needed cannot be read.
+    async fn forced(&self, delivery: &Delivery, matter: &str) -> Option<bool> {
+        let handled_before = self
+            .bus
+            .screen_answered(matter)
+            .await
+            .ok()?
+            .is_some_and(|answer| policy::is_followup(delivery, answer));
+        let now = Utc::now();
+        Some(policy::mandatory(
+            &delivery.note,
+            self.bridge.config(),
+            &policy::Arrival {
+                subject: &delivery.subject,
+                published: delivery.published_at,
+                now,
+                handled_before,
+            },
+        ))
     }
 
     async fn context(&self, delivery: &Delivery, matter: &str) -> Option<policy::Context> {
         let note = &delivery.note;
         let now = Utc::now();
-        if hgl_ai_proto::is_protected_build_subject(&delivery.subject)
-            || policy::mandatory(note, self.bridge.config(), delivery.published_at, now)
-            || self
-                .bus
-                .screen_answered(matter)
-                .await
-                .ok()?
-                .is_some_and(|answer| policy::is_followup(delivery, answer))
-        {
+        if self.forced(delivery, matter).await? {
             return None;
         }
-        let backlog = if note.issue == 0 && note.kind != Kind::Blocked {
+        let backlog = if note.issue == 0 {
             None
         } else {
             let backlog = self.bus.state_get("backlog").await.ok()??;
@@ -334,14 +357,7 @@ impl Screen<'_> {
             .unwrap_or_default();
         let mut rules = Vec::new();
         for rule in self.bus.screen_rules().await.ok()? {
-            if policy::eligible(
-                &rule,
-                note.kind,
-                role,
-                now,
-                backlog.as_ref().map(|b| b.value.as_str()),
-                &decisions,
-            ) {
+            if policy::eligible(&rule, note.kind, role, now) {
                 let entry = self.bus.screen_rule_get(&rule.id).await.ok()??;
                 if entry.rule == rule && entry.decision_at.is_none() {
                     rules.push((rule, entry.revision));

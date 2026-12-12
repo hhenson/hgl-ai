@@ -8,6 +8,7 @@ mod deployment;
 mod image;
 mod rust_source;
 mod scripts;
+mod select;
 mod structure;
 mod test_time;
 mod timer_loops;

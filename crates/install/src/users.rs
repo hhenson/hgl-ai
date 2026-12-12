@@ -1224,6 +1224,7 @@ mod tests {
                 "$JS.API.DIRECT.GET.KV_HGL_SCREEN.$KV.HGL_SCREEN.log.>",
                 "$JS.API.DIRECT.GET.KV_HGL_SCREEN.$KV.HGL_SCREEN.rule.>",
                 "$JS.API.DIRECT.GET.KV_HGL_STATE.$KV.HGL_STATE.decisions.log",
+                "$JS.API.DIRECT.GET.KV_HGL_THREADS.$KV.HGL_THREADS.*",
                 "$JS.API.STREAM.INFO.KV_HGL_SCREEN",
                 "$KV.HGL_SCREEN.rule.>",
                 "$KV.HGL_STATE.decisions.log",

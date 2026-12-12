@@ -1,0 +1,773 @@
+//! Start a pull request's gate builds when its Ready arrives (hgl-ai#1741, BUILD-15).
+//!
+//! The gate's builds begin beside the review, not after it. [`watch`] reads the `ready`
+//! notes sent to the controller and the coordinator seat, and for each one at the head the
+//! pull request still has, in a repository whose gate names local build verdicts, asks the
+//! builders for them as `hgl-ai build gate` does, marked as asked at Ready so a landing's
+//! build starts before them (the builder's queue order). No controller turn is involved.
+//!
+//! - **One Ready, one ask.** `HGL_STATE/coord.atready` records the head asked per pull
+//!   request, claimed by compare-and-set before the ask: a redelivered Ready, a second
+//!   coordinator, or a restart between the read and the ask start no second build (PC-10,
+//!   PC-11). The ask itself shares the gate's dispatch intent, so even a repeated ask
+//!   attaches to one build. A claim whose ask is not finished after [`RESUME`] is asked
+//!   again by whichever coordinator looks next, whatever the Ready cursor says. A Ready at
+//!   a head the pull request no longer has asks for nothing (PC-1).
+//! - **A newer Ready stops the older head's builds** this rule asked for while they are
+//!   still queued. The builds are found by their dispatch intents (marked `at_ready`), not
+//!   by what a process remembers, and a cancellation that failed is kept and retried. It
+//!   never stops a build a landing asked for, and none that has started: a builder cannot
+//!   yet be told to stop a running build (a limit, hgl-ai#1806).
+//! - **A failed build goes to the author** as one note with its summary, whatever the
+//!   review says: the verdict is read by its key, so a build another command asked for
+//!   counts as well.
+//!
+//! What a landing requires does not change: the verdict stays keyed by head, `main` and
+//! recipe revision, and a pass is reused only where the merged tree is the same.
+//! `[github.gate.<repo>] at_ready = false` turns it off for a repository.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use chrono::{DateTime, TimeDelta, Utc};
+use hgl_ai_build::store;
+use hgl_ai_bus::Bus;
+use hgl_ai_proto::build::{BuildStatus, VerdictValue};
+use hgl_ai_proto::{Kind, Note, Seat, parse_stamp, utc_stamp};
+use serde::{Deserialize, Serialize};
+
+use super::{Dispatch, GateBuilds, VerdictState, verdict_state};
+use crate::{Error, Result, Settings, invalid, short};
+
+/// `HGL_STATE` key of the cursor and of what each pull request was asked at.
+pub const KEY: &str = "coord.atready";
+/// Between looks at the notes and at the builds asked.
+const LOOK: Duration = Duration::from_secs(10);
+/// A Ready older than this is left to the controller's own `build gate` and the landing.
+const FRESH: TimeDelta = TimeDelta::hours(6);
+/// A pull request's record is dropped this long after its ask, built or not.
+const KEEP: TimeDelta = TimeDelta::hours(48);
+/// An unfinished ask that a newer Ready overtook may still send a build; its stop is kept
+/// this long, to find one a process sent and stopped on. An ask still in the gate cancels
+/// what it sent when it finishes, whatever has become of the stop ([`ask`]).
+const GRACE: TimeDelta = TimeDelta::minutes(10);
+/// A claim not asked after this long is asked again by the next look.
+const RESUME: TimeDelta = TimeDelta::seconds(60);
+const PAGE: usize = 256;
+
+/// What a look needs of the forge and the gate, so the module stays apart from how they are
+/// reached and a test scripts them.
+#[allow(async_fn_in_trait)]
+pub trait Ports {
+    /// The pull request as the forge shows it now.
+    async fn pull(&self, repo: &str, pr: u64) -> Result<Pull>;
+    /// Ask for the gate's builds of `repo#pr` at `head`, as `hgl-ai build gate` does
+    /// ([`super::gate`]): the `main` they were asked on and each verdict's state. A head
+    /// the pull request no longer has asks for nothing and is an error.
+    async fn gate(
+        &self,
+        bus: &Bus,
+        builds: &GateBuilds,
+        repo: &str,
+        pr: u64,
+        head: &str,
+    ) -> Result<(String, Vec<(String, VerdictState)>)>;
+    /// Cancel the queued build `id` (`hgl-ai build cancel`).
+    async fn cancel(&self, bus: &Bus, id: &str) -> Result<()> {
+        store::cancel_queued(bus, id)
+            .await
+            .map(drop)
+            .map_err(|e| match e {
+                store::StoreError::Bus(b) => Error::Bus(b),
+                other => invalid(other.to_string()),
+            })
+    }
+}
+
+/// A pull request as a Ready needs it.
+pub struct Pull {
+    pub open: bool,
+    pub head: String,
+}
+
+/// What a look needs of the clock, so a test scripts time.
+pub trait Clock: Send + Sync {
+    fn now(&self) -> DateTime<Utc>;
+}
+
+/// The wall clock.
+pub struct Wall;
+
+impl Clock for Wall {
+    fn now(&self) -> DateTime<Utc> {
+        Utc::now()
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Ledger {
+    /// The next note sequence to read.
+    #[serde(default)]
+    cursor: u64,
+    /// `<repo>#<pr>` to what it was last asked at.
+    #[serde(default)]
+    prs: BTreeMap<String, Entry>,
+    /// Heads whose queued builds a newer Ready ordered stopped, until every one is
+    /// confirmed stopped, started or ended.
+    #[serde(default)]
+    stopping: Vec<Stop>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Stop {
+    /// `<repo>#<pr>`.
+    key: String,
+    head: String,
+    /// When it was ordered (a note stamp).
+    at: String,
+    /// The older claim had not finished its ask: a build of it may still appear, so the
+    /// stop is kept, whatever the scan finds, until [`GRACE`] has passed.
+    #[serde(default)]
+    open: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Entry {
+    head: String,
+    /// The seat that sent the Ready: it gets a failed build.
+    author: String,
+    /// When it was claimed (a note stamp).
+    at: String,
+    /// The ask was made; until then a look after [`RESUME`] makes it.
+    #[serde(default)]
+    asked: bool,
+    /// `main` the verdicts were asked on.
+    #[serde(default)]
+    main: String,
+    /// The verdict names asked for.
+    #[serde(default)]
+    names: Vec<String>,
+    /// Verdict names whose end is settled: passed, or failed and the author told.
+    #[serde(default)]
+    settled: Vec<String>,
+}
+
+fn key(repo: &str, pr: u64) -> String {
+    format!("{repo}#{pr}")
+}
+
+fn split(key: &str) -> Result<(&str, u64)> {
+    key.rsplit_once('#')
+        .and_then(|(repo, pr)| Some((repo, pr.parse().ok()?)))
+        .ok_or_else(|| invalid("invalid coord.atready key"))
+}
+
+async fn load(bus: &Bus) -> Result<(Ledger, u64)> {
+    match bus.state_get(KEY).await? {
+        Some(e) => Ok((
+            serde_json::from_str(&e.value).map_err(|_| invalid("invalid coord.atready record"))?,
+            e.revision,
+        )),
+        None => Ok((Ledger::default(), 0)),
+    }
+}
+
+async fn save(bus: &Bus, ledger: &Ledger, revision: u64) -> Result<u64> {
+    let value = serde_json::to_string(ledger).expect("ledger encodes");
+    Ok(bus.state_replace(KEY, &value, revision).await?)
+}
+
+fn conflict(e: &Error) -> bool {
+    matches!(e, Error::Bus(hgl_ai_bus::BusError::Conflict { .. }))
+}
+
+/// Apply `change` to the newest record and write it, again on a lost compare-and-set
+/// (another coordinator's write): nothing a look keeps is lost to a writer that came
+/// between its read and its write.
+async fn commit(
+    bus: &Bus,
+    ledger: &mut Ledger,
+    revision: &mut u64,
+    change: impl Fn(&mut Ledger),
+) -> Result<()> {
+    for _ in 0..8 {
+        let mut next = ledger.clone();
+        change(&mut next);
+        match save(bus, &next, *revision).await {
+            Ok(r) => {
+                *ledger = next;
+                *revision = r;
+                return Ok(());
+            }
+            Err(e) if conflict(&e) => {
+                let (fresh, r) = load(bus).await?;
+                *ledger = fresh;
+                *revision = r;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(Error::Bus(hgl_ai_bus::BusError::Conflict {
+        key: KEY.into(),
+        expected: *revision,
+    }))
+}
+
+/// A look that must be tried again; any other error ends only the one Ready it came from.
+fn transient(e: &Error) -> bool {
+    matches!(
+        e,
+        Error::Bus(_)
+            | Error::RateLimited(_)
+            | Error::Held { .. }
+            | Error::LeaseLost(_)
+            | Error::Auth(_)
+    )
+}
+
+/// Serve it beside the coordinator's rounds, until the process ends. `sender` is the seat
+/// the build requests come from, as the coordinator's train sends its own.
+pub async fn watch(ports: &impl Ports, bus: &Bus, s: &Settings, sender: &Seat) {
+    loop {
+        if let Err(e) = look(ports, bus, s, sender, &Wall).await {
+            tracing::warn!("gate builds at Ready: {e}");
+        }
+        tokio::time::sleep(LOOK).await;
+    }
+}
+
+/// One look: the Ready notes since the cursor, the claims left unfinished, the stops owed,
+/// then the builds asked. Two coordinators may look at once: a Ready is claimed by
+/// compare-and-set before it is asked.
+pub async fn look(
+    ports: &impl Ports,
+    bus: &Bus,
+    s: &Settings,
+    sender: &Seat,
+    clock: &dyn Clock,
+) -> Result<()> {
+    if s.repos.iter().all(|r| !wants(s, r)) {
+        return Ok(());
+    }
+    // A lost compare-and-set is another coordinator's write: it has the look, and the
+    // next one starts from what it wrote.
+    match Box::pin(serve(ports, bus, s, sender, clock)).await {
+        Err(e) if conflict(&e) => Ok(()),
+        done => done,
+    }
+}
+
+fn wants(s: &Settings, repo: &str) -> bool {
+    s.gate_at_ready(repo) && !s.gate_rules(repo).verdicts.is_empty()
+}
+
+/// What one look is made with.
+struct Look<'a, P> {
+    ports: &'a P,
+    bus: &'a Bus,
+    sender: &'a Seat,
+    clock: &'a dyn Clock,
+}
+
+async fn serve(
+    ports: &impl Ports,
+    bus: &Bus,
+    s: &Settings,
+    sender: &Seat,
+    clock: &dyn Clock,
+) -> Result<()> {
+    let at = Look {
+        ports,
+        bus,
+        sender,
+        clock,
+    };
+    let inbox = [s.coord_seat.clone(), s.controller.clone()];
+    let (mut ledger, mut revision) = load(bus).await?;
+    loop {
+        let from = ledger.cursor.max(1);
+        let (notes, last) = bus.read_page(&inbox, from, PAGE).await?;
+        for item in notes {
+            let n = &item.note;
+            if n.kind == Kind::Ready
+                && let Some(ready) = Ready::of(n, clock.now()).filter(|r| wants(s, &r.repo))
+            {
+                match handle(&at, &mut ledger, &mut revision, &ready).await {
+                    Ok(()) => {}
+                    Err(e) if transient(&e) => return Err(e),
+                    Err(e) => {
+                        tracing::info!(repo = %ready.repo, pr = ready.pr, "no gate build at Ready: {e}");
+                    }
+                }
+            }
+            let next = item.seq + 1;
+            ledger.cursor = ledger.cursor.max(next);
+        }
+        let Some(last) = last else { break };
+        let cursor = ledger.cursor.max(last + 1);
+        commit(bus, &mut ledger, &mut revision, |l| {
+            l.cursor = l.cursor.max(cursor);
+        })
+        .await?;
+    }
+    // Claims whose ask was not finished, whatever the cursor says: the coordinator that
+    // made one may have stopped, and the Ready that made it is already behind the cursor.
+    resume(&at, s, &mut ledger, &mut revision).await?;
+    drain_stops(&at, &mut ledger, &mut revision).await?;
+    check(bus, s, clock, &mut ledger, &mut revision).await
+}
+
+/// A Ready note at a head, fresh enough to act on.
+struct Ready {
+    repo: String,
+    pr: u64,
+    head: String,
+    author: Seat,
+}
+
+impl Ready {
+    fn of(n: &Note, now: DateTime<Utc>) -> Option<Self> {
+        let head = n
+            .head
+            .clone()
+            .filter(|h| hgl_ai_proto::check_head(h).is_ok())?;
+        let at = parse_stamp(&n.created_at)?;
+        if n.issue == 0 || now - at > FRESH || n.sender.is_reserved() {
+            return None;
+        }
+        Some(Self {
+            repo: n.repo.clone()?,
+            pr: n.issue,
+            head,
+            author: n.sender.clone(),
+        })
+    }
+}
+
+async fn handle<P: Ports>(
+    at: &Look<'_, P>,
+    ledger: &mut Ledger,
+    revision: &mut u64,
+    ready: &Ready,
+) -> Result<()> {
+    let name = key(&ready.repo, ready.pr);
+    // A Ready already claimed at this head (redelivered, forwarded by the coordinator, or
+    // claimed by another coordinator): nothing more here. A claim not finished is asked
+    // again by `resume`, not by the Ready.
+    if ledger.prs.get(&name).is_some_and(|e| e.head == ready.head) {
+        return Ok(());
+    }
+    // PC-1: a Ready at a head that is not the pull request's head asks for nothing.
+    let pr = at.ports.pull(&ready.repo, ready.pr).await?;
+    if !pr.open || pr.head != ready.head {
+        return Ok(());
+    }
+    // The claim comes before the ask, and carries the order to stop the older head's
+    // builds, so neither is made without the other. A second coordinator loses this write
+    // and finds the claim.
+    let now = utc_stamp(at.clock.now());
+    let claim = Entry {
+        head: ready.head.clone(),
+        author: ready.author.to_string(),
+        at: now.clone(),
+        asked: false,
+        main: String::new(),
+        names: Vec::new(),
+        settled: Vec::new(),
+    };
+    let mut next = ledger.clone();
+    if let Some(old) = next.prs.insert(name.clone(), claim) {
+        next.stopping.push(Stop {
+            key: name.clone(),
+            head: old.head,
+            at: now,
+            open: !old.asked,
+        });
+    }
+    match save(at.bus, &next, *revision).await {
+        Ok(r) => {
+            *ledger = next;
+            *revision = r;
+        }
+        Err(e) if conflict(&e) => {
+            let (fresh, r) = load(at.bus).await?;
+            *ledger = fresh;
+            *revision = r;
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    }
+    drain_stops(at, ledger, revision).await?;
+    ask(at, ledger, revision, &name).await
+}
+
+/// Ask for the builds of the claim `name` and record that it was asked.
+async fn ask<P: Ports>(
+    at: &Look<'_, P>,
+    ledger: &mut Ledger,
+    revision: &mut u64,
+    name: &str,
+) -> Result<()> {
+    let Some(claim) = ledger.prs.get(name).filter(|e| !e.asked).cloned() else {
+        return Ok(());
+    };
+    let (repo, pr) = split(name)?;
+    let builds = GateBuilds::at_ready(at.sender.clone(), format!("{}, at Ready", at.sender));
+    let (main, states) = match at.ports.gate(at.bus, &builds, repo, pr, &claim.head).await {
+        Ok(asked) => asked,
+        Err(e) => {
+            // A claim that can ask no more is let go, so a later Ready may try again.
+            if !transient(&e) {
+                let head = claim.head.clone();
+                commit(at.bus, ledger, revision, |l| {
+                    if l.prs.get(name).is_some_and(|e| e.head == head && !e.asked) {
+                        l.prs.remove(name);
+                    }
+                })
+                .await?;
+            }
+            return Err(e);
+        }
+    };
+    let names: Vec<String> = states.into_iter().map(|(n, _)| n).collect();
+    commit(at.bus, ledger, revision, |l| {
+        if let Some(e) = l.prs.get_mut(name).filter(|e| e.head == claim.head) {
+            e.asked = true;
+            e.main.clone_from(&main);
+            e.names.clone_from(&names);
+        }
+    })
+    .await?;
+    // A newer Ready may have overtaken this ask while it was in the gate, however long
+    // that took and whatever became of the stop that Ready ordered: the claim is then no
+    // longer the pull request's, and what the ask sent is cancelled here, with a stop of
+    // its own to retry until each build is cancelled, started or ended.
+    if ledger.prs.get(name).is_none_or(|e| e.head != claim.head) {
+        let stop = Stop {
+            key: name.to_string(),
+            head: claim.head.clone(),
+            at: utc_stamp(at.clock.now()),
+            open: false,
+        };
+        commit(at.bus, ledger, revision, |l| {
+            if !l
+                .stopping
+                .iter()
+                .any(|s| s.key == stop.key && s.head == stop.head && !s.open)
+            {
+                l.stopping.push(stop.clone());
+            }
+        })
+        .await?;
+    }
+    drain_stops(at, ledger, revision).await
+}
+
+/// Ask again for each claim not asked [`RESUME`] after it was made: its coordinator
+/// stopped, or is still in the ask, which then attaches to the same dispatch.
+async fn resume<P: Ports>(
+    at: &Look<'_, P>,
+    s: &Settings,
+    ledger: &mut Ledger,
+    revision: &mut u64,
+) -> Result<()> {
+    let now = at.clock.now();
+    for (name, claim) in ledger.prs.clone() {
+        let (repo, pr) = split(&name)?;
+        let due = parse_stamp(&claim.at).is_some_and(|t| now - t >= RESUME && now - t <= KEEP);
+        if claim.asked || !due || !wants(s, repo) {
+            continue;
+        }
+        // PC-1 again: the pull request may have moved on while the claim waited.
+        let head = at.ports.pull(repo, pr).await?;
+        if !head.open || head.head != claim.head {
+            continue;
+        }
+        match ask(at, ledger, revision, &name).await {
+            Ok(()) => {}
+            Err(e) if transient(&e) => return Err(e),
+            Err(e) => tracing::info!(repo, pr, "no gate build at Ready: {e}"),
+        }
+    }
+    Ok(())
+}
+
+/// The dispatch intents of builds sent for `pr` at `head` and marked asked at Ready, and
+/// so not taken over by a landing: read from the hub, never from what a process
+/// remembers, so a build sent just before a restart is found.
+async fn sent(bus: &Bus, repo: &str, pr: u64, head: &str) -> Result<Vec<String>> {
+    let mut ids = Vec::new();
+    for key in bus.state_keys("gate.build.").await? {
+        let Some(e) = bus.state_get(&key).await? else {
+            continue;
+        };
+        if let Ok(d) = serde_json::from_str::<Dispatch>(&e.value)
+            && d.at_ready
+            && d.repo.as_deref() == Some(repo)
+            && d.pr == Some(pr)
+            && d.asked.head == head
+        {
+            ids.push(d.asked.id);
+        }
+    }
+    ids.sort();
+    ids.dedup();
+    Ok(ids)
+}
+
+/// Cancel the queued builds of each stop owed, and drop the stops settled: every build
+/// cancelled, started, ended or never sent. One whose cancellation failed and is still
+/// queued is kept, and tried again by the next look.
+async fn drain_stops<P: Ports>(
+    at: &Look<'_, P>,
+    ledger: &mut Ledger,
+    revision: &mut u64,
+) -> Result<()> {
+    let now = at.clock.now();
+    let mut settled = Vec::new();
+    for stop in ledger.stopping.clone() {
+        let (repo, pr) = split(&stop.key)?;
+        let waited = parse_stamp(&stop.at).map(|t| now - t);
+        let mut done = true;
+        for id in sent(at.bus, repo, pr, &stop.head).await? {
+            if at.ports.cancel(at.bus, &id).await.is_ok() {
+                continue;
+            }
+            // Not cancelled: started or ended is settled. Still queued, unreadable, or
+            // with no run yet (its ask is between the dispatch and the run) is not,
+            // while the older ask may be in flight.
+            let resolved = match store::run_get(at.bus, &id).await {
+                Ok(Some(run)) => run.status != BuildStatus::Queued,
+                Ok(None) => !stop.open,
+                Err(_) => false,
+            };
+            done &= resolved;
+        }
+        // An older ask still in flight sends nothing more once the grace has passed, and
+        // finishing late it cancels its own build against this stop.
+        done &= !stop.open || waited.is_none_or(|w| w >= GRACE);
+        let aged = waited.is_none_or(|w| w > KEEP);
+        if done || aged {
+            settled.push(stop);
+        }
+    }
+    if settled.is_empty() {
+        return Ok(());
+    }
+    commit(at.bus, ledger, revision, |l| {
+        l.stopping.retain(|s| !settled.contains(s));
+    })
+    .await
+}
+
+/// Read each build asked, and tell its author of one that failed, once.
+async fn check(
+    bus: &Bus,
+    s: &Settings,
+    clock: &dyn Clock,
+    ledger: &mut Ledger,
+    revision: &mut u64,
+) -> Result<()> {
+    let now = clock.now();
+    let mut changes: Vec<(String, String, Option<Entry>)> = Vec::new();
+    for (name, entry) in ledger.prs.clone() {
+        let (repo, pr) = split(&name)?;
+        let aged = parse_stamp(&entry.at).is_none_or(|at| now - at > KEEP);
+        // A claim whose ask never finished goes with its window, as one whose builds never end.
+        if !entry.asked {
+            if aged {
+                changes.push((name, entry.head.clone(), None));
+            }
+            continue;
+        }
+        let mut next = entry.clone();
+        for verdict in &entry.names {
+            if entry.settled.contains(verdict) {
+                continue;
+            }
+            let state =
+                verdict_state(Some(bus), None, repo, pr, verdict, &entry.head, &entry.main).await?;
+            match state {
+                VerdictState::Pass(_) => next.settled.push(verdict.clone()),
+                VerdictState::Fail(raw) => {
+                    tell(bus, s, repo, pr, verdict, &entry, &raw).await?;
+                    next.settled.push(verdict.clone());
+                }
+                VerdictState::Building(_) | VerdictState::NotRun(_) | VerdictState::Missing(_) => {}
+            }
+        }
+        if next.settled.len() == next.names.len() || aged {
+            changes.push((name, entry.head.clone(), None));
+        } else if next != entry {
+            changes.push((name, entry.head.clone(), Some(next)));
+        }
+    }
+    if changes.is_empty() {
+        return Ok(());
+    }
+    commit(bus, ledger, revision, |l| {
+        // Only the entry judged: one a newer Ready replaced meanwhile is left as it is.
+        for (name, head, to) in &changes {
+            if l.prs.get(name).is_none_or(|now| now.head != *head) {
+                continue;
+            }
+            match to {
+                None => {
+                    l.prs.remove(name);
+                }
+                Some(next) => {
+                    l.prs.insert(name.clone(), next.clone());
+                }
+            }
+        }
+    })
+    .await
+}
+
+/// The note to the author of a failed build: the verdict and what failed, sent under an id
+/// fixed by the build, so a restart or a second coordinator sends it once.
+async fn tell(
+    bus: &Bus,
+    s: &Settings,
+    repo: &str,
+    pr: u64,
+    verdict: &str,
+    entry: &Entry,
+    raw: &str,
+) -> Result<()> {
+    let author = Seat::new(&entry.author)?;
+    let id = format!(
+        "atready-fail/{repo}/{pr}/{verdict}/{}/{}",
+        short(&entry.head),
+        short(&entry.main)
+    );
+    if bus.retained_note(Some(&author), 1, &id).await?.is_some() {
+        return Ok(());
+    }
+    let mut body = format!(
+        "[coord] Gate build failed: {repo}#{pr} at {} ({verdict}, on {}).\n{raw}\n",
+        short(&entry.head),
+        short(&entry.main)
+    );
+    if let Some(run) = failed_run(bus, raw).await? {
+        body.push_str(&summary_text(&run));
+    }
+    let mut note = Note::new(s.coord_seat.clone(), author, Kind::Note, body);
+    note.repo = Some(repo.to_string());
+    note.issue = pr;
+    note.head = Some(entry.head.clone());
+    bus.send_with_id(&note, &id).await?;
+    Ok(())
+}
+
+async fn failed_run(bus: &Bus, raw: &str) -> Result<Option<hgl_ai_proto::build::Summary>> {
+    let Some(id) = VerdictValue::parse(raw).and_then(|v| v.id) else {
+        return Ok(None);
+    };
+    store::run_get(bus, &id)
+        .await
+        .map_err(|e| invalid(e.to_string()))
+}
+
+/// What failed in a build, in a few lines: its id, each failed step, and the first errors.
+fn summary_text(run: &hgl_ai_proto::build::Summary) -> String {
+    use hgl_ai_proto::build::StepStatus;
+    let failed: Vec<_> = run
+        .steps
+        .iter()
+        .filter(|st| st.status == StepStatus::Fail)
+        .map(|st| st.name.as_str())
+        .collect();
+    let mut text = format!(
+        "Build {} on {}: {} steps, failed: {}.\n",
+        run.id,
+        run.host,
+        run.steps.len(),
+        if failed.is_empty() {
+            "none named".into()
+        } else {
+            failed.join(", ")
+        }
+    );
+    for d in run.errors.iter().take(5) {
+        let at = match (&d.file, d.line) {
+            (Some(f), Some(l)) => format!(" {f}:{l}"),
+            (Some(f), None) => format!(" {f}"),
+            _ => String::new(),
+        };
+        text.push_str(&format!(
+            "- {}{at}: {}\n",
+            d.step,
+            hgl_ai_proto::redact::single_line(&d.message, 300)
+        ));
+    }
+    if run.status != BuildStatus::Fail {
+        text.push_str(&format!("(run status {})\n", run.status));
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ready(head: &str, at: &str) -> Note {
+        let mut n = Note::new(
+            Seat::new("w1").unwrap(),
+            Seat::new("controller").unwrap(),
+            Kind::Ready,
+            "[codex] Ready",
+        );
+        n.repo = Some("demo".into());
+        n.issue = 7;
+        n.head = Some(head.into());
+        n.created_at = at.into();
+        n
+    }
+
+    #[test]
+    fn a_ready_is_acted_on_only_with_a_head_a_pull_request_and_a_fresh_stamp() {
+        let now: DateTime<Utc> = "2026-12-11T12:00:00Z".parse().unwrap();
+        let head = "1".repeat(40);
+        let fresh = ready(&head, "20261211T110000Z");
+        let r = Ready::of(&fresh, now).unwrap();
+        assert_eq!(
+            (r.repo.as_str(), r.pr, r.author.as_str()),
+            ("demo", 7, "w1")
+        );
+        assert!(Ready::of(&ready(&head, "20261211T050000Z"), now).is_none());
+        assert!(Ready::of(&ready("short", "20261211T110000Z"), now).is_none());
+        let mut no_pr = fresh.clone();
+        no_pr.issue = 0;
+        assert!(Ready::of(&no_pr, now).is_none());
+        let mut no_head = fresh;
+        no_head.head = None;
+        assert!(Ready::of(&no_head, now).is_none());
+    }
+
+    #[test]
+    fn the_ledger_reads_what_it_wrote_and_refuses_what_it_does_not_know() {
+        let mut ledger = Ledger {
+            cursor: 9,
+            ..Ledger::default()
+        };
+        ledger.prs.insert(
+            key("demo", 7),
+            Entry {
+                head: "1".repeat(40),
+                author: "w1".into(),
+                at: "20261211T110000Z".into(),
+                asked: true,
+                main: "2".repeat(40),
+                names: vec!["linux".into()],
+                settled: Vec::new(),
+            },
+        );
+        let text = serde_json::to_string(&ledger).unwrap();
+        assert_eq!(serde_json::from_str::<Ledger>(&text).unwrap(), ledger);
+        assert!(serde_json::from_str::<Ledger>(r#"{"cursor":1,"other":2}"#).is_err());
+    }
+}

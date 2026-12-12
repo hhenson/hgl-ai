@@ -88,7 +88,7 @@ fn withdrawal_head(text: &str) -> Option<&str> {
     check_head(head).ok().map(|()| head)
 }
 
-fn ask(note: &Note, controller: &Seat, operator: &Seat) -> Option<LandAsk> {
+pub(crate) fn ask(note: &Note, controller: &Seat, operator: &Seat) -> Option<LandAsk> {
     if note.kind != Kind::Note
         || note.sender != *controller
         || note.recipient != *operator

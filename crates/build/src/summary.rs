@@ -218,6 +218,7 @@ pub(crate) mod tests {
 
     pub(crate) fn sample() -> Summary {
         Summary {
+            reused: None,
             builder_job: false,
             slot: None,
             worktree: false,
@@ -368,6 +369,31 @@ pub(crate) mod tests {
         assert!(crate::store::receipt_body(&s).contains(r#""slot":"cold""#));
         s.slot = Some(SlotUse::Warm);
         assert!(render(&s).contains("\n  warm: in the change's build slot\n"));
+    }
+
+    /// hgl-ai#1662: a build answered from an identical execution names it, in the text
+    /// and the JSON.
+    #[test]
+    fn a_reused_build_names_the_build_that_ran() {
+        let mut s = sample();
+        assert!(!render(&s).contains("reused"));
+        s.reused = Some(hgl_ai_proto::build::Reused {
+            from: "20261211-100000-aaaaaa".into(),
+            host: "lab1".into(),
+            how: hgl_ai_proto::build::ReuseKind::Pass,
+        });
+        let text = render(&s);
+        assert!(
+            text.contains("\n  reused: answered by the recent pass of the identical build 20261211-100000-aaaaaa on lab1;"),
+            "{text}"
+        );
+        let body = crate::store::receipt_body(&s);
+        assert!(
+            body.contains(
+                r#""reused":{"from":"20261211-100000-aaaaaa","host":"lab1","how":"pass"}"#
+            ),
+            "{body}"
+        );
     }
 
     /// hgl-ai#1321: a worktree build is marked in the text and the JSON, and says how long

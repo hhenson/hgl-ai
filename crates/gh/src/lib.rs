@@ -171,6 +171,8 @@ pub mod landing;
 pub mod lock;
 pub mod merge;
 pub use hgl_ai_forge::meter;
+#[cfg(test)]
+mod no_gh;
 pub mod pins;
 mod pipeline;
 pub mod power;

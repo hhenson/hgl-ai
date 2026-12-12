@@ -71,6 +71,10 @@ pub struct Note {
     pub class: Option<TaskClass>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sendback_class: Option<SendbackClass>,
+    /// A `review` request's round, earlier head and findings to check, stamped by code at
+    /// send (hgl-ai#1798): never the sender's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<ReviewStamp>,
     pub body: String,
 }
 
@@ -129,6 +133,7 @@ impl Note {
             ready_authors: None,
             class: None,
             sendback_class: None,
+            review: None,
             body,
         }
     }
@@ -228,6 +233,24 @@ impl Note {
                 self.kind
             )));
         }
+        if let Some(stamp) = &self.review {
+            if self.kind != Kind::Review {
+                return Err(ProtoError::Note(
+                    "only a `review` request carries a round".into(),
+                ));
+            }
+            stamp.validate()?;
+            if let Some(set) = &stamp.set
+                && !self
+                    .head
+                    .as_deref()
+                    .is_some_and(|head| set.has(self.issue, head))
+            {
+                return Err(ProtoError::Note(
+                    "a review set lists its own request's pull request and head".into(),
+                ));
+            }
+        }
         if self.body.trim().is_empty() {
             return Err(ProtoError::Note("empty body".into()));
         }
@@ -278,6 +301,10 @@ impl Note {
             (self.priority != NotePriority::Normal).then(|| format!("priority={}", self.priority));
         let branch = self.branch.as_ref().map(|b| format!("branch={b}"));
         let pr = self.pr.map(|n| format!("pr={n}"));
+        let review = self
+            .review
+            .as_ref()
+            .map(|r| format!("review={}", serde_json::to_string(r).unwrap_or_default()));
         let ready_authors = self.ready_authors.as_ref().map(|authors| {
             format!(
                 "ready-authors={}:{}",
@@ -308,6 +335,7 @@ impl Note {
         .chain(pr.as_deref().map(Some))
         .chain(self.sendback_class.map(|c| Some(c.as_str())))
         .chain(ready_authors.as_deref().map(Some))
+        .chain(review.as_deref().map(Some))
         {
             // Tagged and length-prefixed: no two envelopes encode alike.
             match field {

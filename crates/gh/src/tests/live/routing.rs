@@ -78,6 +78,8 @@ async fn coordinator_routes_first_findings_and_keeps_escalation_with_controller(
         "alpha".into(),
         ReviewPool {
             seats: vec![r1.clone(), r2.clone(), r3.clone()],
+            // These cases test the review sent at Ready: no review set window.
+            review_window_minutes: 0,
             ..Default::default()
         },
     );
@@ -111,6 +113,7 @@ async fn coordinator_routes_first_findings_and_keeps_escalation_with_controller(
         updated_at: utc_now_stamp(),
         bridge: None,
         accounts_capable: false,
+        seat_builds: None,
     };
     b.host_put(&h).await.unwrap();
 
@@ -371,7 +374,21 @@ async fn coordinator_routes_first_findings_and_keeps_escalation_with_controller(
         .unwrap();
     assert_eq!(notes.len(), 1);
     assert_eq!(notes[0].note.recipient, r2);
-    assert!(!notes[0].note.body.contains("Earlier reviewed head"));
+    // r2's findings receipt at HEAD (not the `Queued` request for #8) makes this its round 2
+    // (hgl-ai#1798), whatever the repository: the earlier head and that receipt's finding.
+    let stamp = notes[0].note.review.as_ref().expect("a stamped request");
+    assert_eq!((stamp.round, stamp.earlier.as_deref()), (2, Some(HEAD)));
+    assert_eq!(stamp.findings.len(), 1);
+    assert_eq!(stamp.findings[0].reviewer, r2);
+    assert_eq!(stamp.findings[0].text, "The retry loses a checkpoint.");
+    assert!(
+        notes[0]
+            .note
+            .body
+            .contains(&format!("Round 2. Earlier reviewed head: {HEAD}.")),
+        "{}",
+        notes[0].note.body
+    );
     assert!(b.state_keys("botreq.").await.unwrap().is_empty());
 
     let mut second = receipt(&head, Verdict::Findings);
@@ -573,6 +590,8 @@ async fn routing_replans_unsent_reviews_on_recovery() {
         "alpha".into(),
         ReviewPool {
             seats: vec![reviewer.clone()],
+            // These cases test the review sent at Ready: no review set window.
+            review_window_minutes: 0,
             ..Default::default()
         },
     );
@@ -599,6 +618,7 @@ async fn routing_replans_unsent_reviews_on_recovery() {
         updated_at: utc_now_stamp(),
         bridge: None,
         accounts_capable: false,
+        seat_builds: None,
     })
     .await
     .unwrap();
@@ -721,6 +741,8 @@ impl Parked {
             "alpha".into(),
             ReviewPool {
                 seats: vec![reviewer.clone()],
+                // These cases test the review sent at Ready: no review set window.
+                review_window_minutes: 0,
                 ..Default::default()
             },
         );
@@ -747,6 +769,7 @@ impl Parked {
             updated_at: utc_now_stamp(),
             bridge: None,
             accounts_capable: false,
+            seat_builds: None,
         })
         .await
         .unwrap();
@@ -1238,6 +1261,8 @@ async fn a_reviewers_ready_on_its_reviewed_pr_is_review_done_not_an_escalation()
         "alpha".into(),
         ReviewPool {
             seats: vec![r1.clone()],
+            // These cases test the review sent at Ready: no review set window.
+            review_window_minutes: 0,
             ..Default::default()
         },
     );
@@ -1264,6 +1289,7 @@ async fn a_reviewers_ready_on_its_reviewed_pr_is_review_done_not_an_escalation()
         updated_at: utc_now_stamp(),
         bridge: None,
         accounts_capable: false,
+        seat_builds: None,
     })
     .await
     .unwrap();

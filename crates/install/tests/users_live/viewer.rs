@@ -543,6 +543,7 @@ async fn the_page_watches_as_the_viewer() {
             updated_at: "20261128T000000Z".into(),
             bridge: None,
             accounts_capable: false,
+            seat_builds: None,
         })
         .await
         .unwrap();

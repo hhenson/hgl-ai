@@ -146,6 +146,14 @@ pub struct Trees {
     author: hgl_ai_config::CommitIdentity,
 }
 
+/// What a review tree is made of: the head, the base it merges onto and the request's stamp.
+#[derive(Clone, Copy)]
+struct ReviewOf<'a> {
+    head: &'a str,
+    base: Option<&'a str>,
+    stamp: Option<&'a hgl_ai_proto::ReviewStamp>,
+}
+
 impl Trees {
     pub fn new(cfg: &Config, git: Git) -> Result<Self> {
         let mut trees = Self::with(Layout::new(cfg.work_root()?)?, &cfg.host, &cfg.github, git);
@@ -355,9 +363,17 @@ impl Trees {
                 )
                 .map_err(|_| TreeError::Invalid("could not create the PR branch checkout".into()))
             }
-            Create::Review { head, base } => {
-                self.add_review(&clone, &dir, seat, task, head, base.as_deref())
-            }
+            Create::Review { head, base, stamp } => self.add_review(
+                &clone,
+                &dir,
+                seat,
+                task,
+                ReviewOf {
+                    head,
+                    base: base.as_deref(),
+                    stamp: stamp.as_ref(),
+                },
+            ),
         };
         let mut file = match made {
             Ok(f) => f,
@@ -479,6 +495,9 @@ impl Trees {
             start,
             created_at: hgl_ai_proto::utc_now_stamp(),
             conflicts: Vec::new(),
+            stamp: None,
+            earlier_fetched: false,
+            set: Vec::new(),
             sessions: BTreeMap::new(),
             seq: None,
             families: Vec::new(),
@@ -621,9 +640,9 @@ impl Trees {
         dir: &Path,
         seat: &Seat,
         task: &TaskKey,
-        head: &str,
-        base: Option<&str>,
+        review: ReviewOf<'_>,
     ) -> Result<TaskFile> {
+        let ReviewOf { head, base, stamp } = review;
         hgl_ai_proto::check_head(head).map_err(|e| TreeError::Invalid(e.to_string()))?;
         let src = dir.join("src");
         if !self.has_commit(clone, head)? {
@@ -643,6 +662,9 @@ impl Trees {
                 return Err(TreeError::MissingCommit(head.to_string()));
             }
         }
+        let earlier_fetched = stamp
+            .and_then(|stamp| stamp.earlier.as_deref())
+            .is_some_and(|earlier| self.fetch_earlier(clone, earlier));
         let base_ref = self.resolve_base(clone, base)?;
         let main = self.rev(clone, &base_ref)?;
         let args: [&std::ffi::OsStr; 5] = [
@@ -701,6 +723,9 @@ impl Trees {
             start,
             created_at: hgl_ai_proto::utc_now_stamp(),
             conflicts,
+            stamp: stamp.cloned(),
+            earlier_fetched,
+            set: Vec::new(),
             sessions: BTreeMap::new(),
             seq: None,
             families: Vec::new(),
@@ -710,6 +735,21 @@ impl Trees {
             assign_done_seq: None,
             local_branch: None,
         })
+    }
+
+    /// Have the review request's earlier head in the clone, so `git diff <earlier> <head>`
+    /// runs in the tree with no fetch (hgl-ai#1798). A commit the remote no longer serves
+    /// (a force-push) is not an error: the review is told it is gone.
+    fn fetch_earlier(&self, clone: &Path, earlier: &str) -> bool {
+        if hgl_ai_proto::check_head(earlier).is_err() {
+            return false;
+        }
+        if !self.has_commit(clone, earlier).unwrap_or(false) {
+            let _ = self
+                .git
+                .output(clone, ["fetch", "--quiet", "origin", earlier]);
+        }
+        self.has_commit(clone, earlier).unwrap_or(false)
     }
 
     /// Whether the checkout is still on this task record's local branch.

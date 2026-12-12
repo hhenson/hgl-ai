@@ -217,3 +217,88 @@ esac
     );
     assert!(!stdout.contains("Running tests/fixture.rs"), "{stdout}");
 }
+
+/// hgl-ai#1698 (r23): the runner runs only the chosen harnesses, and none of its children
+/// (build, harness, doctest, list) sees the selection; an empty selection, as a gate step
+/// and any step without an offer get, runs every harness.
+#[test]
+fn a_selection_chooses_harnesses_and_never_reaches_a_child() {
+    let repo = Fixture::new();
+    repo.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = ['a', 'b']\nresolver = '3'\n",
+    );
+    let unseen = r#"
+        for key in ["HGL_AI_CHANGED_PATHS", "HGL_AI_CHANGED_ALL"] {
+            assert!(std::env::var_os(key).is_none(), "{key} reached a child");
+        }"#;
+    for name in ["a", "b"] {
+        repo.write(
+            &format!("{name}/Cargo.toml"),
+            &format!("[package]\nname = '{name}'\nversion = '0.1.0'\nedition = '2024'\n"),
+        );
+        repo.write(
+            &format!("{name}/src/lib.rs"),
+            &format!(
+                "/// ```\n/// {}\n/// ```\npub fn f() {{}}\n#[test]\nfn {name}_runs() {{{unseen}\n}}\n",
+                unseen.replace('\n', " ")
+            ),
+        );
+    }
+    let target = repo.root().join("target");
+    let configure = |cmd: &mut Command| {
+        cmd.current_dir(repo.root())
+            .env("CARGO_TARGET_DIR", &target)
+            .env("CARGO_BUILD_BUILD_DIR", repo.root().join("intermediates"))
+            .env("CARGO_TERM_COLOR", "never")
+            .env_remove("HGL_AI_CHANGED_PATHS")
+            .env_remove("HGL_AI_CHANGED_ALL");
+    };
+    let mut cargo = Command::new("cargo");
+    configure(&mut cargo);
+    assert_output(
+        cargo
+            .args(["generate-lockfile", "--offline"])
+            .output()
+            .unwrap(),
+        0,
+        &[],
+    );
+    let run = |paths: &str, all: &str| {
+        let mut runner = repo.command();
+        configure(&mut runner);
+        runner
+            .args(["test-workspace", "--verify-test-list"])
+            .env("HGL_AI_CHANGED_PATHS", paths)
+            .env("HGL_AI_CHANGED_ALL", all)
+            .output()
+            .unwrap()
+    };
+    let (narrowed, _) = assert_output(
+        run("a/src/lib.rs", "a/src/lib.rs docs/x.md"),
+        0,
+        &[
+            "test selection: 1 of 2 harnesses in 1 of 2 packages; changed: a; with: -",
+            "test a_runs ... ok",
+            "Doc-tests a",
+        ],
+    );
+    assert!(!narrowed.contains("b_runs"), "{narrowed}");
+    // Empty, as the driver gives a gate step: every harness runs.
+    let (full, _) = assert_output(
+        run("", ""),
+        0,
+        &["test a_runs ... ok", "test b_runs ... ok"],
+    );
+    assert!(!full.contains("test selection:"), "{full}");
+    // A shared input anywhere in the change: every harness runs.
+    assert_output(
+        run("a/src/lib.rs", "a/src/lib.rs rust-toolchain.toml"),
+        0,
+        &[
+            "test selection: full suite: rust-toolchain.toml",
+            "test a_runs ... ok",
+            "test b_runs ... ok",
+        ],
+    );
+}

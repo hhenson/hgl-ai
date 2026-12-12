@@ -51,6 +51,11 @@ fn rule(id: &str, kind: Kind, action: ScreenAction, cites: &str, reply: &str) ->
         mode: ScreenMode::Shadow,
         expires: "20990101T000000Z".into(),
         retired_at: None,
+        checks: String::new(),
+        does: String::new(),
+        escalate: String::new(),
+        act_thread: None,
+        shadow_reason: None,
     }
 }
 
@@ -176,24 +181,10 @@ async fn seed(bus: &Bus) {
         rule("progress", Kind::Note, ScreenAction::Close, "test#9", ""),
         rule(
             "question",
-            Kind::Question,
-            ScreenAction::Answer,
-            DECISION,
-            DECISION,
-        ),
-        rule(
-            "badquote",
-            Kind::Question,
-            ScreenAction::Answer,
-            DECISION,
-            "20261129T010000Z Invented ruling.",
-        ),
-        rule(
-            "knownblock",
-            Kind::Blocked,
+            Kind::Note,
             ScreenAction::Answer,
             "test#9",
-            "Record test#9 as a validation limit.",
+            DECISION,
         ),
     ] {
         bus.screen_rule_update(&r, 0, None).await.unwrap();
@@ -249,7 +240,7 @@ async fn live_screen_checks_forward_cases_and_quota_without_holding_originals() 
     let mut security = note(Kind::Note, "Routine update");
     security.repo = Some("test".into());
     security.issue = 34;
-    let mut scope = note(Kind::Question, "What is the existing report?");
+    let mut scope = note(Kind::Note, "What is the existing report?");
     scope.repo = Some("test".into());
     scope.issue = 9;
     let mut followup = note(Kind::Note, "More about the report");
@@ -259,64 +250,71 @@ async fn live_screen_checks_forward_cases_and_quota_without_holding_originals() 
     receipt.head = Some("a".repeat(40));
     let mut findings = receipt.clone();
     findings.body = "Later findings".into();
+    // A handled note makes a later note of the same sender and repository a follow-up
+    // (item 7), so the case that is handled has a repository of its own.
+    let mut quota_sample = note(Kind::Note, "quota sample");
+    quota_sample.repo = Some("quota".into());
     let mut alien = note(Kind::Note, "Routine update");
     alien.sender = seat("unknown");
     let cases = [
-        (owner, ScreenAction::Forward, "none"),
-        (console, ScreenAction::Forward, "none"),
+        (owner, ScreenAction::Wake, "none"),
+        (console, ScreenAction::Wake, "none"),
         (
             note(Kind::Note, "[bridge] Dead letter"),
-            ScreenAction::Forward,
+            ScreenAction::Wake,
             "none",
         ),
         (
-            note(Kind::Note, "PARTIAL or failover"),
-            ScreenAction::Forward,
+            note(Kind::Note, "Need a ruling on the release"),
+            ScreenAction::Wake,
             "none",
         ),
-        (spec, ScreenAction::Forward, "none"),
-        (core, ScreenAction::Forward, "none"),
-        (security, ScreenAction::Forward, "none"),
-        (receipt, ScreenAction::Forward, "none"),
-        (findings, ScreenAction::Forward, "none"),
-        (alien, ScreenAction::Forward, "none"),
+        // Notes on the spec repositories are no longer on the fixed list.
+        (spec, ScreenAction::Close, "claude-test-first"),
+        (core, ScreenAction::Close, "claude-test-first"),
+        (security, ScreenAction::Wake, "none"),
+        (receipt, ScreenAction::Wake, "none"),
+        (findings, ScreenAction::Wake, "none"),
+        (alien, ScreenAction::Wake, "none"),
+        // A question, a blocked or an answer never reaches the model.
         (
             note(Kind::Question, "This is a bad quote"),
-            ScreenAction::Forward,
-            "claude-test-first",
+            ScreenAction::Wake,
+            "none",
         ),
         (
             note(Kind::Note, "bad action"),
-            ScreenAction::Forward,
+            ScreenAction::Wake,
             "claude-test-first",
         ),
-        (
-            note(Kind::Note, "quota sample"),
-            ScreenAction::Close,
-            "claude-test-fallback",
-        ),
+        (quota_sample, ScreenAction::Close, "claude-test-fallback"),
         (
             note(Kind::Note, "broken sample"),
-            ScreenAction::Forward,
+            ScreenAction::Wake,
             "claude-test-first",
         ),
         (
             note(Kind::Note, "key ghp_FakeSecretFromBody"),
-            ScreenAction::Forward,
+            ScreenAction::Wake,
             "none",
         ),
         (
             note(Kind::Done, "No eligible rule"),
-            ScreenAction::Forward,
+            ScreenAction::Wake,
             "none",
         ),
         (
             note(Kind::Blocked, "known build flaw"),
-            ScreenAction::Answer,
-            "claude-test-first",
+            ScreenAction::Wake,
+            "none",
+        ),
+        (
+            note(Kind::Answer, "existing report"),
+            ScreenAction::Wake,
+            "none",
         ),
         (scope, ScreenAction::Answer, "claude-test-first"),
-        (followup, ScreenAction::Forward, "none"),
+        (followup, ScreenAction::Wake, "none"),
     ];
     let mut expected = Vec::new();
     for (n, action, model) in cases {
@@ -394,7 +392,7 @@ async fn live_screen_checks_forward_cases_and_quota_without_holding_originals() 
     let log = bus.screen_log_get(seq).await.unwrap().unwrap();
     assert_eq!(
         (log.action, log.model.as_str()),
-        (ScreenAction::Forward, "claude-test-first")
+        (ScreenAction::Wake, "claude-test-first")
     );
 
     let mut late = Delivery::detached(12345, 1, note(Kind::Note, "Routine again"));
@@ -402,7 +400,7 @@ async fn live_screen_checks_forward_cases_and_quota_without_holding_originals() 
     let log = worker.classify(&late, &policy::matter(&late.note)).await;
     assert_eq!(
         (log.action, log.model.as_str()),
-        (ScreenAction::Forward, "none")
+        (ScreenAction::Wake, "none")
     );
     assert!(
         bus.peek(&seat("w5"), 10, Duration::ZERO)
@@ -410,6 +408,88 @@ async fn live_screen_checks_forward_cases_and_quota_without_holding_originals() 
             .unwrap()
             .is_empty()
     );
+}
+
+/// Fixed-list item 7: a later note on a matter the first stage handled goes to the main
+/// controller, whichever action it took. A wake handled nothing.
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn live_a_follow_up_after_each_handled_action_is_fixed_list_item_7() {
+    let hub = Broker::start().await;
+    let bus = hub.bus().await;
+    let controller = seat("tier-two");
+    bus.provision_for(Default::default(), Some(&controller))
+        .await
+        .unwrap();
+    let bridge = scripted_bridge(hub.dir(), hub.bus().await, true);
+    let usage = UsageQueues::new();
+    let screen = Screen {
+        bridge: &bridge,
+        bus: &bus,
+        controller: controller.clone(),
+        usage: &usage,
+        cadence: CADENCE,
+    };
+    let mut intake = bus.inbox(&Seat::screen()).await.unwrap();
+    let cases = [
+        (ScreenAction::Close, "", true),
+        (ScreenAction::Answer, "Use the existing step.", true),
+        (ScreenAction::Review, "", true),
+        (ScreenAction::Sendback, "", true),
+        (ScreenAction::LandAsk, "", true),
+        (ScreenAction::Batch, "", true),
+        (ScreenAction::Wake, "", false),
+    ];
+    for (n, (action, reply, handled)) in cases.into_iter().enumerate() {
+        // One matter for each action: a repository and issue of its own.
+        let mut first = note(Kind::Note, "routine progress");
+        first.repo = Some("test".into());
+        first.issue = 100 + n as u64;
+        let matter = policy::matter(&first);
+        let seq = bus.send(&first).await.unwrap().seq;
+        let delivery = intake
+            .fetch(1, Duration::from_secs(2))
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(delivery.seq, seq);
+        let saved = ScreenLog {
+            seq,
+            rule: (action != ScreenAction::Wake).then(|| "progress".into()),
+            action,
+            reply: reply.into(),
+            mode: ScreenMode::Shadow,
+            model: "saved-model".into(),
+        };
+        bus.screen_log_put(&saved).await.unwrap();
+        let (mut digest, revision) = bus
+            .screen_digest_get()
+            .await
+            .unwrap()
+            .unwrap_or_else(|| (Digest::default(), 0));
+        screen
+            .record(&mut digest, revision, &delivery)
+            .await
+            .unwrap();
+        delivery.ack().await.unwrap();
+
+        let mut next = first.clone();
+        next.body = "more on it".into();
+        bus.send(&next).await.unwrap();
+        let later = intake
+            .fetch(1, Duration::from_secs(2))
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(
+            screen.forced(&later, &matter).await,
+            Some(handled),
+            "{action:?}"
+        );
+        later.ack().await.unwrap();
+    }
 }
 
 #[cfg(feature = "integration-tests")]
@@ -667,43 +747,59 @@ async fn live_due_digest_does_not_cut_short_a_fresh_turn() {
 fn protected_requests_and_late_notes_do_not_reach_the_model() {
     let cfg = Config::new("test-host");
     let now = parse_stamp("20261129T063000Z").unwrap();
+    let arrival = |published, handled_before| policy::Arrival {
+        subject: "hgl.notes.tier-two",
+        published,
+        now,
+        handled_before,
+    };
+    let forced = |note: &Note| policy::mandatory(note, &cfg, &arrival(now, false));
     for body in [
         "Please make a ruling",
         "Permission to proceed",
         "Please share the secret",
-        "Merge current head",
         "Deploy it today",
         "Need an owner decision",
-        "Need a decision on this",
-        "Please approve #246",
-        "Please land #246",
-        "Review hgl_spec work",
-        "Review hgl_core work",
+        "Please force-merge #246",
         "https://example.test/?token=test",
         "Should I do this?",
     ] {
-        assert!(
-            policy::mandatory(&note(Kind::Note, body), &cfg, now, now),
-            "{body}"
-        );
+        assert!(forced(&note(Kind::Note, body)), "{body}");
+    }
+    // The flow the first stage owns is no longer on the list, wherever it is written.
+    for (kind, body, repo) in [
+        (Kind::Ready, "Ready: hgl_core#4 head abc", Some("hgl_core")),
+        (Kind::Receipt, "clean", None),
+        (Kind::Note, "Review hgl_spec work", Some("hgl_spec")),
+        (Kind::Note, "Please land #246", None),
+        (Kind::Note, "Merge current head", None),
+    ] {
+        let mut n = note(kind, body);
+        n.repo = repo.map(str::to_owned);
+        assert!(!forced(&n), "{body}");
     }
     let mut landed = note(Kind::Note, "[coord] Landed: an ordinary PR");
     landed.sender = seat(&cfg.github.coord_seat);
-    assert!(!policy::mandatory(&landed, &cfg, now, now));
-    landed.body.push_str(" hgl_core");
-    assert!(policy::mandatory(&landed, &cfg, now, now));
+    assert!(!forced(&landed));
+    landed.body = "[coord] Escalated to controller: alpha#7".into();
+    assert!(forced(&landed));
+    // Bounds that keep a note out of a prompt, and a second note on a handled matter.
+    let routine = note(Kind::Note, "routine");
+    assert!(!forced(&routine));
+    assert!(policy::mandatory(&routine, &cfg, &arrival(now, true)));
+    let stale = now - chrono::Duration::minutes(10);
+    assert!(policy::mandatory(&routine, &cfg, &arrival(stale, false)));
+    assert!(forced(&note(Kind::Note, &"x ".repeat(5000))));
+    let mut operator = note(Kind::Note, "routine");
+    operator.sender = seat("operator");
+    assert!(forced(&operator));
     let test_seed = format!("SU{}", "A".repeat(56));
     for wrapped in [
         format!("Found `{test_seed}`"),
         format!("Found \"{test_seed}\","),
         format!("Found key:{test_seed}."),
     ] {
-        assert!(policy::mandatory(
-            &note(Kind::Note, &wrapped),
-            &cfg,
-            now,
-            now
-        ));
+        assert!(forced(&note(Kind::Note, &wrapped)));
     }
     let text = "# read 20261129T062900Z\n# screen test 1\n";
     assert!(policy::screenable("test", 1, text, now));
@@ -723,21 +819,75 @@ fn protected_requests_and_late_notes_do_not_reach_the_model() {
 }
 
 #[test]
-fn old_quotes_are_eligible_and_unscoped_answers_expire() {
+fn rules_apply_to_the_flow_and_never_to_the_fixed_kinds() {
     let now = Utc::now();
-    let rule = rule(
-        "question",
-        Kind::Question,
-        ScreenAction::Answer,
-        DECISION,
-        DECISION,
+    let eligible = |rule: &ScreenRule, kind| policy::eligible(rule, kind, Role::Implementor, now);
+    for action in [
+        ScreenAction::Close,
+        ScreenAction::Review,
+        ScreenAction::Sendback,
+        ScreenAction::LandAsk,
+        ScreenAction::Batch,
+    ] {
+        for kind in [Kind::Ready, Kind::Receipt, Kind::Note, Kind::Done] {
+            assert!(eligible(&rule("r", kind, action, "hgl-ai#1751", ""), kind));
+        }
+    }
+    // A rule that names a question, a blocked or an answer holds no authority over it.
+    for kind in [Kind::Question, Kind::Blocked, Kind::Answer] {
+        for action in [ScreenAction::Close, ScreenAction::Answer] {
+            let reply = if action == ScreenAction::Answer {
+                "text"
+            } else {
+                ""
+            };
+            assert!(!eligible(&rule("r", kind, action, DECISION, reply), kind));
+        }
+    }
+
+    let proposal = |rule: &str, action| {
+        serde_json::from_value::<policy::Proposal>(serde_json::json!(
+            {"rule": rule, "action": action, "reply": ""}
+        ))
+        .unwrap()
+    };
+    let ctx = |rule: &ScreenRule| policy::Context {
+        rules: vec![(rule.clone(), 1)],
+        decisions: Vec::new(),
+        role: Role::Implementor,
+        backlog: None,
+    };
+    let review = rule("r1", Kind::Ready, ScreenAction::Review, "hgl-ai#1751", "");
+    let seq = 7;
+    let ok = policy::check(
+        seq,
+        &ctx(&review),
+        &ctx(&review),
+        false,
+        proposal("r1", "review"),
+        "m".into(),
+    )
+    .unwrap();
+    assert_eq!(
+        (ok.action, ok.rule.as_deref(), ok.mode),
+        (ScreenAction::Review, Some("r1"), ScreenMode::Shadow)
     );
-    let recent = "A newer entry.\n".repeat(22);
-    let decisions = format!("{DECISION}\n{recent}");
-    let eligible =
-        |value| policy::eligible(&rule, Kind::Question, Role::Implementor, now, None, value);
-    assert!(eligible(&decisions));
-    assert!(!eligible(&recent));
+    // The fixed list on the answer: the same valid answer is refused.
+    assert!(
+        policy::check(
+            seq,
+            &ctx(&review),
+            &ctx(&review),
+            true,
+            proposal("r1", "review"),
+            "m".into()
+        )
+        .is_none()
+    );
+    // And a model that names another action, or no rule, gets nothing.
+    for bad in [proposal("r1", "land-ask"), proposal("r1", "wake")] {
+        assert!(policy::check(seq, &ctx(&review), &ctx(&review), false, bad, "m".into()).is_none());
+    }
 
     let answer = || hgl_ai_bus::ScreenAnswer {
         seq: 1,
@@ -778,6 +928,7 @@ fn overlapping_bridge_snapshots_do_not_make_the_same_sender_ambiguous() {
         free_measured: false,
         updated_at: utc_now_stamp(),
         accounts_capable: true,
+        seat_builds: None,
     };
     let mut other = claim.clone();
     assert_eq!(
@@ -821,13 +972,31 @@ fn builder_refusal_alerts_on_protected_subjects_are_mandatory_forwarded() {
         "[builder] refused job: incompatible recipe",
     );
     alert.repo = Some("hgl-ai".into());
-    assert!(
-        policy::mandatory(&alert, &cfg, now, now),
-        "screen policy must mandatory-forward builder alerts"
-    );
     let delivery = Delivery::detached_with(42, 1, controller.builder_subject(), None, alert);
     assert!(
         hgl_ai_proto::is_protected_build_subject(&delivery.subject),
         "protected builder delivery carries its broker subject"
     );
+    let arrival = |subject| policy::Arrival {
+        subject,
+        published: now,
+        now,
+        handled_before: false,
+    };
+    assert!(
+        policy::mandatory(&delivery.note, &cfg, &arrival(&delivery.subject)),
+        "screen policy must mandatory-forward builder alerts"
+    );
+    // A verdict of the gate arrives on the ordinary subject and is not on the list.
+    let verdict = Note::new(
+        seat("r-1a2b"),
+        controller.clone(),
+        Kind::Note,
+        "build pass for hgl-ai#9",
+    );
+    assert!(!policy::mandatory(
+        &verdict,
+        &cfg,
+        &arrival(&controller.subject())
+    ));
 }

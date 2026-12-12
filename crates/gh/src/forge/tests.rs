@@ -14,8 +14,8 @@ use crate::forge::github::{APPROVAL_BODY, COMPARE_FILE_LIMIT, GithubForge};
 use crate::forge::{
     self, ChangedPath, CheckRun, CommitMeta, DiffFileStat, Forge, ForgeProvider, IssueRef,
     LabelHistoryEntry, LandingAttempt, LandingChecks, LandingPullSnapshot, LandingTarget,
-    MergePoll, NoLandingChecks, OpenPrHead, PrFile, PullRequest, PullReview, ResolvedRepo,
-    ReviewThread, ReviewThreadComment, RoleCredential, TierIssue, TierPullSnapshot,
+    MergePoll, NoLandingChecks, OpenPrHead, PrFile, PullRequest, PullReview, PullTimes,
+    ResolvedRepo, ReviewThread, ReviewThreadComment, RoleCredential, TierIssue, TierPullSnapshot,
 };
 use crate::gate::{self, Kind, Opts};
 use crate::guard::Guard;
@@ -568,6 +568,10 @@ impl Forge for StubForge {
             "{}/{}/{repo}/pull/{number}/files",
             self.resolved.web_base, self.resolved.owner
         )
+    }
+
+    async fn pull_times(&self, _repo: &str, _number: u64) -> Result<PullTimes> {
+        unimplemented!("no test here reads pull request times")
     }
 
     async fn fetch_pr(&self, _repo: &str, _number: u64) -> Result<PullRequest> {
