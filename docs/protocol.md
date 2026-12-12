@@ -237,6 +237,13 @@ is merged, closed or no longer at that head. `--json` includes the ask sequence,
 age, redacted body and 30-minute overdue flag. The controller's status report names every
 overdue ask.
 
+An architect's note whose first line is `Signoff: REPO#PR` is a sign-off at a full head: the
+note's head field, or else the first full head after the reference on that line (both given
+and different: neither counts). A first line `Findings:`, `Signoff withheld:` or `Sign-off
+withheld:` with the same reference is an objection at that head; a later sign-off by the same
+seat withdraws it. `hgl-ai land check REPO PR [HEAD]` reads these, besides typed receipts, and
+only from a seat every live record of which has the architect role (hgl-ai#1761).
+
 #### Ordered tasks
 
 Use the controller or console hub credential to register a sequence on an open Forgejo
