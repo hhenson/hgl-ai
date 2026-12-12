@@ -1774,8 +1774,9 @@ impl Config {
                 let known = if provider.is_some() {
                     None
                 } else if b.runtime == Runtime::Agy {
+                    // Resolve the launched slug once. A shared exact match
+                    // must not fall back to a different family's base pin.
                     self.pinned_family(&agy_model(m, b.effort.as_deref()))
-                        .or_else(|| self.pinned_family(m))
                 } else {
                     self.pinned_family(m)
                 };
@@ -2122,6 +2123,24 @@ wait = "60s"
         assert!(c.resolve(&pin).is_err());
         c.models.get_mut(&Family::Claude).unwrap().fast = pin.model.clone().unwrap();
         assert_eq!(c.resolve(&pin).unwrap().family, Family::Claude);
+    }
+
+    #[test]
+    fn shared_agy_launch_slug_keeps_explicit_family_in_both_spellings() {
+        let mut c: Config = toml::from_str(SAMPLE).unwrap();
+        c.models.get_mut(&Family::Claude).unwrap().fast = "example".into();
+        for family in [Family::Gemini, Family::Gpt] {
+            c.models.get_mut(&family).unwrap().fast = "example-high".into();
+        }
+        let mut pin = c.seats[1].binding.clone();
+        pin.family = Some(Family::Gemini);
+        for (slug, effort) in [("example-high", None), ("example", Some("high"))] {
+            pin.model = Some(slug.into());
+            pin.effort = effort.map(String::from);
+            let resolved = c.resolve(&pin).unwrap();
+            assert_eq!(resolved.family, Family::Gemini);
+            assert_eq!(&model_args(&resolved)[..2], ["--model", "example-high"]);
+        }
     }
 
     #[test]
