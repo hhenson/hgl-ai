@@ -215,13 +215,11 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                             .await
                             .unwrap();
                         assert!(!pull(&foreign, 1).await.is_empty());
+                        let next = format!("{p}.CONSUMER.MSG.NEXT.{sn}.foreign");
+                        assert_eq!(pull_once(&conn, &next).await, None, "{what}");
                         unanswered(
                             &conn,
                             vec![
-                                (
-                                    format!("{p}.CONSUMER.MSG.NEXT.{sn}.foreign"),
-                                    serde_json::json!({"batch": 1, "expires": 1_000_000_000}),
-                                ),
                                 (
                                     format!("{p}.CONSUMER.DELETE.{sn}.foreign"),
                                     serde_json::json!({}),

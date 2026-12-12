@@ -476,13 +476,15 @@ async fn console_reads_rules_and_counts_but_not_intake_or_writes_on_both_layouts
             })
             .await
             .unwrap();
+        let foreign = format!("{api}.CONSUMER.MSG.NEXT.KV_HGL_SCREEN.foreign-intake");
+        assert_eq!(
+            pull_once(&raw, &foreign).await,
+            None,
+            "accounts: {accounts}"
+        );
         unanswered(
             &raw,
             vec![
-                (
-                    format!("{api}.CONSUMER.MSG.NEXT.KV_HGL_SCREEN.foreign-intake"),
-                    serde_json::json!({"batch": 1, "expires": 1_000_000_000}),
-                ),
                 (
                     format!("{api}.CONSUMER.DELETE.KV_HGL_SCREEN.foreign-intake"),
                     serde_json::json!({}),
@@ -543,6 +545,34 @@ async fn console_reads_rules_and_counts_but_not_intake_or_writes_on_both_layouts
         assert_eq!(tally.counts()["progress"].shadow, 3);
         refresh(&console, &mut tally).await;
         assert_eq!(tally.counts()["progress"].decisions, 3);
+        // Two identical creates that overlap: both counters exist before either pulls, so
+        // they share one consumer. Each tally gets the full history or stays as it was.
+        let full = tally.counts().clone();
+        let mut a = hgl_ai_bus::RuleTally::default();
+        let mut b = hgl_ai_bus::RuleTally::default();
+        let first = counter(&console, &a).await;
+        let second = console.screen_rule_counter(&b).await.unwrap();
+        let (ra, rb) = tokio::join!(first.read(&mut a), second.read(&mut b));
+        assert!(ra.is_err() || rb.is_err(), "one consumer, read by one");
+        for (result, tally) in [(ra, &a), (rb, &b)] {
+            match result {
+                Ok(()) => assert_eq!(tally.counts(), &full),
+                Err(_) => assert!(tally.counts().is_empty()),
+            }
+        }
+        refresh(&console, &mut a).await;
+        refresh(&console, &mut b).await;
+        assert_eq!((a.counts(), b.counts()), (&full, &full));
+        // A split: the other reader takes the first record between this one's create and
+        // its pull, so this one is sent only the rest.
+        let mut c = hgl_ai_bus::RuleTally::default();
+        let split = counter(&console, &c).await;
+        let next = format!("{api}.CONSUMER.MSG.NEXT.KV_HGL_SCREEN.screen-log-counter");
+        assert!(pull_once(&raw, &next).await.is_some());
+        assert!(split.read(&mut c).await.is_err());
+        assert!(c.counts().is_empty());
+        refresh(&console, &mut c).await;
+        assert_eq!(c.counts(), &full);
         assert!(console.screen_rule_update(&rule, 1, None).await.is_err());
         assert!(
             console
@@ -568,6 +598,26 @@ async fn refresh(console: &Bus, tally: &mut hgl_ai_bus::RuleTally) {
     loop {
         match console.screen_rule_tally(tally).await {
             Ok(()) => return,
+            Err(e) => {
+                assert!(
+                    Instant::now() < watchdog,
+                    "the counter never came back: {e}"
+                );
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
+    }
+}
+
+/// A counter for `tally`, waiting for the last one to expire as [`refresh`] does.
+async fn counter<'a>(
+    console: &'a Bus,
+    tally: &hgl_ai_bus::RuleTally,
+) -> hgl_ai_bus::RuleCounter<'a> {
+    let watchdog = Instant::now() + Duration::from_secs(60);
+    loop {
+        match console.screen_rule_counter(tally).await {
+            Ok(counter) => return counter,
             Err(e) => {
                 assert!(
                     Instant::now() < watchdog,
