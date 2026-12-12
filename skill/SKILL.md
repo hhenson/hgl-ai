@@ -13,8 +13,9 @@ reach the forge; use the forge's client (its own skill) for issues, pull request
 comments and reviews. The bus only carries notes and state. The bridge puts incoming
 notes in your prompt: never poll.
 
-Commands and config sections whose names still say `gh` or GitHub act on the forge;
-the names change in a later release (hgl-ai#1725).
+For working repositories, commands and config sections whose names still say `gh` or
+GitHub act on the forge; the names change in a later release (hgl-ai#1725). The release
+commands below are the exception: they act on the public release target.
 
 ## Commands
 
@@ -89,9 +90,13 @@ hgl-ai build gate REPO --ahead PR... [--wait]
 hgl-ai build recipe history|export REPO the recipe revisions; the newest one's text
 hgl-ai gh batch open REPO PR@HEAD ... --with-clean REASON
                                         a landing batch of clean PRs; records the exception
-                                        to single landing (docs/roles.md, Batch landing)
-hgl-ai gh release watch SHA             every GitHub workflow run on a release SHA
-hgl-ai gh tap release VERSION           the Homebrew bottle flow (GitHub release target)
+                                        to single landing. Not on the forge: its batch push
+                                        is unsupported there, so build the batch by hand
+                                        (docs/roles.md, Batch landing)
+hgl-ai gh release watch SHA             operator, with the release target's own credential:
+                                        every GitHub workflow run on a release SHA
+hgl-ai gh tap release VERSION           operator, with the release target's own credential:
+                                        the Homebrew bottle flow (GitHub release target)
 ```
 
 Run `screen` commands with the owner's `screen-rules` NKey through
