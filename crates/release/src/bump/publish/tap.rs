@@ -83,15 +83,20 @@ impl Tap<'_> {
         let owner = self.target.owner();
         let author = s.tap.pr_author_or(owner);
         let path = format!("Formula/{}.rb", self.formula);
-        // Bind recovery to the destination and verified contents. A profile
-        // name is a local alias and can change when the working entry goes.
+        // Keep the six fields hashed by existing tap checkpoints (#1634).
+        // The bump journal also pins a Git URL digest, which would change this hash.
+        let resolved = &self.target.resolved;
         let fingerprint = |profile_id: &str, repo: &str| {
-            let mut identity = self.target.identity();
-            identity.profile_id = profile_id.to_owned();
-            identity.repo = repo.to_owned();
             crate::tap::sha256_hex(
                 json!([
-                    identity,
+                    {
+                        "provider": resolved.provider,
+                        "profile_id": profile_id,
+                        "api_base": resolved.api_base.trim_end_matches('/'),
+                        "web_base": self.target.web_base(),
+                        "owner": owner,
+                        "repo": repo,
+                    },
                     self.branch,
                     path,
                     author,
@@ -104,7 +109,7 @@ impl Tap<'_> {
                 .as_bytes(),
             )
         };
-        let canonical = self.target.resolved.repo.as_str();
+        let canonical = resolved.repo.as_str();
         let target = fingerprint("", canonical);
         // Only a prior, fully verified pair can explain an already-landed head.
         // Once confirmed, even a later main advance or branch deletion is harmless.

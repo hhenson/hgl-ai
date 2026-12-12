@@ -415,9 +415,7 @@ async fn owner_advances_base_with_fixed_head_then_rerun_refreshes_and_rechecks_o
 #[tokio::test(start_paused = true)]
 async fn tap_checkpoint_survives_a_profile_alias_change_but_not_a_changed_destination() {
     let mut s = settings();
-    let mut old = BumpRepo::from_resolved(s.resolved_repo("packages"))
-        .unwrap()
-        .identity();
+    let mut old = crate::bump::TargetIdentity::of(&s.resolved_repo("packages"));
     old.profile_id = "old-public".into();
     let mut forge = hgl_ai_config::Forge::default();
     forge.profiles.insert(
@@ -439,9 +437,7 @@ async fn legacy_checkpoint_preserves_the_release_target_spelling_outside_the_inv
     let s = settings();
     assert!(!s.resolved_repos.contains_key("packages"));
     for repo in ["packages", "Packages"] {
-        let old = BumpRepo::from_resolved(s.resolved_repo(repo))
-            .unwrap()
-            .identity();
+        let old = crate::bump::TargetIdentity::of(&s.resolved_repo(repo));
         assert_eq!(old.profile_id, "legacy");
         assert_eq!(old.repo, repo);
         check_checkpoint_recovery(s.clone(), old).await;
@@ -454,6 +450,8 @@ async fn check_checkpoint_recovery(s: Settings, old: crate::bump::TargetIdentity
     let (mut record, rev) = remote.version().await;
     // Reproduce #1849's hash independently of the current verifier.
     let fingerprint = |identity: &crate::bump::TargetIdentity| {
+        let mut identity = json!(identity);
+        identity.as_object_mut().unwrap().remove("git_digest");
         crate::tap::sha256_hex(
             json!([
                 identity,

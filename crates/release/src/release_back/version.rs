@@ -159,6 +159,14 @@ pub trait TapJournal: Send {
 
 /// The public provider's entries a version publication needs (FORGE-2: results, not means).
 pub trait VersionPublicPort: Send + Sync {
+    /// Refuse a different release from the one this invocation is configured to publish.
+    fn check_record(&self, _record: &VersionRecord) -> Result<()> {
+        Ok(())
+    }
+    /// Recheck release blockers on the working forge before promotion.
+    fn before_release_back<'a>(&'a self, _repo: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
     /// The login the provider's writes are authenticated as.
     fn login(&self) -> BoxFuture<'_, Result<String>>;
     /// Check prerequisites before requesting a release back or starting publication.
@@ -175,6 +183,13 @@ pub trait VersionPublicPort: Send + Sync {
         repo: &'a str,
         tag: &'a str,
     ) -> BoxFuture<'a, Result<Option<String>>>;
+    /// Check the publication targets and tag workflows at R before recording a push.
+    fn preflight_tag<'a>(
+        &'a self,
+        repo: &'a str,
+        record: &'a VersionRecord,
+        commit: &'a str,
+    ) -> BoxFuture<'a, Result<()>>;
     /// The owner's authorised step: create `tag` at `commit`, never replacing one.
     fn push_tag<'a>(
         &'a self,
@@ -429,11 +444,18 @@ pub async fn publish_pass(
             "no version release recorded for {repo}"
         )));
     };
+    port.check_record(&rec)?;
     let tag = rec.tag.clone();
     if rec.superseded {
         drop_handoffs(fork_port, store, &repo, opts.holder, |h| h.tag != tag).await?;
         return Ok(VersionOutcome::Nothing(format!(
             "{} was superseded and is never published",
+            rec.next
+        )));
+    }
+    if rec.done && rec.rest.get("cancelled") == Some(&Value::Bool(true)) {
+        return Ok(VersionOutcome::Nothing(format!(
+            "{} was closed without merging",
             rec.next
         )));
     }
@@ -514,6 +536,7 @@ pub async fn publish_pass(
                         .await;
                 }
             }
+            port.before_release_back(&repo).await?;
             return Ok(VersionOutcome::NeedsReleaseBack(format!(
                 "{tag} waits for a confirmed release of {}",
                 short(&m)
@@ -601,6 +624,7 @@ pub async fn publish_pass(
                     "FORGE-17: the tag push is the owner's authorised step; run it with the owner's credential",
                 ));
             }
+            port.preflight_tag(&repo, &st.rec, &r).await?;
             if st.publication().tag_push_started.is_none() {
                 st.publication().tag_push_started = Some(opts.now.to_rfc3339());
                 st.save().await?;
@@ -788,7 +812,15 @@ pub async fn supersede(
         rec.superseded_at = Some(opts.now.to_rfc3339());
         rec.superseded_by = Some(login);
         // A publication pass that stored its tag push meanwhile wins the revision check.
-        store.save_version(&repo, &rec, rev).await?;
+        // Serialize supersession with the version check and promotion under
+        // the release lease. The revision still fences a racing tag intent.
+        let fork = fork_port.git_endpoint(&repo)?;
+        let lease =
+            acquire_release_lease_waiting(store, &repo, opts.holder, Some(&fork), LEASE_WAIT)
+                .await?;
+        let result = store.save_version_fenced(&repo, &rec, rev, &lease).await;
+        let _ = lease.release().await;
+        result?;
     }
     let tag = rec.tag.clone();
     drop_handoffs(fork_port, store, &repo, opts.holder, |h| h.tag != tag).await?;

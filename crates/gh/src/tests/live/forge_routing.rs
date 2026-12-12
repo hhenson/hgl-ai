@@ -279,6 +279,7 @@ async fn hosts_and_trees(b: &Bus, repos: &[&str]) {
             seq: Some(1),
             handoff_seq: Some(1),
             assign_done_seq: None,
+            sequence_start: None,
         })
         .await
         .unwrap();
@@ -603,6 +604,51 @@ async fn a_forgejo_pull_request_is_prechecked_with_no_gh_run() {
         "{:?}",
         forgejo.unscripted()
     );
+}
+
+/// The Forgejo target's runner refuses unscoped calls. The snapshot still reads
+/// the other repository through its GitHub adapter with that profile's token.
+#[tokio::test]
+async fn a_forgejo_landing_reads_a_mixed_main_snapshot() {
+    use crate::exec::{Gh as _, GhCli, test_merge_fixture};
+    use crate::guard::{Checked, Guard};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (_, mut s) = fleet(&["alpha", "beta"], dir.path());
+    s.pins.clear();
+    crate::testutil::on_second_github_profile(&mut s, "beta", dir.path());
+    std::fs::write(dir.path().join("beta.token"), "beta-only").unwrap();
+    let script = test_merge_fixture(
+        dir.path(),
+        r#"
+test "$GH_ENTERPRISE_TOKEN" = beta-only
+case "$*" in
+    *ghe.example/api/v3/repos/*/beta/git/ref/heads/main*)
+        echo '{"object":{"sha":"2222222222222222222222222222222222222222"}}' ;;
+    *) exit 1 ;;
+esac
+"#,
+    );
+    let gh = GhCli {
+        program: script.program,
+        ..GhCli::no_github()
+    }
+    .for_landing(&s);
+    assert!(matches!(
+        gh.exec(vec!["auth".into(), "status".into()], None).await,
+        Err(crate::Error::Auth(_))
+    ));
+    let checked = Checked::new(&gh, Guard::new(None, None));
+    let forgejo = Forgejo::new(&s.full("alpha"));
+    let snapshot = crate::forge::test_transport::CURRENT
+        .scope(forgejo, crate::land::main_text(&checked, &s))
+        .await
+        .unwrap();
+    assert!(
+        snapshot.contains(&format!("alpha main {MAIN}")),
+        "{snapshot}"
+    );
+    assert!(snapshot.contains(&format!("beta main {H2}")), "{snapshot}");
 }
 
 /// One Forgejo and one GitHub repository: each Ready is routed, each read and write going

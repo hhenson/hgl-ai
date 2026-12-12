@@ -108,6 +108,8 @@ struct Remotes {
     ws: GitWorkspace,
     forge: GitEndpoint,
     mirror: GitEndpoint,
+    /// The same identity moves main and acknowledges that move through the API.
+    lander: String,
 }
 
 struct ConfirmedPull {
@@ -201,6 +203,7 @@ impl ForgejoForge<'_> {
                 auth: basic_git_auth(&token),
             },
             mirror: GitEndpoint::unauthenticated(mirror),
+            lander: token,
         })
     }
 
@@ -523,7 +526,7 @@ impl ForgejoForge<'_> {
             now if !now.eq_ignore_ascii_case(&target.head) => {
                 Finished::HeadMoved { now, shown: false }
             }
-            _ => self.mark_merged(target, merge).await?,
+            _ => self.mark_merged(target, merge, &r.lander).await?,
         };
         // 5. Both `main`s hold the merge: its staged ref is done with. A ref left behind is
         // harmless (it is in `main`), and is not an error of the landing.
@@ -541,7 +544,12 @@ impl ForgejoForge<'_> {
     }
 
     /// Mark the pull request merged by `merge`, which `main` holds, and read it back.
-    async fn mark_merged(&self, target: &LandingTarget, merge: &str) -> Result<Finished> {
+    async fn mark_merged(
+        &self,
+        target: &LandingTarget,
+        merge: &str,
+        lander: &str,
+    ) -> Result<Finished> {
         let api = self.repo_api(&target.repo)?;
         let path = format!("{api}/pulls/{}/merge", target.number);
         let body = json!({
@@ -549,7 +557,7 @@ impl ForgejoForge<'_> {
             "MergeCommitID": merge,
             "head_commit_id": target.head,
         });
-        let sent = self.send(Method::Post, &path, Some(&body)).await;
+        let sent = self.send_as(lander, Method::Post, &path, Some(&body)).await;
         // Whatever the request answered, the pull request read now says (PC-10).
         let pr = self.pr_value(&target.repo, target.number, MAX_JSON).await?;
         let merged = pr.get("merged").and_then(Value::as_bool) == Some(true)

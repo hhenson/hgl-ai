@@ -451,8 +451,8 @@ const ALLOWED_WAITS: &[(&str, &str, &str)] = &[
     ),
     (
         "crates/hgl-ai/src/cmd/gh/release_back.rs",
-        "publish",
-        "CLI release publish check poll",
+        "publish_selected",
+        "CLI release publish and bump wait for checks on one requested version (#925)",
     ),
     (
         "crates/hgl-ai/src/cmd/precheck/judgement/remote.rs",
