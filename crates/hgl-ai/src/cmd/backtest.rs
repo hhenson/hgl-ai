@@ -20,6 +20,8 @@ mod corpus;
 mod files;
 mod fixed;
 mod inbox;
+#[cfg(test)]
+mod inbox_test;
 #[cfg(all(test, feature = "integration-tests"))]
 mod live_tests;
 mod replay;
@@ -28,8 +30,6 @@ mod score;
 mod score_inbox;
 #[cfg(test)]
 mod tests;
-#[cfg(test)]
-mod tests_inbox;
 
 #[derive(clap::Args)]
 pub struct Args {
