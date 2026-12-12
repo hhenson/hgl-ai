@@ -305,4 +305,9 @@ hgl-ai note send --to controller --kind receipt --repo REPO --issue DRAFT_PR --h
 Your prompt states your round: round 1 reports every finding now; a later round
 checks the listed findings against `git diff <earlier> <head>` and that diff only
 (docs/roles.md, Review rounds).
+A review set (docs/roles.md, Review sets) is one turn for several pull requests of
+one repository, each round 1, each in its own review tree that the prompt lists.
+For each member post its own review at its head and send its own receipt in the
+form above, naming that pull request: the bridge stamps that member's head. Charge
+a finding that needs two members to the one whose diff holds it.
 Never review work you wrote, paired on or coordinated: send `blocked`.

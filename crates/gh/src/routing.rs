@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 mod checks;
 pub(crate) mod class;
 pub(crate) mod events;
+mod sets;
 pub(crate) mod stamp;
 mod watchdog;
 pub mod worker;
@@ -32,25 +33,34 @@ const MAX_OUTSTANDING_PRS: usize = 2;
 const MAX_MERGE_ONLY_COMMITS: usize = 64;
 
 /// Validate outgoing review receipts and route review traffic for automatic repos.
-pub fn redirect(g: &Github, note: &mut Note, review_task: Option<&TaskKey>) -> Result<()> {
+/// `review_tasks`: the review turn's task, then the other members of its review set
+/// (hgl-ai#1769); a receipt may name any of them.
+pub fn redirect(g: &Github, note: &mut Note, review_tasks: &[TaskKey]) -> Result<()> {
     let to_controller = note.recipient.as_str() == g.controller;
     let receipt = if note.kind == Kind::Receipt {
         let receipt = state::validate_receipt(&g.owner, note)?;
-        if let Some(task) = review_task {
+        if let Some(task) = review_tasks.first() {
             let (repo, pr) = if let Some(r) = &receipt {
                 (Some(r.repo.as_str()), r.pr)
             } else {
                 // Batch receipts name the draft PR in the envelope.
                 (note.repo.as_deref(), note.issue)
             };
-            if !repo.is_some_and(|r| {
+            let named = |task: &TaskKey| {
+                repo.is_some_and(|r| {
+                    state::receipt_repo(&g.owner, r)
+                        .is_ok_and(|r| r.eq_ignore_ascii_case(&task.repo))
+                }) && pr == task.issue
+            };
+            if review_tasks.len() > 1 && review_tasks.iter().any(named) {
+                // A member of the turn's review set.
+            } else if !repo.is_some_and(|r| {
                 state::receipt_repo(&g.owner, r).is_ok_and(|r| r.eq_ignore_ascii_case(&task.repo))
             }) {
                 return Err(invalid(
                     "receipt repository must match the current review task",
                 ));
-            }
-            if pr != task.issue {
+            } else if pr != task.issue {
                 return Err(invalid(format!(
                     "receipt names #{pr}, but the current review task is for PR #{}. Use the assigned pull request number.",
                     task.issue
@@ -482,6 +492,10 @@ enum Action {
         /// The review still out at an older head that this one replaces.
         #[serde(default)]
         retargets: Option<(Seat, String)>,
+        /// A first review's allowed seats, for a review set (hgl-ai#1769). Planned fresh each
+        /// time; never stored.
+        #[serde(skip)]
+        first: Option<First>,
     },
     MergeReview {
         pr: u64,
@@ -524,6 +538,14 @@ enum Action {
         pr: u64,
     },
     AlreadyRouted,
+}
+
+/// What a review set needs of a first review (no review of the pull request yet).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct First {
+    /// The seats of its pool and tier allowed to review it, least loaded first.
+    seats: Vec<Seat>,
+    authors: Vec<Family>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -580,7 +602,7 @@ impl ReadyHandoff {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum ReadyReason {
     RiskHigh,
     ReviewedTwice,
@@ -994,6 +1016,21 @@ impl Facts<'_> {
                 .filter(|seat| eligible(seat))
                 .min_by_key(|seat| (load(seat), *seat))
         });
+        // No review of the pull request yet: it may wait in a review set (hgl-ai#1769).
+        let first = (preferred.is_none()
+            && retargets.is_none()
+            && past.earlier.is_empty()
+            && past.reviewed_heads.is_empty()
+            && past.receipts.is_empty())
+        .then(|| {
+            let mut seats: Vec<Seat> = pool.iter().filter(|s| eligible(s)).cloned().collect();
+            seats.sort_by_key(|seat| (load(seat), seat.clone()));
+            seats.dedup();
+            First {
+                seats,
+                authors: authors.to_vec(),
+            }
+        });
         let Some(to) = to else {
             return self.handoff(past.handoff(
                 pull.number(),
@@ -1024,6 +1061,55 @@ impl Facts<'_> {
             )),
             url: pull.pr.url.clone(),
             retargets,
+            first,
+        }
+    }
+
+    /// The action for a member of a set being sent, planned again now: its set's review
+    /// while it is still a first review at the head it joined with and the set's reviewer
+    /// is still allowed for it, else what a single Ready would get (PC-1).
+    fn set_member(&self, n: &Note, m: &sets::Member, plan: &sets::Plan, action: Action) -> Action {
+        if n.head.as_deref() != Some(m.head.as_str()) {
+            return action;
+        }
+        match (plan, action) {
+            (
+                sets::Plan::Review { to, set },
+                Action::Review {
+                    pr,
+                    first: Some(first),
+                    url,
+                    ..
+                },
+            ) if pr == m.pr && first.seats.contains(to) => {
+                let key = TaskKey {
+                    repo: n.repo.clone().unwrap_or_default(),
+                    issue: pr,
+                };
+                let mut stamp = self.history.stamps.stamp(&key, to, &m.head, &url);
+                // A set holds round 1 requests only; another round goes as it is.
+                if stamp.round == 1 {
+                    stamp.set.clone_from(set);
+                }
+                Action::Review {
+                    pr,
+                    to: to.clone(),
+                    stamp: Some(stamp),
+                    url,
+                    retargets: None,
+                    first: None,
+                }
+            }
+            (sets::Plan::Handoff(reason), Action::Review { pr, .. }) if pr == m.pr => {
+                let key = TaskKey {
+                    repo: n.repo.clone().unwrap_or_default(),
+                    issue: pr,
+                };
+                let empty = PullHistory::default();
+                let past = self.history.pulls.get(&key).unwrap_or(&empty);
+                self.handoff(past.handoff(pr, &m.head, *reason))
+            }
+            (_, action) => action,
         }
     }
 
@@ -1119,7 +1205,16 @@ impl Pending {
                 label(*pr),
                 short(old)
             )),
-            Action::Review { pr, to, .. } => Some(format!("{} → review by {to}", label(*pr))),
+            Action::Review { pr, to, stamp, .. } => {
+                Some(match stamp.as_ref().and_then(|stamp| stamp.set.as_ref()) {
+                    Some(set) => format!(
+                        "{} → review by {to} in a set of {}",
+                        label(*pr),
+                        set.members.len()
+                    ),
+                    None => format!("{} → review by {to}", label(*pr)),
+                })
+            }
             Action::MergeReview { pr, to, .. } => {
                 Some(format!("{} → merge-only review by {to}", label(*pr)))
             }
@@ -1196,6 +1291,17 @@ struct Checkpoint {
     /// digest already used `after`'s ID, so this one needs its own (hgl-ai#688).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     undraft_digest: Option<u64>,
+    /// A review set member whose send the next digest reports: a set goes out in a round
+    /// that may read no note, whose `after` an earlier digest already used (hgl-ai#1769).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    set_digest: Option<u64>,
+    /// Round 1 Readys waiting for their repository's review set, by repository
+    /// (hgl-ai#1769).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    sets: BTreeMap<String, sets::Waiting>,
+    /// A due set whose members are being sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sending: Option<sets::Sending>,
     // The previous checkpoint format kept a tentative plan. Recover any message
     // it already published before processing the original input again.
     #[serde(rename = "pending", skip_serializing_if = "Option::is_none")]
@@ -1248,10 +1354,11 @@ impl Checkpoint {
         retry: bool,
     ) -> Result<()> {
         if !self.digest.is_empty() {
-            let id = match (self.checked_digest, self.undraft_digest) {
-                (Some(seq), _) => format!("coord-routing-digest-checked-{seq}"),
-                (None, Some(seq)) => format!("coord-routing-digest-undraft-{seq}"),
-                (None, None) => format!("coord-routing-digest-{}", self.after),
+            let id = match (self.checked_digest, self.undraft_digest, self.set_digest) {
+                (Some(seq), _, _) => format!("coord-routing-digest-checked-{seq}"),
+                (None, Some(seq), _) => format!("coord-routing-digest-undraft-{seq}"),
+                (None, None, Some(seq)) => format!("coord-routing-digest-set-{seq}"),
+                (None, None, None) => format!("coord-routing-digest-{}", self.after),
             };
             if !retry
                 || bus
@@ -1280,6 +1387,7 @@ impl Checkpoint {
             self.digest.clear();
             self.checked_digest = None;
             self.undraft_digest = None;
+            self.set_digest = None;
             self.save(bus, lease, revision).await?;
         }
         Ok(())
@@ -1294,7 +1402,27 @@ pub(crate) async fn round<G: Gh>(
     infos: &[PrInfo],
 ) -> Result<()> {
     // Boxed as the coordinator boxes it: tests await many rounds in one body.
-    Box::pin(round_with(gh, settings, bus, infos, &())).await
+    Box::pin(round_with(
+        gh,
+        settings,
+        bus,
+        infos,
+        &(),
+        chrono::Utc::now(),
+    ))
+    .await
+}
+
+/// A round at a scripted time: review set windows are judged against `now`.
+#[cfg(all(test, feature = "integration-tests"))]
+pub(crate) async fn round_at<G: Gh>(
+    gh: &G,
+    settings: &Settings,
+    bus: &Bus,
+    infos: &[PrInfo],
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<()> {
+    Box::pin(round_with(gh, settings, bus, infos, &(), now)).await
 }
 
 pub(crate) async fn round_with<G: Gh>(
@@ -1303,6 +1431,7 @@ pub(crate) async fn round_with<G: Gh>(
     bus: &Bus,
     infos: &[PrInfo],
     judgement: &impl Judgement,
+    now: chrono::DateTime<chrono::Utc>,
 ) -> Result<()> {
     // Without a separate coordinator seat (manual routing: the controller's own seat or a
     // reserved address) the round only records authorship; it routes nothing.
@@ -1329,7 +1458,7 @@ pub(crate) async fn round_with<G: Gh>(
         } else {
             // Boxed: the routing pass is most of this future, and a debug build gives each
             // inline await of it a separate stack slot in every caller's poll frame.
-            Box::pin(run(gh, settings, bus, infos, &lease, judgement)).await
+            Box::pin(run(gh, settings, bus, infos, &lease, judgement, now)).await
         }
     }
     .await;
@@ -1340,16 +1469,7 @@ pub(crate) async fn round_with<G: Gh>(
     let result = if result.as_ref().is_err_and(stop_round) {
         result
     } else {
-        match Box::pin(watchdog::alert(
-            gh,
-            settings,
-            bus,
-            infos,
-            &lease,
-            chrono::Utc::now(),
-        ))
-        .await
-        {
+        match Box::pin(watchdog::alert(gh, settings, bus, infos, &lease, now)).await {
             Err(e) if stop_round(&e) => Err(e),
             alerts => result.and(alerts),
         }
@@ -1441,6 +1561,7 @@ async fn run<G: Gh>(
     infos: &[PrInfo],
     lease: &LandLock,
     judgement: &impl Judgement,
+    now: chrono::DateTime<chrono::Utc>,
 ) -> Result<()> {
     let (mut c, mut revision) = if let Some(e) = bus.state_get(CHECKPOINT).await? {
         let c = serde_json::from_str::<Checkpoint>(&e.value)
@@ -1485,6 +1606,13 @@ async fn run<G: Gh>(
         let sent = bus.retained_note(pending.recipient(), seq + 1, &id).await?;
         let line = if let Some(sent) = sent {
             pending.delivered_line(&sent.note)
+        } else if c
+            .sending
+            .as_ref()
+            .is_some_and(|sending| sending.left.iter().any(|(m, _)| m.seq == seq))
+        {
+            // A member of a set being sent: the send below plans it again.
+            None
         } else {
             let (notes, _) = bus.read_page(&inbox, seq, 1).await?;
             match notes.first().filter(|item| item.seq == seq) {
@@ -1534,7 +1662,11 @@ async fn run<G: Gh>(
     }
     // A parked Ready occupies at most 43 bytes in the checkpoint map. Leave
     // ample room for the normal outbox and digest under the hub's value limit.
-    let room = 4096usize.saturating_sub(c.waiting.len() + c.drafts.len());
+    let room = 4096usize.saturating_sub(
+        c.waiting.len()
+            + c.drafts.len()
+            + c.sets.values().map(|set| set.members.len()).sum::<usize>(),
+    );
     let (notes, last) = if room == 0 {
         (Vec::new(), None)
     } else {
@@ -1581,6 +1713,7 @@ async fn run<G: Gh>(
             bus,
             lease,
             infos,
+            now,
         };
         // Boxed: two inline copies of this future overflow a test thread's stack.
         Box::pin(route.dispatch(&mut c, &mut revision, &mut facts, &item, action)).await?;
@@ -1620,8 +1753,21 @@ async fn run<G: Gh>(
             bus,
             lease,
             infos,
+            now,
         };
         Box::pin(route.dispatch(&mut c, &mut revision, &mut facts, &item, action)).await?;
+    }
+    // Review sets whose window has ended or that are full, and a send a restart cut short.
+    if c.sending.is_some() || !c.sets.is_empty() {
+        let route = Route {
+            gh,
+            settings,
+            bus,
+            lease,
+            infos,
+            now,
+        };
+        Box::pin(route.send_sets(&mut c, &mut revision, &mut facts)).await?;
     }
     // Keep the digest ID tied to its routed input when the page ends with
     // controller inbox traffic. A replay can read the earlier digest itself.
@@ -1651,9 +1797,11 @@ struct Route<'r, G> {
     bus: &'r Bus,
     lease: &'r LandLock,
     infos: &'r [PrInfo],
+    /// The round's time: review set windows are judged against it.
+    now: chrono::DateTime<chrono::Utc>,
 }
 
-impl<G: Gh> Route<'_, G> {
+impl<'r, G: Gh> Route<'r, G> {
     /// Park, or record and carry out, one planned note; the checkpoint keeps the plan
     /// across the side effect.
     async fn dispatch(
@@ -1664,10 +1812,28 @@ impl<G: Gh> Route<'_, G> {
         item: &StreamNote,
         action: Action,
     ) -> Result<()> {
+        self.dispatch_planned(c, revision, facts, item, action, true)
+            .await
+    }
+
+    /// `dispatch`; with `join` a first review may wait in its repository's review set.
+    async fn dispatch_planned(
+        &self,
+        c: &mut Checkpoint,
+        revision: &mut u64,
+        facts: &mut Option<Facts<'_>>,
+        item: &StreamNote,
+        action: Action,
+        join: bool,
+    ) -> Result<()> {
         let (bus, lease) = (self.bus, self.lease);
         if let Some(pr) = screen_review(bus, &action).await? {
             c.waiting.insert(item.seq, pr);
             c.finish(item.seq, None);
+            return c.save(bus, lease, revision).await;
+        }
+        if join && let Some(line) = self.join_set(c, item, &action).await? {
+            c.finish(item.seq, Some(line));
             return c.save(bus, lease, revision).await;
         }
         c.outbox = Some(Pending::new(item, action));
@@ -1690,6 +1856,220 @@ impl<G: Gh> Route<'_, G> {
         }
         c.finish(item.seq, line);
         c.save(bus, lease, revision).await
+    }
+
+    /// A first review joins its repository's review set (hgl-ai#1769) unless the pool's
+    /// window is 0 or the pull request is small (hgl-ai#1784); then, as any other review,
+    /// it takes its pull request out of the set, so it is asked for once. The digest line
+    /// when it joins.
+    async fn join_set(
+        &self,
+        c: &mut Checkpoint,
+        item: &StreamNote,
+        action: &Action,
+    ) -> Result<Option<String>> {
+        let Action::Review { pr, first, .. } = action else {
+            return Ok(None);
+        };
+        let n = &item.note;
+        let (Some(repo), Some(head)) = (n.repo.as_deref(), n.head.as_deref()) else {
+            return Ok(None);
+        };
+        let pool = self.settings.review_pools.get(repo);
+        let window = pool.map_or(0, |pool| pool.review_window_minutes);
+        if first.is_none() || window == 0 || n.kind != Kind::Ready {
+            sets::leave(&mut c.sets, repo, *pr);
+            return Ok(None);
+        }
+        if let Some(lines) = self.small(repo, *pr, head).await? {
+            sets::leave(&mut c.sets, repo, *pr);
+            c.add_line(Some(format!(
+                "{repo}#{pr} at {head} is small ({lines} lines): reviewed at once, in no set"
+            )));
+            return Ok(None);
+        }
+        let max = pool.map_or(1, |pool| pool.review_set_max);
+        let member = sets::Member {
+            seq: item.seq,
+            pr: *pr,
+            head: head.to_owned(),
+        };
+        let size = sets::join(&mut c.sets, repo, member, self.now);
+        let ends = chrono::DateTime::from_timestamp(c.sets[repo].ends(window), 0)
+            .map_or_else(String::new, |t| t.format("%H:%MZ").to_string());
+        Ok(Some(format!(
+            "{repo}#{pr} at {head} → waiting for a review set ({size} of {max}, sent by {ends})"
+        )))
+    }
+
+    /// The changed lines of `pr` at `head` against `main` when the pull request is small;
+    /// `None` when it is not, or when its size cannot be read (it then waits in a set).
+    async fn small(&self, repo: &str, pr: u64, head: &str) -> Result<Option<u64>> {
+        let limit = self.settings.gates.get(repo).map_or_else(
+            || hgl_ai_config::RepoGate::default().small_lines,
+            |g| g.small_lines,
+        );
+        if limit == 0 {
+            return Ok(None);
+        }
+        let read = async {
+            let main = crate::gate::main_head(self.gh, self.settings, repo).await?;
+            crate::forge::for_repo(self.gh, self.settings, repo)?
+                .pull_diff_stats(repo, pr, &main, head)
+                .await
+        };
+        match read.await {
+            Ok(files) => {
+                let (added, deleted) = files.iter().fold((0u64, 0u64), |(a, d), f| {
+                    (a.saturating_add(f.additions), d.saturating_add(f.deletions))
+                });
+                Ok(hgl_ai_config::is_small(added, deleted, limit)
+                    .then(|| added.saturating_add(deleted)))
+            }
+            Err(e) if stop_round(&e) => Err(e),
+            Err(e) => {
+                tracing::warn!(repo, pr, error = %e, "reading the size of a Ready; it waits in a review set");
+                Ok(None)
+            }
+        }
+    }
+
+    /// Send each review set that is due: its window has ended, it is full, or its pool no
+    /// longer routes. A send a restart cut short is finished first.
+    async fn send_sets(
+        &self,
+        c: &mut Checkpoint,
+        revision: &mut u64,
+        facts: &mut Option<Facts<'r>>,
+    ) -> Result<()> {
+        if c.sending.is_some() {
+            self.send_left(c, revision, facts, true).await?;
+        }
+        let due: Vec<String> = c
+            .sets
+            .iter()
+            .filter(|(repo, set)| {
+                self.settings
+                    .review_pools
+                    .get(*repo)
+                    .filter(|pool| pool.automatic(repo, &self.settings.spec_repos))
+                    .is_none_or(|pool| {
+                        set.due(self.now, pool.review_window_minutes, pool.review_set_max)
+                    })
+            })
+            .map(|(repo, _)| repo.clone())
+            .collect();
+        let inbox = [
+            self.settings.coord_seat.clone(),
+            self.settings.controller.clone(),
+        ];
+        for repo in due {
+            if facts.is_none() {
+                *facts = Some(Facts::load(self.bus, self.settings, self.infos).await?);
+            }
+            let f = facts.as_ref().expect("loaded");
+            let mut candidates = Vec::new();
+            let mut alone = Vec::new();
+            for m in &c.sets[&repo].members {
+                let (notes, _) = self.bus.read_page(&inbox, m.seq, 1).await?;
+                let still_first = match notes.first().filter(|item| item.seq == m.seq) {
+                    Some(item) if item.note.head.as_deref() == Some(m.head.as_str()) => {
+                        match f.plan(self.gh, &item.note).await? {
+                            Action::Review {
+                                pr,
+                                first: Some(first),
+                                ..
+                            } if pr == m.pr => Some(first),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                match still_first {
+                    Some(first) => candidates.push(sets::Candidate {
+                        member: m.clone(),
+                        authors: first.authors,
+                        seats: first.seats,
+                    }),
+                    None => alone.push((m.clone(), sets::Plan::Single)),
+                }
+            }
+            let load = |seat: &Seat| f.history.load(seat, &repo, 0);
+            let parts = sets::split(&candidates, load);
+            let mut left = sets::plans(&candidates, &parts, load, MAX_OUTSTANDING_PRS);
+            left.extend(alone);
+            c.sets.remove(&repo);
+            c.sending = Some(sets::Sending { repo, left });
+            c.save(self.bus, self.lease, revision).await?;
+            self.send_left(c, revision, facts, false).await?;
+        }
+        Ok(())
+    }
+
+    /// Send the members of the set being sent, in order, each removed once it is out.
+    /// `resumed`: a restart cut the send short, so a member may be out already.
+    async fn send_left(
+        &self,
+        c: &mut Checkpoint,
+        revision: &mut u64,
+        facts: &mut Option<Facts<'r>>,
+        resumed: bool,
+    ) -> Result<()> {
+        let inbox = [
+            self.settings.coord_seat.clone(),
+            self.settings.controller.clone(),
+        ];
+        while let Some(sending) = &c.sending {
+            let repo = sending.repo.clone();
+            let Some((m, plan)) = sending.left.first().cloned() else {
+                c.sending = None;
+                c.save(self.bus, self.lease, revision).await?;
+                break;
+            };
+            let id = routed_id(m.seq);
+            let out = resumed
+                && self
+                    .bus
+                    .retained_note(None, m.seq + 1, &id)
+                    .await?
+                    .is_some();
+            if !out {
+                let (notes, _) = self.bus.read_page(&inbox, m.seq, 1).await?;
+                match notes.into_iter().find(|item| item.seq == m.seq) {
+                    Some(item) => {
+                        if facts.is_none() {
+                            *facts = Some(Facts::load(self.bus, self.settings, self.infos).await?);
+                        }
+                        let f = facts.as_ref().expect("loaded");
+                        let planned = f.plan(self.gh, &item.note).await?;
+                        let action = f.set_member(&item.note, &m, &plan, planned);
+                        Box::pin(self.dispatch_planned(c, revision, facts, &item, action, false))
+                            .await?;
+                        // A restart between a member's note and its removal from the send.
+                        #[cfg(test)]
+                        if self.bus.state_get("test.fault.set-send").await?.is_some() {
+                            return Err(invalid("stopped after sending a review set member"));
+                        }
+                    }
+                    None => {
+                        tracing::warn!(
+                            seq = m.seq,
+                            "a review set member's Ready is no longer retained"
+                        );
+                        c.add_line(Some(format!(
+                            "{repo}#{} → Ready at note {} expired while waiting for its review set; route it by hand",
+                            m.pr, m.seq
+                        )));
+                    }
+                }
+            }
+            if let Some(sending) = &mut c.sending {
+                sending.left.retain(|(left, _)| left.seq != m.seq);
+            }
+            c.set_digest = Some(m.seq);
+            c.save(self.bus, self.lease, revision).await?;
+        }
+        Ok(())
     }
 }
 
@@ -3049,7 +3429,7 @@ mod tests {
         note.body = serde_json::to_string(&receipt).unwrap();
         for issue in [647, 0] {
             note.issue = issue;
-            let error = redirect(&g, &mut note, Some(&task)).unwrap_err();
+            let error = redirect(&g, &mut note, std::slice::from_ref(&task)).unwrap_err();
             assert!(
                 error
                     .to_string()
@@ -3057,7 +3437,7 @@ mod tests {
             );
         }
         note.issue = 650;
-        let error = redirect(&g, &mut note, Some(&task)).unwrap_err();
+        let error = redirect(&g, &mut note, std::slice::from_ref(&task)).unwrap_err();
         assert!(
             error
                 .to_string()
@@ -3066,8 +3446,49 @@ mod tests {
         receipt.pr = 650;
         note.body = serde_json::to_string(&receipt).unwrap();
         note.issue = 0;
-        redirect(&g, &mut note, Some(&task)).unwrap();
+        redirect(&g, &mut note, std::slice::from_ref(&task)).unwrap();
         assert_eq!(note.issue, 650);
+    }
+
+    /// hgl-ai#1769: a review set turn's receipt may name any member of the set, and no
+    /// pull request outside it.
+    #[test]
+    fn a_set_turn_accepts_a_receipt_for_each_member_and_no_other() {
+        let g = Github::default();
+        let task = |issue| TaskKey {
+            repo: "alpha".into(),
+            issue,
+        };
+        let tasks = [task(650), task(651)];
+        let mut receipt = state::parse_receipt(&crate::testutil::fixture("receipt.json")).unwrap();
+        let mut note = Note::new(
+            receipt.reviewer.clone(),
+            Seat::new(&g.controller).unwrap(),
+            Kind::Receipt,
+            "",
+        );
+        note.repo = Some("alpha".into());
+        note.head = Some(receipt.head.clone());
+        for pr in [650, 651] {
+            receipt.pr = pr;
+            note.body = serde_json::to_string(&receipt).unwrap();
+            note.issue = pr;
+            redirect(&g, &mut note, &tasks).unwrap();
+            assert_eq!(note.issue, pr);
+        }
+        receipt.pr = 652;
+        note.body = serde_json::to_string(&receipt).unwrap();
+        note.issue = 652;
+        let error = redirect(&g, &mut note, &tasks).unwrap_err().to_string();
+        assert!(
+            error.contains("current review task is for PR #650"),
+            "{error}"
+        );
+        // Without the set, the second member is refused as before.
+        receipt.pr = 651;
+        note.body = serde_json::to_string(&receipt).unwrap();
+        note.issue = 651;
+        assert!(redirect(&g, &mut note, &tasks[..1]).is_err());
     }
 
     #[test]
@@ -3075,7 +3496,7 @@ mod tests {
         let mut s = crate::testutil::settings();
         let mut n = ready(7, &"a".repeat(40));
         n.recipient = s.controller.clone();
-        redirect(&Github::default(), &mut n, None).unwrap();
+        redirect(&Github::default(), &mut n, &[]).unwrap();
         assert!(!direct_ready(&s, &n, None));
         s.review_pools.insert(
             "alpha".into(),
@@ -3112,7 +3533,7 @@ mod tests {
             n
         };
         let mut ready = make(Kind::Ready, "hgl-compiler", "Ready");
-        redirect(&g, &mut ready, None).unwrap();
+        redirect(&g, &mut ready, &[]).unwrap();
         assert_eq!(ready.recipient.as_str(), g.coord_seat);
 
         for mut n in [
@@ -3123,7 +3544,7 @@ mod tests {
             make(Kind::Question, "hgl-compiler", "Question"),
         ] {
             let original = n.clone();
-            redirect(&g, &mut n, None).unwrap();
+            redirect(&g, &mut n, &[]).unwrap();
             assert_eq!(n, original);
         }
     }
@@ -3168,7 +3589,7 @@ mod tests {
             note.head = Some(head.clone());
             note.repo = repo;
             note.issue = issue;
-            redirect(&g, &mut note, None).unwrap();
+            redirect(&g, &mut note, &[]).unwrap();
             assert_eq!(note.recipient.as_str(), g.coord_seat);
             assert_eq!(
                 state::routed_receipt(&g.owner, &note),
@@ -3183,7 +3604,7 @@ mod tests {
         let available = hgl_ai_bus::MAX_NOTE_BYTES - serde_json::to_vec(&ready).unwrap().len();
         ready.body.push_str(&"x".repeat(available));
         check_note(&ready).unwrap();
-        assert!(redirect(&g, &mut ready, None).is_err());
+        assert!(redirect(&g, &mut ready, &[]).is_err());
         assert_eq!(ready.recipient.as_str(), "controller");
     }
 
@@ -3220,7 +3641,7 @@ mod tests {
             ("alpha", Some(qualified.as_str())),
         ] {
             let mut note = make(body, "Claude", envelope);
-            redirect(&g, &mut note, None).unwrap();
+            redirect(&g, &mut note, &[]).unwrap();
             assert_eq!(note.recipient.as_str(), g.coord_seat);
             assert_eq!(note.repo.as_deref(), Some("alpha"));
             assert_eq!(
@@ -3245,7 +3666,7 @@ mod tests {
         ] {
             let mut note = make(repo, family, envelope);
             let original = note.clone();
-            let error = redirect(&g, &mut note, None).unwrap_err().to_string();
+            let error = redirect(&g, &mut note, &[]).unwrap_err().to_string();
             assert!(error.contains(expected));
             assert!(!error.contains("secret"));
             assert_eq!(note, original);
@@ -3492,6 +3913,91 @@ mod tests {
                 (action, expected) => panic!("{action:?} for {labels:?}, expected {expected:?}"),
             }
         }
+    }
+
+    /// hgl-ai#1769: a first review carries its allowed seats for a review set; a pull request
+    /// reviewed before does not. A set member keeps its set's reviewer while that reviewer is
+    /// still allowed and its head has not moved.
+    #[tokio::test]
+    async fn a_first_review_carries_its_seats_and_a_set_member_keeps_its_reviewer() {
+        let gh = crate::exec::fake::FakeGh::default();
+        let (old, head) = ("a".repeat(40), "b".repeat(40));
+        let (mut s, mut infos) = (crate::testutil::settings(), Vec::new());
+        let mut f = facts(
+            &mut s,
+            &mut infos,
+            &[(7, &head, "codex/q980-fix")],
+            &[(980, "codex/q980-fix")],
+        );
+        let (r1, r2) = (Seat::new("r1").unwrap(), Seat::new("r2").unwrap());
+        let n = ready(980, &head);
+        let Action::Review {
+            first: Some(first), ..
+        } = f.plan(&gh, &n).await.unwrap()
+        else {
+            panic!("a first review")
+        };
+        assert_eq!(first.seats, [r1.clone(), r2.clone()]);
+        assert_eq!(first.authors, [Family::Gpt]);
+        let m = sets::Member {
+            seq: 3,
+            pr: 7,
+            head: head.clone(),
+        };
+        let set = sets::review_set(&[
+            &m,
+            &sets::Member {
+                seq: 4,
+                pr: 8,
+                head: old.clone(),
+            },
+        ]);
+        let plan = sets::Plan::Review {
+            to: r2.clone(),
+            set: set.clone(),
+        };
+        let planned = f.plan(&gh, &n).await.unwrap();
+        match f.set_member(&n, &m, &plan, planned) {
+            Action::Review {
+                to,
+                stamp: Some(stamp),
+                ..
+            } => {
+                assert_eq!(to, r2, "the set's reviewer, not the least loaded");
+                assert_eq!(stamp.round, 1);
+                assert_eq!(stamp.set, set);
+            }
+            other => panic!("{other:?}"),
+        }
+        // A seat the member no longer allows: it goes as a single Ready would.
+        let gone = sets::Plan::Review {
+            to: Seat::new("r9").unwrap(),
+            set: set.clone(),
+        };
+        let planned = f.plan(&gh, &n).await.unwrap();
+        assert!(matches!(
+            f.set_member(&n, &m, &gone, planned),
+            Action::Review { to, stamp: Some(stamp), .. } if to == r1 && stamp.set.is_none()
+        ));
+        // A full reviewer hands it to the controller.
+        let planned = f.plan(&gh, &n).await.unwrap();
+        assert!(matches!(
+            f.set_member(&n, &m, &sets::Plan::Handoff(ReadyReason::AtCapacity), planned),
+            Action::Forward { ready: Some(h), .. } if matches!(h.reason, ReadyReason::AtCapacity)
+        ));
+        // Reviewed before: no longer a first review.
+        let key = TaskKey {
+            repo: "alpha".into(),
+            issue: 7,
+        };
+        let past = f.history.pulls.entry(key).or_default();
+        past.reviews.insert((old.clone(), r1.clone()), 1);
+        past.receipts.insert((old, r1), (2, Verdict::Findings));
+        f.history.keep_current(&f.pulls);
+        assert!(matches!(
+            f.plan(&gh, &n).await.unwrap(),
+            Action::Review { first: None, .. }
+        ));
     }
 
     #[test]

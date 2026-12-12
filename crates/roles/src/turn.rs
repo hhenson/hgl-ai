@@ -334,6 +334,27 @@ impl Service {
     }
 }
 
+/// Remove a seat's review tree of `task` and its record, so a new request starts fresh.
+async fn clear_review<B: BusApi>(
+    host: &Bridge<B>,
+    bus: &B,
+    trees: &Arc<hgl_ai_tree::Trees>,
+    seat: &Seat,
+    task: &TaskKey,
+) -> Result<(), String> {
+    let (trees, s, t) = (trees.clone(), seat.clone(), task.clone());
+    match tokio::task::spawn_blocking(move || trees.remove(&s, &t, true)).await {
+        Ok(Ok(Some(rm))) => {
+            let _reg = host.registry_lock(&rm.key).await;
+            let _ = bus.tree_del(&rm.key).await;
+            Ok(())
+        }
+        Ok(Ok(None)) => Ok(()),
+        Ok(Err(e)) => Err(format!("removing the previous review tree: {e}")),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 pub(crate) struct Execution<'a, B: BusApi> {
     pub host: &'a Bridge<B>,
     pub cfg: &'a Config,
@@ -352,6 +373,61 @@ impl<B: BusApi> Execution<'_, B> {
             tracing::warn!(%task, "reading HGL_TREES for the task's class: {e}");
             Vec::new()
         })
+    }
+
+    /// The other review trees of a review set (hgl-ai#1769): each made fresh, as a
+    /// review's own tree is, and registered, with its turn lock held for the turn. A tree
+    /// another process still holds is left as it is and the set's turn is `Busy`, so the
+    /// whole set waits and runs again.
+    async fn set_trees(
+        &self,
+        seat: &Seat,
+        job: &Job,
+    ) -> Result<(Vec<(PathBuf, hgl_ai_tree::TaskFile)>, Vec<FileLock>), Outcome> {
+        let mut dirs = Vec::with_capacity(job.set_trees.len());
+        let mut locks = Vec::with_capacity(job.set_trees.len());
+        // Every existing tree's lock first: a busy one stops the set before any is touched.
+        for (_, task, _) in &job.set_trees {
+            let dir = self
+                .trees
+                .layout()
+                .task_dir(seat, task, true)
+                .map_err(|e| Outcome::PrepFailed(e.to_string()))?;
+            if dir.exists() {
+                locks.push(take_lock(&dir).await?);
+            }
+            dirs.push(dir);
+        }
+        let mut made = Vec::with_capacity(job.set_trees.len());
+        for ((seq, task, create), dir) in job.set_trees.iter().zip(&dirs) {
+            if dir.join(TASK_FILE).exists() {
+                clear_review(self.host, self.bus, self.trees, seat, task)
+                    .await
+                    .map_err(Outcome::PrepFailed)?;
+            }
+            let trees = self.trees.clone();
+            let (s, t, c, seq) = (seat.clone(), task.clone(), create.clone(), *seq);
+            let created = tokio::task::spawn_blocking(move || {
+                trees.create_for_checked(&s, &t, &c, seq, &|| None, &|_| Ok(true))
+            })
+            .await
+            .map_err(|e| Outcome::PrepFailed(e.to_string()))?
+            .map_err(|e| Outcome::PrepFailed(format!("the review tree of {task}: {e}")))?;
+            if !created.reused
+                && let Err(e) = self.bus.tree_put(&created.record).await
+            {
+                tracing::warn!(key = %created.record.key(), "registering: {e}");
+            }
+            // The new tree's own lock file; the old one went with the old tree.
+            if !locks
+                .iter()
+                .any(|l| same_file(l, &created.dir.join(lock::TURN_LOCK)))
+            {
+                locks.push(take_lock(&created.dir).await?);
+            }
+            made.push((created.dir, created.file));
+        }
+        Ok((made, locks))
     }
 
     pub(crate) async fn turn(&self, mut job: Job) -> TurnOut {
@@ -659,6 +735,24 @@ impl<B: BusApi> Execution<'_, B> {
         }
         // The task's class (docs/roles.md §3), recorded in its tree; an inbox turn has none.
         let mut file = file;
+        // A review set's other trees, each made fresh beside this one (hgl-ai#1769).
+        // `_set_locks` lives to the end of the turn, as the turn's own lock does.
+        let (set_trees, _set_locks) = match self.set_trees(&name, job).await {
+            Ok(trees) => trees,
+            Err(outcome) => return outcome,
+        };
+        if let Some(f) = file.as_mut().filter(|_| !set_trees.is_empty()) {
+            f.set = set_trees
+                .iter()
+                .map(|(_, t)| hgl_ai_proto::SetMember {
+                    pr: t.issue,
+                    head: t.head.clone().unwrap_or_default(),
+                })
+                .collect();
+            if let Err(e) = hgl_ai_tree::write_task(&dir, f) {
+                return Outcome::PrepFailed(format!("recording the review set: {e}"));
+            }
+        }
         let (class, class_seq) = match (file.as_ref(), start) {
             (Some(_), Some((from, made_by))) => task_class(from, &job.notes, made_by),
             (Some(f), None) => task_class((f.class, f.class_seq), &job.notes, None),
@@ -681,6 +775,7 @@ impl<B: BusApi> Execution<'_, B> {
                 (dir.join("src"), w)
             }
         };
+        writable.extend(set_trees.iter().map(|(d, _)| d.clone()));
         if self.cfg.builder.worktree {
             match self
                 .cfg
@@ -869,6 +964,7 @@ impl<B: BusApi> Execution<'_, B> {
                 resolved_receipts: &job.resolved_receipts,
                 builder_worktree: self.cfg.builder.worktree,
                 seat_builds: seat_builds.as_deref(),
+                set: &set_trees,
             },
             &items,
         );
@@ -922,6 +1018,7 @@ impl<B: BusApi> Execution<'_, B> {
         let turn_send = crate::note_send::TurnContext {
             seat: name.clone(),
             task: file.clone(),
+            set: set_trees.iter().map(|(_, t)| t.clone()).collect(),
             checkout: cwd.clone(),
             git: self.trees.git().clone(),
             family: r.family.to_string(),
@@ -1583,6 +1680,7 @@ mod tests {
             conflicts: Vec::new(),
             stamp: None,
             earlier_fetched: false,
+            set: Vec::new(),
             sessions: Default::default(),
             seq: None,
             families: Vec::new(),

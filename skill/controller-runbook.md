@@ -19,6 +19,8 @@ Reviewer choice:
 - By hand: the first matching `[[fleet.prefer]]` row whose work starts `review:`, within its hours, following its note.
 - With the review bot off, reviewer seats are the review; old bot threads on every PR, routine or substantive, go where any `review:` row's note says, whichever row picked the reviewer.
 
+Review waiting: a small pull request (40 changed lines or fewer, `docs/roles.md`, Small pull requests) goes to one reviewer at Ready and waits for no review set or batch; you may still put it in a batch that is going out anyway, and say so on the pull request. Round 1 Readys of a routed repository wait in its review set up to its window (`docs/roles.md`, Review sets): a Ready in the routing digest as "waiting for a review set" is routed, not stuck.
+
 Tick checklist:
 1. Every Ready with no routing decision, or an `escalate` one, gets a reviewer (`hgl-ai route list`); route by hand Readys from hosts without routing config.
 2. Every findings receipt not yet sent back goes to its author, addressed to the task issue.

@@ -15,6 +15,9 @@ use hgl_ai_tree::{Git, TaskFile};
 pub struct TurnContext {
     pub seat: Seat,
     pub task: Option<TaskFile>,
+    /// The other trees of the review set this turn reviews (hgl-ai#1769): a receipt
+    /// naming one of their pull requests is stamped from that tree.
+    pub set: Vec<TaskFile>,
     /// The checkout whose `HEAD` an implementor Ready reports, and whose cleanliness
     /// and pushed branch the Ready check reads: `<task dir>/src`, or the inbox.
     pub checkout: PathBuf,
@@ -43,7 +46,14 @@ impl TurnContext {
         if draft.kind == Kind::Review {
             note.review = draft.review.clone();
         }
-        match &self.task {
+        // A review set's receipt names its member; that member's tree is its header.
+        let task = match &self.task {
+            Some(task) if task.review && draft.kind == Kind::Receipt => {
+                Some(set_member(&draft.body, &self.set).unwrap_or(task))
+            }
+            task => task.as_ref(),
+        };
+        match task {
             Some(task) => {
                 // The task record is the header: an agent's claim can never replace it,
                 // and a note about another issue names it in the body.
@@ -93,7 +103,7 @@ impl TurnContext {
         note.check_send().map_err(refusal)?;
         let main = match draft.kind {
             Kind::Ready => self.main_at(bus, note.repo.as_deref()).await,
-            Kind::Receipt => self.task.as_ref().and_then(|task| task.main.clone()),
+            Kind::Receipt => task.and_then(|task| task.main.clone()),
             _ => None,
         };
         let receipt = bus
@@ -134,6 +144,16 @@ impl TurnContext {
         }
         None
     }
+}
+
+/// The set member a receipt body (PROTO-19 JSON) names by repository and pull request.
+fn set_member<'a>(body: &str, set: &'a [TaskFile]) -> Option<&'a TaskFile> {
+    if set.is_empty() {
+        return None;
+    }
+    let (repo, pr) = hgl_ai_proto::review_stamp::receipt_names(body)?;
+    set.iter()
+        .find(|t| t.repo.eq_ignore_ascii_case(&repo) && t.issue == pr)
 }
 
 /// `TurnContext` plus the bridge's bus, as the endpoint's handler.
@@ -249,6 +269,7 @@ mod tests {
         TurnContext {
             seat: seat("w1"),
             task,
+            set: Vec::new(),
             checkout: f.seed.clone(),
             git: f.git.clone(),
             family: "gpt".into(),
@@ -308,6 +329,7 @@ mod tests {
         let ctx = TurnContext {
             seat: seat("controller"),
             task: None,
+            set: Vec::new(),
             checkout: tmp.path().to_path_buf(),
             git: Git::default(),
             family: "claude".into(),
@@ -350,6 +372,7 @@ mod tests {
         let ctx = TurnContext {
             seat: seat("controller"),
             task: None,
+            set: Vec::new(),
             checkout: tmp.path().to_path_buf(),
             git: Git::default(),
             family: "claude".into(),
@@ -387,6 +410,7 @@ mod tests {
             round: 2,
             earlier: Some("d".repeat(40)),
             findings: vec![],
+            set: None,
         };
         let stamped = |kind, stamp: &hgl_ai_proto::ReviewStamp| Draft {
             review: Some(stamp.clone()),
@@ -420,6 +444,7 @@ mod tests {
                 Some(assigned.clone()),
                 &assigned,
             )),
+            set: Vec::new(),
             checkout: tmp.path().to_path_buf(),
             git: Git::default(),
             family: "claude".into(),
@@ -448,6 +473,65 @@ mod tests {
         assert_eq!(sent.note.issue, 1);
         assert_eq!(sent.note.head, Some(assigned));
         assert_eq!(sent.main, Some("a".repeat(40)));
+    }
+
+    /// hgl-ai#1769, the second member's receipt (note 66800 on the issue): in a review set
+    /// turn a receipt naming another member is stamped with that member's pull request,
+    /// head and main; one naming the turn's own task, or none, keeps the turn's.
+    #[tokio::test]
+    async fn a_set_receipt_is_stamped_from_the_member_it_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bus = FakeBus::default();
+        let own = "d".repeat(40);
+        let mut member = task_file(true, "review/pr", Some("e".repeat(40)), &own);
+        member.issue = 2;
+        member.main = Some("b".repeat(40));
+        let ctx = TurnContext {
+            seat: seat("r1"),
+            task: Some(task_file(true, "review/pr", Some(own.clone()), &own)),
+            set: vec![member],
+            checkout: tmp.path().to_path_buf(),
+            git: Git::default(),
+            family: "claude".into(),
+            model: "claude-opus-5-5".into(),
+            runtime: "claude".into(),
+            controller: seat("controller"),
+            triage: false,
+        };
+        let receipt = |body: &str| Draft {
+            to: seat("controller"),
+            kind: Kind::Receipt,
+            priority: NotePriority::Normal,
+            body: body.into(),
+            class: None,
+            branch: None,
+            base: None,
+            repo: None,
+            issue: None,
+            head: None,
+            from: None,
+            review: None,
+        };
+        let sent = ctx
+            .send(
+                &bus,
+                receipt(r#"{"repo":"owner/demo","pr":2,"verdict":"clean"}"#),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sent.note.issue, 2);
+        assert_eq!(sent.note.head, Some("e".repeat(40)));
+        assert_eq!(sent.main, Some("b".repeat(40)));
+        for body in [
+            r#"{"repo":"demo","pr":1,"verdict":"clean"}"#,
+            r#"{"repo":"other","pr":2,"verdict":"clean"}"#,
+            "not json",
+        ] {
+            let sent = ctx.send(&bus, receipt(body)).await.unwrap();
+            assert_eq!(sent.note.issue, 1, "{body}");
+            assert_eq!(sent.note.head, Some(own.clone()));
+            assert_eq!(sent.main, Some("a".repeat(40)));
+        }
     }
 
     #[tokio::test]
@@ -511,6 +595,7 @@ mod tests {
         let ctx = TurnContext {
             seat: seat("controller"),
             task: None,
+            set: Vec::new(),
             checkout: tmp.path().to_path_buf(),
             git: Git::default(),
             family: "claude".into(),

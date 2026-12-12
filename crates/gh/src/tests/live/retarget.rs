@@ -20,6 +20,8 @@ async fn coordinator_drops_superseded_heads_and_retargets_reviews() {
     let (r1, r2, w1) = (seat("r1"), seat("r2"), seat("w1"));
     let pool = ReviewPool {
         seats: vec![r1.clone(), r2.clone()],
+        // These cases test the review sent at Ready: no review set window.
+        review_window_minutes: 0,
         ..Default::default()
     };
     s.review_pools.insert("alpha".into(), pool.clone());

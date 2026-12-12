@@ -381,6 +381,7 @@ fn review_tree_fetches_the_earlier_head_of_the_stamp() {
         round: 2,
         earlier: Some(earlier.to_string()),
         findings: vec![],
+        set: None,
     };
     let e = env();
     // The earlier head is on a branch of its own, not under the head: only a fetch brings it.

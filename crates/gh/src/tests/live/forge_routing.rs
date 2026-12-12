@@ -215,6 +215,8 @@ fn fleet(repos: &[&str], dir: &std::path::Path) -> (Config, Settings) {
             r.to_string(),
             ReviewPool {
                 seats: vec![seat("r1"), seat("r2")],
+                // These cases test the review sent at Ready: no review set window.
+                review_window_minutes: 0,
                 ..Default::default()
             },
         );
@@ -285,7 +287,7 @@ async fn hosts_and_trees(b: &Bus, repos: &[&str]) {
 
 /// A note as `hgl-ai note send` sends it: redirected by the configuration first.
 async fn send(b: &Bus, cfg: &Config, mut n: Note) -> u64 {
-    crate::routing::redirect(&cfg.github, &mut n, None).unwrap();
+    crate::routing::redirect(&cfg.github, &mut n, &[]).unwrap();
     b.send(&n).await.unwrap().seq
 }
 

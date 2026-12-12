@@ -251,6 +251,7 @@ fn triage_prompt(t: &TriageItem, model: &Model, coord: &Seat) -> String {
         resolved_receipts: &no_receipts,
         builder_worktree: false,
         seat_builds: None,
+        set: &[],
     };
     let mut s = prompt::build(&ctx, &[(0, 1, &note)]);
     let issue = serde_json::json!({

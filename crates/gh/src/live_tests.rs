@@ -758,5 +758,9 @@ mod power;
 mod routing_tiers;
 
 #[cfg(feature = "integration-tests")]
+#[path = "tests/live/review_sets.rs"]
+mod review_sets;
+
+#[cfg(feature = "integration-tests")]
 #[path = "tests/live/bump_import.rs"]
 mod bump_import;

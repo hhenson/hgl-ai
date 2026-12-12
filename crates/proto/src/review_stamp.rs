@@ -26,6 +26,60 @@ pub struct ReviewStamp {
     /// The findings receipts at `earlier`, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub findings: Vec<StampedFinding>,
+    /// The review set this request belongs to (hgl-ai#1769): the bridge runs every
+    /// member's request in one turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set: Option<ReviewSet>,
+}
+
+/// Most members a review set lists.
+pub const MAX_SET_MEMBERS: usize = 16;
+
+/// Round 1 requests the coordinator sent one reviewer together, one `review` note each
+/// (hgl-ai#1769). Every member's note carries the same set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewSet {
+    /// The stream sequence of the set's first Ready: with the repository, the set's name.
+    pub id: u64,
+    /// Each member's pull request and full head, in the order the requests are sent.
+    pub members: Vec<SetMember>,
+}
+
+/// One pull request of a review set at the head it is asked at.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetMember {
+    pub pr: u64,
+    pub head: String,
+}
+
+/// The repository (bare name) and pull request a PROTO-19 receipt body names, read
+/// leniently: the full validation is the router's.
+pub fn receipt_names(body: &str) -> Option<(String, u64)> {
+    let receipt: serde_json::Value = serde_json::from_str(body.trim()).ok()?;
+    let repo = receipt.get("repo")?.as_str()?;
+    let repo = repo.rsplit_once('/').map_or(repo, |(_, name)| name);
+    Some((repo.to_owned(), receipt.get("pr")?.as_u64()?))
+}
+
+impl ReviewSet {
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        let bad = |why: &str| Err(ProtoError::Note(format!("review set: {why}")));
+        if self.members.is_empty() || self.members.len() > MAX_SET_MEMBERS {
+            return bad("1 to 16 members");
+        }
+        for (i, m) in self.members.iter().enumerate() {
+            check_head(&m.head)?;
+            if m.pr == 0 || self.members[..i].iter().any(|o| o.pr == m.pr) {
+                return bad("each member is a distinct pull request");
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether `pr` at `head` is one of the members.
+    pub fn has(&self, pr: u64, head: &str) -> bool {
+        self.members.iter().any(|m| m.pr == pr && m.head == head)
+    }
 }
 
 /// One findings receipt a request asks to be checked.
@@ -68,6 +122,12 @@ impl ReviewStamp {
         if self.findings.len() > MAX_STAMP_FINDINGS {
             return bad("too many findings");
         }
+        if let Some(set) = &self.set {
+            if self.round != 1 {
+                return bad("only round 1 requests form a set");
+            }
+            set.validate()?;
+        }
         for f in &self.findings {
             if f.text.len() > MAX_FINDING_TEXT + 3
                 || f.link.len() > MAX_FINDING_LINK + 3
@@ -87,6 +147,12 @@ impl ReviewStamp {
             s.push_str(&format!(" Earlier reviewed head: {earlier}."));
         }
         s.push('\n');
+        if let Some(set) = &self.set {
+            s.push_str(&format!(
+                "One of a review set of {} sent together: one turn, a receipt and a posted review for each.\n",
+                set.members.len()
+            ));
+        }
         for f in &self.findings {
             s.push_str(&format!(
                 "Check: receipt {} by {} ({})\n",
@@ -111,6 +177,7 @@ mod tests {
             round: 1,
             earlier: None,
             findings: vec![],
+            set: None,
         };
         first.validate().unwrap();
         let later = ReviewStamp {
@@ -122,6 +189,7 @@ mod tests {
                 "https://x/pulls/3",
                 "one\ntwo",
             )],
+            set: None,
         };
         later.validate().unwrap();
         assert_eq!(later.findings[0].text, "one\\ntwo", "escaped to one line");
@@ -143,6 +211,81 @@ mod tests {
             bad.validate().is_err(),
             "a hand-built stamp cannot break a line"
         );
+    }
+
+    #[test]
+    fn a_review_set_is_round_one_lists_distinct_members_and_names_its_own_request() {
+        let member = |pr, c: char| SetMember {
+            pr,
+            head: c.to_string().repeat(40),
+        };
+        let set = ReviewSet {
+            id: 9,
+            members: vec![member(7, 'a'), member(8, 'b')],
+        };
+        let stamp = ReviewStamp {
+            round: 1,
+            earlier: None,
+            findings: vec![],
+            set: Some(set.clone()),
+        };
+        stamp.validate().unwrap();
+        assert!(stamp.body_lines().contains("One of a review set of 2"));
+        let mut n = crate::Note::new(seat("coord"), seat("r1"), crate::Kind::Review, "Review");
+        n.repo = Some("alpha".into());
+        n.issue = 8;
+        n.head = Some("b".repeat(40));
+        n.review = Some(stamp.clone());
+        n.validate().unwrap();
+        n.head = Some("c".repeat(40));
+        assert!(n.validate().is_err(), "its own head must be listed");
+        n.head = Some("b".repeat(40));
+        n.issue = 9;
+        assert!(n.validate().is_err(), "its own pull request must be listed");
+        for bad in [
+            ReviewSet {
+                id: 9,
+                members: vec![],
+            },
+            ReviewSet {
+                id: 9,
+                members: vec![member(7, 'a'), member(7, 'b')],
+            },
+            ReviewSet {
+                id: 9,
+                members: vec![SetMember {
+                    pr: 7,
+                    head: "abc".into(),
+                }],
+            },
+            ReviewSet {
+                id: 9,
+                members: (1..=17).map(|pr| member(pr, 'a')).collect(),
+            },
+        ] {
+            assert!(bad.validate().is_err(), "{bad:?}");
+        }
+        let later = ReviewStamp {
+            round: 2,
+            earlier: Some("a".repeat(40)),
+            findings: vec![],
+            set: Some(set),
+        };
+        assert!(later.validate().is_err(), "only round 1 forms a set");
+    }
+
+    #[test]
+    fn a_receipt_names_its_repository_and_pull_request() {
+        assert_eq!(
+            receipt_names(r#" {"repo":"owner/alpha","pr":7} "#),
+            Some(("alpha".into(), 7))
+        );
+        assert_eq!(
+            receipt_names(r#"{"repo":"alpha","pr":7}"#),
+            Some(("alpha".into(), 7))
+        );
+        assert_eq!(receipt_names(r#"{"repo":"alpha"}"#), None);
+        assert_eq!(receipt_names("Receipt: alpha#7"), None);
     }
 
     #[test]
