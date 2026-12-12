@@ -220,6 +220,45 @@ impl ReleaseWorkspace {
         Ok(links)
     }
 
+    /// Bump checked release.toml byte for byte at this immutable fork base.
+    /// Fetch history by branch so the server need not allow raw SHA fetches.
+    pub(crate) async fn release_config_at_base(fork: &GitEndpoint, base: &str) -> Result<String> {
+        hgl_ai_proto::check_head(base)?;
+        let ws = Self::new().await?;
+        let main = ws
+            .fetch_branch(fork, "main", "refs/remotes/fork/main")
+            .await?
+            .ok_or_else(|| invalid("missing fork main for release configuration recovery"))?;
+        if !ws.is_ancestor(base, &main).await? {
+            return Err(invalid(
+                "recorded release base is missing from the working fork",
+            ));
+        }
+        // Match the Contents API at bump time. Git resolves links inside
+        // the recorded tree and reports escaping or broken links as non-blobs.
+        let spec = format!("{base}:release.toml\n");
+        let info = ws
+            .run_checked(
+                &["cat-file", "--batch-check", "--follow-symlinks"],
+                None,
+                Some(spec.as_bytes()),
+            )
+            .await?;
+        let invalid_blob = || invalid("release.toml must resolve to a blob in the recorded tree");
+        let (oid, size) = info
+            .trim_end()
+            .split_once(" blob ")
+            .ok_or_else(invalid_blob)?;
+        hgl_ai_proto::check_head(oid).map_err(|_| invalid_blob())?;
+        if !size
+            .parse::<usize>()
+            .is_ok_and(|n| n <= hgl_ai_bus::MAX_VALUE_BYTES)
+        {
+            return Err(invalid("invalid release.toml size at the recorded base"));
+        }
+        ws.run_checked(&["cat-file", "blob", oid], None, None).await
+    }
+
     /// Parse `.gitmodules` at `commit` using Git's own config parser (`git config --blob`),
     /// returning `Ok(None)` when `.gitmodules` does not exist, `Ok(Some(map))` mapping
     /// `submodule_path -> url`, or an error when `.gitmodules` is malformed (FORGE-8).

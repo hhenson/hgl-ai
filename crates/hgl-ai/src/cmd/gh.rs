@@ -133,6 +133,9 @@ enum Cmd {
         /// Check all working-fork candidate mappings and both App grants, then exit before subscribing.
         #[arg(long, requires = "apps")]
         verify_credentials: bool,
+        /// Refresh source and separate tap grants for manual publication, then exit.
+        #[arg(long, requires = "apps", conflicts_with = "verify_credentials")]
+        refresh_tap: bool,
     },
     /// Serve one release-scoped fleet token on the connected systemd socket.
     ReleaseBackFleetToken {
@@ -1033,7 +1036,13 @@ pub fn run(
         Cmd::ReleaseBackWatch {
             apps,
             verify_credentials,
-        } => Box::pin(release_back::watch(ctx, apps, verify_credentials)),
+            refresh_tap,
+        } => Box::pin(release_back::watch(
+            ctx,
+            apps,
+            verify_credentials,
+            refresh_tap,
+        )),
         Cmd::ReleaseBackFleetToken { apps } => Box::pin(release_back::fleet_token(ctx, apps)),
         _ => Box::pin(run_github(ctx, args)),
     }
@@ -2392,6 +2401,7 @@ wrapper = "beta"
         let Cmd::ReleaseBackWatch {
             apps: Some(watch_apps),
             verify_credentials: false,
+            refresh_tap: false,
         } = command(watch)
         else {
             panic!("watcher must mint on delivery");
@@ -2418,9 +2428,24 @@ wrapper = "beta"
             *args.cmd,
             Cmd::ReleaseBackWatch {
                 apps: None,
-                verify_credentials: false
+                verify_credentials: false,
+                refresh_tap: false
             }
         ));
+
+        let refresh = ["hgl-ai", "gh", "release-back-watch", "--refresh-tap"];
+        assert!(crate::Cli::try_parse_from(refresh).is_err());
+        assert!(
+            crate::Cli::try_parse_from(refresh.into_iter().chain(["--apps", "apps.toml"])).is_ok()
+        );
+        assert!(
+            crate::Cli::try_parse_from(refresh.into_iter().chain([
+                "--apps",
+                "apps.toml",
+                "--verify-credentials"
+            ]))
+            .is_err()
+        );
 
         for (argv, expected_history, expected_dry_run) in [
             (
