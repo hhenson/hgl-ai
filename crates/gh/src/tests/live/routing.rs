@@ -135,6 +135,7 @@ async fn coordinator_routes_first_findings_and_keeps_escalation_with_controller(
         seq: Some(handoff),
         handoff_seq: Some(handoff),
         assign_done_seq: None,
+        sequence_start: None,
     };
     b.tree_put(&tree(&w1, 1)).await.unwrap();
 
@@ -640,6 +641,7 @@ async fn routing_replans_unsent_reviews_on_recovery() {
         seq: Some(1),
         handoff_seq: Some(1),
         assign_done_seq: None,
+        sequence_start: None,
     })
     .await
     .unwrap();
@@ -791,6 +793,7 @@ impl Parked {
             seq: Some(1),
             handoff_seq: Some(1),
             assign_done_seq: None,
+            sequence_start: None,
         })
         .await
         .unwrap();
@@ -1311,6 +1314,7 @@ async fn a_reviewers_ready_on_its_reviewed_pr_is_review_done_not_an_escalation()
         seq: Some(1),
         handoff_seq: Some(1),
         assign_done_seq: None,
+        sequence_start: None,
     })
     .await
     .unwrap();

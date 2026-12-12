@@ -1447,6 +1447,19 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
         Ok(source)
     }
 
+    /// Without GitHub's merge-state fields, so a forge behind a GitHub-shaped API answers it.
+    async fn land_pull(&self, repo: &str, number: u64) -> Result<super::LandPull> {
+        let path = format!("repos/{}/pulls/{number}", self.full(repo));
+        let text = self.read_bounded(&path, 1 << 20).await?;
+        let raw: Value =
+            serde_json::from_str(&text).map_err(|_| invalid("invalid pull request response"))?;
+        let pr = super::parse_land_pull(&raw)?;
+        if pr.number != number {
+            return Err(invalid("a pull request read answered for another number"));
+        }
+        Ok(pr)
+    }
+
     async fn pull_times(&self, repo: &str, number: u64) -> Result<super::PullTimes> {
         let path = format!("repos/{}/pulls/{number}", self.full(repo));
         super::pull_times::parse(&self.get(&path).await?, number)

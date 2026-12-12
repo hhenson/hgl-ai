@@ -1,5 +1,43 @@
 use super::*;
 
+#[cfg(feature = "integration-tests")]
+pub(super) struct WritePause {
+    target: String,
+    skip: usize,
+    barrier: Arc<tokio::sync::Barrier>,
+}
+
+#[cfg(feature = "integration-tests")]
+impl Bus {
+    /// Pause one real note publish or state CAS after all caller checks, before
+    /// submitting it. The two barrier crossings signal arrival and resumption.
+    pub fn pause_write_fixture(&self, target: &str, skip: usize) -> Arc<tokio::sync::Barrier> {
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        *self.pause.lock().unwrap() = Some(WritePause {
+            target: target.to_owned(),
+            skip,
+            barrier: barrier.clone(),
+        });
+        barrier
+    }
+
+    pub(super) async fn before_write(&self, target: &str) {
+        let barrier = {
+            let mut pending = self.pause.lock().unwrap();
+            let Some(pause) = pending.as_mut().filter(|p| p.target == target) else {
+                return;
+            };
+            if pause.skip > 0 {
+                pause.skip -= 1;
+                return;
+            }
+            pending.take().unwrap().barrier
+        };
+        barrier.wait().await;
+        barrier.wait().await;
+    }
+}
+
 impl Bus {
     /// Whether `key` holds a value, whatever its bytes: not decoded, so a value that is not
     /// UTF-8 still counts. Only a store failure is an error.
@@ -51,6 +89,8 @@ impl Bus {
         }
         check_value_size(key, value.len())?;
         let store = self.store(&self.state, KV_STATE).await?;
+        #[cfg(feature = "integration-tests")]
+        self.before_write(key).await;
         self.guarded(&self.kv_subject(KV_STATE, key), async {
             store
                 .update(key, value.as_bytes().to_vec().into(), revision)
