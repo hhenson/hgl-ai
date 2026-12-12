@@ -2887,9 +2887,12 @@ fn unconfirmed(e: &str) -> Duration {
 /// hgl-ai#1582: the stop path is on the service's own deadlines, not on the hub's
 /// request timeout. After the cut it takes the refresh's half-`max_age` deadline (2 s
 /// here), the inbox read in flight, the running step's kill, and the cancelled job's hub
-/// writes bounded by `HUB_SIGNALS`; the unit tests hold each bound under paused time
-/// (hgl-ai#305, hgl-ai#1699). Both waits here are generous watchdogs (AGENTS.md): a host
-/// loaded by the rest of `--test jobs` must make the test slower, not fail it.
+/// writes bounded by `HUB_SIGNALS`; unit tests hold the stop budget under paused time
+/// (hgl-ai#305, hgl-ai#1699) and the deadline arithmetically
+/// (`a_lease_unconfirmed_for_half_its_max_age_stops_the_lane`), which covers the upper
+/// bound this live run cannot assert without a loaded host stretching it. Both waits here
+/// are generous watchdogs (AGENTS.md): a host loaded by the rest of `--test jobs` must
+/// make the test slower, not fail it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_partitioned_builder_stops_before_its_lease_expires() {
     let Some(mut r) = Rig::start_with(Opts {
@@ -2901,19 +2904,23 @@ async fn a_partitioned_builder_stops_before_its_lease_expires() {
     else {
         return;
     };
-    let slow = "repo = \"demo\"\n[[step]]\nname = \"check\"\nrun = \"sleep 30\"\nmemcap_gb = 1\ntime = \"2m\"\n";
+    let slow = "repo = \"demo\"\n[[step]]\nname = \"check\"\nrun = \"echo started; sleep 30\"\nmemcap_gb = 1\ntime = \"2m\"\n";
     store::recipe_put(&r.bus, slow, None).await.unwrap();
     let job = r.job("20261127-140000-bbbbbb", &r.heads[0]);
-    // The launcher makes the step's log as it starts the child, on this host. Unlike the
-    // hub's running record, that cannot be lost to a slow hub write when the rest of
-    // `--test jobs` loads the machine.
+    // The child's own marker in the step's log, on this host: the launcher makes the log
+    // before it spawns, so its existence alone could cut the hub before the step runs.
+    // Unlike the hub's running record, a line the child wrote cannot be lost to a slow
+    // hub write when the rest of `--test jobs` loads the machine.
     let step_log = r
         .root
         .join("work/builder/logs/lab1")
         .join(&job.id)
         .join("check.log");
     r.send(&job).await;
-    until("the step did not start", || async { step_log.is_file() }).await;
+    until("the step did not start", || async {
+        std::fs::read_to_string(&step_log).is_ok_and(|text| text.contains("started"))
+    })
+    .await;
     r.cut
         .as_ref()
         .unwrap()
