@@ -303,6 +303,8 @@ async fn evicted_release_revision_follows_only_in_tree_release_links_at_base() {
 
 /// Scripted `ReleaseForgePort` backed by local bare repositories and an in-memory PR table.
 struct ScriptedPort {
+    version_blocked: Mutex<bool>,
+    closed_version: Mutex<Option<(u64, String, String)>>,
     urls: BTreeMap<String, String>,
     prs: Mutex<BTreeMap<(String, String), MergedPullRequest>>,
     strict_prs: bool,
@@ -311,6 +313,8 @@ struct ScriptedPort {
 impl ScriptedPort {
     fn new(urls: impl IntoIterator<Item = (&'static str, String)>) -> Self {
         Self {
+            version_blocked: Mutex::new(false),
+            closed_version: Mutex::new(None),
             urls: urls.into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
             prs: Mutex::new(BTreeMap::new()),
             strict_prs: false,
@@ -331,6 +335,32 @@ impl ScriptedPort {
 }
 
 impl ReleaseForgePort for ScriptedPort {
+    fn check_version_blockers<'a>(&'a self, _repo: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            if *self.version_blocked.lock().unwrap() {
+                return Err(crate::invalid("open release-blocker"));
+            }
+            Ok(())
+        })
+    }
+
+    fn closed_version_pull<'a>(
+        &'a self,
+        _repo: &'a str,
+        number: u64,
+        branch: &'a str,
+        head: &'a str,
+    ) -> BoxFuture<'a, Result<bool>> {
+        Box::pin(async move {
+            Ok(self
+                .closed_version
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|(n, b, h)| *n == number && b == branch && h == head))
+        })
+    }
+
     fn git_endpoint(&self, repo: &str) -> Result<GitEndpoint> {
         let url = self
             .urls
@@ -1079,6 +1109,12 @@ async fn bound_version_commit_caps_m_until_confirmed_or_superseded() {
     store.set_bump(
         "delta",
         BumpBinding {
+            name: None,
+            base: None,
+            head: None,
+            pr: None,
+            target: None,
+            public_target: None,
             next: "2.0.0".into(),
             tag: "v2.0.0".into(),
             landed: Some(m_ver.clone()),
@@ -1126,6 +1162,12 @@ async fn bound_version_commit_caps_m_until_confirmed_or_superseded() {
     store.set_bump(
         "delta",
         BumpBinding {
+            name: None,
+            base: None,
+            head: None,
+            pr: None,
+            target: None,
+            public_target: None,
             next: "2.0.0".into(),
             tag: "v2.0.0".into(),
             landed: Some(m_ver.clone()),
@@ -1145,6 +1187,12 @@ async fn bound_version_commit_caps_m_until_confirmed_or_superseded() {
     store.set_bump(
         "delta",
         BumpBinding {
+            name: None,
+            base: None,
+            head: None,
+            pr: None,
+            target: None,
+            public_target: None,
             next: "2.0.0".into(),
             tag: "v2.0.0".into(),
             landed: Some(m_ver.clone()),
@@ -1361,6 +1409,7 @@ fn per_repo_profile_and_credential_isolation() {
         repos: BTreeMap::from([(
             "gamma".into(),
             ReleaseRepoConfig {
+                publication_token_file: None,
                 fork_url: Some("/srv/bare/gamma.git".into()),
                 public_url: None,
                 legacy_archive: None,
@@ -1767,6 +1816,12 @@ async fn live_nats_bus_store_round_trips_records_bumps_and_intake() {
     assert!(!r2.message.contains("Fixes #88"));
 
     let bump_bytes = serde_json::to_vec(&BumpBinding {
+        name: None,
+        base: None,
+        head: None,
+        pr: None,
+        target: None,
+        public_target: None,
         next: "3.0.0".into(),
         tag: "v3.0.0".into(),
         landed: Some(r2.fork_commit.clone()),
@@ -2301,6 +2356,7 @@ async fn clone_url_override_preserves_api_metadata_and_limits_local_fallback() {
         repos: BTreeMap::from([(
             "alpha".into(),
             ReleaseRepoConfig {
+                publication_token_file: None,
                 fork_url: Some("https://mirror.example.invalid/acme/alpha.git".into()),
                 public_url: None,
                 legacy_archive: None,
@@ -2346,6 +2402,7 @@ async fn clone_url_override_preserves_api_metadata_and_limits_local_fallback() {
         repos: BTreeMap::from([(
             "alpha".into(),
             ReleaseRepoConfig {
+                publication_token_file: None,
                 fork_url: Some("https://mirror.example.invalid/acme/alpha.git".into()),
                 public_url: None,
                 legacy_archive: None,
@@ -2379,6 +2436,7 @@ async fn clone_url_override_preserves_api_metadata_and_limits_local_fallback() {
         repos: BTreeMap::from([(
             "alpha".into(),
             ReleaseRepoConfig {
+                publication_token_file: None,
                 fork_url: Some("/srv/local-fixture/alpha.git".into()),
                 public_url: None,
                 legacy_archive: None,
@@ -2923,6 +2981,7 @@ async fn api_profile_without_clone_url_preserves_metadata_under_local_and_https_
             repos: BTreeMap::from([(
                 "alpha".into(),
                 ReleaseRepoConfig {
+                    publication_token_file: None,
                     fork_url: Some(override_url.into()),
                     public_url: None,
                     legacy_archive: None,
@@ -4187,6 +4246,11 @@ async fn fenced_inflight_record_write_and_atomic_git_push_reject_displaced_holde
         .acquire_release_lease("fenced-rec", "holder-1", None)
         .await
         .unwrap();
+    let mut version: super::version::VersionRecord =
+        serde_json::from_value(serde_json::json!({"next":"1.2.3", "tag":"v1.2.3", "landed":c0}))
+            .unwrap();
+    let bump_rev = store.save_version("fenced-rec", &version, 0).await.unwrap();
+    l1.confirm("superseding the version").await.unwrap();
     let fence1 = l1
         .bus_fence()
         .expect("live lease must carry installed HGL_BUILD fence")
@@ -4244,6 +4308,27 @@ async fn fenced_inflight_record_write_and_atomic_git_push_reject_displaced_holde
     );
 
     // Holder 2's fenced write succeeds cleanly on the empty destination.
+    version.done = true;
+    version.superseded = true;
+    assert!(matches!(
+        store
+            .save_version_fenced("fenced-rec", &version, bump_rev, &l1)
+            .await,
+        Err(Error::LeaseLost(_))
+    ));
+    let (_, unchanged) = store.load_version("fenced-rec").await.unwrap().unwrap();
+    assert_eq!(unchanged, bump_rev);
+    store
+        .save_version_fenced("fenced-rec", &version, bump_rev, &l2)
+        .await
+        .unwrap();
+    assert!(matches!(
+        store
+            .save_version_fenced("fenced-rec", &version, bump_rev, &l2)
+            .await,
+        Err(Error::Bus(hgl_ai_bus::BusError::Conflict { .. }))
+    ));
+
     let rev = store
         .save_record_fenced("fenced-rec", &rec1, 0, &l2)
         .await

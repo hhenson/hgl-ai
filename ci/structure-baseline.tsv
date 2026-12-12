@@ -57,9 +57,6 @@ link-header	crates/forge/src/forge/http.rs	1	#276's one Link parser and forge::h
 provider-branch	crates/forge/src/forge.rs	9	the port picks the provider from config and builds its URLs; moved from crates/gh/src/forge.rs (#950)
 provider-branch	crates/forge/src/forge/release_back.rs	5	release-back's routing port; moved from crates/gh/src/forge/release_back.rs (#950)
 provider-branch	crates/gh/src/bot_request.rs	1	tests the provider instead of asking the port; #956
-provider-branch	crates/hgl-ai/src/cmd/gh/bump.rs	2	bump command's provider branch; #925 or a task after it (§13.4)
-provider-branch	crates/release/src/bump.rs	1	bump's provider branch; #925 or a task after it (§13.4); moved from crates/gh/src/bump.rs (#952)
-provider-branch	crates/release/src/bump/execute.rs	1	bump's provider branch; #925 or a task after it (§13.4); moved from crates/gh/src/bump/execute.rs (#952)
 gh-bound	crates/gh/src/batch.rs	3	train's runner use; reads move to the port (slice 2b, #871)
 gh-bound	crates/gh/src/batch/github.rs	1	train's runner use; reads move to the port (slice 2b, #871)
 gh-bound	crates/gh/src/batch/receipts.rs	2	train's runner use; reads move to the port (slice 2b, #871)
@@ -91,9 +88,9 @@ gh-bound	crates/hgl-ai/src/cmd/gh.rs	1	command layer holds the runner it hands t
 gh-bound	crates/hgl-ai/src/cmd/note.rs	1	command layer holds the runner it hands to hgl-ai-gh
 gh-bound	crates/hgl-ai/src/cmd/precheck/judgement/coordinator.rs	4	command layer holds the runner it hands to hgl-ai-gh
 gh-bound	crates/hgl-ai/src/cmd/precheck/judgement/evaluate.rs	3	command layer holds the runner it hands to hgl-ai-gh
-gh-bound	crates/release/src/bump.rs	7	release crate's runner use (#925); moved from crates/gh/src/bump.rs (#952)
-gh-bound	crates/release/src/bump/execute.rs	10	release crate's runner use (#925); moved from crates/gh/src/bump/execute.rs (#952)
-gh-bound	crates/release/src/bump/files.rs	2	release crate's runner use (#925); moved from crates/gh/src/bump/files.rs (#952)
+gh-bound	crates/release/src/bump.rs	4	release crate's runner use (#925); moved from crates/gh/src/bump.rs (#952)
+gh-bound	crates/release/src/bump/execute.rs	9	release crate's runner use (#925); moved from crates/gh/src/bump/execute.rs (#952)
+gh-bound	crates/release/src/bump/files.rs	1	release crate's runner use (#925); moved from crates/gh/src/bump/files.rs (#952)
 gh-bound	crates/release/src/bump/publish.rs	7	release crate's runner use (#925); moved from crates/gh/src/bump/publish.rs (#952)
 gh-bound	crates/release/src/bump/publish/tap.rs	3	tap verification split from crates/release/src/bump/publish.rs (#1634)
 gh-bound	crates/release/src/bump/version_port.rs	3	release crate's runner use (#925); moved from crates/gh/src/bump/version_port.rs (#952)

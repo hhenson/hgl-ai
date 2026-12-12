@@ -11,7 +11,10 @@ use hgl_ai_gh::forge::github::app::ReleaseCredentials;
 use hgl_ai_gh::release_back::port::{ConfiguredProviders, providers_from_settings};
 use hgl_ai_gh::release_back::promote::{BusAlerts, PassOpts, PassOutcome, release_pass};
 use hgl_ai_gh::release_back::version::{self, VersionOpts, VersionOutcome, publish_pass};
-use hgl_ai_gh::release_back::{self, History, PrepareOpts, store::BusReleaseStore};
+use hgl_ai_gh::release_back::{
+    self, History, PrepareOpts,
+    store::{BusReleaseStore, ReleaseStore},
+};
 
 use super::lift;
 use crate::cmd::{Ctx, EXIT_FAIL, EXIT_NOT_READY, EXIT_OK};
@@ -53,12 +56,18 @@ fn release_providers(cfg: &hgl_ai_config::Config, settings: &Settings) -> Config
     providers_from_settings(settings, cfg.github.token_file.clone(), Some(gh_factory))
 }
 
-pub(super) async fn fleet_token(ctx: &Ctx, path: PathBuf) -> anyhow::Result<i32> {
-    ReleaseCredentials::load(&ctx.load_config()?, &path)
-        .map_err(lift)?
-        .serve()
-        .await
-        .map_err(lift)?;
+pub(super) async fn fleet_token(
+    ctx: &Ctx,
+    path: PathBuf,
+    publication: Option<String>,
+) -> anyhow::Result<i32> {
+    let cfg = ctx.load_config()?;
+    let signer = ReleaseCredentials::load(&cfg, &path).map_err(lift)?;
+    if let Some(repo) = publication {
+        signer.publication_token(&repo).await.map_err(lift)?;
+    } else {
+        signer.serve().await.map_err(lift)?;
+    }
     Ok(EXIT_OK)
 }
 
@@ -248,6 +257,20 @@ pub(super) struct SupersedeArgs {
     pub(super) version: String,
 }
 
+pub(super) fn publication_client(settings: &Settings, repo: &str) -> anyhow::Result<GhCli> {
+    let public = hgl_ai_gh::bump::publication_target(settings, repo).map_err(lift)?;
+    let host = hgl_ai_gh::exec::host_for_resolved(&public).map_err(lift)?;
+    let token = providers_from_settings(settings, None, None)
+        .public
+        .publication_token(repo)
+        .map_err(lift)?;
+    Ok(GhCli {
+        launch: GhLaunch::Release,
+        ..GhCli::default()
+    }
+    .with_host_token(host, token))
+}
+
 /// The owner's GitHub client for the public side (the tag push alone), the fleet App's client
 /// (reads, the workflow start, verification), the repository's release entry, the providers
 /// and the hub, for FORGE-17 and FORGE-12.
@@ -256,9 +279,11 @@ struct Owner {
     bus: Bus,
     gh: GhCli,
     app: GhCli,
+    working: GhCli,
     config: hgl_ai_gh::release::Config,
     revision: u64,
     name: Option<String>,
+    landing: Option<(String, String)>,
     host: String,
     providers: release_back::port::ConfiguredProviders,
     /// The public (GitHub) repository, as the release back resolves it.
@@ -271,7 +296,7 @@ impl Owner {
         let settings = Settings::from_config(&cfg)?;
         let bus = Bus::connect(&cfg).await?;
         let providers = release_providers(&cfg, &settings);
-        let (config, revision, name) = if publishing {
+        let (mut config, revision, recorded_name) = if publishing {
             hgl_ai_gh::release::load_publication(&bus, repo, &providers.fork)
                 .await
                 .map_err(lift)?
@@ -279,9 +304,33 @@ impl Owner {
             let (config, revision) = hgl_ai_gh::release::load(&bus, repo).await.map_err(lift)?;
             (config, revision, None)
         };
-        let public = hgl_ai_gh::forge::ResolvedRepo::from_config(
-            providers.public.resolved_target(repo).map_err(lift)?,
-        );
+        let working = super::repo_gh(&cfg, &settings, repo, GhLaunch::Operator)?;
+        let mut plan = hgl_ai_gh::bump::PublicationPlan::default();
+        let mut landing = None;
+        if let Some((record, _)) = BusReleaseStore::new(&bus)
+            .load_version(repo)
+            .await
+            .map_err(lift)?
+        {
+            plan = hgl_ai_gh::bump::PublicationPlan::load(
+                &working,
+                &settings,
+                repo,
+                &record,
+                &mut config,
+                revision,
+            )
+            .await
+            .map_err(lift)?;
+            landing = record.landed.map(|m| (m, record.tag));
+        }
+        if let Some(name) = recorded_name {
+            anyhow::ensure!(
+                plan.name.as_ref() == Some(&name),
+                "the recorded release changed before publication"
+            );
+        }
+        let public = hgl_ai_gh::bump::publication_target(&settings, repo).map_err(lift)?;
         let gh = super::bump::owner_client_for(
             GhCli {
                 launch: GhLaunch::Release,
@@ -290,22 +339,17 @@ impl Owner {
             &public,
         )
         .await?;
-        // FORGE-10: the fleet App's token from `[release] api_token_file`, bound to the public host.
-        let token = providers.public.fleet_app_token(repo).map_err(lift)?;
-        let host = hgl_ai_gh::exec::host_for_resolved(&public).map_err(lift)?;
-        let app = GhCli {
-            launch: GhLaunch::Release,
-            ..GhCli::default()
-        }
-        .with_host_token(host, token);
+        let app = publication_client(&settings, repo)?;
         Ok(Self {
             gh,
             app,
+            working,
             settings,
             bus,
             config,
             revision,
-            name,
+            name: plan.name,
+            landing,
             host: cfg.host.clone(),
             providers,
             public,
@@ -337,6 +381,7 @@ impl Owner {
             POLL,
             self.public.clone(),
         )
+        .map(|port| port.with_working(&self.working))
         .map_err(lift)
     }
 }
@@ -345,8 +390,33 @@ impl Owner {
 /// the version commit M, then tags R with the owner's credential, adopts or starts the
 /// release workflow on the tag, and verifies the assets and the tap at R (FORGE-17, FORGE-12).
 pub(super) async fn publish(ctx: &Ctx, args: PublishArgs) -> anyhow::Result<i32> {
+    publish_selected(ctx, args, None).await
+}
+
+pub(super) async fn publish_bump(
+    ctx: &Ctx,
+    repo: String,
+    commit: String,
+    tag: String,
+) -> anyhow::Result<i32> {
+    publish_selected(
+        ctx,
+        PublishArgs {
+            repo,
+            history: History::Full,
+            once: false,
+        },
+        Some((commit, tag)),
+    )
+    .await
+}
+
+async fn publish_selected(
+    ctx: &Ctx,
+    args: PublishArgs,
+    expected: Option<(String, String)>,
+) -> anyhow::Result<i32> {
     let owner = Owner::connect(ctx, &args.repo, true).await?;
-    let release = owner.release(&args.repo)?;
     let providers = &owner.providers;
     let store = BusReleaseStore::new(&owner.bus);
     let alerts = BusAlerts {
@@ -354,7 +424,17 @@ pub(super) async fn publish(ctx: &Ctx, args: PublishArgs) -> anyhow::Result<i32>
         settings: &owner.settings,
     };
     let guard = hgl_ai_gh::guard::Guard::new(Some(&owner.bus), None);
-    let port = owner.port(release, guard)?;
+    if let Some(expected) = expected {
+        anyhow::ensure!(
+            owner.landing.as_ref() == Some(&expected),
+            "the recorded bump changed before publication"
+        );
+    }
+    let release = owner.release(&args.repo)?;
+    let mut port = owner.port(release, guard)?;
+    if let Some((commit, tag)) = &owner.landing {
+        port = port.for_bump(commit.clone(), tag.clone());
+    }
     let known_owners: Vec<&str> = providers.known_owners.iter().map(String::as_str).collect();
     let repo_pins = release_back::repo_pins_from_settings(&owner.settings);
     let holder = format!("release-publish:{}", owner.host);
@@ -382,7 +462,7 @@ pub(super) async fn publish(ctx: &Ctx, args: PublishArgs) -> anyhow::Result<i32>
         .map_err(lift)?;
         let (state, detail, code) = match &outcome {
             VersionOutcome::NeedsReleaseBack(why) => {
-                let opts = PassOpts::from_settings(
+                let mut opts = PassOpts::from_settings(
                     &owner.settings,
                     PrepareOpts::from_settings(
                         &owner.settings,
@@ -395,6 +475,10 @@ pub(super) async fn publish(ctx: &Ctx, args: PublishArgs) -> anyhow::Result<i32>
                     .map_err(lift)?,
                     &holder,
                 );
+                let (m, tag) = owner.landing.as_ref().ok_or_else(|| {
+                    anyhow::anyhow!("reload the recorded bump before release-back")
+                })?;
+                opts.expected = Some((m, tag));
                 let pass = Box::pin(release_pass(
                     &providers.fork,
                     &providers.public,
