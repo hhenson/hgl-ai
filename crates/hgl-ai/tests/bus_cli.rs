@@ -4133,6 +4133,12 @@ esac
     assert!(line.contains("task #7 no open pull request"));
     assert!(err(&ninth).contains(line.trim()), "{}", err(&ninth));
     ok(&assign(7, &[]));
+    assert!(
+        !assign(8, &["--over-cap", "   ", "--second-task", "valid"])
+            .status
+            .success()
+    );
+    assert!(bus.state_get("decisions.log").await.unwrap().is_none());
     ok(&assign(8, &["--over-cap", "owner exception"]));
     assert!(
         bus.state_get("decisions.log")

@@ -31,22 +31,25 @@ pub struct Service {
     pub(crate) deps: Deps,
     pub(crate) disk_alert: DiskWatcher,
     review_importer: Option<Arc<dyn crate::ReviewImporter>>,
+    assignments: Option<crate::AssignmentPublisher>,
 }
 
 impl Service {
     pub fn new(trees: Trees, deps: Deps) -> Arc<Self> {
-        Self::with_review_importer(trees, deps, None)
+        Self::with_publishers(trees, deps, None, None)
     }
 
-    pub fn with_review_importer(
+    pub fn with_publishers(
         trees: Trees,
         deps: Deps,
         review_importer: Option<Arc<dyn crate::ReviewImporter>>,
+        assignments: Option<crate::AssignmentPublisher>,
     ) -> Arc<Self> {
         Arc::new(Self {
             trees: Arc::new(trees),
             deps,
             review_importer,
+            assignments,
             disk_alert: DiskWatcher::default(),
         })
     }
@@ -137,6 +140,7 @@ impl<B: BusApi> RoleService<B> for Service {
                 trees: &self.trees,
                 deps: &self.deps,
                 review_importer: self.review_importer.as_deref(),
+                assignments: self.assignments,
             }
             .turn(job)
             .await

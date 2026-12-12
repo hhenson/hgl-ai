@@ -299,12 +299,16 @@ repository per day.
 - `caps` holds the coordinator observation time, cadence, note cursor, pending assignments
   and per-repository limits, counts, tasks without PRs and PR heads with reasons.
   Clean PRs waiting for a gate or landing free capacity (ROLE-26). The controller
-  policy shows counted and clean totals. After two intervals the row expires.
-  `pick-worker` and `assign` include assignments since the observation. Dispatch
-  holds the hub lease `lock.dispatch.assign` through publication.
+  policy and idle report show totals at observation time. After two intervals the
+  row expires. Only the coordinator writes it. Reload the hub grants on upgrade.
+  `pick-worker` and `assign` include subsequent assignments and recheck the
+  capped repository's open PRs and mutable Land evidence. The publishing CLI,
+  bridge or sequence responder holds `lock.dispatch.assign` through broker
+  acknowledgement. A caller timeout can leave a publish in flight.
   Each implementor holds one task until clean by default. Set `max_active` and
   `free_when` (`ready`, `clean` or `closed`) in `[github.implementor_pool]`.
-  `--second-task REASON` logs a seat exception independently of `--over-cap`.
+  `--second-task REASON` overrides the seat limit independently of `--over-cap`.
+  The decision log records both reasons together as an attempt before publication.
 - On each complete PR observation the coordinator checks each repository in
   `[fleet.open_prs]`. Below cap, a free implementor in the configured pool starts
   a repository incident. Optional `[fleet.intake_seats]` entries narrow the pool

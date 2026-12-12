@@ -30,9 +30,29 @@ pub struct TurnContext {
     pub triage: bool,
 }
 
+/// The application supplies its dispatch policy. The turn handler passes
+/// the stamped note and holds the request until the broker answers.
+pub type AssignmentPublisher =
+    for<'a> fn(
+        &'a hgl_ai_config::Config,
+        &'a hgl_ai_bus::Bus,
+        &'a Note,
+        &'a Draft,
+    ) -> futures::future::BoxFuture<'a, Result<hgl_ai_bus::SendReceipt, String>>;
+
 impl TurnContext {
     /// Stamp `draft` and publish it; the error is the refusal shown to the turn.
-    pub async fn send<B: BusApi>(&self, bus: &B, draft: Draft) -> Result<Sent, String> {
+    #[cfg(test)]
+    async fn send<B: BusApi>(&self, bus: &B, draft: Draft) -> Result<Sent, String> {
+        self.publish(bus, draft, None).await
+    }
+
+    async fn publish<B: BusApi>(
+        &self,
+        bus: &B,
+        draft: Draft,
+        assignments: Option<(&hgl_ai_config::Config, AssignmentPublisher)>,
+    ) -> Result<Sent, String> {
         let mut note = Note::new(
             self.seat.clone(),
             draft.to.clone(),
@@ -106,11 +126,17 @@ impl TurnContext {
             Kind::Receipt => task.and_then(|task| task.main.clone()),
             _ => None,
         };
-        let receipt = bus
-            .send_receipt(&note)
-            .boxed()
-            .await
-            .map_err(|e| refusal(format!("the hub refused the note: {e}")))?;
+        let receipt = if note.kind == Kind::Assign
+            && let Some(hub) = bus.assignment_hub()
+        {
+            let (cfg, publish) = assignments.ok_or("assignment dispatch unavailable")?;
+            publish(cfg, hub, &note, &draft).await?
+        } else {
+            bus.send_receipt(&note)
+                .boxed()
+                .await
+                .map_err(|e| refusal(format!("the hub refused the note: {e}")))?
+        };
         if let Some(event) = hgl_ai_proto::Event::for_note(&note) {
             bus.publish_event_best_effort(event).boxed().await;
         }
@@ -159,6 +185,7 @@ fn set_member<'a>(body: &str, set: &'a [TaskFile]) -> Option<&'a TaskFile> {
 /// `TurnContext` plus the bridge's bus, as the endpoint's handler.
 pub struct TurnHandler<'a, B: BusApi> {
     pub context: &'a TurnContext,
+    pub assignments: Option<(&'a hgl_ai_config::Config, AssignmentPublisher)>,
     pub bus: &'a B,
     pub review: Option<(&'a dyn ReviewImporter, &'a TaskFile)>,
 }
@@ -177,7 +204,11 @@ impl<B: BusApi> Handler for TurnHandler<'_, B> {
         &'a self,
         draft: Draft,
     ) -> Pin<Box<dyn Future<Output = Result<Sent, String>> + Send + 'a>> {
-        Box::pin(async move { self.context.send(self.bus, draft).await })
+        Box::pin(async move {
+            self.context
+                .publish(self.bus, draft, self.assignments)
+                .await
+        })
     }
 
     fn import_review(
@@ -219,6 +250,8 @@ mod tests {
 
     fn ready_draft() -> Draft {
         Draft {
+            over_cap: None,
+            second_task: None,
             to: seat("controller"),
             kind: Kind::Ready,
             priority: NotePriority::Normal,
@@ -340,6 +373,8 @@ mod tests {
         };
         let head = "c".repeat(40);
         let draft = Draft {
+            over_cap: None,
+            second_task: None,
             to: seat("r1"),
             kind: Kind::Review,
             priority: NotePriority::Normal,
@@ -383,6 +418,8 @@ mod tests {
         };
         let head = "4a3a5337".repeat(5);
         let draft = |kind| Draft {
+            over_cap: None,
+            second_task: None,
             to: seat("r5"),
             kind,
             priority: NotePriority::Normal,
@@ -454,6 +491,8 @@ mod tests {
             triage: false,
         };
         let draft = Draft {
+            over_cap: None,
+            second_task: None,
             to: seat("controller"),
             kind: Kind::Receipt,
             priority: NotePriority::Normal,
@@ -499,6 +538,8 @@ mod tests {
             triage: false,
         };
         let receipt = |body: &str| Draft {
+            over_cap: None,
+            second_task: None,
             to: seat("controller"),
             kind: Kind::Receipt,
             priority: NotePriority::Normal,
@@ -613,6 +654,8 @@ mod tests {
         };
         let server = tokio::spawn(async move { endpoint.serve(stopped, &handler).await });
         let draft = Draft {
+            over_cap: None,
+            second_task: None,
             to: seat("w1"),
             kind: Kind::Assign,
             priority: NotePriority::High,

@@ -3,7 +3,6 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
 use hgl_ai_config::RetryCause;
 #[cfg(test)]
@@ -363,6 +362,7 @@ pub(crate) struct Execution<'a, B: BusApi> {
     pub trees: &'a Arc<hgl_ai_tree::Trees>,
     pub deps: &'a Deps,
     pub review_importer: Option<&'a dyn crate::ReviewImporter>,
+    pub assignments: Option<crate::AssignmentPublisher>,
 }
 
 impl<B: BusApi> Execution<'_, B> {
@@ -1166,6 +1166,7 @@ impl<B: BusApi> Execution<'_, B> {
             let (send_stop, send_stopped) = watch::channel(false);
             let handler = crate::note_send::TurnHandler {
                 context: &turn_send,
+                assignments: self.assignments.map(|publish| (self.cfg, publish)),
                 bus: self.bus,
                 review: self.review_importer.zip(file.as_ref().filter(|file| {
                     sandbox.is_some()
@@ -1189,8 +1190,9 @@ impl<B: BusApi> Execution<'_, B> {
             };
             let _ = send_stop.send(true);
             if serving {
-                // Let exchanges already in flight answer before the port closes.
-                let _ = tokio::time::timeout(Duration::from_secs(5), &mut serve).await;
+                // The endpoint bounds ordinary exchanges and drains assignments
+                // through the broker acknowledgement, including on turn exit.
+                serve.await;
             }
             run
         };

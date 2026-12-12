@@ -73,6 +73,15 @@ async fn rewrite_intent(bus: &Bus, task: &TaskKey, edit: impl FnOnce(&mut Value)
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_responder_starts_exactly_one_successor_on_live_jetstream() {
+    exercise_responder(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn assign_and_sequence_race_for_the_last_slot() {
+    exercise_responder(true).await;
+}
+
+async fn exercise_responder(race_assign: bool) {
     let mut registry = Registry::default();
     let admin = registry.issue("test-admin", HubRole::Admin, false).unwrap();
     let controller = registry
@@ -119,7 +128,12 @@ async fn the_responder_starts_exactly_one_successor_on_live_jetstream() {
     ]);
     fixture.pull(41, HEAD, None);
     configure_forge(&hub, &serve(fixture.clone()).await);
-    let cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
+    let mut cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
+    if race_assign {
+        cfg.fleet.open_prs.insert("alpha".into(), 1);
+        cfg.github.implementor_pool.seats = vec![w1.clone(), Seat::new("w2").unwrap()];
+        cfg.save(&hub.config).unwrap();
+    }
     let settings = hgl_ai_gh::Settings::from_config(&cfg).unwrap();
     let controller_seat = settings.controller.clone();
     let responder = Responder {
@@ -297,6 +311,60 @@ async fn the_responder_starts_exactly_one_successor_on_live_jetstream() {
     assert_eq!(told.len(), 2, "{told:?}");
     assert!(told[1].contains("item B") && told[1].contains("dispatch.hold #1"));
     bus.state_put("dispatch.hold", "{}").await.unwrap();
+
+    if race_assign {
+        let snapshot = json!({"observed":chrono::Utc::now().timestamp(),"cadence_secs":300,
+            "through":end,"pending":[],"repos":{"alpha":{"main":MERGE,"count":0,"cap":1,"pulls":[],"tasks":[]}}});
+        bus.state_put("caps", &snapshot.to_string()).await.unwrap();
+        let assign = cli(args(&[
+            "note",
+            "send",
+            "--kind",
+            "assign",
+            "--from",
+            "controller",
+            "--to",
+            "w2",
+            "--repo",
+            "alpha",
+            "--issue",
+            "8",
+            "--body",
+            "work",
+        ]));
+        let (automatic, manual) = tokio::join!(responder.pass(false), assign);
+        let mut all = inbox(&bus, "w1").await;
+        all.extend(inbox(&bus, "w2").await);
+        let starts = all
+            .iter()
+            .filter(|n| n.note.kind == Kind::Assign)
+            .collect::<Vec<_>>();
+        assert_eq!(starts.len(), 1, "{automatic:?} {}", err(&manual));
+        if starts[0].note.recipient == w1 {
+            assert!(matches!(automatic, Outcome::Queued { .. }));
+            assert_eq!(manual.status.code(), Some(3), "{}", err(&manual));
+            assert!(err(&manual).contains("cap reached: alpha 1 of 1"));
+        } else {
+            ok(&manual);
+            assert!(
+                matches!(automatic, Outcome::Blocked { ref codes, .. } if codes == &["dispatch_capacity"])
+            );
+            let mut close = Note::new(
+                controller_seat,
+                Seat::new("w2").unwrap(),
+                Kind::Closed,
+                "withdrawn",
+            );
+            close.repo = Some("alpha".into());
+            close.issue = 8;
+            bus.send(&close).await.unwrap();
+            assert!(matches!(
+                responder.pass(false).await,
+                Outcome::Queued { .. }
+            ));
+        }
+        return;
+    }
 
     // Two consumers race: the coordinator and the controller's manual takeover.
     let manual = cli(args(&["--json", "sequence", "start", "alpha", "7"]));

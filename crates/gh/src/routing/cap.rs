@@ -38,7 +38,9 @@ impl<'a> Dispatch<'a> {
         }
     }
 
-    pub fn adapters<'b>(&'b self) -> impl Fn(&str) -> Result<crate::forge::Adapter<'b, ReadOnly<GhCli>>> + 'b {
+    pub fn adapters<'b>(
+        &'b self,
+    ) -> impl Fn(&str) -> Result<crate::forge::Adapter<'b, ReadOnly<GhCli>>> + 'b {
         move |repo| {
             let cell = self
                 .readers
@@ -122,14 +124,16 @@ fn mutable_failure(f: &Facts, shared: &Shared, lines: &[check::Line]) -> Option<
     )
 }
 
-fn implementor(s: &Settings, hosts: &[HostRecord], seat: &Seat) -> bool {
+fn implementor(hosts: &[HostRecord], seat: &Seat) -> bool {
     let mut records = hosts
         .iter()
         .flat_map(|h| &h.seats)
         .filter(|r| r.seat == *seat)
         .peekable();
     if records.peek().is_none() {
-        return s.implementor_pool.seats.contains(seat);
+        // A disappearing heartbeat is not a withdrawal. Keep a reservation
+        // until an explicit end, tree or known non-implementor role supersedes it.
+        return true;
     }
     records.any(|r| r.role == Role::Implementor)
 }
@@ -162,7 +166,8 @@ fn fold(pending: &mut Vec<Assignment>, seq: u64, note: &Note) {
                 class: note.class,
             });
         }
-        Kind::Closed | Kind::Landed => pending.retain(|a| {
+        // Landed only ends a matching checkout. Wait for the bridge’s HGL_ENDED record.
+        Kind::Closed => pending.retain(|a| {
             a.task != task || !(note.recipient.is_broadcast() || a.seat == note.recipient)
         }),
         // Ready and Done do not end a task. Only a tree or an explicit end supersedes it.
@@ -178,22 +183,13 @@ pub(crate) struct Work {
 
 impl Work {
     /// Prefer the current tree after a transfer. Ignore leftovers with a newer end.
-    async fn read(
-        bus: &Bus,
-        s: &Settings,
-        hosts: &[HostRecord],
-        pending: &mut Vec<Assignment>,
-    ) -> Result<Self> {
+    async fn read(bus: &Bus, hosts: &[HostRecord], pending: &mut Vec<Assignment>) -> Result<Self> {
         let trees = bus.trees_strict().await?;
         let mut live = Vec::new();
-        for t in trees.iter().filter(|t| {
-            !t.review
-                && (implementor(s, hosts, &t.seat)
-                    || !hosts
-                        .iter()
-                        .flat_map(|h| &h.seats)
-                        .any(|r| r.seat == t.seat))
-        }) {
+        for t in trees
+            .iter()
+            .filter(|t| !t.review && implementor(hosts, &t.seat))
+        {
             let seq = t.handoff_seq.max(t.seq);
             if bus
                 .ended_get(&t.seat, &t.task)
@@ -218,7 +214,7 @@ impl Work {
             })
         });
         let mut queued = Vec::new();
-        for a in pending.iter().filter(|a| implementor(s, hosts, &a.seat)) {
+        for a in pending.iter().filter(|a| implementor(hosts, &a.seat)) {
             if bus
                 .ended_get(&a.seat, &a.task)
                 .await?
@@ -228,8 +224,7 @@ impl Work {
             }
         }
         // Retire ended assignments from the cursor as well as this observation.
-        pending
-            .retain(|a| !implementor(s, hosts, &a.seat) || queued.iter().any(|q| q.seq == a.seq));
+        pending.retain(|a| !implementor(hosts, &a.seat) || queued.iter().any(|q| q.seq == a.seq));
         for seat in hosts
             .iter()
             .flat_map(|h| &h.seats)
@@ -256,6 +251,19 @@ impl Work {
             trees: live,
             pending: queued,
         })
+    }
+
+    /// Include admitted work so dispatch can confirm release from a matching
+    /// end even if the tree disappears between this observation and the next.
+    fn reservations(&self) -> Vec<Assignment> {
+        let mut all = self.pending.clone();
+        all.extend(self.trees.iter().map(|t| Assignment {
+            task: t.task.clone(),
+            seat: t.seat.clone(),
+            class: t.class,
+            seq: t.handoff_seq.max(t.seq).unwrap_or(0),
+        }));
+        all
     }
 
     fn recount(&self, s: &Settings, hosts: &[HostRecord], repo: &str, row: &mut Row) {
@@ -333,17 +341,12 @@ impl History {
                     <= hgl_ai_bus::NOTES_MAX_AGE.as_secs() as i64
             })
         });
-        let work = Work::read(bus, s, &hosts, &mut self.pending).await?;
+        let work = Work::read(bus, &hosts, &mut self.pending).await?;
         let mut snapshot = Snapshot {
             observed,
             cadence_secs: cadence.as_secs(),
             through: self.through,
-            pending: self
-                .pending
-                .iter()
-                .filter(|a| implementor(s, &hosts, &a.seat))
-                .cloned()
-                .collect(),
+            pending: work.reservations(),
             repos: BTreeMap::new(),
         };
         let seats = check::Seats::from_hosts(&hosts);
@@ -445,17 +448,12 @@ pub(crate) async fn refresh<F: Forge>(
         .unwrap_or_default();
 
     let mut tail = Vec::new();
-    let mut ended = BTreeSet::new();
+    let before = snapshot.pending.clone();
     while let (page, Some(last)) = bus
         .read_note_history_page(snapshot.through + 1, 1000)
         .await?
     {
         for n in page {
-            if n.note.kind.ends_task()
-                && let Some(task) = n.note.task()
-            {
-                ended.insert((repo_key(&task.repo), task.issue));
-            }
             fold(&mut snapshot.pending, n.seq, &n.note);
             if n.note.kind == Kind::Receipt && hgl_ai_proto::build::is_build_address(&n.note.sender)
             {
@@ -476,7 +474,7 @@ pub(crate) async fn refresh<F: Forge>(
         }
         snapshot.through = last;
     }
-    let work = Work::read(bus, s, hosts, &mut snapshot.pending).await?;
+    let work = Work::read(bus, hosts, &mut snapshot.pending).await?;
     let changes = check::evidence(
         tail,
         &s.owner,
@@ -499,13 +497,20 @@ pub(crate) async fn refresh<F: Forge>(
             continue;
         }
         // An absent tree alone cannot withdraw a counted task between rounds.
+        // A prior reservation that was in the cursor is already handled by
+        // the note fold, HGL_ENDED and the current tree-to-PR binding.
         let prior = std::mem::take(&mut row.tasks);
         work.recount(s, hosts, name, row);
-        row.tasks.extend(
-            prior
-                .into_iter()
-                .filter(|i| !ended.contains(&(name.clone(), *i))),
-        );
+        row.tasks.extend(prior.into_iter().filter(|&issue| {
+            !before
+                .iter()
+                .any(|a| a.task.repo == *name && a.task.issue == issue)
+                && !work
+                    .trees
+                    .iter()
+                    .any(|t| t.task.repo.eq_ignore_ascii_case(name) && t.task.issue == issue)
+                && !row.pulls.iter().any(|p| p.number == issue)
+        }));
         row.tasks.sort_unstable();
         row.tasks.dedup();
         row.count = row.total();
@@ -655,7 +660,84 @@ fn repo_refusal(
     check_limit(s, snapshot, repo).err()
 }
 
-pub async fn assignment<F: Forge>(
+pub enum Admission {
+    Sent(hgl_ai_bus::SendReceipt),
+    Refused(String),
+}
+
+/// All assignment publishers take the same hub lease in the process that
+/// performs the publish. The future runs after the final lease check.
+impl Dispatch<'_> {
+    pub async fn send(
+        &self,
+        note: &Note,
+        over_cap: Option<&str>,
+        second_task: Option<&str>,
+        publish: impl Future<Output = hgl_ai_bus::Result<hgl_ai_bus::SendReceipt>>,
+    ) -> Result<Admission> {
+        if note.kind != Kind::Assign {
+            return Err(crate::invalid("dispatch requires an assignment"));
+        }
+        let reasons = override_reasons(over_cap, second_task)?;
+        let lock = crate::lock::LandLock::acquire_named(
+            self.bus,
+            "lock.dispatch.assign",
+            note.sender.as_str(),
+            Duration::from_secs(30),
+        )
+        .await?;
+        let result = async {
+            let hosts = self.bus.hosts().await?;
+            if let Some(why) = Box::pin(assignment(
+                &self.adapters(),
+                self.bus,
+                self.settings,
+                &hosts,
+                note,
+                over_cap,
+                second_task,
+            ))
+            .await?
+            {
+                return Ok(Admission::Refused(why));
+            }
+            if !reasons.is_empty() {
+                self.bus
+                    .decision_append(&format!(
+                        "{} {} attempted assign {}#{} to {} {}",
+                        note.created_at,
+                        note.sender,
+                        note.repo.as_deref().unwrap_or_default(),
+                        note.issue,
+                        note.recipient,
+                        reasons
+                    ))
+                    .await?;
+            }
+            lock.confirm("assign").await?;
+            Ok(Admission::Sent(publish.await?))
+        }
+        .await;
+        lock.release().await;
+        result
+    }
+}
+
+fn override_reasons(over_cap: Option<&str>, second_task: Option<&str>) -> Result<String> {
+    let mut parts = Vec::new();
+    for (flag, value) in [("over-cap", over_cap), ("second-task", second_task)] {
+        if let Some(reason) = value {
+            let reason = hgl_ai_proto::redact::single_line(reason.trim(), 300);
+            if reason.is_empty() {
+                return Err(crate::invalid(format!("--{flag} needs a reason")));
+            }
+            parts.push(format!("--{flag} {reason}"));
+        }
+    }
+    Ok(parts.join(" "))
+}
+
+async fn assignment<F: Forge>(
     forge_for: &impl Fn(&str) -> Result<F>,
     bus: &Bus,
     s: &Settings,
@@ -667,7 +749,23 @@ pub async fn assignment<F: Forge>(
     let Some(task) = note.task() else {
         return Ok(None);
     };
-    if note.kind != Kind::Assign || !implementor(s, hosts, &note.recipient) {
+    if HostRecord::sleeping_seat(hosts, &note.recipient) {
+        return Ok(Some(format!(
+            "seat {} is asleep; select an awake host",
+            note.recipient
+        )));
+    }
+    let trees = bus.trees_strict().await?;
+    let held =
+        crate::routing::worker::live_holders(bus, &trees, hosts, &task.repo, task.issue).await?;
+    if held.iter().any(|seat| seat != &note.recipient) {
+        let names = held.iter().map(Seat::as_str).collect::<Vec<_>>().join(", ");
+        return Ok(Some(format!(
+            "task {}#{} is already held by {names} (live worktree registered); send `closed` first or use `hgl-ai gh sendback --to` to move it",
+            task.repo, task.issue
+        )));
+    }
+    if !held.is_empty() || !implementor(hosts, &note.recipient) {
         return Ok(None);
     }
     let repo = repo_key(&task.repo);
@@ -691,30 +789,7 @@ pub async fn assignment<F: Forge>(
     {
         return Ok(Some(why));
     }
-    if let Some(reason) = second_task {
-        record(bus, note, "second-task", reason).await?;
-    }
-    if let Some(reason) = over_cap {
-        record(bus, note, "over-cap", reason).await?;
-    }
     Ok(None)
-}
-
-async fn record(bus: &Bus, note: &Note, flag: &str, reason: &str) -> Result<()> {
-    let reason = hgl_ai_proto::redact::single_line(reason.trim(), 300);
-    if reason.is_empty() {
-        return Err(crate::invalid(format!("--{flag} needs a reason")));
-    }
-    bus.decision_append(&format!(
-        "{} {} assign {}#{} to {} --{flag} {reason}",
-        note.created_at,
-        note.sender,
-        note.repo.as_deref().unwrap_or_default(),
-        note.issue,
-        note.recipient
-    ))
-    .await?;
-    Ok(())
 }
 
 #[cfg(test)]

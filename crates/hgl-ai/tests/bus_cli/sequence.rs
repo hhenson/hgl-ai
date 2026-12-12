@@ -57,6 +57,8 @@ pub(super) async fn serve(fixture: Arc<Fixture>) -> String {
                             .unwrap();
                     }
                     Some(fixture.parent.lock().unwrap().clone())
+                } else if path.starts_with("/api/v1/repos/example/alpha/pulls?state=open") {
+                    Some(json!([]))
                 } else if let Some(number) = path
                     .strip_prefix("/api/v1/repos/example/alpha/issues/")
                     .and_then(|path| path.strip_suffix("/labels"))
@@ -73,9 +75,13 @@ pub(super) async fn serve(fixture: Arc<Fixture>) -> String {
                 } else {
                     "404 Not Found"
                 };
+                let total = value
+                    .as_ref()
+                    .and_then(|v| v.as_array())
+                    .map_or(0, Vec::len);
                 let body = value.unwrap_or(Value::Null).to_string();
                 let response = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nX-Total-Count: {total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 socket

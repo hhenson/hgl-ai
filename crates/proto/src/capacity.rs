@@ -11,6 +11,8 @@ pub struct Snapshot {
     pub cadence_secs: u64,
     /// Notes folded through this stream sequence. Dispatch adds the tail under a lease.
     pub through: u64,
+    /// Reservations at the cursor, including active trees and turns. Dispatch
+    /// checks for a newer end or a current tree before counting queued work.
     pub pending: Vec<Assignment>,
     pub repos: BTreeMap<String, Row>,
 }

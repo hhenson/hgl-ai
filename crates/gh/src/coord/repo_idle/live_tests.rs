@@ -181,7 +181,8 @@ async fn capacity_round_includes_pending_assignments_recovers_and_drops_incomple
     let bus = bus(&hub).await;
     let mut settings = crate::testutil::settings();
     let worker = Seat::new("worker").unwrap();
-    settings.implementor_pool.seats.push(worker.clone());
+    // The recipient is outside the picker and its heartbeat is absent while folding.
+    settings.implementor_pool.seats.clear();
     settings.open_pr_caps.insert("demo".into(), 1);
     let gh = crate::exec::fake::FakeGh::default().on("pulls?state=open", "[]");
     let forge = crate::forge::by_repo(&gh, &settings, &bus);
@@ -214,6 +215,18 @@ async fn capacity_round_includes_pending_assignments_recovers_and_drops_incomple
         assert!(!read.repos["demo"].available());
         history = crate::cap::History::default();
     }
+    let mut late = note.clone();
+    late.kind = Kind::Landed;
+    late.branch = Some("old-branch".into());
+    late.head = Some("a".repeat(40));
+    late.pr = Some(88);
+    bus.send(&late).await.unwrap();
+    let host:HostRecord=serde_json::from_value(json!({"host":"test","seats":[{"seat":"worker","role":"implementor","runtime":"codex","family":"gpt","model":"test"}],"memcap_gb":10,"work_root_free_gb":20,"updated_at":"20260401T080000Z"})).unwrap();
+    let (read, held) = crate::cap::refresh(&forge, &bus, &settings, &[host], "demo")
+        .await
+        .unwrap();
+    assert_eq!(held.pending.len(), 1);
+    assert_eq!(read.repos["demo"].tasks, [99]);
     note.kind = Kind::Closed;
     bus.send(&note).await.unwrap();
     let (read, _) = crate::cap::refresh(&forge, &bus, &settings, &[], "demo")
@@ -226,4 +239,71 @@ async fn capacity_round_includes_pending_assignments_recovers_and_drops_incomple
         .await
         .unwrap();
     assert!(crate::cap::check_limit(&settings, &incomplete, "demo").is_err());
+}
+
+#[tokio::test]
+async fn a_new_tree_binds_a_pending_snapshot_task_to_an_existing_pull_once() {
+    let Some(hub) = hub() else {
+        return;
+    };
+    let bus = bus(&hub).await;
+    let mut s = crate::testutil::settings();
+    s.open_pr_caps.insert("demo".into(), 2);
+    let head = "a".repeat(40);
+    let task = json!({"repo":"demo","issue":99});
+    let snap = json!({"observed":chrono::Utc::now().timestamp(),"cadence_secs":300,"through":1,
+        "pending":[{"task":task,"seat":"worker","seq":1,"class":null}],
+        "repos":{"demo":{"main":head,"cap":2,"count":2,"tasks":[99],"pulls":[
+            {"number":7,"head":head,"branch":"work","draft":true,"ready":false,"clean":false,"exempt":false,"reason":"draft"}]}}});
+    bus.state_put("caps", &snap.to_string()).await.unwrap();
+    bus.tree_put(&serde_json::from_value(json!({"host":"test","seat":"worker","task":task,"seq":1,"path":"unused","branch":"work","created_at":"20260401T080000Z"})).unwrap()).await.unwrap();
+    let pulls = json!([{"number":7,"head":{"sha":head,"ref":"work","repo":{"full_name":s.full("demo")}},"state":"open","draft":true}]);
+    let gh = crate::exec::fake::FakeGh::default().on("pulls?state=open", &pulls.to_string());
+    let (read, _) =
+        crate::cap::refresh(&crate::forge::by_repo(&gh, &s, &bus), &bus, &s, &[], "demo")
+            .await
+            .unwrap();
+    assert_eq!(read.repos["demo"].count, 1);
+    assert!(read.repos["demo"].tasks.is_empty());
+}
+
+#[tokio::test]
+async fn assign_holds_the_lease_until_publish_returns_and_logs_attempts() {
+    let Some(hub) = hub() else { return };
+    let bus = bus(&hub).await;
+    let s = crate::testutil::settings();
+    let mut note = Note::new(
+        s.controller.clone(),
+        Seat::new("worker").unwrap(),
+        Kind::Assign,
+        "work",
+    );
+    note.repo = Some("demo".into());
+    note.issue = 99;
+    let dispatch = crate::cap::Dispatch::new(&s, &bus, crate::exec::GhLaunch::Unattended);
+    let key = "lock.dispatch.assign";
+    let result = dispatch
+        .send(&note, Some("extra slot"), Some("extra task"), async {
+            assert!(matches!(
+                bus.lock_acquire(key, "other").await,
+                Err(hgl_ai_bus::BusError::Held { .. })
+            ));
+            Err(hgl_ai_bus::BusError::Nats("no acknowledgement".into()))
+        })
+        .await;
+    assert!(matches!(result,Err(e) if e.to_string().contains("no acknowledgement")));
+    bus.lock_acquire(key, "other")
+        .await
+        .unwrap()
+        .release()
+        .await
+        .unwrap();
+    let log = bus.state_get("decisions.log").await.unwrap().unwrap().value;
+    assert_eq!(log.lines().count(), 1);
+    assert!(
+        log.contains(
+            "attempted assign demo#99 to worker --over-cap extra slot --second-task extra task"
+        ),
+        "{log}"
+    );
 }

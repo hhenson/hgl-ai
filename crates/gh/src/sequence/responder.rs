@@ -230,6 +230,7 @@ pub fn wake_keys() -> Vec<&'static str> {
     vec![
         state::KEY_LANDED,
         state::KEY_PRS,
+        hgl_ai_proto::capacity::KEY,
         dispatch_hold::KEY,
         "mode",
         usage_dispatch::KEY,
@@ -383,7 +384,7 @@ impl<F: Forge> TaskSequence<'_, F> {
         if let Some(intent) = sequence.intent.clone() {
             match intent.delivery {
                 Delivery::Claimed => {
-                    return self.deliver(sequence, revision, now, lease).await;
+                    return Box::pin(self.deliver(settings, sequence, revision, now, lease)).await;
                 }
                 Delivery::Ambiguous { since } => {
                     let reason = Reported {
@@ -525,6 +526,7 @@ impl<F: Forge> TaskSequence<'_, F> {
     /// Publish a claimed start once: reconcile its message ID with the retained notes first.
     async fn deliver(
         &self,
+        settings: &Settings,
         mut sequence: Sequence,
         revision: u64,
         now: DateTime<Utc>,
@@ -557,9 +559,47 @@ impl<F: Forge> TaskSequence<'_, F> {
                     return Ok(None);
                 }
                 let note = self.instruction(&sequence, &started)?;
-                // The fence: only the lease's current holder publishes.
-                lease.refresh().await?;
-                self.bus.send_with_id(&note, &started.message_id).await?.seq
+                // Reconfirm the sequence lease inside the global dispatch lease.
+                // A blocked start remains claimed and retries on the next observation.
+                let publish = async {
+                    lease.refresh().await?;
+                    self.bus.send_with_id(&note, &started.message_id).await
+                };
+                if note.kind == Kind::Assign {
+                    let dispatch = crate::cap::Dispatch::new(
+                        settings,
+                        self.bus,
+                        crate::exec::GhLaunch::Unattended,
+                    );
+                    match Box::pin(dispatch.send(&note, None, None, publish)).await? {
+                        crate::cap::Admission::Sent(receipt) => receipt.seq,
+                        crate::cap::Admission::Refused(why) => {
+                            let reason = Reported {
+                                code: "dispatch_capacity".into(),
+                                reference: started.item.clone(),
+                                since: utc_stamp(now),
+                                detail: why,
+                                clears: "retry when capacity is available".into(),
+                            };
+                            self.record(
+                                settings,
+                                &started.sender,
+                                now,
+                                &sequence,
+                                &started.item,
+                                sequence.completed.last(),
+                                vec![reason],
+                            )
+                            .await?;
+                            return Ok(Some(Outcome::Blocked {
+                                item: started.item,
+                                codes: vec!["dispatch_capacity".into()],
+                            }));
+                        }
+                    }
+                } else {
+                    publish.await?.seq
+                }
             }
         };
         sequence.intent.as_mut().expect("claimed intent").delivery = Delivery::Queued {
