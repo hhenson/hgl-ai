@@ -538,7 +538,7 @@ pub async fn recommend(
     }
     let key = hgl_ai_proto::repo_key(repo);
     let hosts = bus.hosts().await?;
-    let forge_for = crate::forge::by_repo(gh, settings);
+    let forge_for = crate::forge::by_repo(gh, settings, bus);
     let (snapshot, work) = crate::cap::refresh(&forge_for, bus, settings, &hosts, &key).await?;
     let cap = match crate::cap::check_limit(settings, &snapshot, &key) {
         Ok(cap) => cap,
@@ -702,7 +702,7 @@ pub(crate) async fn merge_worker(
                 .is_ok_and(|record| reviewers.iter().any(|family| *family != record.family))
         });
     }
-    let forge_for = crate::forge::by_repo(gh, settings);
+    let forge_for = crate::forge::by_repo(gh, settings, bus);
     let (snapshot, work) =
         crate::cap::refresh(&forge_for, bus, settings, &hosts, &task.repo).await?;
     let mut waiting = waiting_on_review(
@@ -1089,6 +1089,8 @@ mod tests {
             let pool = &s.implementor_pool;
             let mut snapshot = Snapshot::default();
             let pull = Pull {
+                release: None,
+                draft: false,
                 number: 7,
                 head: "1".repeat(40),
                 branch: Some("work/issue-1".into()),
@@ -1281,7 +1283,7 @@ mod tests {
                 .on(comments_path, &comments.to_string())
                 .on("repos/owner/demo/pulls/7", &pull(current).to_string());
             let waiting = waiting_on_review(
-                &crate::forge::by_repo(&gh, &settings),
+                &|repo| crate::forge::for_repo(&gh, &settings, repo),
                 &settings,
                 pool,
                 candidates.iter().map(|c| &c.tasks),

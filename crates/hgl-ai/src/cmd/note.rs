@@ -600,7 +600,7 @@ async fn check_target(
                     hgl_ai_gh::exec::GhLaunch::Operator,
                 )?;
                 if let Some(why) = Box::pin(hgl_ai_gh::cap::assignment(
-                    &hgl_ai_gh::forge::by_repo(&gh, &settings),
+                    &hgl_ai_gh::forge::by_repo(&gh, &settings, bus),
                     bus,
                     &settings,
                     &hosts,

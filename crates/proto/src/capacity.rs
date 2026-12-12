@@ -39,10 +39,21 @@ pub struct Pull {
     pub head: String,
     /// Only local head branches bind an implementor tree.
     pub branch: Option<String>,
+    #[serde(default)]
+    pub draft: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<Release>,
     pub ready: bool,
     pub clean: bool,
     pub exempt: bool,
     pub reason: String,
+}
+
+/// What dispatch can reuse only at an unchanged head and main.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Release {
+    pub authors: Vec<crate::Family>,
+    pub skipped_verdicts: bool,
 }
 
 impl Row {

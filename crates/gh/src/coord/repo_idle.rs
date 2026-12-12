@@ -184,7 +184,7 @@ impl<C: TickClock> Check<'_, C> {
                 ""
             };
             let body = format!(
-                "[coord] Idle intake for {repo} since {since}. Counted: {} of {}.{escalation}\n{detail}Controller acknowledgement: hgl-ai state put {ack} {incident}",
+                "[coord] Idle intake for {repo} since {since}. At coordinator observation: {} of {} counted.{escalation}\n{detail}Controller acknowledgement: hgl-ai state put {ack} {incident}",
                 capacity.open, capacity.cap,
             );
             let published = datetime(self.clock)?;

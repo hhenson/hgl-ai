@@ -18,10 +18,8 @@ use crate::{Result, Settings, store};
 pub(crate) fn counted(f: &Facts, shared: &Shared) -> (bool, String) {
     let lines = check::judge(f, shared);
     let head = f.head().unwrap_or_default();
-    let reason = if lines[0].status != Status::Holds || check_head(head).is_err() {
-        "pull request not current"
-    } else if lines[3].status == Status::Fails {
-        "findings"
+    let reason = if let Some(why) = mutable_failure(f, shared, &lines) {
+        why
     } else if f
         .evidence
         .unread
@@ -31,22 +29,10 @@ pub(crate) fn counted(f: &Facts, shared: &Shared) -> (bool, String) {
         "receipt not read"
     } else if lines[1].status != Status::Holds {
         "no eligible clean review"
-    } else if lines[3].status != Status::Holds {
-        "findings not read"
-    } else if lines[4].status == Status::Fails {
-        "gate failed"
     } else if lines[5].status == Status::Fails {
         "conflict"
     } else if lines[5].status != Status::Holds
         || !f.main.as_ref().is_ok_and(|m| check_head(m).is_ok())
-        || f.verdicts.is_err()
-        || f.rest.predecessor.is_err()
-        || matches!(
-            &f.rest.tier,
-            Some(Err(_) | Ok(crate::tier::LandingTier::Moved))
-        )
-        || (f.rest.checks.is_err()
-            && (!shared.hosted.advisory || matches!(f.verdicts, Ok(check::Verdicts::Skipped))))
         || f.changes.is_err()
     {
         "record not read"
@@ -67,6 +53,33 @@ pub(crate) fn counted(f: &Facts, shared: &Shared) -> (bool, String) {
         );
     };
     (true, format!("{reason} at {head}"))
+}
+
+fn mutable_failure(f: &Facts, shared: &Shared, lines: &[check::Line]) -> Option<&'static str> {
+    let head = f.head().unwrap_or_default();
+    Some(
+        if lines[0].status != Status::Holds || check_head(head).is_err() {
+            "pull request not current"
+        } else if lines[3].status == Status::Fails {
+            "findings"
+        } else if lines[3].status != Status::Holds {
+            "findings not read"
+        } else if lines[4].status == Status::Fails {
+            "gate failed"
+        } else if f.verdicts.is_err()
+            || f.rest.predecessor.is_err()
+            || matches!(
+                &f.rest.tier,
+                Some(Err(_) | Ok(crate::tier::LandingTier::Moved))
+            )
+            || (f.rest.checks.is_err()
+                && (!shared.hosted.advisory || matches!(f.verdicts, Ok(check::Verdicts::Skipped))))
+        {
+            "record not read"
+        } else {
+            return None;
+        },
+    )
 }
 
 fn implementor(s: &Settings, hosts: &[HostRecord], seat: &Seat) -> bool {
@@ -342,7 +355,15 @@ impl History {
                     .as_ref()
                     .map_or(&p.conversation.read, |g| &g.after);
                 let trusted = crate::bot::by_note_authors(comments, &s.note_authors);
+                let release = facts.iter().find(|f| !counts && f.pr == p.number).map(|f| {
+                    hgl_ai_proto::capacity::Release {
+                        authors: f.authors.clone().unwrap_or_default(),
+                        skipped_verdicts: matches!(f.verdicts, Ok(check::Verdicts::Skipped)),
+                    }
+                });
                 row.pulls.push(Pull {
+                    draft: p.draft,
+                    release,
                     ready: !p.draft
                         && !p.cross_repository
                         && check_head(&p.head).is_ok()
@@ -422,47 +443,20 @@ pub(crate) async fn refresh<F: Forge>(
         &s.controller,
         &check::Seats::from_hosts(hosts),
     );
+    let mut unavailable = Vec::new();
     for (name, row) in &mut snapshot.repos {
         if name != repo && !work.trees.iter().any(|t| t.task.repo == *name) {
             continue;
         }
-        if row.pulls.iter().any(|p| p.clean) {
-            let current = async {
-                let forge = forge_for(name)?;
-                let main = forge.main_head(name).await?;
-                let pulls = forge.open_pulls(name).await?;
-                Ok::<_, crate::Error>((main, pulls))
-            }
-            .await;
-            for p in &mut row.pulls {
-                let changed = changes.get(&(name.clone(), p.number)).is_some_and(|e| {
-                    e.reviews.iter().any(|r| r.head == p.head && !r.clean)
-                        || e.objections.iter().any(|r| r.head == p.head)
-                        || !e.unread.is_empty()
-                });
-                if p.clean
-                    && (changed
-                        || !current.as_ref().is_ok_and(|(main, pulls)| {
-                            Some(main) == row.main.as_ref()
-                                && pulls.iter().any(|q| {
-                                    q.number == p.number
-                                        && !q.draft
-                                        && q.head == p.head
-                                        && p.branch.as_deref() == Some(&q.branch)
-                                        && q.head_repo
-                                            .as_deref()
-                                            .is_some_and(|r| r.eq_ignore_ascii_case(&s.full(name)))
-                                })
-                        }))
-                {
-                    p.clean = false;
-                    p.reason = if changed {
-                        format!("findings at {}", p.head)
-                    } else {
-                        "head or main not confirmed".into()
-                    };
-                }
-            }
+        let capped = name == repo && s.open_pr_caps.contains_key(name);
+        if (capped || row.pulls.iter().any(|p| p.clean))
+            && Box::pin(refresh_inventory(forge_for, bus, s, name, row, &changes))
+                .await
+                .is_err()
+        {
+            // A failed inventory read cannot prove even an apparently empty repository free.
+            unavailable.push(name.clone());
+            continue;
         }
         // An absent tree alone cannot withdraw a counted task between rounds.
         let prior = std::mem::take(&mut row.tasks);
@@ -476,7 +470,90 @@ pub(crate) async fn refresh<F: Forge>(
         row.tasks.dedup();
         row.count = row.total();
     }
+    for name in unavailable {
+        snapshot.repos.remove(&name);
+    }
     Ok((snapshot, work))
+}
+
+/// A local branch can bind a tree. A fork still has an independent PR identity.
+fn reconcile(row: &mut Row, open: Vec<crate::forge::OpenPull>, full: &str) {
+    let mut before: BTreeMap<_, _> = std::mem::take(&mut row.pulls)
+        .into_iter()
+        .map(|p| (p.number, p))
+        .collect();
+    for q in open {
+        let branch = q
+            .head_repo
+            .as_deref()
+            .is_some_and(|r| r.eq_ignore_ascii_case(full))
+            .then_some(q.branch);
+        let prior = before
+            .remove(&q.number)
+            .filter(|p| p.head == q.head && p.branch == branch && p.draft == q.draft);
+        row.pulls.push(prior.unwrap_or_else(|| {
+            Pull {
+                number: q.number,
+                head: q.head,
+                branch,
+                draft: q.draft,
+                clean: false,
+                ready: false,
+                exempt: false,
+                release: None,
+                reason: if q.draft {
+                    "draft"
+                } else {
+                    "new or moved pull request"
+                }
+                .into(),
+            }
+        }));
+    }
+}
+
+async fn refresh_inventory<F: Forge>(
+    forge_for: &impl Fn(&str) -> Result<F>,
+    bus: &Bus,
+    s: &Settings,
+    repo: &str,
+    row: &mut Row,
+    changes: &BTreeMap<(String, u64), check::Evidence>,
+) -> Result<()> {
+    let forge = forge_for(repo)?;
+    reconcile(row, forge.open_pulls(repo).await?, &s.full(repo));
+    if !row.pulls.iter().any(|p| p.clean) {
+        return Ok(());
+    }
+    let main = forge.main_head(repo).await?;
+    for p in row.pulls.iter_mut().filter(|p| p.clean) {
+        let changed = changes.get(&(repo_key(repo), p.number)).is_some_and(|e| {
+            e.reviews.iter().any(|r| r.head == p.head && !r.clean)
+                || e.objections.iter().any(|r| r.head == p.head)
+                || e.signoffs.iter().any(|r| r.head == p.head)
+                || !e.unread.is_empty()
+        });
+        let why = if changed {
+            Some("review changed")
+        } else if row.main.as_ref() != Some(&main) {
+            Some("main moved")
+        } else if let Some(release) = &p.release {
+            let (shared, facts) =
+                Box::pin(check::current_facts(&forge, s, bus, repo, &main, p)).await?;
+            if facts.authors.as_ref().ok() != Some(&release.authors) {
+                Some("authors changed or unread")
+            } else {
+                mutable_failure(&facts, &shared, &check::judge(&facts, &shared))
+            }
+        } else {
+            Some("release not confirmed")
+        };
+        if let Some(why) = why {
+            p.clean = false;
+            p.reason = format!("{why} at {}", p.head);
+        }
+    }
+    Ok(())
 }
 
 fn decision(snapshot: &Snapshot, repo: &str, limit: u32) -> std::result::Result<String, String> {
@@ -605,6 +682,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reconcile_adds_new_drafts_and_keeps_a_clean_fork_without_a_local_binding() {
+        let mut row = Row::default();
+        let open = |number, draft| crate::forge::OpenPull {
+            number,
+            head: "a".repeat(40),
+            branch: "work".into(),
+            head_repo: Some("fork/demo".into()),
+            draft,
+        };
+        reconcile(&mut row, vec![open(1, false)], "owner/demo");
+        row.pulls[0].clean = true;
+        reconcile(&mut row, vec![open(1, false), open(2, true)], "owner/demo");
+        assert_eq!(row.total(), 1);
+        assert!(row.pulls[0].clean && row.pulls[0].branch.is_none());
+        assert!(row.pulls[1].draft);
+        let mut moved = open(1, false);
+        moved.head = "b".repeat(40);
+        reconcile(&mut row, vec![moved], "owner/demo");
+        assert_eq!(row.pulls.len(), 1);
+        assert!(!row.pulls[0].clean);
+    }
+
+    #[test]
     fn missing_stale_and_inconsistent_rows_never_free_capacity() {
         let mut snapshot = Snapshot {
             observed: 100,
@@ -640,6 +740,8 @@ mod tests {
         let mut row = Row {
             cap: Some(8),
             pulls: vec![Pull {
+                draft: true,
+                release: None,
                 number: 101,
                 head: "a".repeat(40),
                 branch: Some("work".into()),
@@ -720,6 +822,8 @@ mod tests {
         work.recount(&s, &[], "demo", &mut row);
         assert_eq!(row.tasks, [1]);
         row.pulls.push(Pull {
+            draft: true,
+            release: None,
             number: 2,
             head: "a".repeat(40),
             branch: Some("work".into()),

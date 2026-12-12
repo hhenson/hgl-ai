@@ -444,8 +444,9 @@ mod tests {
         assert!(!builder.publish_deny.iter().any(|d| d.contains("verdict")));
         assert!(builder.publish_deny.iter().any(|d| d == "hgl.owner.>"));
         assert!(builder.publish_allow.iter().any(|a| a == "$KV.HGL_STATE.>"));
-        for role in [Role::Seat, Role::Lander, Role::Builder] {
+        for role in [Role::Seat, Role::Controller, Role::Lander, Role::Builder] {
             let p = permissions(role).unwrap();
+            assert!(p.publish_deny.iter().any(|d| d == "$KV.HGL_STATE.caps"));
             assert!(
                 p.publish_deny
                     .iter()
@@ -956,6 +957,11 @@ mod tests {
                 role != Role::Coord,
                 "{account}"
             );
+            assert_eq!(
+                deny.iter().any(|d| d.ends_with("$KV.HGL_STATE.caps")),
+                role != Role::Coord,
+                "{account}"
+            );
             let writes_runbook = role == Role::Lander;
             assert_eq!(
                 deny.iter().any(|d| d.ends_with("controller.runbook")),
@@ -1138,6 +1144,7 @@ mod tests {
         // build-recovery notices.
         coord.extend([
             "$KV.HGL_STATE.idle-intake.>".into(),
+            "$KV.HGL_STATE.caps".into(),
             "hgl.events.decision-routing".into(),
             "hgl.events.not-run".into(),
             "hgl.events.question".into(),

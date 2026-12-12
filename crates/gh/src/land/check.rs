@@ -1487,6 +1487,54 @@ impl RoundGit {
     }
 }
 
+fn capacity_rules(s: &Settings, rules: &crate::GateRules) -> Shared {
+    // Capacity ignores holds and Land asks. Leave those lines unknown.
+    Shared {
+        owner: s.owner.clone(),
+        controller: s.controller.clone(),
+        owner_bar: rules.owner_bar,
+        signoff_paths: rules.signoff_paths.clone(),
+        owner_question_labels: rules.owner_question_labels.clone(),
+        hosted: Hosted::of(rules),
+        holds: Err("not read".into()),
+        controller_hosts: Err("not read".into()),
+        mode: Err("not read".into()),
+        asks: Err("not read".into()),
+    }
+}
+
+/// Re-read mutable Land inputs only. The caller has confirmed that the main
+/// and head commits used for the Git proof and review bases have not moved.
+/// A new receipt or objection is handled separately by the dispatch note fold.
+pub(crate) async fn current_facts(
+    forge: &impl Forge,
+    s: &Settings,
+    bus: &Bus,
+    repo: &str,
+    main: &str,
+    pull: &hgl_ai_proto::capacity::Pull,
+) -> Result<(Shared, Facts)> {
+    let rules = s.gate_rules(repo);
+    let shared = capacity_rules(s, &rules);
+    let gather = Gather {
+        forge,
+        s,
+        bus,
+        repo,
+        rules,
+        main: Ok(main.to_owned()),
+        git: Err("Git facts verified by coordinator".into()),
+        evidence: &BTreeMap::new(),
+        trees: LandingTrees::new(s.clone_url_for(repo), forge.git_read_token()),
+    };
+    let current = gather.pull(pull.number).await;
+    let mut facts = Box::pin(gather.facts(pull.number, Some(pull.head.clone()), current)).await?;
+    if pull.release.as_ref().is_some_and(|r| r.skipped_verdicts) {
+        facts.verdicts = Ok(Verdicts::Skipped);
+    }
+    Ok((shared, facts))
+}
+
 pub(crate) async fn round_facts(
     forge: &impl Forge,
     s: &Settings,
@@ -1497,19 +1545,7 @@ pub(crate) async fn round_facts(
 ) -> Result<(Shared, Vec<Facts>)> {
     let repo = &round.repo;
     let rules = s.gate_rules(repo);
-    // Capacity ignores holds and Land asks. Leave those lines unknown.
-    let shared = Shared {
-        owner: s.owner.clone(),
-        controller: s.controller.clone(),
-        owner_bar: rules.owner_bar,
-        signoff_paths: rules.signoff_paths.clone(),
-        owner_question_labels: rules.owner_question_labels.clone(),
-        hosted: Hosted::of(&rules),
-        holds: Err("not read".into()),
-        controller_hosts: Err("not read".into()),
-        mode: Err("not read".into()),
-        asks: Err("not read".into()),
-    };
+    let shared = capacity_rules(s, &rules);
     let main = round
         .main
         .clone()

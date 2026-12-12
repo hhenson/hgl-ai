@@ -737,7 +737,7 @@ where
                 .filter(|_| !s.open_pr_caps.is_empty() || !s.implementor_pool.seats.is_empty())
             {
                 match Box::pin(capacity.publish(
-                    &crate::forge::by_repo(gh, s),
+                    &crate::forge::by_repo(gh, s, b),
                     b,
                     s,
                     round,

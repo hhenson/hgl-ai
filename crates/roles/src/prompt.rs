@@ -263,7 +263,7 @@ fn annotate_caps(text: &mut String, snapshot: Option<&hgl_ai_proto::capacity::Sn
             });
             match row {
                 Some(r) => format!(
-                    "{entry} ({} counted, {} clean)",
+                    "{entry} ({} counted, {} clean at coordinator observation)",
                     r.count,
                     r.pulls.iter().filter(|p| p.clean).count()
                 ),
@@ -1198,7 +1198,9 @@ note = "console phases"
         );
         let mut text = fleet_policy(&policy_config());
         annotate_caps(&mut text, Some(&snapshot));
-        assert!(text.contains("Open-PR caps: demo 4 (1 counted, 0 clean)"));
+        assert!(
+            text.contains("Open-PR caps: demo 4 (1 counted, 0 clean at coordinator observation)")
+        );
         let mut published =
             String::from("step 5\n- Open-PR caps: demo 3; other repositories uncapped.\n");
         annotate_caps(&mut published, Some(&snapshot));

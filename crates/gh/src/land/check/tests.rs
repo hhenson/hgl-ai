@@ -1045,6 +1045,27 @@ fn capacity_releases_only_clean_current_heads_even_while_builds_wait() {
     let mut f = base.clone();
     f.threads = Err("unreadable".into());
     assert!(counts(&f));
+    // Each invalidates the earlier release without a push or note.
+    let mut f = base.clone();
+    f.pull.as_mut().unwrap().base = "other".into();
+    assert!(counts(&f));
+    let mut f = base.clone();
+    f.threads = Ok(Threads {
+        other: 1,
+        bot_at_head: 0,
+    });
+    assert!(counts(&f));
+    let mut f = base.clone();
+    f.rest.checks = Ok(vec![CheckRun {
+        id: 1,
+        name: "CI".into(),
+        status: "completed".into(),
+        conclusion: Some("failure".into()),
+        commit_status: false,
+    }]);
+    let mut required = shared.clone();
+    required.hosted.advisory = false;
+    assert!(crate::cap::counted(&f, &required).0);
     base.verdicts = Err("unreadable".into());
     assert!(counts(&base));
 }

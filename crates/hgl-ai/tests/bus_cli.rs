@@ -4078,6 +4078,13 @@ async fn assign_ninth_in_flight_refused_before_any_bridge_creates_a_tree() {
     cfg.fleet.open_prs.insert("demo".into(), 8);
     cfg.save(&hub.config).unwrap();
     let bus = Bus::connect_url(&hub.url, Some(hub.token())).await.unwrap();
+    hub.install_configured_gh(r#"#!/bin/sh
+case "$*" in
+  *pulls?state=open*) echo '[{"number":101,"state":"open","head":{"ref":"work","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","repo":{"full_name":"owner/demo"}},"draft":true}]' ;;
+  *) exit 2 ;;
+esac
+"#);
+    let run = |args: &[&str]| hub.cmd(args).env("PATH", &hub.dir.0).output().unwrap();
     let assign = |i: u64, extra: &[&str]| {
         let seat = format!("w{i}");
         let issue = i.to_string();
@@ -4098,7 +4105,7 @@ async fn assign_ninth_in_flight_refused_before_any_bridge_creates_a_tree() {
             "work",
         ];
         args.extend_from_slice(extra);
-        hub.run(&args)
+        run(&args)
     };
     let missing = assign(1, &[]);
     assert_eq!(missing.status.code(), Some(3), "{}", err(&missing));
@@ -4116,7 +4123,7 @@ async fn assign_ninth_in_flight_refused_before_any_bridge_creates_a_tree() {
     }
     let ninth = assign(8, &[]);
     assert_eq!(ninth.status.code(), Some(3), "{}", err(&ninth));
-    let pick = hub.run(&["gh", "pick-worker", "demo", "8"]);
+    let pick = run(&["gh", "pick-worker", "demo", "8"]);
     assert_eq!(pick.status.code(), Some(3), "{}", err(&pick));
     let line = out(&pick);
     assert!(

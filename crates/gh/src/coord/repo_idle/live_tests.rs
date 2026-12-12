@@ -183,8 +183,8 @@ async fn capacity_round_includes_pending_assignments_recovers_and_drops_incomple
     let worker = Seat::new("worker").unwrap();
     settings.implementor_pool.seats.push(worker.clone());
     settings.open_pr_caps.insert("demo".into(), 1);
-    let gh = crate::exec::fake::FakeGh::default();
-    let forge = crate::forge::by_repo(&gh, &settings);
+    let gh = crate::exec::fake::FakeGh::default().on("pulls?state=open", "[]");
+    let forge = crate::forge::by_repo(&gh, &settings, &bus);
     let cadence = Duration::from_secs(60);
     let mut history = crate::cap::History::default();
     let mut round = Round {
