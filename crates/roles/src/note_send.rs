@@ -3,6 +3,7 @@
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures::FutureExt as _;
 use hgl_ai_bridge::BusApi;
@@ -34,6 +35,8 @@ pub struct TurnContext {
     /// Whether the turn's seat is triage (high-priority assignments).
     pub triage: bool,
     pub land_check: Option<std::sync::Arc<dyn LandCheck>>,
+    /// Set once the turn publishes a note that [`hands_on`] its task (hgl-ai#1864).
+    pub handed_on: AtomicBool,
 }
 
 impl TurnContext {
@@ -128,6 +131,9 @@ impl TurnContext {
             .boxed()
             .await
             .map_err(|e| refusal(format!("the hub refused the note: {e}")))?;
+        if hands_on(&note, &self.controller) {
+            self.handed_on.store(true, Ordering::Relaxed);
+        }
         if let Some(event) = hgl_ai_proto::Event::for_note(&note) {
             bus.publish_event_best_effort(event).boxed().await;
         }
@@ -161,6 +167,41 @@ impl TurnContext {
         }
         None
     }
+}
+
+/// Whether `note` hands its task on or resolves it, so someone else now acts: it gives a
+/// seat work, or it takes the task back to the controller. Forge handoffs are of kind
+/// `note` and name themselves on the first line. Any other note only informs.
+fn hands_on(note: &Note, controller: &Seat) -> bool {
+    match note.kind {
+        Kind::Assign | Kind::Review | Kind::Sendback | Kind::Approved => true,
+        Kind::Ready | Kind::Blocked | Kind::Done | Kind::Receipt | Kind::Question => {
+            note.recipient == *controller
+        }
+        Kind::Note => note.recipient == *controller && names_a_handoff(&note.body),
+        _ => false,
+    }
+}
+
+/// `Ready:`, `Blocked:`, `Done:`, `Receipt:` or `Signoff:` opens `body`, after any tags.
+/// Without the colon only a tagged word alone on its line counts (`[codex] Ready`), so
+/// progress such as `[codex] Ready to start` does not.
+fn names_a_handoff(body: &str) -> bool {
+    let mut line = body.trim_start().lines().next().unwrap_or("");
+    let tagged = line.starts_with('[');
+    while let Some(rest) = line
+        .strip_prefix('[')
+        .and_then(|l| l.split_once(']'))
+        .or_else(|| line.strip_prefix('(').and_then(|l| l.split_once(')')))
+    {
+        line = rest.1.trim_start();
+    }
+    let end = line
+        .find(|c: char| !c.is_ascii_alphabetic())
+        .unwrap_or(line.len());
+    let (word, rest) = line.split_at(end);
+    matches!(word, "Ready" | "Blocked" | "Done" | "Receipt" | "Signoff")
+        && (rest.starts_with(':') || tagged && rest.trim().is_empty())
 }
 
 /// The set member a receipt body (PROTO-19 JSON) names by repository and pull request.
@@ -295,7 +336,46 @@ mod tests {
             controller: seat("controller"),
             triage: false,
             land_check: None,
+            handed_on: AtomicBool::default(),
         }
+    }
+
+    /// hgl-ai#1864: what counts as handing a task on.
+    #[test]
+    fn only_a_note_that_moves_or_resolves_the_task_hands_it_on() {
+        let note = |to: &str, kind: Kind, body: &str| {
+            Note::new(seat("w1"), seat(to), kind, body.to_string())
+        };
+        let boss = seat("controller");
+        for (kind, body) in [
+            (Kind::Ready, "x"),
+            (Kind::Blocked, "x"),
+            (Kind::Done, "x"),
+            (Kind::Receipt, "x"),
+            (Kind::Question, "which?"),
+            (Kind::Note, "Ready: demo#1 head abc"),
+            (Kind::Note, "Blocked: no SDK"),
+            (Kind::Note, "[codex] Ready"),
+            (Kind::Note, "[codex] Ready\nhead abc"),
+            (Kind::Note, "[codex] Ready: demo#1 head abc"),
+            (Kind::Note, "[claude] (architect) Signoff: demo#1"),
+        ] {
+            assert!(hands_on(&note("controller", kind, body), &boss), "{body}");
+            assert!(!hands_on(&note("w2", kind, body), &boss), "w2: {body}");
+        }
+        for (kind, body) in [
+            (Kind::Note, "the disk is filling"),
+            (Kind::Note, "Ready to start on it"),
+            (Kind::Note, "[codex] Ready to start on it"),
+            (Kind::Note, "[codex] Ready to start investigating"),
+            (Kind::Note, "Done with step one, continuing"),
+            (Kind::Note, "[claude] Readying the branch"),
+            (Kind::Note, "progress\nReady: not the first line"),
+            (Kind::Answer, "Ready: an answer"),
+        ] {
+            assert!(!hands_on(&note("controller", kind, body), &boss), "{body}");
+        }
+        assert!(hands_on(&note("w2", Kind::Assign, "take it"), &boss));
     }
 
     #[tokio::test]
@@ -356,6 +436,7 @@ mod tests {
             controller: seat("controller"),
             triage: false,
             land_check: None,
+            handed_on: AtomicBool::default(),
         };
         let head = "c".repeat(40);
         let draft = Draft {
@@ -406,6 +487,7 @@ mod tests {
             controller: seat("controller"),
             triage: false,
             land_check: Some(std::sync::Arc::new(Stale)),
+            handed_on: AtomicBool::default(),
         };
         let mut draft = ready_draft();
         draft.kind = Kind::Note;
@@ -441,6 +523,7 @@ mod tests {
             controller: seat("controller"),
             triage: false,
             land_check: None,
+            handed_on: AtomicBool::default(),
         };
         let head = "4a3a5337".repeat(5);
         let draft = |kind| Draft {
@@ -514,6 +597,7 @@ mod tests {
             controller: seat("controller"),
             triage: false,
             land_check: None,
+            handed_on: AtomicBool::default(),
         };
         let draft = Draft {
             to: seat("controller"),
@@ -560,6 +644,7 @@ mod tests {
             controller: seat("controller"),
             triage: false,
             land_check: None,
+            handed_on: AtomicBool::default(),
         };
         let receipt = |body: &str| Draft {
             to: seat("controller"),
@@ -667,6 +752,7 @@ mod tests {
             controller: seat("controller"),
             triage: false,
             land_check: None,
+            handed_on: AtomicBool::default(),
         };
         let endpoint = Endpoint::bind().await.unwrap();
         let (address, token) = (endpoint.address(), endpoint.token().to_string());
