@@ -236,7 +236,7 @@ impl Replacement<'_> {
                         return Err(Error::Locked(format!("{repo}: main moved")));
                     }
                     self.lock.confirm("report ahead failure").await?;
-                    if let Some(author) = &c.author {
+                    if let Some(author) = &c.author(self.bus, repo).await? {
                         let failure = at_ready::Failure {
                             author,
                             head: &c.head,

@@ -1616,7 +1616,7 @@ async fn shared_facts(
         batch_landing: s.batch_landing(repo),
         signoff_paths: rules.signoff_paths.clone(),
         owner_question_labels: rules.owner_question_labels.clone(),
-        hosted: Hosted::of(&rules),
+        hosted: Hosted::of(rules),
         holds: Holds::parse(holds.as_deref()),
         controller_hosts: Ok(controller_hosts(hosts, &s.controller)),
         mode: Ok(mode),

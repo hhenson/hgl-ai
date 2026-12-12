@@ -18,7 +18,24 @@ pub(crate) struct Candidate {
     pub pr: u64,
     pub head: String,
     pub seq: u64,
-    pub author: Option<Seat>,
+    author: Option<Seat>,
+    branch: String,
+}
+
+impl Candidate {
+    /// A carried review can precede a Ready on the merge head.
+    pub(crate) async fn author(&self, bus: &Bus, repo: &str) -> Result<Option<Seat>> {
+        if let Some(author) = &self.author {
+            return Ok(Some(author.clone()));
+        }
+        let trees = bus.trees_strict().await?;
+        let task = crate::state::pr_task(&trees, repo, &self.branch, self.pr);
+        Ok(
+            crate::state::current_seats(&trees, repo, &self.branch, task, &[], &[])
+                .into_iter()
+                .next(),
+        )
+    }
 }
 
 impl Candidates {
@@ -122,6 +139,7 @@ impl Candidates {
                     .map(|n| n.sender.clone());
                 list.push(Candidate {
                     pr,
+                    branch: facts.pull.expect("read pull").branch,
                     head: p.head,
                     seq,
                     author,
