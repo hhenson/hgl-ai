@@ -147,10 +147,13 @@ impl Bus {
     /// records of the same runtime that this host last reported (no profile) as replaced
     /// by it, so a login the host signed out of stops looking current. A newer
     /// observation of such a login from any host replaces the record and clears the mark.
-    /// Only a record the host observed strictly before `rec` is marked: a late or stale
-    /// report, or one in the same second, never hides a login the host reported later
-    /// (hgl-ai#1585). Returns the keys marked. A record with a profile is one of several
-    /// logins the host holds at once and replaces nothing.
+    /// Only a record the host observed before `rec` is marked: a late or stale report never
+    /// hides a login the host reported later (hgl-ai#1585). Observations stamp the second,
+    /// so of two in the same second the one written to the KV first is the earlier, and
+    /// only while the KV holds `rec`'s own observation unmarked: a stale report, or one
+    /// already replaced, marks nothing of its second. Call it after [`Bus::usage_put`].
+    /// Returns the keys marked. A record with a profile is one of several logins the host
+    /// holds at once and replaces nothing.
     pub async fn usage_supersede(&self, rec: &UsageRecord) -> Result<Vec<String>> {
         rec.validate()?;
         let mut marked = Vec::new();
@@ -160,6 +163,18 @@ impl Bus {
         let store = self.store(&self.usage, KV_USAGE).await?;
         let own = rec.key();
         let prefix = format!("{}.", rec.runtime);
+        // The KV revision of `rec`'s own record, when that record is this observation and
+        // current: it orders a record of the same second (hgl-ai#1922).
+        let own_revision = live_entry(store, &own).await?.and_then(|e| {
+            winning(&e.value, &own)
+                .filter(|r| {
+                    r.host == rec.host
+                        && r.profile.is_none()
+                        && r.observed_at == rec.observed_at
+                        && r.replaced_by.is_none()
+                })
+                .map(|_| e.revision)
+        });
         let names = keys(self, store, |k| k.starts_with(&prefix) && k != own).await?;
         for key in names {
             let kv_subject = self.kv_subject(KV_USAGE, &key);
@@ -177,7 +192,7 @@ impl Bus {
                     || old.runtime != rec.runtime
                     || old.account == rec.account
                     || old.replaced_by.as_deref() == Some(rec.account.as_str())
-                    || !observed_before(&old, rec)
+                    || !reported_before(&old, e.revision, rec, own_revision)
                 {
                     break;
                 }
@@ -541,10 +556,19 @@ fn winning(value: &[u8], key: &str) -> Option<UsageRecord> {
         .filter(|r| r.validate().is_ok() && r.key() == key)
 }
 
-/// Whether `old` was observed strictly before `rec`, by the reporting host's clock; an
-/// unreadable stamp is never before.
-fn observed_before(old: &UsageRecord, rec: &UsageRecord) -> bool {
+/// Whether the host reported `old` (at KV revision `old_revision`) before `rec`: observed
+/// in an earlier second, or in the same second and written to the KV before `rec`'s own
+/// current record (`own_revision`). An unreadable stamp is never before.
+fn reported_before(
+    old: &UsageRecord,
+    old_revision: u64,
+    rec: &UsageRecord,
+    own_revision: Option<u64>,
+) -> bool {
     match (parse_stamp(&old.observed_at), parse_stamp(&rec.observed_at)) {
+        (Some(old_at), Some(new_at)) if old_at == new_at => {
+            own_revision.is_some_and(|own| old_revision < own)
+        }
         (Some(old_at), Some(new_at)) => old_at < new_at,
         _ => false,
     }

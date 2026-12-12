@@ -668,9 +668,9 @@ async fn usage_a_mark_never_changes_the_recovered_observation(layout: Layout) {
     assert_eq!(bus.event_find(&event.id).await.unwrap(), Some(event));
 }
 
-/// hgl-ai#1585: a host's report marks only its logins it observed strictly before it, so
-/// a late, stale or same-second report never hides the login the host reported last,
-/// whatever order the reports complete in.
+/// hgl-ai#1585: a host's report marks only its logins it observed before it, so a late or
+/// stale report never hides the login the host reported last, whatever order the reports
+/// complete in; in one second, the later write is the current login (hgl-ai#1922).
 async fn usage_late_logins_never_supersede_the_current_one(layout: Layout) {
     use hgl_ai_bus::UsagePut;
     let Some(hub) = Hub::start(layout) else {
@@ -714,14 +714,24 @@ async fn usage_late_logins_never_supersede_the_current_one(layout: Layout) {
     let c = login("host-1", "c", "20261127T130000Z");
     assert_eq!(report(&c).await.1, [b.key()]);
 
-    // The same second: neither report can tell which is current, so neither marks.
+    // The same second (hgl-ai#1922): the login written to the KV later is the current one.
     let d = login("host-3", "d", "20261127T140000Z");
     let e = login("host-3", "e", "20261127T140000Z");
     assert!(report(&d).await.1.is_empty());
-    assert!(report(&e).await.1.is_empty());
-    assert!(report(&d).await.1.is_empty());
+    assert_eq!(report(&e).await.1, [d.key()]);
+    // The earlier one again is stale and already replaced: it marks nothing.
+    let (put, marked) = report(&d).await;
+    assert!(matches!(put, UsagePut::Stale { .. }));
+    assert!(marked.is_empty());
+    // A stale report of the same second, its login held from a newer observation
+    // elsewhere, marks nothing either.
+    report(&login("host-4", "f", "20261127T150000Z")).await;
+    let (put, marked) = report(&login("host-3", "f", "20261127T140000Z")).await;
+    assert!(matches!(put, UsagePut::Stale { .. }));
+    assert!(marked.is_empty());
     let all = marks(bus.usage().await.unwrap());
-    assert_eq!((&all[&d.key()], &all[&e.key()]), (&None, &None));
+    assert_eq!(all[&d.key()].as_deref(), Some(e.account.as_str()));
+    assert_eq!(all[&e.key()], None);
 
     // Concurrent: an earlier and a later report race, each its put then its supersede;
     // whatever the interleaving, the later login is never marked.
@@ -749,6 +759,31 @@ async fn usage_late_logins_never_supersede_the_current_one(layout: Layout) {
             marks(bus.usage().await.unwrap())[&later.key()],
             None,
             "round {round}"
+        );
+    }
+
+    // Concurrent in the same second: exactly one of the two is marked, by the other.
+    for round in 0..8u32 {
+        let host = format!("tie-{round}");
+        let pair = [
+            login(&host, &format!("p-{round}"), "20261127T170000Z"),
+            login(&host, &format!("q-{round}"), "20261127T170000Z"),
+        ];
+        let mut set = tokio::task::JoinSet::new();
+        for r in pair.clone() {
+            let b = hub.bus().await;
+            set.spawn(async move {
+                b.usage_put(&r).await.unwrap();
+                b.usage_supersede(&r).await.unwrap()
+            });
+        }
+        set.join_all().await;
+        let all = marks(bus.usage().await.unwrap());
+        let [p, q] = pair.each_ref().map(|r| all[&r.key()].clone());
+        assert!(
+            p.as_deref() == Some(pair[1].account.as_str()) && q.is_none()
+                || q.as_deref() == Some(pair[0].account.as_str()) && p.is_none(),
+            "round {round}: {p:?} {q:?}"
         );
     }
 }
