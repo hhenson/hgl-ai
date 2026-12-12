@@ -69,6 +69,8 @@ jobs:
           cargo test --locked -p hgl-ai-ci --features integration-tests --test test_time
           cargo run --locked -p hgl-ai-ci -- test-time
       - name: Hold the test-sleep ratchet
+        env:
+          HGL_AI_STRUCTURE_BASE: origin/${{ github.base_ref || 'main' }}
         run: |
           cargo test --locked -p hgl-ai-ci --features integration-tests --test test_sleeps
           cargo run --locked -p hgl-ai-ci -- test-sleeps

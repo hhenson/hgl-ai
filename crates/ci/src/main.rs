@@ -37,7 +37,12 @@ enum Check {
         #[arg(long, env = "HGL_AI_STRUCTURE_BASE")]
         base: Option<String>,
     },
-    TestSleeps(ScanArgs),
+    TestSleeps {
+        #[command(flatten)]
+        scan: ScanArgs,
+        #[arg(long, env = "HGL_AI_STRUCTURE_BASE")]
+        base: Option<String>,
+    },
     TestTime(ScanArgs),
     TimerLoops(ScanArgs),
     TestWorkspace(workspace::Options),
@@ -79,10 +84,10 @@ fn main() -> ExitCode {
             2,
             structure::run(&root(scan.root), base.as_deref(), scan.print),
         ),
-        Check::TestSleeps(scan) => (
+        Check::TestSleeps { scan, base } => (
             "test-sleeps: ",
             2,
-            test_sleeps::run(&root(scan.root), scan.print),
+            test_sleeps::run(&root(scan.root), base.as_deref(), scan.print),
         ),
         Check::TestTime(scan) => (
             "test-time: ",

@@ -80,7 +80,8 @@ needs = ["tool:cargo", "tool:git"]
 [[step]]
 name = "test-sleeps"
 # The test sleep ratchet (hgl-ai#1941): no sleep, polling loop or time-out in test code
-# beyond the counted baseline.
+# beyond the counted baseline, and no baseline count above the merge base without a new
+# `exception:` reason. The base is chosen as for `structure`.
 run = """
 if [ ! -f crates/ci/Cargo.toml ] && [ -f recipes/hgl-ai.toml ] && ! grep -Fq 'hgl-ai-ci' recipes/hgl-ai.toml; then
   echo 'skipped: no Rust test-sleep ratchet in this checkout'

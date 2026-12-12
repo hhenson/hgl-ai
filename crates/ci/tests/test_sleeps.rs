@@ -61,7 +61,7 @@ fn child() { Command::new("SLEEP"); }
 "#
         .replace("SLEEP", "sleep"),
     );
-    repo.stage();
+    repo.commit();
     let (stdout, _) = assert_output(repo.check(COMMAND, &["--print"]), 0, &[]);
     assert_eq!(
         stdout,
@@ -70,13 +70,13 @@ fn child() { Command::new("SLEEP"); }
             "sleep\tcrates/demo/src/lib.rs\t2\tTODO\n",
             "timeout\tcrates/demo/src/lib.rs\t1\tTODO\n",
             "poll\tcrates/demo/tests/all.rs\t3\tTODO\n",
-            "timeout\tcrates/demo/tests/all.rs\t2\tTODO\n",
+            "timeout\tcrates/demo/tests/all.rs\t3\tTODO\n",
             "sleep\tcrates/demo/tests/common/mod.rs\t4\tTODO\n",
             "poll\tcrates/demo/tests/common/mod.rs\t1\tTODO\n",
         )
     );
     repo.write(BASE, &stdout);
-    assert_output(repo.check(COMMAND, &[]), 0, &["sleep 7, poll 4, timeout 3"]);
+    assert_output(repo.check(COMMAND, &[]), 0, &["sleep 7, poll 4, timeout 4"]);
     repo.write(
         "crates/demo/src/cases.rs",
         "fn case() { sleep_until(soon); sleep(tick); }\n",
@@ -88,4 +88,176 @@ fn child() { Command::new("SLEEP"); }
     );
     repo.write("crates/demo/src/cases.rs", "fn case() {}\n");
     assert_output(repo.check(COMMAND, &[]), 1, &["is stale"]);
+}
+
+/// The kind, file and count of every row `--print` reports for these files.
+fn counted(files: &[(&str, &str)]) -> Vec<String> {
+    let repo = Fixture::new();
+    repo.init();
+    for (path, text) in files {
+        // Spelt apart so this file does not count its own fixtures.
+        repo.write(path, &text.replace("SLEEP", "sleep"));
+    }
+    repo.stage();
+    let (stdout, _) = assert_output(repo.check(COMMAND, &["--print"]), 0, &[]);
+    stdout
+        .lines()
+        .filter(|row| !row.is_empty())
+        .map(|row| row.trim_end_matches("\tTODO").replace('\t', " "))
+        .collect()
+}
+
+#[test]
+fn a_row_rises_above_the_merge_base_only_with_a_new_exception_reason() {
+    let repo = Fixture::new();
+    repo.init();
+    let path = "crates/demo/tests/all.rs";
+    let calls = |n: usize| format!("fn f() {{ {} }}\n", "sleep(tick); ".repeat(n));
+    let row = |path: &str, n: usize, reason: &str| format!("sleep\t{path}\t{n}\t{reason}\n");
+    repo.write(path, &calls(1));
+    repo.write(BASE, &row(path, 1, "old"));
+    repo.commit();
+    repo.git(&["checkout", "-qb", "topic"]);
+
+    repo.write(path, &calls(2));
+    repo.write(BASE, &row(path, 2, "old"));
+    assert_output(
+        repo.check(COMMAND, &[]),
+        1,
+        &["sleep 2 rises above 1 at the merge base"],
+    );
+    repo.write(BASE, &row(path, 2, "exception: hang guard"));
+    assert_output(repo.check(COMMAND, &[]), 0, &["test-sleeps: pass"]);
+
+    // The same reason does not cover a second rise once it is on main.
+    repo.commit();
+    repo.git(&["checkout", "-q", "main"]);
+    repo.git(&["merge", "-q", "--ff-only", "topic"]);
+    repo.git(&["checkout", "-qb", "again"]);
+    repo.write(path, &calls(3));
+    repo.write(BASE, &row(path, 3, "exception: hang guard"));
+    assert_output(repo.check(COMMAND, &[]), 1, &["sleep 3 rises above 2"]);
+
+    // A new file needs the reason too; a renamed one keeps its count.
+    repo.write(path, &calls(2));
+    let other = "crates/demo/tests/other.rs";
+    repo.write(other, &calls(1));
+    let kept = row(path, 2, "exception: hang guard");
+    repo.write(BASE, &format!("{kept}{}", row(other, 1, "new")));
+    repo.stage();
+    assert_output(
+        repo.check(COMMAND, &[]),
+        1,
+        &["other.rs: sleep 1 rises above 0"],
+    );
+    std::fs::remove_file(repo.root().join(other)).unwrap();
+    let moved = "crates/demo/tests/moved.rs";
+    repo.git(&["mv", path, moved]);
+    repo.write(BASE, &row(moved, 2, "exception: hang guard"));
+    repo.stage();
+    assert_output(repo.check(COMMAND, &[]), 0, &["test-sleeps: pass"]);
+    assert_output(
+        repo.command()
+            .args([COMMAND, "--base", "missing", "--root"])
+            .arg(repo.root())
+            .output()
+            .unwrap(),
+        2,
+        &["no merge base with missing"],
+    );
+}
+
+#[test]
+fn counts_mixed_gates_standalone_tests_and_renamed_imports() {
+    let lib = r#"
+use tokio::time::{SLEEP as delay, timeout as bounded};
+#[cfg(any(all(test, feature = "integration-tests"), feature = "test-util"))]
+fn mixed() { delay(tick); }
+#[tokio::test(start_paused = true)]
+async fn standalone() { bounded(limit, event); delay(tick); sys.delay(tick); }
+#[cfg(all(test, not(feature = "integration-tests")))]
+fn unit_only() { delay(tick); }
+#[cfg(any(test, target_os = "linux", feature = "test-util"))]
+fn shipped() {}
+#[cfg(not(feature = "test-util"))]
+fn production() { delay(tick); }
+"#;
+    assert_eq!(
+        counted(&[("crates/demo/src/lib.rs", lib)]),
+        [
+            "sleep crates/demo/src/lib.rs 3",
+            "timeout crates/demo/src/lib.rs 1",
+        ]
+    );
+}
+
+#[test]
+fn counts_state_probe_loops_and_clock_checks() {
+    let probes = r#"
+fn exit() { loop { if path.exists() { break; } } }
+fn spin() { while !ready.load(Ordering::Acquire) {} }
+fn matched() { loop { match child.try_wait() { Ok(Some(s)) => return s, _ => {} } } }
+fn child() { while let Ok(None) = child.try_wait() {} }
+fn condition() { while unsafe { libc::kill(pid, 0) } == 0 && !zombie(pid) { thread::SLEEP(tick); } }
+fn bounded() { for _ in 0..100 { if flag.load(SeqCst) { break; } } }
+fn deadline() {
+    assert!(started.elapsed() < Duration::from_secs(25));
+    assert!(tokio::time::Instant::now() < end, "late");
+    assert!(limit > t.elapsed().as_millis());
+    assert!(t.elapsed().as_secs() <= 5);
+}
+"#;
+    // Waits on an event, drains, or walks listed cases: none retries.
+    let events = r#"
+async fn event() { while !ready.load(SeqCst) { notify.notified().await; } }
+fn drain() { while let Some(x) = queue.lock().unwrap().pop() {} while let Ok(x) = rx.try_recv() {} }
+async fn cases() { for count in [1, 2] { check(count); tokio::task::yield_now().await; } }
+fn each() { for file in files { if !file.exists() { return; } } }
+fn arm() { match kind { A => Instant::now(), B => later() }; fn at() -> Instant { Instant::now() } }
+"#;
+    assert_eq!(
+        counted(&[
+            ("crates/demo/tests/events.rs", events),
+            ("crates/demo/tests/probes.rs", probes),
+        ]),
+        [
+            "sleep crates/demo/tests/probes.rs 1",
+            "poll crates/demo/tests/probes.rs 6",
+            "timeout crates/demo/tests/probes.rs 4",
+        ]
+    );
+}
+
+#[test]
+fn shell_sleeps_are_commands_after_escapes_are_decoded() {
+    let scripts = r##"
+const ESCAPED: &str = "#!/bin/sh\nSLEEP 30\n";
+const BACKGROUND: &str = "#!/bin/sh\nSLEEP 30 &\necho $!\n";
+const CONTINUED: &str = "start; \
+    SLEEP 0.1";
+const KEYWORDS: &str = r#"while :; do SLEEP .5; done; exec /bin/SLEEP 600 >/dev/null"#;
+const PATH: &str = "env -i /usr/bin/SLEEP 1";
+const PROSE: &str = "expected SLEEP 2";
+const ECHO: &str = "echo SLEEP 2";
+const COUNTED: &str = "SLEEP 2, counted 1";
+const CMDLINE: &[u8] = b"SLEEP\x0010\0";
+"##;
+    assert_eq!(
+        counted(&[("crates/demo/tests/scripts.rs", scripts)]),
+        ["sleep crates/demo/tests/scripts.rs 6"]
+    );
+}
+
+#[test]
+fn production_files_outside_test_roots_count_only_their_tests() {
+    let waits = "fn main() { thread::sleep(tick); }\n";
+    let tested = "fn main() { sleep(tick); }\n#[cfg(test)]\nmod t { fn f() { sleep(tick); } }\n";
+    assert_eq!(
+        counted(&[
+            ("crates/demo/build.rs", waits),
+            ("crates/demo/examples/show.rs", waits),
+            ("crates/demo/src/bin/tool/main.rs", tested),
+        ]),
+        ["sleep crates/demo/src/bin/tool/main.rs 1"]
+    );
 }

@@ -36,10 +36,13 @@ const WATCHDOGS: &[&str] = &[
 /// The `target_os` values the workspace supports; both are `unix`.
 const PLATFORMS: &[&str] = &["linux", "macos"];
 
-fn holds(expression: &str, test: bool, os: &str) -> bool {
+fn holds(expression: &str, test: bool, features: &[&str], os: &str) -> bool {
     let expression = expression.trim();
     if expression == "test" {
         return test;
+    }
+    if let Some(feature) = re!(r#"^feature\s*=\s*"([^"]*)"$"#).captures(expression) {
+        return features.contains(&&feature[1]);
     }
     if expression == "unix" {
         return true;
@@ -58,17 +61,36 @@ fn holds(expression: &str, test: bool, os: &str) -> bool {
     };
     let mut parts = split_predicates(args).into_iter();
     match &call[1] {
-        "not" => parts.next().is_some_and(|part| !holds(part, test, os)),
-        "all" => parts.all(|part| holds(part, test, os)),
-        _ => parts.any(|part| holds(part, test, os)),
+        "not" => parts
+            .next()
+            .is_some_and(|part| !holds(part, test, features, os)),
+        "all" => parts.all(|part| holds(part, test, features, os)),
+        _ => parts.any(|part| holds(part, test, features, os)),
     }
 }
 
 /// Whether some supported platform compiles the item only for its tests.
-pub(crate) fn compiled_under_test(expression: &str) -> bool {
+fn compiled_under_test(expression: &str) -> bool {
     PLATFORMS
         .iter()
-        .any(|os| holds(expression, true, os) && !holds(expression, false, os))
+        .any(|os| holds(expression, true, &[], os) && !holds(expression, false, &[], os))
+}
+
+/// Whether some platform compiles the item in a test configuration, with or
+/// without the test features, and not in production.
+pub(crate) fn test_gated(expression: &str) -> bool {
+    const FEATURES: [&[&str]; 4] = [
+        &[],
+        &["integration-tests"],
+        &["test-util"],
+        &["integration-tests", "test-util"],
+    ];
+    PLATFORMS.iter().any(|os| {
+        !holds(expression, false, &[], os)
+            && FEATURES.iter().any(|features| {
+                holds(expression, true, features, os) || holds(expression, false, features, os)
+            })
+    })
 }
 
 pub(crate) fn feature_only(expression: &str) -> bool {
