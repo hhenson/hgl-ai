@@ -556,6 +556,12 @@ within ROLE-11's eligibility rules.
   raised; raise priority instead. Order: P1 faults seen in the last 7 days, with the
   evidence on the issue (keep 1-2 hgl-ai slots for them); then delivery speed-up work;
   then the rest.
+  `hgl-ai gh pick-worker REPO ISSUE` and `note send --kind assign` count drafts,
+  open PRs needing an implementor or reviewer and assigned tasks without an open PR.
+  A clean review at the current head frees the slot if findings are clear, the gate
+  has not failed and the head merges with main. A pending gate, sign-off or hold can wait.
+  Missing or stale capacity stops new work. `--over-cap REASON` records an exception
+  in `decisions.log`. Follow-ups and same-seat retries keep their slot.
 - **ROLE-15 — Escalate once.** A task whose work is sent back twice for the same
   finding moves up a class (simple to standard, standard to complex). The controller
   judges "the same finding" and sends that second sendback with the next class and a

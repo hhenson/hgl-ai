@@ -39,6 +39,7 @@ impl Fleet {
         for h in &self.hosts {
             for r in &h.seats {
                 if r.role != Role::Implementor
+                    || pool.exclude.contains(&r.seat)
                     || r.turn.is_some()
                     || !worker::assigned_tasks(&r.seat, &self.trees).is_empty()
                 {

@@ -1315,13 +1315,20 @@ async fn run_github_inner(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                     .map_err(lift)?;
             if ctx.json {
                 println!("{}", serde_json::to_string(&result)?);
-            } else if let Some(seat) = &result.seat {
-                println!(
-                    "{seat}: {} (snapshot; recheck before assigning)",
-                    result.reason
-                );
             } else {
-                println!("none: {}", result.reason);
+                if let Some(cap) = &result.cap {
+                    println!("{cap}");
+                }
+                if let Some(seat) = &result.seat {
+                    println!(
+                        "{seat}: {} (snapshot; recheck before assigning)",
+                        result.reason
+                    );
+                } else if result.reason.starts_with("cap ") {
+                    println!("{}", result.reason);
+                } else {
+                    println!("none: {}", result.reason);
+                }
             }
             Ok(if result.seat.is_some() { EXIT_OK } else { 3 })
         }

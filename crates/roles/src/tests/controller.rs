@@ -100,7 +100,7 @@ async fn a_headless_controller_turn_per_trigger_carries_runbook_and_policy() {
             "Never record a ruling from a non-answer",
             "Fleet policy (this host's configuration):",
             "- Ticks: the console's `status_every`; status post every 3h (tick step 7 decides from `hgl-ai status list`).",
-            "- Open-PR caps: demo 3; other repositories uncapped.",
+            "- Open-PR caps: demo 3 (cap not read); other repositories uncapped.",
             "- Worker pool: w1; free below 2 active tasks.",
             "- Owner-only (escalate; never do): specification and language rulings;",
             &body,

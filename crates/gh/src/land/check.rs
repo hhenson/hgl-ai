@@ -175,6 +175,8 @@ pub struct Objection {
 /// What the controller's notes hold for one pull request.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Evidence {
+    /// Unparseable review records must not turn an older clean into free capacity.
+    pub unread: Vec<Option<String>>,
     pub reviews: Vec<Review>,
     pub signoffs: Vec<Signed>,
     pub objections: Vec<Objection>,
@@ -326,6 +328,15 @@ pub fn evidence(
                 _ => {}
             }
             continue;
+        }
+        if note.kind == hgl_ai_proto::Kind::Receipt
+            && !hgl_ai_proto::build::is_build_address(&note.sender)
+            && let Some(task) = note.task()
+        {
+            out.entry((repo_key(&task.repo), task.issue))
+                .or_default()
+                .unread
+                .push(note.head.clone());
         }
         let Some(family) = seats.architect(note.sender.as_str()) else {
             continue;
@@ -1240,9 +1251,9 @@ struct Gather<'a, F> {
     rules: crate::GateRules,
     main: Read<String>,
     /// The scratch repository holding `main` and the heads, or why there is none.
-    git: Read<tempfile::TempDir>,
+    git: Read<&'a std::path::Path>,
     trees: LandingTrees,
-    evidence: BTreeMap<(String, u64), Evidence>,
+    evidence: &'a BTreeMap<(String, u64), Evidence>,
 }
 
 impl<F: Forge> Gather<'_, F> {
@@ -1258,7 +1269,7 @@ impl<F: Forge> Gather<'_, F> {
             .unwrap_or_default();
         let (changes, merges, bases_on_main) = match (&self.git, &self.main, &head) {
             (Ok(dir), Ok(main), Some(head)) => {
-                let dir = dir.path();
+                let dir = *dir;
                 let changes = signoff::changes_in(dir, main, head)
                     .await
                     .map_err(|e| reason(&e));
@@ -1444,6 +1455,107 @@ impl<F: Forge> Gather<'_, F> {
     }
 }
 
+/// Use the coordinator's complete pull list and one fold of the notes across repositories.
+/// Fetch only heads with a possible clean receipt. The caller retains the scratch repository
+/// while this set of commits is unchanged.
+#[derive(Default)]
+pub(crate) struct RoundGit {
+    commits: Vec<String>,
+    dir: Option<tempfile::TempDir>,
+}
+
+impl RoundGit {
+    async fn prepare(
+        &mut self,
+        forge: &impl Forge,
+        s: &Settings,
+        repo: &str,
+        commits: Vec<String>,
+    ) -> Read<&std::path::Path> {
+        if self.commits != commits || self.dir.is_none() {
+            let auth = crate::forge::fetch_auth(forge.git_read_token(), s, repo)
+                .map_err(|e| reason(&e))?;
+            let shas = commits.iter().map(String::as_str).collect::<Vec<_>>();
+            self.dir = Some(
+                history::fetch_commits_as(&s.clone_url_for(repo), &shas, auth.git_read())
+                    .await
+                    .map_err(|e| reason(&e))?,
+            );
+            self.commits = commits;
+        }
+        Ok(self.dir.as_ref().expect("prepared").path())
+    }
+}
+
+pub(crate) async fn round_facts(
+    forge: &impl Forge,
+    s: &Settings,
+    bus: &Bus,
+    round: &crate::forge::RepoRound,
+    evidence: &BTreeMap<(String, u64), Evidence>,
+    cache: &mut RoundGit,
+) -> Result<(Shared, Vec<Facts>)> {
+    let repo = &round.repo;
+    let rules = s.gate_rules(repo);
+    // Capacity ignores holds and Land asks. Leave those lines unknown.
+    let shared = Shared {
+        owner: s.owner.clone(),
+        controller: s.controller.clone(),
+        owner_bar: rules.owner_bar,
+        signoff_paths: rules.signoff_paths.clone(),
+        owner_question_labels: rules.owner_question_labels.clone(),
+        hosted: Hosted::of(&rules),
+        holds: Err("not read".into()),
+        controller_hosts: Err("not read".into()),
+        mode: Err("not read".into()),
+        asks: Err("not read".into()),
+    };
+    let main = round
+        .main
+        .clone()
+        .filter(|m| check_head(m).is_ok())
+        .ok_or_else(|| "unknown main".to_string());
+    let pulls = round.pulls.as_deref().unwrap_or_default();
+    let mut commits = pulls
+        .iter()
+        .filter(|p| {
+            !p.draft
+                && check_head(&p.head).is_ok()
+                && evidence
+                    .get(&(repo_key(repo), p.number))
+                    .is_some_and(|e| e.reviews.iter().any(|r| r.clean && r.head == p.head))
+        })
+        .map(|p| p.head.clone())
+        .collect::<Vec<_>>();
+    if commits.is_empty() || main.is_err() {
+        return Ok((shared, Vec::new()));
+    }
+    commits.extend(main.iter().cloned());
+    commits.sort_unstable();
+    commits.dedup();
+    let git = cache.prepare(forge, s, repo, commits.clone()).await;
+    let gather = Gather {
+        forge,
+        s,
+        bus,
+        repo,
+        rules,
+        main,
+        git,
+        evidence,
+        trees: LandingTrees::new(s.clone_url_for(repo), forge.git_read_token()),
+    };
+    let mut facts = Vec::new();
+    for p in pulls
+        .iter()
+        .filter(|p| commits.contains(&p.head) && !p.draft)
+    {
+        let pull = gather.pull(p.number).await;
+        facts.push(Box::pin(gather.facts(p.number, Some(p.head.clone()), pull)).await?);
+    }
+    Ok((shared, facts))
+}
+
 /// Read every fact of `repo#pr` at `asked` (else its present head) and of the repository's
 /// other open pull requests, and report. Writes nothing. A failed read of the pull request
 /// itself, the hub or the open pull request list is an error (the command's exit 10);
@@ -1523,9 +1635,9 @@ pub async fn check<F: Forge>(
         bus,
         repo,
         main,
-        git,
+        git: git.as_ref().map(|d| d.path()).map_err(Clone::clone),
         trees: LandingTrees::new(url, forge.git_read_token()),
-        evidence,
+        evidence: &evidence,
         rules,
     };
     let facts = gather.facts(pr, asked, Ok(target)).await?;

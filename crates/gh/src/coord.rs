@@ -460,6 +460,7 @@ where
         );
     }
     let mut conflict_cache = conflicts::Cache::default();
+    let mut capacity = crate::cap::History::default();
     let mut last_rate: Option<RateLimit> = None;
     let mut last_backlog: Option<Instant> = None;
     let mut last_intake: Option<Instant> = None;
@@ -732,10 +733,22 @@ where
                     .as_deref()
                     .is_some_and(|h| table::hold_active(h, Utc::now()))
             });
+            let caps = if let Some(round) = observed.filter(|_| !s.open_pr_caps.is_empty()) {
+                match Box::pin(capacity.publish(gh, b, s, round, o.interval)).await {
+                    Ok(caps) => Some(caps),
+                    Err(e) if o.once => return Err(e),
+                    Err(e) => {
+                        tracing::warn!("reading dispatch capacity: {e}");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
             if let Err(e) = Box::pin(repo_idle::round(
                 b,
                 s,
-                observed,
+                caps.as_ref(),
                 &hgl_ai_bus::UtcClock,
                 o.interval,
                 |repo| forge::for_repo(gh, s, repo),

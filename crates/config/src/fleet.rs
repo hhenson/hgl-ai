@@ -20,7 +20,7 @@ pub const MAX_ROWS: usize = 32;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Fleet {
-    /// Most open pull requests per repository; a repository not listed has no cap.
+    /// Most tasks and pull requests needing work per repository; a repository not listed has no cap.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub open_prs: BTreeMap<String, u32>,
     /// Minutes of continuous spare intake capacity before each alert.
@@ -72,6 +72,9 @@ impl Default for Fleet {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Preference {
+    /// A dedicated seat or model whose work is outside repository caps.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub outside_cap: bool,
     /// The task class the row is for; absent: every class.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub class: Option<TaskClass>,
@@ -370,6 +373,9 @@ pub fn render(cfg: &crate::Config) -> String {
                 let _ = write!(s, " models {};", models.join(", "));
             }
             s.pop();
+            if p.outside_cap {
+                s.push_str(" (outside the cap)");
+            }
             if let Some(n) = &p.note {
                 let _ = write!(s, " ({})", text(n));
             }

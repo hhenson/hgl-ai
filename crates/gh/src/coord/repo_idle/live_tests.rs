@@ -1,5 +1,5 @@
 use super::*;
-use crate::forge::{IssueRef, RateLimit, RepoRound, intake::UnassignedIssue};
+use crate::forge::{IssueRef, intake::UnassignedIssue};
 use crate::live_tests::{bus, hub};
 use hgl_ai_bus::ScriptedClock;
 use hgl_ai_proto::{CAP_VERSION, HostRecord, STREAM_NOTES};
@@ -37,20 +37,20 @@ impl Inventory for Issues {
     }
 }
 
-fn observations(alpha: usize, beta: usize) -> Round {
-    Round {
-        repos: [("alpha", alpha), ("beta", beta)]
-            .map(|(repo, listed)| RepoRound {
-                repo: repo.into(),
-                complete: true,
-                pulls: Some(vec![]),
-                listed,
+fn observations(alpha: usize, beta: usize) -> (Snapshot, crate::cap::Work) {
+    let mut snapshot = Snapshot::default();
+    for (name, cap, count) in [("alpha", 1, alpha), ("beta", 3, beta)] {
+        snapshot.repos.insert(
+            name.into(),
+            hgl_ai_proto::capacity::Row {
+                cap: Some(cap),
+                count,
+                tasks: (1..=count as u64).collect(),
                 ..Default::default()
-            })
-            .into(),
-        missing: vec![],
-        allowance: RateLimit::unmetered(),
+            },
+        );
     }
+    (snapshot, crate::cap::Work::default())
 }
 
 async fn notes(bus: &Bus, seat: &Seat) -> Vec<Note> {

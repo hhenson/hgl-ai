@@ -86,6 +86,9 @@ struct SendArgs {
     /// a `sendback` moves the task up to (ROLE-15).
     #[arg(long, value_name = "CLASS")]
     class: Option<TaskClass>,
+    /// Assign above the repository cap and record the reason in decisions.log.
+    #[arg(long, value_name = "REASON")]
+    over_cap: Option<String>,
     /// Markdown body.
     #[arg(long, value_name = "TEXT")]
     body: Option<String>,
@@ -494,7 +497,48 @@ async fn stamp_review(
     Ok(())
 }
 
-async fn check_target(cfg: &hgl_ai_config::Config, bus: &Bus, note: &Note) -> anyhow::Result<()> {
+/// Serialize the capacity read through the broker acknowledgement, across dispatchers.
+/// A new holder observes the preceding assignment even before its tree exists.
+async fn guarded_send<T>(
+    cfg: &hgl_ai_config::Config,
+    bus: &Bus,
+    note: &Note,
+    over_cap: Option<&str>,
+    publish: impl Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    let lock = if note.kind == Kind::Assign && note.task().is_some() {
+        Some(
+            hgl_ai_gh::lock::LandLock::acquire_named(
+                bus,
+                "lock.dispatch.assign",
+                note.sender.as_str(),
+                Duration::from_secs(30),
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+    let result = async {
+        check_target(cfg, bus, note, over_cap).await?;
+        if let Some(lock) = &lock {
+            lock.confirm("assign").await?;
+        }
+        publish.await
+    }
+    .await;
+    if let Some(lock) = lock {
+        lock.release().await;
+    }
+    result
+}
+
+async fn check_target(
+    cfg: &hgl_ai_config::Config,
+    bus: &Bus,
+    note: &Note,
+    over_cap: Option<&str>,
+) -> anyhow::Result<()> {
     if matches!(note.kind, Kind::Assign | Kind::Review) {
         let hosts = bus.hosts().await?;
         if hgl_ai_proto::HostRecord::sleeping_seat(&hosts, &note.recipient) {
@@ -503,12 +547,12 @@ async fn check_target(cfg: &hgl_ai_config::Config, bus: &Bus, note: &Note) -> an
         if note.kind == Kind::Assign
             && let Some(task) = note.task()
         {
-            let trees = bus.trees().await?;
+            let trees = bus.trees_strict().await?;
             let held_by = hgl_ai_gh::routing::worker::live_holders(
                 bus, &trees, &hosts, &task.repo, task.issue,
             )
             .await?;
-            if !held_by.is_empty() {
+            if held_by.iter().any(|seat| seat != &note.recipient) {
                 let names: Vec<&str> = held_by.iter().map(Seat::as_str).collect();
                 bail!(
                     "task {}#{} is already held by {} (live worktree registered); send `closed` first or use `hgl-ai gh sendback --to` to move it",
@@ -516,6 +560,22 @@ async fn check_target(cfg: &hgl_ai_config::Config, bus: &Bus, note: &Note) -> an
                     task.issue,
                     names.join(", ")
                 );
+            }
+            if held_by.is_empty() {
+                let settings = hgl_ai_gh::Settings::from_config(cfg)?;
+                let gh = super::gh::repo_gh(
+                    cfg,
+                    &settings,
+                    &task.repo,
+                    hgl_ai_gh::exec::GhLaunch::Operator,
+                )?;
+                if let Some(why) = Box::pin(hgl_ai_gh::cap::assignment(
+                    &gh, bus, &settings, &hosts, note, over_cap,
+                ))
+                .await?
+                {
+                    return Err(NotReady(why).into());
+                }
             }
         }
     }
@@ -613,6 +673,9 @@ fn send_output(ctx: &Ctx, seq: u64, duplicate: bool) {
 }
 
 async fn send(ctx: &Ctx, mut a: SendArgs) -> anyhow::Result<i32> {
+    if a.over_cap.is_some() && a.kind != Kind::Assign {
+        bail!("--over-cap is only for assign");
+    }
     let body = match (a.body.take(), a.body_file.take()) {
         (Some(b), _) => b,
         (None, Some(p)) if p.as_os_str() == "-" => {
@@ -673,11 +736,15 @@ async fn send_in_turn(ctx: &Ctx, a: SendArgs, turn: TurnSend, body: String) -> a
         Vec::new()
     };
     hgl_ai_gh::routing::redirect(&cfg.github, &mut note, &review_task)?;
-    if note.priority == NotePriority::High || matches!(note.kind, Kind::Assign | Kind::Review) {
+    let bus = if note.priority == NotePriority::High
+        || matches!(note.kind, Kind::Assign | Kind::Review)
+    {
         let bus = Bus::connect(&cfg).await?;
-        check_target(&cfg, &bus, &note).await?;
         stamp_review(&cfg, &bus, &mut note).await?;
-    }
+        Some(bus)
+    } else {
+        None
+    };
     // The bridge answers the header itself; these task headers and the sender are dropped
     // with one warning per send, however many of them the caller passed.
     let ignored = ignored_headers(&a, turn.in_task_turn());
@@ -699,9 +766,23 @@ async fn send_in_turn(ctx: &Ctx, a: SendArgs, turn: TurnSend, body: String) -> a
         from: a.from,
         review: note.review.clone(),
     };
-    let sent = hgl_ai_bridge::note_send::submit(&turn.endpoint, &turn.token, draft)
-        .await
-        .map_err(anyhow::Error::msg)?;
+    let publish = async {
+        hgl_ai_bridge::note_send::submit(&turn.endpoint, &turn.token, draft)
+            .await
+            .map_err(anyhow::Error::msg)
+    };
+    let sent = if let Some(bus) = &bus {
+        Box::pin(guarded_send(
+            &cfg,
+            bus,
+            &note,
+            a.over_cap.as_deref(),
+            publish,
+        ))
+        .await?
+    } else {
+        publish.await?
+    };
     if ctx.json {
         println!(
             "{}",
@@ -778,10 +859,16 @@ async fn send_outside_turn(ctx: &Ctx, a: SendArgs, body: String) -> anyhow::Resu
     };
     hgl_ai_gh::routing::redirect(&cfg.github, &mut note, &review_task)?;
     let bus = Bus::connect(&cfg).await?;
-    check_target(&cfg, &bus, &note).await?;
     stamp_review(&cfg, &bus, &mut note).await?;
     note.validate()?;
-    let r = bus.send(&note).await?;
+    let r = Box::pin(guarded_send(
+        &cfg,
+        &bus,
+        &note,
+        a.over_cap.as_deref(),
+        async { Ok(bus.send(&note).await?) },
+    ))
+    .await?;
     if let Some(event) = hgl_ai_proto::Event::for_note(&note) {
         bus.publish_hub_event_best_effort(&event).await;
     }
@@ -1404,6 +1491,7 @@ mod tests {
             branch: None,
             base: None,
             class: None,
+            over_cap: None,
             body: Some("body".into()),
             body_file: None,
         }

@@ -221,9 +221,58 @@ pub(crate) async fn load_controller_runbook(
         }
         None => None,
     };
-    let runbook = controller_runbook(hub.as_ref(), cfg);
+    let mut runbook = controller_runbook(hub.as_ref(), cfg);
+    let caps = bus
+        .state_get(hgl_ai_proto::capacity::KEY)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|text| {
+            hgl_ai_proto::capacity::Snapshot::read(&text, chrono::Utc::now().timestamp())
+        });
+    annotate_caps(&mut runbook.text, caps.as_ref());
     tracing::info!(%seat, revision = runbook.revision, "controller turn runbook");
     runbook
+}
+
+/// Annotate only the generated policy line, whether published or built in. Never
+/// change the limits in the archived runbook or give a stale count as current.
+fn annotate_caps(text: &mut String, snapshot: Option<&hgl_ai_proto::capacity::Snapshot>) {
+    const PREFIX: &str = "- Open-PR caps: ";
+    let Some((start, line)) = text
+        .rmatch_indices(PREFIX)
+        .filter(|(i, _)| *i == 0 || text[..*i].ends_with('\n'))
+        .find_map(|(i, _)| {
+            Some((
+                i + PREFIX.len(),
+                text[i + PREFIX.len()..]
+                    .lines()
+                    .next()?
+                    .strip_suffix("; other repositories uncapped.")?,
+            ))
+        })
+    else {
+        return;
+    };
+    let entries = line
+        .split(", ")
+        .map(|entry| {
+            let row = entry.split_once(' ').and_then(|(name, limit)| {
+                let row = snapshot?.repos.get(name)?;
+                (row.cap? == limit.parse::<u32>().ok()?).then_some(row)
+            });
+            match row {
+                Some(r) => format!(
+                    "{entry} ({} counted, {} clean)",
+                    r.count,
+                    r.pulls.iter().filter(|p| p.clean).count()
+                ),
+                None => format!("{entry} (cap not read)"),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    text.replace_range(start..start + line.len(), &entries);
 }
 
 /// The distinct note kinds of a batch, in order: the runbook lines this turn follows.
@@ -1132,6 +1181,28 @@ note = "console phases"
         )
         .unwrap();
         c
+    }
+
+    #[test]
+    fn both_runbooks_annotate_only_matching_caps() {
+        use hgl_ai_proto::capacity::{Row, Snapshot};
+        let mut snapshot = Snapshot::default();
+        snapshot.repos.insert(
+            "demo".into(),
+            Row {
+                cap: Some(4),
+                tasks: vec![1],
+                count: 1,
+                ..Default::default()
+            },
+        );
+        let mut text = fleet_policy(&policy_config());
+        annotate_caps(&mut text, Some(&snapshot));
+        assert!(text.contains("Open-PR caps: demo 4 (1 counted, 0 clean)"));
+        let mut published =
+            String::from("step 5\n- Open-PR caps: demo 3; other repositories uncapped.\n");
+        annotate_caps(&mut published, Some(&snapshot));
+        assert!(published.contains("demo 3 (cap not read)"));
     }
 
     #[test]

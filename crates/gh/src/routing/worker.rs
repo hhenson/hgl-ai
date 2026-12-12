@@ -16,6 +16,8 @@ use crate::{Result, Settings, invalid, redacted_gh_error, state};
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct Recommendation {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cap: Option<String>,
     pub seat: Option<Seat>,
     pub reason: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -226,6 +228,7 @@ fn pick(
         _ => (None, "no eligible free seat"),
     };
     Recommendation {
+        cap: None,
         seat: record.map(|record| record.seat.clone()),
         reason: reason.to_string(),
         held_by: Vec::new(),
@@ -321,6 +324,7 @@ pub async fn live_holders(
 fn refuse_held(repo: &str, issue: u64, held_by: Vec<Seat>) -> Recommendation {
     let names: Vec<&str> = held_by.iter().map(Seat::as_str).collect();
     Recommendation {
+        cap: None,
         seat: None,
         reason: format!(
             "task {repo}#{issue} is already held by {}",
@@ -439,6 +443,31 @@ pub async fn recommend(
     if issue == 0 || !settings.repos.iter().any(|r| r.eq_ignore_ascii_case(repo)) {
         return Err(invalid("issue must be in a configured repository"));
     }
+    let key = hgl_ai_proto::repo_key(repo);
+    let hosts = bus.hosts().await?;
+    let (snapshot, work) = if settings.open_pr_caps.contains_key(&key) {
+        crate::cap::refresh(gh, bus, settings, &hosts, &key).await?
+    } else {
+        (
+            Default::default(),
+            crate::cap::Work {
+                trees: bus.trees_strict().await?,
+                ..Default::default()
+            },
+        )
+    };
+    let cap = match crate::cap::check_limit(settings, &snapshot, &key) {
+        Ok(cap) => cap,
+        Err(reason) => {
+            return Ok(Recommendation {
+                cap: None,
+                seat: None,
+                reason,
+                held_by: Vec::new(),
+                candidates: Vec::new(),
+            });
+        }
+    };
     let item = crate::forge::for_repo(gh, settings, repo)?
         .issue(repo, issue)
         .await?
@@ -447,10 +476,13 @@ pub async fn recommend(
         return Err(invalid("expected an open issue"));
     }
     let labels = item.labels;
-    let (hosts, trees) = tokio::try_join!(bus.hosts(), bus.trees())?;
+    let trees = work.trees;
     let held_by = live_holders(bus, &trees, &hosts, repo, issue).await?;
     if !held_by.is_empty() {
-        return Ok(refuse_held(repo, issue, held_by));
+        return Ok(Recommendation {
+            cap,
+            ..refuse_held(repo, issue, held_by)
+        });
     }
     if settings
         .work_labels(repo)
@@ -458,6 +490,7 @@ pub async fn recommend(
         .is_none()
     {
         return Ok(Recommendation {
+            cap,
             seat: None,
             reason: "issue is not claimable".into(),
             held_by: Vec::new(),
@@ -476,14 +509,17 @@ pub async fn recommend(
     };
     let availability = inspect(pool, &hosts, &trees);
     let waiting = waiting_on_review(gh, settings, pool, &availability).await?;
-    Ok(pick(
-        &labels,
-        &capabilities,
-        &availability,
-        &waiting,
-        pool,
-        &cfg.models,
-    ))
+    Ok(Recommendation {
+        cap,
+        ..pick(
+            &labels,
+            &capabilities,
+            &availability,
+            &waiting,
+            pool,
+            &cfg.models,
+        )
+    })
 }
 
 /// A conflict is follow-up work for an already claimed task. Use the same pool
