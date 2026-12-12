@@ -29,6 +29,8 @@ impl Transport for Exchange {
                 json!({"contents":"write"})
             } else if self.publication {
                 json!({"contents":"read","issues":"read","actions":"write","variables":"read","secrets":"read"})
+            } else if self.repos == ["homebrew-hgraph"] {
+                json!({"contents":"write","pull_requests":"write","checks":"read","statuses":"read"})
             } else {
                 json!({"actions":"read","issues":"write"})
             };
@@ -38,7 +40,7 @@ impl Transport for Exchange {
             );
             permissions["metadata"] = "read".into();
             if !release && self.overscope {
-                permissions["contents"] = "write".into();
+                permissions["actions"] = "write".into();
             }
             let role = if release { "release" } else { "fleet" };
             let repos: Vec<_> = self
@@ -90,6 +92,10 @@ async fn fixture_signers_refresh_both_files_and_refuse_a_broader_fleet_grant() {
         release.repos.get_mut(name).unwrap().publication_token_file =
             Some(publication.display().to_string());
     }
+    let tap_push = watcher.join("tap-push");
+    let tap_api = watcher.join("tap-api");
+    cfg.github.tap.api_token_file = Some(tap_api.display().to_string());
+    cfg.github.tap.push_token_file = Some(tap_push.display().to_string());
     let apps = dir.path().join("apps.toml");
     std::fs::write(&apps, APPS).unwrap();
     assert!(cfg.validate().is_err());
@@ -170,7 +176,7 @@ async fn fixture_signers_refresh_both_files_and_refuse_a_broader_fleet_grant() {
         "fixture-installation-fleet-0"
     );
     std::fs::create_dir(&watcher).unwrap();
-    for file in ["api", "push"] {
+    for file in ["api", "push", "tap-api", "tap-push"] {
         signer
             .publications
             .insert(second.clone(), alias.join("watcher").join(file));
@@ -180,13 +186,18 @@ async fn fixture_signers_refresh_both_files_and_refuse_a_broader_fleet_grant() {
     signer.publications.insert(second.clone(), other);
     // Verification mints and validates both tokens without publishing either. A failed tick
     // leaves both old files alone; a redelivery gets an entirely fresh pair.
-    for (generation, verify, overscope) in [
-        (1, true, false),
-        (2, false, false),
-        (3, false, true),
-        (4, false, false),
+    for (generation, grant, verify, overscope) in [
+        (1, Grant::Source, true, false),
+        (2, Grant::Source, false, false),
+        (3, Grant::Source, false, true),
+        (4, Grant::Tap, false, false),
+        (5, Grant::Tap, false, true),
+        (6, Grant::Source, false, false),
     ] {
-        let repos = service.repos.clone();
+        let repos = match grant {
+            Grant::Source => service.repos.clone(),
+            Grant::Tap => vec!["homebrew-hgraph".into()],
+        };
         let owner = service.profile.owner.clone();
         let exchange = || {
             Box::new(Exchange {
@@ -202,12 +213,23 @@ async fn fixture_signers_refresh_both_files_and_refuse_a_broader_fleet_grant() {
         let (client, server) = tokio::net::UnixStream::pair().unwrap();
         let serve = signer.serve_on(server.into_std().unwrap());
         let (server_result, result) = tokio::time::timeout(Duration::from_secs(60), async {
-            tokio::join!(serve, service.refresh_from(verify, async { Ok(client) }))
+            tokio::join!(
+                serve,
+                service.refresh_from(grant, verify, async { Ok(client) })
+            )
         })
         .await
         .unwrap();
         assert_eq!(server_result.is_err(), overscope);
         assert_eq!(result.is_err(), overscope);
+        if generation < 4 {
+            assert!(!tap_push.exists() && !tap_api.exists());
+        } else {
+            assert_eq!(
+                std::fs::read_to_string(&tap_api).unwrap(),
+                "fixture-installation-fleet-4"
+            );
+        }
         if verify {
             assert!(!push.exists() && !api.exists());
         } else {
@@ -216,7 +238,17 @@ async fn fixture_signers_refresh_both_files_and_refuse_a_broader_fleet_grant() {
             } else {
                 generation
             };
-            for (path, role) in [(&push, "release"), (&api, "fleet")] {
+            let paths = match grant {
+                Grant::Source => [(&push, "release"), (&api, "fleet")],
+                Grant::Tap => {
+                    assert_eq!(
+                        std::fs::read_to_string(&api).unwrap(),
+                        "fixture-installation-fleet-2"
+                    );
+                    [(&tap_push, "release"), (&tap_api, "fleet")]
+                }
+            };
+            for (path, role) in paths {
                 assert_eq!(
                     std::fs::read_to_string(path).unwrap(),
                     format!("fixture-installation-{role}-{expected}")

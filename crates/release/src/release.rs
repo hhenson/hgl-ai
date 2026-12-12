@@ -43,7 +43,7 @@ pub trait LockAcquire {
 }
 
 mod config;
-pub use config::{Config, Entry, config_key, import_config, load, plan};
+pub use config::{Config, Entry, config_key, import_config, load, load_publication, plan};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Run {

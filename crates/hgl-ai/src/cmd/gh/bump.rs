@@ -125,7 +125,6 @@ pub(super) async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     if !args.dry_run {
         let gh = owner_client(&settings, &repo).await?;
         let fleet = if bump::released_back(&settings, &repo) {
-            super::release_back::tap_clients(&cfg, &settings, release)?;
             repo_gh(&cfg, &settings, &repo, GhLaunch::Release)?
         } else {
             fleet_client(&cfg, &settings, &repo)?

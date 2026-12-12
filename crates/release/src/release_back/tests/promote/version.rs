@@ -108,7 +108,7 @@ impl ScriptedVersion {
 }
 
 impl VersionPublicPort for ScriptedVersion {
-    fn preflight<'a>(
+    fn preflight_tag<'a>(
         &'a self,
         _repo: &'a str,
         record: &'a VersionRecord,
@@ -208,15 +208,34 @@ impl VersionPublicPort for ScriptedVersion {
         })
     }
 
+    fn preflight<'a>(&'a self, _: &'a str, record: &'a VersionRecord) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            if record.rest.contains_key("missing_tap_grant") {
+                return Err(invalid("missing tap grant"));
+            }
+            Ok(())
+        })
+    }
+
     fn verify_publication<'a>(
         &'a self,
         _repo: &'a str,
-        version: &'a str,
-        tag: &'a str,
+        record: &'a VersionRecord,
         commit: &'a str,
+        journal: &'a mut dyn crate::release_back::version::TapJournal,
     ) -> BoxFuture<'a, Result<PublicationProof>> {
         Box::pin(async move {
+            let (version, tag) = (&record.next, &record.tag);
             self.verified.lock().unwrap().push(commit.into());
+            if !record.rest.contains_key("tap_progress.tap") {
+                journal
+                    .save_tap(
+                        "tap_progress.tap".into(),
+                        serde_json::json!({"confirmed":true}),
+                    )
+                    .await
+                    .map_err(|_| crate::Error::LandingStopped("incomplete tap landing".into()))?;
+            }
             Ok(PublicationProof {
                 assets: vec![format!("hgl-ai-{version}.tar.gz at {tag}")],
                 taps: vec![format!("tap pull request for {version}")],
@@ -430,6 +449,17 @@ async fn a_version_release_tags_r_with_m_tree_in_both_histories() {
         let f = Fixture::new();
         *f.h.history.lock().unwrap() = history;
         let m = f.h.m.clone();
+        let mut missing = version("2026.12.1", &m);
+        missing.rest.insert("missing_tap_grant".into(), true.into());
+        f.record_version(&missing).await;
+        assert!(
+            f.publish()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("missing tap grant")
+        );
+        assert_eq!(f.version().await, missing);
         f.record_version(&version("2026.12.1", &m)).await;
         let (after, _) = f.h.fork.merge_feature(
             "after-version",
@@ -505,6 +535,7 @@ async fn a_version_release_tags_r_with_m_tree_in_both_histories() {
         );
         let rec = f.version().await;
         assert!(rec.done);
+        assert_eq!(rec.rest["tap_progress.tap"]["confirmed"], true);
         assert_eq!(rec.publication.unwrap().runs, [1]);
         assert!(matches!(
             f.publish().await.unwrap(),

@@ -10,7 +10,7 @@ use super::{App, Scope, valid_token};
 use crate::forge::http::{Http, Transport};
 use hgl_ai_config::{Config, ResolvedProfile};
 use serde::Deserialize;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::{Result, invalid};
 
@@ -30,6 +30,22 @@ pub struct ReleaseCredentials {
     push_file: PathBuf,
     api_file: PathBuf,
     publications: std::collections::BTreeMap<String, PathBuf>,
+    tap: Option<Tap>,
+}
+
+// The socket selects one of two fixed grants. Neither the repositories nor
+// permissions come from the client. Echo the selector to reject stale signers.
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum Grant {
+    Source = b'S',
+    Tap = b'T',
+}
+
+struct Tap {
+    repo: String,
+    api: PathBuf,
+    push: PathBuf,
 }
 
 impl ReleaseCredentials {
@@ -144,6 +160,38 @@ impl ReleaseCredentials {
                 ));
             }
         }
+        // Keep the ordinary release-back grants unchanged. The tap gets its own
+        // single-repository grants, and only on installations that opt in.
+        let tap = &cfg.github.tap;
+        let tap = match (&tap.api_token_file, &tap.push_token_file) {
+            (None, None) => None,
+            (Some(read), Some(write)) => {
+                let files = [push, api, Path::new(read), Path::new(write)];
+                if files.iter().enumerate().any(|(i, file)| {
+                    file.parent() != push.parent()
+                        || files[..i].contains(file)
+                        || release
+                            .credentials
+                            .values()
+                            .any(|p| Path::new(p) == *file && *file != push)
+                }) || release.repos.contains_key(&tap.repo)
+                {
+                    return Err(invalid(
+                        "tap tokens need distinct runtime files beside the release tokens and a separate repository",
+                    ));
+                }
+                Some(Tap {
+                    repo: tap.repo.clone(),
+                    api: read.into(),
+                    push: write.into(),
+                })
+            }
+            _ => {
+                return Err(invalid(
+                    "configure both github.tap.api_token_file and push_token_file",
+                ));
+            }
+        };
         Ok(Self {
             http: Box::new(Http::new()?),
             apps,
@@ -161,6 +209,7 @@ impl ReleaseCredentials {
                     ))
                 })
                 .collect(),
+            tap,
         })
     }
 
@@ -198,7 +247,14 @@ impl ReleaseCredentials {
                 return Err(invalid("publication token destinations must be distinct"));
             }
         }
-        if overlaps(&self.api_file)? || overlaps(&self.push_file)? {
+        let tap_files = self.tap.iter().flat_map(|tap| [&tap.api, &tap.push]);
+        for file in [&self.api_file, &self.push_file]
+            .into_iter()
+            .chain(tap_files)
+        {
+            if !overlaps(file)? {
+                continue;
+            }
             return Err(invalid(
                 "publication token destination overlaps a release credential",
             ));
@@ -217,7 +273,7 @@ impl ReleaseCredentials {
     }
 
     /// systemd Accept=yes supplies an already-connected AF_UNIX socket as stdin.
-    /// Read no request: the trusted configuration alone determines scope.
+    /// The trusted configuration alone determines the scope of each grant.
     pub async fn serve(&self) -> Result<()> {
         let fd = std::io::stdin()
             .as_fd()
@@ -226,26 +282,64 @@ impl ReleaseCredentials {
         self.serve_on(UnixStream::from(fd)).await
     }
 
-    async fn serve_on(&self, mut socket: UnixStream) -> Result<()> {
-        socket
-            .peer_addr()
-            .map_err(|_| invalid("fleet signer needs a connected Unix socket"))?;
+    fn repos_for(&self, grant: Grant) -> Result<&[String]> {
+        match grant {
+            Grant::Source => Ok(&self.repos),
+            Grant::Tap => Ok(std::slice::from_ref(&self.tap()?.repo)),
+        }
+    }
+
+    fn tap(&self) -> Result<&Tap> {
+        self.tap
+            .as_ref()
+            .ok_or_else(|| invalid("configure both tap token files to refresh tap grants"))
+    }
+
+    async fn serve_on(&self, socket: UnixStream) -> Result<()> {
+        let failed = |_| invalid("fleet signer needs a connected Unix socket");
+        socket.peer_addr().map_err(failed)?;
+        socket.set_nonblocking(true).map_err(failed)?;
+        let mut socket = tokio::net::UnixStream::from_std(socket).map_err(failed)?;
+        let request = tokio::time::timeout(Duration::from_secs(45), socket.read_u8())
+            .await
+            .map_err(|_| invalid("fleet signer request timed out"))?
+            .map_err(failed)?;
+        let (grant, scope) = match request {
+            b'S' => (Grant::Source, Scope::FleetReplies),
+            b'T' => (Grant::Tap, Scope::FleetTap),
+            _ => return Err(invalid("unknown fleet signer request")),
+        };
         let token = self
             .apps
             .fleet
             .mint(
                 self.http.as_ref(),
-                Scope::FleetReplies,
+                scope,
                 &self.profile,
-                &self.repos,
+                self.repos_for(grant)?,
             )
             .await?;
-        writeln!(socket, "{token}").map_err(|_| invalid("could not deliver fleet token"))
+        socket
+            .write_all(format!("{}{token}\n", char::from(request)).as_bytes())
+            .await
+            .map_err(|_| invalid("could not deliver fleet token"))
     }
 
+    /// Scheduled ticks never request or install tap grants.
     pub async fn refresh(&self, verify_only: bool) -> Result<()> {
         self.refresh_from(
+            Grant::Source,
             verify_only,
+            tokio::net::UnixStream::connect(&self.apps.socket),
+        )
+        .await
+    }
+
+    /// Explicit owner preparation, independent of the daily release-back tick.
+    pub async fn refresh_tap(&self) -> Result<()> {
+        self.refresh_from(
+            Grant::Tap,
+            false,
             tokio::net::UnixStream::connect(&self.apps.socket),
         )
         .await
@@ -253,6 +347,7 @@ impl ReleaseCredentials {
 
     async fn refresh_from(
         &self,
+        grant: Grant,
         verify_only: bool,
         connect: impl Future<Output = std::io::Result<tokio::net::UnixStream>>,
     ) -> Result<()> {
@@ -263,13 +358,14 @@ impl ReleaseCredentials {
                 self.http.as_ref(),
                 Scope::ReleasePush,
                 &self.profile,
-                &self.repos,
+                self.repos_for(grant)?,
             )
             .await?;
         let read_fleet = async {
-            let socket = connect.await?;
+            let mut socket = connect.await?;
+            socket.write_u8(grant as u8).await?;
             let mut message = String::new();
-            socket.take(4098).read_to_string(&mut message).await?;
+            socket.take(4099).read_to_string(&mut message).await?;
             Ok::<_, std::io::Error>(message)
         };
         let message = tokio::time::timeout(Duration::from_secs(45), read_fleet)
@@ -277,12 +373,17 @@ impl ReleaseCredentials {
             .map_err(|_| invalid("fleet signer timed out"))?
             .map_err(|_| invalid("could not read fleet signer socket"))?;
         let api = message
-            .strip_suffix('\n')
+            .strip_prefix(char::from(grant as u8))
+            .and_then(|line| line.strip_suffix('\n'))
             .filter(|t| valid_token(t) && *t != push)
-            .ok_or_else(|| invalid("fleet signer returned an invalid token"))?;
+            .ok_or_else(|| invalid("fleet signer returned an invalid grant"))?;
         if !verify_only {
-            write_token(&self.push_file, &push)?;
-            write_token(&self.api_file, api)?;
+            let (push_file, api_file) = match grant {
+                Grant::Source => (&self.push_file, &self.api_file),
+                Grant::Tap => (&self.tap()?.push, &self.tap()?.api),
+            };
+            write_token(push_file, &push)?;
+            write_token(api_file, api)?;
         }
         Ok(())
     }
