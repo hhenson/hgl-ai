@@ -172,6 +172,8 @@ impl Bus {
             key: key.to_string(),
             expected: revision.unwrap_or(0),
         };
+        #[cfg(feature = "integration-tests")]
+        self.before_write(key).await;
         self.guarded(&self.kv_subject(KV_BUILD, key), async {
             let Some(expected) = revision else {
                 return store.create(key, value.to_vec().into()).await.map_err(|e| {

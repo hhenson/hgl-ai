@@ -1188,7 +1188,13 @@ duration = "30m"
                 .is_some_and(|boot| boot.at.timestamp() == old_boot)
     })
     .await;
-    assert!(store::run_get(&bus, second).await.unwrap().is_none());
+    until("the queued job during the restart", 45, || async {
+        store::run_get(&bus, second)
+            .await
+            .unwrap()
+            .is_some_and(|s| s.status == BuildStatus::Queued && s.queue_position == Some(1))
+    })
+    .await;
 
     // SSH coming back without boot evidence is insufficient to end the window.
     std::fs::write(&boot_path, "hgl-ai-boot invalid\n").unwrap();
@@ -1201,7 +1207,10 @@ duration = "30m"
                 .is_some_and(|boot| boot.at.timestamp() == old_boot)
     })
     .await;
-    assert!(store::run_get(&bus, second).await.unwrap().is_none());
+    assert_eq!(
+        store::run_get(&bus, second).await.unwrap().unwrap().status,
+        BuildStatus::Queued
+    );
 
     let new_boot = start + 30;
     std::fs::write(&boot_path, format!("hgl-ai-boot {new_boot}\n")).unwrap();

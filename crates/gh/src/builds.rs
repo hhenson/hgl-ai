@@ -324,11 +324,13 @@ fn alive(builders: &[BuilderRecord], label: &str) -> bool {
         .any(|b| b.label == label && b.power.awake() && b.state != "retired")
 }
 
-/// Takes queued jobs: active and reachable.
-fn taking(builders: &[BuilderRecord], label: &str) -> bool {
-    builders
-        .iter()
-        .any(|b| b.label == label && b.power.awake() && b.state == "active" && b.reachable)
+/// A drain keeps its queue, including across a scheduled remote outage.
+fn keeps_queue(builders: &[BuilderRecord], label: &str) -> bool {
+    builders.iter().any(|b| {
+        b.label == label
+            && b.power.awake()
+            && (b.state == "draining" || (b.state == "active" && b.reachable))
+    })
 }
 
 /// The trees that would land, read from the repository's remote once per (head, base)
@@ -692,7 +694,7 @@ pub(crate) async fn observe(
             .map_or_else(Observed::missing, |v| judged_of(&v)));
     }
     let queued = status == Some(BuildStatus::Queued);
-    if !alive(&builders, &label) || (queued && !taking(&builders, &label)) {
+    if !alive(&builders, &label) || (queued && !keeps_queue(&builders, &label)) {
         return Ok(Observed::missing());
     }
     let running = status == Some(BuildStatus::Running)
@@ -1203,7 +1205,7 @@ async fn resolve(
         } else if run
             .as_ref()
             .is_some_and(|s| s.status == BuildStatus::Queued)
-            && !taking(&builders, label)
+            && !keeps_queue(&builders, label)
         {
             avoid = Some(label);
             lost = Some(format!(

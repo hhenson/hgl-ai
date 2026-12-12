@@ -322,8 +322,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   and `hgl-ai build wait ID` report progress and the summary. A long build costs an agent no
   tokens while it runs. Inside an agent turn a local `--detach` is refused (the bridge
   ends the turn's processes with it): `--platform P --detach` hands it to a builder.
-  Every `--platform P` request inside a turn returns once the builder records the job
-  (queued or started; an error when none does, hgl-ai#1530) and notifies that seat;
+  A `--platform P` request inside a turn returns once the builder records the job
+  or JetStream confirms a new submission during drain. The builder notifies that seat and
   its receipt resumes the existing task session with a rendered summary. Outside a turn the
   existing waiting behavior is unchanged.
 - **BUILD-6 — Elsewhere.** `--platform macos` (or `windows`) sends the build to a host of
@@ -333,7 +333,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     draining or retired, busy of slots, free disk, tool versions). The sender picks a ready
     one, the one holding the change's build slot first, then the least busy
     (`--builder LABEL` to choose); with none ready, the holder first, and an unreachable
-    one holds the job until it is back. A job no ready builder holds the slot of builds
+    one holds the job until it is back. If no active builder can serve the job, a
+    draining builder queues it until resume. The gate follows that same request
+    through the drain and handover. A job no ready builder holds the slot of builds
     cold, and its summary says so.
     Builders also advertise their `[builder.sdk]` key names, not paths (hgl-ai#1690;
     `builder list` shows them). The sender, `build compare` and the gate place a job only
@@ -394,7 +396,7 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   Each waiting job shows as `queued` with `queue_position` (1 next) and
   why it waits in `reason`, e.g. `3/3 slots busy` or, during a handover, `3/3 slots
   busy, 2 by outgoing PID N`; `build status` and `build list` show it, and the builder record's `waiting`
-  (`builder list`: `queued N (why)`) counts them. A builder that stops, drains, hands over
+  (`builder list`: `queued N (why)`) counts them. A builder that stops, retires, hands over
   or sleeps returns the jobs it has not started to its inbox. A job the hub still counts as
   handed out that no process of the lane holds (one a former process took and did not
   return) is older than any job taken since: nothing newer starts until it comes back,
@@ -413,6 +415,12 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   meanwhile is never handed out again, and is forgotten, not waited for. Nothing whose
   delivery has aged out counts as the lane's own: a run outlives its delivery, and its
   credit would hide an older job (run files name their delivery's stream sequence).
+  Each retained sequence counts once across held, handed-back and running jobs.
+  A redelivery during a run goes back without a second credit. After release, a
+  final job can replay publication without credit or a queue position because its ACK
+  may arrive late. The builder keeps the saved result through publication of
+  both the reply and any turn notification so redelivery can finish either.
+  After hub and log cleanup, the builder checks each receipt for that delivery.
   The bound: the builder inbox hands out at most H + slots + 4 jobs unacknowledged (H = its held limit,
   64; held, running, handed back and held elsewhere alike), set on the durable as
   `max_ack_pending`, so the lane holds at most H and remembers at most that many handed
@@ -423,9 +431,11 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   hub counts and the lane cannot account for keeps the oldest waiting. An inbox read
   never drops what it took: it bounds itself and
   returns those jobs on a stall or an error. `build run --platform P
-  --detach`, and a remote or worktree build inside a turn, return once the hub records the
-  job and fail when nothing records it within 60 s; the job may still start later. The
-  coordinator/lander comparison path still records its queued run before sending.
+  --detach`, and a remote or worktree build inside a turn, normally wait up to 60 s
+  for a run record. During drain a fresh JetStream publish acknowledgement returns
+  the job ID even when all 64 places are taken. Its position appears in `build status`
+  once the lane pulls it. The coordinator/lander comparison path still records
+  its queued run before sending.
   Every builder job's summary has `queued_ms`, from its note's stamp (whole seconds) to the
   start of execution; the builder record's `queue` and `hgl-ai builder list` show the last,
   mean and longest wait of its last 32 jobs.
@@ -486,7 +496,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     `build log` requests up to 64 KiB of a summary-named file over the hub. The builder
     must be running and retain the run.
   - `hgl-ai builder drain|retire|resume LABEL` sets `HGL_STATE/builder.<label>`;
-    `mode = drain` drains every builder. A shutdown cancels running builds and returns
+    `mode = drain` drains every builder. A drained lane records queued jobs and
+    starts none. For binary deploys use `client install --builder-only --wait`
+    directly. The A/B handover lets running jobs finish without a manual drain.
+    A shutdown cancels running builds and returns
     their jobs to the inbox. A replaced binary does not: the builder takes no new job,
     lets the running ones finish and publish, then exits 75 and the service manager
     starts the new binary (hgl-ai#1136); a Linux builder with two units hands over to
