@@ -427,7 +427,16 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   final job can replay publication without credit or a queue position because its ACK
   may arrive late. The builder keeps the saved result through publication of
   both the reply and any turn notification so redelivery can finish either.
-  After hub and log cleanup, the builder checks each receipt for that delivery.
+  If the summary save fails, publication continues from memory. With no saved
+  result on restart, the builder checks each recipient by delivery for both
+  final and trimmed runs.
+  A matching builder receipt can supply the missing copy. On an NKey hub it
+  must be builder-protected or signed by this builder. Shared-token hubs retain
+  ordinary receipt compatibility. This relay writes no run, verdict or event.
+  Without a usable copy, on permanent refusal, or if receipt retries still
+  fail on the third or later delivery, the builder logs the loss, records the
+  latest one in `HGL_BUILD/completion.loss.<label>` when available and
+  terminates the delivery so younger jobs can start.
   The bound: the builder inbox hands out at most H + slots + 4 jobs unacknowledged (H = its held limit,
   64; held, running, handed back and held elsewhere alike), set on the durable as
   `max_ack_pending`, so the lane holds at most H and remembers at most that many handed

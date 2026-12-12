@@ -7,6 +7,8 @@
 
 #![cfg(feature = "integration-tests")]
 
+#[path = "jobs/replay.rs"]
+mod replay;
 #[path = "support/short.rs"]
 mod short;
 
@@ -206,7 +208,10 @@ impl Rig {
     }
 
     async fn start_with(o: Opts) -> Option<Rig> {
-        let n = nats();
+        Self::start_on(o, nats()).await
+    }
+
+    async fn start_on(o: Opts, n: Nats) -> Option<Rig> {
         let bus = Arc::new(
             Bus::connect_url(n.url(), Some(n.token().to_string()))
                 .await

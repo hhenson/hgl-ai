@@ -39,6 +39,9 @@ use crate::orphan;
 use crate::preflight;
 use crate::store;
 
+mod receipts;
+use receipts::Settlement;
+
 /// Added to a gate build's step time limits to bound its `running` verdict.
 const RUNNING_MARGIN: Duration = Duration::from_secs(15 * 60);
 /// Verdict keys the hub wrote longer ago than this are swept (the notes' history and a
@@ -1814,18 +1817,29 @@ async fn lane_loop(
                     }
                 }
             };
-            // Acknowledged only once the result is published; until then the job
-            // stays ours (kept alive), and a crash redelivers it.
-            let published = match &out {
-                // Past the budget the result stays saved locally, for the redelivery.
+            let settlement = match &out {
                 JobOutcome::Publish(s) => {
+                    budget.run(finish(&bus, &lane, &job, s, &cancel, &d)).await
+                }
+                JobOutcome::Recover => {
                     budget
-                        .holds(finish(&bus, &lane, &job, s, &cancel, d.seq))
+                        .run(Box::pin(receipts::recover(&bus, &lane, &job, &d)))
                         .await
                 }
-                JobOutcome::Done => true,
-                JobOutcome::Retry => false,
-            };
+                JobOutcome::Done => Some(Settlement::Ack),
+                JobOutcome::Retry => None,
+            }
+            .unwrap_or(Settlement::Retry);
+            if let Settlement::Lost(why) = &settlement {
+                budget
+                    .run(receipts::record_loss(&bus, &lane, &job, &d, why))
+                    .await;
+            }
+            let terminal = !matches!(settlement, Settlement::Retry);
+            if terminal && matches!(out, JobOutcome::Publish(_) | JobOutcome::Recover) {
+                let _ = std::fs::remove_file(lane.logs.join(&job.id).join(PUBLISHING));
+                prune_logs(&lane.logs, LOGS_KEPT);
+            }
             keep.abort();
             // Bounded: a lane stopping for a partition must not wait on the hub.
             let bounded = Duration::from_secs(10);
@@ -1837,14 +1851,20 @@ async fn lane_loop(
                 drop(run);
             };
             settle(
-                published,
+                terminal,
                 forget,
-                || hub_settle(&budget, bounded, d.ack()),
-                // Stopped by a shutdown: back to the inbox.
+                || async {
+                    if matches!(settlement, Settlement::Lost(_)) {
+                        hub_settle(&budget, bounded, d.term()).await;
+                    } else {
+                        hub_settle(&budget, bounded, d.ack()).await;
+                    }
+                },
+                // A shutdown or transient failure returns the delivery.
                 || hub_settle(&budget, bounded, d.nak(Duration::from_secs(15))),
             )
             .await;
-            if !published {
+            if !terminal {
                 snapshot.retain();
             }
             lane.active_jobs
@@ -2385,6 +2405,7 @@ async fn wait_reachable(lane: &Lane, cancel: &Cancel) -> bool {
 
 enum JobOutcome {
     Publish(Box<Summary>),
+    Recover,
     Done,
     Retry,
 }
@@ -2469,25 +2490,15 @@ async fn run_job(
                     s0.recipe_rev = previous.recipe_rev;
                 }
                 if previous.status.is_final() {
-                    return JobOutcome::Done;
+                    return JobOutcome::Recover;
                 }
             }
-            // Both copies can be pruned before ACK. Require every receipt
-            // without recreating a result from an untrusted note.
-            // Otherwise retry through normal admission before executing.
+            // A trimmed result still owes exactly the same recipients.
             if replay {
-                if entry.is_none()
-                    && revision != 0
-                    && Box::pin(delivery_receipted(bus, lane, job, seq, &job.reply_to)).await
-                        == Some(true)
-                {
-                    if let Some(to) = &job.notify
-                        && Box::pin(delivery_receipted(bus, lane, job, seq, to)).await != Some(true)
-                    {
-                        return JobOutcome::Retry;
-                    }
-                    return JobOutcome::Done;
+                if entry.is_none() && revision != 0 {
+                    return JobOutcome::Recover;
                 }
+                // A non-final run needs normal admission before execution.
                 return JobOutcome::Retry;
             }
             // Under the stop budget: a claim a cancellation catches waiting on the hub
@@ -3566,42 +3577,16 @@ async fn replay_only(bus: &Bus, lane: &Lane, job: &BuildJob, d: &Delivery) -> Op
             Some(s.status.is_final())
         }
         Ok(None) => {
-            // trim leaves a tombstone. For an old enough job, prune_logs
-            // can remove the local result in the same publication pass.
+            // trim keeps active and queued runs while the job is retained.
+            // Even a missing reply must not make a trimmed job run again.
             let key = hgl_ai_proto::build::run_key(&job.id);
-            if bus.build_revision(&key).await.ok()? == 0 {
-                return Some(false);
-            }
-            delivery_receipted(bus, lane, job, d.seq, &job.reply_to).await
+            Some(bus.build_revision(&key).await.ok()? != 0)
         }
         Err(e) => {
             tracing::warn!("reading redelivered build {}: {e}", job.id);
             None
         }
     }
-}
-
-/// Check the same per-delivery identity used by publish_receipt. The reply
-/// outlives the request in the stream. A read error must withhold credit.
-async fn delivery_receipted(
-    bus: &Bus,
-    lane: &Lane,
-    job: &BuildJob,
-    seq: u64,
-    to: &Seat,
-) -> Option<bool> {
-    let id = store::ReceiptGeneration::Delivery(seq).message_id(to);
-    let reply = bus.retained_note(Some(to), seq, &id).await.ok()?;
-    Some(reply.is_some_and(|r| {
-        r.note.sender == lane.inbox
-            && store::parse_receipt(&r.note, &job.id).is_ok_and(|s| {
-                s.status.is_final()
-                    && s.host == lane.label
-                    && s.repo == job.repo
-                    && s.head.as_ref() == Some(&job.head)
-                    && s.base == job.base
-            })
-    }))
 }
 
 /// The hub's side of a lane's inbox that admission reads (hgl-ai#1530).
@@ -3735,7 +3720,7 @@ fn unaccounted(
     }
 }
 
-/// End a started job's delivery: `ack` it once its result is published, else `nak` it
+/// End a started job's delivery: `ack` or terminate a settled job, else `nak` it
 /// back to the inbox. `forget` stops counting it as this process's (its entry among the
 /// running jobs, and the run marker the incoming builder of a handover counts). What a
 /// lane counts as accounted for must never include a delivery the hub no longer counts as
@@ -3745,7 +3730,7 @@ fn unaccounted(
 /// is forgotten after, and its run marker keeps its unfinished record from looking
 /// orphaned until then.
 async fn settle<A, N>(
-    published: bool,
+    terminal: bool,
     forget: impl FnOnce(),
     ack: impl FnOnce() -> A,
     nak: impl FnOnce() -> N,
@@ -3753,7 +3738,7 @@ async fn settle<A, N>(
     A: std::future::Future<Output = ()>,
     N: std::future::Future<Output = ()>,
 {
-    if published {
+    if terminal {
         forget();
         ack().await;
     } else {
@@ -3893,16 +3878,17 @@ fn transient(e: &store::StoreError) -> bool {
 const PUBLISHING: &str = "publishing";
 
 /// Keep the summary (log directory first, then a gate build's verdict, then the hub) and
-/// send the receipts, retrying what fails until it is all published (`true`) or `cancel`
-/// (`false`: the job is redelivered and its saved result published then).
+/// send the receipts. A local save failure alone must not discard the in-memory
+/// result. After the first receipt the hub also has a copy for recovery.
 async fn finish(
     bus: &Bus,
     lane: &Lane,
     job: &BuildJob,
     s: &Summary,
     cancel: &Cancel,
-    seq: u64,
-) -> bool {
+    d: &Delivery,
+) -> Settlement {
+    let seq = d.seq;
     let dir = lane.logs.join(&job.id);
     let protected = std::fs::write(dir.join(PUBLISHING), b"");
     if let Err(e) = store::write_builder_final(&dir, s, seq) {
@@ -3910,7 +3896,7 @@ async fn finish(
     }
     if let Err(e) = protected {
         tracing::warn!("protecting the result of {}: {e}", job.id);
-        return false;
+        return Settlement::failed(d.delivered, "cannot protect saved result".into());
     }
     // The cancellation/recovery CAS already stored the full run. Preserve its steps
     // and timestamps when acknowledging a subsequent delivery.
@@ -3920,14 +3906,14 @@ async fn finish(
     // Only the record the execution that produced `s` led (hgl-ai#1710 r6).
     let admission = crate::admit::bound_lead(&dir, s);
     let mut concluded = admission.is_none();
-    let mut to = vec![job.reply_to.clone()];
-    to.extend(job.notify.clone());
+    let mut to: Vec<_> = std::iter::once(&job.reply_to).chain(&job.notify).collect();
+    let mut retries = 2;
     let mut pause = Duration::from_secs(1);
     loop {
         // The verdict before the final run: a requester that sees the run ended finds its
         // verdict written (or refused).
         if !lane.await_wake(bus, cancel).await {
-            return false;
+            return Settlement::Retry;
         }
         if let Some(key) = admission.as_deref().filter(|_| !concluded) {
             let mut hub = crate::admit::BusHub {
@@ -3964,59 +3950,54 @@ async fn finish(
         if !run_kept && verdict_kept {
             match store::run_put_claimed(bus, s, job, seq).await {
                 Ok(true) => run_kept = true,
-                Ok(false) => return false,
+                Ok(false) => return Settlement::Retry,
                 Err(e) if transient(&e) => tracing::warn!("writing run {}: {e}; retrying", s.id),
                 // A refusal or a malformed value stays so: not retried.
                 Err(e) => {
-                    tracing::warn!("writing run {}: {e}; leaving delivery unacknowledged", s.id);
-                    return false;
+                    tracing::warn!("writing run {}: {e}", s.id);
+                    return Settlement::Lost("run publication refused".into());
                 }
             }
         }
         if run_kept && verdict_kept && concluded {
+            // Keep the in-memory copy across short outages, even when the
+            // disk was full. Don't count earlier handovers as send attempts.
             let mut left = Vec::new();
             for seat in to {
-                if !crate::request::owns_delivery(bus, job, &lane.label, seq)
-                    .await
-                    .unwrap_or(false)
-                {
-                    return false;
-                }
-                match store::publish_receipt(
-                    bus,
-                    &lane.inbox,
-                    &seat,
-                    s,
-                    job.issue,
-                    Some(store::ReceiptGeneration::Delivery(seq)),
-                )
-                .await
-                {
+                let sent = match crate::request::owns_delivery(bus, job, &lane.label, seq).await {
+                    Ok(true) => {
+                        store::publish_receipt(
+                            bus,
+                            &lane.inbox,
+                            seat,
+                            s,
+                            job.issue,
+                            Some(store::ReceiptGeneration::Delivery(seq)),
+                        )
+                        .await
+                    }
+                    Ok(false) => return Settlement::Retry,
+                    Err(e) => Err(e),
+                };
+                match sent {
                     Ok(()) => {}
-                    Err(e) if transient(&e) => {
+                    Err(e) if transient(&e) && retries > 0 => {
                         tracing::warn!("sending the receipt of {} to {seat}: {e}; retrying", s.id);
                         left.push(seat);
                     }
-                    Err(e) => {
-                        tracing::warn!(
-                            "the receipt of {} to {seat}: {e}; leaving delivery unacknowledged",
-                            s.id
-                        );
-                        return false;
-                    }
+                    Err(e) => return Settlement::receipt_error(d, seat, e),
                 }
             }
-            to = left;
-            if to.is_empty() {
-                let _ = std::fs::remove_file(dir.join(PUBLISHING));
-                prune_logs(&lane.logs, LOGS_KEPT);
-                return true;
+            if left.is_empty() {
+                return Settlement::Ack;
             }
+            to = left;
+            retries -= 1;
         }
         let deadline = std::time::Instant::now() + pause;
         while std::time::Instant::now() < deadline {
             if cancel.is_cancelled() {
-                return false;
+                return Settlement::Retry;
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
