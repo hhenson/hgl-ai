@@ -20,6 +20,7 @@ use crate::bot::{self, Comment, NoteState};
 use crate::exec::Gh;
 use crate::forge::{self, CommentOutcome, Forge, ForgeWrite};
 use crate::lock::LandLock;
+use crate::state::{forwarded_from, review_sequence};
 use crate::table::PrInfo;
 use crate::{Error, Result, Settings, invalid, redacted_gh_error, short, state, verdict};
 pub use checks::{CheckRequest, Judgement, JudgementEvaluation, JudgementResult, ready_digest};
@@ -441,19 +442,6 @@ impl History {
 /// The `Nats-Msg-Id` of what the coordinator sends for the input at `seq`.
 pub(crate) fn routed_id(seq: u64) -> String {
     format!("coord-routing-{seq}")
-}
-
-/// The input sequence a coordinator output names in its `Nats-Msg-Id`. Any publisher can
-/// set the header, so the caller caps it at the note's own sequence: a forged one can
-/// only make a receipt older, which leaves a request out.
-fn forwarded_from(id: Option<&str>) -> Option<u64> {
-    id?.strip_prefix("coord-routing-")?.parse().ok()
-}
-
-/// A delayed coordinator copy still answers at its source sequence. The
-/// message ID can never place a receipt later than its actual delivery.
-pub(crate) fn review_sequence(delivery: u64, id: Option<&str>) -> u64 {
-    forwarded_from(id).map_or(delivery, |source| source.min(delivery))
 }
 
 /// A validated receipt's identity apart from its recipient and redundant task fields.

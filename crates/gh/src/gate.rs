@@ -1892,7 +1892,7 @@ async fn read_receipts_for_owner(
             let receipt = state::bound_receipt(owner, &sn.note, sn.note.recipient == s.controller);
             if let Some(r) = receipt.filter(&eligible) {
                 let seq = if r.kind == ReceiptKind::Review {
-                    crate::routing::review_sequence(sn.seq, sn.msg_id.as_deref())
+                    state::review_sequence(sn.seq, sn.msg_id.as_deref())
                 } else {
                     sn.seq
                 };

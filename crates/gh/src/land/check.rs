@@ -301,7 +301,7 @@ pub fn evidence(
                         != Some(false) =>
                 {
                     entry.reviews.push(Review {
-                        seq: crate::routing::review_sequence(seq, msg_id.as_deref()),
+                        seq: crate::state::review_sequence(seq, msg_id.as_deref()),
                         reviewer: r.reviewer.to_string(),
                         family: r.family,
                         head,
