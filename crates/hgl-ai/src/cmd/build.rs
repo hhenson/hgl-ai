@@ -2599,7 +2599,7 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
                 return Ok(EXIT_OK);
             }
             let mut results = Vec::with_capacity(active.len());
-            let sources = super::doctor::PortFiles::new();
+            let sources = super::doctor::PortFiles::for_recipe_check();
             for item in &active {
                 results
                     .push(hgl_ai_install::doctor::check_active_recipe(&cfg, item, &sources).await);

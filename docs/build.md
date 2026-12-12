@@ -242,8 +242,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   and runs; builders keep `run.*`, with queued records still written by the coordinator/lander paths.
 
   Recipe reads use each source repository's working `[forge]` profile and its
-  `[github.profile_tokens]` entry. During migration, set `HGL_AI_RECIPE_SOURCE_CONFIG`
-  to the same config file for the drift check and landing hook, with the fleet repo
+  `[github.profile_tokens]` entry. `build recipe check` reads `HGL_AI_RECIPE_SOURCE_CONFIG`
+  when set, else `/etc/hgl-ai/recipe-source.toml` when readable. During migration, set
+  `HGL_AI_RECIPE_SOURCE_CONFIG` to the same config file for the drift check and landing hook, with the fleet repo
   list, working profiles and their read token files. `doctor` recipe rows and build
   advisories also use this override. Hub access uses the command's normal config.
   Activation fails if it cannot verify the merge and its first parent on the selected source.
