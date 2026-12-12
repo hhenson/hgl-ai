@@ -201,7 +201,19 @@ In practice:
   verified receipt-carry chain also block. Set `[github] review_bot = ""` to
   disable it. The coordinator sends the open threads at the current head to the
   reviewer, who replies to each thread and sends back fixes, defers to an issue,
-  or dismisses the finding. For hgl-ai a receipt carries from a first-parent
+  or dismisses the finding.
+
+  **Ordinary carry.** For hgl-ai a receipt carries from a first-parent ancestor
+  only when every intervening commit merges a commit reachable from `main`
+  with no conflict and an empty remerge-diff. Main's changes since the merge
+  base must touch no file the pull request changed (hgl-ai#606). This includes
+  documentation. For overlapping files, see the separate same-patch and
+  generated-file rules below. A hand resolution or changed patch needs a
+  merge-only review unless the generated-file rule applies.
+
+  **Tool exception only.** The controller must apply the ordinary rule above
+  even when the gate accepts a documentation resolution. The gate still uses
+  the earlier documentation exception. It can accept a receipt from a first-parent
   ancestor when every intervening commit merges a commit reachable from `main`
   with no conflict outside documentation files (`docs/**`, `*.md`): a commit of
   `main`, or the head of the train car ahead once that car has landed (HPH
@@ -209,14 +221,14 @@ In practice:
   remerge-diff, or one that touches only the conflicting documentation files (HPH
   2026-11-28, hgl-ai#215). A merge carries only if main's changes since the merge base
   touch no file the pull request changed, documentation excepted: a conflict-free merge
-  can still change what a reviewed edit means (hgl-ai#606), and such a merge needs a
-  merge-only review unless trial E below applies. Any other merge edit needs review.
-  A conflict resolved in any other file (code, tests,
-  `Cargo.lock`, configuration) needs a receipt for that merge covering the resolution
-  only, and only when a clean receipt already covers the work before the merge; an
-  intervening non-merge commit needs a fresh receipt. A findings receipt at any merge
-  in the chain requires a clean other-family receipt at that commit to carry.
-  HPH, 2026-12-11 (hgl-ai#1794 E, trial): "ROLE-11: a merge-only review carries when
+  can still change what a reviewed edit means.
+
+  A resolution-only receipt requires a clean receipt covering the work before
+  the merge. An intervening non-merge commit needs a fresh receipt unless the
+  generated-file rule applies. A findings receipt at any merge in the chain
+  requires a clean other-family receipt at that commit to carry.
+
+  **Same-patch carry.** HPH, 2026-12-11 (hgl-ai#1794 E, trial): "ROLE-11: a merge-only review carries when
   git merges every file by itself, the PR diff against main has the same `git patch-id`
   before and after the merge, and the gate passes on the exact merged tree. A
   hand-resolved merge or a changed patch-id keeps the merge-only review."
@@ -230,7 +242,8 @@ In practice:
   The review record in `landed.log` marks `"carried":"same-patch"`. Set
   `[github.gate.<repo>] carry_same_patch = false` to end the trial for a repository.
   Architect sign-off still requires identical objects for the signed changes.
-  Generated files carry for every repository whose recipe declares them (hgl-ai#1721,
+
+  **Generated-file carry.** Generated files carry for every repository whose recipe declares them (hgl-ai#1721,
   hgl-ai#1750). HPH, 2026-12-11: "Owner ruling (HPH 2026-12-11): option a. When a
   reviewed PR's only difference since its review is in files the repository declares
   as generated, and the gate ran the check that regenerates them on the exact merge
