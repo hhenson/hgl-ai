@@ -46,7 +46,7 @@ async fn no_repository_on_github_means_no_gh_process() {
     });
     let mut out = Vec::new();
     let mut failed = Vec::new();
-    fx.run(async {
+    Box::pin(fx.run(async {
         let opts = CoordOpts {
             once: true,
             dry_run: true,
@@ -77,7 +77,7 @@ async fn no_repository_on_github_means_no_gh_process() {
         if let Err(e) = land::plan(&ro, s, None, "alpha", 7, HEAD, &o).await {
             failed.push(format!("merge-if-clean plan: {e}"));
         }
-    })
+    }))
     .await;
     assert!(gh.runs().is_empty(), "{:?}", gh.runs());
     assert!(failed.is_empty(), "{failed:#?}");
