@@ -6,6 +6,7 @@ pub(crate) struct Pull {
     pub base: Option<String>,
     pub head_repo: Option<String>,
     pub author: Option<String>,
+    pub draft: bool,
     pub merged: Option<String>,
     pub title: String,
     pub body: Option<String>,
@@ -105,7 +106,7 @@ impl Repo {
         };
         json!({
             "id": n, "number": n, "state": if self.closed(n) { "closed" } else { "open" },
-            "merged": merged.is_some(), "mergeable": true, "draft": false,
+            "merged": merged.is_some(), "mergeable": true, "draft": p.draft,
             "merge_commit_sha": merged, "title": p.title, "body": p.body.as_deref().unwrap_or("A change."),
             "html_url": format!("{web}/{}/pulls/{n}", self.full),
             "head": {"ref": branch, "sha": head, "repo": {"full_name": p.head_repo.as_ref().unwrap_or(&self.full)}},

@@ -243,6 +243,22 @@ impl Repos {
 }
 
 impl Repo {
+    /// Forgejo derives the tree ID from the root listing, including subtree IDs.
+    #[cfg(feature = "integration-tests")]
+    pub fn root_from_git(&mut self, path: &Path, head: &str, tree: &str) {
+        let entries = git(path, &["ls-tree", "-z", tree])
+            .split_terminator('\0')
+            .map(|entry| {
+                let (fields, name) = entry.split_once('\t').unwrap();
+                let [mode, kind, sha] = fields.split_whitespace().collect::<Vec<_>>()[..] else {
+                    panic!("unexpected ls-tree entry {entry:?}");
+                };
+                json!({"mode": mode, "type": kind, "sha": sha, "path": name})
+            })
+            .collect();
+        self.trees.insert(head.into(), entries);
+    }
+
     pub fn commit(&mut self, sha: &str, parent: &str) {
         self.parents.insert(sha.into(), vec![parent.into()]);
     }

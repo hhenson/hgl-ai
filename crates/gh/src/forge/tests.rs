@@ -3291,7 +3291,7 @@ case "$*" in
     hdr
     printf '{{"object":{{"sha":"{head}"}}}}'
     ;;
-  *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/pulls?state=all"*)
+  *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/pulls?head="*)
     hdr
     printf '['
     cat "{pull_json}"
@@ -3523,7 +3523,7 @@ esac
         bus: &Bus,
         opts: crate::bump::Execution<'_>,
         land: impl AsyncFn(u64, &str) -> Result<bool>,
-    ) -> Result<crate::bump::Report> {
+    ) -> Result<crate::bump::Outcome> {
         let repo = opts.plan.repo;
         let hooks = crate::bump::Hooks::new(
             &crate::lock::HubLocks,
@@ -3536,7 +3536,7 @@ esac
             },
             land,
         );
-        Box::pin(crate::bump::execute(gh, fleet, s, bus, opts, hooks)).await
+        Box::pin(crate::bump::execute(gh, fleet, fleet, s, bus, opts, hooks)).await
     }
 
     // 2a. Cross-host and unbound explicit owner/fleet tokens are refused at `bump::execute` entry
@@ -3965,6 +3965,11 @@ hdr() {{
 }}
 MAIN_SHA="$(cat "{main_sha}")"
 case "$*" in
+  *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/installation/repositories?per_page=2")
+    hdr
+    test "${{GH_ENTERPRISE_TOKEN:-}}" = "fixture-tap-fleet"
+    printf '{{"total_count":1,"repositories":[{{"full_name":"ent-owner/tap-other"}}]}}'
+    ;;
   *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/user")
     hdr
     if [ "${{GH_ENTERPRISE_TOKEN:-}}" = "release-ent-owner-tok" ]; then
@@ -4045,7 +4050,7 @@ case "$*" in
     echo "gh: Not Found (HTTP 404)" >&2
     exit 1
     ;;
-  *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/pulls?state=all"*)
+  *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/pulls?head="*)
     hdr
     printf '['
     cat "{pull_json}"
@@ -4107,6 +4112,10 @@ esac
     );
     s.resolved_repos.insert("beta".into(), ent_source);
     s.resolved_repos.insert("tap-other".into(), ent_tap.clone());
+    s.tap.repo = "tap-other".into();
+    let tap_api = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(tap_api.path(), "fixture-tap-fleet").unwrap();
+    s.tap.api_token_file = Some(tap_api.path().display().to_string());
 
     let base_cli = exec::GhCli {
         launch: exec::GhLaunch::Release,
@@ -4135,7 +4144,7 @@ esac
         bus: &Bus,
         opts: crate::bump::Execution<'_>,
         land: impl AsyncFn(u64, &str) -> Result<bool>,
-    ) -> Result<crate::bump::Report> {
+    ) -> Result<crate::bump::Outcome> {
         let repo = opts.plan.repo;
         let hooks = crate::bump::Hooks::new(
             &crate::lock::HubLocks,
@@ -4148,7 +4157,7 @@ esac
             },
             land,
         );
-        Box::pin(crate::bump::execute(gh, fleet, s, bus, opts, hooks)).await
+        Box::pin(crate::bump::execute(gh, fleet, fleet, s, bus, opts, hooks)).await
     }
 
     // Stage A: Create a real unfinished journal record with a valid same-host tap, then stop

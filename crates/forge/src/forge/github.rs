@@ -25,6 +25,8 @@ use super::{
 
 pub mod app;
 mod backlog;
+mod bump;
+pub use bump::release_host;
 pub mod git;
 mod intake;
 mod reads;

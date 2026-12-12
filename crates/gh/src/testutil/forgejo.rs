@@ -94,6 +94,15 @@ impl Fixture {
         );
     }
 
+    /// Serve API calls in memory while the code under test fetches real Git objects.
+    #[cfg(feature = "integration-tests")]
+    pub fn with_clone_url(repo: &str, url: &str) -> Self {
+        let mut fx = Self::new(&[repo]);
+        let key = fx.s.repo_name(repo);
+        fx.s.resolved_repos.get_mut(&key).unwrap().clone_url = url.into();
+        fx
+    }
+
     /// Keep task-local provider construction and the no-gh assertion together.
     pub async fn run<F: Future>(&self, f: F) -> F::Output {
         let result = forge::test_transport::CURRENT

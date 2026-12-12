@@ -690,6 +690,8 @@ impl crate::exec::Gh for Racing {
     }
 }
 
+#[path = "tests/live/ahead.rs"]
+mod ahead;
 #[path = "tests/live/alerts.rs"]
 mod alerts;
 #[path = "tests/live/at_ready.rs"]
@@ -716,6 +718,8 @@ mod forge_write;
 mod forgejo;
 #[path = "tests/live/gate.rs"]
 mod gate;
+#[path = "tests/live/git_http.rs"]
+mod git_http;
 #[path = "tests/live/inbox_held.rs"]
 mod inbox_held;
 #[path = "tests/live/intake.rs"]
