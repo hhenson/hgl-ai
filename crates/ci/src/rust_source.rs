@@ -179,7 +179,10 @@ pub(crate) fn split_predicates(text: &str) -> Vec<&str> {
             _ => {}
         }
     }
-    parts.push(&text[start..]);
+    // A trailing comma adds no predicate.
+    if !text[start..].trim().is_empty() {
+        parts.push(&text[start..]);
+    }
     parts
 }
 
@@ -251,13 +254,19 @@ pub(crate) fn rust_construct_end(code: &str, start: usize) -> Option<usize> {
     None
 }
 
+/// The predicate inside `cfg(...)`, without the trailing comma Rust allows.
+pub(crate) fn cfg_predicate(inside: &str) -> &str {
+    let inside = inside.trim_end();
+    inside.strip_suffix(',').unwrap_or(inside)
+}
+
 pub(crate) fn cfg_spans(code: &str, keep: impl Fn(&str) -> bool) -> Vec<Span> {
     re!(r"(?m)^[ \t]*#\s*\[\s*cfg\s*\(")
         .find_iter(code)
         .filter_map(|attr| {
             let opening = attr.end() - 1;
             let closing = matching_delimiter(code, opening, b'(', b')')?;
-            if !keep(&code[opening + 1..closing]) {
+            if !keep(cfg_predicate(&code[opening + 1..closing])) {
                 return None;
             }
             let bracket = attr.start() + attr.as_str().find('[')?;

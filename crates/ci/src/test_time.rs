@@ -11,8 +11,8 @@ use crate::{
         rust_files,
     },
     rust_source::{
-        Span, cfg_spans, mask, matching_delimiter, module_decls, module_dir, path_attr,
-        predicate_args, production_files, retain_spans, rust_construct_end, skip_space,
+        Span, cfg_predicate, cfg_spans, mask, matching_delimiter, module_decls, module_dir,
+        path_attr, predicate_args, production_files, retain_spans, rust_construct_end, skip_space,
         split_predicates, strip_comments,
     },
 };
@@ -44,6 +44,9 @@ fn holds(expression: &str, test: bool, os: &str) -> bool {
     if expression == "unix" {
         return true;
     }
+    if let Some(family) = re!(r#"^target_family\s*=\s*"([^"]*)"$"#).captures(expression) {
+        return &family[1] == "unix";
+    }
     if let Some(target) = re!(r#"^target_os\s*=\s*"([^"]*)"$"#).captures(expression) {
         return &target[1] == os;
     }
@@ -55,7 +58,7 @@ fn holds(expression: &str, test: bool, os: &str) -> bool {
     };
     let mut parts = split_predicates(args).into_iter();
     match &call[1] {
-        "not" => !holds(args, test, os),
+        "not" => parts.next().is_some_and(|part| !holds(part, test, os)),
         "all" => parts.all(|part| holds(part, test, os)),
         _ => parts.any(|part| holds(part, test, os)),
     }
@@ -103,14 +106,14 @@ pub(crate) fn inner_cfg(code: &str) -> Option<&str> {
     let attr = re!(r"^#\s*!\s*\[").find(&code[pos..])?;
     let opening = pos + attr.end() + code[pos + attr.end()..].find('(')?;
     let closing = matching_delimiter(code, opening, b'(', b')')?;
-    Some(&code[opening + 1..closing])
+    Some(cfg_predicate(&code[opening + 1..closing]))
 }
 
-fn without_integration(code: &str) -> String {
+fn integration_spans(code: &str) -> Vec<Span> {
     if inner_cfg(code).is_some_and(feature_only) {
-        return mask(code, &[(0, code.len())]);
+        return vec![(0, code.len())];
     }
-    mask(code, &cfg_spans(code, feature_only))
+    cfg_spans(code, feature_only)
 }
 
 fn without_watchdogs(code: &str) -> String {
@@ -199,11 +202,14 @@ fn unit_test_files(
     let mut pending = Vec::new();
     for path in files {
         let raw = read(root, path)?;
-        let test = if production.contains_key(path) {
-            without_integration(&retain_spans(&raw, cfg_spans(&raw, compiled_under_test)))
+        let selected = if production.contains_key(path) {
+            retain_spans(&raw, cfg_spans(&raw, compiled_under_test))
         } else {
-            without_integration(&raw)
+            raw.clone()
         };
+        // Spans from the original: selecting test code can blank an integration
+        // attribute stacked above it.
+        let test = mask(&selected, &integration_spans(&raw));
         if (production.contains_key(path) && !test.trim().is_empty()) || test_binary(path) {
             pending.push(path.clone());
         }

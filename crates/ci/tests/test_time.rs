@@ -170,6 +170,59 @@ fn live_case() { Command::new("live"); }
 }
 
 #[test]
+fn reads_stacked_integration_gates_trailing_commas_and_the_unix_family() {
+    let repo = Fixture::new();
+    repo.init();
+    repo.write(
+        "crates/demo/src/lib.rs",
+        r#"
+#[cfg(feature = "integration-tests")]
+#[cfg(all(test, unix))]
+mod live_above { fn live() { Command::new("live"); } }
+#[cfg(all(test, unix))]
+#[cfg(feature = "integration-tests")]
+mod live_below { fn live() { Command::new("live"); } }
+#[cfg(feature = "integration-tests")]
+#[cfg(all(test, unix))]
+mod file_above;
+#[cfg(all(test, unix))]
+#[cfg(feature = "integration-tests")]
+mod file_below;
+#[cfg(all(
+    test,
+    any(
+        feature = "integration-tests",
+    ),
+))]
+mod live_trailing { fn live() { Command::new("live"); } }
+#[cfg(
+    all(
+        test,
+        unix,
+    ),
+)]
+mod trailing;
+#[cfg(all(test, target_family = "unix"))]
+mod family { fn unit() { Command::new("unit"); } }
+"#,
+    );
+    for name in ["file_above", "file_below"] {
+        repo.write(
+            &format!("crates/demo/src/{name}.rs"),
+            "fn live() { Command::new(\"live\"); }\n",
+        );
+    }
+    let unit = "crates/demo/src/trailing.rs";
+    repo.write(unit, "fn unit() { Command::new(\"unit\"); }\n");
+    repo.stage();
+    let (stdout, _) = assert_output(repo.check(COMMAND, &["--print"]), 0, &[]);
+    assert_eq!(
+        stdout,
+        format!("process\tcrates/demo/src/lib.rs\t1\tTODO\nprocess\t{unit}\t1\tTODO\n")
+    );
+}
+
+#[test]
 fn named_watchdogs_are_ignored() {
     let repo = Fixture::new();
     repo.init();
