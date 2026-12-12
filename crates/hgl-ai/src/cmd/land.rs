@@ -21,8 +21,8 @@ enum Cmd {
     Pending,
     /// Check the Land prerequisites of REPO#PR at HEAD (default: its present head) and print
     /// one line for each: `holds`, `missing` or `fails`, with the record read. Reads only.
-    /// Exit 0: all hold and it is the only one ready; 3: something is missing or another is
-    /// ready too; 1: something fails; 10: the hub or the forge could not be read.
+    /// Exit 0: all hold; 3: something is missing or a landing batch is required;
+    /// 1: something fails; 10: the hub or the forge could not be read.
     Check {
         #[arg(value_parser = crate::cmd::repo_arg)]
         repo: String,
