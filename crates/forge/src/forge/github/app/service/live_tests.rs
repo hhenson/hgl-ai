@@ -15,6 +15,7 @@ struct Exchange {
     owner: String,
     generation: usize,
     overscope: bool,
+    publication: bool,
 }
 
 impl Transport for Exchange {
@@ -26,6 +27,8 @@ impl Transport for Exchange {
             assert!(release || req.url.ends_with("/202/access_tokens"));
             let mut permissions = if release {
                 json!({"contents":"write"})
+            } else if self.publication {
+                json!({"contents":"read","issues":"read","actions":"write","variables":"read","secrets":"read"})
             } else if self.repos == ["homebrew-hgraph"] {
                 json!({"contents":"write","pull_requests":"write","checks":"read","statuses":"read"})
             } else {
@@ -72,19 +75,40 @@ async fn fixture_signers_refresh_both_files_and_refuse_a_broader_fleet_grant() {
     let release = cfg.release.as_mut().unwrap();
     assert_eq!(release.repos.keys().cloned().collect::<Vec<_>>(), expected);
     assert!(cfg.scheduler.schedules.is_empty());
-    let push = dir.path().join("push");
-    let api = dir.path().join("api");
+    let watcher = dir.path().join("watcher");
+    let push = watcher.join("push");
+    let api = watcher.join("api");
     release
         .credentials
         .insert("github".into(), push.display().to_string());
     release.api_token_file = Some(api.display().to_string());
 
-    let tap_push = dir.path().join("tap-push");
-    let tap_api = dir.path().join("tap-api");
+    let publication = dir.path().join("publication");
+    let other_dir = dir.path().join("other");
+    let other = other_dir.join("publication");
+    let repo = &expected[0];
+    let second = &expected[1];
+    for name in [repo, second] {
+        release.repos.get_mut(name).unwrap().publication_token_file =
+            Some(publication.display().to_string());
+    }
+    let tap_push = watcher.join("tap-push");
+    let tap_api = watcher.join("tap-api");
     cfg.github.tap.api_token_file = Some(tap_api.display().to_string());
     cfg.github.tap.push_token_file = Some(tap_push.display().to_string());
     let apps = dir.path().join("apps.toml");
     std::fs::write(&apps, APPS).unwrap();
+    assert!(cfg.validate().is_err());
+    assert!(ReleaseCredentials::load(&cfg, &apps).is_err());
+    assert!(!publication.exists());
+    cfg.release
+        .as_mut()
+        .unwrap()
+        .repos
+        .get_mut(second)
+        .unwrap()
+        .publication_token_file = Some(other.display().to_string());
+    cfg.validate().unwrap();
     let mut service = ReleaseCredentials::load(&cfg, &apps).unwrap();
     let mut signer = ReleaseCredentials::load(&cfg, &apps).unwrap();
     for (name, app) in [
@@ -104,6 +128,62 @@ async fn fixture_signers_refresh_both_files_and_refuse_a_broader_fleet_grant() {
                 .success()
         );
     }
+    for (generation, name) in [repo, second].into_iter().enumerate() {
+        // The first repository can refresh before the watcher starts or
+        // the second repository's private directory is provisioned.
+        if name == second {
+            assert!(!watcher.exists() && !other_dir.exists());
+            let err = signer.publication_token(second).await.unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("missing publication token directory"),
+                "{err}"
+            );
+            std::fs::create_dir(&other_dir).unwrap();
+        }
+        signer.http = Box::new(Exchange {
+            repos: vec![name.clone()],
+            owner: signer.profile.owner.clone(),
+            generation,
+            overscope: false,
+            publication: true,
+        });
+        signer.publication_token(name).await.unwrap();
+    }
+    assert_eq!(
+        std::fs::read_to_string(&publication).unwrap(),
+        "fixture-installation-fleet-0"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&other).unwrap(),
+        "fixture-installation-fleet-1"
+    );
+    assert!(signer.publication_token("unconfigured").await.is_err());
+
+    let alias = dir.path().join("alias");
+    std::os::unix::fs::symlink(dir.path(), &alias).unwrap();
+    signer
+        .publications
+        .insert(second.clone(), alias.join("publication"));
+    // The exchange still accepts the second repository. Neither grant may
+    // be refreshed while its destination aliases the other.
+    for name in [repo, second] {
+        let err = signer.publication_token(name).await.unwrap_err();
+        assert!(err.to_string().contains("distinct"), "{err}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(&publication).unwrap(),
+        "fixture-installation-fleet-0"
+    );
+    std::fs::create_dir(&watcher).unwrap();
+    for file in ["api", "push", "tap-api", "tap-push"] {
+        signer
+            .publications
+            .insert(second.clone(), alias.join("watcher").join(file));
+        let err = signer.publication_token(second).await.unwrap_err();
+        assert!(err.to_string().contains("overlaps"), "{err}");
+    }
+    signer.publications.insert(second.clone(), other);
     // Verification mints and validates both tokens without publishing either. A failed tick
     // leaves both old files alone; a redelivery gets an entirely fresh pair.
     for (generation, grant, verify, overscope) in [
@@ -125,6 +205,7 @@ async fn fixture_signers_refresh_both_files_and_refuse_a_broader_fleet_grant() {
                 owner: owner.clone(),
                 generation,
                 overscope,
+                publication: false,
             })
         };
         signer.http = exchange();
