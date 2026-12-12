@@ -310,35 +310,38 @@ fn remote_checkout_refuses_failed_or_empty_fetches() {
 }
 
 /// A directory `dir` in `w` of symlinks `names` to the checked-in `tests/support/<script>`.
-/// Run from the fake ssh's `path` file, each shim finds its test's files beside its link.
-/// A symlink holds no writable descriptor, so a concurrent test's fork cannot make a later
-/// run of it fail with "text file busy" (Linux; hgl-ai#1718, hgl-ai#1811).
+/// Each shim finds its test's files beside its link. A symlink holds no writable
+/// descriptor, so a concurrent test's fork cannot make a later run of it fail with "text
+/// file busy" (Linux; hgl-ai#1718, hgl-ai#1811, hgl-ai#1815).
 fn shim_dir(w: &World, dir: &str, script: &str, names: &[&str]) -> PathBuf {
     let dir = w.root.join(dir);
-    std::fs::create_dir(&dir).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
     for name in names {
         std::os::unix::fs::symlink(fake_ssh().with_file_name(script), dir.join(name)).unwrap();
     }
     dir
 }
 
-/// A `sh` shim in `w` that runs the Windows stand-in (`support/fake-windows.rs`) as `name`.
+/// The checked-in `sh` shim (`support/windows-shim`) symlinked in `w` as `name`, running
+/// the Windows stand-in (`support/fake-windows.rs`) with `mode` and `state`, one argument
+/// per line, from files beside the link. No executable is written by the test: a script
+/// written and then run can fail to start with "text file busy" when a concurrent test's
+/// fork holds its write descriptor (Linux; hgl-ai#1815). The `ssh` and `scp` links share
+/// a directory because `copy_bundle` finds `scp` beside the ssh program.
 fn windows_fake(w: &World, name: &str, mode: &str, state: &[&Path]) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    let state: String = state
-        .iter()
-        .map(|path| format!(" '{}'", path.display()))
-        .collect();
-    let shim = w.root.join(name);
-    let program = env!("CARGO_BIN_EXE_hgl-ai-fake-windows");
+    let dir = shim_dir(w, "windows-fakes", "windows-shim", &[name]);
     std::fs::write(
-        &shim,
-        format!("#!/bin/sh\nexec '{program}' {mode}{state} \"$@\"\n"),
+        dir.join(format!("{name}.program")),
+        env!("CARGO_BIN_EXE_hgl-ai-fake-windows"),
     )
     .unwrap();
-    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
-    shim
+    std::fs::write(dir.join(format!("{name}.mode")), mode).unwrap();
+    let state: String = state
+        .iter()
+        .map(|path| format!("{}\n", path.display()))
+        .collect();
+    std::fs::write(dir.join(format!("{name}.state")), state).unwrap();
+    dir.join(name)
 }
 
 #[test]
@@ -1020,6 +1023,7 @@ async fn receipt(
 fn job(id: &str, head: &str) -> (Note, Seat) {
     let reply = reply_seat(id).unwrap();
     let j = BuildJob {
+        worktree_trigger: None,
         at_ready: false,
         train_base: Vec::new(),
         v: BUILD_VERSION,
@@ -1643,13 +1647,17 @@ async fn leftovers_that_cannot_be_removed_hold_no_job() {
     }
     let leftover = w.remote.join("jobs/20261126-000000-000000");
     std::fs::create_dir_all(leftover.join("src")).unwrap();
+    // A leftover's own directories are given their rights back (hgl-ai#1707), so its
+    // parent refuses here. It is the generation before the takeover's: no build uses it.
+    let older = w.remote.join("jobs");
     let mode = |m: u32| {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&leftover, std::fs::Permissions::from_mode(m)).unwrap();
+        std::fs::set_permissions(&older, std::fs::Permissions::from_mode(m)).unwrap();
     };
     mode(0o500);
-    if std::fs::remove_dir(leftover.join("src")).is_ok() {
+    if std::fs::write(older.join("probe"), "").is_ok() {
         // Permissions do not hold (root): nothing to test.
+        mode(0o755);
         return;
     }
     // Each build notes its id once its checkout is in place, then waits for the release
@@ -2034,6 +2042,57 @@ mod remote_takeover {
         )
         .with_owner(owner);
         (conn, ex)
+    }
+
+    /// r25 on #1851: an older jobs directory that cannot be listed stops neither the other
+    /// generations nor the report.
+    #[test]
+    fn clean_all_goes_on_past_a_jobs_directory_it_cannot_list() {
+        use std::os::unix::fs::PermissionsExt;
+        let w = World::new();
+        if w.conn().is_none() {
+            return;
+        }
+        let older = ["jobs", "jobs.1"].map(|d| w.remote.join(d));
+        for dir in &older {
+            std::fs::create_dir_all(dir.join("20261126-000000-000000")).unwrap();
+        }
+        let owner = OwnerMarker {
+            locks: 100,
+            generation: 1,
+        };
+        let (_, ex) = direct_ssh(&w, "win1-list", fake_ssh(), Dialect::Posix, owner);
+        let generation = ex
+            .take_over(&Cancel::default())
+            .unwrap()
+            .generation
+            .unwrap();
+        assert!(generation > 1, "{generation}");
+        let finished = PathBuf::from(ex.jobs_dir()).join("20261127-000000-000000");
+        std::fs::create_dir_all(&finished).unwrap();
+        let mode = |m: u32| {
+            for dir in &older {
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(m)).unwrap();
+            }
+        };
+        mode(0o000);
+        if std::fs::read_dir(&older[0]).is_ok() {
+            // Permissions do not hold (root): nothing to test.
+            mode(0o755);
+            return;
+        }
+        // A job still in use: an unlisted directory is not removed whole.
+        let keep = BTreeSet::from(["20261128-000000-000000".to_string()]);
+        let cleaned = ex.clean_all(&keep);
+        mode(0o755);
+        let why = format!("{:?}", cleaned.unwrap_err());
+        for dir in &older {
+            assert!(
+                why.contains(&format!("listing {}:", dir.display())),
+                "{why}"
+            );
+        }
+        assert!(!finished.exists(), "{why}");
     }
 
     /// Child-process helper for [`a_paused_proxy_is_taken_over_and_its_kill_and_cleanup_exit_on_the_marker_check`].

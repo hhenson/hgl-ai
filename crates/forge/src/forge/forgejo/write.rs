@@ -92,6 +92,16 @@ impl ForgejoForge<'_> {
             .token
             .as_deref()
             .ok_or_else(|| Error::Auth("no forge write credential for this repository".into()))?;
+        self.send_as(token, method, relative, body).await
+    }
+
+    pub(super) async fn send_as(
+        &self,
+        token: &str,
+        method: Method,
+        relative: &str,
+        body: Option<&Value>,
+    ) -> Result<Reply> {
         let authorization = format!("token {token}");
         self.transport
             .send(Request::write(

@@ -166,9 +166,18 @@ pub struct RepoGate {
     /// from a model family other than the author's (docs/roles.md ROLE-11). Default `true`.
     #[serde(default = "yes", skip_serializing_if = "is_yes")]
     pub review_receipt: bool,
+    /// Hold ready pull requests for a landing batch. Clean heads land singly by default.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub batch_landing: bool,
     /// Require architect sign-off and no open owner question. Defaults to `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub owner_bar: bool,
+    /// Path prefixes that make a pull request need the architect's sign-off under
+    /// `owner_bar` (owner ruling 2026-12-11, hgl-ai#1751): one that changes a file under a
+    /// prefix, by its old or its new name, against its merge base with `main`. Empty: every
+    /// pull request needs it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signoff_paths: Vec<String>,
     /// Labels that mark an open owner question for this repository.
     #[serde(
         default = "default_owner_question_labels",
@@ -300,6 +309,8 @@ impl Default for RepoGate {
         RepoGate {
             review_receipt: true,
             owner_bar: false,
+            batch_landing: false,
+            signoff_paths: Vec::new(),
             owner_question_labels: default_owner_question_labels(),
             global_paths: Vec::new(),
             tier3_paths: None,
@@ -383,6 +394,12 @@ pub struct Tap {
     /// owner, as with the former owner token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr_author: Option<String>,
+    /// Fleet App installation token restricted to this tap (reads and PR branch updates).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_token_file: Option<String>,
+    /// Release App installation token restricted to this tap (conditional main push).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub push_token_file: Option<String>,
 }
 
 impl Tap {
@@ -402,6 +419,8 @@ impl Default for Tap {
             bottle_tag: "arm64_tahoe".into(),
             anchor: "  license \"MIT\"\n\n".into(),
             pr_author: None,
+            api_token_file: None,
+            push_token_file: None,
         }
     }
 }
@@ -606,6 +625,18 @@ pub fn validate_gates(
         return Err(format!(
             "github.gate.{repo}.train_wait_minutes must be positive"
         ));
+    }
+    for (repo, gate) in gates {
+        if !gate.signoff_paths.is_empty() && !gate.owner_bar {
+            return Err(format!(
+                "github.gate.{repo}.signoff_paths needs owner_bar = true"
+            ));
+        }
+        if gate.signoff_paths.iter().any(|p| p.trim().is_empty()) {
+            return Err(format!(
+                "github.gate.{repo}.signoff_paths: a prefix is empty; it would match every file"
+            ));
+        }
     }
     match gates.iter().find(|(repo, gate)| {
         (gate.coordinator_lands || gate.train)
@@ -877,6 +908,31 @@ tier3 = []"#,
             assert_eq!(gate.owner_question_labels, labels);
             assert_eq!(toml::to_string(&gate).unwrap(), input);
         }
+    }
+
+    #[test]
+    fn batch_landing_is_opt_in() {
+        assert!(!RepoGate::default().batch_landing);
+        let on: RepoGate = toml::from_str("batch_landing = true").unwrap();
+        assert!(on.batch_landing);
+        assert_eq!(toml::to_string(&on).unwrap().trim(), "batch_landing = true");
+    }
+
+    #[test]
+    fn signoff_paths_round_trip_and_need_the_owner_bar() {
+        let input = "owner_bar = true\nsignoff_paths = [\"spec/\", \"hgl/\"]\n";
+        let gate: RepoGate = toml::from_str(input).unwrap();
+        assert_eq!(gate.signoff_paths, ["spec/", "hgl/"]);
+        assert_eq!(toml::to_string(&gate).unwrap(), input);
+        let mut gates = BTreeMap::from([("hgl_core".to_string(), gate)]);
+        validate_gates(&gates, &[]).unwrap();
+        gates.get_mut("hgl_core").unwrap().owner_bar = false;
+        let error = validate_gates(&gates, &[]).unwrap_err();
+        assert!(error.contains("signoff_paths needs owner_bar"), "{error}");
+        let gate = gates.get_mut("hgl_core").unwrap();
+        gate.owner_bar = true;
+        gate.signoff_paths.push(" ".into());
+        assert!(validate_gates(&gates, &[]).unwrap_err().contains("empty"));
     }
 
     #[test]

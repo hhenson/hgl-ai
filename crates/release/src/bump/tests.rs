@@ -1,3 +1,4 @@
+use base64::Engine as _;
 use std::collections::BTreeSet;
 
 use serde_json::json;
@@ -76,7 +77,7 @@ async fn plan_uses_all_version_sources_at_one_main_and_all_tag_pages() {
     let gh = ReadOnly(github(
         FakeGh::default().on("git/ref/heads/main", &main_ref(MAIN)),
     ));
-    let result = plan(&gh, &settings(), opts(release)).await.unwrap();
+    let result = plan(&gh, None, &settings(), opts(release)).await.unwrap();
     assert_eq!(result.main, MAIN);
     assert_eq!(result.next, "2126.11.10");
     assert_eq!(result.tag, result.next);
@@ -124,7 +125,7 @@ async fn a_new_month_starts_the_count_again() {
         today: NaiveDate::from_ymd_opt(2126, 12, 1).unwrap(),
         ..opts(release)
     };
-    let result = plan(&gh, &settings(), december).await.unwrap();
+    let result = plan(&gh, None, &settings(), december).await.unwrap();
     assert_eq!(result.next, "2126.12.1");
 }
 
@@ -136,9 +137,14 @@ async fn plan_refuses_main_that_advanced_during_the_read() {
             .once("git/ref/heads/main", &main_ref(MAIN))
             .on("git/ref/heads/main", &main_ref(NEW_MAIN)),
     ));
-    let error = plan(&gh, &settings(), opts(file.select("hgl-ai", None).unwrap()))
-        .await
-        .unwrap_err();
+    let error = plan(
+        &gh,
+        None,
+        &settings(),
+        opts(file.select("hgl-ai", None).unwrap()),
+    )
+    .await
+    .unwrap_err();
     assert!(error.to_string().contains("main advanced"));
 }
 
@@ -155,6 +161,7 @@ async fn plan_refuses_an_out_of_sync_pin() {
     ));
     let error = plan(
         &gh,
+        None,
         &settings(),
         opts(config.select("hgl-ai", None).unwrap()),
     )
@@ -176,7 +183,7 @@ async fn plan_suppresses_remote_diagnostics_and_malformed_refs() {
         ),
         FakeGh::default().on("git/ref/heads/main", &main_ref(secret)),
     ] {
-        let error = plan(&ReadOnly(gh), &settings(), opts(release))
+        let error = plan(&ReadOnly(gh), None, &settings(), opts(release))
             .await
             .unwrap_err();
         assert!(!error.to_string().contains(secret));
@@ -184,7 +191,7 @@ async fn plan_suppresses_remote_diagnostics_and_malformed_refs() {
     }
     let response = "x".repeat(16 * 1024 + 1);
     let gh = FakeGh::default().on("git/ref/heads/main", &response);
-    let error = plan(&ReadOnly(gh), &settings(), opts(release))
+    let error = plan(&ReadOnly(gh), None, &settings(), opts(release))
         .await
         .unwrap_err();
     assert!(error.to_string().len() < 100);
@@ -421,7 +428,19 @@ async fn execution_rejects_foreign_login_and_pull_identity_without_echoing_diagn
     let secret = "ghp_abcdefghijklmnopqrstuvwxyz";
     let gh = FakeGh::default().on("user", &json!({"login":secret}).to_string());
     let target = BumpRepo::resolve(&settings(), "test").unwrap();
-    let error = execute::owner(&gh, &target).await.unwrap_err().to_string();
+    let human = FakeGh::default().on("user", r#"{"login":"release-owner"}"#);
+    execute::owner(&human, &target, "release-owner")
+        .await
+        .unwrap();
+    assert!(
+        execute::owner(&human, &target, target.owner())
+            .await
+            .is_err()
+    );
+    let error = execute::owner(&gh, &target, target.owner())
+        .await
+        .unwrap_err()
+        .to_string();
     assert!(!error.contains(secret));
     let mut pr = json!({"user":{"login":"hhenson"},"head":{"ref":"release-bump/test","sha":MAIN,"repo":{"full_name":"hhenson/test"}},"base":{"ref":"main","repo":{"full_name":"hhenson/test"}}});
     for (pointer, tamper) in [
@@ -479,4 +498,212 @@ async fn release_reads_and_writes_preserve_guard_and_hub_failures() {
             assert_eq!(std::mem::discriminant(&error), expected);
         }
     }
+}
+
+/// Exercise resolution and the complete dry run without a GitHub executor.
+#[tokio::test]
+async fn fork_plan_reads_one_snapshot_and_refuses_an_incomplete_tag_list() {
+    use crate::forge::{RoleCredential, http::scripted::Scripted, test_transport::CURRENT};
+    use std::sync::Arc;
+    let dir = tempfile::tempdir().unwrap();
+    let token = dir.path().join("writer");
+    std::fs::write(&token, "fixture").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let mut s = settings();
+    let api = "https://working.example.test/prefix/api/v1";
+    s.resolved_repos.insert(
+        "tool".into(),
+        ResolvedRepo::new(
+            "tool",
+            ForgeProvider::Forgejo,
+            "team",
+            "https://working.example.test/prefix",
+            api,
+            "https://working.example.test/prefix/team/tool.git",
+        ),
+    );
+    s.repo_credentials.insert(
+        "tool".into(),
+        RoleCredential {
+            token_file: Some(token),
+            ..Default::default()
+        },
+    );
+    let config = Config::parse(
+        "tool",
+        r#"[[release]]
+[release.version]
+scheme = "semver"
+tag = "v{version}"
+sources = [{kind="file",path="VERSION"}]
+[release.trigger]
+kind = "tag"
+workflows = ["Ship"]
+timeout = "10m"
+"#,
+    )
+    .unwrap();
+    let entry = config.select("tool", None).unwrap();
+    let mut release = hgl_ai_config::ReleaseConfig::default();
+    release.repos.insert("tool".into(), Default::default());
+    s.release_config = Some(release);
+    let first = "repos/team/tool/tags?limit=50";
+    let second = "repos/team/tool/tags?limit=50&page=2";
+    for complete in [true, false] {
+        let http = Scripted::new(api)
+            .ok(
+                "repos/team/tool/branches/main",
+                &json!({"commit":{"id":MAIN}}).to_string(),
+            )
+            .ok(
+                &format!("repos/team/tool/contents/VERSION?ref={MAIN}"),
+                &file("1.2.3\n"),
+            )
+            .page(
+                first,
+                r#"[{"name":"v1.2.4"}]"#,
+                2,
+                complete.then_some(format!("{api}/{second}")).as_deref(),
+            )
+            .page(second, r#"[{"name":"v1.2.9"}]"#, 2, None);
+        let http = Arc::new(http);
+        let gh = ReadOnly(FakeGh::default().on(
+            "repos/hhenson/tool/tags?per_page=100",
+            r#"[{"name":"v1.2.10"}]"#,
+        ));
+        let result = CURRENT
+            .scope(
+                http.clone(),
+                plan(
+                    &gh,
+                    Some(&gh),
+                    &s,
+                    PlanOpts {
+                        repo: "tool",
+                        merge: None,
+                        ..opts(entry)
+                    },
+                ),
+            )
+            .await;
+        if complete {
+            let plan = result.unwrap();
+            assert_eq!(plan.main, MAIN);
+            assert_eq!(plan.tag, "v1.2.11");
+        } else {
+            assert!(result.is_err());
+        }
+        assert!(http.all_authenticated());
+        assert!(
+            http.seen()
+                .iter()
+                .all(|r| r.method == crate::forge::http::Method::Get)
+        );
+    }
+}
+
+/// A delayed publish must keep the named release and merge choice from the
+/// original import. Repointing either repository cannot resume that request.
+#[tokio::test]
+async fn publication_recovers_the_pinned_configuration_and_refuses_a_profile_switch() {
+    let mut s = settings();
+    let original = CONFIG.replace("[[release]]", "[[release]]\nname = \"tool\"");
+    let mut active = Config::parse("hgl-ai", CONFIG).unwrap();
+    let gh = ReadOnly(FakeGh::default().on(
+        &format!("contents/release.toml?ref={MAIN}"),
+        &file(&original),
+    ));
+    let target = TargetIdentity::of(&s.resolved_repo("hgl-ai"));
+    let mut record: crate::release_back::version::VersionRecord = serde_json::from_value(json!({
+        "name":"tool","base":MAIN,"landed":NEW_MAIN,"next":"2126.11.10","tag":"2126.11.10",
+        "merge_targets":["tap"],"revision":41,"target":target,"public_target":target
+    }))
+    .unwrap();
+    let plan = PublicationPlan::load(&gh, &s, "hgl-ai", &record, &mut active, 42)
+        .await
+        .unwrap();
+    assert!(active.select("hgl-ai", plan.name.as_deref()).is_ok());
+    assert_eq!(plan.name.as_deref(), Some("tool"));
+    assert_eq!(plan.merge_targets, ["tap"]);
+    assert_eq!(gh.0.calls().len(), 1);
+    record.rest.get_mut("public_target").unwrap()["profile_id"] = json!("switched");
+    assert!(
+        PublicationPlan::load(&gh, &s, "hgl-ai", &record, &mut active, 42)
+            .await
+            .is_err()
+    );
+    record.rest.remove("public_target");
+    let mut changed = s.resolved_repo("hgl-ai");
+    changed.profile_id = "switched".into();
+    s.resolved_repos.insert("hgl-ai".into(), changed);
+    assert!(
+        PublicationPlan::load(&gh, &s, "hgl-ai", &record, &mut active, 42)
+            .await
+            .is_err()
+    );
+    assert_eq!(gh.0.calls().len(), 1);
+}
+
+#[tokio::test]
+async fn publication_pins_the_effective_git_destinations() {
+    let mut s = settings();
+    let mut release = hgl_ai_config::ReleaseConfig::default();
+    release.repos.insert("tool".into(), Default::default());
+    s.release_config = Some(release);
+    let working = s.resolved_repo("tool");
+    let public = publication_target(&s, "tool").unwrap();
+    let record: crate::release_back::version::VersionRecord = serde_json::from_value(json!({
+        "next":"1.2.4", "tag":"v1.2.4","target":TargetIdentity::of(&working),
+        "public_target":TargetIdentity::of(&public),
+    }))
+    .unwrap();
+    let mut active = Config::parse("hgl-ai", CONFIG).unwrap();
+    let gh = FakeGh::default();
+    PublicationPlan::load(&gh, &s, "tool", &record, &mut active, 1)
+        .await
+        .unwrap();
+    let mapping = s
+        .release_config
+        .as_mut()
+        .unwrap()
+        .repos
+        .get_mut("tool")
+        .unwrap();
+    mapping.public_url = Some(public.clone_url.trim_end_matches(".git").into());
+    assert_ne!(
+        publication_target(&s, "tool").unwrap().clone_url,
+        public.clone_url
+    );
+    assert!(
+        PublicationPlan::load(&gh, &s, "tool", &record, &mut active, 1)
+            .await
+            .is_err()
+    );
+    let mapping = s
+        .release_config
+        .as_mut()
+        .unwrap()
+        .repos
+        .get_mut("tool")
+        .unwrap();
+    mapping.public_url = Some("https://other.example.test/hhenson/tool.git".into());
+    assert!(publication_target(&s, "tool").is_err());
+    let mapping = s
+        .release_config
+        .as_mut()
+        .unwrap()
+        .repos
+        .get_mut("tool")
+        .unwrap();
+    mapping.public_url = None;
+    mapping.fork_url = Some("https://other.example.test/team/tool.git".into());
+    assert!(
+        PublicationPlan::load(&gh, &s, "tool", &record, &mut active, 1)
+            .await
+            .is_err()
+    );
 }

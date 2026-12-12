@@ -81,6 +81,7 @@ pub async fn ask(ctx: &Ctx, a: AskArgs) -> anyhow::Result<i32> {
     };
     q.validate().map_err(anyhow::Error::msg)?;
     let id = owner::ask(&connect(ctx).await?, &a.from, q).await?;
+    super::audit::pending("owner question");
     if ctx.json {
         println!("{}", serde_json::json!({ "id": id }));
     } else {
