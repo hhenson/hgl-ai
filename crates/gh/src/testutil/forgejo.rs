@@ -13,8 +13,6 @@ use std::{
 };
 
 pub(crate) mod git;
-#[cfg(feature = "integration-tests")]
-pub(crate) mod git_http;
 mod issues;
 mod pulls;
 mod reviews;

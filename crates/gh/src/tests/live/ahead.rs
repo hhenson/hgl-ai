@@ -1,12 +1,13 @@
 //! Scripted PRs, real commits and JetStream. The parked builder lets the test
 //! choose which runs have started and when verdicts arrive.
+use super::git_http::GitHttp;
 use super::*;
 use crate::builds::{
     VerdictState,
     ahead::{Queue, Report, Target},
 };
 use crate::forge::http::{Method, Reply};
-use crate::testutil::forgejo::{Fixture, Hook, git_http::GitHttp};
+use crate::testutil::forgejo::{Fixture, Hook};
 use hgl_ai_build::store as runs;
 use hgl_ai_proto::build::{BuildStatus, Summary, builder_inbox};
 
