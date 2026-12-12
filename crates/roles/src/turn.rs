@@ -1416,7 +1416,7 @@ impl<B: BusApi> Execution<'_, B> {
                     .notes
                     .iter()
                     .any(|(_, _, n)| matches!(n.kind, Kind::Assign | Kind::Sendback)));
-        let silent = (adapter::leaves_background_tasks(r.runtime) && !handed_off)
+        let silent = (hgl_ai_bridge::adapter::leaves_background_tasks(r.runtime) && !handed_off)
             .then(|| silent_ending(owes, &run.stderr_tail))
             .flatten();
         match run.ended {
