@@ -5189,6 +5189,143 @@ async fn take_as_former(r: &Rig, id: &str) -> hgl_ai_bus::Delivery {
     took.remove(0)
 }
 
+/// A former reader withholds A. B and X are both redelivered, but X still
+/// runs in the outgoing process. B must wait in the free slot, even after
+/// the original X delivery acknowledges the redelivery out of order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_redelivered_outgoing_run_and_its_late_ack_never_hide_an_older_retry() {
+    let Some(mut r) = Rig::start_with(Opts {
+        concurrency: Some(2),
+        ..Opts::default()
+    })
+    .await
+    else {
+        return;
+    };
+    r.halt().await;
+    store::recipe_put(&r.bus, &queue_recipe(&r.root), None)
+        .await
+        .unwrap();
+    let a = step_job(&r, "20261212-100001-aaaaaa", "quick");
+    let b = step_job(&r, "20261212-100002-bbbbbb", "quick");
+    let x = step_job(&r, "20261212-100003-cccccc", "quick");
+    for j in [&a, &b, &x] {
+        r.send(j).await;
+    }
+    let da = take_as_former(&r, &a.id).await;
+    let db = take_as_former(&r, &b.id).await;
+    let dx = take_as_former(&r, &x.id).await;
+    let marker = r.lane.runs.register(&x.id, dx.seq).unwrap();
+    db.nak(Duration::ZERO).await.unwrap();
+    dx.nak(Duration::ZERO).await.unwrap();
+    let (lane, tx, svc) = lane_holding(&r, 4);
+    let client = async_nats::ConnectOptions::with_token(r._nats.token().to_string())
+        .connect(r._nats.url())
+        .await
+        .unwrap();
+    let stream = async_nats::jetstream::new(client)
+        .get_stream("HGL_NOTES")
+        .await
+        .unwrap();
+    until("the hub did not redeliver B and X", || async {
+        stream
+            .consumer_info(lane.inbox.consumer())
+            .await
+            .unwrap()
+            .num_redelivered
+            >= 2
+    })
+    .await;
+    // The next pull proves the lane has processed both redeliveries.
+    let c = step_job(&r, "20261212-100004-dddddd", "quick");
+    r.send(&c).await;
+    let why = "waiting for 1 earlier jobs a former builder process took to come back";
+    until("C did not queue behind B", || async {
+        queued(&r, &c.id).await == Some((2, why.into()))
+    })
+    .await;
+    assert_eq!(lane.outgoing().unwrap().1, 1);
+    assert_eq!(queued(&r, &b.id).await, Some((1, why.into())));
+    assert!(marks(&r).is_empty());
+
+    drop(marker);
+    dx.ack().await.unwrap();
+    let d = step_job(&r, "20261212-100005-eeeeee", "quick");
+    r.send(&d).await;
+    until("B passed A after the late ACK", || async {
+        queued(&r, &d.id).await == Some((3, why.into()))
+    })
+    .await;
+    assert_eq!(r.inbox_counts().await.0, 4);
+    assert!(marks(&r).is_empty());
+    da.nak(Duration::ZERO).await.unwrap();
+    let order = [&a, &b, &c, &d];
+    for j in order {
+        assert_eq!(r.receipt(&j.id).await.status, BuildStatus::Pass);
+    }
+    let mut seen = marks(&r);
+    seen.sort();
+    assert_eq!(seen, order.map(|j| format!("quick {}", j.id)));
+    let _ = tx.send(true);
+    tokio::time::timeout(Duration::from_secs(60), svc)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+/// A redelivery that arrives after release can finish publication even
+/// with the queue full and A outstanding. It cannot execute a step.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_final_redelivery_can_settle_while_a_younger_build_waits() {
+    let Some(mut r) = Rig::start().await else {
+        return;
+    };
+    r.halt().await;
+    store::recipe_put(&r.bus, &queue_recipe(&r.root), None)
+        .await
+        .unwrap();
+    let a = step_job(&r, "20261212-110001-aaaaaa", "quick");
+    let b = step_job(&r, "20261212-110002-bbbbbb", "quick");
+    let x = step_job(&r, "20261212-110003-cccccc", "quick");
+    for j in [&a, &b, &x] {
+        r.send(j).await;
+    }
+    let da = take_as_former(&r, &a.id).await;
+    let db = take_as_former(&r, &b.id).await;
+    let dx = take_as_former(&r, &x.id).await;
+    let summary = hgl_ai_build::request::queued(&x, &r.lane.record());
+    store::run_put(&r.bus, &summary).await.unwrap();
+    store::cancel_queued(&r.bus, &x.id).await.unwrap();
+    db.nak(Duration::ZERO).await.unwrap();
+    let (lane, tx, svc) = lane_holding(&r, 1);
+    until("B was not held", || async {
+        queued(&r, &b.id).await.is_some()
+    })
+    .await;
+    dx.nak(Duration::ZERO).await.unwrap();
+    assert_eq!(
+        r.receipt(&x.id).await.reason.as_deref(),
+        Some(store::CANCELLED)
+    );
+    assert!(marks(&r).is_empty());
+    assert_eq!(lane.queue_high_water().0, 1);
+    da.nak(Duration::ZERO).await.unwrap();
+    for j in [&a, &b] {
+        assert_eq!(r.receipt(&j.id).await.status, BuildStatus::Pass);
+    }
+    assert_eq!(
+        marks(&r),
+        [format!("quick {}", a.id), format!("quick {}", b.id)]
+    );
+    let _ = tx.send(true);
+    tokio::time::timeout(Duration::from_secs(60), svc)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
 /// hgl-ai#1530 r23 (Forge 7742, architect 58119), one slot and a held limit of one: a
 /// former process withholds A; B is held; A comes back and displaces B, which is handed
 /// back; C is sent while A runs and B is away. A newer C never passes the returned B:

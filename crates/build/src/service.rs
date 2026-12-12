@@ -1495,10 +1495,13 @@ async fn lane_loop(
             release(&mut held).await;
         }
         let mut waiting = lane.waiting_for();
+        // A final delivery may already be acknowledged. Settle it through
+        // the normal claim path before using the pending count for new work.
+        let replay = held.iter().find_map(|(&seq, h)| h.replay.then_some(seq));
         // An older job outstanding elsewhere comes back only through a pull: the lane pulls
         // for it even with its queue full (hgl-ai#1530 r23).
         let mut older_elsewhere = false;
-        if waiting.is_none() && !held.is_empty() {
+        if waiting.is_none() && !held.is_empty() && replay.is_none() {
             let running = || {
                 let running = running.lock().unwrap_or_else(|e| e.into_inner());
                 running.values().map(|(_, seq)| *seq).collect()
@@ -1521,7 +1524,10 @@ async fn lane_loop(
         // probe. Reconsider those deliveries once the lane is identifiable.
         if awaiting_probe && tools_known(&lane.record(), &settings) {
             awaiting_probe = false;
-            for h in held.values_mut().filter(|h| h.submission.key.is_none()) {
+            for h in held
+                .values_mut()
+                .filter(|h| !h.replay && h.submission.key.is_none())
+            {
                 h.submission = submit(&bus, &lane, &settings, &h.job, &starting).await;
             }
         }
@@ -1544,7 +1550,12 @@ async fn lane_loop(
         let next = order
             .iter()
             .find(|&&seq| held[&seq].submission.share.is_some())
-            .or_else(|| order.first().filter(|_| waiting.is_none()))
+            .or_else(|| {
+                replay
+                    .as_ref()
+                    .or(order.first())
+                    .filter(|_| waiting.is_none())
+            })
             .filter(|_| !paused);
         // A submission can see a drain before the next heartbeat, even while
         // this lane is in a pull. Check before starting, including subscribers.
@@ -1558,6 +1569,7 @@ async fn lane_loop(
         let Some(Held {
             d,
             job,
+            replay,
             mut submission,
             ..
         }) = next.and_then(|seq| held.remove(seq))
@@ -1604,23 +1616,37 @@ async fn lane_loop(
             for d in deliveries {
                 returned.remove(&d.seq);
                 if let Some(job) = accept(&bus, &lane, &settings, &d).await {
-                    let submission = submit(&bus, &lane, &settings, &job, &starting).await;
+                    let Some(replay) = Box::pin(replay_only(&bus, &lane.runs, &job, &d)).await
+                    else {
+                        let _ = d.nak(Duration::from_secs(15)).await;
+                        continue;
+                    };
+                    let submission = if replay {
+                        Submission::default()
+                    } else {
+                        submit(&bus, &lane, &settings, &job, &starting).await
+                    };
                     // A redelivery of a held job replaces it: the newer delivery is live.
                     held.insert(
                         d.seq,
                         Held {
                             d,
                             job,
+                            replay,
                             submission,
                             shown: None,
                         },
                     );
                 }
-                // Past the limit (a pull for an older job at capacity), the newest goes
-                // back: the queue stays bounded and an older job takes its place.
+                // Make room for an older job or a replay at capacity. A replay
+                // must never leave credit in the handed-back set.
                 if held.len() > held_max
-                    && let Some((seq, newest)) = held.pop_last()
+                    && let Some(seq) = held
+                        .iter()
+                        .rev()
+                        .find_map(|(&seq, h)| (!h.replay).then_some(seq))
                 {
+                    let newest = held.remove(&seq).expect("held job");
                     let delay = *lane.return_delay.lock().unwrap_or_else(|e| e.into_inner());
                     let back = newest.d.nak(delay);
                     let _ = tokio::time::timeout(HUB_SIGNALS, back).await;
@@ -1656,11 +1682,14 @@ async fn lane_loop(
             }
         };
         let cancel = Cancel::default();
+        // Stream sequences start at one. A replay still occupies its slot,
+        // but zero is below every retention floor, here and across handover.
+        let credit = if replay { 0 } else { d.seq };
         let occupied = {
             let mut jobs = running.lock().unwrap_or_else(|e| e.into_inner());
             match jobs.entry(job.id.clone()) {
                 std::collections::btree_map::Entry::Vacant(slot) => {
-                    slot.insert((cancel.clone(), d.seq));
+                    slot.insert((cancel.clone(), credit));
                     false
                 }
                 std::collections::btree_map::Entry::Occupied(_) => true,
@@ -1673,7 +1702,7 @@ async fn lane_loop(
         // Held on this host's disk while it runs: an incoming builder leaves it alone.
         let run = match lane
             .runs
-            .register_job(&job.id, d.seq, submission.share.is_some())
+            .register_job(&job.id, credit, submission.share.is_some())
         {
             Ok(r) => Arc::new(Mutex::new(r)),
             Err(e) => {
@@ -1766,6 +1795,7 @@ async fn lane_loop(
                             &cancel,
                             &budget,
                             d.seq,
+                            replay,
                             &run,
                             &at,
                             &mut submission,
@@ -2328,6 +2358,7 @@ async fn run_job(
     cancel: &Cancel,
     budget: &StopBudget,
     seq: u64,
+    replay: bool,
     run: &Arc<Mutex<live::Run>>,
     enqueued: &str,
     submission: &mut Submission,
@@ -2390,6 +2421,11 @@ async fn run_job(
                 if previous.status.is_final() {
                     return JobOutcome::Done;
                 }
+            }
+            // The final record changed or was trimmed. Retry through normal
+            // admission before allowing this delivery to execute anything.
+            if replay {
+                return JobOutcome::Retry;
             }
             // Under the stop budget: a claim a cancellation catches waiting on the hub
             // gives up with the rest of the job's writes.
@@ -3332,6 +3368,7 @@ fn places(
 struct Held {
     d: Delivery,
     job: BuildJob,
+    replay: bool,
     submission: Submission,
     /// The place and reason its hub record shows; `None` until written.
     shown: Option<(u32, String)>,
@@ -3388,6 +3425,31 @@ async fn accept(
         return None;
     }
     Some(job)
+}
+
+/// A redelivery while the original run is live goes back without credit.
+/// Once the run releases its marker its ACK may still be in flight. Read the
+/// summary *after* checking the lock: a published result precedes release.
+/// Only retry publication for a final job, without crediting it anywhere.
+async fn replay_only(bus: &Bus, live: &Live, job: &BuildJob, d: &Delivery) -> Option<bool> {
+    if d.delivered <= 1 {
+        return Some(false);
+    }
+    match live.try_idle(&job.id) {
+        Ok(Some(_)) => {}
+        Ok(None) => return None,
+        Err(e) => {
+            tracing::warn!("checking redelivered build {}: {e}", job.id);
+            return None;
+        }
+    }
+    match store::run_get(bus, &job.id).await {
+        Ok(s) => Some(s.is_some_and(|s| s.status.is_final())),
+        Err(e) => {
+            tracing::warn!("reading redelivered build {}: {e}", job.id);
+            None
+        }
+    }
 }
 
 /// The hub's side of a lane's inbox that admission reads (hgl-ai#1530).
@@ -3456,12 +3518,14 @@ async fn held_back<R: FnOnce() -> Vec<u64>>(
             "waiting for an earlier job it handed back to come back".into(),
         ));
     }
-    let kept = |seqs: &[u64]| seqs.iter().filter(|&&s| s >= first).count();
-    let ours = || {
-        let running = kept(&(own.running)());
-        accounted(live, kept(&own.held) + returned.len() + running, first)
-    };
-    unaccounted(pending, ours)
+    unaccounted(pending, || {
+        let local = own
+            .held
+            .into_iter()
+            .chain(returned.iter().copied())
+            .chain((own.running)());
+        accounted(live, local, first)
+    })
 }
 
 /// What the lane provably accounts for of its inbox's outstanding deliveries.
@@ -3480,12 +3544,17 @@ enum Ours {
 /// count, and only while the stream keeps their delivery (sequence `first` on). An older
 /// builder acknowledges first, so while one of its runs is live the count proves nothing
 /// ([`Ours::Legacy`]). A run file that cannot be read is an error.
-fn accounted(live: &Live, own: usize, first: u64) -> std::io::Result<Ours> {
+fn accounted(live: &Live, own: impl IntoIterator<Item = u64>, first: u64) -> std::io::Result<Ours> {
     let others = live.others()?;
     Ok(match others.legacy() {
         0 => {
-            let kept = others.released_first.iter().filter(|&&s| s >= first);
-            Ours::Counted(u64::try_from(own.saturating_add(kept.count())).unwrap_or(u64::MAX))
+            // JetStream counts a stream sequence once across all its deliveries.
+            let kept: BTreeSet<_> = own
+                .into_iter()
+                .chain(others.released_first)
+                .filter(|&seq| seq >= first)
+                .collect();
+            Ours::Counted(kept.len() as u64)
         }
         n => Ours::Legacy(n),
     })
@@ -4100,6 +4169,39 @@ mod tests {
     const ELSEWHERE_1: &str =
         "waiting for 1 earlier jobs a former builder process took to come back";
 
+    /// The hub has A, B and X outstanding. A is missing, B is held and X
+    /// appears both in a local collection and in the outgoing registry.
+    #[tokio::test]
+    async fn a_redelivery_counts_once_across_the_lane_and_its_predecessor() {
+        let dir = tempfile::tempdir().unwrap();
+        let logs = dir.path().join("lab1");
+        let (outgoing, incoming) = (Live::new(&logs), Live::new(&logs));
+        let (b, x) = (2, 3);
+        let marker = outgoing.register("20261212-100000-aaaaaa", x).unwrap();
+        for (held, back, running) in [
+            (vec![b, x], vec![], vec![]),
+            (vec![b], vec![x], vec![]),
+            (vec![b], vec![], vec![x]),
+        ] {
+            let own = Own {
+                held,
+                running: || running,
+            };
+            let mut returned = back.into_iter().collect();
+            let mut inbox = hub(Some(3), Some(1));
+            assert_eq!(
+                held_back(&mut inbox, &incoming, own, &mut returned).await,
+                Ok(Some(ELSEWHERE_1.into()))
+            );
+        }
+        assert_eq!(incoming.others().unwrap().outgoing().unwrap().1, 1);
+        drop(marker);
+        assert_eq!(
+            accounted(&incoming, [b, b, 0], 1).unwrap(),
+            Ours::Counted(1)
+        );
+    }
+
     /// hgl-ai#1530 r23 (Forge 7724, 7742): the incoming lane holds B, a former process
     /// holds A, and the outgoing builder runs X. While the hub answers (A and B pending),
     /// X releases its run and is acknowledged, and a paused heartbeat publishes its old
@@ -4115,7 +4217,7 @@ mod tests {
         ));
         let cache = std::cell::Cell::new(None::<(u32, u32)>);
         assert_eq!(
-            accounted(&incoming, 1, 1).unwrap(),
+            accounted(&incoming, [7], 1).unwrap(),
             Ours::Counted(2),
             "X counts while it is held"
         );
@@ -4201,7 +4303,7 @@ mod tests {
         let legacy = logs.with_extension("live").join("20261210-150001-bbbbbb");
         let lock = crate::lock::FileLock::try_lock(&legacy).unwrap().unwrap();
         lock.rewrite(b"pid 1\njob-dir\n").unwrap();
-        assert_eq!(accounted(&incoming, 1, 1).unwrap(), Ours::Legacy(1));
+        assert_eq!(accounted(&incoming, [7], 1).unwrap(), Ours::Legacy(1));
         let none = Default::default;
         let why = admit(&mut hub(Some(1), Some(1)), &incoming, 7, 1, &mut none()).await;
         assert_eq!(
@@ -4216,7 +4318,7 @@ mod tests {
         let current = Live::new(&logs)
             .register("20261210-150002-cccccc", 1)
             .unwrap();
-        assert_eq!(accounted(&incoming, 1, 1).unwrap(), Ours::Counted(2));
+        assert_eq!(accounted(&incoming, [7], 1).unwrap(), Ours::Counted(2));
         drop(current);
     }
 

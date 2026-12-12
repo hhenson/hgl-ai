@@ -415,6 +415,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   meanwhile is never handed out again, and is forgotten, not waited for. Nothing whose
   delivery has aged out counts as the lane's own: a run outlives its delivery, and its
   credit would hide an older job (run files name their delivery's stream sequence).
+  Each retained sequence counts once across held, handed-back and running jobs.
+  A redelivery during a run goes back without a second credit. After release, a
+  final job can replay publication without credit because its ACK may arrive late.
   The bound: the builder inbox hands out at most H + slots + 4 jobs unacknowledged (H = its held limit,
   64; held, running, handed back and held elsewhere alike), set on the durable as
   `max_ack_pending`, so the lane holds at most H and remembers at most that many handed
