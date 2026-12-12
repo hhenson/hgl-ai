@@ -98,9 +98,9 @@ impl Line {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
-    /// All hold and it is the only one ready: exit 0.
+    /// All hold: exit 0.
     Ready,
-    /// Something is missing, or another is ready too: exit 3.
+    /// Something is missing, including a required batch: exit 3.
     NotReady,
     /// Something fails: exit 1.
     Fails,
@@ -462,6 +462,7 @@ pub struct Shared {
     pub owner: String,
     pub controller: Seat,
     pub owner_bar: bool,
+    pub batch_landing: bool,
     pub signoff_paths: Vec<String>,
     pub owner_question_labels: Vec<String>,
     pub hosted: Hosted,
@@ -491,7 +492,7 @@ fn sign_off_need(f: &Facts, shared: &Shared) -> SignoffNeed {
 }
 
 /// The sign-offs at `head` that no later objection at `head` stands against.
-fn signers<'a>(ev: &'a Evidence, head: &str) -> Vec<&'a Signed> {
+pub(crate) fn signers<'a>(ev: &'a Evidence, head: &str) -> Vec<&'a Signed> {
     ev.signoffs
         .iter()
         .filter(|s| s.head == head)
@@ -536,6 +537,25 @@ fn pull_line(f: &Facts) -> Line {
     }
 }
 
+/// The latest independent clean receipt whose delta base has landed.
+pub(crate) fn clean_at<'a>(
+    evidence: &'a Evidence,
+    head: &str,
+    excluded: &BTreeSet<Family>,
+    bases_on_main: &BTreeSet<String>,
+) -> Option<&'a Review> {
+    evidence
+        .reviews
+        .iter()
+        .filter(|r| r.head == head && r.clean && !excluded.contains(&r.family))
+        .filter(|r| {
+            r.review_base
+                .as_ref()
+                .is_none_or(|b| bases_on_main.contains(b))
+        })
+        .max_by_key(|r| r.seq)
+}
+
 /// Item 2 and the clean receipt it found.
 fn receipt_line<'a>(f: &'a Facts, head: &str, need: &SignoffNeed) -> (Line, Option<&'a Review>) {
     let authors = match &f.authors {
@@ -557,23 +577,7 @@ fn receipt_line<'a>(f: &'a Facts, head: &str, need: &SignoffNeed) -> (Line, Opti
     if need.required() {
         excluded.extend(signers(&f.evidence, head).iter().map(|s| s.family));
     }
-    let on_main = |r: &Review| {
-        r.review_base
-            .as_ref()
-            .is_none_or(|b| f.bases_on_main.contains(b))
-    };
-    let at_head: Vec<&Review> = f
-        .evidence
-        .reviews
-        .iter()
-        .filter(|r| r.head == head && r.clean)
-        .collect();
-    let clean = at_head
-        .iter()
-        .copied()
-        .filter(|r| on_main(r) && !excluded.contains(&r.family))
-        .max_by_key(|r| r.seq);
-    if let Some(r) = clean {
+    if let Some(r) = clean_at(&f.evidence, head, &excluded, &f.bases_on_main) {
         let line = Line::new(
             2,
             Status::Holds,
@@ -587,6 +591,12 @@ fn receipt_line<'a>(f: &'a Facts, head: &str, need: &SignoffNeed) -> (Line, Opti
         );
         return (line, Some(r));
     }
+    let at_head: Vec<_> = f
+        .evidence
+        .reviews
+        .iter()
+        .filter(|r| r.head == head && r.clean)
+        .collect();
     let record = if at_head.iter().any(|r| excluded.contains(&r.family)) {
         format!(
             "the clean receipts at the head are from the excluded families {} only; another family must review",
@@ -1073,18 +1083,12 @@ pub fn report(f: &Facts, others: &Read<Vec<Facts>>, shared: &Shared) -> Report {
                     },
                 )
             } else {
-                Line::new(
-                    9,
-                    Status::Missing,
-                    format!(
-                        "also ready: {} (batch rule, docs/roles.md)",
-                        ready_too
-                            .iter()
-                            .map(|n| format!("#{n}"))
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                    ),
-                )
+                let others = ready_too.iter().map(|n| format!("#{n}")).collect::<Vec<_>>().join(" ");
+                if shared.batch_landing {
+                    Line::new(9, Status::Missing, format!("also ready: {others} (batch rule, docs/roles.md)"))
+                } else {
+                    Line::new(9, Status::Holds, format!("also ready: {others}; each lands singly, in the order of their clean receipts"))
+                }
             }
         }
     });
@@ -1111,6 +1115,7 @@ pub fn report(f: &Facts, others: &Read<Vec<Facts>>, shared: &Shared) -> Report {
         head.as_deref().unwrap_or("an unread head")
     );
     let summary = match outcome {
+        Outcome::Ready if !ready_too.is_empty() => format!("{at}: all hold; land singly"),
         Outcome::Ready => format!("{at}: all hold; the only one ready"),
         Outcome::Fails if missing.is_empty() => format!("{at}: fails: {}", fails.join(", ")),
         Outcome::Fails => format!(
@@ -1118,7 +1123,7 @@ pub fn report(f: &Facts, others: &Read<Vec<Facts>>, shared: &Shared) -> Report {
             fails.join(", "),
             missing.join(", ")
         ),
-        Outcome::NotReady if missing == ["batch"] => format!(
+        Outcome::NotReady if missing == ["batch"] && !ready_too.is_empty() => format!(
             "{at}: all hold; another is ready too: {}",
             ready_too
                 .iter()
@@ -1171,6 +1176,24 @@ async fn remote_main(dir: &std::path::Path, url: &str, auth: history::GitRead<'_
     Ok(main.to_ascii_lowercase())
 }
 
+pub(crate) async fn bases_on_main(
+    dir: &std::path::Path,
+    main: &str,
+    evidence: &Evidence,
+) -> BTreeSet<String> {
+    let mut bases = BTreeSet::new();
+    for base in evidence
+        .reviews
+        .iter()
+        .filter_map(|r| r.review_base.as_ref())
+    {
+        if ancestor(dir, base, main).await {
+            bases.insert(base.clone());
+        }
+    }
+    bases
+}
+
 async fn ancestor(dir: &std::path::Path, base: &str, main: &str) -> bool {
     check_head(base).is_ok()
         && history::run(dir, &["merge-base", "--is-ancestor", base, main], None)
@@ -1179,7 +1202,7 @@ async fn ancestor(dir: &std::path::Path, base: &str, main: &str) -> bool {
 }
 
 /// Read the controller's notes (and the coordinator's) once, as the gate reads receipts.
-async fn read_evidence(
+pub(crate) async fn read_evidence(
     bus: &Bus,
     s: &Settings,
     seats: &Seats,
@@ -1267,17 +1290,7 @@ impl<F: Forge> Gather<'_, F> {
                     Ok(_) => Ok(Merge::Clean),
                     Err(e) => Err(reason(&e)),
                 };
-                let mut bases = BTreeSet::new();
-                for base in evidence
-                    .reviews
-                    .iter()
-                    .filter_map(|r| r.review_base.as_ref())
-                {
-                    if ancestor(dir, base, main).await {
-                        bases.insert(base.clone());
-                    }
-                }
-                (changes, merges, bases)
+                (changes, merges, bases_on_main(dir, main, &evidence).await)
             }
             (Err(e), _, _) | (_, Err(e), _) => (Err(e.clone()), Err(e.clone()), BTreeSet::new()),
             (_, _, None) => (
@@ -1446,7 +1459,7 @@ impl<F: Forge> Gather<'_, F> {
 
 /// Read every fact of `repo#pr` at `asked` (else its present head) and of the repository's
 /// other open pull requests, and report. Writes nothing. A failed read of the pull request
-/// itself, the hub or the open pull request list is an error (the command's exit 10);
+/// itself or the hub is an error (the command's exit 10);
 /// any other unread record is `missing`.
 pub async fn check<F: Forge>(
     forge: &F,
@@ -1470,6 +1483,7 @@ pub async fn check<F: Forge>(
         owner: s.owner.clone(),
         controller: s.controller.clone(),
         owner_bar: rules.owner_bar,
+        batch_landing: s.batch_landing(repo),
         signoff_paths: rules.signoff_paths.clone(),
         owner_question_labels: rules.owner_question_labels.clone(),
         hosted: Hosted::of(&rules),
@@ -1479,7 +1493,7 @@ pub async fn check<F: Forge>(
         asks: Ok(asks),
     };
     let target = forge.land_pull(repo, pr).await?;
-    let open = forge.open_pr_heads(repo).await?;
+    let open = forge.open_pr_heads(repo).await.map_err(|e| reason(&e));
     let evidence = read_evidence(bus, s, &Seats::from_hosts(&hosts)).await?;
 
     let url = s.clone_url_for(repo);
@@ -1505,7 +1519,7 @@ pub async fn check<F: Forge>(
                 Err(e) => Err(e.clone()),
                 Ok(main) => {
                     let mut shas: Vec<&str> = vec![main, &target.head];
-                    shas.extend(open.iter().map(|o| o.head.as_str()));
+                    shas.extend(open.iter().flatten().map(|o| o.head.as_str()));
                     shas.extend(asked.as_deref());
                     shas.sort_unstable();
                     shas.dedup();
@@ -1529,18 +1543,20 @@ pub async fn check<F: Forge>(
         rules,
     };
     let facts = gather.facts(pr, asked, Ok(target)).await?;
-    let others = if open.len() >= OPEN_LIST_PAGE {
-        Err(format!(
+    let others = match open {
+        Err(e) => Err(e),
+        Ok(open) if open.len() >= OPEN_LIST_PAGE => Err(format!(
             "{} open pull requests listed; the list may be cut short",
             open.len()
-        ))
-    } else {
-        let mut others = Vec::new();
-        for other in open.iter().filter(|o| o.number != pr) {
-            let pull = gather.pull(other.number).await;
-            others.push(gather.facts(other.number, None, pull).await?);
+        )),
+        Ok(open) => {
+            let mut others = Vec::new();
+            for other in open.iter().filter(|o| o.number != pr) {
+                let pull = gather.pull(other.number).await;
+                others.push(gather.facts(other.number, None, pull).await?);
+            }
+            Ok(others)
         }
-        Ok(others)
     };
     Ok(report(&facts, &others, &shared))
 }

@@ -71,6 +71,7 @@ fn shared(repo: &str) -> Shared {
     Shared {
         owner: "hhenson".into(),
         controller: Seat::new("controller").unwrap(),
+        batch_landing: false,
         owner_bar: core || repo == "hgl_spec",
         signoff_paths: if core {
             vec!["spec/".into(), "hgl/".into()]
@@ -437,6 +438,29 @@ fn the_signing_architects_family_cannot_review() {
     assert_eq!(alone(&f).outcome, Outcome::Ready);
 }
 
+#[test]
+fn paired_asks_at_the_same_main_name_each_other() {
+    let r = recorded();
+    let mut checked = Vec::new();
+    for c in &r.cases {
+        let others: Vec<_> = r
+            .cases
+            .iter()
+            .filter(|o| o.repo == c.repo && o.main == c.main && o.pr != c.pr)
+            .map(|o| facts(&r, o))
+            .collect();
+        if let [other] = others.as_slice() {
+            let pr = other.pr;
+            let report = report(&facts(&r, c), &Ok(others), &shared(&c.repo));
+            assert_eq!(report.outcome.exit_code(), 0, "{}", report.text());
+            assert_eq!(report.ready_too, [pr]);
+            checked.push(c.pr);
+        }
+    }
+    checked.sort_unstable();
+    assert_eq!(checked, [419, 422, 439, 440]);
+}
+
 /// The batch rule: two ready in one repository are both named, and neither is alone.
 #[test]
 fn two_ready_in_one_repository() {
@@ -444,11 +468,37 @@ fn two_ready_in_one_repository() {
     let a = facts(&r, case(&r, "hgl-ai", 1749));
     let mut b = facts(&r, case(&r, "hgl-ai", 1733));
     b.asked = None;
-    let report = super::report(&a, &Ok(vec![b.clone()]), &shared("hgl-ai"));
-    assert_eq!(report.outcome, Outcome::NotReady, "\n{}", report.text());
-    assert_eq!(report.ready_too, [1733]);
-    assert_eq!(line(&report, 9).status, Status::Missing);
-    assert!(report.summary.contains("another is ready too: #1733"));
+    for (target, other) in [(&a, &b), (&b, &a)] {
+        for batch_landing in [false, true] {
+            let mut policy = shared("hgl-ai");
+            policy.batch_landing = batch_landing;
+            let report = report(target, &Ok(vec![other.clone()]), &policy);
+            assert_eq!(
+                report.outcome.exit_code(),
+                if batch_landing { 3 } else { 0 },
+                "{}",
+                report.text()
+            );
+            assert_eq!(report.ready_too, [other.pr]);
+            assert!(
+                line(&report, 9)
+                    .record
+                    .contains(&format!("also ready: #{}", other.pr))
+            );
+            if batch_landing {
+                assert_eq!(line(&report, 9).status, Status::Missing);
+                assert!(report.summary.contains("another is ready too"));
+            } else {
+                assert_eq!(line(&report, 9).status, Status::Holds);
+                assert!(line(&report, 9).record.contains("each lands singly"));
+                assert!(!report.summary.contains("only one ready"));
+            }
+            let unread = super::report(target, &Err("cut short".into()), &policy);
+            assert_eq!(line(&unread, 9).status, Status::Missing);
+            assert_eq!(unread.outcome.exit_code(), 3);
+            assert!(unread.summary.ends_with("missing: batch"));
+        }
+    }
     // Another one with findings is not ready, so this one is alone.
     let head = b.head().unwrap().to_owned();
     b.evidence.reviews.push(Review {
@@ -462,10 +512,6 @@ fn two_ready_in_one_repository() {
     let report = super::report(&a, &Ok(vec![b]), &shared("hgl-ai"));
     assert_eq!(report.outcome, Outcome::Ready, "\n{}", report.text());
     assert!(line(&report, 9).record.contains("#1733"));
-    // The list of others not read: missing.
-    let report = super::report(&a, &Err("cut short".into()), &shared("hgl-ai"));
-    assert_eq!(line(&report, 9).status, Status::Missing);
-    assert_eq!(report.outcome, Outcome::NotReady);
 }
 
 type Unread = fn(&mut Facts);

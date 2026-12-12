@@ -522,6 +522,13 @@ impl Settings {
         self.repos.iter().any(|r| r == repo) && self.gates.get(repo).is_some_and(|g| g.train)
     }
 
+    /// Whether a second ready pull request calls for a landing batch.
+    pub fn batch_landing(&self, repo: &str) -> bool {
+        self.gates
+            .get(&self.repo_name(repo))
+            .is_some_and(|gate| gate.batch_landing)
+    }
+
     /// `[github.gate.<repo>] small_lines`: the largest diff, in changed lines, that is small
     /// (default 40; 0 means none is). Pass it to [`hgl_ai_config::github::is_small`].
     pub fn small_lines(&self, repo: &str) -> u64 {

@@ -440,7 +440,7 @@ async fn batch_on_a_second_github_profile_writes_through_its_provider() {
         .unwrap()
         .clone_url = repo.url().into();
     let gh = Github::new(&repo, &s);
-    let batch = open(&gh, &s, &bus, REPO, repo.members.clone(), false)
+    let batch = open(&gh, &s, &bus, REPO, repo.members.clone(), None, false)
         .await
         .unwrap();
     assert_eq!(batch.draft_pr, Some(DRAFT));
@@ -473,7 +473,9 @@ async fn batch_hold_preserves_until_before_github_access() {
             head: format!("{pr:040x}"),
         })
         .collect();
-    let err = open(&gh, &s, &bus, REPO, members, true).await.unwrap_err();
+    let err = open(&gh, &s, &bus, REPO, members, None, true)
+        .await
+        .unwrap_err();
     assert!(
         matches!(err, Error::Held { until: ref actual, .. } if actual == &until),
         "{err}"
@@ -538,7 +540,7 @@ async fn batch_restarts_and_carries_only_with_green_ci() {
 
     let mut reversed = repo.members.clone();
     reversed.reverse();
-    let open_batch = || open(&gh, &s, &bus, REPO, reversed.clone(), false);
+    let open_batch = || open(&gh, &s, &bus, REPO, reversed.clone(), None, false);
     gh.foreign_writer.store(true, Ordering::SeqCst);
     let err = open_batch().await.unwrap_err().to_string();
     assert!(err.contains("authenticated"));
@@ -710,6 +712,53 @@ async fn batch_restarts_and_carries_only_with_green_ci() {
 
 #[cfg(feature = "integration-tests")]
 #[tokio::test]
+async fn clean_member_requires_an_exception_before_publication() {
+    let Some(hub) = hub() else { return };
+    let bus = bus(&hub).await;
+    let repo = Repo::new(&["one", "two", "three"]);
+    register(&bus, &repo).await;
+    let mut s = crate::testutil::settings();
+    s.repos.push(REPO.into());
+    s.clone_url = repo.url().into();
+    let gh = Github::new(&repo, &s);
+    let head = &repo.members[0].head;
+    let body = json!({"repo":REPO, "pr":1, "head":head,"main":repo.main,"reviewer":"r1",
+        "family":"claude","model":"test","verdict":"clean","evidence":"checked","limitations":""});
+    let mut note = Note::new(
+        Seat::new("r1").unwrap(),
+        s.controller.clone(),
+        Kind::Receipt,
+        body.to_string(),
+    );
+    note.repo = Some(REPO.into());
+    note.issue = 1;
+    note.head = Some(head.clone());
+    bus.send(&note).await.unwrap();
+    let attempt = |reason, dry| open(&gh, &s, &bus, REPO, repo.members.clone(), reason, dry);
+    let err = attempt(None, false).await.unwrap_err();
+    assert!(
+        err.to_string().contains(&format!("#1 is clean at {head}")),
+        "{err}"
+    );
+    assert!(repo.head("codex/batch-hgl-ai-1").is_none());
+    attempt(Some("coupled"), true).await.unwrap();
+    assert!(bus.state_get("decisions.log").await.unwrap().is_none());
+    for _ in 0..2 {
+        let batch = attempt(Some("coupled"), false).await.unwrap();
+        assert_eq!(batch.draft_pr, Some(DRAFT));
+    }
+    let log = bus.state_get("decisions.log").await.unwrap().unwrap().value;
+    assert_eq!(log.lines().count(), 1);
+    assert!(log.contains(&format!("#1@{head}: coupled")));
+    let mut s = s.clone();
+    s.gates.entry(REPO.into()).or_default().batch_landing = true;
+    open(&gh, &s, &bus, REPO, repo.members.clone(), None, true)
+        .await
+        .unwrap();
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
 async fn batch_refuses_push_between_member_checks_and_publication() {
     let Some(hub) = hub() else { return };
     let bus = bus(&hub).await;
@@ -720,7 +769,7 @@ async fn batch_refuses_push_between_member_checks_and_publication() {
     s.clone_url = repo.url().into();
     let gh = Github::new(&repo, &s);
     gh.fail_at("member-pushed");
-    let err = open(&gh, &s, &bus, REPO, repo.members.clone(), false)
+    let err = open(&gh, &s, &bus, REPO, repo.members.clone(), None, false)
         .await
         .unwrap_err();
     assert!(err.to_string().contains("#1 changed head"), "{err}");
@@ -782,7 +831,7 @@ async fn batch_can_drop_several_findings_and_review_an_undrafted_tip() {
     s.repos.push(REPO.into());
     s.clone_url = repo.url().into();
     let gh = Github::new(&repo, &s);
-    let batch = open(&gh, &s, &bus, REPO, repo.members.clone(), false)
+    let batch = open(&gh, &s, &bus, REPO, repo.members.clone(), None, false)
         .await
         .unwrap();
     bus.send(&receipt(&s, &batch, &[1, 2])).await.unwrap();
@@ -840,7 +889,7 @@ async fn batch_replays_a_commented_drop_after_member_moves_and_old_head_is_prune
     s.repos.push(REPO.into());
     s.clone_url = repo.url().into();
     let gh = Github::new(&repo, &s);
-    let batch = open(&gh, &s, &bus, REPO, repo.members.clone(), false)
+    let batch = open(&gh, &s, &bus, REPO, repo.members.clone(), None, false)
         .await
         .unwrap();
     bus.send(&receipt(&s, &batch, &[1])).await.unwrap();

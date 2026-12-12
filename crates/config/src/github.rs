@@ -166,6 +166,9 @@ pub struct RepoGate {
     /// from a model family other than the author's (docs/roles.md ROLE-11). Default `true`.
     #[serde(default = "yes", skip_serializing_if = "is_yes")]
     pub review_receipt: bool,
+    /// Hold ready pull requests for a landing batch. Clean heads land singly by default.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub batch_landing: bool,
     /// Require architect sign-off and no open owner question. Defaults to `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub owner_bar: bool,
@@ -306,6 +309,7 @@ impl Default for RepoGate {
         RepoGate {
             review_receipt: true,
             owner_bar: false,
+            batch_landing: false,
             signoff_paths: Vec::new(),
             owner_question_labels: default_owner_question_labels(),
             global_paths: Vec::new(),
@@ -896,6 +900,14 @@ tier3 = []"#,
             assert_eq!(gate.owner_question_labels, labels);
             assert_eq!(toml::to_string(&gate).unwrap(), input);
         }
+    }
+
+    #[test]
+    fn batch_landing_is_opt_in() {
+        assert!(!RepoGate::default().batch_landing);
+        let on: RepoGate = toml::from_str("batch_landing = true").unwrap();
+        assert!(on.batch_landing);
+        assert_eq!(toml::to_string(&on).unwrap().trim(), "batch_landing = true");
     }
 
     #[test]
