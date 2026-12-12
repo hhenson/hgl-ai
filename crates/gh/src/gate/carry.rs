@@ -113,12 +113,11 @@ pub(crate) async fn main_merge(
     let [base] = merge_bases.split_whitespace().collect::<Vec<_>>()[..] else {
         return Ok(None);
     };
-    let theirs = files_since(git, base, main).await?;
     if repo == RECEIPT_CARRY_REPO {
-        if theirs
-            .files
+        if changed_paths(git, base, main)
+            .await?
             .iter()
-            .any(|path| global_paths.iter().any(|p| path.starts_with(p)))
+            .any(|path| global_paths.iter().any(|p| path.starts_with(p.as_bytes())))
             || proof(Policy::Review).await?.is_none()
         {
             return Ok(None);
@@ -127,6 +126,7 @@ pub(crate) async fn main_merge(
         // As in the gate's UpdateFiles and ReceiptCarry steps. A shared
         // document also needs a fresh review under the branch-update policy.
         let mine = files_since(git, base, parent).await?;
+        let theirs = files_since(git, base, main).await?;
         let commit = crate::forge::CommitMeta {
             sha: sha.into(),
             tree: Some(tree.into()),
@@ -468,7 +468,12 @@ mod tests {
         }
 
         fn git(&self, args: &[&str]) -> String {
+            self.git_with_input(args, std::process::Stdio::null())
+        }
+
+        fn git_with_input(&self, args: &[&str], input: std::process::Stdio) -> String {
             let out = std::process::Command::new("git")
+                .stdin(input)
                 .current_dir(self.0.path())
                 .env("GIT_CONFIG_NOSYSTEM", "1")
                 .env(
@@ -570,6 +575,66 @@ mod tests {
                 .await,
         );
         proof
+    }
+
+    #[cfg(feature = "integration-tests")]
+    #[tokio::test]
+    async fn land_check_compares_global_prefixes_as_git_path_bytes() {
+        let repo = History::new();
+        let parent = repo.commit("rule", "reviewed");
+        // Construct the tree without checking the non-UTF-8 path out on the host.
+        let blob = repo.git(&["rev-parse", "main:common"]);
+        let input = repo.0.path().join("entries");
+        let mut entries = format!("100644 blob {blob}\tcommon\0").into_bytes();
+        entries.extend_from_slice(format!("100644 blob {blob}\tother-").as_bytes());
+        entries.extend_from_slice(b"\xff\0");
+        std::fs::write(&input, entries).unwrap();
+        let tree = repo.git_with_input(
+            &["mktree", "-z"],
+            std::fs::File::open(input).unwrap().into(),
+        );
+        let main = repo.git(&["commit-tree", &tree, "-p", "main", "-m", "add file"]);
+        repo.git(&["update-ref", "refs/heads/main", &main]);
+        let tree = repo.git(&["merge-tree", "--write-tree", &parent, &main]);
+        let head = repo.git(&[
+            "commit-tree",
+            &tree,
+            "-p",
+            &parent,
+            "-p",
+            &main,
+            "-m",
+            "merge",
+        ]);
+        repo.git(&["update-ref", "HEAD", &head]);
+        assert_eq!(repo.carry(&[&parent]).await.as_ref(), Some(&parent));
+        let git = &repo.0.path().join(".git");
+        let proof = main_merge(
+            git,
+            RECEIPT_CARRY_REPO,
+            &head,
+            &main,
+            &["global-".into()],
+            true,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(proof.parent, parent);
+        assert!(proof.signoff);
+        assert!(
+            main_merge(
+                git,
+                RECEIPT_CARRY_REPO,
+                &head,
+                &main,
+                &["other-".into()],
+                true
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
     }
 
     #[cfg(feature = "integration-tests")]
