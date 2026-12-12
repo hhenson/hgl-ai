@@ -1,5 +1,5 @@
 use super::*;
-use crate::forge::http::{Method, Reply};
+use crate::forge::{Forge, http::Method};
 use crate::precheck::Rules;
 use crate::testutil::forgejo::{Fixture, Hook};
 
@@ -294,17 +294,32 @@ async fn sensitive_pr_text_is_reported_without_echoing_it() {
         assert!(!serde_json::to_string(&result).unwrap().contains(&secret));
     }
     let fx = scenario(s);
-    fx.api.on(
-        Method::Get,
-        "pulls/7.diff",
-        1,
-        Hook::Fail(Reply::new(500, &secret)),
-    );
+    // HTTP error bodies are discarded by Forgejo. Inject the same transport
+    // error twice to check the diagnostic on both sides of the PC-4 boundary.
+    for read in 1..=2 {
+        let marker = secret.clone();
+        fx.api.on(
+            Method::Get,
+            "pulls/7.diff",
+            read,
+            Hook::After(Box::new(move |_| Err(Error::Invalid(marker)))),
+        );
+    }
+    let raw = fx
+        .run(async {
+            let forge = crate::forge::for_repo(&fx.gh, &fx.s, "alpha").unwrap();
+            forge.pr_diff("alpha", 7).await.unwrap_err()
+        })
+        .await;
+    assert!(raw.to_string().contains(&secret));
     let error = fx
         .run(crate::precheck::evaluate(
             &fx.gh, &fx.s, &b, "alpha", 7, HEAD,
         ))
         .await
         .unwrap_err();
+    assert!(
+        matches!(&error, Error::Invalid(message) if message == "could not read pull request diff")
+    );
     assert!(!error.to_string().contains(&secret));
 }
