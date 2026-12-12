@@ -1,5 +1,18 @@
 use super::*;
 
+#[derive(Clone, Copy)]
+pub(super) enum NoteFence<'a> {
+    Subject(u64),
+    Stream(&'a NotePosition),
+}
+
+/// A single authorized position immediately following a unique broker marker.
+pub struct NotePosition {
+    pub stream_created: String,
+    pub after: u64,
+    pub(super) marker_id: String,
+}
+
 fn shadow_inbox_ready(
     filter_subjects: &[String],
     max_ack_pending: i64,
@@ -59,6 +72,120 @@ impl Bus {
     /// Send a note keyed by its source event when the note contents alone are not unique.
     pub async fn send_with_id(&self, note: &Note, msg_id: &str) -> Result<SendReceipt> {
         self.publish_note(note, msg_id, None, None).await
+    }
+
+    /// Establish the predecessor before the caller commits its reservation. A
+    /// stalled publisher cannot recreate this marker after losing its lease.
+    pub async fn reserve_note_position(&self) -> Result<NotePosition> {
+        let subject = format!("{SUBJECT_PREFIX}._fence");
+        let marker_id = format!("sequence-fence/{}", lease_token());
+        let ack = self
+            .js
+            .send_publish(subject.clone(), Publish::build().message_id(&marker_id))
+            .await
+            .map_err(|e| publish_error(&subject, e))?
+            .await
+            .map_err(|e| publish_error(&subject, e))?;
+        let (stream_created, _) = self.notes_tail().await?;
+        Ok(NotePosition {
+            stream_created,
+            after: ack.sequence,
+            marker_id,
+        })
+    }
+
+    /// Broker-enforced single position for a publish, including a delayed request.
+    pub async fn send_with_id_after(
+        &self,
+        note: &Note,
+        msg_id: &str,
+        position: &NotePosition,
+    ) -> Result<SendReceipt> {
+        self.publish_note(note, msg_id, Some(NoteFence::Stream(position)), None)
+            .await
+    }
+
+    /// Stream creation time (nanoseconds) and tail from the same broker snapshot.
+    /// Expiry preserves the sequence, but recreating HGL_NOTES can reuse it.
+    pub async fn notes_tail(&self) -> Result<(String, u64)> {
+        let stream = self
+            .js
+            .get_stream(STREAM_NOTES)
+            .await
+            .map_err(|e| missing(STREAM_NOTES, e))?;
+        let info = stream.cached_info();
+        Ok((
+            info.created.unix_timestamp_nanos().to_string(),
+            info.state.last_sequence,
+        ))
+    }
+
+    /// Close the position for a possibly in-flight send before deciding whether it
+    /// committed. Only an idle stream needs a marker. Its leading underscore makes
+    /// it impossible for this subject to be a seat or broadcast inbox.
+    /// Only return negative evidence for the stream that authorized the send.
+    pub async fn close_note_position(
+        &self,
+        created: Option<&str>,
+        after: u64,
+        recipient: &Seat,
+        msg_id: &str,
+    ) -> Result<Option<bool>> {
+        let (stream, tail) = self.notes_tail().await?;
+        if tail < after {
+            return Ok(None);
+        }
+        if tail == after {
+            let subject = format!("{SUBJECT_PREFIX}._fence");
+            let ack = self
+                .js
+                .publish(subject.clone(), bytes::Bytes::new())
+                .await
+                .map_err(|e| publish_error(&subject, e))?
+                .await
+                .map_err(|e| publish_error(&subject, e))?;
+            if ack.sequence <= after {
+                return Ok(None);
+            }
+        }
+        let seq = after
+            .checked_add(1)
+            .ok_or_else(|| nats("closing note position", "invalid tail"))?;
+        let found = self.note_id_at(seq, recipient, msg_id).await?;
+        // A positive match identifies even a legacy reservation. Only an
+        // unrelated occupant needs proof that this is the original stream.
+        if found != Some(false) {
+            return Ok(found);
+        }
+        // Bracket the raw lookup: the stream can change even after the marker.
+        if created != Some(stream.as_str()) || self.notes_tail().await?.0 != stream {
+            return Ok(None);
+        }
+        Ok(found)
+    }
+
+    /// Inspect an exact stream position. `None` is missing history, distinct from
+    /// evidence that a different message occupied the position.
+    pub async fn note_id_at(
+        &self,
+        seq: u64,
+        recipient: &Seat,
+        msg_id: &str,
+    ) -> Result<Option<bool>> {
+        let stream = self
+            .js
+            .get_stream_no_info(STREAM_NOTES)
+            .await
+            .map_err(|e| missing(STREAM_NOTES, e))?;
+        Ok(self
+            .stream_raw(STREAM_NOTES, &stream, seq, None)
+            .await?
+            .map(|m| {
+                m.subject.as_str() == recipient.subject()
+                    && m.headers
+                        .get(async_nats::header::NATS_MESSAGE_ID)
+                        .is_some_and(|id| id.as_str() == msg_id)
+            }))
     }
 
     /// Forward a routing result. For an attributed Ready or Receipt, attest to

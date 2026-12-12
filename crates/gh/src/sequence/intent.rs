@@ -1,7 +1,9 @@
 //! The durable start of one successor: claimed with the predecessor's proof in one CAS,
 //! published once under a stable message ID, then observed queued and admitted.
 
-use hgl_ai_proto::{Kind, Note, Seat, TaskClass, TaskKey, parse_stamp};
+use chrono::{DateTime, Utc};
+use hgl_ai_bus::{Bus, Lease, NOTES_MAX_AGE};
+use hgl_ai_proto::{Kind, Note, Seat, TaskClass, TaskKey, parse_stamp, utc_stamp};
 use serde::{Deserialize, Serialize};
 
 use super::{Item, LandingProof};
@@ -23,6 +25,13 @@ pub enum Start {
 pub enum Delivery {
     /// Persisted before publishing. Recovery reconciles the message ID before any resend.
     Claimed,
+    /// Only a send conditional on this stream tail is authorized. The next
+    /// holder closes that position before it can replace the authorization.
+    Publishing {
+        after: u64,
+        #[serde(default)]
+        stream_created: Option<String>,
+    },
     /// The broker accepted the note at this stream sequence.
     Queued { seq: u64, at: String },
     /// The seat's bridge took the note into a tree or turn.
@@ -32,7 +41,15 @@ pub enum Delivery {
         evidence: String,
     },
     /// Not retained and too old to resend safely: a visible delivery block.
-    Ambiguous { since: String },
+    Ambiguous {
+        since: String,
+        /// Known queued sequence or the only possible slot of an uncertain send.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seq: Option<u64>,
+        /// A reservation without a publish acknowledgement needs message ID evidence.
+        #[serde(default)]
+        candidate: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -47,6 +64,9 @@ pub struct Intent {
     pub class: Option<TaskClass>,
     pub message_id: String,
     pub claimed_at: String,
+    /// Legacy callers set claimed_at from an unbounded local clock.
+    #[serde(default)]
+    pub hub_claim: bool,
     /// The claimant's lease holder name.
     pub by: String,
     pub delivery: Delivery,
@@ -70,8 +90,78 @@ impl Intent {
     pub fn outstanding(&self) -> bool {
         matches!(
             self.delivery,
-            Delivery::Claimed | Delivery::Ambiguous { .. }
+            Delivery::Claimed | Delivery::Publishing { .. } | Delivery::Ambiguous { .. }
         )
+    }
+
+    /// Under the sequence lease, recover an outstanding start before publishing
+    /// or replacing its ID. Absence proves nothing beyond stream retention.
+    pub(super) async fn reconcile_delivery(
+        &self,
+        bus: &Bus,
+        lease: &mut Lease,
+    ) -> Result<Delivery> {
+        if let Delivery::Publishing {
+            after,
+            stream_created,
+        } = &self.delivery
+        {
+            // Resolve even a timed-out publish by its one possible position.
+            // Once closed, neither an old process nor a delayed broker request
+            // can turn this negative observation into a publication.
+            let seq = after
+                .checked_add(1)
+                .ok_or_else(|| invalid("invalid note position"))?;
+            return Ok(
+                match bus
+                    .close_note_position(
+                        stream_created.as_deref(),
+                        *after,
+                        &self.recipient,
+                        &self.message_id,
+                    )
+                    .await?
+                {
+                    Some(true) => Delivery::Queued {
+                        seq,
+                        at: utc_stamp(Utc::now()),
+                    },
+                    Some(false) => Delivery::Claimed,
+                    None => Delivery::Ambiguous {
+                        since: utc_stamp(Utc::now()),
+                        seq: Some(seq),
+                        candidate: true,
+                    },
+                },
+            );
+        }
+        if let Some(sent) = bus
+            .retained_note(Some(&self.recipient), 1, &self.message_id)
+            .await?
+        {
+            return Ok(Delivery::Queued {
+                seq: sent.seq,
+                at: utc_stamp(Utc::now()),
+            });
+        }
+        let now = hub_time(lease).await?;
+        if self.delivery == Delivery::Claimed && !self.within_retention(now) {
+            return Ok(Delivery::Ambiguous {
+                since: utc_stamp(now),
+                seq: None,
+                candidate: false,
+            });
+        }
+        Ok(self.delivery.clone())
+    }
+
+    /// Measure at scan completion. Signing time cannot bound the age of a
+    /// legacy claim, which may have been published by another process.
+    fn within_retention(&self, hub_now: DateTime<Utc>) -> bool {
+        self.hub_claim
+            && parse_stamp(&self.claimed_at).is_some_and(|claimed| {
+                (0..NOTES_MAX_AGE.as_secs() as i64).contains(&(hub_now - claimed).num_seconds())
+            })
     }
 
     pub fn queued_seq(&self) -> Option<u64> {
@@ -80,6 +170,11 @@ impl Intent {
             _ => None,
         }
     }
+}
+
+pub(super) async fn hub_time(lease: &mut Lease) -> Result<DateTime<Utc>> {
+    DateTime::from_timestamp(lease.refresh_timestamp().await?, 0)
+        .ok_or_else(|| invalid("invalid hub timestamp"))
 }
 
 /// Stable across retries, restarts and racing publishers for the same claim.
@@ -149,6 +244,7 @@ mod tests {
             class: None,
             message_id: message_id("ab", 2, "B", &Seat::new("w1").unwrap()),
             claimed_at: "20261207T180000Z".into(),
+            hub_claim: true,
             by: "coord@test".into(),
             delivery: Delivery::Claimed,
         }
@@ -217,11 +313,30 @@ mod tests {
     }
 
     #[test]
-    fn only_claimed_or_ambiguous_starts_are_outstanding() {
+    fn only_hub_claims_have_a_retention_bound_at_scan_completion() {
         let mut start = intent(Start::Assign);
+        let claimed = parse_stamp(&start.claimed_at).unwrap();
+        let horizon = chrono::Duration::from_std(NOTES_MAX_AGE).unwrap();
+        assert!(start.within_retention(claimed + horizon - chrono::Duration::seconds(1)));
+        assert!(!start.within_retention(claimed + horizon));
+        assert!(!start.within_retention(claimed - chrono::Duration::seconds(1)));
+        start.hub_claim = false;
+        assert!(!start.within_retention(claimed + chrono::Duration::hours(13 * 24 + 1)));
+    }
+
+    #[test]
+    fn unconfirmed_starts_are_outstanding() {
+        let mut start = intent(Start::Assign);
+        assert!(start.outstanding());
+        start.delivery = Delivery::Publishing {
+            after: 1,
+            stream_created: Some("123".into()),
+        };
         assert!(start.outstanding());
         start.delivery = Delivery::Ambiguous {
             since: "20261207T180000Z".into(),
+            seq: None,
+            candidate: false,
         };
         assert!(start.outstanding());
         start.delivery = Delivery::Queued {
