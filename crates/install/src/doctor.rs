@@ -1561,18 +1561,19 @@ async fn run_inner(
 }
 
 /// With no `[forge]` table every repository resolves to GitHub by default, so its commands
-/// ask `gh`; say so, as their sign-in refusal does (hgl-ai#1894).
+/// ask `gh`. That is a valid GitHub setup, so the row informs and asks for nothing; it says
+/// what their sign-in refusal says (hgl-ai#1894).
 fn forge_table_check(cfg: &Config) -> Option<Check> {
     if cfg.forge.is_some() || cfg.github.repos.is_empty() {
         return None;
     }
-    Some(Check::warn(
+    Some(Check::ok(
         "forge profile",
         format!(
-            "no `[forge]` table: {} resolve to GitHub only by that default",
+            "no `[forge]` table: {} resolve to GitHub by default (if another forge serves \
+             them, a `[forge]` default profile routes them there)",
             cfg.github.repos.join(", ")
         ),
-        "give the configuration a `[forge]` default profile for the forge that serves them",
     ))
 }
 
@@ -3719,14 +3720,11 @@ Max locked memory         8388608              8388608              bytes
         // The fixture has no `[forge]` table: its repositories go to GitHub by default
         // (hgl-ai#1894).
         let forge = check(&cs, "forge profile").unwrap();
-        assert_eq!(forge.level, Level::Warn, "{forge:?}");
+        assert_eq!(forge.level, Level::Ok, "{forge:?}");
         assert!(forge.detail.contains("no `[forge]` table"), "{forge:?}");
         let bad: Vec<_> = cs
             .iter()
-            .filter(|c| {
-                c.level != Level::Ok
-                    && !["cli agy", "hub boundary", "forge profile"].contains(&c.name.as_str())
-            })
+            .filter(|c| c.level != Level::Ok && c.name != "cli agy" && c.name != "hub boundary")
             .collect();
         assert!(bad.is_empty(), "{bad:?}");
         assert!(!any_fail(&cs));
@@ -4803,12 +4801,17 @@ base = "https://api.kimi.example.test/coding/v1"
         );
         // hgl-ai#1894: one row names the missing table and the repositories it sends there.
         let row = forge_table_check(&cfg).unwrap();
-        assert_eq!(row.level, Level::Warn);
+        assert_eq!(
+            row.level,
+            Level::Ok,
+            "a valid GitHub setup asks for nothing"
+        );
+        assert!(row.fix.is_none());
         assert!(
             row.detail.contains("no `[forge]` table: hgl-ai, tap"),
             "{row:?}"
         );
-        assert!(row.fix.unwrap().contains("`[forge]` default profile"));
+        assert!(row.detail.contains("`[forge]` default profile"), "{row:?}");
         cfg.forge = Some(hgl_ai_config::Forge {
             default_profile: Some("forge".into()),
             profiles: std::collections::BTreeMap::from([
