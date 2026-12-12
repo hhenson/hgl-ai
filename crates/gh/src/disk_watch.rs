@@ -356,6 +356,7 @@ mod tests {
             free_measured: true,
             updated_at: at.into(),
             accounts_capable: true,
+            seat_builds: None,
         }
     }
 

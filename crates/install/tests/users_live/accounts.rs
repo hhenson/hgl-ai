@@ -77,6 +77,8 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                             hgl_ai_proto::usage_dispatch::KEY => (keys.as_str(), "seed.a"),
                             "st.>" => ("st.seed", "seed.a"),
                             "hb" => ("hb", "seed.a"),
+                            // One token: a thread ID; a two-token key is another row's.
+                            "*" => ("seed", "seed.a"),
                             "timer.generator" => ("timer.generator", "seed.a"),
                             _ => ("links.a.b", "d.a.b.c"),
                         };
@@ -1006,6 +1008,7 @@ async fn doctor_boundary_fails_on_one_account_and_passes_on_accounts() {
             updated_at: hgl_ai_proto::utc_now_stamp(),
             bridge: None,
             accounts_capable,
+            seat_builds: None,
         };
         let seat = hub.bus("build-1").await;
         seat.host_put(&rec("build-1", true)).await.unwrap();

@@ -130,6 +130,7 @@ async fn a_lane_serves_only_as_a_builder_user() {
         ));
         let id = "20261206-120000-aaaaaa";
         let job = BuildJob {
+            at_ready: false,
             train_base: Vec::new(),
             v: BUILD_VERSION,
             id: id.into(),
@@ -206,6 +207,7 @@ async fn request_send_succeeds_without_a_seat_run_write_grant() {
             .unwrap();
         let id = "20261207-120000-aaaaaa";
         let job = BuildJob {
+            at_ready: false,
             train_base: Vec::new(),
             v: BUILD_VERSION,
             id: id.into(),
@@ -449,6 +451,7 @@ async fn ordinary_build_and_run_grants_stay_compatible_with_additive_rules() {
             .unwrap();
         let id = "20261207-120001-bbbbbb";
         let job = BuildJob {
+            at_ready: false,
             train_base: Vec::new(),
             v: BUILD_VERSION,
             id: id.into(),
@@ -500,6 +503,7 @@ async fn ordinary_build_and_run_grants_stay_compatible_with_additive_rules() {
 
 fn b2c2_job(id: &str, repo: &str, notify: Option<&str>) -> BuildJob {
     BuildJob {
+        at_ready: false,
         train_base: Vec::new(),
         v: BUILD_VERSION,
         id: id.into(),
@@ -523,6 +527,7 @@ fn b2c2_job(id: &str, repo: &str, notify: Option<&str>) -> BuildJob {
 
 fn b2c2_summary(job: &BuildJob, host: &str, status: BuildStatus) -> hgl_ai_proto::build::Summary {
     hgl_ai_proto::build::Summary {
+        reused: None,
         builder_job: true,
         slot: None,
         worktree: job.worktree,

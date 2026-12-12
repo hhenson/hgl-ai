@@ -32,8 +32,6 @@ crates/bridge/src/note_send.rs	localhost	1	protocol	Rust's named IPv4 loopback c
 crates/roles/src/prompt.rs	@codex review	1	protocol	Legacy advisory bot command is a provider protocol constant; the owner policy forbids new review requests
 crates/roles/src/prompt.rs	GitHub	3	deployment	Operational guidance still names the old forge provider; generate provider-neutral instructions (#856)
 crates/roles/src/prompt.rs	github	1	deployment	Operational guidance still names the old forge provider; generate provider-neutral instructions (#856)
-crates/roles/src/screen/policy.rs	hgl_core	1	deployment	Install/service/network deployment value moves to the shared install or operation profile (#851/#853/#854)
-crates/roles/src/screen/policy.rs	hgl_spec	1	deployment	Install/service/network deployment value moves to the shared install or operation profile (#851/#853/#854)
 crates/build/src/exec/fetch.rs	win32	1	protocol	win32 is the Rust target OS identifier in toolchain selection, not a fleet host
 crates/build/src/recipe.rs	hgl-ai	1	deployment	Fleet repository, landing target or branch policy moves to the resolved fleet/release configuration (#442/#847/#835)
 crates/build/src/recipe.rs	hgraph	1	deployment	Install/service/network deployment value moves to the shared install or operation profile (#851/#853/#854)

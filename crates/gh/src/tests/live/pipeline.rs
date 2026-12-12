@@ -734,6 +734,7 @@ async fn a_build_reads_as_the_gate_would_take_it() {
         }
         if let Some(status) = run {
             let job = BuildJob {
+                at_ready: false,
                 train_base: Vec::new(),
                 v: hgl_ai_proto::build::BUILD_VERSION,
                 id: id.clone(),

@@ -27,6 +27,7 @@ async fn history(bus: &Bus, settings: &crate::Settings, reviewer: &Seat, previou
         updated_at: utc_now_stamp(),
         bridge: None,
         accounts_capable: false,
+        seat_builds: None,
     })
     .await
     .unwrap();

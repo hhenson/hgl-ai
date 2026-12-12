@@ -11,7 +11,7 @@ impl<B: BusApi> Bridge<B> {
             action: if rule.is_some() {
                 ScreenAction::Defer
             } else {
-                ScreenAction::Forward
+                ScreenAction::Wake
             },
             rule: rule.map(str::to_owned),
             mode: ScreenMode::Act,

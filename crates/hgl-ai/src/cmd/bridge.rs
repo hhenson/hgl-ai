@@ -795,10 +795,7 @@ impl GhTitle {
         // A repository another forge serves is read through that forge's port with its own
         // credential: GitHub's token file and sign-in play no part, and `gh` is never run
         // for it (hgl-ai#1262, #1220).
-        let no_github = GhCli {
-            launch: GhLaunch::NoGithub,
-            ..GhCli::default()
-        };
+        let no_github = GhCli::no_github();
         let gh = if settings.github_serves(repo) {
             self.gh.as_ref().map_err(Clone::clone)?
         } else {
@@ -1630,9 +1627,19 @@ mod tests {
                     log.lock()
                         .unwrap()
                         .push(head.split(' ').nth(1).unwrap_or_default().to_owned());
-                    let body = r#"{"number":7,"state":"open","title":"Forge title"}"#;
+                    // A pull request listing is empty; an issue is the one issue.
+                    let body = if head.contains("/pulls") {
+                        "[]"
+                    } else {
+                        r#"{"number":7,"state":"open","title":"Forge title"}"#
+                    };
+                    let total = if body == "[]" {
+                        "X-Total-Count: 0\r\n"
+                    } else {
+                        ""
+                    };
                     let reply = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{total}\
                          Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     );
@@ -1677,14 +1684,30 @@ mod tests {
         };
         let t = Arc::new(t);
         let (forge_side, github_side) = (t.clone(), t);
-        let got = tokio::task::spawn_blocking(move || forge_side.issue_title("alpha", 7))
-            .await
-            .unwrap();
+        let got = tokio::task::spawn_blocking({
+            let forge_side = forge_side.clone();
+            move || forge_side.issue_title("alpha", 7)
+        })
+        .await
+        .unwrap();
         assert_eq!(got.as_deref(), Ok("Forge title"));
         assert_eq!(
             seen.lock().unwrap().as_slice(),
             ["/api/v1/repos/o/alpha/issues/7"]
         );
+        // The rest of a task's startup lookups (hgl-ai#1738): each reaches the forge's port
+        // and answers, where the unreadable GitHub credential would have failed it.
+        let rest = tokio::task::spawn_blocking(move || {
+            (
+                forge_side.branch_merged("alpha", "codex/q7-fix"),
+                forge_side.open_branch_head("alpha", "codex/q7-fix"),
+                forge_side.task_pr("alpha", 7),
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(rest, (Ok(false), Ok(None), Ok(None)));
+        assert!(seen.lock().unwrap().len() > 1, "{:?}", seen.lock().unwrap());
         // A GitHub-served repository still reports its credential failure.
         let got = tokio::task::spawn_blocking(move || github_side.issue_title("beta", 7))
             .await

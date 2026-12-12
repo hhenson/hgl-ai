@@ -257,6 +257,11 @@ const ALLOWED_WAITS: &[(&str, &str, &str)] = &[
         "process group exit poll",
     ),
     (
+        "crates/build/src/admit.rs",
+        "admit",
+        "builder admission: a follower polls the identical running build (BUILD-26)",
+    ),
+    (
         "crates/build/src/exec/launch.rs",
         "leader_token",
         "leader token handoff poll",

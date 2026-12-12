@@ -58,21 +58,35 @@ pub fn stage(src: &Path, work_root: &Path, id: &str) -> Result<Snapshot, String>
     run_index(&["read-tree", &head])?;
     run_index(&["add", "-A"])?;
     let tree = run_index(&["write-tree"])?;
-    let message = format!("hgl-ai worktree snapshot {id}");
-    let snapshot = run(&[
-        "-c",
-        "user.name=hgl-ai",
-        "-c",
-        "user.email=hgl-ai@example.invalid",
-        "-c",
-        "commit.gpgsign=false",
-        "commit-tree",
-        &tree,
-        "-p",
-        &head,
-        "-m",
-        &message,
-    ])?;
+    // The same tree on the same HEAD is the same commit, whoever stages it and when:
+    // a builder admits identical snapshots as one build (BUILD-26, hgl-ai#1662).
+    let fixed = [
+        ("GIT_AUTHOR_NAME", OsStr::new("hgl-ai")),
+        ("GIT_AUTHOR_EMAIL", OsStr::new("hgl-ai@example.invalid")),
+        ("GIT_AUTHOR_DATE", OsStr::new("2000-01-01T00:00:00Z")),
+        ("GIT_COMMITTER_NAME", OsStr::new("hgl-ai")),
+        ("GIT_COMMITTER_EMAIL", OsStr::new("hgl-ai@example.invalid")),
+        ("GIT_COMMITTER_DATE", OsStr::new("2000-01-01T00:00:00Z")),
+    ];
+    let snapshot = git
+        .run_env(
+            src,
+            [
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "i18n.commitEncoding=UTF-8",
+                "commit-tree",
+                &tree,
+                "-p",
+                &head,
+                "-m",
+                "hgl-ai worktree snapshot",
+            ],
+            &fixed,
+        )
+        .map(|s| s.trim().to_string())
+        .map_err(|e| format!("git commit-tree: {e}"))?;
     hgl_ai_proto::check_head(&snapshot).map_err(|e| e.to_string())?;
 
     let common = run(&["rev-parse", "--path-format=absolute", "--git-common-dir"])?;

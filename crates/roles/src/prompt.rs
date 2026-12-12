@@ -71,7 +71,26 @@ pub struct Context<'a> {
     pub work: Option<Work<'a>>,
     /// Resolved build summaries for protected build receipts and coordinator recovery notices.
     pub resolved_receipts: &'a std::collections::HashMap<u64, hgl_ai_proto::build::Summary>,
+    /// This host's `[builder] worktree`: an implementor's `hgl-ai build run` goes to the
+    /// host's builder and returns (hgl-ai#1797).
+    pub builder_worktree: bool,
+    /// A controller turn's `Seat builds: ...` line from the live host records
+    /// ([`hgl_ai_proto::seat_builds_line`], hgl-ai#1797).
+    pub seat_builds: Option<&'a str>,
+    /// The other trees of the review set this turn reviews (hgl-ai#1769): each
+    /// directory and its `task.json`.
+    pub set: &'a [(std::path::PathBuf, TaskFile)],
 }
+
+/// An implementor's build line with `[builder] worktree = true` (hgl-ai#1797): the build
+/// lives in the builder, so ending the turn loses nothing.
+pub const BUILDS_TO_BUILDER: &str = "`hgl-ai build run` sends this worktree to the builder and \
+     returns. End the turn after it; the build's receipt starts your next turn with the summary. \
+     Do not wait in the turn and do not run `build wait`.";
+
+/// An implementor's build line without it: the build lives in the turn's own processes.
+pub const BUILDS_IN_TURN: &str = "Run local builds in the foreground, never background them in \
+     the shell; wait for and report their summaries before ending the turn.";
 
 /// The built-in runbook, the fallback when the hub holds no readable `controller.runbook`
 /// (OWN-7). `hgl-ai runbook publish` publishes the same source with the fleet policy.
@@ -298,6 +317,103 @@ fn author_checklist(value: &str, revision: u64, repo: Option<(&str, &str)>) -> R
     Ok(text)
 }
 
+/// What a reviewer is told about its round, from the request's stamp in `task.json`
+/// (hgl-ai#1798, docs/roles.md "Review rounds"): the same text for every repository. A tree
+/// without a stamp (a request sent before stamping) is told no round, never round 2.
+fn review_rounds(t: &TaskFile) -> String {
+    let Some(stamp) = t.stamp.as_ref().filter(|stamp| stamp.validate().is_ok()) else {
+        return "This review request carries no round: read docs/roles.md, Review rounds.\n".into();
+    };
+    let head = t.head.as_deref().unwrap_or("?");
+    let mut s = String::new();
+    match stamp.earlier.as_deref() {
+        None => s.push_str(
+            "This is your first review of this pull request. Read the whole diff and report \
+             every finding now, each with its file and line and P1, P2 or P3. A finding you \
+             could have made now and make in a later round is a review fault.\n",
+        ),
+        Some(earlier) => {
+            let _ = writeln!(
+                s,
+                "This is round {}. You reviewed `{earlier}`. Check each finding listed below \
+                 against `git diff {earlier} {head}`, and that diff for regressions. Do not \
+                 review the rest again. A new finding outside that diff: P1, report it; P2 or \
+                 P3, file it as a follow-up issue and name the issue in the receipt; it does \
+                 not hold the pull request.",
+                stamp.round
+            );
+            if stamp.round >= 3 {
+                s.push_str(
+                    "After round 2 a P2 outside the fix's diff is a follow-up issue, by the \
+                     owner's rule.\n",
+                );
+            }
+            s.push_str(
+                "If the fix went beyond the findings, say so in the receipt and review what \
+                 was added in full (hgl-ai#118).\n",
+            );
+            if !t.earlier_fetched {
+                let _ = writeln!(
+                    s,
+                    "The commit `{earlier}` is not in this checkout (the remote no longer has it): \
+                     `git diff` against it fails. The round is still {}; check the findings against \
+                     the current diff.",
+                    stamp.round
+                );
+            }
+            for f in &stamp.findings {
+                let _ = writeln!(
+                    s,
+                    "- Findings receipt {} by {} ({}): {}",
+                    f.seq,
+                    f.reviewer,
+                    single_line(&f.link, hgl_ai_proto::review_stamp::MAX_FINDING_LINK),
+                    single_line(&f.text, hgl_ai_proto::review_stamp::MAX_FINDING_TEXT),
+                );
+            }
+        }
+    }
+    s
+}
+
+/// The members of a review set turn (hgl-ai#1769) and what the reviewer owes each.
+fn review_set(t: &TaskFile, set: &[(std::path::PathBuf, TaskFile)]) -> String {
+    let mut s = String::new();
+    let _ = writeln!(
+        s,
+        "This turn reviews a set of {} pull requests of {}, each in its own tree merged onto          main. For each one: review its diff, post its own review at its exact head, and send          its own receipt (the PROTO-19 JSON naming that pull request and head); the bridge          stamps the head from that member's tree. A finding that needs two members is charged          to the one whose diff holds it. Each member is round 1: report every finding now.",
+        set.len() + 1,
+        t.repo
+    );
+    let _ = writeln!(
+        s,
+        "- {}#{} at {}: the current directory",
+        t.repo,
+        t.issue,
+        t.head.as_deref().unwrap_or("?")
+    );
+    for (dir, m) in set {
+        let _ = write!(
+            s,
+            "- {}#{} at {}: `{}`",
+            m.repo,
+            m.issue,
+            m.head.as_deref().unwrap_or("?"),
+            dir.join("src").display()
+        );
+        if m.conflicts.is_empty() {
+            s.push('\n');
+        } else {
+            let _ = writeln!(
+                s,
+                " (does NOT merge onto main: {}; the tree is at the head)",
+                m.conflicts.join(", ")
+            );
+        }
+    }
+    s
+}
+
 /// One delivered note: stream sequence, delivery count, the note.
 pub type Item<'a> = (u64, u64, &'a Note);
 
@@ -401,6 +517,9 @@ pub fn build(c: &Context, notes: &[Item]) -> String {
             if let Some(runbook) = c.controller_runbook {
                 s.push_str(runbook);
             }
+            if let Some(line) = c.seat_builds {
+                let _ = writeln!(s, "{}", single_line(line, 2048));
+            }
             s.push_str(&hgl_ai_bridge::failure::batch_lines(
                 c.failed_events,
                 c.controller_failed_max,
@@ -415,9 +534,13 @@ pub fn build(c: &Context, notes: &[Item]) -> String {
             "Read the repository’s work labels with `hgl-ai gh labels show REPO`. Write the names it reports. Assign claimable or priority issues only. The PR-ready label belongs on a pull request at its Ready head.\n",
         ),
         Role::Implementor => {
+            s.push_str(if c.builder_worktree {
+                BUILDS_TO_BUILDER
+            } else {
+                BUILDS_IN_TURN
+            });
             s.push_str(
-                "Run local builds in the foreground, never background them in the shell; wait for and report their summaries before ending the turn. When resolving merge conflicts, \
-                 keep the merge commit separate from other fixes.\n",
+                " When resolving merge conflicts, keep the merge commit separate from other fixes.\n",
             );
             s.push_str(
                 "The bridge sets the sender, the task and the head of your notes; `hgl-ai note send` prints the stamped header to use in the Ready comment. A note about another issue names it in the body.\n",
@@ -434,10 +557,14 @@ pub fn build(c: &Context, notes: &[Item]) -> String {
                 "Post each receipt's findings as a PR review comment at the exact head \
                  and send the receipt note. Put only the PROTO-19 JSON object from the \
                  skill's Reviewer section in the body file. Use the seat, family and model above. \
-                 If note send rejects the receipt, correct the body and resend it. \
-                 For a focused re-review (hgl-ai#118), check \
-                 the findings and the diff since the last reviewed head.\n",
+                 If note send rejects the receipt, correct the body and resend it.\n",
             );
+            if let Some(t) = c.task.filter(|t| t.review) {
+                s.push_str(&review_rounds(t));
+                if !c.set.is_empty() {
+                    s.push_str(&review_set(t, c.set));
+                }
+            }
             if c.task.is_none() {
                 s.push_str(
                     "This turn has no task record, so the bridge stamps no head on your receipt: \
@@ -620,6 +747,9 @@ mod tests {
             } else {
                 vec![]
             },
+            stamp: None,
+            earlier_fetched: false,
+            set: Vec::new(),
             sessions: BTreeMap::new(),
             seq: None,
             handoff_seq: None,
@@ -661,6 +791,9 @@ mod tests {
             soft_limit_events: &[],
             controller_failed_max: hgl_ai_bridge::failure::CONTROLLER_BATCH_MAX,
             resolved_receipts: empty_receipts(),
+            builder_worktree: false,
+            seat_builds: None,
+            set: &[],
         }
     }
 
@@ -908,6 +1041,60 @@ mod tests {
             "{p}"
         );
         assert!(!build(&ctx(None, &s), &[(1, 1, &n)]).contains("headless controller"));
+    }
+
+    /// hgl-ai#1797: the implementor's build line follows `[builder] worktree`.
+    #[test]
+    fn the_implementor_build_line_follows_the_builder_setting() {
+        let s = seat("w1");
+        let t = task(false);
+        let n = Note::new(seat("boss"), seat("w1"), Kind::Assign, "Take it.");
+        let mut c = ctx(Some(&t), &s);
+        let p = build(&c, &[(1, 1, &n)]);
+        assert!(
+            p.contains(
+                "Run local builds in the foreground, never background them in the shell; wait for \
+             and report their summaries before ending the turn. When resolving merge conflicts, \
+             keep the merge commit separate from other fixes."
+            ),
+            "{p}"
+        );
+        assert!(!p.contains("sends this worktree to the builder"), "{p}");
+        c.builder_worktree = true;
+        let p = build(&c, &[(1, 1, &n)]);
+        assert!(
+            p.contains(
+                "`hgl-ai build run` sends this worktree to the builder and returns. End the turn \
+             after it; the build's receipt starts your next turn with the summary. Do not wait \
+             in the turn and do not run `build wait`. When resolving merge conflicts, keep the \
+             merge commit separate from other fixes."
+            ),
+            "{p}"
+        );
+        // Never both: ending the turn after a build in the turn's own processes loses it.
+        assert!(!p.contains("Run local builds in the foreground"), "{p}");
+        assert!(!p.contains("before ending the turn"), "{p}");
+        // Other roles carry neither line.
+        c.role = Role::Reviewer;
+        let p = build(&c, &[(1, 1, &n)]);
+        assert!(!p.contains("sends this worktree to the builder"), "{p}");
+    }
+
+    /// hgl-ai#1797: a controller turn shows how each host's seats build.
+    #[test]
+    fn a_controller_turn_shows_how_each_hosts_seats_build() {
+        let s = seat("claude");
+        let n = Note::new(seat("w1"), seat("claude"), Kind::Note, "x");
+        let mut c = ctx(None, &s);
+        c.role = Role::Controller;
+        let line = "Seat builds: host-a builder, host-b foreground";
+        c.seat_builds = Some(line);
+        assert!(build(&c, &[(1, 1, &n)]).contains(&format!("{line}\n")));
+        c.seat_builds = None;
+        assert!(!build(&c, &[(1, 1, &n)]).contains("Seat builds:"));
+        let mut w = ctx(None, &s);
+        w.seat_builds = Some(line);
+        assert!(!build(&w, &[(1, 1, &n)]).contains("Seat builds:"));
     }
 
     fn policy_config() -> hgl_ai_config::Config {
@@ -1160,7 +1347,7 @@ note = "console phases"
             "one whose action is `escalate`, or from a seat whose bridge bypasses the coordinator",
             "a hand-written Ready comment",
             "Call `gh` only for a fact the hub lacks, at most once per fact per turn",
-            "Never the author's family.",
+            "Never the author's family, except the owner's exceptions",
             "prepare the owner's exact force-merge command",
             "for the interval each tick line below names",
             "exactly one canonical Ready comment at the full current head",
@@ -1219,7 +1406,11 @@ note = "console phases"
         )));
         assert!(p.contains("does NOT merge onto main (conflicts: src/x.rs)"));
         assert!(p.contains("PR review comment at the exact head and send the receipt note"));
-        assert!(p.contains("check the findings and the diff since the last reviewed head"));
+        assert!(
+            p.contains("carries no round"),
+            "a tree with no stamp is told no round, never round 2: {p}"
+        );
+        assert!(!p.contains("This is round"), "{p}");
         assert!(p.contains("Never request `@codex review`; the bot is advisory"));
         assert!(!p.contains("Run local builds in the foreground"));
         assert!(!p.contains("PC-10 Restart:"));
@@ -1229,6 +1420,114 @@ note = "console phases"
             assert!(prompt.contains("Put only the PROTO-19 JSON object"));
             assert!(prompt.contains("correct the body and resend it"));
         }
+    }
+
+    fn review_prompt(stamp: Option<hgl_ai_proto::ReviewStamp>, fetched: bool) -> String {
+        let s = seat("r1");
+        let mut t = task(true);
+        t.stamp = stamp;
+        t.earlier_fetched = fetched;
+        let n = Note::new(seat("claude"), seat("r1"), Kind::Note, "x");
+        let mut c = ctx(Some(&t), &s);
+        c.role = Role::Reviewer;
+        build(&c, &[(1, 1, &n)])
+    }
+
+    fn round(n: u32) -> hgl_ai_proto::ReviewStamp {
+        use hgl_ai_proto::{ReviewStamp, StampedFinding};
+        if n == 1 {
+            return ReviewStamp {
+                round: 1,
+                earlier: None,
+                findings: vec![],
+                set: None,
+            };
+        }
+        ReviewStamp {
+            round: n,
+            earlier: Some("d".repeat(40)),
+            findings: vec![StampedFinding::new(
+                41,
+                seat("r1"),
+                "https://forge.example/o/r/pulls/7",
+                "src/x.rs:4 P2 leaks\n\u{1b}[31mred",
+            )],
+            set: None,
+        }
+    }
+
+    /// hgl-ai#1798: the prompt states the round's rule, the same in every repository.
+    #[test]
+    fn the_prompt_states_the_round_one_rule_without_a_diff_to_check() {
+        let p = review_prompt(Some(round(1)), false);
+        assert!(
+            p.contains(
+                "This is your first review of this pull request. Read the whole diff and report \
+                 every finding now, each with its file and line and P1, P2 or P3. A finding you \
+                 could have made now and make in a later round is a review fault."
+            ),
+            "{p}"
+        );
+        assert!(!p.contains("This is round"), "{p}");
+        assert!(!p.contains("git diff"), "{p}");
+    }
+
+    #[test]
+    fn the_prompt_names_round_two_the_earlier_head_the_diff_and_the_findings() {
+        let p = review_prompt(Some(round(2)), true);
+        let earlier = "d".repeat(40);
+        let head = "a".repeat(40);
+        assert!(
+            p.contains(&format!(
+                "This is round 2. You reviewed `{earlier}`. Check each finding listed below \
+                 against `git diff {earlier} {head}`, and that diff for regressions. Do not \
+                 review the rest again. A new finding outside that diff: P1, report it; P2 or \
+                 P3, file it as a follow-up issue and name the issue in the receipt; it does \
+                 not hold the pull request."
+            )),
+            "{p}"
+        );
+        assert!(
+            p.contains("review what was added in full (hgl-ai#118)"),
+            "{p}"
+        );
+        assert!(!p.contains("After round 2 a P2"), "{p}");
+        assert!(!p.contains("is not in this checkout"), "{p}");
+        // Receipt text reaches the prompt on one line, with the control characters escaped.
+        assert!(
+            p.contains("- Findings receipt 41 by r1 (https://forge.example/o/r/pulls/7): src/x.rs:4 P2 leaks"),
+            "{p}"
+        );
+        assert!(!p.contains('\u{1b}'), "{p}");
+    }
+
+    #[test]
+    fn round_three_adds_the_follow_up_rule_and_a_gone_earlier_head_is_said() {
+        let p = review_prompt(Some(round(3)), false);
+        assert!(p.contains("This is round 3."), "{p}");
+        assert!(
+            p.contains(
+                "After round 2 a P2 outside the fix's diff is a follow-up issue, by the owner's rule."
+            ),
+            "{p}"
+        );
+        assert!(
+            p.contains(&format!(
+                "The commit `{}` is not in this checkout",
+                "d".repeat(40)
+            )),
+            "{p}"
+        );
+        assert!(p.contains("The round is still 3"), "{p}");
+    }
+
+    #[test]
+    fn a_stamp_that_does_not_validate_is_not_shown_as_a_round() {
+        let mut bad = round(2);
+        bad.earlier = Some("abc".into());
+        let p = review_prompt(Some(bad), true);
+        assert!(p.contains("carries no round"), "{p}");
+        assert!(!p.contains("This is round"), "{p}");
     }
 
     /// hgl-ai#876 r5: the reply instruction names who fills the headers — the bridge in a

@@ -347,6 +347,7 @@ mod tests {
             updated_at: "20261127T083000Z".into(),
             bridge: None,
             accounts_capable: false,
+            seat_builds: None,
         };
         assert_eq!(
             host_line(&h),

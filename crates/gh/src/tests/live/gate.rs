@@ -46,14 +46,14 @@ async fn gate_builds_write_verdicts_and_a_moved_main_is_built_again() {
         "git/ref/heads/main",
         &format!("{{\"object\":{{\"sha\":\"{m1}\"}}}}"),
     );
-    let (h0, m0, by_hand) = crate::builds::gate(&fake, &st, b, &builds, "demo", 7)
+    let (h0, m0, by_hand) = crate::builds::gate(&fake, &st, b, &builds, "demo", 7, None)
         .await
         .unwrap();
     assert_eq!((h0.as_str(), m0.as_str()), (head.as_str(), m1.as_str()));
     assert_eq!(by_hand, vec![(name.to_string(), first.clone())]);
     st.gates.get_mut("demo").unwrap().verdicts.clear();
     assert!(
-        crate::builds::gate(&fake, &st, b, &builds, "demo", 7)
+        crate::builds::gate(&fake, &st, b, &builds, "demo", 7, None)
             .await
             .is_err()
     );
@@ -90,6 +90,63 @@ async fn gate_builds_write_verdicts_and_a_moved_main_is_built_again() {
         VerdictState::NotRun(why) => assert!(why.contains("does not merge"), "{why}"),
         other => panic!("{other:?}"),
     }
+    r.stop().await;
+}
+
+/// hgl-ai#1750: the declaration comes from the hub's active recipe, and the proof of its
+/// step comes from the summary of a real build: its tree must be the tree that lands.
+#[cfg(feature = "integration-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_real_builds_step_proves_the_generated_check_only_on_its_own_tree() {
+    use crate::builds::VerdictState;
+    use crate::gate::generated::{Evidence, GeneratedCarry, Proof, declared, evidence, judge};
+    let Some(r) = GateRig::start(true).await else {
+        return;
+    };
+    let (b, head, m1, name) = (&r.b, r.head.clone(), r.m1.clone(), r.name);
+    assert!(declared(Some(b), "demo").await.is_empty());
+    let text = format!("{GATE_RECIPE}[[generated]]\nstep = \"check\"\npaths = [\"g.txt\"]\n");
+    hgl_ai_build::store::recipe_put(b, &text, None)
+        .await
+        .unwrap();
+    let decl = declared(Some(b), "demo").await;
+    assert_eq!(decl.len(), 1);
+    assert_eq!(decl[0].paths, ["g.txt"]);
+
+    let first = judged(b, &controller_builds(), name, &head, &m1).await;
+    let VerdictState::Pass(raw) = &first else {
+        panic!("{first:?}")
+    };
+    let tree = git(&r.seed, &["rev-parse", &format!("{head}^{{tree}}")]);
+    let seen = evidence(Some(b), "demo", &[(name.to_string(), first.clone())])
+        .await
+        .unwrap();
+    let id = VerdictValue::parse(raw).unwrap().id.unwrap();
+    assert!(matches!(
+        &seen[..],
+        [Evidence::Built { id: built, tree: Some(t), steps, .. }]
+            if *built == id && *t == tree
+                && steps.iter().any(|(n, s)| n == "check" && *s == hgl_ai_proto::build::StepStatus::Pass)
+    ));
+    let carry = GeneratedCarry::new(&decl, vec![m1.clone()], &["g.txt".to_string()].into());
+    assert!(matches!(
+        judge(&carry, Some(&tree), &seen),
+        Proof::Passed(checks) if checks.len() == 1 && checks[0].build == id
+    ));
+    // The check ran on another tree than the one that lands.
+    assert!(matches!(
+        judge(&carry, Some(&m1), &seen),
+        Proof::Refused(why) if why.contains("not the tree that lands")
+    ));
+    // A build that has no such step proves nothing about it.
+    let other = GeneratedCarry {
+        steps: vec!["lint".into()],
+        ..carry
+    };
+    assert!(matches!(
+        judge(&other, Some(&tree), &seen),
+        Proof::Refused(_)
+    ));
     r.stop().await;
 }
 
@@ -229,6 +286,7 @@ async fn the_same_tree_after_a_landing_ahead_reuses_the_verdict() {
     let moved = hgl_ai_build::request::BuildMove {
         through: u64::MAX - 1,
         job: BuildJob {
+            at_ready: false,
             train_base: Vec::new(),
             v: hgl_ai_proto::build::BUILD_VERSION,
             id: id.clone(),
@@ -437,6 +495,7 @@ async fn a_lost_running_with_a_queued_replacement_is_asked_once() {
     // r3's minor: that build, stopped and queued again, with `parked` now draining: lost,
     // and asked of another builder (here none is live).
     let job = BuildJob {
+        at_ready: false,
         train_base: Vec::new(),
         v: hgl_ai_proto::build::BUILD_VERSION,
         id: "20261127-120000-ffffff".into(),
@@ -1063,6 +1122,7 @@ async fn a_preexisting_builder_delivery_can_supply_another_pr_on_the_same_pair()
         ("20261127-150000-fedcba", Some(r.name.to_owned())),
     ] {
         let job = BuildJob {
+            at_ready: false,
             train_base: Vec::new(),
             v: BUILD_VERSION,
             id: id.into(),
@@ -1116,6 +1176,7 @@ async fn a_pending_cold_job_is_not_adopted_by_a_warm_gate_request() {
     let b = super::train::parked_builder(&r).await;
     let id = "20261127-150000-c01d00";
     let job = BuildJob {
+        at_ready: false,
         train_base: Vec::new(),
         v: COLD_BUILD_VERSION,
         id: id.into(),

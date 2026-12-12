@@ -1298,6 +1298,7 @@ async fn seeded(hub: &Hub) -> jetstream::Context {
         {
             let store = js.get_key_value(&bucket).await.unwrap();
             for k in [
+                "seed",
                 "seed.a",
                 "seed.b",
                 "links.a.b",

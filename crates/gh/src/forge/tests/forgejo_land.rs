@@ -1389,6 +1389,9 @@ impl Forge for Split<'_> {
     async fn fetch_pr(&self, repo: &str, number: u64) -> Result<PullRequest> {
         self.real.fetch_pr(repo, number).await
     }
+    async fn pull_times(&self, repo: &str, number: u64) -> Result<crate::forge::PullTimes> {
+        self.real.pull_times(repo, number).await
+    }
     async fn main_head(&self, repo: &str) -> Result<String> {
         self.real.main_head(repo).await
     }

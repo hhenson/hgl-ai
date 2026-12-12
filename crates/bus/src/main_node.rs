@@ -103,6 +103,7 @@ impl MainNode {
             work_root_free_gb: 0,
             min_free_gb: None,
             free_measured: false,
+            seat_builds: None,
         }
     }
 }

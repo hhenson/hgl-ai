@@ -91,19 +91,35 @@ async fn pr_ended(
             return None;
         }
     };
-    let gh = match super::gh::gh_client(cfg, GhLaunch::Unattended).await {
-        Ok(g) => Arc::new(g),
-        Err(e) => {
-            tracing::warn!("`gh` cannot read GitHub here ({e}): verdict keys go by age only");
-            return None;
+    // Only a GitHub-served repository asks `gh`, and only it needs the sign-in; a fleet
+    // with none starts no `gh` process (hgl-ai#1738). Another forge's repository is read
+    // through its own port whatever `gh` can do.
+    let github = if s.github_serves_any() {
+        match super::gh::gh_client(cfg, GhLaunch::Unattended).await {
+            Ok(g) => Ok(Arc::new(g)),
+            Err(e) => {
+                tracing::warn!(
+                    "`gh` cannot read GitHub here ({e}): its verdict keys go by age only"
+                );
+                Err(e.to_string())
+            }
         }
+    } else {
+        Err("GitHub serves no repository here".to_owned())
     };
+    let other = Arc::new(hgl_ai_gh::exec::GhCli::no_github());
     Some(Arc::new(move |repo: String, pr: u64| {
-        let (s, gh, bus) = (s.clone(), gh.clone(), bus.clone());
+        let (s, bus) = (s.clone(), bus.clone());
+        let gh = if s.github_serves(&repo) {
+            github.clone()
+        } else {
+            Ok(other.clone())
+        };
         Box::pin(async move {
             if let Ok(Some(h)) = bus.state_get("hold").await {
                 return Err(format!("GitHub on hold until {}", h.value.trim()));
             }
+            let gh = gh?;
             let p = hgl_ai_gh::gate::fetch_pr(gh.as_ref(), &s, &repo, pr)
                 .await
                 .map_err(|e| e.to_string())?;

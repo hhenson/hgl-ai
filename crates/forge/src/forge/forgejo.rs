@@ -1880,6 +1880,10 @@ impl Forge for ForgejoForge<'_> {
         Ok(pr)
     }
 
+    async fn pull_times(&self, repo: &str, number: u64) -> Result<crate::forge::PullTimes> {
+        crate::forge::pull_times::parse(&self.pr_value(repo, number, MAX_JSON).await?, number)
+    }
+
     async fn main_head(&self, repo: &str) -> Result<String> {
         self.branch_head(repo, MAX_JSON)
             .await?

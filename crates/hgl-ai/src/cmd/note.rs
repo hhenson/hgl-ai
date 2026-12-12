@@ -354,22 +354,28 @@ async fn check_retry_ready(
     Ok(())
 }
 
-fn receipt_review_task(sender: &Seat, task_dir: &Path) -> anyhow::Result<Option<TaskKey>> {
+/// The review task a receipt may name: the turn's own, then the other members of its
+/// review set (hgl-ai#1769). Empty outside a review tree.
+fn receipt_review_task(sender: &Seat, task_dir: &Path) -> anyhow::Result<Vec<TaskKey>> {
     let task = match hgl_ai_tree::read_task(task_dir) {
         Err(hgl_ai_tree::TreeError::Io { source, .. })
             if source.kind() == std::io::ErrorKind::NotFound =>
         {
-            return Ok(None);
+            return Ok(Vec::new());
         }
         result => result.context("reading review task.json for receipt")?,
     };
     if !task.review {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     if &task.seat != sender {
         bail!("receipt sender must match the reviewer assigned to this task");
     }
-    Ok(Some(task.task()))
+    let members = task.set.iter().map(|m| TaskKey {
+        repo: task.repo.clone(),
+        issue: m.pr,
+    });
+    Ok(std::iter::once(task.task()).chain(members).collect())
 }
 
 /// The bridge's private send endpoint for this turn and the turn's task record
@@ -472,6 +478,22 @@ impl TurnSend {
 
 /// The pre-send checks the sender makes: not to a sleeping seat, not for a task another
 /// live tree holds, and high priority only from the controller or triage.
+/// A `review` request carries its round, earlier head and findings, stamped here from the
+/// pull request's history whoever sends it (hgl-ai#1798); the sender cannot set them.
+async fn stamp_review(
+    cfg: &hgl_ai_config::Config,
+    bus: &Bus,
+    note: &mut Note,
+) -> anyhow::Result<()> {
+    note.review = None;
+    if note.kind != Kind::Review {
+        return Ok(());
+    }
+    let settings = hgl_ai_gh::Settings::from_config(cfg)?;
+    hgl_ai_gh::routing::stamp_review(bus, &settings, note).await?;
+    Ok(())
+}
+
 async fn check_target(cfg: &hgl_ai_config::Config, bus: &Bus, note: &Note) -> anyhow::Result<()> {
     if matches!(note.kind, Kind::Assign | Kind::Review) {
         let hosts = bus.hosts().await?;
@@ -612,7 +634,7 @@ async fn send(ctx: &Ctx, mut a: SendArgs) -> anyhow::Result<i32> {
 /// the tool keeps the routing and target checks and submits the draft (hgl-ai#475).
 async fn send_in_turn(ctx: &Ctx, a: SendArgs, turn: TurnSend, body: String) -> anyhow::Result<i32> {
     let cfg = ctx.load_config()?;
-    let (repo, issue) = turn.task_headers(&a);
+    let (repo, mut issue) = turn.task_headers(&a);
     let mut note = Note::new(turn.seat.clone(), a.to.clone(), a.kind, body.clone());
     note.priority = a.priority;
     note.branch = a.branch.clone();
@@ -621,6 +643,19 @@ async fn send_in_turn(ctx: &Ctx, a: SendArgs, turn: TurnSend, body: String) -> a
     note.repo = repo;
     note.issue = issue;
     note.head = turn.head(a.kind, a.head.as_deref())?;
+    // A receipt for another member of the turn's review set (hgl-ai#1769): the bridge
+    // stamps that member's pull request and head, so the checks here use them too.
+    if a.kind == Kind::Receipt
+        && let Some(member) = turn
+            .task
+            .as_ref()
+            .filter(|task| task.review)
+            .and_then(|task| task.set_member(&body))
+    {
+        issue = member.pr;
+        note.issue = issue;
+        note.head = Some(member.head.clone());
+    }
     note.validate()?;
     note.check_send()?;
     // A Ready retried from the inbox (no task record) still needs its open pull request.
@@ -635,12 +670,13 @@ async fn send_in_turn(ctx: &Ctx, a: SendArgs, turn: TurnSend, body: String) -> a
     let review_task = if note.kind == Kind::Receipt {
         receipt_review_task(&note.sender, &turn.task_dir)?
     } else {
-        None
+        Vec::new()
     };
-    hgl_ai_gh::routing::redirect(&cfg.github, &mut note, review_task.as_ref())?;
+    hgl_ai_gh::routing::redirect(&cfg.github, &mut note, &review_task)?;
     if note.priority == NotePriority::High || matches!(note.kind, Kind::Assign | Kind::Review) {
         let bus = Bus::connect(&cfg).await?;
         check_target(&cfg, &bus, &note).await?;
+        stamp_review(&cfg, &bus, &mut note).await?;
     }
     // The bridge answers the header itself; these task headers and the sender are dropped
     // with one warning per send, however many of them the caller passed.
@@ -661,6 +697,7 @@ async fn send_in_turn(ctx: &Ctx, a: SendArgs, turn: TurnSend, body: String) -> a
         issue,
         head: a.head,
         from: a.from,
+        review: note.review.clone(),
     };
     let sent = hgl_ai_bridge::note_send::submit(&turn.endpoint, &turn.token, draft)
         .await
@@ -737,11 +774,13 @@ async fn send_outside_turn(ctx: &Ctx, a: SendArgs, body: String) -> anyhow::Resu
     {
         receipt_review_task(&note.sender, Path::new(&dir))?
     } else {
-        None
+        Vec::new()
     };
-    hgl_ai_gh::routing::redirect(&cfg.github, &mut note, review_task.as_ref())?;
+    hgl_ai_gh::routing::redirect(&cfg.github, &mut note, &review_task)?;
     let bus = Bus::connect(&cfg).await?;
     check_target(&cfg, &bus, &note).await?;
+    stamp_review(&cfg, &bus, &mut note).await?;
+    note.validate()?;
     let r = bus.send(&note).await?;
     if let Some(event) = hgl_ai_proto::Event::for_note(&note) {
         bus.publish_hub_event_best_effort(&event).await;

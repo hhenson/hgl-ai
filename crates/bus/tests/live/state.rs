@@ -68,6 +68,7 @@ async fn hosts_and_trees_round_trip(layout: Layout) {
         updated_at: "20261127T083000Z".into(),
         bridge: None,
         accounts_capable: true,
+        seat_builds: None,
     };
     let other = HostRecord {
         policy: Default::default(),
@@ -376,6 +377,7 @@ async fn bridge_host_names_the_serving_host(layout: Layout) {
         updated_at: "20261127T083000Z".into(),
         bridge: None,
         accounts_capable: false,
+        seat_builds: None,
     };
     bus.host_put(&host).await.unwrap();
     assert_eq!(
@@ -507,6 +509,7 @@ async fn coordination_reads_use_granted_subjects(layout: Layout) {
         updated_at: "20261129T040000Z".into(),
         bridge: None,
         accounts_capable: true,
+        seat_builds: None,
     };
     let tree = TreeRecord {
         host: host.host.clone(),

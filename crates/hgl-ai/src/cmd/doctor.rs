@@ -189,10 +189,32 @@ pub(super) fn recipe_source_config() -> anyhow::Result<Option<Config>> {
     let Some(path) = std::env::var_os("HGL_AI_RECIPE_SOURCE_CONFIG") else {
         return Ok(None);
     };
-    let cfg = Config::load(std::path::Path::new(&path))?;
+    load_recipe_source(std::path::Path::new(&path))
+}
+
+/// The host's forge recipe source, read by `build recipe check` when
+/// `HGL_AI_RECIPE_SOURCE_CONFIG` is unset (#1802).
+const DEFAULT_RECIPE_SOURCE: &str = "/etc/hgl-ai/recipe-source.toml";
+
+/// `HGL_AI_RECIPE_SOURCE_CONFIG` wins; unset, a readable `default` is the source; with
+/// neither the check reads through the command's own configuration.
+fn recipe_source_config_or_default(
+    env: Option<std::ffi::OsString>,
+    default: &std::path::Path,
+) -> anyhow::Result<Option<Config>> {
+    match env {
+        Some(path) => load_recipe_source(std::path::Path::new(&path)),
+        None if std::fs::read(default).is_ok() => load_recipe_source(default),
+        None => Ok(None),
+    }
+}
+
+fn load_recipe_source(path: &std::path::Path) -> anyhow::Result<Option<Config>> {
+    let cfg = Config::load(path)?;
     anyhow::ensure!(
         cfg.forge.is_some(),
-        "HGL_AI_RECIPE_SOURCE_CONFIG must name a configuration with [forge] profiles"
+        "the recipe source configuration (HGL_AI_RECIPE_SOURCE_CONFIG) must name \
+         [forge] profiles"
     );
     Ok(Some(cfg))
 }
@@ -213,6 +235,14 @@ pub(crate) struct PortFiles(anyhow::Result<Option<Config>>);
 impl PortFiles {
     pub(crate) fn new() -> Self {
         Self(recipe_source_config())
+    }
+
+    /// `build recipe check`: the host's recipe source is the default (#1802).
+    pub(crate) fn for_recipe_check() -> Self {
+        Self(recipe_source_config_or_default(
+            std::env::var_os("HGL_AI_RECIPE_SOURCE_CONFIG"),
+            std::path::Path::new(DEFAULT_RECIPE_SOURCE),
+        ))
     }
 }
 
@@ -333,6 +363,44 @@ clone_url = "https://forge.example.test/forge/{owner}/{repo}.git"
     }
 
     const MAIN_SHA: &str = "abcdef0123456789abcdef0123456789abcdef01";
+
+    /// #1802: `build recipe check` reads the recipe source `HGL_AI_RECIPE_SOURCE_CONFIG`
+    /// names, else the host's default file, else the command's own configuration.
+    fn recipe_source_owner(
+        env: Option<&str>,
+        default: &str,
+        dir: &std::path::Path,
+    ) -> Option<String> {
+        for (name, owner) in [
+            ("default.toml", "default-owner"),
+            ("explicit.toml", "explicit-owner"),
+        ] {
+            std::fs::write(dir.join(name), CONFIG.replace("mirror-owner", owner)).unwrap();
+        }
+        recipe_source_config_or_default(env.map(|n| dir.join(n).into()), &dir.join(default))
+            .unwrap()
+            .map(|c| c.forge.unwrap().profiles["mirror"].owner.clone())
+    }
+
+    #[test]
+    fn recipe_check_env_set_wins_over_the_default_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let got = recipe_source_owner(Some("explicit.toml"), "default.toml", dir.path());
+        assert_eq!(got.as_deref(), Some("explicit-owner"));
+    }
+
+    #[test]
+    fn recipe_check_env_unset_reads_the_default_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let got = recipe_source_owner(None, "default.toml", dir.path());
+        assert_eq!(got.as_deref(), Some("default-owner"));
+    }
+
+    #[test]
+    fn recipe_check_env_unset_and_default_absent_has_no_source() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(recipe_source_owner(None, "absent.toml", dir.path()), None);
+    }
 
     /// The owner's report on #839: doctor compared a recipe imported to the forge with
     /// GitHub's frozen main. A repository on a Forgejo profile is read from that forge's

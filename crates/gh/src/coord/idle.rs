@@ -256,6 +256,7 @@ mod tests {
             free_measured: false,
             updated_at: utc_stamp(now),
             accounts_capable: false,
+            seat_builds: None,
         }
     }
 

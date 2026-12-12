@@ -82,6 +82,7 @@ async fn setup(b: &Bus) -> (crate::Settings, Seat, Seat, Seat) {
         updated_at: utc_now_stamp(),
         bridge: None,
         accounts_capable: false,
+        seat_builds: None,
     })
     .await
     .unwrap();
@@ -139,7 +140,7 @@ async fn ready_routes_once_with_or_without_a_sender_pool() {
         let mut n = ready(&s, &author, HEAD);
         n.recipient = s.controller.clone();
         n.issue = 7;
-        crate::routing::redirect(&sender, &mut n, None).unwrap();
+        crate::routing::redirect(&sender, &mut n, &[]).unwrap();
         assert_eq!(
             &n.recipient,
             if local_pool {

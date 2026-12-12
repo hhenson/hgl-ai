@@ -691,6 +691,8 @@ impl crate::exec::Gh for Racing {
 
 #[path = "tests/live/alerts.rs"]
 mod alerts;
+#[path = "tests/live/at_ready.rs"]
+mod at_ready;
 #[path = "tests/live/authors.rs"]
 mod authors;
 #[path = "tests/live/bot.rs"]
@@ -719,6 +721,8 @@ mod intake;
 mod intent;
 #[path = "tests/live/landing.rs"]
 mod landing;
+#[path = "tests/live/landing_times.rs"]
+mod landing_times;
 #[path = "tests/live/lock.rs"]
 mod lock;
 #[path = "tests/live/merge_ready.rs"]
@@ -752,6 +756,10 @@ mod power;
 #[cfg(feature = "integration-tests")]
 #[path = "tests/live/routing_tiers.rs"]
 mod routing_tiers;
+
+#[cfg(feature = "integration-tests")]
+#[path = "tests/live/review_sets.rs"]
+mod review_sets;
 
 #[cfg(feature = "integration-tests")]
 #[path = "tests/live/bump_import.rs"]

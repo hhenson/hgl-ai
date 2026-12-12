@@ -12,6 +12,7 @@ loop	crates/seats/src/usage.rs	2	S4e (#1399): bridge periodic usage poll and log
 loop	crates/console/src/digest.rs	2	S3 (#1020): console hourly Slack digest loop (digest::run)
 loop	crates/console/src/service.rs	2	S3 (#1020): controller tick_loop and hourly p2 batch_loop
 loop	crates/gh/src/coord.rs	2	A3 (#1012): coordinator forge polling rounds (coord::run_with_hook)
+loop	crates/gh/src/builds/at_ready.rs	1	A2 (#1741): the coordinator's look at Ready notes, every 10 s so a gate build is asked within a minute of Ready (at_ready::watch)
 loop	crates/gh/src/disk_watch.rs	1	S2 (#1019): coordinator disk stall watchdog (disk_watch::run)
 loop	crates/gh/src/tasks.rs	2	A3 (#1012), S2 (#1019): coordinator tasks loop (tasks::run, A3 #1012) and controller inbox watchdog (inbox_watch::run, S2 #1019)
 loop	crates/hgl-ai/src/cmd/gh.rs	3	A3 (#1012), Z1 (#1058): coordinator retry loop (run_coordinator, A3 #1012) and retired bot poller (run_github_inner, Z1 #1058)

@@ -1,0 +1,21 @@
+#!/bin/sh
+# Test `git` for a remote whose fetch fails or answers nothing, run as `git` through a
+# symlink in a per-test directory that the fake ssh's `path` file puts ahead of PATH. The
+# test's files sit beside the symlink: `fetch-failure` (a fetch fails with an
+# authentication error) and `empty-fetch` (a fetch, rev-parse --verify and cat-file -e
+# succeed with no output). It is checked in, so no test writes an executable while other
+# test threads fork (hgl-ai#1811).
+d=$(dirname "$0")
+real=$(PATH=${PATH#*:} command -v git)
+case "$*" in
+  *fetch*origin*)
+    if [ -f "$d/fetch-failure" ]; then
+      echo "SSH warning" >&2
+      echo "fatal: authentication required" >&2
+      exit 128
+    fi
+    if [ -f "$d/empty-fetch" ]; then exit 0; fi ;;
+  *rev-parse*--verify*|*cat-file*-e*)
+    if [ -f "$d/empty-fetch" ]; then exit 0; fi ;;
+esac
+exec "$real" "$@"

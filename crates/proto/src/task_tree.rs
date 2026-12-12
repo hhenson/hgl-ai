@@ -32,6 +32,19 @@ pub struct TaskFile {
     /// Review trees: files that did not merge; empty when `head` merged onto `main`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conflicts: Vec<String>,
+    /// Review trees: the request's round, earlier head and findings (hgl-ai#1798). A tree
+    /// made for a request without one has none and is not told a round.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stamp: Option<crate::ReviewStamp>,
+    /// Review trees: the stamp's earlier head is in the checkout, so
+    /// `git diff <earlier> <head>` works with no fetch. False when the commit is gone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub earlier_fetched: bool,
+    /// Review trees: the other members of the review set this tree's turn reviews
+    /// (hgl-ai#1769), each in its own review tree beside this one, in this repository.
+    /// A receipt may name any; it is stamped with that member's pull request and head.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub set: Vec<crate::SetMember>,
     /// Agent session ids by runtime, from the task's previous turns.
     #[serde(default)]
     pub sessions: BTreeMap<String, String>,
@@ -72,6 +85,14 @@ impl TaskFile {
 }
 
 impl TaskFile {
+    /// The set member a receipt body names, if it names one.
+    pub fn set_member(&self, receipt_body: &str) -> Option<&crate::SetMember> {
+        let (repo, pr) = crate::review_stamp::receipt_names(receipt_body)?;
+        self.set
+            .iter()
+            .find(|m| m.pr == pr && repo.eq_ignore_ascii_case(&self.repo))
+    }
+
     pub fn task(&self) -> TaskKey {
         TaskKey {
             repo: self.repo.clone(),
@@ -97,7 +118,12 @@ pub enum Create {
         base: Option<String>,
     },
     /// A reviewer tree: `head` merged onto `base` (default `main`), detached.
-    Review { head: String, base: Option<String> },
+    Review {
+        head: String,
+        base: Option<String>,
+        /// The request's stamp: its earlier head is fetched into the tree's clone.
+        stamp: Option<crate::ReviewStamp>,
+    },
 }
 
 /// What `Trees::remove` did, for the cleanup receipt.

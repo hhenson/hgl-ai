@@ -425,6 +425,15 @@ impl Default for GhCli {
 }
 
 impl GhCli {
+    /// The runner of a repository GitHub does not serve (hgl-ai#1220, #1738): it opens no
+    /// credential and refuses every `gh` run, so none is started for it.
+    pub fn no_github() -> Self {
+        GhCli {
+            launch: GhLaunch::NoGithub,
+            ..GhCli::default()
+        }
+    }
+
     /// Pin an explicit token to its issuing hostname, clearing cached ETags.
     pub fn with_host_token(mut self, host: impl Into<String>, token: impl Into<String>) -> Self {
         self.token = Some(token.into());

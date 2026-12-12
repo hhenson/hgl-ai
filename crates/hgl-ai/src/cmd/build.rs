@@ -288,10 +288,20 @@ enum RecipeCmd {
         #[arg(long)]
         allow_missing: bool,
     },
-    /// Check active hub recipes against `recipes/<repo>.toml` on `main`.
+    /// Check active hub recipes against `recipes/<repo>.toml` on `main`; with `--tracked`,
+    /// list the files of a checkout that no step's `paths` and no `inert` pattern names.
     Check {
-        #[arg(value_parser = crate::cmd::repo_arg)]
+        #[arg(value_parser = crate::cmd::repo_arg, conflicts_with = "tracked")]
         repo: Option<String>,
+        /// The checkout whose tracked files to list (no hub needed); needs `--recipe`.
+        #[arg(long, value_name = "DIR", requires = "recipe")]
+        tracked: Option<PathBuf>,
+        /// The recipe file the tracked files are read against.
+        #[arg(long, value_name = "FILE", requires = "tracked")]
+        recipe: Option<PathBuf>,
+        /// Fail when a tracked file is named by no step and no `inert` pattern.
+        #[arg(long, requires = "tracked")]
+        strict: bool,
     },
 }
 
@@ -906,8 +916,8 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         let p = Platform::current().map_or("linux", Platform::as_str);
         return Err(NotReady(format!(
             "a build detached inside an agent turn ends with the turn; hand it to this \
-             host's builder, which outlives the turn: `hgl-ai build run --platform {p} \
-             --detach` (then `build wait ID`), or run it without --detach"
+             host's builder, which outlives the turn: `hgl-ai build run --platform {p}` \
+             (its receipt starts your next turn with the summary), or run it without --detach"
         ))
         .into());
     }
@@ -983,6 +993,16 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
             eprintln!("detached; `hgl-ai build wait {id}` prints the summary");
         }
         return Ok(EXIT_OK);
+    }
+    let role = std::env::var("HGL_AI_ROLE").ok();
+    if holds_turn_applies(in_turn, role.as_deref(), &a)
+        && let (Some(c), Some(b)) = (&cfg, &bus)
+    {
+        // hgl-ai#1797: tell the seat the build holds its turn; it still runs.
+        let builders = b.builders().await.unwrap_or_default();
+        if let Some(line) = holds_turn_line(&builders, &c.host) {
+            eprintln!("{line}");
+        }
     }
     std::fs::create_dir_all(&run_dir)?;
     let foreground = if let Some(config) = cfg.as_ref().filter(|_| bus.is_some()) {
@@ -1167,8 +1187,27 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     Ok(s.status.exit_code())
 }
 
-#[cfg(test)]
 use hgl_ai_build::request::choose;
+
+/// What a foreground build of a whole recipe in an implementor's turn prints when this
+/// host has a registered builder (hgl-ai#1797).
+const HOLDS_TURN: &str =
+    "hgl-ai: this build holds the turn; `[builder] worktree = true` sends it to the builder";
+
+/// A foreground build of a whole recipe (no `--steps`; not a detached child's `--id`) in
+/// an implementor's turn: the build [`HOLDS_TURN`] is for.
+fn holds_turn_applies(in_turn: bool, role: Option<&str>, a: &RunArgs) -> bool {
+    in_turn && role == Some("implementor") && a.steps.is_none() && a.id.is_none() && !a.detach
+}
+
+/// [`HOLDS_TURN`] when this host's builder (labelled `host`, this platform) is registered.
+fn holds_turn_line(
+    builders: &[hgl_ai_proto::build::BuilderRecord],
+    host: &str,
+) -> Option<&'static str> {
+    let platform = Platform::current()?;
+    choose(builders, platform, Some(host), None).map(|_| HOLDS_TURN)
+}
 pub use hgl_ai_build::request::choose_serving;
 
 async fn run_worktree(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
@@ -1225,6 +1264,7 @@ async fn run_worktree(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     };
     // Staged once a builder is chosen; `head` and `source` are the snapshot's.
     let mut job = BuildJob {
+        at_ready: false,
         train_base: Vec::new(),
         v: WORKTREE_BUILD_VERSION,
         id: id.clone(),
@@ -1338,6 +1378,7 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     let id = new_build_id();
     let reply = reply_seat(&id)?;
     let mut job = BuildJob {
+        at_ready: false,
         train_base: Vec::new(),
         v: if a.cold {
             COLD_BUILD_VERSION
@@ -1630,6 +1671,7 @@ async fn compare(ctx: &Ctx, a: CompareArgs) -> anyhow::Result<i32> {
             None => {
                 let id = new_build_id();
                 let job = BuildJob {
+                    at_ready: false,
                     train_base: Vec::new(),
                     v: if cold {
                         COLD_BUILD_VERSION
@@ -1761,14 +1803,14 @@ async fn gate(
     use hgl_ai_gh::gate::VerdictState;
     let (cfg, bus) = connect(ctx).await?;
     let s = hgl_ai_gh::Settings::from_config(&cfg)?;
-    let gh = super::gh::gh_client(&cfg, GhLaunch::Operator).await?;
+    let gh = super::gh::repo_gh_checked(&cfg, &s, repo, GhLaunch::Operator).await?;
     let builds = super::gh::gate_builds(&cfg)?;
     // A lost build (its builder gone, past its bound) is asked again on a live builder by
     // each round, as `gh land` does.
     let deadline = Instant::now() + timeout;
     let mut shown = String::new();
     loop {
-        let (head, main, states) = hgl_ai_gh::builds::gate(&gh, &s, &bus, &builds, repo, pr)
+        let (head, main, states) = hgl_ai_gh::builds::gate(&gh, &s, &bus, &builds, repo, pr, None)
             .await
             .map_err(super::gh::lift)?;
         let mut lines = format!(
@@ -2214,7 +2256,71 @@ async fn shell(ctx: &Ctx, a: ShellArgs) -> anyhow::Result<i32> {
     Ok(code)
 }
 
+/// A tracked path for output: as it is, unless it holds a control or replacement character.
+fn display_path(p: &str) -> String {
+    if p.chars()
+        .any(|c| c.is_control() || c == char::REPLACEMENT_CHARACTER)
+    {
+        format!("{p:?}")
+    } else {
+        p.to_owned()
+    }
+}
+
+/// The tracked files of `dir` that no step's `paths` and no `inert` pattern of `recipe`
+/// matches (hgl-ai#1742).
+fn unnamed_files(dir: &Path, recipe: &Recipe) -> anyhow::Result<Vec<String>> {
+    let out = Git::default()
+        .output(dir, recipe.unnamed_files_args())
+        .with_context(|| format!("git ls-files in {}", dir.display()))?;
+    if !out.ok {
+        bail!("git ls-files in {} failed", dir.display());
+    }
+    Ok(out
+        .stdout
+        .split('\0')
+        .filter(|f| !f.is_empty())
+        .map(str::to_owned)
+        .collect())
+}
+
+fn recipe_unnamed(ctx: &Ctx, dir: &Path, file: &Path, strict: bool) -> anyhow::Result<i32> {
+    let text = std::fs::read_to_string(file).with_context(|| format!("{}", file.display()))?;
+    let recipe = Recipe::parse(&text).with_context(|| format!("{}", file.display()))?;
+    let unnamed = unnamed_files(dir, &recipe)?;
+    let ok = !strict || unnamed.is_empty();
+    if ctx.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "ok": ok,
+                "enforced": recipe.inert.is_some(),
+                "unnamed": unnamed,
+            }))?
+        );
+    } else {
+        for f in &unnamed {
+            println!("{}", display_path(f));
+        }
+        if unnamed.is_empty() {
+            println!("every tracked file is named by a step or an inert pattern");
+        } else if recipe.inert.is_none() {
+            eprintln!("hgl-ai: the recipe has no `inert` list: these files select no step");
+        }
+    }
+    Ok(if ok { EXIT_OK } else { EXIT_FAIL })
+}
+
 async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
+    if let RecipeCmd::Check {
+        tracked: Some(dir),
+        recipe: Some(file),
+        strict,
+        ..
+    } = &a.cmd
+    {
+        return recipe_unnamed(ctx, &std::path::absolute(dir)?, file, *strict);
+    }
     let (cfg, bus) = connect(ctx).await?;
     let repo_or = |r: Option<String>| -> anyhow::Result<String> {
         let src = source_dir(None)?;
@@ -2439,7 +2545,7 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
                 }
             }
         }
-        RecipeCmd::Check { repo } => {
+        RecipeCmd::Check { repo, .. } => {
             let active = match repo {
                 Some(repo) => {
                     let key = hgl_ai_proto::build::recipe_key(&repo);
@@ -2493,7 +2599,7 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
                 return Ok(EXIT_OK);
             }
             let mut results = Vec::with_capacity(active.len());
-            let sources = super::doctor::PortFiles::new();
+            let sources = super::doctor::PortFiles::for_recipe_check();
             for item in &active {
                 results
                     .push(hgl_ai_install::doctor::check_active_recipe(&cfg, item, &sources).await);
@@ -2781,6 +2887,59 @@ mod tests {
         state.progress(&s);
         mark_turn_interruption(&mut s, &state);
         assert_eq!(s.status, BuildStatus::Stopped);
+    }
+
+    #[derive(clap::Parser)]
+    struct RunCli {
+        #[command(flatten)]
+        a: RunArgs,
+    }
+
+    fn run_args(args: &[&str]) -> RunArgs {
+        use clap::Parser as _;
+        RunCli::try_parse_from(std::iter::once("run").chain(args.iter().copied()))
+            .unwrap()
+            .a
+    }
+
+    /// hgl-ai#1797: only an implementor's whole-recipe foreground build in a turn.
+    #[test]
+    fn holds_turn_applies_to_an_implementors_whole_build_in_a_turn() {
+        let whole = run_args(&[]);
+        assert!(holds_turn_applies(true, Some("implementor"), &whole));
+        assert!(!holds_turn_applies(false, Some("implementor"), &whole));
+        assert!(!holds_turn_applies(true, Some("reviewer"), &whole));
+        assert!(!holds_turn_applies(true, None, &whole));
+        let steps = run_args(&["--steps", "fmt,clippy"]);
+        assert!(!holds_turn_applies(true, Some("implementor"), &steps));
+        let child = run_args(&["--id", "20261211-120000-abcdef"]);
+        assert!(!holds_turn_applies(true, Some("implementor"), &child));
+        let detached = run_args(&["--detach"]);
+        assert!(!holds_turn_applies(true, Some("implementor"), &detached));
+    }
+
+    /// hgl-ai#1797: the line prints only when this host's own builder is registered.
+    #[test]
+    fn holds_turn_line_names_the_builder_setting_when_the_host_has_a_builder() {
+        let Some(platform) = Platform::current() else {
+            return;
+        };
+        let line = holds_turn_line(&[rec("host-a", platform, true, 0)], "host-a");
+        assert_eq!(
+            line,
+            Some(
+                "hgl-ai: this build holds the turn; `[builder] worktree = true` sends it to \
+                 the builder"
+            )
+        );
+        assert_eq!(holds_turn_line(&[], "host-a"), None);
+        assert_eq!(
+            holds_turn_line(&[rec("host-b", platform, true, 0)], "host-a"),
+            None
+        );
+        let mut retired = rec("host-a", platform, true, 0);
+        retired.state = "retired".into();
+        assert_eq!(holds_turn_line(&[retired], "host-a"), None);
     }
 
     fn rec(label: &str, platform: Platform, reachable: bool, busy: u32) -> BuilderRecord {

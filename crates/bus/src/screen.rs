@@ -8,10 +8,11 @@ use async_nats::jetstream::{
     message::StreamMessage,
     stream::{DirectGetErrorKind, LastRawMessageErrorKind, Stream},
 };
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt};
 use hgl_ai_proto::{
-    HUB_API_PREFIX, KEY_DECISIONS, KV_SCREEN, KV_STATE, Note, STREAM_NOTES, parse_stamp,
-    screen::{ScreenLog, ScreenRule, check_rule_id},
+    HUB_API_PREFIX, KEY_DECISIONS, KV_SCREEN, KV_STATE, KV_THREADS, Note, STREAM_NOTES,
+    parse_stamp,
+    screen::{ScreenLog, ScreenMode, ScreenRule, check_rule_id, listing::RuleCounts},
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -197,11 +198,7 @@ impl Bus {
             .map(|m| {
                 Ok(ScreenAnswer {
                     seq: decode(&key, &m)?,
-                    answered_at: chrono::DateTime::from_timestamp(
-                        m.time.unix_timestamp(),
-                        m.time.nanosecond(),
-                    )
-                    .ok_or_else(|| nats("reading a screen answer", "invalid time"))?,
+                    answered_at: message_time(&key, &m)?,
                 })
             })
             .transpose()
@@ -324,6 +321,58 @@ impl Bus {
         Ok(entries)
     }
 
+    /// One owner thread by its ID, read by a role that may get that key and nothing else
+    /// of `HGL_THREADS` (the controller's `screen-rules`, for `rule act`).
+    pub async fn thread_get_by_key<T: DeserializeOwned>(&self, id: &str) -> Result<Option<T>> {
+        let kv = self.scoped_kv(KV_THREADS, id).await?;
+        kv.get(id)
+            .await?
+            .filter(is_put)
+            .map(|m| decode(id, &m))
+            .transpose()
+    }
+
+    /// What the model's log holds for each rule: decisions, those made in shadow, and
+    /// when the first of those was logged. Delivery-stage records name no rule.
+    pub async fn screen_rule_counts(&self) -> Result<BTreeMap<String, RuleCounts>> {
+        let kv = self.screen_kv().await?;
+        let seqs: Vec<u64> = kv
+            .keys("log.")
+            .await?
+            .iter()
+            .filter_map(|key| key.parse().ok())
+            .collect();
+        let kv = &kv;
+        let entries: Vec<Option<(ScreenLog, chrono::DateTime<chrono::Utc>)>> =
+            futures::stream::iter(seqs)
+                .map(|seq| async move {
+                    let key = format!("log.{seq}");
+                    let Some(m) = kv.get(&key).await?.filter(is_put) else {
+                        return Ok(None);
+                    };
+                    let entry: ScreenLog = decode(&key, &m)?;
+                    entry.validate()?;
+                    if entry.seq != seq {
+                        return Err(nats(&key, "record sequence differs from key"));
+                    }
+                    Ok(Some((entry, message_time(&key, &m)?)))
+                })
+                .buffer_unordered(16)
+                .try_collect()
+                .await?;
+        let mut counts: BTreeMap<String, RuleCounts> = BTreeMap::new();
+        for (entry, at) in entries.into_iter().flatten() {
+            let Some(rule) = entry.rule else { continue };
+            let counts = counts.entry(rule).or_default();
+            counts.decisions += 1;
+            if entry.mode == ScreenMode::Shadow {
+                counts.shadow += 1;
+                counts.first_shadow = Some(counts.first_shadow.map_or(at, |first| first.min(at)));
+            }
+        }
+        Ok(counts)
+    }
+
     /// The decision log can be read by a role with access to that key alone.
     pub async fn decision_get(&self) -> Result<Option<StateEntry>> {
         let kv = self.scoped_kv(KV_STATE, KEY_DECISIONS).await?;
@@ -368,6 +417,11 @@ impl Bus {
         )
         .await
     }
+}
+
+fn message_time(key: &str, m: &StreamMessage) -> Result<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::from_timestamp(m.time.unix_timestamp(), m.time.nanosecond())
+        .ok_or_else(|| nats(key, "invalid time"))
 }
 
 fn matter_key(matter: &str) -> Result<String> {
