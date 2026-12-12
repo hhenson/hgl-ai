@@ -288,23 +288,32 @@ off_host_dir = "{}"
     }
 
     async fn merge(&self, token: &str) -> u16 {
-        let reply = self
-            .client
-            .send(Req::with(
+        // Forgejo also returns 405 while checking the new PR. Only the
+        // explicit permission refusal proves the merge allowlist worked.
+        let started = Instant::now();
+        loop {
+            let request = Req::with(
                 "POST",
                 format!("{API}/pulls/{}/merge", self.pr),
                 token,
                 &json!({"Do":"merge","head_commit_id":self.head}).to_string(),
-            ))
-            .await
-            .unwrap();
-        if reply.status == 405 {
-            assert_eq!(
-                reply.json().unwrap()["message"],
-                "User not allowed to merge PR"
             );
+            let reply = self.client.send(request).await.unwrap();
+            if reply.status != 405 {
+                return reply.status;
+            }
+            let body = reply.json().unwrap();
+            if body["message"] != "Please try again later" {
+                assert_eq!(body["message"], "User not allowed to merge PR");
+                return reply.status;
+            }
+            assert_eq!(self.main().await, self.base);
+            assert!(
+                started.elapsed() < Duration::from_secs(120),
+                "waiting for Forgejo to check the PR"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
         }
-        reply.status
     }
 
     // Both accounts can push a branch. The same fast-forward must fail on main.
