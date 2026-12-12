@@ -1412,6 +1412,13 @@ off_host_dir = "<backup-user>@<backup-host>:<dumps-dir>"
 # max_dump_age_secs = 7200
 ```
 
+**Note authors.** `[github] note_authors` names the fleet account of each forge that serves
+a repository: the account whose token posts the fleet's comments there (the forge's is
+`hgl-bot`; GitHub's was `hhenson-hgl-bot`). The coordinator reads Ready and the other note
+comments only from these accounts and the owner. `hgl-ai doctor` fails a forge profile that
+serves a configured repository when its `[github.profile_tokens]` token belongs to an account
+not in the list (hgl-ai#1905).
+
 1. **Install** (root, on the forge's host). `sudo hgl-ai forge install` makes the service
    user, downloads the release and checks its SHA-256 against the one published beside it
    (nothing runs from where it was downloaded), installs it under `bin_dir` with the hash

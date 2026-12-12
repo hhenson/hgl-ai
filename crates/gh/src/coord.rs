@@ -34,6 +34,7 @@ mod harvest;
 mod idle;
 mod repo_idle;
 mod tiers;
+mod unread_ready;
 
 pub use fleet_health::watch as watch_fleet_health;
 pub use harvest::watch as watch_harvest;
@@ -140,6 +141,8 @@ async fn publish(
         .map_or_else(Default::default, |e| (e.value, e.revision));
     let prev = Table::parse(&previous_table).rows;
     let trees = b.trees().await?;
+    let unread = unread_ready::reports(s, &previous_table, infos, pending);
+    pending.extend(unread);
     let queue = alerts::stage(
         b,
         s,
@@ -149,6 +152,7 @@ async fn publish(
     )
     .await?;
     let mut rendered = t.render();
+    rendered.push_str(&unread_ready::lines(infos));
     for (repo, issue, pr) in table::task_prs(&trees, infos) {
         rendered.push_str(&format!("# taskpr\t{repo}\t{issue}\t{pr}\n"));
     }

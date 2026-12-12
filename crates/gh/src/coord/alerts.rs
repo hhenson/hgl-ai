@@ -82,6 +82,21 @@ impl Entry {
         }
     }
 
+    /// A report of `note` as it is (hgl-ai#1905's unread Ready comments).
+    pub(super) fn from_note(note: Note) -> Self {
+        Self {
+            note,
+            finding: None,
+            compared_revision: None,
+            attempts: 0,
+            report: true,
+        }
+    }
+
+    pub(super) fn note(&self) -> &Note {
+        &self.note
+    }
+
     fn message_id(&self) -> String {
         let Some(revision) = self.compared_revision else {
             return self.note.msg_id();

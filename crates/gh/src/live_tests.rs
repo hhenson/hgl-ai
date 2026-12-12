@@ -740,6 +740,8 @@ mod pipeline_live;
 mod precheck;
 #[path = "tests/live/ready_checks.rs"]
 mod ready_checks;
+#[path = "tests/live/ready_comment.rs"]
+mod ready_comment;
 #[path = "tests/live/retarget.rs"]
 mod retarget;
 #[path = "tests/live/routing.rs"]
