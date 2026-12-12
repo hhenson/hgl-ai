@@ -1966,13 +1966,23 @@ mod tests {
         let started = fixture.path().join("started");
         let script = format!("#!/bin/sh\n: > '{}'\nexec sleep 600\n", started.display());
         std::thread::scope(|scope| {
-            scope.spawn(|| {
+            // Dropped when the probe returns or panics, which releases the helper even
+            // where the script never started.
+            let (probing, ended) = std::sync::mpsc::channel::<()>();
+            let (started, stop) = (&started, &stop);
+            scope.spawn(move || {
+                use std::sync::mpsc::RecvTimeoutError::Timeout;
                 while !started.exists() {
-                    std::thread::sleep(Duration::from_millis(20));
+                    if ended.recv_timeout(Duration::from_millis(20)) != Err(Timeout) {
+                        return;
+                    }
                 }
                 stop.cancel();
             });
-            assert!(podman("stopped", &script, ample, &stop).is_some());
+            let why = podman("stopped", &script, ample, stop);
+            drop(probing);
+            assert!(started.exists(), "the probe never started: {why:?}");
+            assert!(why.is_some());
         });
     }
 
