@@ -668,6 +668,99 @@ async fn usage_a_mark_never_changes_the_recovered_observation(layout: Layout) {
     assert_eq!(bus.event_find(&event.id).await.unwrap(), Some(event));
 }
 
+/// hgl-ai#1922 review round 2: the history outlives `usage_forget`, so a newer row there
+/// does not make stale an older record that won the recreated key and stopped before its
+/// publish: it reaches the history before a newer observation replaces it.
+async fn usage_a_winner_after_forget_reaches_the_history(layout: Layout) {
+    use hgl_ai_bus::UsagePut;
+    let Some(hub) = Hub::start(layout) else {
+        return;
+    };
+    let bus = hub.ready().await;
+    let noon = usage("host-1", "20261127T120000Z");
+    bus.usage_put(&noon).await.unwrap();
+    assert_eq!(bus.usage_forget(&noon.account).await.unwrap(), [noon.key()]);
+    // Another host's 11:00 reading wins the empty key, and its writer stops before the
+    // history publish.
+    let eleven = usage("host-2", "20261127T110000Z");
+    hub.raw()
+        .await
+        .get_key_value(hgl_ai_proto::KV_USAGE)
+        .await
+        .unwrap()
+        .put(eleven.key(), serde_json::to_vec(&eleven).unwrap().into())
+        .await
+        .unwrap();
+    let one = usage("host-1", "20261127T130000Z");
+    assert!(matches!(
+        bus.usage_put(&one).await.unwrap(),
+        UsagePut::Written { .. }
+    ));
+    assert_eq!(
+        usage_rows(&bus, &one.subject()).await,
+        [noon.clone(), eleven.clone(), one.clone()]
+    );
+    assert_eq!(
+        usage_events(&bus).await,
+        [&noon, &eleven, &one].map(hgl_ai_proto::Event::for_usage)
+    );
+}
+
+/// hgl-ai#1922 review round 2: a writer held after its KV commit, at its history
+/// publish, while another login publishes and marks its record and a newer observation
+/// of the login follows, resumes past both duplicate windows without a second row or
+/// event.
+async fn usage_a_resumed_writer_never_duplicates_its_row(layout: Layout) {
+    use hgl_ai_bus::UsagePut;
+    let Some(hub) = Hub::start(layout) else {
+        return;
+    };
+    let bus = hub.ready().await;
+    let js = hub.raw().await;
+    short_duplicate_windows(&js).await;
+    let login = |id: &str, at: &str| {
+        let mut r = usage("host-1", at);
+        r.account = hgl_ai_proto::account_fingerprint(id);
+        r
+    };
+    let a = login("a", "20261127T100000Z");
+    let proxy = SlowAck::start(&hub.url).await;
+    let slow = hub.connect_at(&proxy.url, HubRole::Seat).await;
+    let (seen, release) = proxy.hold_next_outbound(a.subject());
+    let task = {
+        let a = a.clone();
+        tokio::spawn(async move { slow.usage_put(&a).await })
+    };
+    tokio::time::timeout(LONG, seen)
+        .await
+        .expect("the writer publishes after its KV commit")
+        .unwrap();
+    // Another login of the host publishes `a` and marks it; a newer `a` follows.
+    let b = login("b", "20261127T110000Z");
+    bus.usage_put(&b).await.unwrap();
+    assert_eq!(bus.usage_supersede(&b).await.unwrap(), [a.key()]);
+    let newer_a = login("a", "20261127T120000Z");
+    assert!(matches!(
+        bus.usage_put(&newer_a).await.unwrap(),
+        UsagePut::Written { .. }
+    ));
+    expire_duplicate_windows(&js).await;
+    release.send(()).unwrap();
+    let put = task.await.unwrap().unwrap();
+    assert_eq!(
+        usage_rows(&bus, &a.subject()).await,
+        [a.clone(), newer_a.clone()]
+    );
+    assert_eq!(
+        usage_events(&bus).await,
+        [&b, &a, &newer_a].map(hgl_ai_proto::Event::for_usage)
+    );
+    assert!(
+        matches!(put, UsagePut::Written { history_seq: 0, .. }),
+        "{put:?}"
+    );
+}
+
 /// hgl-ai#1585: a host's report marks only its logins it observed before it, so a late or
 /// stale report never hides the login the host reported last, whatever order the reports
 /// complete in; in one second, the later write is the current login (hgl-ai#1922).
@@ -799,4 +892,6 @@ live_cases! { shared_token: Token, single_account: Users, role_accounts: Account
     usage_a_stale_read_never_republishes_a_replaced_observation,
     usage_only_a_winning_record_reaches_the_history,
     usage_a_mark_never_changes_the_recovered_observation,
+    usage_a_winner_after_forget_reaches_the_history,
+    usage_a_resumed_writer_never_duplicates_its_row,
 } }
