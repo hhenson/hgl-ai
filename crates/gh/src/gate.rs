@@ -1320,7 +1320,8 @@ pub(crate) fn bound_receipt(
 }
 
 pub(crate) fn independent_clean(r: &SeenReceipt, authors: &[Family]) -> bool {
-    r.receipt.reviewer.as_str() == r.sender
+    !authors.is_empty()
+        && r.receipt.reviewer.as_str() == r.sender
         && r.receipt.verdict == Verdict::Clean
         && !authors.contains(&r.receipt.family)
 }
@@ -1337,7 +1338,7 @@ fn carry_verdicts(f: &Facts) -> BTreeMap<&str, Verdict> {
         if r.receipt.reviewer.as_str() != r.sender || hgl_ai_proto::check_head(head).is_err() {
             continue;
         }
-        if authors.is_some_and(|authors| !authors.is_empty() && independent_clean(r, authors)) {
+        if authors.is_some_and(|authors| independent_clean(r, authors)) {
             verdicts.insert(head, Verdict::Clean);
         } else if r.receipt.verdict == Verdict::Findings {
             verdicts.entry(head).or_insert(Verdict::Findings);

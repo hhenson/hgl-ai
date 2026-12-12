@@ -286,6 +286,7 @@ async fn the_same_tree_after_a_landing_ahead_reuses_the_verdict() {
     let moved = hgl_ai_build::request::BuildMove {
         through: u64::MAX - 1,
         job: BuildJob {
+            worktree_trigger: None,
             at_ready: false,
             train_base: Vec::new(),
             v: hgl_ai_proto::build::BUILD_VERSION,
@@ -492,9 +493,10 @@ async fn a_lost_running_with_a_queued_replacement_is_asked_once() {
         r.state(Some(&builds), &r.head, &r.m1).await,
         VerdictState::Building("building 20261127-120000-ffffff on parked".into())
     );
-    // r3's minor: that build, stopped and queued again, with `parked` now draining: lost,
-    // and asked of another builder (here none is live).
+    // A drain retains even a stopped and requeued build. An unreachable active
+    // builder still triggers the existing recovery path.
     let job = BuildJob {
+        worktree_trigger: None,
         at_ready: false,
         train_base: Vec::new(),
         v: hgl_ai_proto::build::BUILD_VERSION,
@@ -521,6 +523,13 @@ async fn a_lost_running_with_a_queued_replacement_is_asked_once() {
     hgl_ai_build::store::run_put(&r.b, &hgl_ai_build::request::queued(&job, &draining))
         .await
         .unwrap();
+    assert_eq!(
+        r.state(Some(&controller_builds()), &r.head, &r.m1).await,
+        VerdictState::Building("building 20261127-120000-ffffff on parked".into())
+    );
+    let mut down = parked;
+    down.reachable = false;
+    r.b.builder_put(&down).await.unwrap();
     match r.state(Some(&controller_builds()), &r.head, &r.m1).await {
         VerdictState::Missing(Some(w)) => assert!(
             w.starts_with(
@@ -528,7 +537,7 @@ async fn a_lost_running_with_a_queued_replacement_is_asked_once() {
             ),
             "{w}"
         ),
-        other => panic!("a build queued with a draining builder held the gate: {other:?}"),
+        other => panic!("a build queued with an unreachable builder held the gate: {other:?}"),
     }
     r.stop().await;
 }
@@ -664,6 +673,8 @@ async fn gate_queue_attaches_cancels_and_recovers_without_a_heartbeat() {
         return;
     };
     let mut builder = super::train::parked_builder(&r).await;
+    let gate = hgl_ai_build::service::gate_key(&builder.label);
+    r.b.state_put(&gate, "drain").await.unwrap();
     let other = bus(&r.h).await;
     let request = async |client: &Bus, pr| {
         verdict_state(
@@ -688,6 +699,14 @@ async fn gate_queue_attaches_cancels_and_recovers_without_a_heartbeat() {
     let queued = store::runs(&r.b, None, false, 10).await.unwrap();
     assert_eq!(queued.len(), 1);
     assert_eq!(queued[0].recipe_rev, Some(r.rev().await));
+    let seen = crate::builds::observe(&r.b, "demo", 7, r.name, &r.head, &r.m1, r.rev().await)
+        .await
+        .unwrap();
+    assert_eq!(seen.state, "queued");
+    assert_eq!(seen.job.as_ref(), Some(&queued[0].id));
+    r.b.state_del(&gate).await.unwrap();
+    assert_eq!(request(&other, 7).await, first);
+    assert_eq!(notes().await.unwrap().len(), 1);
     let cancelled = store::cancel_queued(&other, &queued[0].id).await.unwrap();
     assert_eq!(cancelled.reason.as_deref(), Some(store::CANCELLED));
     assert_eq!(
@@ -1122,6 +1141,7 @@ async fn a_preexisting_builder_delivery_can_supply_another_pr_on_the_same_pair()
         ("20261127-150000-fedcba", Some(r.name.to_owned())),
     ] {
         let job = BuildJob {
+            worktree_trigger: None,
             at_ready: false,
             train_base: Vec::new(),
             v: BUILD_VERSION,
@@ -1176,6 +1196,7 @@ async fn a_pending_cold_job_is_not_adopted_by_a_warm_gate_request() {
     let b = super::train::parked_builder(&r).await;
     let id = "20261127-150000-c01d00";
     let job = BuildJob {
+        worktree_trigger: None,
         at_ready: false,
         train_base: Vec::new(),
         v: COLD_BUILD_VERSION,

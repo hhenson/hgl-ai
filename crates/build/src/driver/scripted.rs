@@ -183,6 +183,41 @@ impl Build {
     }
 }
 
+#[test]
+fn another_checkout_cannot_publish_a_pass() {
+    let exec = Script(|_: &StepSpec, _: &Path, _: &Cancel| -> StepRun {
+        panic!("a step ran on another commit")
+    });
+    let ws = Workspace {
+        src: String::new(),
+        build: String::new(),
+        tmp: String::new(),
+        job: None,
+        clone: None,
+        base_sha: None,
+        slot: false,
+    };
+    let meta = Meta {
+        builder_job: true,
+        head: Some("b".repeat(40)),
+        ..Default::default()
+    };
+    let recipe = Recipe::parse("repo='demo'\n[[step]]\nname='check'\nrun='true'\n").unwrap();
+    let s = super::drive(
+        &exec,
+        &ws,
+        &recipe,
+        &meta,
+        &Options::default(),
+        &Cancel::default(),
+        &mut |_| {},
+    )
+    .summary;
+    assert_eq!(s.status, BuildStatus::NotRun);
+    assert!(s.reason.unwrap().contains("verify the prepared checkout"));
+    assert!(s.tree.is_none());
+}
+
 /// The paths the scripted comparison reports as changed.
 const CHANGED: &str = "crates/a/src/lib.rs crates/b/tests/it.rs";
 /// Every changed path, filter or none.

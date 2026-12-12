@@ -12,11 +12,12 @@ use hgl_ai_proto::{Family, Kind, Note, Runtime, Seat, TaskClass};
 use super::archive::{self, ArchivedNote, ArchivedTurn, History};
 use super::corpus::{self, Issues, Item, TriageInput, TriageItem, TriageReference};
 use super::files::{self, AnswerLog};
+use super::fixed::Fixed;
 use super::replay::{self, Answer, Ask, Parsed};
 use super::score;
 use crate::cmd::precheck::judgement::{Model, Reply, RunStatus};
 
-fn seat(s: &str) -> Seat {
+pub(super) fn seat(s: &str) -> Seat {
     Seat::new(s).unwrap()
 }
 
@@ -36,7 +37,7 @@ fn note(
     ArchivedNote { seq, note: n }
 }
 
-fn model() -> Model {
+pub(super) fn model() -> Model {
     Model {
         seat: seat("w32"),
         binding: Resolved {
@@ -310,7 +311,9 @@ async fn triage_corpus_reads_each_issue_and_skips_the_missing_and_pull_requests(
         ),
         (3, 1, 1, 1)
     );
-    let Item::Triage(t) = &items[0];
+    let Item::Triage(t) = &items[0] else {
+        panic!("a triage item")
+    };
     assert_eq!(t.id, "triage:hgl-ai#1");
     assert_eq!(t.input.title, "Title 1");
     assert!(t.input.body.len() <= corpus::MAX_BODY && t.input.body.len() > corpus::MAX_BODY - 2);
@@ -325,9 +328,9 @@ async fn triage_corpus_reads_each_issue_and_skips_the_missing_and_pull_requests(
 // --- replay ----------------------------------------------------------------------------
 
 /// Answers in order; each call advances paused time by its delay.
-struct Script(
-    RefCell<Vec<(Duration, anyhow::Result<Reply>)>>,
-    RefCell<Vec<String>>,
+pub(super) struct Script(
+    pub(super) RefCell<Vec<(Duration, anyhow::Result<Reply>)>>,
+    pub(super) RefCell<Vec<String>>,
 );
 
 impl Ask for Script {
@@ -340,7 +343,7 @@ impl Ask for Script {
     }
 }
 
-fn reply(text: &str) -> anyhow::Result<Reply> {
+pub(super) fn reply(text: &str) -> anyhow::Result<Reply> {
     Ok(Reply {
         status: RunStatus::Complete,
         text: text.into(),
@@ -381,7 +384,7 @@ async fn run_records_each_answer_with_its_status_and_turn_time() {
     let m = model();
     let todo: Vec<_> = items.iter().collect();
     let mut got = Vec::new();
-    let summary = replay::run(&todo, &m, &seat("coordinator"), &script, |a| {
+    let summary = replay::run(&todo, &m, &seat("coordinator"), None, &script, |a| {
         got.push(a.clone());
         Ok(())
     })
@@ -433,7 +436,7 @@ async fn a_record_error_stops_the_run() {
         RefCell::default(),
     );
     let todo: Vec<_> = items.iter().collect();
-    let err = replay::run(&todo, &model(), &seat("coordinator"), &script, |_| {
+    let err = replay::run(&todo, &model(), &seat("coordinator"), None, &script, |_| {
         Err(anyhow::anyhow!("disk full"))
     })
     .await;
@@ -457,7 +460,7 @@ fn pending_skips_answered_items_and_duplicates_and_honours_the_limit() {
     let mut other = answer("triage:hgl-ai#2", RunStatus::Complete, None, 1);
     other.binding = seat("w7");
     let answers = vec![answer("triage:hgl-ai#1", RunStatus::Failed, None, 1), other];
-    let ids: Vec<_> = replay::pending(&items, &answers, &seat("w32"), Some(2))
+    let ids: Vec<_> = replay::pending(&items, &answers, &seat("w32"), None, Some(2))
         .iter()
         .map(|i| i.id().to_owned())
         .collect();
@@ -472,7 +475,9 @@ fn the_prompt_keeps_the_live_shape_and_asks_for_json_only() {
         &item(5, TaskClass::Simple, TaskClass::Simple),
         &model(),
         &seat("coordinator"),
-    );
+        None,
+    )
+    .unwrap();
     assert!(p.starts_with("You are seat `triage` (triage) on host `replay`, running claude with glm model `glm-5.3-flash`."), "{p}");
     assert!(p.contains("--- Note 1 of 1: note from coordinator to triage, hgl-ai#5"));
     assert!(p.contains("[coordinator] Intake (ROLE-3)\n- hgl-ai#5: Issue 5"));
@@ -490,14 +495,14 @@ fn the_prompt_keeps_the_live_shape_and_asks_for_json_only() {
 fn parse_requires_the_items_identity_and_a_known_class() {
     let it = item(5, TaskClass::Simple, TaskClass::Simple);
     let ok = r#"{"repo":"HGL-AI","issue":5,"class":"complex","reason":"x"}"#;
-    assert!(replay::parse(&it, ok).is_some());
+    assert!(replay::parse(&it, ok, None).is_some());
     for bad in [
         r#"{"repo":"hgl-ai","issue":5,"class":"huge","reason":"x"}"#,
         r#"{"repo":"other","issue":5,"class":"simple","reason":"x"}"#,
         r#"{"repo":"hgl-ai","issue":5,"class":"simple","reason":"x","extra":1}"#,
         "Class: simple",
     ] {
-        assert!(replay::parse(&it, bad).is_none(), "{bad}");
+        assert!(replay::parse(&it, bad, None).is_none(), "{bad}");
     }
 }
 
@@ -511,6 +516,7 @@ fn answer(item: &str, status: RunStatus, class: Option<TaskClass>, secs: u64) ->
         family: "glm".parse::<Family>().unwrap(),
         model: "glm-5.3-flash".into(),
         effort: None,
+        rules: None,
         status,
         answer: class.map(|class| Parsed::Triage {
             class,
@@ -557,7 +563,7 @@ fn score_counts_agreement_confusion_times_and_invented_facts() {
             1,
         ),
     ];
-    let card = score::score(&items, &answers);
+    let card = score::score(&items, &answers, &Fixed::default());
     assert_eq!(card.triage.len(), 1);
     let t = &card.triage[0];
     assert_eq!((t.items, t.attempted, t.complete, t.invalid), (4, 3, 2, 1));
