@@ -1874,7 +1874,7 @@ async fn read_receipts_for_owner(
     owner: &str,
     eligible: impl Fn(&ReviewReceipt) -> bool + Send,
 ) -> Result<Vec<SeenReceipt>> {
-    let mut out = Vec::new();
+    let mut out: Vec<(u64, SeenReceipt)> = Vec::new();
     let mut from = 1;
     let mut seats = vec![s.controller.clone()];
     if s.coord_seat != s.controller && !s.coord_seat.is_reserved() {
@@ -1882,22 +1882,31 @@ async fn read_receipts_for_owner(
     }
     loop {
         let (got, last) = bus.read_page(&seats, from, RECEIPT_WINDOW).await?;
-        // From after the last message read, a malformed one skipped included.
+        // Page by delivery sequence, but judge reviews by source sequence.
         let Some(last) = last else {
-            return Ok(out);
+            out.sort_by_key(|(seq, _)| *seq);
+            return Ok(out.into_iter().map(|(_, seen)| seen).collect());
         };
         from = last + 1;
         for sn in got {
             let receipt = state::bound_receipt(owner, &sn.note, sn.note.recipient == s.controller);
             if let Some(r) = receipt.filter(&eligible) {
+                let seq = if r.kind == ReceiptKind::Review {
+                    crate::routing::review_sequence(sn.seq, sn.msg_id.as_deref())
+                } else {
+                    sn.seq
+                };
                 let seen = SeenReceipt {
                     sender: sn.note.sender.to_string(),
                     receipt: r,
                 };
-                // Preserve the latest sequence even if a reviewer reissues an
-                // identical clean receipt after intervening findings.
-                out.retain(|prior| prior != &seen);
-                out.push(seen);
+                // A genuine reissue can supersede a finding. A delayed copy
+                // must neither supersede it nor roll back a newer reissue.
+                if let Some((latest, _)) = out.iter_mut().find(|(_, prior)| *prior == seen) {
+                    *latest = (*latest).max(seq);
+                } else {
+                    out.push((seq, seen));
+                }
             }
         }
     }

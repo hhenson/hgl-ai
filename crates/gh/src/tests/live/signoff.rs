@@ -500,16 +500,14 @@ async fn same_patch_carries_a_review_across_two_merges_only_after_a_fresh_signof
         )
     };
     sign(&reviewed).await;
-    send_receipt(
-        &s,
-        &b,
-        "r3",
-        "r3",
-        &reviewed,
-        ReceiptKind::Review,
-        Family::Gemini,
-    )
-    .await;
+    let mut review = state::parse_receipt(&fixture("receipt.json")).unwrap();
+    review.repo = "alpha".into();
+    review.reviewer = Seat::new("r3").unwrap();
+    review.head.clone_from(&reviewed);
+    review.family = Family::Gemini;
+    let mut original = receipt_note(&s, "r3", &review);
+    original.recipient = s.coord_seat.clone();
+    let source = b.send(&original).await.unwrap().seq;
     assert!(
         evaluate(&gh, &s, &b, &head)
             .await
@@ -540,24 +538,43 @@ async fn same_patch_carries_a_review_across_two_merges_only_after_a_fresh_signof
     assert!(allowed.line.contains(&format!(
         "receipt carried from {reviewed} over shared files rule: same patch"
     )));
-    // A newer finding revokes carry. The same reviewer may clear it by
-    // reissuing the identical independent clean receipt.
-    let mut review = gate::receipts(&b, &s, "alpha", 7)
+    // Land check and the gate must agree even if the original review
+    // reaches the controller only after a newer finding.
+    let latest_clean = async || {
+        use crate::land::check::{Seats, clean_at, read_evidence};
+        let evidence = read_evidence(&b, &s, &Seats::from_hosts(&b.hosts().await.unwrap()))
+            .await
+            .unwrap();
+        clean_at(
+            &evidence[&("alpha".into(), 7)],
+            &reviewed,
+            &Default::default(),
+            &Default::default(),
+        )
+        .unwrap()
+        .seq
+    };
+    review.verdict = hgl_ai_proto::Verdict::Findings;
+    let finding = b.send(&receipt_note(&s, "r3", &review)).await.unwrap().seq;
+    original.recipient = s.controller.clone();
+    let copy = b
+        .send_with_id(&original, &crate::routing::routed_id(source))
         .await
         .unwrap()
-        .pop()
-        .unwrap()
-        .receipt;
-    review.verdict = hgl_ai_proto::Verdict::Findings;
-    b.send(&receipt_note(&s, "r3", &review)).await.unwrap();
+        .seq;
+    assert!(source < finding && finding < copy);
+    assert_eq!(latest_clean().await, source);
     assert_eq!(
         evaluate(&gh, &s, &b, &head).await.kind(),
         gate::Kind::Blocked
     );
-    review.verdict = hgl_ai_proto::Verdict::Clean;
-    b.send_with_id(&receipt_note(&s, "r3", &review), "new-clean-review")
+    // A genuine reissue of the very same payload clears the finding.
+    let reissued = b
+        .send_with_id(&original, "new-clean-review")
         .await
-        .unwrap();
+        .unwrap()
+        .seq;
+    assert_eq!(latest_clean().await, reissued);
     assert_eq!(
         evaluate(&gh, &s, &b, &head).await.kind(),
         gate::Kind::WouldMerge

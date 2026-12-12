@@ -288,7 +288,10 @@ pub fn evidence(
     seats: &Seats,
 ) -> BTreeMap<(String, u64), Evidence> {
     let mut out: BTreeMap<(String, u64), Evidence> = BTreeMap::new();
-    for StreamNote { seq, note, .. } in notes {
+    for StreamNote {
+        seq, note, msg_id, ..
+    } in notes
+    {
         if let Some(r) = crate::gate::bound_receipt(owner, &note, note.recipient == *controller) {
             let entry = out.entry((repo_key(&r.repo), r.pr)).or_default();
             let head = r.head.to_ascii_lowercase();
@@ -298,7 +301,7 @@ pub fn evidence(
                         != Some(false) =>
                 {
                     entry.reviews.push(Review {
-                        seq,
+                        seq: crate::routing::review_sequence(seq, msg_id.as_deref()),
                         reviewer: r.reviewer.to_string(),
                         family: r.family,
                         head,

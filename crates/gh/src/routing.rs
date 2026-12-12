@@ -320,7 +320,7 @@ impl History {
                 // A forwarded copy is the original with another recipient: it answers
                 // only what the original answered, so it keeps the original's sequence,
                 // whether or not the original is still retained.
-                let seq = forwarded_from(id).map_or(item.seq, |source| source.min(item.seq));
+                let seq = review_sequence(item.seq, id);
                 let seq = *past.originals.entry(original(n)).or_insert(seq);
                 let review = (head, n.sender.clone());
                 // An answer to a superseded request does not finish another round.
@@ -448,6 +448,12 @@ pub(crate) fn routed_id(seq: u64) -> String {
 /// only make a receipt older, which leaves a request out.
 fn forwarded_from(id: Option<&str>) -> Option<u64> {
     id?.strip_prefix("coord-routing-")?.parse().ok()
+}
+
+/// A delayed coordinator copy still answers at its source sequence. The
+/// message ID can never place a receipt later than its actual delivery.
+pub(crate) fn review_sequence(delivery: u64, id: Option<&str>) -> u64 {
+    forwarded_from(id).map_or(delivery, |source| source.min(delivery))
 }
 
 /// A validated receipt's identity apart from its recipient and redundant task fields.
