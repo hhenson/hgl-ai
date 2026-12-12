@@ -1565,13 +1565,17 @@ impl<F: Forge> Gather<'_, F> {
         let patch = same_patch.as_ref().ok().and_then(Option::as_ref);
         let threads = self.threads(pr, head.as_deref(), parent, patch).await;
         let owner_question = Box::pin(self.owner_question(&pull)).await;
-        let (verdicts, rest) = if include_gate {
-            (
-                self.verdicts(pr, head.as_deref(), &changes).await,
-                Box::pin(self.rest(pr, head.as_deref(), &pull)).await,
-            )
+        // The ahead queue skips item 5, but trial E needs landing-tree passes
+        // to establish the carried review in item 2.
+        let verdicts = if include_gate || patch.is_some() {
+            self.verdicts(pr, head.as_deref(), &changes).await
         } else {
-            (Err("gate not requested".into()), Rest::default())
+            Err("gate not requested".into())
+        };
+        let rest = if include_gate {
+            Box::pin(self.rest(pr, head.as_deref(), &pull)).await
+        } else {
+            Rest::default()
         };
         Ok(Facts {
             repo: repo.to_owned(),

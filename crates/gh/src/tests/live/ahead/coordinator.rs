@@ -99,6 +99,69 @@ impl Rig {
 }
 
 #[tokio::test]
+async fn same_patch_review_admits_the_leader_and_builds_its_follower_only_after_a_pass() {
+    let mut t = Rig::start(false).await;
+    let seed = &t.r.seed;
+    // Main and the reviewed branch touch opposite ends of the same file.
+    let base = commit_on(
+        seed,
+        "main",
+        &t.main,
+        "rule",
+        "one\na\nb\nc\nd\ne\nf\ng\nlast\n",
+    );
+    let reviewed = commit_on(
+        seed,
+        "feature",
+        &base,
+        "rule",
+        "pr\na\nb\nc\nd\ne\nf\ng\nlast\n",
+    );
+    t.main = commit_on(
+        seed,
+        "main",
+        &base,
+        "rule",
+        "one\na\nb\nc\nd\ne\nf\ng\nnew\n",
+    );
+    git(seed, &["checkout", "feature"]);
+    git(seed, &["merge", "--no-edit", "main"]);
+    git(seed, &["push", "origin", "feature"]);
+    t.r.head = git(seed, &["rev-parse", "HEAD"]);
+    let tree = git(seed, &["rev-parse", "HEAD^{tree}"]);
+    t.review(7, &reviewed, Verdict::Clean).await;
+    t.review(8, &t.b, Verdict::Clean).await;
+    assert!(matches!(
+        t.gate(&t.main, 7).await,
+        VerdictState::Building(_)
+    ));
+    let mut coord = Coordinator::default();
+    t.reconcile(&mut coord, false).await.unwrap();
+    assert_eq!(
+        t.snapshot().await["targets"],
+        json!([{"pr":8,"expected":t.b}])
+    );
+    let jobs = t.jobs().await;
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].issue, 7);
+    t.finish(&jobs[0], &json!(tree), BuildStatus::Pass).await;
+    t.reconcile(&mut coord, false).await.unwrap();
+    assert_eq!(
+        t.snapshot().await["targets"],
+        json!([
+            {"pr":7,"expected":t.r.head}, {"pr":8,"expected":t.b}
+        ])
+    );
+    let jobs = t.jobs().await;
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs[1].issue, 8);
+    // The leader already contains main, so the follower builds directly on its head.
+    assert_eq!(jobs[1].base.as_ref(), Some(&t.r.head));
+    assert!(jobs[1].train_base.is_empty());
+    t.r.stop().await;
+}
+
+#[tokio::test]
 async fn clean_receipts_drive_replacements_and_a_landing_preserves_running_work() {
     let mut t = Rig::start(false).await;
     let mut coord = Coordinator::default();

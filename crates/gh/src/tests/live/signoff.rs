@@ -451,96 +451,23 @@ async fn disjoint_train_merge_carries_signoff_and_preserves_reviewer_independenc
     );
 }
 
-fn github_at(
-    repo: &str,
-    head: &str,
-    main: &str,
-    parents: &[&str],
-    tree: Option<&str>,
-    owner_approved: bool,
-) -> FakeGh {
-    let mut pr = crate::testutil::json("pr-open.json");
-    pr["head"]["sha"] = json!(head);
-    pr["head"]["repo"]["full_name"] = json!(format!("hhenson/{repo}"));
-    pr["base"]["sha"] = json!(main);
-    let reviews = if owner_approved {
-        json!([{"user":{"login":"hhenson"}, "state":"APPROVED", "commit_id":head}])
-    } else {
-        json!([])
-    };
-    let parents: Vec<_> = parents.iter().map(|sha| json!({"sha":sha})).collect();
-    FakeGh::default()
-        .on("closingIssuesReferences", r#"{"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"nodes":[],"pageInfo":{"hasNextPage":false}}}}}}"#)
-        .on("issues/7/labels?", "[]")
-        .on("issues/980/labels?", "[]")
-        .on("pulls/7/reviews?", &reviews.to_string())
-        .on("issues/7/comments?", "[]")
-        .on("issues/7/comments", "{}")
-        .on("pulls/7/files", &fixture("pr-files.json"))
-        .on(
-            "Accept: application/vnd.github.v3.diff",
-            &fixture("pr.diff"),
-        )
-        .on(
-            &format!("api repos/hhenson/{repo}/pulls/7"),
-            &pr.to_string(),
-        )
-        .on(
-            "git/ref/heads/main",
-            &json!({"object":{"sha":main}}).to_string(),
-        )
-        .on(
-            "reviewThreads",
-            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}"#,
-        )
-        .on("compare/", r#"{"ahead_by":0,"files":[]}"#)
-        .on("check-runs", r#"{"total_count":0,"check_runs":[]}"#)
-        .on("/status?per_page", r#"{"total_count":0,"statuses":[]}"#)
-        .on(
-            "git/commits/",
-            &json!({"sha":head, "parents":parents, "tree":{"sha":tree}}).to_string(),
-        )
-}
-
-async fn evaluate_github(gh: &FakeGh, s: &crate::Settings, b: &Bus, head: &str) -> gate::Outcome {
-    let pr = gate::fetch_pr(gh, s, "alpha", 7).await.unwrap();
-    gate::evaluate(
-        gh,
-        s,
-        Some(b),
-        "alpha",
-        7,
-        head,
-        pr,
-        &Opts {
-            train: true,
-            ..Opts::default()
-        },
-        false,
-        None,
-        None,
-    )
-    .await
-    .unwrap()
-}
-
 #[tokio::test]
 async fn same_patch_carries_a_review_across_two_merges_only_after_a_fresh_signoff_and_build() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
-    let mut s = owner_bar();
+    let s = owner_bar();
     register_seats(&b, &s).await;
     bind_pr_task(&b, "alpha").await;
-    let dir = tempfile::tempdir().unwrap();
-    s.clone_url = dir.path().to_str().unwrap().into();
-    let git = |args: &[&str]| git(dir.path(), args);
+    let (mut fx, repos) = forgejo::mergeable();
+    fx.s.gates.clone_from(&s.gates);
+    let git = |args: &[&str]| git(&repos.work, args);
     let commit = |text: &str| {
-        std::fs::write(dir.path().join("rule"), text).unwrap();
+        std::fs::write(repos.work.join("rule"), text).unwrap();
         git(&["add", "rule"]);
         git(&["commit", "-m", "rule"]);
         git(&["rev-parse", "HEAD"])
     };
-    git(&["init", "--quiet", "-b", "main"]);
+    git(&["switch", "main"]);
     commit("one\na\nb\nc\nd\ne\nf\ng\nlast\n");
     git(&["switch", "-c", "pr"]);
     let reviewed = commit("pr\na\nb\nc\nd\ne\nf\ng\nlast\n");
@@ -548,14 +475,32 @@ async fn same_patch_carries_a_review_across_two_merges_only_after_a_fresh_signof
     commit("one\na\nb\nc\nd\ne\nf\ng\nnew\n");
     git(&["switch", "pr"]);
     git(&["merge", "--no-edit", "main"]);
-    let parent = git(&["rev-parse", "HEAD"]);
     git(&["switch", "main"]);
     let main = commit("one\na\nb\nc\nd\ne\nf\ng\nlater\n");
     git(&["switch", "pr"]);
     git(&["merge", "--no-edit", "main"]);
     let head = git(&["rev-parse", "HEAD"]);
     let tree = git(&["rev-parse", "HEAD^{tree}"]);
-    let gh = github_at("alpha", &head, &main, &[&parent, &main], Some(&tree), false);
+    git(&[
+        "push",
+        repos.forge.to_str().unwrap(),
+        "main",
+        "pr:refs/heads/pr",
+    ]);
+    git(&["push", repos.mirror.to_str().unwrap(), "main"]);
+    super::git(&repos.forge, &["update-ref", "refs/pull/7/head", &head]);
+    fx.api.set(|r| {
+        let pr = r.pulls.get_mut(&7).unwrap();
+        pr.head.clone_from(&head);
+        pr.base = Some(main.clone());
+        pr.files = vec![json!({"filename":"rule","status":"changed","additions":1,"deletions":1})];
+        pr.diff = format!("{}\n", git(&["diff", &main, &head]));
+    });
+    // Trial E fetches history over smart HTTP. The fixture serves the same bare repo
+    // directly for the final Git push once there is an exact review.
+    let http = super::git_http::GitHttp::start(repos.forge.clone()).await;
+    let remote = &mut fx.s.resolved_repos.get_mut("alpha").unwrap().clone_url;
+    let local = std::mem::replace(remote, http.url.clone());
     let sign = |at| {
         send_receipt(
             &s,
@@ -577,22 +522,22 @@ async fn same_patch_carries_a_review_across_two_merges_only_after_a_fresh_signof
     original.recipient = s.coord_seat.clone();
     let source = b.send(&original).await.unwrap().seq;
     assert!(
-        evaluate_github(&gh, &s, &b, &head)
+        evaluate(&fx, &b, &head)
             .await
             .line
             .contains("needs architect sign-off")
     );
     sign(&head).await;
-    s.gates.get_mut("alpha").unwrap().verdicts = vec!["linux".into()];
+    fx.s.gates.get_mut("alpha").unwrap().verdicts = vec!["linux".into()];
     let (_, rev) = hgl_ai_build::store::recipe_put(&b, &GATE_RECIPE.replace("demo", "alpha"), None)
         .await
         .unwrap();
     let key = hgl_ai_proto::build::verdict_key("alpha", 7, "linux", &head, &main, rev);
-    let unknown = evaluate_github(&gh, &s, &b, &head).await;
+    let unknown = evaluate(&fx, &b, &head).await;
     assert_eq!(unknown.kind(), gate::Kind::Blocked, "{}", unknown.line);
     assert!(unknown.line.contains("no author family known"));
     register_pr_author(&b, "alpha").await;
-    let pending = evaluate_github(&gh, &s, &b, &head).await;
+    let pending = evaluate(&fx, &b, &head).await;
     assert_eq!(pending.kind(), gate::Kind::Wait, "{}", pending.line);
     assert!(!pending.approved());
     b.state_put(
@@ -601,7 +546,7 @@ async fn same_patch_carries_a_review_across_two_merges_only_after_a_fresh_signof
     )
     .await
     .unwrap();
-    let allowed = evaluate_github(&gh, &s, &b, &head).await;
+    let allowed = evaluate(&fx, &b, &head).await;
     assert_eq!(allowed.kind(), gate::Kind::WouldMerge, "{}", allowed.line);
     assert!(allowed.line.contains(&format!(
         "receipt carried from {reviewed} over shared files rule: same patch"
@@ -632,10 +577,7 @@ async fn same_patch_carries_a_review_across_two_merges_only_after_a_fresh_signof
         .seq;
     assert!(source < finding && finding < copy);
     assert_eq!(latest_clean().await, source);
-    assert_eq!(
-        evaluate_github(&gh, &s, &b, &head).await.kind(),
-        gate::Kind::Blocked
-    );
+    assert_eq!(evaluate(&fx, &b, &head).await.kind(), gate::Kind::Blocked);
     // A genuine reissue of the very same payload clears the finding.
     let reissued = b
         .send_with_id(&original, "new-clean-review")
@@ -644,23 +586,27 @@ async fn same_patch_carries_a_review_across_two_merges_only_after_a_fresh_signof
         .seq;
     assert_eq!(latest_clean().await, reissued);
     assert_eq!(
-        evaluate_github(&gh, &s, &b, &head).await.kind(),
+        evaluate(&fx, &b, &head).await.kind(),
         gate::Kind::WouldMerge
     );
     // PC-10: resume a trial E intent left before its first submission.
     // The forge definitively refuses it and still shows the PR open.
-    s.pins.clear();
     let mut prior = crate::progress::Progress::intent(&head);
     prior.same_patch = true;
     crate::progress::put_for_test(&b, "alpha", 7, &prior)
         .await
         .unwrap();
-    let at_head = |file: &str| fixture(file).replace(HEAD, &head).replace(MAIN, &main);
-    let open = at_head("pr-open.json");
-    let landing = || github_at("alpha", &head, &main, &[&parent, &main], Some(&tree), true);
-    let refused = landing()
-        .fail("merge-async", "gh: Validation Failed (HTTP 422)")
-        .approved_landing("hhenson/alpha", &head, &main, &open);
+    // Add an undeclared close after the gate's entry read. The landing adapter
+    // refuses it when confirming the target, before moving either main.
+    let reads = fx
+        .api
+        .calls()
+        .iter()
+        .filter(|c| c.path.ends_with("/pulls/7"))
+        .count();
+    fx.api.change_on_read("pulls/7", reads + 2, |r| {
+        r.pulls.get_mut(&7).unwrap().body = Some("Closes #999".into());
+    });
     let opts = land::LandOpts {
         gate: Opts {
             train: true,
@@ -670,7 +616,10 @@ async fn same_patch_carries_a_review_across_two_merges_only_after_a_fresh_signof
         notify: false,
         ..Default::default()
     };
-    let attempt = land::merge_once(&refused, &s, &b, "alpha", 7, &head, &opts)
+    let attempt = fx
+        .run(Box::pin(land::merge_once(
+            &fx.gh, &fx.s, &b, "alpha", 7, &head, &opts,
+        )))
         .await
         .unwrap();
     assert_eq!(
@@ -679,7 +628,14 @@ async fn same_patch_carries_a_review_across_two_merges_only_after_a_fresh_signof
         "{}",
         attempt.outcome.line
     );
-    assert_eq!(posts(&refused, "merge-async"), 1);
+    assert!(
+        attempt.outcome.line.contains("merge refused") && attempt.outcome.line.contains("#999"),
+        "{}",
+        attempt.outcome.line
+    );
+    assert_eq!(repos.main(), main);
+    assert!(fx.api.merged(7).is_none());
+    fx.api.set(|r| r.pulls.get_mut(&7).unwrap().body = None);
     assert!(
         crate::progress::read(&b, "alpha", 7)
             .await
@@ -687,14 +643,11 @@ async fn same_patch_carries_a_review_across_two_merges_only_after_a_fresh_signof
             .is_none()
     );
 
-    s.gates.get_mut("alpha").unwrap().carry_same_patch = false;
-    assert_eq!(
-        evaluate_github(&gh, &s, &b, &head).await.kind(),
-        gate::Kind::Blocked
-    );
+    fx.s.gates.get_mut("alpha").unwrap().carry_same_patch = false;
+    assert_eq!(evaluate(&fx, &b, &head).await.kind(), gate::Kind::Blocked);
 
     // The exact review arrives after the refusal. No trial marker may survive.
-    s.gates.get_mut("alpha").unwrap().carry_same_patch = true;
+    fx.s.gates.get_mut("alpha").unwrap().carry_same_patch = true;
     send_receipt(
         &s,
         &b,
@@ -705,27 +658,15 @@ async fn same_patch_carries_a_review_across_two_merges_only_after_a_fresh_signof
         Family::Gemini,
     )
     .await;
-    let accepted = landing().on("merge-async", MERGED_ASYNC).approved_landing(
-        "hhenson/alpha",
-        &head,
-        &main,
-        &open,
-    );
-    // The entry read is open. The read-back after the PUT shows the merge.
-    let pull = "api repos/hhenson/alpha/pulls/7";
-    accepted
-        .rules
-        .lock()
-        .unwrap()
-        .iter_mut()
-        .find(|r| r.0 == pull)
-        .unwrap()
-        .2 = true;
-    let accepted = accepted.on(pull, &at_head("pr-merged.json"));
-    let landed = land::merge_once(&accepted, &s, &b, "alpha", 7, &head, &opts)
+    fx.s.resolved_repos.get_mut("alpha").unwrap().clone_url = local;
+    let landed = fx
+        .run(Box::pin(land::merge_once(
+            &fx.gh, &fx.s, &b, "alpha", 7, &head, &opts,
+        )))
         .await
         .unwrap();
     assert!(landed.outcome.satisfied(), "{}", landed.outcome.line);
+    assert_eq!(fx.api.merged(7), Some(repos.main()));
     let log = b.state_get(state::KEY_LANDED).await.unwrap().unwrap().value;
     assert_eq!(log.lines().count(), 1);
     assert!(!log.contains("same-patch"), "{log}");
