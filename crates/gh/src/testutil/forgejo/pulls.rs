@@ -31,9 +31,15 @@ impl Repo {
     }
 
     pub(super) fn head(&self, n: u64) -> String {
-        self.local
-            .as_ref()
-            .map_or_else(|| self.pulls[&n].head.clone(), |r| r.head(n))
+        if let Some(r) = &self.local {
+            return r.head(n);
+        }
+        let p = &self.pulls[&n];
+        match (&self.refs, &p.branch) {
+            // A pull request opened through the API follows its branch.
+            (Some(refs), Some(branch)) if p.head.is_empty() => refs(branch).unwrap_or_default(),
+            _ => p.head.clone(),
+        }
     }
 
     fn pull_json(&self, n: u64) -> Value {
@@ -55,7 +61,8 @@ impl Repo {
         };
         json!({
             "id": n, "number": n, "state": if merged.is_some() { "closed" } else { "open" },
-            "merged": merged.is_some(), "mergeable": true, "draft": false,
+            // Forgejo marks a pull request whose title has the WIP prefix as a draft.
+            "merged": merged.is_some(), "mergeable": true, "draft": p.title.starts_with("WIP: "),
             "merge_commit_sha": merged, "title": p.title, "body": p.body.as_deref().unwrap_or("A change."),
             "html_url": format!("{web}/{}/pulls/{n}", self.full),
             "head": {"ref": branch, "sha": head, "repo": {"full_name": self.full}},
@@ -69,6 +76,9 @@ impl Repo {
     }
 
     pub(super) fn pulls(&mut self, req: Request<'_>, path: &[&str]) -> Reply {
+        if path.is_empty() && req.method == Method::Post {
+            return self.open_pull(req);
+        }
         if path.is_empty() && req.method == Method::Get {
             let state = query(req.url, "state").unwrap_or("open");
             return self.page(
@@ -106,12 +116,32 @@ impl Repo {
                 self.pulls.get_mut(&n).unwrap().merged = Some(id.into());
                 ok(json!({}))
             }
+            (Method::Patch, [_]) => {
+                let title = req.body.unwrap()["title"].as_str().unwrap().to_owned();
+                self.pulls.get_mut(&n).unwrap().title = title;
+                ok(self.pull_json(n))
+            }
             (Method::Post, [_, "update"]) => {
                 self.updates.push(n.to_string());
                 ok(json!({}))
             }
             _ => panic!("unexpected pull request {req:?}"),
         }
+    }
+}
+
+impl Repo {
+    /// Forgejo numbers pull requests and issues in one sequence. The new pull request's
+    /// head is its branch's tip in `refs`.
+    fn open_pull(&mut self, req: Request<'_>) -> Reply {
+        let body = req.body.unwrap();
+        assert_eq!(body["base"], "main");
+        let n = self.issues.keys().max().map_or(1, |n| n + 1);
+        let pull = self.pull(n, "");
+        pull.title = body["title"].as_str().unwrap().into();
+        pull.body = body["body"].as_str().map(str::to_owned);
+        pull.branch = Some(body["head"].as_str().unwrap().into());
+        Reply::new(201, self.pull_json(n).to_string())
     }
 }
 

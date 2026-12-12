@@ -15,12 +15,20 @@ use super::*;
 #[cfg(feature = "integration-tests")]
 use crate::exec::Output;
 #[cfg(feature = "integration-tests")]
+use crate::forge::http::{Method, Reply};
+#[cfg(feature = "integration-tests")]
 use crate::live_tests::{bus, hub};
+#[cfg(feature = "integration-tests")]
+use crate::testutil::forgejo::{Fixture, Hook, NoGh};
 
 #[cfg(feature = "integration-tests")]
 const REPO: &str = "hgl-ai";
+/// The draft the scripted GitHub opens.
 #[cfg(feature = "integration-tests")]
 const DRAFT: u64 = 99;
+/// The draft Forgejo opens: numbered after the three member pull requests.
+#[cfg(feature = "integration-tests")]
+const FORGEJO_DRAFT: u64 = 4;
 #[cfg(feature = "integration-tests")]
 const SECRET: &str = concat!("ghp_", "123456789012345678901234567890123456");
 
@@ -74,17 +82,23 @@ impl Repo {
 
     #[cfg(feature = "integration-tests")]
     fn head(&self, branch: &str) -> Option<String> {
-        let out = Command::new("git")
-            .current_dir(self.dir.path())
-            .args(["rev-parse", "--verify", &format!("refs/heads/{branch}")])
-            .output()
-            .unwrap();
-        out.status
-            .success()
-            .then(|| String::from_utf8(out.stdout).unwrap().trim().into())
+        branch_head(self.dir.path(), branch)
     }
 }
 
+#[cfg(feature = "integration-tests")]
+fn branch_head(dir: &std::path::Path, branch: &str) -> Option<String> {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .args(["rev-parse", "--verify", &format!("refs/heads/{branch}")])
+        .output()
+        .unwrap();
+    out.status
+        .success()
+        .then(|| String::from_utf8(out.stdout).unwrap().trim().into())
+}
+
+/// The scripted GitHub of the cases that stay on GitHub for #1782.
 #[cfg(feature = "integration-tests")]
 #[derive(Default)]
 struct Writes {
@@ -329,6 +343,122 @@ impl Gh for Github<'_> {
     }
 }
 
+/// The fixture's `gh`, which must not run, permitting the batch's Git push to the local
+/// repository with no token of its own (as the GitHub runner did).
+#[cfg(feature = "integration-tests")]
+struct LocalPush(NoGh);
+
+#[cfg(feature = "integration-tests")]
+impl Gh for LocalPush {
+    fn git_write_token(&self) -> Result<Option<&str>> {
+        Ok(None)
+    }
+
+    async fn exec(&self, args: Vec<String>, stdin: Option<Vec<u8>>) -> Result<Output> {
+        self.0.exec(args, stdin).await
+    }
+}
+
+/// The batch repository on Forgejo: each member an open tier-2 pull request on its branch,
+/// green at its head. Git reads and pushes go to the local repository, and a pull request
+/// the batch opens follows its branch there.
+#[cfg(feature = "integration-tests")]
+fn forgejo(repo: &Repo) -> Fixture {
+    let mut fx = Fixture::new(&[REPO]);
+    fx.s.clone_url = repo.url().into();
+    let name = fx.s.repo_name(REPO);
+    fx.s.resolved_repos.get_mut(&name).unwrap().clone_url = repo.url().into();
+    let dir = repo.dir.path().to_owned();
+    // The forge's view of each member's change: one line of src/feature.rs replaced.
+    let tree = |blob: &str| {
+        vec![json!({"path":"src/feature.rs","mode":"100644","type":"blob","sha":blob})]
+    };
+    let (before, after) = ("e".repeat(40), "f".repeat(40));
+    fx.api.set(|r| {
+        r.main = repo.main.clone();
+        r.labels.insert(1, "tier-2".into());
+        r.trees.insert(repo.main.clone(), tree(&before));
+        r.blobs.insert(before.clone(), "before\n".into());
+        r.blobs.insert(after.clone(), "after\n".into());
+        for member in &repo.members {
+            r.trees.insert(member.head.clone(), tree(&after));
+            let pull = r.pull(member.pr, &member.head);
+            pull.title = SECRET.into();
+            pull.branch = Some(format!("pr-{}", member.pr));
+            pull.files = vec![json!({"filename":"src/feature.rs","status":"modified",
+                "additions":1,"deletions":1,"changes":2})];
+            r.issue(member.pr).labels.push(1);
+        }
+        r.refs = Some(Box::new(move |branch| branch_head(&dir, branch)));
+    });
+    for member in &repo.members {
+        checks(&fx, &member.head, true);
+    }
+    fx
+}
+
+/// The required checks at `sha`, all passed or all failed.
+#[cfg(feature = "integration-tests")]
+fn checks(fx: &Fixture, sha: &str, green: bool) {
+    let statuses = fx
+        .s
+        .gate_rules(REPO)
+        .required_checks
+        .iter()
+        .zip(1..)
+        .map(|(name, id)| {
+            json!({"id": id, "context": name, "status": if green {"success"} else {"failure"}})
+        })
+        .collect();
+    fx.api.set(|r| r.statuses.insert(sha.into(), statuses));
+}
+
+/// The next `method` request to `path` fails, before the forge acts or after it has. Its
+/// body is the secret, which no error may echo.
+#[cfg(feature = "integration-tests")]
+fn fail_next(fx: &Fixture, method: Method, path: &str, after: bool) {
+    let full = format!("repos/{}/{path}", fx.s.full(REPO));
+    let n = fx
+        .api
+        .calls()
+        .iter()
+        .filter(|c| c.method == method && c.path == full)
+        .count()
+        + 1;
+    let reply = Reply::new(500, json!({"message": SECRET}).to_string());
+    let hook = if after {
+        Hook::After(Box::new(move |_| Ok(reply)))
+    } else {
+        Hook::Fail(reply)
+    };
+    fx.api.on(method, path, n, hook);
+}
+
+/// The requests of `method` to `path` the fixture recorded, failed attempts included.
+#[cfg(feature = "integration-tests")]
+fn count(fx: &Fixture, method: Method, path: &str) -> usize {
+    let full = format!("repos/{}/{path}", fx.s.full(REPO));
+    fx.api
+        .calls()
+        .iter()
+        .filter(|c| c.method == method && c.path == full)
+        .count()
+}
+
+/// The batch draft made ready for review (`false`) or a draft again, by its WIP prefix.
+#[cfg(feature = "integration-tests")]
+fn set_draft(fx: &Fixture, draft: bool) {
+    fx.api.set(|r| {
+        let pull = r.pulls.get_mut(&FORGEJO_DRAFT).unwrap();
+        let title = pull.title.trim_start_matches("WIP: ").to_owned();
+        pull.title = if draft {
+            format!("WIP: {title}")
+        } else {
+            title
+        };
+    });
+}
+
 #[cfg(feature = "integration-tests")]
 async fn register(bus: &Bus, repo: &Repo) {
     let seat = Seat::new("w1").unwrap();
@@ -414,7 +544,7 @@ fn receipt(s: &Settings, batch: &Batch, findings: &[u64]) -> Note {
     .unwrap();
     let mut note = Note::new(reviewer, s.controller.clone(), Kind::Receipt, body);
     note.repo = Some(REPO.into());
-    note.issue = DRAFT;
+    note.issue = batch.draft_pr.unwrap();
     note.head = Some(batch.tip.clone());
     note
 }
@@ -464,21 +594,22 @@ async fn batch_hold_preserves_until_before_github_access() {
     let bus = bus(&hub).await;
     let until = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
     bus.state_put(state::KEY_HOLD, &until).await.unwrap();
-    let mut s = crate::testutil::settings();
-    s.repos.push(REPO.into());
-    let gh = crate::exec::fake::FakeGh::default();
+    let fx = Fixture::new(&[REPO]);
     let members = (1..=3)
         .map(|pr| MemberHead {
             pr,
             head: format!("{pr:040x}"),
         })
         .collect();
-    let err = open(&gh, &s, &bus, REPO, members, true).await.unwrap_err();
+    let err = fx
+        .run(open(&fx.gh, &fx.s, &bus, REPO, members, true))
+        .await
+        .unwrap_err();
     assert!(
         matches!(err, Error::Held { until: ref actual, .. } if actual == &until),
         "{err}"
     );
-    assert!(gh.calls().is_empty());
+    assert!(fx.api.calls().is_empty());
 }
 
 #[tokio::test]
@@ -715,17 +846,26 @@ async fn batch_refuses_push_between_member_checks_and_publication() {
     let bus = bus(&hub).await;
     let repo = Repo::new(&["one", "two", "three"]);
     register(&bus, &repo).await;
-    let mut s = crate::testutil::settings();
-    s.repos.push(REPO.into());
-    s.clone_url = repo.url().into();
-    let gh = Github::new(&repo, &s);
-    gh.fail_at("member-pushed");
-    let err = open(&gh, &s, &bus, REPO, repo.members.clone(), false)
+    let fx = forgejo(&repo);
+    let gh = LocalPush(fx.gh.clone());
+    // #1 is pushed during the first member check.
+    let api = fx.api.clone();
+    let main = repo.main.clone();
+    fx.api.on(
+        Method::Get,
+        &format!("commits/{}/status", repo.members[0].head),
+        1,
+        Hook::Before(Box::new(move || {
+            api.set(|r| r.pulls.get_mut(&1).unwrap().head = main)
+        })),
+    );
+    let err = fx
+        .run(open(&gh, &fx.s, &bus, REPO, repo.members.clone(), false))
         .await
         .unwrap_err();
     assert!(err.to_string().contains("#1 changed head"), "{err}");
     assert!(repo.head("codex/batch-hgl-ai-1").is_none());
-    assert_eq!(gh.writes.lock().unwrap().creates, 0);
+    assert_eq!(count(&fx, Method::Post, "pulls"), 0);
 }
 
 #[tokio::test]
@@ -778,55 +918,45 @@ async fn batch_can_drop_several_findings_and_review_an_undrafted_tip() {
     }
     git(repo.dir.path(), &["switch", "-q", "main"]);
     register(&bus, &repo).await;
-    let mut s = crate::testutil::settings();
-    s.repos.push(REPO.into());
-    s.clone_url = repo.url().into();
-    let gh = Github::new(&repo, &s);
-    let batch = open(&gh, &s, &bus, REPO, repo.members.clone(), false)
+    let fx = forgejo(&repo);
+    let gh = LocalPush(fx.gh.clone());
+    let s = &fx.s;
+    let batch = fx
+        .run(open(&gh, s, &bus, REPO, repo.members.clone(), false))
         .await
         .unwrap();
-    bus.send(&receipt(&s, &batch, &[1, 2])).await.unwrap();
+    checks(&fx, &batch.tip, false);
+    bus.send(&receipt(s, &batch, &[1, 2])).await.unwrap();
+    let review_at = async |tip: &str| fx.run(review(&gh, s, &bus, REPO, 1, tip)).await;
+    let drop_member = |n: usize| fx.run(drop(&gh, s, &bus, REPO, 1, &repo.members[n], false));
 
-    gh.writes.lock().unwrap().draft.as_mut().unwrap()["draft"] = json!(false);
+    set_draft(&fx, false);
     assert_eq!(
-        review(&gh, &s, &bus, REPO, 1, &batch.tip)
+        review_at(&batch.tip)
             .await
             .unwrap()
             .unwrap()
             .verdict(&repo.members[1]),
         Some(Verdict::Findings)
     );
-    assert!(
-        drop(&gh, &s, &bus, REPO, 1, &repo.members[0], false)
-            .await
-            .is_err()
-    );
-    gh.writes.lock().unwrap().draft.as_mut().unwrap()["draft"] = json!(true);
+    assert!(drop_member(0).await.is_err());
+    set_draft(&fx, true);
 
-    let first = drop(&gh, &s, &bus, REPO, 1, &repo.members[0], false)
-        .await
-        .unwrap();
+    let first = drop_member(0).await.unwrap();
     assert!(!first.carry_candidate());
-    gh.green_tip.store(true, Ordering::SeqCst);
-    assert!(
-        review(&gh, &s, &bus, REPO, 1, &first.tip)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    let second = drop(&gh, &s, &bus, REPO, 1, &repo.members[1], false)
-        .await
-        .unwrap();
+    checks(&fx, &first.tip, true);
+    assert!(review_at(&first.tip).await.unwrap().is_none());
+    let second = drop_member(1).await.unwrap();
     assert!(second.carry_candidate());
-    gh.writes.lock().unwrap().draft.as_mut().unwrap()["draft"] = json!(false);
-    let carried = review(&gh, &s, &bus, REPO, 1, &second.tip)
-        .await
-        .unwrap()
-        .unwrap();
+    checks(&fx, &second.tip, true);
+    set_draft(&fx, false);
+    let carried = review_at(&second.tip).await.unwrap().unwrap();
     assert!(carried.carried);
     assert_eq!(carried.verdict(&repo.members[2]), Some(Verdict::Clean));
     assert_eq!(carried.verdict(&repo.members[1]), None);
-    assert_eq!(gh.writes.lock().unwrap().posts, 2);
+    let posts = count(&fx, Method::Post, "issues/1/comments")
+        + count(&fx, Method::Post, "issues/2/comments");
+    assert_eq!(posts, 2);
 }
 
 #[cfg(feature = "integration-tests")]
@@ -836,17 +966,17 @@ async fn batch_replays_a_commented_drop_after_member_moves_and_old_head_is_prune
     let bus = bus(&hub).await;
     let repo = Repo::new(&["one", "two", "three"]);
     register(&bus, &repo).await;
-    let mut s = crate::testutil::settings();
-    s.repos.push(REPO.into());
-    s.clone_url = repo.url().into();
-    let gh = Github::new(&repo, &s);
-    let batch = open(&gh, &s, &bus, REPO, repo.members.clone(), false)
+    let fx = forgejo(&repo);
+    let gh = LocalPush(fx.gh.clone());
+    let s = &fx.s;
+    let batch = fx
+        .run(open(&gh, s, &bus, REPO, repo.members.clone(), false))
         .await
         .unwrap();
-    bus.send(&receipt(&s, &batch, &[1])).await.unwrap();
+    bus.send(&receipt(s, &batch, &[1])).await.unwrap();
 
-    let drop_member = || drop(&gh, &s, &bus, REPO, 1, &repo.members[0], false);
-    gh.fail_at("comment-posted");
+    let drop_member = || fx.run(drop(&gh, s, &bus, REPO, 1, &repo.members[0], false));
+    fail_next(&fx, Method::Post, "issues/1/comments", true);
     assert!(
         drop_member()
             .await
@@ -854,12 +984,13 @@ async fn batch_replays_a_commented_drop_after_member_moves_and_old_head_is_prune
             .to_string()
             .contains("could not post batch sendback")
     );
-    gh.moved.store(true, Ordering::SeqCst);
+    fx.api
+        .set(|r| r.pulls.get_mut(&1).unwrap().head = repo.main.clone());
     git(
         repo.dir.path(),
         &["update-ref", "refs/heads/pr-1", &repo.main],
     );
-    gh.fail_at("before-title");
+    fail_next(&fx, Method::Patch, &format!("pulls/{FORGEJO_DRAFT}"), false);
     assert!(
         drop_member()
             .await
@@ -882,7 +1013,7 @@ async fn batch_replays_a_commented_drop_after_member_moves_and_old_head_is_prune
     let rebuilt = drop_member().await.unwrap();
     assert_eq!(rebuilt.title(), "Batch 1: #2 #3");
     assert!(rebuilt.pending.is_none());
-    assert_eq!(gh.writes.lock().unwrap().posts, 1);
+    assert_eq!(count(&fx, Method::Post, "issues/1/comments"), 1);
     let notes = bus
         .read_notes(&[Seat::new("w1").unwrap()], 1, 10, Duration::ZERO)
         .await

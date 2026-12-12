@@ -109,8 +109,12 @@ pub(crate) struct Repo {
     pub page_size: Option<usize>,
     pub marks: usize,
     pub updates: Vec<String>,
+    /// Branch tips, for pull requests opened through the API.
+    pub refs: Option<Refs>,
     next: u64,
 }
+
+pub(crate) type Refs = Box<dyn Fn(&str) -> Option<String> + Send>;
 
 impl Repo {
     fn main(&self) -> String {
@@ -258,9 +262,10 @@ impl Fake {
         self.log.lock().unwrap().calls.clone()
     }
 
-    /// Route relative to the primary repository. Counts include every query and failed attempt.
+    /// Route relative to the primary repository (`user` is the account read). Counts include
+    /// every query and failed attempt.
     pub fn on(&self, method: Method, path: &str, n: usize, hook: Hook) {
-        let path = if path.starts_with("repos/") {
+        let path = if path.starts_with("repos/") || path == "user" {
             path.to_owned()
         } else {
             format!("repos/{}/{path}", self.primary)
