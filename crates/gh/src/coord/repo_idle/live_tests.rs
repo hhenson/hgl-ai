@@ -268,6 +268,73 @@ async fn a_new_tree_binds_a_pending_snapshot_task_to_an_existing_pull_once() {
 }
 
 #[tokio::test]
+async fn clean_capacity_requires_stable_main_and_pull_through_the_land_reads() {
+    let Some(hub) = hub() else { return };
+    let bus = bus(&hub).await;
+    let mut s = crate::testutil::settings();
+    s.open_pr_caps.insert("demo".into(), 1);
+    let head = "a".repeat(40);
+    let main = "b".repeat(40);
+    let moved = "c".repeat(40);
+    let task = json!({"repo":"demo","issue":99});
+    bus.tree_put(
+        &serde_json::from_value(json!({
+            "host":"test","seat":"worker","task":task,"seq":1,"path":"unused",
+            "branch":"work","created_at":"20260401T080000Z","families":["gpt"]
+        }))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let snap = json!({
+        "observed":chrono::Utc::now().timestamp(),"cadence_secs":300,"through":1,"pending":[],
+        "repos":{"demo":{"main":main,"cap":1,"count":0,"tasks":[],"pulls":[{
+            "number":7,"head":head,"branch":"work","draft":false,"ready":true,"clean":true,
+            "exempt":false,"reason":"clean","release":{"authors":["gpt"],"skipped_verdicts":false}
+        }]}}
+    });
+    bus.state_put("caps", &snap.to_string()).await.unwrap();
+    let pull = |sha: &str| {
+        json!({
+            "number":7,"state":"open","merged":false,"draft":false,"labels":[],
+            "head":{"sha":sha,"ref":"work","repo":{"full_name":s.full("demo")}},
+            "base":{"ref":"main"}
+        })
+    };
+    for (last_main, last_head, free) in [
+        (&main, &head, true),
+        (&moved, &head, false),
+        (&main, &moved, false),
+    ] {
+        let gh = crate::exec::fake::FakeGh::default()
+            .once("git/ref/heads/main", &json!({"object":{"sha":main}}).to_string())
+            .on("git/ref/heads/main", &json!({"object":{"sha":last_main}}).to_string())
+            .once("pulls/7", &pull(&head).to_string())
+            .on("pulls/7", &pull(last_head).to_string())
+            .on("pulls?state=open", &json!([pull(&head)]).to_string())
+            .on("reviewThreads", r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}"#)
+            .on("/check-runs?", r#"{"total_count":0,"check_runs":[]}"#)
+            .on("/status?", r#"{"total_count":0,"statuses":[]}"#);
+        let (read, _) =
+            crate::cap::refresh(&crate::forge::by_repo(&gh, &s, &bus), &bus, &s, &[], "demo")
+                .await
+                .unwrap();
+        let row = &read.repos["demo"];
+        assert_eq!(row.available(), free, "{}", row.pulls[0].reason);
+        assert_eq!(row.pulls[0].clean, free);
+        let calls = gh.calls();
+        let threads = calls
+            .iter()
+            .position(|c| c.contains("reviewThreads"))
+            .unwrap();
+        for path in ["pulls/7", "git/ref/heads/main"] {
+            assert!(calls.iter().position(|c| c.contains(path)).unwrap() < threads);
+            assert!(calls.iter().rposition(|c| c.contains(path)).unwrap() > threads);
+        }
+    }
+}
+
+#[tokio::test]
 async fn assign_holds_the_lease_until_publish_returns_and_logs_attempts() {
     let Some(hub) = hub() else { return };
     let bus = bus(&hub).await;

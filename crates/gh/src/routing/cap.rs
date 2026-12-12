@@ -10,7 +10,7 @@ use hgl_ai_proto::{
 };
 
 use crate::exec::{GhCli, GhLaunch, ReadOnly};
-use crate::forge::{Forge, Round};
+use crate::forge::{Forge, LandPull, Round};
 use crate::gate::land_check::{self as check, Facts, Shared, Status};
 use crate::{Result, Settings, store};
 
@@ -482,17 +482,33 @@ pub(crate) async fn refresh<F: Forge>(
         &check::Seats::from_hosts(hosts),
     );
     let mut unavailable = Vec::new();
+    let mut refreshed = Vec::new();
     for (name, row) in &mut snapshot.repos {
         if name != repo && !work.trees.iter().any(|t| t.task.repo == *name) {
             continue;
         }
         let capped = name == repo && s.open_pr_caps.contains_key(name);
-        if (capped || row.pulls.iter().any(|p| p.clean))
-            && Box::pin(refresh_inventory(forge_for, bus, s, name, row, &changes))
+        let mut identities = BTreeMap::new();
+        if capped || row.pulls.iter().any(|p| p.clean) {
+            let Ok(checked) =
+                Box::pin(refresh_inventory(forge_for, bus, s, name, row, &changes)).await
+            else {
+                // A failed inventory read cannot prove even an apparently empty repository free.
+                unavailable.push(name.clone());
+                continue;
+            };
+            identities = checked;
+        }
+        refreshed.push((name, row, identities));
+    }
+    // Cross-repository seat checks can also take time. Finish all mutable Land
+    // reads before reconfirming the identities covered by the cached merge proofs.
+    for (name, row, identities) in refreshed {
+        if !identities.is_empty()
+            && confirm_releases(forge_for, name, row, &identities)
                 .await
                 .is_err()
         {
-            // A failed inventory read cannot prove even an apparently empty repository free.
             unavailable.push(name.clone());
             continue;
         }
@@ -564,11 +580,12 @@ async fn refresh_inventory<F: Forge>(
     repo: &str,
     row: &mut Row,
     changes: &BTreeMap<(String, u64), check::Evidence>,
-) -> Result<()> {
+) -> Result<BTreeMap<u64, LandPull>> {
+    let mut identities = BTreeMap::new();
     let forge = forge_for(repo)?;
     reconcile(row, forge.open_pulls(repo).await?, &s.full(repo));
     if !row.pulls.iter().any(|p| p.clean) {
-        return Ok(());
+        return Ok(identities);
     }
     let main = forge.main_head(repo).await?;
     for p in row.pulls.iter_mut().filter(|p| p.clean) {
@@ -588,7 +605,13 @@ async fn refresh_inventory<F: Forge>(
             if facts.authors.as_ref().ok() != Some(&release.authors) {
                 Some("authors changed or unread")
             } else {
-                mutable_failure(&facts, &shared, &check::judge(&facts, &shared))
+                let failure = mutable_failure(&facts, &shared, &check::judge(&facts, &shared));
+                if failure.is_none()
+                    && let Ok(pull) = facts.pull
+                {
+                    identities.insert(p.number, pull);
+                }
+                failure
             }
         } else {
             Some("release not confirmed")
@@ -596,6 +619,29 @@ async fn refresh_inventory<F: Forge>(
         if let Some(why) = why {
             p.clean = false;
             p.reason = format!("{why} at {}", p.head);
+        }
+    }
+    Ok(identities)
+}
+
+async fn confirm_releases<F: Forge>(
+    forge_for: &impl Fn(&str) -> Result<F>,
+    repo: &str,
+    row: &mut Row,
+    identities: &BTreeMap<u64, LandPull>,
+) -> Result<()> {
+    let forge = forge_for(repo)?;
+    for p in row.pulls.iter_mut().filter(|p| p.clean) {
+        let current = forge.land_pull(repo, p.number).await?;
+        if identities.get(&p.number) != Some(&current) {
+            p.clean = false;
+            p.reason = format!("pull request changed at {}", p.head);
+        }
+    }
+    if row.main.as_ref() != Some(&forge.main_head(repo).await?) {
+        for p in row.pulls.iter_mut().filter(|p| p.clean) {
+            p.clean = false;
+            p.reason = format!("main moved at {}", p.head);
         }
     }
     Ok(())
