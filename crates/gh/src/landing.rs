@@ -45,6 +45,7 @@ pub struct LandedMerge {
     head: String,
     merge: String,
     pub(crate) review_tier: Option<u8>,
+    pub(crate) same_patch: bool,
     pub(crate) merged_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
@@ -62,6 +63,7 @@ impl LandedMerge {
             head: head.into(),
             merge: merge.into(),
             review_tier: None,
+            same_patch: false,
             merged_at: None,
         }
     }
@@ -371,6 +373,7 @@ pub fn verdict(
             ));
         }
         // Rule 4.
+        let same_patch = record.as_ref().is_some_and(|p| p.same_patch);
         let found = match (record, claimed.is_empty()) {
             (Some(p), _) => Found::Recorded(Box::new(p)),
             (None, false) => Found::Logged,
@@ -381,6 +384,7 @@ pub fn verdict(
                 head: pr.head.clone(),
                 merge: m,
                 review_tier: pr.review_tier,
+                same_patch,
                 merged_at: pr.merged_at,
             },
             found,

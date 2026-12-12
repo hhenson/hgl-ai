@@ -130,7 +130,9 @@ Use the JSON body below for `receipt`.
   recurring error or manual step; its fix is a gate, check or automation, not a note or
   workaround. Stay generic by design: HGL's needs drive features, nothing is hard-coded
   to them.
-- A new commit voids every verdict. Inside a turn the bridge sets the sender, the task
+- A new commit needs fresh verdicts. Review carry follows `docs/roles.md` ROLE-11,
+  including trial E for automatic merges with the same patch and passing builds
+  of the landing tree. Inside a turn the bridge sets the sender, the task
   (repository and issue), the head and the Ready authorship; never pass or restate them,
   and a note about another issue names it in the body. `note send` prints the stamped
   header (`repo#issue`, head, main and model) to use in the Ready or Blocked comment.

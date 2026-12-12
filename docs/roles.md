@@ -193,11 +193,24 @@ In practice:
   2026-11-28, hgl-ai#215). A merge carries only if main's changes since the merge base
   touch no file the pull request changed, documentation excepted: a conflict-free merge
   can still change what a reviewed edit means (hgl-ai#606), and such a merge needs a
-  merge-only review. Any other merge edit needs review. A conflict resolved in any other file (code, tests,
+  merge-only review unless trial E below applies. Any other merge edit needs review.
+  A conflict resolved in any other file (code, tests,
   `Cargo.lock`, configuration) needs a receipt for that merge covering the resolution
   only, and only when a clean receipt already covers the work before the merge; an
   intervening non-merge commit needs a fresh receipt. A findings receipt at any merge
   in the chain requires a clean other-family receipt at that commit to carry.
+  HPH, 2026-12-11 (hgl-ai#1794 E, trial): "ROLE-11: a merge-only review carries when
+  git merges every file by itself, the PR diff against main has the same `git patch-id`
+  before and after the merge, and the gate passes on the exact merged tree. A
+  hand-resolved merge or a changed patch-id keeps the merge-only review."
+  The gate and `land check` verify each first-parent merge against a single merge
+  base and a second parent reachable from `main`. They compare the whole PR patch
+  with three context lines and whitespace preserved (`--verbatim`). Shared global
+  paths rule out this carry. Every required platform must pass on the tree of the
+  current head merged onto current `main`. Skipped or absent builds give no proof.
+  The review record in `landed.log` marks `"carried":"same-patch"`. Set
+  `[github.gate.<repo>] carry_same_patch = false` to end the trial for a repository.
+  Architect sign-off still requires identical objects for the signed changes.
   Generated files carry for every repository whose recipe declares them (hgl-ai#1721,
   hgl-ai#1750). HPH, 2026-12-11: "Owner ruling (HPH 2026-12-11): option a. When a
   reviewed PR's only difference since its review is in files the repository declares

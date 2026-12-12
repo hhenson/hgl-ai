@@ -10,7 +10,8 @@
 //!   families come from PR and task ledgers plus live trees of those tasks, `closes`, or the
 //!   PR's current branch. It can keep its parent's receipt if updating from main only brings
 //!   in unrelated paths. For hgl-ai, Git verifies receipt carry through merges from main,
-//!   including documentation-only conflict resolutions;
+//!   including documentation-only conflict resolutions. ROLE-11 trial E also allows
+//!   automatic merges with an unchanged patch and passing builds of the landing tree;
 //! - where the repository names local build verdicts, each passed for this head on this
 //!   `main`; then the branch is not brought up to date;
 //! - it is not behind `main`, or `main` moved only in files it does not touch and in none of
@@ -219,6 +220,8 @@ pub struct Facts {
     pub authors: Option<std::result::Result<Vec<Family>, String>>,
     /// The verified first-parent chain, excluding the head and ending at the reviewed commit.
     pub receipt_carry: Option<std::result::Result<Option<Vec<String>>, String>>,
+    /// Only requested after the other carry rules have failed.
+    pub(crate) same_patch: Option<std::result::Result<Option<carry::SamePatch>, String>>,
     /// The repository's declared generated files, read with the receipts (hgl-ai#1750).
     /// Empty: no declaration, and the carry is as it was.
     pub(crate) declared: Vec<hgl_ai_build::recipe::Generated>,
@@ -254,6 +257,7 @@ pub enum Need {
     OwnerQuestion,
     Authors,
     ReceiptCarry,
+    SamePatch,
     /// hgl-ai#1750: the chain over declared generated files.
     GeneratedCarry,
     /// hgl-ai#1750: the builds' proof of its checks.
@@ -873,6 +877,7 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
     }
     let mut carried = None;
     let mut generated_line = None;
+    let mut patch = None;
     if needs_receipt {
         let authors = need!(f.authors, Need::Authors);
         let receipts = need!(f.receipts, Need::Receipts);
@@ -1014,6 +1019,66 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
                                 ),
                                 false,
                             );
+                        }
+                    }
+                }
+                if carried.is_none()
+                    && rules.carry_same_patch
+                    && !rules.verdicts.is_empty()
+                    && f.verdict_base.as_deref().is_none_or(|base| base == main)
+                    && verdicts.get(head) != Some(&Verdict::Findings)
+                    && verdicts.values().any(|v| *v == Verdict::Clean)
+                    && matches!(f.parents.as_deref(), Some([_, _]))
+                {
+                    match need!(f.same_patch, Need::SamePatch) {
+                        Ok(Some(proof)) => {
+                            if let Some(commit) =
+                                proof.ancestors.iter().find(|sha| threads.bot_at(sha) != 0)
+                            {
+                                return blocked(
+                                    GateFailure::Unresolved,
+                                    format!(
+                                        "{line} unresolved bot P0/P1 threads at carried commit {} BLOCKED",
+                                        short(commit)
+                                    ),
+                                    false,
+                                );
+                            }
+                            let states = need!(f.verdicts, Need::Verdicts);
+                            if rules
+                                .verdicts
+                                .iter()
+                                .any(|name| !states.iter().any(|(n, _)| n == name))
+                                || states.iter().any(|(_, v)| {
+                                    matches!(
+                                        v,
+                                        VerdictState::Missing(_) | VerdictState::Building(_)
+                                    )
+                                })
+                            {
+                                let mut outcome = Outcome::new(
+                                    Kind::Wait,
+                                    format!(
+                                        "{line} same patch waits for the landing tree builds WAIT"
+                                    ),
+                                    true,
+                                    head,
+                                );
+                                outcome.waiting_for_verdict = true;
+                                return Step::Done(outcome);
+                            }
+                            if proof.passed(head, main, states) {
+                                patch = Some(proof);
+                                carried = proof.ancestors.last();
+                            } else {
+                                why.push_str(
+                                    "; same patch requires passing builds of the landing tree",
+                                );
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            why.push_str(&format!("; same patch could not be verified ({e})"))
                         }
                     }
                 }
@@ -1236,7 +1301,10 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
             checks.len()
         ));
     }
-    if let Some(generated) = generated_line {
+    if let Some(patch) = patch {
+        line.push(' ');
+        line.push_str(&patch.line());
+    } else if let Some(generated) = generated_line {
         line.push_str(&generated);
     } else if let Some(from) = carried.filter(|_| repo == RECEIPT_CARRY_REPO) {
         line.push_str(&format!(" receipt carried from {from} (verified merge)"));
@@ -2045,6 +2113,30 @@ async fn fill<F: Forge>(
             };
             f.receipt_carry = Some(from);
         }
+        Need::SamePatch => {
+            let url = if repo == RECEIPT_CARRY_REPO {
+                s.receipt_carry_url.clone()
+            } else {
+                s.clone_url_for(repo)
+            };
+            let read = async {
+                let auth = forge::fetch_auth(forge.git_read_token(), s, repo)
+                    .map_err(|e| e.to_string())?;
+                let dir =
+                    crate::train::history::fetch_commits_as(&url, &[&head, main], auth.git_read())
+                        .await
+                        .map_err(|e| e.to_string())?;
+                carry::same_patch(
+                    dir.path(),
+                    &head,
+                    main,
+                    &rules.global_paths,
+                    &carry_verdicts(f),
+                )
+                .await
+            };
+            f.same_patch = Some(Box::pin(read).await);
+        }
         Need::GeneratedCarry => {
             let main = f
                 .main
@@ -2713,6 +2805,7 @@ async fn evaluate_with<F: Forge>(
                     f.main.as_deref().expect("the gate read main"),
                     &line,
                     advisory.as_deref(),
+                    matches!(f.same_patch, Some(Ok(Some(_)))),
                     opts,
                     lock,
                     f.declared_closing.as_deref().unwrap_or(&[]),
@@ -2751,6 +2844,7 @@ async fn merge_step<F: Forge>(
     main: &str,
     line: &str,
     advisory: Option<&str>,
+    same_patch: bool,
     opts: &Opts,
     lock: Option<&LandLock>,
     declared_closing: &[IssueRef],
@@ -2811,6 +2905,7 @@ async fn merge_step<F: Forge>(
         && let Change::Write(p) = &mut begun.change
     {
         p.hosted_advisory = advisory.map(str::to_owned);
+        p.same_patch = same_patch;
     }
     let mut rec = match &begun.change {
         Change::Write(p) => Some(p.as_ref().clone()),
@@ -3123,6 +3218,7 @@ mod tests {
             owner_question: None,
             authors: Some(Ok(vec![Family::Gpt])),
             receipt_carry: None,
+            same_patch: None,
             declared: Vec::new(),
             generated_carry: None,
             generated_proof: None,
@@ -3839,6 +3935,60 @@ mod tests {
             "{}",
             o.line
         );
+    }
+
+    #[test]
+    fn same_patch_waits_for_every_platform_on_the_landing_tree() {
+        let mut f = allowed();
+        let mut rules = rules();
+        assert!(rules.carry_same_patch);
+        rules.verdicts = vec!["linux".into(), "mac".into()];
+        let head = "a".repeat(40);
+        let tree = "b".repeat(40);
+        f.pr.head.clone_from(&head);
+        f.parents = Some(vec![HEAD.into(), MAIN.into()]);
+        let list = FileList {
+            files: vec!["code".into()],
+            whole: true,
+        };
+        f.update_files = Some((list.clone(), list));
+        let step = |f: &Facts, r: &GateRules| decide(f, REPO, &head, r, &Opts::default());
+        assert_eq!(step(&f, &rules), Step::Need(Need::SamePatch));
+        f.same_patch = Some(Ok(Some(carry::SamePatch {
+            head: head.clone(),
+            main: MAIN.into(),
+            tree: tree.clone(),
+            ancestors: vec![HEAD.into()],
+            shared: "code".into(),
+        })));
+        assert_eq!(step(&f, &rules), Step::Need(Need::Verdicts));
+        let pass =
+            |t: &str| VerdictState::Pass(format!("{head} {MAIN} pass build lab r1 tree={t}"));
+        for state in [
+            VerdictState::Building("pending".into()),
+            VerdictState::Missing(None),
+            VerdictState::Fail("failed".into()),
+            pass(HEAD),
+            VerdictState::Pass("no tree".into()),
+        ] {
+            f.verdicts = Some(vec![("linux".into(), pass(&tree)), ("mac".into(), state)]);
+            assert!(
+                matches!(step(&f,&rules), Step::Done(o) if !o.approved() && !o.line.contains("receipt carried"))
+            );
+        }
+        f.verdicts = Some(vec![
+            ("linux".into(), pass(&tree)),
+            ("mac".into(), pass(&tree)),
+        ]);
+        assert!(
+            matches!(step(&f,&rules), Step::Merge(line) if line.contains(&format!(
+            "receipt carried from {HEAD} over shared files code: same patch (hgl-ai#1794 E)")))
+        );
+        f.threads.as_mut().unwrap().bot.insert(HEAD.into(), 1);
+        assert!(matches!(step(&f,&rules), Step::Done(o) if o.failure == GateFailure::Unresolved));
+        f.threads.as_mut().unwrap().bot.clear();
+        rules.carry_same_patch = false;
+        assert!(matches!(step(&f,&rules), Step::Done(o) if !o.approved()));
     }
 
     #[test]

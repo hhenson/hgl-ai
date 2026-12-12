@@ -83,6 +83,9 @@ pub struct Progress {
     /// Bounded report of advisory hosted checks from the gate at merge time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hosted_advisory: Option<String>,
+    /// The gate relied on trial E. Retain this through confirmation and restart.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub same_patch: bool,
     /// Task resolved before notifying its trees, which may disappear before a retry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<u64>,
@@ -108,6 +111,7 @@ impl Progress {
             landed_body: None,
             config_revisions: Vec::new(),
             hosted_advisory: None,
+            same_patch: false,
             task: None,
             updated_at: hgl_ai_proto::utc_now_stamp(),
         }

@@ -10,6 +10,9 @@ use crate::train::history::{fetch_commits, predict_in, run};
 
 type Proof<T> = Result<T, String>;
 
+mod patch;
+pub(crate) use patch::{SamePatch, same_patch};
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Policy {
     Review,
@@ -555,6 +558,101 @@ mod tests {
                 )
             })
         }
+    }
+
+    #[cfg(feature = "integration-tests")]
+    #[tokio::test]
+    async fn land_check_same_patch_checks_context_globals_and_the_entire_merge_chain() {
+        let original = (1..=40).map(|i| format!("line {i}\n")).collect::<String>();
+        let history = |path: &str, edit: &str, replacement: &str| {
+            let repo = History::new();
+            repo.commit(path, &original);
+            repo.git(&["switch", "main"]);
+            repo.git(&["merge", "--ff-only", "pr"]);
+            repo.git(&["switch", "pr"]);
+            let reviewed = repo.commit(path, &original.replace("line 10", "pr"));
+            let main = repo.advance_main(path, &original.replace(edit, replacement));
+            repo.git(&["merge", "--no-edit", "main"]);
+            (repo, reviewed, main)
+        };
+        let global = ["Cargo.lock".into(), "rules/".into()];
+        for (path, edit, replacement) in [
+            ("code", "line 12", "main"),
+            ("code", "line 13", "line 13 "),
+            ("Cargo.lock", "line 30", "main"),
+            ("rules/code", "line 30", "main"),
+        ] {
+            let (repo, reviewed, main) = history(path, edit, replacement);
+            let git = repo.0.path().join(".git");
+            let head = repo.git(&["rev-parse", "HEAD"]);
+            let candidates = BTreeMap::from([(reviewed.as_str(), Verdict::Clean)]);
+            assert!(
+                same_patch(&git, &head, &main, &global, &candidates)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "{path} {edit}"
+            );
+        }
+        let (repo, reviewed, main) = history("code", "line 14", "main");
+        let git = repo.0.path().join(".git");
+        let first = repo.git(&["rev-parse", "HEAD"]);
+        let mut candidates = BTreeMap::from([(reviewed.as_str(), Verdict::Clean)]);
+        let proof = same_patch(&git, &first, &main, &global, &candidates)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(proof.shared, "code");
+        assert_eq!(proof.tree, repo.git(&["rev-parse", "HEAD^{tree}"]));
+        assert!(
+            !same_changes(&git, &reviewed, &main, &proof.tree)
+                .await
+                .unwrap()
+        );
+        let next = repo.advance_main(
+            "code",
+            &original
+                .replace("line 14", "main")
+                .replace("line 30", "later"),
+        );
+        repo.git(&["merge", "--no-edit", "main"]);
+        let head = repo.git(&["rev-parse", "HEAD"]);
+        let proof = same_patch(&git, &head, &next, &global, &candidates)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(proof.ancestors, [first.clone(), reviewed.clone()]);
+        assert!(
+            same_patch(&git, &head, &main, &global, &candidates)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        candidates.insert(&first, Verdict::Findings);
+        assert!(
+            same_patch(&git, &head, &next, &global, &candidates)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        candidates.remove(first.as_str());
+        std::fs::write(repo.0.path().join("extra.md"), "manual").unwrap();
+        repo.git(&["add", "extra.md"]);
+        repo.git(&["commit", "--amend", "--no-edit"]);
+        let edited = repo.git(&["rev-parse", "HEAD"]);
+        assert!(
+            same_patch(&git, &edited, &next, &global, &candidates)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let extra = repo.commit("extra.md", "more");
+        assert!(
+            same_patch(&git, &extra, &next, &global, &candidates)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[cfg(feature = "integration-tests")]

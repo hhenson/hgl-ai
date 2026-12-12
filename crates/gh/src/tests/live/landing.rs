@@ -1183,6 +1183,11 @@ async fn review_record_survives_a_landing_retry() {
             "issues/7/comments",
             "secret-in-untrusted-github-diagnostic\nforged row",
         );
+    let mut intent = crate::progress::Progress::intent(HEAD);
+    intent.same_patch = true;
+    crate::progress::put_for_test(&b, "alpha", 7, &intent)
+        .await
+        .unwrap();
     let stopped = land::land(&failed_read, &s, &b, "alpha", 7, HEAD, &opts)
         .await
         .unwrap();
@@ -1201,7 +1206,7 @@ async fn review_record_survives_a_landing_retry() {
     assert_eq!(
         record,
         serde_json::json!({
-            "tier": 2, "batch": null, "rounds": 1, "reviewer_turns": 1,
+            "tier": 2, "carried": "same-patch", "batch": null, "rounds": 1, "reviewer_turns": 1,
             "bot_rounds": 1, "ready_to_landed": 120, "dropped": false
         })
     );

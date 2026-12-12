@@ -93,9 +93,11 @@ findings, and a `done` note.
   On hgl-ai a clean reviewer receipt carries through merges of `main` that change no
   file the pull request changed and have no conflict outside documentation files once
   the checks pass at the new head
-  (ROLE-10, ROLE-11). A conflict resolved outside `docs/**` and `*.md`, or main's change
-  to a file the pull request changed, gets a
-  review of the resolution if a clean receipt covers the work before the merge.
+  (ROLE-10, ROLE-11). In every repository, [ROLE-11 trial E](roles.md#2-gates)
+  also lets a review carry over shared files when Git merges automatically,
+  the patch stays identical and the exact landing tree passes the gate.
+  Other overlaps and resolutions outside `docs/**` and `*.md` get a focused
+  review if a clean receipt covers the work before the merge.
   Otherwise the whole change needs review. A change in files a repository's recipe
   declares as generated carries too, when the step that checks them passed in a gate
   build of the tree that lands (ROLE-11, hgl-ai#1750).

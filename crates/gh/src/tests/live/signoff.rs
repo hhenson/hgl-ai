@@ -402,6 +402,94 @@ async fn disjoint_train_merge_carries_signoff_and_preserves_reviewer_independenc
 }
 
 #[tokio::test]
+async fn same_patch_carries_a_review_across_two_merges_only_after_a_fresh_signoff_and_build() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut s = owner_bar();
+    register_seats(&b, &s).await;
+    register_pr_author(&b, "alpha").await;
+    bind_pr_task(&b, "alpha").await;
+    let dir = tempfile::tempdir().unwrap();
+    s.clone_url = dir.path().to_str().unwrap().into();
+    let git = |args: &[&str]| git(dir.path(), args);
+    let commit = |text: &str| {
+        std::fs::write(dir.path().join("rule"), text).unwrap();
+        git(&["add", "rule"]);
+        git(&["commit", "-m", "rule"]);
+        git(&["rev-parse", "HEAD"])
+    };
+    git(&["init", "--quiet", "-b", "main"]);
+    commit("one\na\nb\nc\nd\ne\nf\ng\nlast\n");
+    git(&["switch", "-c", "pr"]);
+    let reviewed = commit("pr\na\nb\nc\nd\ne\nf\ng\nlast\n");
+    git(&["switch", "main"]);
+    commit("one\na\nb\nc\nd\ne\nf\ng\nnew\n");
+    git(&["switch", "pr"]);
+    git(&["merge", "--no-edit", "main"]);
+    let parent = git(&["rev-parse", "HEAD"]);
+    git(&["switch", "main"]);
+    let main = commit("one\na\nb\nc\nd\ne\nf\ng\nlater\n");
+    git(&["switch", "pr"]);
+    git(&["merge", "--no-edit", "main"]);
+    let head = git(&["rev-parse", "HEAD"]);
+    let tree = git(&["rev-parse", "HEAD^{tree}"]);
+    let gh = github_at("alpha", &head, &main, &[&parent, &main], Some(&tree), false);
+    let sign = |at| {
+        send_receipt(
+            &s,
+            &b,
+            "architect",
+            "architect",
+            at,
+            ReceiptKind::Signoff,
+            Family::Claude,
+        )
+    };
+    sign(&reviewed).await;
+    send_receipt(
+        &s,
+        &b,
+        "r3",
+        "r3",
+        &reviewed,
+        ReceiptKind::Review,
+        Family::Gemini,
+    )
+    .await;
+    assert!(
+        evaluate(&gh, &s, &b, &head)
+            .await
+            .line
+            .contains("needs architect sign-off")
+    );
+    sign(&head).await;
+    s.gates.get_mut("alpha").unwrap().verdicts = vec!["linux".into()];
+    let (_, rev) = hgl_ai_build::store::recipe_put(&b, &GATE_RECIPE.replace("demo", "alpha"), None)
+        .await
+        .unwrap();
+    let key = hgl_ai_proto::build::verdict_key("alpha", 7, "linux", &head, &main, rev);
+    let pending = evaluate(&gh, &s, &b, &head).await;
+    assert_eq!(pending.kind(), gate::Kind::Wait, "{}", pending.line);
+    assert!(!pending.approved());
+    b.state_put(
+        &key,
+        &format!("{head} {main} pass b-1 linux-1 r{rev} tree={tree}"),
+    )
+    .await
+    .unwrap();
+    let allowed = evaluate(&gh, &s, &b, &head).await;
+    assert_eq!(allowed.kind(), gate::Kind::WouldMerge, "{}", allowed.line);
+    assert!(allowed.line.contains(&format!(
+        "receipt carried from {reviewed} over shared files rule: same patch"
+    )));
+    s.gates.get_mut("alpha").unwrap().carry_same_patch = false;
+    assert_eq!(
+        evaluate(&gh, &s, &b, &head).await.kind(),
+        gate::Kind::Blocked
+    );
+}
+
+#[tokio::test]
 async fn a_markdown_conflict_resolution_requires_a_new_signoff() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;

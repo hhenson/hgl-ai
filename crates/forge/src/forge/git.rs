@@ -647,6 +647,38 @@ pub async fn run_as(
     source: Option<&str>,
     auth: GitRead<'_>,
 ) -> Result<Output> {
+    let mut cmd = isolated_command(path, remote_url, args, source, auth)?;
+    tokio::time::timeout(GIT_TIMEOUT, cmd.output())
+        .await
+        .map_err(|_| Error::Invalid(format!("git {} timed out", args[0])))?
+        .map_err(|_| Error::Invalid(format!("could not run git {}", args[0])))
+}
+
+/// The whitespace-sensitive ID of a single diff, in the same isolated Git environment.
+pub async fn patch_id(path: &Path, diff: &[u8]) -> Result<String> {
+    let args = ["patch-id", "--verbatim"];
+    let mut cmd = isolated_command(path, None, &args, None, GitRead::Github(None))?;
+    cmd.stdout(Stdio::piped()).stderr(Stdio::null());
+    let out = exec_with_timeout(cmd, Some(diff), "patch-id").await?;
+    let invalid_id = || invalid("git patch-id failed to identify a single patch");
+    let text = std::str::from_utf8(&out.stdout).map_err(|_| invalid_id())?;
+    let [id, commit] = text.split_whitespace().collect::<Vec<_>>()[..] else {
+        return Err(invalid_id());
+    };
+    if !out.status.success() || commit != "0000000000000000000000000000000000000000" {
+        return Err(invalid_id());
+    }
+    hgl_ai_proto::check_head(id).map_err(|_| invalid_id())?;
+    Ok(id.to_owned())
+}
+
+fn isolated_command(
+    path: &Path,
+    remote_url: Option<&str>,
+    args: &[&str],
+    source: Option<&str>,
+    auth: GitRead<'_>,
+) -> Result<tokio::process::Command> {
     let mut cmd = tokio::process::Command::new("git");
     cmd.current_dir(path)
         .arg("--git-dir=.")
@@ -674,6 +706,7 @@ pub async fn run_as(
     }
     if args[0] != "fetch" && args[0] != "ls-remote" {
         cmd.args(["-c", "core.attributesFile=/dev/null"])
+            .env_remove("GIT_DIFF_OPTS")
             .env_remove("GIT_CONFIG_PARAMETERS")
             .env_remove("GIT_CONFIG_COUNT")
             .env_remove("GIT_ATTR_SOURCE")
@@ -692,8 +725,6 @@ pub async fn run_as(
             .env("GIT_AUTHOR_DATE", "2000-01-01T00:00:00Z")
             .env("GIT_COMMITTER_DATE", "2000-01-01T00:00:00Z");
     }
-    tokio::time::timeout(GIT_TIMEOUT, cmd.args(args).output())
-        .await
-        .map_err(|_| Error::Invalid(format!("git {} timed out", args[0])))?
-        .map_err(|_| Error::Invalid(format!("could not run git {}", args[0])))
+    cmd.args(args);
+    Ok(cmd)
 }
