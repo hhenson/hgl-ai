@@ -43,6 +43,8 @@ pub struct LandLock {
     shared: Arc<Shared>,
     stop: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<LeaseRelease>>,
+    /// The helper will wait for this worker after its operation has returned.
+    tracked: bool,
     /// A landing lock's fence; `None` for another named lease.
     fence: Option<Fence>,
     /// The revision that created the lease in `HGL_LOCKS`: a later holder's is greater, in
@@ -165,6 +167,24 @@ struct HelperLocks {
 }
 
 impl HelperLocks {
+    fn spawn_acquire(
+        self: &Arc<Self>,
+        worker: impl Future<Output = hgl_ai_bus::Result<LandLock>> + Send + 'static,
+    ) -> JoinHandle<hgl_ai_bus::Result<LandLock>> {
+        // A create can commit before its reply or the identity check fails.
+        // Only a definite refusal or transfer to a tracked lock settles it,
+        // even if a stop has already dropped the caller's join handle.
+        self.outstanding.fetch_add(1, Ordering::SeqCst);
+        let locks = self.clone();
+        self.tasks.spawn(async move {
+            let result = worker.await;
+            if matches!(result, Ok(_) | Err(BusError::Held { .. })) {
+                locks.outstanding.fetch_sub(1, Ordering::SeqCst);
+            }
+            result
+        })
+    }
+
     fn spawn_release(
         self: &Arc<Self>,
         worker: impl Future<Output = LeaseRelease> + Send + 'static,
@@ -258,7 +278,7 @@ impl LandLock {
                 Ok(lock)
             }
             Err(e) => {
-                lock.release().await;
+                lock.release_on_exit().await;
                 Err(e)
             }
         }
@@ -379,11 +399,10 @@ impl LandLock {
                 .filter(|(scoped, _)| std::ptr::eq(scoped.as_ref(), bus));
             let attempt = if let Some((bus, locks)) = scope {
                 let (name, holder) = (name.to_owned(), holder.to_owned());
+                let scope = locks.clone();
                 locks
-                    .tasks
-                    .clone()
-                    .spawn(async move {
-                        Self::try_lease(&bus, &name, &holder, refresh, Some(&locks)).await
+                    .spawn_acquire(async move {
+                        Self::try_lease(&bus, &name, &holder, refresh, Some(&scope)).await
                     })
                     .await
                     .expect("landing lease worker")
@@ -435,6 +454,7 @@ impl LandLock {
             shared,
             stop: Some(stop),
             task: Some(task),
+            tracked: locks.is_some(),
             fence: None,
             generation,
             identity,
@@ -568,6 +588,15 @@ impl LandLock {
         )))
     }
 
+    /// Start the final release without putting an already completed helper result
+    /// at risk of cancellation. Direct callers still wait for the worker here.
+    pub(crate) async fn release_on_exit(self) {
+        if !self.tracked {
+            self.release().await;
+        }
+        // Drop signals the tracked worker. drain_on_exit awaits its answer.
+    }
+
     /// Stop refreshing and report whether the hub confirmed release of our lease.
     pub async fn release(mut self) -> LeaseRelease {
         if let Some(stop) = self.stop.take() {
@@ -692,6 +721,67 @@ fn release_outcome(name: &str, result: hgl_ai_bus::Result<bool>) -> LeaseRelease
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn detached_create_with_no_identity_answer_is_unconfirmed() {
+        let locks = Arc::new(HelperLocks::default());
+        let (send, identity) = oneshot::channel();
+        drop(locks.spawn_acquire(async move { identity.await.unwrap() }));
+        assert!(
+            send.send(Err(BusError::Nats("identity unreadable".into())))
+                .is_ok()
+        );
+        assert_eq!(locks.drain(REFRESH).await, LeaseRelease::Unconfirmed);
+
+        let locks = Arc::new(HelperLocks::default());
+        drop(locks.spawn_acquire(async {
+            Err(BusError::Held {
+                name: "lock.land.alpha".into(),
+                holder: "other".into(),
+                since: "earlier".into(),
+            })
+        }));
+        assert_eq!(locks.drain(REFRESH).await, LeaseRelease::Released);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_between_landing_and_purge_ack_keeps_the_result() {
+        let locks = Arc::new(HelperLocks::default());
+        let (stop, stopped) = oneshot::channel();
+        let (term, mut signal) = oneshot::channel();
+        let (ack, purged) = oneshot::channel();
+        let task = locks.spawn_release(async move {
+            let _ = stopped.await;
+            term.send(()).unwrap();
+            purged.await.unwrap()
+        });
+        let lock = LandLock {
+            name: "lock.land.alpha".into(),
+            shared: Arc::new(Shared {
+                lease: Mutex::new(None),
+                lost: AtomicBool::new(false),
+            }),
+            stop: Some(stop),
+            task: Some(task),
+            tracked: true,
+            fence: None,
+            generation: 1,
+            identity: 1,
+        };
+        let result = tokio::select! {
+            biased;
+            _ = &mut signal => "interrupted",
+            result = async {
+                let result = "merged";
+                lock.release_on_exit().await;
+                result
+            } => result,
+        };
+        assert_eq!(result, "merged");
+        signal.await.unwrap();
+        ack.send(LeaseRelease::Released).unwrap();
+        assert_eq!(locks.drain(REFRESH).await, LeaseRelease::Released);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn drain_keeps_a_purge_error_even_if_other_workers_finish_cleanly() {

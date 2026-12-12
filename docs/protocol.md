@@ -233,7 +233,8 @@ notes oldest first, without consuming the operator's inbox. Exact duplicates kee
 ask time and a different head replaces the prior ask. To withdraw, the controller sends
 `Land update: REPO#PR head SHA. Land ask is withdrawn.` on the first line. A bare
 `Land update: REPO#PR withdrawn` applies to the current ask unless the envelope names a
-head. All supplied heads must be valid and match the ask. Put explanations on later lines.
+head. All supplied heads must be valid and match the ask. In `Land ask SEQ is withdrawn.`,
+`SEQ` must match the original ask sequence. Put explanations on later lines.
 A `landed` note at the asked head also clears it;
 the command reads each remaining pull request through its configured forge and drops one that
 is merged, closed or no longer at that head. `--json` includes the ask sequence, exact head,

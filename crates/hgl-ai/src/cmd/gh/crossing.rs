@@ -517,8 +517,9 @@ pub(super) async fn receive(
     };
     let budget = request.operation.budget();
     let deadline = start + budget;
-    // Leave one poll interval for read-back before the outer stop wins the select.
-    let poll_until = start + budget.saturating_sub(hgl_ai_gh::merge::POLL_EVERY);
+    // The gate divides its budget between polling and reconciliation. Give it
+    // time to return the outcome before the process deadline cancels execution.
+    let reconcile_until = start + budget.saturating_sub(Duration::from_secs(1));
     let stop = signals.stop(deadline);
     tokio::pin!(stop);
     let (gh, bus) = tokio::select! {
@@ -539,7 +540,7 @@ pub(super) async fn receive(
             biased;
             why = &mut stop => Err(why.into()),
             result = Box::pin(execute(&ctx, cfg, s, &gh, &bus, request.operation,
-                Some((main.as_bytes().try_into()?, poll_until)))) => result,
+                Some((main.as_bytes().try_into()?, reconcile_until)))) => result,
         }
     })
     .await;

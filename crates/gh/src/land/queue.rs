@@ -113,11 +113,14 @@ pub(crate) fn ask(note: &Note, controller: &Seat, operator: &Seat) -> Option<Lan
     })
 }
 
-fn withdrawal<'a>(
-    note: &'a Note,
-    controller: &Seat,
-    operator: &Seat,
-) -> Option<(String, u64, Option<&'a str>)> {
+struct Withdrawal<'a> {
+    repo: String,
+    pr: u64,
+    head: Option<&'a str>,
+    seq: Option<u64>,
+}
+
+fn withdrawal<'a>(note: &'a Note, controller: &Seat, operator: &Seat) -> Option<Withdrawal<'a>> {
     if note.kind != Kind::Note
         || note.sender != *controller
         || note.recipient != *operator
@@ -133,14 +136,25 @@ fn withdrawal<'a>(
     // before the declaration. Its SHA does not scope the withdrawal.
     static WITHDRAWAL: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
-            r"(?i)^\s*(?:(?:head|at)\s+([0-9a-f]{40})[.,;]?\s+)?",
-            r"(?:build\s+[0-9a-f]{40}\s+was\s+superseded;\s+)?",
-            r"(?:land\s+ask(?:\s+[0-9]+)?\s+(?:is\s+)?)?withdrawn\.?$",
+            r"(?i)^\s*(?:(?:head|at)\s+(\S+)\s+)?",
+            r"(?:(?:build\s+[0-9a-f]{40}\s+was\s+superseded;\s+)?",
+            r"land\s+ask(?:\s+([0-9]+))?\s+(?:is\s+)?)?withdrawn\.?$",
         ))
         .unwrap()
     });
     let control = WITHDRAWAL.captures(rest)?;
-    let explicit = control.get(1).map(|sha| sha.as_str());
+    let explicit = control.get(1).map(|token| {
+        let token = token.as_str();
+        let sha = token.strip_suffix(['.', ',', ';']).unwrap_or(token);
+        sha.strip_prefix('(')
+            .and_then(|s| s.strip_suffix(')'))
+            .or_else(|| sha.strip_prefix('[').and_then(|s| s.strip_suffix(']')))
+            .unwrap_or(sha)
+    });
+    let seq = match control.get(2) {
+        Some(n) => Some(n.as_str().parse().ok()?),
+        None => None,
+    };
     let envelope = note.head.as_deref();
     if let (Some(body), Some(stamp)) = (explicit, envelope)
         && body != stamp
@@ -151,7 +165,12 @@ fn withdrawal<'a>(
     if let Some(sha) = head {
         check_head(sha).ok()?;
     }
-    Some((repo, pr, head))
+    Some(Withdrawal {
+        repo,
+        pr,
+        head,
+        seq,
+    })
 }
 
 fn landed<'a>(note: &'a Note, controller: &Seat) -> Option<(String, u64, &'a str)> {
@@ -182,12 +201,15 @@ pub fn fold(
             }
             continue;
         }
-        if let Some((repo, pr, head)) = withdrawal(&note, controller, operator) {
-            if open
-                .get(&(repo.clone(), pr))
-                .is_some_and(|ask| head.is_none_or(|head| ask.head.eq_ignore_ascii_case(head)))
-            {
-                open.remove(&(repo, pr));
+        if let Some(update) = withdrawal(&note, controller, operator) {
+            let key = (update.repo, update.pr);
+            if open.get(&key).is_some_and(|ask| {
+                update.seq.is_none_or(|seq| ask.seq == seq)
+                    && update
+                        .head
+                        .is_none_or(|head| ask.head.eq_ignore_ascii_case(head))
+            }) {
+                open.remove(&key);
             }
             continue;
         }
@@ -476,6 +498,28 @@ mod tests {
     }
 
     #[test]
+    fn a_delayed_withdrawal_cannot_clear_a_reissued_ask_at_the_same_head() {
+        let withdraw = |seq, ask| {
+            note(
+                seq,
+                Kind::Note,
+                &format!("Land update: alpha#7 head ({A}). Land ask {ask} is withdrawn."),
+            )
+        };
+        let mut notes = vec![
+            ask_note(17, A),
+            withdraw(18, 17),
+            ask_note(19, A),
+            withdraw(20, 17),
+        ];
+        let pending = fold(notes.clone(), &controller(), &operator());
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].seq, 19);
+        notes.push(withdraw(21, 19));
+        assert!(fold(notes, &controller(), &operator()).is_empty());
+    }
+
+    #[test]
     fn only_unambiguous_control_lines_withdraw_an_ask() {
         for (text, envelope) in [
             ("Land ask has not been withdrawn.".into(), None),
@@ -484,6 +528,9 @@ mod tests {
             ("head invalid. Land ask is withdrawn.".into(), None),
             ("at invalid withdrawn".into(), Some(A)),
             ("head withdrawn".into(), None),
+            (format!("head ({A}]. Land ask is withdrawn."), None),
+            (format!("Build {C} was superseded; withdrawn."), None),
+            ("Land ask 18446744073709551616 is withdrawn.".into(), None),
             ("withdrawn".into(), Some("invalid")),
             ("withdrawn".into(), Some(B)),
             (format!("head {B}. Land ask is withdrawn."), Some(A)),
@@ -497,6 +544,8 @@ mod tests {
         }
         for text in [
             "withdrawn".into(),
+            format!("head ({A}). Land ask is withdrawn."),
+            format!("at [{A}], withdrawn"),
             format!("at {A}. Land ask is withdrawn."),
         ] {
             let update = note(2, Kind::Note, &format!("Land update: alpha#7 {text}"));
