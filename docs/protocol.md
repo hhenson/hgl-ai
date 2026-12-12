@@ -114,7 +114,7 @@ before hub users takes one shared token until it moves.
 | Usage | KV `HGL_USAGE`; stream `HGL_USAGE_LOG`, subjects `hgl.usage.>` | KV file storage, history 1; stream file storage, `max_age` 35 d, dedup window 24 h (§10) |
 | Turns | stream `HGL_TURNS`, subjects `hgl.turns.record.>` | file storage, `max_age` 14 d, `max_bytes` 256 MiB, discard old, dedup window 24 h: one immutable JSON record per completed controller, architect or triage turn (§11) |
 | Events | stream `HGL_EVENTS`, one subject per kind, `hgl.events.<kind>` | file storage, `max_age` 14 d, dedup window 24 h: one JSON event per subject, no receiver; one provisioned durable per responder (§12) |
-| Builds | KV `HGL_BUILD` | file storage, history 64: `recipe.<repo>` (TOML), `run.<id>` (summary JSON; newest 1000 kept), `completion.<delivery>` (builder completion evidence, `builder` writes) |
+| Builds | KV `HGL_BUILD` | file storage, history 64: `recipe.<repo>` (TOML), `run.<id>` (summary JSON; newest 1000 kept), `completion.<delivery>` (builder completion evidence, `builder` writes), `completion.admit.<digest>[.<id>]` (admission records and leader results, BUILD-26; `builder` writes, the sweep removes them after 48 h) |
 | Canary | KV `HGL_CANARY` | file storage, history 1, no age limit, no rollup, purge or delete. No role writes it; every role reads it. `doctor` (`hub boundary`) tries a write there outside its role's rights and reports one that arrives |
 
 Screen records use `rule.<id>` for the rule and `rule._ids` for discovery.
@@ -855,6 +855,7 @@ standing Ready while it is retained.
 | `coord.gate.<repo>` | acting train passes | JSON array, at most 64: the gate's last result per pull request (head, base, word, retry, approved, building, one-line reason and line, redacted and bounded). Written under the landing lock; the `# car` lines are made from it. |
 | `train.<repo>` | acting train passes | Console mirror (and legacy migration source) of `landing.<repo>.t`, written under the same landing fence so the `viewer` user's `train.*` watch stays current without letting a superseded holder overwrite it. `train.order.<repo>` is the separate preferred order beside it. |
 | `coord.routing` | coordinator service | Note cursor, pending review route and controller digest. The coordinator saves progress under `lock.coord.routing`. |
+| `coord.atready` | coordinator service | Note cursor, and per pull request (`<repo>#<pr>`) the head whose gate builds a Ready asked, its `main`, verdict names and the names settled, and the heads whose queued builds a newer Ready ordered stopped until each is confirmed stopped, started or ended. Claimed by compare-and-set before the ask, and asked again by the next look if still unasked after 60 s; dropped when every verdict is settled or 48 h after the ask (BUILD-15). |
 | `landed.log` | controller | `<UTC> <repo> #<pr> <merge sha>` per merge, followed by a tab and the review record JSON. Readers also accept older four-field rows. |
 | `hold` | coordinator, controller | The coordinator alerts the controller and holds until reset at 20% of the GraphQL limit or the configured point floor, whichever is higher. Defer every call that can wait. |
 | `mode` | controller | `normal` (default) or `drain`: finish in-flight work, take nothing new. |
@@ -1341,6 +1342,11 @@ instead of leaving it waiting without a disposition. A `ready` from a seat that
 holds a review request on the PR, and is not its implementor, is review-done:
 dropped with no escalation or re-route (hgl-ai#695). Reviewers still send
 receipts.
+
+A `review` request carries `review`, stamped at send from the pull request's
+receipts (hgl-ai#1798): `round`, `earlier` (the reviewer's latest receipt head, round 2
+on) and `findings` (receipt sequence, reviewer, link, bounded text). The sender cannot
+set it, a merge-only request has none, and no other kind may carry it.
 
 A pre-check sendback carries `sendback_class: "precheck"`. It goes to the current
 author and carries no task difficulty. Review sendbacks omit this field and

@@ -627,9 +627,10 @@ where
                 {
                     match meter::stage(
                         "routing",
-                        Box::pin(routing::round_with(gh, s, b, &infos, judgement)).instrument(
-                            tracing::info_span!(target: "hgl_ai_gh::budget", "review_routing"),
-                        ),
+                        Box::pin(routing::round_with(gh, s, b, &infos, judgement, Utc::now()))
+                            .instrument(
+                                tracing::info_span!(target: "hgl_ai_gh::budget", "review_routing"),
+                            ),
                     )
                     .await
                     {

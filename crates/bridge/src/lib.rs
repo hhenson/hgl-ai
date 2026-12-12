@@ -125,6 +125,9 @@ pub struct Options {
     pub cleanup_retry: Duration,
     /// Retry of a task whose turn lock another process holds.
     pub busy_retry: Duration,
+    /// How long the first note of a review set waits for the set's other notes before its
+    /// turn starts with those that came (hgl-ai#1769).
+    pub set_gather: Duration,
     /// Also how often held `assign` notes are looked at again.
     pub in_progress_every: Duration,
     /// Also the refresh of the seat leases.
@@ -173,6 +176,7 @@ impl Options {
             failover_cooldown: cfg.failover_cooldown(),
             cleanup_retry: Duration::from_secs(300),
             busy_retry: Duration::from_secs(30),
+            set_gather: Duration::from_secs(90),
             in_progress_every: Duration::from_secs(60),
             heartbeat_every: Duration::from_secs(30),
             report_every: Duration::from_secs(86400),
@@ -442,6 +446,8 @@ struct SeatState<D> {
     /// Targets not started before the time: a turn lock held elsewhere, a tree that could
     /// not be prepared.
     busy: HashMap<Target, Instant>,
+    /// When each review set still missing notes starts anyway, by repository and set id.
+    set_gather: HashMap<(String, u64), Instant>,
     /// Notes whose end the hub could not answer or record, looked at again then.
     deferred: Vec<(Arc<D>, Instant)>,
     /// Failed preparations in a row, per target: the retry backs off.
@@ -469,6 +475,7 @@ impl<D> SeatState<D> {
             failed_reports: Vec::new(),
             running: None,
             busy: HashMap::new(),
+            set_gather: HashMap::new(),
             deferred: Vec::new(),
             prep_failures: HashMap::new(),
             hold: Default::default(),
