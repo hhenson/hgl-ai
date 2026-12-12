@@ -364,6 +364,7 @@ pub(crate) struct Execution<'a, B: BusApi> {
     pub trees: &'a Arc<hgl_ai_tree::Trees>,
     pub deps: &'a Deps,
     pub review_importer: Option<&'a dyn crate::ReviewImporter>,
+    pub land_check: Option<std::sync::Arc<dyn crate::LandCheck>>,
 }
 
 impl<B: BusApi> Execution<'_, B> {
@@ -1059,6 +1060,7 @@ impl<B: BusApi> Execution<'_, B> {
             model: r.model.clone(),
             runtime: r.runtime.as_str().to_string(),
             controller: controller_seat,
+            land_check: self.land_check.clone(),
             triage: seat.config().role == Role::Triage,
             handed_on: Default::default(),
         };

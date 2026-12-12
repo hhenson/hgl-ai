@@ -115,6 +115,8 @@ pub(crate) enum Requests<'a> {
     Landing(Option<&'a GateBuilds>),
     Train(Option<(&'a GateBuilds, &'a LandLock)>),
     Ahead(&'a GateBuilds, &'a LandLock),
+    /// Read-only ahead poll. An unfinished dispatch needs the writer back.
+    InspectAhead,
 }
 
 /// The gate builds one `gh land`, `gh merge-if-clean` or `build gate` has asked for. While
@@ -406,11 +408,26 @@ impl LandingTrees {
 /// reuse, so the gate builds again as it would without this. Git is read only when a
 /// candidate exists.
 async fn same_tree(bus: &Bus, trees: &LandingTrees, w: &Want<'_>) -> Result<Option<VerdictState>> {
+    let found = tree_verdicts(bus, w, false).await?;
+    if found.is_empty() {
+        return Ok(None);
+    }
+    let Some(tree) = trees.of(w.head, w.main).await else {
+        return Ok(None);
+    };
+    Ok(reuse(&found, &tree))
+}
+
+async fn tree_verdicts(
+    bus: &Bus,
+    w: &Want<'_>,
+    include_own: bool,
+) -> Result<Vec<(String, VerdictValue)>> {
     let prefix = format!("{}{}.", verdict_prefix(w.repo, w.pr), w.name);
     let own = w.key();
     let mut found = Vec::new();
     for key in bus.verdict_keys(&prefix).await? {
-        if key == own || key[prefix.len()..].contains('.') {
+        if (!include_own && key == own) || key[prefix.len()..].contains('.') {
             continue;
         }
         let Some(e) = bus.verdict_get(&key).await? else {
@@ -432,13 +449,7 @@ async fn same_tree(bus: &Bus, trees: &LandingTrees, w: &Want<'_>) -> Result<Opti
             found.push((raw, v));
         }
     }
-    if found.is_empty() {
-        return Ok(None);
-    }
-    let Some(tree) = trees.of(w.head, w.main).await else {
-        return Ok(None);
-    };
-    Ok(reuse(&found, &tree))
+    Ok(found)
 }
 
 /// The reused state among judged `found` values for `tree`: a `pass` when no `fail` of the
@@ -1039,7 +1050,7 @@ async fn resolve(
         Requests::Train(Some((builds, lock))) | Requests::Ahead(builds, lock) => {
             (Some(builds), Some(lock))
         }
-        Requests::Train(None) => (None, None),
+        Requests::Train(None) | Requests::InspectAhead => (None, None),
     };
     let train = matches!(requests, Requests::Train(_));
     let entry = bus.state_get(pair).await?;
@@ -1245,6 +1256,11 @@ async fn resolve(
                     key: pair.into(),
                     expected: revision,
                 }));
+            }
+            if !d.sent && !moved && matches!(requests, Requests::InspectAhead) {
+                // Recover by the same ID even if the builder is still live.
+                // dispatch() checks whether the publish actually made it.
+                return Ok(VerdictState::Missing(None));
             }
             if !d.sent
                 && !moved

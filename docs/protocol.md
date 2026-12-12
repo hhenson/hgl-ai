@@ -228,7 +228,15 @@ in numeric order.
 | `tick` | console → controller | A status report is due (`[console] status_every`). |
 
 A controller's `note` to `operator` beginning `Land: REPO#PR head SHA` is a landing request;
-its body carries the receipts and other evidence. `hgl-ai land pending` folds these retained
+its body carries the receipts and other evidence. Cite full build IDs, or unique six-hex
+suffixes on a `Builds:` line. Before publication the bridge or CLI checks every cited
+pass. Gate jobs require a matching recorded verdict. Non-gate jobs can use the
+winning run's protected builder completion. The built tree must match the Git tree
+of the head merged onto live main. The operator repeats
+`hgl-ai land verify-builds REPO PR HEAD BUILD...` before a hand landing. It reports
+each `base_sha` for diagnosis. With `--tree TREE` in place of build IDs it reads
+the open ask at that head and requires the validated tree even for an ask with no builds. A projected base is valid when the trees match (BUILD-15).
+`hgl-ai land pending` folds these retained
 notes oldest first, without consuming the operator's inbox. Exact duplicates keep their first
 ask time and a different head replaces the prior ask. To withdraw, the controller sends
 `Land update: REPO#PR head SHA. Land ask is withdrawn.` on the first line. A bare
@@ -936,6 +944,8 @@ standing Ready while it is retained.
 | `landing.<repo>.e` | the landing lock | The epoch: JSON `{"holder","at","generation","locks"}`, written when the lock is taken; its sequence is the holder's fence token. Never a record; scans skip it. |
 | `landing.<repo>.p` | the landing lock | The fence check's probe. Never written on a hub that fences. |
 | `botreq.<digest>` | owner bot worker | An explicit exact-head bot request intent. The owner worker uses it for recovery and removes it after recording the request. |
+| `gate.ahead.<repo>` | gate requester | Coordinator ownership, ordered targets and optional head pins, dispatch pairs and superseded running build IDs. Replaced under `lock.gate.ahead.<repo>` with a revision check (BUILD-15). |
+| `coord.ahead.<repo>` | coordinator service | Clean queue, H1 revision, main, recipe, platforms, skip paths, projections and active flag. Failed heads retain the notes generation and receipt sequence, handled build IDs and pending notices across restarts. Under the same lease, checkpoint failures before notification and the queue after dispatch. An unchanged clean list leaves a manual `--ahead` replacement in place. |
 | `gate.build.<digest>` | gate requester, builder for expiry | Shared dispatch intent for repo, head, main, active recipe revision and platform. Revision-checked creation selects the build ID and originating PR verdict key. A stable message ID makes dispatch recoverable. |
 | `train.build.<repo>.<pr>.<name>` | older train clients, builder for cleanup | Legacy request slot. Gate clients can resume a matching dispatch. |
 | `coord.disk` | coordinator service | JSON `{"hosts": {host: {level, last_alert}}, "pending": [...]}`: each low host's level and the disk reports (PROTO-26) not yet published, each anchored to the status subject's last sequence. |

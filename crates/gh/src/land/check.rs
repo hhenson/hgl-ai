@@ -1152,13 +1152,18 @@ fn ask_line(f: &Facts, head: &str, shared: &Shared) -> Line {
 
 /// Prerequisites 1 to 8 of one pull request.
 pub fn judge(f: &Facts, shared: &Shared) -> Vec<Line> {
+    decision(f, shared).0
+}
+
+/// The sequence belongs to the receipt item 2 actually selected, including carry.
+fn decision(f: &Facts, shared: &Shared) -> (Vec<Line>, Option<u64>) {
     let first = pull_line(f);
     let Some(head) = f.head().map(str::to_owned) else {
         let mut lines = vec![first];
         for item in 2..=8 {
             lines.push(Line::new(item, Status::Missing, "no head to judge"));
         }
-        return lines;
+        return (lines, None);
     };
     let need = sign_off_need(f, shared);
     let signers = if need.required() {
@@ -1168,24 +1173,36 @@ pub fn judge(f: &Facts, shared: &Shared) -> Vec<Line> {
     };
     let signed = signers.last().copied();
     let (receipt, clean) = receipt_line(f, &head, &signers);
-    vec![
-        first,
-        receipt,
-        signoff_line(f, &head, &need, shared, signed),
-        findings_line(f, &head, clean, signed),
-        gate_line(f, shared),
-        merges_line(f),
-        holds_line(f, shared),
-        ask_line(f, &head, shared),
-    ]
+    (
+        vec![
+            first,
+            receipt,
+            signoff_line(f, &head, &need, shared, signed),
+            findings_line(f, &head, clean, signed),
+            gate_line(f, shared),
+            merges_line(f),
+            holds_line(f, shared),
+            ask_line(f, &head, shared),
+        ],
+        clean.map(|r| r.seq),
+    )
+}
+
+fn ready_items(lines: &[Line], gate: bool) -> bool {
+    lines
+        .iter()
+        .take(7)
+        .all(|l| (!gate && l.item == 5) || l.status == Status::Holds)
+}
+
+fn ahead_sequence(f: &Facts, shared: &Shared) -> Option<u64> {
+    let (lines, seq) = decision(f, shared);
+    seq.filter(|_| ready_items(&lines, false))
 }
 
 /// Whether a pull request passes prerequisites 1 to 7 (the batch rule's test).
 pub fn ready(f: &Facts, shared: &Shared) -> bool {
-    judge(f, shared)
-        .iter()
-        .take(7)
-        .all(|l| l.status == Status::Holds)
+    ready_items(&judge(f, shared), true)
 }
 
 /// The full report: 1 to 8 for `f`, and 9 over the repository's other open pull requests.
@@ -1403,13 +1420,19 @@ struct Gather<'a, F> {
     rules: crate::GateRules,
     main: Read<String>,
     /// The scratch repository holding `main` and the heads, or why there is none.
-    git: Read<tempfile::TempDir>,
+    git: Read<std::sync::Arc<tempfile::TempDir>>,
     trees: LandingTrees,
     evidence: BTreeMap<(String, u64), Evidence>,
 }
 
 impl<F: Forge> Gather<'_, F> {
-    async fn facts(&self, pr: u64, asked: Option<String>, pull: Read<LandPull>) -> Result<Facts> {
+    async fn facts(
+        &self,
+        pr: u64,
+        asked: Option<String>,
+        pull: Read<LandPull>,
+        include_gate: bool,
+    ) -> Result<Facts> {
         let repo = self.repo;
         let head = asked
             .clone()
@@ -1449,7 +1472,7 @@ impl<F: Forge> Gather<'_, F> {
                 }
             }
         };
-        let verdicts = self.verdicts(pr, head.as_deref(), &changes).await;
+
         let carry = match (&self.git, &self.main, head.as_deref()) {
             (Ok(dir), Ok(main), Some(head))
                 if evidence.reviews.iter().any(|r| r.clean && r.head != head)
@@ -1531,7 +1554,18 @@ impl<F: Forge> Gather<'_, F> {
         let patch = same_patch.as_ref().ok().and_then(Option::as_ref);
         let threads = self.threads(pr, head.as_deref(), parent, patch).await;
         let owner_question = Box::pin(self.owner_question(&pull)).await;
-        let rest = Box::pin(self.rest(pr, head.as_deref(), &pull)).await;
+        // The ahead queue skips item 5, but trial E needs landing-tree passes
+        // to establish the carried review in item 2.
+        let verdicts = if include_gate || patch.is_some() {
+            self.verdicts(pr, head.as_deref(), &changes).await
+        } else {
+            Err("gate not requested".into())
+        };
+        let rest = if include_gate {
+            Box::pin(self.rest(pr, head.as_deref(), &pull)).await
+        } else {
+            Rest::default()
+        };
         Ok(Facts {
             repo: repo.to_owned(),
             pr,
@@ -1686,6 +1720,34 @@ impl<F: Forge> Gather<'_, F> {
     }
 }
 
+async fn shared_facts(
+    bus: &Bus,
+    s: &Settings,
+    repo: &str,
+    rules: &crate::GateRules,
+    hosts: &[HostRecord],
+    asks: Vec<LandAsk>,
+) -> Result<Shared> {
+    let holds = bus.state_get(dispatch_hold::KEY).await?.map(|e| e.value);
+    let mode = bus.state_get("mode").await?.map(|e| e.value);
+    Ok(Shared {
+        owner: s.owner.clone(),
+        controller: s.controller.clone(),
+        owner_bar: rules.owner_bar,
+        batch_landing: s.batch_landing(repo),
+        signoff_paths: rules.signoff_paths.clone(),
+        owner_question_labels: rules.owner_question_labels.clone(),
+        hosted: Hosted::of(rules),
+        holds: Holds::parse(holds.as_deref()),
+        controller_hosts: Ok(controller_hosts(hosts, &s.controller)),
+        mode: Ok(mode),
+        asks: Ok(asks),
+    })
+}
+
+mod candidates;
+pub(crate) use candidates::{Candidate, Candidates};
+
 /// Read every fact of `repo#pr` at `asked` (else its present head) and of the repository's
 /// other open pull requests, and report. Writes nothing. A failed read of the pull request
 /// itself or the hub is an error (the command's exit 10);
@@ -1705,22 +1767,7 @@ pub async fn check<F: Forge>(
     let asked = asked.map(str::to_ascii_lowercase);
     let rules = s.gate_rules(repo);
     let hosts = bus.hosts().await?;
-    let holds = bus.state_get(dispatch_hold::KEY).await?.map(|e| e.value);
-    let mode = bus.state_get("mode").await?.map(|e| e.value);
-    let asks = queue::history(bus, s).await?;
-    let shared = Shared {
-        owner: s.owner.clone(),
-        controller: s.controller.clone(),
-        owner_bar: rules.owner_bar,
-        batch_landing: s.batch_landing(repo),
-        signoff_paths: rules.signoff_paths.clone(),
-        owner_question_labels: rules.owner_question_labels.clone(),
-        hosted: Hosted::of(&rules),
-        holds: Holds::parse(holds.as_deref()),
-        controller_hosts: Ok(controller_hosts(&hosts, &s.controller)),
-        mode: Ok(mode),
-        asks: Ok(asks),
-    };
+    let shared = shared_facts(bus, s, repo, &rules, &hosts, queue::history(bus, s).await?).await?;
     let target = forge.land_pull(repo, pr).await?;
     let open = forge.open_pr_heads(repo).await.map_err(|e| reason(&e));
     let evidence = read_evidence(bus, s, &Seats::from_hosts(&hosts)).await?;
@@ -1766,12 +1813,12 @@ pub async fn check<F: Forge>(
         bus,
         repo,
         main,
-        git,
+        git: git.map(std::sync::Arc::new),
         trees: LandingTrees::new(url, forge.git_read_token()),
         evidence,
         rules,
     };
-    let facts = gather.facts(pr, asked, Ok(target)).await?;
+    let facts = gather.facts(pr, asked, Ok(target), true).await?;
     let others = match open {
         Err(e) => Err(e),
         Ok(open) if open.len() >= OPEN_LIST_PAGE => Err(format!(
@@ -1782,7 +1829,7 @@ pub async fn check<F: Forge>(
             let mut others = Vec::new();
             for other in open.iter().filter(|o| o.number != pr) {
                 let pull = gather.pull(other.number).await;
-                others.push(gather.facts(other.number, None, pull).await?);
+                others.push(gather.facts(other.number, None, pull, true).await?);
             }
             Ok(others)
         }

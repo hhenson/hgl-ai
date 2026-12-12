@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use hgl_ai_bus::Bus;
-use hgl_ai_gh::builds::at_ready;
+use hgl_ai_gh::builds::{ahead, at_ready};
 use hgl_ai_gh::exec::{GhCli, GhLaunch, ReadOnly};
 use hgl_ai_gh::gate::GateBuilds;
 use hgl_ai_gh::gate::{Kind, Opts};
@@ -724,11 +724,33 @@ fn github_host(s: &Settings, repo: &str) -> anyhow::Result<String> {
 
 /// The forge and the gate as the coordinator's gate builds at Ready reach them (hgl-ai#1741).
 struct AtReady<'a> {
+    ahead: tokio::sync::Mutex<ahead::Coordinator>,
     gh: &'a GhCli,
     s: &'a Settings,
 }
 
 impl at_ready::Ports for AtReady<'_> {
+    async fn ahead(&self, bus: &Bus, sender: &Seat) -> Vec<String> {
+        let mut deferred = Vec::new();
+        let mut coordinator = self.ahead.lock().await;
+        for repo in self.s.repos.iter().filter(|r| self.s.gate_ahead(r)) {
+            let result = async {
+                let forge = hgl_ai_gh::forge::for_repo(self.gh, self.s, repo)?;
+                let forge = hgl_ai_gh::forge::Guarded::new(
+                    &forge,
+                    hgl_ai_gh::guard::Guard::new(Some(bus), None),
+                );
+                coordinator.look(&forge, self.s, bus, sender, repo).await
+            }
+            .await;
+            if let Err(e) = result {
+                tracing::warn!(repo, "gate builds ahead: {e}");
+                deferred.push(repo.clone());
+            }
+        }
+        deferred
+    }
+
     async fn pull(&self, repo: &str, pr: u64) -> hgl_ai_gh::Result<at_ready::Pull> {
         let p = hgl_ai_gh::gate::fetch_pr(self.gh, self.s, repo, pr).await?;
         Ok(at_ready::Pull {
@@ -1507,7 +1529,11 @@ async fn run_github_inner(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                     round.await.map_err(lift)?;
                     judgement.shadow_pass(&gh, &bus, &s).await?;
                     let sender = gate_builds(&cfg)?.sender.clone();
-                    let ports = AtReady { gh: &gh, s: &s };
+                    let ports = AtReady {
+                        gh: &gh,
+                        s: &s,
+                        ahead: Default::default(),
+                    };
                     if let Err(e) = at_ready::look(&ports, &bus, &s, &sender, &at_ready::Wall).await
                     {
                         tracing::warn!("gate builds at Ready: {e}");
@@ -1516,7 +1542,11 @@ async fn run_github_inner(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                     // Beside the rounds, every few seconds: each task's last note, and each
                     // Ready's gate builds (hgl-ai#1741).
                     let sender = gate_builds(&cfg)?.sender.clone();
-                    let ports = AtReady { gh: &gh, s: &s };
+                    let ports = AtReady {
+                        gh: &gh,
+                        s: &s,
+                        ahead: Default::default(),
+                    };
                     tokio::select! {
                         r = round => r.map_err(lift)?,
                         () = hgl_ai_gh::tasks::run(&bus) => {}

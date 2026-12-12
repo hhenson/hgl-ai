@@ -504,6 +504,13 @@ impl Settings {
             .is_none_or(|g| g.at_ready)
     }
 
+    /// Project a clean queue only where the gate asks for local builds.
+    pub fn gate_ahead(&self, repo: &str) -> bool {
+        self.gates
+            .get(&self.repo_name(repo))
+            .is_some_and(|g| g.ahead && !g.verdicts.is_empty())
+    }
+
     /// Whether the coordinator lands `repo`'s pull requests (`[github.gate.<repo>]
     /// coordinator_lands`).
     pub fn coordinator_lands(&self, repo: &str) -> bool {
