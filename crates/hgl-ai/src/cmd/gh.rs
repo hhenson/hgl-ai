@@ -651,30 +651,30 @@ pub(crate) async fn repo_gh_checked(
     launch: GhLaunch,
 ) -> anyhow::Result<GhCli> {
     let gh = repo_gh(cfg, s, repo, launch)?;
-    signed_in(cfg, s, repo, &gh).await?;
+    if s.github_serves(repo) {
+        let host = github_host(s, repo)?;
+        hgl_ai_gh::exec::check_auth_on(&gh, &host)
+            .await
+            .map_err(|e| sign_in_refused(cfg, repo, &host, e))?;
+    }
     Ok(gh)
 }
 
-/// `gh` signed in on the host of a GitHub-served `repo`. A configuration with no `[forge]`
-/// table resolves every repository to GitHub, so there the refusal names that table, not
-/// a sign-in (hgl-ai#1894).
-async fn signed_in(
+/// A configuration with no `[forge]` table resolves every repository to GitHub, so there a
+/// sign-in refusal names that table, not a sign-in (hgl-ai#1894).
+fn sign_in_refused(
     cfg: &hgl_ai_config::Config,
-    s: &Settings,
     repo: &str,
-    gh: &impl hgl_ai_gh::exec::Gh,
-) -> anyhow::Result<()> {
-    if !s.github_serves(repo) {
-        return Ok(());
-    }
-    let host = github_host(s, repo)?;
-    match hgl_ai_gh::exec::check_auth_on(gh, &host).await {
-        Err(hgl_ai_gh::Error::Auth(_)) if cfg.forge.is_none() => Err(anyhow::anyhow!(
+    host: &str,
+    e: hgl_ai_gh::Error,
+) -> anyhow::Error {
+    match e {
+        hgl_ai_gh::Error::Auth(_) if cfg.forge.is_none() => anyhow::anyhow!(
             "{repo} resolves to GitHub only because this configuration has no `[forge]` table, \
              and `gh` is not signed in to {host}; give the configuration a `[forge]` default \
              profile for the forge that serves {repo}"
-        )),
-        result => result.map_err(lift),
+        ),
+        e => lift(e),
     }
 }
 
@@ -2056,6 +2056,21 @@ local = "/nonexistent/local.token"
         }
     }
 
+    /// [`repo_gh_checked`]'s sign-in check, with `gh` signed in nowhere.
+    async fn signed_in(
+        cfg: &hgl_ai_config::Config,
+        s: &Settings,
+        repo: &str,
+    ) -> anyhow::Result<()> {
+        if !s.github_serves(repo) {
+            return Ok(());
+        }
+        let host = github_host(s, repo)?;
+        hgl_ai_gh::exec::check_auth_on(&SignedOut, &host)
+            .await
+            .map_err(|e| sign_in_refused(cfg, repo, &host, e))
+    }
+
     /// hgl-ai#1894: with no `[forge]` table a repository resolves to GitHub by default, and
     /// the refusal names the table, not `gh auth login`. With the table, a repository it
     /// sends to GitHub is refused as before, and one on another forge asks `gh` nothing.
@@ -2068,7 +2083,7 @@ local = "/nonexistent/local.token"
         legacy.github.repos = vec!["alpha".into()];
         legacy.paths.data_dir = "/nonexistent/hgl-ai-test".into();
         let s = Settings::from_config(&legacy).unwrap();
-        let e = signed_in(&legacy, &s, "alpha", &SignedOut)
+        let e = signed_in(&legacy, &s, "alpha")
             .await
             .unwrap_err()
             .to_string();
@@ -2078,13 +2093,10 @@ local = "/nonexistent/local.token"
 
         let cfg = mixed_fleet(&fleet, None);
         let s = Settings::from_config(&cfg).unwrap();
-        let e = signed_in(&cfg, &s, "beta", &SignedOut)
-            .await
-            .unwrap_err()
-            .to_string();
+        let e = signed_in(&cfg, &s, "beta").await.unwrap_err().to_string();
         assert!(e.contains("gh auth login"), "{e}");
         assert!(!e.contains("[forge]"), "{e}");
-        signed_in(&cfg, &s, "alpha", &SignedOut).await.unwrap();
+        signed_in(&cfg, &s, "alpha").await.unwrap();
     }
 
     #[test]
