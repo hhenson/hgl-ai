@@ -1347,7 +1347,7 @@ async fn run_worktree(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     }
     let record = await_record(&bus, &job, &b.label);
     if foreground {
-        let result = wait_remote(&bus, &id, Some(&b.label), None);
+        let result = Box::pin(wait_remote(&bus, &id, Some(&b.label), None));
         let Some(s) = wait_foreground(a.timeout, record, result).await? else {
             eprintln!("hgl-ai: build {id} has not ended; `hgl-ai build wait {id}`");
             return Ok(EXIT_FAIL);
