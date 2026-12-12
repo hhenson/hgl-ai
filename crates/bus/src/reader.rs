@@ -24,7 +24,8 @@ pub(crate) async fn open<I>(
     stream: &Stream<I>,
     config: pull::Config,
 ) -> Result<PullConsumer, ConsumerError> {
-    past_the_limit(|| stream.create_consumer(config.clone())).await
+    // Boxed: callers' futures are deep, and unboxed this overflows a test thread's stack.
+    Box::pin(past_the_limit(|| stream.create_consumer(config.clone()))).await
 }
 
 /// `create` again after each pause while it is refused at the consumer limit; any other
