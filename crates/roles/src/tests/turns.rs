@@ -1142,9 +1142,11 @@ async fn check_snapshot_root(worktree: bool) {
     h.cfg.builder.worktree = worktree;
     h.cfg.builder.user = Some("fixture-builder".into());
     let root = h.root.join("work/snapshots");
-    let write = (worktree && cfg!(target_os = "macos"))
-        .then(|| format!("printf granted > '{}/probe'\n", root.display()))
-        .unwrap_or_default();
+    let write = if worktree && cfg!(target_os = "macos") {
+        format!("printf granted > '{}/probe'\n", root.display())
+    } else {
+        String::new()
+    };
     h.script(
         "codex",
         &format!("{write}cat '{}'", fixture("codex-ok.jsonl")),
