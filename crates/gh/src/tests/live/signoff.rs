@@ -298,7 +298,7 @@ async fn exact_signoff_and_review_need_an_implementation_family_on_the_bound_tas
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
     let s = owner_bar();
-    let gh = github();
+    let fx = scenario(&s, "alpha", HEAD, MAIN, &[STALE], false);
     register_seats(&b, &s).await;
     bind_pr_task(&b, "alpha").await;
     send_receipt(
@@ -322,7 +322,7 @@ async fn exact_signoff_and_review_need_an_implementation_family_on_the_bound_tas
     )
     .await;
 
-    let result = evaluate(&gh, &s, &b, HEAD).await;
+    let result = evaluate(&fx, &b, HEAD).await;
     assert_eq!(result.kind(), gate::Kind::Blocked, "{}", result.line);
     assert!(
         result.line.contains("no author family known"),
@@ -332,10 +332,7 @@ async fn exact_signoff_and_review_need_an_implementation_family_on_the_bound_tas
     crate::authors::record(&b, "alpha", 980, [980], [Family::Gpt])
         .await
         .unwrap();
-    assert_eq!(
-        evaluate(&gh, &s, &b, HEAD).await.kind(),
-        gate::Kind::WouldMerge
-    );
+    assert_eq!(evaluate(&fx, &b, HEAD).await.kind(), gate::Kind::WouldMerge);
 }
 
 #[tokio::test]
@@ -434,9 +431,11 @@ async fn disjoint_train_merge_carries_signoff_and_preserves_reviewer_independenc
     send(&s, "r3", &signed, ReceiptKind::Review, Family::Gemini).await;
     // Bound task, signed by Claude, independently reviewed by Gemini, no implementor yet.
     assert!(
-        !gate::has_carried_receipt(&gh, &s, &b, repo, 7, &head, &main)
-            .await
-            .unwrap()
+        !fx.run(gate::has_carried_receipt(
+            &fx.gh, &fx.s, &b, repo, 7, &head, &main
+        ))
+        .await
+        .unwrap()
     );
     register_pr_author(&b, repo).await;
     assert!(
