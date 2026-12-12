@@ -10,6 +10,7 @@ use hgl_ai_proto::{Kind, Seat, TaskClass};
 use serde::{Deserialize, Serialize};
 
 use super::archive::ArchivedNote;
+use super::inbox::ControllerItem;
 
 /// The issue text a triage item carries, at most (the rest is cut at a character).
 pub(super) const MAX_BODY: usize = 32 * 1024;
@@ -17,14 +18,17 @@ const MAX_TITLE: usize = 512;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "role", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub(super) enum Item {
     Triage(TriageItem),
+    Controller(ControllerItem),
 }
 
 impl Item {
     pub(super) fn id(&self) -> &str {
         match self {
             Item::Triage(t) => &t.id,
+            Item::Controller(c) => &c.id,
         }
     }
 }

@@ -6,8 +6,12 @@
 //! Each forge profile reads with its own token: the Forgejo repository is private to the
 //! forge's account, so only its profile token reads it, and that token is in no `gh` launch.
 //! The GitHub sign-in is checked only where GitHub is asked.
+//! The landing cases reuse this fleet with a Forgejo-only inventory and GitHub down.
 
 #![cfg(feature = "integration-tests")]
+
+#[path = "forge_reads_live/landing.rs"]
+mod landing;
 
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -371,11 +375,12 @@ profile = "local"
         Some(fleet)
     }
 
-    fn run(&self, args: &[&str]) -> Output {
+    fn command(&self, config: &Path, args: &[&str]) -> Command {
         let path = format!("{}:/usr/bin:/bin", self.dir.path().display());
-        Command::new(env!("CARGO_BIN_EXE_hgl-ai"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_hgl-ai"));
+        command
             .arg("--config")
-            .arg(&self.config)
+            .arg(config)
             .args(args)
             .env("PATH", path)
             .env_remove("HGL_AI_SEAT")
@@ -383,9 +388,12 @@ profile = "local"
             .env_remove("HGL_AI_HUB_CREDENTIAL")
             .env_remove("GH_TOKEN")
             .env_remove("GITHUB_TOKEN")
-            .stdin(Stdio::null())
-            .output()
-            .unwrap()
+            .stdin(Stdio::null());
+        command
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.command(&self.config, args).output().unwrap()
     }
 
     /// The `gh` launches since the last call, each with its arguments and environment.

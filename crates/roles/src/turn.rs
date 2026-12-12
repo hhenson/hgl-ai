@@ -595,6 +595,35 @@ impl<B: BusApi> Execution<'_, B> {
                         .filter(|n| file.handoff_seq.is_none_or(|h| *n > h))
                         .collect()
                 };
+                // After a restart a follow-up can precede redelivery. Before
+                // republishing this tree, recover any completion that only
+                // reached the registry (#1613).
+                let check_done =
+                    !made && !*review && file.assign_done_seq < file.handoff_seq.max(file.seq);
+                if check_done {
+                    let key = hgl_ai_proto::tree_key(self.trees.host(), &name, task, false);
+                    let registered = match self.bus.tree_record(&key).await {
+                        Ok(rec) => rec,
+                        Err(e) => {
+                            return Outcome::PrepFailed(format!(
+                                "checking assignment completion: {e}"
+                            ));
+                        }
+                    };
+                    if let Some(rec) = registered
+                        && rec.key() == key
+                        && rec.seq == file.seq
+                        && rec.created_at == file.created_at
+                        && rec.assign_done_seq > file.assign_done_seq
+                    {
+                        file.assign_done_seq = rec.assign_done_seq;
+                        if let Err(e) = hgl_ai_tree::write_task(&dir, &file) {
+                            return Outcome::PrepFailed(format!(
+                                "repairing assignment completion: {e}"
+                            ));
+                        }
+                    }
+                }
                 if !newer.is_empty() {
                     let recs = self.tree_records(task).await;
                     let own = hgl_ai_proto::tree_key(self.trees.host(), &name, task, false);
