@@ -13,22 +13,39 @@ use clap::{Parser, Subcommand};
 #[cfg(feature = "integration-tests")]
 const CLOSED_WRITER_PROBE_ARG: &str = "__test-closed-writer";
 
+/// Write once to a pipe whose read end is already closed: the process must see
+/// `BrokenPipe` rather than die from SIGPIPE. The probe creates both ends itself
+/// so no concurrently forked process can hold the read end open (hgl-ai#1772).
 #[cfg(feature = "integration-tests")]
-fn closed_writer_probe(mut args: std::env::ArgsOs) -> i32 {
+fn closed_writer_probe() -> i32 {
     use std::os::fd::FromRawFd as _;
 
-    let fd = args
-        .next()
-        .and_then(|fd| fd.to_str().map(str::to_owned))
-        .and_then(|fd| fd.parse::<std::os::fd::RawFd>().ok());
-    let Some(fd) = fd else {
-        return 2;
-    };
-    // SAFETY: the integration test passes ownership of this open write descriptor.
-    let mut writer = unsafe { std::fs::File::from_raw_fd(fd) };
+    let mut pipe = [0; 2];
+    // SAFETY: pipe initializes two new file descriptors on success.
+    if unsafe { libc::pipe(pipe.as_mut_ptr()) } != 0 {
+        eprintln!("closed writer probe: pipe: {}", io::Error::last_os_error());
+        return 1;
+    }
+    // SAFETY: pipe[0] is an open read descriptor owned by this process.
+    if unsafe { libc::close(pipe[0]) } != 0 {
+        eprintln!("closed writer probe: close: {}", io::Error::last_os_error());
+        return 1;
+    }
+    // SAFETY: pipe[1] is an open write descriptor owned by this process.
+    let mut writer = unsafe { std::fs::File::from_raw_fd(pipe[1]) };
     match writer.write_all(b"probe") {
         Err(e) if e.kind() == io::ErrorKind::BrokenPipe => 0,
-        _ => 1,
+        Ok(()) => {
+            eprintln!("closed writer probe: write succeeded with no reader");
+            1
+        }
+        Err(e) => {
+            eprintln!(
+                "closed writer probe: write failed: {e} (raw {:?})",
+                e.raw_os_error()
+            );
+            1
+        }
     }
 }
 
@@ -201,7 +218,7 @@ fn main() {
             std::process::exit(hgl_ai_install::doctor::podman_probe(args))
         }
         #[cfg(feature = "integration-tests")]
-        Some(CLOSED_WRITER_PROBE_ARG) => std::process::exit(closed_writer_probe(args)),
+        Some(CLOSED_WRITER_PROBE_ARG) => std::process::exit(closed_writer_probe()),
         _ => {}
     }
     let cli = match Cli::try_parse() {
