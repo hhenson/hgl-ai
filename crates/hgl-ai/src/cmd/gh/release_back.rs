@@ -250,6 +250,8 @@ struct Owner {
     gh: GhCli,
     app: GhCli,
     config: hgl_ai_gh::release::Config,
+    plan: hgl_ai_gh::bump::PublicationPlan,
+    landing: Option<(String, String)>,
     host: String,
     providers: release_back::port::ConfiguredProviders,
     /// The public (GitHub) repository, as the release back resolves it.
@@ -261,7 +263,27 @@ impl Owner {
         let cfg = ctx.load_config()?;
         let settings = Settings::from_config(&cfg)?;
         let bus = Bus::connect(&cfg).await?;
-        let (config, _) = hgl_ai_gh::release::load(&bus, repo).await.map_err(lift)?;
+        let (mut config, revision) = hgl_ai_gh::release::load(&bus, repo).await.map_err(lift)?;
+        let mut plan = hgl_ai_gh::bump::PublicationPlan::default();
+        let mut landing = None;
+        if let Some((record, _)) = BusReleaseStore::new(&bus)
+            .load_version(repo)
+            .await
+            .map_err(lift)?
+        {
+            let working = super::repo_gh(&cfg, &settings, repo, GhLaunch::Operator)?;
+            plan = hgl_ai_gh::bump::PublicationPlan::load(
+                &working,
+                &settings,
+                repo,
+                &record,
+                &mut config,
+                revision,
+            )
+            .await
+            .map_err(lift)?;
+            landing = record.landed.map(|m| (m, record.tag));
+        }
         let providers = release_providers(&cfg, &settings);
         let public = hgl_ai_gh::forge::ResolvedRepo::from_config(
             providers.public.resolved_target(repo).map_err(lift)?,
@@ -288,6 +310,8 @@ impl Owner {
             settings,
             bus,
             config,
+            plan,
+            landing,
             host: cfg.host.clone(),
             providers,
             public,
@@ -295,7 +319,11 @@ impl Owner {
     }
 
     fn release(&self, repo: &str) -> anyhow::Result<&hgl_ai_gh::bump::Release> {
-        match self.config.select(repo, None).map_err(lift)? {
+        match self
+            .config
+            .select(repo, self.plan.name.as_deref())
+            .map_err(lift)?
+        {
             hgl_ai_gh::release::Entry::Sources(r) => Ok(r),
             _ => anyhow::bail!("{repo}'s release needs explicit version sources"),
         }
@@ -357,40 +385,19 @@ async fn publish_selected(
         settings: &owner.settings,
     };
     let guard = hgl_ai_gh::guard::Guard::new(Some(&owner.bus), None);
-    let recorded = store
-        .load_version(&args.repo)
-        .await
-        .map_err(lift)?
-        .map(|(v, _)| v);
-    let name = recorded
-        .as_ref()
-        .and_then(|v| v.rest.get("name"))
-        .and_then(|n| n.as_str());
-    let hgl_ai_gh::release::Entry::Sources(release) =
-        owner.config.select(&args.repo, name).map_err(lift)?
-    else {
-        anyhow::bail!("the recorded release needs explicit version sources");
-    };
-    let mut port = owner.port(release, guard)?;
-    if let Some((commit, tag)) = expected.or_else(|| {
-        let rec = recorded.as_ref()?;
-        Some((rec.landed.clone()?, rec.tag.clone()))
-    }) {
-        let rec = recorded
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("missing recorded bump"))?;
+    if let Some(expected) = expected {
         anyhow::ensure!(
-            rec.landed.as_ref() == Some(&commit) && rec.tag == tag,
+            owner.landing.as_ref() == Some(&expected),
             "the recorded bump changed before publication"
         );
-        let targets = rec
-            .rest
-            .get("merge_targets")
-            .cloned()
-            .map(serde_json::from_value)
-            .transpose()?
-            .unwrap_or_default();
-        port = port.for_bump(commit, tag, targets);
+    }
+    let mut port = owner.port(owner.release(&args.repo)?, guard)?;
+    if let Some((commit, tag)) = &owner.landing {
+        port = port.for_bump(
+            commit.clone(),
+            tag.clone(),
+            owner.plan.merge_targets.clone(),
+        );
     }
     let known_owners: Vec<&str> = providers.known_owners.iter().map(String::as_str).collect();
     let repo_pins = release_back::repo_pins_from_settings(&owner.settings);

@@ -580,3 +580,45 @@ timeout = "10m"
         );
     }
 }
+
+/// A delayed publish must keep the named release and merge choice from the
+/// original import. Repointing either repository cannot resume that request.
+#[tokio::test]
+async fn publication_recovers_the_pinned_configuration_and_refuses_a_profile_switch() {
+    let mut s = settings();
+    let original = CONFIG.replace("[[release]]", "[[release]]\nname = \"tool\"");
+    let mut active = Config::parse("hgl-ai", CONFIG).unwrap();
+    let gh = ReadOnly(FakeGh::default().on(
+        &format!("contents/release.toml?ref={MAIN}"),
+        &file(&original),
+    ));
+    let target = TargetIdentity::of(&s.resolved_repo("hgl-ai"));
+    let mut record: crate::release_back::version::VersionRecord = serde_json::from_value(json!({
+        "name":"tool","base":MAIN,"landed":NEW_MAIN,"next":"2126.11.10","tag":"2126.11.10",
+        "merge_targets":["tap"],"revision":41,"target":target,"public_target":target
+    }))
+    .unwrap();
+    let plan = PublicationPlan::load(&gh, &s, "hgl-ai", &record, &mut active, 42)
+        .await
+        .unwrap();
+    assert!(active.select("hgl-ai", plan.name.as_deref()).is_ok());
+    assert_eq!(plan.name.as_deref(), Some("tool"));
+    assert_eq!(plan.merge_targets, ["tap"]);
+    assert_eq!(gh.0.calls().len(), 1);
+    record.rest.get_mut("public_target").unwrap()["profile_id"] = json!("switched");
+    assert!(
+        PublicationPlan::load(&gh, &s, "hgl-ai", &record, &mut active, 42)
+            .await
+            .is_err()
+    );
+    record.rest.remove("public_target");
+    let mut changed = s.resolved_repo("hgl-ai");
+    changed.profile_id = "switched".into();
+    s.resolved_repos.insert("hgl-ai".into(), changed);
+    assert!(
+        PublicationPlan::load(&gh, &s, "hgl-ai", &record, &mut active, 42)
+            .await
+            .is_err()
+    );
+    assert_eq!(gh.0.calls().len(), 1);
+}

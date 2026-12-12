@@ -372,8 +372,55 @@ async fn plan_snapshot<'a, G: Gh>(forge: &Adapter<'_, G>, opts: PlanOpts<'a>) ->
     })
 }
 
-async fn read_source<G: Gh>(gh: &G, api: &str, main: &str, source: &Source) -> Result<String> {
-    source.read(&file_contents(gh, api, main, source.path()).await?)
+/// The version journal is authoritative even when another import lands while
+/// release back is pending. Recover the original release.toml at the pinned base.
+#[derive(Default, Deserialize)]
+pub struct PublicationPlan {
+    pub name: Option<String>,
+    #[serde(default)]
+    pub merge_targets: Vec<String>,
+    revision: Option<u64>,
+    base: Option<String>,
+    target: Option<TargetIdentity>,
+    public_target: Option<TargetIdentity>,
+}
+
+impl PublicationPlan {
+    pub async fn load<G: Gh>(
+        gh: &G,
+        settings: &Settings,
+        repo: &str,
+        record: &crate::release_back::version::VersionRecord,
+        active: &mut crate::release::Config,
+        revision: u64,
+    ) -> Result<Self> {
+        let plan: Self = serde_json::from_value(serde_json::Value::Object(record.rest.clone()))
+            .map_err(|_| invalid("invalid recorded release plan"))?;
+        let public = publication_target(settings, repo)?;
+        if plan
+            .target
+            .as_ref()
+            .is_some_and(|t| *t != TargetIdentity::of(&settings.resolved_repo(repo)))
+            || plan
+                .public_target
+                .as_ref()
+                .is_some_and(|t| *t != TargetIdentity::of(&public))
+        {
+            return Err(invalid(
+                "recorded bump belongs to a different forge profile or repository",
+            ));
+        }
+        if plan.revision.is_some_and(|v| v != revision) {
+            let base = plan
+                .base
+                .as_deref()
+                .ok_or_else(|| invalid("missing recorded release base"))?;
+            let forge = forge::for_repo(gh, settings, repo)?;
+            let text = forge.version_file(repo, base, "release.toml").await?;
+            *active = crate::release::Config::parse(repo, &text)?;
+        }
+        Ok(plan)
+    }
 }
 
 use forge::version_only::{file_contents, get};

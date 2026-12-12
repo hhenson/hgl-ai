@@ -119,6 +119,8 @@ pub(super) struct Record {
     pub tag: String,
     #[serde(default)]
     target: Option<TargetIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    public_target: Option<TargetIdentity>,
     revision: u64,
     created: String,
     merge_targets: Vec<String>,
@@ -169,6 +171,7 @@ impl Record {
             next: next.into(),
             tag: tag.into(),
             target: None,
+            public_target: None,
             revision: 0,
             created: String::new(),
             merge_targets: Vec::new(),
@@ -420,7 +423,10 @@ async fn run<G: Gh, L: LockAcquire, P: LandingProgress>(
         return Err(invalid("release name cannot form a safe version branch"));
     }
     if let Some(r) = &saved
-        && !r.target_matches(&working, s)
+        && (!r.target_matches(&working, s)
+            || r.public_target
+                .as_ref()
+                .is_some_and(|t| !fork || *t != TargetIdentity::of(&target.resolved)))
     {
         if !r.done {
             return Err(invalid(
@@ -444,6 +450,13 @@ async fn run<G: Gh, L: LockAcquire, P: LandingProgress>(
         && let Some(merged) = &r.landed
         && (!r.done || (merged == &latest && r.extra.get("superseded") != Some(&Value::Bool(true))))
     {
+        if let Some(merge) = req.merge
+            && !r.merge_targets.iter().any(|m| m == merge)
+        {
+            return Err(invalid(
+                "tap merge choice differs from the recorded release",
+            ));
+        }
         return Ok(Outcome::Landed {
             commit: merged.clone(),
             tag: r.tag.clone(),
@@ -504,6 +517,7 @@ async fn run<G: Gh, L: LockAcquire, P: LandingProgress>(
             next: plan.next,
             tag: plan.tag,
             target: Some(TargetIdentity::of(&working)),
+            public_target: fork.then(|| TargetIdentity::of(&target.resolved)),
             revision: plan.config_revision,
             created: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
             merge_targets: plan.merge_targets.into_iter().map(str::to_owned).collect(),
@@ -806,7 +820,8 @@ impl<G: Gh> Operation<'_, G> {
                         return Err(invalid("bump landing is no longer on main; tag refused"));
                     }
                     for source in &release.version.sources {
-                        if super::read_source(gh, api, &tip, source).await? != r.next {
+                        let text = super::file_contents(gh, api, &tip, source.path()).await?;
+                        if source.read(&text)? != r.next {
                             return Err(invalid(
                                 "main contains a different release version; tag refused",
                             ));
