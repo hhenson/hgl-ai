@@ -111,6 +111,7 @@ pub(super) async fn validate_targets<G: Gh>(
     release: &Release,
     r: &Record,
     ref_sha: &str,
+    working: Option<&crate::forge::Adapter<'_, G>>,
 ) -> Result<()> {
     let api = repo_target.api();
     let mut names = BTreeSet::new();
@@ -156,7 +157,14 @@ pub(super) async fn validate_targets<G: Gh>(
                 let path = template
                     .clone()
                     .unwrap_or_else(|| format!("packaging/{formula_name}.rb.tmpl"));
-                let text = file_contents(gh, &api, ref_sha, &path).await?;
+                let text = match working {
+                    Some(forge) => {
+                        forge
+                            .version_file(&repo_target.resolved.repo, ref_sha, &path)
+                            .await?
+                    }
+                    None => file_contents(gh, &api, ref_sha, &path).await?,
+                };
                 formula(&text, repo_target, r, &outputs)?;
             }
         }

@@ -154,6 +154,10 @@ pub struct PublicationProof {
 
 /// The public provider's entries a version publication needs (FORGE-2: results, not means).
 pub trait VersionPublicPort: Send + Sync {
+    /// Refuse a different release from the one this invocation is configured to publish.
+    fn check_record(&self, _record: &VersionRecord) -> Result<()> {
+        Ok(())
+    }
     /// The login the provider's writes are authenticated as.
     fn login(&self) -> BoxFuture<'_, Result<String>>;
     /// The monitored release workflows.
@@ -164,6 +168,13 @@ pub trait VersionPublicPort: Send + Sync {
         repo: &'a str,
         tag: &'a str,
     ) -> BoxFuture<'a, Result<Option<String>>>;
+    /// Check the publication targets and tag workflows at R before recording a push.
+    fn preflight<'a>(
+        &'a self,
+        repo: &'a str,
+        record: &'a VersionRecord,
+        commit: &'a str,
+    ) -> BoxFuture<'a, Result<()>>;
     /// The owner's authorised step: create `tag` at `commit`, never replacing one.
     fn push_tag<'a>(
         &'a self,
@@ -355,6 +366,7 @@ pub async fn publish_pass(
             "no version release recorded for {repo}"
         )));
     };
+    port.check_record(&rec)?;
     let tag = rec.tag.clone();
     if rec.superseded {
         drop_handoffs(fork_port, store, &repo, opts.holder, |h| h.tag != tag).await?;
@@ -525,6 +537,7 @@ pub async fn publish_pass(
                     "FORGE-17: the tag push is the owner's authorised step; run it with the owner's credential",
                 ));
             }
+            port.preflight(&repo, &st.rec, &r).await?;
             if st.publication().tag_push_started.is_none() {
                 st.publication().tag_push_started = Some(opts.now.to_rfc3339());
                 st.save().await?;

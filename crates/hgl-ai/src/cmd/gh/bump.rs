@@ -15,7 +15,7 @@ use hgl_ai_gh::{
     release,
 };
 
-use super::{configured_gh, lift};
+use super::{lift, repo_gh};
 use crate::cmd::{Ctx, EXIT_OK, NotReady, build, note::read_bounded};
 
 #[derive(clap::Args)]
@@ -23,7 +23,7 @@ pub(super) struct Args {
     /// Default: the repository of this task or checkout.
     #[arg(value_name = "REPO[:NAME]")]
     pub(super) release: Option<String>,
-    /// Preview the release without writing to GitHub or the hub.
+    /// Preview the release without writing to the forge or the hub.
     #[arg(long)]
     pub(super) dry_run: bool,
     /// Component to bump for semver releases (default: patch).
@@ -100,7 +100,11 @@ pub(super) async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     };
     if !args.dry_run {
         let gh = owner_client(&settings, &repo).await?;
-        let fleet = fleet_client(&cfg, &settings, &repo)?;
+        let fleet = if bump::released_back(&settings, &repo) {
+            repo_gh(&cfg, &settings, &repo, GhLaunch::Release)?
+        } else {
+            fleet_client(&cfg, &settings, &repo)?
+        };
         let config = ctx.config_path()?;
         let binary = std::env::current_exe()?;
         let execution = bump::Execution {
@@ -127,6 +131,12 @@ pub(super) async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         ))
         .await
         .map_err(lift)?;
+        let result = match result {
+            bump::Outcome::Released(report) => report,
+            bump::Outcome::Landed { commit, tag } => {
+                return Box::pin(super::release_back::publish_bump(ctx, repo, commit, tag)).await;
+            }
+        };
         if ctx.json {
             println!("{}", serde_json::to_string(&result)?);
         } else {
@@ -134,8 +144,7 @@ pub(super) async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         }
         return Ok(EXIT_OK);
     }
-    let gh = configured_gh(&cfg, GhLaunch::Operator)
-        .map_err(|_| anyhow::anyhow!("cannot configure GitHub access"))?;
+    let gh = repo_gh(&cfg, &settings, &repo, GhLaunch::Operator)?;
     let plan = bump::plan(&ReadOnly(gh), &settings, options)
         .await
         .map_err(lift)?;
@@ -286,7 +295,7 @@ async fn owner_client(settings: &Settings, repo: &str) -> anyhow::Result<GhCli> 
 }
 
 async fn owner_client_with(gh: GhCli, settings: &Settings, repo: &str) -> anyhow::Result<GhCli> {
-    owner_client_for(gh, &settings.resolved_repo(repo)).await
+    owner_client_for(gh, &bump::publication_target(settings, repo).map_err(lift)?).await
 }
 
 /// The owner's credential for an already resolved GitHub target, such as the public side of a
@@ -295,12 +304,7 @@ pub(super) async fn owner_client_for(
     gh: GhCli,
     resolved: &hgl_ai_gh::forge::ResolvedRepo,
 ) -> anyhow::Result<GhCli> {
-    anyhow::ensure!(
-        resolved.provider == hgl_ai_gh::forge::ForgeProvider::Github,
-        "cannot resolve the owner's GitHub credential for a non-GitHub forge profile"
-    );
-    let host = hgl_ai_gh::exec::host_for_resolved(resolved)
-        .map_err(|_| anyhow::anyhow!("cannot resolve the repository's GitHub hostname"))?;
+    let host = hgl_ai_gh::forge::github::release_host(resolved).map_err(lift)?;
     let result = gh
         .exec(
             ["auth", "token", "--hostname", host]
@@ -338,12 +342,7 @@ fn fleet_client(
 
 fn fleet_client_with(base: GhCli, settings: &Settings, repo: &str) -> anyhow::Result<GhCli> {
     let resolved = settings.resolved_repo(repo);
-    anyhow::ensure!(
-        resolved.provider == hgl_ai_gh::forge::ForgeProvider::Github,
-        "cannot load the fleet author credential for a non-GitHub forge profile"
-    );
-    let host = hgl_ai_gh::exec::host_for_resolved(&resolved)
-        .map_err(|_| anyhow::anyhow!("cannot resolve the repository's GitHub hostname"))?;
+    let host = hgl_ai_gh::forge::github::release_host(&resolved).map_err(lift)?;
     let cred = settings.role_credential_for(repo);
     let token_path = cred
         .token_file

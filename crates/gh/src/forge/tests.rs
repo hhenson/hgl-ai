@@ -3291,7 +3291,7 @@ case "$*" in
     hdr
     printf '{{"object":{{"sha":"{head}"}}}}'
     ;;
-  *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/pulls?state=all"*)
+  *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/pulls?head="*)
     hdr
     printf '['
     cat "{pull_json}"
@@ -3523,7 +3523,7 @@ esac
         bus: &Bus,
         opts: crate::bump::Execution<'_>,
         land: impl AsyncFn(u64, &str) -> Result<bool>,
-    ) -> Result<crate::bump::Report> {
+    ) -> Result<crate::bump::Outcome> {
         let repo = opts.plan.repo;
         let hooks = crate::bump::Hooks::new(
             &crate::lock::HubLocks,
@@ -4045,7 +4045,7 @@ case "$*" in
     echo "gh: Not Found (HTTP 404)" >&2
     exit 1
     ;;
-  *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/pulls?state=all"*)
+  *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/pulls?head="*)
     hdr
     printf '['
     cat "{pull_json}"
@@ -4135,7 +4135,7 @@ esac
         bus: &Bus,
         opts: crate::bump::Execution<'_>,
         land: impl AsyncFn(u64, &str) -> Result<bool>,
-    ) -> Result<crate::bump::Report> {
+    ) -> Result<crate::bump::Outcome> {
         let repo = opts.plan.repo;
         let hooks = crate::bump::Hooks::new(
             &crate::lock::HubLocks,

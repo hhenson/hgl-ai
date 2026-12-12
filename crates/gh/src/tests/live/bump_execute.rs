@@ -242,7 +242,7 @@ impl Gh for Github {
                     json!({"truncated":false,"tree":[{"path":"VERSION","mode":"100644","type":"blob","sha":BASE}]})
                 }
                 x if x.starts_with("git/commits/") => {
-                    json!({"tree":{"sha":TREE},"parents":[{"sha":BASE},{"sha":HEAD}]})
+                    json!({"sha":x.trim_start_matches("git/commits/"),"tree":{"sha":TREE},"parents":[{"sha":BASE},{"sha":HEAD}]})
                 }
                 x if x.starts_with("issues?") && r.orphan_closed => json!([{"number":19}]),
                 x if x.starts_with("tags?") || x.starts_with("issues?") => json!([]),
@@ -336,7 +336,7 @@ async fn run_bump<G: Gh>(
     bus: &hgl_ai_bus::Bus,
     opts: bump::Execution<'_>,
     land: impl AsyncFn(u64, &str) -> Result<bool>,
-) -> Result<bump::Report> {
+) -> Result<bump::Outcome> {
     let repo = opts.plan.repo;
     let hooks = bump::Hooks::new(
         &crate::lock::HubLocks,
@@ -513,7 +513,7 @@ async fn recover() {
     };
     for _ in 0..2 {
         let client = bus(&h).await;
-        let error = run_bump(
+        let outcome = run_bump(
             &gh,
             &fleet,
             &released_back,
@@ -522,10 +522,14 @@ async fn recover() {
             never_land,
         )
         .await
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("tool is released back"), "{error}");
-        assert!(error.contains("gh release publish tool"), "{error}");
+        .unwrap();
+        assert_eq!(
+            outcome,
+            bump::Outcome::Landed {
+                commit: MERGE.into(),
+                tag: "v1.2.4".into()
+            }
+        );
         assert_eq!(
             gh.0.lock().unwrap().pushes,
             0,
@@ -558,9 +562,13 @@ async fn recover() {
         assert!(error.contains(msg), "{error}");
         assert!(!error.contains("ghp_"));
     }
-    let report = run_bump(&gh, &fleet, &s, &b, options(entry, rev), never_land)
-        .await
-        .unwrap();
+    let bump::Outcome::Released(report) =
+        run_bump(&gh, &fleet, &s, &b, options(entry, rev), never_land)
+            .await
+            .unwrap()
+    else {
+        panic!("direct release")
+    };
     assert_eq!(report.commit, MERGE);
     assert_eq!(
         report.assets,
@@ -585,7 +593,7 @@ async fn recover() {
         run_bump(&gh, &fleet, &s, &restarted, options(entry, rev), never_land)
             .await
             .unwrap(),
-        report
+        bump::Outcome::Released(report)
     );
     let subject = hgl_ai_owner::event::status_subject();
     let status = b.owner_event_next(&subject, 0).await.unwrap().unwrap();
@@ -640,4 +648,207 @@ async fn refused() {
         (0, 0),
         "nothing was written before the refusal"
     );
+}
+
+/// A real bare fork and isolated JetStream, with both APIs scripted. Lose the PR
+/// reply, try a changed head, then finish the very same PR and recover its M.
+#[tokio::test]
+async fn fork_bump_recovers_the_version_branch_and_hands_off_only_the_verified_merge() {
+    use crate::forge::{
+        git::GitWorkspace,
+        http::{Method, Reply, scripted::Scripted},
+        test_transport::CURRENT,
+    };
+    use crate::testutil::{FORGEJO_API, PROFILE_TOKEN, on_forgejo};
+
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let rev = release::import_config(&b, "tool", CONFIG, false)
+        .await
+        .unwrap()
+        .unwrap();
+    let config = release::Config::parse("tool", CONFIG).unwrap();
+    let entry = config.select("tool", None).unwrap();
+    let fork = GitWorkspace::new().await.unwrap();
+    let git = async |args: &[&str], input: Option<&[u8]>| {
+        fork.run_checked(args, None, input)
+            .await
+            .unwrap()
+            .trim()
+            .to_owned()
+    };
+    let hash =
+        async |text: &str| git(&["hash-object", "-w", "--stdin"], Some(text.as_bytes())).await;
+    let old = hash("1.2.3\n").await;
+    let new = hash("1.2.4\n").await;
+    let cfg = hash(CONFIG).await;
+    for (path, mode, id) in [
+        ("VERSION", "100755", &old),
+        ("release.toml", "100644", &cfg),
+    ] {
+        git(
+            &["update-index", "--add", "--cacheinfo", mode, id, path],
+            None,
+        )
+        .await;
+    }
+    let identity = hgl_ai_config::CommitIdentity {
+        name: "test".into(),
+        email: "test@example.test".into(),
+    };
+    let stamp = "2026-11-30T00:00:00Z".parse().unwrap();
+    let base = fork
+        .commit_tree(
+            &git(&["write-tree"], None).await,
+            &[],
+            "base",
+            &identity,
+            stamp,
+        )
+        .await
+        .unwrap();
+    git(&["update-ref", "refs/heads/main", &base], None).await;
+    let branch = format!("release-bump/tool/1.2.4/{base}");
+    let reference = format!("refs/heads/{branch}");
+    let mut s = settings();
+    s.repos.push("tool".into());
+    on_forgejo(&mut s, "tool", fork.path());
+    let working = s.resolved_repos.get_mut("tool").unwrap();
+    working.clone_url = fork.path().display().to_string();
+    working.owner = "team".into();
+    let mut release = hgl_ai_config::ReleaseConfig::default();
+    release.repos.insert("tool".into(), Default::default());
+    s.release_config = Some(release);
+    let owner = Github(Arc::default(), "hhenson");
+    let fleet = Github(Arc::default(), "unused");
+    let head = Arc::new(Mutex::new(None::<String>));
+    let merged = Arc::new(Mutex::new(None::<String>));
+    let http = {
+        let head = head.clone();
+        let merged = merged.clone();
+        let branch = branch.clone();
+        let base = base.clone();
+        let tip = fork.path().join(&reference);
+        Arc::new(Scripted::handler(FORGEJO_API, move |req| {
+            assert_eq!(
+                req.authorization,
+                Some(format!("token {PROFILE_TOKEN}").as_str())
+            );
+            let route = req.url.strip_prefix(FORGEJO_API).unwrap();
+            if route == "/user" {
+                return Ok(Reply::new(200, r#"{"login":"octo"}"#));
+            }
+            let route = route.strip_prefix("/repos/team/tool/").unwrap();
+            let mut head = head.lock().unwrap();
+            let merged = merged.lock().unwrap();
+            let pull = json!({"number":7,"user":{"login":"octo"},"draft":false,"mergeable":true,
+                "state":if merged.is_some(){"closed"}else{"open"},"merged":merged.is_some(),"merge_commit_sha":*merged,
+                "head":{"ref":branch,"sha":*head,"repo":{"full_name":"team/tool"}},
+                "base":{"ref":"main","repo":{"full_name":"team/tool"}},"labels":[]});
+            let body = match (req.method, route) {
+                (Method::Get, "branches/main") => {
+                    json!({"commit":{"id":merged.as_ref().unwrap_or(&base)}})
+                }
+                (Method::Get, "tags?limit=50" | "issues?state=open&type=all&limit=50") => json!([]),
+                (Method::Get, path) if path == format!("contents/VERSION?ref={base}") => {
+                    blob("1.2.3\n")
+                }
+                (Method::Get, path) if path == format!("contents/release.toml?ref={base}") => {
+                    blob(CONFIG)
+                }
+                (Method::Get, path)
+                    if path == format!("contents/packaging/tool.rb.tmpl?ref={base}") =>
+                {
+                    blob("url \"{{url:linux}}\"\nsha256 \"{{sha256:linux}}\"\n")
+                }
+                (Method::Get, "pulls?state=all&limit=50") => {
+                    if head.is_none() {
+                        json!([])
+                    } else {
+                        json!([pull])
+                    }
+                }
+                (Method::Post, "pulls") => {
+                    assert!(head.is_none());
+                    assert_eq!(req.body.unwrap()["head"], branch);
+                    *head = Some(std::fs::read_to_string(&tip).unwrap().trim().into());
+                    return Err("lost create reply".into());
+                }
+                (Method::Get, "pulls/7") => pull,
+                (Method::Post, "issues/7/labels") => {
+                    assert_eq!(req.body.unwrap()["labels"], json!(["tier-1"]));
+                    json!([{"name":"tier-1"}])
+                }
+                (Method::Get, path) if path.starts_with("git/") => {
+                    let sha = path.split('?').next().unwrap().rsplit('/').next().unwrap();
+                    if path.starts_with("git/trees/") {
+                        json!({"sha":sha,"page":1,"total_count":2,"tree":[
+                            {"path":"VERSION","sha":new,"type":"blob","mode":"100755"},
+                            {"path":"release.toml","sha":cfg,"type":"blob","mode":"100644"}]})
+                    } else {
+                        json!({"sha":sha,"parents":[{"sha":base}]})
+                    }
+                }
+                _ => panic!("unexpected fork call {route}"),
+            };
+            Ok(Reply::new(200, body.to_string()).with_header(
+                "x-total-count",
+                body.as_array().map_or(0, Vec::len).to_string(),
+            ))
+        }))
+    };
+    let never = async |_: u64, _: &str| -> Result<bool> { panic!("unexpected landing") };
+    let run = || run_bump(&owner, &fleet, &s, &b, options(entry, rev), never);
+    let error = Box::pin(CURRENT.scope(http.clone(), run()))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("opening bump PR"), "{error}");
+    let commit = fork.resolve_commit(&reference).await.unwrap();
+    assert_eq!(fork.parents_of(&commit).await.unwrap(), [base.as_str()]);
+    assert_eq!(
+        git(&["show", &format!("{commit}:VERSION")], None).await,
+        "1.2.4"
+    );
+    *head.lock().unwrap() = Some(HEAD.into());
+    let error = Box::pin(CURRENT.scope(http.clone(), run()))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("exact head"), "{error}");
+    *head.lock().unwrap() = Some(commit.clone());
+    let tree = fork.tree_of(&commit).await.unwrap();
+    let m = fork
+        .commit_tree(&tree, &[&base, &commit], "merge", &identity, stamp)
+        .await
+        .unwrap();
+    let land = async |n: u64, sha: &str| {
+        assert_eq!((n, sha), (7, commit.as_str()));
+        git(&["update-ref", "refs/heads/main", &m, &base], None).await;
+        *merged.lock().unwrap() = Some(m.clone());
+        b.state_put("landed.log", &format!("2026-11-30 tool #7 {m} release"))
+            .await?;
+        Ok(true)
+    };
+    let result = Box::pin(CURRENT.scope(
+        http.clone(),
+        run_bump(&owner, &fleet, &s, &b, options(entry, rev), land),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        result,
+        bump::Outcome::Landed {
+            commit: m.clone(),
+            tag: "v1.2.4".into()
+        }
+    );
+    assert_eq!(Box::pin(CURRENT.scope(http, run())).await.unwrap(), result);
+    let journal: Value =
+        serde_json::from_slice(&b.build_get("bump.tool").await.unwrap().unwrap().value).unwrap();
+    assert_eq!(journal["landed"], m);
+    assert_eq!(journal["tree"], tree);
+    assert_eq!(journal["tag_intent"], false);
+    assert_eq!(journal["done"], false);
+    assert!(git(&["tag", "--list"], None).await.is_empty());
+    assert_eq!(owner.0.lock().unwrap().pushes, 0);
+    assert_eq!(owner.0.lock().unwrap().requests, 0);
 }

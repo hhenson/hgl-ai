@@ -120,8 +120,8 @@ it as described in [From a single token](install-profiles.md#from-a-single-token
 
 Install the execution-capable CLI for the operator and delegated lander.
 Run with the owner's GitHub login and the hub `admin` credential for
-`HGL_BUILD/bump.<repo>` and the status digest. Set `github.token_file` to the
-fleet account's token with Contents and Pull requests write access. List its
+`HGL_BUILD/bump.<repo>` and the status digest. Configure the working forge profile's fleet credential
+with branch and pull request write access. List its
 exact login in `github.note_authors` for the operator and lander. The fleet
 account pushes the branch and opens the PR so the owner can approve the last
 push. The lander imports the reviewed
@@ -132,9 +132,9 @@ hgl-ai gh bump hgl-ai --dry-run
 hgl-ai gh bump hgl-ai
 ```
 
-The second command authorises the release. It opens the version PR, requests
-bot review, waits for the landing gate, then pushes the tag at the verified
-merge commit. It waits for the tag workflows, checks each published archive's
+The second command authorises the release. It opens the version PR and waits
+for the landing gate. Direct releases tag the verified merge commit. Releases
+back from a fork follow the publication steps below. It waits for the tag workflows, checks each published archive's
 SHA-256 against its sidecar, and verifies the tap PR against the formula
 template from that commit. The status digest includes the commit, assets
 and tap PR. Use `--merge tap` on the initial invocation to merge that target
@@ -178,9 +178,11 @@ open or merged, for the rendered formula or that plus a verified bottle stanza. 
 `workflow_dispatch` on a branch builds and verifies without publishing; on a release tag
 it needs the inputs `intent` and `release_commit` and runs as a push does.
 
-A repository released back from the fork (`[release.repos.<repo>]`) is tagged at its
-release commit R, not at the merge commit (FORGE-17). `gh bump` stops once the version
-change has landed. The owner then runs:
+For a repository released back from the fork (`[release.repos.<repo>]`), `gh bump`
+plans and opens the version PR on the working forge. It delegates to `gh land`,
+records the verified merge M and its tree, then runs `gh release publish` with full
+history. Only R, the release commit, gets the tag (FORGE-17). To resume publication
+separately, the owner can run
 
 ```sh
 hgl-ai gh release publish REPO [--history squash] [--once]

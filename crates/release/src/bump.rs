@@ -1,4 +1,4 @@
-//! Plan a bump from an imported release configuration using read-only GitHub calls.
+//! Plan a bump from an imported release configuration using read-only forge calls.
 
 mod config;
 mod execute;
@@ -11,8 +11,8 @@ mod preflight;
 pub use git::{push_owner_tag, resolved_git_url};
 mod publish;
 mod version_port;
-pub use execute::allowed_bump_author;
 pub use execute::{Execution, Hooks, LandingProgress, Report, execute};
+pub use execute::{Outcome, allowed_bump_author, publication_target, released_back};
 #[cfg(test)]
 pub(crate) use files::version_only;
 pub use version_port::GhVersionPort;
@@ -20,14 +20,14 @@ mod version;
 
 use std::fmt::{self, Write as _};
 
-use base64::Engine as _;
+use crate::forge::{self, Adapter, Forge};
 use chrono::NaiveDate;
 use hgl_ai_proto::repo_key;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 
 use crate::exec::{self, Gh, ReadOnly};
 use crate::forge::{ForgeProvider, ResolvedRepo};
-use crate::{Error, Result, Settings, invalid, redacted_gh_error};
+use crate::{Result, Settings, invalid, redacted_gh_error};
 
 /// Durable profile/endpoint/repository identity stored in bump progress records so a profile
 /// switch cannot return or resume another profile's release state.
@@ -43,7 +43,20 @@ pub(crate) struct TargetIdentity {
     pub(crate) repo: String,
 }
 
-/// Resolved GitHub repository target for release planning, execution, and tag push.
+impl TargetIdentity {
+    fn of(resolved: &ResolvedRepo) -> Self {
+        TargetIdentity {
+            provider: resolved.provider,
+            profile_id: resolved.profile_id.clone(),
+            api_base: resolved.api_base.trim_end_matches('/').to_owned(),
+            web_base: resolved.web_base.trim_end_matches('/').to_owned(),
+            owner: resolved.owner.clone(),
+            repo: resolved.repo.clone(),
+        }
+    }
+}
+
+/// Public repository for owner authentication and tag publication.
 pub(crate) struct BumpRepo {
     pub(crate) resolved: ResolvedRepo,
     host: String,
@@ -56,12 +69,9 @@ impl BumpRepo {
 
     /// A GitHub target already resolved, such as the public side of a released-back repository.
     pub(crate) fn from_resolved(resolved: ResolvedRepo) -> Result<Self> {
-        if resolved.provider != ForgeProvider::Github {
-            return Err(Error::Unsupported("bump".into()));
-        }
         check_repo(&resolved.owner)?;
         check_repo(&resolved.repo)?;
-        let host = exec::host_for_resolved(&resolved)?.to_owned();
+        let host = forge::github::release_host(&resolved)?.to_owned();
         if !resolved.web_base.is_empty() && exec::origin_of(&resolved.web_base).is_none() {
             return Err(invalid("invalid resolved forge web_base"));
         }
@@ -78,17 +88,6 @@ impl BumpRepo {
 
     pub(crate) fn web_base(&self) -> &str {
         self.resolved.web_base.trim_end_matches('/')
-    }
-
-    pub(crate) fn identity(&self) -> TargetIdentity {
-        TargetIdentity {
-            provider: self.resolved.provider,
-            profile_id: self.resolved.profile_id.clone(),
-            api_base: self.resolved.api_base.trim_end_matches('/').to_owned(),
-            web_base: self.web_base().to_owned(),
-            owner: self.resolved.owner.clone(),
-            repo: self.resolved.repo.clone(),
-        }
     }
 
     pub(crate) fn full(&self) -> String {
@@ -278,14 +277,11 @@ pub async fn plan<'a, G: Gh>(
     settings: &Settings,
     opts: PlanOpts<'a>,
 ) -> Result<Plan<'a>> {
-    plan_snapshot(gh, settings, opts).await
+    let forge = forge::for_repo(gh, settings, opts.repo)?;
+    plan_snapshot(&forge, opts).await
 }
 
-async fn plan_snapshot<'a, G: Gh>(
-    gh: &G,
-    settings: &Settings,
-    opts: PlanOpts<'a>,
-) -> Result<Plan<'a>> {
+async fn plan_snapshot<'a, G: Gh>(forge: &Adapter<'_, G>, opts: PlanOpts<'a>) -> Result<Plan<'a>> {
     let PlanOpts {
         repo,
         release,
@@ -295,7 +291,6 @@ async fn plan_snapshot<'a, G: Gh>(
         merge,
     } = opts;
     check_repo(repo)?;
-    let target = BumpRepo::resolve(settings, repo)?;
     let merge_targets: Vec<_> = release
         .targets
         .iter()
@@ -314,10 +309,9 @@ async fn plan_snapshot<'a, G: Gh>(
         return Err(invalid("--merge must name a configured Homebrew target"));
     }
 
-    let api = target.api();
     let read_main = || async {
-        target
-            .main_head(gh)
+        forge
+            .landing_main_head(repo)
             .await
             .map_err(redacted_gh_error("could not read current main commit"))
     };
@@ -327,9 +321,16 @@ async fn plan_snapshot<'a, G: Gh>(
         .sources
         .split_first()
         .ok_or_else(|| invalid("release version has no sources"))?;
-    let current = read_source(gh, &api, &main, first).await?;
+    let read = async |source: &Source| {
+        let text = forge
+            .version_file(repo, &main, source.path())
+            .await
+            .map_err(redacted_gh_error("could not read version source"))?;
+        source.read(&text)
+    };
+    let current = read(first).await?;
     for source in rest {
-        if read_source(gh, &api, &main, source).await? != current {
+        if read(source).await? != current {
             return Err(invalid(format!(
                 "release version differs between {} and {}",
                 first.path(),
@@ -338,13 +339,13 @@ async fn plan_snapshot<'a, G: Gh>(
         }
     }
 
-    let tags = tags(gh, &api).await?;
-    let next = release.version.next(
-        &current,
-        tags.iter().map(|tag| tag.name.as_str()),
-        today,
-        part,
-    )?;
+    let tags = forge
+        .version_tags(repo)
+        .await
+        .map_err(redacted_gh_error("could not read release tags"))?;
+    let next = release
+        .version
+        .next(&current, tags.iter().map(String::as_str), today, part)?;
     let tag = release.version.tag.replace("{version}", &next);
     if !valid_tag(&tag) {
         return Err(invalid("computed release tag is invalid"));
@@ -375,57 +376,7 @@ async fn read_source<G: Gh>(gh: &G, api: &str, main: &str, source: &Source) -> R
     source.read(&file_contents(gh, api, main, source.path()).await?)
 }
 
-async fn file_contents<G: Gh>(gh: &G, api: &str, at: &str, file_path: &str) -> Result<String> {
-    #[derive(Deserialize)]
-    struct File {
-        #[serde(rename = "type")]
-        kind: String,
-        encoding: String,
-        content: String,
-    }
-
-    let path = format!("{api}/contents/{file_path}?ref={at}");
-    let failed = || invalid("invalid GitHub version file response");
-    // The Contents API base64-encodes files up to 1 MiB.
-    let file: File = get(gh, &path, 2 << 20).await?;
-    if file.kind != "file" || file.encoding != "base64" {
-        return Err(failed());
-    }
-    let encoded: Vec<_> = file
-        .content
-        .bytes()
-        .filter(|b| !matches!(b, b'\r' | b'\n'))
-        .collect();
-    let decoded = base64::engine::general_purpose::STANDARD
-        .decode(encoded)
-        .map_err(|_| failed())?;
-    String::from_utf8(decoded).map_err(|_| failed())
-}
-
-#[derive(Deserialize)]
-struct Tag {
-    name: String,
-}
-
-async fn tags<G: Gh>(gh: &G, api: &str) -> Result<Vec<Tag>> {
-    let output = gh
-        .read_bounded(&format!("{api}/tags?per_page=100"), true, 4 << 20)
-        .await
-        .map_err(redacted_gh_error("could not read GitHub release tags"))?;
-    let mut tags = Vec::new();
-    for page in serde_json::Deserializer::from_str(&output).into_iter::<Vec<Tag>>() {
-        tags.extend(page.map_err(|_| invalid("invalid GitHub tags response"))?);
-    }
-    Ok(tags)
-}
-
-async fn get<G: Gh, T: DeserializeOwned>(gh: &G, path: &str, limit: usize) -> Result<T> {
-    let output = gh
-        .read_bounded(path, false, limit)
-        .await
-        .map_err(redacted_gh_error("could not read release data from GitHub"))?;
-    serde_json::from_str(&output).map_err(|_| invalid("invalid GitHub release planning response"))
-}
+use forge::version_only::{file_contents, get};
 
 #[cfg(test)]
 mod tests;

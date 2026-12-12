@@ -1,3 +1,4 @@
+use base64::Engine as _;
 use std::collections::BTreeSet;
 
 use serde_json::json;
@@ -478,5 +479,104 @@ async fn release_reads_and_writes_preserve_guard_and_hub_failures() {
         ] {
             assert_eq!(std::mem::discriminant(&error), expected);
         }
+    }
+}
+
+/// Exercise resolution and the complete dry run without a GitHub executor.
+#[tokio::test]
+async fn fork_plan_reads_one_snapshot_and_refuses_an_incomplete_tag_list() {
+    use crate::forge::{RoleCredential, http::scripted::Scripted, test_transport::CURRENT};
+    use std::sync::Arc;
+    let dir = tempfile::tempdir().unwrap();
+    let token = dir.path().join("writer");
+    std::fs::write(&token, "fixture").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let mut s = settings();
+    let api = "https://working.example.test/prefix/api/v1";
+    s.resolved_repos.insert(
+        "tool".into(),
+        ResolvedRepo::new(
+            "tool",
+            ForgeProvider::Forgejo,
+            "team",
+            "https://working.example.test/prefix",
+            api,
+            "https://working.example.test/prefix/team/tool.git",
+        ),
+    );
+    s.repo_credentials.insert(
+        "tool".into(),
+        RoleCredential {
+            token_file: Some(token),
+            ..Default::default()
+        },
+    );
+    let config = Config::parse(
+        "tool",
+        r#"[[release]]
+[release.version]
+scheme = "semver"
+tag = "v{version}"
+sources = [{kind="file",path="VERSION"}]
+[release.trigger]
+kind = "tag"
+workflows = ["Ship"]
+timeout = "10m"
+"#,
+    )
+    .unwrap();
+    let entry = config.select("tool", None).unwrap();
+    let first = "repos/team/tool/tags?limit=50";
+    let second = "repos/team/tool/tags?limit=50&page=2";
+    for complete in [true, false] {
+        let http = Scripted::new(api)
+            .ok(
+                "repos/team/tool/branches/main",
+                &json!({"commit":{"id":MAIN}}).to_string(),
+            )
+            .ok(
+                &format!("repos/team/tool/contents/VERSION?ref={MAIN}"),
+                &file("1.2.3\n"),
+            )
+            .page(
+                first,
+                r#"[{"name":"v1.2.4"}]"#,
+                2,
+                complete.then_some(format!("{api}/{second}")).as_deref(),
+            )
+            .page(second, r#"[{"name":"v1.2.9"}]"#, 2, None);
+        let http = Arc::new(http);
+        let gh = ReadOnly(exec::GhCli::no_github());
+        let result = CURRENT
+            .scope(
+                http.clone(),
+                plan(
+                    &gh,
+                    &s,
+                    PlanOpts {
+                        repo: "tool",
+                        merge: None,
+                        ..opts(entry)
+                    },
+                ),
+            )
+            .await;
+        if complete {
+            let plan = result.unwrap();
+            assert_eq!(plan.main, MAIN);
+            assert_eq!(plan.tag, "v1.2.10");
+        } else {
+            assert!(result.is_err());
+        }
+        assert!(http.all_authenticated());
+        assert!(
+            http.seen()
+                .iter()
+                .all(|r| r.method == crate::forge::http::Method::Get)
+        );
     }
 }

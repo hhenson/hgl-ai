@@ -11,7 +11,10 @@ use hgl_ai_gh::forge::github::app::ReleaseCredentials;
 use hgl_ai_gh::release_back::port::{ConfiguredProviders, providers_from_settings};
 use hgl_ai_gh::release_back::promote::{BusAlerts, PassOpts, PassOutcome, release_pass};
 use hgl_ai_gh::release_back::version::{self, VersionOpts, VersionOutcome, publish_pass};
-use hgl_ai_gh::release_back::{self, History, PrepareOpts, store::BusReleaseStore};
+use hgl_ai_gh::release_back::{
+    self, History, PrepareOpts,
+    store::{BusReleaseStore, ReleaseStore},
+};
 
 use super::lift;
 use crate::cmd::{Ctx, EXIT_FAIL, EXIT_NOT_READY, EXIT_OK};
@@ -320,8 +323,33 @@ impl Owner {
 /// the version commit M, then tags R with the owner's credential, adopts or starts the
 /// release workflow on the tag, and verifies the assets and the tap at R (FORGE-17, FORGE-12).
 pub(super) async fn publish(ctx: &Ctx, args: PublishArgs) -> anyhow::Result<i32> {
+    publish_selected(ctx, args, None).await
+}
+
+pub(super) async fn publish_bump(
+    ctx: &Ctx,
+    repo: String,
+    commit: String,
+    tag: String,
+) -> anyhow::Result<i32> {
+    publish_selected(
+        ctx,
+        PublishArgs {
+            repo,
+            history: History::Full,
+            once: false,
+        },
+        Some((commit, tag)),
+    )
+    .await
+}
+
+async fn publish_selected(
+    ctx: &Ctx,
+    args: PublishArgs,
+    expected: Option<(String, String)>,
+) -> anyhow::Result<i32> {
     let owner = Owner::connect(ctx, &args.repo).await?;
-    let release = owner.release(&args.repo)?;
     let providers = &owner.providers;
     let store = BusReleaseStore::new(&owner.bus);
     let alerts = BusAlerts {
@@ -329,7 +357,41 @@ pub(super) async fn publish(ctx: &Ctx, args: PublishArgs) -> anyhow::Result<i32>
         settings: &owner.settings,
     };
     let guard = hgl_ai_gh::guard::Guard::new(Some(&owner.bus), None);
-    let port = owner.port(release, guard)?;
+    let recorded = store
+        .load_version(&args.repo)
+        .await
+        .map_err(lift)?
+        .map(|(v, _)| v);
+    let name = recorded
+        .as_ref()
+        .and_then(|v| v.rest.get("name"))
+        .and_then(|n| n.as_str());
+    let hgl_ai_gh::release::Entry::Sources(release) =
+        owner.config.select(&args.repo, name).map_err(lift)?
+    else {
+        anyhow::bail!("the recorded release needs explicit version sources");
+    };
+    let mut port = owner.port(release, guard)?;
+    if let Some((commit, tag)) = expected.or_else(|| {
+        let rec = recorded.as_ref()?;
+        Some((rec.landed.clone()?, rec.tag.clone()))
+    }) {
+        let rec = recorded
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing recorded bump"))?;
+        anyhow::ensure!(
+            rec.landed.as_ref() == Some(&commit) && rec.tag == tag,
+            "the recorded bump changed before publication"
+        );
+        let targets = rec
+            .rest
+            .get("merge_targets")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()?
+            .unwrap_or_default();
+        port = port.for_bump(commit, tag, targets);
+    }
     let known_owners: Vec<&str> = providers.known_owners.iter().map(String::as_str).collect();
     let repo_pins = release_back::repo_pins_from_settings(&owner.settings);
     let holder = format!("release-publish:{}", owner.host);

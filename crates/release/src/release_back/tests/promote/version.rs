@@ -108,6 +108,16 @@ impl ScriptedVersion {
 }
 
 impl VersionPublicPort for ScriptedVersion {
+    fn preflight<'a>(
+        &'a self,
+        _repo: &'a str,
+        record: &'a VersionRecord,
+        commit: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        assert_eq!(record.release_commit.as_deref(), Some(commit));
+        Box::pin(async { Ok(()) })
+    }
+
     fn login(&self) -> BoxFuture<'_, Result<String>> {
         Box::pin(async move { Ok(self.login.lock().unwrap().clone()) })
     }

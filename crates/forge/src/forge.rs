@@ -9,6 +9,7 @@
 //! GraphQL cursors, transport flags) cross this boundary.
 
 pub mod backlog;
+pub mod bump;
 pub mod closing;
 pub mod forgejo;
 pub mod git;

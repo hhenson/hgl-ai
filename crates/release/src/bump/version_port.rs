@@ -7,7 +7,9 @@ use serde_json::{Value, json};
 
 use super::{BumpRepo, Release, execute, get, publish};
 use crate::release_back::port::BoxFuture;
-use crate::release_back::version::{PublicationProof, ReleaseRun, VersionPublicPort};
+use crate::release_back::version::{
+    PublicationProof, ReleaseRun, VersionPublicPort, VersionRecord,
+};
 use crate::{Result, Settings, exec::Gh, guard::Guard, invalid};
 
 /// [`VersionPublicPort`] over `gh` for one public repository. The owner's client makes only
@@ -21,6 +23,8 @@ pub struct GhVersionPort<'a, G: Gh> {
     guard: Guard<'a>,
     interval: Duration,
     target: BumpRepo,
+    expected: Option<(String, String)>,
+    merge_targets: Vec<String>,
 }
 
 impl<'a, G: Gh> GhVersionPort<'a, G> {
@@ -42,7 +46,16 @@ impl<'a, G: Gh> GhVersionPort<'a, G> {
             guard,
             interval,
             target: BumpRepo::from_resolved(public)?,
+            expected: None,
+            merge_targets: Vec::new(),
         })
+    }
+
+    /// Carry the selected bump through every pass, including a wait for release back.
+    pub fn for_bump(mut self, commit: String, tag: String, merge_targets: Vec<String>) -> Self {
+        self.expected = Some((commit, tag));
+        self.merge_targets = merge_targets;
+        self
     }
 
     fn api(&self, repo: &str) -> Result<String> {
@@ -70,6 +83,15 @@ fn field(v: &Value, key: &str) -> String {
 }
 
 impl<G: Gh> VersionPublicPort for GhVersionPort<'_, G> {
+    fn check_record(&self, record: &VersionRecord) -> Result<()> {
+        if let Some((commit, tag)) = &self.expected
+            && (record.landed.as_ref() != Some(commit) || &record.tag != tag)
+        {
+            return Err(invalid("the recorded bump changed before publication"));
+        }
+        Ok(())
+    }
+
     fn login(&self) -> BoxFuture<'_, Result<String>> {
         Box::pin(async move {
             let user: Value = get(self.owner, &self.target.user_endpoint(), 16 << 10).await?;
@@ -102,6 +124,33 @@ impl<G: Gh> VersionPublicPort for GhVersionPort<'_, G> {
                 return Err(invalid("release tag does not name a commit"));
             }
             Ok(Some(execute::sha(&found["object"]["sha"])?.to_string()))
+        })
+    }
+
+    fn preflight<'a>(
+        &'a self,
+        repo: &'a str,
+        record: &'a VersionRecord,
+        commit: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let api = self.api(repo)?;
+            let planned = execute::Record::for_publication(
+                self.release.name(repo),
+                &record.next,
+                &record.tag,
+            );
+            publish::validate_targets(
+                self.app,
+                &self.target,
+                self.settings,
+                self.release,
+                &planned,
+                commit,
+                None,
+            )
+            .await?;
+            publish::preflight(self.app, &api, self.release, commit).await
         })
     }
 
@@ -216,7 +265,7 @@ impl<G: Gh> VersionPublicPort for GhVersionPort<'_, G> {
                 &self.target,
                 &record,
                 commit,
-                &[],
+                &self.merge_targets,
                 deadline,
                 self.interval,
             )
