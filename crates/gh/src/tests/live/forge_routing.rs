@@ -215,6 +215,8 @@ fn fleet(repos: &[&str], dir: &std::path::Path) -> (Config, Settings) {
             r.to_string(),
             ReviewPool {
                 seats: vec![seat("r1"), seat("r2")],
+                // These cases test the review sent at Ready: no review set window.
+                review_window_minutes: 0,
                 ..Default::default()
             },
         );
@@ -254,6 +256,7 @@ async fn hosts_and_trees(b: &Bus, repos: &[&str]) {
         updated_at: utc_now_stamp(),
         bridge: None,
         accounts_capable: false,
+        seat_builds: None,
     })
     .await
     .unwrap();
@@ -284,7 +287,7 @@ async fn hosts_and_trees(b: &Bus, repos: &[&str]) {
 
 /// A note as `hgl-ai note send` sends it: redirected by the configuration first.
 async fn send(b: &Bus, cfg: &Config, mut n: Note) -> u64 {
-    crate::routing::redirect(&cfg.github, &mut n, None).unwrap();
+    crate::routing::redirect(&cfg.github, &mut n, &[]).unwrap();
     b.send(&n).await.unwrap().seq
 }
 
@@ -541,8 +544,8 @@ async fn a_forgejo_pull_request_is_reviewed_by_rule_with_github_failing() {
     review_path(None).await;
 }
 
-#[tokio::test]
-async fn a_forgejo_pull_request_is_reviewed_by_rule_with_a_precheck_list_installed() {
+/// A pre-check list with every mechanical rule that reads the forge.
+fn mechanical_rules() -> String {
     let rules = json!({"reason": "test", "rules": [
         {"id": "PC-1", "status": "active", "kind": "mechanical", "catches": "x", "check": "x",
          "applies": ["*"], "ask": "x", "example": "x", "sources": ["x"]},
@@ -557,8 +560,49 @@ async fn a_forgejo_pull_request_is_reviewed_by_rule_with_a_precheck_list_install
         rule["id"] = id.into();
         rules["rules"].as_array_mut().unwrap().push(rule);
     }
-    let rules = rules.to_string();
-    review_path(Some(&rules)).await;
+    rules.to_string()
+}
+
+#[tokio::test]
+async fn a_forgejo_pull_request_is_reviewed_by_rule_with_a_precheck_list_installed() {
+    review_path(Some(&mechanical_rules())).await;
+}
+
+/// hgl-ai#1738: the pre-check of a Forgejo pull request reads the hub's rules and the forge
+/// and runs to its verdict with no `gh` run.
+#[tokio::test]
+async fn a_forgejo_pull_request_is_prechecked_with_no_gh_run() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (_, s) = fleet(&["alpha"], dir.path());
+    b.precheck_rules_set(&mechanical_rules(), 0).await.unwrap();
+    let forgejo = Forgejo::new(&s.full("alpha"));
+    // The Ready the rules ask for, by the fleet account on the pull request.
+    forgejo.comment(FLEET, &format!("[gpt] Ready: alpha#7 at {H1}\nAll done."));
+    let gh = no_github();
+    let transport: Arc<dyn Transport> = forgejo.clone();
+    let assessment = crate::forge::test_transport::CURRENT
+        .scope(
+            transport,
+            crate::precheck::evaluate(&gh, &s, &b, "alpha", 7, H1),
+        )
+        .await
+        .unwrap();
+    // The Ready names no model or validation scope: the rules found it (PC-5), reading
+    // the pull request, `main` and its comments through the forge.
+    assert_eq!(assessment.verdict, "findings", "{:?}", assessment.findings);
+    assert!(
+        assessment.findings.iter().any(|f| f.rule == "PC-5"),
+        "{:?}",
+        assessment.findings
+    );
+    assert!(gh.calls().is_empty(), "{:?}", gh.calls());
+    assert!(
+        forgejo.unscripted().is_empty(),
+        "{:?}",
+        forgejo.unscripted()
+    );
 }
 
 /// One Forgejo and one GitHub repository: each Ready is routed, each read and write going

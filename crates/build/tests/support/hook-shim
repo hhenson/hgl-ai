@@ -1,0 +1,30 @@
+#!/bin/sh
+# Test hooks for the takeover ordering proof (BUILD-20), run as `awk` or `mv` through a
+# symlink in a per-test directory that the fake ssh's `path` file puts ahead of PATH. The
+# test's files sit beside the symlink: `mode` (what to hook), `reached` (this shell's pid,
+# written when it pauses) and `release` (its existence resumes it). It is checked in, so no
+# test writes an executable while other test threads fork (hgl-ai#1718).
+d=$(dirname "$0")
+name=$(basename "$0")
+real=$(PATH=${PATH#*:} command -v "$name")
+mode=$(cat "$d/mode" 2>/dev/null)
+pause() {
+  printf '%s\n' "$$" >"$d/reached"
+  while [ ! -e "$d/release" ]; do sleep 0.02; done
+}
+case "$name:$mode:$1" in
+  # `hgl_hi` has read the owner marker; hold its answer.
+  awk:after-check:-F.)
+    out=$("$real" "$@")
+    rc=$?
+    pause
+    printf '%s\n' "$out"
+    exit $rc ;;
+  # A record is written and moved into place; hold the command before its marker check.
+  mv:before-check:*)
+    "$real" "$@"
+    rc=$?
+    pause
+    exit $rc ;;
+esac
+exec "$real" "$@"

@@ -96,7 +96,9 @@ findings, and a `done` note.
   (ROLE-10, ROLE-11). A conflict resolved outside `docs/**` and `*.md`, or main's change
   to a file the pull request changed, gets a
   review of the resolution if a clean receipt covers the work before the merge.
-  Otherwise the whole change needs review.
+  Otherwise the whole change needs review. A change in files a repository's recipe
+  declares as generated carries too, when the step that checks them passed in a gate
+  build of the tree that lands (ROLE-11, hgl-ai#1750).
   On hgl-ai approved pull requests land as a train (HPH 2026-11-29). The first one is
   gated on `main` as usual (ROLE-10). In Ready order, each later car merges the exact
   Ready head of the car ahead. Keep the PR base on `main`, since `gh land` merges
