@@ -1532,6 +1532,7 @@ name = "hgl-ai-gh"
 version = "2026.12.7"
 dependencies = [
  "async-nats",
+ "axum",
  "base64 0.22.1",
  "chrono",
  "hex",
