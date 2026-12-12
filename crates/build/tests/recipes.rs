@@ -1072,11 +1072,19 @@ fn selected(r: &Recipe, p: hgl_ai_proto::build::Platform, changed: &[&str]) -> V
     }
     git(&["add", "."]);
     git(&["commit", "-q", "-m", "head"]);
+    // hgl-ai#1742: with an `inert` list, a change nothing names runs every step.
+    let unnamed = r.named_patterns().is_some() && {
+        let specs = hgl_ai_build::recipe::unnamed_pathspecs(&r.every_named_pattern());
+        let mut args = vec!["diff", "--quiet", "--no-renames", "HEAD~1", "HEAD", "--"];
+        args.extend(specs.iter().map(String::as_str));
+        git(&args) == 1
+    };
     let mut needed = std::collections::BTreeSet::new();
     let mut picked = Vec::new();
     for s in r.plan(p, None).unwrap().into_iter().rev() {
         let on = match &s.paths {
             None => true,
+            Some(_) if unnamed => true,
             Some(paths) => {
                 let specs: Vec<_> = paths.iter().map(|x| format!(":(top,glob){x}")).collect();
                 let mut args = vec!["diff", "--quiet", "--no-renames", "HEAD~1", "HEAD", "--"];
@@ -1510,6 +1518,12 @@ fn hgl_std_recipe_shares_core_compiler_and_runs_hgraph_tests() {
     assert_eq!(tests.parser, hgl_ai_build::recipe::ParserKind::HglTest);
 
     assert!(selected(&std, Platform::Linux, &["README.md"]).is_empty());
+    assert!(selected(&std, Platform::Linux, &["spec/modules.md"]).is_empty());
+    // hgl-ai#1742: a path no step and no inert pattern names runs every step.
+    assert_eq!(
+        selected(&std, Platform::Linux, &["native/std/stream.cpp"]),
+        ["compiler", "tests-cpp"]
+    );
     assert_eq!(
         selected(&std, Platform::Linux, &["tests/stream.hgl"]),
         ["compiler", "tests-cpp"]
