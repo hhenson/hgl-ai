@@ -70,7 +70,8 @@ In practice:
   sign-offs and builder verdicts are not on it. A rule is in `act` only after
   its shadow record (200 decisions or 7 days) and an owner thread that names it
   (`screen rule act`); `screen rule list --markdown` prints what the owner
-  reads. Only the controller receives a digest.
+  reads, and the console shows it at `/screen-rules`, without the counts
+  (hgl-ai#1826). Only the controller receives a digest.
 - **ROLE-3 — Triage** (seat `triage`). Owns intake: labels and slices new
   issues, folds duplicates, keeps the claimable backlog ordered, and batches
   questions for the owner into one labelled list. Gives every task its class
