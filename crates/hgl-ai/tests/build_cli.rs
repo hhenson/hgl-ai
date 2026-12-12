@@ -1416,6 +1416,60 @@ fn builder_runs_a_remote_build_through_the_hub() {
     assert_eq!(String::from_utf8_lossy(&o.stdout), "", "{}", text(&o));
 }
 
+/// A seat with a private home and a separate builder account can run the
+/// imported recipe on its edits without staging anything for that account.
+#[cfg(feature = "integration-tests")]
+#[test]
+fn separate_builder_user_turn_builds_locally_without_snapshots() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let Some(hub) = Hub::start("private-seat") else {
+        return;
+    };
+    let init = hub.run(&["init"]);
+    assert!(init.status.success(), "{}", text(&init));
+    let mut cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
+    cfg.builder.user = Some("fixture-builder".into());
+    assert!(!cfg.builder.worktree);
+    let home = hub.dir.0.join("seat-home");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let work = home.join("work");
+    cfg.paths.work_root = work.display().to_string();
+    cfg.save(&hub.config).unwrap();
+    let task = work.join("w1/demo-7");
+    let src = task.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    git(&src, &["init", "--quiet", "-b", "main"]);
+    git(
+        &src,
+        &["commit", "--quiet", "--allow-empty", "-m", "initial"],
+    );
+    std::fs::write(src.join("main.c"), "local edit").unwrap();
+    let recipe = task.join("demo.toml");
+    std::fs::write(&recipe, RECIPE).unwrap();
+    let import = hub.run(&["build", "recipe", "import", recipe.to_str().unwrap()]);
+    assert!(import.status.success(), "{}", text(&import));
+    assert!(!work.join("snapshots").exists());
+    let output = hub
+        .cmd(&["--json", "build", "run", "demo", "--steps", "prepare"])
+        .env("HGL_AI_TASK_DIR", &task)
+        .env("HGL_AI_TURN", "foreground")
+        .env("HGL_AI_SEAT", "w1")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", text(&output));
+    let run: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(run["status"], "pass", "{run}");
+    assert_eq!(run["steps"][0]["status"], "pass", "{run}");
+    assert_eq!(run["dirty"], true, "{run}");
+    assert!(
+        run["builder_job"].is_null() && run["worktree"].is_null(),
+        "{run}"
+    );
+    assert!(run["tree"].is_null() && run["reused"].is_null(), "{run}");
+    assert!(!work.join("snapshots").exists());
+}
+
 /// B2b's opt-in path: a dirty task snapshot goes only to its own host builder, returns an
 /// id without waiting, and ends with a task-addressed receipt after the bundle is consumed.
 #[cfg(feature = "integration-tests")]
@@ -1429,7 +1483,6 @@ fn worktree_submission_and_turn_platform_run_return_for_a_session_receipt() {
     let mut cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
     cfg.builder.worktree = true;
     cfg.builder.dedupe = true;
-    std::fs::create_dir_all(cfg.work_root().unwrap().join("snapshots")).unwrap();
     cfg.save(&hub.config).unwrap();
 
     let remotes = hub.dir.0.join("remotes");
@@ -1556,72 +1609,21 @@ fn worktree_submission_and_turn_platform_run_return_for_a_session_receipt() {
         git(&src, &["rev-parse", &format!("{snapshot}^{{tree}}")])
     );
     assert_eq!(submitted["tree"], summary["tree"]);
-    // The foreground mode in a managed turn must go through that same lane.
-    cfg.builder.worktree = false;
-    cfg.save(&hub.config).unwrap();
-    let rejected = |dir: &Path, extra: &[&str]| {
+    let rejected = |dir: &Path, seat: &str| {
         hub.cmd(&["build", "run", "demo", "--steps", "snapshot", "--dir"])
             .arg(dir)
-            .args(extra)
             .env("HGL_AI_TASK_DIR", &task)
-            .env("HGL_AI_SEAT", "w1")
-            .env("HGL_AI_TURN", "foreground")
+            .env("HGL_AI_SEAT", seat)
+            .env("HGL_AI_TURN", "trial")
             .output()
             .unwrap()
     };
-    // Run the seat against the still-running builder's original root.
-    let mut seat = cfg.clone();
-    seat.seats.push(
-        toml::from_str(
-            r#"name = "w1"
-role = "implementor"
-runtime = "codex"
-model = "gpt-fixture""#,
-        )
-        .unwrap(),
-    );
-    let doctor = || {
-        let report = hub.run(&["--json", "doctor"]);
-        serde_json::from_slice::<Vec<serde_json::Value>>(&report.stdout)
-            .unwrap_or_else(|e| panic!("doctor JSON: {e}\n{}", text(&report)))
-            .into_iter()
-            .find(|c| c["name"] == "seat build snapshots")
-            .expect("snapshot check on a seat host")
-    };
-    seat.save(&hub.config).unwrap();
-    let check = doctor();
-    assert_eq!(check["level"], "ok", "{check}");
-    let other = hub.dir.0.join("other-work");
-    let snapshots = other.join("snapshots");
-    std::fs::create_dir_all(&snapshots).unwrap();
-    seat.paths.work_root = other.display().to_string();
-    for detached in [false, true] {
-        seat.builder.worktree = detached;
-        seat.save(&hub.config).unwrap();
-        let mismatch = rejected(&src, &[]);
-        assert!(
-            mismatch.status.code() == Some(3)
-                && text(&mismatch).contains("different snapshot directories"),
-            "{}",
-            text(&mismatch)
-        );
-        assert_eq!(std::fs::read_dir(&snapshots).unwrap().count(), 0);
-        let check = doctor();
-        assert_eq!(check["level"], "fail", "{check}");
-        assert!(
-            check["detail"]
-                .as_str()
-                .unwrap()
-                .contains("different snapshot directories")
-        );
-    }
-    cfg.save(&hub.config).unwrap();
     let origin = git(&src, &["remote", "get-url", "origin"]);
     git(&src, &["remote", "set-url", "origin", "other.git"]);
     let nested = src.join("nested");
     std::fs::create_dir(&nested).unwrap();
     for dir in [&src, &nested] {
-        let mismatch = rejected(dir, &[]);
+        let mismatch = rejected(dir, "w1");
         assert!(
             !mismatch.status.success() && text(&mismatch).contains("checkout belongs to other"),
             "{}",
@@ -1630,7 +1632,7 @@ model = "gpt-fixture""#,
     }
     git(&src, &["remote", "set-url", "origin", &origin]);
     // The caller has staged a bundle when the envelope check rejects notify.
-    let invalid = rejected(&src, &["--notify", "owner"]);
+    let invalid = rejected(&src, "owner");
     assert!(
         !invalid.status.success() && text(&invalid).contains("notify"),
         "{}",
@@ -1642,38 +1644,6 @@ model = "gpt-fixture""#,
         .filter(|e| e.file_name() != format!("{id}.bundle").as_str())
         .count();
     assert_eq!(leftovers, 0);
-    let foreground = hub
-        .cmd(&[
-            "--json",
-            "build",
-            "run",
-            "demo",
-            "--steps",
-            "snapshot",
-            "--timeout",
-            "60s",
-            "--dir",
-        ])
-        .arg(&src)
-        .env("HGL_AI_TASK_DIR", &task)
-        .env("HGL_AI_SEAT", "w1")
-        .env("HGL_AI_TURN", "foreground")
-        .env_remove("GITHUB_EVENT_NAME")
-        .env_remove("GITHUB_REF")
-        .output()
-        .unwrap();
-    assert!(foreground.status.success(), "{}", text(&foreground));
-    let result: serde_json::Value = serde_json::from_slice(&foreground.stdout).unwrap();
-    assert_eq!(result["builder_job"], true);
-    assert_eq!(result["tree"], summary["tree"]);
-    assert!(
-        result["reused"].is_null(),
-        "the PR trigger differs from foreground: {result}"
-    );
-    assert_eq!(result["steps"][0]["status"], "pass", "{result}");
-    assert_eq!(result["status"], "pass");
-    cfg.builder.worktree = true;
-    cfg.save(&hub.config).unwrap();
     let staged = hub
         .dir
         .0

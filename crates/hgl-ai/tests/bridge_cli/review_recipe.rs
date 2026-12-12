@@ -288,15 +288,21 @@ fn seat_imports_only_its_current_forge_recipe_and_runs_the_review_step() {
         .trim()
         .strip_prefix("review-recipe.demo revision ")
         .unwrap();
-    // A turn runs the pinned revision through admission even in foreground
-    // mode. Give the builder its own account and leave the seat's grants alone.
+    // A registered builder on a separate account has a different work root.
+    // With the trial off the turn still runs the pinned recipe locally.
     let mut builder = cfg.clone();
-    std::fs::create_dir_all(cfg.work_root().unwrap().join("snapshots")).unwrap();
+    builder.paths.work_root = d.0.join("builder-work").display().to_string();
+    builder.paths.data_dir = d.0.join("builder-data").display().to_string();
     builder.builder.credential = Some(builder_cred.display().to_string());
     builder.builder.rust = false;
     builder.builder.toolchains = vec!["git".into()];
     let builder_config = d.0.join("builder.toml");
     builder.save(&builder_config).unwrap();
+    cfg.builder.user = Some("fixture-builder".into());
+    cfg.save(&path).unwrap();
+    assert!(!cfg.builder.worktree);
+    let snapshots = cfg.work_root().unwrap().join("snapshots");
+    assert!(!snapshots.exists());
     let log = d.0.join("builder.log");
     let _builder = Daemon(
         hgl(&builder_config, &["builder", "run"])
@@ -337,20 +343,11 @@ fn seat_imports_only_its_current_forge_recipe_and_runs_the_review_step() {
     );
     let summary: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(summary["status"], "pass", "{summary}");
-    assert_eq!(summary["builder_job"], true, "{summary}");
-    assert_eq!(summary["source_head"], head, "{summary}");
-    assert_eq!(
-        summary["tree"],
-        g.run(
-            &checkout,
-            [
-                "rev-parse",
-                &format!("{}^{{tree}}", summary["head"].as_str().unwrap())
-            ]
-        )
-        .unwrap()
-        .trim()
-    );
+    assert_eq!(summary["head"], head, "{summary}");
+    assert!(summary["builder_job"].is_null(), "{summary}");
+    assert!(summary["worktree"].is_null(), "{summary}");
+    assert!(!snapshots.exists());
+    assert!(!builder.work_root().unwrap().join("snapshots").exists());
     assert_eq!(summary["steps"][0]["name"], "review-step", "{summary}");
     assert_eq!(summary["steps"][0]["status"], "pass", "{summary}");
     rt.block_on(async {

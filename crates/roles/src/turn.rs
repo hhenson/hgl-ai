@@ -776,7 +776,7 @@ impl<B: BusApi> Execution<'_, B> {
             }
         };
         writable.extend(set_trees.iter().map(|(d, _)| d.clone()));
-        if self.cfg.builder.worktree || matches!(job.target, Target::Tree { .. }) {
+        if self.cfg.builder.worktree {
             match self
                 .cfg
                 .work_root()

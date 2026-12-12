@@ -501,11 +501,6 @@ impl Lane {
         let ready = self.conn.is_none()
             || (self.swept.load(Ordering::SeqCst) && (!promoting || self.busy() > 0));
         BuilderRecord {
-            snapshot_root_id: self
-                .snapshot_root
-                .as_deref()
-                .filter(|_| self.exec.kind() == "local")
-                .and_then(crate::worktree::builder_root_id),
             projected_bases: true,
             power: Default::default(),
             label: self.label.clone(),
@@ -4456,19 +4451,6 @@ mod tests {
             lanes[0].snapshot_root.as_deref(),
             Some(dir.path().join("work/snapshots").as_path())
         );
-        let work = cfg.work_root().unwrap();
-        let old = lanes[0].record();
-        assert!(old.snapshot_root_id.is_none());
-        std::fs::create_dir_all(work.join("snapshots")).unwrap();
-        assert!(crate::worktree::check_builder(&work, &old).is_err());
-        let ready = lanes[0].record();
-        crate::worktree::check_builder(&work, &ready).unwrap();
-        let elsewhere = dir.path().join("elsewhere");
-        std::fs::create_dir_all(elsewhere.join("snapshots")).unwrap();
-        assert!(crate::worktree::check_builder(&elsewhere, &ready).is_err());
-        std::fs::rename(work.join("snapshots"), work.join("old")).unwrap();
-        std::fs::create_dir(work.join("snapshots")).unwrap();
-        assert!(crate::worktree::check_builder(&work, &ready).is_err());
     }
 
     #[tokio::test(start_paused = true)]

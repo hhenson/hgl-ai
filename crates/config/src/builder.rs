@@ -32,7 +32,7 @@ pub struct Builder {
     /// Audited imported revision per repository. All other builds run at width one.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub parallel_revisions: BTreeMap<String, u64>,
-    /// Return after submission to the host builder instead of holding the turn.
+    /// Route seat worktree builds through this host's own builder (one-host-first rollout).
     #[serde(default, skip_serializing_if = "is_no")]
     pub worktree: bool,
     /// Maximum retained Cargo intermediates on this builder, in GiB. Zero disables it.
@@ -453,7 +453,10 @@ cargo_cache_gib = 7
         assert_eq!(b.remote[0].shell, "powershell");
         assert_eq!(b.remote[0].label("lab1"), "lab1-windows");
         assert!(b.local);
-        assert!(!b.worktree, "the turn waits for the build by default");
+        assert!(
+            !b.worktree,
+            "the existing in-process path stays the default"
+        );
         assert!(!Builder::default().worktree);
         assert_eq!(b.cargo_cache_gib, 32);
         assert_eq!(b.remote[0].cargo_cache_gib, 7);

@@ -639,7 +639,7 @@ pub struct BuildJob {
     /// [`WORKTREE_BUILD_VERSION`] or [`TRIGGER_BUILD_VERSION`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub worktree: bool,
-    /// Foreground trigger independent of the task number (version 4).
+    /// Explicit worktree trigger independent of the task number (version 4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_trigger: Option<Trigger>,
     /// Where on the builder's host the worktree's `head` commit object is read from: the
@@ -677,10 +677,6 @@ pub struct BuildJob {
 /// `proxy` the proxy's host label.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuilderRecord {
-    /// Opaque identity of the local snapshot directory this builder can
-    /// consume and sweep. Missing on older builders and non-local lanes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub snapshot_root_id: Option<String>,
     /// The builder can reconstruct and verify the ordered train_base of a job.
     #[serde(default)]
     pub projected_bases: bool,

@@ -311,9 +311,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         Cmd::Run(a) => {
             if a.platform.is_some() {
                 run_remote(ctx, *a).await
-            } else if worktree_enabled(ctx)?
-                || (in_turn() && (task_dir().is_some() || ctx.config_path()?.try_exists()?))
-            {
+            } else if worktree_enabled(ctx)? {
                 run_worktree(ctx, *a).await
             } else {
                 run_local(ctx, *a).await
@@ -997,6 +995,16 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         }
         return Ok(EXIT_OK);
     }
+    let role = std::env::var("HGL_AI_ROLE").ok();
+    if holds_turn_applies(in_turn, role.as_deref(), &a)
+        && let (Some(c), Some(b)) = (&cfg, &bus)
+    {
+        // hgl-ai#1797: tell the seat the build holds its turn; it still runs.
+        let builders = b.builders().await.unwrap_or_default();
+        if let Some(line) = holds_turn_line(&builders, &c.host) {
+            eprintln!("{line}");
+        }
+    }
     std::fs::create_dir_all(&run_dir)?;
     let foreground = if let Some(config) = cfg.as_ref().filter(|_| bus.is_some()) {
         match hgl_ai_build::orphan::ForegroundRun::register(config, &id) {
@@ -1185,7 +1193,7 @@ use hgl_ai_build::request::choose;
 /// What a foreground build of a whole recipe in an implementor's turn prints when this
 /// host has a registered builder (hgl-ai#1797).
 const HOLDS_TURN: &str =
-    "hgl-ai: this build holds the turn; `[builder] worktree = true` returns after submission";
+    "hgl-ai: this build holds the turn; `[builder] worktree = true` sends it to the builder";
 
 /// A foreground build of a whole recipe (no `--steps`; not a detached child's `--id`) in
 /// an implementor's turn: the build [`HOLDS_TURN`] is for.
@@ -1205,13 +1213,13 @@ pub use hgl_ai_build::request::choose_serving;
 
 async fn run_worktree(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     for (given, what) in [
-        (a.id.is_some(), "--id"),
         (a.recipe.is_some(), "--recipe"),
         (a.head.is_some(), "--head"),
         (a.base.is_some(), "--base"),
         (a.pr_base.is_some(), "--pr-base"),
         (a.log_dir.is_some(), "--log-dir"),
         (a.build_dir.is_some(), "--build-dir"),
+        (a.timeout.is_some(), "--timeout"),
     ] {
         if given {
             bail!("{what} is not used by a host-builder worktree run");
@@ -1255,23 +1263,15 @@ async fn run_worktree(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         &stored.recipe,
         Some(platform),
     )?;
-    let id = new_build_id();
-    let foreground = !cfg.builder.worktree && !a.detach;
-    let role = std::env::var("HGL_AI_ROLE").ok();
-    if foreground
-        && holds_turn_applies(in_turn(), role.as_deref(), &a)
-        && let Some(line) = holds_turn_line(&builders, &cfg.host)
-    {
-        eprintln!("{line}");
-    }
-    // Staged once a builder is chosen; `head` and `source` are the snapshot's.
-    let worktree_trigger = if a.recipe_rev.is_some() {
-        Some(Trigger::Full)
-    } else if !cfg.builder.worktree {
-        Some(local_trigger(None, false))
-    } else {
-        None
+    let id = match &a.id {
+        Some(id) => {
+            check_build_id(id)?;
+            id.clone()
+        }
+        None => new_build_id(),
     };
+    // Staged once a builder is chosen; `head` and `source` are the snapshot's.
+    let worktree_trigger = a.recipe_rev.map(|_| Trigger::Full);
     let mut job = BuildJob {
         v: if worktree_trigger.is_some() {
             TRIGGER_BUILD_VERSION
@@ -1295,11 +1295,7 @@ async fn run_worktree(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         verdict: None,
         full: false,
         reply_to: reply_seat(&id)?,
-        notify: if foreground {
-            a.notify.clone()
-        } else {
-            Some(seat.clone())
-        },
+        notify: Some(seat.clone()),
         requester: seat.to_string(),
     };
     let needs = hgl_ai_build::request::sdk_needs(&stored.recipe, platform, &job);
@@ -1319,10 +1315,8 @@ async fn run_worktree(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
             b.reason.as_deref().unwrap_or("no reason given")
         );
     }
-    let work_root = cfg.work_root()?;
-    hgl_ai_build::worktree::check_builder(&work_root, &b).map_err(NotReady)?;
     let snapshot =
-        hgl_ai_build::worktree::stage(&src, &work_root, &id).map_err(anyhow::Error::msg)?;
+        hgl_ai_build::worktree::stage(&src, &cfg.work_root()?, &id).map_err(anyhow::Error::msg)?;
     job.head = snapshot.head.clone();
     job.source = Some(snapshot.source.display().to_string());
     let discard = hgl_ai_build::worktree::ConsumedSnapshot::of(snapshot.source.parent(), &job);
@@ -1347,17 +1341,7 @@ async fn run_worktree(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
             );
         }
     }
-    let record = await_record(&bus, &job, &b.label);
-    if foreground {
-        let result = Box::pin(wait_remote(&bus, &id, Some(&b.label), None));
-        let Some(s) = wait_foreground(a.timeout, record, result).await? else {
-            eprintln!("hgl-ai: build {id} has not ended; `hgl-ai build wait {id}`");
-            return Ok(EXIT_FAIL);
-        };
-        print_summary(ctx, &s);
-        return Ok(s.status.exit_code());
-    }
-    record.await?;
+    await_record(&bus, &job, &b.label).await?;
     if ctx.json {
         println!(
             "{}",
@@ -1601,23 +1585,6 @@ async fn recorded_within<F: std::future::Future<Output = anyhow::Result<bool>>>(
         "no builder recorded it within {}s: it is neither queued nor running on the hub",
         RECORD_WAIT.as_secs()
     )))
-}
-
-/// One timeout from publication covers both the first durable record and
-/// the subsequent receipt. The record lookup also keeps its own shorter cap.
-async fn wait_foreground(
-    timeout: Option<Duration>,
-    record: impl Future<Output = anyhow::Result<()>>,
-    result: impl Future<Output = anyhow::Result<Option<Summary>>>,
-) -> anyhow::Result<Option<Summary>> {
-    let wait = async {
-        record.await?;
-        result.await
-    };
-    match timeout {
-        Some(limit) => tokio::time::timeout(limit, wait).await.unwrap_or(Ok(None)),
-        None => wait.await,
-    }
 }
 
 async fn with_progress<T>(
@@ -3059,7 +3026,8 @@ mod tests {
         assert_eq!(
             line,
             Some(
-                "hgl-ai: this build holds the turn; `[builder] worktree = true` returns after submission"
+                "hgl-ai: this build holds the turn; `[builder] worktree = true` sends it to \
+                 the builder"
             )
         );
         assert_eq!(holds_turn_line(&[], "host-a"), None);
@@ -3074,7 +3042,6 @@ mod tests {
 
     fn rec(label: &str, platform: Platform, reachable: bool, busy: u32) -> BuilderRecord {
         BuilderRecord {
-            snapshot_root_id: None,
             projected_bases: true,
             power: Default::default(),
             label: label.into(),
@@ -3310,30 +3277,6 @@ mod tests {
         assert_eq!(s.status, BuildStatus::Stopped);
         assert_eq!(s.steps[1].status, StepStatus::Stopped);
         assert_eq!(s.reason.as_deref(), Some("the build's process is gone"));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn foreground_record_and_receipt_share_one_timeout() {
-        let budget = Duration::from_secs(1);
-        for recorded in [false, true] {
-            let start = tokio::time::Instant::now();
-            let receipt_polled = std::cell::Cell::new(false);
-            let record = recorded_within("20261210-080000-aaaaaa", "lab1", || async {
-                Ok(recorded && start.elapsed() >= RECORD_POLL)
-            });
-            let result = async {
-                receipt_polled.set(true);
-                std::future::pending().await
-            };
-            assert!(
-                wait_foreground(Some(budget), record, result)
-                    .await
-                    .unwrap()
-                    .is_none()
-            );
-            assert_eq!(receipt_polled.get(), recorded);
-            assert_eq!(start.elapsed(), budget);
-        }
     }
 
     #[tokio::test(start_paused = true)]

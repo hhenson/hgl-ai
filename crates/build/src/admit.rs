@@ -99,7 +99,7 @@ impl Identity {
             return None;
         }
         // Selection and admission must agree even when the task number is
-        // only attribution for a foreground run.
+        // only attribution for a pinned worktree review.
         let trigger = crate::selection::job_trigger(job, job.base.clone());
         // One lane only (hgl-ai#1662 slice 1): what makes a pass on one lane true of
         // another (architecture, SDKs, tools known only as present) is not verified, so

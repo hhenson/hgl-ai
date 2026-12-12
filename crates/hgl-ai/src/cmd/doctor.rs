@@ -42,7 +42,7 @@ pub async fn run(ctx: &Ctx, podman: bool, fix: bool, watch: bool) -> anyhow::Res
         Box::pin(doctor::run_with(&sys, &BusHub, Some(&PortFiles::new()))).await
     };
     if !podman {
-        checks.extend(builder_preflight(ctx).await);
+        checks.extend(builder_tool_preflight(ctx).await);
         checks.extend(release_preflight(ctx).await);
     }
     if ctx.json {
@@ -63,40 +63,8 @@ fn exit_code(checks: &[doctor::Check]) -> i32 {
     }
 }
 
-/// Foreground and detached turn builds use the same host-local directory.
-async fn snapshot_check(cfg: &Config, bus: Option<&hgl_ai_bus::Bus>) -> doctor::Check {
-    const NAME: &str = "seat build snapshots";
-    let check = async {
-        let builders = bus
-            .ok_or("hub unavailable")?
-            .builders()
-            .await
-            .map_err(|_| "cannot read builder records")?;
-        let platform =
-            hgl_ai_proto::build::Platform::current().ok_or("unsupported host platform")?;
-        let builder = hgl_ai_build::request::choose(&builders, platform, Some(&cfg.host), None)
-            .ok_or_else(|| format!("no host builder {} registered for {platform}", cfg.host))?;
-        let work = cfg
-            .work_root()
-            .map_err(|_| "cannot resolve paths.work_root")?;
-        hgl_ai_build::worktree::check_builder(&work, &builder)
-    }
-    .await;
-    match check {
-        Ok(()) => doctor::Check::ok(
-            NAME,
-            "the seat and host builder share a usable snapshot directory",
-        ),
-        Err(why) => doctor::Check::fail(
-            NAME,
-            why,
-            "provision paths.work_root/snapshots for both accounts and check the local builder heartbeat",
-        ),
-    }
-}
-
-/// Check each seat host's snapshot directory and every live builder's recipe tools.
-async fn builder_preflight(ctx: &Ctx) -> Vec<doctor::Check> {
+/// Every live builder's reported tools against every step of every active recipe.
+async fn builder_tool_preflight(ctx: &Ctx) -> Vec<doctor::Check> {
     let Ok(cfg) = ctx.load_config() else {
         return Vec::new();
     };
@@ -114,14 +82,10 @@ async fn builder_preflight(ctx: &Ctx) -> Vec<doctor::Check> {
     } else {
         hgl_ai_bus::Bus::connect(&cfg).await
     };
-    let mut checks = Vec::new();
-    if !cfg.seats.is_empty() {
-        checks.push(Box::pin(snapshot_check(&cfg, bus.as_ref().ok())).await);
-    }
     let Ok(bus) = bus else {
-        return checks;
+        return Vec::new();
     };
-    let tools = match hgl_ai_build::preflight::active_tool_gaps(&bus).await {
+    match hgl_ai_build::preflight::active_tool_gaps(&bus).await {
         Ok(gaps) => gaps
             .into_iter()
             .map(|gap| {
@@ -148,9 +112,7 @@ async fn builder_preflight(ctx: &Ctx) -> Vec<doctor::Check> {
             "cannot compare active recipes with live builder tools",
             "check hub access and the active recipes, then rerun doctor",
         )],
-    };
-    checks.extend(tools);
-    checks
+    }
 }
 
 /// Release preflight (hgl-ai#1198): for every configured GitHub repository whose

@@ -1126,18 +1126,23 @@ async fn a_builder_receipt_resumes_the_existing_task_session() {
     stop(tx, j).await;
 }
 
-/// Both foreground and detached turns stage inside the real writable profile.
+/// Only an opted-in turn may create or write the snapshot directory.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn worktree_snapshot_root_is_writable_in_the_codex_profile() {
-    check_snapshot_root(false).await;
     check_snapshot_root(true).await;
 }
 
-async fn check_snapshot_root(detached: bool) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_separate_builder_user_needs_no_snapshot_grant_for_a_local_turn() {
+    check_snapshot_root(false).await;
+}
+
+async fn check_snapshot_root(worktree: bool) {
     let mut h = harness();
-    h.cfg.builder.worktree = detached;
+    h.cfg.builder.worktree = worktree;
+    h.cfg.builder.user = Some("fixture-builder".into());
     let root = h.root.join("work/snapshots");
-    let write = cfg!(target_os = "macos")
+    let write = (worktree && cfg!(target_os = "macos"))
         .then(|| format!("printf granted > '{}/probe'\n", root.display()))
         .unwrap_or_default();
     h.script(
@@ -1150,10 +1155,16 @@ async fn check_snapshot_root(detached: bool) {
         note(Kind::Assign, "w1", 7, "[claude] Assign: demo#7 Seven"),
     );
     eventually("assign acked", || h.bus.events(assigned) == [Ev::Ack]).await;
-    let root = h.root.join("work/snapshots").canonicalize().unwrap();
-    let expected = format!("\"{}\"=\"write\"", root.display());
     let calls = h.calls("codex");
     assert_eq!(calls.len(), 1);
+    if !worktree {
+        assert!(!root.exists());
+        assert!(!calls[0].args.iter().any(|arg| arg.contains("/snapshots")));
+        stop(tx, j).await;
+        return;
+    }
+    let root = root.canonicalize().unwrap();
+    let expected = format!("\"{}\"=\"write\"", root.display());
     if cfg!(target_os = "macos") {
         assert_eq!(
             std::fs::read_to_string(root.join("probe")).unwrap(),

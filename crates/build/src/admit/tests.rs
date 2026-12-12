@@ -406,7 +406,7 @@ async fn a_handover_attachment_cannot_inherit_a_replacements_failure() {
 }
 
 #[test]
-fn a_foreground_trigger_is_part_of_the_snapshot_identity() {
+fn an_explicit_trigger_is_part_of_the_snapshot_identity() {
     use hgl_ai_proto::build::Trigger;
     let mut j = job("a");
     j.worktree = true;
