@@ -1669,6 +1669,36 @@ fn worktree_submission_and_turn_platform_run_return_for_a_session_receipt() {
         std::thread::sleep(Duration::from_millis(100));
     }
 
+    // Reusing the finished run's hidden --id with a different plan must
+    // yield a fresh submission, even though the snapshot is identical.
+    let o = hub
+        .cmd(&[
+            "--json", "build", "run", "demo", "--steps", "pushed", "--id", id, "--dir",
+        ])
+        .arg(&src)
+        .env("HGL_AI_TASK_DIR", &task)
+        .env("HGL_AI_SEAT", "w1")
+        .env("HGL_AI_TURN", "trial")
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", text(&o));
+    let changed: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(changed["head"], snapshot);
+    let fresh = changed["id"].as_str().unwrap();
+    assert_ne!(fresh, id);
+    let o = hub.run(&["--json", "build", "wait", fresh, "--timeout", "60s"]);
+    assert!(o.status.success(), "{}", text(&o));
+    let result: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(result["id"], fresh);
+    assert!(
+        result["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|step| step["name"] == "pushed" && step["status"] == "pass"),
+        "{result}"
+    );
+
     // A pushed --platform request in a turn uses the same non-waiting session receipt flow.
     let o = hub
         .cmd(&[
@@ -1712,7 +1742,7 @@ fn worktree_submission_and_turn_platform_run_return_for_a_session_receipt() {
             Duration::ZERO,
         ))
         .unwrap();
-    assert_eq!(notes.len(), 2, "{notes:?}");
+    assert_eq!(notes.len(), 3, "{notes:?}");
     for note in notes {
         let note = note.note;
         assert_eq!(note.kind, hgl_ai_proto::Kind::Receipt);

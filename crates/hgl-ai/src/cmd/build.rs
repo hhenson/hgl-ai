@@ -1263,13 +1263,9 @@ async fn run_worktree(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         &stored.recipe,
         Some(platform),
     )?;
-    let id = match &a.id {
-        Some(id) => {
-            check_build_id(id)?;
-            id.clone()
-        }
-        None => new_build_id(),
-    };
+    // Only a local detached child inherits --id. A previous record for the
+    // same snapshot could otherwise acknowledge a different step plan.
+    let id = new_build_id();
     // Staged once a builder is chosen; `head` and `source` are the snapshot's.
     let worktree_trigger = a.recipe_rev.map(|_| Trigger::Full);
     let mut job = BuildJob {
