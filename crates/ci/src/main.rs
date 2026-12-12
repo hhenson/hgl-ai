@@ -11,6 +11,7 @@ mod rust_source;
 mod scripts;
 mod select;
 mod structure;
+mod test_sleeps;
 mod test_time;
 mod timer_loops;
 mod workspace;
@@ -36,6 +37,7 @@ enum Check {
         #[arg(long, env = "HGL_AI_STRUCTURE_BASE")]
         base: Option<String>,
     },
+    TestSleeps(ScanArgs),
     TestTime(ScanArgs),
     TimerLoops(ScanArgs),
     TestWorkspace(workspace::Options),
@@ -76,6 +78,11 @@ fn main() -> ExitCode {
             "structure: ",
             2,
             structure::run(&root(scan.root), base.as_deref(), scan.print),
+        ),
+        Check::TestSleeps(scan) => (
+            "test-sleeps: ",
+            2,
+            test_sleeps::run(&root(scan.root), scan.print),
         ),
         Check::TestTime(scan) => (
             "test-time: ",

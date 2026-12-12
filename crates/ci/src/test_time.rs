@@ -65,7 +65,7 @@ fn holds(expression: &str, test: bool, os: &str) -> bool {
 }
 
 /// Whether some supported platform compiles the item only for its tests.
-fn compiled_under_test(expression: &str) -> bool {
+pub(crate) fn compiled_under_test(expression: &str) -> bool {
     PLATFORMS
         .iter()
         .any(|os| holds(expression, true, os) && !holds(expression, false, os))
@@ -93,6 +93,11 @@ pub(crate) fn feature_only(expression: &str) -> bool {
 /// Whether a leading `#![cfg(...)]` puts the whole file in the integration tier.
 /// `code` has comments and literals blanked; `text` keeps the literals at the same offsets.
 pub(crate) fn integration_only_file(code: &str, text: &str) -> bool {
+    file_cfg(code, text, feature_only)
+}
+
+/// Whether a leading `#![cfg(...)]` of the file has a predicate `keep` accepts.
+pub(crate) fn file_cfg(code: &str, text: &str, keep: impl Fn(&str) -> bool) -> bool {
     let mut pos = skip_space(code, 0);
     while let Some(attr) = re!(r"^#\s*!\s*\[").find(&code[pos..]) {
         let bracket = pos + attr.end() - 1;
@@ -102,7 +107,7 @@ pub(crate) fn integration_only_file(code: &str, text: &str) -> bool {
         if let Some(cfg) = re!(r"^\s*cfg\s*\(").find(&code[bracket + 1..end]) {
             let opening = bracket + cfg.end();
             if matching_delimiter(code, opening, b'(', b')')
-                .is_some_and(|closing| feature_only(cfg_predicate(&text[opening + 1..closing])))
+                .is_some_and(|closing| keep(cfg_predicate(&text[opening + 1..closing])))
             {
                 return true;
             }
@@ -159,7 +164,7 @@ fn test_binary(path: &str) -> bool {
     re!(r"^crates/[^/]+/tests/[^/]+\.rs$").is_match(path)
 }
 
-fn test_modules(path: &str, text: &str, raw: &str) -> Vec<String> {
+pub(crate) fn test_modules(path: &str, text: &str, raw: &str) -> Vec<String> {
     let base = if test_binary(path) {
         parent(path)
     } else {

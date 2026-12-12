@@ -68,6 +68,10 @@ jobs:
         run: |
           cargo test --locked -p hgl-ai-ci --features integration-tests --test test_time
           cargo run --locked -p hgl-ai-ci -- test-time
+      - name: Hold the test-sleep ratchet
+        run: |
+          cargo test --locked -p hgl-ai-ci --features integration-tests --test test_sleeps
+          cargo run --locked -p hgl-ai-ci -- test-sleeps
       - name: Hold the timer-loop ratchet
         run: |
           cargo test --locked -p hgl-ai-ci --features integration-tests --test timer_loops
