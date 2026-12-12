@@ -1460,6 +1460,11 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
         Ok(pr)
     }
 
+    async fn pull_times(&self, repo: &str, number: u64) -> Result<super::PullTimes> {
+        let path = format!("repos/{}/pulls/{number}", self.full(repo));
+        super::pull_times::parse(&self.get(&path).await?, number)
+    }
+
     async fn main_head(&self, repo: &str) -> Result<String> {
         let v = self
             .get(&format!("repos/{}/git/ref/heads/main", self.full(repo)))

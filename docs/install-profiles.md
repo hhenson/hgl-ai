@@ -185,6 +185,10 @@ an idle seat from `github.implementor_pool` can handle a new front-car conflict
 if the author is running another task. A timed-out car yields its place until
 a fresh Ready passes readmission.
 
+With `verdicts` set, the coordinator asks for those builds when a Ready arrives,
+beside the review. Set `at_ready = false` in the same table to leave them to the
+landing and `build gate`; the default is on.
+
 Where configured, require the repository's builder verdicts at the PR head on
 current `main`. Keep hosted checks running on PRs and `main`. Triage a failure
 on `main` and fix forward. Revert only if the change is fundamentally wrong.
@@ -510,7 +514,7 @@ hgl-ai server user ...`).
 | `console` | `hgl.owner.thread.<id>`, `hgl.owner.digest.<team>.<channel>`, `hgl.notes.owner.<seat>`, `tick` notes, `HGL_THREADS`, `decisions.log`, the capability table `HGL_CAPS` and ordered task plans. Reads `HGL_TURNS`. |
 | `slack` | `hgl.owner.thread.<id>.slack.<team>.<channel>.<source>`, `HGL_SLACK`, and `HGL_STATE/slack.startup` |
 | `screen` | publishes `hgl.notes.screen.<seat>`; reads and writes `HGL_SCREEN/log.>`; pulls and acknowledges `inbox-screen`; reads `HGL_STATE`, `HGL_TREES`, `HGL_SCREEN/rule.>` and `HGL_PRECHECK` rules and counters |
-| `screen-rules` | reads and writes `HGL_SCREEN/rule.>` and `HGL_STATE/decisions.log`; lists and reads `HGL_SCREEN/log.>` and `intake.>` |
+| `screen-rules` | reads and writes `HGL_SCREEN/rule.>` and `HGL_STATE/decisions.log`; lists and reads `HGL_SCREEN/log.>` and `intake.>`; gets one `HGL_THREADS` record by key (no listing) |
 | `precheck-rules` | reads and writes `HGL_PRECHECK/rules` only |
 | `precheck` | lists and reads `HGL_PRECHECK_REQUESTS` and creates claims and replies in `HGL_PRECHECK_RUNS` |
 | `controller-bridge` | reads and writes `HGL_STATE/inbox.release.>` only (durable, signed release decisions and pending termination notices for headless controller seats) |
@@ -730,10 +734,24 @@ the screen lease. The screen runs the `[screen]` `bindings` with tools
 disabled; set them explicitly (the compiled defaults are retired, hgl-ai#850;
 see `examples/hgl-host.toml`).
 Load one JSON rule with `id`, `kinds`, `roles`, a one-sentence `when`,
-`action` (`close` or `answer`), `reply` for an answer, `cites`
-(`repo#number` or an exact decision line), and `expires` (UTC
-`YYYYMMDDTHHMMSSZ`). New rules start in `shadow`. If a rule command reports
-a pending decision-log write, repeat the same command to finish it.
+`action` (`close`, `answer`, `review`, `sendback`, `land-ask` or `batch`),
+`reply` for an answer, `cites` (`repo#number` or an exact decision line), and
+`expires` (UTC `YYYYMMDDTHHMMSSZ`). Three optional one-line texts fill the
+owner's listing: `checks` (what code checks first), `does` and `escalate`
+(when the note goes to the main controller instead). New rules start in
+`shadow`. If a rule command reports a pending decision-log write, repeat the
+same command to finish it.
+
+`screen rule act ID --thread Q` moves a rule to `act`. It refuses unless the
+rule has its shadow record (200 shadow decisions in the log, or 7 days since
+the first one) and thread Q is a question the owner answered, with the rule's
+ID as a word in the answer's text or note, or in the line of the option the
+answer chose. `screen rule shadow ID --reason TEXT` moves it back. Both write
+a line to `decisions.log`. No other command, setting or default sets `act`; a
+stored rule in `act` without its thread is invalid. `screen rule list
+--markdown` prints what the owner reads: the fixed list (the code's own
+table), then each rule with its checks, action, escalation, citation and counts.
+The `screen-rules` user reads one thread by its key for this check.
 
 `user add` and `remove` rewrite `nats.conf` and reload the hub (SIGHUP through
 its pid file; connections that stay valid are kept). On the client: `hgl-ai client install --token-file <the .cred>`. A

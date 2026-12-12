@@ -104,7 +104,15 @@ impl Flow {
         )
     }
     async fn run(&self, gh: &FakeGh, judge: &impl Judgement) -> crate::Result<()> {
-        crate::routing::round_with(gh, &self.settings, &self.bus, &self.infos, judge).await
+        crate::routing::round_with(
+            gh,
+            &self.settings,
+            &self.bus,
+            &self.infos,
+            judge,
+            chrono::Utc::now(),
+        )
+        .await
     }
     async fn outputs(&self, seq: u64) -> Vec<Note> {
         let seats = ["w1", "r1", "controller"].map(|s| Seat::new(s).unwrap());
@@ -1569,9 +1577,10 @@ async fn watchdog_stops_before_rechecks_if_routing_loses_the_lease_or_auth() {
                 purge_routing_lease(&url);
             }
         });
-        let err = crate::routing::round_with(&gh, &f.settings, &f.bus, &f.infos, &())
-            .await
-            .unwrap_err();
+        let err =
+            crate::routing::round_with(&gh, &f.settings, &f.bus, &f.infos, &(), chrono::Utc::now())
+                .await
+                .unwrap_err();
         if auth {
             assert!(matches!(err, Error::Auth(_)), "{err}");
             assert!(!err.to_string().contains("private response"));
@@ -1606,9 +1615,10 @@ async fn watchdog_recheck_rate_limit_cannot_hide_a_lost_routing_lease() {
         "pulls/7",
         async move { purge_routing_lease(&url) },
     );
-    let err = crate::routing::round_with(&gh, &f.settings, &f.bus, &f.infos, &())
-        .await
-        .unwrap_err();
+    let err =
+        crate::routing::round_with(&gh, &f.settings, &f.bus, &f.infos, &(), chrono::Utc::now())
+            .await
+            .unwrap_err();
     assert!(matches!(err, Error::LeaseLost(_)), "{err}");
     assert_eq!(gh.gh.calls().len(), 1);
     assert!(f.outputs(seq).await.is_empty());

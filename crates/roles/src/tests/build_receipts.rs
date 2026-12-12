@@ -15,6 +15,7 @@ use super::*;
 
 fn sample_job(id: &str, notify: &str) -> BuildJob {
     BuildJob {
+        at_ready: false,
         v: BUILD_VERSION,
         id: id.into(),
         repo: "demo".into(),
@@ -38,6 +39,7 @@ fn sample_job(id: &str, notify: &str) -> BuildJob {
 
 fn sample_summary(job: &BuildJob, host: &str, status: BuildStatus) -> Summary {
     Summary {
+        reused: None,
         builder_job: true,
         slot: None,
         worktree: job.worktree,

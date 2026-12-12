@@ -114,12 +114,12 @@ before hub users takes one shared token until it moves.
 | Usage | KV `HGL_USAGE`; stream `HGL_USAGE_LOG`, subjects `hgl.usage.>` | KV file storage, history 1; stream file storage, `max_age` 35 d, dedup window 24 h (§10) |
 | Turns | stream `HGL_TURNS`, subjects `hgl.turns.record.>` | file storage, `max_age` 14 d, `max_bytes` 256 MiB, discard old, dedup window 24 h: one immutable JSON record per completed controller, architect or triage turn (§11) |
 | Events | stream `HGL_EVENTS`, one subject per kind, `hgl.events.<kind>` | file storage, `max_age` 14 d, dedup window 24 h: one JSON event per subject, no receiver; one provisioned durable per responder (§12) |
-| Builds | KV `HGL_BUILD` | file storage, history 64: `recipe.<repo>` (TOML), `run.<id>` (summary JSON; newest 1000 kept), `completion.<delivery>` (builder completion evidence, `builder` writes) |
+| Builds | KV `HGL_BUILD` | file storage, history 64: `recipe.<repo>` (TOML), `run.<id>` (summary JSON; newest 1000 kept), `completion.<delivery>` (builder completion evidence, `builder` writes), `completion.admit.<digest>[.<id>]` (admission records and leader results, BUILD-26; `builder` writes, the sweep removes them after 48 h) |
 | Canary | KV `HGL_CANARY` | file storage, history 1, no age limit, no rollup, purge or delete. No role writes it; every role reads it. `doctor` (`hub boundary`) tries a write there outside its role's rights and reports one that arrives |
 
 Screen records use `rule.<id>` for the rule and `rule._ids` for discovery.
 Retirement sets `retired_at` on the rule and preserves its older revisions.
-Each add or retirement records a line in `HGL_STATE/decisions.log`; a pending
+Each add, retirement, `act` or `shadow` records a line in `HGL_STATE/decisions.log`; a pending
 write travels with the rule revision so the command can resume after interruption.
 The first result for an original note sequence is kept at `log.<seq>`.
 `screen log --since SEQ` returns results with a strictly greater note sequence,
@@ -419,11 +419,28 @@ standing Ready while it is retained.
   In shadow the screen records `log.<sequence>` and sends a digest to the
   controller after ten items or ten minutes. Each row carries the original
   sequence, kind, sender, and proposed action. A hub outbox recovers a digest
-  interrupted during publication. The screen forwards receipts, sensitive
-  requests, replies on previously answered matters, notes ten minutes old,
-  and issue notes without a recent complete non-security label observation.
-  For notes without an issue, the follow-up window is ten minutes for the
-  same sender and repository.
+  interrupted during publication. A log row's action is `close`, `answer`,
+  `review`, `sendback`, `land-ask`, `batch` or `wake` (`forward` in rows written
+  before hgl-ai#1763 reads as `wake`). The fixed list of hgl-ai#1751 wakes the
+  main controller whatever a rule or the model says: a note from the owner, the
+  console or an operator; a `question`, `blocked` or `answer`; a failed run,
+  soft-limit warning, coordinator escalation or builder refusal; a request for
+  a ruling, permission, credential, deploy, release or force-merge, or
+  anything marked security; a second note on a handled matter; and, not yet
+  checked by code (hgl-ai#1764), a pull request the owner wrote and a contested
+  finding. It is checked before the model
+  is asked and again on its answer. A note over 8 KiB, with secret-shaped
+  text, or ten minutes old also wakes it. Ready, receipts, sign-offs, builder
+  verdicts and notes on the specification repositories are not on the list. For
+  notes without an issue, the follow-up window is ten minutes for the same
+  sender and repository.
+
+  A rule is `act` only with `act_thread`, an owner question; the stored rule
+  is invalid otherwise. `screen rule act ID --thread Q` needs the rule's shadow
+  record (200 shadow decisions, or 7 days since the first) and an answer in Q
+  by the owner that names the rule's ID in its text, note or chosen option.
+  `screen rule shadow ID --reason TEXT` returns it. Each change writes a
+  `decisions.log` line (`screen rule act|shadow ID (revision N)`).
 
   Builder execution receipts and refusal alerts travel on
   `hgl.notes.builder.<recipient>` (published only by the builder role), and
@@ -862,6 +879,7 @@ standing Ready while it is retained.
 | `coord.gate.<repo>` | acting train passes | JSON array, at most 64: the gate's last result per pull request (head, base, word, retry, approved, building, one-line reason and line, redacted and bounded). Written under the landing lock; the `# car` lines are made from it. |
 | `train.<repo>` | acting train passes | Console mirror (and legacy migration source) of `landing.<repo>.t`, written under the same landing fence so the `viewer` user's `train.*` watch stays current without letting a superseded holder overwrite it. `train.order.<repo>` is the separate preferred order beside it. |
 | `coord.routing` | coordinator service | Note cursor, pending review route and controller digest. The coordinator saves progress under `lock.coord.routing`. |
+| `coord.atready` | coordinator service | Note cursor, and per pull request (`<repo>#<pr>`) the head whose gate builds a Ready asked, its `main`, verdict names and the names settled, and the heads whose queued builds a newer Ready ordered stopped until each is confirmed stopped, started or ended. Claimed by compare-and-set before the ask, and asked again by the next look if still unasked after 60 s; dropped when every verdict is settled or 48 h after the ask (BUILD-15). |
 | `landed.log` | controller | `<UTC> <repo> #<pr> <merge sha>` per merge, followed by a tab and the review record JSON. Readers also accept older four-field rows. |
 | `hold` | coordinator, controller | The coordinator alerts the controller and holds until reset at 20% of the GraphQL limit or the configured point floor, whichever is higher. Defer every call that can wait. |
 | `mode` | controller | `normal` (default) or `drain`: finish in-flight work, take nothing new. |
@@ -1348,6 +1366,11 @@ instead of leaving it waiting without a disposition. A `ready` from a seat that
 holds a review request on the PR, and is not its implementor, is review-done:
 dropped with no escalation or re-route (hgl-ai#695). Reviewers still send
 receipts.
+
+A `review` request carries `review`, stamped at send from the pull request's
+receipts (hgl-ai#1798): `round`, `earlier` (the reviewer's latest receipt head, round 2
+on) and `findings` (receipt sequence, reviewer, link, bounded text). The sender cannot
+set it, a merge-only request has none, and no other kind may carry it.
 
 A pre-check sendback carries `sendback_class: "precheck"`. It goes to the current
 author and carries no task difficulty. Review sendbacks omit this field and

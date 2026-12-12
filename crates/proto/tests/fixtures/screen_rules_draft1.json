@@ -1,0 +1,87 @@
+[
+  {
+    "id": "r1",
+    "kinds": ["ready", "note"],
+    "roles": ["implementor"],
+    "when": "A Ready (typed, or a note that opens \"Ready:\") names a pull request and a full head.",
+    "checks": "The pull request is open at that head; no review was asked at this head; it is round 1 or 2.",
+    "action": "review",
+    "does": "Round 1 joins the repository's waiting set and starts the gate's builds; code sends the set as one review request to one reviewer when the window ends or it holds five. Round 2 goes at once to the reviewer who gave the findings. Members whose diff changes a sign-off path go to the architect in one request.",
+    "escalate": "No one reviewer is eligible for a member, or it is round 3.",
+    "cites": "hgl-ai#1751",
+    "expires": "20270630T000000Z"
+  },
+  {
+    "id": "r2",
+    "kinds": ["receipt", "note"],
+    "roles": ["reviewer", "architect"],
+    "when": "A review receipt or an architect's \"Findings:\" note at the pull request's present head.",
+    "checks": "The head is the present head; the sender is the reviewer asked, or the architect; the findings are not empty.",
+    "action": "sendback",
+    "does": "Sends the findings to the author on the task issue, word for word, with the head.",
+    "escalate": "Fixed-list item 4 or 6 applies.",
+    "cites": "hgl-ai#1751",
+    "expires": "20270630T000000Z"
+  },
+  {
+    "id": "r3",
+    "kinds": ["receipt", "note"],
+    "roles": ["reviewer", "architect"],
+    "when": "A clean receipt or a \"Signoff:\" note at the present head.",
+    "checks": "hgl-ai land check: a clean receipt from another family than the author's; the architect's sign-off where the diff needs one; no open findings; the gate passed on the head merged with present main; the head merges; no hold label; no open Land ask at this head; the only pull request in its repository ready to land.",
+    "action": "land-ask",
+    "does": "Sends the operator the Land ask. Code writes the head, main, receipts, build ids, limits and issues closed; the model writes one sentence saying what the change is. If something is still missing the note is closed and the next evidence note runs the check again.",
+    "escalate": "Two or more pull requests in the repository are ready (the batch rule), or an older Land ask must be withdrawn.",
+    "cites": "hgl-ai#1751",
+    "expires": "20270630T000000Z"
+  },
+  {
+    "id": "r4",
+    "kinds": ["note", "build"],
+    "roles": ["controller"],
+    "when": "A builder's verdict for a pull request's gate.",
+    "checks": "A pass runs R3's check. A failure at the present head in a test or lint step is sent to the author with the failing lines of the build summary.",
+    "action": "land-ask",
+    "does": "Runs R3's check on a pass; sends the author the failing lines on a test or lint failure.",
+    "escalate": "Not run, refused, timed out or stopped by the builder; a failure in a step that a rule lists as a known open issue.",
+    "cites": "hgl-ai#1751",
+    "expires": "20270630T000000Z"
+  },
+  {
+    "id": "r5",
+    "kinds": ["ready", "receipt", "note"],
+    "roles": ["implementor", "reviewer", "architect", "controller"],
+    "when": "A Ready, receipt, sign-off or verdict at a head that is no longer the pull request's head, or for a pull request that is merged or closed.",
+    "checks": "The pull request's present head and state, read from the forge.",
+    "action": "close",
+    "does": "Closes it with one line naming the present head.",
+    "escalate": "The head or state cannot be read.",
+    "cites": "hgl-ai#1751",
+    "expires": "20270630T000000Z"
+  },
+  {
+    "id": "r6",
+    "kinds": ["note", "done"],
+    "roles": ["implementor", "controller", "triage"],
+    "when": "A bridge \"Cleanup\" note, a coordinator routing digest or idle notice, an acknowledgement, or a progress note that asks for nothing.",
+    "checks": "The note names no failure and asks for nothing.",
+    "action": "close",
+    "does": "Closes it.",
+    "escalate": "The note names a failure, or asks for anything.",
+    "cites": "hgl-ai#1751",
+    "expires": "20270630T000000Z"
+  },
+  {
+    "id": "r7",
+    "kinds": ["ready", "receipt", "note"],
+    "roles": ["implementor", "reviewer", "architect"],
+    "when": "A Ready, receipt or sign-off with no pull request or no full head.",
+    "checks": "The note names no pull request, or its head is not 40 hex digits.",
+    "action": "answer",
+    "does": "Replies with the fixed text asking for it.",
+    "reply": "Name the pull request and send its full 40-character head.",
+    "escalate": "A second note on the matter (fixed-list item 7).",
+    "cites": "hgl-ai#1751",
+    "expires": "20270630T000000Z"
+  }
+]

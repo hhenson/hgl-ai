@@ -493,6 +493,14 @@ impl Settings {
         }
     }
 
+    /// Whether the coordinator asks for `repo`'s gate builds at a Ready (`[github.gate.<repo>]
+    /// at_ready`, default on).
+    pub fn gate_at_ready(&self, repo: &str) -> bool {
+        self.gates
+            .get(&self.repo_name(repo))
+            .is_none_or(|g| g.at_ready)
+    }
+
     /// Whether the coordinator lands `repo`'s pull requests (`[github.gate.<repo>]
     /// coordinator_lands`).
     pub fn coordinator_lands(&self, repo: &str) -> bool {
@@ -540,6 +548,12 @@ impl Settings {
     /// Whether GitHub serves `repo`, so a command on it asks GitHub (hgl-ai#1220).
     pub fn github_serves(&self, repo: &str) -> bool {
         self.resolved_repo(repo).provider.is_github()
+    }
+
+    /// Whether GitHub serves any configured repository: where none is, nothing asks GitHub
+    /// (hgl-ai#1738).
+    pub fn github_serves_any(&self) -> bool {
+        self.repos.iter().any(|repo| self.github_serves(repo))
     }
 
     /// The resolved repository owner for `repo`.

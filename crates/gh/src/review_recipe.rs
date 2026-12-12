@@ -8,7 +8,7 @@ use hgl_ai_proto::task_tree::TaskFile;
 use hgl_ai_proto::{Kind, Note, Seat};
 use sha2::{Digest, Sha256};
 
-use crate::exec::{GhCli, GhLaunch};
+use crate::exec::GhCli;
 use crate::forge::{self, Forge, PullSource};
 use crate::{Settings, task_pr::task_branch_head};
 
@@ -42,10 +42,7 @@ pub async fn import(
     if settings.github_serves(&task.repo) {
         return Err("seat review imports require a Forge repository".into());
     }
-    let gh = GhCli {
-        launch: GhLaunch::NoGithub,
-        ..GhCli::default()
-    };
+    let gh = GhCli::no_github();
     let forge = forge::for_repo(&gh, settings, &task.repo)
         .map_err(|_| "could not connect to the task's Forge repository")?;
     publish(

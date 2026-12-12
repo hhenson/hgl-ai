@@ -44,7 +44,9 @@ pub use forge_install::{
     ForgeBackup, ForgeCredential, ForgeDatabase, ForgeInstall, ForgeRole, ForgeServer, ForgeUser,
     InstallTarget, SeatAccess, parse_version,
 };
-pub use github::{ImplementorPool, Pin, ReleaseWatch, RepoGate, ReviewPool, Tap};
+pub use github::{
+    ImplementorPool, Pin, REVIEW_SET_LIMIT, ReleaseWatch, RepoGate, ReviewPool, Tap, is_small,
+};
 pub use owner::{Owner, OwnerTimeZone};
 pub use release::{CommitIdentity, ReleaseCheck, ReleaseConfig, ReleaseRepoConfig};
 pub use scheduler::{ScheduleEntry, Scheduler};
@@ -735,8 +737,14 @@ impl Github {
                 .validate()
                 .map_err(|e| format!("github.work_labels.{repo}: {e}"))?;
         }
-        for repo in self.review_pools.keys() {
+        for (repo, pool) in &self.review_pools {
             check("review_pools", repo)?;
+            if !(1..=github::REVIEW_SET_LIMIT).contains(&pool.review_set_max) {
+                return Err(format!(
+                    "github.review_pools.{repo}.review_set_max must be 1 to {}",
+                    github::REVIEW_SET_LIMIT
+                ));
+            }
         }
         for repo in self.gate.keys() {
             check("gate", repo)?;
@@ -2678,6 +2686,27 @@ model = "gpt-6.2-sol"
                     .to_string()
                     .contains("lower case")
             );
+        }
+    }
+
+    #[test]
+    fn a_review_set_holds_one_to_sixteen_members() {
+        for (max, ok) in [(0, false), (1, true), (5, true), (16, true), (17, false)] {
+            let mut cfg = Config::new("test");
+            cfg.github.review_pools.insert(
+                "alpha".into(),
+                ReviewPool {
+                    review_set_max: max,
+                    ..Default::default()
+                },
+            );
+            match cfg.validate() {
+                Ok(()) => assert!(ok, "{max}"),
+                Err(e) => {
+                    assert!(!ok, "{max}: {e}");
+                    assert!(e.to_string().contains("review_set_max"), "{e}");
+                }
+            }
         }
     }
 
