@@ -109,7 +109,7 @@ fn snapshot_reach(cfg: &hgl_ai_config::Config) -> Option<String> {
         ));
     };
     let who = hgl_ai_config::builder::Account { uid, gids };
-    hgl_ai_config::builder::snapshot_dir_unreachable(&dir, &who, hgl_ai_config::builder::Stat::of)
+    hgl_ai_config::builder::snapshot_dir_unreachable(&dir, &who, hgl_ai_config::builder::Entry::of)
         .map(|why| format!("builder snapshot dir: builder {user}: {why}; {fix}"))
 }
 

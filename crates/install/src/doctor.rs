@@ -1765,7 +1765,7 @@ fn snapshot_reach_check(
         })
         .unwrap_or_default();
     let who = hgl_ai_config::builder::Account { uid, gids };
-    match hgl_ai_config::builder::snapshot_dir_unreachable(&dir, &who, |p| sys.stat(p)) {
+    match hgl_ai_config::builder::snapshot_dir_unreachable(&dir, &who, |p| sys.entry(p)) {
         None => Check::ok(name, format!("{user} reaches {}", dir.display())),
         Some(why) => Check::fail(name, format!("builder {user}: {why}"), fix),
     }
@@ -3214,6 +3214,23 @@ Max locked memory         8388608              8388608              bytes
             .unwrap();
         assert_eq!(reach.level, Level::Fail, "{reach:?}");
         assert!(reach.detail.contains("cannot search"), "{reach:?}");
+
+        // A link from the shared directory into the private home does not open it.
+        let link = dir.path().join("srv/link");
+        std::os::unix::fs::symlink(f.env.home.join("hgl-ai/work"), &link).unwrap();
+        cfg.builder.snapshot_dir = Some(link.join("snapshots").display().to_string());
+        let checks = worktree_builder_checks(&f, &cfg, Some("seat"));
+        let reach = checks
+            .iter()
+            .find(|c| c.name == "builder snapshot dir")
+            .unwrap();
+        assert_eq!(reach.level, Level::Fail, "{reach:?}");
+        assert!(
+            reach
+                .detail
+                .contains(&format!("search {} ", f.env.home.display())),
+            "{reach:?}"
+        );
     }
 
     #[tokio::test]

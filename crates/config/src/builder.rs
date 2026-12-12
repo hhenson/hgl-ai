@@ -286,17 +286,6 @@ pub struct Stat {
 }
 
 impl Stat {
-    /// This file's owner, group and mode, following symlinks.
-    pub fn of(p: &std::path::Path) -> std::io::Result<Stat> {
-        use std::os::unix::fs::MetadataExt as _;
-        let m = std::fs::metadata(p)?;
-        Ok(Stat {
-            uid: m.uid(),
-            gid: m.gid(),
-            mode: m.mode() & 0o7777,
-        })
-    }
-
     fn grants(&self, who: &Account, bits: u32) -> bool {
         let shift = if who.uid == self.uid {
             6
@@ -309,49 +298,119 @@ impl Stat {
     }
 }
 
+/// One existing path, not followed: a symlink and its target, or anything else and its bits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Entry {
+    Link(std::path::PathBuf),
+    Node(Stat),
+}
+
+impl Entry {
+    /// `lstat`, and `readlink` for a symlink.
+    pub fn of(p: &std::path::Path) -> std::io::Result<Entry> {
+        use std::os::unix::fs::MetadataExt as _;
+        let m = std::fs::symlink_metadata(p)?;
+        if m.file_type().is_symlink() {
+            return Ok(Entry::Link(std::fs::read_link(p)?));
+        }
+        Ok(Entry::Node(Stat {
+            uid: m.uid(),
+            gid: m.gid(),
+            mode: m.mode() & 0o7777,
+        }))
+    }
+}
+
+/// Symlinks followed while resolving one path, as the kernel's limit.
+const MAX_LINKS: usize = 40;
+
 /// Why the builder account `who` cannot use the snapshot directory `dir` (hgl-ai#1926):
-/// it must search every existing directory down to `dir` and, when `dir` exists, write it
-/// (it removes consumed bundles). `dir` is made absent with traversable parents and a
-/// writable root by the seat that stages first, so a missing tail needs nothing more.
-/// `stat` gives a path's owner and mode; `NotFound` marks where the existing part ends.
+/// it must search every existing directory it passes on the way, symlink targets resolved
+/// one component at a time, and, when `dir` exists, write it without a sticky bit it does
+/// not own (it removes seat-owned consumed bundles). `dir` is made absent with traversable
+/// parents and a writable root by the seat that stages first, so a missing tail needs
+/// nothing more. `entry` reads one path unfollowed; `NotFound` ends the existing part.
 pub fn snapshot_dir_unreachable(
     dir: &std::path::Path,
     who: &Account,
-    stat: impl Fn(&std::path::Path) -> std::io::Result<Stat>,
+    entry: impl Fn(&std::path::Path) -> std::io::Result<Entry>,
 ) -> Option<String> {
+    use std::path::{Component, Path, PathBuf};
     if !dir.is_absolute() {
         return Some(format!("{} is not absolute", dir.display()));
     }
     if who.uid == 0 {
         return None;
     }
-    let mut path = std::path::PathBuf::new();
-    let mut components = dir.components().peekable();
-    while let Some(c) = components.next() {
-        path.push(c);
-        let st = match stat(&path) {
-            Ok(st) => st,
+    let deny = |path: &Path, st: &Stat, what: &str| {
+        format!(
+            "uid {} cannot {what} {} (owner {}, group {}, mode {:o})",
+            who.uid,
+            path.display(),
+            st.uid,
+            st.gid,
+            st.mode
+        )
+    };
+    // Still to resolve, next first.
+    let mut rest: Vec<std::ffi::OsString> = Vec::new();
+    let push = |rest: &mut Vec<std::ffi::OsString>, p: &Path| {
+        for c in p.components().rev() {
+            match c {
+                Component::Normal(n) => rest.push(n.to_os_string()),
+                Component::ParentDir => rest.push("..".into()),
+                Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
+            }
+        }
+    };
+    push(&mut rest, dir);
+    // Always a resolved directory: `/`, a non-link entry, or a parent of one.
+    let mut path = PathBuf::from("/");
+    let mut links = 0;
+    loop {
+        let st = match entry(&path) {
+            Ok(Entry::Node(st)) => st,
+            Ok(Entry::Link(_)) => return Some(format!("{} changed while checked", path.display())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
             Err(e) => return Some(format!("cannot inspect {}: {e}", path.display())),
         };
-        let last = components.peek().is_none();
-        let (bits, what) = if last {
-            (0o3, "search and write")
-        } else {
-            (0o1, "search")
+        let Some(name) = rest.pop() else {
+            if !st.grants(who, 0o3) {
+                return Some(deny(&path, &st, "search and write"));
+            }
+            if st.mode & 0o1000 != 0 && st.uid != who.uid {
+                return Some(deny(
+                    &path,
+                    &st,
+                    "remove seat-owned bundles from the sticky directory",
+                ));
+            }
+            return None;
         };
-        if !st.grants(who, bits) {
-            return Some(format!(
-                "uid {} cannot {what} {} (owner {}, group {}, mode {:o})",
-                who.uid,
-                path.display(),
-                st.uid,
-                st.gid,
-                st.mode & 0o777
-            ));
+        if !st.grants(who, 0o1) {
+            return Some(deny(&path, &st, "search"));
+        }
+        if name == ".." {
+            path.pop();
+            continue;
+        }
+        let next = path.join(&name);
+        match entry(&next) {
+            Ok(Entry::Link(target)) => {
+                links += 1;
+                if links > MAX_LINKS {
+                    return Some(format!("too many symlinks under {}", dir.display()));
+                }
+                if target.is_absolute() {
+                    path = PathBuf::from("/");
+                }
+                push(&mut rest, &target);
+            }
+            Ok(Entry::Node(_)) => path = next,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(e) => return Some(format!("cannot inspect {}: {e}", next.display())),
         }
     }
-    None
 }
 
 /// Check `[builder]` for host `host`.
@@ -513,48 +572,62 @@ duration = "30m"
             uid: 1001,
             gids: vec![1001, 2000],
         };
-        let fs = |entries: &[(&str, u32, u32, u32)]| {
-            entries
-                .iter()
-                .map(|&(p, uid, gid, mode)| (p.to_string(), Stat { uid, gid, mode }))
-                .collect::<BTreeMap<_, _>>()
-        };
-        let reach = |fs: &BTreeMap<String, Stat>, dir: &str| {
+        let node = |uid, gid, mode| Entry::Node(Stat { uid, gid, mode });
+        let link = |to: &str| Entry::Link(to.into());
+        let host: BTreeMap<&str, Entry> = BTreeMap::from([
+            ("/", node(0, 0, 0o755)),
+            ("/home", node(0, 0, 0o755)),
+            ("/home/seat", node(seat, seat, 0o700)),
+            ("/home/seat/work", node(seat, seat, 0o755)),
+            ("/home/seat/work/snapshots", node(seat, seat, 0o777)),
+            ("/srv", node(0, 0, 0o755)),
+            ("/srv/hgl", node(0, 2000, 0o770)),
+            ("/srv/hgl/snapshots", node(seat, 2000, 0o2770)),
+            ("/srv/ro", node(0, 0, 0o755)),
+            ("/srv/ro/snapshots", node(seat, seat, 0o755)),
+            // Sticky: only the directory's owner may remove the seat's bundles.
+            ("/srv/sticky", node(0, 0, 0o1777)),
+            ("/srv/shared-sticky", node(seat, 2000, 0o3770)),
+            ("/srv/own-sticky", node(builder.uid, 2000, 0o3770)),
+            // Links into the private home, absolute and relative, and through another link.
+            ("/srv/abs", link("/home/seat/work")),
+            ("/srv/rel", link("../home/seat/work")),
+            ("/srv/hop", link("/srv/abs")),
+            ("/srv/ok", link("hgl")),
+            ("/srv/loop", link("/srv/loop")),
+        ]);
+        let reach = |dir: &str| {
             snapshot_dir_unreachable(Path::new(dir), &builder, |p| {
-                fs.get(p.to_str().unwrap())
-                    .copied()
+                host.get(p.to_str().unwrap())
+                    .cloned()
                     .ok_or_else(|| std::io::ErrorKind::NotFound.into())
             })
         };
-        let host = fs(&[
-            ("/", 0, 0, 0o755),
-            ("/home", 0, 0, 0o755),
-            ("/home/seat", seat, seat, 0o700),
-            ("/home/seat/work", seat, seat, 0o755),
-            ("/home/seat/work/snapshots", seat, seat, 0o777),
-            ("/srv", 0, 0, 0o755),
-            ("/srv/hgl", 0, 2000, 0o770),
-            ("/srv/hgl/snapshots", seat, 2000, 0o2770),
-            ("/srv/ro", 0, 0, 0o755),
-            ("/srv/ro/snapshots", seat, seat, 0o755),
-        ]);
-        let why = reach(&host, "/home/seat/work/snapshots").unwrap();
+        let why = reach("/home/seat/work/snapshots").unwrap();
         assert!(why.contains("search /home/seat "), "{why}");
+        assert_eq!(reach("/srv/hgl/snapshots"), None, "through its group");
+        assert_eq!(reach("/srv/hgl/new/snapshots"), None, "made by the seat");
+        assert!(reach("/srv/ro/snapshots").unwrap().contains("write"));
+        assert!(reach("/home/seat/x").is_some(), "the private home stops it");
+        for sticky in ["/srv/sticky", "/srv/shared-sticky"] {
+            let why = reach(sticky).unwrap();
+            assert!(why.contains("sticky"), "{why}");
+        }
+        assert_eq!(reach("/srv/own-sticky"), None, "the builder owns it");
+        for linked in [
+            "/srv/abs/snapshots",
+            "/srv/rel/snapshots",
+            "/srv/hop/snapshots",
+        ] {
+            let why = reach(linked).unwrap();
+            assert!(why.contains("search /home/seat "), "{linked}: {why}");
+        }
         assert_eq!(
-            reach(&host, "/srv/hgl/snapshots"),
+            reach("/srv/ok/snapshots"),
             None,
-            "through its group"
+            "a link inside reachable dirs"
         );
-        assert_eq!(
-            reach(&host, "/srv/hgl/new/snapshots"),
-            None,
-            "made by the seat"
-        );
-        assert!(reach(&host, "/srv/ro/snapshots").unwrap().contains("write"));
-        assert!(
-            reach(&host, "/home/seat/x").is_some(),
-            "the private home stops it"
-        );
+        assert!(reach("/srv/loop/x").unwrap().contains("too many symlinks"));
         let root = Account {
             uid: 0,
             gids: vec![0],

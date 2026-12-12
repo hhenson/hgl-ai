@@ -1246,8 +1246,9 @@ seat home (hgl-ai#1926). Leave `worktree` false on every other host. On an opted
 with seats, seat-side doctor fails unless the builder's effective UID differs, the seat
 credential lacks the builder role, the builder's credential path is unreadable by the seat
 (a private builder home suffices; no seat-side `lstat` is required), and the builder
-user's owner, group and mode bits reach the snapshot directory; `config check` refuses the
-same unreachable directory.
+user's owner, group and mode bits reach the snapshot directory, symlinks resolved, and
+let it write there (no sticky bit unless the builder owns it); `config check` refuses the
+same directory.
 Builder-only doctor verifies its regular mode-0600 credential and ownership. The service check
 warns when an unprivileged seat cannot query the other user's manager; run doctor as the
 builder too, rather than treating that warning as proof the service is running.
