@@ -298,6 +298,44 @@ pub(super) fn prompt(
     }
 }
 
+/// One prompt a dry run would send. It holds note and forge text: `summary` is what may be
+/// printed, the whole is only written where the caller names.
+#[derive(Debug, Serialize)]
+pub(super) struct Preview {
+    pub item: String,
+    pub prompt: String,
+}
+
+impl Preview {
+    /// The item, the prompt's size and a digest: no text of the prompt.
+    pub(super) fn summary(&self) -> String {
+        let digest = hex::encode(&Sha256::digest(self.prompt.as_bytes())[..8]);
+        format!(
+            "{}: {} bytes, sha256 {digest}",
+            self.item,
+            self.prompt.len()
+        )
+    }
+}
+
+/// The prompt of each of `items`, as a dry run shows it.
+pub(super) fn previews(
+    items: &[&Item],
+    model: &Model,
+    coord: &Seat,
+    rules: Option<&RuleSet>,
+) -> anyhow::Result<Vec<Preview>> {
+    items
+        .iter()
+        .map(|item| {
+            Ok(Preview {
+                item: item.id().to_owned(),
+                prompt: prompt(item, model, coord, rules)?,
+            })
+        })
+        .collect()
+}
+
 /// The replay prompt of the first stage (hgl-ai#1751): the rule set, the note as data and
 /// the answer's shape. The live first-stage turn (slice 4) replaces this text.
 fn controller_prompt(c: &ControllerItem, rules: &RuleSet) -> String {

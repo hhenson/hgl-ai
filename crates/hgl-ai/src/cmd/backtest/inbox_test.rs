@@ -316,6 +316,65 @@ fn a_matter_is_its_own_number_and_a_decision_beats_a_plain_note() {
 }
 
 #[test]
+fn a_decision_belongs_to_the_last_note_it_can_answer() {
+    let mut s = Stream::default();
+    let r = Some("hgl-ai");
+    // Clean receipt, then a findings receipt, then one sendback: the sendback answers the
+    // findings, and the clean receipt before it has no outcome of its own.
+    let clean = s.push("1000", "r1", "controller", Kind::Receipt, r, 5, "clean");
+    let findings = s.push("1005", "r2", "controller", Kind::Receipt, r, 5, "findings");
+    s.push(
+        "1010",
+        "controller",
+        "w1",
+        Kind::Note,
+        r,
+        5,
+        "Sendback: hgl-ai#5",
+    );
+    // A Land ask after clean receipt and builder pass belongs to the later one.
+    let early = s.push("1100", "r1", "controller", Kind::Receipt, r, 6, "clean");
+    let built = s.push(
+        "1103",
+        "builder-1",
+        "controller",
+        Kind::Receipt,
+        r,
+        6,
+        "pass",
+    );
+    s.push(
+        "1105",
+        "controller",
+        "operator",
+        Kind::Note,
+        r,
+        6,
+        "Land: hgl-ai#6",
+    );
+    // A note with no matter is bound by the sender's next note.
+    let first = s.push("1200", "w9", "controller", Kind::Note, None, 0, "hello");
+    let second = s.push(
+        "1203",
+        "w9",
+        "controller",
+        Kind::Note,
+        None,
+        0,
+        "hello again",
+    );
+    s.push("1205", "controller", "w9", Kind::Note, None, 0, "hi");
+    s.push("2350", "w1", "w2", Kind::Note, None, 0, "end");
+    let (items, _) = inbox::items(&s.0, &seats(), None);
+    assert_eq!(outcome(&items, clean), Some(Outcome::Nothing));
+    assert_eq!(outcome(&items, findings), Some(Outcome::Sendback));
+    assert_eq!(outcome(&items, early), Some(Outcome::Nothing));
+    assert_eq!(outcome(&items, built), Some(Outcome::LandAsk));
+    assert_eq!(outcome(&items, first), Some(Outcome::Nothing));
+    assert_eq!(outcome(&items, second), Some(Outcome::Reply));
+}
+
+#[test]
 fn since_leaves_out_earlier_notes() {
     let mut s = Stream::default();
     s.push("1000", "w1", "controller", Kind::Note, None, 0, "early");
@@ -747,6 +806,49 @@ fn a_triage_corpus_scores_as_before() {
 }
 
 // --- files -----------------------------------------------------------------------------
+
+/// A handled note of `w1` in `repo`, at `at` on 2026-12-01; no issue number when `issue` is 0.
+fn handled_item(seq: u64, at: &str, issue: u64) -> Item {
+    let mut c = item(seq, Outcome::Nothing, Kind::Note, "fyi");
+    c.note.issue = issue;
+    c.note.created_at = format!("20261201T{at}00Z");
+    c.at = c.note.created_at.clone();
+    Item::Controller(c)
+}
+
+fn second_note_is_held(first: &str, second: &str, issue: u64) -> bool {
+    let items = vec![
+        handled_item(1, first, issue),
+        handled_item(2, second, issue),
+    ];
+    let answers = vec![
+        answer(1, RunStatus::Complete, Some("R6"), Action::Close, 1),
+        answer(2, RunStatus::Complete, Some("R6"), Action::Close, 1),
+    ];
+    let card = score::score(&items, &answers, &Fixed::default());
+    card.controller[0].fixed_items.get(&7) == Some(&1)
+}
+
+#[test]
+fn a_second_note_follows_a_handled_one_as_the_live_screen_does() {
+    // With an issue number it follows at any distance.
+    assert!(second_note_is_held("1000", "1700", 12));
+    // Without one, only within the 10 minutes the live screen keeps.
+    assert!(second_note_is_held("1000", "1005", 0));
+    assert!(!second_note_is_held("1000", "1011", 0));
+}
+
+#[test]
+fn a_dry_run_shows_no_prompt_text() {
+    let it = Item::Controller(item(3, Outcome::Nothing, Kind::Note, "PRIVATE-NOTE-TEXT"));
+    let previews =
+        replay::previews(&[&it], &model(), &seat("coordinator"), Some(&rules())).unwrap();
+    assert!(previews[0].prompt.contains("PRIVATE-NOTE-TEXT"));
+    let line = previews[0].summary();
+    assert!(!line.contains("PRIVATE"), "{line}");
+    assert!(line.starts_with("controller:3: "), "{line}");
+    assert!(line.contains(" bytes, sha256 "), "{line}");
+}
 
 #[test]
 fn note_text_stays_out_of_a_git_work_tree() {

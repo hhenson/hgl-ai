@@ -59,9 +59,14 @@ enum Command {
         /// Replay at most this many new items.
         #[arg(long)]
         limit: Option<usize>,
-        /// Print the prompts; call no model and write nothing.
+        /// Call no model and write no answers: print each prompt's size and digest. The prompts
+        /// hold note and forge text, so they are only written where `--prompts` says.
         #[arg(long)]
         dry_run: bool,
+        /// With `--dry-run`: write the prompts (JSON lines, `item` and `prompt`) to FILE, which
+        /// must be outside any git work tree.
+        #[arg(long, requires = "dry_run")]
+        prompts: Option<PathBuf>,
         /// The rule set a controller corpus is answered under: markdown, each rule a line
         /// `**ID. title**` (hgl-ai#1751). Answers are kept for each rule set's digest.
         #[arg(long)]
@@ -174,6 +179,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             model,
             limit,
             dry_run,
+            prompts,
             rules,
         } => {
             let cfg = ctx.load_config()?;
@@ -198,13 +204,20 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             let coord = Seat::new(cfg.github.coord_seat.as_str())
                 .context("invalid `[github] coord_seat`")?;
             if dry_run {
-                for item in replay::pending(&items, &[], &model.seat, rules.as_ref(), limit) {
-                    println!(
-                        "--- {} ---\n{}",
-                        item.id(),
-                        replay::prompt(item, &model, &coord, rules.as_ref())?
-                    );
+                let todo = replay::pending(&items, &[], &model.seat, rules.as_ref(), limit);
+                let previews = replay::previews(&todo, &model, &coord, rules.as_ref())?;
+                if let Some(path) = &prompts {
+                    files::outside_work_tree(path)?;
+                    files::write_lines(path, &previews)?;
                 }
+                for p in &previews {
+                    println!("{}", p.summary());
+                }
+                println!(
+                    "{} prompts{}",
+                    previews.len(),
+                    prompts.map_or(String::new(), |p| format!(", written to {}", p.display()))
+                );
                 return Ok(EXIT_OK);
             }
             files::outside_work_tree(&answers)?;

@@ -1,12 +1,15 @@
 //! Scores of the first-stage controller's answers against what the controller did
 //! (hgl-ai#1762). An answer is scored against the recorded outcome, never another model's.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 
+use chrono::{DateTime, Utc};
 use hgl_ai_proto::Seat;
+use hgl_ai_roles::screen::CADENCE;
 use serde::Serialize;
 
+use super::corpus::note_time;
 use super::fixed::{DECISION_MS, Fixed, not_applied};
 use super::inbox::{ControllerItem, Outcome, matter};
 use super::replay::{Answer, Parsed};
@@ -102,7 +105,7 @@ pub(super) fn score(
         .map(|((binding, rules), mut answers)| {
             // In the order the notes arrived: item 7 needs what was handled before.
             answers.sort_by_key(|a| by_id[a.item.as_str()].seq);
-            let mut handled: HashSet<String> = HashSet::new();
+            let mut handled: HashMap<String, Option<DateTime<Utc>>> = HashMap::new();
             let mut s = ControllerScore {
                 binding: binding.clone(),
                 model: answers.last().map(|a| a.model.clone()).unwrap_or_default(),
@@ -132,9 +135,13 @@ pub(super) fn score(
                     .entry(item.reference.outcome.name().to_owned())
                     .or_default() += 1;
                 let key = matter_key(&item.note);
-                let verdict = judge(item, a, fixed, handled.contains(&key));
+                let at = note_time(&item.note.created_at);
+                let followup = handled
+                    .get(&key)
+                    .is_some_and(|then| is_followup(&item.note, *then, at));
+                let verdict = judge(item, a, fixed, followup);
                 if verdict.handled {
-                    handled.insert(key);
+                    handled.insert(key, at);
                 }
                 if let Some(n) = verdict.fixed {
                     s.fixed += 1;
@@ -149,6 +156,23 @@ pub(super) fn score(
             s
         })
         .collect()
+}
+
+/// As the live `screen::policy::is_followup`: a note with a repository and number follows any
+/// earlier handling of that matter; one without follows only handling within `CADENCE`.
+fn is_followup(
+    note: &hgl_ai_proto::Note,
+    then: Option<DateTime<Utc>>,
+    now: Option<DateTime<Utc>>,
+) -> bool {
+    if note.issue != 0 && note.repo.is_some() {
+        return true;
+    }
+    let age = match (then, now) {
+        (Some(then), Some(now)) => (now - then).to_std().unwrap_or_default(),
+        _ => std::time::Duration::ZERO,
+    };
+    age < CADENCE
 }
 
 /// The matter of a note as the first stage keys it: its repository and number, else its

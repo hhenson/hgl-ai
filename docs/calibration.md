@@ -181,7 +181,9 @@ hgl-ai backtest score CORPUS ANSWERS                 # markdown tables; --json f
 - Limits: the issue body is the forge's current one, and a sendback is matched to its issue
   only through the task's `landed` note.
 - Corpus and answer files hold forge text, so keep them out of tracked trees. `archive`,
-  `corpus` and `run` refuse a path inside a git work tree.
+  `corpus` and `run` refuse a path inside a git work tree. `run --dry-run` prints each
+  prompt's size and digest only; `--prompts FILE` writes the prompts to a file outside any
+  work tree.
 
 ### Controller inbox (hgl-ai#1762)
 
@@ -193,7 +195,10 @@ the controller received. Nothing is run until the operator runs a binding.
   controller sent within 30 minutes about the same matter: the first `review`, `sendback` or
   `land-ask` among those notes, else the first note on it, else `nothing`. The controller
   handles several matters in a turn, so notes on other matters are passed over, and so are
-  build requests and the `landed` and `closed` notices of a landing.
+  build requests and the `landed` and `closed` notices of a landing. Only notes sent before
+  the next note to the controller on the same matter count: a decision belongs to the last
+  note it can answer, so a findings receipt after a clean one takes the sendback, and a
+  Land ask after a clean receipt and a builder pass belongs to the builder pass.
   - The matter of a received note is its own repository and number (`issue` or `pr`), or,
     with none, the `repo#N` its text names. A note the controller sent also counts for the
     `repo#N` in its text and the bare `#N` of its first line (`Sendback for PR #761`). A note
@@ -223,10 +228,13 @@ the controller received. Nothing is run until the operator runs a binding.
 - Limits: the fixed list's items 5 and 6 (an owner-written pull request, a third round or a
   dispute) need the forge and the review rounds and are not applied (hgl-ai#1764). Item 7 (a
   second note on a matter the first stage handled) is applied in the order the notes arrived,
-  from the actions the answers took. The archive keeps no broker subject: a note from a
+  from the actions the answers took, and, as in the live screen, it follows any earlier
+  handling of a matter with an issue number but only handling in the last 10 minutes for
+  one without. The archive keeps no broker subject: a note from a
   `builder-` seat is read as arriving on its builder subject, and a coordinator build-recovery
   notice as an ordinary coordinator note. A decision line is not a note, so it reads as
-  `nothing`. Matching is by number, so
+  `nothing`. A periodic timer note to a seat reads as a reply to that seat's matter-less
+  note. Matching is by number, so
   a bare `#N` on the first line that names another matter, or a task number the controller
   reuses, links the wrong notes.
 

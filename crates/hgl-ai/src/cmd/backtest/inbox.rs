@@ -213,13 +213,62 @@ fn classify(sent: &Note, sender: &Seat, operators: &[Seat]) -> Outcome {
     }
 }
 
+/// The notes to the controller, by matter and, for a note with no matter, by sender: the
+/// bound of each note's outcome. A decision belongs to the last note it can answer, so a
+/// later note on the matter (a findings receipt after a clean one) takes the decisions after
+/// it, and the earlier note keeps only those before.
+#[derive(Default)]
+struct Arrivals {
+    by_matter: BTreeMap<(String, u64), Vec<u64>>,
+    by_sender: BTreeMap<Seat, Vec<u64>>,
+}
+
+impl Arrivals {
+    fn new(notes: &[ArchivedNote], controller: &Seat) -> Self {
+        let mut out = Self::default();
+        for ArchivedNote { seq, note } in notes {
+            if &note.recipient != controller || &note.sender == controller {
+                continue;
+            }
+            let want = subject(note);
+            if want.is_empty() {
+                out.by_sender
+                    .entry(note.sender.clone())
+                    .or_default()
+                    .push(*seq);
+            }
+            for pair in want {
+                out.by_matter.entry(pair).or_default().push(*seq);
+            }
+        }
+        out
+    }
+
+    /// The sequence of the next note to the controller after `seq` on the same matter
+    /// (`u64::MAX` if none).
+    fn next(&self, seq: u64, want: &BTreeSet<(String, u64)>, sender: &Seat) -> u64 {
+        let after = |list: &Vec<u64>| list.get(list.partition_point(|s| *s <= seq)).copied();
+        let lists: Vec<&Vec<u64>> = if want.is_empty() {
+            self.by_sender.get(sender).into_iter().collect()
+        } else {
+            want.iter().filter_map(|p| self.by_matter.get(p)).collect()
+        };
+        lists
+            .into_iter()
+            .filter_map(after)
+            .min()
+            .unwrap_or(u64::MAX)
+    }
+}
+
 /// One item for each note to the controller on or after `since`. Its outcome is the first
 /// decision (`review`, `sendback`, `land-ask`) the controller sent within 30 minutes about
-/// the same matter, else the first note on it; none is `nothing`. The controller handles
-/// several matters in one turn, so notes on other matters are passed over. A note with no
-/// matter is answered by a note to its sender. Build requests and the `landed` and `closed`
-/// notices of a landing are the tooling's, not decisions, and are passed over. A note newer
-/// than the history's end less the window is left out.
+/// the same matter, else the first note on it; none is `nothing`. Only notes sent before the
+/// next note to the controller on that matter count: a later one takes the decisions after
+/// it. The controller handles several matters in one turn, so notes on other matters are
+/// passed over. A note with no matter is answered by a note to its sender. Build requests and
+/// the `landed` and `closed` notices of a landing are the tooling's, not decisions, and are
+/// passed over. A note newer than the history's end less the window is left out.
 pub(super) fn items(
     notes: &[ArchivedNote],
     seats: &Seats,
@@ -238,6 +287,7 @@ pub(super) fn items(
             note: &n.note,
         })
         .collect();
+    let arrivals = Arrivals::new(notes, &seats.controller);
     let horizon = notes
         .iter()
         .filter_map(|n| note_time(&n.note.created_at))
@@ -264,13 +314,14 @@ pub(super) fn items(
             continue;
         }
         let want = subject(note);
+        let bound = arrivals.next(*seq, &want, &note.sender);
         let mut reference = ControllerReference {
             outcome: Outcome::Nothing,
             by: None,
         };
         for s in &sent[sent.partition_point(|s| s.seq <= *seq)..] {
             let Some(sent_at) = s.at else { continue };
-            if sent_at - at > window() {
+            if s.seq > bound || sent_at - at > window() {
                 break;
             }
             let same = if want.is_empty() {
