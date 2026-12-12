@@ -693,7 +693,13 @@ impl<B: BusApi> Bridge<B> {
         st.failed_acks.retain(|_, until| *until > now);
         for d in deliveries {
             st.resolved_receipts.remove(&d.seq());
-            if !*seat.lost.borrow() && d.ack().await.is_err() {
+            if *seat.lost.borrow() {
+                break;
+            }
+            if d.ack().await.is_ok() {
+                // The inbox can already contain later deliveries of this note.
+                st.watch.confirmed(d.seq());
+            } else {
                 st.failed_acks
                     .insert(d.seq(), now + hgl_ai_bus::NOTES_MAX_AGE);
             }

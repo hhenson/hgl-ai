@@ -757,12 +757,14 @@ async fn a_transient_failed_event_publish_failure_holds_the_note_until_confirmed
     })
     .await;
     assert!(h.bus.events(a).is_empty());
-    h.bus.deliver_again("w1", a, 3, assign);
-    paused_until("the event published and the note settled", || {
-        h.bus.failed_events().len() == 1 && h.bus.events(a) == [Ev::Ack]
+    h.bus.deliver_again("w1", a, 3, assign.clone());
+    h.bus.deliver_again("w1", a, 4, assign);
+    paused_until("both buffered deliveries settled", || {
+        h.bus.events(a) == [Ev::Ack, Ev::Ack]
     })
     .await;
-    assert_eq!(h.bus.last_ack_attempt(a), Some(3));
+    assert_eq!(h.bus.last_ack_attempt(a), Some(4));
+    assert_eq!(h.bus.failed_events().len(), 1);
     assert_eq!(
         h.calls("codex").len(),
         1,

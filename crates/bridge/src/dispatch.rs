@@ -60,14 +60,13 @@ impl<B: BusApi> Bridge<B> {
         if st.failed_acks.contains_key(&seq) {
             if d.ack().await.is_ok() {
                 st.failed_acks.remove(&seq);
+                st.watch.confirmed(seq);
             }
             return;
         }
         // A handle buffered before this bridge's confirmed ack or term of the same note:
         // the note is done, and must not be held or run again (hgl-ai#731, #764).
-        if seat.cfg.headless
-            && let Some(is_term) = st.watch.was_settled(seq)
-        {
+        if let Some(is_term) = st.watch.was_settled(seq) {
             let _ = if is_term {
                 d.term().await
             } else {
