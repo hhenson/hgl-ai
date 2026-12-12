@@ -324,11 +324,21 @@ pub async fn cancel_queued(bus: &Bus, id: &str) -> Result<Summary, StoreError> {
     let Some((s, revision)) = run_revision(bus, id).await? else {
         return Err(StoreError::Other(format!("no build {id}")));
     };
+    cancel_queued_revision(bus, s, revision).await
+}
+
+/// Cancel only the queued revision seen by the caller. A start followed by
+/// a shutdown requeue must invalidate any ownership check on the old run.
+pub async fn cancel_queued_revision(
+    bus: &Bus,
+    s: Summary,
+    revision: u64,
+) -> Result<Summary, StoreError> {
     if s.status == BuildStatus::NotRun && s.reason.as_deref() == Some(CANCELLED) {
         return Ok(s);
     }
     if s.status != BuildStatus::Queued {
-        return Err(StoreError::Other(format!("build {id} is {}", s.status)));
+        return Err(StoreError::Other(format!("build {} is {}", s.id, s.status)));
     }
     let cancelled = crate::driver::not_run(s, CANCELLED);
     run_update(bus, &cancelled, revision).await?;

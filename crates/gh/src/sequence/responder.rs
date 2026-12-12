@@ -12,16 +12,18 @@
 use std::collections::BTreeSet;
 
 use chrono::{DateTime, Utc};
-use hgl_ai_bus::{Bus, BusError, Lease, NOTES_MAX_AGE};
+use hgl_ai_bus::{Bus, BusError, Lease};
 use hgl_ai_proto::{
-    Kind, Note, SEQUENCE_PREFIX, SEQUENCE_STATE_KEYS, Seat, TaskKey, dispatch_hold, parse_stamp,
-    usage_dispatch, utc_stamp,
+    Kind, Note, SEQUENCE_PREFIX, SEQUENCE_STATE_KEYS, Seat, TaskKey, dispatch_hold, usage_dispatch,
+    utc_stamp,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::intent::{self, Delivery, Intent};
-use super::{Binding, Block, LandingProof, Phase, Sequence, TaskSequence, Verdict, digest, key};
+use super::{
+    Binding, Block, LandingProof, Phase, Sequence, TaskSequence, Verdict, digest, key, lease_name,
+};
 use crate::forge::Forge;
 use crate::{Result, Settings, invalid, state};
 
@@ -97,10 +99,6 @@ pub async fn purge_superseded(bus: &Bus, task: &TaskKey, revision: u64) -> Resul
         }
         Err(e) => Err(e.into()),
     }
-}
-
-fn lease_name(task: &TaskKey) -> String {
-    format!("sequence-start.{}", digest(task))
 }
 
 /// The recorded blockers of a sequence, for status.
@@ -347,7 +345,14 @@ impl<F: Forge> TaskSequence<'_, F> {
                     break;
                 }
                 Ok(None) => {}
-                Err(crate::Error::Bus(BusError::Conflict { .. })) => {}
+                Err(crate::Error::Bus(BusError::Conflict { .. })) => {
+                    // A concurrent note can occupy our reserved position. Only
+                    // the current holder may start another attempt.
+                    if let Err(e) = lease.refresh().await {
+                        result = Err(e.into());
+                        break;
+                    }
+                }
                 Err(e) => {
                     result = Err(e);
                     break;
@@ -380,17 +385,24 @@ impl<F: Forge> TaskSequence<'_, F> {
         }
         let index = sequence.completed.len();
         let current = sequence.plan.items[index].clone();
+        if self.observe_start(&mut sequence, now).await? {
+            self.save(&sequence, revision).await?;
+            return Ok(None);
+        }
         if let Some(intent) = sequence.intent.clone() {
             match intent.delivery {
-                Delivery::Claimed => {
+                Delivery::Claimed | Delivery::Publishing { .. } => {
                     return self.deliver(sequence, revision, now, lease).await;
                 }
-                Delivery::Ambiguous { since } => {
+                Delivery::Ambiguous { since, .. } => {
                     let reason = Reported {
                         code: "delivery_ambiguous".into(),
                         reference: intent.message_id.clone(),
                         since,
-                        detail: "the start is not retained and too old to resend safely".into(),
+                        detail: format!(
+                            "the start for {} is no longer verifiable",
+                            intent.recipient
+                        ),
                         clears: "check the seat, then switch the responder on again to resend \
                                  or adopt the item's pull request"
                             .into(),
@@ -411,27 +423,9 @@ impl<F: Forge> TaskSequence<'_, F> {
                         codes: vec!["delivery_ambiguous".into()],
                     }));
                 }
-                Delivery::Queued { seq, .. } => {
-                    if let Some(evidence) = self
-                        .admission(&intent, seq, sequence.binding.as_ref())
-                        .await?
-                    {
-                        let started = sequence.intent.as_mut().expect("intent read above");
-                        started.delivery = Delivery::Admitted {
-                            seq,
-                            at: utc_stamp(now),
-                            evidence,
-                        };
-                        self.save(&sequence, revision).await?;
-                        return Ok(None);
-                    }
-                }
-                Delivery::Admitted { .. } => {}
+                Delivery::Queued { .. } | Delivery::Admitted { .. } => {}
             }
             if sequence.binding.is_none() {
-                if self.adopt_pull(&sequence, revision, &current.id).await? {
-                    return Ok(None);
-                }
                 self.clear().await?;
                 let seq = intent.queued_seq().expect("delivered intent");
                 return Ok(Some(match intent.delivery {
@@ -478,7 +472,8 @@ impl<F: Forge> TaskSequence<'_, F> {
                     sender: sender.clone(),
                     start,
                     class,
-                    claimed_at: utc_stamp(now),
+                    claimed_at: utc_stamp(intent::hub_time(lease).await?),
+                    hub_claim: true,
                     by: holder.into(),
                     delivery: Delivery::Claimed,
                 });
@@ -537,36 +532,36 @@ impl<F: Forge> TaskSequence<'_, F> {
             .state_get(&blocks_key(self.task))
             .await?
             .map(|entry| entry.revision);
-        let retained = self
-            .bus
-            .retained_note(Some(&started.recipient), 1, &started.message_id)
-            .await?;
-        let seq = match retained {
-            Some(note) => note.seq,
-            None => {
-                let claimed = parse_stamp(&started.claimed_at).unwrap_or(now);
-                if (now - claimed)
-                    .to_std()
-                    .is_ok_and(|age| age >= NOTES_MAX_AGE)
-                {
-                    sequence.intent.as_mut().expect("claimed intent").delivery =
-                        Delivery::Ambiguous {
-                            since: utc_stamp(now),
-                        };
-                    self.save(&sequence, revision).await?;
-                    return Ok(None);
-                }
-                let note = self.instruction(&sequence, &started)?;
-                // The fence: only the lease's current holder publishes.
-                lease.refresh().await?;
-                self.bus.send_with_id(&note, &started.message_id).await?.seq
-            }
-        };
-        sequence.intent.as_mut().expect("claimed intent").delivery = Delivery::Queued {
-            seq,
-            at: utc_stamp(now),
-        };
+        let mut revision = revision;
+        let mut delivery = started.reconcile_delivery(self.bus, lease).await?;
+        if delivery == Delivery::Claimed {
+            let note = self.instruction(&sequence, &started)?;
+            // The reservation CAS invalidates any pending edit of this revision.
+            // If an edit already won, we cannot send. If we stall after the CAS,
+            // the editor can close this exact stream position before transferring.
+            let position = self.bus.reserve_note_position().await?;
+            sequence.intent.as_mut().expect("claimed intent").delivery = Delivery::Publishing {
+                after: position.after,
+                stream_created: Some(position.stream_created.clone()),
+            };
+            lease.refresh().await?;
+            revision = self.save(&sequence, revision).await?;
+            lease.refresh().await?;
+            let seq = self
+                .bus
+                .send_with_id_after(&note, &started.message_id, &position)
+                .await?
+                .seq;
+            delivery = Delivery::Queued {
+                seq,
+                at: utc_stamp(now),
+            };
+        }
+        let intent = sequence.intent.as_mut().expect("claimed intent");
+        intent.delivery = delivery;
+        let seq = intent.queued_seq();
         self.save(&sequence, revision).await?;
+        let Some(seq) = seq else { return Ok(None) };
         // The queued start supersedes the blocks read above, so a racing pass that finds the
         // lease held leaves none behind (hgl-ai#1570). Only that revision is purged: a pass
         // stalled past its lease keeps a newer holder's record and pending notice.
@@ -598,6 +593,62 @@ impl<F: Forge> TaskSequence<'_, F> {
         ))
     }
 
+    /// Adopt a successor before declaring expiry or releasing a retry. The
+    /// caller commits the observation and any plan change in the same CAS.
+    pub(super) async fn observe_start(
+        &self,
+        sequence: &mut Sequence,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        let Some(intent) = sequence.intent.as_ref() else {
+            return Ok(false);
+        };
+        if matches!(
+            intent.delivery,
+            Delivery::Claimed | Delivery::Publishing { .. }
+        ) {
+            return Ok(false);
+        }
+        let item = intent.item.clone();
+        let adopted = sequence.binding.is_none() && self.adopt_pull(sequence, &item).await?;
+        let intent = sequence.intent.as_mut().expect("current item");
+        let seq = match intent.delivery {
+            Delivery::Queued { seq, .. } | Delivery::Ambiguous { seq: Some(seq), .. } => seq,
+            Delivery::Ambiguous { seq: None, .. } if sequence.binding.is_some() => {
+                // A legacy claim has no broker sequence to mark admitted.
+                sequence.intent = None;
+                return Ok(true);
+            }
+            _ => return Ok(adopted),
+        };
+        if let Some(evidence) = self
+            .admission(intent, seq, sequence.binding.as_ref())
+            .await?
+        {
+            intent.delivery = Delivery::Admitted {
+                seq,
+                at: utc_stamp(now),
+                evidence,
+            };
+            return Ok(true);
+        }
+        if matches!(intent.delivery, Delivery::Queued { .. })
+            && self
+                .bus
+                .note_id_at(seq, &intent.recipient, &intent.message_id)
+                .await?
+                != Some(true)
+        {
+            intent.delivery = Delivery::Ambiguous {
+                since: utc_stamp(now),
+                seq: Some(seq),
+                candidate: false,
+            };
+            return Ok(true);
+        }
+        Ok(adopted)
+    }
+
     /// Evidence that the seat's bridge took the queued start: a tree made or handed off by
     /// it, a turn admitting it, or the item's bound pull request.
     async fn admission(
@@ -609,21 +660,47 @@ impl<F: Forge> TaskSequence<'_, F> {
         if let Some(binding) = binding {
             return Ok(Some(format!("PR #{} bound", binding.pr)));
         }
-        let (trees, hosts) = tokio::try_join!(self.bus.trees(), self.bus.hosts())?;
-        if let Some(tree) = trees.iter().find(|tree| {
-            tree.seat == started.recipient
-                && tree.task == *self.task
-                && !tree.review
-                && tree.seq.max(tree.handoff_seq) >= Some(seq)
+        // An ordinary assignment can take the exact slot, even for this task
+        // and seat. Neither a tree sequence nor a turn watermark identifies it.
+        let candidate = matches!(
+            started.delivery,
+            Delivery::Ambiguous {
+                candidate: true,
+                ..
+            }
+        );
+        let trees = if candidate {
+            self.bus.trees_strict().await?
+        } else {
+            self.bus.trees().await?
+        };
+        for tree in trees.iter().filter(|tree| {
+            tree.seat == started.recipient && tree.task == *self.task && !tree.review
         }) {
-            return Ok(Some(format!(
-                "HGL_TREES {}/{} at note #{}",
-                tree.host,
-                tree.seat,
-                tree.seq.max(tree.handoff_seq).unwrap_or(seq)
-            )));
+            if tree
+                .sequence_start
+                .as_ref()
+                .is_some_and(|start| start.seq == seq && start.message_id == started.message_id)
+            {
+                return Ok(Some(format!(
+                    "HGL_TREES {}/{} admitted {} at note #{seq}",
+                    tree.host, tree.seat, started.message_id
+                )));
+            }
+            if !candidate && let Some(n) = tree.seq.max(tree.handoff_seq).filter(|n| *n >= seq) {
+                return Ok(Some(format!(
+                    "HGL_TREES {}/{} at note #{n}",
+                    tree.host, tree.seat
+                )));
+            }
         }
-        Ok(hosts
+        if candidate {
+            return Ok(None);
+        }
+        Ok(self
+            .bus
+            .hosts()
+            .await?
             .iter()
             .flat_map(|host| &host.seats)
             .filter(|seat| seat.seat == started.recipient)
@@ -641,7 +718,7 @@ impl<F: Forge> TaskSequence<'_, F> {
 
     /// Bind the started item's pull request from the coordinator's PR table (`# taskpr`),
     /// the writer's normal path, so its landing also needs no controller turn.
-    async fn adopt_pull(&self, sequence: &Sequence, revision: u64, item: &str) -> Result<bool> {
+    async fn adopt_pull(&self, sequence: &mut Sequence, item: &str) -> Result<bool> {
         let Some(table) = self.bus.state_get(state::KEY_PRS).await? else {
             return Ok(false);
         };
@@ -663,8 +740,8 @@ impl<F: Forge> TaskSequence<'_, F> {
         }
         let pull = self.forge.pull_identity(&self.task.repo, pr).await?;
         match self
-            .bind(
-                revision,
+            .prepare_binding(
+                sequence,
                 item,
                 Binding {
                     pr,
@@ -673,7 +750,7 @@ impl<F: Forge> TaskSequence<'_, F> {
             )
             .await
         {
-            Ok(_) => Ok(true),
+            Ok(()) => Ok(true),
             Err(crate::Error::Invalid(reason)) => {
                 tracing::info!(task = %self.task, pr, "not binding the started item: {reason}");
                 Ok(false)

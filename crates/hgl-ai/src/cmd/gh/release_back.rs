@@ -66,6 +66,7 @@ pub(super) async fn watch(
     ctx: &Ctx,
     apps: Option<PathBuf>,
     verify_credentials: bool,
+    refresh_tap: bool,
 ) -> anyhow::Result<i32> {
     let cfg = ctx.load_config()?;
     if verify_credentials {
@@ -76,6 +77,15 @@ pub(super) async fn watch(
         .as_ref()
         .map(|path| ReleaseCredentials::load(&cfg, path).map_err(lift))
         .transpose()?;
+    if refresh_tap {
+        let service = credentials
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("--refresh-tap requires --apps"))?;
+        service.refresh(false).await.map_err(lift)?;
+        service.refresh_tap().await.map_err(lift)?;
+        println!("Refreshed source and tap installation grants");
+        return Ok(EXIT_OK);
+    }
     if verify_credentials {
         let service = credentials
             .as_ref()
@@ -247,6 +257,8 @@ struct Owner {
     gh: GhCli,
     app: GhCli,
     config: hgl_ai_gh::release::Config,
+    revision: u64,
+    name: Option<String>,
     host: String,
     providers: release_back::port::ConfiguredProviders,
     /// The public (GitHub) repository, as the release back resolves it.
@@ -254,12 +266,19 @@ struct Owner {
 }
 
 impl Owner {
-    async fn connect(ctx: &Ctx, repo: &str) -> anyhow::Result<Self> {
+    async fn connect(ctx: &Ctx, repo: &str, publishing: bool) -> anyhow::Result<Self> {
         let cfg = ctx.load_config()?;
         let settings = Settings::from_config(&cfg)?;
         let bus = Bus::connect(&cfg).await?;
-        let (config, _) = hgl_ai_gh::release::load(&bus, repo).await.map_err(lift)?;
         let providers = release_providers(&cfg, &settings);
+        let (config, revision, name) = if publishing {
+            hgl_ai_gh::release::load_publication(&bus, repo, &providers.fork)
+                .await
+                .map_err(lift)?
+        } else {
+            let (config, revision) = hgl_ai_gh::release::load(&bus, repo).await.map_err(lift)?;
+            (config, revision, None)
+        };
         let public = hgl_ai_gh::forge::ResolvedRepo::from_config(
             providers.public.resolved_target(repo).map_err(lift)?,
         );
@@ -285,6 +304,8 @@ impl Owner {
             settings,
             bus,
             config,
+            revision,
+            name,
             host: cfg.host.clone(),
             providers,
             public,
@@ -292,7 +313,11 @@ impl Owner {
     }
 
     fn release(&self, repo: &str) -> anyhow::Result<&hgl_ai_gh::bump::Release> {
-        match self.config.select(repo, None).map_err(lift)? {
+        match self
+            .config
+            .select(repo, self.name.as_deref())
+            .map_err(lift)?
+        {
             hgl_ai_gh::release::Entry::Sources(r) => Ok(r),
             _ => anyhow::bail!("{repo}'s release needs explicit version sources"),
         }
@@ -307,7 +332,7 @@ impl Owner {
             &self.gh,
             &self.app,
             &self.settings,
-            release,
+            (release, self.revision),
             guard,
             POLL,
             self.public.clone(),
@@ -320,7 +345,7 @@ impl Owner {
 /// the version commit M, then tags R with the owner's credential, adopts or starts the
 /// release workflow on the tag, and verifies the assets and the tap at R (FORGE-17, FORGE-12).
 pub(super) async fn publish(ctx: &Ctx, args: PublishArgs) -> anyhow::Result<i32> {
-    let owner = Owner::connect(ctx, &args.repo).await?;
+    let owner = Owner::connect(ctx, &args.repo, true).await?;
     let release = owner.release(&args.repo)?;
     let providers = &owner.providers;
     let store = BusReleaseStore::new(&owner.bus);
@@ -429,7 +454,7 @@ pub(super) async fn publish(ctx: &Ctx, args: PublishArgs) -> anyhow::Result<i32>
 
 /// `hgl-ai gh release supersede REPO VERSION`: the owner alone (FORGE-17).
 pub(super) async fn supersede(ctx: &Ctx, args: SupersedeArgs) -> anyhow::Result<i32> {
-    let owner = Owner::connect(ctx, &args.repo).await?;
+    let owner = Owner::connect(ctx, &args.repo, false).await?;
     let release = owner.release(&args.repo)?;
     let providers = &owner.providers;
     let store = BusReleaseStore::new(&owner.bus);
