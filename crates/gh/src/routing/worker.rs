@@ -1326,21 +1326,27 @@ mod tests {
         let candidates = inspect(pool, &hosts, &work.trees);
         let head = "1".repeat(40);
         let main = "a".repeat(40);
-        let pull = |sha: &str| {
-            json!({
-                "number":7,"state":"open","merged":false,"draft":false,"labels":[],
-                "head":{"ref":"work/issue-1","sha":sha,"repo":{"full_name":"owner/demo"}},
-                "base":{"ref":"main"}
-            })
+        let clean = crate::forge::LandPull {
+            number: 7,
+            state: "open".into(),
+            merged: false,
+            draft: false,
+            base: "main".into(),
+            branch: "work/issue-1".into(),
+            head: head.clone(),
+            head_repo: Some(settings.full("demo")),
+            author: Some("octo".into()),
+            labels: vec![],
         };
         for (last, free) in [(head.clone(), true), ("2".repeat(40), false)] {
-            let gh = crate::exec::fake::FakeGh::default()
-                .on("pulls?state=open", &json!([pull(&head)]).to_string())
-                .on("issues/7/comments", &json!([{"id":1, "user":{"login":"fleet"},
-                    "body":format!("[codex] Ready: demo#7 at {head}"), "created_at":"2026-01-01T00:00:00Z"}]).to_string())
-                .on("pulls/7", &pull(&last).to_string())
-                .on("git/ref/heads/main", &json!({"object":{"sha":main}}).to_string());
-            let forge = |repo: &str| crate::forge::for_repo(&gh, &settings, repo);
+            let fx = crate::testutil::forgejo::Fixture::with_settings(settings.clone(), &["demo"]);
+            fx.api.set(|r| {
+                r.main.clone_from(&main);
+                r.pull(7, &head).branch = Some(clean.branch.clone());
+                r.issue(7).comments.push(json!({"id":1, "user":{"login":"fleet"},
+                    "body":format!("[codex] Ready: demo#7 at {head}"), "created_at":"2026-01-01T00:00:00Z"}));
+            });
+            let forge = |repo: &str| crate::forge::for_repo(&fx.gh, &fx.s, repo);
             let mut snapshot = Snapshot::default();
             snapshot.repos.insert(
                 "demo".into(),
@@ -1353,26 +1359,31 @@ mod tests {
                 .unwrap(),
             );
             let mut releases = crate::cap::Releases::default();
-            releases.add_clean("demo", crate::forge::parse_land_pull(&pull(&head)).unwrap());
-            collect_ready(
+            releases.add_clean("demo", clean.clone());
+            fx.run(collect_ready(
                 &forge,
-                &settings,
+                &fx.s,
                 pool,
                 candidates.iter().map(|c| &c.tasks),
                 &mut releases,
-            )
+            ))
             .await
             .unwrap();
             // The push happens after collecting Ready and before confirming capacity.
-            assert!(!gh.calls().iter().any(|path| path.contains("pulls/7")));
-            let ready = releases.confirm(&forge, &mut snapshot).await.unwrap();
-            assert_eq!(
-                gh.calls()
+            let reads = || {
+                fx.api
+                    .calls()
                     .iter()
-                    .filter(|path| path.contains("pulls/7"))
-                    .count(),
-                1
-            );
+                    .filter(|c| c.path.ends_with("/pulls/7"))
+                    .count()
+            };
+            assert_eq!(reads(), 0);
+            fx.api.state().pulls.get_mut(&7).unwrap().head = last;
+            let ready = fx
+                .run(releases.confirm(&forge, &mut snapshot))
+                .await
+                .unwrap();
+            assert_eq!(reads(), 1);
             assert!(snapshot.repos["demo"].available());
             assert_eq!(snapshot.repos["demo"].pulls[0].clean, free);
             let held = assign_limit(
