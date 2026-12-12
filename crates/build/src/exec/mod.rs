@@ -247,7 +247,8 @@ pub trait Executor: Send + Sync {
     fn has_tool(&self, tool: &str) -> Result<bool, HostError>;
     /// Why an installed `tool:` cannot run where steps do, such as a sandbox that denies
     /// what it writes (hgl-ai#1842). Its step is not run; the other steps still are.
-    fn tool_blocked(&self, _tool: &str) -> Option<String> {
+    /// A probe writes to `log`, is bounded in time and ends when `cancel` fires.
+    fn tool_blocked(&self, _tool: &str, _log: &Path, _cancel: &Cancel) -> Option<String> {
         None
     }
     /// Run Git on this executor's host.

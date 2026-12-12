@@ -35,11 +35,11 @@ impl StepContext<'_> {
     }
 
     /// The first `tool:` need the executor cannot use here, as the step's reason.
-    pub fn blocked(&self, step: &Step) -> Option<String> {
+    pub fn blocked(&self, step: &Step, cancel: &Cancel) -> Option<String> {
         step.needs().iter().find_map(|need| match need {
             Need::Tool(t) => self
                 .exec
-                .tool_blocked(t)
+                .tool_blocked(t, &self.log(step), cancel)
                 .map(|why| format!("needs {need}: {why}")),
             _ => None,
         })

@@ -10,7 +10,8 @@ license.workspace = true
 workspace = true
 
 [features]
-# For dev-dependencies only: never enable it in a normal dependency (hgl-ai#1871).
+# For dev-dependencies (hgl-ai#1871). build.rs compiles the override only into
+# dev-profile builds, so selecting it for a release changes nothing.
 test-profile = []
 
 [dependencies]

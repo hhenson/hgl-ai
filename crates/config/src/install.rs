@@ -10,6 +10,7 @@ use crate::{CommitIdentity, ConfigError, Result};
 const EXAMPLE: &str = include_str!("../examples/install.toml");
 
 /// Set on a test fixture's command: [`InstallProfile::load`] returns the bundled profile.
+/// A release-profile build ignores it, whatever its features.
 #[cfg(feature = "test-profile")]
 pub const TEST_BUNDLED_PROFILE: &str = "HGL_AI_TEST_BUNDLED_PROFILE";
 
@@ -102,7 +103,7 @@ impl InstallProfile {
     pub fn load() -> Result<Self> {
         // Test builds only: a fixture's binary reads no host profile, which a sandbox that
         // leaves root unmapped cannot pass the ownership check on (hgl-ai#1871).
-        #[cfg(feature = "test-profile")]
+        #[cfg(test_profile_override)]
         if std::env::var_os(TEST_BUNDLED_PROFILE).is_some() {
             return Ok(Self::legacy().clone());
         }
@@ -252,5 +253,15 @@ impl CommitIdentity {
             ("GIT_COMMITTER_NAME", OsStr::new(&self.name)),
             ("GIT_COMMITTER_EMAIL", OsStr::new(&self.email)),
         ]
+    }
+}
+
+#[cfg(all(test, feature = "test-profile"))]
+mod tests {
+    /// hgl-ai#1871: `--all-features` selects the feature in a release build too. The
+    /// recipe's `release-profile-override-integration` step runs this there.
+    #[test]
+    fn test_profile_override_is_compiled_only_into_dev_builds() {
+        assert_eq!(cfg!(test_profile_override), cfg!(debug_assertions));
     }
 }

@@ -54,6 +54,9 @@ pub struct Local {
 
 /// The file naming a recorded lane's generation of roots.
 const GENERATION: &str = "generation";
+/// How long `podman info` may take before its step is not run (hgl-ai#1842), and its cap.
+const PODMAN_PROBE_LIMIT: Duration = Duration::from_secs(60);
+const PODMAN_PROBE_MEM: u64 = 2 << 30;
 
 impl Local {
     pub fn new(root: PathBuf, sdk: BTreeMap<String, String>, git: Git) -> Local {
@@ -438,20 +441,45 @@ impl Local {
 
     /// Podman writes under `XDG_RUNTIME_DIR` before any command, which a seat's turn
     /// sandbox holds read-only: ask it for anything, and report its last error line.
-    fn podman_blocked(&self, podman: &Path) -> Option<String> {
+    /// Scheduling waits for the answer, so it has `limit` and ends with the build.
+    fn podman_blocked(
+        &self,
+        podman: &Path,
+        limit: Duration,
+        log: &Path,
+        cancel: &Cancel,
+    ) -> Option<String> {
         let mut cmd = Command::new(podman);
         cmd.args(["info", "--format", "{{.Host.Arch}}"]);
-        let why = match self
-            .launcher
-            .start("tool", &[])
-            .and_then(|l| l.capture(&cmd))
-        {
-            Ok(o) if o.status.success() => return None,
-            Ok(o) => String::from_utf8_lossy(&o.stderr)
-                .lines()
-                .rfind(|l| !l.trim().is_empty())
-                .map_or_else(|| o.status.to_string(), |l| l.trim().to_string()),
-            Err(e) => e.to_string(),
+        let spec = CapSpec::new(PODMAN_PROBE_MEM)
+            .with_time(limit)
+            .with_address_limit(false);
+        let run = match self.launcher.start("tool", &[]) {
+            Ok(launch) => launch.run(&cmd, spec, log, cancel),
+            Err(e) => StepRun {
+                error: Some(e.to_string()),
+                ..StepRun::default()
+            },
+        };
+        let why = if let Some(limit_reached) = run.limit {
+            format!(
+                "reached its {limit_reached} limit ({} allowed)",
+                hgl_ai_cap::format_duration(limit)
+            )
+        } else if let Some(error) = run.error {
+            error
+        } else if run.exit == Some(0) && !run.stopped {
+            return None;
+        } else {
+            std::fs::read(log)
+                .ok()
+                .and_then(|bytes| {
+                    String::from_utf8_lossy(&bytes)
+                        .lines()
+                        .rfind(|l| !l.trim().is_empty())
+                        .map(|l| l.trim().to_string())
+                })
+                .unwrap_or_else(|| format!("exit {:?}", run.exit))
         };
         Some(format!(
             "`podman info` failed here ({why}); run this step on a builder \
@@ -1224,11 +1252,11 @@ impl Executor for Local {
         Ok(find_on_path(tool).is_some())
     }
 
-    fn tool_blocked(&self, tool: &str) -> Option<String> {
+    fn tool_blocked(&self, tool: &str, log: &Path, cancel: &Cancel) -> Option<String> {
         if tool != "podman" || self.platform != Platform::Linux {
             return None;
         }
-        self.podman_blocked(&find_on_path(tool)?)
+        self.podman_blocked(&find_on_path(tool)?, PODMAN_PROBE_LIMIT, log, cancel)
     }
 
     fn git(&self, cwd: &str, args: &[&str]) -> Result<Out, HostError> {
@@ -1892,29 +1920,60 @@ mod tests {
     }
 
     /// hgl-ai#1842: a podman that cannot start is reported with its error and the builder
-    /// route; one that answers blocks nothing.
+    /// route; one that answers blocks nothing. A hung one ends at the probe's limit, and a
+    /// stopped build does not wait for it.
     #[cfg(all(unix, feature = "integration-tests"))]
     #[test]
-    fn a_podman_that_cannot_start_blocks_its_step_with_its_error() {
+    fn podman_probe_reports_errors_and_is_bounded_and_cancellable() {
         use std::os::unix::fs::PermissionsExt as _;
         let fixture = tempfile::tempdir().unwrap();
         let local = Local::new(fixture.path().into(), BTreeMap::new(), Git::default());
-        let podman = |name: &str, script: &str| {
+        let log = fixture.path().join("probe.log");
+        let podman = |name: &str, script: &str, limit: Duration, cancel: &Cancel| {
             let path = fixture.path().join(name);
             std::fs::write(&path, script).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-            local.podman_blocked(&path)
+            local.podman_blocked(&path, limit, &log, cancel)
         };
-        assert_eq!(podman("works", "#!/bin/sh\necho amd64\n"), None);
+        // Watchdogs, not timing assertions.
+        let ample = Duration::from_secs(600);
+        let live = Cancel::default();
+        assert_eq!(
+            podman("works", "#!/bin/sh\necho amd64\n", ample, &live),
+            None
+        );
         let why = podman(
             "sandboxed",
             "#!/bin/sh\necho warning >&2\necho 'chmod: read-only file system' >&2\nexit 1\n",
+            ample,
+            &live,
         )
         .unwrap();
         assert!(
             why.contains("(chmod: read-only file system)") && why.contains("on a builder"),
             "{why}"
         );
+        let why = podman(
+            "hung",
+            "#!/bin/sh\nexec sleep 600\n",
+            Duration::from_secs(1),
+            &live,
+        )
+        .unwrap();
+        assert!(why.contains("reached its time limit"), "{why}");
+
+        let stop = Cancel::default();
+        let started = fixture.path().join("started");
+        let script = format!("#!/bin/sh\n: > '{}'\nexec sleep 600\n", started.display());
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !started.exists() {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                stop.cancel();
+            });
+            assert!(podman("stopped", &script, ample, &stop).is_some());
+        });
     }
 
     fn record(nonce: &str, roots: &[&Path]) -> crate::exec::record::Record {

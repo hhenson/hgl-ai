@@ -25,8 +25,12 @@ impl<F: Fn(&StepSpec, &Path, &Cancel) -> StepRun + Send + Sync> Executor for Scr
     fn has_tool(&self, _: &str) -> Result<bool, HostError> {
         Ok(true)
     }
-    fn tool_blocked(&self, tool: &str) -> Option<String> {
-        (tool == "sandboxed").then(|| "denied here".into())
+    fn tool_blocked(&self, tool: &str, _: &Path, _: &Cancel) -> Option<String> {
+        if tool == "stopped-while-probing" {
+            // Scheduling runs on the test's thread: the stop lands during the probe.
+            STOP_IN_PROBE.take().expect("armed by the test").cancel();
+        }
+        matches!(tool, "sandboxed" | "stopped-while-probing").then(|| "denied here".into())
     }
     fn prepare(&self, _: &Checkout) -> Result<Workspace, Prep> {
         unreachable!()
@@ -457,6 +461,25 @@ fn missing_need_interrupts_sibling_even_before_its_hook_registers() {
     assert_eq!(
         result.summary.steps[2].reason.as_deref(),
         Some("missing did not run")
+    );
+}
+
+thread_local! {
+    static STOP_IN_PROBE: std::cell::Cell<Option<Cancel>> = const { std::cell::Cell::new(None) };
+}
+
+/// hgl-ai#1842: a stop during a probe stops the build; the step is not reported unusable.
+#[test]
+fn a_stop_during_a_tool_probe_stops_its_step() {
+    let build = Build::new(&[("image", &["tool:stopped-while-probing"]), ("other", &[])]);
+    let exec = Script(|_: &StepSpec, _: &Path, _: &Cancel| panic!("no step starts"));
+    let cancel = Cancel::default();
+    STOP_IN_PROBE.set(Some(cancel.clone()));
+    let result = build.run::<1>(&exec, &cancel, |_| {}).summary;
+    assert_eq!(result.status, BuildStatus::Stopped);
+    assert_eq!(
+        statuses(&result),
+        [StepStatus::Stopped, StepStatus::Stopped]
     );
 }
 

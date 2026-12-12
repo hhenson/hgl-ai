@@ -135,7 +135,12 @@ impl<'a> Schedule<'a> {
                     st.status = StepStatus::Skipped;
                     st.reason = Some(format!("needs step {}, which did not pass", dep.name));
                 }
-                (Ok(spec), None) => match ctx.blocked(step) {
+                (Ok(spec), None) => match ctx.blocked(step, child) {
+                    // A stop ends the probe: the step was stopped, not found unusable.
+                    _ if external.is_cancelled() => {
+                        st.status = StepStatus::Stopped;
+                        st.reason = Some("stopped before it started".into());
+                    }
                     // Not run, and unlike a missing need it stops nothing (hgl-ai#1842).
                     Some(why) => {
                         st.status = StepStatus::NotRun;

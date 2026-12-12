@@ -121,13 +121,8 @@ pub(super) fn scripted_seat(
     use hgl_ai_seatbelt::{Launch, Mode, Network, Role};
     // Use only the test's shared state and canned CLI output, including when the
     // developer running the suite has no service account or runtime logins.
-    // Only macOS reads the profile's namespaces; elsewhere the host's is not needed, and
-    // a turn sandbox cannot read it (hgl-ai#1871).
-    let profile = if cfg!(target_os = "macos") {
-        hgl_ai_config::install::InstallProfile::load().map_err(std::io::Error::other)?
-    } else {
-        hgl_ai_config::install::InstallProfile::legacy().clone()
-    };
+    // The bundled profile's namespaces, never the host's (hgl-ai#1871).
+    let profile = hgl_ai_config::install::InstallProfile::legacy();
     let mode = if hgl_ai_seatbelt::is_console_developer(profile.namespaces())? {
         Mode::SingleUser
     } else {
