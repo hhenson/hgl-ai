@@ -21,6 +21,7 @@ use crate::forge::{
 const WEB: &str = "https://forge.example.test/forge";
 const API: &str = "https://forge.example.test/forge/api/v1";
 const TOKEN: &str = "tok-forgejo-lander";
+const PROFILE: &str = "tok-forgejo-profile";
 const OWNER_LOGIN: &str = "org-alpha";
 
 // ---------------------------------------------------------------------------------------
@@ -610,6 +611,11 @@ fn rel(url: &str) -> String {
 impl Transport for Fake {
     fn send<'a>(&'a self, request: Request<'a>) -> Boxed<'a, Result<Reply>> {
         Box::pin(async move {
+            // Only the lander may acknowledge a merge, including on restart.
+            // Every other request, including the read-back, uses the profile.
+            let mark = request.method == Method::Post && request.url.ends_with("/merge");
+            let expected = if mark { TOKEN } else { PROFILE };
+            assert!(request.authorization == Some(format!("token {expected}").as_str()));
             Ok(match request.method {
                 Method::Get => self.read(&rel_query(request.url)),
                 method => self.write(method, &rel(request.url), request.body),
@@ -624,6 +630,7 @@ struct Fx {
     owner: String,
     _dir: tempfile::TempDir,
     tok: PathBuf,
+    profile: PathBuf,
 }
 
 impl Fx {
@@ -635,12 +642,14 @@ impl Fx {
         let repos = Arc::new(Repos::new());
         let dir = tempfile::tempdir().unwrap();
         let tok = write_secret_file(dir.path(), "lander.tok", TOKEN);
+        let profile = write_secret_file(dir.path(), "profile.tok", PROFILE);
         Self {
             fake: Fake::new(repos.clone(), owner),
             repos,
             owner: owner.into(),
             _dir: dir,
             tok,
+            profile,
         }
     }
 
@@ -662,7 +671,7 @@ impl Fx {
             ),
             RoleCredential {
                 role: Some("lander".into()),
-                token_file: Some(self.tok.clone()),
+                token_file: Some(self.profile.clone()),
                 landing_token_file: Some(self.tok.clone()),
             },
         )
@@ -1346,7 +1355,7 @@ async fn landing_errors_carry_no_credential() {
         fx.fake.clone(),
         fx.forge().resolved().clone(),
         RoleCredential {
-            token_file: Some(fx.tok.clone()),
+            token_file: Some(fx.profile.clone()),
             ..RoleCredential::default()
         },
     )
