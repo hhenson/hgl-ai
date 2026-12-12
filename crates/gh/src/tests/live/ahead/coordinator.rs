@@ -620,13 +620,89 @@ async fn land_citations_require_the_live_merge_tree_and_accept_a_projected_base(
     t.r.stop().await;
 }
 
+async fn write_completion(
+    bus: &Bus,
+    job: &BuildJob,
+    summary: &Summary,
+    delivery: u64,
+) -> hgl_ai_proto::build::CompletionProvenance {
+    use hgl_ai_proto::build::{
+        BUILD_COMPLETION_VERSION, BuildCompletion, CompletionProvenance, completion_delivery_key,
+        completion_digest,
+    };
+    let completion = BuildCompletion {
+        v: BUILD_COMPLETION_VERSION,
+        delivery,
+        job: job.clone(),
+        summary: summary.clone(),
+    };
+    completion.check().unwrap();
+    let bytes = serde_json::to_vec(&completion).unwrap();
+    CompletionProvenance {
+        delivery,
+        completion_rev: bus
+            .build_put(&completion_delivery_key(delivery), &bytes)
+            .await
+            .unwrap(),
+        digest: completion_digest(&bytes),
+    }
+}
+
+#[tokio::test]
+async fn a_passing_gate_completion_cannot_override_another_runs_final_failure() {
+    use crate::land::citations::verify;
+    use hgl_ai_proto::build::{RunRecord, reply_seat, run_key};
+
+    let t = Rig::start(false).await;
+    let report = t.ask("7").await;
+    let bus = &t.r.b;
+    let mut job = t.jobs().await.remove(0);
+    let mut summary = t.run(&job).await;
+    summary.tree = Some(report.positions[0].tree.clone());
+    summary.base_sha.clone_from(&job.base);
+    summary.status = BuildStatus::Fail;
+    assert!(
+        runs::verdict_put_claimed(bus, &job, &summary, None, 41)
+            .await
+            .unwrap()
+    );
+
+    // A second build of the same pair keeps its pass but loses the verdict.
+    job.id = "20261212-130000-aa1234".into();
+    job.reply_to = reply_seat(&job.id).unwrap();
+    summary.id.clone_from(&job.id);
+    summary.status = BuildStatus::Pass;
+    assert!(
+        !runs::verdict_put_claimed(bus, &job, &summary, None, 42)
+            .await
+            .unwrap()
+    );
+    let record = RunRecord {
+        completion: Some(write_completion(bus, &job, &summary, 42).await),
+        summary,
+        handoff: None,
+    };
+    bus.build_put(&run_key(&job.id), &serde_json::to_vec(&record).unwrap())
+        .await
+        .unwrap();
+    let gh = t.queue_forge(false);
+    let forge = crate::forge::for_repo(&gh, &t.s, "demo").unwrap();
+    let ids = [job.id.clone()].into_iter().collect();
+    let error = verify(&forge, &t.s, bus, "demo", 7, &t.r.head, &ids)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(&job.id) && error.contains("no matching builder verdict"),
+        "{error}"
+    );
+    t.r.stop().await;
+}
+
 #[tokio::test]
 async fn a_non_gate_citation_needs_the_winning_unfenced_builder_completion() {
     use crate::land::citations::verify;
-    use hgl_ai_proto::build::{
-        BUILD_COMPLETION_VERSION, BuildCompletion, BuildMove, CompletionProvenance, RunRecord,
-        completion_delivery_key, completion_digest, move_key, run_key,
-    };
+    use hgl_ai_proto::build::{BuildMove, RunRecord, move_key, run_key};
 
     let t = Rig::start(false).await;
     let report = t.ask("7").await;
@@ -641,22 +717,7 @@ async fn a_non_gate_citation_needs_the_winning_unfenced_builder_completion() {
     summary.tree = Some(report.positions[0].tree.clone());
     summary.base_sha.clone_from(&job.base);
     let delivery = 42;
-    let completion = BuildCompletion {
-        v: BUILD_COMPLETION_VERSION,
-        delivery,
-        job: job.clone(),
-        summary: summary.clone(),
-    };
-    completion.check().unwrap();
-    let bytes = serde_json::to_vec(&completion).unwrap();
-    let proof = CompletionProvenance {
-        delivery,
-        completion_rev: bus
-            .build_put(&completion_delivery_key(delivery), &bytes)
-            .await
-            .unwrap(),
-        digest: completion_digest(&bytes),
-    };
+    let proof = write_completion(bus, &job, &summary, delivery).await;
     let key = run_key(&job.id);
     let gh = t.queue_forge(false);
     let forge = crate::forge::for_repo(&gh, &t.s, "demo").unwrap();

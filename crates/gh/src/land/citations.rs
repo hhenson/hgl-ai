@@ -155,7 +155,10 @@ async fn completion_confirms(bus: &Bus, record: &RunRecord, revision: u64) -> Re
     let Ok(completion) = serde_json::from_slice::<BuildCompletion>(&entry.value) else {
         return Ok(false);
     };
-    if completion.check().is_err()
+    // A gate job can finish successfully after losing the verdict write.
+    // Only the recorded verdict can confirm such a job.
+    if completion.job.verdict.is_some()
+        || completion.check().is_err()
         || completion.delivery != proof.delivery
         || completion.summary != record.summary
     {
