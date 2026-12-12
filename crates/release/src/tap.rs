@@ -195,6 +195,24 @@ pub fn check_formula(
     }
     let want = bottle_sha(stanza, bottle_tag)
         .ok_or_else(|| invalid(format!("no {bottle_tag} checksum in the bottle stanza")))?;
+    // The stanza is executable Ruby. Do not let an extra line, a different
+    // source, or a digest hidden in a comment pass as the verified addition.
+    let lines: Vec<_> = stanza.lines().collect();
+    let ["  bottle do", root, sum, "  end"] = lines.as_slice() else {
+        return Err(differs());
+    };
+    let root = root
+        .strip_prefix("    root_url \"")
+        .and_then(|s| s.strip_suffix('"'))
+        .ok_or_else(differs)?;
+    if !root.ends_with(&format!("/releases/download/{version}"))
+        || !rendered.contains(&format!("\"{root}/"))
+        || !["", "cellar: :any, ", "cellar: :any_skip_relocation, "]
+            .iter()
+            .any(|cellar| *sum == format!("    sha256 {cellar}{bottle_tag}: \"{want}\""))
+    {
+        return Err(differs());
+    }
     match bottle_sha256 {
         Some(got) if got.eq_ignore_ascii_case(&want) => Ok(TapFormula::Stanza),
         Some(got) => Err(invalid(format!(
@@ -692,6 +710,16 @@ mod tests {
         let other = with.replace("download/0.2.12\"", "download/0.2.11\"");
         let err = check(&other, Some(good)).unwrap_err().to_string();
         assert!(err.contains("root_url"), "{err}");
+        for changed in [
+            with.replace("  bottle do", "  bottle do\n    extra_call"),
+            with.replace(
+                "root_url \"https://github.com/o/",
+                "root_url \"https://github.com/other/",
+            ),
+            with.replace("sha256 cellar:", "# sha256 cellar:"),
+        ] {
+            assert!(check(&changed, Some(good)).is_err());
+        }
         // Something other than a bottle stanza in the same place.
         let foreign = rendered.replacen(anchor, &format!("{anchor}  revision 1\n\n"), 1);
         assert!(check(&foreign, Some(good)).is_err());

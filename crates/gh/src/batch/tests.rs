@@ -101,6 +101,12 @@ struct Writes {
 }
 
 #[cfg(feature = "integration-tests")]
+enum ReceiptAt {
+    Check(usize),
+    DraftPost,
+}
+
+#[cfg(feature = "integration-tests")]
 struct Github<'a> {
     git: &'a Repo,
     settings: &'a Settings,
@@ -108,6 +114,7 @@ struct Github<'a> {
     moved: AtomicBool,
     green_tip: AtomicBool,
     foreign_writer: AtomicBool,
+    receipt: Option<(ReceiptAt, &'a Bus, Note)>,
 }
 
 #[cfg(feature = "integration-tests")]
@@ -120,6 +127,7 @@ impl<'a> Github<'a> {
             moved: false.into(),
             green_tip: false.into(),
             foreign_writer: false.into(),
+            receipt: None,
         }
     }
 
@@ -147,11 +155,25 @@ impl Gh for Github<'_> {
     }
 
     async fn exec(&self, args: Vec<String>, stdin: Option<Vec<u8>>) -> Result<Output> {
-        let mut writes = self.writes.lock().unwrap();
         let method = args
             .iter()
             .position(|a| a == "-X")
             .map(|i| args[i + 1].as_str());
+        if let Some((at, bus, note)) = &self.receipt {
+            let send = match at {
+                ReceiptAt::Check(read) => {
+                    args.iter().any(|arg| arg.contains("/check-runs"))
+                        && self.writes.lock().unwrap().check_reads + 1 == *read
+                }
+                ReceiptAt::DraftPost => {
+                    method == Some("POST") && args.iter().any(|arg| arg.ends_with("/pulls"))
+                }
+            };
+            if send {
+                bus.send(note).await.unwrap();
+            }
+        }
+        let mut writes = self.writes.lock().unwrap();
         // A second GitHub profile's calls (#920) name its host (REST under its API, GraphQL
         // beside it); they are counted and served as the default API's are.
         let profile = format!("{}/", crate::testutil::PROFILE_API);
@@ -441,7 +463,7 @@ async fn batch_on_a_second_github_profile_writes_through_its_provider() {
         .unwrap()
         .clone_url = repo.url().into();
     let gh = Github::new(&repo, &s);
-    let batch = open(&gh, &s, &bus, REPO, repo.members.clone(), false)
+    let batch = open(&gh, &s, &bus, REPO, repo.members.clone(), None, false)
         .await
         .unwrap();
     assert_eq!(batch.draft_pr, Some(DRAFT));
@@ -474,7 +496,9 @@ async fn batch_hold_preserves_until_before_github_access() {
             head: format!("{pr:040x}"),
         })
         .collect();
-    let err = open(&gh, &s, &bus, REPO, members, true).await.unwrap_err();
+    let err = open(&gh, &s, &bus, REPO, members, None, true)
+        .await
+        .unwrap_err();
     assert!(
         matches!(err, Error::Held { until: ref actual, .. } if actual == &until),
         "{err}"
@@ -539,7 +563,7 @@ async fn batch_restarts_and_carries_only_with_green_ci() {
 
     let mut reversed = repo.members.clone();
     reversed.reverse();
-    let open_batch = || open(&gh, &s, &bus, REPO, reversed.clone(), false);
+    let open_batch = || open(&gh, &s, &bus, REPO, reversed.clone(), None, false);
     gh.foreign_writer.store(true, Ordering::SeqCst);
     let err = open_batch().await.unwrap_err().to_string();
     assert!(err.contains("authenticated"));
@@ -710,6 +734,156 @@ async fn batch_restarts_and_carries_only_with_green_ci() {
 }
 
 #[cfg(feature = "integration-tests")]
+fn clean_receipt(repo: &Repo, s: &Settings) -> Note {
+    let head = &repo.members[0].head;
+    let body = json!({"repo":REPO, "pr":1, "head":head,"main":repo.main,"reviewer":"r1",
+        "family":"claude","model":"test","verdict":"clean","evidence":"checked","limitations":""});
+    let mut note = Note::new(
+        Seat::new("r1").unwrap(),
+        s.controller.clone(),
+        Kind::Receipt,
+        body.to_string(),
+    );
+    note.repo = Some(REPO.into());
+    note.issue = 1;
+    note.head = Some(head.clone());
+    note
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn clean_member_arriving_during_publication_prevents_opening_the_batch() {
+    // Three admission checks, then three before pushing and three before opening the draft.
+    for (at, pushed, created) in [
+        (ReceiptAt::Check(6), false, 0),
+        (ReceiptAt::Check(9), true, 0),
+        // The draft request is in flight, after the last pre-publication snapshot.
+        (ReceiptAt::DraftPost, true, 1),
+    ] {
+        let Some(hub) = hub() else { return };
+        let bus = bus(&hub).await;
+        let repo = Repo::new(&["one", "two", "three"]);
+        register(&bus, &repo).await;
+        let mut s = crate::testutil::settings();
+        s.repos.push(REPO.into());
+        s.clone_url = repo.url().into();
+        let mut gh = Github::new(&repo, &s);
+        gh.receipt = Some((at, &bus, clean_receipt(&repo, &s)));
+        let err = open(&gh, &s, &bus, REPO, repo.members.clone(), None, false)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("#1 is clean at"), "{err}");
+        assert_eq!(repo.head("codex/batch-hgl-ai-1").is_some(), pushed);
+        assert_eq!(gh.writes.lock().unwrap().creates, created);
+        assert!(read(&bus, REPO, 1).await.unwrap().draft_pr.is_none());
+        assert!(bus.state_get("decisions.log").await.unwrap().is_none());
+        let batch = open(
+            &gh,
+            &s,
+            &bus,
+            REPO,
+            repo.members.clone(),
+            Some("coupled"),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(batch.draft_pr, Some(DRAFT));
+        assert_eq!(gh.writes.lock().unwrap().creates, 1);
+        assert_eq!(read(&bus, REPO, 1).await.unwrap().draft_pr, Some(DRAFT));
+        assert!(
+            bus.state_get("decisions.log")
+                .await
+                .unwrap()
+                .unwrap()
+                .value
+                .contains("coupled")
+        );
+    }
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn clean_member_needs_a_known_author_family() {
+    let Some(hub) = hub() else { return };
+    let bus = bus(&hub).await;
+    let repo = Repo::new(&["one", "two", "three"]);
+    register(&bus, &repo).await;
+    let mut tree = bus
+        .trees()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|t| t.task.issue == 1)
+        .unwrap();
+    tree.families.clear();
+    bus.tree_put(&tree).await.unwrap();
+    let mut s = crate::testutil::settings();
+    s.repos.push(REPO.into());
+    s.clone_url = repo.url().into();
+    let gh = Github::new(&repo, &s);
+    bus.send(&clean_receipt(&repo, &s)).await.unwrap();
+    let service = Service {
+        gh: &gh,
+        settings: &s,
+        bus: &bus,
+        repo: REPO,
+    };
+    let member = Member {
+        at: repo.members[0].clone(),
+        task: 1,
+    };
+    let pr = service.current_member(&member).await.unwrap();
+    let reviews = crate::gate::clean::Reviews::read(&bus, &s, REPO)
+        .await
+        .unwrap();
+    let err = reviews
+        .clean(repo.dir.path(), &repo.main, &pr)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("no author family recorded for #1"),
+        "{err}"
+    );
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn clean_member_requires_an_exception_before_publication() {
+    let Some(hub) = hub() else { return };
+    let bus = bus(&hub).await;
+    let repo = Repo::new(&["one", "two", "three"]);
+    register(&bus, &repo).await;
+    let mut s = crate::testutil::settings();
+    s.repos.push(REPO.into());
+    s.clone_url = repo.url().into();
+    let gh = Github::new(&repo, &s);
+    let head = &repo.members[0].head;
+    bus.send(&clean_receipt(&repo, &s)).await.unwrap();
+    let attempt = |reason, dry| open(&gh, &s, &bus, REPO, repo.members.clone(), reason, dry);
+    let err = attempt(None, false).await.unwrap_err();
+    assert!(
+        err.to_string().contains(&format!("#1 is clean at {head}")),
+        "{err}"
+    );
+    assert!(repo.head("codex/batch-hgl-ai-1").is_none());
+    attempt(Some("coupled"), true).await.unwrap();
+    assert!(bus.state_get("decisions.log").await.unwrap().is_none());
+    for _ in 0..2 {
+        let batch = attempt(Some("coupled"), false).await.unwrap();
+        assert_eq!(batch.draft_pr, Some(DRAFT));
+    }
+    let log = bus.state_get("decisions.log").await.unwrap().unwrap().value;
+    assert_eq!(log.lines().count(), 1);
+    assert!(log.contains(&format!("#1@{head}: coupled")));
+    let mut s = s.clone();
+    s.gates.entry(REPO.into()).or_default().batch_landing = true;
+    open(&gh, &s, &bus, REPO, repo.members.clone(), None, true)
+        .await
+        .unwrap();
+}
+
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn batch_refuses_push_between_member_checks_and_publication() {
     let Some(hub) = hub() else { return };
@@ -721,7 +895,7 @@ async fn batch_refuses_push_between_member_checks_and_publication() {
     s.clone_url = repo.url().into();
     let gh = Github::new(&repo, &s);
     gh.fail_at("member-pushed");
-    let err = open(&gh, &s, &bus, REPO, repo.members.clone(), false)
+    let err = open(&gh, &s, &bus, REPO, repo.members.clone(), None, false)
         .await
         .unwrap_err();
     assert!(err.to_string().contains("#1 changed head"), "{err}");
@@ -783,7 +957,7 @@ async fn batch_can_drop_several_findings_and_review_an_undrafted_tip() {
     s.repos.push(REPO.into());
     s.clone_url = repo.url().into();
     let gh = Github::new(&repo, &s);
-    let batch = open(&gh, &s, &bus, REPO, repo.members.clone(), false)
+    let batch = open(&gh, &s, &bus, REPO, repo.members.clone(), None, false)
         .await
         .unwrap();
     bus.send(&receipt(&s, &batch, &[1, 2])).await.unwrap();
@@ -841,7 +1015,7 @@ async fn batch_replays_a_commented_drop_after_member_moves_and_old_head_is_prune
     s.repos.push(REPO.into());
     s.clone_url = repo.url().into();
     let gh = Github::new(&repo, &s);
-    let batch = open(&gh, &s, &bus, REPO, repo.members.clone(), false)
+    let batch = open(&gh, &s, &bus, REPO, repo.members.clone(), None, false)
         .await
         .unwrap();
     bus.send(&receipt(&s, &batch, &[1])).await.unwrap();
