@@ -165,11 +165,30 @@ impl Bus {
             .map(|h| h.host))
     }
 
-    /// Read and decode one exact `HGL_TREES` key, without scanning other records.
-    pub async fn tree_entry(&self, key: &str) -> Result<Option<TreeEntry>> {
+    async fn tree_value(&self, key: &str) -> Result<Option<kv::Entry>> {
         check_kv_key(key)?;
         let store = self.store(&self.trees, KV_TREES).await?;
-        let Some(entry) = live_entry(store, key).await? else {
+        live_entry(store, key).await
+    }
+
+    /// A turn can replace malformed local data from its task file. A failed
+    /// read must still defer the turn to preserve a registry-only completion.
+    pub async fn tree_for_republish(&self, key: &str) -> Result<Option<TreeRecord>> {
+        let Some(entry) = self.tree_value(key).await? else {
+            return Ok(None);
+        };
+        match serde_json::from_slice(&entry.value) {
+            Ok(record) => Ok(Some(record)),
+            Err(e) => {
+                tracing::warn!(key, "skipping an unreadable tree before republishing: {e}");
+                Ok(None)
+            }
+        }
+    }
+
+    /// Read and decode one exact `HGL_TREES` key, without scanning other records.
+    pub async fn tree_entry(&self, key: &str) -> Result<Option<TreeEntry>> {
+        let Some(entry) = self.tree_value(key).await? else {
             return Ok(None);
         };
         let record = serde_json::from_slice(&entry.value)
@@ -233,6 +252,31 @@ impl Bus {
             }
         }
         Err(BusError::Conflict { key, expected: 0 })
+    }
+
+    /// Finish the previous host's registration after handover. Only update
+    /// the observed generation, never recreate a deleted key.
+    pub async fn repair_tree_assignment(&self, observed: &TreeRecord, seq: u64) -> Result<()> {
+        let key = observed.key();
+        let Some(mut entry) = self.tree_entry(&key).await? else {
+            return Ok(());
+        };
+        let rec = &mut entry.record;
+        if rec.key() != key
+            || rec.seq != observed.seq
+            || rec.created_at != observed.created_at
+            || rec.assign_done_seq >= Some(seq)
+        {
+            return Ok(());
+        }
+        rec.assign_done_seq = Some(seq);
+        let value = serde_json::to_vec(rec).map_err(|e| nats("encoding assignment repair", e))?;
+        self.store(&self.trees, KV_TREES)
+            .await?
+            .update(&key, value.into(), entry.revision)
+            .await
+            .map(drop)
+            .map_err(|e| nats(&format!("repairing assignment in {key}"), e))
     }
 
     /// Deregister a tree by its key ([`TreeRecord::key`]). Deleting a missing key succeeds.

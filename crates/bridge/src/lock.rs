@@ -105,14 +105,23 @@ impl FileLock {
         }
     }
 
+    fn registry_path(work_root: &Path, key: &str) -> PathBuf {
+        use sha2::{Digest, Sha256};
+        let name = hex::encode(Sha256::digest(key.as_bytes()));
+        work_root
+            .join("clones/.locks")
+            .join(format!("registry-{name}.lock"))
+    }
+
+    /// Try once so an inline seat operation can defer on contention.
+    pub fn try_registry(work_root: &Path, key: &str) -> std::io::Result<Option<FileLock>> {
+        Self::try_exclusive(&Self::registry_path(work_root, key))
+    }
+
     /// Serialize host-local registry operations across processes. Lock files are stable:
     /// they must not be removed while another process may have one open.
     pub async fn registry(work_root: &Path, key: &str) -> std::io::Result<FileLock> {
-        use sha2::{Digest, Sha256};
-        let name = hex::encode(Sha256::digest(key.as_bytes()));
-        let path = work_root
-            .join("clones/.locks")
-            .join(format!("registry-{name}.lock"));
+        let path = Self::registry_path(work_root, key);
         loop {
             if let Some(held) = Self::try_exclusive(&path)? {
                 return Ok(held);

@@ -145,7 +145,11 @@ const ALLOWED_WAITS: &[(&str, &str, &str)] = &[
         "tree_del_of",
         "CAS retry backoff",
     ),
-    ("crates/bus/src/leases.rs", "ended_put", "CAS retry backoff"),
+    (
+        "crates/bus/src/leases.rs",
+        "advance_end_record",
+        "CAS retry backoff",
+    ),
     (
         "crates/bus/src/screen.rs",
         "reserve_rule_id",
