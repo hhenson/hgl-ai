@@ -108,7 +108,7 @@ impl Fixture {
     }
 
     /// Check the wire representation itself, including fields the provider discards.
-    async fn get(&self, route: &str) -> Reply {
+    pub(crate) async fn get(&self, route: &str) -> Reply {
         let url = format!("{FORGEJO_API}/repos/{}/{route}", self.api.primary);
         self.api
             .send(Request::get(&url, forge::http::JSON, None, 1 << 20))

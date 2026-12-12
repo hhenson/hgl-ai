@@ -38,10 +38,10 @@ pub(super) fn mergeable() -> (
         r.issue(980);
         let pr = r.pull(7, &repos.head(7));
         pr.branch = Some("codex/980-format-patterns".into());
-        pr.diff = crate::testutil::forgejo::git::git(
-            &repos.forge,
-            &["diff", &repos.base, &repos.head(7)],
-        );
+        // Keep the stored diff and its advertised base together when landing advances main.
+        pr.base = Some(repos.base.clone());
+        pr.diff =
+            crate::testutil::forgejo::git::git(&repos.forge, &["diff", &repos.base, &pr.head]);
         pr.diff.push('\n');
         pr.files = vec![
             serde_json::json!({"filename":"b.txt","status":"added","additions":1,"deletions":0}),
@@ -209,9 +209,19 @@ async fn gate_lands_one_exact_head_through_the_two_bare_repositories() {
     assert_eq!(result.merge_commit(), Some(merge.as_str()));
     assert_eq!(
         repos.parents(&repos.forge, &merge),
-        [repos.base.clone(), head]
+        [repos.base.clone(), head.clone()]
     );
     assert_eq!(merge, repos.mirror_main());
+    let pr: serde_json::Value = serde_json::from_str(&fx.get("pulls/7").await.body).unwrap();
+    assert_eq!(pr["merge_commit_sha"], merge);
+    assert_eq!(pr["head"]["sha"], head);
+    assert_eq!(pr["merge_base"], repos.base);
+    assert_eq!(pr["base"]["sha"], repos.base);
+    assert_eq!(pr["changed_files"], 1);
+    assert_eq!(pr["additions"], 1);
+    assert_eq!(pr["deletions"], 0);
+    let diff = crate::testutil::forgejo::git::git(&repos.forge, &["diff", &repos.base, &head]);
+    assert_eq!(fx.get("pulls/7.diff").await.body, format!("{diff}\n"));
     let calls = fx.api.calls();
     let writes = calls
         .iter()
