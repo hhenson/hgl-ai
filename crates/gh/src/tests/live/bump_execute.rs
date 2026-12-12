@@ -92,7 +92,7 @@ fn pull_summary(tap: bool, r: &Remote) -> Value {
     } else {
         ("hhenson/tool", branch(), HEAD, r.merges != 0, 7)
     };
-    json!({"number":number,"user":{"login":if tap {Some("hhenson")} else {r.author}},"state":if merged || (!tap && r.orphan_closed){"closed"}else{"open"},"merged_at":merged.then_some("2026-11-30T12:00:00Z"),"merge_commit_sha":if merged{Some(MERGE)}else{None},
+    json!({"number":number,"user":{"login":if tap {Some("tap[bot]")} else {r.author}},"state":if merged || (!tap && r.orphan_closed){"closed"}else{"open"},"merged_at":merged.then_some("2026-11-30T12:00:00Z"),"merge_commit_sha":if merged{Some(MERGE)}else{None},
         "draft":false,"labels":if r.labels>0 {vec![json!({"name":"tier-1"})]}else{vec![]},
         "head":{"ref":branch,"sha":head,"repo":{"full_name":full}},"base":{"ref":"main","sha":BASE,"repo":{"full_name":full}}})
 }
@@ -146,6 +146,18 @@ impl Gh for Github {
         r.pushes += 1;
         Err(lost())
     }
+    async fn update_branch_if(
+        &self,
+        update: &crate::exec::BranchUpdate<'_>,
+        _: &[crate::guard::Guard<'_>],
+    ) -> Result<crate::exec::BranchUpdated> {
+        assert_eq!(
+            (update.branch, update.commit, update.expected, update.token),
+            ("main", Some(TAP), BASE, Some("tap-release"))
+        );
+        self.0.lock().unwrap().tap_merges += 1;
+        Err(lost())
+    }
     async fn exec(&self, args: Vec<String>, stdin: Option<Vec<u8>>) -> Result<Output> {
         let mut r = self.0.lock().unwrap();
         let writing = args.get(1).is_some_and(|a| a == "-X");
@@ -195,16 +207,12 @@ impl Gh for Github {
                     r.requests += 1;
                     json!({"created_at":"2026-11-30T12:00:00Z"})
                 }
-                "pulls/8/merge" => {
-                    assert_eq!(input["sha"], TAP);
-                    r.tap_merges += 1;
-                    return Err(lost());
-                }
                 _ => panic!("unexpected write: {route}"),
             }
         } else {
             match route {
                 "user" => json!({"login":self.1}),
+                "git/ref/heads/main" if tap && r.tap_merges > 0 => json!({"object":{"sha":TAP}}),
                 "git/ref/heads/main" => {
                     json!({"object":{"sha":if !tap && (r.merges>0 || r.main_moved){MERGE}else{BASE}}})
                 }
@@ -234,6 +242,12 @@ impl Gh for Github {
                             digest("archive")
                         ))
                     }
+                }
+                x if x == format!("compare/{BASE}...{TAP}?per_page=1") => {
+                    json!({"base_commit":{"sha":BASE},"merge_base_commit":{"sha":BASE},"status":"ahead"})
+                }
+                x if tap && x.starts_with(&format!("git/trees/{BASE}")) => {
+                    json!({"truncated":false,"tree":[]})
                 }
                 x if tap && x.starts_with("git/trees/") => {
                     json!({"truncated":false,"tree":[{"path":"Formula/tool.rb","mode":"100644","type":"blob","sha":TAP}]})
@@ -299,9 +313,9 @@ impl Gh for Github {
                     json!([{"filename":"Formula/tool.rb","status":"modified"}])
                 }
                 x if x.contains("/check-runs?") => {
-                    json!({"total_count":1,"check_runs":[{"head_sha":TAP,"status":"completed","conclusion":"success"}]})
+                    json!({"total_count":1,"check_runs":[{"head_sha":TAP,"name":"ci","status":"completed","conclusion":"success"}]})
                 }
-                x if x.contains("/status?") => json!({"sha":TAP,"statuses":[]}),
+                x if x.contains("/status?") => json!({"sha":TAP,"statuses":[],"total_count":0}),
                 _ => panic!("unexpected read: {route}"),
             }
         };
@@ -366,11 +380,7 @@ async fn recover() {
         .unwrap();
     let config = release::Config::parse("tool", CONFIG).unwrap();
     let entry = config.select("tool", None).unwrap();
-    let s = {
-        let mut s = settings();
-        s.repos.push("Tool".into());
-        s
-    };
+    let (s, _tokens) = release_settings();
     let gh = Github(Arc::default(), "hhenson");
     let fleet = Github(gh.0.clone(), "octo");
     for wrong in ["hhenson", "foreign"] {
@@ -543,7 +553,6 @@ async fn recover() {
         ("tag push failed", false, false),
         ("run 5", true, false),
         ("tap formula differs", false, true),
-        ("merging verified tap PR", false, false),
     ] {
         {
             let mut r = gh.0.lock().unwrap();
@@ -615,11 +624,7 @@ async fn refused() {
         .unwrap();
     let config = release::Config::parse("tool", CONFIG).unwrap();
     let entry = config.select("tool", None).unwrap();
-    let s = {
-        let mut s = settings();
-        s.repos.push("Tool".into());
-        s
-    };
+    let (s, _tokens) = release_settings();
     let gh = Github(Arc::default(), "hhenson");
     let fleet = Github(gh.0.clone(), "octo");
     gh.0.lock().unwrap().missing_vars = true;
@@ -640,4 +645,21 @@ async fn refused() {
         (0, 0),
         "nothing was written before the refusal"
     );
+}
+
+fn release_settings() -> (crate::Settings, [tempfile::NamedTempFile; 2]) {
+    let read = tempfile::NamedTempFile::new().unwrap();
+    let push = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(read.path(), "tap-fleet").unwrap();
+    std::fs::write(push.path(), "tap-release").unwrap();
+    let s = {
+        let mut s = settings();
+        s.tap.repo = "packages".into();
+        s.tap.pr_author = Some("tap[bot]".into());
+        s.tap.api_token_file = Some(read.path().display().to_string());
+        s.tap.push_token_file = Some(push.path().display().to_string());
+        s.repos.push("Tool".into());
+        s
+    };
+    (s, [read, push])
 }

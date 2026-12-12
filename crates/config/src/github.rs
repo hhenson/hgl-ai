@@ -383,6 +383,12 @@ pub struct Tap {
     /// owner, as with the former owner token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr_author: Option<String>,
+    /// Fleet App installation token restricted to this tap (reads and PR branch updates).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_token_file: Option<String>,
+    /// Release App installation token restricted to this tap (conditional main push).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub push_token_file: Option<String>,
 }
 
 impl Tap {
@@ -402,6 +408,8 @@ impl Default for Tap {
             bottle_tag: "arm64_tahoe".into(),
             anchor: "  license \"MIT\"\n\n".into(),
             pr_author: None,
+            api_token_file: None,
+            push_token_file: None,
         }
     }
 }

@@ -29,6 +29,13 @@ pub struct ReleaseCredentials {
     repos: Vec<String>,
     push_file: PathBuf,
     api_file: PathBuf,
+    tap: Option<Tap>,
+}
+
+struct Tap {
+    repo: String,
+    api: PathBuf,
+    push: PathBuf,
 }
 
 impl ReleaseCredentials {
@@ -142,6 +149,38 @@ impl ReleaseCredentials {
                 ));
             }
         }
+        // Keep the ordinary release-back grants unchanged. The tap gets its own
+        // single-repository grants, and only on installations that opt in.
+        let tap = &cfg.github.tap;
+        let tap = match (&tap.api_token_file, &tap.push_token_file) {
+            (None, None) => None,
+            (Some(read), Some(write)) => {
+                let files = [push, api, Path::new(read), Path::new(write)];
+                if files.iter().enumerate().any(|(i, file)| {
+                    file.parent() != push.parent()
+                        || files[..i].contains(file)
+                        || release
+                            .credentials
+                            .values()
+                            .any(|p| Path::new(p) == *file && *file != push)
+                }) || release.repos.contains_key(&tap.repo)
+                {
+                    return Err(invalid(
+                        "tap tokens need distinct runtime files beside the release tokens and a separate repository",
+                    ));
+                }
+                Some(Tap {
+                    repo: tap.repo.clone(),
+                    api: read.into(),
+                    push: write.into(),
+                })
+            }
+            _ => {
+                return Err(invalid(
+                    "configure both github.tap.api_token_file and push_token_file",
+                ));
+            }
+        };
         Ok(Self {
             http: Box::new(Http::new()?),
             apps,
@@ -149,6 +188,7 @@ impl ReleaseCredentials {
             repos: release.repos.keys().cloned().collect(),
             push_file: push.into(),
             api_file: api.into(),
+            tap,
         })
     }
 
@@ -176,7 +216,24 @@ impl ReleaseCredentials {
                 &self.repos,
             )
             .await?;
-        writeln!(socket, "{token}").map_err(|_| invalid("could not deliver fleet token"))
+        let mut message = format!("{token}\n");
+        if let Some(tap) = &self.tap {
+            let api = self
+                .apps
+                .fleet
+                .mint(
+                    self.http.as_ref(),
+                    Scope::FleetTap,
+                    &self.profile,
+                    std::slice::from_ref(&tap.repo),
+                )
+                .await?;
+            message.push_str(&api);
+            message.push('\n');
+        }
+        socket
+            .write_all(message.as_bytes())
+            .map_err(|_| invalid("could not deliver fleet token"))
     }
 
     pub async fn refresh(&self, verify_only: bool) -> Result<()> {
@@ -205,17 +262,44 @@ impl ReleaseCredentials {
         let read_fleet = async {
             let socket = connect.await?;
             let mut message = String::new();
-            socket.take(4098).read_to_string(&mut message).await?;
+            socket.take(8195).read_to_string(&mut message).await?;
             Ok::<_, std::io::Error>(message)
         };
         let message = tokio::time::timeout(Duration::from_secs(45), read_fleet)
             .await
             .map_err(|_| invalid("fleet signer timed out"))?
             .map_err(|_| invalid("could not read fleet signer socket"))?;
-        let api = message
-            .strip_suffix('\n')
+        let bad = || invalid("fleet signer returned an invalid token set");
+        let mut lines = message.strip_suffix('\n').ok_or_else(bad)?.split('\n');
+        let api = lines
+            .next()
             .filter(|t| valid_token(t) && *t != push)
-            .ok_or_else(|| invalid("fleet signer returned an invalid token"))?;
+            .ok_or_else(bad)?;
+        if let Some(tap) = &self.tap {
+            let read = lines
+                .next()
+                .filter(|t| valid_token(t) && *t != push && *t != api)
+                .ok_or_else(bad)?;
+            let write = self
+                .apps
+                .release
+                .mint(
+                    self.http.as_ref(),
+                    Scope::ReleasePush,
+                    &self.profile,
+                    std::slice::from_ref(&tap.repo),
+                )
+                .await?;
+            if lines.next().is_some() || [read, api, &push].contains(&write.as_str()) {
+                return Err(bad());
+            }
+            if !verify_only {
+                write_token(&tap.push, &write)?;
+                write_token(&tap.api, read)?;
+            }
+        } else if lines.next().is_some() {
+            return Err(bad());
+        }
         if !verify_only {
             write_token(&self.push_file, &push)?;
             write_token(&self.api_file, api)?;

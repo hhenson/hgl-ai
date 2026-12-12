@@ -1,0 +1,326 @@
+//! Scripted GitHub and a remote ref shared by racing commands. No real clock or transport.
+use std::sync::Mutex;
+
+use super::*;
+use crate::exec::{BranchUpdate, BranchUpdated, Output};
+use crate::testutil::settings;
+
+const BASE: &str = "1111111111111111111111111111111111111111";
+const HEAD: &str = "2222222222222222222222222222222222222222";
+const OWNER: &str = "3333333333333333333333333333333333333333";
+const UPDATED: &str = "4444444444444444444444444444444444444444";
+const APP: &str = "tap[bot]";
+const FORMULA: &str = "  url \"https://github.com/o/source/releases/download/1.0/tool.zip\"\n  license \"MIT\"\n\nend\n";
+const DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+#[derive(Default, PartialEq, Eq, Clone, Copy)]
+enum Case {
+    #[default]
+    Clean,
+    OwnerMerge,
+    LostReadback,
+    LostPushReply,
+    WrongAuthor,
+    OtherPath,
+    StaleCheck,
+    MissingCheck,
+    FailedCheck,
+    FailedStatus,
+    ChangedHead,
+    NoStanza,
+    Bottle,
+    FalseMerge,
+}
+
+struct State {
+    main: &'static str,
+    head: &'static str,
+    pushes: usize,
+    moves: usize,
+    lost: bool,
+    updates: usize,
+    checked: Vec<&'static str>,
+    formulas: Vec<&'static str>,
+}
+
+struct Remote {
+    case: Case,
+    state: Mutex<State>,
+    race: Option<tokio::sync::Barrier>,
+}
+
+impl Remote {
+    fn new(case: Case) -> Self {
+        Self {
+            case,
+            state: Mutex::new(State {
+                main: BASE,
+                head: HEAD,
+                pushes: 0,
+                moves: 0,
+                lost: false,
+                updates: 0,
+                checked: vec![],
+                formulas: vec![],
+            }),
+            race: None,
+        }
+    }
+
+    async fn run(&self) -> Result<u64> {
+        let mut s = settings();
+        s.tap.repo = "packages".into();
+        s.tap.pr_author = Some(APP.into());
+        let api = tempfile::NamedTempFile::new().unwrap();
+        let push = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(api.path(), "fixture-fleet").unwrap();
+        std::fs::write(push.path(), "fixture-release").unwrap();
+        s.tap.api_token_file = Some(api.path().display().to_string());
+        s.tap.push_token_file = Some(push.path().display().to_string());
+        let target = BumpRepo::resolve(&s, "packages")?;
+        let bottle = matches!(self.case, Case::NoStanza | Case::Bottle).then(|| {
+            serde_json::from_value(json!({
+                "workflow":"bottle.yml", "tag":"arm64", "anchor":"  license \"MIT\"\n\n"
+            }))
+            .unwrap()
+        });
+        let tap = Tap {
+            target: &target,
+            branch: "release/tool",
+            formula: "tool",
+            expected: FORMULA,
+            checks: &["linux".into()],
+            land: true,
+            bottle: bottle.as_ref(),
+            digest: Some(DIGEST),
+        };
+        let interval = Duration::from_secs(10);
+        tap.verify(
+            self,
+            &s,
+            Guard::new(None, None),
+            Instant::now() + 4 * interval,
+            interval,
+        )
+        .await
+    }
+}
+
+impl Gh for Remote {
+    async fn exec(&self, _: Vec<String>, _: Option<Vec<u8>>) -> Result<Output> {
+        panic!("used the source credential on the tap")
+    }
+
+    async fn exec_with_token(
+        &self,
+        args: Vec<String>,
+        input: Option<Vec<u8>>,
+        token: Option<&str>,
+    ) -> Result<Output> {
+        assert_eq!(token, Some("fixture-fleet"));
+        let mut state = self.state.lock().unwrap();
+        let State { main, head, .. } = *state;
+        let route = if input.is_some() {
+            &args[3]
+        } else {
+            args.last().unwrap()
+        };
+        let route = route.strip_prefix("repos/hhenson/packages/").unwrap();
+        let body = match route {
+            p if p.starts_with("pulls?") => json!([{"number":8,"head":{"sha":head}}]),
+            "pulls/8" => {
+                let reported = self.case == Case::FalseMerge;
+                let changed = self.case == Case::ChangedHead && !state.checked.is_empty();
+                let repo = json!({"full_name":"hhenson/packages"});
+                json!({
+                    "number":8, "user":{"login":if self.case == Case::WrongAuthor {"owner"} else {APP}},
+                    "state":if reported {"closed"} else {"open"}, "merged":reported, "draft":false,
+                    "base":{"sha":main,"repo":repo,"ref":"main"},
+                    "head":{"sha":if changed {UPDATED} else {head},"repo":repo,"ref":"release/tool"},
+                })
+            }
+            "pulls/8/update-branch" => {
+                assert_eq!(args[2], "PUT");
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&input.unwrap()).unwrap(),
+                    json!({"expected_head_sha":HEAD})
+                );
+                assert_eq!((main, head), (OWNER, HEAD));
+                state.updates += 1;
+                state.head = UPDATED;
+                json!({"message":"scheduled"})
+            }
+            "git/ref/heads/main" => {
+                if self.case == Case::LostReadback && main == HEAD && !state.lost {
+                    state.lost = true;
+                    return Err(invalid("remote diagnostic"));
+                }
+                json!({"object":{"sha":main}})
+            }
+            p if p == format!("compare/{main}...{head}?per_page=1") => {
+                let stale = main == OWNER && head == HEAD;
+                json!({"base_commit":{"sha":main}, "merge_base_commit":{"sha":if stale {BASE} else {main}},
+                    "status":if stale {"diverged"} else {"ahead"}})
+            }
+            p if p.starts_with("git/trees/") => {
+                let candidate = p == format!("git/trees/{head}?recursive=1");
+                assert!(candidate || p == format!("git/trees/{main}?recursive=1"));
+                let mut tree = vec![
+                    json!({"path":"Formula/tool.rb","mode":"100644","type":"blob","sha":if candidate {head} else {BASE}}),
+                ];
+                if self.case == Case::OtherPath && candidate {
+                    tree.push(json!({"path":"README","type":"blob","mode":"100644","sha":head}));
+                }
+                json!({"truncated":false,"tree":tree})
+            }
+            p if p == format!("contents/Formula/tool.rb?ref={head}") => {
+                state.formulas.push(head);
+                let formula = if self.case == Case::Bottle {
+                    let stanza = format!(
+                        "  bottle do\n    root_url \"https://github.com/o/source/releases/download/1.0\"\n    sha256 arm64: \"{DIGEST}\"\n  end"
+                    );
+                    crate::tap::place_stanza(FORMULA, &stanza, "  license \"MIT\"\n\n").unwrap()
+                } else {
+                    FORMULA.into()
+                };
+                serde_json::from_str(&super::super::tests::file(&formula)).unwrap()
+            }
+            "pulls/8/commits?per_page=100" => json!([{"sha": OWNER}, {"sha":HEAD}]),
+            p if p == format!("contents/Formula/tool.rb?ref={OWNER}") => {
+                serde_json::from_str(&super::super::tests::file(FORMULA)).unwrap()
+            }
+            p if p.starts_with(&format!("commits/{head}/check-runs?")) => {
+                state.checked.push(head);
+                let pending =
+                    head == UPDATED && state.checked.iter().filter(|&&h| h == UPDATED).count() == 1;
+                let mut runs = vec![json!({
+                    "head_sha":if self.case == Case::StaleCheck {BASE} else {head},
+                    "name":if self.case == Case::MissingCheck {"other"} else {"linux"},
+                    "status":if pending {"in_progress"} else {"completed"}, "conclusion":"success"
+                })];
+                if self.case == Case::FailedCheck {
+                    runs.push(json!({"name":"other","head_sha":head,"status":"completed","conclusion":"failure"}));
+                }
+                json!({"check_runs":runs,"total_count":runs.len()})
+            }
+            p if p.starts_with(&format!("commits/{head}/status?")) => {
+                let failed = self.case == Case::FailedStatus;
+                let statuses = if failed {
+                    vec![json!({"context":"other","state":"failure"})]
+                } else {
+                    vec![]
+                };
+                json!({"sha":head,"statuses":statuses,"total_count":statuses.len(),"state":if failed {"failure"} else {"pending"}})
+            }
+            _ => panic!("unexpected tap operation {args:?}"),
+        };
+        Ok(Output {
+            ok: true,
+            stdout: body.to_string(),
+            ..Default::default()
+        })
+    }
+
+    async fn update_branch_if(
+        &self,
+        update: &BranchUpdate<'_>,
+        guards: &[Guard<'_>],
+    ) -> Result<BranchUpdated> {
+        assert_eq!(update.token, Some("fixture-release"));
+        assert_eq!(update.url, "https://github.com/hhenson/packages.git");
+        assert_eq!(update.branch, "main");
+        assert_eq!(guards.len(), 1);
+        if let Some(barrier) = &self.race {
+            barrier.wait().await;
+        }
+        let mut state = self.state.lock().unwrap();
+        state.pushes += 1;
+        assert_eq!(update.commit, Some(state.head));
+        assert_eq!(
+            update.expected,
+            if state.head == HEAD { BASE } else { OWNER }
+        );
+        if self.case == Case::OwnerMerge && state.pushes == 1 {
+            state.main = OWNER;
+        }
+        if state.main == state.head {
+            return Ok(BranchUpdated::AlreadyThere);
+        }
+        if state.main != update.expected {
+            return Err(invalid("lease refused"));
+        }
+        state.main = state.head;
+        state.moves += 1;
+        if self.case == Case::LostPushReply {
+            return Err(invalid("reply lost"));
+        }
+        Ok(BranchUpdated::Done)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn owner_advances_base_with_fixed_head_then_rerun_refreshes_and_rechecks_once() {
+    let remote = Remote::new(Case::OwnerMerge);
+    let error = remote.run().await.unwrap_err();
+    assert!(error.to_string().contains("rerun"), "{error}");
+    {
+        let s = remote.state.lock().unwrap();
+        assert_eq!((s.main, s.head, s.moves, s.updates), (OWNER, HEAD, 0, 0));
+    }
+    assert_eq!(remote.run().await.unwrap(), 8);
+    let s = remote.state.lock().unwrap();
+    assert_eq!((s.main, s.moves, s.updates), (UPDATED, 1, 1));
+    assert_eq!(s.formulas, [HEAD, UPDATED]);
+    assert_eq!(s.checked, [HEAD, UPDATED, UPDATED]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn readback_is_proof_even_with_lost_reply_and_restart_before_record() {
+    let remote = Remote::new(Case::LostReadback);
+    assert!(remote.run().await.is_err());
+    assert_eq!(remote.run().await.unwrap(), 8);
+    {
+        let state = remote.state.lock().unwrap();
+        assert_eq!((state.moves, state.pushes), (1, 1));
+    }
+    let lost = Remote::new(Case::LostPushReply);
+    assert_eq!(lost.run().await.unwrap(), 8);
+    assert_eq!(lost.state.lock().unwrap().moves, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn racing_commands_both_observe_one_conditional_move() {
+    let mut remote = Remote::new(Case::Clean);
+    remote.race = Some(tokio::sync::Barrier::new(2));
+    let (one, two) = tokio::join!(remote.run(), remote.run());
+    assert_eq!((one.unwrap(), two.unwrap()), (8, 8));
+    let s = remote.state.lock().unwrap();
+    assert_eq!((s.main, s.pushes, s.moves), (HEAD, 2, 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn invalid_identity_tree_checks_or_bottle_never_reach_the_push() {
+    for case in [
+        Case::WrongAuthor,
+        Case::OtherPath,
+        Case::ChangedHead,
+        Case::StaleCheck,
+        Case::MissingCheck,
+        Case::FailedCheck,
+        Case::FailedStatus,
+        Case::NoStanza,
+        Case::FalseMerge,
+    ] {
+        let remote = Remote::new(case);
+        assert!(remote.run().await.is_err());
+        let s = remote.state.lock().unwrap();
+        assert_eq!((s.main, s.pushes, s.updates), (BASE, 0, 0));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn bottle_target_uses_its_own_tag_and_verifies_first_commit() {
+    let remote = Remote::new(Case::Bottle);
+    assert_eq!(remote.run().await.unwrap(), 8);
+    assert_eq!(remote.state.lock().unwrap().main, HEAD);
+}

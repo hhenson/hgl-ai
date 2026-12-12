@@ -204,7 +204,7 @@ impl<G: Gh> VersionPublicPort for GhVersionPort<'_, G> {
     ) -> BoxFuture<'a, Result<PublicationProof>> {
         Box::pin(async move {
             self.api(repo)?;
-            let record = execute::Record::for_publication(self.release.name(repo), version, tag);
+            let record = execute::Record::for_publication(self.release, repo, version, tag);
             let timeout = hgl_ai_config::parse_duration(&self.release.trigger.timeout)
                 .ok_or_else(|| invalid("invalid release timeout"))?;
             let deadline = tokio::time::Instant::now() + timeout;
@@ -216,7 +216,6 @@ impl<G: Gh> VersionPublicPort for GhVersionPort<'_, G> {
                 &self.target,
                 &record,
                 commit,
-                &[],
                 deadline,
                 self.interval,
             )
@@ -243,6 +242,17 @@ mod tests {
             panic!("explicit sources")
         };
         r
+    }
+
+    #[test]
+    fn publication_honours_target_landing_choice() {
+        for land in [false, true] {
+            let text = include_str!("../../../../release.toml")
+                .replace("merge = false", &format!("merge = {land}"));
+            let cfg = crate::release::Config::parse("hgl-ai", &text).unwrap();
+            let record = execute::Record::for_publication(sources(&cfg), "hgl-ai", "1", "1");
+            assert_eq!(record.merge_targets.contains(&"tap".into()), land);
+        }
     }
 
     fn workflows(gh: FakeGh) -> FakeGh {

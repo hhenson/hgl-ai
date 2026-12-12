@@ -159,6 +159,18 @@ Once, before the first release:
 4. Set the repository secret `TAP_APP_PRIVATE_KEY` to the App's private key.
 5. Set `[github.tap] pr_author` to the App's bot login, for example
    `[github.tap] pr_author = "<app-slug>[bot]"`.
+6. For tap verification set `[github.tap] api_token_file` to the fleet App's
+   tap-only grant. For landing also set `push_token_file` to the release App's
+   tap-only grant. The [watcher](release-back-install.md) mints both when
+   configured with two distinct files beside its other runtime tokens.
+   Install both Apps on the tap. Give the fleet grant Contents and Pull requests
+   write, Checks and Commit statuses read, and the release grant Contents write.
+
+A Homebrew target's `checks` lists required check names or status contexts.
+With `merge = true` or the bump merge option the command verifies the formula
+and checks, then advances tap `main` only from the verified base to that head.
+If another change lands first, rerun the release. The command updates a stale
+PR branch and verifies the new head before trying again.
 
 Re-run the same command after an interruption. If main advances before the
 bump lands, close the obsolete bump PR and rerun to plan from the new base.

@@ -94,6 +94,9 @@ pub enum Target {
         branch: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bottle: Option<Bottle>,
+        /// Check run names or status contexts required at the exact head before landing.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        checks: Vec<String>,
         #[serde(default)]
         merge: bool,
     },
@@ -109,8 +112,8 @@ pub enum Checksums {
 #[serde(deny_unknown_fields)]
 pub struct Bottle {
     workflow: String,
-    tag: String,
-    anchor: String,
+    pub tag: String,
+    pub anchor: String,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -408,11 +411,13 @@ impl Target {
                 formula,
                 flow,
                 bottle,
+                checks,
                 template,
                 branch,
                 ..
             } => {
                 check_repo(repo)?;
+                unique(checks.iter().map(String::as_str), text, "tap checks")?;
                 if template.as_deref().is_some_and(|t| !relative_path(t))
                     || branch.as_deref().is_some_and(|b| {
                         b.matches("{version}").count() != 1

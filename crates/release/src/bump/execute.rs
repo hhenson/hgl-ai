@@ -7,9 +7,8 @@ use serde_json::{Value, json};
 use std::time::Duration;
 
 use super::{
-    BumpRepo, PlanOpts, Release, TargetIdentity,
-    config::{TapFlow, Target, TriggerKind},
-    files, get, plan_snapshot, publish,
+    BumpRepo, PlanOpts, Release, TargetIdentity, config::TriggerKind, files, get, plan_snapshot,
+    publish,
 };
 use crate::{
     Error, Result, Settings,
@@ -111,7 +110,7 @@ pub(super) struct Record {
     target: Option<TargetIdentity>,
     revision: u64,
     created: String,
-    merge_targets: Vec<String>,
+    pub(super) merge_targets: Vec<String>,
     head: Option<String>,
     pr: Option<u64>,
     landed: Option<String>,
@@ -151,9 +150,9 @@ impl Record {
     }
 
     /// The fields publication checks read, for a version FORGE-17 publishes at R.
-    pub(super) fn for_publication(name: &str, next: &str, tag: &str) -> Self {
+    pub(super) fn for_publication(release: &Release, repo: &str, next: &str, tag: &str) -> Self {
         Record {
-            name: name.into(),
+            name: release.name(repo).into(),
             base: String::new(),
             current: String::new(),
             next: next.into(),
@@ -161,7 +160,16 @@ impl Record {
             target: None,
             revision: 0,
             created: String::new(),
-            merge_targets: Vec::new(),
+            merge_targets: release
+                .targets
+                .iter()
+                .filter_map(|target| match target {
+                    super::Target::HomebrewTap {
+                        name, merge: true, ..
+                    } => Some(name.clone()),
+                    _ => None,
+                })
+                .collect(),
             head: None,
             pr: None,
             landed: None,
@@ -349,20 +357,9 @@ async fn run<G: Gh, L: LockAcquire, P: LandingProgress>(
     let configuration_revision = req.revision;
     let repo = req.repo;
     let release = req.release;
-    if !matches!(release.trigger.kind, TriggerKind::Tag)
-        || release.trigger.workflows.is_empty()
-        || release.targets.iter().any(|t| {
-            matches!(
-                t,
-                Target::HomebrewTap {
-                    flow: TapFlow::Bottle,
-                    ..
-                }
-            )
-        })
-    {
+    if !matches!(release.trigger.kind, TriggerKind::Tag) || release.trigger.workflows.is_empty() {
         return Err(invalid(
-            "execution supports tag triggers with monitored workflows, GitHub assets and workflow-pr tap targets",
+            "execution supports tag triggers with monitored workflows, GitHub assets and workflow-created tap pull requests",
         ));
     }
     let full = target.full();
@@ -836,7 +833,6 @@ impl<G: Gh> Operation<'_, G> {
                 target,
                 r,
                 &merged,
-                &r.merge_targets,
                 deadline,
                 self.interval,
             )
