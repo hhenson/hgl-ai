@@ -101,6 +101,12 @@ struct Writes {
 }
 
 #[cfg(feature = "integration-tests")]
+enum ReceiptAt {
+    Check(usize),
+    DraftPost,
+}
+
+#[cfg(feature = "integration-tests")]
 struct Github<'a> {
     git: &'a Repo,
     settings: &'a Settings,
@@ -108,7 +114,7 @@ struct Github<'a> {
     moved: AtomicBool,
     green_tip: AtomicBool,
     foreign_writer: AtomicBool,
-    receipt_on_check: Option<(usize, &'a Bus, Note)>,
+    receipt: Option<(ReceiptAt, &'a Bus, Note)>,
 }
 
 #[cfg(feature = "integration-tests")]
@@ -121,7 +127,7 @@ impl<'a> Github<'a> {
             moved: false.into(),
             green_tip: false.into(),
             foreign_writer: false.into(),
-            receipt_on_check: None,
+            receipt: None,
         }
     }
 
@@ -149,17 +155,25 @@ impl Gh for Github<'_> {
     }
 
     async fn exec(&self, args: Vec<String>, stdin: Option<Vec<u8>>) -> Result<Output> {
-        if let Some((read, bus, note)) = &self.receipt_on_check
-            && args.iter().any(|arg| arg.contains("/check-runs"))
-            && self.writes.lock().unwrap().check_reads + 1 == *read
-        {
-            bus.send(note).await.unwrap();
-        }
-        let mut writes = self.writes.lock().unwrap();
         let method = args
             .iter()
             .position(|a| a == "-X")
             .map(|i| args[i + 1].as_str());
+        if let Some((at, bus, note)) = &self.receipt {
+            let send = match at {
+                ReceiptAt::Check(read) => {
+                    args.iter().any(|arg| arg.contains("/check-runs"))
+                        && self.writes.lock().unwrap().check_reads + 1 == *read
+                }
+                ReceiptAt::DraftPost => {
+                    method == Some("POST") && args.iter().any(|arg| arg.ends_with("/pulls"))
+                }
+            };
+            if send {
+                bus.send(note).await.unwrap();
+            }
+        }
+        let mut writes = self.writes.lock().unwrap();
         // A second GitHub profile's calls (#920) name its host (REST under its API, GraphQL
         // beside it); they are counted and served as the default API's are.
         let profile = format!("{}/", crate::testutil::PROFILE_API);
@@ -737,9 +751,14 @@ fn clean_receipt(repo: &Repo, s: &Settings) -> Note {
 
 #[cfg(feature = "integration-tests")]
 #[tokio::test]
-async fn clean_member_arriving_during_either_publication_check_stops_it() {
+async fn clean_member_arriving_during_publication_prevents_opening_the_batch() {
     // Three admission checks, then three before pushing and three before opening the draft.
-    for (read, pushed) in [(6, false), (9, true)] {
+    for (at, pushed, created) in [
+        (ReceiptAt::Check(6), false, 0),
+        (ReceiptAt::Check(9), true, 0),
+        // The draft request is in flight, after the last pre-publication snapshot.
+        (ReceiptAt::DraftPost, true, 1),
+    ] {
         let Some(hub) = hub() else { return };
         let bus = bus(&hub).await;
         let repo = Repo::new(&["one", "two", "three"]);
@@ -748,13 +767,14 @@ async fn clean_member_arriving_during_either_publication_check_stops_it() {
         s.repos.push(REPO.into());
         s.clone_url = repo.url().into();
         let mut gh = Github::new(&repo, &s);
-        gh.receipt_on_check = Some((read, &bus, clean_receipt(&repo, &s)));
+        gh.receipt = Some((at, &bus, clean_receipt(&repo, &s)));
         let err = open(&gh, &s, &bus, REPO, repo.members.clone(), None, false)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("#1 is clean at"), "{err}");
         assert_eq!(repo.head("codex/batch-hgl-ai-1").is_some(), pushed);
-        assert_eq!(gh.writes.lock().unwrap().creates, 0);
+        assert_eq!(gh.writes.lock().unwrap().creates, created);
+        assert!(read(&bus, REPO, 1).await.unwrap().draft_pr.is_none());
         assert!(bus.state_get("decisions.log").await.unwrap().is_none());
         let batch = open(
             &gh,
@@ -768,6 +788,8 @@ async fn clean_member_arriving_during_either_publication_check_stops_it() {
         .await
         .unwrap();
         assert_eq!(batch.draft_pr, Some(DRAFT));
+        assert_eq!(gh.writes.lock().unwrap().creates, 1);
+        assert_eq!(read(&bus, REPO, 1).await.unwrap().draft_pr, Some(DRAFT));
         assert!(
             bus.state_get("decisions.log")
                 .await

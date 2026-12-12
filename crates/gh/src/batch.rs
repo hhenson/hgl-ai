@@ -388,6 +388,11 @@ impl<G: Gh> Service<'_, G> {
         self.verify_draft(&batch, &[&batch.tip]).await?;
         self.verify_members(&batch.main, &batch.members, false)
             .await?;
+        // A receipt can race the draft POST. Reconcile after publication, including
+        // on recovery, before recording the draft as open. On refusal the saved
+        // batch still has no draft number and a retry can adopt the same draft.
+        self.check_clean(&git, &batch, with_clean, Some(lock))
+            .await?;
         self.save(lock, &batch).await?;
         Ok(batch)
     }
