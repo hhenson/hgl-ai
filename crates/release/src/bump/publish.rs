@@ -278,17 +278,13 @@ pub(super) async fn watch<G: Gh>(
 ) -> Result<()> {
     for id in workflow_ids(gh, api, r).await? {
         loop {
-            let page: Value = get(
+            let runs = exec::actions::workflow_runs(
                 gh,
                 &format!(
                     "{api}/actions/workflows/{id}/runs?event=push&head_sha={commit}&per_page=100"
                 ),
-                4 << 20,
             )
             .await?;
-            let runs = page["workflow_runs"]
-                .as_array()
-                .ok_or_else(|| invalid("invalid release workflow runs response"))?;
             // A push of main and the tag may use the same SHA. Require the tag run.
             let runs: Vec<_> = runs
                 .iter()
@@ -755,6 +751,60 @@ mod tests {
             .on("contents/.github/workflows/release.yml", &file(WORKFLOW))
             .on("actions/variables?", &variables.to_string())
             .on("actions/secrets?", &secrets.to_string())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tag_watch_never_advances_on_a_partial_green_result() {
+        let config = crate::release::Config::parse("hgl-ai", CONFIG).unwrap();
+        let crate::release::Entry::Sources(release) = config.select("hgl-ai", None).unwrap() else {
+            panic!("expected explicit version sources")
+        };
+        let path =
+            format!("repos/o/r/actions/workflows/4/runs?event=push&head_sha={MAIN}&per_page=100");
+        let row = |id, status, conclusion| {
+            json!({
+                "id":id, "head_branch":"v1", "head_sha":MAIN, "workflow_id":4, "event":"push",
+                "status":status, "conclusion":conclusion
+            })
+        };
+        let first = json!({"total_count":2,"workflow_runs":[row(1,"completed","success")]});
+        let linked = format!(
+            "HTTP/2 200 OK\r\nLink: <{}/{path}&page=2>; rel=next\r\n\r\n{first}",
+            exec::GITHUB_API_BASE
+        );
+        let gh = || scripted(false).once(&path, &linked);
+        let last = |status, conclusion| {
+            json!({"total_count":2,"workflow_runs":[row(2,status,conclusion)]}).to_string()
+        };
+        for (reader, reason) in [
+            (gh().fail("&page=2", "untrusted"), "could not read all"),
+            (
+                gh().on("&page=2", &last("completed", "failure")),
+                "failed in run 2",
+            ),
+            (gh().on("&page=2", &last("in_progress", "")), "timed out"),
+        ] {
+            let error = watch(
+                &reader,
+                "repos/o/r",
+                release,
+                "v1",
+                MAIN,
+                tokio::time::Instant::now(),
+                Duration::ZERO,
+            )
+            .await
+            .unwrap_err();
+            assert!(error.to_string().contains(reason), "{error}");
+            assert_eq!(
+                reader
+                    .calls()
+                    .iter()
+                    .filter(|call| call.ends_with("&page=2"))
+                    .count(),
+                1
+            );
+        }
     }
 
     #[tokio::test]

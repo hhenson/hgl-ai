@@ -220,15 +220,11 @@ impl<G: Gh + Send> VersionPublicPort for GhVersionPort<'_, G> {
             let mut out = Vec::new();
             for (name, id) in self.release.trigger.workflows.iter().zip(ids.iter()) {
                 let id = *id;
-                let page: Value = get(
+                let runs = crate::exec::actions::workflow_runs(
                     self.app,
                     &format!("{api}/actions/workflows/{id}/runs?head_sha={commit}&per_page=100"),
-                    4 << 20,
                 )
                 .await?;
-                let runs = page["workflow_runs"]
-                    .as_array()
-                    .ok_or_else(|| invalid("invalid release workflow runs response"))?;
                 // Any event: a run by push and one by hand on the tag's ref are both adopted.
                 for run in runs.iter().filter(|r| {
                     r["head_branch"] == tag && r["head_sha"] == commit && r["workflow_id"] == id
@@ -340,13 +336,24 @@ mod tests {
         let s = settings();
         let config = config();
         let release = sources(&config);
-        let runs = json!({"workflow_runs": [
-            {"id": 1, "workflow_id": 7, "head_branch": "2026.12.1", "head_sha": R, "event": "push", "status": "completed", "conclusion": "failure"},
+        let first = json!({"total_count":4,"workflow_runs": [
+            {"id": 1, "workflow_id": 7, "head_branch": "2026.12.1", "head_sha": R, "event": "push", "status": "completed", "conclusion": "failure"}
+        ]});
+        let runs = json!({"total_count":4,"workflow_runs":[
             {"id": 2, "workflow_id": 7, "head_branch": "2026.12.1", "head_sha": R, "event": "workflow_dispatch", "status": "in_progress", "conclusion": null},
             {"id": 3, "workflow_id": 7, "head_branch": "main", "head_sha": R, "event": "push", "status": "completed", "conclusion": "success"},
             {"id": 4, "workflow_id": 8, "head_branch": "2026.12.1", "head_sha": R, "event": "push", "status": "completed", "conclusion": "success"}
         ]});
-        let gh = workflows(FakeGh::default()).on("workflows/7/runs?head_sha=", &runs.to_string());
+        let next = format!(
+            "{}/repos/o/r/actions/workflows/7/runs?head_sha={R}&page=2",
+            crate::exec::GITHUB_API_BASE
+        );
+        let gh = workflows(FakeGh::default())
+            .once(
+                "workflows/7/runs?head_sha=",
+                &format!("HTTP/2 200 OK\r\nLink: <{next}>; rel=next\r\n\r\n{first}"),
+            )
+            .on(&next, &runs.to_string());
         let owner = FakeGh::default().on("user", r#"{"login":"owner-login"}"#);
         let port = GhVersionPort::new(
             &owner,

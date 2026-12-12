@@ -10,6 +10,72 @@ use crate::{Result, invalid, redacted_gh_error};
 
 use super::Gh;
 
+/// Read the complete run list before callers filter by tag or event. A limited
+/// search result or a run repeated across pages cannot prove a green release.
+pub async fn workflow_runs<G: Gh>(gh: &G, path: &str) -> Result<Vec<serde_json::Value>> {
+    use crate::forge::http::{Flow, Links, Pages, Paging, Reply};
+    #[derive(Deserialize)]
+    struct Page {
+        total_count: usize,
+        workflow_runs: Vec<serde_json::Value>,
+    }
+
+    let base = path
+        .split_once("/repos/")
+        .map_or(super::API_ORIGIN, |(base, _)| base);
+    let mut pages = Pages::new(
+        path.to_owned(),
+        Paging {
+            what: "release workflow runs",
+            links: Links::Checked(base),
+            max_pages: super::MAX_PAGES,
+            max_total: 32 << 20,
+            over_cap: None,
+        },
+    );
+    let mut runs = Vec::new();
+    let mut ids = BTreeSet::new();
+    let mut total = None;
+    while let Some(url) = pages.next_url()? {
+        let raw = gh
+            .read_bounded_page(&url, true, 4 << 20)
+            .await
+            .map_err(redacted_gh_error(
+                "could not read all release workflow runs",
+            ))?;
+        let reply = Reply::from_included(&raw);
+        if reply.status != 200 {
+            return Err(invalid("could not read all release workflow runs"));
+        }
+        pages.receive(&reply)?;
+        let page: Page = serde_json::from_str(&reply.body)
+            .map_err(|_| invalid("invalid release workflow runs response"))?;
+        if *total.get_or_insert(page.total_count) != page.total_count {
+            return Err(invalid(
+                "release workflow run count changed during pagination",
+            ));
+        }
+        for run in page.workflow_runs {
+            if !run["head_sha"].is_string() || !run["event"].is_string() {
+                return Err(invalid("missing release workflow run identity"));
+            }
+            let id = run["id"]
+                .as_u64()
+                .filter(|id| *id > 0)
+                .ok_or_else(|| invalid("invalid release workflow run ID"))?;
+            if !ids.insert(id) {
+                return Err(invalid("duplicate release workflow run ID"));
+            }
+            runs.push(run);
+        }
+        pages.advance(&reply, Flow::Follow)?;
+    }
+    if total != Some(runs.len()) {
+        return Err(invalid("incomplete release workflow runs"));
+    }
+    Ok(runs)
+}
+
 /// One configured tag workflow: its Actions ID and file path.
 #[derive(Debug, Clone)]
 pub struct WorkflowPath {

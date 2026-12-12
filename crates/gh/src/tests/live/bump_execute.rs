@@ -269,7 +269,7 @@ impl Gh for Github {
                 x if x.starts_with("contents/.github/workflows/") => blob(WORKFLOW),
                 x if x.contains("/runs?status=") => json!({"workflow_runs":[]}),
                 x if x.contains("/runs?event=") => {
-                    json!({"workflow_runs":[{"event":"push","head_branch":"main","head_sha":MERGE,"workflow_id":4,"status":"completed","conclusion":"success"},{"event":"push","head_branch":"v1.2.4","head_sha":MERGE,"workflow_id":4,"id":5,"status":"completed","conclusion":if r.fail_workflow{"failure"}else{"success"}}]})
+                    json!({"total_count":2,"workflow_runs":[{"id":3,"event":"push","head_branch":"main","head_sha":MERGE,"workflow_id":4,"status":"completed","conclusion":"success"},{"event":"push","head_branch":"v1.2.4","head_sha":MERGE,"workflow_id":4,"id":5,"status":"completed","conclusion":if r.fail_workflow{"failure"}else{"success"}}]})
                 }
                 x if x.starts_with("pulls?") => {
                     if tap || r.prs > 0 {
