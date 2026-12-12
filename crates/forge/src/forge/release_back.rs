@@ -491,9 +491,24 @@ pub struct ProfileRoutingPort {
     gh_factory: Option<GhFactory>,
 }
 
-enum VersionFork {
-    Github(Box<GithubProvider<GhCli>>),
-    Forgejo(Box<super::forgejo::ForgejoForge<'static>>),
+pub(super) fn verified_closed_pull(
+    found: super::PullIdentity,
+    full: &str,
+    number: u64,
+    branch: &str,
+    head: &str,
+) -> bool {
+    let pr = found.pr;
+    pr.state == "closed"
+        && !pr.merged
+        && pr.number == number
+        && pr.branch == branch
+        && pr.head == head
+        && pr.base == "main"
+        && pr.head_is_on(full)
+        && found
+            .base_repo
+            .is_some_and(|b| b.eq_ignore_ascii_case(full))
 }
 
 impl ProfileRoutingPort {
@@ -663,32 +678,14 @@ impl ProfileRoutingPort {
 
     /// Read working metadata using the release service's fork credential.
     /// Never fall back to an ambient login or the public App.
-    fn version_fork(&self, repo: &str) -> Result<VersionFork> {
+    fn version_fork(&self, repo: &str) -> Result<Box<dyn ReleaseForgePort>> {
         if self.role != PortRole::WorkingFork {
             return Err(invalid("version gate requires the working forge"));
         }
         let target = self.resolved_target(repo)?;
-        let file = self
-            .credential_file_for(&target)
+        self.credential_file_for(&target)
             .ok_or_else(|| Error::Auth("missing working release credential".into()))?;
-        let target = super::ResolvedRepo::from_config(target);
-        match target.provider {
-            ForgeProvider::Github => Ok(VersionFork::Github(Box::new(GithubProvider::new_http(
-                target.owner,
-                target.api_base,
-                target.clone_url,
-                Some(read_token_file(file)?),
-            )?))),
-            ForgeProvider::Forgejo => {
-                let credential = super::RoleCredential {
-                    token_file: Some(hgl_ai_config::expand(file)?),
-                    ..Default::default()
-                };
-                Ok(VersionFork::Forgejo(Box::new(super::forgejo_provider(
-                    target, credential,
-                )?)))
-            }
-        }
+        self.provider_for(repo)
     }
 
     fn provider_for(&self, repo: &str) -> Result<Box<dyn ReleaseForgePort>> {
@@ -750,12 +747,13 @@ impl ProfileRoutingPort {
                         resolved.profile_id
                     ))
                 })?;
-                Ok(Box::new(ForgejoProvider::new(
-                    resolved.owner,
+                let provider = ForgejoProvider::new(
+                    resolved.owner.clone(),
                     api_base.to_string(),
                     effective_clone,
                     token,
-                )?))
+                )?;
+                Ok(Box::new(provider.with_profile(resolved, token_file)))
             }
             ForgeProvider::Github => {
                 let api_base = require_github_api_base(api_base_opt, &resolved.profile_id)?;
@@ -794,18 +792,7 @@ impl ProfileRoutingPort {
 
 impl ReleaseForgePort for ProfileRoutingPort {
     fn check_version_blockers<'a>(&'a self, repo: &'a str) -> BoxFuture<'a, Result<()>> {
-        Box::pin(async move {
-            let blocked = match self.version_fork(repo)? {
-                VersionFork::Github(fork) => fork.release_blocked(repo).await?,
-                VersionFork::Forgejo(fork) => fork.release_blocked(repo).await?,
-            };
-            if blocked {
-                return Err(invalid(
-                    "open release-blocker issue or PR; land or resolve it before release",
-                ));
-            }
-            Ok(())
-        })
+        Box::pin(async move { self.version_fork(repo)?.check_version_blockers(repo).await })
     }
 
     fn closed_version_pull<'a>(
@@ -815,24 +802,10 @@ impl ReleaseForgePort for ProfileRoutingPort {
         branch: &'a str,
         head: &'a str,
     ) -> BoxFuture<'a, Result<bool>> {
-        use super::Forge;
         Box::pin(async move {
-            let full = self.version_target(repo)?.full_name();
-            let found = match self.version_fork(repo)? {
-                VersionFork::Github(fork) => fork.pull_identity(repo, number).await?,
-                VersionFork::Forgejo(fork) => fork.pull_identity(repo, number).await?,
-            };
-            let pr = found.pr;
-            Ok(pr.state == "closed"
-                && !pr.merged
-                && pr.number == number
-                && pr.branch == branch
-                && pr.head == head
-                && pr.base == "main"
-                && pr.head_is_on(&full)
-                && found
-                    .base_repo
-                    .is_some_and(|b| b.eq_ignore_ascii_case(&full)))
+            self.version_fork(repo)?
+                .closed_version_pull(repo, number, branch, head)
+                .await
         })
     }
 

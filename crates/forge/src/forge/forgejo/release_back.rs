@@ -28,6 +28,7 @@ pub struct ForgejoProvider {
     owner: String,
     clone_url_template: String,
     token: Option<String>,
+    version_profile: Option<(ResolvedRepo, String)>,
 }
 
 impl ForgejoProvider {
@@ -46,7 +47,32 @@ impl ForgejoProvider {
             owner,
             clone_url_template,
             token,
+            version_profile: None,
         })
+    }
+
+    pub(in crate::forge) fn with_profile(
+        mut self,
+        target: ResolvedRepo,
+        file: Option<&str>,
+    ) -> Self {
+        self.version_profile = file.map(|file| (target, file.to_owned()));
+        self
+    }
+
+    fn version_fork(&self) -> Result<super::ForgejoForge<'static>> {
+        let (target, file) = self
+            .version_profile
+            .as_ref()
+            .ok_or_else(|| Error::Auth("missing working release credential".into()))?;
+        let credential = super::super::RoleCredential {
+            token_file: Some(hgl_ai_config::expand(file)?),
+            ..Default::default()
+        };
+        super::super::forgejo_provider(
+            super::super::ResolvedRepo::from_config(target.clone()),
+            credential,
+        )
     }
 
     /// One `GET` of `url`, checked against the API base first.
@@ -252,6 +278,37 @@ struct ForgejoPr {
 }
 
 impl ReleaseForgePort for ForgejoProvider {
+    fn check_version_blockers<'a>(&'a self, repo: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            if self.version_fork()?.release_blocked(repo).await? {
+                return Err(invalid(
+                    "open release-blocker issue or PR; land or resolve it before release",
+                ));
+            }
+            Ok(())
+        })
+    }
+
+    fn closed_version_pull<'a>(
+        &'a self,
+        repo: &'a str,
+        number: u64,
+        branch: &'a str,
+        head: &'a str,
+    ) -> BoxFuture<'a, Result<bool>> {
+        Box::pin(async move {
+            use crate::forge::Forge;
+            let found = self.version_fork()?.pull_identity(repo, number).await?;
+            Ok(super::super::release_back::verified_closed_pull(
+                found,
+                &format!("{}/{repo}", self.owner),
+                number,
+                branch,
+                head,
+            ))
+        })
+    }
+
     fn git_endpoint(&self, repo: &str) -> Result<GitEndpoint> {
         let url =
             hgl_ai_config::forge::render_clone_url(&self.clone_url_template, &self.owner, repo);

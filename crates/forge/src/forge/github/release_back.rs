@@ -177,7 +177,7 @@ impl<G: Gh> GithubProvider<G> {
         Ok(Some((value, next_link)))
     }
 
-    pub(in crate::forge) async fn release_blocked(&self, repo: &str) -> Result<bool> {
+    async fn release_blocked(&self, repo: &str) -> Result<bool> {
         let url = format!(
             "{}/repos/{}/{repo}/issues?state=open&labels=release-blocker&per_page=1",
             self.api_base, self.owner
@@ -192,11 +192,7 @@ impl<G: Gh> GithubProvider<G> {
         Ok(!items.is_empty() || next.is_some())
     }
 
-    pub(in crate::forge) async fn pull_identity(
-        &self,
-        repo: &str,
-        number: u64,
-    ) -> Result<crate::forge::PullIdentity> {
+    async fn pull_identity(&self, repo: &str, number: u64) -> Result<crate::forge::PullIdentity> {
         let url = format!(
             "{}/repos/{}/{repo}/pulls/{number}",
             self.api_base, self.owner
@@ -323,6 +319,36 @@ struct GithubPr {
 }
 
 impl<G: Gh + Send + Sync> ReleaseForgePort for GithubProvider<G> {
+    fn check_version_blockers<'a>(&'a self, repo: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            if self.release_blocked(repo).await? {
+                return Err(invalid(
+                    "open release-blocker issue or PR; land or resolve it before release",
+                ));
+            }
+            Ok(())
+        })
+    }
+
+    fn closed_version_pull<'a>(
+        &'a self,
+        repo: &'a str,
+        number: u64,
+        branch: &'a str,
+        head: &'a str,
+    ) -> BoxFuture<'a, Result<bool>> {
+        Box::pin(async move {
+            let found = self.pull_identity(repo, number).await?;
+            Ok(super::super::release_back::verified_closed_pull(
+                found,
+                &format!("{}/{repo}", self.owner),
+                number,
+                branch,
+                head,
+            ))
+        })
+    }
+
     fn git_endpoint(&self, repo: &str) -> Result<GitEndpoint> {
         let url =
             hgl_ai_config::forge::render_clone_url(&self.clone_url_template, &self.owner, repo);
