@@ -81,20 +81,28 @@ impl Tap<'_> {
         let owner = self.target.owner();
         let author = s.tap.pr_author_or(owner);
         let path = format!("Formula/{}.rb", self.formula);
-        let target = crate::tap::sha256_hex(
-            json!([
-                self.target.identity(),
-                self.branch,
-                path,
-                author,
-                self.expected,
-                self.bottle,
-                self.digest,
-                self.checks
-            ])
-            .to_string()
-            .as_bytes(),
-        );
+        // Bind recovery to the destination and verified contents. A profile
+        // name is a local alias and can change when the working entry goes.
+        let fingerprint = |profile_id: &str| {
+            let mut identity = self.target.identity();
+            identity.profile_id = profile_id.to_owned();
+            identity.repo.make_ascii_lowercase();
+            crate::tap::sha256_hex(
+                json!([
+                    identity,
+                    self.branch,
+                    path,
+                    author,
+                    self.expected,
+                    self.bottle,
+                    self.digest,
+                    self.checks
+                ])
+                .to_string()
+                .as_bytes(),
+            )
+        };
+        let target = fingerprint("");
         // Only a prior, fully verified pair can explain an already-landed head.
         // Once confirmed, even a later main advance or branch deletion is harmless.
         let recovery = if self.land
@@ -104,7 +112,17 @@ impl Tap<'_> {
                 .map_err(|_| invalid("invalid tap landing progress"))?;
             hgl_ai_proto::check_head(&previous.base)?;
             hgl_ai_proto::check_head(&previous.head)?;
-            if previous.target != target || previous.base == previous.head || previous.number == 0 {
+            // #1849 included the working profile id. Try its legacy or
+            // configured aliases without relaxing any destination field.
+            let matches = previous.target == target
+                || std::iter::once("legacy")
+                    .chain(
+                        s.forge
+                            .iter()
+                            .flat_map(|f| f.profiles.keys().map(String::as_str)),
+                    )
+                    .any(|id| previous.target == fingerprint(id));
+            if !matches || previous.base == previous.head || previous.number == 0 {
                 return Err(invalid(
                     "tap landing progress differs from the verified target",
                 ));

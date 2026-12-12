@@ -56,29 +56,18 @@ fn archives(target: &Target, version: &str) -> Vec<(String, String)> {
     result
 }
 
-/// Resolve and authorize a Homebrew tap target against the source release's host and owner
-/// credential so unsupported providers or cross-host taps fail before any tag is pushed.
+/// The tap is a sibling of the resolved public source, including for a direct bump.
 pub(super) fn resolve_authorized_tap<G: Gh>(
     gh: &G,
     repo_target: &BumpRepo,
     s: &Settings,
     tap_repo: &str,
 ) -> Result<BumpRepo> {
-    // The tap has no working-forge entry. Release-back has an explicit public
-    // profile. A direct GitHub bump already resolved the public source.
-    let resolved = if let Some(profile) = &s.release_profile {
-        crate::forge::ResolvedRepo::from_config(profile.for_repo(tap_repo, None))
-    } else {
-        let mut tap = repo_target.resolved.clone();
-        tap.repo = tap_repo.to_owned();
-        // Let resolved_git_url derive the sibling URL from the same HTTPS origin.
-        tap.clone_url.clear();
-        tap
-    };
+    let mut resolved = repo_target.resolved.clone();
+    resolved.repo = hgl_ai_proto::repo_key(tap_repo);
+    // Derive a sibling URL from the same HTTPS origin, never the source's clone URL.
+    resolved.clone_url.clear();
     let tap_target = BumpRepo::from_resolved(resolved)?;
-    if !tap_target.host().eq_ignore_ascii_case(repo_target.host()) {
-        return Err(crate::Error::Unsupported("homebrew_tap_cross_host".into()));
-    }
     if !tap_repo.eq_ignore_ascii_case(&s.tap.repo) {
         return Err(invalid("homebrew tap target differs from github.tap.repo"));
     }
@@ -717,9 +706,15 @@ esac
         let s = Settings::from_config(&cfg).unwrap();
         assert!(!s.resolved_repos.contains_key("packages"));
         assert!(!s.github_serves_any());
-        let public =
-            ResolvedRepo::from_config(s.release_profile.as_ref().unwrap().for_repo("app", None));
-        cfg.release = None;
+        let providers = crate::release_back::port::providers_from_settings(&s, None, None);
+        let public = ResolvedRepo::from_config(providers.public.resolved_target("app").unwrap());
+        // A direct bump coexists with an unrelated release-back owner on this host.
+        cfg.release.as_mut().unwrap().repos.remove("app");
+        let forge = cfg.forge.as_mut().unwrap();
+        let mut other = forge.profiles["github"].clone();
+        other.owner = "unrelated".into();
+        forge.profiles.insert("other".into(), other);
+        cfg.release.as_mut().unwrap().profile = Some("other".into());
         cfg.forge.as_mut().unwrap().repos.insert(
             "app".into(),
             hgl_ai_config::ForgeRepoOverride {
@@ -749,7 +744,7 @@ checksums="sha256"
 [[target]]
 name="tap"
 kind="homebrew-tap"
-repo="packages"
+repo="Packages"
 formula="tool"
 flow="workflow-pr"
 "#,
@@ -886,7 +881,8 @@ flow="workflow-pr"
         };
         let verify = async |s: &Settings, author: &str| {
             let gh = gh_for(author);
-            let target = BumpRepo::resolve(s, "homebrew-hgraph").unwrap();
+            let source = BumpRepo::resolve(s, "hgl-ai").unwrap();
+            let target = resolve_authorized_tap(&gh, &source, s, "homebrew-hgraph").unwrap();
             let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
             let tap = tap::Tap {
                 target: &target,

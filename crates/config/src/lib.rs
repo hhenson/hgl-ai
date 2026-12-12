@@ -1198,6 +1198,14 @@ impl Config {
         let Some(f) = &self.forge_install else {
             return Ok(None);
         };
+        if f.repos
+            .iter()
+            .any(|repo| repo.eq_ignore_ascii_case(&self.github.tap.repo))
+        {
+            return Err(ConfigError::Invalid(
+                "forge_install.repos: the tap is a publication target only".into(),
+            ));
+        }
         let target = match (&f.profile, &self.forge) {
             (Some(id), Some(_)) => {
                 let p = self.resolve_forge_profile(id)?;
@@ -1456,6 +1464,13 @@ impl Config {
                 return Err(ConfigError::Invalid(format!(
                     "release.repos.{tap}: the tap is a publication target only"
                 )));
+            }
+            for (repo, mapping) in &release.repos {
+                if let Some((path, _)) = mapping.pins.iter().find(|(_, target)| *target == tap) {
+                    return Err(ConfigError::Invalid(format!(
+                        "release.repos.{repo}.pins.{path}: the tap is a publication target only"
+                    )));
+                }
             }
             if let Some(profile_id) = &release.profile {
                 let exists = self

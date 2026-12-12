@@ -665,10 +665,7 @@ pub(super) fn repo_gh(
     repo: &str,
     launch: GhLaunch,
 ) -> anyhow::Result<GhCli> {
-    anyhow::ensure!(
-        !repo.eq_ignore_ascii_case(&s.tap.repo),
-        "the tap is a publication target only"
-    );
+    s.ensure_not_tap(repo).map_err(lift)?;
     if !s.github_serves(repo) {
         return Ok(GhCli::no_github());
     }
@@ -1226,6 +1223,28 @@ async fn run_github_inner(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     }
     let cfg = ctx.load_config()?;
     let s = Settings::from_config(&cfg)?;
+    // Train and release watch bypass repo_gh. Reject overrides before
+    // authentication or opening a hub connection, even for read-only commands.
+    match args.cmd.as_ref() {
+        Cmd::Train {
+            cmd:
+                Some(
+                    TrainCmd::Status { repo }
+                    | TrainCmd::Drop { repo, .. }
+                    | TrainCmd::Order { repo, .. },
+                ),
+            ..
+        }
+        | Cmd::Train {
+            repo: Some(repo), ..
+        } => s.ensure_not_tap(repo).map_err(lift)?,
+        Cmd::Release {
+            cmd: ReleaseCmd::Watch { repo, .. },
+        } => s
+            .ensure_not_tap(repo.as_deref().unwrap_or(&s.release.repo))
+            .map_err(lift)?,
+        _ => {}
+    }
     if let Cmd::Labels {
         cmd: LabelsCmd::Show { repo, .. },
     } = args.cmd.as_ref()
@@ -1920,6 +1939,41 @@ fn tap_check(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn tap_overrides_fail_before_authentication_or_hub_access() {
+        use clap::Parser;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut cfg = hgl_ai_config::Config::new("test");
+        cfg.github.tap.repo = "packages".into();
+        cfg.save(&path).unwrap();
+        let ctx = Ctx {
+            config_path: Some(path),
+            json: false,
+        };
+        for command in [
+            "train packages",
+            "train status Packages",
+            "train drop packages 7",
+            "train order packages show",
+            "train order packages set 7",
+            "release watch SHA --repo packages --dry-run",
+            "bump packages --dry-run",
+        ] {
+            let argv = ["hgl-ai", "gh"]
+                .into_iter()
+                .chain(command.split_whitespace());
+            let crate::Command::Gh(args) = crate::Cli::try_parse_from(argv).unwrap().command else {
+                unreachable!()
+            };
+            let err = run(&ctx, args).await.unwrap_err();
+            assert!(
+                err.to_string().contains("publication target"),
+                "{command}: {err:#}"
+            );
+        }
+    }
 
     /// A fleet of `alpha` on Forgejo and `beta` on GitHub (hgl-ai#1220).
     fn mixed_fleet(

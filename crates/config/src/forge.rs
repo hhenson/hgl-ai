@@ -258,8 +258,7 @@ impl ResolvedProfile {
         render_clone_url(&self.clone_url, &self.owner, repo)
     }
 
-    /// Render this profile for one repository, including publication-only destinations.
-    pub fn for_repo(&self, repo: &str, owner_override: Option<&str>) -> ResolvedRepo {
+    fn for_repo(&self, repo: &str, owner_override: Option<&str>) -> ResolvedRepo {
         let owner = owner_override.unwrap_or(&self.owner);
         ResolvedRepo {
             repo: repo.into(),

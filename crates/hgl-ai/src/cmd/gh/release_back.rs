@@ -118,6 +118,7 @@ pub(super) async fn watch(
 pub(super) async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     let cfg = ctx.load_config()?;
     let settings = Settings::from_config(&cfg)?;
+    settings.ensure_not_tap(&args.repo).map_err(lift)?;
     let bus = Bus::connect(&cfg).await?;
     let store = BusReleaseStore::new(&bus);
     let providers = release_providers(&cfg, &settings);
@@ -269,6 +270,7 @@ impl Owner {
     async fn connect(ctx: &Ctx, repo: &str, publishing: bool) -> anyhow::Result<Self> {
         let cfg = ctx.load_config()?;
         let settings = Settings::from_config(&cfg)?;
+        settings.ensure_not_tap(repo).map_err(lift)?;
         let bus = Bus::connect(&cfg).await?;
         let providers = release_providers(&cfg, &settings);
         let (config, revision, name) = if publishing {

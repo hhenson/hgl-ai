@@ -120,6 +120,16 @@ anchor = "here"
                 "release.repos.packages",
                 format!("{base}[release.repos.packages]"),
             ),
+            (
+                "forge_install.repos",
+                format!(
+                    "{base}[forge_install]\nproduct='forgejo'\nlts_line='15'\nversion='15.0.1'\nurl='https://forge.example.test'\nbinary='/bin/forgejo'\nrepos=['packages']"
+                ),
+            ),
+            (
+                "release.repos.app.pins.lib",
+                format!("{base}[release.repos.app.pins]\nlib='packages'"),
+            ),
             ("source_repo", format!("{base}source_repo = 'app'")),
             (
                 "bottle_workflow",

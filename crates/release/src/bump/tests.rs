@@ -70,6 +70,19 @@ fn opts(entry: &Entry) -> PlanOpts<'_> {
 }
 
 #[tokio::test]
+async fn tap_cannot_be_a_bump_source_even_for_a_preview() {
+    let file = Config::parse("hgl-ai", CONFIG).unwrap();
+    let gh = ReadOnly(FakeGh::default());
+    let s = settings();
+    let mut options = opts(file.select("hgl-ai", None).unwrap());
+    let repo = s.tap.repo.to_ascii_uppercase();
+    options.repo = &repo;
+    let error = plan(&gh, &s, options).await.err().unwrap();
+    assert!(error.to_string().contains("publication target"), "{error}");
+    assert!(gh.0.calls().is_empty());
+}
+
+#[tokio::test]
 async fn plan_uses_all_version_sources_at_one_main_and_all_tag_pages() {
     let file = Config::parse("hgl-ai", CONFIG).unwrap();
     let release = file.select("hgl-ai", None).unwrap();
