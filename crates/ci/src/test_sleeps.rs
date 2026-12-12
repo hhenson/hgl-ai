@@ -142,10 +142,37 @@ fn braces_open(code: &str) -> usize {
         .saturating_sub(code.matches('}').count())
 }
 
+/// Whether the wait at `at`, in the `if` condition of the statement at `start`, is
+/// skipped only as the loop ends: its block leaves, every `||` before the wait
+/// joins whole operands of the condition, and no `&&` follows the last.
+fn skipped_only_on_exit(block: &str, start: usize, at: usize) -> bool {
+    let Some(keyword) = re!(r"^\s*if\b").find(&block[start..at]) else {
+        return false;
+    };
+    let condition = &block[start + keyword.end()..at];
+    let mut operand = None;
+    for (offset, or) in condition.match_indices("||") {
+        let before = &condition[..offset];
+        // Inside parentheses the `||` may be negated or joined to a `&&`.
+        if before.matches('(').count() != before.matches(')').count() {
+            return false;
+        }
+        operand = Some(offset + or.len());
+    }
+    operand.is_some_and(|operand| !condition[operand..].contains("&&"))
+        && block_body(block, start + keyword.end()).is_some_and(|(open, end)| {
+            let taken = &block[open..end];
+            !re!(r"\bcontinue\b").is_match(taken)
+                && re!(r"\b(?:break|return)\b")
+                    .find_iter(taken)
+                    .any(|exit| braces_open(&taken[..exit.start()]) == 1)
+        })
+}
+
 /// Whether each retry waits for an event: a blocking or awaited receive in the
 /// loop's condition or directly in its body, which no path to the next pass skips.
-/// A wait in a branch or a nested block, after `||`, `else` or `continue`, and any
-/// other await, leave the loop spinning.
+/// A wait in a branch or a nested block, after `else` or `continue`, short-circuited
+/// on the way to another pass, and any other await, leave the loop spinning.
 fn event_gated(header: &str, block: &str) -> Result<bool> {
     let wait = re!(
         r"\.\s*(?:recv|wait|wait_while)\s*\(|\.\s*(?:notified|changed|next|next_line|next_message|accept|join_next|wait_for|acquire|acquire_owned)\s*\([^;{}]*\)\s*\.\s*await\b|\.\s*(?:read|read_exact|read_buf|read_line)\s*\(\s*&mut\b[^;{}]*\)\s*\.\s*await\b"
@@ -154,10 +181,12 @@ fn event_gated(header: &str, block: &str) -> Result<bool> {
     let tested = |at: usize| braces_open(&header[..at]) == 0 && !header[..at].contains("||");
     let direct = |at: usize| {
         let before = &block[..at];
-        let statement = &before[before.rfind([';', '{', '}']).map_or(0, |end| end + 1)..];
+        let start = before.rfind([';', '{', '}']).map_or(0, |end| end + 1);
+        let statement = &before[start..];
         braces_open(before) == 1
-            && !re!(r"\|\||&&|\belse\b").is_match(statement)
+            && !re!(r"\belse\b").is_match(statement)
             && !re!(r"\bcontinue\b").is_match(before)
+            && (!re!(r"\|\||&&").is_match(statement) || skipped_only_on_exit(block, start, at))
     };
     if wait.find_iter(header).any(|found| tested(found.start()))
         || wait.find_iter(block).any(|found| direct(found.start()))
