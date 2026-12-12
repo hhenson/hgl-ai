@@ -1092,3 +1092,118 @@ async fn assignment_keyed_to_pr_uses_its_head_branch() {
     assert_eq!(f.start, head);
     stop(tx, j).await;
 }
+
+/// hgl-ai#1769: the review requests of a review set, one note per member.
+fn set_reviews(members: &[(u64, &str)]) -> Vec<Note> {
+    let set = hgl_ai_proto::ReviewSet {
+        id: 40,
+        members: members
+            .iter()
+            .map(|(pr, head)| hgl_ai_proto::SetMember {
+                pr: *pr,
+                head: (*head).to_owned(),
+            })
+            .collect(),
+    };
+    members
+        .iter()
+        .map(|(pr, head)| {
+            let mut r = note(Kind::Review, "r1", *pr, "[coord] Review");
+            r.head = Some((*head).to_owned());
+            r.review = Some(hgl_ai_proto::ReviewStamp {
+                round: 1,
+                earlier: None,
+                findings: Vec::new(),
+                set: Some(set.clone()),
+            });
+            r.validate().unwrap();
+            r
+        })
+        .collect()
+}
+
+/// Two pushed branches, one commit each, for review heads.
+fn pushed_heads(h: &H) -> (String, String) {
+    let push = |branch: &str, file: &str| {
+        h.git
+            .run(
+                &h.seed,
+                ["checkout", "--quiet", "-B", branch, "origin/main"],
+            )
+            .unwrap();
+        let head = commit(&h.git, &h.seed, file, branch, branch);
+        h.git
+            .run(&h.seed, ["push", "--quiet", "origin", branch])
+            .unwrap();
+        head
+    };
+    (push("set-a", "a.txt"), push("set-b", "b.txt"))
+}
+
+/// hgl-ai#1769: a review set's notes run one turn, in the first member's review tree, with
+/// a review tree for each other member beside it; the first tree's task lists them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_review_set_runs_one_turn_with_a_review_tree_for_each_member() {
+    let h = harness();
+    let (a_head, b_head) = pushed_heads(&h);
+    h.script("claude", &format!("cat '{}'", fixture("claude-ok.jsonl")));
+    let (tx, j) = h.start(&["r1"]);
+    let notes = set_reviews(&[(5, &a_head), (6, &b_head)]);
+    // The second member's note first: the turn still runs in the first listed member's tree.
+    let b = h.bus.push("r1", notes[1].clone());
+    let a = h.bus.push("r1", notes[0].clone());
+    eventually("both acked", || {
+        h.bus.events(a) == [Ev::Ack] && h.bus.events(b) == [Ev::Ack]
+    })
+    .await;
+    let calls = h.calls("claude");
+    assert_eq!(calls.len(), 1, "one turn for the set");
+    let first = h.work().join("r1/demo-5-review");
+    let second = h.work().join("r1/demo-6-review");
+    assert_eq!(calls[0].cwd, first.join("src").display().to_string());
+    assert!(
+        calls[0].stdin.contains("reviews a set of 2"),
+        "{}",
+        calls[0].stdin
+    );
+    assert!(calls[0].stdin.contains(&format!("demo#6 at {b_head}")));
+    assert!(
+        calls[0]
+            .stdin
+            .contains(&second.join("src").display().to_string())
+    );
+    let task = hgl_ai_tree::read_task(&first).unwrap();
+    assert_eq!(
+        task.set,
+        [hgl_ai_proto::SetMember {
+            pr: 6,
+            head: b_head.clone()
+        }]
+    );
+    let other = hgl_ai_tree::read_task(&second).unwrap();
+    assert!(other.review);
+    assert_eq!(other.head.as_deref(), Some(b_head.as_str()));
+    let trees = h.bus.trees();
+    assert!(trees.contains_key("build-1.r1.demo-5-review"));
+    assert!(trees.contains_key("build-1.r1.demo-6-review"));
+    stop(tx, j).await;
+}
+
+/// hgl-ai#1769: a set whose other notes do not come starts with the ones that did, once
+/// its gather time has passed, and makes no tree for the missing member.
+#[tokio::test(start_paused = true)]
+async fn a_review_set_waits_for_its_other_notes_then_starts_with_those_that_came() {
+    let mut h = harness();
+    h.opts.set_gather = Duration::from_secs(5);
+    let (a_head, b_head) = pushed_heads(&h);
+    h.script("claude", &format!("cat '{}'", fixture("claude-ok.jsonl")));
+    let (tx, j) = h.start(&["r1"]);
+    let notes = set_reviews(&[(5, &a_head), (6, &b_head)]);
+    let a = h.bus.push("r1", notes[0].clone());
+    let waited = paused_until("the set's turn starts", || h.calls("claude").len() == 1).await;
+    assert!(waited >= Duration::from_secs(5), "started after {waited:?}");
+    paused_until("acked", || h.bus.events(a) == [Ev::Ack]).await;
+    assert!(h.work().join("r1/demo-5-review").exists());
+    assert!(!h.work().join("r1/demo-6-review").exists());
+    stop(tx, j).await;
+}

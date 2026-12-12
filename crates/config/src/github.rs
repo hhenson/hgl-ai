@@ -47,7 +47,7 @@ impl ImplementorPool {
 }
 
 /// The reviewer pool for one repository: `[github.review_pools.<repo>]`.
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReviewPool {
     /// Fallback when the routed tier has no configured list.
@@ -62,6 +62,52 @@ pub struct ReviewPool {
     /// The controller handles all review routing for this repository.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub manual: bool,
+    /// Minutes a review set waits from its first Ready before it is sent (hgl-ai#1769).
+    /// 0 sends each Ready at once.
+    #[serde(
+        default = "default_review_window_minutes",
+        skip_serializing_if = "is_default_review_window_minutes"
+    )]
+    pub review_window_minutes: u32,
+    /// Members that make a review set full: it is sent then, before its window ends.
+    #[serde(
+        default = "default_review_set_max",
+        skip_serializing_if = "is_default_review_set_max"
+    )]
+    pub review_set_max: u32,
+}
+
+/// Most members a review set may hold, whatever `review_set_max` says.
+pub const REVIEW_SET_LIMIT: u32 = 16;
+
+fn default_review_window_minutes() -> u32 {
+    10
+}
+
+fn is_default_review_window_minutes(value: &u32) -> bool {
+    *value == default_review_window_minutes()
+}
+
+fn default_review_set_max() -> u32 {
+    5
+}
+
+fn is_default_review_set_max(value: &u32) -> bool {
+    *value == default_review_set_max()
+}
+
+impl Default for ReviewPool {
+    fn default() -> Self {
+        ReviewPool {
+            seats: Vec::new(),
+            tier1: None,
+            tier2: None,
+            tier3: None,
+            manual: false,
+            review_window_minutes: default_review_window_minutes(),
+            review_set_max: default_review_set_max(),
+        }
+    }
 }
 
 impl ReviewPool {
@@ -186,6 +232,28 @@ pub struct RepoGate {
         skip_serializing_if = "is_default_train_wait_minutes"
     )]
     pub train_wait_minutes: u32,
+    /// A pull request whose diff at its head has this many changed lines or fewer
+    /// (additions plus deletions, every file) is small: it goes to review at Ready and
+    /// joins no review set (hgl-ai#1784). 0: none is small.
+    #[serde(
+        default = "default_small_lines",
+        skip_serializing_if = "is_default_small_lines"
+    )]
+    pub small_lines: u64,
+}
+
+fn default_small_lines() -> u64 {
+    40
+}
+
+fn is_default_small_lines(value: &u64) -> bool {
+    *value == default_small_lines()
+}
+
+/// Whether a diff of `additions` and `deletions` lines is small under `limit` (hgl-ai#1784):
+/// the one place that decides it. A `limit` of 0 makes nothing small.
+pub fn is_small(additions: u64, deletions: u64, limit: u64) -> bool {
+    limit > 0 && additions.saturating_add(deletions) <= limit
 }
 
 fn default_train_wait_minutes() -> u32 {
@@ -242,6 +310,7 @@ impl Default for RepoGate {
             auto_land_block_labels: default_auto_land_block_labels(),
             train: false,
             train_wait_minutes: default_train_wait_minutes(),
+            small_lines: default_small_lines(),
         }
     }
 }
@@ -649,6 +718,44 @@ tier3 = []"#,
                 pool
             );
         }
+    }
+
+    #[test]
+    fn review_set_settings_default_round_trip_and_zero_sends_at_once() {
+        let pool: ReviewPool = toml::from_str(r#"seats = ["r1"]"#).unwrap();
+        assert_eq!(pool.review_window_minutes, 10);
+        assert_eq!(pool.review_set_max, 5);
+        assert_eq!(
+            pool,
+            ReviewPool {
+                seats: pool.seats.clone(),
+                ..Default::default()
+            }
+        );
+        assert!(!toml::to_string(&pool).unwrap().contains("review_"));
+        let set: ReviewPool =
+            toml::from_str("seats = [\"r1\"]\nreview_window_minutes = 0\nreview_set_max = 3")
+                .unwrap();
+        assert_eq!((set.review_window_minutes, set.review_set_max), (0, 3));
+        assert_eq!(
+            toml::from_str::<ReviewPool>(&toml::to_string(&set).unwrap()).unwrap(),
+            set
+        );
+    }
+
+    #[test]
+    fn a_small_change_has_forty_lines_or_fewer_and_zero_makes_none_small() {
+        let gate = RepoGate::default();
+        assert_eq!(gate.small_lines, 40);
+        assert!(!toml::to_string(&gate).unwrap().contains("small_lines"));
+        assert!(is_small(30, 10, gate.small_lines));
+        assert!(!is_small(30, 11, gate.small_lines));
+        assert!(is_small(0, 0, 1));
+        assert!(!is_small(0, 0, 0), "0 means no pull request is small");
+        assert!(!is_small(u64::MAX, u64::MAX, 40));
+        let off: RepoGate = toml::from_str("small_lines = 0").unwrap();
+        assert_eq!(off.small_lines, 0);
+        assert_eq!(toml::to_string(&off).unwrap().trim(), "small_lines = 0");
     }
 
     #[test]

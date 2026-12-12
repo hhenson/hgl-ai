@@ -77,6 +77,9 @@ pub struct Context<'a> {
     /// A controller turn's `Seat builds: ...` line from the live host records
     /// ([`hgl_ai_proto::seat_builds_line`], hgl-ai#1797).
     pub seat_builds: Option<&'a str>,
+    /// The other trees of the review set this turn reviews (hgl-ai#1769): each
+    /// directory and its `task.json`.
+    pub set: &'a [(std::path::PathBuf, TaskFile)],
 }
 
 /// An implementor's build line with `[builder] worktree = true` (hgl-ai#1797): the build
@@ -373,6 +376,44 @@ fn review_rounds(t: &TaskFile) -> String {
     s
 }
 
+/// The members of a review set turn (hgl-ai#1769) and what the reviewer owes each.
+fn review_set(t: &TaskFile, set: &[(std::path::PathBuf, TaskFile)]) -> String {
+    let mut s = String::new();
+    let _ = writeln!(
+        s,
+        "This turn reviews a set of {} pull requests of {}, each in its own tree merged onto          main. For each one: review its diff, post its own review at its exact head, and send          its own receipt (the PROTO-19 JSON naming that pull request and head); the bridge          stamps the head from that member's tree. A finding that needs two members is charged          to the one whose diff holds it. Each member is round 1: report every finding now.",
+        set.len() + 1,
+        t.repo
+    );
+    let _ = writeln!(
+        s,
+        "- {}#{} at {}: the current directory",
+        t.repo,
+        t.issue,
+        t.head.as_deref().unwrap_or("?")
+    );
+    for (dir, m) in set {
+        let _ = write!(
+            s,
+            "- {}#{} at {}: `{}`",
+            m.repo,
+            m.issue,
+            m.head.as_deref().unwrap_or("?"),
+            dir.join("src").display()
+        );
+        if m.conflicts.is_empty() {
+            s.push('\n');
+        } else {
+            let _ = writeln!(
+                s,
+                " (does NOT merge onto main: {}; the tree is at the head)",
+                m.conflicts.join(", ")
+            );
+        }
+    }
+    s
+}
+
 /// One delivered note: stream sequence, delivery count, the note.
 pub type Item<'a> = (u64, u64, &'a Note);
 
@@ -520,6 +561,9 @@ pub fn build(c: &Context, notes: &[Item]) -> String {
             );
             if let Some(t) = c.task.filter(|t| t.review) {
                 s.push_str(&review_rounds(t));
+                if !c.set.is_empty() {
+                    s.push_str(&review_set(t, c.set));
+                }
             }
             if c.task.is_none() {
                 s.push_str(
@@ -705,6 +749,7 @@ mod tests {
             },
             stamp: None,
             earlier_fetched: false,
+            set: Vec::new(),
             sessions: BTreeMap::new(),
             seq: None,
             handoff_seq: None,
@@ -748,6 +793,7 @@ mod tests {
             resolved_receipts: empty_receipts(),
             builder_worktree: false,
             seat_builds: None,
+            set: &[],
         }
     }
 
@@ -1394,6 +1440,7 @@ note = "console phases"
                 round: 1,
                 earlier: None,
                 findings: vec![],
+                set: None,
             };
         }
         ReviewStamp {
@@ -1405,6 +1452,7 @@ note = "console phases"
                 "https://forge.example/o/r/pulls/7",
                 "src/x.rs:4 P2 leaks\n\u{1b}[31mred",
             )],
+            set: None,
         }
     }
 

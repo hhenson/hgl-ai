@@ -28,7 +28,7 @@ pub use events::{
     EventLimit, EventMerge, EventNoteRef, EventRetry, EventTask, FORGE_BACKUP_SCHEDULE, MergeFact,
     STREAM_EVENTS, TickEvent, check_publisher, responder_consumer,
 };
-pub use review_stamp::{ReviewStamp, StampedFinding};
+pub use review_stamp::{ReviewSet, ReviewStamp, SetMember, StampedFinding};
 pub use soft_limit::{
     SOFT_LIMIT_ANSWER_MARKER, SOFT_LIMIT_ANSWER_VERSION, SOFT_LIMIT_REASON_MAX, SoftLimitAnswer,
     SoftLimitDecision,

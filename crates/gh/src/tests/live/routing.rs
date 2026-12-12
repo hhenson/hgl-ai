@@ -78,6 +78,8 @@ async fn coordinator_routes_first_findings_and_keeps_escalation_with_controller(
         "alpha".into(),
         ReviewPool {
             seats: vec![r1.clone(), r2.clone(), r3.clone()],
+            // These cases test the review sent at Ready: no review set window.
+            review_window_minutes: 0,
             ..Default::default()
         },
     );
@@ -588,6 +590,8 @@ async fn routing_replans_unsent_reviews_on_recovery() {
         "alpha".into(),
         ReviewPool {
             seats: vec![reviewer.clone()],
+            // These cases test the review sent at Ready: no review set window.
+            review_window_minutes: 0,
             ..Default::default()
         },
     );
@@ -737,6 +741,8 @@ impl Parked {
             "alpha".into(),
             ReviewPool {
                 seats: vec![reviewer.clone()],
+                // These cases test the review sent at Ready: no review set window.
+                review_window_minutes: 0,
                 ..Default::default()
             },
         );
@@ -1255,6 +1261,8 @@ async fn a_reviewers_ready_on_its_reviewed_pr_is_review_done_not_an_escalation()
         "alpha".into(),
         ReviewPool {
             seats: vec![r1.clone()],
+            // These cases test the review sent at Ready: no review set window.
+            review_window_minutes: 0,
             ..Default::default()
         },
     );

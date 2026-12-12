@@ -1498,6 +1498,7 @@ fn worktree_submission_and_turn_platform_run_return_for_a_session_receipt() {
             conflicts: Vec::new(),
             stamp: None,
             earlier_fetched: false,
+            set: Vec::new(),
             sessions: Default::default(),
             seq: None,
             handoff_seq: None,

@@ -240,6 +240,16 @@ impl Note {
                 ));
             }
             stamp.validate()?;
+            if let Some(set) = &stamp.set
+                && !self
+                    .head
+                    .as_deref()
+                    .is_some_and(|head| set.has(self.issue, head))
+            {
+                return Err(ProtoError::Note(
+                    "a review set lists its own request's pull request and head".into(),
+                ));
+            }
         }
         if self.body.trim().is_empty() {
             return Err(ProtoError::Note("empty body".into()));

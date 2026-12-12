@@ -129,6 +129,7 @@ impl StampHistory {
                 round: 1,
                 earlier: None,
                 findings: Vec::new(),
+                set: None,
             };
         };
         let mut findings: Vec<&Seen> = past
@@ -147,6 +148,7 @@ impl StampHistory {
                     StampedFinding::new(seen.seq, seen.reviewer.clone(), link, &seen.evidence)
                 })
                 .collect(),
+            set: None,
         }
     }
 }
@@ -325,7 +327,8 @@ mod tests {
             ReviewStamp {
                 round: 1,
                 earlier: None,
-                findings: vec![]
+                findings: vec![],
+                set: None,
             }
         );
         stamp.validate().unwrap();
@@ -447,6 +450,7 @@ mod tests {
             round: 9,
             earlier: Some(h('f')),
             findings: vec![],
+            set: None,
         });
         apply(&s.history, &s.settings, &mut hand);
         assert_eq!(hand.review.as_ref(), Some(&pool));

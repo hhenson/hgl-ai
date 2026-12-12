@@ -40,6 +40,11 @@ pub struct TaskFile {
     /// `git diff <earlier> <head>` works with no fetch. False when the commit is gone.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub earlier_fetched: bool,
+    /// Review trees: the other members of the review set this tree's turn reviews
+    /// (hgl-ai#1769), each in its own review tree beside this one, in this repository.
+    /// A receipt may name any; it is stamped with that member's pull request and head.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub set: Vec<crate::SetMember>,
     /// Agent session ids by runtime, from the task's previous turns.
     #[serde(default)]
     pub sessions: BTreeMap<String, String>,
@@ -80,6 +85,14 @@ impl TaskFile {
 }
 
 impl TaskFile {
+    /// The set member a receipt body names, if it names one.
+    pub fn set_member(&self, receipt_body: &str) -> Option<&crate::SetMember> {
+        let (repo, pr) = crate::review_stamp::receipt_names(receipt_body)?;
+        self.set
+            .iter()
+            .find(|m| m.pr == pr && repo.eq_ignore_ascii_case(&self.repo))
+    }
+
     pub fn task(&self) -> TaskKey {
         TaskKey {
             repo: self.repo.clone(),

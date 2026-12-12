@@ -81,6 +81,37 @@ impl<B: BusApi> Bridge<B> {
                 *h = true;
             }
         }
+        // A review set's notes start one turn (hgl-ai#1769): while some have not come, the
+        // ones here wait, up to `set_gather` from when the set was first seen.
+        let sets = review_sets(&st.pending, &held);
+        st.set_gather.retain(|key, _| sets.contains_key(key));
+        for (key, (listed, present)) in &sets {
+            let have: HashSet<u64> = present
+                .iter()
+                .map(|j| st.pending[*j].note().issue)
+                .collect();
+            if listed.iter().all(|pr| have.contains(pr)) {
+                // Complete: whatever held its notes for it lets them go.
+                if let Some(until) = st.set_gather.remove(key) {
+                    for j in present {
+                        if st.busy.get(&plans[*j].target) == Some(&until) {
+                            st.busy.remove(&plans[*j].target);
+                        }
+                    }
+                }
+                continue;
+            }
+            let until = *st
+                .set_gather
+                .entry(key.clone())
+                .or_insert(now + self.opts.set_gather);
+            if until > now {
+                for j in present {
+                    let busy = st.busy.entry(plans[*j].target.clone()).or_insert(until);
+                    *busy = (*busy).max(until);
+                }
+            }
+        }
         // Review trees may belong to a prior host of this seat. The hub registry
         // supplies their identity without relying on that host's filesystem.
         let review_trees = if st.pending.iter().any(|d| d.note().kind == Kind::Review) {
@@ -151,13 +182,47 @@ impl<B: BusApi> Bridge<B> {
         if *state != RunState::Serving || *lost {
             return None;
         }
-        let target = plans[idx].target.clone();
+        let mut target = plans[idx].target.clone();
+        // A set's turn runs in the tree of its first listed member here; the others' notes
+        // join it, each making its own review tree beside it.
+        let set = (0..plans.len())
+            .filter(|j| !held[*j] && plans[*j].target == target)
+            .find_map(|j| review_set(st.pending[j].note()).map(|(key, _)| key));
+        let members: Vec<usize> = match &set {
+            Some(key) => {
+                let (listed, present) = &sets[key];
+                let mut present = present.clone();
+                present.sort_by_key(|j| {
+                    let pr = st.pending[*j].note().issue;
+                    (
+                        listed.iter().position(|l| *l == pr).unwrap_or(usize::MAX),
+                        st.pending[*j].seq(),
+                    )
+                });
+                if let Some(first) = present.first() {
+                    target = plans[*first].target.clone();
+                }
+                st.set_gather.remove(key);
+                present
+            }
+            None => Vec::new(),
+        };
         let mut group = Vec::new();
         let mut creates = Vec::new();
+        let mut set_trees = Vec::new();
+        let mut set_targets = Vec::new();
         let mut rest = Vec::new();
-        for ((d, p), h) in st.pending.drain(..).zip(plans).zip(held) {
+        for (j, ((d, p), h)) in st.pending.drain(..).zip(plans).zip(held).enumerate() {
             if p.target == target && !h {
                 creates.push((d.seq(), p.create));
+                group.push(d);
+            } else if members.contains(&j)
+                && let (Target::Tree { task, .. }, Some(create)) = (&p.target, p.create)
+            {
+                if !set_targets.contains(&p.target) {
+                    set_trees.push((d.seq(), task.clone(), create));
+                    set_targets.push(p.target.clone());
+                }
                 group.push(d);
             } else {
                 rest.push(d);
@@ -170,6 +235,11 @@ impl<B: BusApi> Bridge<B> {
             // A turn of the task after its end is a restart: the tree is its now, not a
             // removal still owed (older notes of the task are moot, so these are later).
             lock(&seat.cleanup).settle(task, *review);
+        }
+        for t in &set_targets {
+            if let Target::Tree { task, review } = t {
+                lock(&seat.cleanup).settle(task, *review);
+            }
         }
         let create = self.roles.choose_create(creates);
         // The tree the turn runs in: one kept from before (a review always gets a new one),
@@ -223,6 +293,7 @@ impl<B: BusApi> Bridge<B> {
             turn_id: turn_id.clone(),
             target: target.clone(),
             create,
+            set_trees,
             notes,
             tick_notes,
             resolved_receipts,
@@ -797,4 +868,36 @@ pub(crate) fn cannot_start_releases<D: DeliveryApi>(
         }
     }
     out
+}
+
+/// The review sets among `pending` (hgl-ai#1769), by repository and set id: the pull
+/// requests each lists, and the indexes of its notes here that are not held.
+type Sets = HashMap<(String, u64), (Vec<u64>, Vec<usize>)>;
+
+fn review_sets<D: crate::bus::DeliveryApi>(pending: &[Arc<D>], held: &[bool]) -> Sets {
+    let mut sets = Sets::new();
+    for (j, d) in pending.iter().enumerate() {
+        if held[j] {
+            continue;
+        }
+        if let Some((key, listed)) = review_set(d.note()) {
+            sets.entry(key)
+                .or_insert_with(|| (listed, Vec::new()))
+                .1
+                .push(j);
+        }
+    }
+    sets
+}
+
+/// A `review` note's set: its repository and id, and the pull requests it lists.
+pub(crate) fn review_set(note: &hgl_ai_proto::Note) -> Option<((String, u64), Vec<u64>)> {
+    if note.kind != Kind::Review {
+        return None;
+    }
+    let set = note.review.as_ref()?.set.as_ref()?;
+    Some((
+        (note.repo.clone()?, set.id),
+        set.members.iter().map(|m| m.pr).collect(),
+    ))
 }

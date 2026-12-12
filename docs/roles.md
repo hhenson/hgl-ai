@@ -225,7 +225,7 @@ In practice:
   findings on the member at its head and sends one
   PROTO-19 batch receipt. Charge findings involving multiple members to the
   later member in merge order. Send a PR to single review after an hour if
-  a batch has not formed.
+  a batch has not formed, and a small pull request at once.
   `gh batch drop REPO BATCH PR@HEAD` sends back a member with findings and
   rebuilds the draft. The returned member follows focused single-PR re-review.
   Further drops may use findings from the same receipt at each member's
@@ -234,6 +234,37 @@ In practice:
   remaining member, none touches a global path, and CI passes on the rebuilt
   tip. Otherwise the reviewer re-reviews the rebuilt tip, focusing on overlap.
   Batch landing is tracked in hgl-ai#201.
+- **Small pull requests (every repository; hgl-ai#1784).** A pull request is
+  *small* when its diff at the head has 40 changed lines or fewer: additions plus
+  deletions, every file counted (`[github.gate.<repo>] small_lines`, default 40; 0
+  makes none small; `is_small` is the one place that decides it). A small pull
+  request goes to one reviewer when it is Ready: it joins no review set and waits
+  for no batch review. Size changes the waiting and nothing else: the receipt from
+  another family at the exact head, the gate on the exact merged tree and a
+  sign-off where the paths need one are still required. The controller and the
+  operator may put a small pull request in a batch that is going out anyway, and
+  say so on the pull request. HPH, 2026-12-11 (q-a05e2c7e, hgl-ai#1721): "accept
+  a: Both."
+- **Review sets (every routed repository; hgl-ai#1769).** Reviews are batched like
+  landings: the coordinator holds each repository's round 1 Readys (no review of the
+  pull request yet) in one set, from the set's first Ready for
+  `[github.review_pools.<repo>] review_window_minutes` (default 10; 0 sends each
+  Ready at once) or until it holds `review_set_max` (default 5, at most 16). It
+  then sends the set to one reviewer the pool allows for every member (never a
+  member author's family), one `review` note for each member; when no one reviewer
+  is allowed for all, the set splits by author family, and a part with none goes to
+  the controller as a single Ready would. A full reviewer hands the set to the
+  controller, as today. A member whose head moves leaves the set; its new Ready
+  joins as a new member. A small Ready, and a round 2 Ready (to the reviewer who
+  gave the findings), go at once and alone. The set and its window are hub state
+  in the routing checkpoint, so each member is asked once across a restart and two
+  coordinators. Each note carries the set in its stamp, and the bridge runs the
+  set's notes as one turn: a review tree for each member, merged onto main, the
+  turn in the first one's. The reviewer posts one review and sends one receipt
+  (today's PROTO-19 form) for each member; a finding that needs two members is
+  charged to the one whose diff holds it. Owner, 2026-12-11, relayed on
+  hgl-ai#1751 (note 66310): several pull requests that need review in one
+  repository go to one reviewer in one request, with one receipt for each.
 - **Batch landing (every repository; owner 2026-12-11).** Land reviewed pull
   requests together. When two or more pull requests in one repository are each
   ready to land on their own (clean receipt or sign-off at the exact head, no open
