@@ -256,36 +256,43 @@ fn remote_checkout_refuses_failed_or_empty_fetches() {
     let w = World::new();
     let marker = w.root.join("fetch-failure");
     let empty = w.root.join("empty-fetch");
-    let ssh = w.root.join("ssh-fetch");
     let posix = Dialect::Posix;
+    // The failing and empty fetches are a `git` shim ahead of the remote's PATH (the fake
+    // ssh's `path` file), not a generated ssh wrapper: a script written and run at once
+    // can fail to start with "text file busy" when a concurrent test's fork holds its
+    // write descriptor (Linux; "the remote does not answer", hgl-ai#1811).
+    let shims = w.root.join("git-shims");
+    std::fs::create_dir(&shims).unwrap();
+    let git_shim = shims.join("git");
     std::fs::write(
-        &ssh,
+        &git_shim,
         format!(
             r#"#!/bin/sh
+real=$(PATH=${{PATH#*:}} command -v git)
 case "$*" in
-  *git*fetch*origin*)
+  *fetch*origin*)
     if [ -f {} ]; then
       echo "SSH warning" >&2
       echo "fatal: authentication required" >&2
       exit 128
     fi
     if [ -f {empty} ]; then exit 0; fi ;;
-  *git*rev-parse*--verify*|*git*cat-file*-e*)
+  *rev-parse*--verify*|*cat-file*-e*)
     if [ -f {empty} ]; then exit 0; fi ;;
 esac
-exec {} "$@"
+exec "$real" "$@"
 "#,
             posix.quote(marker.to_str().unwrap()),
-            posix.quote(fake_ssh().to_str().unwrap()),
             empty = posix.quote(empty.to_str().unwrap())
         ),
     )
     .unwrap();
-    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&git_shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(w.state.join("path"), shims.display().to_string()).unwrap();
     let conn = Conn::direct(
         "win1",
         w.state.to_str().unwrap(),
-        ssh,
+        fake_ssh(),
         &w.socket_path,
         posix,
     )
