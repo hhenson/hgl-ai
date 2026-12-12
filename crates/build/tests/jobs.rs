@@ -4707,7 +4707,7 @@ async fn a_job_a_former_process_took_runs_before_a_later_one() {
 /// X2 and holds A, sent after them; drained, it returns A, which a former process then
 /// takes. The incoming builder holds B, sent later. B waits for A when X1 ends and is
 /// acknowledged (its run marker goes before its ack) and frees a slot, and after X2 ends
-/// and the outgoing builder exits. When A comes back, A runs before B.
+/// and the outgoing builder exits. When A comes back, A starts before B.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_handover_keeps_a_later_job_behind_an_older_one_held_elsewhere() {
     let Some(mut r) = Rig::start_with(Opts {
@@ -4731,9 +4731,11 @@ async fn a_handover_keeps_a_later_job_behind_an_older_one_held_elsewhere() {
          [[step]]\nname = \"long2\"\nmemcap_gb = 1\ntime = \"2m\"\n\
          run = \"echo \\\"long2 $HGL_AI_BUILD_ID\\\" >> {m} && while [ ! -e {g}2 ]; do sleep 0.1; done\"\n\
          [[step]]\nname = \"quick\"\nmemcap_gb = 1\ntime = \"2m\"\n\
-         run = \"echo \\\"quick $HGL_AI_BUILD_ID\\\" >> {m} && test -f f.txt\"\n",
+         run = \"echo \\\"quick $HGL_AI_BUILD_ID\\\" $(ls {l}) >> {m} && test -f f.txt\"\n",
         m = r.root.join("marks").display(),
         g = r.root.join("go").display(),
+        // A quick mark lists the runs registered when its step began (hgl-ai#1933).
+        l = r.root.join("work/builder/logs/lab1.live").display(),
     );
     store::recipe_put(&r.bus, &recipe, None).await.unwrap();
     let mut x1 = r.job("20261210-120000-aaaaaa", &r.heads[0]);
@@ -4827,13 +4829,24 @@ async fn a_handover_keeps_a_later_job_behind_an_older_one_held_elsewhere() {
         let s = r.receipt(id).await;
         assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
     }
-    let quick: Vec<String> = marks(&r)
-        .into_iter()
-        .filter(|m| m.starts_with("quick "))
+    // With both slots free, A and B run at once and either step may write its mark first.
+    // The lane registers A's run before it takes B, and A's run file outlives A's mark:
+    // A started first if its mark comes first, or B's step began while A's run was live
+    // (hgl-ai#1933).
+    let quick: Vec<Vec<String>> = marks(&r)
+        .iter()
+        .filter_map(|m| m.strip_prefix("quick "))
+        .map(|m| m.split_whitespace().map(str::to_string).collect())
         .collect();
-    assert_eq!(
-        quick,
-        [format!("quick {}", a.id), format!("quick {}", b.id)]
+    let ran: Vec<&str> = quick.iter().map(|q| q[0].as_str()).collect();
+    assert_eq!(ran.len(), 2, "{quick:?}");
+    assert!(
+        ran.contains(&a.id.as_str()) && ran.contains(&b.id.as_str()),
+        "{quick:?}"
+    );
+    assert!(
+        ran[0] == a.id || quick[0][1..].contains(&a.id),
+        "B started before A: {quick:?}"
     );
     let _ = in_stop.send(true);
     let stopped = tokio::time::timeout(Duration::from_secs(60), incoming)
