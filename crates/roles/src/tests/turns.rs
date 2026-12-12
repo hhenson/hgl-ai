@@ -697,19 +697,19 @@ async fn a_controller_batch_carries_failed_runs_and_advances_its_cursor() {
 #[tokio::test(start_paused = true)]
 async fn a_transient_failed_event_publish_failure_holds_the_note_until_confirmed() {
     let mut h = harness();
-    h.opts.hub_retry = Duration::from_millis(50);
+    h.opts.hub_retry = Duration::from_secs(1);
     h.script("codex", "echo boom >&2; exit 2");
     h.bus.fail_event_publishes(1);
     let (tx, j) = h.start(&["w1"]);
-    let a = h.bus.push(
-        "w1",
-        note(Kind::Assign, "w1", 8, "[claude] Assign: demo#8 Eight"),
-    );
+    let assign = note(Kind::Assign, "w1", 8, "[claude] Assign: demo#8 Eight");
+    let a = h.bus.push("w1", assign.clone());
     paused_until("the turn failed without a published event", || {
-        h.calls("codex").len() == 1 && h.bus.failed_events().is_empty()
+        h.bus.remaining_event_failures() == 0
     })
     .await;
-    settle(Duration::from_millis(20)).await;
+    h.bus.redeliver("w1", a, assign);
+    settle(Duration::from_millis(200)).await;
+    assert!(h.bus.failed_events().is_empty());
     assert!(
         h.bus.events(a).is_empty(),
         "the note is not settled before its failed event is confirmed"
@@ -718,6 +718,7 @@ async fn a_transient_failed_event_publish_failure_holds_the_note_until_confirmed
         h.bus.failed_events().len() == 1 && h.bus.events(a) == [Ev::Ack]
     })
     .await;
+    assert_eq!(h.bus.acked_delivery(a), Some(2));
     assert_eq!(
         h.calls("codex").len(),
         1,

@@ -168,6 +168,7 @@ struct Inner {
     /// `tree_merge` calls waiting at the gate.
     merges_held: AtomicU64,
     events: Mutex<Vec<(u64, Ev)>>,
+    acked_delivery: Mutex<HashMap<u64, u64>>,
     seq: AtomicU64,
     /// name -> (holder, revision)
     leases: Mutex<HashMap<String, (String, u64)>>,
@@ -228,6 +229,11 @@ impl FakeBus {
         self.0
             .event_publish_failures
             .store(n as u64, Ordering::SeqCst);
+    }
+
+    #[cfg(feature = "integration-tests")]
+    pub fn remaining_event_failures(&self) -> u64 {
+        self.0.event_publish_failures.load(Ordering::SeqCst)
     }
 
     /// The next `n` event publishes reach the hub but return an error: a lost reply.
@@ -718,6 +724,11 @@ impl FakeBus {
             .map(|(_, e)| e.clone())
             .filter(|e| *e != Ev::Progress)
             .collect()
+    }
+
+    #[cfg(feature = "integration-tests")]
+    pub fn acked_delivery(&self, seq: u64) -> Option<u64> {
+        g(&self.0.acked_delivery).get(&seq).copied()
     }
 
     pub fn progressed(&self, seq: u64) -> bool {
@@ -1725,6 +1736,7 @@ impl DeliveryApi for FakeDelivery {
             *n -= 1;
             return Err(BusError::Nats("ack failed".into()));
         }
+        g(&self.bus.0.acked_delivery).insert(self.seq, self.delivered);
         self.record(Ev::Ack);
         if g(&self.bus.0.lost_acks).remove(&self.seq) {
             return Err(BusError::Nats("ack confirmation lost".into()));

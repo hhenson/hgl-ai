@@ -78,6 +78,15 @@ impl<B: BusApi> Bridge<B> {
             r.delivery = d;
             return;
         }
+        if let Some(p) = st
+            .failed_reports
+            .iter_mut()
+            .flat_map(|report| &mut report.deliveries)
+            .find(|p| p.seq() == seq)
+        {
+            *p = d;
+            return;
+        }
         if let Some(p) = st.tick_batch.get_mut(&seq) {
             // A settling entry stays: its ack may have been taken even so.
             *p = d;
