@@ -1199,7 +1199,7 @@ async fn read_evidence(
     Ok(evidence(notes, &s.owner, &s.controller, seats))
 }
 
-/// The live hosts that serve `controller`.
+/// The live hosts that serve the given seat.
 pub fn controller_hosts(hosts: &[HostRecord], controller: &Seat) -> Vec<String> {
     hosts
         .iter()
