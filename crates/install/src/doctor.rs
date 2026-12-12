@@ -115,6 +115,7 @@ pub use forge::{
 };
 mod host;
 mod macos;
+mod note_authors;
 mod podman;
 mod podman_probe;
 pub use macos::{record_bridge_sign_in, refresh_bridge_sign_in};
@@ -1506,6 +1507,13 @@ async fn run_inner(
                 ),
             },
         });
+    }
+    // Each forge serving a repository posts the fleet's comments as its token's account,
+    // which must be a note author for its Ready to be read (hgl-ai#1905).
+    if let Some(c) = cfg.as_ref()
+        && let Ok(http) = hgl_ai_forge::http::Http::without_idle_pool()
+    {
+        out.extend(note_authors::checks(sys, c, std::sync::Arc::new(http)).await);
     }
     out.push(git_check(sys, cfg.is_some() && !no_client));
     if !builder_only && let Some(check) = cfg.as_ref().and_then(forge_table_check) {
