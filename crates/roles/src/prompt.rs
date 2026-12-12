@@ -221,9 +221,58 @@ pub(crate) async fn load_controller_runbook(
         }
         None => None,
     };
-    let runbook = controller_runbook(hub.as_ref(), cfg);
+    let mut runbook = controller_runbook(hub.as_ref(), cfg);
+    let caps = bus
+        .state_get(hgl_ai_proto::capacity::KEY)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|text| {
+            hgl_ai_proto::capacity::Snapshot::read(&text, chrono::Utc::now().timestamp())
+        });
+    annotate_caps(&mut runbook.text, caps.as_ref());
     tracing::info!(%seat, revision = runbook.revision, "controller turn runbook");
     runbook
+}
+
+/// Annotate only the generated policy line, whether published or built in. Never
+/// change the limits in the archived runbook or give a stale count as current.
+fn annotate_caps(text: &mut String, snapshot: Option<&hgl_ai_proto::capacity::Snapshot>) {
+    const PREFIX: &str = "- Open-PR caps: ";
+    let Some((start, line)) = text
+        .rmatch_indices(PREFIX)
+        .filter(|(i, _)| *i == 0 || text[..*i].ends_with('\n'))
+        .find_map(|(i, _)| {
+            Some((
+                i + PREFIX.len(),
+                text[i + PREFIX.len()..]
+                    .lines()
+                    .next()?
+                    .strip_suffix("; other repositories uncapped.")?,
+            ))
+        })
+    else {
+        return;
+    };
+    let entries = line
+        .split(", ")
+        .map(|entry| {
+            let row = entry.split_once(' ').and_then(|(name, limit)| {
+                let row = snapshot?.repos.get(name)?;
+                (row.cap? == limit.parse::<u32>().ok()?).then_some(row)
+            });
+            match row {
+                Some(r) => format!(
+                    "{entry} ({} counted, {} clean at coordinator observation)",
+                    r.count,
+                    r.pulls.iter().filter(|p| p.clean).count()
+                ),
+                None => format!("{entry} (cap not read)"),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    text.replace_range(start..start + line.len(), &entries);
 }
 
 /// The distinct note kinds of a batch, in order: the runbook lines this turn follows.
@@ -543,7 +592,7 @@ pub fn build(c: &Context, notes: &[Item]) -> String {
                 " When resolving merge conflicts, keep the merge commit separate from other fixes.\n",
             );
             s.push_str(
-                "The bridge sets the sender, the task and the head of your notes; `hgl-ai note send` prints the stamped header to use in the Ready comment. A note about another issue names it in the body.\n",
+                "The bridge sets the sender, the task and the head of your notes; `hgl-ai note send --kind ready` prints the first lines of the Ready comment; post them at its top as printed. A note about another issue names it in the body.\n",
             );
             if let Some(checklist) = c.author_checklist {
                 s.push_str(checklist);
@@ -932,7 +981,7 @@ mod tests {
             "You are seat `w1` (implementor) on host `build-1`, running codex with gpt model `gpt-6.1-sol`.",
             "Task: hgl-compiler#980 on branch `codex/q980-fix` from origin/main",
             "The controller is seat `boss`.",
-            "`hgl-ai note send`",
+            "`hgl-ai note send --kind ready` prints the first lines of the Ready comment",
             "Run local builds in the foreground",
             "keep the merge commit separate from other fixes",
             "answer each item by ID in the Ready body with `n/a` or what you ran",
@@ -1136,6 +1185,30 @@ note = "console phases"
     }
 
     #[test]
+    fn both_runbooks_annotate_only_matching_caps() {
+        use hgl_ai_proto::capacity::{Row, Snapshot};
+        let mut snapshot = Snapshot::default();
+        snapshot.repos.insert(
+            "demo".into(),
+            Row {
+                cap: Some(4),
+                tasks: vec![1],
+                count: 1,
+                ..Default::default()
+            },
+        );
+        let mut text = fleet_policy(&policy_config());
+        annotate_caps(&mut text, Some(&snapshot));
+        assert!(
+            text.contains("Open-PR caps: demo 4 (1 counted, 0 clean at coordinator observation)")
+        );
+        let mut published =
+            String::from("step 5\n- Open-PR caps: demo 3; other repositories uncapped.\n");
+        annotate_caps(&mut published, Some(&snapshot));
+        assert!(published.contains("demo 3 (cap not read)"));
+    }
+
+    #[test]
     fn the_fleet_policy_renders_every_source_bounded_and_redacted() {
         let mut cfg = policy_config();
         let p = fleet_policy(&cfg);
@@ -1143,7 +1216,7 @@ note = "console phases"
             "- Ticks: every 1h (`[console] status_every`); status post every 3h (tick step 7 decides from `hgl-ai status list`).",
             "- Open-PR caps: demo 4; other repositories uncapped.",
             "  - class simple, work docs, 22:00-06:00 Asia/Dubai: seats w2; models m-light (off-peak metered)",
-            "- Worker pool: w1, w2; free below 2 active tasks; excluded w3.",
+            "- Worker pool: w1, w2; free below 1 active task; excluded w3.",
             "  - demo: tier1 r1; fallback r2",
             "family other than the author's (ROLE-11)",
             "owner bar, also excluding the signing architect's family: spec",
@@ -1347,7 +1420,7 @@ note = "console phases"
             "take the first matching work preference's first eligible seat",
             "one whose action is `escalate`, or from a seat whose bridge bypasses the coordinator",
             "a hand-written Ready comment",
-            "Call `gh` only for a fact the hub lacks, at most once per fact per turn",
+            "Read the forge only for a fact the hub lacks, at most once per fact per turn",
             "Never the author's family, except the owner's exceptions",
             "prepare the owner's exact force-merge command",
             "for the interval each tick line below names",

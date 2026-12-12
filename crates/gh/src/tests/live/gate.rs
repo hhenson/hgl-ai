@@ -38,24 +38,29 @@ async fn gate_builds_write_verdicts_and_a_moved_main_is_built_again() {
     );
     // Judged: not asked again.
     assert_eq!(r.state(Some(&builds), &head, &m1).await, first);
-    // `build gate` by hand: the pull request's head on GitHub's `main`.
-    let mut st = crate::testutil::settings();
+    // `build gate` by hand at the live head and main.
+    let fx = crate::testutil::forgejo::Fixture::new(&["demo"]);
+    fx.api.set(|r| {
+        r.main = m1.clone();
+        r.pull(7, &head);
+    });
+    let mut st = fx.s.clone();
     st.gates.entry("demo".into()).or_default().verdicts = vec![name.to_string()];
-    let pr = fixture("pr-open.json").replace("1f461fa77bba922fe81383df4c475feb58b7c233", &head);
-    let fake = FakeGh::default().on("pulls/7", &pr).on(
-        "git/ref/heads/main",
-        &format!("{{\"object\":{{\"sha\":\"{m1}\"}}}}"),
-    );
-    let (h0, m0, by_hand) = crate::builds::gate(&fake, &st, b, &builds, "demo", 7, None)
+    let (h0, m0, by_hand) = fx
+        .run(crate::builds::gate(
+            &fx.gh, &st, b, &builds, "demo", 7, None,
+        ))
         .await
         .unwrap();
     assert_eq!((h0.as_str(), m0.as_str()), (head.as_str(), m1.as_str()));
     assert_eq!(by_hand, vec![(name.to_string(), first.clone())]);
     st.gates.get_mut("demo").unwrap().verdicts.clear();
     assert!(
-        crate::builds::gate(&fake, &st, b, &builds, "demo", 7, None)
-            .await
-            .is_err()
+        fx.run(crate::builds::gate(
+            &fx.gh, &st, b, &builds, "demo", 7, None
+        ))
+        .await
+        .is_err()
     );
     // `main` moves: m2's key is empty, so the gate waits and asks; m1's pass stays its own.
     git(&r.seed, &["checkout", "--quiet", "main"]);
@@ -493,8 +498,8 @@ async fn a_lost_running_with_a_queued_replacement_is_asked_once() {
         r.state(Some(&builds), &r.head, &r.m1).await,
         VerdictState::Building("building 20261127-120000-ffffff on parked".into())
     );
-    // r3's minor: that build, stopped and queued again, with `parked` now draining: lost,
-    // and asked of another builder (here none is live).
+    // A drain retains even a stopped and requeued build. An unreachable active
+    // builder still triggers the existing recovery path.
     let job = BuildJob {
         worktree_trigger: None,
         at_ready: false,
@@ -523,6 +528,13 @@ async fn a_lost_running_with_a_queued_replacement_is_asked_once() {
     hgl_ai_build::store::run_put(&r.b, &hgl_ai_build::request::queued(&job, &draining))
         .await
         .unwrap();
+    assert_eq!(
+        r.state(Some(&controller_builds()), &r.head, &r.m1).await,
+        VerdictState::Building("building 20261127-120000-ffffff on parked".into())
+    );
+    let mut down = parked;
+    down.reachable = false;
+    r.b.builder_put(&down).await.unwrap();
     match r.state(Some(&controller_builds()), &r.head, &r.m1).await {
         VerdictState::Missing(Some(w)) => assert!(
             w.starts_with(
@@ -530,7 +542,7 @@ async fn a_lost_running_with_a_queued_replacement_is_asked_once() {
             ),
             "{w}"
         ),
-        other => panic!("a build queued with a draining builder held the gate: {other:?}"),
+        other => panic!("a build queued with an unreachable builder held the gate: {other:?}"),
     }
     r.stop().await;
 }
@@ -666,6 +678,8 @@ async fn gate_queue_attaches_cancels_and_recovers_without_a_heartbeat() {
         return;
     };
     let mut builder = super::train::parked_builder(&r).await;
+    let gate = hgl_ai_build::service::gate_key(&builder.label);
+    r.b.state_put(&gate, "drain").await.unwrap();
     let other = bus(&r.h).await;
     let request = async |client: &Bus, pr| {
         verdict_state(
@@ -690,6 +704,14 @@ async fn gate_queue_attaches_cancels_and_recovers_without_a_heartbeat() {
     let queued = store::runs(&r.b, None, false, 10).await.unwrap();
     assert_eq!(queued.len(), 1);
     assert_eq!(queued[0].recipe_rev, Some(r.rev().await));
+    let seen = crate::builds::observe(&r.b, "demo", 7, r.name, &r.head, &r.m1, r.rev().await)
+        .await
+        .unwrap();
+    assert_eq!(seen.state, "queued");
+    assert_eq!(seen.job.as_ref(), Some(&queued[0].id));
+    r.b.state_del(&gate).await.unwrap();
+    assert_eq!(request(&other, 7).await, first);
+    assert_eq!(notes().await.unwrap().len(), 1);
     let cancelled = store::cancel_queued(&other, &queued[0].id).await.unwrap();
     assert_eq!(cancelled.reason.as_deref(), Some(store::CANCELLED));
     assert_eq!(

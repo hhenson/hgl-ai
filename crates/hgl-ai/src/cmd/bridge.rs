@@ -274,7 +274,13 @@ fn build_bridge(
     Ok(Bridge::new(
         cfg.clone(),
         bus,
-        Roles::with_review_importer(trees, deps, importer),
+        Roles::with_publishers(
+            trees,
+            deps,
+            importer,
+            Some(super::note::bridge_assignment),
+            Some(Arc::new(super::land::LandGuard(cfg.clone()))),
+        ),
         Arc::new(Statvfs),
         opts,
     ))

@@ -7,6 +7,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
+use tokio::sync::Notify;
 
 use super::{bus, hub};
 use crate::{
@@ -66,10 +67,14 @@ struct Remote {
     approved: bool,
     orphan_closed: bool,
     main_moved: bool,
+    later_main: Option<&'static str>,
+    preparing: Option<Arc<(Notify, Notify)>>,
     fail_workflow: bool,
     wrong_formula: bool,
     missing_vars: bool,
     tag_taken: bool,
+    hide_tag: bool,
+    config_unavailable: bool,
 }
 struct Github(Arc<Mutex<Remote>>, &'static str);
 fn branch() -> String {
@@ -135,7 +140,7 @@ impl Gh for Github {
         tag: &str,
         commit: &str,
         _main: &str,
-        _guard: crate::guard::Guard<'_>,
+        guard: crate::guard::Guard<'_>,
     ) -> Result<()> {
         assert_eq!(self.1, "hhenson");
         let full = format!("{}/{}", resolved.owner, resolved.repo);
@@ -143,6 +148,21 @@ impl Gh for Github {
             (full.as_str(), tag, commit),
             ("hhenson/tool", "v1.2.4", MERGE)
         );
+        // The revision check has already passed. Try a real import in
+        // the preparation window between the fetch and the Git push.
+        let bus = guard.bus().unwrap();
+        let key = release::config_key("tool");
+        let before = bus.build_get(&key).await?.unwrap().revision;
+        let preparing = self.0.lock().unwrap().preparing.take();
+        if let Some(preparing) = preparing {
+            preparing.0.notify_one();
+            preparing.1.notified().await;
+        }
+        let changed = CONFIG.replace("10m", "12m");
+        let result = super::import_config(bus, "Tool", &changed).await;
+        assert!(matches!(result, Err(Error::Locked(_))), "{result:?}");
+        assert_eq!(bus.build_get(&key).await?.unwrap().revision, before);
+        guard.check("pushing owner-authorised tag").await?;
         let mut r = self.0.lock().unwrap();
         r.pushes += 1;
         Err(lost())
@@ -218,12 +238,12 @@ impl Gh for Github {
                 }
                 "git/ref/heads/main" if tap && r.tap_merges > 0 => json!({"object":{"sha":TAP}}),
                 "git/ref/heads/main" => {
-                    json!({"object":{"sha":if !tap && (r.merges>0 || r.main_moved){MERGE}else{BASE}}})
+                    json!({"object":{"sha":if !tap && (r.merges>0 || r.main_moved){r.later_main.unwrap_or(MERGE)}else{BASE}}})
                 }
                 x if x.starts_with("git/ref/heads/release-bump/") && r.refs > 0 => {
                     json!({"object":{"sha":HEAD}})
                 }
-                "git/ref/tags/v1.2.4" if r.pushes > 0 => {
+                "git/ref/tags/v1.2.4" if r.pushes > 0 && !r.hide_tag => {
                     json!({"object":{"sha":MERGE,"type":"commit"}})
                 }
                 x if x.starts_with("git/ref/") => {
@@ -233,7 +253,12 @@ impl Gh for Github {
                     });
                 }
                 x if x.starts_with("contents/VERSION?") => blob("1.2.3\n"),
-                x if x.starts_with("contents/release.toml?") => blob(CONFIG),
+                x if x.starts_with("contents/release.toml?") => {
+                    if r.config_unavailable {
+                        return Err(lost());
+                    }
+                    blob(CONFIG)
+                }
                 x if x.starts_with("contents/packaging/") => {
                     blob("url \"{{url:linux}}\"\nsha256 \"{{sha256:linux}}\"\n")
                 }
@@ -285,7 +310,7 @@ impl Gh for Github {
                 x if x.starts_with("contents/.github/workflows/") => blob(WORKFLOW),
                 x if x.contains("/runs?status=") => json!({"workflow_runs":[]}),
                 x if x.contains("/runs?event=") => {
-                    json!({"workflow_runs":[{"event":"push","head_branch":"main","head_sha":MERGE,"workflow_id":4,"status":"completed","conclusion":"success"},{"event":"push","head_branch":"v1.2.4","head_sha":MERGE,"workflow_id":4,"id":5,"status":"completed","conclusion":if r.fail_workflow{"failure"}else{"success"}}]})
+                    json!({"total_count":2,"workflow_runs":[{"id":3,"event":"push","head_branch":"main","head_sha":MERGE,"workflow_id":4,"status":"completed","conclusion":"success"},{"event":"push","head_branch":"v1.2.4","head_sha":MERGE,"workflow_id":4,"id":5,"status":"completed","conclusion":if r.fail_workflow{"failure"}else{"success"}}]})
                 }
                 x if x.starts_with("pulls?") => {
                     if tap || r.prs > 0 {
@@ -331,19 +356,16 @@ impl Gh for Github {
         })
     }
 }
-fn options(entry: &release::Entry, rev: u64) -> bump::Execution<'_> {
-    let release::Entry::Sources(release) = entry else {
-        panic!()
-    };
+fn options(config: &release::Config, rev: u64) -> bump::Execution<'_> {
     bump::Execution {
-        plan: bump::PlanOpts {
-            repo: "tool",
-            release,
-            revision: rev,
-            today: chrono::NaiveDate::from_ymd_opt(2026, 11, 30).unwrap(),
-            part: None,
-            merge: Some("tap"),
-        },
+        repo: "tool",
+        name: None,
+        config,
+        revision: rev,
+        today: chrono::NaiveDate::from_ymd_opt(2026, 11, 30).unwrap(),
+        part: None,
+        merge: Some("tap"),
+        merge_tap: false,
         interval: Duration::ZERO,
     }
 }
@@ -356,7 +378,7 @@ async fn run_bump<G: Gh>(
     opts: bump::Execution<'_>,
     land: impl AsyncFn(u64, &str) -> Result<bool>,
 ) -> Result<bump::Outcome> {
-    let repo = opts.plan.repo;
+    let repo = opts.repo;
     let hooks = bump::Hooks::new(
         &crate::lock::HubLocks,
         &crate::progress::HubProgress,
@@ -379,18 +401,17 @@ async fn owner_release_recovers_lost_replies_without_duplicate_refs_pr_tag_tap_o
 async fn recover() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
-    let rev = release::import_config(&b, "tool", CONFIG, false)
+    let rev = super::import_config(&b, "tool", CONFIG)
         .await
         .unwrap()
         .unwrap();
     let config = release::Config::parse("tool", CONFIG).unwrap();
-    let entry = config.select("tool", None).unwrap();
     let (s, _tokens) = release_settings();
     let gh = Github(Arc::default(), "hhenson");
     let fleet = Github(gh.0.clone(), "octo");
     for wrong in ["hhenson", "foreign"] {
         let wrong = Github(gh.0.clone(), wrong);
-        let error = run_bump(&gh, &wrong, &s, &b, options(entry, rev), async |_, _| {
+        let error = run_bump(&gh, &wrong, &s, &b, options(&config, rev), async |_, _| {
             panic!("unauthenticated landing")
         })
         .await
@@ -405,7 +426,7 @@ async fn recover() {
             &fleet,
             &s,
             &client,
-            options(entry, rev),
+            options(&config, rev),
             async |_, _| panic!("early landing"),
         )
         .await
@@ -424,7 +445,7 @@ async fn recover() {
         r.main_moved = true;
         r.orphan_closed = true;
     }
-    let error = run_bump(&gh, &fleet, &s, &b, options(entry, rev), async |_, _| {
+    let error = run_bump(&gh, &fleet, &s, &b, options(&config, rev), async |_, _| {
         panic!("closed orphan landing")
     })
     .await
@@ -441,7 +462,7 @@ async fn recover() {
     gh.0.lock().unwrap().orphan_closed = false;
     // A different main before the gate must stop with both writes still singular.
     gh.0.lock().unwrap().main_moved = true;
-    let error = run_bump(&gh, &fleet, &s, &b, options(entry, rev), async |_, _| {
+    let error = run_bump(&gh, &fleet, &s, &b, options(&config, rev), async |_, _| {
         panic!("stale landing")
     })
     .await
@@ -452,41 +473,48 @@ async fn recover() {
     let acquired = tokio::sync::Notify::new();
     let resume = tokio::sync::Notify::new();
     let other = bus(&h).await;
-    let winner = run_bump(&gh, &fleet, &s, &b, options(entry, rev), async |n, head| {
-        assert_eq!((n, head), (7, HEAD));
-        acquired.notify_one();
-        resume.notified().await;
-        let request = MergeRequest::new("hhenson/tool", n, head)?;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        let self_review = crate::merge::approve_and_merge(
-            &fleet,
-            &request,
-            BASE,
-            Some(&b),
-            None,
-            deadline,
-            Duration::ZERO,
-        )
-        .await?;
-        assert!(matches!(self_review, crate::merge::Merge::Refused { .. }));
-        let merged = crate::merge::approve_and_merge(
-            &gh,
-            &request,
-            BASE,
-            Some(&b),
-            None,
-            deadline,
-            Duration::ZERO,
-        )
-        .await?;
-        assert!(
-            matches!(merged, crate::merge::Merge::Merged { .. }),
-            "{merged:?}"
-        );
-        b.state_put("landed.log", &format!("2026-11-30 tool #7 {MERGE} release"))
+    let winner = run_bump(
+        &gh,
+        &fleet,
+        &s,
+        &b,
+        options(&config, rev),
+        async |n, head| {
+            assert_eq!((n, head), (7, HEAD));
+            acquired.notify_one();
+            resume.notified().await;
+            let request = MergeRequest::new("hhenson/tool", n, head)?;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            let self_review = crate::merge::approve_and_merge(
+                &fleet,
+                &request,
+                BASE,
+                Some(&b),
+                None,
+                deadline,
+                Duration::ZERO,
+            )
             .await?;
-        Err(Error::Invalid("simulated lost landing reply".into()))
-    });
+            assert!(matches!(self_review, crate::merge::Merge::Refused { .. }));
+            let merged = crate::merge::approve_and_merge(
+                &gh,
+                &request,
+                BASE,
+                Some(&b),
+                None,
+                deadline,
+                Duration::ZERO,
+            )
+            .await?;
+            assert!(
+                matches!(merged, crate::merge::Merge::Merged { .. }),
+                "{merged:?}"
+            );
+            b.state_put("landed.log", &format!("2026-11-30 tool #7 {MERGE} release"))
+                .await?;
+            Err(Error::Invalid("simulated lost landing reply".into()))
+        },
+    );
     let mut winner = Box::pin(winner);
     tokio::select! {
         result=&mut winner=>panic!("first caller stopped before landing: {result:?}"),
@@ -497,7 +525,7 @@ async fn recover() {
         &fleet,
         &s,
         &other,
-        options(entry, rev),
+        options(&config, rev),
         async |_, _| panic!("second landing"),
     )
     .await;
@@ -533,7 +561,7 @@ async fn recover() {
             &fleet,
             &released_back,
             &client,
-            options(entry, rev),
+            options(&config, rev),
             never_land,
         )
         .await
@@ -558,29 +586,113 @@ async fn recover() {
             "M is recorded for FORGE-17 and the version stays open"
         );
     }
-    for (msg, failed, bad_formula) in [
-        ("tag push failed", false, false),
-        ("run 5", true, false),
-        ("tap formula differs", false, true),
-    ] {
-        {
-            let mut r = gh.0.lock().unwrap();
-            r.fail_workflow = failed;
-            r.wrong_formula = bad_formula;
-        }
-        let client = bus(&h).await;
-        let error = run_bump(&gh, &fleet, &s, &client, options(entry, rev), never_land)
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains(msg), "{error}");
-        assert!(!error.contains("ghp_"));
+    // Pause a real import after its successful confirmation. Give the
+    // successor the lease and run it through the last revision check.
+    let confirmed = Notify::new();
+    let resume = Notify::new();
+    let locks = CheckpointLocks {
+        bus: &b,
+        step: Step::Import(&confirmed, &resume),
+    };
+    let replacement = CONFIG.replace("10m", "12m");
+    let mut import = Box::pin(release::import_config(
+        &b,
+        &s,
+        &locks,
+        "Tool",
+        &replacement,
+        false,
+    ));
+    tokio::select! {
+        result = &mut import => panic!("import did not pause: {result:?}"),
+        () = confirmed.notified() => {}
     }
+    let preparing = Arc::new((Notify::new(), Notify::new()));
+    gh.0.lock().unwrap().preparing = Some(preparing.clone());
+    let mut successor = Box::pin(run_bump(
+        &gh,
+        &fleet,
+        &s,
+        &b,
+        options(&config, rev),
+        never_land,
+    ));
+    tokio::select! {
+        result = &mut successor => panic!("bump did not reach tag preparation: {result:?}"),
+        () = preparing.0.notified() => {}
+    }
+    resume.notify_one();
+    let result = import.await;
+    assert!(
+        matches!(
+            result,
+            Err(Error::Bus(hgl_ai_bus::BusError::LeaseLost { .. }))
+        ),
+        "{result:?}"
+    );
+    assert_eq!(
+        b.build_get("release.tool").await.unwrap().unwrap().revision,
+        rev
+    );
+    preparing.1.notify_one();
+    let error = successor.await.unwrap_err().to_string();
+    assert!(
+        error.contains("tag push failed") && !error.contains("ghp_"),
+        "{error}"
+    );
+    // A push with a lost reply may have failed before creating the ref. A
+    // replacement import must still prevent the first push on that path.
+    let changed = CONFIG
+        .replace("kind=\"tag\"", "kind=\"none\"")
+        .replace("name=\"tap\"", "name=\"other\"");
+    super::import_config(&b, "tool", &changed).await.unwrap();
+    let (active, revision) = release::load(&b, "tool").await.unwrap();
+    let retry = || bump::Execution {
+        merge: None,
+        merge_tap: true,
+        ..options(&active, revision)
+    };
+    gh.0.lock().unwrap().hide_tag = true;
+    let error = run_bump(&gh, &fleet, &s, &b, retry(), never_land)
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("active release configuration changed"),
+        "{error}"
+    );
+    gh.0.lock().unwrap().hide_tag = false;
+    // The original tag does exist. Recover the original trigger and --merge-tap.
+    gh.0.lock().unwrap().fail_workflow = true;
+    let error = run_bump(&gh, &fleet, &s, &b, retry(), never_land)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("run 5"), "{error}");
+    // Once tagged, even removing the release cannot change its recorded merge.
+    let removed = CONFIG.replace("[[release]]", "[[release]]\nname=\"other\"");
+    super::import_config(&b, "tool", &removed).await.unwrap();
+    let (active, revision) = release::load(&b, "tool").await.unwrap();
+    let retry = || bump::Execution {
+        merge: None,
+        ..options(&active, revision)
+    };
+    {
+        let mut r = gh.0.lock().unwrap();
+        r.fail_workflow = false;
+        r.wrong_formula = true;
+    }
+    let client = bus(&h).await;
+    let error = run_bump(&gh, &fleet, &s, &client, retry(), never_land)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("tap formula differs"), "{error}");
+    assert!(!error.contains("ghp_"));
     gh.0.lock().unwrap().wrong_formula = false;
-    let bump::Outcome::Released(report) =
-        run_bump(&gh, &fleet, &s, &b, options(entry, rev), never_land)
-            .await
-            .unwrap()
+    let bump::Outcome::Released(report) = run_bump(&gh, &fleet, &s, &b, retry(), never_land)
+        .await
+        .unwrap()
     else {
         panic!("direct release")
     };
@@ -600,12 +712,39 @@ async fn recover() {
             v["done"] == false && v["report"].is_object()
         })
         .unwrap();
-    b.build_update("bump.tool", &before.value, history.last().unwrap().revision)
+    let pending = b
+        .build_update("bump.tool", &before.value, history.last().unwrap().revision)
         .await
         .unwrap();
     let restarted = bus(&h).await;
+    // A verified report survives another import and loss of the pinned file.
+    super::import_config(&restarted, "tool", &changed)
+        .await
+        .unwrap();
+    let (active, revision) = release::load(&restarted, "tool").await.unwrap();
+    gh.0.lock().unwrap().config_unavailable = true;
+    let retry = || bump::Execution {
+        merge: None,
+        ..options(&active, revision)
+    };
+    for opts in [
+        bump::Execution {
+            merge: Some("other"),
+            ..retry()
+        },
+        bump::Execution {
+            merge_tap: true,
+            ..retry()
+        },
+    ] {
+        let error = run_bump(&gh, &fleet, &s, &restarted, opts, never_land)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("status replay"), "{error}");
+        assert_eq!(b.build_revision("bump.tool").await.unwrap(), pending);
+    }
     assert_eq!(
-        run_bump(&gh, &fleet, &s, &restarted, options(entry, rev), never_land)
+        run_bump(&gh, &fleet, &s, &restarted, retry(), never_land)
             .await
             .unwrap(),
         bump::Outcome::Released(report)
@@ -625,6 +764,267 @@ async fn recover() {
     );
 }
 
+/// Take over only the landing lease, leaving the bump lease and the tag intact.
+#[tokio::test]
+async fn assets_only_release_loses_landing_lease_during_verification() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct Takeover<'a> {
+        github: Github,
+        bus: &'a hgl_ai_bus::Bus,
+        during: &'static str,
+        assets_read: AtomicBool,
+        lost: AtomicBool,
+    }
+    impl Gh for Takeover<'_> {
+        async fn exec(&self, args: Vec<String>, stdin: Option<Vec<u8>>) -> Result<Output> {
+            assert!(
+                !self.lost.load(Ordering::SeqCst),
+                "read after losing the landing lease"
+            );
+            let path = args.last().unwrap();
+            if path.contains("releases/9/assets?") {
+                self.assets_read.store(true, Ordering::SeqCst);
+            }
+            let take = path.contains(self.during)
+                && (!self.during.starts_with("git/") || self.assets_read.load(Ordering::SeqCst));
+            let answer = self.github.exec(args, stdin).await?;
+            if take {
+                let key = "lock.land.tool";
+                let holder = self.bus.lock_get(key).await?.unwrap().holder;
+                self.bus
+                    .lock_take_over(key, "other", &holder)
+                    .await?
+                    .release()
+                    .await?;
+                self.lost.store(true, Ordering::SeqCst);
+            }
+            Ok(answer)
+        }
+    }
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut s = settings();
+    s.repos.push("tool".into());
+    let config = CONFIG.replace("[[release.target]]\nname=\"tap\"\nkind=\"homebrew-tap\"\nrepo=\"packages\"\nformula=\"tool\"\nflow=\"workflow-pr\"\n", "");
+    super::import_config(&b, "tool", &config).await.unwrap();
+    let (config, revision) = release::load(&b, "tool").await.unwrap();
+    let checkpoint = json!({
+        "name":"tool", "base":BASE, "current":"1.2.3", "next":"1.2.4", "tag":"v1.2.4",
+        "revision":revision, "created":"2026-11-30T12:00:00Z", "merge_targets":[],
+        "head":HEAD, "pr":7, "landed":MERGE, "tag_intent":true, "tagged":true, "done":false
+    });
+    let rev = b
+        .build_update("bump.tool", checkpoint.to_string().as_bytes(), 0)
+        .await
+        .unwrap();
+    let remote = Arc::new(Mutex::new(Remote {
+        author: Some("octo"),
+        merges: 1,
+        pushes: 1,
+        ..Default::default()
+    }));
+    let client = |login, during| Takeover {
+        github: Github(remote.clone(), login),
+        bus: &b,
+        during,
+        assets_read: AtomicBool::new(false),
+        lost: AtomicBool::new(false),
+    };
+    let fleet = client("octo", "never");
+    for during in ["/runs?event=", "releases/9/assets?", "git/ref/tags/"] {
+        let gh = client("hhenson", during);
+        let opts = bump::Execution {
+            merge: None,
+            ..options(&config, revision)
+        };
+        let result = run_bump(&gh, &fleet, &s, &b, opts, async |_, _| {
+            panic!("repeated landing")
+        })
+        .await;
+        assert!(
+            matches!(result, Err(Error::LeaseLost(_))),
+            "{during}: {result:?}"
+        );
+        assert!(gh.lost.load(Ordering::SeqCst));
+        assert_eq!(
+            b.build_get("bump.tool").await.unwrap().unwrap().revision,
+            rev
+        );
+        assert!(
+            b.owner_event_last(&hgl_ai_owner::event::status_subject())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    // Displace the holder on either side of its last successful lease
+    // check. On success inspect the durable verdict *before* release.
+    for step in [Step::Before, Step::After(&remote), Step::Success] {
+        let locks = CheckpointLocks { bus: &b, step };
+        let gh = client("hhenson", "never");
+        let opts = bump::Execution {
+            merge: None,
+            ..options(&config, revision)
+        };
+        let hooks = bump::Hooks::new(
+            &locks,
+            &crate::progress::HubProgress,
+            async |_, _, _| panic!("unexpected review"),
+            async |_, _| panic!("repeated landing"),
+        );
+        let result = Box::pin(bump::execute(&gh, &fleet, &fleet, &s, &b, opts, hooks)).await;
+        if !matches!(step, Step::Success) {
+            if matches!(step, Step::After(_)) {
+                assert_eq!(remote.lock().unwrap().later_main.take(), Some(TREE));
+                assert!(
+                    matches!(
+                        result,
+                        Err(Error::Bus(hgl_ai_bus::BusError::LeaseLost { .. }))
+                    ),
+                    "{result:?}"
+                );
+            } else {
+                assert!(matches!(result, Err(Error::LeaseLost(_))), "{result:?}");
+            }
+            assert_eq!(
+                b.build_get("bump.tool").await.unwrap().unwrap().revision,
+                rev
+            );
+            assert!(
+                b.owner_event_last(&hgl_ai_owner::event::status_subject())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        } else {
+            assert!(
+                matches!(result, Ok(bump::Outcome::Released(_))),
+                "{result:?}"
+            );
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Step<'a> {
+    Import(&'a Notify, &'a Notify),
+    Before,
+    After(&'a Mutex<Remote>),
+    Success,
+}
+
+#[derive(Clone, Copy)]
+struct CheckpointLocks<'a> {
+    bus: &'a hgl_ai_bus::Bus,
+    step: Step<'a>,
+}
+
+struct CheckpointLock<'a>(crate::lock::LandLock, Option<CheckpointLocks<'a>>);
+
+impl<'b> release::LockAcquire for CheckpointLocks<'b> {
+    type Lock = CheckpointLock<'b>;
+
+    async fn acquire_landing(
+        &self,
+        bus: &hgl_ai_bus::Bus,
+        s: &crate::Settings,
+        repo: &str,
+        what: &str,
+        wait: Duration,
+    ) -> Result<Self::Lock> {
+        Ok(CheckpointLock(
+            crate::lock::HubLocks
+                .acquire_landing(bus, s, repo, what, wait)
+                .await?,
+            Some(*self),
+        ))
+    }
+    async fn acquire_named(
+        &self,
+        bus: &hgl_ai_bus::Bus,
+        s: &crate::Settings,
+        name: &str,
+        what: &str,
+        wait: Duration,
+    ) -> Result<Self::Lock> {
+        Ok(CheckpointLock(
+            crate::lock::HubLocks
+                .acquire_named(bus, s, name, what, wait)
+                .await?,
+            None,
+        ))
+    }
+}
+
+impl crate::guard::LeaseCheck for CheckpointLock<'_> {
+    fn confirm<'a>(
+        &'a self,
+        before: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            let Some(test) = self.1 else {
+                return self.0.confirm(before).await;
+            };
+            let displace = async || -> Result<()> {
+                let key = "lock.land.tool";
+                let holder = test.bus.lock_get(key).await?.unwrap().holder;
+                test.bus
+                    .lock_take_over(key, "successor", &holder)
+                    .await?
+                    .release()
+                    .await?;
+                Ok(())
+            };
+            if matches!(test.step, Step::Before) && before == "recording the release report" {
+                displace().await?;
+            }
+            self.0.confirm(before).await?;
+            match (test.step, before) {
+                (Step::Import(confirmed, resume), "importing the release configuration") => {
+                    displace().await?;
+                    confirmed.notify_one();
+                    resume.notified().await;
+                }
+                (Step::After(remote), "recording the release report") => {
+                    displace().await?;
+                    let next = crate::lock::LandLock::acquire(
+                        test.bus,
+                        "tool",
+                        "next landing",
+                        Duration::ZERO,
+                    )
+                    .await?;
+                    remote.lock().unwrap().later_main = Some(TREE);
+                    next.release().await;
+                }
+                _ => {}
+            }
+            Ok(())
+        })
+    }
+}
+
+impl release::ReleaseLock for CheckpointLock<'_> {
+    fn build_fence(&self) -> Result<&hgl_ai_bus::LandingBuildFence> {
+        self.0.build_fence()
+    }
+
+    async fn release(self) {
+        if let Some(test) = self.1
+            && matches!(test.step, Step::Success)
+        {
+            let entry = test.bus.build_get("bump.tool").await.unwrap().unwrap();
+            let record: Value = serde_json::from_slice(&entry.value).unwrap();
+            assert_eq!(record["report"]["commit"], MERGE);
+            assert!(record["status_after"].is_u64());
+            assert_eq!(record["done"], false);
+        }
+        self.0.release().await;
+    }
+}
+
 #[tokio::test]
 async fn missing_workflow_variables_and_secrets_refuse_before_any_tag_push() {
     Box::pin(refused()).await;
@@ -632,17 +1032,16 @@ async fn missing_workflow_variables_and_secrets_refuse_before_any_tag_push() {
 async fn refused() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
-    let rev = release::import_config(&b, "tool", CONFIG, false)
+    let rev = super::import_config(&b, "tool", CONFIG)
         .await
         .unwrap()
         .unwrap();
     let config = release::Config::parse("tool", CONFIG).unwrap();
-    let entry = config.select("tool", None).unwrap();
     let (s, _tokens) = release_settings();
     let gh = Github(Arc::default(), "hhenson");
     let fleet = Github(gh.0.clone(), "octo");
     gh.0.lock().unwrap().missing_vars = true;
-    let error = run_bump(&gh, &fleet, &s, &b, options(entry, rev), async |_, _| {
+    let error = run_bump(&gh, &fleet, &s, &b, options(&config, rev), async |_, _| {
         panic!("no landing before the preflight")
     })
     .await
@@ -674,12 +1073,11 @@ async fn fork_bump_recovers_the_version_branch_and_hands_off_only_the_verified_m
 
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
-    let rev = release::import_config(&b, "tool", CONFIG, false)
+    let rev = super::import_config(&b, "tool", CONFIG)
         .await
         .unwrap()
         .unwrap();
     let config = release::Config::parse("tool", CONFIG).unwrap();
-    let entry = config.select("tool", None).unwrap();
     let fork = GitWorkspace::new().await.unwrap();
     let git = async |args: &[&str], input: Option<&[u8]>| {
         fork.run_checked(args, None, input)
@@ -821,7 +1219,7 @@ async fn fork_bump_recovers_the_version_branch_and_hands_off_only_the_verified_m
         }))
     };
     let never = async |_: u64, _: &str| -> Result<bool> { panic!("unexpected landing") };
-    let run = || run_bump(&owner, &fleet, &s, &b, options(entry, rev), never);
+    let run = || run_bump(&owner, &fleet, &s, &b, options(&config, rev), never);
     let error = Box::pin(CURRENT.scope(http.clone(), run()))
         .await
         .unwrap_err();
@@ -890,7 +1288,7 @@ async fn fork_bump_recovers_the_version_branch_and_hands_off_only_the_verified_m
     *blocked.lock().unwrap() = false;
     let error = Box::pin(CURRENT.scope(
         http.clone(),
-        run_bump(&owner, &fleet, &s, &b, options(entry, rev + 1), never),
+        run_bump(&owner, &fleet, &s, &b, options(&config, rev + 1), never),
     ))
     .await
     .unwrap_err();
@@ -913,7 +1311,7 @@ async fn fork_bump_recovers_the_version_branch_and_hands_off_only_the_verified_m
     };
     Box::pin(CURRENT.scope(
         http.clone(),
-        run_bump(&owner, &fleet, &s, &b, options(entry, rev), land),
+        run_bump(&owner, &fleet, &s, &b, options(&config, rev), land),
     ))
     .await
     .unwrap_err();
@@ -922,36 +1320,14 @@ async fn fork_bump_recovers_the_version_branch_and_hands_off_only_the_verified_m
     assert!(pending.landed.is_none());
     assert_eq!(pending.rest["pr"], 7);
     let changed = CONFIG.replace("[[release]]", "[[release]]\nname=\"other\"");
-    let revision = release::import_config(&b, "tool", &changed, false)
+    let revision = super::import_config(&b, "tool", &changed)
         .await
         .unwrap()
         .unwrap();
-    let mut active = release::Config::parse("tool", &changed).unwrap();
-    let original = Box::pin(CURRENT.scope(
-        http.clone(),
-        bump::recover_config(
-            &crate::exec::GhCli::no_github(),
-            &s,
-            "tool",
-            None,
-            &pending,
-            &mut active,
-            revision,
-        ),
-    ))
-    .await
-    .unwrap();
-    assert_eq!(original, rev);
+    let active = release::Config::parse("tool", &changed).unwrap();
     let result = Box::pin(CURRENT.scope(
         http.clone(),
-        run_bump(
-            &owner,
-            &fleet,
-            &s,
-            &b,
-            options(active.select("tool", None).unwrap(), revision),
-            never,
-        ),
+        run_bump(&owner, &fleet, &s, &b, options(&active, revision), never),
     ))
     .await
     .unwrap();
@@ -967,11 +1343,14 @@ async fn fork_bump_recovers_the_version_branch_and_hands_off_only_the_verified_m
         result
     );
     *blocked.lock().unwrap() = true;
+    let release::Entry::Sources(release) = config.select("tool", None).unwrap() else {
+        panic!()
+    };
     let port = bump::GhVersionPort::new(
         &owner,
         &fleet,
         &s,
-        (options(entry, rev).plan.release, rev),
+        (release, rev),
         crate::guard::Guard::new(None, None),
         Duration::ZERO,
         bump::publication_target(&s, "tool").unwrap(),

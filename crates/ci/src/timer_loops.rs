@@ -145,7 +145,11 @@ const ALLOWED_WAITS: &[(&str, &str, &str)] = &[
         "tree_del_of",
         "CAS retry backoff",
     ),
-    ("crates/bus/src/leases.rs", "ended_put", "CAS retry backoff"),
+    (
+        "crates/bus/src/leases.rs",
+        "advance_end_record",
+        "CAS retry backoff",
+    ),
     (
         "crates/bus/src/screen.rs",
         "reserve_rule_id",
@@ -250,6 +254,11 @@ const ALLOWED_WAITS: &[(&str, &str, &str)] = &[
         "crates/bridge/src/lock.rs",
         "turn_patiently",
         "turn lock poll",
+    ),
+    (
+        "crates/bridge/src/note_send.rs",
+        "serve_exchange",
+        "one-shot drain grace after the turn stops",
     ),
     (
         "crates/seats/src/proc.rs",
@@ -539,11 +548,6 @@ const ALLOWED_WAITS: &[(&str, &str, &str)] = &[
         "crates/release/src/release.rs",
         "watch_runs",
         "CLI release workflow run poll",
-    ),
-    (
-        "crates/release/src/tap.rs",
-        "release",
-        "CLI Homebrew tap review/bottle workflow poll",
     ),
     (
         "crates/seatbelt/src/fetch_env.rs",

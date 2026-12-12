@@ -108,7 +108,9 @@ fn hgl_ai() -> Command {
 }
 
 fn bin_cmd() -> Command {
-    in_scratch(Command::new(env!("CARGO_BIN_EXE_hgl-ai")))
+    let mut c = in_scratch(Command::new(env!("CARGO_BIN_EXE_hgl-ai")));
+    c.env(hgl_ai_config::install::TEST_BUNDLED_PROFILE, "1");
+    c
 }
 
 /// Bounds `c`'s Git discovery to the scratch tree (hgl-ai#1196): a plain fixture

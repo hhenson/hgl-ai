@@ -469,7 +469,13 @@ max_dump_age_secs = 7200
     f.validate().unwrap();
     let s = f.server.as_ref().unwrap();
     let b = f.backup.as_ref().unwrap();
-    let sys = RealSystem::new(Env::from_process(root.join("config.toml")).unwrap());
+    let sys = RealSystem::new(
+        Env::with_profile(
+            root.join("config.toml"),
+            hgl_ai_config::install::InstallProfile::legacy().clone(),
+        )
+        .unwrap(),
+    );
 
     for d in ["data", "repos", "tokens", "custom/conf", "log", "backup"] {
         std::fs::create_dir_all(data.join(d)).unwrap();
@@ -1619,7 +1625,13 @@ max_dump_age_secs = 7200
     let hub_clone = hub_store.clone();
     let cfg_path = root.join("config.toml");
     tokio::task::spawn_blocking(move || {
-        let sys_bg = RealSystem::new(Env::from_process(cfg_path).unwrap());
+        let sys_bg = RealSystem::new(
+            Env::with_profile(
+                cfg_path,
+                hgl_ai_config::install::InstallProfile::legacy().clone(),
+            )
+            .unwrap(),
+        );
         backup::backup_at(&sys_bg, &f_clone, Some(&hub_clone), t4).unwrap();
     })
     .await

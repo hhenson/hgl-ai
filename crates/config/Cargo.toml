@@ -9,6 +9,11 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+# For dev-dependencies (hgl-ai#1871). build.rs compiles the override only into
+# dev-profile builds, so selecting it for a release changes nothing.
+test-profile = []
+
 [dependencies]
 nkeys = "0.4"
 hgl-ai-proto.workspace = true
