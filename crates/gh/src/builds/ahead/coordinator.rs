@@ -1,11 +1,14 @@
 //! One receipt-ordered queue per repository. Hold H1's lease from reading
 //! the candidates through recording a completed replacement. An interrupted
 //! replacement resumes through H1's durable dispatch IDs.
-use hgl_ai_proto::{Seat, build::VerdictWord};
+use hgl_ai_proto::{
+    Seat,
+    build::{VerdictValue, VerdictWord},
+};
 use serde::{Deserialize, Serialize};
 
 use super::*;
-use crate::builds::{at_ready, tree_verdicts};
+use crate::builds::{VerdictState, at_ready, reuse, tree_verdicts};
 use crate::land::check::{Candidate, Candidates};
 
 #[derive(Default)]
@@ -14,13 +17,20 @@ pub struct Coordinator {
 }
 
 #[derive(Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 struct Snapshot {
     main: String,
     recipe: u64,
     targets: Vec<Target>,
     /// The buildable prefix, excluding path skips. A landing can change
     /// every base commit without changing any of these trees.
-    trees: BTreeMap<u64, String>,
+    positions: Vec<Position>,
+    /// After a landing we can have two exact keys for one tree: the
+    /// retained dispatch's base and the base the gate now sees.
+    live_bases: BTreeMap<u64, String>,
+    names: Vec<String>,
+    skip_paths: Vec<String>,
+    queue_revision: u64,
     failed: BTreeMap<u64, Failure>,
     /// A single initial candidate needs no ahead build. A single survivor
     /// of a replacement can need one on a different base.
@@ -28,10 +38,27 @@ struct Snapshot {
 }
 
 #[derive(Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 struct Failure {
+    stream: String,
+    pending: BTreeMap<String, Notice>,
     head: String,
     through: u64,
     seen: BTreeSet<String>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Notice {
+    name: String,
+    raw: String,
+    base: String,
+    tree: String,
+}
+
+impl Failure {
+    fn excludes(&self, c: &Candidate, stream: &str) -> bool {
+        self.stream == stream && c.seq <= self.through
+    }
 }
 
 fn key(repo: &str) -> String {
@@ -80,7 +107,17 @@ impl Coordinator {
             let (old, revision) = load(bus, repo).await?;
             let main = forge.main_head(repo).await?;
             let list = self.candidates.read(forge, s, bus, repo, &main).await?;
-            if list.is_empty() && old.targets.is_empty() && old.failed.is_empty() {
+            let (entry, queue_revision) = bus.state_last(&format!("gate.ahead.{repo}")).await?;
+            // H1 can commit before we checkpoint. Even a return to the old
+            // list (including an empty one) must retire the intervening jobs.
+            let drift = queue_revision != old.queue_revision
+                && (old.active
+                    || entry
+                        .map(|e| serde_json::from_str::<Record>(&e.value))
+                        .transpose()
+                        .map_err(|_| invalid("unreadable build queue"))?
+                        .is_some_and(|r| r.coordinator && !r.targets.is_empty()));
+            if !drift && list.is_empty() && old.targets.is_empty() && old.failed.is_empty() {
                 return Ok(());
             }
             let builds = GateBuilds::at_ready(sender.clone(), format!("{sender}, ahead"));
@@ -92,7 +129,14 @@ impl Coordinator {
                 recipe: recipe(bus, repo).await?,
                 names: s.gate_rules(repo).verdicts,
             };
-            let next = Box::pin(request.reconcile(forge, s, main, &list, &old)).await?;
+            let mut round = Round {
+                forge,
+                s,
+                list: &list,
+                stream: self.candidates.stream().to_owned(),
+                candidates: &mut self.candidates,
+            };
+            let next = Box::pin(request.reconcile(&mut round, main, &old, drift)).await?;
             if next != old {
                 lock.confirm("record clean queue").await?;
                 bus.state_replace(
@@ -110,34 +154,68 @@ impl Coordinator {
     }
 }
 
+struct Round<'a, F> {
+    forge: &'a F,
+    s: &'a Settings,
+    list: &'a [Candidate],
+    stream: String,
+    candidates: &'a mut Candidates,
+}
+
+impl<F: Forge> Round<'_, F> {
+    /// Holds, receipt changes and loss of sign-off need no head change.
+    async fn confirm(&mut self, bus: &Bus, repo: &str, main: &str) -> Result<()> {
+        let fresh = self
+            .candidates
+            .read(self.forge, self.s, bus, repo, main)
+            .await?;
+        if fresh != self.list
+            || self.candidates.stream() != self.stream
+            || self.forge.main_head(repo).await? != main
+        {
+            return Err(Error::Locked(format!("{repo}: clean queue changed")));
+        }
+        Ok(())
+    }
+}
+
 impl Replacement<'_> {
     async fn reconcile(
         &self,
-        forge: &impl Forge,
-        s: &Settings,
+        round: &mut Round<'_, impl Forge>,
         main: String,
-        list: &[Candidate],
         old: &Snapshot,
+        drift: bool,
     ) -> Result<Snapshot> {
         let repo = self.repo;
+        let forge = round.forge;
         let mut next = Snapshot {
             main,
             recipe: self.recipe,
+            names: self.names.clone(),
+            skip_paths: round
+                .s
+                .gate_rules(repo)
+                .verdicts_skip_paths
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
+            queue_revision: old.queue_revision,
             failed: old.failed.clone(),
             ..Snapshot::default()
         };
-        // Keep a refusal across a transient hold or a missing sign-off.
         for &pr in old.failed.keys() {
-            if !list.iter().any(|c| c.pr == pr) {
+            if !round.list.iter().any(|c| c.pr == pr) {
                 let p = forge.land_pull(repo, pr).await?;
                 if p.merged || p.state != "open" {
                     next.failed.remove(&pr);
                 }
             }
         }
-        for c in list {
+        for c in round.list {
             if let Some(f) = next.failed.get(&c.pr)
-                && c.seq <= f.through
+                && f.excludes(c, &round.stream)
+                && (f.pending.is_empty() || c.author(self.bus, repo).await?.is_none())
             {
                 continue;
             }
@@ -146,113 +224,178 @@ impl Replacement<'_> {
                 expected: Some(c.head.clone()),
             });
         }
-        // A failure changes every following projection. Always start over
-        // before considering another failure, even in the same look.
+        let policy_changed = old.recipe != next.recipe
+            || old.names != next.names
+            || old.skip_paths != next.skip_paths;
+        // Reproject the suffix after each eviction. A pending notice can
+        // temporarily reinsert a failed member solely to recheck its tree.
         loop {
-            let changed =
-                old.main != next.main || old.targets != next.targets || old.recipe != next.recipe;
+            let changed = policy_changed || old.main != next.main || old.targets != next.targets;
             let mut report = if changed {
-                let mut projection = project(forge, s, repo, &next.main, &next.targets).await?;
-                revalidate(forge, repo, &next.main, &mut projection).await?;
-                next.trees = projection
+                project(forge, round.s, repo, &next.main, &next.targets).await?
+            } else {
+                Report {
+                    positions: old.positions.clone(),
+                    ..Report::default()
+                }
+            };
+            if report.pin_changed {
+                return Err(Error::Locked(report.stopped.unwrap_or_default()));
+            }
+            let landing = changed
+                && !policy_changed
+                && !drift
+                && only_landing(forge, repo, old, &next, &report).await?;
+            next.live_bases = if landing {
+                report
                     .positions
                     .iter()
-                    .filter(|p| !p.skip)
-                    .map(|p| (p.pr, p.tree.clone()))
-                    .collect();
-                projection
+                    .map(|p| (p.pr, p.base.clone()))
+                    .collect()
+            } else if changed {
+                BTreeMap::new()
             } else {
-                next.trees.clone_from(&old.trees);
-                Report::default()
+                old.live_bases.clone()
             };
-            if let Some(pr) = self.failure(forge, s, list, &mut next).await? {
+            if landing {
+                // Keep following the original dispatches, including for lost
+                // builders and exact-pair failures after the first PR lands.
+                report.positions = old.positions.iter().skip(1).cloned().collect();
+            }
+            let mut retry = false;
+            let mut evict = None;
+            for target in &next.targets {
+                let pr = target.pr;
+                let c = round
+                    .list
+                    .iter()
+                    .find(|c| c.pr == pr)
+                    .expect("target from list");
+                let pos = report.positions.iter().find(|p| p.pr == pr && !p.skip);
+                let notices = if let Some(pos) = pos {
+                    Box::pin(self.inspect(
+                        pos,
+                        next.live_bases.get(&pr).map(String::as_str),
+                        &mut retry,
+                    ))
+                    .await?
+                } else {
+                    BTreeMap::new()
+                };
+                let prior = next.failed.get(&pr);
+                let excluded = prior.is_some_and(|f| f.excludes(c, &round.stream));
+                let new_failure = notices
+                    .keys()
+                    .any(|id| prior.is_none_or(|f| !f.seen.contains(id)));
+                if !new_failure && !excluded && prior.is_none_or(|f| f.pending.is_empty()) {
+                    continue;
+                }
+                Box::pin(round.confirm(self.bus, repo, &next.main)).await?;
+                self.lock.confirm("report ahead failure").await?;
+                let f = next.failed.entry(pr).or_default();
+                if f.head != c.head {
+                    f.pending.clear();
+                }
+                if new_failure {
+                    f.head.clone_from(&c.head);
+                    f.stream.clone_from(&round.stream);
+                    f.through = c.seq;
+                    for (id, notice) in notices {
+                        if f.seen.insert(id.clone()) {
+                            f.pending.insert(id, notice);
+                        }
+                    }
+                }
+                f.pending
+                    .retain(|_, n| pos.is_some_and(|p| p.tree == n.tree));
+                if let Some(author) = c.author(self.bus, repo).await? {
+                    for n in f.pending.values() {
+                        let failure = at_ready::Failure {
+                            author: &author,
+                            head: &c.head,
+                            main: &n.base,
+                        };
+                        at_ready::tell(self.bus, round.s, repo, pr, &n.name, &failure, &n.raw)
+                            .await?;
+                    }
+                    f.pending.clear();
+                }
+                if excluded || new_failure {
+                    evict = Some(pr);
+                    break;
+                }
+            }
+            if let Some(pr) = evict {
                 next.targets.retain(|t| t.pr != pr);
                 continue;
             }
-            next.active = next.targets.len() >= 2 || (old.active && !next.targets.is_empty());
-            if changed
-                && (old.active || next.active)
-                && !only_landing(forge, repo, old, &next).await?
-            {
+            next.active =
+                next.targets.len() >= 2 || ((old.active || drift) && !next.targets.is_empty());
+            if drift || ((old.active || next.active) && ((changed && !landing) || retry)) {
+                Box::pin(round.confirm(self.bus, repo, &next.main)).await?;
                 revalidate(forge, repo, &next.main, &mut report).await?;
-                Box::pin(Queue::default().replace(self, &next.targets, &mut report)).await?;
+                if report.pin_changed {
+                    return Err(Error::Locked(report.stopped.unwrap_or_default()));
+                }
+                let mut queue = Queue::default();
+                Box::pin(queue.replace(self, &next.targets, &mut report)).await?;
+                next.queue_revision = queue.revision.expect("replaced queue");
                 for id in report.still_running {
                     tracing::info!(repo, id, "superseded ahead build still running");
                 }
+            }
+            next.positions = report.positions;
+            for p in &mut next.positions {
+                p.states.clear();
             }
             return Ok(next);
         }
     }
 
-    async fn failure(
+    /// Read the same exact pair (including legacy and shared dispatches)
+    /// as the gate. Also consider earlier projections of this very tree.
+    async fn inspect(
         &self,
-        forge: &impl Forge,
-        s: &Settings,
-        list: &[Candidate],
-        next: &mut Snapshot,
-    ) -> Result<Option<u64>> {
-        let repo = self.repo;
-        for target in &next.targets {
-            let pr = target.pr;
-            let Some(tree) = next.trees.get(&pr) else {
-                continue;
-            };
-            let c = list.iter().find(|c| c.pr == pr).expect("target from list");
-            for name in &self.names {
-                let want = Want {
-                    repo,
-                    pr,
-                    name,
-                    head: &c.head,
-                    main: &next.main,
-                    recipe: self.recipe,
-                };
-                for (raw, v) in tree_verdicts(self.bus, &want, true).await? {
-                    if v.word != VerdictWord::Fail
-                        || v.head != c.head
-                        || v.tree.as_ref() != Some(tree)
-                    {
-                        continue;
-                    }
+        pos: &Position,
+        live_base: Option<&str>,
+        retry: &mut bool,
+    ) -> Result<BTreeMap<String, Notice>> {
+        let mut notices = BTreeMap::new();
+        for name in &self.names {
+            let want = pos.want(self.repo, name, self.recipe);
+            let mut found = tree_verdicts(self.bus, &want, true).await?;
+            let mut missing = true;
+            for base in std::iter::once(want.main).chain(live_base.filter(|b| *b != want.main)) {
+                let pair = Want { main: base, ..want };
+                let exact =
+                    Box::pin(verdict_for(self.bus, Requests::Landing(None), None, &pair)).await?;
+                missing &= matches!(exact, VerdictState::Missing(_));
+                if let VerdictState::Fail(raw) = exact
+                    && let Some(v) = VerdictValue::parse(&raw)
+                {
+                    found.push((raw, v));
+                }
+            }
+            *retry |= missing && reuse(&found, &pos.tree).is_none();
+            for (raw, v) in found {
+                if v.word == VerdictWord::Fail
+                    && v.head == pos.head
+                    && v.tree.as_ref() == Some(&pos.tree)
+                {
                     let id = v.id.unwrap_or_else(|| raw.clone());
-                    if next.failed.get(&pr).is_some_and(|f| f.seen.contains(&id)) {
-                        continue;
-                    }
-                    // A verdict can arrive long after the projection. Recheck
-                    // the entire prefix before telling anyone or dropping a PR.
-                    for pin in next
-                        .targets
-                        .iter()
-                        .take_while(|t| t.pr != pr)
-                        .chain([target])
-                    {
-                        if let Head::Blocked(why) =
-                            current_head(forge, repo, pin.pr, pin.expected.as_deref()).await?
-                        {
-                            return Err(Error::Locked(why));
-                        }
-                    }
-                    if forge.main_head(repo).await? != next.main {
-                        return Err(Error::Locked(format!("{repo}: main moved")));
-                    }
-                    self.lock.confirm("report ahead failure").await?;
-                    if let Some(author) = &c.author(self.bus, repo).await? {
-                        let failure = at_ready::Failure {
-                            author,
-                            head: &c.head,
-                            main: &v.main,
-                        };
-                        at_ready::tell(self.bus, s, repo, pr, name, &failure, &raw).await?;
-                    }
-                    let f = next.failed.entry(pr).or_default();
-                    f.head.clone_from(&c.head);
-                    f.through = c.seq;
-                    f.seen.insert(id);
-                    return Ok(Some(pr));
+                    notices.insert(
+                        id,
+                        Notice {
+                            name: name.clone(),
+                            raw,
+                            base: v.main,
+                            tree: pos.tree.clone(),
+                        },
+                    );
                 }
             }
         }
-        Ok(None)
+        Ok(notices)
     }
 }
 
@@ -261,16 +404,20 @@ async fn only_landing(
     repo: &str,
     old: &Snapshot,
     next: &Snapshot,
+    report: &Report,
 ) -> Result<bool> {
     let Some((first, rest)) = old.targets.split_first() else {
         return Ok(false);
     };
+    let identity = |p: &Position| (p.pr, p.tree.clone(), p.skip);
     if old.main == next.main
-        || old.recipe != next.recipe
         || rest != next.targets
-        || rest
+        || !old
+            .positions
             .iter()
-            .any(|t| old.trees.get(&t.pr) != next.trees.get(&t.pr))
+            .skip(1)
+            .map(identity)
+            .eq(report.positions.iter().map(identity))
     {
         return Ok(false);
     }

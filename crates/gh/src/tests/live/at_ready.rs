@@ -471,6 +471,18 @@ async fn a_failed_build_goes_to_the_author_once_whatever_the_review_says() {
     let key = hgl_ai_proto::build::verdict_key("demo", 7, t.r.name, &h1, &m1, rev);
     let value = format!("{h1} {m1} fail {id} parked r{rev} step check failed");
     t.r.b.state_put(&key, &value).await.unwrap();
+    let mut loser = OnPull::new(TestPorts {
+        gh: &gh,
+        s: &t.s,
+        before: Mutex::new(None),
+        cancel_fails: &t.cancel_fails,
+    });
+    loser.deferred.push("demo".into());
+    at_ready::look(&loser, &t.r.b, &t.s, &t.s.coord_seat, &t.clock)
+        .await
+        .unwrap();
+    assert!(t.notes_to("w1").await.is_empty());
+    assert!(t.ledger().await.contains("demo#7"));
     t.look(&gh).await;
     t.look(&gh).await;
     let told = t.notes_to("w1").await;
@@ -727,6 +739,7 @@ async fn an_older_ask_whose_gate_fails_after_the_send_is_cancelled_by_a_look() {
 /// the world during its forge read, after it has read a build's dispatch, and just before it
 /// cancels.
 struct OnPull<'a> {
+    deferred: Vec<String>,
     inner: TestPorts<'a>,
     during: Mutex<Option<Before<'a>>>,
     after_read: Mutex<Option<Before<'a>>>,
@@ -736,6 +749,7 @@ struct OnPull<'a> {
 impl<'a> OnPull<'a> {
     fn new(inner: TestPorts<'a>) -> Self {
         OnPull {
+            deferred: Vec::new(),
             inner,
             during: Mutex::new(None),
             after_read: Mutex::new(None),
@@ -745,6 +759,10 @@ impl<'a> OnPull<'a> {
 }
 
 impl Ports for OnPull<'_> {
+    async fn ahead(&self, _bus: &Bus, _sender: &Seat) -> Vec<String> {
+        self.deferred.clone()
+    }
+
     async fn pull(&self, repo: &str, pr: u64) -> crate::Result<Pull> {
         let during = self.during.lock().unwrap().take();
         if let Some(during) = during {

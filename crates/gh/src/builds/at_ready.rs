@@ -59,7 +59,9 @@ const PAGE: usize = 256;
 #[allow(async_fn_in_trait)]
 pub trait Ports {
     /// Reconcile clean receipts before settling any overlapping Ready failures.
-    async fn ahead(&self, _bus: &Bus, _sender: &Seat) {}
+    async fn ahead(&self, _bus: &Bus, _sender: &Seat) -> Vec<String> {
+        Vec::new()
+    }
     /// The pull request as the forge shows it now.
     async fn pull(&self, repo: &str, pr: u64) -> Result<Pull>;
     /// Ask for the gate's builds of `repo#pr` at `head`, as `hgl-ai build gate` does
@@ -240,13 +242,13 @@ pub async fn look(
     sender: &Seat,
     clock: &dyn Clock,
 ) -> Result<()> {
-    Box::pin(ports.ahead(bus, sender)).await;
+    let deferred = Box::pin(ports.ahead(bus, sender)).await;
     if s.repos.iter().all(|r| !wants(s, r)) {
         return Ok(());
     }
     // A lost compare-and-set is another coordinator's write: it has the look, and the
     // next one starts from what it wrote.
-    match Box::pin(serve(ports, bus, s, sender, clock)).await {
+    match Box::pin(serve(ports, bus, s, sender, clock, &deferred)).await {
         Err(e) if conflict(&e) => Ok(()),
         done => done,
     }
@@ -270,6 +272,7 @@ async fn serve(
     s: &Settings,
     sender: &Seat,
     clock: &dyn Clock,
+    deferred: &[String],
 ) -> Result<()> {
     let at = Look {
         ports,
@@ -309,7 +312,7 @@ async fn serve(
     // made one may have stopped, and the Ready that made it is already behind the cursor.
     resume(&at, s, &mut ledger, &mut revision).await?;
     cancel_obsolete(&at).await?;
-    check(bus, s, clock, &mut ledger, &mut revision).await
+    check(bus, s, clock, deferred, &mut ledger, &mut revision).await
 }
 
 /// A Ready note at a head, fresh enough to act on.
@@ -543,6 +546,7 @@ async fn check(
     bus: &Bus,
     s: &Settings,
     clock: &dyn Clock,
+    deferred: &[String],
     ledger: &mut Ledger,
     revision: &mut u64,
 ) -> Result<()> {
@@ -550,6 +554,10 @@ async fn check(
     let mut changes: Vec<(String, String, Option<Entry>)> = Vec::new();
     for (name, entry) in ledger.prs.clone() {
         let (repo, pr) = split(&name)?;
+        // A competing coordinator may still be installing the first snapshot.
+        if deferred.iter().any(|r| r == repo) {
+            continue;
+        }
         let aged = parse_stamp(&entry.at).is_none_or(|at| now - at > KEEP);
         // A claim whose ask never finished goes with its window, as one whose builds never end.
         if !entry.asked {
@@ -638,8 +646,11 @@ pub(super) async fn tell(
     raw: &str,
 ) -> Result<()> {
     let author = entry.author.clone();
+    let value = VerdictValue::parse(raw);
+    let recipe = value.as_ref().and_then(|v| v.recipe).unwrap_or_default();
+    let build = value.and_then(|v| v.id).unwrap_or_default();
     let id = format!(
-        "atready-fail/{repo}/{pr}/{verdict}/{}/{}",
+        "atready-fail/{repo}/{pr}/{verdict}/{}/{}/{recipe}/{build}",
         short(entry.head),
         short(entry.main)
     );

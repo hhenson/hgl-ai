@@ -34,12 +34,13 @@ impl std::str::FromStr for Target {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Position {
     pub pr: u64,
     pub head: String,
     pub base: String,
     pub tree: String,
+    #[serde(skip)]
     pub states: Vec<VerdictResult>,
     parts: Vec<String>,
     skip: bool,
@@ -62,6 +63,7 @@ impl Position {
 pub struct Report {
     pub positions: Vec<Position>,
     pub stopped: Option<String>,
+    pin_changed: bool,
     /// Obsolete builds that already started and will finish (hgl-ai#1755).
     pub still_running: Vec<String>,
 }
@@ -109,6 +111,7 @@ async fn project(
         match current_head(forge, repo, pr, target.expected.as_deref()).await? {
             Head::Current(head) => heads.push((pr, head)),
             Head::Blocked(reason) => {
+                report.pin_changed = true;
                 report.stopped = Some(reason);
                 break;
             }
@@ -177,6 +180,7 @@ async fn project(
 async fn revalidate(forge: &impl Forge, repo: &str, main: &str, report: &mut Report) -> Result<()> {
     for (i, pos) in report.positions.iter().enumerate() {
         if let Head::Blocked(reason) = current_head(forge, repo, pos.pr, Some(&pos.head)).await? {
+            report.pin_changed = true;
             report.positions.truncate(i);
             report.stopped = Some(reason);
             break;
@@ -192,6 +196,8 @@ async fn revalidate(forge: &impl Forge, repo: &str, main: &str, report: &mut Rep
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Record {
+    #[serde(default)]
+    coordinator: bool,
     /// Include pins and blocked followers, even when the buildable prefix
     /// has exactly the same pairs as a different request.
     #[serde(default)]
@@ -300,21 +306,27 @@ impl Queue {
             }
         }
         lock.confirm("replace build queue").await?;
-        self.revision = Some(if previous.targets == targets && previous.pairs == pairs {
-            revision
-        } else {
-            bus.state_replace(
-                &key,
-                &serde_json::to_string(&Record {
-                    targets: targets.to_vec(),
-                    pairs,
-                    running,
-                })
-                .expect("queue encodes"),
-                revision,
-            )
-            .await?
-        });
+        self.revision = Some(
+            if previous.targets == targets
+                && previous.pairs == pairs
+                && previous.coordinator == builds.at_ready
+            {
+                revision
+            } else {
+                bus.state_replace(
+                    &key,
+                    &serde_json::to_string(&Record {
+                        coordinator: builds.at_ready,
+                        targets: targets.to_vec(),
+                        pairs,
+                        running,
+                    })
+                    .expect("queue encodes"),
+                    revision,
+                )
+                .await?
+            },
+        );
         for pos in report.positions.iter_mut().filter(|p| !p.skip) {
             let mut scoped = builds.ahead(&pos.parts);
             scoped.at_ready = true;

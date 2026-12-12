@@ -728,7 +728,8 @@ struct AtReady<'a> {
 }
 
 impl at_ready::Ports for AtReady<'_> {
-    async fn ahead(&self, bus: &Bus, sender: &Seat) {
+    async fn ahead(&self, bus: &Bus, sender: &Seat) -> Vec<String> {
+        let mut deferred = Vec::new();
         let mut coordinator = self.ahead.lock().await;
         for repo in self.s.repos.iter().filter(|r| self.s.gate_ahead(r)) {
             let result = async {
@@ -742,8 +743,10 @@ impl at_ready::Ports for AtReady<'_> {
             .await;
             if let Err(e) = result {
                 tracing::warn!(repo, "gate builds ahead: {e}");
+                deferred.push(repo.clone());
             }
         }
+        deferred
     }
 
     async fn pull(&self, repo: &str, pr: u64) -> hgl_ai_gh::Result<at_ready::Pull> {

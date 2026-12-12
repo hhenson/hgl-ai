@@ -5,7 +5,11 @@ use serde_json::{Value, json};
 
 impl Rig {
     fn queue_forge(&self, landed: bool) -> FakeGh {
-        let mut gh = FakeGh::default()
+        self.scripted(FakeGh::default(), landed)
+    }
+
+    fn scripted(&self, gh: FakeGh, landed: bool) -> FakeGh {
+        let mut gh = gh
             .on("git/ref/heads/main", &json!({"object":{"sha":self.main}}).to_string())
             .on("reviewThreads", r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}"#);
         let mut open = Vec::new();
@@ -50,6 +54,34 @@ impl Rig {
         let gh = self.queue_forge(landed);
         let forge = crate::forge::for_repo(&gh, &self.s, "demo")?;
         Box::pin(coordinator.look(&forge, &self.s, &self.r.b, &self.s.coord_seat, "demo")).await
+    }
+
+    async fn race(
+        &self,
+        coordinator: &mut Coordinator,
+        pr: u64,
+        head: &str,
+        reads: usize,
+        change: &str,
+    ) {
+        let mut p: Value = serde_json::from_str(&pull(pr, head)).unwrap();
+        p["labels"] = json!([]);
+        let path = format!("pulls/{pr}");
+        let mut gh = FakeGh::default();
+        for _ in 0..reads {
+            gh = gh.once(&path, &p.to_string());
+        }
+        if change == "draft" {
+            p["draft"] = json!(true);
+        } else {
+            p["labels"] = json!([{"name": "hold"}]);
+        }
+        let gh = self.scripted(gh.on(&path, &p.to_string()), false);
+        let forge = crate::forge::for_repo(&gh, &self.s, "demo").unwrap();
+        let result =
+            Box::pin(coordinator.look(&forge, &self.s, &self.r.b, &self.s.coord_seat, "demo"))
+                .await;
+        assert!(matches!(result, Err(crate::Error::Locked(_))), "{result:?}");
     }
 
     async fn snapshot(&self) -> Value {
@@ -120,7 +152,7 @@ async fn clean_receipts_drive_replacements_and_a_landing_preserves_running_work(
     t.reconcile(&mut coord, true).await.unwrap();
     assert_eq!(t.jobs().await.len(), 3);
     assert_eq!(t.run(&jobs[2]).await.status, BuildStatus::Queued);
-    t.finish(&jobs[1], &three["trees"]["8"], BuildStatus::Pass)
+    t.finish(&jobs[1], &three["positions"][1]["tree"], BuildStatus::Pass)
         .await;
     assert!(matches!(t.gate(&t.main, 8).await, VerdictState::Pass(_)));
     t.review(8, &t.b, Verdict::Findings).await;
@@ -165,8 +197,11 @@ async fn only_the_current_tree_can_fail_and_the_next_receipt_readmits_it() {
     t.review(8, &t.b, Verdict::Findings).await;
     t.reconcile(&mut coord, false).await.unwrap();
     let second = t.snapshot().await;
-    assert_ne!(first["trees"]["9"], second["trees"]["9"]);
-    t.finish(&jobs[2], &first["trees"]["9"], BuildStatus::Fail)
+    assert_ne!(
+        first["positions"][2]["tree"],
+        second["positions"][1]["tree"]
+    );
+    t.finish(&jobs[2], &first["positions"][2]["tree"], BuildStatus::Fail)
         .await;
     t.reconcile(&mut coord, false).await.unwrap();
     assert_eq!(second, t.snapshot().await);
@@ -174,20 +209,200 @@ async fn only_the_current_tree_can_fail_and_the_next_receipt_readmits_it() {
     assert!(notes().await.unwrap().0.is_empty());
     let jobs = t.jobs().await;
     assert_eq!(jobs.len(), 4);
-    t.finish(&jobs[3], &second["trees"]["9"], BuildStatus::Fail)
+    t.finish(&jobs[3], &second["positions"][1]["tree"], BuildStatus::Fail)
         .await;
+    // The same head can become ineligible while the follower is failing.
+    t.race(&mut coord, 7, &t.r.head, 1, "hold").await;
+    assert_eq!(second, t.snapshot().await);
+    assert!(notes().await.unwrap().0.is_empty());
     t.reconcile(&mut coord, false).await.unwrap();
     t.reconcile(&mut Coordinator::default(), false)
         .await
         .unwrap();
-    assert!(t.snapshot().await["trees"]["9"].is_null());
+    assert!(t.snapshot().await["positions"][1].is_null());
     let inbox = notes().await.unwrap().0;
     assert_eq!(inbox.len(), 1);
     assert!(inbox[0].note.body.contains(&jobs[3].id));
     t.review(9, &t.c, Verdict::Clean).await;
     t.reconcile(&mut coord, false).await.unwrap();
-    assert_eq!(t.snapshot().await["trees"], second["trees"]);
+    assert_eq!(t.snapshot().await["positions"], second["positions"]);
     assert_eq!(notes().await.unwrap().0.len(), 1);
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn retry_incomplete_projections_and_reconcile_an_interrupted_replacement() {
+    let mut t = Rig::start(false).await;
+    let mut coord = Coordinator::default();
+    let bus = &t.r.b;
+    let mut builder = super::super::train::parked_builder(&t.r).await;
+    builder.projected_bases = false;
+    bus.builder_put(&builder).await.unwrap();
+    t.review(7, &t.r.head, Verdict::Clean).await;
+    t.review(8, &t.b, Verdict::Clean).await;
+    // Candidate read, projection, eligibility confirmation, then final pin read.
+    t.race(&mut coord, 8, &t.b, 3, "draft").await;
+    assert!(bus.state_get("coord.ahead.demo").await.unwrap().is_none());
+    t.reconcile(&mut coord, false).await.unwrap();
+    assert_eq!(t.jobs().await.len(), 1);
+    builder.projected_bases = true;
+    bus.builder_put(&builder).await.unwrap();
+    t.reconcile(&mut coord, false).await.unwrap();
+    assert_eq!(t.jobs().await.len(), 2);
+    let two = t.snapshot().await;
+    t.review(9, &t.c, Verdict::Clean).await;
+    t.reconcile(&mut coord, false).await.unwrap();
+    let jobs = t.jobs().await;
+    assert_eq!(jobs.len(), 3);
+    bus.state_put("coord.ahead.demo", &two.to_string())
+        .await
+        .unwrap();
+    t.review(9, &t.c, Verdict::Findings).await;
+    t.reconcile(&mut Coordinator::default(), false)
+        .await
+        .unwrap();
+    assert_eq!(t.run(&jobs[2]).await.status, BuildStatus::NotRun);
+    assert_eq!(t.jobs().await.len(), 3);
+
+    t.s.gates.get_mut("demo").unwrap().verdicts_skip_paths = vec![".*".into()];
+    t.reconcile(&mut coord, false).await.unwrap();
+    assert_eq!(t.run(&jobs[1]).await.status, BuildStatus::NotRun);
+    assert_eq!(t.snapshot().await["positions"][1]["skip"], true);
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn after_landing_follow_the_original_dispatch_and_the_new_gate_pair() {
+    use hgl_ai_proto::build::verdict_key;
+    let mut t = Rig::start(false).await;
+    let mut coord = Coordinator::default();
+    let bus = &t.r.b;
+    t.review(7, &t.r.head, Verdict::Clean).await;
+    t.review(8, &t.b, Verdict::Clean).await;
+    t.reconcile(&mut coord, false).await.unwrap();
+    let original = t.snapshot().await;
+    let tree = original["positions"][1]["tree"].as_str().unwrap();
+    t.main = t.land(&t.main, &t.r.head);
+    t.reconcile(&mut coord, true).await.unwrap();
+    assert_eq!(t.jobs().await.len(), 2);
+
+    // The original builder disappears. Recover B alone, once.
+    let mut spare = super::super::train::parked_builder(&t.r).await;
+    bus.builder_del(&spare.label).await.unwrap();
+    spare.label = "spare".into();
+    spare.inbox = builder_inbox("spare").unwrap();
+    bus.builder_put(&spare).await.unwrap();
+    for _ in 0..2 {
+        t.reconcile(&mut Coordinator::default(), true)
+            .await
+            .unwrap();
+    }
+    let (notes, _) = bus.read_page(&[spare.inbox], 1, 10).await.unwrap();
+    assert_eq!(notes.len(), 1);
+    let job: BuildJob = serde_json::from_str(&notes[0].note.body).unwrap();
+    assert_eq!(job.issue, 8);
+
+    // A gate on real main now finds a failure outside the verdict bucket.
+    let recipe = t.r.rev().await;
+    let key = verdict_key("demo", 8, t.r.name, &t.b, &t.main, recipe);
+    let raw = format!(
+        "{} {} fail 20261212-100000-bba001 spare r{recipe} tree={tree}",
+        t.b, t.main
+    );
+    bus.state_put(&key, &raw).await.unwrap();
+    t.reconcile(&mut coord, true).await.unwrap();
+    assert_eq!(t.snapshot().await["targets"], json!([]));
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn legacy_and_second_platform_failures_wait_for_the_author_and_one_new_receipt() {
+    use hgl_ai_proto::build::verdict_key;
+    let mut t = Rig::start(false).await;
+    let mut coord = Coordinator::default();
+    let bus = &t.r.b;
+    t.review(7, &t.r.head, Verdict::Clean).await;
+    t.review(8, &t.b, Verdict::Clean).await;
+    t.reconcile(&mut coord, false).await.unwrap();
+    let old = t.snapshot().await;
+    let pos = &old["positions"][1];
+    let base = pos["base"].as_str().unwrap();
+    let tree = pos["tree"].as_str().unwrap();
+    let recipe = t.r.rev().await;
+    let other = if t.r.name == "linux" { "mac" } else { "linux" };
+    t.s.gates
+        .get_mut("demo")
+        .unwrap()
+        .verdicts
+        .push(other.into());
+    // The first platform's exact-pair dispatch belongs to another PR.
+    // It has already finished, so no queued run is subject to cancellation.
+    let job = &t.jobs().await[1];
+    let mut run = t.run(job).await;
+    run.status = BuildStatus::Fail;
+    runs::run_put(bus, &run).await.unwrap();
+    for key in bus.state_keys("gate.build.").await.unwrap() {
+        let mut dispatch: Value =
+            serde_json::from_str(&bus.state_get(&key).await.unwrap().unwrap().value).unwrap();
+        if dispatch["pr"] == 8 {
+            dispatch["pr"] = json!(80);
+            bus.state_put(&key, &dispatch.to_string()).await.unwrap();
+        }
+    }
+    for (pr, name, suffix) in [(80, t.r.name, "aabc01"), (8, other, "aabc02")] {
+        let key = verdict_key("demo", pr, name, &t.b, base, recipe);
+        let raw = format!(
+            "{} {base} fail 20261212-100000-{suffix} parked r{recipe} tree={tree}",
+            t.b
+        );
+        bus.state_put(&key, &raw).await.unwrap();
+    }
+    t.reconcile(&mut coord, false).await.unwrap();
+    assert_eq!(
+        t.snapshot().await["failed"]["8"]["pending"]
+            .as_object()
+            .unwrap()
+            .len(),
+        2
+    );
+    let author = Seat::new("w1").unwrap();
+    let mut ready = Note::new(
+        author.clone(),
+        t.s.controller.clone(),
+        Kind::Ready,
+        "[codex] Ready",
+    );
+    ready.repo = Some("demo".into());
+    ready.issue = 8;
+    ready.head = Some(t.b.clone());
+    bus.send(&ready).await.unwrap();
+    t.reconcile(&mut Coordinator::default(), false)
+        .await
+        .unwrap();
+    assert_eq!(t.snapshot().await["targets"].as_array().unwrap().len(), 1);
+    let notes = || bus.read_page(std::slice::from_ref(&author), 1, 10);
+    assert_eq!(notes().await.unwrap().0.len(), 2);
+    t.review(8, &t.b, Verdict::Clean).await;
+    t.reconcile(&mut coord, false).await.unwrap();
+    assert_eq!(t.snapshot().await["targets"], old["targets"]);
+    assert_eq!(notes().await.unwrap().0.len(), 2);
+
+    // A different build at the same pair gets its own note.
+    let key = verdict_key("demo", 8, other, &t.b, base, recipe);
+    let raw = format!(
+        "{} {base} fail 20261212-100000-aabc03 parked r{recipe} tree={tree}",
+        t.b
+    );
+    bus.state_put(&key, &raw).await.unwrap();
+    t.reconcile(&mut coord, false).await.unwrap();
+    assert_eq!(notes().await.unwrap().0.len(), 3);
+    let mut snapshot = t.snapshot().await;
+    snapshot["failed"]["8"]["stream"] = json!("prior stream");
+    bus.state_put("coord.ahead.demo", &snapshot.to_string())
+        .await
+        .unwrap();
+    t.reconcile(&mut coord, false).await.unwrap();
+    assert_eq!(t.snapshot().await["targets"], old["targets"]);
     t.r.stop().await;
 }
 

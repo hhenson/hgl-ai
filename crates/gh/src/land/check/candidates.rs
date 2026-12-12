@@ -14,6 +14,7 @@ pub struct Candidates {
     git: BTreeMap<String, (Vec<String>, Arc<tempfile::TempDir>)>,
 }
 
+#[derive(PartialEq, Eq)]
 pub(crate) struct Candidate {
     pub pr: u64,
     pub head: String,
@@ -39,6 +40,10 @@ impl Candidate {
 }
 
 impl Candidates {
+    pub(crate) fn stream(&self) -> &str {
+        &self.stream
+    }
+
     async fn refresh(&mut self, bus: &Bus, s: &Settings) -> Result<()> {
         let (stream, first, last) = bus.notes_window().await?;
         if self.stream != stream {
