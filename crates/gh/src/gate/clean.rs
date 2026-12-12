@@ -54,10 +54,17 @@ impl<'a> Reviews<'a> {
         if self.rules.owner_bar {
             let changes = signoff::changes_in(git, main, &pr.head).await?;
             if signoff::needed(true, &self.rules.signoff_paths, Ok(&changes)).required() {
-                let merge = if ev.signoffs.iter().any(|s| s.head != pr.head) {
-                    carry::main_merge(git, &pr.head, main, &self.rules.global_paths, true)
-                        .await
-                        .map_err(crate::invalid)?
+                let merge = if ev.signoffs.iter().any(|s| s.typed && s.head != pr.head) {
+                    carry::main_merge(
+                        git,
+                        self.repo,
+                        &pr.head,
+                        main,
+                        &self.rules.global_paths,
+                        true,
+                    )
+                    .await
+                    .map_err(crate::invalid)?
                 } else {
                     None
                 };

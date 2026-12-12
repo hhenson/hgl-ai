@@ -157,6 +157,8 @@ pub struct Review {
 /// `Signoff: REPO#PR`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Signed {
+    /// Only a bound architect receipt can carry to a different head.
+    pub typed: bool,
     pub seq: u64,
     pub seat: String,
     pub family: Family,
@@ -310,6 +312,7 @@ pub fn evidence(
                 {
                     if r.verdict == Verdict::Clean {
                         entry.signoffs.push(Signed {
+                            typed: true,
                             seq,
                             seat: r.reviewer.to_string(),
                             family: r.family,
@@ -337,6 +340,7 @@ pub fn evidence(
         let seat = note.sender.to_string();
         match kind {
             Plain::Signoff => entry.signoffs.push(Signed {
+                typed: false,
                 seq,
                 seat,
                 family,
@@ -524,7 +528,10 @@ pub(crate) fn applicable_signers<'a>(
         && !ev.objections.iter().any(|o| o.head == head)
         && let Some(m) = merge.filter(|m| m.signoff)
     {
-        return signers(ev, &m.parent);
+        return signers(ev, &m.parent)
+            .into_iter()
+            .filter(|s| s.typed)
+            .collect();
     }
     direct
 }
@@ -1394,14 +1401,15 @@ impl<F: Forge> Gather<'_, F> {
         let carry = match (&self.git, &self.main, head.as_deref()) {
             (Ok(dir), Ok(main), Some(head))
                 if evidence.reviews.iter().any(|r| r.clean && r.head != head)
-                    || evidence.signoffs.iter().any(|s| s.head != head) =>
+                    || evidence.signoffs.iter().any(|s| s.typed && s.head != head) =>
             {
                 Box::pin(carry::main_merge(
                     dir.path(),
+                    repo,
                     head,
                     main,
                     &self.rules.global_paths,
-                    self.rules.owner_bar && !evidence.signoffs.is_empty(),
+                    self.rules.owner_bar && evidence.signoffs.iter().any(|s| s.typed),
                 ))
                 .await
             }

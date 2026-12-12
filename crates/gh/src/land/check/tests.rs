@@ -523,10 +523,24 @@ fn merge_cases() -> Recorded {
 }
 
 /// Substitute a proven merge of just the reviewed commit and present main.
-/// Keep the recorded authors, reviews, files, and signing policy.
+/// Keep the recorded reviews. For a signed merge use a typed architect receipt
+/// at the parent, leaving the plain notes in the historical records untouched.
 fn merge_only(r: &Recorded, c: &Case) -> Facts {
     let mut variant = c.clone();
     variant.head = OTHER.into();
+    for Recorded1 { note, .. } in &mut variant.notes {
+        if note.sender.as_str() == "architect" {
+            note.kind = Kind::Receipt;
+            note.body = serde_json::json!({
+                "kind": "signoff", "repo": c.repo, "pr": c.pr, "head": note.head,
+                "main": c.main, "reviewer": note.sender, "family": "claude",
+                "model": "fixture", "verdict": "clean", "evidence": "reviewed parent",
+            })
+            .to_string();
+            let bound = crate::gate::bound_receipt(&r.owner, note, true).unwrap();
+            assert_eq!(bound.kind, ReceiptKind::Signoff);
+        }
+    }
     let mut f = facts(r, &variant);
     let parent = f
         .evidence
@@ -597,7 +611,17 @@ fn recorded_asks_and_their_merge_only_variants() {
 #[test]
 fn carried_signatures_exclude_the_signer_and_need_identical_objects() {
     let r = merge_cases();
-    let base = merge_only(&r, case(&r, "hgl_core", 430));
+    let c = case(&r, "hgl_core", 430);
+    let base = merge_only(&r, c);
+    let mut plain = base.clone();
+    plain.evidence = facts(&r, c).evidence;
+    assert!(!plain.evidence.signoffs[0].typed);
+    refused(
+        &plain,
+        3,
+        Status::Missing,
+        "a plain sign-off only covers its own head",
+    );
     let mut f = base.clone();
     f.carry.as_mut().unwrap().as_mut().unwrap().signoff = false;
     let report = refused(&f, 3, Status::Missing, "rule file changed");
@@ -714,6 +738,7 @@ fn findings_are_judged_by_their_order() {
         "a later objection voids the sign-off"
     );
     f.evidence.signoffs.push(Signed {
+        typed: false,
         seq: signed.max(clean) + 2,
         seat: "architect".into(),
         family: Family::Claude,

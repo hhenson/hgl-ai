@@ -5,7 +5,8 @@ use std::path::Path;
 
 use hgl_ai_proto::Verdict;
 
-use crate::train::history::{fetch_commits, run};
+use super::{FileList, RECEIPT_CARRY_REPO, matches_update, moved_in};
+use crate::train::history::{fetch_commits, predict_in, run};
 
 type Proof<T> = Result<T, String>;
 
@@ -85,20 +86,21 @@ pub struct MainMerge {
 /// present main qualify here. No generated-file exception without its build proof.
 pub(crate) async fn main_merge(
     git: &Path,
+    repo: &str,
     head: &str,
     main: &str,
     global_paths: &[String],
     check_signoff: bool,
 ) -> Proof<Option<MainMerge>> {
-    let parents = success(
+    let metadata = success(
         git,
-        &["show", "-s", "--no-notes", "--format=%P", head, "--"],
+        &["show", "-s", "--no-notes", "--format=%H %T %P", head, "--"],
     )
     .await?;
-    let [parent, merged] = parents.split_whitespace().collect::<Vec<_>>()[..] else {
+    let [sha, tree, parent, merged] = metadata.split_whitespace().collect::<Vec<_>>()[..] else {
         return Ok(None);
     };
-    if merged != main {
+    if sha != head || merged != main {
         return Ok(None);
     }
     let bases = [main];
@@ -107,19 +109,33 @@ pub(crate) async fn main_merge(
     // independent receipt or sign-off, including any delta base and later findings.
     let candidate = BTreeMap::from([(parent, Verdict::Clean)]);
     let proof = |policy| prove(git, head, &bases, &history, &candidate, policy, &[]);
-    if proof(Policy::Review).await?.is_none() {
+    let merge_bases = success(git, &["merge-base", "--all", parent, main]).await?;
+    let [base] = merge_bases.split_whitespace().collect::<Vec<_>>()[..] else {
         return Ok(None);
-    }
-    if !global_paths.is_empty() {
-        let base = success(git, &["merge-base", parent, main]).await?;
-        if changed_paths(git, base.trim(), main)
-            .await?
+    };
+    let theirs = files_since(git, base, main).await?;
+    if repo == RECEIPT_CARRY_REPO {
+        if theirs
+            .files
             .iter()
-            .any(|path| {
-                global_paths
-                    .iter()
-                    .any(|prefix| path.starts_with(prefix.as_bytes()))
-            })
+            .any(|path| global_paths.iter().any(|p| path.starts_with(p)))
+            || proof(Policy::Review).await?.is_none()
+        {
+            return Ok(None);
+        }
+    } else {
+        // As in the gate's UpdateFiles and ReceiptCarry steps. A shared
+        // document also needs a fresh review under the branch-update policy.
+        let mine = files_since(git, base, parent).await?;
+        let commit = crate::forge::CommitMeta {
+            sha: sha.into(),
+            tree: Some(tree.into()),
+            parents: vec![parent.into(), merged.into()],
+        };
+        if moved_in(&mine, &theirs, global_paths).is_some()
+            || !matches_update(&commit, parent, main, head, predict_in(git, parent, main))
+                .await
+                .map_err(|e| e.to_string())?
         {
             return Ok(None);
         }
@@ -130,6 +146,16 @@ pub(crate) async fn main_merge(
         parent: parent.into(),
         signoff: check_signoff && proof(Policy::Signoff).await?.is_some(),
     }))
+}
+
+async fn files_since(git: &Path, base: &str, to: &str) -> Proof<FileList> {
+    let files = changed_paths(git, base, to)
+        .await?
+        .into_iter()
+        .map(String::from_utf8)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| "invalid UTF-8 in changed paths".to_string())?;
+    Ok(FileList { files, whole: true })
 }
 
 async fn prove(
@@ -527,6 +553,26 @@ mod tests {
     }
 
     #[cfg(feature = "integration-tests")]
+    async fn check_carry(
+        repo: &History,
+        parent: &str,
+        main: &str,
+        files: (&str, &str),
+    ) -> Option<MainMerge> {
+        let head = repo.git(&["rev-parse", "HEAD"]);
+        let tree = repo.git(&["rev-parse", &format!("{head}^{{tree}}")]);
+        let proof = main_merge(&repo.0.path().join(".git"), "alpha", &head, main, &[], true)
+            .await
+            .unwrap();
+        assert_eq!(
+            proof.is_some(),
+            crate::gate::tests::gate_carries(repo.0.path(), parent, main, &head, &tree, files)
+                .await,
+        );
+        proof
+    }
+
+    #[cfg(feature = "integration-tests")]
     #[tokio::test]
     async fn land_check_uses_the_gate_in_existing_git_scratch() {
         let repo = History::new();
@@ -535,42 +581,67 @@ mod tests {
         repo.git(&["merge", "--no-edit", "main"]);
         let head = repo.git(&["rev-parse", "HEAD"]);
         let git = &repo.0.path().join(".git");
-        let proof = main_merge(git, &head, &main, &[], true)
-            .await
-            .unwrap()
-            .unwrap();
+        let files = ("spec/rule", "shared/config");
+        let proof = check_carry(&repo, &reviewed, &main, files).await.unwrap();
         assert_eq!(proof.parent, reviewed);
         assert!(proof.signoff);
+        // Disjoint paths alone are insufficient if the merge included an edit.
+        std::fs::write(repo.0.path().join("common"), "changed").unwrap();
+        repo.git(&["commit", "--amend", "--no-edit", "-a"]);
+        assert!(check_carry(&repo, &reviewed, &main, files).await.is_none());
         assert!(
-            main_merge(git, &head, &main, &["shared/".into()], true)
+            main_merge(git, "alpha", &head, &main, &["shared/".into()], true)
                 .await
                 .unwrap()
                 .is_none()
         );
         let next = repo.advance_main("more", "later");
         assert!(
-            main_merge(git, &head, &next, &[], true)
+            main_merge(git, "alpha", &head, &next, &[], true)
                 .await
                 .unwrap()
                 .is_none()
         );
         let edit = repo.commit("code", "added");
         assert!(
-            main_merge(git, &edit, &main, &[], true)
+            main_merge(git, "alpha", &edit, &main, &[], true)
                 .await
                 .unwrap()
                 .is_none()
         );
 
+        // Even a clean automatic merge can share a document.
+        let repo = History::new();
+        let file = "docs/rule.md";
+        repo.commit(file, "one\na\nb\nc\nd\nlast\n");
+        repo.git(&["switch", "main"]);
+        repo.git(&["merge", "--ff-only", "pr"]);
+        repo.git(&["switch", "pr"]);
+        let parent = repo.commit(file, "pr\na\nb\nc\nd\nlast\n");
+        let main = repo.advance_main(file, "one\na\nb\nc\nd\nmain\n");
+        repo.git(&["merge", "--no-edit", "main"]);
+        assert!(
+            check_carry(&repo, &parent, &main, (file, file))
+                .await
+                .is_none()
+        );
+
         for file in ["docs/rule.md", "code.rs"] {
             let repo = History::new();
-            repo.commit(file, "pr");
+            let parent = repo.commit(file, "pr");
             let main = repo.advance_main(file, "main");
             repo.git(&["merge", "--no-edit", "-Xours", "main"]);
             let head = repo.git(&["rev-parse", "HEAD"]);
-            let proof = main_merge(&repo.0.path().join(".git"), &head, &main, &[], true)
+            let git = &repo.0.path().join(".git");
+            assert!(
+                check_carry(&repo, &parent, &main, (file, file))
+                    .await
+                    .is_none()
+            );
+            let proof = main_merge(git, RECEIPT_CARRY_REPO, &head, &main, &[], true)
                 .await
                 .unwrap();
+            assert_eq!(proof.is_some(), repo.carry(&[&parent]).await.is_some());
             assert_eq!(proof.is_some(), file == "docs/rule.md");
             assert!(!proof.is_some_and(|m| m.signoff));
         }
