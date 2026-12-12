@@ -901,6 +901,14 @@ fn daemon_without_seats_logs_once_stays_idle_and_reloads_when_seats_are_added() 
     let mtime = std::fs::metadata(&cfg).unwrap().modified().unwrap();
     // Stopped, so that no poll sees the file between the write and its old mtime.
     signal(&daemon, "-STOP");
+    // `kill` only queues the signal: a poll in flight could still sample the file.
+    let pid = libc::pid_t::try_from(daemon.0.id()).unwrap();
+    until("the daemon has stopped", 15, &logs, || {
+        let mut status = 0;
+        // SAFETY: waitpid writes only the status of this test's own child.
+        let waited = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG | libc::WUNTRACED) };
+        waited == pid && libc::WIFSTOPPED(status)
+    });
     let mut file = std::fs::File::options().write(true).open(&cfg).unwrap();
     std::io::Write::write_all(&mut file, &valid[..1]).unwrap();
     file.set_modified(mtime).unwrap();
