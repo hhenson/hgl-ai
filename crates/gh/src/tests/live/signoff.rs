@@ -123,16 +123,20 @@ async fn send_receipt(
     r.reviewer = Seat::new(reviewer).unwrap();
     r.head = head.into();
     r.family = family;
+    b.send(&receipt_note(s, from, &r)).await.unwrap();
+}
+
+fn receipt_note(s: &crate::Settings, from: &str, r: &hgl_ai_proto::ReviewReceipt) -> Note {
     let mut note = Note::new(
         Seat::new(from).unwrap(),
         s.controller.clone(),
         Kind::Receipt,
-        serde_json::to_string(&r).unwrap(),
+        serde_json::to_string(r).unwrap(),
     );
     note.repo = Some(r.repo.clone());
     note.issue = 7;
-    note.head = Some(head.into());
-    b.send(&note).await.unwrap();
+    note.head = Some(r.head.clone());
+    note
 }
 
 #[tokio::test]
@@ -445,6 +449,227 @@ async fn disjoint_train_merge_carries_signoff_and_preserves_reviewer_independenc
         .await
         .unwrap()
     );
+}
+
+#[tokio::test]
+async fn same_patch_carries_a_review_across_two_merges_only_after_a_fresh_signoff_and_build() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let s = owner_bar();
+    register_seats(&b, &s).await;
+    bind_pr_task(&b, "alpha").await;
+    let (mut fx, repos) = forgejo::mergeable();
+    fx.s.gates.clone_from(&s.gates);
+    let git = |args: &[&str]| git(&repos.work, args);
+    let commit = |text: &str| {
+        std::fs::write(repos.work.join("rule"), text).unwrap();
+        git(&["add", "rule"]);
+        git(&["commit", "-m", "rule"]);
+        git(&["rev-parse", "HEAD"])
+    };
+    git(&["switch", "main"]);
+    commit("one\na\nb\nc\nd\ne\nf\ng\nlast\n");
+    git(&["switch", "-c", "pr"]);
+    let reviewed = commit("pr\na\nb\nc\nd\ne\nf\ng\nlast\n");
+    git(&["switch", "main"]);
+    commit("one\na\nb\nc\nd\ne\nf\ng\nnew\n");
+    git(&["switch", "pr"]);
+    git(&["merge", "--no-edit", "main"]);
+    git(&["switch", "main"]);
+    let main = commit("one\na\nb\nc\nd\ne\nf\ng\nlater\n");
+    git(&["switch", "pr"]);
+    git(&["merge", "--no-edit", "main"]);
+    let head = git(&["rev-parse", "HEAD"]);
+    let tree = git(&["rev-parse", "HEAD^{tree}"]);
+    git(&[
+        "push",
+        repos.forge.to_str().unwrap(),
+        "main",
+        "pr:refs/heads/pr",
+    ]);
+    git(&["push", repos.mirror.to_str().unwrap(), "main"]);
+    super::git(&repos.forge, &["update-ref", "refs/pull/7/head", &head]);
+    fx.api.set(|r| {
+        let pr = r.pulls.get_mut(&7).unwrap();
+        pr.head.clone_from(&head);
+        pr.base = Some(main.clone());
+        pr.files = vec![json!({"filename":"rule","status":"changed","additions":1,"deletions":1})];
+        pr.diff = format!("{}\n", git(&["diff", &main, &head]));
+    });
+    // Trial E fetches history over smart HTTP. The fixture serves the same bare repo
+    // directly for the final Git push once there is an exact review.
+    let http = super::git_http::GitHttp::start(repos.forge.clone()).await;
+    let remote = &mut fx.s.resolved_repos.get_mut("alpha").unwrap().clone_url;
+    let local = std::mem::replace(remote, http.url.clone());
+    let sign = |at| {
+        send_receipt(
+            &s,
+            &b,
+            "architect",
+            "architect",
+            at,
+            ReceiptKind::Signoff,
+            Family::Claude,
+        )
+    };
+    sign(&reviewed).await;
+    let mut review = state::parse_receipt(&fixture("receipt.json")).unwrap();
+    review.repo = "alpha".into();
+    review.reviewer = Seat::new("r3").unwrap();
+    review.head.clone_from(&reviewed);
+    review.family = Family::Gemini;
+    let mut original = receipt_note(&s, "r3", &review);
+    original.recipient = s.coord_seat.clone();
+    let source = b.send(&original).await.unwrap().seq;
+    assert!(
+        evaluate(&fx, &b, &head)
+            .await
+            .line
+            .contains("needs architect sign-off")
+    );
+    sign(&head).await;
+    fx.s.gates.get_mut("alpha").unwrap().verdicts = vec!["linux".into()];
+    let (_, rev) = hgl_ai_build::store::recipe_put(&b, &GATE_RECIPE.replace("demo", "alpha"), None)
+        .await
+        .unwrap();
+    let key = hgl_ai_proto::build::verdict_key("alpha", 7, "linux", &head, &main, rev);
+    let unknown = evaluate(&fx, &b, &head).await;
+    assert_eq!(unknown.kind(), gate::Kind::Blocked, "{}", unknown.line);
+    assert!(unknown.line.contains("no author family known"));
+    register_pr_author(&b, "alpha").await;
+    let pending = evaluate(&fx, &b, &head).await;
+    assert_eq!(pending.kind(), gate::Kind::Wait, "{}", pending.line);
+    assert!(!pending.approved());
+    b.state_put(
+        &key,
+        &format!("{head} {main} pass b-1 linux-1 r{rev} tree={tree}"),
+    )
+    .await
+    .unwrap();
+    let allowed = evaluate(&fx, &b, &head).await;
+    assert_eq!(allowed.kind(), gate::Kind::WouldMerge, "{}", allowed.line);
+    assert!(allowed.line.contains(&format!(
+        "receipt carried from {reviewed} over shared files rule: same patch"
+    )));
+    // Land check and the gate must agree even if the original review
+    // reaches the controller only after a newer finding.
+    let latest_clean = async || {
+        use crate::land::check::{Seats, clean_at, read_evidence};
+        let evidence = read_evidence(&b, &s, &Seats::from_hosts(&b.hosts().await.unwrap()))
+            .await
+            .unwrap();
+        clean_at(
+            &evidence[&("alpha".into(), 7)],
+            &reviewed,
+            &Default::default(),
+            &Default::default(),
+        )
+        .unwrap()
+        .seq
+    };
+    review.verdict = hgl_ai_proto::Verdict::Findings;
+    let finding = b.send(&receipt_note(&s, "r3", &review)).await.unwrap().seq;
+    original.recipient = s.controller.clone();
+    let copy = b
+        .send_with_id(&original, &crate::routing::routed_id(source))
+        .await
+        .unwrap()
+        .seq;
+    assert!(source < finding && finding < copy);
+    assert_eq!(latest_clean().await, source);
+    assert_eq!(evaluate(&fx, &b, &head).await.kind(), gate::Kind::Blocked);
+    // A genuine reissue of the very same payload clears the finding.
+    let reissued = b
+        .send_with_id(&original, "new-clean-review")
+        .await
+        .unwrap()
+        .seq;
+    assert_eq!(latest_clean().await, reissued);
+    assert_eq!(
+        evaluate(&fx, &b, &head).await.kind(),
+        gate::Kind::WouldMerge
+    );
+    // PC-10: resume a trial E intent left before its first submission.
+    // The forge definitively refuses it and still shows the PR open.
+    let mut prior = crate::progress::Progress::intent(&head);
+    prior.same_patch = true;
+    crate::progress::put_for_test(&b, "alpha", 7, &prior)
+        .await
+        .unwrap();
+    // Add an undeclared close after the gate's entry read. The landing adapter
+    // refuses it when confirming the target, before moving either main.
+    let reads = fx
+        .api
+        .calls()
+        .iter()
+        .filter(|c| c.path.ends_with("/pulls/7"))
+        .count();
+    fx.api.change_on_read("pulls/7", reads + 2, |r| {
+        r.pulls.get_mut(&7).unwrap().body = Some("Closes #999".into());
+    });
+    let opts = land::LandOpts {
+        gate: Opts {
+            train: true,
+            ..Opts::default()
+        },
+        comment: false,
+        notify: false,
+        ..Default::default()
+    };
+    let attempt = fx
+        .run(Box::pin(land::merge_once(
+            &fx.gh, &fx.s, &b, "alpha", 7, &head, &opts,
+        )))
+        .await
+        .unwrap();
+    assert_eq!(
+        attempt.outcome.kind(),
+        gate::Kind::Blocked,
+        "{}",
+        attempt.outcome.line
+    );
+    assert!(
+        attempt.outcome.line.contains("merge refused") && attempt.outcome.line.contains("#999"),
+        "{}",
+        attempt.outcome.line
+    );
+    assert_eq!(repos.main(), main);
+    assert!(fx.api.merged(7).is_none());
+    fx.api.set(|r| r.pulls.get_mut(&7).unwrap().body = None);
+    assert!(
+        crate::progress::read(&b, "alpha", 7)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    fx.s.gates.get_mut("alpha").unwrap().carry_same_patch = false;
+    assert_eq!(evaluate(&fx, &b, &head).await.kind(), gate::Kind::Blocked);
+
+    // The exact review arrives after the refusal. No trial marker may survive.
+    fx.s.gates.get_mut("alpha").unwrap().carry_same_patch = true;
+    send_receipt(
+        &s,
+        &b,
+        "r3",
+        "r3",
+        &head,
+        ReceiptKind::Review,
+        Family::Gemini,
+    )
+    .await;
+    fx.s.resolved_repos.get_mut("alpha").unwrap().clone_url = local;
+    let landed = fx
+        .run(Box::pin(land::merge_once(
+            &fx.gh, &fx.s, &b, "alpha", 7, &head, &opts,
+        )))
+        .await
+        .unwrap();
+    assert!(landed.outcome.satisfied(), "{}", landed.outcome.line);
+    assert_eq!(fx.api.merged(7), Some(repos.main()));
+    let log = b.state_get(state::KEY_LANDED).await.unwrap().unwrap().value;
+    assert_eq!(log.lines().count(), 1);
+    assert!(!log.contains("same-patch"), "{log}");
 }
 
 #[tokio::test]

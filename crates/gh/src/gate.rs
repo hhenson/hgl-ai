@@ -10,7 +10,8 @@
 //!   families come from PR and task ledgers plus live trees of those tasks, `closes`, or the
 //!   PR's current branch. It can keep its parent's receipt if updating from main only brings
 //!   in unrelated paths. For hgl-ai, Git verifies receipt carry through merges from main,
-//!   including documentation-only conflict resolutions;
+//!   including documentation-only conflict resolutions. ROLE-11 trial E also allows
+//!   automatic merges with an unchanged patch and passing builds of the landing tree;
 //! - where the repository names local build verdicts, each passed for this head on this
 //!   `main`; then the branch is not brought up to date;
 //! - it is not behind `main`, or `main` moved only in files it does not touch and in none of
@@ -219,6 +220,8 @@ pub struct Facts {
     pub authors: Option<std::result::Result<Vec<Family>, String>>,
     /// The verified first-parent chain, excluding the head and ending at the reviewed commit.
     pub receipt_carry: Option<std::result::Result<Option<Vec<String>>, String>>,
+    /// Only requested after the other carry rules have failed.
+    pub(crate) same_patch: Option<std::result::Result<Option<carry::SamePatch>, String>>,
     /// The repository's declared generated files, read with the receipts (hgl-ai#1750).
     /// Empty: no declaration, and the carry is as it was.
     pub(crate) declared: Vec<hgl_ai_build::recipe::Generated>,
@@ -254,6 +257,7 @@ pub enum Need {
     OwnerQuestion,
     Authors,
     ReceiptCarry,
+    SamePatch,
     /// hgl-ai#1750: the chain over declared generated files.
     GeneratedCarry,
     /// hgl-ai#1750: the builds' proof of its checks.
@@ -685,6 +689,23 @@ macro_rules! need {
     };
 }
 
+/// A failure takes precedence over a terminal non-run, and both precede pending builds.
+fn build_failure(states: &[VerdictResult], train_conflict: bool) -> Option<(GateFailure, String)> {
+    for (name, state) in states {
+        if let VerdictState::Fail(detail) = state {
+            return Some((GateFailure::BuildFailed, format!("{name} {detail}")));
+        }
+    }
+    if !train_conflict {
+        for (name, state) in states {
+            if let VerdictState::NotRun(detail) = state {
+                return Some((GateFailure::BuildNotRun, format!("{name} {detail}")));
+            }
+        }
+    }
+    None
+}
+
 /// The gate's decision over what is known so far.
 pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts) -> Step {
     let pr = &f.pr;
@@ -840,22 +861,7 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
     if opts.train {
         if !rules.verdicts.is_empty() {
             let verdicts = need!(f.verdicts, Need::Verdicts);
-            // A failed build still needs a new Ready when another platform did not run.
-            let failure = if verdicts
-                .iter()
-                .any(|(_, v)| matches!(v, VerdictState::Fail(_)))
-            {
-                Some(GateFailure::BuildFailed)
-            } else if !f.train_conflict
-                && verdicts
-                    .iter()
-                    .any(|(_, v)| matches!(v, VerdictState::NotRun(_)))
-            {
-                Some(GateFailure::BuildNotRun)
-            } else {
-                None
-            };
-            if let Some(failure) = failure {
+            if let Some((failure, _)) = build_failure(verdicts, f.train_conflict) {
                 return blocked(
                     failure,
                     format!("{prefix} {} BLOCKED", failure.reason()),
@@ -874,6 +880,7 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
     }
     let mut carried = None;
     let mut generated_line = None;
+    let mut patch = None;
     if needs_receipt {
         let authors = need!(f.authors, Need::Authors);
         let receipts = need!(f.receipts, Need::Receipts);
@@ -1015,6 +1022,74 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
                                 ),
                                 false,
                             );
+                        }
+                    }
+                }
+                if carried.is_none()
+                    && rules.carry_same_patch
+                    && !rules.verdicts.is_empty()
+                    && f.verdict_base.as_deref().is_none_or(|base| base == main)
+                    && verdicts.get(head) != Some(&Verdict::Findings)
+                    && verdicts.values().any(|v| *v == Verdict::Clean)
+                    && matches!(f.parents.as_deref(), Some([_, _]))
+                {
+                    match need!(f.same_patch, Need::SamePatch) {
+                        Ok(Some(proof)) => {
+                            if let Some(commit) =
+                                proof.ancestors.iter().find(|sha| threads.bot_at(sha) != 0)
+                            {
+                                return blocked(
+                                    GateFailure::Unresolved,
+                                    format!(
+                                        "{line} unresolved bot P0/P1 threads at carried commit {} BLOCKED",
+                                        short(commit)
+                                    ),
+                                    false,
+                                );
+                            }
+                            let states = need!(f.verdicts, Need::Verdicts);
+                            if let Some((failure, detail)) = build_failure(states, f.train_conflict)
+                            {
+                                return blocked(
+                                    failure,
+                                    format!("{line} {}: {detail} BLOCKED", failure.reason()),
+                                    false,
+                                );
+                            }
+                            if rules
+                                .verdicts
+                                .iter()
+                                .any(|name| !states.iter().any(|(n, _)| n == name))
+                                || states.iter().any(|(_, v)| {
+                                    matches!(
+                                        v,
+                                        VerdictState::Missing(_) | VerdictState::Building(_)
+                                    )
+                                })
+                            {
+                                let mut outcome = Outcome::new(
+                                    Kind::Wait,
+                                    format!(
+                                        "{line} same patch waits for the landing tree builds WAIT"
+                                    ),
+                                    true,
+                                    head,
+                                );
+                                outcome.waiting_for_verdict = true;
+                                return Step::Done(outcome);
+                            }
+                            if proof.passed(head, main, states) {
+                                patch = Some(proof);
+                                carried = proof.ancestors.last();
+                            } else {
+                                why.push_str(
+                                    "; same patch requires passing builds of the landing tree",
+                                );
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            why.push_str(&format!("; same patch could not be verified ({e})"))
                         }
                     }
                 }
@@ -1237,7 +1312,10 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
             checks.len()
         ));
     }
-    if let Some(generated) = generated_line {
+    if let Some(patch) = patch {
+        line.push(' ');
+        line.push_str(&patch.line());
+    } else if let Some(generated) = generated_line {
         line.push_str(&generated);
     } else if let Some(from) = carried.filter(|_| repo == RECEIPT_CARRY_REPO) {
         line.push_str(&format!(" receipt carried from {from} (verified merge)"));
@@ -1326,22 +1404,28 @@ pub(crate) fn independent_clean(r: &SeenReceipt, authors: &[Family]) -> bool {
         && !authors.contains(&r.receipt.family)
 }
 
-/// An independent clean receipt clears findings at the same commit.
-fn carry_verdicts(f: &Facts) -> BTreeMap<&str, Verdict> {
-    let mut verdicts = BTreeMap::new();
-    let Some(Ok(receipts)) = &f.receipts else {
-        return verdicts;
-    };
+/// Findings and independent clean reviews, in note stream order.
+fn eligible_verdicts(f: &Facts) -> impl Iterator<Item = (&str, Verdict)> {
     let authors = f.authors.as_ref().and_then(|result| result.as_ref().ok());
-    for r in receipts {
+    let receipts = f.receipts.as_ref().and_then(|r| r.as_ref().ok());
+    receipts.into_iter().flatten().filter_map(move |r| {
         let head = r.receipt.head.as_str();
         if r.receipt.reviewer.as_str() != r.sender || hgl_ai_proto::check_head(head).is_err() {
-            continue;
+            return None;
         }
-        if authors.is_some_and(|authors| independent_clean(r, authors)) {
-            verdicts.insert(head, Verdict::Clean);
-        } else if r.receipt.verdict == Verdict::Findings {
-            verdicts.entry(head).or_insert(Verdict::Findings);
+        (r.receipt.verdict == Verdict::Findings || authors.is_some_and(|a| independent_clean(r, a)))
+            .then_some((head, r.receipt.verdict))
+    })
+}
+
+/// Ordinary carry accepts any independent clean receipt at the same commit.
+fn carry_verdicts(f: &Facts) -> BTreeMap<&str, Verdict> {
+    let mut verdicts = BTreeMap::new();
+    for (head, verdict) in eligible_verdicts(f) {
+        if verdict == Verdict::Clean {
+            verdicts.insert(head, verdict);
+        } else {
+            verdicts.entry(head).or_insert(verdict);
         }
     }
     verdicts
@@ -1791,7 +1875,7 @@ async fn read_receipts_for_owner(
     owner: &str,
     eligible: impl Fn(&ReviewReceipt) -> bool + Send,
 ) -> Result<Vec<SeenReceipt>> {
-    let mut out = Vec::new();
+    let mut out: Vec<(u64, SeenReceipt)> = Vec::new();
     let mut from = 1;
     let mut seats = vec![s.controller.clone()];
     if s.coord_seat != s.controller && !s.coord_seat.is_reserved() {
@@ -1799,20 +1883,30 @@ async fn read_receipts_for_owner(
     }
     loop {
         let (got, last) = bus.read_page(&seats, from, RECEIPT_WINDOW).await?;
-        // From after the last message read, a malformed one skipped included.
+        // Page by delivery sequence, but judge reviews by source sequence.
         let Some(last) = last else {
-            return Ok(out);
+            out.sort_by_key(|(seq, _)| *seq);
+            return Ok(out.into_iter().map(|(_, seen)| seen).collect());
         };
         from = last + 1;
         for sn in got {
             let receipt = state::bound_receipt(owner, &sn.note, sn.note.recipient == s.controller);
             if let Some(r) = receipt.filter(&eligible) {
+                let seq = if r.kind == ReceiptKind::Review {
+                    state::review_sequence(sn.seq, sn.msg_id.as_deref())
+                } else {
+                    sn.seq
+                };
                 let seen = SeenReceipt {
                     sender: sn.note.sender.to_string(),
                     receipt: r,
                 };
-                if !out.contains(&seen) {
-                    out.push(seen);
+                // A genuine reissue can supersede a finding. A delayed copy
+                // must neither supersede it nor roll back a newer reissue.
+                if let Some((latest, _)) = out.iter_mut().find(|(_, prior)| *prior == seen) {
+                    *latest = (*latest).max(seq);
+                } else {
+                    out.push((seq, seen));
                 }
             }
         }
@@ -2046,6 +2140,30 @@ async fn fill<F: Forge>(
                 )
             };
             f.receipt_carry = Some(from);
+        }
+        Need::SamePatch => {
+            let url = if repo == RECEIPT_CARRY_REPO {
+                s.receipt_carry_url.clone()
+            } else {
+                s.clone_url_for(repo)
+            };
+            let read = async {
+                let auth = forge::fetch_auth(forge.git_read_token(), s, repo)
+                    .map_err(|e| e.to_string())?;
+                let dir =
+                    crate::train::history::fetch_commits_as(&url, &[&head, main], auth.git_read())
+                        .await
+                        .map_err(|e| e.to_string())?;
+                carry::same_patch(
+                    dir.path(),
+                    &head,
+                    main,
+                    &rules.global_paths,
+                    &carry::latest_verdicts(eligible_verdicts(f)),
+                )
+                .await
+            };
+            f.same_patch = Some(Box::pin(read).await);
         }
         Need::GeneratedCarry => {
             let main = f
@@ -2715,6 +2833,10 @@ async fn evaluate_with<F: Forge>(
                     f.main.as_deref().expect("the gate read main"),
                     &line,
                     advisory.as_deref(),
+                    f.same_patch
+                        .as_ref()
+                        .and_then(|p| p.as_ref().ok())
+                        .and_then(Option::as_ref),
                     opts,
                     lock,
                     f.declared_closing.as_deref().unwrap_or(&[]),
@@ -2753,6 +2875,7 @@ async fn merge_step<F: Forge>(
     main: &str,
     line: &str,
     advisory: Option<&str>,
+    same_patch: Option<&carry::SamePatch>,
     opts: &Opts,
     lock: Option<&LandLock>,
     declared_closing: &[IssueRef],
@@ -2805,7 +2928,14 @@ async fn merge_step<F: Forge>(
     // The intent's rows 1, 8 and 12: the record this request is sent under. A pin source's
     // intent owes the pins from here on (the fencing design, section 4).
     let pins = s.pin_sources().contains(&repo);
-    let mut begun = match intent::begin(opts.by, head, &pr.branch, pins, record.as_ref()) {
+    let mut begun = match intent::begin(
+        opts.by,
+        head,
+        &pr.branch,
+        pins,
+        same_patch.is_some(),
+        record.as_ref(),
+    ) {
         Ok(b) => b,
         Err(why) => return Landing::Blocked(why).outcome(repo, number, head),
     };
@@ -2883,14 +3013,19 @@ async fn merge_step<F: Forge>(
         .or(opts.merge_until);
     let until = merge::until(now, poll_until, lease);
     let target = LandingTarget::new(s, repo, number, head)?;
+    // A restart may be about to make the first request on a recovered intent.
+    // Remember that proof before dispatch clears it in the durable record.
+    let first_request = rec.as_ref().is_some_and(|p| p.pre_dispatch && !p.sent);
     let (submission, approval_id) = match Box::pin(merge::approved_request_with(
         forge,
         &target,
         main,
         bus,
         lock,
+        rec.as_ref(),
         (opts.by == Lander::Coordinator).then_some((s, repo, opts.closes)),
         &s.review_bot,
+        same_patch.map_or(&[][..], |p| p.ancestors.as_slice()),
         declared_closing,
     ))
     .await
@@ -3078,7 +3213,7 @@ async fn merge_step<F: Forge>(
             // credentials and a rate limit the caller's.
             v @ Landing::Refused(_) => {
                 if let Some(p) = record.as_ref() {
-                    settle(&intent::refused(p, &res, begun.fresh)).await?;
+                    settle(&intent::refused(p, &res, first_request)).await?;
                 }
                 match stop {
                     Some(stop) => Err(stop.into_error()),
@@ -3188,6 +3323,7 @@ mod tests {
             owner_question: None,
             authors: Some(Ok(vec![Family::Gpt])),
             receipt_carry: None,
+            same_patch: None,
             declared: Vec::new(),
             generated_carry: None,
             generated_proof: None,
@@ -3909,6 +4045,87 @@ mod tests {
             "{}",
             o.line
         );
+    }
+
+    #[test]
+    fn same_patch_waits_for_every_platform_on_the_landing_tree() {
+        let mut f = allowed();
+        let mut rules = rules();
+        assert!(rules.carry_same_patch);
+        rules.verdicts = vec!["linux".into(), "mac".into()];
+        let head = "a".repeat(40);
+        let tree = "b".repeat(40);
+        f.pr.head.clone_from(&head);
+        f.parents = Some(vec![HEAD.into(), MAIN.into()]);
+        let list = FileList {
+            files: vec!["code".into()],
+            whole: true,
+        };
+        f.update_files = Some((list.clone(), list));
+        let step = |f: &Facts, r: &GateRules| decide(f, REPO, &head, r, &Opts::default());
+        assert_eq!(step(&f, &rules), Step::Need(Need::SamePatch));
+        f.same_patch = Some(Ok(Some(carry::SamePatch {
+            head: head.clone(),
+            main: MAIN.into(),
+            tree: tree.clone(),
+            ancestors: vec![HEAD.into()],
+            shared: "code".into(),
+        })));
+        assert_eq!(step(&f, &rules), Step::Need(Need::Verdicts));
+        let pass =
+            |t: &str| VerdictState::Pass(format!("{head} {MAIN} pass build lab r1 tree={t}"));
+        for (terminal, failure) in [
+            (
+                VerdictState::Fail("failed".into()),
+                GateFailure::BuildFailed,
+            ),
+            (
+                VerdictState::NotRun("unavailable".into()),
+                GateFailure::BuildNotRun,
+            ),
+        ] {
+            for other in [
+                VerdictState::Building("pending".into()),
+                VerdictState::Missing(None),
+                pass(&tree),
+            ] {
+                f.verdicts = Some(vec![
+                    ("linux".into(), other),
+                    ("mac".into(), terminal.clone()),
+                ]);
+                let Step::Done(out) = step(&f, &rules) else {
+                    panic!("terminal verdict")
+                };
+                assert_eq!((out.kind(), out.failure), (Kind::Blocked, failure));
+                assert!(!out.retry && !out.approved() && !out.waiting_for_verdict);
+                assert!(out.line.contains(failure.reason()) && out.line.contains("mac"));
+            }
+        }
+        for state in [
+            VerdictState::Building("pending".into()),
+            VerdictState::Missing(None),
+            VerdictState::Fail("failed".into()),
+            pass(HEAD),
+            VerdictState::Pass("no tree".into()),
+        ] {
+            f.verdicts = Some(vec![("linux".into(), pass(&tree)), ("mac".into(), state)]);
+            assert!(
+                matches!(step(&f,&rules), Step::Done(o) if !o.approved() && !o.line.contains("receipt carried"))
+            );
+        }
+        f.verdicts = Some(vec![
+            ("linux".into(), pass(&tree)),
+            ("mac".into(), pass(&tree)),
+        ]);
+        assert!(
+            matches!(step(&f,&rules), Step::Merge(line) if line.contains(&format!(
+            "receipt carried from {HEAD} over shared files code: same patch (hgl-ai#1794 E)")))
+        );
+        f.threads.as_mut().unwrap().bot.insert(HEAD.into(), 1);
+        assert!(matches!(step(&f,&rules), Step::Done(o) if o.failure == GateFailure::Unresolved));
+        f.threads.as_mut().unwrap().bot.clear();
+        rules.carry_same_patch = false;
+        assert!(matches!(step(&f,&rules), Step::Done(o) if !o.approved()));
     }
 
     #[test]

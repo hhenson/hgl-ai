@@ -20,6 +20,7 @@ use crate::bot::{self, Comment, NoteState};
 use crate::exec::Gh;
 use crate::forge::{self, CommentOutcome, Forge, ForgeWrite};
 use crate::lock::LandLock;
+use crate::state::{forwarded_from, review_sequence};
 use crate::table::PrInfo;
 use crate::{Error, Result, Settings, invalid, redacted_gh_error, short, state, verdict};
 pub use checks::{CheckRequest, Judgement, JudgementEvaluation, JudgementResult, ready_digest};
@@ -320,7 +321,7 @@ impl History {
                 // A forwarded copy is the original with another recipient: it answers
                 // only what the original answered, so it keeps the original's sequence,
                 // whether or not the original is still retained.
-                let seq = forwarded_from(id).map_or(item.seq, |source| source.min(item.seq));
+                let seq = review_sequence(item.seq, id);
                 let seq = *past.originals.entry(original(n)).or_insert(seq);
                 let review = (head, n.sender.clone());
                 // An answer to a superseded request does not finish another round.
@@ -441,13 +442,6 @@ impl History {
 /// The `Nats-Msg-Id` of what the coordinator sends for the input at `seq`.
 pub(crate) fn routed_id(seq: u64) -> String {
     format!("coord-routing-{seq}")
-}
-
-/// The input sequence a coordinator output names in its `Nats-Msg-Id`. Any publisher can
-/// set the header, so the caller caps it at the note's own sequence: a forged one can
-/// only make a receipt older, which leaves a request out.
-fn forwarded_from(id: Option<&str>) -> Option<u64> {
-    id?.strip_prefix("coord-routing-")?.parse().ok()
 }
 
 /// A validated receipt's identity apart from its recipient and redundant task fields.

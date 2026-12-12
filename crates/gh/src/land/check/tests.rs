@@ -135,6 +135,7 @@ fn facts(r: &Recorded, case: &Case) -> Facts {
         authors: Ok(case.authors.iter().map(|a| family(a)).collect()),
         evidence,
         carry: Ok(None),
+        same_patch: Ok(None),
         bases_on_main: BTreeSet::new(),
         verdicts: Ok(if case.verdicts.is_empty() {
             Verdicts::NoneRequired
@@ -264,6 +265,7 @@ fn each_removed_prerequisite_is_named() {
             other: 0,
             bot_at_head: 1,
             bot_at_parent: 0,
+            bot_on_patch: 0,
         });
         refused(
             &f,
@@ -609,6 +611,41 @@ fn recorded_asks_and_their_merge_only_variants() {
 }
 
 #[test]
+fn same_patch_is_review_only_and_needs_a_pass_on_the_tree_that_lands() {
+    let r = merge_cases();
+    let c = case(&r, "hgl_core", 430);
+    let mut f = merge_only(&r, c);
+    let m = f.carry.as_mut().unwrap().take().unwrap();
+    let tree = "a".repeat(40);
+    f.same_patch = Ok(Some(carry::SamePatch {
+        head: m.head.clone(),
+        main: m.main.clone(),
+        ancestors: vec![m.parent],
+        tree: tree.clone(),
+        shared: "rule".into(),
+    }));
+    refused(&f, 2, Status::Missing, "no proof of the landing tree");
+    f.verdicts = Ok(Verdicts::States(vec![(
+        "linux".into(),
+        VerdictState::Pass(format!(
+            "{} {} pass build host r1 tree={tree}",
+            m.head, m.main
+        )),
+    )]));
+    let report = refused(&f, 3, Status::Missing, "sign-off must be renewed");
+    assert_eq!(line(&report, 2).status, Status::Holds);
+    assert!(
+        line(&report, 2)
+            .record
+            .contains("same patch (hgl-ai#1794 E)")
+    );
+    f.threads.as_mut().unwrap().bot_on_patch = 1;
+    refused(&f, 4, Status::Fails, "bot thread along the chain");
+    f.main = Ok(c.head.clone());
+    refused(&f, 2, Status::Missing, "main moved");
+}
+
+#[test]
 fn carried_signatures_exclude_the_signer_and_need_identical_objects() {
     let r = merge_cases();
     let c = case(&r, "hgl_core", 430);
@@ -932,6 +969,7 @@ fn review_threads_hold_the_head() {
             other: 1,
             bot_at_head: 0,
             bot_at_parent: 0,
+            bot_on_patch: 0,
         });
         let report = refused(&f, 4, Status::Fails, "another's unresolved thread");
         assert!(line(&report, 4).record.contains("1 from others"));

@@ -345,7 +345,8 @@ impl ForgejoForge<'_> {
             return refused(why);
         }
         let merged =
-            Box::pin(self.stage_and_move(target, main, guard, confirmed, &declared)).await?;
+            Box::pin(self.stage_and_move(target, main, guard, confirmed, &declared, checks))
+                .await?;
         done(merged)
     }
 
@@ -356,6 +357,7 @@ impl ForgejoForge<'_> {
         guard: Guard<'_>,
         initial: ConfirmedPull,
         declared: &[IssueRef],
+        checks: &impl LandingChecks,
     ) -> Result<Merge> {
         let repo = target.repo.as_str();
         let head = target.head.to_ascii_lowercase();
@@ -451,6 +453,7 @@ impl ForgejoForge<'_> {
                 return Ok(Merge::Refused { why, stop: None });
             }
         }
+        checks.before_dispatch().await?;
         if let Err(e) =
             r.ws.push_ref(&r.forge, &merge, "refs/heads/main", Some(main))
                 .await
