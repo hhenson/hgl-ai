@@ -436,10 +436,6 @@ async fn run<G: Gh, L: LockAcquire, P: LandingProgress>(
         key: format!("bump.{repo}"),
         rev: 0,
     };
-    let latest = forge
-        .landing_main_head(repo)
-        .await
-        .map_err(crate::redacted_gh_error("could not read main"))?;
     let mut saved = match bus.build_get(&journal.key).await? {
         Some(entry) => {
             journal.rev = entry.revision;
@@ -473,6 +469,18 @@ async fn run<G: Gh, L: LockAcquire, P: LandingProgress>(
         // Never return a prior profile's completed report/URLs as a release on the new profile.
         saved = None;
     }
+    // Publication is already verified. Replaying the status needs only
+    // the authenticated report and cursor, even if its import was replaced.
+    if let Some(r) = saved.take_if(|r| !r.done && r.report.is_some()) {
+        if r.name != name {
+            return Err(invalid("an unfinished release requires its original name"));
+        }
+        return finish_status(&mut journal, r, s, guard).await;
+    }
+    let latest = forge
+        .landing_main_head(repo)
+        .await
+        .map_err(crate::redacted_gh_error("could not read main"))?;
     if let Some(r) = &saved
         && r.done
         && r.name == name
@@ -554,10 +562,7 @@ async fn run<G: Gh, L: LockAcquire, P: LandingProgress>(
     {
         if r.name != name
             || (r.revision != opts.revision
-                && !(r.tag_intent
-                    || r.report.is_some()
-                    || recovering_merge
-                    || (fork && r.landed.is_some())))
+                && !(r.tag_intent || recovering_merge || (fork && r.landed.is_some())))
         {
             return Err(invalid(
                 "an unfinished release requires its original named configuration and revision",
@@ -691,70 +696,77 @@ async fn run<G: Gh, L: LockAcquire, P: LandingProgress>(
         journal.save(&r).await?;
         (r, false)
     };
-    if r.report.is_none() {
-        if resumed {
-            publish::validate_targets(
-                gh,
-                target,
-                s,
-                release,
-                &r,
-                r.landed.as_deref().unwrap_or(&r.base),
-                Some(forge),
-            )
-            .await?;
-        }
-        let pr = prepare(author, &full, guard, &mut journal, &mut r, repo, release).await?;
-        let operation = Operation {
+    if resumed {
+        publish::validate_targets(
             gh,
-            author: &author.login,
-            public: author.public.as_ref(),
-            forge,
             target,
             s,
-            bus,
-            guard,
             release,
-            repo,
-            full: &full,
-            api: &api,
-            interval: opts.interval,
-        };
-        let merged = operation
-            .await_landing(
-                &mut journal,
-                &mut r,
-                pr,
-                hooks.progress,
-                hooks.request_review,
-                hooks.land,
-            )
-            .await?;
-        if fork {
-            return Ok(Outcome::Landed {
-                commit: merged,
-                tag: r.tag,
-            });
-        }
-        r.report = Some(
-            operation
-                .publish(&mut journal, &mut r, pr, merged, hooks.locks)
-                .await?,
-        );
-        r.status_after = Some(
-            bus.owner_event_last(&hgl_ai_owner::event::status_subject())
-                .await?
-                .map_or(0, |m| m.seq),
-        );
-        journal.save(&r).await?;
+            &r,
+            r.landed.as_deref().unwrap_or(&r.base),
+            Some(forge),
+        )
+        .await?;
     }
+    let pr = prepare(author, &full, guard, &mut journal, &mut r, repo, release).await?;
+    let operation = Operation {
+        gh,
+        author: &author.login,
+        public: author.public.as_ref(),
+        forge,
+        target,
+        s,
+        bus,
+        guard,
+        release,
+        repo,
+        full: &full,
+        api: &api,
+        interval: opts.interval,
+    };
+    let merged = operation
+        .await_landing(
+            &mut journal,
+            &mut r,
+            pr,
+            hooks.progress,
+            hooks.request_review,
+            hooks.land,
+        )
+        .await?;
+    if fork {
+        return Ok(Outcome::Landed {
+            commit: merged,
+            tag: r.tag,
+        });
+    }
+    r.report = Some(
+        operation
+            .publish(&mut journal, &mut r, pr, merged, hooks.locks)
+            .await?,
+    );
+    r.status_after = Some(
+        bus.owner_event_last(&hgl_ai_owner::event::status_subject())
+            .await?
+            .map_or(0, |m| m.seq),
+    );
+    journal.save(&r).await?;
+    finish_status(&mut journal, r, s, guard).await
+}
+
+async fn finish_status(
+    journal: &mut Journal<'_>,
+    mut r: Record,
+    s: &Settings,
+    guard: Guard<'_>,
+) -> Result<Outcome> {
     let report = r
         .report
         .as_ref()
         .ok_or_else(|| invalid("missing release report"))?;
     guard.check("publishing release status").await?;
     status_once(
-        bus,
+        journal.bus,
         s,
         &report.to_string(),
         r.status_after

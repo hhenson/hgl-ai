@@ -71,6 +71,7 @@ struct Remote {
     missing_vars: bool,
     tag_taken: bool,
     hide_tag: bool,
+    config_unavailable: bool,
 }
 struct Github(Arc<Mutex<Remote>>, &'static str);
 fn branch() -> String {
@@ -233,7 +234,12 @@ impl Gh for Github {
                     });
                 }
                 x if x.starts_with("contents/VERSION?") => blob("1.2.3\n"),
-                x if x.starts_with("contents/release.toml?") => blob(CONFIG),
+                x if x.starts_with("contents/release.toml?") => {
+                    if r.config_unavailable {
+                        return Err(lost());
+                    }
+                    blob(CONFIG)
+                }
                 x if x.starts_with("contents/packaging/") => {
                     blob("url \"{{url:linux}}\"\nsha256 \"{{sha256:linux}}\"\n")
                 }
@@ -647,6 +653,16 @@ async fn recover() {
         .await
         .unwrap();
     let restarted = bus(&h).await;
+    // A verified report survives another import and loss of the pinned file.
+    super::import_config(&restarted, "tool", &changed)
+        .await
+        .unwrap();
+    let (active, revision) = release::load(&restarted, "tool").await.unwrap();
+    gh.0.lock().unwrap().config_unavailable = true;
+    let retry = || bump::Execution {
+        merge: None,
+        ..options(&active, revision)
+    };
     assert_eq!(
         run_bump(&gh, &fleet, &s, &restarted, retry(), never_land)
             .await
