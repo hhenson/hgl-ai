@@ -108,6 +108,7 @@ struct Github<'a> {
     moved: AtomicBool,
     green_tip: AtomicBool,
     foreign_writer: AtomicBool,
+    receipt_on_check: Option<(usize, &'a Bus, Note)>,
 }
 
 #[cfg(feature = "integration-tests")]
@@ -120,6 +121,7 @@ impl<'a> Github<'a> {
             moved: false.into(),
             green_tip: false.into(),
             foreign_writer: false.into(),
+            receipt_on_check: None,
         }
     }
 
@@ -147,6 +149,12 @@ impl Gh for Github<'_> {
     }
 
     async fn exec(&self, args: Vec<String>, stdin: Option<Vec<u8>>) -> Result<Output> {
+        if let Some((read, bus, note)) = &self.receipt_on_check
+            && args.iter().any(|arg| arg.contains("/check-runs"))
+            && self.writes.lock().unwrap().check_reads + 1 == *read
+        {
+            bus.send(note).await.unwrap();
+        }
         let mut writes = self.writes.lock().unwrap();
         let method = args
             .iter()
@@ -711,16 +719,7 @@ async fn batch_restarts_and_carries_only_with_green_ci() {
 }
 
 #[cfg(feature = "integration-tests")]
-#[tokio::test]
-async fn clean_member_requires_an_exception_before_publication() {
-    let Some(hub) = hub() else { return };
-    let bus = bus(&hub).await;
-    let repo = Repo::new(&["one", "two", "three"]);
-    register(&bus, &repo).await;
-    let mut s = crate::testutil::settings();
-    s.repos.push(REPO.into());
-    s.clone_url = repo.url().into();
-    let gh = Github::new(&repo, &s);
+fn clean_receipt(repo: &Repo, s: &Settings) -> Note {
     let head = &repo.members[0].head;
     let body = json!({"repo":REPO, "pr":1, "head":head,"main":repo.main,"reviewer":"r1",
         "family":"claude","model":"test","verdict":"clean","evidence":"checked","limitations":""});
@@ -733,7 +732,111 @@ async fn clean_member_requires_an_exception_before_publication() {
     note.repo = Some(REPO.into());
     note.issue = 1;
     note.head = Some(head.clone());
-    bus.send(&note).await.unwrap();
+    note
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn clean_member_arriving_during_either_publication_check_stops_it() {
+    // Three admission checks, then three before pushing and three before opening the draft.
+    for (read, pushed) in [(6, false), (9, true)] {
+        let Some(hub) = hub() else { return };
+        let bus = bus(&hub).await;
+        let repo = Repo::new(&["one", "two", "three"]);
+        register(&bus, &repo).await;
+        let mut s = crate::testutil::settings();
+        s.repos.push(REPO.into());
+        s.clone_url = repo.url().into();
+        let mut gh = Github::new(&repo, &s);
+        gh.receipt_on_check = Some((read, &bus, clean_receipt(&repo, &s)));
+        let err = open(&gh, &s, &bus, REPO, repo.members.clone(), None, false)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("#1 is clean at"), "{err}");
+        assert_eq!(repo.head("codex/batch-hgl-ai-1").is_some(), pushed);
+        assert_eq!(gh.writes.lock().unwrap().creates, 0);
+        assert!(bus.state_get("decisions.log").await.unwrap().is_none());
+        let batch = open(
+            &gh,
+            &s,
+            &bus,
+            REPO,
+            repo.members.clone(),
+            Some("coupled"),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(batch.draft_pr, Some(DRAFT));
+        assert!(
+            bus.state_get("decisions.log")
+                .await
+                .unwrap()
+                .unwrap()
+                .value
+                .contains("coupled")
+        );
+    }
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn clean_member_needs_a_known_author_family() {
+    let Some(hub) = hub() else { return };
+    let bus = bus(&hub).await;
+    let repo = Repo::new(&["one", "two", "three"]);
+    register(&bus, &repo).await;
+    let mut tree = bus
+        .trees()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|t| t.task.issue == 1)
+        .unwrap();
+    tree.families.clear();
+    bus.tree_put(&tree).await.unwrap();
+    let mut s = crate::testutil::settings();
+    s.repos.push(REPO.into());
+    s.clone_url = repo.url().into();
+    let gh = Github::new(&repo, &s);
+    bus.send(&clean_receipt(&repo, &s)).await.unwrap();
+    let service = Service {
+        gh: &gh,
+        settings: &s,
+        bus: &bus,
+        repo: REPO,
+    };
+    let member = Member {
+        at: repo.members[0].clone(),
+        task: 1,
+    };
+    let pr = service.current_member(&member).await.unwrap();
+    let reviews = crate::gate::clean::Reviews::read(&bus, &s, REPO)
+        .await
+        .unwrap();
+    let err = reviews
+        .clean(repo.dir.path(), &repo.main, &pr)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("no author family recorded for #1"),
+        "{err}"
+    );
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn clean_member_requires_an_exception_before_publication() {
+    let Some(hub) = hub() else { return };
+    let bus = bus(&hub).await;
+    let repo = Repo::new(&["one", "two", "three"]);
+    register(&bus, &repo).await;
+    let mut s = crate::testutil::settings();
+    s.repos.push(REPO.into());
+    s.clone_url = repo.url().into();
+    let gh = Github::new(&repo, &s);
+    let head = &repo.members[0].head;
+    bus.send(&clean_receipt(&repo, &s)).await.unwrap();
     let attempt = |reason, dry| open(&gh, &s, &bus, REPO, repo.members.clone(), reason, dry);
     let err = attempt(None, false).await.unwrap_err();
     assert!(

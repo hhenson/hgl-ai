@@ -44,6 +44,12 @@ impl<'a> Reviews<'a> {
         let authors =
             crate::authors::authors_or_branch_tasks(self.bus, self.repo, pr.number, &pr.branch)
                 .await?;
+        if authors.is_empty() {
+            return Err(crate::invalid(format!(
+                "no author family recorded for #{}",
+                pr.number
+            )));
+        }
         let mut excluded: BTreeSet<_> = authors.into_iter().collect();
         if self.rules.owner_bar {
             let changes = signoff::changes_in(git, main, &pr.head).await?;

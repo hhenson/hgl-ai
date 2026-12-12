@@ -234,6 +234,21 @@ impl<G: Gh> Service<'_, G> {
         Ok(())
     }
 
+    /// The landing lock does not fence receipt writers. Read evidence again
+    /// after the member checks, immediately before each publication.
+    async fn before_publication(
+        &self,
+        git: &Git,
+        batch: &Batch,
+        reason: Option<&str>,
+        lock: &LandLock,
+    ) -> Result<()> {
+        self.verify_members(&batch.main, &batch.members, true)
+            .await?;
+        self.check_clean(git, batch, reason, Some(lock)).await?;
+        self.guard(lock).await
+    }
+
     async fn open(
         &self,
         requested: Vec<MemberHead>,
@@ -339,12 +354,14 @@ impl<G: Gh> Service<'_, G> {
             self.settings.small_lines(self.repo),
         )
         .await?;
-        self.check_clean(&git, &batch, with_clean, lock).await?;
         let Some(lock) = lock else {
             self.verify_members(&batch.main, &batch.members, true)
                 .await?;
+            self.check_clean(&git, &batch, with_clean, None).await?;
             return Ok(batch);
         };
+        self.check_clean(&git, &batch, with_clean, Some(lock))
+            .await?;
         let token = self.push_credential()?;
         self.save(lock, &batch).await?;
         let branch = batch.branch(self.repo);
@@ -353,9 +370,8 @@ impl<G: Gh> Service<'_, G> {
             Some(at) if at == batch.tip => (),
             Some(_) => return Err(invalid("batch branch is at an unexpected commit")),
             None => {
-                self.verify_members(&batch.main, &batch.members, true)
+                self.before_publication(&git, &batch, with_clean, lock)
                     .await?;
-                self.guard(lock).await?;
                 git.push(&url, &branch, "", &batch.tip, token.as_deref())
                     .await?;
             }
@@ -363,9 +379,8 @@ impl<G: Gh> Service<'_, G> {
         let number = match self.find_draft(&batch).await? {
             Some(number) => number,
             None => {
-                self.verify_members(&batch.main, &batch.members, true)
+                self.before_publication(&git, &batch, with_clean, lock)
                     .await?;
-                self.guard(lock).await?;
                 self.create_draft(&batch).await?
             }
         };
