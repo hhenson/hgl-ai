@@ -216,6 +216,7 @@ async fn one_release_pass_against_the_scratch_repository() {
     let deadline = std::time::Instant::now() + Duration::from_secs(40 * 60);
     loop {
         let opts = PassOpts {
+            expected: None,
             prepare: PrepareOpts {
                 repo: &s.repo,
                 history: History::Full,

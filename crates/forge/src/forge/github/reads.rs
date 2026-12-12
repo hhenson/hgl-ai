@@ -260,7 +260,11 @@ pub(super) async fn pull_identity<G: Gh>(
     let text = forge.read_bounded(&path, ITEM_MAX).await?;
     let raw: Value =
         serde_json::from_str(&text).map_err(|_| invalid("invalid pull request response"))?;
-    let pr = parse_pr(&raw)?;
+    parse_pull_identity(&raw, number)
+}
+
+pub(super) fn parse_pull_identity(raw: &Value, number: u64) -> Result<PullIdentity> {
+    let pr = parse_pr(raw)?;
     if pr.number != number {
         return Err(invalid("a pull request read answered for another number"));
     }

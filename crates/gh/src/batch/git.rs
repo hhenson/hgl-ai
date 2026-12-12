@@ -21,6 +21,10 @@ impl Changes {
 }
 
 impl Git {
+    pub(super) fn path(&self) -> &std::path::Path {
+        self.0.path()
+    }
+
     pub async fn fetch(
         url: &str,
         main: &str,

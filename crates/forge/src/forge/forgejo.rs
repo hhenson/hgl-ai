@@ -29,6 +29,7 @@
 //! finished when `merge_at_head` answers, never accepted for later.
 
 pub mod adaptor;
+mod bump;
 pub mod findings;
 mod fleet;
 mod land;

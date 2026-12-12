@@ -286,7 +286,8 @@ fn repo_credentials(
             forge::RoleCredential {
                 role: Some(controller.as_str().to_owned()),
                 token_file: Some(PathBuf::from(file)),
-                // The merge token is GitHub's; landing on another provider is not here yet.
+                // The merge token is GitHub's. The delegated helper binds the
+                // Forgejo lander's credential only after authorizing the target.
                 landing_token_file: if resolved.provider.is_github() {
                     cfg.github.merge_token_file.as_deref().map(PathBuf::from)
                 } else {
@@ -520,6 +521,13 @@ impl Settings {
     /// Whether the train is allowed to operate on this configured repository.
     pub fn train_allowed(&self, repo: &str) -> bool {
         self.repos.iter().any(|r| r == repo) && self.gates.get(repo).is_some_and(|g| g.train)
+    }
+
+    /// Whether a second ready pull request calls for a landing batch.
+    pub fn batch_landing(&self, repo: &str) -> bool {
+        self.gates
+            .get(&self.repo_name(repo))
+            .is_some_and(|gate| gate.batch_landing)
     }
 
     /// `[github.gate.<repo>] small_lines`: the largest diff, in changed lines, that is small
