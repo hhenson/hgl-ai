@@ -2956,16 +2956,20 @@ async fn merge_step<F: Forge>(
     // Keep the accepted request outside the cancellable read-back. A later
     // retry can reconcile its already recorded UUID. If the read shows a merge
     // before the hub stalls, preserve that stronger evidence instead.
-    let pending = match (&res, reconcile_until) {
-        (
-            Merge::Pending {
-                uuid: Some(id),
-                stop,
-                ..
-            },
-            Some(end),
-        ) => Some((end, id.clone(), stop.clone())),
+    let reported = matches!(res, Merge::Merged { .. });
+    let pending = match &res {
+        Merge::Pending {
+            uuid: Some(id),
+            stop,
+            ..
+        } => Some((id.clone(), stop.clone())),
         _ => None,
+    };
+    let deadline = reconcile_until.filter(|_| reported || pending.is_some());
+    let evidenced = |seen: Option<(String, Option<String>)>, e: Error| {
+        let left = left_of(None, opts.after, &s.wrapper);
+        let (h, m) = seen.unwrap_or((head.to_string(), None));
+        Outcome::partial(repo, number, &h, m.as_deref(), &left, e)
     };
     let mut shown = None;
     let reconcile = Box::pin(async {
@@ -3002,16 +3006,6 @@ async fn merge_step<F: Forge>(
         // The hold, read again before the read back (and before each read of it). Held, or a
         // read that failed (the hold's own included): reported merged, the merge is evidenced
         // (rule 0a): PARTIAL; else a hold is HOLD (r5's finding 13 on #257).
-        let reported = matches!(res, Merge::Merged { .. });
-        // The merge evidenced so far: the forge reported it (at this head, no commit yet), or the
-        // read back shows the pull request merged as intended (its head, its commit). It is
-        // carried into every failure after it: PARTIAL about that head (r5's F13 at b8b0ef2b on
-        // #257).
-        let evidenced = |seen: Option<(String, Option<String>)>, e: Error| {
-            let left = left_of(None, opts.after, &s.wrapper);
-            let (h, m) = seen.unwrap_or((head.to_string(), None));
-            Outcome::partial(repo, number, &h, m.as_deref(), &left, e)
-        };
         let after = match read_back(forge, bus, repo, number, reported).await {
             Err(e) if reported => return evidenced(None, e),
             Err(Error::Held { until, .. }) => {
@@ -3053,7 +3047,7 @@ async fn merge_step<F: Forge>(
         match v {
             // Row 5: the owner records the merge.
             Landing::Confirmed(m, _) => {
-                if pending.is_some() {
+                if deadline.is_some() {
                     shown = Some((m.head().to_owned(), Some(m.merge().to_owned())));
                 }
                 let mut c = intent::merged(record.as_ref(), &m, opts.by);
@@ -3093,6 +3087,13 @@ async fn merge_step<F: Forge>(
             // A request that got no answer, or accepted and its poll stopped, waiting: the
             // intent is kept, the error the caller's (rows 3, 7, 2a).
             Landing::Wait(_) if stop.is_some() => Err(stop.expect("matched").into_error()),
+            Landing::Wait(why) => {
+                let why = match &pending {
+                    Some((id, _)) => format!("{why} (request {})", single_line(id, 64)),
+                    None => why,
+                };
+                Landing::Wait(why).outcome(repo, number, head)
+            }
             Landing::Unread(e) if matches!(stop, Some(merge::Stop::Unsupported(_))) => {
                 if matches!(e, Error::Unsupported(_)) {
                     Err(e)
@@ -3118,33 +3119,30 @@ async fn merge_step<F: Forge>(
             }
         }
     });
-    let Some((end, id, stop)) = pending.as_ref() else {
+    let Some(end) = deadline else {
         return reconcile.await;
     };
-    if tokio::time::Instant::now() >= *end {
+    if tokio::time::Instant::now() >= end {
         drop(reconcile);
-    } else if let Ok(result) = tokio::time::timeout_at(*end, reconcile).await {
+    } else if let Ok(result) = tokio::time::timeout_at(end, reconcile).await {
         return result;
     }
-    if let Some((h, commit)) = shown {
-        let left = left_of(None, opts.after, &s.wrapper);
-        return Outcome::partial(
-            repo,
-            number,
-            &h,
-            commit.as_deref(),
-            &left,
-            Error::LandingStopped("merge reconciliation deadline reached".into()),
-        );
+    if let Some((id, stop)) = pending
+        && shown.is_none()
+    {
+        if let Some(stop) = stop {
+            return Err(stop.into_error());
+        }
+        return Landing::Wait(format!(
+            "merge accepted, not done yet ({}), reconciliation deadline reached",
+            single_line(&id, 64)
+        ))
+        .outcome(repo, number, head);
     }
-    if let Some(stop) = stop {
-        return Err(stop.clone().into_error());
-    }
-    Landing::Wait(format!(
-        "merge accepted, not done yet ({}), reconciliation deadline reached",
-        single_line(id, 64)
-    ))
-    .outcome(repo, number, head)
+    evidenced(
+        shown,
+        Error::LandingStopped("merge reconciliation deadline reached".into()),
+    )
 }
 
 #[cfg(test)]
@@ -5462,12 +5460,16 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn delegated_read_back_timeout_preserves_the_accepted_request() {
+    async fn delegated_read_back_preserves_the_poll_result() {
         use std::sync::atomic::{AtomicBool, Ordering};
         use tokio::time::Instant;
 
-        struct StalledReadBack(FakeGh, AtomicBool);
-        impl Gh for StalledReadBack {
+        struct ReadBack {
+            gh: FakeGh,
+            stall: bool,
+            read: AtomicBool,
+        }
+        impl Gh for ReadBack {
             crate::exec::fake::scripted_landing!();
 
             async fn exec(
@@ -5477,50 +5479,84 @@ mod tests {
             ) -> Result<crate::exec::Output> {
                 if args.join(" ").ends_with("pulls/7")
                     && self
-                        .0
+                        .gh
                         .calls()
                         .iter()
                         .any(|c| c.contains("merge-async --input"))
                 {
-                    self.1.store(true, Ordering::SeqCst);
-                    return std::future::pending().await;
+                    self.read.store(true, Ordering::SeqCst);
+                    if self.stall {
+                        return std::future::pending().await;
+                    }
                 }
-                self.0.exec(args, stdin).await
+                self.gh.exec(args, stdin).await
             }
         }
 
-        let gh = StalledReadBack(
-            fake_with(
-                FakeGh::default().on(
-                    "merge-async",
-                    r#"{"status":"pending","details":{"uuid":"u-9"}}"#,
-                ),
-                &["pr-open.json"],
-            ),
-            AtomicBool::new(false),
-        );
         let s = without_receipts(settings(), &[REPO]);
-        let end = Instant::now() + merge::POLL_EVERY * 3;
-        let opts = Opts {
-            pinned_main: Some(MAIN.as_bytes().try_into().unwrap()),
-            merge_until: Some(end),
-            ..Opts::default()
-        };
-        let result = tokio::time::timeout_at(
-            end + std::time::Duration::from_secs(1),
-            read_then_evaluate(&gh, &s, None, REPO, 7, HEAD, &opts, true, None, None),
-        )
-        .await
-        .expect("the helper stop must not win")
-        .unwrap();
-        assert!(gh.1.load(Ordering::SeqCst));
-        assert_eq!(Instant::now(), end);
-        assert_eq!(result.kind(), Kind::Wait);
-        assert!(
-            result.line.contains("merge accepted") && result.line.contains("u-9"),
-            "{}",
-            result.line
-        );
+        let pending = r#"{"status":"pending","details":{"uuid":"u-9"}}"#;
+        for (poll, stall, expected) in [
+            (pending, false, Kind::Wait),
+            (pending, true, Kind::Wait),
+            (MERGED_ASYNC, true, Kind::Partial),
+            (MERGED_ASYNC, false, Kind::Partial),
+        ] {
+            let gh = ReadBack {
+                gh: fake_with(
+                    FakeGh::default()
+                        .on("merge-async --input", pending)
+                        .on("merge-async/u-9", poll),
+                    &["pr-open.json"],
+                ),
+                stall,
+                read: AtomicBool::new(false),
+            };
+            // One poll just before its cutoff, then one interval for read-back.
+            let end =
+                Instant::now() + merge::POLL_EVERY * 2 + std::time::Duration::from_millis(100);
+            let opts = Opts {
+                pinned_main: Some(MAIN.as_bytes().try_into().unwrap()),
+                merge_until: Some(end),
+                ..Opts::default()
+            };
+            let result = tokio::time::timeout_at(
+                end + std::time::Duration::from_secs(1),
+                read_then_evaluate(&gh, &s, None, REPO, 7, HEAD, &opts, true, None, None),
+            )
+            .await
+            .expect("the helper stop must not win")
+            .unwrap();
+            assert!(
+                gh.gh
+                    .calls()
+                    .iter()
+                    .any(|call| call.contains("merge-async/u-9"))
+            );
+            assert!(gh.read.load(Ordering::SeqCst));
+            // A reported merge with a still-open PR retries until reconciliation expires.
+            let fast = !stall && expected == Kind::Wait;
+            assert_eq!(
+                Instant::now(),
+                if fast { end - merge::POLL_EVERY } else { end }
+            );
+            assert_eq!(result.kind(), expected, "{}", result.line);
+            assert_eq!(result.head(), HEAD);
+            if expected == Kind::Partial {
+                assert!(
+                    result
+                        .line
+                        .contains("merge reconciliation deadline reached")
+                );
+                assert_eq!(result.merge_commit(), None);
+            } else {
+                assert!(
+                    result.line.contains("merge accepted") && result.line.contains("u-9"),
+                    "{}",
+                    result.line
+                );
+                assert_eq!(result.line.contains("still open"), !stall);
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]
