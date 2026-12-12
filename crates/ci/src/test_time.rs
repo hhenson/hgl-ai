@@ -36,10 +36,13 @@ const WATCHDOGS: &[&str] = &[
 /// The `target_os` values the workspace supports; both are `unix`.
 const PLATFORMS: &[&str] = &["linux", "macos"];
 
-fn holds(expression: &str, test: bool, os: &str) -> bool {
+fn holds(expression: &str, test: bool, features: &[&str], os: &str) -> bool {
     let expression = expression.trim();
     if expression == "test" {
         return test;
+    }
+    if let Some(feature) = re!(r#"^feature\s*=\s*"([^"]*)"$"#).captures(expression) {
+        return features.contains(&&feature[1]);
     }
     if expression == "unix" {
         return true;
@@ -58,9 +61,11 @@ fn holds(expression: &str, test: bool, os: &str) -> bool {
     };
     let mut parts = split_predicates(args).into_iter();
     match &call[1] {
-        "not" => parts.next().is_some_and(|part| !holds(part, test, os)),
-        "all" => parts.all(|part| holds(part, test, os)),
-        _ => parts.any(|part| holds(part, test, os)),
+        "not" => parts
+            .next()
+            .is_some_and(|part| !holds(part, test, features, os)),
+        "all" => parts.all(|part| holds(part, test, features, os)),
+        _ => parts.any(|part| holds(part, test, features, os)),
     }
 }
 
@@ -68,7 +73,48 @@ fn holds(expression: &str, test: bool, os: &str) -> bool {
 fn compiled_under_test(expression: &str) -> bool {
     PLATFORMS
         .iter()
-        .any(|os| holds(expression, true, os) && !holds(expression, false, os))
+        .any(|os| holds(expression, true, &[], os) && !holds(expression, false, &[], os))
+}
+
+/// Whether the predicate needs `test` or a test feature, whatever its other
+/// conditions (a target, say) turn out to be.
+fn requires_test(expression: &str) -> bool {
+    let expression = expression.trim();
+    if expression == "test"
+        || re!(r#"^feature\s*=\s*"(?:integration-tests|test-util)"$"#).is_match(expression)
+    {
+        return true;
+    }
+    let Some(call) = re!(r"^(all|any)\s*\(").captures(expression) else {
+        return false;
+    };
+    let Some(args) = predicate_args(expression, &call) else {
+        return false;
+    };
+    let mut parts = split_predicates(args).into_iter();
+    if &call[1] == "all" {
+        parts.any(requires_test)
+    } else {
+        parts.all(requires_test)
+    }
+}
+
+/// Whether the item is test code: it needs a test configuration, or some platform
+/// compiles it only in one.
+pub(crate) fn test_gated(expression: &str) -> bool {
+    const FEATURES: [&[&str]; 4] = [
+        &[],
+        &["integration-tests"],
+        &["test-util"],
+        &["integration-tests", "test-util"],
+    ];
+    requires_test(expression)
+        || PLATFORMS.iter().any(|os| {
+            !holds(expression, false, &[], os)
+                && FEATURES.iter().any(|features| {
+                    holds(expression, true, features, os) || holds(expression, false, features, os)
+                })
+        })
 }
 
 pub(crate) fn feature_only(expression: &str) -> bool {
@@ -93,6 +139,11 @@ pub(crate) fn feature_only(expression: &str) -> bool {
 /// Whether a leading `#![cfg(...)]` puts the whole file in the integration tier.
 /// `code` has comments and literals blanked; `text` keeps the literals at the same offsets.
 pub(crate) fn integration_only_file(code: &str, text: &str) -> bool {
+    file_cfg(code, text, feature_only)
+}
+
+/// Whether a leading `#![cfg(...)]` of the file has a predicate `keep` accepts.
+pub(crate) fn file_cfg(code: &str, text: &str, keep: impl Fn(&str) -> bool) -> bool {
     let mut pos = skip_space(code, 0);
     while let Some(attr) = re!(r"^#\s*!\s*\[").find(&code[pos..]) {
         let bracket = pos + attr.end() - 1;
@@ -102,7 +153,7 @@ pub(crate) fn integration_only_file(code: &str, text: &str) -> bool {
         if let Some(cfg) = re!(r"^\s*cfg\s*\(").find(&code[bracket + 1..end]) {
             let opening = bracket + cfg.end();
             if matching_delimiter(code, opening, b'(', b')')
-                .is_some_and(|closing| feature_only(cfg_predicate(&text[opening + 1..closing])))
+                .is_some_and(|closing| keep(cfg_predicate(&text[opening + 1..closing])))
             {
                 return true;
             }
@@ -159,7 +210,7 @@ fn test_binary(path: &str) -> bool {
     re!(r"^crates/[^/]+/tests/[^/]+\.rs$").is_match(path)
 }
 
-fn test_modules(path: &str, text: &str, raw: &str) -> Vec<String> {
+pub(crate) fn test_modules(path: &str, text: &str, raw: &str) -> Vec<String> {
     let base = if test_binary(path) {
         parent(path)
     } else {

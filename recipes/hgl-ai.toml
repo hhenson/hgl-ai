@@ -78,6 +78,27 @@ parser = "lines"
 needs = ["tool:cargo", "tool:git"]
 
 [[step]]
+name = "test-sleeps"
+# The test sleep ratchet (hgl-ai#1941): no sleep, polling loop or time-out in test code
+# beyond the counted baseline, and no baseline count above the merge base without a new
+# `exception:` reason. The base is chosen as for `structure`.
+run = """
+if [ ! -f crates/ci/Cargo.toml ] && [ -f recipes/hgl-ai.toml ] && ! grep -Fq 'hgl-ai-ci' recipes/hgl-ai.toml; then
+  echo 'skipped: no Rust test-sleep ratchet in this checkout'
+else
+  cargo test --locked -p hgl-ai-ci --features integration-tests --test test_sleeps &&
+  cargo run --locked -p hgl-ai-ci -- test-sleeps
+fi
+"""
+platforms = ["linux", "macos"]
+paths = ["crates/**", "ci/**", "recipes/**", "Cargo.*", ".cargo/**"]
+cargo_group = "checks"
+memcap_gb = 4
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo", "tool:git"]
+
+[[step]]
 name = "timer-loops"
 # The production timer-loop and timer-unit ratchet (design/components/scheduler.md, hgl-ai#1396):
 # no production job loop or timer-unit generator outside the Q3-option-a allowlist beyond the
