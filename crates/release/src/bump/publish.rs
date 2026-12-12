@@ -116,6 +116,7 @@ pub(super) async fn validate_targets<G: Gh>(
     release: &Release,
     r: &Record,
     ref_sha: &str,
+    working: Option<&crate::forge::Adapter<'_, G>>,
 ) -> Result<()> {
     let api = repo_target.api();
     let mut names = BTreeSet::new();
@@ -165,7 +166,14 @@ pub(super) async fn validate_targets<G: Gh>(
                 let path = template
                     .clone()
                     .unwrap_or_else(|| format!("packaging/{formula_name}.rb.tmpl"));
-                let text = file_contents(gh, &api, ref_sha, &path).await?;
+                let text = match working {
+                    Some(forge) => {
+                        forge
+                            .version_file(&repo_target.resolved.repo, ref_sha, &path)
+                            .await?
+                    }
+                    None => file_contents(gh, &api, ref_sha, &path).await?,
+                };
                 formula(&text, repo_target, r, &outputs)?;
             }
         }
@@ -555,6 +563,65 @@ mod tests {
             .on("contents/.github/workflows/release.yml", &file(WORKFLOW))
             .on("actions/variables?", &variables.to_string())
             .on("actions/secrets?", &secrets.to_string())
+    }
+
+    #[tokio::test]
+    async fn publication_grant_covers_preflight_and_dispatch_without_owner_api_calls() {
+        use crate::bump::GhVersionPort;
+        use crate::release_back::version::{VersionPublicPort, VersionRecord};
+        let mut s = settings();
+        let tap_api = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(tap_api.path(), "fixture-tap-fleet").unwrap();
+        s.tap.api_token_file = Some(tap_api.path().display().to_string());
+        let config = crate::release::Config::parse("hgl-ai", CONFIG).unwrap();
+        let crate::release::Entry::Sources(release) = config.select("hgl-ai", None).unwrap() else {
+            panic!("expected explicit version sources")
+        };
+        let app = scripted(false)
+            .on(
+                "installation/repositories?per_page=2",
+                r#"{"total_count":1,"repositories":[{"full_name":"hhenson/homebrew-hgraph"}]}"#,
+            )
+            .on(
+                "contents/packaging/hgl-ai.rb.tmpl",
+                &file(include_str!("../../../../packaging/hgl-ai.rb.tmpl")),
+            )
+            .on("dispatches", "");
+        let owner = FakeGh::default();
+        let port = GhVersionPort::new(
+            &owner,
+            &app,
+            &s,
+            (release, 7),
+            Guard::new(None, None),
+            Duration::ZERO,
+            s.resolved_repo("hgl-ai"),
+        )
+        .unwrap();
+        let record: VersionRecord = serde_json::from_value(json!({
+            "name":"hgl-ai", "revision":7, "next":"2026.12.1", "tag":"2026.12.1",
+            "base":MAIN, "current":"0", "created":"fixture", "tag_intent":false,
+            "tagged":false, "merge_targets":[]
+        }))
+        .unwrap();
+        port.preflight("hgl-ai", &record).await.unwrap();
+        port.preflight_tag("hgl-ai", &record, MAIN).await.unwrap();
+        port.dispatch_release("hgl-ai", "Release", &record.tag, "intent", MAIN)
+            .await
+            .unwrap();
+        assert!(owner.calls().is_empty());
+        let grant = crate::forge::github::app::publication_permissions();
+        let calls = app.calls();
+        for (path, scope, required) in [
+            ("/actions/variables?", "variables", "read"),
+            ("/actions/secrets?", "secrets", "read"),
+            ("/contents/", "contents", "read"),
+            ("/issues?", "issues", "read"),
+            ("/dispatches", "actions", "write"),
+        ] {
+            assert!(calls.iter().any(|call| call.contains(path)), "{path}");
+            assert_eq!(grant[scope], required);
+        }
     }
 
     /// hgl-ai#1198's acceptance: a missing variable or secret refuses before any
