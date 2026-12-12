@@ -1,5 +1,42 @@
 use super::*;
 
+#[tokio::test(start_paused = true)]
+async fn pinned_launch_and_recorded_author_use_the_same_family() {
+    let mut h = harness();
+    h.cfg.seats[0].binding = Binding {
+        runtime: Runtime::Agy,
+        profile: None,
+        family: Some(Family::Gemini),
+        model: Some("claude-test-frontier".into()),
+        tier: None,
+        effort: Some("high".into()),
+    };
+    assert!(h.cfg.validate().is_err());
+    h.cfg.seats[0].binding.family = Some(Family::Claude);
+    h.cfg.validate().unwrap();
+    h.script("agy", &format!("cat '{}'", fixture("agy-ok.jsonl")));
+    let (tx, j) = h.start(&["w1"]);
+    let seq = h
+        .bus
+        .push("w1", note(Kind::Assign, "w1", 14, "Pinned model"));
+    paused_until("assignment completed", || h.bus.events(seq) == [Ev::Ack]).await;
+    let calls = h.calls("agy");
+    assert_eq!(calls.len(), 1);
+    assert!(
+        calls[0]
+            .args
+            .windows(2)
+            .any(|a| a == ["--model", "claude-test-frontier-high"])
+    );
+    let file = hgl_ai_tree::read_task(&h.work().join("w1/demo-14")).unwrap();
+    assert_eq!(file.families, [Family::Claude]);
+    assert_eq!(
+        h.bus.trees()["build-1.w1.demo-14"].families,
+        [Family::Claude]
+    );
+    stop_paused(tx, j).await;
+}
+
 /// hgl-ai#728 phase 3/4: a captured seat's turn publishes one record with its trigger,
 /// the runtime's summary and thinking, the CLI audit's semantic action and the turn id as
 /// the processes' `HGL_AI_TURN` marker. The stream's guess at the same `hgl-ai` operation
@@ -706,27 +743,37 @@ async fn a_controller_batch_carries_failed_runs_and_advances_its_cursor() {
 #[tokio::test(start_paused = true)]
 async fn a_transient_failed_event_publish_failure_holds_the_note_until_confirmed() {
     let mut h = harness();
-    h.opts.hub_retry = Duration::from_millis(50);
+    h.opts.hub_retry = Duration::from_secs(1);
     h.script("codex", "echo boom >&2; exit 2");
     h.bus.fail_event_publishes(1);
     let (tx, j) = h.start(&["w1"]);
-    let a = h.bus.push(
-        "w1",
-        note(Kind::Assign, "w1", 8, "[claude] Assign: demo#8 Eight"),
-    );
+    let assign = note(Kind::Assign, "w1", 8, "[claude] Assign: demo#8 Eight");
+    let a = h.bus.push("w1", assign.clone());
     paused_until("the turn failed without a published event", || {
-        h.calls("codex").len() == 1 && h.bus.failed_events().is_empty()
+        h.bus.remaining_event_failures() == 0
     })
     .await;
-    settle(Duration::from_millis(20)).await;
+    h.bus.fail_ack(a, 1);
+    h.bus.redeliver("w1", a, assign.clone());
+    settle(Duration::from_millis(200)).await;
+    assert!(h.bus.failed_events().is_empty());
     assert!(
         h.bus.events(a).is_empty(),
         "the note is not settled before its failed event is confirmed"
     );
-    paused_until("the event published and the note settled", || {
-        h.bus.failed_events().len() == 1 && h.bus.events(a) == [Ev::Ack]
+    paused_until("terminal report confirmed but ACK failed", || {
+        h.bus.failed_events().len() == 1 && h.bus.last_ack_attempt(a) == Some(2)
     })
     .await;
+    assert!(h.bus.events(a).is_empty());
+    h.bus.deliver_again("w1", a, 3, assign.clone());
+    h.bus.deliver_again("w1", a, 4, assign);
+    paused_until("both buffered deliveries settled", || {
+        h.bus.events(a) == [Ev::Ack, Ev::Ack]
+    })
+    .await;
+    assert_eq!(h.bus.last_ack_attempt(a), Some(4));
+    assert_eq!(h.bus.failed_events().len(), 1);
     assert_eq!(
         h.calls("codex").len(),
         1,

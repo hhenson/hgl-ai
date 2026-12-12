@@ -182,12 +182,27 @@ built-in gate map. In the lander's `landing.toml`, the coordinator config and
 the controller config, include an explicit table for every repository in use.
 Set `train = true` for each train repository.
 
-```toml
-[github.gate.hgl-ai]
-verdicts = ["macos", "linux"]
-hosted = "advisory"
-train = true
-```
+For hgl-ai on Forgejo use the [landing gate](../examples/forge-landing.toml)
+in all three configurations. Keep the train and coordinator landing off.
+The controller runs `hgl-ai gh land hgl-ai PR HEAD` one PR at a time.
+The [recipe](../recipes/hgl-ai.toml) supplies this FORGE-5 coverage.
+
+| Required check | Builder verdicts | Recipe steps |
+| --- | --- | --- |
+| `lint` | Linux and macOS | `deployment-literals`, `structure`, `test-time`, `timer-loops`, `fmt`, `clippy` |
+| `test (ubuntu-latest)` | Linux, plus macOS on supported steps | `test-workspace`, `test` with `HGL_AI_OOM_TESTS=1` on Linux, and path-selected integration steps |
+| `web` | Linux and macOS | `web` checks types, tests and the checked-in build |
+| Every path, including docs and workflows | Linux and macOS | `deployment-literals` and `structure` have no path filter |
+
+Keep `verdicts_skip_paths` empty. Both verdicts must pass for the head on
+current main under the active recipe before hosted checks become advisory.
+The Linux `forge-reads-integration` step rehearses the gate, restart and
+rollback on disposable services. It runs the caller with
+`podman unshare unshare --setuid 1`. The recipe sets `HGL_AI_REQUIRE_TWO_UID=1`
+so an unavailable caller fails the step. Check the Linux verdict log at the
+landing head for `PASSED two-UID landing rehearsal`.
+Also verify account separation and a missing receipt refusal through the
+installed helper before switching protection.
 
 Set `train_wait_minutes` in the same table to change the 20-minute limit
 for a front car waiting on a merge-only Ready. With coordinator landing,
@@ -200,7 +215,7 @@ beside the review. Set `at_ready = false` in the same table to leave them to the
 landing and `build gate`; the default is on.
 
 Where configured, require the repository's builder verdicts at the PR head on
-current `main`. Keep hosted checks running on PRs and `main`. Triage a failure
+current `main`. On GitHub keep hosted checks running on PRs and `main`. Triage a failure
 on `main` and fix forward. Revert only if the change is fundamentally wrong.
 
 Give the lander access to the train state.
@@ -521,7 +536,7 @@ hgl-ai server user ...`).
 | `review-recipe` | `HGL_BUILD/review-recipe.*` on the role-account layout, for supervised macOS bridges |
 | `coord` | a seat's, `HGL_METRICS`, `HGL_PRECHECK/counter.>`, judgement requests in `HGL_PRECHECK_REQUESTS`, and `hgl.notes.build-recovery.*`. Reads `HGL_TURNS` (the operator's credential). |
 | `builder` | a seat's, the local build verdicts `HGL_STATE/verdict.*` and `HGL_VERDICTS` (BUILD-15), `hgl.notes.builder.*`, and `HGL_BUILD/completion.>`; a builder starts only as this role (BUILD-16) |
-| `console` | `hgl.owner.thread.<id>`, `hgl.owner.digest.<team>.<channel>`, `hgl.notes.owner.<seat>`, `tick` notes, `HGL_THREADS`, `decisions.log`, the capability table `HGL_CAPS` and ordered task plans. Reads `HGL_TURNS`. |
+| `console` | `hgl.owner.thread.<id>`, `hgl.owner.digest.<team>.<channel>`, `hgl.notes.owner.<seat>`, `tick` notes, `HGL_THREADS`, `decisions.log`, the capability table `HGL_CAPS` and ordered task plans. Reads `HGL_TURNS`, and `HGL_SCREEN/rule.>` by key (no log or intake record, no stream info, no consumer; writes none). |
 | `slack` | `hgl.owner.thread.<id>.slack.<team>.<channel>.<source>`, `HGL_SLACK`, and `HGL_STATE/slack.startup` |
 | `screen` | publishes `hgl.notes.screen.<seat>`; reads and writes `HGL_SCREEN/log.>`; pulls and acknowledges `inbox-screen`; reads `HGL_STATE`, `HGL_TREES`, `HGL_SCREEN/rule.>` and `HGL_PRECHECK` rules and counters |
 | `screen-rules` | reads and writes `HGL_SCREEN/rule.>` and `HGL_STATE/decisions.log`; lists and reads `HGL_SCREEN/log.>` and `intake.>`; gets one `HGL_THREADS` record by key (no listing) |
@@ -590,7 +605,8 @@ The console keeps session state in `HGL_CONSOLE`. The Slack adapter reads its ow
 delivery state, its durable `HGL_OWNER` feeds and opening events by sequence.
 The controller uses `screen-rules` for rule writes and log reads. The `SCREEN`
 and `SCREEN_RULES` accounts isolate JetStream replies on the role-account layout.
-The console can read the Slack permalink index.
+The console can read the Slack permalink index and, for its Screen rules page, the
+`HGL_SCREEN` rules by key (hgl-ai#1786).
 Seat, coordinator and builder users read `HGL_OWNER` through short-lived consumers.
 The `viewer` reads only the telemetry, as above.
 

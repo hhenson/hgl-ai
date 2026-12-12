@@ -49,6 +49,7 @@ mod fence;
 mod inbox_release;
 mod inbox_wait;
 mod kv_read;
+mod reader;
 pub mod scheduler;
 mod screen;
 mod startup;
@@ -98,6 +99,7 @@ use time::OffsetDateTime;
 use tokio::sync::OnceCell;
 
 use kv_read::keys;
+use reader::READER_IDLE;
 
 mod build;
 pub use build::{
@@ -229,8 +231,6 @@ const STREAM_NOT_FOUND: &str = "error code 10059";
 const SIGNAL_WAIT: Duration = Duration::from_secs(10);
 /// Largest batch one stream read asks for.
 const READ_BATCH: usize = 256;
-/// How long an ephemeral reader outlives its last use, should it not be deleted.
-const READER_IDLE: Duration = Duration::from_secs(30);
 
 /// A read-only snapshot of a durable inbox consumer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -964,18 +964,18 @@ impl Bus {
             .get_stream(STREAM_NOTES)
             .await
             .map_err(|e| missing(&format!("stream {STREAM_NOTES}"), e))?;
-        let reader = stream
-            .create_consumer(pull::Config {
-                description: Some("hgl-ai reader".to_string()),
-                deliver_policy: DeliverPolicy::ByStartSequence {
-                    start_sequence: from.max(1),
-                },
-                ack_policy: AckPolicy::None,
-                filter_subjects: subjects,
-                inactive_threshold: READER_IDLE,
-                memory_storage: true,
-                ..Default::default()
-            })
+        let config = pull::Config {
+            description: Some("hgl-ai reader".to_string()),
+            deliver_policy: DeliverPolicy::ByStartSequence {
+                start_sequence: from.max(1),
+            },
+            ack_policy: AckPolicy::None,
+            filter_subjects: subjects,
+            inactive_threshold: READER_IDLE,
+            memory_storage: true,
+            ..Default::default()
+        };
+        let reader = reader::open(&stream, config)
             .await
             .map_err(|e| nats("opening a stream reader", e))?;
         let mut last = None;

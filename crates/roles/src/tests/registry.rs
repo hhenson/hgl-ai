@@ -1,5 +1,56 @@
 use super::*;
 
+/// A CLI that wins the shared lock can deregister the tree before
+/// completion. The seat keeps serving and checks again under that lock.
+#[tokio::test(start_paused = true)]
+async fn assignment_completion_waits_for_cli_removal_without_restoring_its_record() {
+    use hgl_ai_tree::Registry;
+    let mut h = harness();
+    h.opts.hub_retry = Duration::from_millis(200);
+    let flag = h.root.join("release-clean");
+    h.script(
+        "codex",
+        &format!(
+            "while [ ! -e '{}' ]; do sleep 0.05; done; cat '{}'",
+            flag.display(),
+            fixture("codex-ok.jsonl")
+        ),
+    );
+    let task = TaskKey {
+        repo: "demo".into(),
+        issue: 987,
+    };
+    let key = "build-1.w1.demo-987";
+    let (tx, j) = h.start(&["w1"]);
+    let seq = h.bus.push("w1", note(Kind::Assign, "w1", 987, "Original"));
+    paused_until("turn started", || !h.calls("codex").is_empty()).await;
+    let trees = Trees::new(&h.cfg, h.git.clone()).unwrap();
+    let held = FileLock::registry(trees.layout().root(), key)
+        .await
+        .unwrap();
+    std::fs::write(flag, "").unwrap();
+    paused_until("assignment finished", || {
+        h.bus.completed_assignment(&seat("w1"), &task) == Some(seq)
+    })
+    .await;
+    let other = h
+        .bus
+        .push("w1", note(Kind::Closed, "w1", 988, "Unrelated close"));
+    paused_until("inbox served while CLI holds lock", || {
+        h.bus.events(other) == [Ev::Ack]
+    })
+    .await;
+    settle(h.opts.hub_retry * 2).await;
+    assert_eq!(h.bus.trees()[key].assign_done_seq, None);
+    assert!(h.bus.events(seq).is_empty());
+    trees.remove(&seat("w1"), &task, false).unwrap().unwrap();
+    h.bus.tree_del(key).await.unwrap();
+    drop(held);
+    paused_until("completion retired", || h.bus.events(seq) == [Ev::Ack]).await;
+    assert!(!h.bus.trees().contains_key(key));
+    stop_paused(tx, j).await;
+}
+
 /// hgl-ai#51: the report lists the trees, then a handoff turn registers a fresher record
 /// before the report writes its listing. The report keeps the turn's `handoff_seq`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

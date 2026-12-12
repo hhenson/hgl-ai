@@ -710,12 +710,16 @@ mod disk;
 mod fleet_health;
 #[path = "tests/live/forge_findings.rs"]
 mod forge_findings;
+#[path = "tests/live/forge_gate.rs"]
+mod forge_gate;
 #[path = "tests/live/forge_routing.rs"]
 mod forge_routing;
 #[path = "tests/live/forge_write.rs"]
 mod forge_write;
 #[path = "tests/live/gate.rs"]
 mod gate;
+#[path = "tests/live/git_http.rs"]
+mod git_http;
 #[path = "tests/live/inbox_held.rs"]
 mod inbox_held;
 #[path = "tests/live/intake.rs"]
