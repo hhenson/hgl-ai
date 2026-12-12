@@ -15,8 +15,8 @@ use hgl_ai_tree::Git;
 use super::launch::Launcher;
 use super::{
     ARTIFACT_FILES, ARTIFACT_LIMIT, Cancel, CargoPaths, Checkout, Executor, HostError, HostOps,
-    Out, Prep, Probe, StepRun, StepSpec, Takeover, Workspace, checkout, expand_vars, remove_job,
-    wildcard,
+    Out, Prep, Probe, StepRun, StepSpec, Takeover, Unremoved, Workspace, checkout, expand_vars,
+    remove_job, wildcard,
 };
 
 pub struct Local {
@@ -1072,12 +1072,55 @@ impl HostOps for Local {
         match std::fs::symlink_metadata(path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(HostError::Failed(format!("reading {path}: {e}"))),
-            Ok(m) if m.is_dir() => std::fs::remove_dir_all(path)
-                .map_err(|e| HostError::Failed(format!("removing {path}: {e}"))),
+            Ok(m) if m.is_dir() => remove_dir(Path::new(path)),
             Ok(_) => std::fs::remove_file(path)
                 .map_err(|e| HostError::Failed(format!("removing {path}: {e}"))),
         }
     }
+}
+
+/// Remove the directory `path` and everything below it. A test can leave directories
+/// their owner cannot change (hgl-ai#1594, hgl-ai#1707): this user's directories get
+/// those rights first, and no link is followed.
+fn remove_dir(path: &Path) -> Result<(), HostError> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let failed =
+        |e: &dyn std::fmt::Display| HostError::Failed(format!("removing {}: {e}", path.display()));
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(failed(&"not a directory that can be removed"));
+    };
+    let dir = std::fs::File::open(parent).map_err(|e| failed(&e))?;
+    let name = std::ffi::CString::new(name.as_bytes()).map_err(|e| failed(&e))?;
+    removal(path, hgl_ai_seatbelt::remove_at_detailed(&dir, &name))
+}
+
+/// The outcome of removing `path`. `ENOENT` also means an entry that went during the walk,
+/// which leaves the rest: it is success only where `path` itself is gone.
+fn removal(path: &Path, done: Result<(), hgl_ai_seatbelt::RemoveError>) -> Result<(), HostError> {
+    match done {
+        Ok(()) => Ok(()),
+        Err(e) if e.errno == rustix::io::Errno::NOENT && gone(path) => Ok(()),
+        Err(e) => {
+            let at = if e.parent {
+                Path::new("..")
+            } else if e.path.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                &e.path
+            };
+            Err(HostError::Failed(format!(
+                "removing {}: {} at {} (uid {})",
+                path.display(),
+                std::io::Error::from(e.errno),
+                at.display(),
+                e.uid
+            )))
+        }
+    }
+}
+
+fn gone(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// Largest bundle a worktree job may name.
@@ -1603,24 +1646,40 @@ cargo fetch --offline --locked --target "$host""#;
                 old_roots.push(name);
             }
         }
+        // What cannot be listed or removed stops none of the rest; all are reported.
+        let mut unremoved = Unremoved::default();
         let mut kept_old = false;
         for jobs in &jobs_dirs {
-            let Ok(rd) = std::fs::read_dir(jobs) else {
-                continue;
+            let rd = match std::fs::read_dir(jobs) {
+                Ok(rd) => rd,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    let why = format!("listing {}: {e}", jobs.display());
+                    unremoved.note(Err(HostError::Failed(why)))?;
+                    // With nothing to keep, an older one goes whole.
+                    if *jobs != current {
+                        if keep.is_empty() {
+                            unremoved.note(self.remove(&jobs.display().to_string()))?;
+                        } else {
+                            kept_old = true;
+                        }
+                    }
+                    continue;
+                }
             };
-            let mut kept = false;
+            let (mut kept, mut stuck) = (false, false);
             for e in rd.flatten() {
                 if keep.contains(&*e.file_name().to_string_lossy()) {
                     kept = true;
                     continue;
                 }
-                self.remove(&e.path().display().to_string())?;
+                stuck |= !unremoved.note(self.remove(&e.path().display().to_string()))?;
             }
             if *jobs != current {
                 if kept {
                     kept_old = true;
-                } else {
-                    self.remove(&jobs.display().to_string())?;
+                } else if !stuck {
+                    unremoved.note(self.remove(&jobs.display().to_string()))?;
                 }
             }
         }
@@ -1628,7 +1687,7 @@ cargo fetch --offline --locked --target "$host""#;
             // Through directory handles: a fetch's or an install's files may have left
             // their modes as they made them (hgl-ai#863).
             for name in &old_roots {
-                remove_root(&self.root, name)?;
+                unremoved.note(remove_root(&self.root, name))?;
             }
             for (k, hold) in held {
                 // Still held: nobody else has it open.
@@ -1647,17 +1706,17 @@ cargo fetch --offline --locked --target "$host""#;
                 .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
             {
                 let clone = e.path().display().to_string();
-                if let Some(_guard) = self.try_lock_clone(&clone)? {
+                if let Some(_guard) = unremoved.take(self.try_lock_clone(&clone))?.flatten() {
                     let _ = self.git(&clone, &["worktree", "prune"]);
                 }
             }
         }
-        match busy.first() {
-            None => Ok(()),
-            Some(k) => Err(HostError::Failed(format!(
+        if let Some(k) = busy.first() {
+            unremoved.note(Err(HostError::Failed(format!(
                 "generation {k} of this builder's roots is still used by another builder process; it is removed once that ends"
-            ))),
+            ))))?;
         }
+        unremoved.into_result()
     }
 
     fn take_over(&self, cancel: &Cancel) -> Result<Takeover, HostError> {
@@ -1801,9 +1860,10 @@ fn remove_root(root: &Path, name: &str) -> Result<(), HostError> {
         Mode::empty(),
     )
     .map_err(|e| failed(&e))?;
-    let name = std::ffi::CString::new(name).map_err(|e| failed(&e))?;
-    match hgl_ai_seatbelt::remove_at(&dir, &name) {
-        Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(()),
+    let entry = std::ffi::CString::new(name).map_err(|e| failed(&e))?;
+    match hgl_ai_seatbelt::remove_at(&dir, &entry) {
+        Ok(()) => Ok(()),
+        Err(rustix::io::Errno::NOENT) if gone(&root.join(name)) => Ok(()),
         Err(e) => Err(failed(&e)),
     }
 }
@@ -1984,6 +2044,74 @@ mod tests {
             assert!(started.exists(), "the probe never started: {why:?}");
             assert!(why.is_some());
         });
+    }
+
+    /// hgl-ai#1594, hgl-ai#1707: a job directory holding the read-only tree a test left is
+    /// removed. One that cannot be removed stops none of the others, and each is named.
+    #[test]
+    fn clean_all_removes_read_only_trees_and_reports_what_it_cannot() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |p: &Path, m: u32| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap()
+        };
+        let read_only_tree = |job: &Path| {
+            let layer = job.join("tmp/s01/storage/overlay/layer");
+            std::fs::create_dir_all(&layer).unwrap();
+            std::fs::write(layer.join("file"), "").unwrap();
+            mode(&layer, 0o555);
+            mode(layer.parent().unwrap(), 0o500);
+        };
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("builder");
+        write_generation(&root, 2).unwrap();
+        let local = Local::new(root.clone(), BTreeMap::new(), Git::default())
+            .recorded_with(Method::Rlimit)
+            .unwrap();
+        let (older, current) = (root.join("jobs.1"), local.jobs_dir());
+        for job in [older.join("old"), current.join("a"), current.join("b")] {
+            read_only_tree(&job);
+        }
+        // Outside a job directory nothing is changed: these two cannot be unlinked.
+        mode(&current, 0o555);
+        let err = local.clean_all(&Default::default()).unwrap_err();
+        mode(&current, 0o755);
+        let HostError::Failed(why) = err else {
+            panic!("{err:?}")
+        };
+        assert_eq!(why.lines().count(), 2, "{why}");
+        for job in ["a", "b"] {
+            let path = current.join(job);
+            assert!(
+                why.contains(&format!("removing {}: ", path.display())),
+                "{why}"
+            );
+        }
+        assert!(
+            !older.exists(),
+            "the older generation is removed all the same"
+        );
+        local.clean_all(&Default::default()).unwrap();
+        assert_eq!(std::fs::read_dir(&current).unwrap().count(), 0);
+    }
+
+    /// r25 on #1851: an entry gone during the walk leaves the rest of the directory.
+    #[test]
+    fn a_vanished_entry_is_not_a_removed_directory() {
+        let fixture = tempfile::tempdir().unwrap();
+        let vanished = |path: &Path| {
+            let error = hgl_ai_seatbelt::RemoveError {
+                errno: rustix::io::Errno::NOENT,
+                path: "inner".into(),
+                uid: 0,
+                parent: false,
+            };
+            removal(path, Err(error))
+        };
+        assert!(matches!(
+            vanished(fixture.path()),
+            Err(HostError::Failed(_))
+        ));
+        vanished(&fixture.path().join("absent")).unwrap();
     }
 
     fn record(nonce: &str, roots: &[&Path]) -> crate::exec::record::Record {

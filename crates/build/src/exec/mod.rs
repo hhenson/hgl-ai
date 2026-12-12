@@ -223,6 +223,38 @@ pub enum HostError {
     Failed(String),
 }
 
+/// What one cleanup pass could not do: each step is tried, then all are reported, one
+/// failure a line.
+#[derive(Default)]
+pub(crate) struct Unremoved(Vec<String>);
+
+impl Unremoved {
+    /// Keep a failed step's reason: `None` then. An unreachable host ends the pass.
+    pub(crate) fn take<T>(&mut self, done: Result<T, HostError>) -> Result<Option<T>, HostError> {
+        match done {
+            Ok(v) => Ok(Some(v)),
+            Err(HostError::Failed(why)) => {
+                self.0.push(why);
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// [`Self::take`] of a removal: `false` where it failed.
+    pub(crate) fn note(&mut self, removed: Result<(), HostError>) -> Result<bool, HostError> {
+        Ok(self.take(removed)?.is_some())
+    }
+
+    pub(crate) fn into_result(self) -> Result<(), HostError> {
+        if self.0.is_empty() {
+            Ok(())
+        } else {
+            Err(HostError::Failed(self.0.join("\n")))
+        }
+    }
+}
+
 impl From<HostError> for Prep {
     fn from(e: HostError) -> Prep {
         match e {

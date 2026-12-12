@@ -67,7 +67,13 @@ impl<B: BusApi> Bridge<B> {
             } else {
                 false
             };
-            held.push(gated);
+            // A follow-up would publish the tree again and could overwrite
+            // a registry-only completion before its local repair.
+            held.push(
+                gated
+                    || matches!(&p.target, Target::Tree { task, review: false }
+                if st.finishing_assigns.contains_key(task)),
+            );
         }
         // A note that joins a held maker's tree is held with it.
         let held_targets: HashSet<Target> = plans
@@ -439,20 +445,27 @@ impl<B: BusApi> Bridge<B> {
         match out.outcome {
             Outcome::Clean => {
                 seat.exhausted_told.store(false, Ordering::Relaxed);
+                let mut ds = ds;
                 if end.is_none()
                     && let Target::Tree {
                         task,
                         review: false,
                     } = &r.target
-                    && let Some(assign_seq) = ds
+                    && let Some(d) = ds
                         .iter()
                         .filter(|d| d.note().kind == Kind::Assign)
-                        .map(|d| d.seq())
-                        .max()
+                        .max_by_key(|d| d.seq())
+                    && let Err(e) = self
+                        .roles
+                        .mark_assign_done(self, seat.name(), task, d.seq())
+                        .await
                 {
-                    self.roles
-                        .mark_assign_done(self, seat.name(), task, assign_seq)
-                        .await;
+                    let seq = d.seq();
+                    tracing::warn!(seat = %seat.name(), %task, seq, "recording completed assign: {e}; held for repair");
+                    st.finishing_assigns.insert(task.clone(), seq);
+                    st.deferred
+                        .push((d.clone(), Instant::now() + self.opts.hub_retry));
+                    ds.retain(|d| d.seq() != seq);
                 }
                 // Complete the batch before acknowledging the tick. A crash or a
                 // lost ack leaves the remaining originals and their tick replayable.
@@ -644,8 +657,7 @@ impl<B: BusApi> Bridge<B> {
                 // republishes the same final event id, deduplicated by the hub.
                 match self.bus.publish_event(&event).await {
                     Ok(()) => {
-                        let releases = newest(ds.to_vec()).into_iter().map(PendingRelease::ack);
-                        self.release(seat, st, releases).await;
+                        self.release_failed(seat, st, newest(ds.to_vec())).await;
                     }
                     Err(e) => {
                         tracing::error!(
@@ -660,6 +672,36 @@ impl<B: BusApi> Bridge<B> {
                         });
                     }
                 }
+            }
+        }
+    }
+
+    /// Headless seats already persist release decisions. On ordinary seats
+    /// retry only the ACK on redelivery, even if its first reply was lost.
+    async fn release_failed(
+        &self,
+        seat: &Arc<SeatRt>,
+        st: &mut SeatState<B::Delivery>,
+        deliveries: Vec<Arc<B::Delivery>>,
+    ) {
+        if seat.cfg.headless {
+            self.release(seat, st, deliveries.into_iter().map(PendingRelease::ack))
+                .await;
+            return;
+        }
+        let now = Instant::now();
+        st.failed_acks.retain(|_, until| *until > now);
+        for d in deliveries {
+            st.resolved_receipts.remove(&d.seq());
+            if *seat.lost.borrow() {
+                break;
+            }
+            if d.ack().await.is_ok() {
+                // The inbox can already contain later deliveries of this note.
+                st.watch.confirmed(d.seq());
+            } else {
+                st.failed_acks
+                    .insert(d.seq(), now + hgl_ai_bus::NOTES_MAX_AGE);
             }
         }
     }
@@ -685,7 +727,7 @@ impl<B: BusApi> Bridge<B> {
             }
             match self.bus.publish_event(&report.event).await {
                 Ok(()) => {
-                    releases.extend(report.deliveries.into_iter().map(PendingRelease::ack));
+                    releases.extend(report.deliveries);
                 }
                 Err(e) => {
                     tracing::warn!(
@@ -701,7 +743,7 @@ impl<B: BusApi> Bridge<B> {
         }
         st.failed_reports = keep;
         if !releases.is_empty() {
-            self.release(seat, st, releases).await;
+            self.release_failed(seat, st, releases).await;
         }
     }
 

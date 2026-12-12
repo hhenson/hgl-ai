@@ -286,13 +286,18 @@ impl<B: BusApi> Bridge<B> {
 
     /// The registry lock of the tree `key` (hgl-ai#58). Locks no one holds or waits for are
     /// dropped here.
+    fn registry_mutex(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut reg = lock(&self.registry);
+        reg.retain(|_, m| Arc::strong_count(m) > 1);
+        reg.entry(key.to_string()).or_default().clone()
+    }
+
     pub async fn registry_lock(&self, key: &str) -> tokio::sync::OwnedMutexGuard<()> {
-        let m = {
-            let mut reg = lock(&self.registry);
-            reg.retain(|_, m| Arc::strong_count(m) > 1);
-            reg.entry(key.to_string()).or_default().clone()
-        };
-        m.lock_owned().await
+        self.registry_mutex(key).lock_owned().await
+    }
+
+    pub fn try_registry_lock(&self, key: &str) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        self.registry_mutex(key).try_lock_owned().ok()
     }
 
     pub(crate) async fn report(&self, stopped: Option<watch::Receiver<bool>>) {

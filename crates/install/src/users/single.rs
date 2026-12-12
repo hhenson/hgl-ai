@@ -161,9 +161,13 @@ pub fn permissions(role: Role) -> Option<Permissions> {
     streams.extend(buckets.iter().map(|b| kv(b)));
     if role == Role::Console {
         streams.push(STREAM_OWNER.to_string());
-        // The turn records (hgl-ai#728 phase 3): the console's hub user reads them.
-        streams.push(STREAM_TURNS.to_string());
         streams.push(kv(KV_CONSOLE));
+    }
+    // The turn records (hgl-ai#728 phase 3): read by the console's hub user, and by the
+    // controller's and the coordinator's for `backtest archive` (hgl-ai#1861).
+    let reads_turns = matches!(role, Role::Console | Role::Controller | Role::Coord);
+    if reads_turns {
+        streams.push(STREAM_TURNS.to_string());
     }
     for s in &streams {
         allow.extend(consumers_on(s));
@@ -175,6 +179,9 @@ pub fn permissions(role: Role) -> Option<Permissions> {
     allow.extend(canary_legacy());
     // `doctor` lists the consumers on the telemetry streams (durables the viewer made).
     allow.extend(viewer_audit_buckets().map(|b| format!("$JS.API.CONSUMER.LIST.{}", kv(b))));
+    if reads_turns {
+        allow.extend(pull_from(STREAM_TURNS));
+    }
     allow.extend(pull_from(STREAM_NOTES));
     allow.extend(pull_from(hgl_ai_proto::STREAM_ROUTING));
     allow.push(format!("$JS.API.CONSUMER.MSG.NEXT.{STREAM_USAGE}.*"));
@@ -317,7 +324,6 @@ pub fn permissions(role: Role) -> Option<Permissions> {
                 format!("$KV.{KV_THREADS}.>"),
             ]);
             allow.extend(pull_from(STREAM_OWNER));
-            allow.extend(pull_from(STREAM_TURNS));
             allow.push(format!("$JS.API.CONSUMER.MSG.NEXT.{}.*", kv(KV_CONSOLE)));
             allow.push(format!("$KV.{KV_STATE}.decisions.log"));
             allow.push(format!("$KV.{KV_CONSOLE}.>"));
@@ -427,8 +433,16 @@ pub fn permissions(role: Role) -> Option<Permissions> {
         format!("$JS.API.STREAM.INFO.{screen_bucket}"),
         format!("$JS.API.STREAM.MSG.GET.{screen_bucket}"),
         format!("$JS.API.DIRECT.GET.{screen_bucket}"),
-        format!("$JS.API.DIRECT.GET.{screen_bucket}.>"),
     ]);
+    if role == Role::Console {
+        // The owner's rule listing (hgl-ai#1786): the rules by key and nothing else.
+        allow.push(format!(
+            "$JS.API.DIRECT.GET.{screen_bucket}.$KV.{KV_SCREEN}.{}",
+            hgl_ai_proto::SCREEN_RULE_KEYS
+        ));
+    } else {
+        deny.push(format!("$JS.API.DIRECT.GET.{screen_bucket}.>"));
+    }
     // The canary: its three reads only (`canary_legacy`), not the wildcards' consumer
     // state (r6 on #192).
     deny.push(format!("$JS.API.CONSUMER.INFO.{}.*", kv(KV_CANARY)));

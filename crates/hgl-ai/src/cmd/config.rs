@@ -78,6 +78,72 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tap_is_only_a_publication_target_at_load_and_config_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let ctx = Ctx {
+            config_path: None,
+            json: false,
+        };
+        let base = r#"
+host = "test"
+[github]
+repos = ["app"]
+branch_prefix = "work/"
+wrapper = "app"
+[github.tap]
+repo = "packages"
+formula = "tool"
+bottle_tag = "arm64"
+anchor = "here"
+"#;
+        std::fs::write(&path, base).unwrap();
+        assert_eq!(check(&ctx, &path).unwrap(), EXIT_OK);
+        for (key, text) in [
+            (
+                "github.repos",
+                base.replace("[\"app\"]", "[\"app\", \"packages\"]"),
+            ),
+            (
+                "github.gate.packages",
+                format!("{base}[github.gate.packages]"),
+            ),
+            (
+                "forge.repos.packages",
+                format!("{base}[forge.repos.packages]"),
+            ),
+            (
+                "forge.repositories.packages",
+                format!("{base}[forge.repositories.packages]\nadopt = true"),
+            ),
+            (
+                "release.repos.packages",
+                format!("{base}[release.repos.packages]"),
+            ),
+            (
+                "forge_install.repos",
+                format!(
+                    "{base}[forge_install]\nproduct='forgejo'\nlts_line='15'\nversion='15.0.1'\nurl='https://forge.example.test'\nbinary='/bin/forgejo'\nrepos=['packages']"
+                ),
+            ),
+            (
+                "release.repos.app.pins.lib",
+                format!("{base}[release.repos.app.pins]\nlib='packages'"),
+            ),
+            ("source_repo", format!("{base}source_repo = 'app'")),
+            (
+                "bottle_workflow",
+                format!("{base}bottle_workflow = 'bottle.yml'"),
+            ),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            let error = hgl_ai_config::Config::load(&path).unwrap_err().to_string();
+            assert!(error.contains(key), "expected {key} in {error}");
+            assert_eq!(check(&ctx, &path).unwrap(), EXIT_FAIL, "{key}");
+        }
+    }
+
+    #[test]
     fn config_check_rejects_unknown_complexity_or_risk_label_and_accepts_known_ones() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = Ctx {

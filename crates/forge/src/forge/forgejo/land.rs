@@ -294,13 +294,18 @@ impl ForgejoForge<'_> {
             declared.push(task);
         }
         declared.extend(closing::parse_closes_task_fields(&full, &confirmed.body));
-        closing::check_landing_closing_keywords(
+        let findings = closing::closing_findings(
             &full,
             &confirmed.body,
             Some(&confirmed.title),
             commits,
             &declared,
-        )
+        );
+        if let Some(warnings) = &findings.warnings {
+            // Named references Forgejo will not act on: reported, never a refusal (hgl-ai#1787).
+            tracing::warn!("{full}: {warnings}");
+        }
+        findings.refusal
     }
 
     /// [`Forge::merge_at_head`]: the owner's word, the caller's checks, the target confirmed,
