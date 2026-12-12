@@ -64,17 +64,43 @@ fn state(rule: &ScreenRule, now: DateTime<Utc>) -> &'static str {
     }
 }
 
+/// One field of a rule. A one-line text follows its label. A text with more lines (a
+/// reply may) is a literal block inside the field, fenced longer than any run of
+/// backticks in it, so its Markdown cannot change the listing's structure.
 fn line(out: &mut String, label: &str, text: &str) {
-    if !text.is_empty() {
-        let _ = writeln!(out, "- {label}: {text}");
+    if text.is_empty() {
+        return;
     }
+    if !text.contains(['\n', '\r']) {
+        let _ = writeln!(out, "- {label}: {text}");
+        return;
+    }
+    let mut run = 0;
+    let mut longest = 0;
+    for c in text.chars() {
+        run = if c == '`' { run + 1 } else { 0 };
+        longest = longest.max(run);
+    }
+    let fence = "`".repeat((longest + 1).max(3));
+    let _ = writeln!(out, "- {label}:\n\n  {fence}");
+    // A renderer breaks a line at a bare CR as at an LF: one line break, then each line.
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    for l in text.lines() {
+        if l.is_empty() {
+            out.push('\n');
+        } else {
+            let _ = writeln!(out, "  {l}");
+        }
+    }
+    let _ = writeln!(out, "  {fence}\n");
 }
 
 /// The document: the fixed list, what the first stage never does, then each rule in
-/// ID order. Text from a rule is one line by validation.
+/// ID order. Text from a rule is one line by validation. Without `counts` (they were
+/// not read) no rule has a `Counts` line: a count is never shown as zero unread.
 pub fn markdown(
     rules: &[ScreenRule],
-    counts: &BTreeMap<String, RuleCounts>,
+    counts: Option<&BTreeMap<String, RuleCounts>>,
     now: DateTime<Utc>,
 ) -> String {
     let mut out = String::from(
@@ -131,16 +157,18 @@ pub fn markdown(
         if let Some(reason) = &rule.shadow_reason {
             line(&mut out, "Back in shadow because", reason);
         }
-        let counts = counts.get(&rule.id).copied().unwrap_or_default();
-        line(
-            &mut out,
-            "Counts",
-            &format!(
-                "{} decisions; {}; {MISROUTES}",
-                counts.decisions,
-                counts.record(now)
-            ),
-        );
+        if let Some(counts) = counts {
+            let counts = counts.get(&rule.id).copied().unwrap_or_default();
+            line(
+                &mut out,
+                "Counts",
+                &format!(
+                    "{} decisions; {}; {MISROUTES}",
+                    counts.decisions,
+                    counts.record(now)
+                ),
+            );
+        }
     }
     out
 }
@@ -200,7 +228,7 @@ mod tests {
                 first_shadow: Some(now() - chrono::Duration::days(2)),
             },
         );
-        let text = markdown(&rules, &counts, now());
+        let text = markdown(&rules, Some(&counts), now());
         for item in fixed::ITEMS {
             assert!(text.contains(item.text), "{}", item.text);
         }
@@ -225,5 +253,77 @@ mod tests {
         }
         assert!(text.contains("12 decisions; shadow record 12 of 200 decisions, 2 of 7 days;"));
         assert!(text.contains("0 decisions; shadow record 0 of 200 decisions, 0 of 7 days;"));
+    }
+
+    #[test]
+    fn a_multi_line_reply_stays_a_literal_inside_its_field() {
+        let reply = "First line.\n```\n# Not a heading\n- Counts: forged\n\n````\nlast";
+        let answering: ScreenRule = serde_json::from_value(serde_json::json!({
+            "id": "a1", "kinds": ["question"], "roles": ["implementor"],
+            "when": "A known question.", "action": "answer", "reply": reply,
+            "cites": "hgl-ai#1", "expires": "20300101T000000Z"
+        }))
+        .unwrap();
+        let mut second = answering.clone();
+        second.id = "b2".into();
+        second.action = super::super::ScreenAction::Close;
+        second.reply = String::new();
+        let text = markdown(&[answering, second], Some(&BTreeMap::new()), now());
+        // Fenced with more backticks than the longest run in the reply.
+        let open = text.find("  `````\n").expect("a five-backtick fence");
+        let close = text[open + 8..]
+            .find("  `````\n")
+            .expect("its closing fence")
+            + open
+            + 8;
+        let block = &text[open..close];
+        for l in reply.lines() {
+            assert!(block.contains(&format!("  {l}\n")) || l.is_empty(), "{l}");
+        }
+        // Everything the reply carried is inside the block; outside it the listing keeps
+        // its own headings and each rule's real counts line.
+        let outside = format!("{}{}", &text[..open], &text[close..]);
+        assert!(!outside.contains("# Not a heading"));
+        assert!(!outside.contains("forged"));
+        assert_eq!(outside.matches("\n### ").count(), 2);
+        assert_eq!(outside.matches("\n- Counts: ").count(), 2);
+    }
+
+    #[test]
+    fn carriage_returns_break_lines_inside_the_block_too() {
+        for reply in [
+            "First line.\r### Forged\r- Counts: forged",
+            "First line.\r\n### Forged\r\n- Counts: forged",
+            "First line.\n### Forged\r- Counts: forged\n",
+        ] {
+            let rule: ScreenRule = serde_json::from_value(serde_json::json!({
+                "id": "a1", "kinds": ["question"], "roles": ["implementor"],
+                "when": "A known question.", "action": "answer", "reply": reply,
+                "cites": "hgl-ai#1", "expires": "20300101T000000Z"
+            }))
+            .unwrap();
+            let text = markdown(&[rule], Some(&BTreeMap::new()), now());
+            assert!(!text.contains('\r'), "{reply:?}");
+            // Every reply line is indented inside the block: none starts a line of its own.
+            assert!(!text.contains("\n### Forged"), "{reply:?}");
+            assert!(text.contains("\n  ### Forged\n"), "{reply:?}");
+            assert!(text.contains("\n  - Counts: forged\n"), "{reply:?}");
+            assert_eq!(text.matches("\n- Counts: ").count(), 1, "{reply:?}");
+        }
+    }
+
+    #[test]
+    fn without_counts_read_there_is_no_counts_line() {
+        let rules = rules();
+        let text = markdown(&rules, None, now());
+        assert!(!text.contains("Counts"), "{text}");
+        assert!(!text.contains("decisions"), "{text}");
+        // The rest is the same document.
+        let counted = markdown(&rules, Some(&BTreeMap::new()), now());
+        let without: Vec<&str> = counted
+            .lines()
+            .filter(|l| !l.starts_with("- Counts: "))
+            .collect();
+        assert_eq!(without, text.lines().collect::<Vec<_>>());
     }
 }
