@@ -594,8 +594,43 @@ impl<B: BusApi> Execution<'_, B> {
                         .filter(|n| file.handoff_seq.is_none_or(|h| *n > h))
                         .collect()
                 };
+                // After a restart a follow-up can precede redelivery. Before
+                // republishing this tree, recover any completion that only
+                // reached the registry (#1613).
+                let check_done =
+                    !made && !*review && file.assign_done_seq < file.handoff_seq.max(file.seq);
+                let recs = if check_done {
+                    let recs = match self.bus.trees().await {
+                        Ok(recs) => recs,
+                        Err(e) => {
+                            return Outcome::PrepFailed(format!(
+                                "checking assignment completion: {e}"
+                            ));
+                        }
+                    };
+                    if let Some(rec) = recs.iter().find(|r| {
+                        r.host == self.trees.host()
+                            && r.seat == name
+                            && r.task == *task
+                            && !r.review
+                            && r.seq == file.seq
+                            && r.created_at == file.created_at
+                    }) && rec.assign_done_seq > file.assign_done_seq
+                    {
+                        file.assign_done_seq = rec.assign_done_seq;
+                        if let Err(e) = hgl_ai_tree::write_task(&dir, &file) {
+                            return Outcome::PrepFailed(format!(
+                                "repairing assignment completion: {e}"
+                            ));
+                        }
+                    }
+                    recs
+                } else if !newer.is_empty() {
+                    self.tree_records(task).await
+                } else {
+                    Vec::new()
+                };
                 if !newer.is_empty() {
-                    let recs = self.tree_records(task).await;
                     let own = hgl_ai_proto::tree_key(self.trees.host(), &name, task, false);
                     start = Some(reused_start(
                         (file.class, file.class_seq),

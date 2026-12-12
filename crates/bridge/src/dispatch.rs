@@ -449,9 +449,17 @@ impl<B: BusApi> Bridge<B> {
         task: &TaskKey,
         seq: u64,
         ended: Option<u64>,
-        st: &mut SeatState<B::Delivery>,
+        st: &SeatState<B::Delivery>,
     ) -> Result<Option<String>> {
         let live = |tree_seq: Option<u64>| ended.is_none_or(|e| tree_seq.is_some_and(|s| s > e));
+        if let Some(held) = st.finishing_assigns.get(task)
+            && live(Some(*held))
+        {
+            return Ok(Some(format!(
+                "seat {} is completing assign seq {held}",
+                seat.name()
+            )));
+        }
         if let Some(r) = st.running.as_ref()
             && r.target
                 == (Target::Tree {
@@ -460,6 +468,11 @@ impl<B: BusApi> Bridge<B> {
                 })
             && live(r.start)
         {
+            // The same assignment in a running turn was already coalesced.
+            // A follow-up may still be registering a local-only completion.
+            if r.start == Some(seq) {
+                return Err(BridgeError::Invalid("assignment tree in use".into()));
+            }
             return Ok(Some(format!(
                 "seat {} is already running a turn for this task",
                 seat.name()
@@ -491,14 +504,15 @@ impl<B: BusApi> Bridge<B> {
             // A restart can find either half of the completion. An unfinished
             // local tree alone cannot authorize a rerun on this host (#1613).
             if local || (registered && (file.seq == Some(seq) || file.handoff_seq == Some(seq))) {
-                if local != registered
-                    && let Err(e) = self
-                        .roles
-                        .mark_assign_done(self, seat.name(), task, seq)
-                        .await
-                {
-                    st.finishing_assigns.insert(task.clone(), seq);
-                    return Err(e);
+                if local != registered {
+                    self.roles
+                        .mark_assign_done(
+                            self,
+                            seat.name(),
+                            task,
+                            file.assign_done_seq.unwrap_or(seq).max(seq),
+                        )
+                        .await?;
                 }
                 return Ok(Some(format!(
                     "seat {} already completed assign seq {}",

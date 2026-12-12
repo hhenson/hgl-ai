@@ -550,6 +550,39 @@ async fn refusal_after_tool_activity_keeps_the_author() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_followup_before_redelivery_preserves_registry_only_completion() {
+    let h = harness();
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let assign = note(Kind::Assign, "w1", 985, "Original");
+    let seq = h.bus.push("w1", assign.clone());
+    h.bus.lose_ack_reply(seq);
+    let (tx, j) = h.start(&["w1"]);
+    paused_until("first ACK", || h.bus.events(seq) == [Ev::Ack]).await;
+    stop_paused(tx, j).await;
+
+    // Recreate a registry-only completion at restart.
+    let dir = h.work().join("w1/demo-985");
+    let mut file = hgl_ai_tree::read_task(&dir).unwrap();
+    file.assign_done_seq = None;
+    hgl_ai_tree::write_task(&dir, &file).unwrap();
+    let (tx, j) = h.start(&["w1"]);
+    let followup = h.bus.push("w1", note(Kind::Note, "w1", 985, "Follow-up"));
+    paused_until("follow-up", || h.bus.events(followup) == [Ev::Ack]).await;
+    assert_eq!(
+        hgl_ai_tree::read_task(&dir).unwrap().assign_done_seq,
+        Some(seq)
+    );
+    assert_eq!(
+        h.bus.trees()["build-1.w1.demo-985"].assign_done_seq,
+        Some(seq)
+    );
+    h.bus.redeliver("w1", seq, assign);
+    paused_until("second ACK", || h.bus.events(seq) == [Ev::Ack, Ev::Ack]).await;
+    assert_eq!(h.calls("codex").len(), 2);
+    stop_paused(tx, j).await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn registry_outage_after_clean_turn_does_not_repeat_agent() {
     check_assignment_repair(false, false).await;
     check_assignment_repair(false, true).await;
