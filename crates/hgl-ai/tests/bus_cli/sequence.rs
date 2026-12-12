@@ -25,6 +25,7 @@ pub(super) struct Fixture {
     pub(super) parent: Mutex<Value>,
     labels: Mutex<BTreeMap<u64, Value>>,
     race: Mutex<Option<Arc<Barrier>>>,
+    pause_next_parent: Mutex<Option<Arc<Barrier>>>,
 }
 
 impl Fixture {
@@ -50,6 +51,11 @@ pub(super) async fn serve(fixture: Arc<Fixture>) -> String {
                 socket.read_line(&mut line).await.unwrap();
                 let path = line.split_whitespace().nth(1).unwrap();
                 let value = if path == "/api/v1/repos/example/alpha/issues/7" {
+                    let pause = fixture.pause_next_parent.lock().unwrap().take();
+                    if let Some(pause) = pause {
+                        pause.wait().await;
+                        pause.wait().await;
+                    }
                     let barrier = fixture.race.lock().unwrap().clone();
                     if let Some(barrier) = barrier {
                         tokio::time::timeout(Duration::from_secs(30), barrier.wait())

@@ -470,3 +470,172 @@ async fn the_responder_starts_exactly_one_successor_on_live_jetstream() {
     assert_eq!(inbox(&bus, "w1").await.len(), before);
     assert_eq!(reports(&bus, &controller_seat).await.len(), 3);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transfer_keeps_one_start_across_both_inboxes() {
+    for accounts in [false, true] {
+        for responder_first in [false, true] {
+            transfer(accounts, responder_first).await;
+        }
+    }
+}
+
+async fn transfer(accounts: bool, responder_first: bool) {
+    let mut registry = Registry::default();
+    let admin = registry.issue("test-admin", HubRole::Admin, false).unwrap();
+    let console = registry
+        .issue("test-console", HubRole::Console, false)
+        .unwrap();
+    let coord = registry.issue("test-coord", HubRole::Coord, false).unwrap();
+    let auth = if accounts {
+        Auth::Accounts(&registry)
+    } else {
+        Auth::Users(&registry)
+    };
+    let hub = Hub::start_conf("sequence-transfer", &console, |dir| {
+        let store = dir.join("store");
+        std::fs::create_dir_all(&store).unwrap();
+        render_conf("127.0.0.1", 0, &store, &auth)
+    })
+    .unwrap();
+    let bus = Bus::connect_with(&hub.url, parse_credential(&admin).unwrap())
+        .await
+        .unwrap();
+    bus.provision().await.unwrap();
+    let task = TaskKey {
+        repo: "alpha".into(),
+        issue: 7,
+    };
+    let tree: TreeRecord = serde_json::from_value(json!({
+        "host":"test-host","seat":"w2","task":task,"path":"fixture",
+        "branch":"codex/q7-item-42","created_at":utc_now_stamp()
+    }))
+    .unwrap();
+    bus.tree_put(&tree).await.unwrap();
+    let fixture = Arc::new(Fixture::default());
+    *fixture.parent.lock().unwrap() = json!({"number":7,"state":"open","labels":[]});
+    configure_forge(&hub, &serve(fixture.clone()).await);
+    let cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
+    let responder = Responder {
+        bus: Bus::connect_with(&hub.url, parse_credential(&coord).unwrap())
+            .await
+            .unwrap(),
+        settings: hgl_ai_gh::Settings::from_config(&cfg).unwrap(),
+        task: task.clone(),
+    };
+    let key = hgl_ai_gh::sequence::key(&task);
+    let mut plan = json!({
+        "seat":"w1","priority":{"level":"priority","source":"fixture"},
+        "items":[{"id":"A","instructions":"First"},{"id":"B","instructions":"Second"}]
+    });
+    let record = json!({
+        "version":1,"task":task,"plan":plan,"responder":true,
+        "completed":[{"binding":{"pr":41,"head":HEAD},"merge":MERGE,
+                      "target_branch":"trunk","acknowledged_at":utc_now_stamp()}],
+        "intent":{"item":"B","generation":1,"recipient":"w1","sender":"coord",
+                  "start":"note","message_id":"sequence-start/fixture/g1/B/w1",
+                  "claimed_at":utc_now_stamp(),"by":"coord","delivery":{"state":"claimed"}}
+    });
+    plan["seat"] = json!("w2");
+    let file = hub.dir.0.join("plan.json");
+    std::fs::write(&file, plan.to_string()).unwrap();
+    let cred = hub.dir.0.join("hub.token");
+    let register = |revision: u64| {
+        let (hub, cred, file) = (&hub, &cred, &file);
+        async move {
+            run(
+                hub,
+                cred,
+                &[
+                    "--json",
+                    "sequence",
+                    "register",
+                    "alpha",
+                    "7",
+                    "--plan",
+                    file.to_str().unwrap(),
+                    "--if-revision",
+                    &revision.to_string(),
+                ],
+            )
+            .await
+        }
+    };
+    let mut rev = bus.state_create(&key, &record.to_string()).await.unwrap();
+    if responder_first {
+        // Pause a real pass inside status with the lease held and the old ID still
+        // unpublished. Without the lease on register the transfer succeeds here.
+        let pause = Arc::new(Barrier::new(2));
+        *fixture.pause_next_parent.lock().unwrap() = Some(pause.clone());
+        let race = async {
+            pause.wait().await;
+            let result = register(rev).await;
+            pause.wait().await;
+            result
+        };
+        let (outcome, busy) = tokio::time::timeout(Duration::from_secs(60), async {
+            tokio::join!(Box::pin(responder.pass(false)), race)
+        })
+        .await
+        .unwrap();
+        assert_eq!(busy.status.code(), Some(3), "{busy:?}");
+        assert!(String::from_utf8_lossy(&busy.stderr).contains("coordinator under test"));
+        assert!(matches!(outcome, Outcome::Queued { .. }));
+        // Lose the queued write. The retry must find the old publication.
+        rev = bus.state_put(&key, &record.to_string()).await.unwrap();
+    } else {
+        // An expired claim cannot silently become a fresh publish on transfer.
+        let mut expired = record.clone();
+        expired["intent"]["claimed_at"] =
+            json!(utc_stamp(chrono::Utc::now() - chrono::Duration::days(15)));
+        let expired_rev = bus
+            .state_replace(&key, &expired.to_string(), rev)
+            .await
+            .unwrap();
+        ok(&register(expired_rev).await);
+        let saved: Value =
+            serde_json::from_str(&bus.state_get(&key).await.unwrap().unwrap().value).unwrap();
+        assert_eq!(saved["intent"]["delivery"]["state"], "ambiguous");
+        assert_eq!(saved["intent"]["recipient"], "w1");
+        // Replay with a recent, genuinely unpublished claim.
+        rev = bus.state_put(&key, &record.to_string()).await.unwrap();
+    }
+    ok(&register(rev).await);
+    let queued = responder.pass(false).await;
+    assert_eq!(responder.pass(false).await, queued);
+    let old = inbox(&bus, "w1").await;
+    let new = inbox(&bus, "w2").await;
+    assert_eq!(
+        (old.len(), new.len()),
+        if responder_first { (1, 0) } else { (0, 1) }
+    );
+    let start = old.first().or_else(|| new.first()).unwrap();
+    assert_eq!(
+        queued,
+        Outcome::Queued {
+            item: "B".into(),
+            seq: start.seq
+        }
+    );
+    let saved: Value =
+        serde_json::from_str(&bus.state_get(&key).await.unwrap().unwrap().value).unwrap();
+    assert_eq!(saved["plan"]["seat"], "w2");
+    assert_eq!(saved["generation"], 2);
+    assert_eq!(
+        saved["intent"]["generation"],
+        if responder_first { 1 } else { 2 }
+    );
+    assert_eq!(
+        saved["intent"]["message_id"] == record["intent"]["message_id"],
+        responder_first
+    );
+    assert_eq!(
+        saved["intent"]["recipient"],
+        if responder_first { "w1" } else { "w2" }
+    );
+    assert_eq!(
+        saved["intent"]["message_id"].as_str(),
+        start.msg_id.as_deref()
+    );
+    assert_eq!(saved["intent"]["delivery"]["seq"], start.seq);
+}

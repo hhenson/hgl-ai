@@ -294,8 +294,12 @@ publishes. The holder refreshes the lease immediately before publishing. A claim
 older than the notes stream's retention and absent from it becomes a
 `delivery_ambiguous` block. Switching the responder on again sends a new generation
 once. The responder binds the started item's PR from the coordinator's `# taskpr`
-row. A queue edit keeps the claimed item. A change of seat moves an unpublished
-start to the new seat with a new generation. `sequence start` is the controller's
+row. A queue edit keeps the claimed item. A seat change takes the same lease as
+delivery. Retry a busy edit with the current revision. A retained start stays
+with its original recipient. Only a recent, unpublished claim moves to the new
+seat with a new generation. An ambiguous start stays blocked until an explicit
+retry, which checks the old ID again before targeting the current seat.
+`sequence start` is the controller's
 manual takeover through the same lease and claim. A manual successor `bind` uses the
 same CAS, so only one start is possible. The final item produces no work note.
 

@@ -89,7 +89,9 @@ fn plan_from(path: &str) -> anyhow::Result<Plan> {
 
 fn lift(error: Error) -> anyhow::Error {
     match error {
-        Error::Bus(e @ BusError::Conflict { .. }) => NotReady(e.to_string()).into(),
+        Error::Bus(e @ (BusError::Conflict { .. } | BusError::Held { .. })) => {
+            NotReady(e.to_string()).into()
+        }
         other => super::gh::lift(other),
     }
 }

@@ -12,16 +12,18 @@
 use std::collections::BTreeSet;
 
 use chrono::{DateTime, Utc};
-use hgl_ai_bus::{Bus, BusError, Lease, NOTES_MAX_AGE};
+use hgl_ai_bus::{Bus, BusError, Lease};
 use hgl_ai_proto::{
-    Kind, Note, SEQUENCE_PREFIX, SEQUENCE_STATE_KEYS, Seat, TaskKey, dispatch_hold, parse_stamp,
-    usage_dispatch, utc_stamp,
+    Kind, Note, SEQUENCE_PREFIX, SEQUENCE_STATE_KEYS, Seat, TaskKey, dispatch_hold, usage_dispatch,
+    utc_stamp,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::intent::{self, Delivery, Intent};
-use super::{Binding, Block, LandingProof, Phase, Sequence, TaskSequence, Verdict, digest, key};
+use super::{
+    Binding, Block, LandingProof, Phase, Sequence, TaskSequence, Verdict, digest, key, lease_name,
+};
 use crate::forge::Forge;
 use crate::{Result, Settings, invalid, state};
 
@@ -97,10 +99,6 @@ pub async fn purge_superseded(bus: &Bus, task: &TaskKey, revision: u64) -> Resul
         }
         Err(e) => Err(e.into()),
     }
-}
-
-fn lease_name(task: &TaskKey) -> String {
-    format!("sequence-start.{}", digest(task))
 }
 
 /// The recorded blockers of a sequence, for status.
@@ -537,36 +535,22 @@ impl<F: Forge> TaskSequence<'_, F> {
             .state_get(&blocks_key(self.task))
             .await?
             .map(|entry| entry.revision);
-        let retained = self
-            .bus
-            .retained_note(Some(&started.recipient), 1, &started.message_id)
-            .await?;
-        let seq = match retained {
-            Some(note) => note.seq,
-            None => {
-                let claimed = parse_stamp(&started.claimed_at).unwrap_or(now);
-                if (now - claimed)
-                    .to_std()
-                    .is_ok_and(|age| age >= NOTES_MAX_AGE)
-                {
-                    sequence.intent.as_mut().expect("claimed intent").delivery =
-                        Delivery::Ambiguous {
-                            since: utc_stamp(now),
-                        };
-                    self.save(&sequence, revision).await?;
-                    return Ok(None);
-                }
-                let note = self.instruction(&sequence, &started)?;
-                // The fence: only the lease's current holder publishes.
-                lease.refresh().await?;
-                self.bus.send_with_id(&note, &started.message_id).await?.seq
-            }
-        };
-        sequence.intent.as_mut().expect("claimed intent").delivery = Delivery::Queued {
-            seq,
-            at: utc_stamp(now),
-        };
+        let mut delivery = started.reconcile_delivery(self.bus, now).await?;
+        if delivery == Delivery::Claimed {
+            let note = self.instruction(&sequence, &started)?;
+            // The fence: only the lease's current holder publishes.
+            lease.refresh().await?;
+            let seq = self.bus.send_with_id(&note, &started.message_id).await?.seq;
+            delivery = Delivery::Queued {
+                seq,
+                at: utc_stamp(now),
+            };
+        }
+        let intent = sequence.intent.as_mut().expect("claimed intent");
+        intent.delivery = delivery;
+        let seq = intent.queued_seq();
         self.save(&sequence, revision).await?;
+        let Some(seq) = seq else { return Ok(None) };
         // The queued start supersedes the blocks read above, so a racing pass that finds the
         // lease held leaves none behind (hgl-ai#1570). Only that revision is purged: a pass
         // stalled past its lease keeps a newer holder's record and pending notice.

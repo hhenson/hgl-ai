@@ -1,7 +1,9 @@
 //! The durable start of one successor: claimed with the predecessor's proof in one CAS,
 //! published once under a stable message ID, then observed queued and admitted.
 
-use hgl_ai_proto::{Kind, Note, Seat, TaskClass, TaskKey, parse_stamp};
+use chrono::{DateTime, Utc};
+use hgl_ai_bus::{Bus, NOTES_MAX_AGE};
+use hgl_ai_proto::{Kind, Note, Seat, TaskClass, TaskKey, parse_stamp, utc_stamp};
 use serde::{Deserialize, Serialize};
 
 use super::{Item, LandingProof};
@@ -72,6 +74,35 @@ impl Intent {
             self.delivery,
             Delivery::Claimed | Delivery::Ambiguous { .. }
         )
+    }
+
+    /// Under the sequence lease, recover an outstanding start before publishing
+    /// or replacing its ID. Absence proves nothing beyond stream retention.
+    pub(super) async fn reconcile_delivery(
+        &self,
+        bus: &Bus,
+        now: DateTime<Utc>,
+    ) -> Result<Delivery> {
+        if let Some(sent) = bus
+            .retained_note(Some(&self.recipient), 1, &self.message_id)
+            .await?
+        {
+            return Ok(Delivery::Queued {
+                seq: sent.seq,
+                at: utc_stamp(now),
+            });
+        }
+        let claimed = parse_stamp(&self.claimed_at).expect("validated intent");
+        if self.delivery == Delivery::Claimed
+            && (now - claimed)
+                .to_std()
+                .is_ok_and(|age| age >= NOTES_MAX_AGE)
+        {
+            return Ok(Delivery::Ambiguous {
+                since: utc_stamp(now),
+            });
+        }
+        Ok(self.delivery.clone())
     }
 
     pub fn queued_seq(&self) -> Option<u64> {
