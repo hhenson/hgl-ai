@@ -29,6 +29,7 @@ pub struct ReleaseCredentials {
     repos: Vec<String>,
     push_file: PathBuf,
     api_file: PathBuf,
+    publications: std::collections::BTreeMap<String, PathBuf>,
     tap: Option<Tap>,
 }
 
@@ -102,6 +103,7 @@ impl ReleaseCredentials {
             .release
             .as_ref()
             .ok_or_else(|| invalid("configure [release]"))?;
+        release.validate().map_err(invalid)?;
         let profile = cfg.resolve_forge_profile(
             release
                 .profile
@@ -197,8 +199,77 @@ impl ReleaseCredentials {
             repos: release.repos.keys().cloned().collect(),
             push_file: push.into(),
             api_file: api.into(),
+            publications: release
+                .repos
+                .iter()
+                .filter_map(|(repo, mapping)| {
+                    Some((
+                        repo.clone(),
+                        PathBuf::from(mapping.publication_token_file.as_ref()?),
+                    ))
+                })
+                .collect(),
             tap,
         })
+    }
+
+    /// Mint separately from the socket service. Only the fleet signer needs
+    /// access to its key, and only the named release destination is in scope.
+    pub async fn publication_token(&self, repo: &str) -> Result<()> {
+        let path = self
+            .publications
+            .get(repo)
+            .ok_or_else(|| {
+                invalid("configure a publication_token_file for this release repository")
+            })?
+            .as_path();
+        if !path.is_absolute()
+            || path == self.api_file
+            || path == self.push_file
+            || path
+                .components()
+                .any(|c| c == std::path::Component::ParentDir)
+        {
+            return Err(invalid(
+                "configure a separate absolute publication token path for a release repository",
+            ));
+        }
+        // Atomic replacement follows parent symlinks, but replaces the final
+        // directory entry itself. Resolve on this signer before minting and
+        // write through the same resolved parent.
+        let path = token_destination(path)?
+            .ok_or_else(|| invalid("missing publication token directory"))?;
+        let overlaps = |other: &Path| -> Result<bool> {
+            Ok(token_destination(other)?.as_ref() == Some(&path))
+        };
+        for (name, other) in &self.publications {
+            if name != repo && overlaps(other)? {
+                return Err(invalid("publication token destinations must be distinct"));
+            }
+        }
+        let tap_files = self.tap.iter().flat_map(|tap| [&tap.api, &tap.push]);
+        for file in [&self.api_file, &self.push_file]
+            .into_iter()
+            .chain(tap_files)
+        {
+            if !overlaps(file)? {
+                continue;
+            }
+            return Err(invalid(
+                "publication token destination overlaps a release credential",
+            ));
+        }
+        let token = self
+            .apps
+            .fleet
+            .mint(
+                self.http.as_ref(),
+                Scope::Publication,
+                &self.profile,
+                &[repo.to_owned()],
+            )
+            .await?;
+        write_token(&path, &token)
     }
 
     /// systemd Accept=yes supplies an already-connected AF_UNIX socket as stdin.
@@ -315,6 +386,19 @@ impl ReleaseCredentials {
             write_token(api_file, api)?;
         }
         Ok(())
+    }
+}
+
+/// Only the selected directory must exist. The watcher runtime directory
+/// and other repositories' directories may be absent between refreshes.
+fn token_destination(path: &Path) -> Result<Option<PathBuf>> {
+    let invalid_path = || invalid("cannot resolve runtime token destination");
+    let parent = path.parent().ok_or_else(invalid_path)?;
+    let name = path.file_name().ok_or_else(invalid_path)?;
+    match parent.canonicalize() {
+        Ok(parent) => Ok(Some(parent.join(name))),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(invalid_path()),
     }
 }
 

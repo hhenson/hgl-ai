@@ -139,6 +139,9 @@ enum Cmd {
     },
     /// Serve one release-scoped fleet token on the connected systemd socket.
     ReleaseBackFleetToken {
+        /// Install a single-repository publication grant instead of serving the watcher socket.
+        #[arg(long, value_name = "REPO", value_parser = crate::cmd::repo_arg)]
+        publication: Option<String>,
         #[arg(long, value_name = "FILE")]
         apps: std::path::PathBuf,
     },
@@ -231,6 +234,9 @@ enum BatchCmd {
         repo: String,
         #[arg(required = true, value_name = "PR@HEAD", num_args = 3..=5)]
         members: Vec<batch::MemberHead>,
+        /// Include clean heads by exception and record the reason in decisions.log.
+        #[arg(long, value_name = "REASON")]
+        with_clean: Option<String>,
     },
     /// Send back a member with findings at its exact head and rebuild the draft.
     Drop {
@@ -250,8 +256,12 @@ impl BatchCmd {
         dry_run: bool,
     ) -> anyhow::Result<(String, batch::Batch)> {
         match self {
-            Self::Open { repo, members } => {
-                let batch = batch::open(gh, s, bus, &repo, members, dry_run)
+            Self::Open {
+                repo,
+                members,
+                with_clean,
+            } => {
+                let batch = batch::open(gh, s, bus, &repo, members, with_clean.as_deref(), dry_run)
                     .await
                     .map_err(batch_error)?;
                 Ok((repo, batch))
@@ -1043,7 +1053,9 @@ pub fn run(
             verify_credentials,
             refresh_tap,
         )),
-        Cmd::ReleaseBackFleetToken { apps } => Box::pin(release_back::fleet_token(ctx, apps)),
+        Cmd::ReleaseBackFleetToken { apps, publication } => {
+            Box::pin(release_back::fleet_token(ctx, apps, publication))
+        }
         _ => Box::pin(run_github(ctx, args)),
     }
 }
@@ -2406,7 +2418,11 @@ wrapper = "beta"
         else {
             panic!("watcher must mint on delivery");
         };
-        let Cmd::ReleaseBackFleetToken { apps: fleet_apps } = command(fleet) else {
+        let Cmd::ReleaseBackFleetToken {
+            apps: fleet_apps,
+            publication: None,
+        } = command(fleet)
+        else {
             panic!("signer must serve the scoped fleet token");
         };
         assert_eq!(watch_apps, fleet_apps);

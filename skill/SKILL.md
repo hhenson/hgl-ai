@@ -18,8 +18,8 @@ hgl-ai note wait SEAT [--timeout DUR]   interactive controller only: block, prin
 hgl-ai state get KEY                    main, prs, landed.log, hold, mode
 hgl-ai land pending                     open operator Land asks, oldest first, with age
 hgl-ai land check REPO PR [HEAD]        the Land prerequisites at HEAD, each holds|missing|fails;
-                                        reads only; exit 0 ready and alone, 3 missing or another
-                                        ready, 1 fails, 10 unreadable
+                                        reads only; exit 0 ready, 3 missing or batch required,
+                                        1 fails, 10 unreadable
 hgl-ai gh pr timeline REPO PR           stage times and their records; --day DATE: the day's table
 hgl-ai hosts                            live hosts and their seats
 hgl-ai gh labels show REPO              print the configured work label names to write
@@ -76,9 +76,12 @@ hgl-ai gh approve|sendback REPO PR HEAD --body-file F   one GitHub comment, then
                                         class to SEAT in one step, ROLE-15; no assign)
 hgl-ai gh merge-if-clean REPO PR HEAD   one gate attempt; merges if every gate holds
 hgl-ai build gate REPO PR [--wait]      the local build verdicts the gate needs; asks the missing
+hgl-ai build gate REPO --ahead PR... [--wait]
+                                        gate each PR or PR@HEAD on the clean merges before it
 hgl-ai gh land REPO PR HEAD             the gate until it decides; then landed.log, main,
                                         the landed notes, the comment and the pins
 hgl-ai gh batch open REPO PR@HEAD ...   draft of 3–5 green tier 2 PRs
+                                        --with-clean REASON records a single-landing exception
 hgl-ai gh batch drop REPO N PR@HEAD     send back a finding and rebuild batch N
 hgl-ai gh pins sync                     raise configured submodule pins; no-op without them
 hgl-ai gh release watch SHA             every workflow run on SHA, under the landing lock
