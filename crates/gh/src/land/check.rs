@@ -1415,7 +1415,7 @@ impl<F: Forge> Gather<'_, F> {
                     || evidence.signoffs.iter().any(|s| s.typed && s.head != head) =>
             {
                 Box::pin(carry::main_merge(
-                    dir.path(),
+                    dir,
                     repo,
                     head,
                     main,
@@ -1612,12 +1612,13 @@ impl RoundGit {
     }
 }
 
-fn capacity_rules(s: &Settings, rules: &crate::GateRules) -> Shared {
+fn capacity_rules(s: &Settings, repo: &str, rules: &crate::GateRules) -> Shared {
     // Capacity ignores holds and Land asks. Leave those lines unknown.
     Shared {
         owner: s.owner.clone(),
         controller: s.controller.clone(),
         owner_bar: rules.owner_bar,
+        batch_landing: s.batch_landing(repo),
         signoff_paths: rules.signoff_paths.clone(),
         owner_question_labels: rules.owner_question_labels.clone(),
         hosted: Hosted::of(rules),
@@ -1640,7 +1641,7 @@ pub(crate) async fn current_facts(
     pull: &hgl_ai_proto::capacity::Pull,
 ) -> Result<(Shared, Facts)> {
     let rules = s.gate_rules(repo);
-    let shared = capacity_rules(s, &rules);
+    let shared = capacity_rules(s, repo, &rules);
     let gather = Gather {
         forge,
         s,
@@ -1670,7 +1671,7 @@ pub(crate) async fn round_facts(
 ) -> Result<(Shared, Vec<Facts>)> {
     let repo = &round.repo;
     let rules = s.gate_rules(repo);
-    let shared = capacity_rules(s, &rules);
+    let shared = capacity_rules(s, repo, &rules);
     let main = round
         .main
         .clone()

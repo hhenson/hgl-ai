@@ -1229,6 +1229,7 @@ fn capacity_releases_only_clean_current_heads_even_while_builds_wait() {
     f.threads = Ok(Threads {
         other: 1,
         bot_at_head: 0,
+        bot_at_parent: 0,
     });
     assert!(counts(&f));
     let mut f = base.clone();
