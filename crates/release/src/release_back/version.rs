@@ -158,6 +158,10 @@ pub trait VersionPublicPort: Send + Sync {
     fn check_record(&self, _record: &VersionRecord) -> Result<()> {
         Ok(())
     }
+    /// Recheck release blockers on the working forge before promotion.
+    fn before_release_back<'a>(&'a self, _repo: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
     /// The login the provider's writes are authenticated as.
     fn login(&self) -> BoxFuture<'_, Result<String>>;
     /// The monitored release workflows.
@@ -450,6 +454,7 @@ pub async fn publish_pass(
                         .await;
                 }
             }
+            port.before_release_back(&repo).await?;
             return Ok(VersionOutcome::NeedsReleaseBack(format!(
                 "{tag} waits for a confirmed release of {}",
                 short(&m)
@@ -718,7 +723,19 @@ pub async fn supersede(
         rec.superseded_at = Some(opts.now.to_rfc3339());
         rec.superseded_by = Some(login);
         // A publication pass that stored its tag push meanwhile wins the revision check.
-        store.save_version(&repo, &rec, rev).await?;
+        // Serialize supersession with the version check and promotion under
+        // the release lease. The revision still fences a racing tag intent.
+        let fork = fork_port.git_endpoint(&repo)?;
+        let lease =
+            acquire_release_lease_waiting(store, &repo, opts.holder, Some(&fork), LEASE_WAIT)
+                .await?;
+        let result = async {
+            lease.confirm("superseding the version").await?;
+            store.save_version(&repo, &rec, rev).await
+        }
+        .await;
+        let _ = lease.release().await;
+        result?;
     }
     let tag = rec.tag.clone();
     drop_handoffs(fork_port, store, &repo, opts.holder, |h| h.tag != tag).await?;

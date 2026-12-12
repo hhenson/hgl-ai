@@ -15,6 +15,7 @@ struct Exchange {
     owner: String,
     generation: usize,
     overscope: bool,
+    publication: bool,
 }
 
 impl Transport for Exchange {
@@ -26,6 +27,8 @@ impl Transport for Exchange {
             assert!(release || req.url.ends_with("/202/access_tokens"));
             let mut permissions = if release {
                 json!({"contents":"write"})
+            } else if self.publication {
+                json!({"contents":"read","issues":"read","actions":"write","variables":"read","secrets":"read"})
             } else {
                 json!({"actions":"read","issues":"write"})
             };
@@ -98,6 +101,27 @@ async fn fixture_signers_refresh_both_files_and_refuse_a_broader_fleet_grant() {
                 .success()
         );
     }
+    let repo = signer.repos[0].clone();
+    let publication = dir.path().join("publication");
+    signer.http = Box::new(Exchange {
+        repos: vec![repo.clone()],
+        owner: signer.profile.owner.clone(),
+        generation: 0,
+        overscope: false,
+        publication: true,
+    });
+    signer.publication_token(&repo, &publication).await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&publication).unwrap(),
+        "fixture-installation-fleet-0"
+    );
+    assert!(signer.publication_token(&repo, &api).await.is_err());
+    assert!(
+        signer
+            .publication_token("unconfigured", &publication)
+            .await
+            .is_err()
+    );
     // Verification mints and validates both tokens without publishing either. A failed tick
     // leaves both old files alone; a redelivery gets an entirely fresh pair.
     for (generation, verify, overscope) in [
@@ -114,6 +138,7 @@ async fn fixture_signers_refresh_both_files_and_refuse_a_broader_fleet_grant() {
                 owner: owner.clone(),
                 generation,
                 overscope,
+                publication: false,
             })
         };
         signer.http = exchange();

@@ -28,6 +28,7 @@ struct App {
 enum Scope {
     ReleasePush,
     FleetReplies,
+    Publication,
 }
 
 impl Scope {
@@ -35,9 +36,17 @@ impl Scope {
         match self {
             Self::ReleasePush => json!({"contents": "write"}),
             // runs_at reads Actions runs/jobs; item_state and replies use issue endpoints.
+            Self::Publication => publication_permissions(),
             Self::FleetReplies => json!({"actions": "read", "issues": "write"}),
         }
     }
+}
+
+/// Owner-invoked release on one public repository. The scheduled watcher never
+/// receives this grant. The App can dispatch workflows but cannot push refs.
+pub fn publication_permissions() -> Value {
+    json!({"actions":"write", "contents":"read", "issues":"read",
+           "variables":"read", "secrets":"read"})
 }
 
 impl App {

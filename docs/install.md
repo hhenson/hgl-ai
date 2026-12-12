@@ -120,7 +120,7 @@ it as described in [From a single token](install-profiles.md#from-a-single-token
 
 Install the execution-capable CLI for the operator and delegated lander.
 Run with the owner's GitHub login and the hub `admin` credential for
-`HGL_BUILD/bump.<repo>` and the status digest. Configure the working forge profile's fleet credential
+`HGL_BUILD/bump.<repo>` and, for direct releases, the status digest. Configure the working forge profile's fleet credential
 with branch and pull request write access. List its
 exact login in `github.note_authors` for the operator and lander. The fleet
 account pushes the branch and opens the PR so the owner can approve the last
@@ -136,8 +136,8 @@ The second command authorises the release. It opens the version PR and waits
 for the landing gate. Direct releases tag the verified merge commit. Releases
 back from a fork follow the publication steps below. It waits for the tag workflows, checks each published archive's
 SHA-256 against its sidecar, and verifies the tap PR against the formula
-template from that commit. The status digest includes the commit, assets
-and tap PR. Use `--merge tap` on the initial invocation to merge that target
+template from that commit. Direct releases report the commit, assets and tap PR
+in the status digest. Fork publication prints the results and saves them in the journal. Use `--merge tap` on the initial invocation to merge that target
 after its CI passes, or `--merge-tap` when there is one tap target. The tap job mints its
 token from an App installed on the tap alone; follow the [tap App checklist](#tap-app-checklist)
 first. `TAP_TOKEN` is not read. GitHub then names the
@@ -191,8 +191,12 @@ hgl-ai gh release publish REPO [--history squash] [--once]
 It releases the version commit back, records R, stores the publication intent, pushes
 the tag at R with the owner's credential, adopts the tag's run or, with none after 10
 minutes, starts the workflow on the tag, and verifies the assets and the tap PR at R.
-Only the tag push uses the owner's credential; the reads, the workflow start and the
-verification use the fleet App's token from `[release] api_token_file`.
+The configured human owner authenticates and pushes the tag, including on an
+organization-owned destination. Before preview or execution, provision the
+[publication grant](release-back-install.md#version-publication) for public tag reads,
+workflow checks, dispatch and asset verification. Configure the tap profile's
+own fleet credential for tap verification and optional merge. The working profile
+needs an HTTPS clone URL for the same repository served by its API.
 Exit 3 means waiting; run it again. A version whose candidate cannot pass is superseded
 by the owner alone, and is never tagged:
 

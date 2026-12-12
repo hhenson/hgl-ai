@@ -68,6 +68,7 @@ impl<'a, L, P, R, F> Hooks<'a, L, P, R, F> {
 struct Author<'a, G> {
     forge: &'a Adapter<'a, G>,
     login: String,
+    public: Option<Adapter<'a, G>>,
 }
 
 /// The fork never publishes a tag. The CLI hands its verified landing to release publish.
@@ -146,6 +147,8 @@ impl Record {
             Some(recorded) => {
                 let expected = TargetIdentity::of(target);
                 recorded.provider == expected.provider
+                    && (recorded.git_digest == expected.git_digest
+                        || (self.public_target.is_none() && recorded.git_digest.is_empty()))
                     && recorded.profile_id == expected.profile_id
                     && recorded.api_base.eq_ignore_ascii_case(&expected.api_base)
                     && recorded.web_base.eq_ignore_ascii_case(&expected.web_base)
@@ -198,10 +201,30 @@ pub fn released_back(s: &Settings, repo: &str) -> bool {
 /// Resolve the public side independently from the working writer.
 pub fn publication_target(s: &Settings, repo: &str) -> Result<ResolvedRepo> {
     if released_back(s, repo) {
-        let public = forge::release_back::providers_from_settings(s, None, None)
-            .public
-            .resolved_target(repo)?;
-        Ok(ResolvedRepo::from_config(public))
+        let providers = forge::release_back::providers_from_settings(s, None, None);
+        let public = providers.public.resolved_target(repo)?;
+        let public = ResolvedRepo::from_config(public);
+        // An override never inherits the profile's writer credential. A bump
+        // can only stage on the same fork used by release-back.
+        let working = s.resolved_repo(repo);
+        if s.forge.is_some() && providers.fork.resolved_target(repo)?.clone_url != working.clone_url
+        {
+            return Err(invalid(
+                "release fork differs from the working writer destination",
+            ));
+        }
+        let mapping = &s.release_config.as_ref().unwrap().repos[&hgl_ai_proto::repo_key(repo)];
+        if mapping
+            .fork_url
+            .as_ref()
+            .is_some_and(|url| url != &working.clone_url)
+        {
+            return Err(invalid(
+                "release fork_url differs from the working writer destination",
+            ));
+        }
+        forge::github::git::resolved_git_url(&public)?;
+        Ok(public)
     } else {
         Ok(s.resolved_repo(repo))
     }
@@ -254,11 +277,11 @@ pub(super) async fn write<G: Gh>(
         .map_err(crate::redacted_gh_error(step))
 }
 
-pub(super) async fn owner<G: Gh>(gh: &G, target: &BumpRepo) -> Result<()> {
+pub(super) async fn owner<G: Gh>(gh: &G, target: &BumpRepo, expected: &str) -> Result<()> {
     let user: Value = get(gh, &target.user_endpoint(), 16 << 10).await?;
     if !user["login"]
         .as_str()
-        .is_some_and(|u| u.eq_ignore_ascii_case(target.owner()))
+        .is_some_and(|u| !expected.is_empty() && u.eq_ignore_ascii_case(expected))
     {
         return Err(invalid(
             "release execution requires the configured owner's GitHub login",
@@ -317,16 +340,18 @@ pub async fn execute<G: Gh, L: LockAcquire, P: LandingProgress>(
             "release repository is not configured in this fleet",
         ));
     }
-    let working = s.resolved_repo(repo);
     let target = BumpRepo::from_resolved(publication_target(s, repo)?)?;
     check_bound_token(gh, target.host(), "owner")?;
-    if fleet.git_read_token().is_some() {
-        check_bound_token(fleet, forge::github::release_host(&working)?, "fleet")?;
-    }
+    check_bound_token(fleet, target.host(), "fleet")?;
     Guard::new(Some(bus), None)
         .check("authenticating release owner")
         .await?;
-    owner(gh, &target).await?;
+    let expected = if released_back(s, repo) {
+        &s.owner
+    } else {
+        target.owner()
+    };
+    owner(gh, &target, expected).await?;
     let lock = hooks
         .locks
         .acquire_named(
@@ -341,7 +366,8 @@ pub async fn execute<G: Gh, L: LockAcquire, P: LandingProgress>(
     let checked = crate::guard::Checked::new(gh, guard);
     let fleet = crate::guard::Checked::new(fleet, guard);
     let result = async {
-        let forge = forge::for_repo(&fleet, s, repo)?.with_hub(Some(bus));
+        let fork = released_back(s, repo);
+        let forge = forge::bump::working(&fleet, s, repo, fork)?.with_hub(Some(bus));
         let login = forge.writer_login().await
             .map_err(crate::redacted_gh_error("could not verify bump author"))?;
         if !allowed_bump_author(&login, repo, s) {
@@ -349,7 +375,10 @@ pub async fn execute<G: Gh, L: LockAcquire, P: LandingProgress>(
                 "the working credential must authenticate a non-owner fleet login listed in github.note_authors",
             ));
         }
-        let author = Author { forge: &forge, login };
+        let public = if fork {
+            Some(forge::for_resolved(Some(&fleet), target.resolved.clone(), Default::default())?)
+        } else { None };
+        let author = Author { forge: &forge, login, public };
         Box::pin(run(&checked, &author, &target, s, bus, guard, opts, hooks)).await
     }.await;
     lock.release().await;
@@ -462,6 +491,7 @@ async fn run<G: Gh, L: LockAcquire, P: LandingProgress>(
             tag: r.tag.clone(),
         });
     }
+    let mut recovering_merge = false;
     // A closed unmerged PR stays closed. Once its base is stale a fresh plan
     // uses a different branch. A merged PR always resumes publication.
     if let Some(r) = &saved
@@ -477,6 +507,7 @@ async fn run<G: Gh, L: LockAcquire, P: LandingProgress>(
         };
         let stale = if let Some(n) = prior {
             let pr = bump_pull(forge, repo, n, r, &full, &author.login).await?;
+            recovering_merge = fork && pr.merged;
             if pr.state == "closed" && !pr.merged {
                 true
             } else {
@@ -495,7 +526,12 @@ async fn run<G: Gh, L: LockAcquire, P: LandingProgress>(
         }
     }
     let (mut r, resumed) = if let Some(r) = saved.filter(|r| !r.done) {
-        if r.name != name || (r.revision != req.revision && !r.tag_intent && r.report.is_none()) {
+        if r.name != name
+            || (r.revision != req.revision
+                && !recovering_merge
+                && !r.tag_intent
+                && r.report.is_none())
+        {
             return Err(invalid(
                 "an unfinished release requires its original named configuration and revision",
             ));
@@ -509,7 +545,7 @@ async fn run<G: Gh, L: LockAcquire, P: LandingProgress>(
         }
         (r, true)
     } else {
-        let plan = plan_snapshot(forge, req).await?;
+        let plan = plan_snapshot(forge, author.public.as_ref(), req).await?;
         let r = Record {
             name: name.into(),
             base: plan.main,
@@ -546,10 +582,8 @@ async fn run<G: Gh, L: LockAcquire, P: LandingProgress>(
                 "active release configuration differs from release.toml at current main",
             ));
         }
-        if fork && forge.release_blocked(repo).await? {
-            return Err(invalid(
-                "open release-blocker issue or PR; land or resolve it before release",
-            ));
+        if fork {
+            forge.check_release_blockers(repo).await?;
         }
         publish::validate_targets(gh, target, s, release, &r, &r.base, Some(forge)).await?;
         if !fork {
@@ -588,6 +622,7 @@ async fn run<G: Gh, L: LockAcquire, P: LandingProgress>(
         let operation = Operation {
             gh,
             author: &author.login,
+            public: author.public.as_ref(),
             forge,
             target,
             s,
@@ -650,6 +685,7 @@ struct Operation<'a, G> {
     forge: &'a Adapter<'a, G>,
     gh: &'a G,
     author: &'a str,
+    public: Option<&'a Adapter<'a, G>>,
     target: &'a BumpRepo,
     s: &'a Settings,
     bus: &'a Bus,
@@ -753,6 +789,15 @@ impl<G: Gh> Operation<'_, G> {
                     .await
                     .map_err(crate::redacted_gh_error("applying bump review tier"))?;
             }
+            if let Some(public) = self.public {
+                forge.check_release_blockers(repo).await?;
+                if public.version_tags(repo).await?.contains(&r.tag) {
+                    return Err(invalid(
+                        "public release tag already exists; bump landing refused",
+                    ));
+                }
+                fresh(forge, r, bus, repo).await?;
+            }
             guard.check("delegating the bump landing").await?;
             if !land(pr, head).await? {
                 wait(
@@ -831,7 +876,7 @@ impl<G: Gh> Operation<'_, G> {
                 check_config(bus, repo, r.revision).await?;
                 publish::validate_targets(gh, target, s, release, r, &merged, None).await?;
                 publish::preflight(gh, api, release, &merged).await?;
-                owner(gh, target).await?;
+                owner(gh, target, target.owner()).await?;
                 if target.main_head(gh).await? != tip {
                     return Err(invalid("main advanced during tag preflight; tag refused"));
                 }
@@ -863,6 +908,7 @@ impl<G: Gh> Operation<'_, G> {
                 r,
                 &merged,
                 &r.merge_targets,
+                None,
                 deadline,
                 self.interval,
             )
@@ -959,6 +1005,10 @@ async fn prior_pr(forge: &impl Forge, repo: &str, branch: &str) -> Result<Option
         .branch_pulls(repo, branch, BranchPulls::Any)
         .await
         .map_err(crate::redacted_gh_error("could not find existing bump PR"))?;
+    let pulls: Vec<_> = pulls
+        .into_iter()
+        .filter(|p| p.base.as_deref() == Some("main"))
+        .collect();
     match pulls.as_slice() {
         [] => Ok(None),
         [one] if one.number > 0 => Ok(Some(one.number)),

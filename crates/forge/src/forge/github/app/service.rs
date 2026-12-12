@@ -152,6 +152,34 @@ impl ReleaseCredentials {
         })
     }
 
+    /// Mint separately from the socket service. Only the fleet signer needs
+    /// access to its key, and only the named release destination is in scope.
+    pub async fn publication_token(&self, repo: &str, path: &Path) -> Result<()> {
+        if !self.repos.iter().any(|r| r == repo)
+            || !path.is_absolute()
+            || path == self.api_file
+            || path == self.push_file
+            || path
+                .components()
+                .any(|c| c == std::path::Component::ParentDir)
+        {
+            return Err(invalid(
+                "configure a separate absolute publication token path for a release repository",
+            ));
+        }
+        let token = self
+            .apps
+            .fleet
+            .mint(
+                self.http.as_ref(),
+                Scope::Publication,
+                &self.profile,
+                &[repo.to_owned()],
+            )
+            .await?;
+        write_token(path, &token)
+    }
+
     /// systemd Accept=yes supplies an already-connected AF_UNIX socket as stdin.
     /// Read no request: the trusted configuration alone determines scope.
     pub async fn serve(&self) -> Result<()> {

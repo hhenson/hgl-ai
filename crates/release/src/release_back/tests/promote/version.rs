@@ -323,6 +323,56 @@ impl Fixture {
     }
 }
 
+#[tokio::test]
+async fn release_pass_honours_the_reservation_and_rechecks_the_requested_version() {
+    let f = Fixture::new();
+    let m = &f.h.m;
+    let mut bump = version("2026.12.1", m);
+    bump.landed = None;
+    f.record_version(&bump).await;
+    assert!(
+        f.h.pass()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("reserved")
+    );
+    assert!(f.h.record().await.attempt.is_none());
+    bump.landed = Some(m.clone());
+    f.record_version(&bump).await;
+    assert!(matches!(
+        f.publish().await.unwrap(),
+        VersionOutcome::NeedsReleaseBack(_)
+    ));
+    let mut opts = f.h.pass_opts("bound");
+    opts.expected = Some((m, &bump.tag));
+    let pass = || {
+        super::release_pass(
+            &f.h.fork_port,
+            &f.h.public_port,
+            &f.h.api,
+            &f.h.store,
+            &f.h.alerts,
+            &opts,
+        )
+    };
+    f.supersede(&bump.next).await.unwrap();
+    assert!(pass().await.unwrap_err().to_string().contains("changed"));
+    let replacement = version("2026.12.2", m);
+    f.record_version(&replacement).await;
+    assert!(pass().await.unwrap_err().to_string().contains("changed"));
+    assert!(f.h.record().await.attempt.is_none());
+    assert!(matches!(f.h.pass().await.unwrap(), PassOutcome::Waiting(_)));
+    f.record_version(&bump).await;
+    assert!(
+        pass()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("different bump")
+    );
+}
+
 /// FORGE-17: a change landed after the version change and before its release, in both
 /// histories: the tag's tree is the version commit's, and the runs and assets are verified
 /// at the release commit.

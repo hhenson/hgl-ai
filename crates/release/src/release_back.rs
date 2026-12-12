@@ -1528,6 +1528,11 @@ async fn choose_target_commit(
         return Ok((fork_main.to_string(), None));
     }
     let Some(landed_m) = bump.landed.as_deref() else {
+        if bump.pr.is_some() {
+            return Err(invalid(
+                "version landing reserved; resume gh bump before releasing fork main",
+            ));
+        }
         return Ok((fork_main.to_string(), None));
     };
 

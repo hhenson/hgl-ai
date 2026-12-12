@@ -50,6 +50,9 @@ pub struct ReleaseCheck {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ReleaseRepoConfig {
+    /// Private, repository-scoped fleet App grant for owner-invoked publication.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub publication_token_file: Option<String>,
     /// Override clone URL for this repository's working fork (for example local bare paths).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fork_url: Option<String>,
@@ -195,6 +198,16 @@ impl ReleaseConfig {
         for (repo, cfg) in &self.repos {
             if repo.chars().any(char::is_uppercase) {
                 return Err("release.repos: repository names must be lower case".into());
+            }
+            if let Some(path) = &cfg.publication_token_file
+                && (path.trim().is_empty()
+                    || path.chars().any(char::is_control)
+                    || Some(path) == self.api_token_file.as_ref()
+                    || self.credentials.values().any(|p| p == path))
+            {
+                return Err(format!(
+                    "release.repos.{repo} needs a separate publication_token_file"
+                ));
             }
             cfg.validate(&format!("release.repos.{repo}"))?;
         }

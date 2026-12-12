@@ -83,6 +83,10 @@ pub fn intake_key(repo: &str, public_number: u64) -> String {
 /// compatible with both current and slice 4c bump journals.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BumpBinding {
+    /// Saved before delegating the landing. Until M is verified, release-back
+    /// cannot distinguish a newly merged version from ordinary fork main.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr: Option<u64>,
     pub next: String,
     pub tag: String,
     #[serde(default)]

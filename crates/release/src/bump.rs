@@ -41,6 +41,8 @@ pub(crate) struct TargetIdentity {
     pub(crate) web_base: String,
     pub(crate) owner: String,
     pub(crate) repo: String,
+    #[serde(default)]
+    git_digest: String,
 }
 
 impl TargetIdentity {
@@ -52,6 +54,10 @@ impl TargetIdentity {
             web_base: resolved.web_base.trim_end_matches('/').to_owned(),
             owner: resolved.owner.clone(),
             repo: resolved.repo.clone(),
+            git_digest: {
+                use sha2::{Digest, Sha256};
+                hex::encode(Sha256::digest(resolved.clone_url.as_bytes()))
+            },
         }
     }
 }
@@ -277,11 +283,25 @@ pub async fn plan<'a, G: Gh>(
     settings: &Settings,
     opts: PlanOpts<'a>,
 ) -> Result<Plan<'a>> {
-    let forge = forge::for_repo(gh, settings, opts.repo)?;
-    plan_snapshot(&forge, opts).await
+    let fork = released_back(settings, opts.repo);
+    let forge = forge::bump::working(gh, settings, opts.repo, fork)?;
+    let public = if fork {
+        Some(forge::for_resolved(
+            Some(gh),
+            publication_target(settings, opts.repo)?,
+            Default::default(),
+        )?)
+    } else {
+        None
+    };
+    plan_snapshot(&forge, public.as_ref(), opts).await
 }
 
-async fn plan_snapshot<'a, G: Gh>(forge: &Adapter<'_, G>, opts: PlanOpts<'a>) -> Result<Plan<'a>> {
+async fn plan_snapshot<'a, G: Gh>(
+    forge: &Adapter<'_, G>,
+    public: Option<&Adapter<'_, G>>,
+    opts: PlanOpts<'a>,
+) -> Result<Plan<'a>> {
     let PlanOpts {
         repo,
         release,
@@ -339,10 +359,18 @@ async fn plan_snapshot<'a, G: Gh>(forge: &Adapter<'_, G>, opts: PlanOpts<'a>) ->
         }
     }
 
-    let tags = forge
+    let mut tags = forge
         .version_tags(repo)
         .await
         .map_err(redacted_gh_error("could not read release tags"))?;
+    if let Some(public) = public {
+        tags.extend(
+            public
+                .version_tags(repo)
+                .await
+                .map_err(redacted_gh_error("could not read public release tags"))?,
+        );
+    }
     let next = release
         .version
         .next(&current, tags.iter().map(String::as_str), today, part)?;
@@ -383,6 +411,40 @@ pub struct PublicationPlan {
     base: Option<String>,
     target: Option<TargetIdentity>,
     public_target: Option<TargetIdentity>,
+}
+
+/// A newer import may even have removed the selected entry. Only a landed
+/// version or a merged PR can recover it. Open PRs still require the active import.
+pub async fn recover_config(
+    settings: &Settings,
+    repo: &str,
+    name: Option<&str>,
+    record: &crate::release_back::version::VersionRecord,
+    active: &mut crate::release::Config,
+    revision: u64,
+) -> Result<()> {
+    let gh = exec::GhCli::no_github();
+    if record.done
+        || record.rest.get("revision").and_then(|v| v.as_u64()) == Some(revision)
+        || record.rest.get("name").and_then(|v| v.as_str()) != Some(name.unwrap_or(repo))
+    {
+        return Ok(());
+    }
+    if record.landed.is_none() {
+        let Some(pr) = record.rest.get("pr").and_then(|v| v.as_u64()) else {
+            return Ok(());
+        };
+        if !forge::bump::working(&gh, settings, repo, true)?
+            .pull_identity(repo, pr)
+            .await?
+            .pr
+            .merged
+        {
+            return Ok(());
+        }
+    }
+    PublicationPlan::load(&gh, settings, repo, record, active, revision).await?;
+    Ok(())
 }
 
 impl PublicationPlan {

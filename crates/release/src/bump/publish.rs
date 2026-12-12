@@ -436,6 +436,7 @@ pub(super) async fn verify<G: Gh>(
     r: &Record,
     commit: &str,
     merge_targets: &[String],
+    taps_by_repo: Option<&BTreeMap<String, G>>,
     deadline: tokio::time::Instant,
     interval: Duration,
 ) -> Result<(Vec<String>, Vec<String>)> {
@@ -466,7 +467,13 @@ pub(super) async fn verify<G: Gh>(
                 branch,
                 ..
             } => {
-                let tap_target = resolve_authorized_tap(gh, repo_target, s, repo)?;
+                let tap_client = match taps_by_repo {
+                    Some(clients) => clients
+                        .get(repo)
+                        .ok_or_else(|| invalid("missing tap client"))?,
+                    None => gh,
+                };
+                let tap_target = resolve_authorized_tap(tap_client, repo_target, s, repo)?;
                 let template_path = template
                     .clone()
                     .unwrap_or_else(|| format!("packaging/{formula_name}.rb.tmpl"));
@@ -485,7 +492,7 @@ pub(super) async fn verify<G: Gh>(
                     .and_then(|files| checksum(files, &bottle_asset).ok())
                     .map(str::to_owned);
                 let number = verify_tap(
-                    gh,
+                    tap_client,
                     s,
                     guard,
                     &tap_target,
@@ -748,6 +755,53 @@ mod tests {
             .on("contents/.github/workflows/release.yml", &file(WORKFLOW))
             .on("actions/variables?", &variables.to_string())
             .on("actions/secrets?", &secrets.to_string())
+    }
+
+    #[tokio::test]
+    async fn publication_grant_covers_preflight_and_dispatch_without_owner_api_calls() {
+        use crate::bump::GhVersionPort;
+        use crate::release_back::version::{VersionPublicPort, VersionRecord};
+        let s = settings();
+        let config = crate::release::Config::parse("hgl-ai", CONFIG).unwrap();
+        let crate::release::Entry::Sources(release) = config.select("hgl-ai", None).unwrap() else {
+            panic!("expected explicit version sources")
+        };
+        let app = scripted(false)
+            .on(
+                "contents/packaging/hgl-ai.rb.tmpl",
+                &file(include_str!("../../../../packaging/hgl-ai.rb.tmpl")),
+            )
+            .on("dispatches", "");
+        let owner = FakeGh::default();
+        let port = GhVersionPort::new(
+            &owner,
+            &app,
+            &s,
+            release,
+            Guard::new(None, None),
+            Duration::ZERO,
+            s.resolved_repo("hgl-ai"),
+        )
+        .unwrap();
+        let record: VersionRecord =
+            serde_json::from_value(json!({"next":"2026.12.1","tag":"2026.12.1"})).unwrap();
+        port.preflight("hgl-ai", &record, MAIN).await.unwrap();
+        port.dispatch_release("hgl-ai", "Release", &record.tag, "intent", MAIN)
+            .await
+            .unwrap();
+        assert!(owner.calls().is_empty());
+        let grant = crate::forge::github::app::publication_permissions();
+        let calls = app.calls();
+        for (path, scope, required) in [
+            ("/actions/variables?", "variables", "read"),
+            ("/actions/secrets?", "secrets", "read"),
+            ("/contents/", "contents", "read"),
+            ("/issues?", "issues", "read"),
+            ("/dispatches", "actions", "write"),
+        ] {
+            assert!(calls.iter().any(|call| call.contains(path)), "{path}");
+            assert_eq!(grant[scope], required);
+        }
     }
 
     /// hgl-ai#1198's acceptance: a missing variable or secret refuses before any

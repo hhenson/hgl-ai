@@ -25,6 +25,7 @@ pub struct GhVersionPort<'a, G: Gh> {
     target: BumpRepo,
     expected: Option<(String, String)>,
     merge_targets: Vec<String>,
+    taps: std::collections::BTreeMap<String, G>,
 }
 
 impl<'a, G: Gh> GhVersionPort<'a, G> {
@@ -48,6 +49,7 @@ impl<'a, G: Gh> GhVersionPort<'a, G> {
             target: BumpRepo::from_resolved(public)?,
             expected: None,
             merge_targets: Vec::new(),
+            taps: Default::default(),
         })
     }
 
@@ -58,11 +60,25 @@ impl<'a, G: Gh> GhVersionPort<'a, G> {
         self
     }
 
+    /// The source repository's publication grant has no access to the tap.
+    pub fn with_tap(mut self, repo: String, client: G) -> Self {
+        self.taps.insert(repo, client);
+        self
+    }
+
     fn api(&self, repo: &str) -> Result<String> {
         if !repo.eq_ignore_ascii_case(&self.target.resolved.repo) {
             return Err(invalid("the version port serves another repository"));
         }
         Ok(self.target.api())
+    }
+
+    async fn working_blockers(&self, repo: &str) -> Result<()> {
+        if super::released_back(self.settings, repo) {
+            let working = crate::forge::bump::working(self.app, self.settings, repo, true)?;
+            working.check_release_blockers(repo).await?;
+        }
+        Ok(())
     }
 
     async fn workflow_id(&self, repo: &str, workflow: &str) -> Result<u64> {
@@ -82,7 +98,7 @@ fn field(v: &Value, key: &str) -> String {
     v[key].as_str().unwrap_or_default().to_string()
 }
 
-impl<G: Gh> VersionPublicPort for GhVersionPort<'_, G> {
+impl<G: Gh + Send> VersionPublicPort for GhVersionPort<'_, G> {
     fn check_record(&self, record: &VersionRecord) -> Result<()> {
         if let Some((commit, tag)) = &self.expected
             && (record.landed.as_ref() != Some(commit) || &record.tag != tag)
@@ -90,6 +106,10 @@ impl<G: Gh> VersionPublicPort for GhVersionPort<'_, G> {
             return Err(invalid("the recorded bump changed before publication"));
         }
         Ok(())
+    }
+
+    fn before_release_back<'a>(&'a self, repo: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(self.working_blockers(repo))
     }
 
     fn login(&self) -> BoxFuture<'_, Result<String>> {
@@ -150,7 +170,8 @@ impl<G: Gh> VersionPublicPort for GhVersionPort<'_, G> {
                 None,
             )
             .await?;
-            publish::preflight(self.app, &api, self.release, commit).await
+            publish::preflight(self.app, &api, self.release, commit).await?;
+            self.working_blockers(repo).await
         })
     }
 
@@ -266,6 +287,7 @@ impl<G: Gh> VersionPublicPort for GhVersionPort<'_, G> {
                 &record,
                 commit,
                 &self.merge_targets,
+                Some(&self.taps),
                 deadline,
                 self.interval,
             )

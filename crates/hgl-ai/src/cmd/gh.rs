@@ -136,6 +136,9 @@ enum Cmd {
     },
     /// Serve one release-scoped fleet token on the connected systemd socket.
     ReleaseBackFleetToken {
+        /// Install a single-repository publication grant instead of serving the watcher socket.
+        #[arg(long, value_name = "REPO", value_parser = crate::cmd::repo_arg)]
+        publication: Option<String>,
         #[arg(long, value_name = "FILE")]
         apps: std::path::PathBuf,
     },
@@ -1034,7 +1037,9 @@ pub fn run(
             apps,
             verify_credentials,
         } => Box::pin(release_back::watch(ctx, apps, verify_credentials)),
-        Cmd::ReleaseBackFleetToken { apps } => Box::pin(release_back::fleet_token(ctx, apps)),
+        Cmd::ReleaseBackFleetToken { apps, publication } => {
+            Box::pin(release_back::fleet_token(ctx, apps, publication))
+        }
         _ => Box::pin(run_github(ctx, args)),
     }
 }
@@ -2405,7 +2410,11 @@ wrapper = "beta"
         else {
             panic!("watcher must mint on delivery");
         };
-        let Cmd::ReleaseBackFleetToken { apps: fleet_apps } = command(fleet) else {
+        let Cmd::ReleaseBackFleetToken {
+            apps: fleet_apps,
+            publication: None,
+        } = command(fleet)
+        else {
             panic!("signer must serve the scoped fleet token");
         };
         assert_eq!(watch_apps, fleet_apps);

@@ -70,7 +70,26 @@ pub(super) async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     let cfg = ctx.load_config()?;
     let settings = Settings::from_config(&cfg)?;
     let bus = Bus::connect(&cfg).await?;
-    let (file, revision) = release::load(&bus, &repo).await.map_err(lift)?;
+    let (mut file, revision) = release::load(&bus, &repo).await.map_err(lift)?;
+    if !args.dry_run && bump::released_back(&settings, &repo) {
+        use hgl_ai_gh::release_back::store::{BusReleaseStore, ReleaseStore};
+        if let Some((record, _)) = BusReleaseStore::new(&bus)
+            .load_version(&repo)
+            .await
+            .map_err(lift)?
+        {
+            bump::recover_config(
+                &settings,
+                &repo,
+                name.as_deref(),
+                &record,
+                &mut file,
+                revision,
+            )
+            .await
+            .map_err(lift)?;
+        }
+    }
     let release = file.select(&repo, name.as_deref()).map_err(lift)?;
     let release::Entry::Sources(release) = release else {
         anyhow::ensure!(
@@ -101,7 +120,8 @@ pub(super) async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     if !args.dry_run {
         let gh = owner_client(&settings, &repo).await?;
         let fleet = if bump::released_back(&settings, &repo) {
-            repo_gh(&cfg, &settings, &repo, GhLaunch::Release)?
+            super::release_back::tap_clients(&cfg, &settings, release)?;
+            super::release_back::publication_client(&settings, &repo)?
         } else {
             fleet_client(&cfg, &settings, &repo)?
         };
@@ -144,7 +164,11 @@ pub(super) async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         }
         return Ok(EXIT_OK);
     }
-    let gh = repo_gh(&cfg, &settings, &repo, GhLaunch::Operator)?;
+    let gh = if bump::released_back(&settings, &repo) {
+        super::release_back::publication_client(&settings, &repo)?
+    } else {
+        repo_gh(&cfg, &settings, &repo, GhLaunch::Operator)?
+    };
     let plan = bump::plan(&ReadOnly(gh), &settings, options)
         .await
         .map_err(lift)?;

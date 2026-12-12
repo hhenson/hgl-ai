@@ -500,7 +500,11 @@ impl ProfileRoutingPort {
 
     /// The repository this port serves for `repo`: the fork's, or the public side's (#837).
     pub fn resolved_target(&self, repo: &str) -> Result<ResolvedRepo> {
-        self.resolve_target(&repo_key(repo))
+        let mut target = self.resolve_target(&repo_key(repo))?;
+        if let Some(url) = self.url_override(repo) {
+            target.clone_url = url.to_owned();
+        }
+        Ok(target)
     }
 
     fn resolve_target(&self, repo: &str) -> Result<ResolvedRepo> {
@@ -582,13 +586,6 @@ impl ProfileRoutingPort {
     /// reads and replies, `release_back::public`). FORGE-10: the release identity's credential
     /// (`[release.credentials]`, used for Git pushes) is never used here, and there is no
     /// fallback to it: without `[release] api_token_file` the call fails closed.
-    /// The fleet App's token for `repo`'s public side (`[release] api_token_file`): reads,
-    /// a workflow start and publication checks (FORGE-10, FORGE-12; #837). Never the release
-    /// identity's or the owner's credential.
-    pub fn fleet_app_token(&self, repo: &str) -> Result<String> {
-        Ok(self.api_target(repo)?.1)
-    }
-
     pub fn api_target(&self, repo: &str) -> Result<(ResolvedRepo, String)> {
         let resolved = self.resolve_target(&repo_key(repo))?;
         let file = self
@@ -602,6 +599,23 @@ impl ProfileRoutingPort {
                 )
             })?;
         Ok((resolved, read_token_file(file)?))
+    }
+
+    /// Owner-invoked publication has its own single-repository grant.
+    pub fn publication_token(&self, repo: &str) -> Result<String> {
+        let file = self
+            .settings
+            .release_config
+            .as_ref()
+            .and_then(|r| r.repos.get(&repo_key(repo)))
+            .and_then(|r| r.publication_token_file.as_deref())
+            .ok_or_else(|| {
+                Error::Auth(
+                    "configure the fleet App publication_token_file for this release repository"
+                        .into(),
+                )
+            })?;
+        read_token_file(file)
     }
 
     fn credential_file_for(&self, resolved: &ResolvedRepo) -> Option<&str> {

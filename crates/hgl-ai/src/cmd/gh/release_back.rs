@@ -56,12 +56,29 @@ fn release_providers(cfg: &hgl_ai_config::Config, settings: &Settings) -> Config
     providers_from_settings(settings, cfg.github.token_file.clone(), Some(gh_factory))
 }
 
-pub(super) async fn fleet_token(ctx: &Ctx, path: PathBuf) -> anyhow::Result<i32> {
-    ReleaseCredentials::load(&ctx.load_config()?, &path)
-        .map_err(lift)?
-        .serve()
-        .await
-        .map_err(lift)?;
+pub(super) async fn fleet_token(
+    ctx: &Ctx,
+    path: PathBuf,
+    publication: Option<String>,
+) -> anyhow::Result<i32> {
+    let cfg = ctx.load_config()?;
+    let signer = ReleaseCredentials::load(&cfg, &path).map_err(lift)?;
+    if let Some(repo) = publication {
+        let file = cfg
+            .release
+            .as_ref()
+            .and_then(|r| r.repos.get(&repo))
+            .and_then(|r| r.publication_token_file.as_deref())
+            .ok_or_else(|| {
+                anyhow::anyhow!("configure release.repos.{repo}.publication_token_file")
+            })?;
+        signer
+            .publication_token(&repo, file.as_ref())
+            .await
+            .map_err(lift)?;
+    } else {
+        signer.serve().await.map_err(lift)?;
+    }
     Ok(EXIT_OK)
 }
 
@@ -241,6 +258,39 @@ pub(super) struct SupersedeArgs {
     pub(super) version: String,
 }
 
+pub(super) fn tap_clients(
+    cfg: &hgl_ai_config::Config,
+    settings: &Settings,
+    release: &hgl_ai_gh::bump::Release,
+) -> anyhow::Result<Vec<(String, GhCli)>> {
+    let mut clients = Vec::new();
+    for target in &release.targets {
+        if let hgl_ai_gh::forge::version_only::Target::HomebrewTap { repo, .. } = target {
+            let client = super::repo_gh(cfg, settings, repo, GhLaunch::Release)?;
+            anyhow::ensure!(
+                client.token.is_some(),
+                "configure the tap profile's fleet credential for {repo}"
+            );
+            clients.push((repo.clone(), client));
+        }
+    }
+    Ok(clients)
+}
+
+pub(super) fn publication_client(settings: &Settings, repo: &str) -> anyhow::Result<GhCli> {
+    let public = hgl_ai_gh::bump::publication_target(settings, repo).map_err(lift)?;
+    let host = hgl_ai_gh::exec::host_for_resolved(&public).map_err(lift)?;
+    let token = providers_from_settings(settings, None, None)
+        .public
+        .publication_token(repo)
+        .map_err(lift)?;
+    Ok(GhCli {
+        launch: GhLaunch::Release,
+        ..GhCli::default()
+    }
+    .with_host_token(host, token))
+}
+
 /// The owner's GitHub client for the public side (the tag push alone), the fleet App's client
 /// (reads, the workflow start, verification), the repository's release entry, the providers
 /// and the hub, for FORGE-17 and FORGE-12.
@@ -296,14 +346,7 @@ impl Owner {
             &public,
         )
         .await?;
-        // FORGE-10: the fleet App's token from `[release] api_token_file`, bound to the public host.
-        let token = providers.public.fleet_app_token(repo).map_err(lift)?;
-        let host = hgl_ai_gh::exec::host_for_resolved(&public).map_err(lift)?;
-        let app = GhCli {
-            launch: GhLaunch::Release,
-            ..GhCli::default()
-        }
-        .with_host_token(host, token);
+        let app = publication_client(&settings, repo)?;
         Ok(Self {
             gh,
             app,
@@ -391,7 +434,11 @@ async fn publish_selected(
             "the recorded bump changed before publication"
         );
     }
-    let mut port = owner.port(owner.release(&args.repo)?, guard)?;
+    let release = owner.release(&args.repo)?;
+    let mut port = owner.port(release, guard)?;
+    for (repo, client) in tap_clients(&ctx.load_config()?, &owner.settings, release)? {
+        port = port.with_tap(repo, client);
+    }
     if let Some((commit, tag)) = &owner.landing {
         port = port.for_bump(
             commit.clone(),
@@ -426,7 +473,7 @@ async fn publish_selected(
         .map_err(lift)?;
         let (state, detail, code) = match &outcome {
             VersionOutcome::NeedsReleaseBack(why) => {
-                let opts = PassOpts::from_settings(
+                let mut opts = PassOpts::from_settings(
                     &owner.settings,
                     PrepareOpts::from_settings(
                         &owner.settings,
@@ -439,6 +486,10 @@ async fn publish_selected(
                     .map_err(lift)?,
                     &holder,
                 );
+                let (m, tag) = owner.landing.as_ref().ok_or_else(|| {
+                    anyhow::anyhow!("reload the recorded bump before release-back")
+                })?;
+                opts.expected = Some((m, tag));
                 let pass = Box::pin(release_pass(
                     &providers.fork,
                     &providers.public,

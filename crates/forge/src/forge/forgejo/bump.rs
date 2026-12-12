@@ -13,11 +13,42 @@ use crate::{
 };
 use hgl_ai_config::CommitIdentity;
 
+/// GitWorkspace binds the writer's HTTP header only on the repository
+/// served by this API. In particular, SSH would use an ambient identity.
+fn writer_endpoint(url: &str, api: &str, full: &str) -> bool {
+    let Some(base) = api.trim_end_matches('/').strip_suffix("/api/v1") else {
+        return false;
+    };
+    let url = url.trim_end_matches('/');
+    crate::exec::https_origin_of(url).is_some()
+        && url.strip_suffix(".git").unwrap_or(url) == format!("{base}/{full}")
+}
+
 impl ForgejoForge<'_> {
     fn version_remote(&self, repo: &str) -> Result<GitEndpoint> {
         if !repo.eq_ignore_ascii_case(&self.resolved.repo) || self.resolved.clone_url.is_empty() {
             return Err(Error::Unsupported(
                 "version branch for another repository or missing clone URL".into(),
+            ));
+        }
+        #[cfg(any(test, feature = "test-util"))]
+        if std::path::Path::new(&self.resolved.clone_url).is_absolute()
+            && crate::forge::test_transport::CURRENT
+                .try_with(|_| ())
+                .is_ok()
+        {
+            return Ok(GitEndpoint::unauthenticated(
+                self.resolved.clone_url.clone(),
+            ));
+        }
+        if !writer_endpoint(
+            &self.resolved.clone_url,
+            &self.resolved.api_base,
+            &self.resolved.full_name(),
+        ) {
+            return Err(Error::Unsupported(
+                "version branch requires the working repository's authenticated HTTPS endpoint"
+                    .into(),
             ));
         }
         let token = self
@@ -187,5 +218,25 @@ impl ForgejoForge<'_> {
             return Err(invalid("release branch already exists at another head"));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::writer_endpoint;
+
+    #[test]
+    fn version_push_requires_the_writer_bound_https_repository() {
+        let api = "https://forge.example.test/prefix/api/v1";
+        let accepted = |url| writer_endpoint(url, api, "team/tool");
+        assert!(accepted("https://forge.example.test/prefix/team/tool.git"));
+        for url in [
+            "git@forge.example.test:team/tool.git",
+            "ssh://forge.example.test/team/tool.git",
+            "https://other.example.test/prefix/team/tool.git",
+            "https://forge.example.test/prefix/other/tool.git",
+        ] {
+            assert!(!accepted(url));
+        }
     }
 }

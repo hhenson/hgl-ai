@@ -463,6 +463,7 @@ impl Harness {
     fn pass_opts<'a>(&'a self, holder: &'a str) -> PassOpts<'a> {
         let now = *self.now.lock().unwrap();
         PassOpts {
+            expected: None,
             prepare: PrepareOpts {
                 repo: "alpha",
                 history: *self.history.lock().unwrap(),
@@ -1684,6 +1685,7 @@ async fn live_daily_release_tick_and_manual_trigger_recover_without_repeating_a_
         .fork
         .commit_file("next.txt", "later\n", "after the bound version");
     let bump = BumpBinding {
+        pr: None,
         next: "1.2.3".into(),
         tag: "v1.2.3".into(),
         landed: Some(h.m.clone()),

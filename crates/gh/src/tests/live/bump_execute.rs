@@ -69,6 +69,7 @@ struct Remote {
     fail_workflow: bool,
     wrong_formula: bool,
     missing_vars: bool,
+    tag_taken: bool,
 }
 struct Github(Arc<Mutex<Remote>>, &'static str);
 fn branch() -> String {
@@ -245,6 +246,7 @@ impl Gh for Github {
                     json!({"sha":x.trim_start_matches("git/commits/"),"tree":{"sha":TREE},"parents":[{"sha":BASE},{"sha":HEAD}]})
                 }
                 x if x.starts_with("issues?") && r.orphan_closed => json!([{"number":19}]),
+                x if x.starts_with("tags?") && r.tag_taken => json!([{"name":"v1.2.4"}]),
                 x if x.starts_with("tags?") || x.starts_with("issues?") => json!([]),
                 x if x.starts_with("actions/workflows?") => {
                     json!({"workflows":[{"id":4,"name":"Ship","state":"active","path":".github/workflows/ship.yml"}]})
@@ -723,9 +725,11 @@ async fn fork_bump_recovers_the_version_branch_and_hands_off_only_the_verified_m
     let fleet = Github(Arc::default(), "unused");
     let head = Arc::new(Mutex::new(None::<String>));
     let merged = Arc::new(Mutex::new(None::<String>));
+    let blocked = Arc::new(Mutex::new(false));
     let http = {
         let head = head.clone();
         let merged = merged.clone();
+        let blocked = blocked.clone();
         let branch = branch.clone();
         let base = base.clone();
         let tip = fork.path().join(&reference);
@@ -749,6 +753,11 @@ async fn fork_bump_recovers_the_version_branch_and_hands_off_only_the_verified_m
                 (Method::Get, "branches/main") => {
                     json!({"commit":{"id":merged.as_ref().unwrap_or(&base)}})
                 }
+                (Method::Get, "issues?state=open&type=all&limit=50")
+                    if *blocked.lock().unwrap() =>
+                {
+                    json!([{"id":23,"labels":[{"name":"release-blocker"}]}])
+                }
                 (Method::Get, "tags?limit=50" | "issues?state=open&type=all&limit=50") => json!([]),
                 (Method::Get, path) if path == format!("contents/VERSION?ref={base}") => {
                     blob("1.2.3\n")
@@ -762,10 +771,14 @@ async fn fork_bump_recovers_the_version_branch_and_hands_off_only_the_verified_m
                     blob("url \"{{url:linux}}\"\nsha256 \"{{sha256:linux}}\"\n")
                 }
                 (Method::Get, "pulls?state=all&limit=50") => {
+                    let mut other = pull.clone();
+                    other["number"] = json!(8);
+                    other["head"]["sha"] = json!(HEAD);
+                    other["base"]["ref"] = json!("maintenance");
                     if head.is_none() {
-                        json!([])
+                        json!([other])
                     } else {
-                        json!([pull])
+                        json!([other, pull])
                     }
                 }
                 (Method::Post, "pulls") => {
@@ -815,6 +828,28 @@ async fn fork_bump_recovers_the_version_branch_and_hands_off_only_the_verified_m
         .unwrap_err();
     assert!(error.to_string().contains("exact head"), "{error}");
     *head.lock().unwrap() = Some(commit.clone());
+    fleet.0.lock().unwrap().tag_taken = true;
+    let error = Box::pin(CURRENT.scope(http.clone(), run()))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("public release tag"), "{error}");
+    fleet.0.lock().unwrap().tag_taken = false;
+    *blocked.lock().unwrap() = true;
+    let error = Box::pin(CURRENT.scope(http.clone(), run()))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("release-blocker"), "{error}");
+    *blocked.lock().unwrap() = false;
+    let error = Box::pin(CURRENT.scope(
+        http.clone(),
+        run_bump(&owner, &fleet, &s, &b, options(entry, rev + 1), never),
+    ))
+    .await
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("original named configuration"),
+        "{error}"
+    );
     let tree = fork.tree_of(&commit).await.unwrap();
     let m = fork
         .commit_tree(&tree, &[&base, &commit], "merge", &identity, stamp)
@@ -826,11 +861,40 @@ async fn fork_bump_recovers_the_version_branch_and_hands_off_only_the_verified_m
         *merged.lock().unwrap() = Some(m.clone());
         b.state_put("landed.log", &format!("2026-11-30 tool #7 {m} release"))
             .await?;
-        Ok(true)
+        Err::<bool, _>(lost())
     };
-    let result = Box::pin(CURRENT.scope(
+    Box::pin(CURRENT.scope(
         http.clone(),
         run_bump(&owner, &fleet, &s, &b, options(entry, rev), land),
+    ))
+    .await
+    .unwrap_err();
+    let pending: crate::release_back::version::VersionRecord =
+        serde_json::from_slice(&b.build_get("bump.tool").await.unwrap().unwrap().value).unwrap();
+    assert!(pending.landed.is_none());
+    assert_eq!(pending.rest["pr"], 7);
+    let changed = CONFIG.replace("[[release]]", "[[release]]\nname=\"other\"");
+    let revision = release::import_config(&b, "tool", &changed, false)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut active = release::Config::parse("tool", &changed).unwrap();
+    Box::pin(CURRENT.scope(
+        http.clone(),
+        bump::recover_config(&s, "tool", None, &pending, &mut active, revision),
+    ))
+    .await
+    .unwrap();
+    let result = Box::pin(CURRENT.scope(
+        http.clone(),
+        run_bump(
+            &owner,
+            &fleet,
+            &s,
+            &b,
+            options(active.select("tool", None).unwrap(), revision),
+            never,
+        ),
     ))
     .await
     .unwrap();
@@ -841,7 +905,27 @@ async fn fork_bump_recovers_the_version_branch_and_hands_off_only_the_verified_m
             tag: "v1.2.4".into()
         }
     );
-    assert_eq!(Box::pin(CURRENT.scope(http, run())).await.unwrap(), result);
+    assert_eq!(
+        Box::pin(CURRENT.scope(http.clone(), run())).await.unwrap(),
+        result
+    );
+    *blocked.lock().unwrap() = true;
+    let port = bump::GhVersionPort::new(
+        &owner,
+        &fleet,
+        &s,
+        options(entry, rev).plan.release,
+        crate::guard::Guard::new(None, None),
+        Duration::ZERO,
+        bump::publication_target(&s, "tool").unwrap(),
+    )
+    .unwrap();
+    use crate::release_back::version::VersionPublicPort;
+    let error = CURRENT
+        .scope(http, port.before_release_back("tool"))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("release-blocker"), "{error}");
     let journal: Value =
         serde_json::from_slice(&b.build_get("bump.tool").await.unwrap().unwrap().value).unwrap();
     assert_eq!(journal["landed"], m);

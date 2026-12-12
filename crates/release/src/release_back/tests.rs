@@ -1027,6 +1027,7 @@ async fn bound_version_commit_caps_m_until_confirmed_or_superseded() {
     store.set_bump(
         "delta",
         BumpBinding {
+            pr: None,
             next: "2.0.0".into(),
             tag: "v2.0.0".into(),
             landed: Some(m_ver.clone()),
@@ -1074,6 +1075,7 @@ async fn bound_version_commit_caps_m_until_confirmed_or_superseded() {
     store.set_bump(
         "delta",
         BumpBinding {
+            pr: None,
             next: "2.0.0".into(),
             tag: "v2.0.0".into(),
             landed: Some(m_ver.clone()),
@@ -1093,6 +1095,7 @@ async fn bound_version_commit_caps_m_until_confirmed_or_superseded() {
     store.set_bump(
         "delta",
         BumpBinding {
+            pr: None,
             next: "2.0.0".into(),
             tag: "v2.0.0".into(),
             landed: Some(m_ver.clone()),
@@ -1309,6 +1312,7 @@ fn per_repo_profile_and_credential_isolation() {
         repos: BTreeMap::from([(
             "gamma".into(),
             ReleaseRepoConfig {
+                publication_token_file: None,
                 fork_url: Some("/srv/bare/gamma.git".into()),
                 public_url: None,
                 legacy_archive: None,
@@ -1715,6 +1719,7 @@ async fn live_nats_bus_store_round_trips_records_bumps_and_intake() {
     assert!(!r2.message.contains("Fixes #88"));
 
     let bump_bytes = serde_json::to_vec(&BumpBinding {
+        pr: None,
         next: "3.0.0".into(),
         tag: "v3.0.0".into(),
         landed: Some(r2.fork_commit.clone()),
@@ -2249,6 +2254,7 @@ async fn clone_url_override_preserves_api_metadata_and_limits_local_fallback() {
         repos: BTreeMap::from([(
             "alpha".into(),
             ReleaseRepoConfig {
+                publication_token_file: None,
                 fork_url: Some("https://mirror.example.invalid/acme/alpha.git".into()),
                 public_url: None,
                 legacy_archive: None,
@@ -2294,6 +2300,7 @@ async fn clone_url_override_preserves_api_metadata_and_limits_local_fallback() {
         repos: BTreeMap::from([(
             "alpha".into(),
             ReleaseRepoConfig {
+                publication_token_file: None,
                 fork_url: Some("https://mirror.example.invalid/acme/alpha.git".into()),
                 public_url: None,
                 legacy_archive: None,
@@ -2327,6 +2334,7 @@ async fn clone_url_override_preserves_api_metadata_and_limits_local_fallback() {
         repos: BTreeMap::from([(
             "alpha".into(),
             ReleaseRepoConfig {
+                publication_token_file: None,
                 fork_url: Some("/srv/local-fixture/alpha.git".into()),
                 public_url: None,
                 legacy_archive: None,
@@ -2871,6 +2879,7 @@ async fn api_profile_without_clone_url_preserves_metadata_under_local_and_https_
             repos: BTreeMap::from([(
                 "alpha".into(),
                 ReleaseRepoConfig {
+                    publication_token_file: None,
                     fork_url: Some(override_url.into()),
                     public_url: None,
                     legacy_archive: None,

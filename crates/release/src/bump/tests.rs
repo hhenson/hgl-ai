@@ -422,7 +422,19 @@ async fn execution_rejects_foreign_login_and_pull_identity_without_echoing_diagn
     let secret = "ghp_abcdefghijklmnopqrstuvwxyz";
     let gh = FakeGh::default().on("user", &json!({"login":secret}).to_string());
     let target = BumpRepo::resolve(&settings(), "test").unwrap();
-    let error = execute::owner(&gh, &target).await.unwrap_err().to_string();
+    let human = FakeGh::default().on("user", r#"{"login":"release-owner"}"#);
+    execute::owner(&human, &target, "release-owner")
+        .await
+        .unwrap();
+    assert!(
+        execute::owner(&human, &target, target.owner())
+            .await
+            .is_err()
+    );
+    let error = execute::owner(&gh, &target, target.owner())
+        .await
+        .unwrap_err()
+        .to_string();
     assert!(!error.contains(secret));
     let mut pr = json!({"user":{"login":"hhenson"},"head":{"ref":"release-bump/test","sha":MAIN,"repo":{"full_name":"hhenson/test"}},"base":{"ref":"main","repo":{"full_name":"hhenson/test"}}});
     for (pointer, tamper) in [
@@ -530,6 +542,9 @@ timeout = "10m"
     )
     .unwrap();
     let entry = config.select("tool", None).unwrap();
+    let mut release = hgl_ai_config::ReleaseConfig::default();
+    release.repos.insert("tool".into(), Default::default());
+    s.release_config = Some(release);
     let first = "repos/team/tool/tags?limit=50";
     let second = "repos/team/tool/tags?limit=50&page=2";
     for complete in [true, false] {
@@ -550,7 +565,10 @@ timeout = "10m"
             )
             .page(second, r#"[{"name":"v1.2.9"}]"#, 2, None);
         let http = Arc::new(http);
-        let gh = ReadOnly(exec::GhCli::no_github());
+        let gh = ReadOnly(FakeGh::default().on(
+            "repos/hhenson/tool/tags?per_page=100",
+            r#"[{"name":"v1.2.10"}]"#,
+        ));
         let result = CURRENT
             .scope(
                 http.clone(),
@@ -568,7 +586,7 @@ timeout = "10m"
         if complete {
             let plan = result.unwrap();
             assert_eq!(plan.main, MAIN);
-            assert_eq!(plan.tag, "v1.2.10");
+            assert_eq!(plan.tag, "v1.2.11");
         } else {
             assert!(result.is_err());
         }
@@ -621,4 +639,55 @@ async fn publication_recovers_the_pinned_configuration_and_refuses_a_profile_swi
             .is_err()
     );
     assert_eq!(gh.0.calls().len(), 1);
+}
+
+#[tokio::test]
+async fn publication_pins_the_effective_git_destinations() {
+    let mut s = settings();
+    let mut release = hgl_ai_config::ReleaseConfig::default();
+    release.repos.insert("tool".into(), Default::default());
+    s.release_config = Some(release);
+    let working = s.resolved_repo("tool");
+    let public = publication_target(&s, "tool").unwrap();
+    let record: crate::release_back::version::VersionRecord = serde_json::from_value(json!({
+        "next":"1.2.4", "tag":"v1.2.4","target":TargetIdentity::of(&working),
+        "public_target":TargetIdentity::of(&public),
+    }))
+    .unwrap();
+    let mut active = Config::parse("hgl-ai", CONFIG).unwrap();
+    let gh = FakeGh::default();
+    PublicationPlan::load(&gh, &s, "tool", &record, &mut active, 1)
+        .await
+        .unwrap();
+    let mapping = s
+        .release_config
+        .as_mut()
+        .unwrap()
+        .repos
+        .get_mut("tool")
+        .unwrap();
+    mapping.public_url = Some(public.clone_url.trim_end_matches(".git").into());
+    assert_ne!(
+        publication_target(&s, "tool").unwrap().clone_url,
+        public.clone_url
+    );
+    assert!(
+        PublicationPlan::load(&gh, &s, "tool", &record, &mut active, 1)
+            .await
+            .is_err()
+    );
+    let mapping = s
+        .release_config
+        .as_mut()
+        .unwrap()
+        .repos
+        .get_mut("tool")
+        .unwrap();
+    mapping.public_url = None;
+    mapping.fork_url = Some("https://other.example.test/team/tool.git".into());
+    assert!(
+        PublicationPlan::load(&gh, &s, "tool", &record, &mut active, 1)
+            .await
+            .is_err()
+    );
 }
