@@ -1504,8 +1504,11 @@ one build event.
   (redacted, at most 4 KiB) and, when a written rule retries it, `retry` (`cause`,
   `attempt`, `count`, `wait_secs`). A Claude turn that ends well but leaves no handoff
   is `crashed` with a `why` (hgl-ai#1864): the runtime stopped background tasks it left,
-  or an implementor's `assign`, `sendback` or build receipt turn sent no note, asked no
-  owner question and left no build pending. The bridge's Claude turns wait for
+  or an implementor's `assign`, `sendback` or build receipt turn sent no handoff note,
+  asked no owner question and left no build pending. A handoff note gives a seat work
+  (`assign`, `review`, `sendback`, `approved`) or goes to the controller as `ready`,
+  `blocked`, `done`, `receipt`, `question`, or a `note` that opens with `Ready:`,
+  `Blocked:`, `Done:`, `Receipt:` or `Signoff:`. The bridge's Claude turns wait for
   background tasks up to the turn's time limit. An `allowance-spent` event carries
   `ending: {"kind":"allowance-spent"}` and the same task, note and progress fields.
   A `failed` or `allowance-spent` event without its ending is refused. A note's final

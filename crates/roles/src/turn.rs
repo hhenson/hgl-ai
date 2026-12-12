@@ -3,6 +3,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use hgl_ai_config::RetryCause;
@@ -1030,6 +1031,7 @@ impl<B: BusApi> Execution<'_, B> {
             runtime: r.runtime.as_str().to_string(),
             controller: controller_seat,
             triage: seat.config().role == Role::Triage,
+            handed_on: Default::default(),
         };
         spec.env.push((
             hgl_ai_bridge::note_send::ENDPOINT_ENV.into(),
@@ -1200,9 +1202,9 @@ impl<B: BusApi> Execution<'_, B> {
         };
         drop(endpoint);
         draft.set_captured(captured);
-        let audit = record::read_audit(&dir);
-        let handed_off = record::handed_off(&dir, &audit);
-        draft.add_audit(audit);
+        draft.add_audit(record::read_audit(&dir));
+        // Tracked beside the audit, which is bounded for display (hgl-ai#1864).
+        let handed_off = turn_send.handed_on.load(Ordering::Relaxed) || record::left_pending(&dir);
         if seat.config().headless
             && !matches!(run.ended, Ended::CannotStart(_) | Ended::SpawnFailed(_))
         {
@@ -1514,7 +1516,9 @@ fn silent_ending(owes: bool, stderr_tail: &str) -> Option<&'static str> {
     if stopped {
         Some("no handoff: the runtime stopped background tasks the turn left running")
     } else {
-        owes.then_some("no handoff: the turn ended with no note, owner question or pending build")
+        owes.then_some(
+            "no handoff: the turn ended with no handoff note, owner question or pending build",
+        )
     }
 }
 
@@ -1691,7 +1695,7 @@ mod tests {
         let stopped = "note\nBackground tasks still running 10m after the last turn: a, b; \
                        stopping them. Set CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0\n";
         assert!(silent_ending(false, stopped).is_some_and(|w| w.contains("background tasks")));
-        assert!(silent_ending(true, "").is_some_and(|w| w.contains("no note")));
+        assert!(silent_ending(true, "").is_some_and(|w| w.contains("no handoff note")));
         assert_eq!(silent_ending(false, "Background tasks still running"), None);
         assert_eq!(silent_ending(false, ""), None);
     }

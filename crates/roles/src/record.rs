@@ -248,10 +248,10 @@ pub fn reset_audit(dir: &Path) {
     let _ = std::fs::remove_file(dir.join(PENDING_FILE));
 }
 
-/// Whether the turn handed its task on: it sent a note, or left a build or an owner
-/// question that starts another turn (hgl-ai#1864).
-pub fn handed_off(dir: &Path, audit: &[TurnAction]) -> bool {
-    dir.join(PENDING_FILE).exists() || audit.iter().any(|a| matches!(a, TurnAction::Note { .. }))
+/// Whether the turn left a build or an owner question that starts another turn
+/// (hgl-ai#1864).
+pub fn left_pending(dir: &Path) -> bool {
+    dir.join(PENDING_FILE).exists()
 }
 
 /// Read the CLI actions this turn appended, bounded in bytes, line length and count.

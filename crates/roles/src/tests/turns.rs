@@ -1219,19 +1219,37 @@ async fn a_claude_turn_that_leaves_no_handoff_is_a_failed_event() {
     let stopped = format!(
         "echo 'Background tasks still running 10m after the last turn; stopping them.' >&2; {ok}"
     );
-    let noted = format!(
-        r#"printf '%s\n' '{{"kind":"note","at":"20260101T000000Z","note_kind":"note","to":"claude"}}' >> "$HGL_AI_TASK_DIR/turn-audit.jsonl"; {stopped}"#
+    // A note sent as `hgl-ai note send` does, through the turn's endpoint.
+    let send = |to: &str, kind: &str, body: &str, then: &str| {
+        format!(
+            r#"bash -c 'exec 3<>"/dev/tcp/${{HGL_AI_NOTE_ENDPOINT%:*}}/${{HGL_AI_NOTE_ENDPOINT#*:}}" || exit 1
+printf "{{\"token\":\"%s\",\"draft\":{{\"to\":\"{to}\",\"kind\":\"{kind}\",\"body\":\"{body}\"}}}}\n" "$HGL_AI_NOTE_TOKEN" >&3
+read -r reply <&3; case $reply in *\"ok\"*) ;; *) echo "$reply" >&2; exit 1;; esac' && {then}"#
+        )
+    };
+    let ready = send("claude", "note", "Ready: demo#24 head abc", &stopped);
+    let blocked = send("claude", "blocked", "No SDK", &ok);
+    let aside = send("r1", "note", "Ready: for your information", &ok);
+    let progress = send("claude", "note", "Still looking", &ok);
+    // More audited actions before the Ready than the turn record keeps.
+    let long = format!(
+        r#"i=0; while [ $i -lt 200 ]; do echo '{{"kind":"status","at":"20260101T000000Z"}}' >> "$HGL_AI_TASK_DIR/turn-audit.jsonl"; i=$((i+1)); done; {}"#,
+        send("claude", "note", "Ready: demo#28", &ok)
     );
     let pending = format!(r#"echo build > "$HGL_AI_TASK_DIR/turn-pending"; {ok}"#);
-    let silent = "no handoff: the turn ended with no note, owner question or pending build";
+    let silent = "no handoff: the turn ended with no handoff note, owner question or pending build";
     let cut = "no handoff: the runtime stopped background tasks the turn left running";
     for (issue, kind, body, why) in [
         (20, Kind::Assign, &ok, Some(silent)),
         (21, Kind::Sendback, &ok, Some(silent)),
         (22, Kind::Question, &ok, None),
         (23, Kind::Question, &stopped, Some(cut)),
-        (24, Kind::Assign, &noted, None),
+        (24, Kind::Assign, &ready, None),
         (25, Kind::Assign, &pending, None),
+        (26, Kind::Assign, &blocked, None),
+        (27, Kind::Assign, &aside, Some(silent)),
+        (28, Kind::Assign, &long, None),
+        (29, Kind::Sendback, &progress, Some(silent)),
     ] {
         let mut h = harness();
         h.cfg.seats[0].binding = h.cfg.seats[1].binding.clone();
