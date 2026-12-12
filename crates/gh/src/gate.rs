@@ -5472,12 +5472,15 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         use tokio::time::Instant;
 
-        struct ReadBack {
-            gh: FakeGh,
+        const PENDING: &str = r#"{"status":"pending","details":{"uuid":"u-9"}}"#;
+        struct ReadBack<G> {
+            gate: G,
+            poll: &'static str,
+            polled: AtomicBool,
             stall: bool,
             read: AtomicBool,
         }
-        impl Gh for ReadBack {
+        impl<G: Gh> Gh for ReadBack<G> {
             crate::exec::fake::scripted_landing!();
 
             async fn exec(
@@ -5485,37 +5488,42 @@ mod tests {
                 args: Vec<String>,
                 stdin: Option<Vec<u8>>,
             ) -> Result<crate::exec::Output> {
-                if args.join(" ").ends_with("pulls/7")
-                    && self
-                        .gh
-                        .calls()
-                        .iter()
-                        .any(|c| c.contains("merge-async --input"))
-                {
+                let reply = |body: &str| {
+                    Ok(crate::exec::Output {
+                        ok: true,
+                        stdout: body.into(),
+                        stderr: String::new(),
+                    })
+                };
+                let call = args.join(" ");
+                if call.contains("merge-async --input") {
+                    return reply(PENDING);
+                }
+                if call.contains("merge-async/u-9") {
+                    self.polled.store(true, Ordering::SeqCst);
+                    return reply(self.poll);
+                }
+                if call.ends_with("pulls/7") && self.polled.load(Ordering::SeqCst) {
                     self.read.store(true, Ordering::SeqCst);
                     if self.stall {
                         return std::future::pending().await;
                     }
                 }
-                self.gh.exec(args, stdin).await
+                self.gate.exec(args, stdin).await
             }
         }
 
         let s = without_receipts(settings(), &[REPO]);
-        let pending = r#"{"status":"pending","details":{"uuid":"u-9"}}"#;
         for (poll, stall, expected) in [
-            (pending, false, Kind::Wait),
-            (pending, true, Kind::Wait),
+            (PENDING, false, Kind::Wait),
+            (PENDING, true, Kind::Wait),
             (MERGED_ASYNC, true, Kind::Partial),
             (MERGED_ASYNC, false, Kind::Partial),
         ] {
             let gh = ReadBack {
-                gh: fake_with(
-                    FakeGh::default()
-                        .on("merge-async --input", pending)
-                        .on("merge-async/u-9", poll),
-                    &["pr-open.json"],
-                ),
+                gate: fake().on("pulls/7", &fixture("pr-open.json")),
+                poll,
+                polled: AtomicBool::new(false),
                 stall,
                 read: AtomicBool::new(false),
             };
@@ -5534,12 +5542,7 @@ mod tests {
             .await
             .expect("the helper stop must not win")
             .unwrap();
-            assert!(
-                gh.gh
-                    .calls()
-                    .iter()
-                    .any(|call| call.contains("merge-async/u-9"))
-            );
+            assert!(gh.polled.load(Ordering::SeqCst));
             assert!(gh.read.load(Ordering::SeqCst));
             // A reported merge with a still-open PR retries until reconciliation expires.
             let fast = !stall && expected == Kind::Wait;

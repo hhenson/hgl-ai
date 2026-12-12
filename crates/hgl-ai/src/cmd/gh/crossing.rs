@@ -563,7 +563,12 @@ fn helper_result(result: anyhow::Result<i32>, release: lock::LeaseRelease) -> an
                 Ok(code) => {
                     Err(NotReady(format!("landing returned exit {code}, {cleanup}")).into())
                 }
-                Err(error) => Err(error.context(cleanup)),
+                Err(error) => {
+                    // The helper prints only Display. Put both facts in that
+                    // message and retain the typed cause for exit_code_for.
+                    let message = format!("{cleanup}. {error}");
+                    Err(error.context(message))
+                }
             }
         }
     }
@@ -679,15 +684,21 @@ mod tests {
             crate::cmd::EXIT_NOT_READY
         );
         assert!(error.to_string().contains("lease release unconfirmed"));
-        let partial = NotReady("PARTIAL, comment outstanding".into());
-        let error = helper_result(Err(partial.into()), Unconfirmed).unwrap_err();
-        assert_eq!(
-            crate::cmd::exit_code_for(&error),
-            crate::cmd::EXIT_NOT_READY
-        );
-        let report = format!("{error:#}");
-        assert!(report.contains("lease release unconfirmed"));
-        assert!(report.contains("PARTIAL, comment outstanding"));
+        for reason in [
+            "PARTIAL, comment outstanding",
+            "merge accepted, not done yet (request u-9) WAIT",
+            "landing interrupted by SIGTERM",
+        ] {
+            let error =
+                helper_result(Err(NotReady(reason.into()).into()), Unconfirmed).unwrap_err();
+            assert_eq!(
+                crate::cmd::exit_code_for(&error),
+                crate::cmd::EXIT_NOT_READY
+            );
+            let report = land::status_line(&error.to_string());
+            assert!(report.contains("lease release unconfirmed"), "{report}");
+            assert!(report.contains(reason), "{report}");
+        }
     }
 
     #[test]
