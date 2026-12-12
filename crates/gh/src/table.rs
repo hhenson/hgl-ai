@@ -68,6 +68,8 @@ pub struct Row {
 pub struct PrDetail {
     /// Check runs and status contexts passed (success, neutral, skipped) and in all.
     pub counts: Option<(u64, u64)>,
+    /// Lines added and deleted by the diff at the row's head, when the forge says.
+    pub lines: Option<(u64, u64)>,
 }
 
 /// The note signature a Ready's first line starts with: `[runtime]` and an optional `(seat)`.
@@ -605,6 +607,7 @@ pub(crate) fn pr_info(
             head: head.clone(),
             detail: PrDetail {
                 counts: p.checks.and_then(|c| c.counts),
+                lines: p.lines,
             },
         },
         branch: p.branch.clone(),
