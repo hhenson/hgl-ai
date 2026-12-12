@@ -1,13 +1,16 @@
 //! Guard against unintended Forgejo/GitHub issue closures from PR closing keywords
-//! (hgl-ai#1380).
+//! (hgl-ai#1380, hgl-ai#1787).
 //!
-//! Forgejo closes any issue named after a closing keyword (`close`, `closes`, `closed`,
-//! `fix`, `fixes`, `fixed`, `resolve`, `resolves`, `resolved`) and reopens any issue named
-//! after a reopen keyword (`reopen`, `reopens`, `reopened`), including inside negated prose
-//! (`"does not close #N"`, `"does not reopen #N"`) and across repositories (`"Fixes owner/repo#N"`).
+//! Forgejo acts on a reference only when a closing keyword (`close`, `closes`, `closed`, `fix`,
+//! `fixes`, `fixed`, `resolve`, `resolves`, `resolved`) or a reopen keyword (`reopen`,
+//! `reopens`, `reopened`) is directly followed by `#N` or `owner/repo#N`, and only for the first
+//! such item: `Fixes #1, #2` acts on `#1` alone. `repo#N` without an owner, a full issue URL,
+//! and every later item after one keyword name an issue without acting on it.
 //!
-//! A PR may only use non-negated closing keywords for issues it declares it closes: its
-//! task issue(s) or explicit `Closes-task:` lines in the PR body. Reopen keywords are always refused.
+//! A PR may only use non-negated closing keywords on the acting references it declares it
+//! closes: its task issue(s) or explicit `Closes-task:` lines in the PR body. Reopen keywords on
+//! acting references are always refused. Named references Forgejo does not act on are warnings
+//! and never block a merge.
 
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
@@ -135,6 +138,26 @@ pub enum ClosingKind {
     Reopen,
 }
 
+/// How a reference is written after its keyword.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefForm {
+    /// `#N` (this repository).
+    Number,
+    /// `owner/repo#N`.
+    OwnerRepo,
+    /// `repo#N`, with no owner.
+    ShortRepo,
+    /// A full issue or pull URL.
+    Url,
+}
+
+impl RefForm {
+    /// Only these forms can act, and only as the first item after a keyword.
+    fn can_act(self) -> bool {
+        matches!(self, Self::Number | Self::OwnerRepo)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClosingMatch {
     pub kind: ClosingKind,
@@ -142,27 +165,35 @@ pub struct ClosingMatch {
     pub phrase: String,
     pub context: String,
     pub negated: bool,
+    pub form: RefForm,
+    /// Forgejo acts on this reference: it is the first item after a keyword, written `#N` or
+    /// `owner/repo#N`. Other matches are named but not acted on.
+    pub acts: bool,
 }
 
-fn parse_ref_at(full_repo: &str, slice: &str) -> Option<(IssueRef, usize)> {
+fn parse_ref_at(full_repo: &str, slice: &str) -> Option<(IssueRef, usize, RefForm)> {
     if let Some(c) = REF_URL.captures(slice) {
         let num = c[3].parse::<u64>().ok()?;
         let issue = resolve_owner_repo(full_repo, &c[1], &c[2], num);
-        return Some((issue, c.get(0)?.end()));
+        return Some((issue, c.get(0)?.end(), RefForm::Url));
     }
     if let Some(c) = REF_OWNER_REPO.captures(slice) {
         let num = c[3].parse::<u64>().ok()?;
         let issue = resolve_owner_repo(full_repo, &c[1], &c[2], num);
-        return Some((issue, c.get(0)?.end()));
+        return Some((issue, c.get(0)?.end(), RefForm::OwnerRepo));
     }
     if let Some(c) = REF_REPO.captures(slice) {
         let num = c[2].parse::<u64>().ok()?;
         let issue = resolve_short_repo(full_repo, &c[1], num);
-        return Some((issue, c.get(0)?.end()));
+        return Some((issue, c.get(0)?.end(), RefForm::ShortRepo));
     }
     if let Some(c) = REF_BARE.captures(slice) {
         let num = c[1].parse::<u64>().ok()?;
-        return Some((IssueRef::new(full_repo, num), c.get(0)?.end()));
+        return Some((
+            IssueRef::new(full_repo, num),
+            c.get(0)?.end(),
+            RefForm::Number,
+        ));
     }
     None
 }
@@ -222,7 +253,7 @@ pub fn find_closing_matches(full_repo: &str, text: &str) -> Vec<ClosingMatch> {
                 };
                 cursor + sep.end()
             };
-            let Some((issue, ref_len)) = parse_ref_at(full_repo, &text[ref_start..]) else {
+            let Some((issue, ref_len, form)) = parse_ref_at(full_repo, &text[ref_start..]) else {
                 break;
             };
             let abs_end = ref_start + ref_len;
@@ -245,6 +276,8 @@ pub fn find_closing_matches(full_repo: &str, text: &str) -> Vec<ClosingMatch> {
                 phrase,
                 context,
                 negated,
+                form,
+                acts: first && form.can_act(),
             });
             cursor = abs_end;
             last_end = abs_end;
@@ -257,6 +290,15 @@ pub fn find_closing_matches(full_repo: &str, text: &str) -> Vec<ClosingMatch> {
         };
     }
     matches
+}
+
+/// `#N` for this repository, `owner/repo#N` for another: the form Forgejo acts on.
+fn linked_ref(full_repo: &str, issue: &IssueRef) -> String {
+    if issue.full_repo == full_repo {
+        format!("#{}", issue.number)
+    } else {
+        format!("{}#{}", issue.full_repo, issue.number)
+    }
 }
 
 fn format_violation(source: &str, m: &ClosingMatch) -> String {
@@ -289,22 +331,70 @@ fn format_violation(source: &str, m: &ClosingMatch) -> String {
     }
 }
 
+/// Warning for a named reference that Forgejo will not act on (hgl-ai#1787).
+fn format_warning(full_repo: &str, source: &str, m: &ClosingMatch) -> String {
+    let verb = match m.kind {
+        ClosingKind::Close => "close",
+        ClosingKind::Reopen => "reopen",
+    };
+    let target = linked_ref(full_repo, &m.issue);
+    let (reason, fix) = match m.form {
+        RefForm::Url => ("by URL", format!("write `{target}`")),
+        RefForm::ShortRepo => ("without an owner", format!("write `{target}`")),
+        RefForm::Number | RefForm::OwnerRepo => (
+            "after another item under one keyword",
+            format!("repeat the keyword before `{target}`"),
+        ),
+    };
+    format!(
+        "{source} names \"{}\" {reason}; Forgejo will not {verb} it — {fix}",
+        m.phrase
+    )
+}
+
 fn short_sha(sha: &str) -> &str {
     let end = sha.char_indices().nth(12).map_or(sha.len(), |(idx, _)| idx);
     &sha[..end]
 }
 
-/// Check PR body, optional title, and commit `(sha, message)` pairs entering `main` for
-/// closing/reopen keywords that are negated, reopen an issue, or target issues outside `declared`.
-pub fn check_landing_closing_keywords(
+fn join_capped(items: Vec<String>) -> Option<String> {
+    if items.is_empty() {
+        return None;
+    }
+    let total = items.len();
+    let shown: Vec<String> = items.into_iter().take(MAX_REPORTED).collect();
+    if total > MAX_REPORTED {
+        Some(format!(
+            "{}; (+{} more)",
+            shown.join("; "),
+            total - MAX_REPORTED
+        ))
+    } else {
+        Some(shown.join("; "))
+    }
+}
+
+/// What a PR body, title and commit set says about closing. A refusal blocks the merge; warnings
+/// name references Forgejo will not act on and never block.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ClosingFindings {
+    pub refusal: Option<String>,
+    pub warnings: Option<String>,
+}
+
+/// Check PR body, optional title, and commit `(sha, message)` pairs entering `main` for closing
+/// and reopen keywords. Acting references that are negated, reopen an issue, or target issues
+/// outside `declared` are refusals; named references Forgejo does not act on are warnings.
+pub fn closing_findings(
     full_repo: &str,
     body: &str,
     title: Option<&str>,
     commits: &[(String, String)],
     declared: &[IssueRef],
-) -> Option<String> {
+) -> ClosingFindings {
     let declared_set: BTreeSet<&IssueRef> = declared.iter().collect();
     let mut violations = Vec::new();
+    let mut warnings = Vec::new();
     let pr_sources = [
         ("PR body".to_owned(), body),
         (
@@ -323,40 +413,41 @@ pub fn check_landing_closing_keywords(
         )
     {
         for m in find_closing_matches(full_repo, text) {
-            if m.negated || m.kind == ClosingKind::Reopen || !declared_set.contains(&m.issue) {
+            if !m.acts {
+                warnings.push(format_warning(full_repo, &source, &m));
+            } else if m.negated || m.kind == ClosingKind::Reopen || !declared_set.contains(&m.issue)
+            {
                 violations.push(format_violation(&source, &m));
             }
         }
     }
-    if violations.is_empty() {
-        return None;
-    }
-    let total = violations.len();
-    let shown: Vec<String> = violations.into_iter().take(MAX_REPORTED).collect();
-    if total > MAX_REPORTED {
-        Some(format!(
-            "{}; (+{} more)",
-            shown.join("; "),
-            total - MAX_REPORTED
-        ))
-    } else {
-        Some(shown.join("; "))
+    ClosingFindings {
+        refusal: join_capped(violations),
+        warnings: join_capped(warnings),
     }
 }
 
-/// Check PR body (and optional title) for closing/reopen keywords that are negated, reopen an
-/// issue, or target issues outside `declared`. Returns `Some(reason)` when the merge must be refused.
-pub fn check_pr_closing_keywords(
+/// Refusal reason for the landing check, or `None` when the merge may proceed.
+pub fn check_landing_closing_keywords(
     full_repo: &str,
     body: &str,
     title: Option<&str>,
+    commits: &[(String, String)],
     declared: &[IssueRef],
 ) -> Option<String> {
-    check_landing_closing_keywords(full_repo, body, title, &[], declared)
+    closing_findings(full_repo, body, title, commits, declared).refusal
 }
 
-/// Write-time warning when creating or updating a PR whose body or title contains a
-/// closing keyword that is negated or targets an undeclared issue.
+fn combined(findings: ClosingFindings) -> Option<String> {
+    match (findings.refusal, findings.warnings) {
+        (Some(refusal), Some(warnings)) => Some(format!("{refusal}; {warnings}")),
+        (refusal, warnings) => refusal.or(warnings),
+    }
+}
+
+/// Write-time warning when creating or updating a PR whose body or title has a closing keyword
+/// that is negated, reopens an issue, targets an undeclared issue, or names a reference Forgejo
+/// will not act on.
 pub fn pr_write_warning(
     full_repo: &str,
     branch: &str,
@@ -368,10 +459,16 @@ pub fn pr_write_warning(
     if let Some(task) = branch_task_issue(full_repo, branch, branch_prefix, Some(full_repo)) {
         declared.push(task);
     }
-    check_pr_closing_keywords(full_repo, body, Some(title), &declared)
+    combined(closing_findings(
+        full_repo,
+        body,
+        Some(title),
+        &[],
+        &declared,
+    ))
 }
 
-/// Emit a write-time warning when opening a PR with a negated, reopen, or undeclared closing keyword.
+/// Emit a write-time warning when opening a PR with a closing keyword that needs a warning.
 pub fn warn_pr_open(full_repo: &str, branch_prefix: &str, request: &super::NewPullRequest) {
     if let Some(warning) = pr_write_warning(
         full_repo,
@@ -386,7 +483,7 @@ pub fn warn_pr_open(full_repo: &str, branch_prefix: &str, request: &super::NewPu
 
 /// Emit a write-time warning when retitling a PR to a title with a closing keyword.
 pub fn warn_pr_retitle(full_repo: &str, number: u64, title: &str) {
-    if let Some(warning) = check_pr_closing_keywords(full_repo, "", Some(title), &[]) {
+    if let Some(warning) = combined(closing_findings(full_repo, "", Some(title), &[], &[])) {
         tracing::warn!("{full_repo}#{number}: {warning}");
     }
 }
@@ -397,38 +494,43 @@ mod tests {
 
     const FULL: &str = "hhenson/hgl-compiler";
 
+    fn refusal(
+        full: &str,
+        body: &str,
+        title: Option<&str>,
+        declared: &[IssueRef],
+    ) -> Option<String> {
+        check_landing_closing_keywords(full, body, title, &[], declared)
+    }
+
+    fn warnings(full: &str, body: &str, declared: &[IssueRef]) -> Option<String> {
+        closing_findings(full, body, None, &[], declared).warnings
+    }
+
     #[test]
     fn negated_closing_keyword_in_body_is_refused_with_phrase_quoted() {
         let declared = [IssueRef::new(FULL, 1039)];
         let body = "Implements **#1039 F1 step 1 only**. This is the first Chain A change; it does not close #1039 and deliberately leaves callback memoization unchanged.";
-        let err = check_pr_closing_keywords(FULL, body, None, &declared).unwrap();
+        let err = refusal(FULL, body, None, &declared).unwrap();
         assert!(err.contains("\"it does not close #1039\""), "{err}");
         assert!(err.contains("\"close #1039\""), "{err}");
         assert!(err.contains("hhenson/hgl-compiler#1039"), "{err}");
 
         // Exact acceptance fixture: "does not close #N"
-        let simple =
-            check_pr_closing_keywords(FULL, "does not close #42", None, &declared).unwrap();
+        let simple = refusal(FULL, "does not close #42", None, &declared).unwrap();
         assert!(simple.contains("\"does not close #42\""), "{simple}");
     }
 
     #[test]
     fn declared_task_and_closes_task_pass() {
         let declared = [IssueRef::new(FULL, 1380)];
+        assert_eq!(refusal(FULL, "Closes #1380", None, &declared), None);
         assert_eq!(
-            check_pr_closing_keywords(FULL, "Closes #1380", None, &declared),
+            refusal(FULL, "Closes hhenson/hgl-compiler#1380", None, &declared),
             None
         );
         assert_eq!(
-            check_pr_closing_keywords(FULL, "Closes hhenson/hgl-compiler#1380", None, &declared),
-            None
-        );
-        assert_eq!(
-            check_pr_closing_keywords(FULL, "Closes hgl-compiler#1380", None, &declared),
-            None
-        );
-        assert_eq!(
-            check_pr_closing_keywords(FULL, "No functional change, closes #1380.", None, &declared),
+            refusal(FULL, "No functional change, closes #1380.", None, &declared),
             None
         );
 
@@ -436,10 +538,8 @@ mod tests {
             "Closes-task: #1039, hhenson/hgl-ai#55\nFixes #1039 and resolves hhenson/hgl-ai#55.";
         let mut all_declared = declared.to_vec();
         all_declared.extend(parse_closes_task_fields(FULL, extra_body));
-        assert_eq!(
-            check_pr_closing_keywords(FULL, extra_body, None, &all_declared),
-            None
-        );
+        assert_eq!(refusal(FULL, extra_body, None, &all_declared), None);
+        assert_eq!(warnings(FULL, extra_body, &all_declared), None);
     }
 
     #[test]
@@ -448,22 +548,108 @@ mod tests {
         for body in [
             "Closes #1039",
             "Fixes hhenson/hgl-ai#1380",
-            "Resolves hgl-ai#1380",
             "Fixes other/repo!12",
-            "Closes https://hg-linux192.tail30a992.ts.net/forge/hhenson/hgl-ai/issues/993",
-            "Closes #1380, #1039",
         ] {
-            let err = check_pr_closing_keywords(FULL, body, None, &declared)
+            let err = refusal(FULL, body, None, &declared)
                 .unwrap_or_else(|| panic!("expected refusal for {body:?}"));
             assert!(err.contains("undeclared issue"), "{body}: {err}");
         }
+    }
+
+    /// hgl-ai#1787 case 1: `repo#N` without an owner closes nothing, even when the PR is in
+    /// that repository and the issue is declared.
+    #[test]
+    fn short_repo_reference_is_warned_not_refused() {
+        let repo = "hhenson/hgl_std";
+        let declared = [IssueRef::new(repo, 16)];
+        assert_eq!(refusal(repo, "Closes hgl_std#16", None, &declared), None);
+        assert_eq!(refusal(repo, "Closes hgl_std#16", None, &[]), None);
+        let warn = warnings(repo, "Closes hgl_std#16", &declared).unwrap();
+        assert!(
+            warn.contains("\"Closes hgl_std#16\" without an owner"),
+            "{warn}"
+        );
+        assert!(warn.contains("write `#16`"), "{warn}");
+
+        // Branch-declared task: still warned, never refused.
+        let write =
+            pr_write_warning(repo, "codex/q16-fix", "codex/", "Closes hgl_std#16.", "Std").unwrap();
+        assert!(write.contains("without an owner"), "{write}");
+        assert!(!write.contains("undeclared"), "{write}");
+
+        // `owner/repo#N` is the form that acts: undeclared, it is refused.
+        let err = refusal(repo, "Closes hhenson/hgl_std#16", None, &[]).unwrap();
+        assert!(err.contains("undeclared issue hhenson/hgl_std#16"), "{err}");
+        assert_eq!(
+            refusal(repo, "Closes hhenson/hgl_std#16", None, &declared),
+            None
+        );
+    }
+
+    /// hgl-ai#1787 case 2: `Fixes #a, #b, #c` acts on `#a` only.
+    #[test]
+    fn later_items_after_one_keyword_are_warned_not_refused() {
+        let repo = "hhenson/hgraph";
+        let body = "Fixes #2084, #2085, #2088";
+        // Only the first item acts, so only it needs a declaration.
+        let declared = [IssueRef::new(repo, 2084)];
+        assert_eq!(refusal(repo, body, None, &declared), None);
+        let warn = warnings(repo, body, &declared).unwrap();
+        assert!(warn.contains("repeat the keyword before `#2085`"), "{warn}");
+        assert!(warn.contains("repeat the keyword before `#2088`"), "{warn}");
+        assert_eq!(warn.matches("after another item").count(), 2, "{warn}");
+
+        // Named but undeclared later items never refuse, even when declared.
+        let all = [IssueRef::new(repo, 2084), IssueRef::new(repo, 2085)];
+        assert_eq!(refusal(repo, "Fixes #2084, #2085", None, &all), None);
+        assert!(warnings(repo, "Fixes #2084, #2085", &all).is_some());
+
+        // The first item still refuses when undeclared.
+        let err = refusal(
+            repo,
+            "Fixes #2084, #2085",
+            None,
+            &[IssueRef::new(repo, 2085)],
+        )
+        .unwrap();
+        assert!(
+            err.contains("undeclared issue hhenson/hgraph#2084"),
+            "{err}"
+        );
+
+        // A single declared item is clean.
+        assert_eq!(refusal(repo, "Fixes #2084", None, &declared), None);
+        assert_eq!(warnings(repo, "Fixes #2084", &declared), None);
+    }
+
+    /// hgl-ai#1787 case 3: a full issue URL closes nothing, even for an issue of this repository.
+    #[test]
+    fn full_url_reference_is_warned_not_refused() {
+        let repo = "hhenson/hgl_spec";
+        let url = "https://forge.example.test/forge/hhenson/hgl_spec/issues/448";
+        let body = format!("Closes {url}");
+        let declared = [IssueRef::new(repo, 448)];
+        assert_eq!(refusal(repo, &body, None, &declared), None);
+        assert_eq!(refusal(repo, &body, None, &[]), None);
+        let warn = warnings(repo, &body, &declared).unwrap();
+        assert!(warn.contains("by URL"), "{warn}");
+        assert!(warn.contains("write `#448`"), "{warn}");
+    }
+
+    #[test]
+    fn reopen_reference_that_is_not_acted_on_is_warned() {
+        let repo = "hhenson/hgl_std";
+        assert_eq!(refusal(repo, "Reopens hgl_std#16", None, &[]), None);
+        let warn = warnings(repo, "Reopens hgl_std#16", &[]).unwrap();
+        assert!(warn.contains("Forgejo will not reopen it"), "{warn}");
     }
 
     #[test]
     fn non_closing_prose_passes() {
         let declared = [IssueRef::new(FULL, 1380)];
         let body = "Part of #1039. See hhenson/hgl-ai#993. For #1040. Fixes a bug in the parser.";
-        assert_eq!(check_pr_closing_keywords(FULL, body, None, &declared), None);
+        assert_eq!(refusal(FULL, body, None, &declared), None);
+        assert_eq!(warnings(FULL, body, &declared), None);
     }
 
     #[test]
@@ -497,7 +683,7 @@ mod tests {
         let body = format!(
             "does not close #99 with token=ghp_1234567890abcdef1234567890abcdef {long_tail}"
         );
-        let err = check_pr_closing_keywords(FULL, &body, None, &[]).unwrap();
+        let err = refusal(FULL, &body, None, &[]).unwrap();
         assert!(!err.contains("ghp_1234567890"), "{err}");
         assert!(err.len() < 400, "{err}");
     }
@@ -562,16 +748,13 @@ mod tests {
     fn long_same_clause_negation_is_refused_and_cross_clause_legit_closure_passes() {
         let declared = [IssueRef::new(FULL, 1039), IssueRef::new(FULL, 1380)];
         let long_negation = "We are not planning right now to fix #1039 in this PR";
-        let err = check_pr_closing_keywords(FULL, long_negation, None, &declared).unwrap();
+        let err = refusal(FULL, long_negation, None, &declared).unwrap();
         assert!(err.contains("has negated closing keyword"), "{err}");
         assert!(err.contains("\"fix #1039\""), "{err}");
 
         let legitimate =
             "Does not touch callback cache; closes #1380.\n\nNo functional change, closes #1380.";
-        assert_eq!(
-            check_pr_closing_keywords(FULL, legitimate, None, &declared),
-            None
-        );
+        assert_eq!(refusal(FULL, legitimate, None, &declared), None);
     }
 
     #[test]
@@ -583,7 +766,7 @@ mod tests {
             "Reopened hhenson/hgl-ai#1039",
             "Does not reopen #1380",
         ] {
-            let err = check_pr_closing_keywords(FULL, body, None, &declared)
+            let err = refusal(FULL, body, None, &declared)
                 .unwrap_or_else(|| panic!("expected reopen refusal for {body:?}"));
             assert!(err.contains("reopen"), "{body}: {err}");
         }
@@ -619,7 +802,7 @@ mod tests {
             "Summary",
             None,
             &[(
-                sha,
+                sha.clone(),
                 "We are not planning right now to fix #1380 in this commit.".into(),
             )],
             &declared,
@@ -627,5 +810,19 @@ mod tests {
         .unwrap();
         assert!(negated.contains("commit abcdef123456"), "{negated}");
         assert!(negated.contains("has negated closing keyword"), "{negated}");
+
+        // A named-but-not-acted-on commit reference is a warning, not a refusal.
+        let findings = closing_findings(
+            FULL,
+            "Summary",
+            None,
+            &[(
+                sha,
+                "Part 1\n\nCloses hhenson/hgl-compiler#1039 and hgl-compiler#7.".into(),
+            )],
+            &declared,
+        );
+        assert!(findings.refusal.unwrap().contains("undeclared issue"));
+        assert!(findings.warnings.unwrap().contains("without an owner"));
     }
 }
