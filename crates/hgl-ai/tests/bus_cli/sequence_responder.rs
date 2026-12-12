@@ -895,6 +895,63 @@ async fn transfer_fixture(accounts: bool) -> TransferFixture {
     }
 }
 
+#[tokio::test]
+async fn publication_gates_after_reservation_preserve_one_recoverable_start() {
+    let f = transfer_fixture(false).await;
+    let key = hgl_ai_gh::sequence::key(&f.responder.task);
+    f.bus
+        .state_create(&key, &f.record.to_string())
+        .await
+        .unwrap();
+    f.bus.tree_del(&f.tree.key()).await.unwrap();
+    let hold = r#"{"next":2,"holds":[{"id":1,"reason":"maintenance","by":"controller","at":"20261207T175939Z"}]}"#;
+    for (gate, value, clear, code) in [
+        ("dispatch.hold", hold, "{}", "dispatch_hold"),
+        ("mode", "drain", "normal", "drain"),
+    ] {
+        // Stop immediately before the durable Publishing CAS, after the initial checks.
+        let pause = f.responder.bus.pause_write_fixture(&key, 0);
+        let mut publisher = Box::pin(f.responder.pass(false));
+        tokio::select! {
+            _ = pause.wait() => {}
+            result = &mut publisher => panic!("missing Publishing CAS: {result:?}"),
+        }
+        f.bus.state_put(gate, value).await.unwrap();
+        let (_, blocked) = tokio::join!(pause.wait(), publisher);
+        assert!(
+            matches!(&blocked, Outcome::Blocked {codes, ..} if codes == &[code]),
+            "{blocked:?}"
+        );
+        let saved = f.bus.state_get(&key).await.unwrap().unwrap();
+        let saved: Value = serde_json::from_str(&saved.value).unwrap();
+        assert_eq!(saved["intent"]["delivery"]["state"], "publishing");
+        assert_eq!(
+            saved["intent"]["message_id"],
+            f.record["intent"]["message_id"]
+        );
+        assert!(
+            inbox(&f.bus, "w1")
+                .await
+                .iter()
+                .all(|n| n.note.kind != Kind::Assign)
+        );
+        f.bus.state_put(gate, clear).await.unwrap();
+    }
+    let Outcome::Queued { seq, .. } = f.responder.pass(false).await else {
+        panic!("the unblocked reservation should recover")
+    };
+    let _ = f.responder.pass(false).await;
+    let notes = inbox(&f.bus, "w1").await;
+    assert_eq!(
+        notes
+            .iter()
+            .filter(|n| n.note.kind == Kind::Assign)
+            .map(|n| n.seq)
+            .collect::<Vec<_>>(),
+        [seq]
+    );
+}
+
 impl TransferFixture {
     // Capture the actual reservation between broker acceptance and the queued CAS.
     async fn publish(&self) -> (String, u64) {

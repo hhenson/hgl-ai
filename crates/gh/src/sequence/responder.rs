@@ -591,12 +591,11 @@ impl<F: Forge> TaskSequence<'_, F> {
         settings: &Settings,
         recipient: &Seat,
         revision: u64,
-        now: DateTime<Utc>,
     ) -> Result<Option<ClaimStop>> {
-        let blocks = self.publication_blocks(settings, now, recipient).await;
         if self.bus.state_last(&key(self.task)).await?.1 != revision {
             return Ok(Some(ClaimStop::Changed));
         }
+        let blocks = self.publication_blocks(settings, recipient, Utc::now).await;
         Ok((!blocks.is_empty())
             .then(|| ClaimStop::Blocked(blocks.iter().map(Reported::from).collect())))
     }
@@ -629,8 +628,7 @@ impl<F: Forge> TaskSequence<'_, F> {
             }
             let note = self.instruction(&sequence, &started)?;
             let recheck = Box::pin(self.check_claim(settings, &sequence, revision, now));
-            let hub_gates =
-                Box::pin(self.check_hub_gates(settings, &started.recipient, revision, now));
+            let hub_gates = Box::pin(self.check_hub_gates(settings, &started.recipient, revision));
             let publish = async {
                 // Only reserve the broker position after both guards pass.
                 // The CAS fences edits and lets a transfer close this position.
@@ -644,10 +642,20 @@ impl<F: Forge> TaskSequence<'_, F> {
                 lease.refresh().await?;
                 revision = self.save(&publishing, revision).await?;
                 lease.refresh().await?;
-                Ok(self
-                    .bus
-                    .send_with_id_after(&note, &started.message_id, &position)
-                    .await?)
+                // The reservation CAS can stall after the first gate read.
+                // Leave Publishing intact on refusal so the next pass fences
+                // and reconciles this exact position before it retries.
+                if let Some(stop) = self
+                    .check_hub_gates(settings, &started.recipient, revision)
+                    .await?
+                {
+                    return Ok(Admission::Refused(stop));
+                }
+                Ok(Admission::Sent(
+                    self.bus
+                        .send_with_id_after(&note, &started.message_id, &position)
+                        .await?,
+                ))
             };
             let attempt = if note.kind == Kind::Assign {
                 let dispatch = crate::cap::Dispatch::new(
@@ -678,7 +686,7 @@ impl<F: Forge> TaskSequence<'_, F> {
             } else if let Some(stop) = hub_gates.await? {
                 Admission::Refused(stop)
             } else {
-                Admission::Sent(publish.await?)
+                publish.await?
             };
             let seq = match attempt {
                 Admission::Sent(receipt) => receipt.seq,

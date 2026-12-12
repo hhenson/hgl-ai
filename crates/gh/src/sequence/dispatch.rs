@@ -307,18 +307,19 @@ impl<F: Forge> TaskSequence<'_, F> {
     pub(super) async fn publication_blocks(
         &self,
         settings: &Settings,
-        now: DateTime<Utc>,
         seat: &Seat,
+        now: impl Fn() -> DateTime<Utc>,
     ) -> Vec<Block> {
-        let mut checks = Checks {
-            now,
-            reasons: vec![],
-        };
-        let (mode, holds, hosts) = tokio::join!(
+        let hosts = self.bus.dispatch_hosts(now()).await;
+        let (mode, holds) = tokio::join!(
             self.bus.state_get("mode"),
             self.bus.state_get(dispatch_hold::KEY),
-            self.bus.dispatch_hosts(now),
         );
+        // A heartbeat can advance during the pass, even during the host read.
+        let mut checks = Checks {
+            now: now(),
+            reasons: vec![],
+        };
         match mode {
             Ok(mode) => checks.mode(mode.as_ref()),
             Err(_) => checks.unavailable("HGL_STATE/mode"),

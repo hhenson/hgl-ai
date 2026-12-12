@@ -270,3 +270,47 @@ fn serving_seat_turn_drain_and_heartbeat_age_clear_independently() {
     assert!(duplicate.serving(&[host.clone(), host], &seat).is_none());
     assert_eq!(codes(&duplicate), ["seat_unavailable"]);
 }
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn publication_judges_a_refreshed_heartbeat_at_read_completion() {
+    use crate::live_tests::{bus, hub};
+    use hgl_ai_bus::{ScriptedClock, TickClock};
+
+    let Some(hub) = hub() else { return };
+    let bus = bus(&hub).await;
+    let settings = crate::testutil::settings();
+    let gh = crate::exec::fake::FakeGh::default();
+    let forge = crate::forge::for_repo(&gh, &settings, "demo").unwrap();
+    let task = TaskKey {
+        repo: "demo".into(),
+        issue: 7,
+    };
+    let sequence = TaskSequence {
+        bus: &bus,
+        forge: &forge,
+        task: &task,
+        full_repo: &settings.full("demo"),
+        target_branch: "main",
+        branch_prefix: "codex/",
+    };
+    let seat = Seat::new("w1").unwrap();
+    let clock = ScriptedClock::new(parse_stamp(AT).unwrap().timestamp());
+    let heartbeat = parse_stamp(AT).unwrap() + TimeDelta::seconds(1);
+    bus.host_put(&serde_json::from_value(json!({
+        "host":"host-a", "updated_at":utc_stamp(heartbeat), "memcap_gb":32, "work_root_free_gb":100,
+        "seats":[{"seat":"w1","role":"implementor","runtime":"codex","family":"gpt","model":"test-model"}]
+    })).unwrap()).await.unwrap();
+    // The host read starts at AT and returns a heartbeat written a second later.
+    let now = || {
+        let at = clock.now_secs();
+        clock.advance(1);
+        DateTime::from_timestamp(at, 0).unwrap()
+    };
+    let blocks = sequence.publication_blocks(&settings, &seat, now).await;
+    assert!(blocks.is_empty(), "{blocks:?}");
+    clock.set(heartbeat.timestamp() + HOSTS_TTL.as_secs() as i64);
+    let stale = sequence.publication_blocks(&settings, &seat, now).await;
+    assert_eq!(stale.len(), 1);
+    assert_eq!(stale[0].code, "record_unavailable");
+}
