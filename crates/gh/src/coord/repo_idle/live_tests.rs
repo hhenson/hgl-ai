@@ -377,15 +377,16 @@ async fn assign_holds_the_lease_until_publish_returns_and_logs_attempts() {
     note.issue = 99;
     let dispatch = crate::cap::Dispatch::new(&s, &bus, crate::exec::GhLaunch::Unattended);
     let key = "lock.dispatch.assign";
-    let result = dispatch
-        .send(&note, Some("extra slot"), Some("extra task"), async {
+    let result = Box::pin(
+        dispatch.send(&note, Some("extra slot"), Some("extra task"), async {
             assert!(matches!(
                 bus.lock_acquire(key, "other").await,
                 Err(hgl_ai_bus::BusError::Held { .. })
             ));
             Err(hgl_ai_bus::BusError::Nats("no acknowledgement".into()))
-        })
-        .await;
+        }),
+    )
+    .await;
     assert!(matches!(result,Err(e) if e.to_string().contains("no acknowledgement")));
     bus.lock_acquire(key, "other")
         .await

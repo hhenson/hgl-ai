@@ -824,8 +824,46 @@ async fn transfer_fixture(accounts: bool) -> TransferFixture {
     bus.tree_put(&tree).await.unwrap();
     let fixture = Arc::new(Fixture::default());
     *fixture.parent.lock().unwrap() = json!({"number":7,"state":"open","labels":[]});
+    fixture.pull(41, HEAD, Some(MERGE));
+    fixture
+        .labels
+        .lock()
+        .unwrap()
+        .extend([(7, json!([])), (41, json!([]))]);
     configure_forge(&hub, &serve(fixture.clone()).await);
     let cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
+    bus.state_put(
+        hgl_ai_proto::usage_dispatch::KEY,
+        r#"{"guards":{},"reservations":[]}"#,
+    )
+    .await
+    .unwrap();
+    let seats = ["w1", "w2"].map(|seat| {
+        json!({
+            "seat":seat,"role":"implementor","runtime":"claude","family":"claude",
+            "model":"test-fable","profile":"test-profile"
+        })
+    });
+    bus.host_put(&serde_json::from_value(json!({
+        "host":"test-host","seats":seats,"memcap_gb":32,"work_root_free_gb":100,"updated_at":utc_now_stamp()
+    })).unwrap()).await.unwrap();
+    // A fresh assign for w1 follows the predecessor's confirmed cleanup.
+    let mut landed = Note::new(
+        Seat::new("controller").unwrap(),
+        Seat::broadcast(),
+        Kind::Landed,
+        "Landed: alpha#41\n",
+    );
+    landed.repo = Some("alpha".into());
+    landed.issue = 7;
+    landed.pr = Some(41);
+    landed.head = Some(HEAD.into());
+    landed.branch = Some("codex/q7-item-41".into());
+    landed.base = Some(MERGE.into());
+    let end = bus.send(&landed).await.unwrap().seq;
+    bus.ended_put(&Seat::new("w1").unwrap(), &task, end)
+        .await
+        .unwrap();
     let responder = Responder {
         bus: Bus::connect_with(&hub.url, parse_credential(&coord).unwrap())
             .await
@@ -865,6 +903,8 @@ impl TransferFixture {
             .state_create(&key, &self.record.to_string())
             .await
             .unwrap();
+        // The destination acquires the tree only after the original publication.
+        self.bus.tree_del(&self.tree.key()).await.unwrap();
         let pause = self.responder.bus.pause_write_fixture(&key, 1);
         let mut publisher = Box::pin(self.responder.pass(false));
         tokio::select! {
@@ -873,6 +913,7 @@ impl TransferFixture {
         }
         let pending = self.bus.state_get(&key).await.unwrap().unwrap();
         let (_, result) = tokio::join!(pause.wait(), publisher);
+        self.bus.tree_put(&self.tree).await.unwrap();
         let Outcome::Queued { seq, .. } = result else {
             panic!("expected a queued start")
         };
@@ -1112,6 +1153,7 @@ async fn transfer(accounts: bool, responder_first: bool, recreate: bool) {
         bus,
         responder,
         record,
+        tree,
         ..
     } = transfer_fixture(accounts).await;
     let task = responder.task.clone();
@@ -1198,11 +1240,15 @@ async fn transfer(accounts: bool, responder_first: bool, recreate: bool) {
             .bus
             .pause_write_fixture(&Seat::new("w1").unwrap().subject(), 0)
     };
+    // The editor observed w2, but its lease expired. Restore the pre-transfer
+    // state for the w1 publisher, then return the tree to w2 for the retry.
+    bus.tree_del(&tree.key()).await.unwrap();
     let mut publisher = Box::pin(responder.try_pass(false));
     tokio::select! {
         _ = publish_pause.wait() => {}
         result = &mut publisher => panic!("publisher did not pause: {result:?}"),
     }
+    bus.tree_put(&tree).await.unwrap();
     let (_, edited) = tokio::join!(edit_pause.wait(), stale_edit);
     assert!(matches!(
         edited,

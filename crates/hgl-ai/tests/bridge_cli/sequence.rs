@@ -7,6 +7,10 @@ use hgl_ai_gh::forge::forgejo::ForgejoForge;
 use hgl_ai_gh::forge::http::{Boxed, Reply, Request, Transport};
 use hgl_ai_gh::forge::{ResolvedRepo, RoleCredential};
 use hgl_ai_gh::sequence::{Outcome, TaskSequence, key};
+use hgl_ai_install::{
+    nats::{Auth, render_conf},
+    users::{Registry, Role as HubRole},
+};
 use hgl_ai_proto::utc_now_stamp;
 use serde_json::json;
 
@@ -17,7 +21,22 @@ struct Parent;
 impl Transport for Parent {
     fn send<'a>(&'a self, request: Request<'a>) -> Boxed<'a, hgl_ai_gh::Result<Reply>> {
         Box::pin(async move {
-            assert!(request.url.ends_with("/repos/example/demo/issues/7"));
+            if request.url.ends_with("/repos/example/demo/pulls/41") {
+                return Ok(Reply::new(200, json!({
+                    "number":41,"state":"closed","merged":true,"merge_commit_sha":"2".repeat(40),
+                    "draft":false,"mergeable":true,
+                    "head":{"ref":"codex/q7-item-41","sha":"1".repeat(40),"repo":{"full_name":"example/demo"}},
+                    "base":{"ref":"main","repo":{"full_name":"example/demo"}}
+                }).to_string()));
+            }
+            if request.url.ends_with("/labels") {
+                return Ok(Reply::new(200, "[]"));
+            }
+            assert!(
+                request.url.ends_with("/repos/example/demo/issues/7"),
+                "{}",
+                request.url
+            );
             Ok(Reply::new(
                 200,
                 r#"{"number":7,"state":"open","labels":[]}"#,
@@ -29,10 +48,17 @@ impl Transport for Parent {
 #[test]
 fn a_transferred_assign_runs_once_in_the_existing_tree() {
     let d = Scratch::new("sequence-transfer");
-    let hub = Hub::start(&d.0).unwrap();
+    let mut users = Registry::default();
+    let admin = users.issue("admin", HubRole::Admin, false).unwrap();
+    let seat_cred = users.issue("host", HubRole::Seat, false).unwrap();
+    let store = d.0.join("store");
+    std::fs::create_dir_all(&store).unwrap();
+    let conf = render_conf("127.0.0.1", 0, &store, &Auth::Users(&users));
+    let hub = Hub::start_conf(&d.0, conf, String::new()).unwrap();
     remote(&git(&d.0), &d.0, "demo");
     let token = d.0.join("hub.token");
-    std::fs::write(&token, &hub.token).unwrap();
+    std::fs::write(&token, seat_cred).unwrap();
+    std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
     let (dir, cfg) = seat_host(
         &d.0,
         &hub,
@@ -48,12 +74,17 @@ fn a_transferred_assign_runs_once_in_the_existing_tree() {
     let log = || std::fs::read_to_string(dir.join("bridge.log")).unwrap_or_default();
     let rt = tokio::runtime::Runtime::new().unwrap();
     let bus = rt
-        .block_on(hgl_ai_bus::Bus::connect_url(
+        .block_on(hgl_ai_bus::Bus::connect_with(
             &hub.url,
-            Some(hub.token.clone()),
+            hgl_ai_bus::parse_credential(&admin).unwrap(),
         ))
         .unwrap();
     rt.block_on(bus.provision()).unwrap();
+    rt.block_on(bus.state_put(
+        hgl_ai_proto::usage_dispatch::KEY,
+        r#"{"guards":{},"reservations":[]}"#,
+    ))
+    .unwrap();
     let task = TaskKey {
         repo: "demo".into(),
         issue: 7,
@@ -65,9 +96,20 @@ fn a_transferred_assign_runs_once_in_the_existing_tree() {
     initial.issue = task.issue;
     let first = rt.block_on(bus.send(&initial)).unwrap().seq;
     let bridge = start_bridge(&d.0, &dir, &cfg);
-    until("the destination holds the task", 60, &log, || {
-        turn_ended_with(&log(), "w1", first)
-    });
+    until(
+        "the destination holds the task and is idle",
+        60,
+        &log,
+        || {
+            turn_ended_with(&log(), "w1", first)
+                && rt
+                    .block_on(bus.dispatch_hosts(chrono::Utc::now()))
+                    .unwrap()
+                    .iter()
+                    .flat_map(|host| &host.seats)
+                    .any(|entry| entry.seat == seat && entry.turn.is_none())
+        },
+    );
 
     let credential = d.0.join("forge.token");
     std::fs::write(&credential, "fixture").unwrap();
@@ -119,8 +161,9 @@ fn a_transferred_assign_runs_once_in_the_existing_tree() {
         rt.block_on(sequence.respond(&settings, chrono::Utc::now(), &sender, "coord", false))
             .unwrap()
     };
-    let Outcome::Queued { seq, .. } = pass() else {
-        panic!("expected a queued start")
+    let published = pass();
+    let Outcome::Queued { seq, .. } = published else {
+        panic!("expected a queued start: {published:?}")
     };
     until(
         "the bridge admits the transferred start",
