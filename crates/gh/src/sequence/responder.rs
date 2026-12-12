@@ -539,17 +539,17 @@ impl<F: Forge> TaskSequence<'_, F> {
             // The reservation CAS invalidates any pending edit of this revision.
             // If an edit already won, we cannot send. If we stall after the CAS,
             // the editor can close this exact stream position before transferring.
-            let (stream_created, after) = self.bus.notes_tail().await?;
+            let position = self.bus.reserve_note_position().await?;
             sequence.intent.as_mut().expect("claimed intent").delivery = Delivery::Publishing {
-                after,
-                stream_created: Some(stream_created),
+                after: position.after,
+                stream_created: Some(position.stream_created.clone()),
             };
             lease.refresh().await?;
             revision = self.save(&sequence, revision).await?;
             lease.refresh().await?;
             let seq = self
                 .bus
-                .send_with_id_after(&note, &started.message_id, after)
+                .send_with_id_after(&note, &started.message_id, &position)
                 .await?
                 .seq;
             delivery = Delivery::Queued {
@@ -660,46 +660,53 @@ impl<F: Forge> TaskSequence<'_, F> {
         if let Some(binding) = binding {
             return Ok(Some(format!("PR #{} bound", binding.pr)));
         }
-        // An uncertain slot might have been occupied by unrelated traffic.
-        // A later handoff or turn alone cannot establish that this start ran.
-        let exact = matches!(
+        // An ordinary assignment can take the exact slot, even for this task
+        // and seat. Neither a tree sequence nor a turn watermark identifies it.
+        let candidate = matches!(
             started.delivery,
             Delivery::Ambiguous {
                 candidate: true,
                 ..
             }
         );
-        let (trees, hosts) = tokio::try_join!(self.bus.trees(), self.bus.hosts())?;
-        if let Some(tree) = trees.iter().find(|tree| {
-            tree.seat == started.recipient
-                && tree.task == *self.task
-                && !tree.review
-                && if exact {
-                    [tree.seq, tree.handoff_seq, tree.assign_done_seq].contains(&Some(seq))
-                } else {
-                    tree.seq.max(tree.handoff_seq) >= Some(seq)
-                }
+        let trees = if candidate {
+            self.bus.trees_strict().await?
+        } else {
+            self.bus.trees().await?
+        };
+        for tree in trees.iter().filter(|tree| {
+            tree.seat == started.recipient && tree.task == *self.task && !tree.review
         }) {
-            return Ok(Some(format!(
-                "HGL_TREES {}/{} at note #{}",
-                tree.host,
-                tree.seat,
-                if exact {
-                    seq
-                } else {
-                    tree.seq.max(tree.handoff_seq).unwrap_or(seq)
-                }
-            )));
+            if tree
+                .sequence_start
+                .as_ref()
+                .is_some_and(|start| start.seq == seq && start.message_id == started.message_id)
+            {
+                return Ok(Some(format!(
+                    "HGL_TREES {}/{} admitted {} at note #{seq}",
+                    tree.host, tree.seat, started.message_id
+                )));
+            }
+            if !candidate && let Some(n) = tree.seq.max(tree.handoff_seq).filter(|n| *n >= seq) {
+                return Ok(Some(format!(
+                    "HGL_TREES {}/{} at note #{n}",
+                    tree.host, tree.seat
+                )));
+            }
         }
-        Ok(hosts
+        if candidate {
+            return Ok(None);
+        }
+        Ok(self
+            .bus
+            .hosts()
+            .await?
             .iter()
             .flat_map(|host| &host.seats)
             .filter(|seat| seat.seat == started.recipient)
             .filter_map(|seat| seat.turn.as_ref())
             .find(|turn| {
-                turn.task.as_ref() == Some(self.task)
-                    && !turn.review
-                    && (turn.through == Some(seq) || (!exact && turn.through > Some(seq)))
+                turn.task.as_ref() == Some(self.task) && !turn.review && turn.through >= Some(seq)
             })
             .map(|turn| {
                 format!(

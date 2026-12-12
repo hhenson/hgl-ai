@@ -1,9 +1,16 @@
 use super::*;
 
 #[derive(Clone, Copy)]
-pub(super) enum NoteFence {
+pub(super) enum NoteFence<'a> {
     Subject(u64),
-    Stream(u64),
+    Stream(&'a NotePosition),
+}
+
+/// A single authorized position immediately following a unique broker marker.
+pub struct NotePosition {
+    pub stream_created: String,
+    pub after: u64,
+    pub(super) marker_id: String,
 }
 
 fn shadow_inbox_ready(
@@ -67,14 +74,34 @@ impl Bus {
         self.publish_note(note, msg_id, None, None).await
     }
 
+    /// Establish the predecessor before the caller commits its reservation. A
+    /// stalled publisher cannot recreate this marker after losing its lease.
+    pub async fn reserve_note_position(&self) -> Result<NotePosition> {
+        let subject = format!("{SUBJECT_PREFIX}._fence");
+        let marker_id = format!("sequence-fence/{}", lease_token());
+        let ack = self
+            .js
+            .send_publish(subject.clone(), Publish::build().message_id(&marker_id))
+            .await
+            .map_err(|e| publish_error(&subject, e))?
+            .await
+            .map_err(|e| publish_error(&subject, e))?;
+        let (stream_created, _) = self.notes_tail().await?;
+        Ok(NotePosition {
+            stream_created,
+            after: ack.sequence,
+            marker_id,
+        })
+    }
+
     /// Broker-enforced single position for a publish, including a delayed request.
     pub async fn send_with_id_after(
         &self,
         note: &Note,
         msg_id: &str,
-        after: u64,
+        position: &NotePosition,
     ) -> Result<SendReceipt> {
-        self.publish_note(note, msg_id, Some(NoteFence::Stream(after)), None)
+        self.publish_note(note, msg_id, Some(NoteFence::Stream(position)), None)
             .await
     }
 
@@ -105,7 +132,7 @@ impl Bus {
         msg_id: &str,
     ) -> Result<Option<bool>> {
         let (stream, tail) = self.notes_tail().await?;
-        if tail < after || created.is_some_and(|id| id != stream) {
+        if tail < after {
             return Ok(None);
         }
         if tail == after {
@@ -125,6 +152,11 @@ impl Bus {
             .checked_add(1)
             .ok_or_else(|| nats("closing note position", "invalid tail"))?;
         let found = self.note_id_at(seq, recipient, msg_id).await?;
+        // A positive match identifies even a legacy reservation. Only an
+        // unrelated occupant needs proof that this is the original stream.
+        if found != Some(false) {
+            return Ok(found);
+        }
         // Bracket the raw lookup: the stream can change even after the marker.
         if created != Some(stream.as_str()) || self.notes_tail().await?.0 != stream {
             return Ok(None);

@@ -133,6 +133,19 @@ fn a_transferred_assign_runs_once_in_the_existing_tree() {
         turn_ended_with(&log(), "w1", seq)
     });
     stop_bridge(bridge, &log);
+    // With no live turn, the registered tree still identifies the actual
+    // message taken into the turn, even for a note in an existing tree.
+    let entry = rt.block_on(bus.state_get(&key(&task))).unwrap().unwrap();
+    let saved: serde_json::Value = serde_json::from_str(&entry.value).unwrap();
+    let registered = rt
+        .block_on(bus.trees())
+        .unwrap()
+        .into_iter()
+        .find(|tree| tree.task == task && tree.seat == seat && !tree.review)
+        .unwrap();
+    let admitted = registered.sequence_start.unwrap();
+    assert_eq!(admitted.seq, seq);
+    assert_eq!(saved["intent"]["message_id"], admitted.message_id);
     let calls = std::fs::read_to_string(codex_home(&dir).join("calls")).unwrap();
     let tree = dir.join("work/w1/demo-7/src");
     assert_eq!(

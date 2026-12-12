@@ -505,6 +505,7 @@ impl Trees {
             class_seq: None,
             handoff_seq: None,
             assign_done_seq: None,
+            sequence_start: None,
         })
     }
 
@@ -733,6 +734,7 @@ impl Trees {
             class_seq: None,
             handoff_seq: None,
             assign_done_seq: None,
+            sequence_start: None,
             local_branch: None,
         })
     }
@@ -1389,6 +1391,7 @@ impl Trees {
                     class_seq: None,
                     handoff_seq: None,
                     assign_done_seq: None,
+                    sequence_start: None,
                     seq: None,
                 },
             };
@@ -1415,6 +1418,7 @@ impl Trees {
             seq: f.seq,
             handoff_seq: f.handoff_seq,
             assign_done_seq: f.assign_done_seq,
+            sequence_start: f.sequence_start.clone(),
         }
     }
 

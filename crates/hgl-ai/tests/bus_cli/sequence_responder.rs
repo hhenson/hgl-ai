@@ -479,10 +479,10 @@ async fn the_responder_starts_exactly_one_successor_on_live_jetstream() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_transfer_keeps_one_start_across_both_inboxes() {
     for accounts in [false, true] {
-        for responder_first in [false, true] {
+        for (responder_first, recreate) in [(false, false), (true, false), (false, true)] {
             tokio::time::timeout(
                 Duration::from_secs(90),
-                Box::pin(transfer(accounts, responder_first)),
+                Box::pin(transfer(accounts, responder_first, recreate)),
             )
             .await
             .unwrap();
@@ -618,6 +618,72 @@ impl TransferFixture {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_legacy_reservation_recovers_a_retained_start_by_id() {
+    let f = transfer_fixture(false).await;
+    let key = hgl_ai_gh::sequence::key(&f.responder.task);
+    let (pending, seq) = f.publish().await;
+    let mut legacy: Value = serde_json::from_str(&pending).unwrap();
+    legacy["intent"]["delivery"]
+        .as_object_mut()
+        .unwrap()
+        .remove("stream_created");
+    f.bus.state_put(&key, &legacy.to_string()).await.unwrap();
+    assert_eq!(
+        f.responder.pass(false).await,
+        Outcome::Queued {
+            item: "B".into(),
+            seq
+        }
+    );
+    assert_eq!(inbox(&f.bus, "w1").await.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ordinary_assignment_in_the_exact_slot_does_not_admit_the_start() {
+    let f = transfer_fixture(false).await;
+    let key = hgl_ai_gh::sequence::key(&f.responder.task);
+    let position = f.bus.reserve_note_position().await.unwrap();
+    let mut record = f.record.clone();
+    record["intent"]["delivery"] = json!({
+        "state":"publishing", "after":position.after, "stream_created":position.stream_created
+    });
+    f.bus.state_create(&key, &record.to_string()).await.unwrap();
+    let mut tree = f.tree.clone();
+    tree.seat = Seat::new("w1").unwrap();
+    let mut ordinary = Note::new(
+        Seat::new("controller").unwrap(),
+        tree.seat.clone(),
+        Kind::Assign,
+        "Take alpha#7",
+    );
+    ordinary.repo = Some(tree.task.repo.clone());
+    ordinary.issue = tree.task.issue;
+    let seq = f.bus.send(&ordinary).await.unwrap().seq;
+    assert_eq!(seq, position.after + 1);
+    tree.seq = Some(seq);
+    tree.handoff_seq = Some(seq);
+    tree.assign_done_seq = Some(seq);
+    f.bus.tree_del(&f.tree.key()).await.unwrap();
+    f.bus.tree_put(&tree).await.unwrap();
+    nats_for(&f.hub, &f.admin)
+        .await
+        .get_stream(STREAM_NOTES)
+        .await
+        .unwrap()
+        .delete_message(seq)
+        .await
+        .unwrap();
+    assert!(matches!(f.responder.pass(false).await,
+        Outcome::Blocked { ref codes, .. } if codes == &["delivery_ambiguous"]));
+    let blocked = f.bus.state_get(&key).await.unwrap().unwrap();
+    f.retry(blocked.revision).await;
+    assert!(matches!(f.responder.pass(false).await, Outcome::Queued { seq: new, .. } if new > seq));
+    let notes = inbox(&f.bus, "w1").await;
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].note.kind, Kind::Note);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_expired_reservation_checks_exact_admission_before_retry() {
     let f = transfer_fixture(false).await;
     let key = hgl_ai_gh::sequence::key(&f.responder.task);
@@ -640,8 +706,21 @@ async fn an_expired_reservation_checks_exact_admission_before_retry() {
     let saved: Value = serde_json::from_str(&blocked.value).unwrap();
     assert_eq!(saved["intent"]["delivery"]["seq"], seq);
 
+    // Even a start for a different generation can reuse this sequence.
+    tree.sequence_start = Some(Box::new(hgl_ai_proto::SequenceAdmission {
+        seq,
+        message_id: "sequence-start/fixture/g2/B/w1".into(),
+    }));
+    f.bus.tree_put(&tree).await.unwrap();
+    assert!(matches!(f.responder.pass(false).await,
+        Outcome::Blocked { ref codes, .. } if codes == &["delivery_ambiguous"]));
+
     // The bridge reports the original assignment after the ambiguous mark.
     tree.seq = Some(seq);
+    tree.sequence_start = Some(Box::new(hgl_ai_proto::SequenceAdmission {
+        seq,
+        message_id: saved["intent"]["message_id"].as_str().unwrap().into(),
+    }));
     f.bus.tree_put(&tree).await.unwrap();
     f.retry(blocked.revision).await;
     assert_eq!(
@@ -736,7 +815,7 @@ async fn a_recreated_stream_cannot_disprove_a_previous_send() {
     }
 }
 
-async fn transfer(accounts: bool, responder_first: bool) {
+async fn transfer(accounts: bool, responder_first: bool, recreate: bool) {
     let TransferFixture {
         hub,
         admin,
@@ -850,12 +929,40 @@ async fn transfer(accounts: bool, responder_first: bool) {
     assert!(String::from_utf8_lossy(&busy.stderr).contains("coordinator under test"));
     expire().await;
     ok(&register(pending.revision).await);
+    if recreate {
+        // Deliver the replacement, then reuse the paused publisher's exact
+        // expected tail on a fresh stream before letting its request reach NATS.
+        assert!(matches!(
+            responder.pass(false).await,
+            Outcome::Queued { .. }
+        ));
+        assert!(inbox(&bus, "w1").await.is_empty());
+        assert_eq!(inbox(&bus, "w2").await.len(), 1);
+        let after =
+            serde_json::from_str::<Value>(&pending.value).unwrap()["intent"]["delivery"]["after"]
+                .as_u64()
+                .unwrap();
+        let js = nats_for(&hub, &admin).await;
+        js.delete_stream(STREAM_NOTES).await.unwrap();
+        bus.provision().await.unwrap();
+        for _ in 0..after {
+            bus.reserve_note_position().await.unwrap();
+        }
+        assert_eq!(bus.notes_tail().await.unwrap().1, after);
+    }
     let (_, published) = tokio::join!(publish_pause.wait(), publisher);
     let error = published.unwrap_err();
     assert!(
         matches!(*error, hgl_ai_gh::Error::Bus(BusError::LeaseLost { .. })),
         "{error:?}"
     );
+    if recreate {
+        assert!(
+            inbox(&bus, "w1").await.is_empty(),
+            "stale send crossed stream recreation"
+        );
+        return;
+    }
     let queued = responder.pass(false).await;
     assert_eq!(responder.pass(false).await, queued);
     let old = inbox(&bus, "w1").await;

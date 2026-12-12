@@ -46,7 +46,7 @@ pub enum Delivery {
         /// Known queued sequence or the only possible slot of an uncertain send.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         seq: Option<u64>,
-        /// A reservation without a publish acknowledgement needs an exact match.
+        /// A reservation without a publish acknowledgement needs message ID evidence.
         #[serde(default)]
         candidate: bool,
     },

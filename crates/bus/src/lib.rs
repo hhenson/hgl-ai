@@ -434,6 +434,7 @@ pub mod main_node;
 mod note_auth;
 mod notes;
 use notes::NoteFence;
+pub use notes::NotePosition;
 pub mod relabel;
 use note_auth::Intake;
 pub mod power;
@@ -716,7 +717,7 @@ impl Bus {
         &self,
         note: &Note,
         msg_id: &str,
-        expected: Option<NoteFence>,
+        expected: Option<NoteFence<'_>>,
         origin: Option<(&Seat, &str)>,
     ) -> Result<SendReceipt> {
         let payload = encode_note(note)?;
@@ -745,7 +746,11 @@ impl Bus {
         publish = publish.payload(payload.into());
         match expected {
             Some(NoteFence::Subject(seq)) => publish = publish.expected_last_subject_sequence(seq),
-            Some(NoteFence::Stream(seq)) => publish = publish.expected_last_sequence(seq),
+            Some(NoteFence::Stream(position)) => {
+                publish = publish
+                    .expected_last_sequence(position.after)
+                    .expected_last_message_id(&position.marker_id);
+            }
             None => {}
         }
         #[cfg(feature = "integration-tests")]
@@ -758,13 +763,16 @@ impl Bus {
                     .map_err(|e| publish_error(&subject, e))?
                     .await
                     .map_err(|e| match expected {
-                        Some(NoteFence::Stream(seq))
-                            if e.kind()
-                                == jetstream::context::PublishErrorKind::WrongLastSequence =>
+                        Some(NoteFence::Stream(position))
+                            if matches!(
+                                e.kind(),
+                                jetstream::context::PublishErrorKind::WrongLastSequence
+                                    | jetstream::context::PublishErrorKind::WrongLastMessageId
+                            ) =>
                         {
                             BusError::Conflict {
                                 key: STREAM_NOTES.into(),
-                                expected: seq,
+                                expected: position.after,
                             }
                         }
                         _ => publish_error(&subject, e),
