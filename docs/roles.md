@@ -179,7 +179,8 @@ In practice:
   GPT-written code when no Gemini reviewer is available; Sol rounds and the architect's
   final review for Astra-written compiler changes) replace the independent-family
   requirement for those cases only.
-  The sign-off family counts among the author families. When the optional review
+  The gate needs evidence of an implementation family before adding the signer's
+  family to the review exclusions, including for carried receipts. When the optional review
   bot is configured, its open P0 and P1 threads at the landing head or along the
   verified receipt-carry chain also block. Set `[github] review_bot = ""` to
   disable it. The coordinator sends the open threads at the current head to the
