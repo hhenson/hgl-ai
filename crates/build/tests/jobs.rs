@@ -349,6 +349,7 @@ impl Rig {
 
     fn job(&self, id: &str, head: &str) -> BuildJob {
         BuildJob {
+            worktree_trigger: None,
             at_ready: false,
             train_base: Vec::new(),
             v: BUILD_VERSION,
@@ -2253,6 +2254,11 @@ async fn a_worktree_build_runs_an_unpushed_snapshot_and_gives_no_verdict() {
     assert_eq!(s.status, BuildStatus::Pass, "{:?} {s:?}", s.reason);
     assert!(s.worktree && s.dirty, "{s:?}");
     assert_eq!(s.head.as_deref(), Some(snap.as_str()));
+    assert_eq!(s.source_head, Some(git(&seat, &["rev-parse", "HEAD"])));
+    assert_eq!(
+        s.tree,
+        Some(git(&seat, &["rev-parse", &format!("{snap}^{{tree}}")]))
+    );
     assert!(s.queued_ms.is_some(), "queue time is measured: {s:?}");
     assert!(hgl_ai_build::summary::render(&s).contains("+worktree"));
     // The snapshot that drops the file the step needs fails: its tree is what was built.
@@ -2344,7 +2350,7 @@ async fn a_worktree_build_runs_an_unpushed_snapshot_and_gives_no_verdict() {
 async fn identical_jobs_share_one_execution() {
     let Some(r) = Rig::start_with(Opts {
         dedupe: true,
-        concurrency: Some(3),
+        concurrency: Some(1),
         ..Opts::default()
     })
     .await
@@ -2398,6 +2404,8 @@ async fn identical_jobs_share_one_execution() {
         })
         .await;
     }
+    assert_eq!(r.lane.record().busy, 1, "subscribers take no slots");
+    assert_eq!(r.lane.record().waiting, None);
     std::fs::write(&go, "").unwrap();
     assert_eq!(r.receipt(&leader.id).await.status, BuildStatus::Pass);
     for j in &again {
@@ -2863,8 +2871,36 @@ async fn a_shared_label_on_another_host_is_not_taken_over() {
     r.stop().await;
 }
 
+/// The interval the service reports its lease went unconfirmed, from the error a
+/// partitioned builder stops with (`... was not refreshed for 2.414123056s (no answer)`).
+fn unconfirmed(e: &str) -> Duration {
+    let text = e
+        .split("was not refreshed for ")
+        .nth(1)
+        .unwrap_or_else(|| panic!("no unconfirmed interval in {e:?}"));
+    let secs = text
+        .split(' ')
+        .next()
+        .and_then(|t| t.strip_suffix('s'))
+        .unwrap_or_else(|| panic!("no seconds in {text:?}"));
+    Duration::from_secs_f64(
+        secs.parse()
+            .unwrap_or_else(|_| panic!("bad seconds in {text:?}")),
+    )
+}
+
 /// Finding 3: cut off from the hub, a builder stops before its lease can expire and
 /// another take it: no refresh confirmed for half the bucket's `max_age` ends it.
+///
+/// hgl-ai#1582: the stop path is on the service's own deadlines, not on the hub's
+/// request timeout. After the cut it takes the refresh's half-`max_age` deadline (2 s
+/// here), the inbox read in flight, the running step's kill, and the cancelled job's hub
+/// writes bounded by `HUB_SIGNALS`; unit tests hold the stop budget under paused time
+/// (hgl-ai#305, hgl-ai#1699) and the deadline arithmetically
+/// (`a_lease_unconfirmed_for_half_its_max_age_stops_the_lane`), which covers the upper
+/// bound this live run cannot assert without a loaded host stretching it. Both waits here
+/// are generous watchdogs (AGENTS.md): a host loaded by the rest of `--test jobs` must
+/// make the test slower, not fail it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_partitioned_builder_stops_before_its_lease_expires() {
     let Some(mut r) = Rig::start_with(Opts {
@@ -2876,37 +2912,38 @@ async fn a_partitioned_builder_stops_before_its_lease_expires() {
     else {
         return;
     };
-    let slow = "repo = \"demo\"\n[[step]]\nname = \"check\"\nrun = \"sleep 30\"\nmemcap_gb = 1\ntime = \"2m\"\n";
+    let slow = "repo = \"demo\"\n[[step]]\nname = \"check\"\nrun = \"echo started; sleep 30\"\nmemcap_gb = 1\ntime = \"2m\"\n";
     store::recipe_put(&r.bus, slow, None).await.unwrap();
     let job = r.job("20261127-140000-bbbbbb", &r.heads[0]);
+    // The child's own marker in the step's log, on this host: the launcher makes the log
+    // before it spawns, so its existence alone could cut the hub before the step runs.
+    // Unlike the hub's running record, a line the child wrote cannot be lost to a slow
+    // hub write when the rest of `--test jobs` loads the machine.
+    let step_log = r
+        .root
+        .join("work/builder/logs/lab1")
+        .join(&job.id)
+        .join("check.log");
     r.send(&job).await;
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        let running = store::run_get(&r.bus, &job.id)
-            .await
-            .unwrap()
-            .is_some_and(|s| s.steps.iter().any(|x| x.status.as_str() == "running"));
-        if running {
-            break;
-        }
-        assert!(Instant::now() < deadline, "the step did not start");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    until("the step did not start", || async {
+        std::fs::read_to_string(&step_log).is_ok_and(|text| text.contains("started"))
+    })
+    .await;
     r.cut
         .as_ref()
         .unwrap()
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    let cut_at = Instant::now();
     let svc = r.svc.take().unwrap();
-    match tokio::time::timeout(Duration::from_secs(25), svc).await {
-        Ok(Ok(Err(e))) => assert!(e.to_string().contains("not refreshed"), "{e}"),
+    match tokio::time::timeout(Duration::from_secs(60), svc).await {
+        Ok(Ok(Err(e))) => {
+            let e = e.to_string();
+            assert!(e.contains("not refreshed"), "{e}");
+            // It stopped on the lease's half-`max_age` deadline, not earlier: a loaded
+            // host can only make the stop later, never this interval shorter.
+            assert!(unconfirmed(&e) >= Duration::from_secs(2), "{e}");
+        }
         other => panic!("a partitioned builder went on: {other:?}"),
     }
-    assert!(
-        cut_at.elapsed() < Duration::from_secs(25),
-        "{:?}",
-        cut_at.elapsed()
-    );
     // The queued write could not land: the build is marked to run again after a restart.
     assert!(
         r.root
@@ -4400,6 +4437,283 @@ async fn waiting(r: &Rig) -> Option<(u32, String)> {
         .map(|w| (w.jobs, w.reason))
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restart_sweeps_only_expired_unclaimed_bundles() {
+    let Some(mut r) = Rig::start().await else {
+        return;
+    };
+    r.halt().await;
+    let root = r.root.join("work/snapshots");
+    std::fs::create_dir_all(&root).unwrap();
+    let expired = root.join("20261211-150000-aaaaaa.bundle");
+    let recent = root.join("20261211-150001-bbbbbb.bundle");
+    let unrelated = root.join("other.bundle");
+    let stale = root.join("20261211-150002-cccccc.bundle");
+    let retained = root.join("20261211-150003-dddddd.bundle");
+    for path in [&expired, &unrelated, &stale, &retained] {
+        std::fs::File::create(path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+    }
+    std::fs::write(&recent, "recent").unwrap();
+
+    // Both queued records survive. Only the second delivery can return
+    // after a restart, even though neither was acknowledged.
+    let mut former = r.bus.inbox(&r.lane.inbox).await.unwrap();
+    let mut deliveries = Vec::new();
+    for path in [&stale, &retained] {
+        let id = path.file_stem().unwrap().to_str().unwrap();
+        let job = worktree_job(&r, id, &r.heads[1], &path.canonicalize().unwrap());
+        send_pr(&r, &job).await;
+        let d = former
+            .fetch(1, Duration::from_secs(60))
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert!(d.note.body.contains(id));
+        let mut summary = hgl_ai_build::request::queued(&job, &r.lane.record());
+        summary.queue_position = Some(1);
+        assert!(
+            store::run_put_queued(&r.bus, &summary, &job, d.seq)
+                .await
+                .unwrap()
+        );
+        deliveries.push(d);
+    }
+    r.age_out_notes_below(deliveries[1].seq).await;
+    let ids = r.bus.builder_snapshot_ids(&r.lane.inbox).await.unwrap();
+    assert_eq!(
+        ids.into_iter().collect::<Vec<_>>(),
+        ["20261211-150003-dddddd"]
+    );
+    drop(deliveries);
+    drop(former);
+    let (stop, svc) = r.second();
+    r.stop = stop;
+    r.svc = Some(svc);
+    until("an unclaimed expired bundle remained", || async {
+        !expired.exists() && !stale.exists()
+    })
+    .await;
+    assert!(recent.exists() && unrelated.exists() && retained.exists());
+    assert_eq!(
+        store::run_get(&r.bus, "20261211-150002-cccccc")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        BuildStatus::Queued
+    );
+    r.stop().await;
+}
+
+/// A registered outgoing slot may still be waiting for its admission CAS
+/// when its successor reads the inbox. Delay visibility of that record until
+/// the successor has ranked the repeat. No pass window can rescue a miss.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn handover_attaches_a_held_job_when_the_outgoing_admission_appears() {
+    late_admission(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_leader_ends_while_another_outgoing_slot_keeps_draining() {
+    late_admission(true).await;
+}
+
+async fn late_admission(two_slots: bool) {
+    use hgl_ai_proto::build::ADMISSION_PREFIX;
+    let Some(r) = Rig::start_with(Opts {
+        dedupe: true,
+        concurrency: Some(if two_slots { 2 } else { 1 }),
+        ..Opts::default()
+    })
+    .await
+    else {
+        return;
+    };
+    let go = r.root.join("go");
+    let _release = GoOnDrop(go.clone());
+    let hold = r.root.join("release-other");
+    let _unblock = GoOnDrop(hold.clone());
+    let recipe = format!(
+        "{}\n[[step]]\nname='other'\nmemcap_gb=1\ntime='2m'\nrun='touch {} && while [ ! -e {} ]; do sleep 0.1; done'\n",
+        queue_recipe(&r.root),
+        r.root.join("holding").display(),
+        hold.display()
+    );
+    store::recipe_put(&r.bus, &recipe, None).await.unwrap();
+    until("the lane did not probe git", || async {
+        r.lane.record().toolchains.contains_key("git")
+    })
+    .await;
+    let leader = step_job(&r, "20261211-140000-aaaaaa", "long");
+    r.send(&leader).await;
+    until("the outgoing step did not start", || async {
+        marks(&r).len() == 1
+    })
+    .await;
+    let keys = r.bus.build_keys(ADMISSION_PREFIX).await.unwrap();
+    assert_eq!(keys.len(), 1);
+    let key = &keys[0];
+    let record = r.bus.build_get(key).await.unwrap().unwrap();
+    r.bus.build_del(key).await.unwrap();
+    let mut other = step_job(&r, "20261211-140002-cccccc", "other");
+    if two_slots {
+        other.head = r.heads[0].clone();
+        r.send(&other).await;
+        until("second step did not start", || async {
+            r.root.join("holding").exists()
+        })
+        .await;
+    }
+
+    let mut cfg = r.cfg.clone();
+    cfg.builder.reuse_pass_hours = 0;
+    let (stop, _hup, incoming) = r.incoming(&cfg, None);
+    let _ = r.hup.send(true);
+    until("the incoming builder did not take the label", || async {
+        r.bus
+            .builders()
+            .await
+            .unwrap()
+            .iter()
+            .any(|b| b.outgoing.is_some() && b.toolchains.contains_key("git"))
+    })
+    .await;
+    let repeat = step_job(&r, "20261211-140001-bbbbbb", "long");
+    r.send(&repeat).await;
+    until("the incoming builder did not rank the repeat", || async {
+        queued(&r, &repeat.id)
+            .await
+            .is_some_and(|p| p.1.contains("outgoing PID"))
+    })
+    .await;
+    r.bus.build_put(key, &record.value).await.unwrap();
+    if !two_slots {
+        until("the repeat stayed in the queue after admission", || async {
+            store::run_get(&r.bus, &repeat.id)
+                .await
+                .unwrap()
+                .is_some_and(|s| {
+                    s.status == BuildStatus::Running
+                        && s.reason.is_some_and(|why| why.contains(&leader.id))
+                })
+        })
+        .await;
+    }
+    // With two slots, let this leader finish without waiting for a poll.
+    std::fs::write(go, "").unwrap();
+    assert_eq!(r.receipt(&leader.id).await.status, BuildStatus::Pass);
+    assert_eq!(r.receipt(&repeat.id).await.reused.unwrap().from, leader.id);
+    assert_eq!(marks(&r).len(), 2);
+    if two_slots {
+        std::fs::write(hold, "").unwrap();
+        assert_eq!(r.receipt(&other.id).await.status, BuildStatus::Pass);
+    }
+    let _ = stop.send(true);
+    tokio::time::timeout(Duration::from_secs(60), incoming)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    r.stop().await;
+}
+
+/// A pass answers even while a different build fills the lane. Two fresh
+/// requests for the same queued work get one place and one execution.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn admission_precedes_queue_rank_and_slot_selection() {
+    let Some(r) = Rig::start_with(Opts {
+        dedupe: true,
+        concurrency: Some(1),
+        ..Opts::default()
+    })
+    .await
+    else {
+        return;
+    };
+    let go = r.root.join("go");
+    let _release = GoOnDrop(go.clone());
+    store::recipe_put(&r.bus, &queue_recipe(&r.root), None)
+        .await
+        .unwrap();
+    until("the lane did not probe git", || async {
+        r.lane.record().toolchains.contains_key("git")
+    })
+    .await;
+    let first = step_job(&r, "20261211-120000-aaaaaa", "quick");
+    r.send(&first).await;
+    assert_eq!(r.receipt(&first.id).await.status, BuildStatus::Pass);
+    let busy = step_job(&r, "20261211-120001-bbbbbb", "long");
+    r.send(&busy).await;
+    until("the slot was not filled", || async { marks(&r).len() == 2 }).await;
+    let hit = step_job(&r, "20261211-120002-cccccc", "quick");
+    r.send(&hit).await;
+    assert_eq!(r.receipt(&hit.id).await.reused.unwrap().from, first.id);
+
+    // A gate requested at Ready yields its place to later ordinary work.
+    let mut ready = gate_job(&r, "20261211-120006-111111", &r.heads[1], mine());
+    ready.at_ready = true;
+    send_pr(&r, &ready).await;
+    until("the gate did not queue", || async {
+        queued(&r, &ready.id).await.is_some_and(|p| p.0 == 1)
+    })
+    .await;
+    let mut leader = step_job(&r, "20261211-120003-dddddd", "quick");
+    leader.keep_going = true;
+    let mut follower = step_job(&r, "20261211-120004-eeeeee", "quick");
+    follower.keep_going = true;
+    follower.requester = "w2".into();
+    let mut other = step_job(&r, "20261211-120005-ffffff", "quick");
+    other.head = r.heads[0].clone();
+    for job in [&leader, &follower, &other] {
+        r.send(job).await;
+    }
+    let ranked = async |handover: bool| {
+        queued(&r, &leader.id)
+            .await
+            .is_some_and(|p| p.0 == 1 && (!handover || p.1.contains("outgoing PID")))
+            && queued(&r, &follower.id)
+                .await
+                .is_some_and(|p| p.0 == 1 && p.1.contains(&leader.id))
+            && queued(&r, &other.id).await.is_some_and(|p| p.0 == 2)
+            && queued(&r, &ready.id).await.is_some_and(|p| p.0 == 3)
+            && waiting(&r).await.is_some_and(|w| w.0 == 3)
+    };
+    until("the repeat took a queue place", || ranked(false)).await;
+    let (in_stop, _in_hup, incoming) = r.incoming(&r.cfg, None);
+    let _ = r.hup.send(true);
+    until("the incoming builder did not restore the queue", || {
+        ranked(true)
+    })
+    .await;
+    store::cancel_queued(&r.bus, &ready.id).await.unwrap();
+    std::fs::write(go, "").unwrap();
+    for j in [&busy, &leader, &other] {
+        let s = r.receipt(&j.id).await;
+        assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+        assert_eq!(s.queue_position, None);
+    }
+    let s = r.receipt(&follower.id).await;
+    assert_eq!(s.id, follower.id);
+    assert_eq!(s.reused.unwrap().from, leader.id);
+    assert_eq!(
+        marks(&r).len(),
+        5,
+        "one long start/end and three quick runs"
+    );
+    assert_eq!(r.receipt(&ready.id).await.status, BuildStatus::NotRun);
+    let _ = in_stop.send(true);
+    tokio::time::timeout(Duration::from_secs(60), incoming)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    r.stop().await;
+}
+
 /// hgl-ai#1530: jobs sent to a full lane show on the hub as queued, each with its place
 /// and why it waits, and the builder record counts them; they start in the order sent,
 /// and a started job's record no longer shows a place.
@@ -4678,7 +4992,7 @@ async fn a_job_a_former_process_took_runs_before_a_later_one() {
 /// X2 and holds A, sent after them; drained, it returns A, which a former process then
 /// takes. The incoming builder holds B, sent later. B waits for A when X1 ends and is
 /// acknowledged (its run marker goes before its ack) and frees a slot, and after X2 ends
-/// and the outgoing builder exits. When A comes back, A runs before B.
+/// and the outgoing builder exits. When A comes back, it gets the first slot.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_handover_keeps_a_later_job_behind_an_older_one_held_elsewhere() {
     let Some(mut r) = Rig::start_with(Opts {
@@ -4743,7 +5057,8 @@ async fn a_handover_keeps_a_later_job_behind_an_older_one_held_elsewhere() {
     assert!(took[0].note.body.contains(&a.id), "{:?}", took[0].note);
     r.bus.state_del(&gate).await.unwrap();
 
-    let (in_stop, _in_hup, incoming) = r.incoming(&cfg, None);
+    r.settings.wait_for_outgoing = true;
+    let (lane, in_stop, incoming) = lane_holding(&r, 2);
     let _ = r.hup.send(true);
     until("the incoming builder did not take the label", || async {
         r.bus
@@ -4772,7 +5087,10 @@ async fn a_handover_keeps_a_later_job_behind_an_older_one_held_elsewhere() {
         queued(&r, &b.id).await == Some((1, why.to_string()))
     })
     .await;
-    // X2 ends; the outgoing builder exits. B still waits.
+    // X2 ends; the outgoing builder exits. B still waits. X2's run is released before its
+    // ack reaches the hub, so a pass in between still counts X2 as outstanding and shows one
+    // job too many (hgl-ai#1821). B does not start in that pass, and the next one corrects
+    // the record: wait for it rather than sample the window.
     std::fs::write(r.root.join("go2"), "").unwrap();
     let s = r.receipt(&x2.id).await;
     assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
@@ -4780,7 +5098,11 @@ async fn a_handover_keeps_a_later_job_behind_an_older_one_held_elsewhere() {
         .await
         .unwrap();
     assert!(matches!(ended, Ok(Ok(()))), "{ended:?}");
-    assert_eq!(queued(&r, &b.id).await, Some((1, why.to_string())));
+    until("B does not wait for A after X2 ends", || async {
+        queued(&r, &b.id).await == Some((1, why.to_string()))
+    })
+    .await;
+    assert_eq!(lane.first_dispatch.get(), None);
     assert!(
         !marks(&r).iter().any(|m| m.starts_with("quick ")),
         "{:?}",
@@ -4792,10 +5114,14 @@ async fn a_handover_keeps_a_later_job_behind_an_older_one_held_elsewhere() {
         let s = r.receipt(id).await;
         assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
     }
-    let quick: Vec<String> = marks(&r)
+    // Both slots are free. The lane must dispatch A first, but independent
+    // checkouts and input verification can put either shell at the marks file first.
+    assert_eq!(lane.first_dispatch.get(), Some(&a.id));
+    let mut quick: Vec<String> = marks(&r)
         .into_iter()
         .filter(|m| m.starts_with("quick "))
         .collect();
+    quick.sort();
     assert_eq!(
         quick,
         [format!("quick {}", a.id), format!("quick {}", b.id)]

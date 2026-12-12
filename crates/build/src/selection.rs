@@ -6,23 +6,7 @@ use hgl_ai_proto::check_head;
 use crate::exec::{Executor, Workspace};
 use crate::recipe::{Need, Step, StepTrigger, unnamed_pathspecs};
 
-/// What started the build.
-#[derive(Debug, Clone, Default)]
-pub enum Trigger {
-    /// A build of the default branch (`main`) with no pull-request head, or an
-    /// unconstrained run. Runs every step, including `on = ["main", ...]`.
-    #[default]
-    Full,
-    /// A pull-request build. Steps restricted away from pull requests (`on = ["main", "release"]`)
-    /// are skipped; when `full` is false, `paths` filters are evaluated against `base`.
-    PullRequest {
-        base: Option<String>,
-        full: bool,
-    },
-    ReleaseTag,
-    WorkflowDispatch,
-    Nightly,
-}
+pub use hgl_ai_proto::build::Trigger;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct StepPlan {
@@ -300,7 +284,9 @@ fn changed_list(stdout: &str) -> Option<(u32, String)> {
 /// asking steps may then choose their tests from the changed paths (hgl-ai#1698); named
 /// steps all run. `base` is the prepared checkout's base commit.
 pub(crate) fn job_trigger(job: &hgl_ai_proto::build::BuildJob, base: Option<String>) -> Trigger {
-    if job.verdict.is_some() || job.issue > 0 || job.base.is_some() {
+    if let Some(trigger) = &job.worktree_trigger {
+        trigger.clone()
+    } else if job.verdict.is_some() || job.issue > 0 || job.base.is_some() {
         Trigger::PullRequest {
             base,
             full: job.full || (job.verdict.is_none() && job.steps.is_some()),

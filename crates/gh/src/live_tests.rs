@@ -278,6 +278,7 @@ async fn register_pr_author(b: &Bus, repo: &str) {
         seq: None,
         handoff_seq: None,
         assign_done_seq: None,
+        sequence_start: None,
     };
     b.tree_put(&tree).await.unwrap();
 }
@@ -689,6 +690,8 @@ impl crate::exec::Gh for Racing {
     }
 }
 
+#[path = "tests/live/ahead.rs"]
+mod ahead;
 #[path = "tests/live/alerts.rs"]
 mod alerts;
 #[path = "tests/live/at_ready.rs"]
@@ -713,6 +716,8 @@ mod forge_routing;
 mod forge_write;
 #[path = "tests/live/gate.rs"]
 mod gate;
+#[path = "tests/live/git_http.rs"]
+mod git_http;
 #[path = "tests/live/inbox_held.rs"]
 mod inbox_held;
 #[path = "tests/live/intake.rs"]

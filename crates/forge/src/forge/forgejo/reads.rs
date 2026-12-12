@@ -392,6 +392,7 @@ impl ForgejoForge<'_> {
                 reviews,
                 head_commit,
                 checks,
+                lines: pr["additions"].as_u64().zip(pr["deletions"].as_u64()),
             });
         }
         Ok(out)

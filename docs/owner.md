@@ -207,6 +207,12 @@ with a diff from the one before it; it reads `GET /api/runbook` and
 field is redacted and bounded before display. The lander writes the runbook with
 `hgl-ai runbook publish` (hgl-ai#721); the page never edits it.
 
+The Screen rules page (`/screen-rules`), beside the runbook, shows the first-stage
+controller's fixed list and each rule: the text of `hgl-ai screen rule list --markdown`
+without the counts, generated from the hub's rules by `GET /api/screen-rules`
+(hgl-ai#1786). The counts are in that command and, later, on the page (hgl-ai#1826). It is
+read-only and redacted like the others. Read it before any rule goes live.
+
 Agent activity (`/turns`) lists the completed controller, architect and triage turns
 from the `HGL_TURNS` stream, newest first: the seat, runtime and model, task, duration,
 outcome and closing summary, filtered by seat, outcome, task and text in the URL. Like
@@ -481,7 +487,8 @@ document is published: an `AGENTS.md` in the controller seat's inbox directory.
 4. After manually landing a train car with `hgl-ai gh land`, run
    `hgl-ai gh train drop <repo> <pr>` so the train advances.
 5. For `hgl_spec` and `hgl_core`, set `owner_bar = true` and keep independent
-   review. Route review to Astra high, falling back to Carbon high. Require
+   review. For the core repository, also set `signoff_paths = ["spec/", "hgl/"]`:
+   the architect signs off only a change to rule text (owner, 2026-12-11). Route review to Astra high, falling back to Carbon high. Require
    architect sign-off or exact-head owner approval and clear every associated
    owner question. The architect can sign off on their own PR. Independent review
    excludes every author family and the family of the architect who signs off.
