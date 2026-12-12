@@ -159,6 +159,8 @@ struct Inner {
     hosts: Mutex<Vec<HostRecord>>,
     deleted_hosts: Mutex<Vec<String>>,
     trees: Mutex<BTreeMap<String, TreeRecord>>,
+    tree_scans: AtomicU64,
+    tree_read_down: AtomicBool,
     tree_put_down: AtomicBool,
     state_down: AtomicBool,
     /// Remaining `state_get` failures by key.
@@ -168,6 +170,7 @@ struct Inner {
     /// `tree_merge` calls waiting at the gate.
     merges_held: AtomicU64,
     events: Mutex<Vec<(u64, Ev)>>,
+    last_ack_attempt: Mutex<HashMap<u64, u64>>,
     seq: AtomicU64,
     /// name -> (holder, revision)
     leases: Mutex<HashMap<String, (String, u64)>>,
@@ -228,6 +231,11 @@ impl FakeBus {
         self.0
             .event_publish_failures
             .store(n as u64, Ordering::SeqCst);
+    }
+
+    #[cfg(feature = "integration-tests")]
+    pub fn remaining_event_failures(&self) -> u64 {
+        self.0.event_publish_failures.load(Ordering::SeqCst)
     }
 
     /// The next `n` event publishes reach the hub but return an error: a lost reply.
@@ -640,8 +648,12 @@ impl FakeBus {
 
     /// Deliver again a note sent earlier as `seq` (JetStream redelivering it).
     pub fn redeliver(&self, to: &str, seq: u64, note: Note) {
+        self.deliver_again(to, seq, 2, note);
+    }
+
+    pub fn deliver_again(&self, to: &str, seq: u64, delivered: u64, note: Note) {
         let subject = note.subject();
-        self.enqueue(Seat::new(to).unwrap(), seq, 2, subject, None, note);
+        self.enqueue(Seat::new(to).unwrap(), seq, delivered, subject, None, note);
     }
 
     /// Who holds the lease `name`.
@@ -720,6 +732,11 @@ impl FakeBus {
             .collect()
     }
 
+    #[cfg(feature = "integration-tests")]
+    pub fn last_ack_attempt(&self, seq: u64) -> Option<u64> {
+        g(&self.0.last_ack_attempt).get(&seq).copied()
+    }
+
     pub fn progressed(&self, seq: u64) -> bool {
         g(&self.0.events)
             .iter()
@@ -762,8 +779,23 @@ impl FakeBus {
         g(&self.0.state).remove(k);
     }
 
+    pub fn completed_assignment(&self, seat: &Seat, task: &TaskKey) -> Option<u64> {
+        g(&self.0.ended)
+            .get(&format!("{}.assign", ended_key(seat, task)))
+            .copied()
+    }
+
+    #[cfg(feature = "integration-tests")]
+    pub fn set_tree_read_down(&self, down: bool) {
+        self.0.tree_read_down.store(down, Ordering::SeqCst);
+    }
+
     pub fn set_tree_put_down(&self, down: bool) {
         self.0.tree_put_down.store(down, Ordering::SeqCst);
+    }
+    #[cfg(feature = "integration-tests")]
+    pub fn tree_scans(&self) -> u64 {
+        self.0.tree_scans.load(Ordering::SeqCst)
     }
 
     /// Every `state_get` fails while `down`.
@@ -901,6 +933,9 @@ impl Registry for FakeBus {
         Ok(())
     }
     async fn tree_merge(&self, rec: &TreeRecord) -> Result<TreeRecord> {
+        if self.0.tree_put_down.load(Ordering::SeqCst) {
+            return Err(no_responders());
+        }
         let gate = g(&self.0.merge_gate).clone();
         if let Some(s) = gate {
             self.0.merges_held.fetch_add(1, Ordering::SeqCst);
@@ -930,6 +965,7 @@ impl Registry for FakeBus {
         Ok(())
     }
     async fn trees(&self) -> Result<Vec<TreeRecord>> {
+        self.0.tree_scans.fetch_add(1, Ordering::SeqCst);
         Ok(g(&self.0.trees).values().cloned().collect())
     }
 }
@@ -1550,6 +1586,37 @@ impl BusApi for FakeBus {
     async fn lock_take_over(&self, name: &str, holder: &str, stale: &str) -> Result<FakeLease> {
         self.take_lease(name, holder, Some(stale))
     }
+    async fn tree_record(&self, key: &str) -> Result<Option<TreeRecord>> {
+        if self.0.tree_read_down.load(Ordering::SeqCst) {
+            return Err(no_responders());
+        }
+        Ok(g(&self.0.trees).get(key).cloned())
+    }
+    async fn repair_tree_assignment(&self, observed: &TreeRecord, seq: u64) -> Result<()> {
+        if self.0.tree_put_down.load(Ordering::SeqCst) {
+            return Err(no_responders());
+        }
+        if let Some(rec) = g(&self.0.trees).get_mut(&observed.key())
+            && rec.seq == observed.seq
+            && rec.created_at == observed.created_at
+        {
+            rec.assign_done_seq = rec.assign_done_seq.max(Some(seq));
+        }
+        Ok(())
+    }
+    async fn assign_done_get(&self, seat: &Seat, task: &TaskKey) -> Result<Option<u64>> {
+        self.ended_up(&self.0.ended_reads_down)?;
+        Ok(self.completed_assignment(seat, task))
+    }
+    async fn assign_done_put(&self, seat: &Seat, task: &TaskKey, seq: u64) -> Result<()> {
+        self.ended_up(&self.0.ended_writes_down)?;
+        let mut e = g(&self.0.ended);
+        let v = e
+            .entry(format!("{}.assign", ended_key(seat, task)))
+            .or_insert(seq);
+        *v = (*v).max(seq);
+        Ok(())
+    }
     async fn ended_get(&self, seat: &Seat, task: &TaskKey) -> Result<Option<u64>> {
         let delay = *g(&self.0.ended_read_delay);
         if !delay.is_zero() {
@@ -1718,6 +1785,7 @@ impl DeliveryApi for FakeDelivery {
         self.msg_id.as_deref()
     }
     async fn ack(&self) -> Result<()> {
+        g(&self.bus.0.last_ack_attempt).insert(self.seq, self.delivered);
         if let Some(n) = g(&self.bus.0.ack_failures)
             .get_mut(&self.seq)
             .filter(|n| **n > 0)

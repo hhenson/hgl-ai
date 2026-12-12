@@ -45,7 +45,8 @@ pub use forge_install::{
     InstallTarget, SeatAccess, parse_version,
 };
 pub use github::{
-    ImplementorPool, Pin, REVIEW_SET_LIMIT, ReleaseWatch, RepoGate, ReviewPool, Tap, is_small,
+    FreeWhen, ImplementorPool, Pin, REVIEW_SET_LIMIT, ReleaseWatch, RepoGate, ReviewPool, Tap,
+    is_small,
 };
 pub use owner::{Owner, OwnerTimeZone};
 pub use release::{CommitIdentity, ReleaseCheck, ReleaseConfig, ReleaseRepoConfig};
@@ -715,6 +716,9 @@ impl Github {
             }
             Ok(())
         }
+        let tap = &self.tap.repo;
+        let publication_only =
+            |key: &str| format!("github.{key}: the tap is a publication target only");
         for (field, names) in [
             ("repos", &self.repos),
             ("queue_priority", &self.queue_priority),
@@ -723,6 +727,9 @@ impl Github {
             let mut seen = std::collections::BTreeSet::new();
             for repo in names {
                 check(field, repo)?;
+                if repo == tap {
+                    return Err(publication_only(field));
+                }
                 if !seen.insert(repo) {
                     return Err(format!("github.{field}: duplicate repository name"));
                 }
@@ -739,6 +746,9 @@ impl Github {
         }
         for (repo, pool) in &self.review_pools {
             check("review_pools", repo)?;
+            if repo == tap {
+                return Err(publication_only(&format!("review_pools.{repo}")));
+            }
             if !(1..=github::REVIEW_SET_LIMIT).contains(&pool.review_set_max) {
                 return Err(format!(
                     "github.review_pools.{repo}.review_set_max must be 1 to {}",
@@ -748,12 +758,25 @@ impl Github {
         }
         for repo in self.gate.keys() {
             check("gate", repo)?;
+            if repo == tap {
+                return Err(publication_only(&format!("gate.{repo}")));
+            }
         }
         for repo in self.pins.iter().filter_map(|p| p.repo.as_deref()) {
             check("pins.repo", repo)?;
+            if repo == tap {
+                return Err(publication_only("pins.repo"));
+            }
         }
-        check("wrapper", &self.wrapper)?;
-        check("release.repo", &self.release.repo)?;
+        for (field, repo) in [
+            ("wrapper", &self.wrapper),
+            ("release.repo", &self.release.repo),
+        ] {
+            check(field, repo)?;
+            if repo == tap {
+                return Err(publication_only(field));
+            }
+        }
         check("tap.repo", &self.tap.repo)?;
         if let Some(login) = &self.tap.pr_author {
             let name = login.strip_suffix("[bot]").unwrap_or(login);
@@ -767,7 +790,7 @@ impl Github {
                 );
             }
         }
-        check("tap.source_repo", &self.tap.source_repo)
+        Ok(())
     }
 
     /// Repositories whose ordinary ready and receipt notes go to the coordinator.
@@ -799,15 +822,9 @@ impl Default for Github {
     fn default() -> Self {
         Github {
             owner: default_legacy_owner(),
-            repos: [
-                "hgl-compiler",
-                "hgl_spec",
-                "hgl_core",
-                "hgl-project",
-                "homebrew-hgraph",
-            ]
-            .map(String::from)
-            .to_vec(),
+            repos: ["hgl-compiler", "hgl_spec", "hgl_core", "hgl-project"]
+                .map(String::from)
+                .to_vec(),
             branch_prefix: "codex/".into(),
             wrapper: "hgl-project".into(),
             review_bot: github::review_bot(),
@@ -1182,6 +1199,14 @@ impl Config {
         let Some(f) = &self.forge_install else {
             return Ok(None);
         };
+        if f.repos
+            .iter()
+            .any(|repo| repo.eq_ignore_ascii_case(&self.github.tap.repo))
+        {
+            return Err(ConfigError::Invalid(
+                "forge_install.repos: the tap is a publication target only".into(),
+            ));
+        }
         let target = match (&f.profile, &self.forge) {
             (Some(id), Some(_)) => {
                 let p = self.resolve_forge_profile(id)?;
@@ -1435,6 +1460,19 @@ impl Config {
         self.fleet.validate().map_err(ConfigError::Invalid)?;
         if let Some(release) = &self.release {
             release.validate().map_err(ConfigError::Invalid)?;
+            let tap = &self.github.tap.repo;
+            if release.repos.contains_key(tap) {
+                return Err(ConfigError::Invalid(format!(
+                    "release.repos.{tap}: the tap is a publication target only"
+                )));
+            }
+            for (repo, mapping) in &release.repos {
+                if let Some((path, _)) = mapping.pins.iter().find(|(_, target)| *target == tap) {
+                    return Err(ConfigError::Invalid(format!(
+                        "release.repos.{repo}.pins.{path}: the tap is a publication target only"
+                    )));
+                }
+            }
             if let Some(profile_id) = &release.profile {
                 let exists = self
                     .forge
@@ -1769,11 +1807,30 @@ impl Config {
         };
         let requested_family = provider.and_then(|p| p.family).or(b.family);
         let (family, model) = match (&b.model, requested_family, b.tier) {
-            (Some(m), f, None) => (
-                f.or_else(|| self.family_of(m))
-                    .unwrap_or(native_family(b.runtime)),
-                m.clone(),
-            ),
+            (Some(m), f, None) => {
+                // A provider can map a native-looking alias to a different family.
+                let known = if provider.is_some() {
+                    None
+                } else if b.runtime == Runtime::Agy {
+                    // Resolve the launched slug once. A shared exact match
+                    // must not fall back to a different family's base pin.
+                    self.pinned_family(&agy_model(m, b.effort.as_deref()))
+                } else {
+                    self.pinned_family(m)
+                };
+                if let (Some(requested), Some(actual)) = (f, known)
+                    && requested != actual
+                {
+                    return Err(format!(
+                        "pinned model belongs to {actual}, conflicting with family {requested}"
+                    ));
+                }
+                let family = f
+                    .or(known)
+                    .or_else(|| self.family_of(m))
+                    .unwrap_or(native_family(b.runtime));
+                (family, m.clone())
+            }
             (None, f, Some(t)) => {
                 let f = f.unwrap_or(native_family(b.runtime));
                 let tm = self
@@ -1799,6 +1856,25 @@ impl Config {
             model,
             effort: b.effort.clone(),
         })
+    }
+
+    /// Only an unambiguous table entry (possibly with a runtime effort
+    /// suffix) can contradict an explicit pin. Prefer an exact match.
+    fn pinned_family(&self, slug: &str) -> Option<Family> {
+        let base = slug
+            .rsplit_once('-')
+            .and_then(|(name, effort)| EFFORTS.contains(&effort).then_some(name));
+        for name in std::iter::once(slug).chain(base) {
+            let mut matches = self.models.iter().filter(|(_, t)| {
+                [&t.frontier, &t.balanced, &t.fast]
+                    .iter()
+                    .any(|m| m.as_str() == name)
+            });
+            if let Some((family, _)) = matches.next() {
+                return matches.next().is_none().then_some(*family);
+            }
+        }
+        None
     }
 
     /// The family whose `[models]` table names this slug, if any.
@@ -2071,10 +2147,57 @@ wait = "60s"
     }
 
     #[test]
+    fn native_model_pins_must_match_their_known_family() {
+        let mut c: Config = toml::from_str(SAMPLE).unwrap();
+        let mut pin = c.seats[1].binding.clone();
+        pin.family = Some(Family::Gemini);
+        for model in ["claude-test-frontier", "claude-test-frontier-high"] {
+            pin.model = Some(model.into());
+            assert!(c.resolve(&pin).is_err());
+            c.seats[0].fallback[0] = pin.clone();
+            assert!(c.validate().is_err());
+        }
+        pin.model = Some("claude-test-frontier-experimental".into());
+        assert_eq!(c.resolve(&pin).unwrap().family, Family::Gemini);
+
+        // Exact names win over shorter prefixes. A name shared by two
+        // tables leaves attribution to the explicit family.
+        pin.model = Some("claude-test-frontier-high".into());
+        c.models.get_mut(&Family::Gemini).unwrap().fast = pin.model.clone().unwrap();
+        assert_eq!(c.resolve(&pin).unwrap().family, Family::Gemini);
+        pin.family = Some(Family::Claude);
+        assert!(c.resolve(&pin).is_err());
+        c.models.get_mut(&Family::Claude).unwrap().fast = pin.model.clone().unwrap();
+        assert_eq!(c.resolve(&pin).unwrap().family, Family::Claude);
+    }
+
+    #[test]
+    fn shared_agy_launch_slug_keeps_explicit_family_in_both_spellings() {
+        let mut c: Config = toml::from_str(SAMPLE).unwrap();
+        c.models.get_mut(&Family::Claude).unwrap().fast = "example".into();
+        for family in [Family::Gemini, Family::Gpt] {
+            c.models.get_mut(&family).unwrap().fast = "example-high".into();
+        }
+        let mut pin = c.seats[1].binding.clone();
+        pin.family = Some(Family::Gemini);
+        for (slug, effort) in [("example-high", None), ("example", Some("high"))] {
+            pin.model = Some(slug.into());
+            pin.effort = effort.map(String::from);
+            let resolved = c.resolve(&pin).unwrap();
+            assert_eq!(resolved.family, Family::Gemini);
+            assert_eq!(&model_args(&resolved)[..2], ["--model", "example-high"]);
+        }
+    }
+
+    #[test]
     fn provider_binding_uses_profile_family() {
         let cfg: Config = toml::from_str(
             r#"
 host = "test"
+[models.claude]
+frontier = "deepseek-flash[1m]"
+balanced = "other"
+fast = "fast"
 [profile.deepseek]
 runtime = "claude"
 family = "deepseek"
@@ -2092,6 +2215,7 @@ model = "deepseek-flash[1m]"
         let binding = &cfg.seats[0].binding;
         let resolved = cfg.resolve(binding).unwrap();
         assert_eq!(resolved.family.as_str(), "deepseek");
+        assert_eq!(model_args(&resolved), ["--model", "deepseek-flash[1m]"]);
         assert_eq!(resolved.profile.as_deref(), Some("deepseek"));
         let mut mismatched = binding.clone();
         mismatched.family = Some(Family::Claude);
@@ -2683,7 +2807,6 @@ model = "gpt-6.2-sol"
             },
             |g| g.release.repo = "Alpha".into(),
             |g| g.tap.repo = "Alpha".into(),
-            |g| g.tap.source_repo = "Alpha".into(),
         ];
         for change in cases {
             let mut cfg = Config::new("test");
@@ -2764,8 +2887,6 @@ pins = [{ path = "a", repo = "a" }, { path = "s", from = "a", submodule = "spec/
 [github.tap]
 repo = "tap"
 formula = "f"
-source_repo = "a"
-bottle_workflow = "b.yml"
 bottle_tag = "arm64_tahoe"
 anchor = "x"
 "#;
@@ -2818,7 +2939,6 @@ anchor = "x"
                 "hgl_spec",
                 "hgl_core",
                 "hgl-project",
-                "homebrew-hgraph",
                 "hgraph",
                 "hgraph_spec",
                 "hgl-ai",

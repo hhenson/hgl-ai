@@ -31,22 +31,28 @@ pub struct Service {
     pub(crate) deps: Deps,
     pub(crate) disk_alert: DiskWatcher,
     review_importer: Option<Arc<dyn crate::ReviewImporter>>,
+    assignments: Option<crate::AssignmentPublisher>,
+    land_check: Option<Arc<dyn crate::LandCheck>>,
 }
 
 impl Service {
     pub fn new(trees: Trees, deps: Deps) -> Arc<Self> {
-        Self::with_review_importer(trees, deps, None)
+        Self::with_publishers(trees, deps, None, None, None)
     }
 
-    pub fn with_review_importer(
+    pub fn with_publishers(
         trees: Trees,
         deps: Deps,
         review_importer: Option<Arc<dyn crate::ReviewImporter>>,
+        assignments: Option<crate::AssignmentPublisher>,
+        land_check: Option<Arc<dyn crate::LandCheck>>,
     ) -> Arc<Self> {
         Arc::new(Self {
             trees: Arc::new(trees),
             deps,
             review_importer,
+            assignments,
+            land_check,
             disk_alert: DiskWatcher::default(),
         })
     }
@@ -63,6 +69,28 @@ impl<B: BusApi> RoleService<B> for Service {
 
     fn existing(&self, seat: &Seat, task: &TaskKey, review: bool) -> Option<PathBuf> {
         self.trees.existing(seat, task, review)
+    }
+
+    fn assignment_file(
+        &self,
+        seat: &Seat,
+        task: &TaskKey,
+    ) -> hgl_ai_bridge::Result<Option<TaskFile>> {
+        let tree_error = |e| hgl_ai_bridge::BridgeError::Tree(Box::new(e));
+        let dir = self
+            .trees
+            .layout()
+            .task_dir(seat, task, false)
+            .map_err(tree_error)?;
+        match hgl_ai_tree::read_task(&dir) {
+            Ok(file) => Ok(Some(file)),
+            Err(hgl_ai_tree::TreeError::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::NotFound =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(tree_error(e)),
+        }
     }
 
     fn read_task(&self, dir: &Path) -> Option<TaskFile> {
@@ -137,6 +165,8 @@ impl<B: BusApi> RoleService<B> for Service {
                 trees: &self.trees,
                 deps: &self.deps,
                 review_importer: self.review_importer.as_deref(),
+                assignments: self.assignments,
+                land_check: self.land_check.clone(),
             }
             .turn(job)
             .await
@@ -150,7 +180,7 @@ impl<B: BusApi> RoleService<B> for Service {
         seat: &'a Seat,
         task: &'a TaskKey,
         seq: u64,
-    ) -> BoxFuture<'a, ()> {
+    ) -> BoxFuture<'a, hgl_ai_bridge::Result<()>> {
         self.finish_assign(host, seat, task, seq).boxed()
     }
 

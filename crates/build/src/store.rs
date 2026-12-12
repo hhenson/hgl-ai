@@ -312,11 +312,11 @@ pub(crate) async fn run_update_revision(
     bus: &Bus,
     s: &Summary,
     revision: u64,
-) -> Result<(), StoreError> {
+) -> Result<u64, StoreError> {
     let bytes = serde_json::to_vec(&bounded(s)).map_err(|e| StoreError::Other(e.to_string()))?;
-    bus.build_update_revision(&run_key(&s.id), &bytes, revision)
-        .await?;
-    Ok(())
+    Ok(bus
+        .build_update_revision(&run_key(&s.id), &bytes, revision)
+        .await?)
 }
 
 /// Competes with the builder's queued-to-running transition at the same revision.

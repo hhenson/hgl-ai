@@ -108,6 +108,12 @@ impl Bus {
     /// Stream creation time (nanoseconds) and tail from the same broker snapshot.
     /// Expiry preserves the sequence, but recreating HGL_NOTES can reuse it.
     pub async fn notes_tail(&self) -> Result<(String, u64)> {
+        let (created, _, last) = self.notes_window().await?;
+        Ok((created, last))
+    }
+
+    /// Stream identity and retained sequence bounds for incremental readers.
+    pub async fn notes_window(&self) -> Result<(String, u64, u64)> {
         let stream = self
             .js
             .get_stream(STREAM_NOTES)
@@ -116,6 +122,7 @@ impl Bus {
         let info = stream.cached_info();
         Ok((
             info.created.unix_timestamp_nanos().to_string(),
+            info.state.first_sequence,
             info.state.last_sequence,
         ))
     }

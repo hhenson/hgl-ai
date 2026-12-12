@@ -1158,6 +1158,24 @@ async fn pr_diff_stats_check_the_comparison_before_reading_statistics() {
     assert_eq!(fx.t.calls().len(), 1);
 }
 
+/// hgl-ai#1866: a draft reads with the title it was given, without the prefix that marks it.
+/// Only a draft's one leading mark is taken off.
+#[test]
+fn a_draft_title_reads_without_the_wip_prefix() {
+    for (draft, raw, read) in [
+        (true, "WIP: Batch 1: #2", "Batch 1: #2"),
+        (false, "WIP: Batch 1: #2", "WIP: Batch 1: #2"),
+        (true, "WIP: WIP: twice", "WIP: twice"),
+        (true, "[WIP] another mark", "[WIP] another mark"),
+    ] {
+        let mut v = pr(7, HEAD);
+        v["draft"] = json!(draft);
+        v["title"] = json!(raw);
+        let got = parse_forgejo_pr(&v).unwrap();
+        assert_eq!((got.title.as_str(), got.draft), (read, draft), "{raw}");
+    }
+}
+
 /// r5 5948: landing readiness reads the live pull request: a cached mergeable flag is not
 /// evidence once the pull request moved, became unmergeable, or `main` advanced past the
 /// base its mergeability was computed for.

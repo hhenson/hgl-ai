@@ -25,6 +25,13 @@ impl<F: Fn(&StepSpec, &Path, &Cancel) -> StepRun + Send + Sync> Executor for Scr
     fn has_tool(&self, _: &str) -> Result<bool, HostError> {
         Ok(true)
     }
+    fn tool_blocked(&self, tool: &str, _: &Path, _: &Cancel) -> Option<String> {
+        if tool == "stopped-while-probing" {
+            // Scheduling runs on the test's thread: the stop lands during the probe.
+            STOP_IN_PROBE.take().expect("armed by the test").cancel();
+        }
+        matches!(tool, "sandboxed" | "stopped-while-probing").then(|| "denied here".into())
+    }
     fn prepare(&self, _: &Checkout) -> Result<Workspace, Prep> {
         unreachable!()
     }
@@ -181,6 +188,41 @@ impl Build {
             &mut progress,
         )
     }
+}
+
+#[test]
+fn another_checkout_cannot_publish_a_pass() {
+    let exec = Script(|_: &StepSpec, _: &Path, _: &Cancel| -> StepRun {
+        panic!("a step ran on another commit")
+    });
+    let ws = Workspace {
+        src: String::new(),
+        build: String::new(),
+        tmp: String::new(),
+        job: None,
+        clone: None,
+        base_sha: None,
+        slot: false,
+    };
+    let meta = Meta {
+        builder_job: true,
+        head: Some("b".repeat(40)),
+        ..Default::default()
+    };
+    let recipe = Recipe::parse("repo='demo'\n[[step]]\nname='check'\nrun='true'\n").unwrap();
+    let s = super::drive(
+        &exec,
+        &ws,
+        &recipe,
+        &meta,
+        &Options::default(),
+        &Cancel::default(),
+        &mut |_| {},
+    )
+    .summary;
+    assert_eq!(s.status, BuildStatus::NotRun);
+    assert!(s.reason.unwrap().contains("verify the prepared checkout"));
+    assert!(s.tree.is_none());
 }
 
 /// The paths the scripted comparison reports as changed.
@@ -455,6 +497,51 @@ fn missing_need_interrupts_sibling_even_before_its_hook_registers() {
         result.summary.steps[2].reason.as_deref(),
         Some("missing did not run")
     );
+}
+
+thread_local! {
+    static STOP_IN_PROBE: std::cell::Cell<Option<Cancel>> = const { std::cell::Cell::new(None) };
+}
+
+/// hgl-ai#1842: a stop during a probe stops the build; the step is not reported unusable.
+#[test]
+fn a_stop_during_a_tool_probe_stops_its_step() {
+    let build = Build::new(&[("image", &["tool:stopped-while-probing"]), ("other", &[])]);
+    let exec = Script(|_: &StepSpec, _: &Path, _: &Cancel| panic!("no step starts"));
+    let cancel = Cancel::default();
+    STOP_IN_PROBE.set(Some(cancel.clone()));
+    let result = build.run::<1>(&exec, &cancel, |_| {}).summary;
+    assert_eq!(result.status, BuildStatus::Stopped);
+    assert_eq!(
+        statuses(&result),
+        [StepStatus::Stopped, StepStatus::Stopped]
+    );
+}
+
+/// hgl-ai#1842: a tool that cannot run here leaves its step not run; without
+/// `keep_going` the other steps still run, and its dependents are skipped.
+#[test]
+fn a_blocked_tool_leaves_its_step_not_run_and_the_rest_run() {
+    let build = Build::new(&[
+        ("image", &["tool:sandboxed"]),
+        ("dependent", &["image"]),
+        ("other", &[]),
+    ]);
+    let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
+        assert_eq!(step.name, "other");
+        pass()
+    });
+    let result = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+    assert_eq!(result.status, BuildStatus::NotRun);
+    assert_eq!(
+        statuses(&result),
+        [StepStatus::NotRun, StepStatus::Skipped, StepStatus::Pass]
+    );
+    assert_eq!(
+        result.steps[0].reason.as_deref(),
+        Some("needs tool:sandboxed: denied here")
+    );
+    assert!(result.steps[0].log.is_none());
 }
 
 #[test]

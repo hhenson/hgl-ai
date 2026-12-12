@@ -11,6 +11,11 @@ use hgl_ai_bridge::note_send::{Draft, Handler, ImportedRecipe, ReviewRecipe, Sen
 use hgl_ai_proto::{Kind, Note, NotePriority, ReadyAuthors, Seat};
 use hgl_ai_tree::{Git, TaskFile};
 
+/// Check the controller's stamped Land ask against the live forge and build records.
+pub trait LandCheck: Send + Sync {
+    fn check<'a>(&'a self, note: &'a Note) -> futures::future::BoxFuture<'a, Result<(), String>>;
+}
+
 /// What the bridge knows about the turn whose notes it stamps: the sender and binding
 /// from the seat loop, and the task record from `task.json` (`None` in an inbox turn).
 pub struct TurnContext {
@@ -29,13 +34,34 @@ pub struct TurnContext {
     pub controller: Seat,
     /// Whether the turn's seat is triage (high-priority assignments).
     pub triage: bool,
+    pub land_check: Option<std::sync::Arc<dyn LandCheck>>,
     /// Set once the turn publishes a note that [`hands_on`] its task (hgl-ai#1864).
     pub handed_on: AtomicBool,
 }
 
+/// The application supplies its dispatch policy. The turn handler passes
+/// the stamped note and holds the request until the broker answers.
+pub type AssignmentPublisher =
+    for<'a> fn(
+        &'a hgl_ai_config::Config,
+        &'a hgl_ai_bus::Bus,
+        &'a Note,
+        &'a Draft,
+    ) -> futures::future::BoxFuture<'a, Result<hgl_ai_bus::SendReceipt, String>>;
+
 impl TurnContext {
     /// Stamp `draft` and publish it; the error is the refusal shown to the turn.
-    pub async fn send<B: BusApi>(&self, bus: &B, draft: Draft) -> Result<Sent, String> {
+    #[cfg(test)]
+    async fn send<B: BusApi>(&self, bus: &B, draft: Draft) -> Result<Sent, String> {
+        self.publish(bus, draft, None).await
+    }
+
+    async fn publish<B: BusApi>(
+        &self,
+        bus: &B,
+        draft: Draft,
+        assignments: Option<(&hgl_ai_config::Config, AssignmentPublisher)>,
+    ) -> Result<Sent, String> {
         let mut note = Note::new(
             self.seat.clone(),
             draft.to.clone(),
@@ -109,11 +135,28 @@ impl TurnContext {
             Kind::Receipt => task.and_then(|task| task.main.clone()),
             _ => None,
         };
-        let receipt = bus
-            .send_receipt(&note)
-            .boxed()
-            .await
-            .map_err(|e| refusal(format!("the hub refused the note: {e}")))?;
+        if note.sender == self.controller
+            && note.recipient.as_str() == "operator"
+            && note.kind == Kind::Note
+            && note.body.starts_with("Land:")
+        {
+            self.land_check
+                .as_ref()
+                .ok_or("no Land check configured")?
+                .check(&note)
+                .await?;
+        }
+        let receipt = if note.kind == Kind::Assign
+            && let Some(hub) = bus.assignment_hub()
+        {
+            let (cfg, publish) = assignments.ok_or("assignment dispatch unavailable")?;
+            publish(cfg, hub, &note, &draft).await?
+        } else {
+            bus.send_receipt(&note)
+                .boxed()
+                .await
+                .map_err(|e| refusal(format!("the hub refused the note: {e}")))?
+        };
         if hands_on(&note, &self.controller) {
             self.handed_on.store(true, Ordering::Relaxed);
         }
@@ -200,6 +243,7 @@ fn set_member<'a>(body: &str, set: &'a [TaskFile]) -> Option<&'a TaskFile> {
 /// `TurnContext` plus the bridge's bus, as the endpoint's handler.
 pub struct TurnHandler<'a, B: BusApi> {
     pub context: &'a TurnContext,
+    pub assignments: Option<(&'a hgl_ai_config::Config, AssignmentPublisher)>,
     pub bus: &'a B,
     pub review: Option<(&'a dyn ReviewImporter, &'a TaskFile)>,
 }
@@ -218,7 +262,11 @@ impl<B: BusApi> Handler for TurnHandler<'_, B> {
         &'a self,
         draft: Draft,
     ) -> Pin<Box<dyn Future<Output = Result<Sent, String>> + Send + 'a>> {
-        Box::pin(async move { self.context.send(self.bus, draft).await })
+        Box::pin(async move {
+            self.context
+                .publish(self.bus, draft, self.assignments)
+                .await
+        })
     }
 
     fn import_review(
@@ -260,6 +308,8 @@ mod tests {
 
     fn ready_draft() -> Draft {
         Draft {
+            over_cap: None,
+            second_task: None,
             to: seat("controller"),
             kind: Kind::Ready,
             priority: NotePriority::Normal,
@@ -318,6 +368,7 @@ mod tests {
             runtime: "codex".into(),
             controller: seat("controller"),
             triage: false,
+            land_check: None,
             handed_on: AtomicBool::default(),
         }
     }
@@ -417,10 +468,13 @@ mod tests {
             runtime: "claude".into(),
             controller: seat("controller"),
             triage: false,
+            land_check: None,
             handed_on: AtomicBool::default(),
         };
         let head = "c".repeat(40);
         let draft = Draft {
+            over_cap: None,
+            second_task: None,
             to: seat("r1"),
             kind: Kind::Review,
             priority: NotePriority::Normal,
@@ -443,6 +497,79 @@ mod tests {
         assert_eq!(sent.main, None);
     }
 
+    /// hgl-ai#1587: a seat name may start with a digit, and its Ready keeps its event.
+    #[tokio::test]
+    async fn a_digit_leading_seat_ready_publishes_its_event() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bus = FakeBus::default();
+        let ctx = TurnContext {
+            seat: seat("9w"),
+            task: None,
+            set: Vec::new(),
+            checkout: tmp.path().to_path_buf(),
+            git: Git::default(),
+            family: "claude".into(),
+            model: "claude-opus-5-5".into(),
+            runtime: "claude".into(),
+            controller: seat("controller"),
+            triage: false,
+            land_check: None,
+            handed_on: AtomicBool::default(),
+        };
+        let draft = Draft {
+            repo: Some("alpha".into()),
+            issue: Some(9),
+            ..ready_draft()
+        };
+        let sent = ctx.send(&bus, draft).await.unwrap();
+        assert_eq!(sent.note.sender, seat("9w"));
+        let events = bus.events_published();
+        assert_eq!(events, [hgl_ai_proto::Event::for_note(&sent.note).unwrap()]);
+        assert_eq!(events[0].by, "9w");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_bridge_checks_the_stamped_land_ask_before_publishing() {
+        struct Stale;
+        impl LandCheck for Stale {
+            fn check<'a>(
+                &'a self,
+                note: &'a Note,
+            ) -> futures::future::BoxFuture<'a, Result<(), String>> {
+                assert_eq!(note.sender, seat("controller"));
+                assert_eq!(note.issue, 7);
+                Box::pin(async { Err("stale build 2333a1".into()) })
+            }
+        }
+        let ctx = TurnContext {
+            seat: seat("controller"),
+            task: None,
+            set: Vec::new(),
+            checkout: PathBuf::new(),
+            git: Git::default(),
+            family: "gpt".into(),
+            model: "model".into(),
+            runtime: "codex".into(),
+            controller: seat("controller"),
+            triage: false,
+            land_check: Some(std::sync::Arc::new(Stale)),
+            handed_on: AtomicBool::default(),
+        };
+        let mut draft = ready_draft();
+        draft.kind = Kind::Note;
+        draft.to = seat("operator");
+        draft.repo = Some("demo".into());
+        draft.issue = Some(7);
+        draft.body = format!("Land: demo#7 head {}\nBuilds: 2333a1", "f".repeat(40));
+        let bus = FakeBus::default();
+        assert_eq!(
+            ctx.send(&bus, draft).await.unwrap_err(),
+            "stale build 2333a1"
+        );
+        assert!(bus.sent().is_empty());
+        assert!(bus.events_published().is_empty());
+    }
+
     /// hgl-ai#1709 (hgl_std#9, hgl-ai#1696): a re-review asked for in a prose note left
     /// the reviewer's task at the earlier head, so the typed receipt at the new head was
     /// refused. The bridge refuses that note, names `--kind review`, and publishes nothing.
@@ -461,10 +588,13 @@ mod tests {
             runtime: "claude".into(),
             controller: seat("controller"),
             triage: false,
+            land_check: None,
             handed_on: AtomicBool::default(),
         };
         let head = "4a3a5337".repeat(5);
         let draft = |kind| Draft {
+            over_cap: None,
+            second_task: None,
             to: seat("r5"),
             kind,
             priority: NotePriority::Normal,
@@ -534,9 +664,12 @@ mod tests {
             runtime: "claude".into(),
             controller: seat("controller"),
             triage: false,
+            land_check: None,
             handed_on: AtomicBool::default(),
         };
         let draft = Draft {
+            over_cap: None,
+            second_task: None,
             to: seat("controller"),
             kind: Kind::Receipt,
             priority: NotePriority::Normal,
@@ -580,9 +713,12 @@ mod tests {
             runtime: "claude".into(),
             controller: seat("controller"),
             triage: false,
+            land_check: None,
             handed_on: AtomicBool::default(),
         };
         let receipt = |body: &str| Draft {
+            over_cap: None,
+            second_task: None,
             to: seat("controller"),
             kind: Kind::Receipt,
             priority: NotePriority::Normal,
@@ -687,6 +823,7 @@ mod tests {
             runtime: "claude".into(),
             controller: seat("controller"),
             triage: false,
+            land_check: None,
             handed_on: AtomicBool::default(),
         };
         let endpoint = Endpoint::bind().await.unwrap();
@@ -698,6 +835,8 @@ mod tests {
         };
         let server = tokio::spawn(async move { endpoint.serve(stopped, &handler).await });
         let draft = Draft {
+            over_cap: None,
+            second_task: None,
             to: seat("w1"),
             kind: Kind::Assign,
             priority: NotePriority::High,

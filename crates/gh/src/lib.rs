@@ -21,7 +21,7 @@
 //! | [`pins`] | `gh pins sync`: the wrapper's submodule pins |
 //! | [`precheck`] | `gh precheck`: mechanical checks at an exact head |
 //! | [`release`] | `gh release watch`: every workflow run on a commit |
-//! | [`tap`] | `gh tap release`, `gh tap formula`: the Homebrew tap |
+//! | [`tap`] | `gh tap formula`, `gh tap check`: the Homebrew tap |
 //! | [`verdict`] | `gh approve`, `gh sendback`: the controller's verdict on an exact head |
 
 pub(crate) mod authors;
@@ -33,6 +33,7 @@ pub mod builds;
 pub mod buildwatch;
 pub use hgl_ai_release::bump;
 pub mod candidates;
+pub use routing::cap;
 pub mod coord;
 pub mod disk_watch;
 pub mod fleet_priority;

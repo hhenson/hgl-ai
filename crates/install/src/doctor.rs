@@ -115,6 +115,7 @@ pub use forge::{
 };
 mod host;
 mod macos;
+mod note_authors;
 mod podman;
 mod podman_probe;
 pub use macos::{record_bridge_sign_in, refresh_bridge_sign_in};
@@ -1507,7 +1508,17 @@ async fn run_inner(
             },
         });
     }
+    // Each forge serving a repository posts the fleet's comments as its token's account,
+    // which must be a note author for its Ready to be read (hgl-ai#1905).
+    if let Some(c) = cfg.as_ref()
+        && let Ok(http) = hgl_ai_forge::http::Http::without_idle_pool()
+    {
+        out.extend(note_authors::checks(sys, c, std::sync::Arc::new(http)).await);
+    }
     out.push(git_check(sys, cfg.is_some() && !no_client));
+    if !builder_only && let Some(check) = cfg.as_ref().and_then(forge_table_check) {
+        out.push(check);
+    }
     // `gh` is the client's (and, with a token, the coordinator's).
     if builder_only || (client_user.is_some() && token_file.is_none()) {
         return out;
@@ -1555,6 +1566,23 @@ async fn run_inner(
         }
     }
     out
+}
+
+/// With no `[forge]` table every repository resolves to GitHub by default, so its commands
+/// ask `gh`. That is a valid GitHub setup, so the row informs and asks for nothing; it says
+/// what their sign-in refusal says (hgl-ai#1894).
+fn forge_table_check(cfg: &Config) -> Option<Check> {
+    if cfg.forge.is_some() || cfg.github.repos.is_empty() {
+        return None;
+    }
+    Some(Check::ok(
+        "forge profile",
+        format!(
+            "no `[forge]` table: {} resolve to GitHub by default (if another forge serves \
+             them, a `[forge]` default profile routes them there)",
+            cfg.github.repos.join(", ")
+        ),
+    ))
 }
 
 /// One configured GitHub CLI host to probe, or the legacy host for an empty inventory.
@@ -3786,6 +3814,11 @@ Max locked memory         8388608              8388608              bytes
             b.level == Level::Warn && b.detail.starts_with("cannot test: no account audit here"),
             "{b:?}"
         );
+        // The fixture has no `[forge]` table: its repositories go to GitHub by default
+        // (hgl-ai#1894).
+        let forge = check(&cs, "forge profile").unwrap();
+        assert_eq!(forge.level, Level::Ok, "{forge:?}");
+        assert!(forge.detail.contains("no `[forge]` table"), "{forge:?}");
         let bad: Vec<_> = cs
             .iter()
             .filter(|c| c.level != Level::Ok && c.name != "cli agy" && c.name != "hub boundary")
@@ -4852,11 +4885,30 @@ base = "https://api.kimi.example.test/coding/v1"
             github_host(Some(&cfg)).is_some(),
             "no repository says nothing"
         );
+        let mut none = cfg.clone();
+        none.github.repos.clear();
+        assert!(
+            forge_table_check(&none).is_none(),
+            "no repository to resolve"
+        );
         cfg.github.repos = vec!["hgl-ai".into(), "tap".into()];
         assert!(
             github_host(Some(&cfg)).is_some(),
             "no `[forge]` table is GitHub"
         );
+        // hgl-ai#1894: one row names the missing table and the repositories it sends there.
+        let row = forge_table_check(&cfg).unwrap();
+        assert_eq!(
+            row.level,
+            Level::Ok,
+            "a valid GitHub setup asks for nothing"
+        );
+        assert!(row.fix.is_none());
+        assert!(
+            row.detail.contains("no `[forge]` table: hgl-ai, tap"),
+            "{row:?}"
+        );
+        assert!(row.detail.contains("`[forge]` default profile"), "{row:?}");
         cfg.forge = Some(hgl_ai_config::Forge {
             default_profile: Some("forge".into()),
             profiles: std::collections::BTreeMap::from([
@@ -4872,6 +4924,7 @@ base = "https://api.kimi.example.test/coding/v1"
             github_host(Some(&cfg)).is_none(),
             "every repository on the forge"
         );
+        assert!(forge_table_check(&cfg).is_none(), "the table resolves them");
         cfg.forge.as_mut().unwrap().repos.insert(
             "tap".into(),
             ForgeRepoOverride {

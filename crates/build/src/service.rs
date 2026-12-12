@@ -31,7 +31,9 @@ use tokio::sync::{Notify, mpsc, watch};
 
 use crate::cache::{Cache, Lease};
 use crate::driver::{self, Meta, Options};
-use crate::exec::{Cancel, CargoPaths, Checkout, Executor, HostError, Prep, Probe, Workspace, ssh};
+use crate::exec::{
+    Cancel, CargoPaths, Checkout, Executor, HostError, Prep, Probe, Unremoved, Workspace, ssh,
+};
 use crate::live::{self, Live};
 use crate::orphan;
 use crate::preflight;
@@ -117,6 +119,9 @@ pub struct Lane {
     pub logs: PathBuf,
     snapshot_root: Option<PathBuf>,
     busy: AtomicU32,
+    /// First job given a slot, before its worker can race another worker.
+    #[cfg(feature = "integration-tests")]
+    pub first_dispatch: std::sync::OnceLock<String>,
     /// The cleanup of leftover job directories and cache slots ran once; no job is taken
     /// before. One that failed is retried each heartbeat beside the jobs (hgl-ai#1250).
     swept: AtomicBool,
@@ -198,6 +203,8 @@ impl Lane {
             conn: None,
             kick: None,
             busy: AtomicU32::new(0),
+            #[cfg(feature = "integration-tests")]
+            first_dispatch: Default::default(),
             swept: AtomicBool::new(false),
             cleaned: AtomicBool::new(false),
             leftovers: Mutex::new(None),
@@ -1157,6 +1164,9 @@ async fn lane_loop(
         ))),
         _ => None,
     };
+    // The inbox loop sweeps between pulls, when it knows all deliveries
+    // still held locally even if the stream has just expired them.
+    let (sweep_snapshots, mut snapshot_sweeps) = mpsc::channel(1);
     // Heartbeat: gate, takeover (remote), probe, record.
     let hb = {
         let (bus, lane, settings, mut stop, lost, lease) = (
@@ -1173,6 +1183,8 @@ async fn lane_loop(
             let mut probe_tick = None;
             let mut sweep_tick = None;
             let mut recipes = None;
+            // The cleanup failures last logged.
+            let mut reported = BTreeSet::new();
             let mut recovered = false;
             let mut taken_over = lane.conn.is_none();
             let mut adopted = false;
@@ -1281,6 +1293,9 @@ async fn lane_loop(
                     .take()
                     .is_some_and(|not_after| UtcClock.now_secs() <= not_after);
                 if (!recovered || scheduled) && ready && !adopted && lane.awake(&bus).await {
+                    if lane.snapshot_root.is_some() {
+                        let _ = sweep_snapshots.try_send(());
+                    }
                     let timeout = recovered.then_some(lane.turn_timeout);
                     match reconcile_runs(&bus, &lane, &lease, chrono::Utc::now(), timeout).await {
                         Ok(()) => recovered = true,
@@ -1295,25 +1310,29 @@ async fn lane_loop(
                     // holds open on Windows) must not hold the lane's queue (hgl-ai#1250).
                     let l = lane.clone();
                     let done = blocking(move || clean_leftovers(&l)).await;
-                    let why = done.as_ref().err().map(|e| {
-                        hgl_ai_proto::redact::single_line(
-                            &format!("leftovers not cleaned up: {e:?}"),
-                            200,
-                        )
-                    });
+                    let failed = done.err().map(leftover_lines);
+                    let why = failed.as_ref().map(leftover_reason);
                     let was = std::mem::replace(
                         &mut *lane.leftovers.lock().unwrap_or_else(|e| e.into_inner()),
                         why.clone(),
                     );
-                    match why {
+                    match failed {
                         None => {
                             lane.cleaned.store(true, Ordering::SeqCst);
+                            reported.clear();
                             if was.is_some() {
                                 tracing::info!(builder = %lane.label, "leftovers cleaned up");
                             }
                         }
-                        Some(why) if was.as_ref() != Some(&why) => {
-                            tracing::warn!(builder = %lane.label, "{why}; jobs are taken meanwhile and the cleanup retried each heartbeat")
+                        // The record has room for a summary; the log names each one.
+                        Some(failed) if failed != reported => {
+                            let n = failed.len();
+                            for (i, line) in failed.iter().enumerate() {
+                                let line = hgl_ai_proto::redact::single_line(line, 1000);
+                                tracing::warn!(builder = %lane.label, "leftover {}/{n}: {line}", i + 1);
+                            }
+                            tracing::warn!(builder = %lane.label, "{n} leftover failures; jobs are taken meanwhile and the cleanup retried each heartbeat");
+                            reported = failed;
                         }
                         Some(_) => {}
                     }
@@ -1427,6 +1446,11 @@ async fn lane_loop(
     // The jobs accepted and not started, by stream sequence: the lane starts the oldest
     // first, and each shows on the hub as queued with its place (hgl-ai#1530).
     let mut held = std::collections::BTreeMap::<u64, Held>::new();
+    // Bridge only the gap from dispatch to the claim's admission CAS.
+    let mut starting = Starting::new();
+    let mut draining = lane.outgoing().is_some();
+    let mut next_handover_check = tokio::time::Instant::now();
+    let mut awaiting_probe = lane.admission.dedupe && !settings.toolchains.is_empty();
     // Jobs handed back at the held limit, by stream sequence, until pulled again or aged
     // out of the stream: still this lane's to account for, not older jobs elsewhere
     // (hgl-ai#1530 r23). Each is one the hub counts as handed out, so there are never more
@@ -1439,25 +1463,58 @@ async fn lane_loop(
     }));
     let mut returned = std::collections::BTreeSet::<u64>::new();
     let mut kept_at = tokio::time::Instant::now();
+    let mut sweep = crate::worktree::Sweep::default();
     while let Some(inbox) = inbox.as_mut() {
         if *shutdown.borrow() || *drain.borrow() {
             break;
         }
         while jobs.try_join_next().is_some() {}
+        if snapshot_sweeps.try_recv().is_ok()
+            && let Some(root) = &lane.snapshot_root
+        {
+            sweep.start(crate::worktree::expired(
+                bus.clone(),
+                root.clone(),
+                lane.inbox.clone(),
+                std::time::SystemTime::now(),
+            ));
+        }
+        // A delivery may have become local while the scan was in flight.
+        if let Some(expired) = sweep.completed()
+            && !expired.is_empty()
+            && let Ok(other) = lane.runs.others()
+        {
+            let mut keep: BTreeSet<_> = other.runs.into_keys().collect();
+            keep.extend(held.values().map(|h| h.job.id.clone()));
+            keep.extend(
+                running
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .keys()
+                    .cloned(),
+            );
+            for bundle in expired {
+                bundle.remove_unclaimed(&keep);
+            }
+        }
         lane.refresh_outgoing(false);
         // With the outgoing builder's running builds: `concurrency` for both processes. The
         // incoming one never waits for them to end: their steps count in its step pool
         // through the pools' ledger (hgl-ai#1530).
-        // A lane that takes no job now (drained, retired or asleep) holds none either.
-        let accepting = lane.gate() == Gate::Active && lane.power_awake.load(Ordering::SeqCst);
+        // Drain pauses starts, but still records deliveries in the bounded queue.
+        // Retirement, sleep and process handover give the deliveries back.
+        let accepting = lane.gate() != Gate::Retired && lane.power_awake.load(Ordering::SeqCst);
         if !accepting {
             release(&mut held).await;
         }
         let mut waiting = lane.waiting_for();
+        // A final delivery may already be acknowledged. Settle it through
+        // the normal claim path before using the pending count for new work.
+        let replay = held.iter().find_map(|(&seq, h)| h.replay.then_some(seq));
         // An older job outstanding elsewhere comes back only through a pull: the lane pulls
         // for it even with its queue full (hgl-ai#1530 r23).
         let mut older_elsewhere = false;
-        if waiting.is_none() && !held.is_empty() {
+        if waiting.is_none() && !held.is_empty() && replay.is_none() {
             let running = || {
                 let running = running.lock().unwrap_or_else(|e| e.into_inner());
                 running.values().map(|(_, seq)| *seq).collect()
@@ -1476,15 +1533,58 @@ async fn lane_loop(
             older_elsewhere = waiting.is_some();
         }
         let held_max = lane.held_max.load(Ordering::SeqCst);
-        lane.set_waiting(held.len(), waiting.as_deref());
-        let next = if waiting.is_none() {
-            take_next(&mut held)
-        } else {
-            None
-        };
-        let Some(Held { d, job, .. }) = next else {
+        // An incoming builder can pull the old queue before its first tool
+        // probe. Reconsider those deliveries once the lane is identifiable.
+        if awaiting_probe && tools_known(&lane.record(), &settings) {
+            awaiting_probe = false;
+            for h in held
+                .values_mut()
+                .filter(|h| !h.replay && h.submission.key.is_none())
+            {
+                h.submission = submit(&bus, &lane, &settings, &h.job, &starting).await;
+            }
+        }
+        // A predecessor can register its slot before its admission CAS.
+        // Check through its last release, including a quick terminal result.
+        if draining {
+            draining = lane.outgoing().is_some();
+            if !draining || tokio::time::Instant::now() >= next_handover_check {
+                recheck_handover(&bus, &mut held).await;
+                next_handover_check = tokio::time::Instant::now() + Duration::from_millis(500);
+            }
+        }
+        let paused = lane.gate() != Gate::Active;
+        let order = held_order(&held);
+        let places = places(&held, &order, paused);
+        lane.set_waiting(
+            places.iter().map(|p| p.1).max().unwrap_or_default() as usize,
+            waiting.as_deref(),
+        );
+        let next = order
+            .iter()
+            .find(|&&seq| held[&seq].submission.share.is_some())
+            .or_else(|| {
+                replay
+                    .as_ref()
+                    .or(order.first())
+                    .filter(|_| waiting.is_none())
+            })
+            .filter(|_| !paused);
+        // A submission can see a drain before the next heartbeat, even while
+        // this lane is in a pull. Check before starting, including subscribers.
+        if next.is_some() && !Box::pin(can_start(&bus, &lane)).await {
+            continue;
+        }
+        let Some(Held {
+            d,
+            job,
+            replay,
+            mut submission,
+            ..
+        }) = next.and_then(|seq| held.remove(seq))
+        else {
             if let Some(why) = &waiting {
-                record_queued(&bus, &lane, &mut held, why).await;
+                record_queued(&bus, &lane, &mut held, &places, why).await;
             }
             if !held.is_empty() && kept_at.elapsed() >= KEEPALIVE {
                 let by = tokio::time::Instant::now() + HUB_SIGNALS;
@@ -1525,21 +1625,36 @@ async fn lane_loop(
             for d in deliveries {
                 returned.remove(&d.seq);
                 if let Some(job) = accept(&bus, &lane, &settings, &d).await {
+                    let Some(replay) = Box::pin(replay_only(&bus, &lane, &job, &d)).await else {
+                        let _ = d.nak(Duration::from_secs(15)).await;
+                        continue;
+                    };
+                    let submission = if replay {
+                        Submission::default()
+                    } else {
+                        submit(&bus, &lane, &settings, &job, &starting).await
+                    };
                     // A redelivery of a held job replaces it: the newer delivery is live.
                     held.insert(
                         d.seq,
                         Held {
                             d,
                             job,
+                            replay,
+                            submission,
                             shown: None,
                         },
                     );
                 }
-                // Past the limit (a pull for an older job at capacity), the newest goes
-                // back: the queue stays bounded and an older job takes its place.
+                // Make room for an older job or a replay at capacity. A replay
+                // must never leave credit in the handed-back set.
                 if held.len() > held_max
-                    && let Some((seq, newest)) = held.pop_last()
+                    && let Some(seq) = held
+                        .iter()
+                        .rev()
+                        .find_map(|(&seq, h)| (!h.replay).then_some(seq))
                 {
+                    let newest = held.remove(&seq).expect("held job");
                     let delay = *lane.return_delay.lock().unwrap_or_else(|e| e.into_inner());
                     let back = newest.d.nak(delay);
                     let _ = tokio::time::timeout(HUB_SIGNALS, back).await;
@@ -1566,7 +1681,7 @@ async fn lane_loop(
             }
             Ok(m) => m.map(|_| d.seq),
         };
-        let claim = match claim(&lane, &job, required_delivery) {
+        let claim = match claim(&lane, &job, required_delivery, replay) {
             Ok(c) => c,
             Err(e) => {
                 tracing::warn!(builder = %lane.label, seq = d.seq, from = %d.note.sender, "terminating a build job: {e}");
@@ -1575,11 +1690,14 @@ async fn lane_loop(
             }
         };
         let cancel = Cancel::default();
+        // Stream sequences start at one. A replay still occupies its slot,
+        // but zero is below every retention floor, here and across handover.
+        let credit = if replay { 0 } else { d.seq };
         let occupied = {
             let mut jobs = running.lock().unwrap_or_else(|e| e.into_inner());
             match jobs.entry(job.id.clone()) {
                 std::collections::btree_map::Entry::Vacant(slot) => {
-                    slot.insert((cancel.clone(), d.seq));
+                    slot.insert((cancel.clone(), credit));
                     false
                 }
                 std::collections::btree_map::Entry::Occupied(_) => true,
@@ -1590,7 +1708,10 @@ async fn lane_loop(
             continue;
         }
         // Held on this host's disk while it runs: an incoming builder leaves it alone.
-        let run = match lane.runs.register(&job.id, d.seq) {
+        let run = match lane
+            .runs
+            .register_job(&job.id, credit, submission.share.is_some())
+        {
             Ok(r) => Arc::new(Mutex::new(r)),
             Err(e) => {
                 tracing::warn!(builder = %lane.label, "registering build {}: {e}", job.id);
@@ -1624,7 +1745,23 @@ async fn lane_loop(
                 continue;
             }
         }
-        lane.busy.fetch_add(1, Ordering::SeqCst);
+        let uses_slot = submission.share.is_none();
+        if uses_slot {
+            lane.busy.fetch_add(1, Ordering::SeqCst);
+            #[cfg(feature = "integration-tests")]
+            lane.first_dispatch.get_or_init(|| job.id.clone());
+            if let Some(key) = &submission.key {
+                starting.retain(|_, rx| rx.has_changed().is_ok());
+                let (tx, rx) = watch::channel(job.id.clone());
+                submission.starting = Some(tx);
+                for h in held.values_mut() {
+                    if h.submission.key.as_ref() == Some(key) && h.submission.share.is_none() {
+                        h.submission.share = Some(Share::Starting(rx.clone()));
+                    }
+                }
+                starting.insert(key.clone(), rx);
+            }
+        }
         let (bus, lane, settings, running, idle) = (
             bus.clone(),
             lane.clone(),
@@ -1661,7 +1798,17 @@ async fn lane_loop(
                     } else {
                         let at = d.note.created_at.clone();
                         Box::pin(run_job(
-                            &bus, &lane, &settings, &job, &cancel, &budget, d.seq, &run, &at,
+                            &bus,
+                            &lane,
+                            &settings,
+                            &job,
+                            &cancel,
+                            &budget,
+                            d.seq,
+                            replay,
+                            &run,
+                            &at,
+                            &mut submission,
                         ))
                         .await
                     }
@@ -1704,10 +1851,13 @@ async fn lane_loop(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .retain(|j| j.seq != d.seq);
-            lane.busy.fetch_sub(1, Ordering::SeqCst);
+            if uses_slot {
+                lane.busy.fetch_sub(1, Ordering::SeqCst);
+            }
             idle.notify_one();
         });
     }
+    drop(sweep);
     // Jobs accepted and not started go back to the inbox, for the incoming builder of a
     // handover or this one when it runs again.
     release(&mut held).await;
@@ -1984,14 +2134,26 @@ async fn reconcile_runs(
     Ok(())
 }
 
+async fn can_start(bus: &Bus, lane: &Lane) -> bool {
+    let gate = read_gate(bus, &lane.label).await;
+    if gate != Gate::Active {
+        *lane.gate.lock().unwrap_or_else(|e| e.into_inner()) = gate;
+        return false;
+    }
+    lane.gate() == Gate::Active
+}
+
 async fn read_gate(bus: &Bus, label: &str) -> Gate {
-    let mode = bus.state_get("mode").await.ok().flatten();
-    let own = bus.state_get(&gate_key(label)).await.ok().flatten();
+    let Ok(own) = bus.state_get(&gate_key(label)).await else {
+        return Gate::Draining;
+    };
     match own.as_ref().map(|e| e.value.trim()) {
         Some("retire") => Gate::Retired,
         Some("drain") => Gate::Draining,
-        _ if mode.as_ref().is_some_and(|m| m.value.trim() == "drain") => Gate::Draining,
-        _ => Gate::Active,
+        _ => match bus.state_get("mode").await {
+            Ok(mode) if mode.as_ref().is_none_or(|m| m.value.trim() != "drain") => Gate::Active,
+            _ => Gate::Draining,
+        },
     }
 }
 
@@ -2143,6 +2305,25 @@ fn read_remote_owner(logs: &Path) -> Option<(i128, u64, u64)> {
     Some((locks, lease_gen, root_gen))
 }
 
+/// The failures of a cleanup pass, one each, in an order of their own: the passes read
+/// directories in any order.
+fn leftover_lines(e: HostError) -> BTreeSet<String> {
+    match e {
+        HostError::Failed(why) => why.lines().map(str::to_string).collect(),
+        HostError::Unreachable(why) => [format!("unreachable: {why}")].into(),
+    }
+}
+
+/// The builder record's `reason` for `failed`; the count leads, to survive shortening.
+fn leftover_reason(failed: &BTreeSet<String>) -> String {
+    let first = failed.first().map_or("", String::as_str);
+    let count = match failed.len() {
+        1 => String::new(),
+        n => format!("{n} failures, first: "),
+    };
+    hgl_ai_proto::redact::single_line(&format!("leftovers not cleaned up: {count}{first}"), 200)
+}
+
 /// One pass over the leftovers of an earlier run of this builder: the job directories no
 /// process of the lane uses, then the cache slots ([`Cache::clean`]). A pass may run beside
 /// this process's builds: it keeps every job directory recorded in use, and holds the
@@ -2178,7 +2359,10 @@ fn clean_leftovers(lane: &Lane) -> Result<(), HostError> {
         }
         None => Ok(()),
     };
-    jobs.and(cache)
+    let mut failed = Unremoved::default();
+    failed.note(jobs)?;
+    failed.note(cache)?;
+    failed.into_result()
 }
 
 /// Until the lane's remote is reachable; `false` when cancelled first.
@@ -2215,8 +2399,10 @@ async fn run_job(
     cancel: &Cancel,
     budget: &StopBudget,
     seq: u64,
+    replay: bool,
     run: &Arc<Mutex<live::Run>>,
     enqueued: &str,
+    submission: &mut Submission,
 ) -> JobOutcome {
     let meta = Meta {
         builder_job: true,
@@ -2264,6 +2450,15 @@ async fn run_job(
                     return JobOutcome::Done;
                 }
                 if let Some(reason) = store::recorded_refusal(previous) {
+                    // A replay without logs only needs a directory if it
+                    // actually has a result to publish.
+                    if replay
+                        && !log_dir.exists()
+                        && let Err(e) = save_request(&log_dir, job)
+                    {
+                        tracing::warn!("saving the request for {}: {e}", job.id);
+                        return JobOutcome::Retry;
+                    }
                     // Construct the refusal from the validated job. Never publish a
                     // verdict or receipt derived from an untrusted hub run summary.
                     return JobOutcome::Publish(Box::new(driver::not_run(s0, reason)));
@@ -2277,6 +2472,24 @@ async fn run_job(
                     return JobOutcome::Done;
                 }
             }
+            // Both copies can be pruned before ACK. Require every receipt
+            // without recreating a result from an untrusted note.
+            // Otherwise retry through normal admission before executing.
+            if replay {
+                if entry.is_none()
+                    && revision != 0
+                    && Box::pin(delivery_receipted(bus, lane, job, seq, &job.reply_to)).await
+                        == Some(true)
+                {
+                    if let Some(to) = &job.notify
+                        && Box::pin(delivery_receipted(bus, lane, job, seq, to)).await != Some(true)
+                    {
+                        return JobOutcome::Retry;
+                    }
+                    return JobOutcome::Done;
+                }
+                return JobOutcome::Retry;
+            }
             // Under the stop budget: a claim a cancellation catches waiting on the hub
             // gives up with the rest of the job's writes.
             let claimed = budget
@@ -2286,14 +2499,40 @@ async fn run_job(
                         Ok(false) => return Err(JobOutcome::Done),
                         Err(_) => return Err(JobOutcome::Retry),
                     }
-                    store::run_update_revision(bus, &s0, revision)
-                        .await
-                        .map_err(|e| {
-                            tracing::warn!("claiming build {}: {e}", job.id);
-                            // The write may have landed: the hub can show the build running.
-                            mark_requeued(&log_dir);
-                            JobOutcome::Retry
-                        })
+                    // Gate and run live in different buckets. Check on both
+                    // sides of the claim and undo only our own write if drain
+                    // arrived while the CAS was in flight.
+                    let claimed = if Box::pin(can_start(bus, lane)).await {
+                        // A restart between this write and the gate recheck
+                        // must leave the provisional claim for redelivery.
+                        if let Err(e) =
+                            std::fs::write(log_dir.join(REQUEUED_MARKER), seq.to_be_bytes())
+                        {
+                            tracing::warn!("preparing the claim of {}: {e}", job.id);
+                            return Err(JobOutcome::Retry);
+                        }
+                        let rev = store::run_update_revision(bus, &s0, revision)
+                            .await
+                            .map_err(|e| {
+                                tracing::warn!("claiming build {}: {e}", job.id);
+                                JobOutcome::Retry
+                            })?;
+                        if Box::pin(can_start(bus, lane)).await {
+                            return Ok(());
+                        }
+                        rev
+                    } else {
+                        revision
+                    };
+                    let mut queued = match entry {
+                        Some((prev, _)) if prev.status == BuildStatus::Queued => prev,
+                        _ => crate::request::queued(job, &lane.record()),
+                    };
+                    queued.recipe_rev = queued.recipe_rev.or(s0.recipe_rev);
+                    if let Err(e) = store::run_update_revision(bus, &queued, claimed).await {
+                        tracing::warn!("returning build {} to the queue: {e}", job.id);
+                    }
+                    Err(JobOutcome::Retry)
                 })
                 .await;
             match claimed {
@@ -2301,7 +2540,6 @@ async fn run_job(
                 Some(Err(outcome)) => return outcome,
                 None => {
                     tracing::warn!("claiming build {}: no answer in time", job.id);
-                    mark_requeued(&log_dir);
                     return JobOutcome::Retry;
                 }
             }
@@ -2311,13 +2549,19 @@ async fn run_job(
             return JobOutcome::Retry;
         }
     }
-    // Claimed again: the hub's record is this run's now.
-    let _ = std::fs::remove_file(lane.logs.join(&job.id).join(REQUEUED_MARKER));
-    if let Some(ms) = meta.queued_ms {
+    // Commit locally before the first step. A stale marker would let a
+    // restart re-execute a job which really did start.
+    if let Err(e) = std::fs::remove_file(log_dir.join(REQUEUED_MARKER)) {
+        tracing::warn!("committing the claim of {}: {e}", job.id);
+        return JobOutcome::Retry;
+    }
+    if submission.share.is_none()
+        && let Some(ms) = meta.queued_ms
+    {
         lane.note_queue(ms);
     }
     match Box::pin(execute_job(
-        bus, lane, settings, job, cancel, budget, meta, s0, seq, run,
+        bus, lane, settings, job, cancel, budget, meta, s0, seq, run, submission,
     ))
     .await
     {
@@ -2329,6 +2573,13 @@ async fn run_job(
             // stop it as `owner restarted`. Under the run's guard, which the caller
             // holds until the delivery is settled.
             mark_requeued(&log_dir);
+            if submission.share.is_some() {
+                let mut queued = crate::request::queued(job, &lane.record());
+                queued.reason = Some("waiting for readmission".into());
+                let _ = budget
+                    .run(store::run_put_claimed(bus, &queued, job, seq))
+                    .await;
+            }
             JobOutcome::Retry
         }
     }
@@ -2347,6 +2598,7 @@ async fn execute_job(
     mut s0: Summary,
     seq: u64,
     run: &Arc<Mutex<live::Run>>,
+    submission: &mut Submission,
 ) -> Option<Summary> {
     let log_dir = lane.logs.join(&job.id);
     // A worktree build never gives a verdict (hgl-ai#1321), whatever the job says.
@@ -2387,7 +2639,25 @@ async fn execute_job(
         }
     }
     // BUILD-26: an identical job running or recently passed answers this one.
-    match admit(bus, lane, settings, job, &stored, &s0, cancel, seq).await {
+    if let Some(Share::Starting(rx)) = &mut submission.share {
+        // The claim either names the leader it follows or drops its sender.
+        // If it stalls, redeliver instead of claiming leadership without a slot.
+        if tokio::time::timeout(HUB_SIGNALS, rx.changed())
+            .await
+            .is_err()
+        {
+            return None;
+        }
+    }
+    let decision = admit(
+        bus, lane, settings, job, &stored, &s0, cancel, seq, submission,
+    )
+    .await;
+    submission.starting.take();
+    match decision {
+        // A changed plan, expired pass or missing leader needs a fresh queue
+        // decision. Never let a subscriber start work outside the slot limit.
+        Admitted::Run if submission.share.is_some() => return None,
         Admitted::Run => {}
         Admitted::Answer(s) => return Some(*s),
         Admitted::Retry => return None,
@@ -2554,8 +2824,6 @@ async fn execute_job(
                 .map(|pool| pool.build(&job.repo, stored.revision)),
             only: job.steps.clone(),
             keep_going: job.keep_going,
-            // Remote builder jobs carry no external workflow event or tag trigger, so they
-            // classify as PR (`verdict`, `issue > 0`, or `base`) or `main` (`Trigger::Full`).
             // A full PR verdict still skips main/release-only steps while running every
             // PR-applicable step regardless of changed paths (hgl-ai#1385).
             trigger: crate::selection::job_trigger(job, ws.base_sha.clone()),
@@ -2666,43 +2934,30 @@ async fn execute_job(
     }
 }
 
-/// What admission (BUILD-26) made of a claimed job.
-enum Admitted {
-    Run,
-    Answer(Box<Summary>),
-    /// Back to the inbox: its builder stops, or the hub did not answer.
-    Retry,
+fn tools_known(r: &BuilderRecord, settings: &Settings) -> bool {
+    settings
+        .toolchains
+        .iter()
+        .all(|t| r.toolchains.contains_key(t) || r.missing_toolchains.contains(t))
 }
 
-/// Admit a claimed non-gate job (BUILD-26, hgl-ai#1662): lead its identity's record
-/// (naming it in the job's log directory, for [`finish`]), follow the identical build
-/// running, or answer from its recent pass.
-#[allow(clippy::too_many_arguments)]
-async fn admit(
-    bus: &Bus,
+/// Resolve the same inputs at inbox acceptance and again at claim. The
+/// submission decision governs queue order only. The claim governs evidence.
+fn identity(
     lane: &Lane,
     settings: &Settings,
     job: &BuildJob,
     stored: &store::Stored,
-    s0: &Summary,
-    cancel: &Cancel,
-    seq: u64,
-) -> Admitted {
-    use crate::admit::{self, Outcome};
-    let dir = lane.logs.join(&job.id);
-    // Whatever an earlier attempt led does not describe this one (hgl-ai#1710 r6).
-    if let Err(e) = admit::begin_attempt(&dir) {
-        tracing::warn!(builder = %lane.label, "{}: clearing its admission: {e}; retrying", job.id);
-        return Admitted::Retry;
-    }
+) -> Option<(crate::admit::Identity, crate::admit::Me)> {
+    use crate::admit;
     if !lane.admission.dedupe {
-        return Admitted::Run;
+        return None;
     }
     let Ok(plan) = stored
         .recipe
         .plan(lane.exec.platform(), job.steps.as_deref())
     else {
-        return Admitted::Run;
+        return None;
     };
     let names: Vec<&str> = plan.iter().map(|st| st.name.as_str()).collect();
     let needs: Vec<crate::recipe::Need> = plan.iter().flat_map(|st| st.needs()).collect();
@@ -2717,12 +2972,8 @@ async fn admit(
             _ => None,
         })
         .collect();
-    if !settings
-        .toolchains
-        .iter()
-        .all(|t| r.toolchains.contains_key(t) || r.missing_toolchains.contains(t))
-    {
-        return Admitted::Run;
+    if !tools_known(&r, settings) {
+        return None;
     }
     let mut toolchains: std::collections::BTreeMap<String, String> = r
         .toolchains
@@ -2751,18 +3002,66 @@ async fn admit(
         image_digest: r.image_digest,
         toolchains,
     };
-    let Some(identity) = admit::Identity::of(job, stored.revision, &names, &facts) else {
-        return Admitted::Run;
-    };
-    let key = identity.key();
+    let identity = admit::Identity::of(job, stored.revision, &names, &facts)?;
     let me = admit::Me {
+        handover: None,
+        has_slot: true,
         id: job.id.clone(),
         label: lane.label.clone(),
         budget: plan.iter().map(|st| st.time_limit()).sum::<Duration>() + RUNNING_MARGIN,
     };
+    Some((identity, me))
+}
+
+/// What admission (BUILD-26) made of a claimed job.
+enum Admitted {
+    Run,
+    Answer(Box<Summary>),
+    /// Back to the inbox: its builder stops, or the hub did not answer.
+    Retry,
+}
+
+/// Admit a claimed non-gate job (BUILD-26, hgl-ai#1662): lead its identity's record
+/// (naming it in the job's log directory, for [`finish`]), follow the identical build
+/// running, or answer from its recent pass.
+#[allow(clippy::too_many_arguments)]
+async fn admit(
+    bus: &Bus,
+    lane: &Lane,
+    settings: &Settings,
+    job: &BuildJob,
+    stored: &store::Stored,
+    s0: &Summary,
+    cancel: &Cancel,
+    seq: u64,
+    submission: &mut Submission,
+) -> Admitted {
+    use crate::admit::{self, Outcome};
+    let dir = lane.logs.join(&job.id);
+    // Whatever an earlier attempt led does not describe this one (hgl-ai#1710 r6).
+    if let Err(e) = admit::begin_attempt(&dir) {
+        tracing::warn!(builder = %lane.label, "{}: clearing its admission: {e}; retrying", job.id);
+        return Admitted::Retry;
+    }
+    let Some((identity, mut me)) = identity(lane, settings, job, stored) else {
+        return Admitted::Run;
+    };
+    let key = identity.key();
+    me.has_slot = submission.share.is_none();
+    if submission.key.as_deref() == Some(key.as_str()) {
+        me.handover.clone_from(&submission.handover);
+    } else if !me.has_slot {
+        return Admitted::Retry;
+    }
+    let attached = match &submission.share {
+        Some(Share::Attached(id)) => Some(id.clone()),
+        Some(Share::Starting(rx)) => Some(rx.borrow().clone()),
+        _ => admit::restore_attached(&dir, &key),
+    };
     let mut hub = admit::BusHub {
         bus,
         show: |a: hgl_ai_proto::build::Admission| {
+            submission.following(&a.leader);
             // Kept for a later attempt: its leader's result decides this job.
             if let Err(e) = admit::save_attached(&dir, &key, &a.leader) {
                 tracing::warn!("{}: recording its attachment: {e}", job.id);
@@ -2776,7 +3075,6 @@ async fn admit(
             }
         },
     };
-    let attached = admit::restore_attached(&dir, &key);
     let admitted = admit::admit(&mut hub, &me, &identity, &lane.admission, attached, || {
         cancel.is_cancelled()
     })
@@ -2898,8 +3196,9 @@ const HELD_MAX: usize = 64;
 /// The longest a lane spends signalling the hub about all the jobs it holds at once.
 const HUB_SIGNALS: Duration = Duration::from_secs(5);
 
-/// In a job's log directory: the builder stopped it to run it again, and the hub's record
-/// may still show it running (the queued write may not land). A start of the builder
+/// In a job's log directory: a provisional claim (delivery sequence) or a
+/// job stopped to run again (empty). The hub may still show it running
+/// if the queued write did not land. A start of the builder
 /// leaves that record for the redelivery to claim, where it would stop it as `owner
 /// restarted`, and a sweep as stale, for [`REQUEUE_GRACE`], after which the delivery is
 /// gone (hgl-ai#1699). Cleared when the job is claimed again.
@@ -2921,8 +3220,15 @@ const REQUEUE_GRACE: Duration = hgl_ai_bus::NOTES_MAX_AGE;
 /// idle guard: the job writes its marker before it releases the guard, so a check made
 /// while holding it cannot miss a marker that is on its way.
 fn requeued(log_dir: &Path, _idle: &orphan::Idle) -> bool {
-    let Ok(meta) = std::fs::metadata(log_dir.join(REQUEUED_MARKER)) else {
-        return false;
+    marker_live(&log_dir.join(REQUEUED_MARKER))
+}
+
+/// An interrupted claim or publication can still be recovered while the
+/// stream retains the request. On an uncertain read, keep the evidence.
+fn marker_live(path: &Path) -> bool {
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(e) => return e.kind() != std::io::ErrorKind::NotFound,
     };
     meta.modified()
         .ok()
@@ -3006,16 +3312,164 @@ fn held_order(held: &std::collections::BTreeMap<u64, Held>) -> Vec<u64> {
     start_order(held.iter().map(|(seq, h)| (*seq, h.job.at_ready)))
 }
 
-/// The job to start next, by [`start_order`].
-fn take_next(held: &mut std::collections::BTreeMap<u64, Held>) -> Option<Held> {
-    let seq = *held_order(held).first()?;
-    held.remove(&seq)
+type Starting = std::collections::BTreeMap<String, watch::Receiver<String>>;
+
+enum Share {
+    Starting(watch::Receiver<String>),
+    Attached(String),
+    Pass,
+}
+
+#[derive(Default)]
+struct Submission {
+    key: Option<String>,
+    revision: Option<u64>,
+    share: Option<Share>,
+    starting: Option<watch::Sender<String>>,
+    handover: Option<crate::admit::HandoverCheck>,
+}
+
+impl Submission {
+    /// A slot holder that follows another job has finished claiming. Wake
+    /// its subscribers now, naming the actual leader even if it ends before
+    /// their next read. Later arrivals can read the admission directly.
+    fn following(&mut self, leader: &str) {
+        if let Some(tx) = self.starting.take() {
+            tx.send_replace(leader.to_owned());
+        }
+    }
+}
+
+/// While the outgoing process drains, read each eligible held key once per
+/// poll. The claim still verifies identity, evidence and the leader's budget.
+async fn recheck_handover(bus: &Bus, held: &mut std::collections::BTreeMap<u64, Held>) {
+    use crate::admit::{BusHub, Hub};
+    let mut hub = BusHub {
+        bus,
+        show: |_| async {},
+    };
+    let mut leaders = std::collections::BTreeMap::new();
+    for h in held.values_mut() {
+        let sub = &mut h.submission;
+        if sub.share.is_some() {
+            continue;
+        }
+        let (Some(check), Some(key)) = (&sub.handover, &sub.key) else {
+            continue;
+        };
+        if let std::collections::btree_map::Entry::Vacant(slot) = leaders.entry(key) {
+            let leader = hub
+                .read(key)
+                .await
+                .ok()
+                .flatten()
+                .filter(|(a, _)| {
+                    a.v == hgl_ai_proto::build::ADMISSION_VERSION
+                        && hgl_ai_proto::build::admission_key(&a.identity) == *key
+                })
+                .map(|(a, _)| a.leader);
+            slot.insert(leader);
+        }
+        if let Some(leader) = &leaders[key]
+            && leader != &h.job.id
+            && check.newer(leader)
+        {
+            sub.share = Some(Share::Attached(leader.clone()));
+        }
+    }
+}
+
+/// The inbox delivery is durable until publication, including through handover.
+/// Reconstruct this decision from that envelope on every delivery. Do not give
+/// seats a write grant on the run or admission records.
+async fn submit(
+    bus: &Bus,
+    lane: &Lane,
+    settings: &Settings,
+    job: &BuildJob,
+    starting: &Starting,
+) -> Submission {
+    use crate::admit;
+    if !lane.admission.dedupe || job.verdict.is_some() || job.full {
+        return Submission::default();
+    }
+    let Ok(Some(stored)) = store::recipe_get(bus, &job.repo, job.recipe_rev).await else {
+        return Submission::default();
+    };
+    let Some((identity, me)) = identity(lane, settings, job, &stored) else {
+        return Submission::default();
+    };
+    let key = identity.key();
+    let mut hub = admit::BusHub {
+        bus,
+        show: |_| async {},
+    };
+    let draining = lane.outgoing().is_some();
+    let mut handover = None;
+    let share = if let Some(rx) = starting
+        .get(&key)
+        .filter(|rx| *rx.borrow() != job.id && rx.has_changed().is_ok())
+    {
+        Some(Share::Starting(rx.clone()))
+    } else {
+        match admit::matching(&mut hub, &me, &identity, &lane.admission).await {
+            Ok(admit::Match::Hit(id, hgl_ai_proto::build::ReuseKind::Attached)) => {
+                Some(Share::Attached(id))
+            }
+            Ok(admit::Match::Hit(..)) => Some(Share::Pass),
+            Ok(admit::Match::Miss(previous)) => {
+                if draining {
+                    handover = Some(admit::HandoverCheck { previous });
+                }
+                None
+            }
+            Err(_) => None,
+        }
+    };
+    Submission {
+        key: Some(key),
+        revision: Some(stored.revision),
+        handover,
+        share,
+        starting: None,
+    }
+}
+
+/// Rank the actual start order, one place per eligible identity. Subscribers
+/// of running or completed work need a place only while starts are paused.
+fn places(
+    held: &std::collections::BTreeMap<u64, Held>,
+    order: &[u64],
+    paused: bool,
+) -> Vec<(u64, u32, u64)> {
+    let mut leaders = std::collections::BTreeMap::new();
+    let mut n = 0;
+    let mut places = Vec::new();
+    for &seq in order {
+        let sub = &held[&seq].submission;
+        if held[&seq].replay || (!paused && sub.share.is_some()) {
+            continue;
+        }
+        let (place, leader) = if let Some(key) = &sub.key {
+            *leaders.entry(key).or_insert_with(|| {
+                n += 1;
+                (n, seq)
+            })
+        } else {
+            n += 1;
+            (n, seq)
+        };
+        places.push((seq, place, leader));
+    }
+    places
 }
 
 /// A job a lane accepted from its inbox and has not started (hgl-ai#1530).
 struct Held {
     d: Delivery,
     job: BuildJob,
+    replay: bool,
+    submission: Submission,
     /// The place and reason its hub record shows; `None` until written.
     shown: Option<(u32, String)>,
 }
@@ -3065,12 +3519,89 @@ async fn accept(
         let _ = d.term().await;
         return None;
     }
-    // A delivery already in the pull can arrive after the lane starts draining.
-    if lane.gate() != Gate::Active {
+    // A delivery already in the pull can arrive after the lane retires.
+    if lane.gate() == Gate::Retired {
         let _ = d.nak(Duration::from_secs(5)).await;
         return None;
     }
     Some(job)
+}
+
+/// A redelivery while the original run is live goes back without credit.
+/// Once the run releases its marker its ACK may still be in flight. Read the
+/// summary *after* checking the lock: a published result precedes release.
+/// Only retry publication for a final job, without crediting it anywhere.
+async fn replay_only(bus: &Bus, lane: &Lane, job: &BuildJob, d: &Delivery) -> Option<bool> {
+    if d.delivered <= 1 {
+        return Some(false);
+    }
+    let _idle = match lane.runs.try_idle(&job.id) {
+        Ok(Some(guard)) => guard,
+        Ok(None) => return None,
+        Err(e) => {
+            tracing::warn!("checking redelivered build {}: {e}", job.id);
+            return None;
+        }
+    };
+    let dir = lane.logs.join(&job.id);
+    if store::saved_builder_result(&dir, &job.id, Some(d.seq)).is_some() {
+        return Some(true);
+    }
+    match store::run_revision(bus, &job.id).await {
+        Ok(Some((s, rev))) => {
+            // A restart interrupted the gate check or rollback. Restore
+            // queue visibility under the idle guard for this delivery only.
+            if s.status == BuildStatus::Running
+                && s.host == lane.label
+                && std::fs::read(dir.join(REQUEUED_MARKER)).is_ok_and(|v| v == d.seq.to_be_bytes())
+                && has_request(&dir, &s)
+                && crate::request::owns_delivery(bus, job, &lane.label, d.seq)
+                    .await
+                    .ok()?
+            {
+                let mut queued = crate::request::queued(job, &lane.record());
+                queued.recipe_rev = s.recipe_rev;
+                store::run_update_revision(bus, &queued, rev).await.ok()?;
+            }
+            Some(s.status.is_final())
+        }
+        Ok(None) => {
+            // trim leaves a tombstone. For an old enough job, prune_logs
+            // can remove the local result in the same publication pass.
+            let key = hgl_ai_proto::build::run_key(&job.id);
+            if bus.build_revision(&key).await.ok()? == 0 {
+                return Some(false);
+            }
+            delivery_receipted(bus, lane, job, d.seq, &job.reply_to).await
+        }
+        Err(e) => {
+            tracing::warn!("reading redelivered build {}: {e}", job.id);
+            None
+        }
+    }
+}
+
+/// Check the same per-delivery identity used by publish_receipt. The reply
+/// outlives the request in the stream. A read error must withhold credit.
+async fn delivery_receipted(
+    bus: &Bus,
+    lane: &Lane,
+    job: &BuildJob,
+    seq: u64,
+    to: &Seat,
+) -> Option<bool> {
+    let id = store::ReceiptGeneration::Delivery(seq).message_id(to);
+    let reply = bus.retained_note(Some(to), seq, &id).await.ok()?;
+    Some(reply.is_some_and(|r| {
+        r.note.sender == lane.inbox
+            && store::parse_receipt(&r.note, &job.id).is_ok_and(|s| {
+                s.status.is_final()
+                    && s.host == lane.label
+                    && s.repo == job.repo
+                    && s.head.as_ref() == Some(&job.head)
+                    && s.base == job.base
+            })
+    }))
 }
 
 /// The hub's side of a lane's inbox that admission reads (hgl-ai#1530).
@@ -3139,12 +3670,14 @@ async fn held_back<R: FnOnce() -> Vec<u64>>(
             "waiting for an earlier job it handed back to come back".into(),
         ));
     }
-    let kept = |seqs: &[u64]| seqs.iter().filter(|&&s| s >= first).count();
-    let ours = || {
-        let running = kept(&(own.running)());
-        accounted(live, kept(&own.held) + returned.len() + running, first)
-    };
-    unaccounted(pending, ours)
+    unaccounted(pending, || {
+        let local = own
+            .held
+            .into_iter()
+            .chain(returned.iter().copied())
+            .chain((own.running)());
+        accounted(live, local, first)
+    })
 }
 
 /// What the lane provably accounts for of its inbox's outstanding deliveries.
@@ -3163,12 +3696,17 @@ enum Ours {
 /// count, and only while the stream keeps their delivery (sequence `first` on). An older
 /// builder acknowledges first, so while one of its runs is live the count proves nothing
 /// ([`Ours::Legacy`]). A run file that cannot be read is an error.
-fn accounted(live: &Live, own: usize, first: u64) -> std::io::Result<Ours> {
+fn accounted(live: &Live, own: impl IntoIterator<Item = u64>, first: u64) -> std::io::Result<Ours> {
     let others = live.others()?;
     Ok(match others.legacy() {
         0 => {
-            let kept = others.released_first.iter().filter(|&&s| s >= first);
-            Ours::Counted(u64::try_from(own.saturating_add(kept.count())).unwrap_or(u64::MAX))
+            // JetStream counts a stream sequence once across all its deliveries.
+            let kept: BTreeSet<_> = own
+                .into_iter()
+                .chain(others.released_first)
+                .filter(|&seq| seq >= first)
+                .collect();
+            Ours::Counted(kept.len() as u64)
         }
         n => Ours::Legacy(n),
     })
@@ -3251,18 +3789,27 @@ async fn record_queued(
     bus: &Bus,
     lane: &Lane,
     held: &mut std::collections::BTreeMap<u64, Held>,
+    places: &[(u64, u32, u64)],
     why: &str,
 ) {
     let mut builder = None;
-    let order = held_order(held);
-    for (n, seq) in order.into_iter().enumerate() {
+    for &(seq, n, leader) in places {
+        let reason = if leader == seq {
+            why.to_owned()
+        } else {
+            format!(
+                "attached to build {} on {}: {why}",
+                held[&leader].job.id, lane.label
+            )
+        };
         let h = held.get_mut(&seq).expect("a held job");
-        let place = (u32::try_from(n + 1).unwrap_or(u32::MAX), why.to_owned());
+        let place = (n, reason);
         if h.shown.as_ref() == Some(&place) {
             continue;
         }
         let b = builder.get_or_insert_with(|| lane.record());
         let mut s = crate::request::queued(&h.job, b);
+        s.recipe_rev = h.submission.revision;
         s.queue_position = Some(place.0);
         s.reason = Some(place.1.clone());
         let put = store::run_put_queued(bus, &s, &h.job, seq);
@@ -3285,7 +3832,12 @@ async fn record_queued(
 /// a known id is this request again only if the request is the same (a redelivery or a
 /// retry), and is refused when it is another, so no result answers a request it was not
 /// built for.
-fn claim(lane: &Lane, job: &BuildJob, required_delivery: Option<u64>) -> Result<Claim, String> {
+fn claim(
+    lane: &Lane,
+    job: &BuildJob,
+    required_delivery: Option<u64>,
+    replay: bool,
+) -> Result<Claim, String> {
     let dir = lane.logs.join(&job.id);
     let req = dir.join(REQUEST_FILE);
     match std::fs::read(&req) {
@@ -3306,13 +3858,22 @@ fn claim(lane: &Lane, job: &BuildJob, required_delivery: Option<u64>) -> Result<
             job.id
         )),
         Err(_) => {
-            let bytes = serde_json::to_vec(job).map_err(|e| e.to_string())?;
-            std::fs::create_dir_all(&dir)
-                .and_then(|()| std::fs::write(&req, bytes))
-                .map_err(|e| format!("{}: {e}", req.display()))?;
+            // A receipt-only replay has nothing to log. Recreating a bare
+            // request directory would make it look unfinished forever.
+            if !replay {
+                save_request(&dir, job)?;
+            }
             Ok(Claim::Run)
         }
     }
+}
+
+fn save_request(dir: &Path, job: &BuildJob) -> Result<(), String> {
+    let bytes = serde_json::to_vec(job).map_err(|e| e.to_string())?;
+    let req = dir.join(REQUEST_FILE);
+    std::fs::create_dir_all(dir)
+        .and_then(|()| std::fs::write(&req, bytes))
+        .map_err(|e| format!("{}: {e}", req.display()))
 }
 
 /// The hub may recover or the competing writer may finish before the next attempt.
@@ -3327,6 +3888,10 @@ fn transient(e: &store::StoreError) -> bool {
     )
 }
 
+/// Protect a saved result from concurrent log pruning until all recipients
+/// have their receipts. The marker survives a restart and a retry.
+const PUBLISHING: &str = "publishing";
+
 /// Keep the summary (log directory first, then a gate build's verdict, then the hub) and
 /// send the receipts, retrying what fails until it is all published (`true`) or `cancel`
 /// (`false`: the job is redelivered and its saved result published then).
@@ -3339,8 +3904,13 @@ async fn finish(
     seq: u64,
 ) -> bool {
     let dir = lane.logs.join(&job.id);
+    let protected = std::fs::write(dir.join(PUBLISHING), b"");
     if let Err(e) = store::write_builder_final(&dir, s, seq) {
         tracing::warn!("writing {}: {e}", dir.display());
+    }
+    if let Err(e) = protected {
+        tracing::warn!("protecting the result of {}: {e}", job.id);
+        return false;
     }
     // The cancellation/recovery CAS already stored the full run. Preserve its steps
     // and timestamps when acknowledging a subsequent delivery.
@@ -3427,11 +3997,18 @@ async fn finish(
                         tracing::warn!("sending the receipt of {} to {seat}: {e}; retrying", s.id);
                         left.push(seat);
                     }
-                    Err(e) => tracing::warn!("the receipt of {} to {seat}: {e}; not retried", s.id),
+                    Err(e) => {
+                        tracing::warn!(
+                            "the receipt of {} to {seat}: {e}; leaving delivery unacknowledged",
+                            s.id
+                        );
+                        return false;
+                    }
                 }
             }
             to = left;
             if to.is_empty() {
+                let _ = std::fs::remove_file(dir.join(PUBLISHING));
                 prune_logs(&lane.logs, LOGS_KEPT);
                 return true;
             }
@@ -3465,6 +4042,11 @@ pub fn prune_logs(root: &std::path::Path, keep: usize) {
     dirs.sort();
     let n = dirs.len().saturating_sub(keep);
     for d in &dirs[..n] {
+        // The summary precedes the last notification. Allow redelivery
+        // to finish publication as long as the stream can keep the job.
+        if marker_live(&d.join(PUBLISHING)) {
+            continue;
+        }
         let _ = std::fs::remove_dir_all(d);
     }
 }
@@ -3682,6 +4264,30 @@ mod tests {
 
     use super::*;
 
+    /// r25 on #1851: every failure of a pass is kept, however long, and in any order; the
+    /// record's reason is bounded and counts them.
+    #[test]
+    fn leftover_failures_are_compared_whole() {
+        let long = "x".repeat(5000);
+        let lines = |why: String| leftover_lines(HostError::Failed(why));
+        let a = lines(format!("removing /a/{long}\nremoving /b\nremoving /c"));
+        assert_eq!(a.len(), 3);
+        assert_eq!(
+            a,
+            lines(format!("removing /c\nremoving /b\nremoving /a/{long}"))
+        );
+        assert_ne!(
+            a,
+            lines(format!("removing /a/{long}\nremoving /b\nremoving /d"))
+        );
+        let reason = leftover_reason(&a);
+        assert!(
+            reason.starts_with("leftovers not cleaned up: 3 failures, first: removing /a/"),
+            "{reason}"
+        );
+        assert!(reason.chars().count() <= 200, "{reason}");
+    }
+
     /// hgl-ai#1582: a lane stops a lease unconfirmed for half its `max_age` — before the
     /// bucket can expire it and another builder take the label — whatever the heartbeat.
     /// The test holds the deadline arithmetically, so it covers the upper bound a live
@@ -3774,6 +4380,39 @@ mod tests {
     const ELSEWHERE_1: &str =
         "waiting for 1 earlier jobs a former builder process took to come back";
 
+    /// The hub has A, B and X outstanding. A is missing, B is held and X
+    /// appears both in a local collection and in the outgoing registry.
+    #[tokio::test]
+    async fn a_redelivery_counts_once_across_the_lane_and_its_predecessor() {
+        let dir = tempfile::tempdir().unwrap();
+        let logs = dir.path().join("lab1");
+        let (outgoing, incoming) = (Live::new(&logs), Live::new(&logs));
+        let (b, x) = (2, 3);
+        let marker = outgoing.register("20261212-100000-aaaaaa", x).unwrap();
+        for (held, back, running) in [
+            (vec![b, x], vec![], vec![]),
+            (vec![b], vec![x], vec![]),
+            (vec![b], vec![], vec![x]),
+        ] {
+            let own = Own {
+                held,
+                running: || running,
+            };
+            let mut returned = back.into_iter().collect();
+            let mut inbox = hub(Some(3), Some(1));
+            assert_eq!(
+                held_back(&mut inbox, &incoming, own, &mut returned).await,
+                Ok(Some(ELSEWHERE_1.into()))
+            );
+        }
+        assert_eq!(incoming.others().unwrap().outgoing().unwrap().1, 1);
+        drop(marker);
+        assert_eq!(
+            accounted(&incoming, [b, b, 0], 1).unwrap(),
+            Ours::Counted(1)
+        );
+    }
+
     /// hgl-ai#1530 r23 (Forge 7724, 7742): the incoming lane holds B, a former process
     /// holds A, and the outgoing builder runs X. While the hub answers (A and B pending),
     /// X releases its run and is acknowledged, and a paused heartbeat publishes its old
@@ -3789,7 +4428,7 @@ mod tests {
         ));
         let cache = std::cell::Cell::new(None::<(u32, u32)>);
         assert_eq!(
-            accounted(&incoming, 1, 1).unwrap(),
+            accounted(&incoming, [7], 1).unwrap(),
             Ours::Counted(2),
             "X counts while it is held"
         );
@@ -3875,7 +4514,7 @@ mod tests {
         let legacy = logs.with_extension("live").join("20261210-150001-bbbbbb");
         let lock = crate::lock::FileLock::try_lock(&legacy).unwrap().unwrap();
         lock.rewrite(b"pid 1\njob-dir\n").unwrap();
-        assert_eq!(accounted(&incoming, 1, 1).unwrap(), Ours::Legacy(1));
+        assert_eq!(accounted(&incoming, [7], 1).unwrap(), Ours::Legacy(1));
         let none = Default::default;
         let why = admit(&mut hub(Some(1), Some(1)), &incoming, 7, 1, &mut none()).await;
         assert_eq!(
@@ -3890,7 +4529,7 @@ mod tests {
         let current = Live::new(&logs)
             .register("20261210-150002-cccccc", 1)
             .unwrap();
-        assert_eq!(accounted(&incoming, 1, 1).unwrap(), Ours::Counted(2));
+        assert_eq!(accounted(&incoming, [7], 1).unwrap(), Ours::Counted(2));
         drop(current);
     }
 
@@ -4180,6 +4819,29 @@ mod tests {
         })
         .unwrap();
         assert_eq!(lanes[0].snapshot_root.as_deref(), Some(shared.as_path()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_holder_releases_its_subscribers_on_first_attachment() {
+        let (tx, mut rx) = watch::channel("holder".to_owned());
+        let mut second = rx.clone();
+        let mut holder = Submission {
+            starting: Some(tx),
+            ..Submission::default()
+        };
+        holder.following("leader");
+        holder.following("replacement");
+        for subscriber in [&mut rx, &mut second] {
+            tokio::time::timeout(HUB_SIGNALS, subscriber.changed())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(subscriber.borrow().as_str(), "leader");
+            assert!(
+                subscriber.has_changed().is_err(),
+                "later jobs must read the hub"
+            );
+        }
     }
 
     /// hgl-ai#1321: a job's queue time runs from its note's stamp to the start of its

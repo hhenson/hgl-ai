@@ -1,6 +1,14 @@
 use std::{fs, path::Path};
 
 fn main() {
+    // The fixtures' install-profile override (hgl-ai#1871) is compiled only into builds
+    // whose profile inherits `dev`: anyone can select a Cargo feature for a release.
+    println!("cargo:rustc-check-cfg=cfg(test_profile_override)");
+    if std::env::var_os("CARGO_FEATURE_TEST_PROFILE").is_some()
+        && std::env::var("PROFILE").is_ok_and(|profile| profile == "debug")
+    {
+        println!("cargo:rustc-cfg=test_profile_override");
+    }
     let lock = Path::new("../../containers/versions.toml");
     println!("cargo:rerun-if-changed={}", lock.display());
     let text = fs::read_to_string(lock).expect("read bundled artifact lock");

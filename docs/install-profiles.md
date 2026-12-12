@@ -182,12 +182,27 @@ built-in gate map. In the lander's `landing.toml`, the coordinator config and
 the controller config, include an explicit table for every repository in use.
 Set `train = true` for each train repository.
 
-```toml
-[github.gate.hgl-ai]
-verdicts = ["macos", "linux"]
-hosted = "advisory"
-train = true
-```
+For hgl-ai on Forgejo use the [landing gate](../examples/forge-landing.toml)
+in all three configurations. Keep the train and coordinator landing off.
+The controller runs `hgl-ai gh land hgl-ai PR HEAD` one PR at a time.
+The [recipe](../recipes/hgl-ai.toml) supplies this FORGE-5 coverage.
+
+| Required check | Builder verdicts | Recipe steps |
+| --- | --- | --- |
+| `lint` | Linux and macOS | `deployment-literals`, `structure`, `test-time`, `timer-loops`, `fmt`, `clippy` |
+| `test (ubuntu-latest)` | Linux, plus macOS on supported steps | `test-workspace`, `test` with `HGL_AI_OOM_TESTS=1` on Linux, and path-selected integration steps |
+| `web` | Linux and macOS | `web` checks types, tests and the checked-in build |
+| Every path, including docs and workflows | Linux and macOS | `deployment-literals` and `structure` have no path filter |
+
+Keep `verdicts_skip_paths` empty. Both verdicts must pass for the head on
+current main under the active recipe before hosted checks become advisory.
+The Linux `forge-reads-integration` step rehearses the gate, restart and
+rollback on disposable services. It runs the caller with
+`podman unshare unshare --setuid 1`. The recipe sets `HGL_AI_REQUIRE_TWO_UID=1`
+so an unavailable caller fails the step. Check the Linux verdict log at the
+landing head for `PASSED two-UID landing rehearsal`.
+Also verify account separation and a missing receipt refusal through the
+installed helper before switching protection.
 
 Set `train_wait_minutes` in the same table to change the 20-minute limit
 for a front car waiting on a merge-only Ready. With coordinator landing,
@@ -200,7 +215,7 @@ beside the review. Set `at_ready = false` in the same table to leave them to the
 landing and `build gate`; the default is on.
 
 Where configured, require the repository's builder verdicts at the PR head on
-current `main`. Keep hosted checks running on PRs and `main`. Triage a failure
+current `main`. On GitHub keep hosted checks running on PRs and `main`. Triage a failure
 on `main` and fix forward. Revert only if the change is fundamentally wrong.
 
 Give the lander access to the train state.
@@ -506,6 +521,10 @@ in `<data_dir>/logs`; the server user may delete them (`sudo -u hgl-ai rm -r
 
 ## Hub users
 
+Before upgrading landing clients, refresh the hub permissions for
+`HGL_BUILD/landing.>`. Upgrade all landing clients before resuming releases.
+Older clients do not advance the release write fence.
+
 Every client has its own NKey user (OWN-5). `<data_dir>/hub-users.toml` lists
 names, roles and public keys; a credential (`user`, `role`, `seed`, mode 0600) is
 written once to `~/.config/hgl-ai/hub-users/<name>.cred` (the server user's home in
@@ -514,7 +533,7 @@ hgl-ai server user ...`).
 
 | Role | May publish |
 | --- | --- |
-| `seat` | `hgl.notes.<seat>`, `hgl.console.>`, `hgl.turns.record.>`, `HGL_STATE`, `HGL_HOSTS`, `HGL_TREES`, `HGL_LOCKS`, `HGL_ENDED`, `HGL_SCREEN/intake.>`, `HGL_BUILD/run.*`, `HGL_USAGE`, `hgl.usage.>`; never `hgl.owner.>`, `hgl.notes.owner.>`, `HGL_THREADS`, recipes (`HGL_BUILD/recipe.*`), verdicts (`HGL_STATE/verdict.*`, `HGL_VERDICTS`), stream changes |
+| `seat` | `hgl.notes.<seat>`, `hgl.console.>`, `hgl.turns.record.>`, `HGL_STATE`, `HGL_HOSTS`, `HGL_TREES`, `HGL_LOCKS`, `HGL_ENDED`, `HGL_SCREEN/intake.>`, `HGL_BUILD/run.*`, `HGL_BUILD/landing.*`, `HGL_USAGE`, `hgl.usage.>`; never `hgl.owner.>`, `hgl.notes.owner.>`, `HGL_THREADS`, recipes (`HGL_BUILD/recipe.*`), verdicts (`HGL_STATE/verdict.*`, `HGL_VERDICTS`), stream changes |
 | `lander` | a seat's, the active `HGL_BUILD/recipe.*` and `release.*`, review imports `HGL_BUILD/review-recipe.*`, release records `HGL_BUILD/release-back.*` and `release-back-epoch.*`, and the controller's runbook |
 | `forge-adaptor` | `hgl.events.issue`, `hgl.events.comment`, `hgl.events.review`, `hgl.events.push`, `hgl.events.pull-request` and `hgl.events.merged` |
 | `controller` | a seat's, the review imports `HGL_BUILD/review-recipe.*`, the capability table `HGL_CAPS` and ordered task plans; never the active `recipe.*`, release decisions or the runbook. Reads `HGL_TURNS`. |
@@ -1236,7 +1255,11 @@ under that account. Doctor checks the system service or the named user's service
 when its service manager is accessible. Remove any old client-user builder
 service when moving it to the separate account.
 
-For the one-host-first worktree-builder trial, set `worktree = true` in that host's seat
+Leave `[builder] worktree = false` on hosts with separate work roots. The seat runs
+local builds in the turn and needs no shared directory or change to home permissions.
+Explicit `--platform` builds still use the builder queue.
+
+For the one-host worktree-builder trial, set `worktree = true` in that host's seat
 configuration's `[builder]`, and set the same absolute `[builder] snapshot_dir` in the seat
 and builder configurations (default `<work_root>/snapshots`). The builder user must search
 every directory down to it and write it; seats write it too. Where `work_root` is under a
@@ -1418,6 +1441,13 @@ off_host_dir = "<backup-user>@<backup-host>:<dumps-dir>"
 # hub_store_dir = "<hub-store-dir>"
 # max_dump_age_secs = 7200
 ```
+
+**Note authors.** `[github] note_authors` names the fleet account of each forge that serves
+a repository: the account whose token posts the fleet's comments there (the forge's is
+`hgl-bot`; GitHub's was `hhenson-hgl-bot`). The coordinator reads Ready and the other note
+comments only from these accounts and the owner. `hgl-ai doctor` fails a forge profile that
+serves a configured repository when its `[github.profile_tokens]` token belongs to an account
+not in the list (hgl-ai#1905).
 
 1. **Install** (root, on the forge's host). `sudo hgl-ai forge install` makes the service
    user, downloads the release and checks its SHA-256 against the one published beside it

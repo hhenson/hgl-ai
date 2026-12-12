@@ -135,12 +135,24 @@ impl<'a> Schedule<'a> {
                     st.status = StepStatus::Skipped;
                     st.reason = Some(format!("needs step {}, which did not pass", dep.name));
                 }
-                (Ok(spec), None) => {
-                    st.log = Some(ctx.log(step).display().to_string());
-                    st.changed_paths = ctx.changed.get(&index).map(|offer| offer.count);
-                    self.slots[index].prepared = Some((spec, st));
-                    return true;
-                }
+                (Ok(spec), None) => match ctx.blocked(step, child) {
+                    // A stop ends the probe: the step was stopped, not found unusable.
+                    _ if external.is_cancelled() => {
+                        st.status = StepStatus::Stopped;
+                        st.reason = Some("stopped before it started".into());
+                    }
+                    // Not run, and unlike a missing need it stops nothing (hgl-ai#1842).
+                    Some(why) => {
+                        st.status = StepStatus::NotRun;
+                        st.reason = Some(why);
+                    }
+                    None => {
+                        st.log = Some(ctx.log(step).display().to_string());
+                        st.changed_paths = ctx.changed.get(&index).map(|offer| offer.count);
+                        self.slots[index].prepared = Some((spec, st));
+                        return true;
+                    }
+                },
             }
         }
         self.slots[index].summary = Some(st);
