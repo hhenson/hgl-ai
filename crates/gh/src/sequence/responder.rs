@@ -534,8 +534,8 @@ impl<F: Forge> TaskSequence<'_, F> {
         }
     }
 
-    /// Recheck only unsent claims, after capacity is available and before
-    /// confirming both leases. A retained start is already committed.
+    /// Only an unbound, unsent claim needs eligibility checks. Read the parent
+    /// after the predecessor, owner-question labels and other dispatch inputs.
     async fn check_claim(
         &self,
         settings: &Settings,
@@ -544,6 +544,20 @@ impl<F: Forge> TaskSequence<'_, F> {
         now: DateTime<Utc>,
     ) -> Result<Option<ClaimStop>> {
         let started = sequence.intent.as_ref().expect("claimed intent");
+        let proof = sequence.completed.last().expect("claim has a predecessor");
+        let prior = self
+            .forge
+            .pull_identity(&self.task.repo, proof.binding.pr)
+            .await?;
+        let dispatch = Box::pin(self.due_dispatch(
+            settings,
+            now,
+            &started.recipient,
+            &sequence.plan.items[sequence.completed.len()],
+            proof,
+            Some(&prior.pr.branch),
+        ))
+        .await;
         let Some(status) = Box::pin(self.status(settings, now)).await? else {
             return Ok(Some(ClaimStop::Changed));
         };
@@ -554,22 +568,7 @@ impl<F: Forge> TaskSequence<'_, F> {
             return Ok(Some(ClaimStop::Complete));
         }
         let dispatch = if status.phase == Phase::Unbound {
-            // The claim already moved the predecessor to the completed
-            // prefix. Evaluate its successor against that same proof.
-            let proof = sequence.completed.last().expect("claim has a predecessor");
-            let prior = self
-                .forge
-                .pull_identity(&self.task.repo, proof.binding.pr)
-                .await?;
-            Box::pin(self.due_dispatch(
-                settings,
-                now,
-                &started.recipient,
-                &status.current,
-                proof,
-                Some(&prior.pr.branch),
-            ))
-            .await
+            dispatch
         } else {
             status.dispatch
         };
@@ -587,10 +586,22 @@ impl<F: Forge> TaskSequence<'_, F> {
                 clears: "reconcile the assignment and recheck the item".into(),
             }])));
         }
+        Ok(None)
+    }
+
+    async fn check_hub_gates(
+        &self,
+        settings: &Settings,
+        recipient: &Seat,
+        revision: u64,
+        now: DateTime<Utc>,
+    ) -> Result<Option<ClaimStop>> {
+        let blocks = self.publication_blocks(settings, now, recipient).await;
         if self.bus.state_last(&key(self.task)).await?.1 != revision {
             return Ok(Some(ClaimStop::Changed));
         }
-        Ok(None)
+        Ok((!blocks.is_empty())
+            .then(|| ClaimStop::Blocked(blocks.iter().map(Reported::from).collect())))
     }
 
     /// Publish a claimed start once: reconcile its message ID with the retained notes first.
@@ -615,6 +626,13 @@ impl<F: Forge> TaskSequence<'_, F> {
             .await?;
         let seq = match retained {
             Some(note) => note.seq,
+            None if sequence.binding.is_some() => {
+                // A manual bind already started this item. Retire only the
+                // unpublished claim at the revision whose binding we saw.
+                sequence.intent = None;
+                self.save(&sequence, revision).await?;
+                return Ok(None);
+            }
             None => {
                 let claimed = parse_stamp(&started.claimed_at).unwrap_or(now);
                 if (now - claimed)
@@ -630,6 +648,8 @@ impl<F: Forge> TaskSequence<'_, F> {
                 }
                 let note = self.instruction(&sequence, &started)?;
                 let recheck = Box::pin(self.check_claim(settings, &sequence, revision, now));
+                let hub_gates =
+                    Box::pin(self.check_hub_gates(settings, &started.recipient, revision, now));
                 let publish = async {
                     lease.refresh().await?;
                     self.bus.send_with_id(&note, &started.message_id).await
@@ -649,8 +669,18 @@ impl<F: Forge> TaskSequence<'_, F> {
                             clears: "retry when capacity is available".into(),
                         }])
                     };
-                    Box::pin(dispatch.guarded(&note, None, None, refused, recheck, publish)).await?
+                    Box::pin(dispatch.guarded(
+                        &note,
+                        None,
+                        None,
+                        refused,
+                        (recheck, hub_gates),
+                        publish,
+                    ))
+                    .await?
                 } else if let Some(stop) = recheck.await? {
+                    Admission::Refused(stop)
+                } else if let Some(stop) = hub_gates.await? {
                     Admission::Refused(stop)
                 } else {
                     Admission::Sent(publish.await?)

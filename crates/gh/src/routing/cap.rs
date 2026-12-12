@@ -752,20 +752,24 @@ impl Dispatch<'_> {
             over_cap,
             second_task,
             std::convert::identity,
-            std::future::ready(Ok(None)),
+            (std::future::ready(Ok(None)), std::future::ready(Ok(None))),
             publish,
         )
         .await
     }
 
-    /// Read slow sequence inputs before confirming capacity for publication.
+    /// Finish slow eligibility reads, confirm the PRs and main, then check
+    /// the hub gates immediately before confirming the leases and publishing.
     pub(crate) async fn guarded<R>(
         &self,
         note: &Note,
         over_cap: Option<&str>,
         second_task: Option<&str>,
         refused: impl FnOnce(String) -> R,
-        recheck: impl Future<Output = Result<Option<R>>>,
+        (recheck, hub_gates): (
+            impl Future<Output = Result<Option<R>>>,
+            impl Future<Output = Result<Option<R>>>,
+        ),
         publish: impl Future<Output = hgl_ai_bus::Result<hgl_ai_bus::SendReceipt>>,
     ) -> Result<Admission<R>> {
         if note.kind != Kind::Assign {
@@ -780,12 +784,10 @@ impl Dispatch<'_> {
         )
         .await?;
         let result = async {
-            if let Some(reason) = recheck.await? {
-                return Ok(Admission::Refused(reason));
-            }
             let hosts = self.bus.hosts().await?;
-            if let Some(why) = Box::pin(assignment(
-                &self.adapters(),
+            let forge_for = self.adapters();
+            let preflight = Box::pin(assignment(
+                &forge_for,
                 self.bus,
                 self.settings,
                 &hosts,
@@ -793,9 +795,40 @@ impl Dispatch<'_> {
                 over_cap,
                 second_task,
             ))
-            .await?
-            {
+            .await?;
+            if let Preflight::Refused(why) = preflight {
                 return Ok(Admission::Refused(refused(why)));
+            }
+            if let Some(reason) = recheck.await? {
+                return Ok(Admission::Refused(reason));
+            }
+            if let Preflight::Pending(check) = preflight {
+                let Pending {
+                    repo,
+                    mut snapshot,
+                    work,
+                    releases,
+                } = *check;
+                releases.confirm(&forge_for, &mut snapshot).await;
+                if let Some(why) =
+                    repo_refusal(self.settings, &hosts, &snapshot, &repo, note, over_cap)
+                {
+                    return Ok(Admission::Refused(refused(why)));
+                }
+                if self.settings.implementor_pool.free_when != hgl_ai_config::FreeWhen::Ready
+                    && second_task.is_none()
+                    && let Some(why) = crate::routing::worker::round_limit(
+                        self.settings,
+                        &note.recipient,
+                        &snapshot,
+                        &work,
+                    )
+                {
+                    return Ok(Admission::Refused(refused(why)));
+                }
+            }
+            if let Some(reason) = hub_gates.await? {
+                return Ok(Admission::Refused(reason));
             }
             if !reasons.is_empty() {
                 self.bus
@@ -833,6 +866,19 @@ fn override_reasons(over_cap: Option<&str>, second_task: Option<&str>) -> Result
     Ok(parts.join(" "))
 }
 
+enum Preflight {
+    Refused(String),
+    Exempt,
+    Pending(Box<Pending>),
+}
+
+struct Pending {
+    repo: String,
+    snapshot: Snapshot,
+    work: Work,
+    releases: Releases,
+}
+
 async fn assignment<F: Forge>(
     forge_for: &impl Fn(&str) -> Result<F>,
     bus: &Bus,
@@ -841,12 +887,12 @@ async fn assignment<F: Forge>(
     note: &Note,
     over_cap: Option<&str>,
     second_task: Option<&str>,
-) -> Result<Option<String>> {
+) -> Result<Preflight> {
     let Some(task) = note.task() else {
-        return Ok(None);
+        return Ok(Preflight::Exempt);
     };
     if HostRecord::sleeping_seat(hosts, &note.recipient) {
-        return Ok(Some(format!(
+        return Ok(Preflight::Refused(format!(
             "seat {} is asleep; select an awake host",
             note.recipient
         )));
@@ -856,27 +902,33 @@ async fn assignment<F: Forge>(
         crate::routing::worker::live_holders(bus, &trees, hosts, &task.repo, task.issue).await?;
     if held.iter().any(|seat| seat != &note.recipient) {
         let names = held.iter().map(Seat::as_str).collect::<Vec<_>>().join(", ");
-        return Ok(Some(format!(
+        return Ok(Preflight::Refused(format!(
             "task {}#{} is already held by {names} (live worktree registered); send `closed` first or use `hgl-ai gh sendback --to` to move it",
             task.repo, task.issue
         )));
     }
     if !held.is_empty() || !implementor(hosts, &note.recipient) {
-        return Ok(None);
+        return Ok(Preflight::Exempt);
     }
     let repo = repo_key(&task.repo);
 
-    let (mut snapshot, work, releases) = observe(forge_for, bus, s, hosts, &repo).await?;
+    let (snapshot, work, releases) = observe(forge_for, bus, s, hosts, &repo).await?;
     if let Some(a) = work
         .pending
         .iter()
         .find(|a| a.task.issue == task.issue && a.task.repo == repo)
     {
-        return Ok((a.seat != note.recipient)
-            .then(|| format!("task {repo}#{} is already held by {}", task.issue, a.seat)));
+        return Ok(if a.seat == note.recipient {
+            Preflight::Exempt
+        } else {
+            Preflight::Refused(format!(
+                "task {repo}#{} is already held by {}",
+                task.issue, a.seat
+            ))
+        });
     }
     if let Some(why) = repo_refusal(s, hosts, &snapshot, &repo, note, over_cap) {
-        return Ok(Some(why));
+        return Ok(Preflight::Refused(why));
     }
     let ready = s.implementor_pool.free_when == hgl_ai_config::FreeWhen::Ready;
     if ready
@@ -885,21 +937,14 @@ async fn assignment<F: Forge>(
             crate::routing::worker::assign_limit(forge_for, s, &note.recipient, &snapshot, &work)
                 .await?
     {
-        return Ok(Some(why));
+        return Ok(Preflight::Refused(why));
     }
-    releases.confirm(forge_for, &mut snapshot).await;
-    if let Some(why) = repo_refusal(s, hosts, &snapshot, &repo, note, over_cap) {
-        return Ok(Some(why));
-    }
-    if !ready && second_task.is_none() {
-        return Ok(crate::routing::worker::round_limit(
-            s,
-            &note.recipient,
-            &snapshot,
-            &work,
-        ));
-    }
-    Ok(None)
+    Ok(Preflight::Pending(Box::new(Pending {
+        repo,
+        snapshot,
+        work,
+        releases,
+    })))
 }
 
 #[cfg(test)]

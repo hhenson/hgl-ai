@@ -52,20 +52,22 @@ impl Responder {
         let forge =
             ForgejoForge::from_resolved(resolved, self.settings.role_credential_for("alpha"))
                 .unwrap();
-        TaskSequence {
-            bus: &self.bus,
-            forge: &forge,
-            task: &self.task,
-            full_repo: &full_repo,
-            target_branch: "trunk",
-            branch_prefix: &self.settings.branch_prefix,
-        }
-        .respond(
-            &self.settings,
-            chrono::Utc::now(),
-            &Seat::new("coord").unwrap(),
-            "coordinator under test",
-            manual,
+        Box::pin(
+            TaskSequence {
+                bus: &self.bus,
+                forge: &forge,
+                task: &self.task,
+                full_repo: &full_repo,
+                target_branch: "trunk",
+                branch_prefix: &self.settings.branch_prefix,
+            }
+            .respond(
+                &self.settings,
+                chrono::Utc::now(),
+                &Seat::new("coord").unwrap(),
+                "coordinator under test",
+                manual,
+            ),
         )
         .await
         .unwrap()
@@ -101,15 +103,27 @@ async fn rewrite_intent(bus: &Bus, task: &TaskKey, edit: impl FnOnce(&mut Value)
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_responder_starts_exactly_one_successor_on_live_jetstream() {
-    exercise_responder(false).await;
+    Box::pin(exercise_responder(Scenario::Lifecycle)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn assign_and_sequence_race_for_the_last_slot() {
-    exercise_responder(true).await;
+    Box::pin(exercise_responder(Scenario::Race)).await;
 }
 
-async fn exercise_responder(race_assign: bool) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn manual_binding_supersedes_an_unsent_sequence_claim() {
+    Box::pin(exercise_responder(Scenario::Bind)).await;
+}
+
+enum Scenario {
+    Lifecycle,
+    Race,
+    Bind,
+}
+
+async fn exercise_responder(scenario: Scenario) {
+    let race_assign = !matches!(scenario, Scenario::Lifecycle);
     let mut registry = Registry::default();
     let admin = registry.issue("test-admin", HubRole::Admin, false).unwrap();
     let controller = registry
@@ -355,6 +369,70 @@ async fn exercise_responder(race_assign: bool) {
             responder.pass(false).await,
             Outcome::Blocked { ref codes, .. } if codes == &["dispatch_capacity"]
         ));
+        if matches!(scenario, Scenario::Bind) {
+            // The seat started B independently while the capacity refusal
+            // left the sequence's own send unacknowledged.
+            let mut underway = tree.clone();
+            underway.branch = Some("codex/q7-item-42".into());
+            let mut manual = Note::new(
+                controller_seat.clone(),
+                w1.clone(),
+                Kind::Note,
+                "B underway",
+            );
+            manual.repo = Some("alpha".into());
+            manual.issue = 7;
+            underway.seq = Some(bus.send(&manual).await.unwrap().seq);
+            bus.tree_put(&underway).await.unwrap();
+            fixture.pull(42, NEXT, None);
+            let rev = status().await["revision"].to_string();
+            ok(&cli(args(&[
+                "--json",
+                "sequence",
+                "bind",
+                "alpha",
+                "7",
+                "B",
+                "42",
+                NEXT,
+                "--if-revision",
+                &rev,
+            ]))
+            .await);
+            assert_eq!(
+                responder.pass(false).await,
+                Outcome::Waiting {
+                    phase: Phase::Waiting
+                }
+            );
+            assert!(status().await["intent"].is_null());
+            fixture.pull(42, NEXT, Some(NEXT_MERGE));
+            bus.append_line(
+                "landed.log",
+                &format!("20261207T180000Z alpha #42 {NEXT_MERGE}"),
+            )
+            .await
+            .unwrap();
+            underway.branch = Some("codex/q7-next".into());
+            bus.tree_put(&underway).await.unwrap();
+            assert!(
+                matches!(responder.pass(false).await, Outcome::Queued {item, ..} if item == "C")
+            );
+            let starts = inbox(&bus, "w1").await;
+            assert!(
+                !starts
+                    .iter()
+                    .any(|n| n.note.body.contains("Start sequence item B"))
+            );
+            assert_eq!(
+                starts
+                    .iter()
+                    .filter(|n| n.note.body.contains("Start sequence item C"))
+                    .count(),
+                1
+            );
+            return;
+        }
         bus.state_put("dispatch.hold", hold).await.unwrap();
         other.kind = Kind::Closed;
         bus.send(&other).await.unwrap();
@@ -371,6 +449,41 @@ async fn exercise_responder(race_assign: bool) {
         bus.state_put("mode", "normal").await.unwrap();
         fixture.parent.lock().unwrap()["state"] = json!("closed");
         assert_eq!(responder.pass(false).await, Outcome::Complete);
+        assert!(
+            inbox(&bus, "w1")
+                .await
+                .iter()
+                .all(|n| n.note.kind != Kind::Assign)
+        );
+        fixture.parent.lock().unwrap()["state"] = json!("open");
+        // These changes happen inside the eligibility callback, after the
+        // first reading of their respective gates.
+        let held = responder
+            .during(&fixture, "/issues/7/labels", async {
+                bus.state_put("dispatch.hold", hold).await.unwrap();
+            })
+            .await;
+        assert!(
+            matches!(&held, Outcome::Blocked { codes, .. } if codes == &["dispatch_hold"]),
+            "{held:?}"
+        );
+        bus.state_put("dispatch.hold", "{}").await.unwrap();
+        let drained = responder
+            .during(&fixture, "/issues/7/labels", async {
+                bus.state_put("mode", "drain").await.unwrap();
+            })
+            .await;
+        assert!(
+            matches!(&drained, Outcome::Blocked { codes, .. } if codes == &["drain"]),
+            "{drained:?}"
+        );
+        bus.state_put("mode", "normal").await.unwrap();
+        let closed = responder
+            .during(&fixture, "/pulls/41", async {
+                fixture.parent.lock().unwrap()["state"] = json!("closed");
+            })
+            .await;
+        assert_eq!(closed, Outcome::Complete);
         assert!(
             inbox(&bus, "w1")
                 .await
