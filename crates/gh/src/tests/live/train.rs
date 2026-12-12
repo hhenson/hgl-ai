@@ -1269,7 +1269,8 @@ async fn train_rechecks_transient_departure(failure: crate::gate::GateFailure) {
             .await
             .unwrap();
     } else {
-        train::drop_car(&gh, &s, &other, "demo", 8, url, false)
+        // Keep the drop future out of the shared test frame during the nested gate recheck.
+        Box::pin(train::drop_car(&gh, &s, &other, "demo", 8, url, false))
             .await
             .unwrap();
     }
