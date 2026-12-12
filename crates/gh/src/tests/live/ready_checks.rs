@@ -1,8 +1,10 @@
 use super::*;
 use crate::Settings;
 use crate::exec::Gh;
+use crate::forge::http::{Method, Reply};
 use crate::routing::{CheckRequest, Judgement, JudgementEvaluation, JudgementResult};
 use crate::table::PrInfo;
+use crate::testutil::forgejo::{Fixture, Hook};
 use hgl_ai_config::ReviewPool;
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -82,38 +84,59 @@ impl Flow {
         self.infos[0].ready_at = Some(comment_at);
         self.bus.send(&note).await.unwrap().seq
     }
-    fn gh(&self, base: FakeGh) -> FakeGh {
-        let head = &self.infos[0].row.head;
-        base.on(
-            "issues/7/comments?per_page",
-            &json!(self.comments).to_string(),
-        )
-        .on(
-            "reviewThreads",
-            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}"#,
-        )
-        .on("pulls/7/reviews", "[]")
-        .on(
-            "git/ref/heads/main",
-            &json!({"object":{"sha":"a".repeat(40)}}).to_string(),
-        )
-        .on("pulls/7", &fixture("pr-open.json"))
-        .on(
-            "git/commits/",
-            &json!({"sha": head, "parents": []}).to_string(),
-        )
+    fn fixture(&self) -> Fixture {
+        let fx = forgejo::gate(&self.settings, "alpha");
+        fx.api.set(|r| {
+            r.main = "a".repeat(40);
+            r.parents.clear();
+            let head = self.infos[0].row.head.clone();
+            r.pulls.get_mut(&7).unwrap().head = head.clone();
+            r.parents.insert(head, vec![]);
+            r.issue(7).comments.clone_from(&self.comments);
+        });
+        fx
     }
-    async fn run(&self, gh: &FakeGh, judge: &impl Judgement) -> crate::Result<()> {
-        crate::routing::round_with(
-            gh,
-            &self.settings,
+
+    fn lost_post(&self) -> Fixture {
+        let fx = self.fixture();
+        fx.api.on(
+            Method::Post,
+            "issues/7/comments",
+            1,
+            Hook::After(Box::new(|reply| {
+                assert_eq!(reply.status, 201);
+                Err(Error::Invalid("lost response".into()))
+            })),
+        );
+        fx
+    }
+
+    async fn run(&self, fx: &Fixture, judge: &impl Judgement) -> crate::Result<()> {
+        fx.run(Box::pin(crate::routing::round_with(
+            &fx.gh,
+            &fx.s,
             &self.bus,
             &self.infos,
             judge,
             chrono::Utc::now(),
-        )
+        )))
         .await
     }
+    async fn landed_line(
+        &self,
+        fx: &Fixture,
+        merged: &crate::landing::LandedMerge,
+        lock: &LandLock,
+    ) -> String {
+        fx.run(async {
+            let forge = crate::forge::for_repo(&fx.gh, &fx.s, "alpha").unwrap();
+            crate::review_record::landed_line(&forge, &fx.s, &self.bus, "alpha", 7, merged, lock)
+                .await
+                .unwrap()
+        })
+        .await
+    }
+
     async fn outputs(&self, seq: u64) -> Vec<Note> {
         let seats = ["w1", "r1", "controller"].map(|s| Seat::new(s).unwrap());
         self.bus
@@ -192,13 +215,18 @@ impl Judgement for Judge {
         }))
     }
 }
-fn post(gh: &FakeGh) -> String {
-    let inputs = gh.inputs.lock().unwrap();
-    assert_eq!(inputs.len(), 1);
-    serde_json::from_str::<Value>(&inputs[0].1).unwrap()["body"]
-        .as_str()
-        .unwrap()
-        .into()
+fn post(fx: &Fixture) -> String {
+    let calls = fx.api.calls();
+    let writes = calls
+        .iter()
+        .filter(|c| c.method != Method::Get)
+        .collect::<Vec<_>>();
+    let [call] = writes.as_slice() else {
+        panic!("{writes:?}")
+    };
+    assert_eq!(call.method, Method::Post);
+    assert!(call.path.ends_with("issues/7/comments"));
+    call.body.as_ref().unwrap()["body"].as_str().unwrap().into()
 }
 
 #[tokio::test]
@@ -213,16 +241,16 @@ async fn trial_mechanical_and_judgement_receipts_count_catches_without_misses() 
             return;
         };
         let seq = f.ready("missing validation").await;
-        let gh = f.gh(FakeGh::default());
+        let fx = f.fixture();
         let judge = Judge::default();
-        f.run(&gh, &judge).await.unwrap();
+        f.run(&fx, &judge).await.unwrap();
 
         let delivered = f.outputs(seq).await;
         assert_eq!(delivered.len(), 1);
         assert_eq!(delivered[0].kind, Kind::Review);
         assert!(!delivered[0].body.contains("PC-5"));
         assert!(!delivered[0].body.contains("PC-11"));
-        assert!(gh.inputs.lock().unwrap().is_empty());
+        fx.api.assert_read_only();
         assert_eq!(judge.calls.load(Ordering::Relaxed), 1);
 
         if let Some(main) = receipt_main {
@@ -247,17 +275,7 @@ async fn trial_mechanical_and_judgement_receipts_count_catches_without_misses() 
         let lock = crate::lock::LandLock::acquire(&f.bus, "alpha", "test", Duration::ZERO)
             .await
             .unwrap();
-        let line = crate::review_record::landed_line(
-            &crate::forge::for_repo(&gh, &f.settings, "alpha").unwrap(),
-            &f.settings,
-            &f.bus,
-            "alpha",
-            7,
-            &merged,
-            &lock,
-        )
-        .await
-        .unwrap();
+        let line = f.landed_line(&fx, &merged, &lock).await;
         lock.release().await;
         f.bus.append_line(state::KEY_LANDED, &line).await.unwrap();
         let report: Value = serde_json::from_str(
@@ -292,12 +310,12 @@ async fn no_open_finding_routes_clear_unknown_and_off_rules() {
             return;
         };
         let seq = f.ready("unit tests passed").await;
-        let gh = f.gh(FakeGh::default().on("-X POST", "{}"));
+        let fx = f.fixture();
         if failed_open {
-            f.run(&gh, &FailedOpen).await.unwrap();
+            f.run(&fx, &FailedOpen).await.unwrap();
         } else {
             f.run(
-                &gh,
+                &fx,
                 &Judge {
                     clean: status != "retired",
                     ..Judge::default()
@@ -313,7 +331,7 @@ async fn no_open_finding_routes_clear_unknown_and_off_rules() {
             routed[0].body.contains("Judgement round missing."),
             failed_open
         );
-        assert!(gh.inputs.lock().unwrap().is_empty());
+        fx.api.assert_read_only();
 
         let keys = f.bus.state_keys("precheck.ready.").await.unwrap();
         assert_eq!(keys.len(), 1);
@@ -361,7 +379,7 @@ async fn parked_merge_only_ready_routes_instead_of_waiting_forever() {
         note.issue = 980;
         note.head = Some(HEAD.into());
         let seq = f.bus.send(&note).await.unwrap().seq;
-        f.run(&f.gh(FakeGh::default()), &Pending).await.unwrap();
+        f.run(&f.fixture(), &Pending).await.unwrap();
         assert!(f.outputs(seq).await.is_empty());
 
         let mut review = Note::new(
@@ -390,35 +408,16 @@ async fn parked_merge_only_ready_routes_instead_of_waiting_forever() {
         receipt.head = Some(previous.clone());
         f.bus.send(&receipt).await.unwrap();
 
-        let mut pr = crate::testutil::tiered_pr(&f.settings, HEAD, &main, &[]);
-        for side in ["base", "head"] {
-            pr[side]["repo"]["full_name"] = f.settings.full("alpha").into();
-        }
-        let gh = f.gh(
-        FakeGh::default()
-            .on("api repos/hhenson/alpha/pulls/7", &pr.to_string())
-            .on(
-                "git/commits/",
-                &json!({"sha": HEAD, "parents": [{"sha": previous}, {"sha": main}]})
-                    .to_string(),
-            )
-            .on(
-                &format!("compare/{main}...{HEAD}?per_page=1"),
-                &json!({"files": [{"filename": "src/changed.rs", "status": "modified", "additions": 1, "deletions": 0}]}).to_string(),
-            )
-            .on(
-                "closingIssuesReferences",
-                &json!({"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}).to_string(),
-            )
-            .on("/events?per_page=100", "[]")
-            .on(
-                "issues/980",
-                &json!({"number":980,"labels":[],"repository_url":"https://api.github.com/repos/hhenson/alpha"}).to_string(),
-            ),
-    );
-        f.run(&gh, &())
+        let fx = f.fixture();
+        fx.api.set(|r| {
+            r.main = main.clone();
+            r.parents
+                .insert(HEAD.into(), vec![previous.clone(), main.clone()]);
+            r.change_file(7, "src/changed.rs", "", "after");
+        });
+        f.run(&fx, &())
             .await
-            .unwrap_or_else(|error| panic!("{error:?}: {:?}", gh.calls()));
+            .unwrap_or_else(|error| panic!("{error:?}: {:?}", fx.api.calls()));
         let outputs = f.outputs(seq).await;
         let routed: Vec<_> = outputs
             .iter()
@@ -465,7 +464,7 @@ async fn parked_merge_only_ready_routes_instead_of_waiting_forever() {
             observation["expected"]["kind"],
             json!(if trusted_mirror { "review" } else { "ready" })
         );
-        f.run(&gh, &()).await.unwrap();
+        f.run(&fx, &()).await.unwrap();
         assert_eq!(f.outputs(seq).await, outputs);
     }
 }
@@ -476,12 +475,13 @@ async fn parked_ready_without_a_supported_route_is_escalated() {
         return;
     };
     let seq = f.ready("unit tests").await;
-    f.run(&f.gh(FakeGh::default()), &Pending).await.unwrap();
+    f.run(&f.fixture(), &Pending).await.unwrap();
     assert!(f.outputs(seq).await.is_empty());
 
+    // Only the coordinator snapshot moved. The live pull is still at HEAD.
+    let fx = f.fixture();
     f.infos[0].row.head = "b".repeat(40);
-    let gh = f.gh(FakeGh::default());
-    f.run(&gh, &()).await.unwrap();
+    f.run(&fx, &()).await.unwrap();
     let outputs = f.outputs(seq).await;
     let forwarded: Vec<_> = outputs
         .iter()
@@ -493,7 +493,7 @@ async fn parked_ready_without_a_supported_route_is_escalated() {
         f.bus.routing_last(seq).await.unwrap().unwrap().rule,
         "ready-no-automatic-route"
     );
-    f.run(&gh, &()).await.unwrap();
+    f.run(&fx, &()).await.unwrap();
     assert_eq!(f.outputs(seq).await, outputs);
 }
 
@@ -503,7 +503,7 @@ async fn parked_third_substantive_round_escalates_before_precheck_sendback() {
         return;
     };
     let seq = f.ready("unit tests").await;
-    f.run(&f.gh(FakeGh::default()), &Pending).await.unwrap();
+    f.run(&f.fixture(), &Pending).await.unwrap();
     assert!(f.outputs(seq).await.is_empty());
 
     for head in ["b".repeat(40), "c".repeat(40)] {
@@ -534,8 +534,8 @@ async fn parked_third_substantive_round_escalates_before_precheck_sendback() {
         f.bus.send(&receipt).await.unwrap();
     }
 
-    let gh = f.gh(FakeGh::default().on("-X POST", "{}"));
-    f.run(&gh, &Judge::default()).await.unwrap();
+    let fx = f.fixture();
+    f.run(&fx, &Judge::default()).await.unwrap();
     let outputs = f.outputs(seq).await;
     assert!(outputs.iter().all(|note| note.kind != Kind::Sendback));
     assert!(outputs.iter().any(|note| {
@@ -543,7 +543,7 @@ async fn parked_third_substantive_round_escalates_before_precheck_sendback() {
             && note.recipient == f.settings.controller
             && note.body.contains("repeat review escalation; round 3")
     }));
-    assert!(gh.inputs.lock().unwrap().is_empty());
+    fx.api.assert_read_only();
 }
 
 #[tokio::test]
@@ -558,19 +558,19 @@ async fn mechanical_sendback_carries_a_judgement_fix_until_evaluated() {
     };
     let judge = Judge::default();
     f.ready("gpt-6.2-astra unit tests passed").await;
-    let gh = f.gh(FakeGh::default().on("-X POST", "{}"));
-    f.run(&gh, &judge).await.unwrap();
-    let first = post(&gh);
+    let fx = f.fixture();
+    f.run(&fx, &judge).await.unwrap();
+    let first = post(&fx);
     assert!(first.contains("PC-10"));
     f.comment("fleet", &first);
 
     let seq = f
         .ready(&format!("missing validation\nPC-10 fixed in {HEAD}"))
         .await;
-    let gh = f.gh(FakeGh::default().on("-X POST", "{}"));
-    f.run(&gh, &judge).await.unwrap();
+    let fx = f.fixture();
+    f.run(&fx, &judge).await.unwrap();
     assert_eq!(judge.calls.load(Ordering::Relaxed), 1);
-    let second = post(&gh);
+    let second = post(&fx);
     assert!(second.contains("PC-5"));
 
     let key = f
@@ -598,8 +598,8 @@ async fn mechanical_sendback_carries_a_judgement_fix_until_evaluated() {
         clean: true,
         ..Judge::default()
     };
-    let gh = f.gh(FakeGh::default());
-    f.run(&gh, &checked).await.unwrap();
+    let fx = f.fixture();
+    f.run(&fx, &checked).await.unwrap();
     assert_eq!(checked.calls.load(Ordering::Relaxed), 1);
     let delivered = f.outputs(seq).await;
     assert_eq!(delivered.len(), 1);
@@ -610,17 +610,7 @@ async fn mechanical_sendback_carries_a_judgement_fix_until_evaluated() {
     let lock = crate::lock::LandLock::acquire(&f.bus, "alpha", "test", Duration::ZERO)
         .await
         .unwrap();
-    let line = crate::review_record::landed_line(
-        &crate::forge::for_repo(&gh, &f.settings, "alpha").unwrap(),
-        &f.settings,
-        &f.bus,
-        "alpha",
-        7,
-        &merged,
-        &lock,
-    )
-    .await
-    .unwrap();
+    let line = f.landed_line(&fx, &merged, &lock).await;
     lock.release().await;
     f.bus.append_line(state::KEY_LANDED, &line).await.unwrap();
     let report: Value = serde_json::from_str(
@@ -639,20 +629,20 @@ async fn failed_open_routes_without_listing_and_carries_to_the_next_head() {
         return;
     };
     f.ready("unit tests passed").await;
-    let gh = f.gh(FakeGh::default().on("-X POST", "{}"));
-    f.run(&gh, &Judge::default()).await.unwrap();
-    f.comment("fleet", &post(&gh));
+    let fx = f.fixture();
+    f.run(&fx, &Judge::default()).await.unwrap();
+    f.comment("fleet", &post(&fx));
 
     let second = f
         .ready(&format!("unit tests passed\nPC-10 fixed in {HEAD}"))
         .await;
-    let gh = f.gh(FakeGh::default().on("-X POST", "{}"));
-    f.run(&gh, &FailedOpen).await.unwrap();
+    let fx = f.fixture();
+    f.run(&fx, &FailedOpen).await.unwrap();
     let routed = f.outputs(second).await;
     assert_eq!(routed.len(), 1);
     assert_eq!(routed[0].kind, Kind::Review);
     assert!(!routed[0].body.contains("PC-10"));
-    assert!(gh.inputs.lock().unwrap().is_empty());
+    fx.api.assert_read_only();
     let key = f
         .bus
         .state_keys("precheck.ready.")
@@ -680,17 +670,15 @@ async fn failed_open_routes_without_listing_and_carries_to_the_next_head() {
         .state_update("coord.routing", &cursor.to_string(), entry.revision)
         .await
         .unwrap();
-    f.run(&gh, &FailedOpen).await.unwrap();
+    f.run(&fx, &FailedOpen).await.unwrap();
     assert_eq!(f.outputs(second).await.len(), 1);
 
     let next = "b".repeat(40);
     f.infos[0].row.head.clone_from(&next);
     let third = f.ready_at(&next, "unit tests passed after rebase").await;
-    let gh = f.gh(FakeGh::default()
-        .on("pulls/7/reviews", "[]")
-        .on("pulls/7", &fixture("pr-open.json").replace(HEAD, &next)));
+    let fx = f.fixture();
     f.run(
-        &gh,
+        &fx,
         &Judge {
             clean: true,
             ..Judge::default()
@@ -720,25 +708,25 @@ async fn verified_scope_exit_clears_a_judgement_fix_before_sendback_cap() {
         return;
     };
     f.ready("gpt-6.2-astra unit tests passed").await;
-    let gh = f.gh(FakeGh::default().on("-X POST", "{}"));
-    f.run(&gh, &Judge::default()).await.unwrap();
-    f.comment("fleet", &post(&gh));
+    let fx = f.fixture();
+    f.run(&fx, &Judge::default()).await.unwrap();
+    f.comment("fleet", &post(&fx));
 
     let seq = f
         .ready(&format!(
             "gpt-6.2-astra unit tests passed\nPC-10 fixed in {HEAD}"
         ))
         .await;
-    let gh = f.gh(FakeGh::default().on("-X POST", "{}"));
+    let fx = f.fixture();
     let judge = Judge {
         out_of_scope: true,
         ..Judge::default()
     };
-    f.run(&gh, &judge).await.unwrap();
+    f.run(&fx, &judge).await.unwrap();
     let delivered = f.outputs(seq).await;
     assert_eq!(delivered.len(), 1);
     assert_eq!(delivered[0].kind, Kind::Review);
-    assert!(gh.inputs.lock().unwrap().is_empty());
+    fx.api.assert_read_only();
 
     let key = f
         .bus
@@ -760,10 +748,10 @@ async fn mechanical_lost_post_race_replay_and_two_round_limit() {
     };
     let judge = Judge::default();
     let seq = f.ready("missing validation").await;
-    let gh = f.gh(FakeGh::default().fail("-X POST", "lost response"));
-    assert!(f.run(&gh, &judge).await.is_err());
+    let fx = f.lost_post();
+    assert!(f.run(&fx, &judge).await.is_err());
     assert_eq!(judge.calls.load(Ordering::Relaxed), 0);
-    assert!(!gh.calls().iter().any(|c| c.contains("/reviews")));
+    assert!(!fx.api.calls().iter().any(|c| c.path.contains("/reviews")));
     let events = f
         .bus
         .history(
@@ -786,7 +774,7 @@ async fn mechanical_lost_post_race_replay_and_two_round_limit() {
         (seq, "sendback", Some("w1"))
     );
     assert!(!String::from_utf8_lossy(&events[0].payload).contains("missing validation"));
-    let body = post(&gh);
+    let body = post(&fx);
     assert!(body.contains("PC-5"));
     let checkpoint = f
         .bus
@@ -796,7 +784,7 @@ async fn mechanical_lost_post_race_replay_and_two_round_limit() {
         .unwrap()
         .value;
     f.comment("foreign", &body);
-    let retry = f.gh(FakeGh::default().fail("-X POST", "lost response"));
+    let retry = f.lost_post();
     assert!(f.run(&retry, &judge).await.is_err());
     assert_eq!(
         post(&retry),
@@ -804,14 +792,14 @@ async fn mechanical_lost_post_race_replay_and_two_round_limit() {
         "foreign marker cannot acknowledge the POST"
     );
     f.comment("fleet", &body);
-    let recovered = f.gh(FakeGh::default());
+    let recovered = f.fixture();
     let (a, b) = tokio::join!(f.run(&recovered, &judge), f.run(&recovered, &judge));
     a.unwrap();
     b.unwrap();
     // The publish succeeded but its cursor update was lost.
     f.bus.state_put("coord.routing", &checkpoint).await.unwrap();
     f.run(&recovered, &judge).await.unwrap();
-    assert!(recovered.inputs.lock().unwrap().is_empty());
+    recovered.api.assert_read_only();
     let events = f
         .bus
         .history(
@@ -840,21 +828,27 @@ async fn mechanical_lost_post_race_replay_and_two_round_limit() {
     // answer. A mechanical finding cannot be disputed.
     f.ready("gpt-6.2-astra unit tests passed\nPC-5 disputed: no issue")
         .await;
-    let second = f.gh(FakeGh::default().on("-X POST", "{}"));
+    let second = f.fixture();
     f.run(&second, &judge).await.unwrap();
     f.comment("fleet", &post(&second));
     f.ready("missing validation\nPC-5 disputed: still disagree")
         .await;
-    let capped = f.gh(FakeGh::default());
+    let capped = f.fixture();
     f.run(&capped, &Pending).await.unwrap();
     assert!(f.outputs(seq).await.iter().all(|n| n.kind != Kind::Review));
-    assert!(!capped.calls().iter().any(|c| c.contains("/reviews")));
+    assert!(
+        !capped
+            .api
+            .calls()
+            .iter()
+            .any(|c| c.path.contains("/reviews"))
+    );
     f.run(&capped, &judge).await.unwrap();
     let notes = f.outputs(seq).await;
     assert_eq!(notes.iter().filter(|n| n.kind == Kind::Sendback).count(), 2);
     let review = notes.iter().find(|n| n.kind == Kind::Review).unwrap();
     assert!(review.body.contains("PC-5"));
-    assert!(capped.inputs.lock().unwrap().is_empty());
+    capped.api.assert_read_only();
 
     // Independent review findings still get the ordinary first review sendback.
     let r = hgl_ai_proto::ReviewReceipt {
@@ -883,7 +877,7 @@ async fn mechanical_lost_post_race_replay_and_two_round_limit() {
     receipt.issue = 7;
     receipt.head = Some(r.head);
     f.bus.send(&receipt).await.unwrap();
-    let normal = f.gh(FakeGh::default().on("-X POST", "{}"));
+    let normal = f.fixture();
     f.run(&normal, &judge).await.unwrap();
     assert!(post(&normal).contains("separate review finding"));
 }
@@ -900,9 +894,9 @@ async fn judgement_sendback_and_dispute_do_not_need_a_bot_round() {
     };
     let seq = f.ready("unit tests passed").await;
     let judge = Judge::default();
-    let gh = f.gh(FakeGh::default().on("-X POST", "{}"));
-    f.run(&gh, &judge).await.unwrap();
-    let body = post(&gh);
+    let fx = f.fixture();
+    f.run(&fx, &judge).await.unwrap();
+    let body = post(&fx);
     assert!(body.contains("PC-10") && !body.contains("PC-11"));
     f.comment("fleet", &body);
     f.ready(
@@ -913,7 +907,7 @@ async fn judgement_sendback_and_dispute_do_not_need_a_bot_round() {
         "foreign",
         &format!("[codex] Ready: alpha#7 at {HEAD}\nPC-10 disputed: foreign text"),
     );
-    f.run(&f.gh(FakeGh::default()), &judge).await.unwrap();
+    f.run(&f.fixture(), &judge).await.unwrap();
     let sent = f.outputs(seq).await;
     assert_eq!(sent.len(), 2);
     assert_eq!(sent[1].kind, Kind::Review);
@@ -942,11 +936,12 @@ async fn pending_ready_rechecks_pr_owner_and_withdrawal_even_with_risk_high() {
         f.comments.clear();
         f.infos[0].risk_high = false;
         let seq = f.ready(&format!("unit {case}, risk {risk_high}")).await;
-        f.run(&f.gh(FakeGh::default()), &Pending).await.unwrap();
+        f.run(&f.fixture(), &Pending).await.unwrap();
         assert!(f.outputs(seq).await.is_empty(), "parked {case}");
 
         f.infos[0].risk_high = risk_high;
         let mut pr = crate::testutil::json("pr-open.json");
+        // Change only the fields this withdrawal case exercises.
         match case {
             "moved head" => pr["head"]["sha"] = json!("b".repeat(40)),
             "draft" => pr["draft"] = json!(true),
@@ -968,9 +963,14 @@ async fn pending_ready_rechecks_pr_owner_and_withdrawal_even_with_risk_high() {
             }
             _ => unreachable!(),
         }
-        let gh = f.gh(FakeGh::default().on("pulls/7", &pr.to_string()));
+        let fx = f.fixture();
+        fx.api.edit_reply("pulls/7", 1, move |p| {
+            p["head"]["sha"] = pr["head"]["sha"].clone();
+            p["base"]["ref"] = pr["base"]["ref"].clone();
+            p["draft"] = pr["draft"].clone();
+        });
         let parked = f.bus.state_get("coord.routing").await.unwrap().unwrap();
-        f.run(&gh, &()).await.unwrap();
+        f.run(&fx, &()).await.unwrap();
         let outputs = f.outputs(seq).await;
         if case == "foreign withdrawal" {
             assert_eq!(outputs.len(), 2);
@@ -987,12 +987,12 @@ async fn pending_ready_rechecks_pr_owner_and_withdrawal_even_with_risk_high() {
                 .state_put("coord.routing", &parked.value)
                 .await
                 .unwrap();
-            f.run(&gh, &()).await.unwrap();
+            f.run(&fx, &()).await.unwrap();
             assert_eq!(f.outputs(seq).await, outputs);
         } else {
             assert!(outputs.is_empty(), "{case}: {outputs:?}");
         }
-        assert!(gh.inputs.lock().unwrap().is_empty());
+        fx.api.assert_read_only();
     }
 }
 
@@ -1018,24 +1018,32 @@ async fn absent_running_or_limited_bot_rounds_route_immediately() {
         if disabled {
             f.settings.review_bot.clear();
         }
-        let script = if unavailable {
-            FakeGh::default().fail("reviewThreads", "HTTP 502: private response")
-        } else {
-            FakeGh::default()
-        };
-        let gh = f.gh(script);
-        f.run(&gh, &()).await.unwrap();
+        let fx = f.fixture();
+        if unavailable {
+            fx.api.on(
+                Method::Get,
+                "pulls/7/reviews",
+                1,
+                Hook::Fail(Reply::new(502, "private response")),
+            );
+        }
+        f.run(&fx, &()).await.unwrap();
         let sent = f.outputs(seq).await;
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].kind, Kind::Review);
         assert_eq!(sent[0].body.contains("could not be listed"), unavailable);
         assert!(!sent[0].body.contains("private response"));
+        // Forgejo lists reviews for the advisory threads. There must be no
+        // additional review read to wait for a bot round.
         assert_eq!(
-            gh.calls().iter().any(|call| call.contains("reviewThreads")),
-            !disabled
+            fx.api
+                .calls()
+                .iter()
+                .filter(|c| c.path.ends_with("/reviews"))
+                .count(),
+            usize::from(!disabled)
         );
         assert!(f.bus.state_keys("botreq.").await.unwrap().is_empty());
-        assert!(gh.calls().iter().all(|call| !call.contains("/reviews")));
     }
 }
 
@@ -1048,10 +1056,10 @@ async fn only_foreign_ready_fails_pc1_without_echoing_its_text() {
     f.comments[0]["user"]["login"] = json!("outsider");
     let secret = format!("ghp_{}", "K".repeat(30));
     f.comments[0]["body"] = json!(format!("[codex] Ready: alpha#7 at {HEAD}\n{secret}"));
-    let gh = f.gh(FakeGh::default().on("-X POST", "{}"));
-    f.run(&gh, &()).await.unwrap();
-    assert!(post(&gh).contains("PC-1"));
-    assert!(!post(&gh).contains(&secret));
+    let fx = f.fixture();
+    f.run(&fx, &()).await.unwrap();
+    assert!(post(&fx).contains("PC-1"));
+    assert!(!post(&fx).contains(&secret));
     let sent = f.outputs(seq).await;
     assert_eq!(sent.len(), 1);
     assert!(!sent[0].body.contains(&secret));
@@ -1082,8 +1090,30 @@ async fn open_bot_threads_go_to_the_reviewer_without_a_precheck_sendback() {
         thread(600, "testbot", "User", HEAD, false, "P1"),
     ];
     let response = json!({"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":nodes}}}}});
-    let gh = f.gh(FakeGh::default().on("reviewThreads", &response.to_string()));
-    f.run(&gh, &()).await.unwrap();
+    // #1782: only GitHub reports Bot authors and discussion_r links.
+    let github = FakeGh::default()
+        .on("reviewThreads", &response.to_string())
+        .on("issues/7/comments?per_page", &json!(f.comments).to_string())
+        .on("pulls/7/reviews", "[]")
+        .on(
+            "git/ref/heads/main",
+            &json!({"object":{"sha":"a".repeat(40)}}).to_string(),
+        )
+        .on("pulls/7", &fixture("pr-open.json"))
+        .on(
+            "git/commits/",
+            &json!({"sha":HEAD,"parents":[]}).to_string(),
+        );
+    crate::routing::round_with(
+        &github,
+        &f.settings,
+        &f.bus,
+        &f.infos,
+        &(),
+        chrono::Utc::now(),
+    )
+    .await
+    .unwrap();
     let sent = f.outputs(seq).await;
     assert_eq!(sent.len(), 1);
     let note = &sent[0];
@@ -1099,7 +1129,7 @@ async fn open_bot_threads_go_to_the_reviewer_without_a_precheck_sendback() {
     }
     assert!(note.body.contains("Reply to each thread"));
     assert!(!note.body.contains("untrusted"));
-    assert!(gh.inputs.lock().unwrap().is_empty());
+    assert!(github.inputs.lock().unwrap().is_empty());
     assert!(f.bus.state_keys("botreq.").await.unwrap().is_empty());
 }
 
@@ -1109,7 +1139,7 @@ async fn parked_ready_allows_other_notes_and_requires_the_current_signer() {
         return;
     };
     let seq = f.ready("unit").await;
-    f.run(&f.gh(FakeGh::default()), &Pending).await.unwrap();
+    f.run(&f.fixture(), &Pending).await.unwrap();
     let other = Note::new(
         Seat::new("w2").unwrap(),
         f.settings.coord_seat.clone(),
@@ -1117,13 +1147,13 @@ async fn parked_ready_allows_other_notes_and_requires_the_current_signer() {
         "unrelated",
     );
     f.bus.send(&other).await.unwrap();
-    f.run(&f.gh(FakeGh::default()), &Pending).await.unwrap();
+    f.run(&f.fixture(), &Pending).await.unwrap();
     let outputs = f.outputs(seq).await;
     assert_eq!(outputs.len(), 1);
     assert_eq!(outputs[0].body.trim(), "unrelated");
 
     f.comments[0]["body"] = json!(format!("[codex] (w2) Ready: alpha#7 at {HEAD}"));
-    f.run(&f.gh(FakeGh::default()), &()).await.unwrap();
+    f.run(&f.fixture(), &()).await.unwrap();
     assert_eq!(f.outputs(seq).await.len(), 1);
 }
 
@@ -1133,13 +1163,11 @@ async fn lost_post_with_advanced_main_delivers_ready_to_controller_once() {
         return;
     };
     let seq = f.ready("missing validation").await;
-    let failed = f.gh(FakeGh::default().fail("-X POST", "lost response"));
+    let failed = f.lost_post();
     assert!(f.run(&failed, &()).await.is_err());
     f.comment("fleet", &post(&failed));
-    let recovered = f.gh(FakeGh::default().on(
-        "git/ref/heads/main",
-        &json!({"object":{"sha":"b".repeat(40)}}).to_string(),
-    ));
+    let recovered = f.fixture();
+    recovered.api.state().main = "b".repeat(40);
     let checkpoint = f.bus.state_get("coord.routing").await.unwrap().unwrap();
     f.run(&recovered, &()).await.unwrap();
     f.bus
@@ -1147,7 +1175,7 @@ async fn lost_post_with_advanced_main_delivers_ready_to_controller_once() {
         .await
         .unwrap();
     f.run(&recovered, &()).await.unwrap();
-    assert!(recovered.inputs.lock().unwrap().is_empty());
+    recovered.api.assert_read_only();
     let outputs = f.outputs(seq).await;
     assert_eq!(outputs.len(), 2);
     assert_eq!(outputs[0].kind, Kind::Ready);
@@ -1167,9 +1195,9 @@ async fn later_ready_without_a_trusted_mirror_gets_pc1() {
     for body in ["first Ready", "second Ready"] {
         let seq = f.ready(body).await;
         f.comments.pop();
-        let gh = f.gh(FakeGh::default().on("-X POST", "{}"));
-        f.run(&gh, &()).await.unwrap();
-        let body = post(&gh);
+        let fx = f.fixture();
+        f.run(&fx, &()).await.unwrap();
+        let body = post(&fx);
         assert!(body.contains("PC-1") && body.contains("full 40-character SHA"));
         f.comment("fleet", &body);
         let outputs = f.outputs(seq).await;
@@ -1186,7 +1214,7 @@ async fn narrowed_rule_scope_does_not_charge_another_sendback() {
         };
         let judge = Judge::default();
         f.ready("first Ready").await;
-        let first = f.gh(FakeGh::default().on("-X POST", "{}"));
+        let first = f.fixture();
         f.run(&first, &judge).await.unwrap();
         let sendback = post(&first);
         assert!(sendback.contains(id));
@@ -1201,13 +1229,13 @@ async fn narrowed_rule_scope_does_not_charge_another_sendback() {
             .unwrap();
 
         let seq = f.ready("second Ready without a fix or dispute").await;
-        let second = f.gh(FakeGh::default().on("-X POST", "{}"));
+        let second = f.fixture();
         f.run(&second, &judge).await.unwrap();
         let notes = f.outputs(seq).await;
         assert_eq!(notes.len(), 1);
         assert_eq!(notes[0].kind, Kind::Review, "{id}");
         assert!(!notes[0].body.contains(id));
-        assert!(second.inputs.lock().unwrap().is_empty());
+        second.api.assert_read_only();
     }
 }
 
@@ -1227,12 +1255,12 @@ async fn disputed_rule_stays_out_of_outstanding_findings() {
         "- PC-10 Restart — covered\n- PC-10 disputed: covered by replay",
     ] {
         f.ready(body).await;
-        let gh = f.gh(FakeGh::default().on("-X POST", "{}"));
-        f.run(&gh, &judge).await.unwrap();
-        f.comment("fleet", &post(&gh));
+        let fx = f.fixture();
+        f.run(&fx, &judge).await.unwrap();
+        f.comment("fleet", &post(&fx));
     }
     let seq = f.ready("unit tests rerun after round two").await;
-    f.run(&f.gh(FakeGh::default()), &judge).await.unwrap();
+    f.run(&f.fixture(), &judge).await.unwrap();
     let outputs = f.outputs(seq).await;
     assert_eq!(outputs.len(), 1);
     assert_eq!(outputs[0].kind, Kind::Review);
@@ -1251,15 +1279,20 @@ async fn rate_limits_preserve_the_hold_signal_without_diagnostics() {
         return;
     };
     let seq = f.ready("missing validation").await;
-    for endpoint in [
-        "pulls/7",
-        "comments?per_page",
-        "git/ref/heads/main",
-        "-X POST",
+    for (method, endpoint) in [
+        (Method::Get, "pulls/7"),
+        (Method::Get, "issues/7/comments"),
+        (Method::Get, "branches/main"),
+        (Method::Post, "issues/7/comments"),
     ] {
-        let gh =
-            f.gh(FakeGh::default().fail(endpoint, "API rate limit exceeded: foreign diagnostic"));
-        let err = f.run(&gh, &()).await.unwrap_err();
+        let fx = f.fixture();
+        fx.api.on(
+            method,
+            endpoint,
+            1,
+            Hook::Fail(Reply::new(429, "foreign diagnostic")),
+        );
+        let err = f.run(&fx, &()).await.unwrap_err();
         assert!(matches!(err, crate::Error::RateLimited(_)), "{err}");
         assert!(!err.to_string().contains("foreign diagnostic"));
         assert!(f.outputs(seq).await.is_empty());
@@ -1272,7 +1305,7 @@ async fn advancing_main_during_forward_keeps_ready_for_retry() {
         return;
     };
     let seq = f.ready("unit tests").await;
-    f.run(&f.gh(FakeGh::default()), &Pending).await.unwrap();
+    f.run(&f.fixture(), &Pending).await.unwrap();
     let mut host = f
         .bus
         .hosts()
@@ -1284,21 +1317,21 @@ async fn advancing_main_during_forward_keeps_ready_for_retry() {
     host.seats.retain(|s| s.seat.as_str() != "r1");
     f.bus.host_put(&host).await.unwrap();
     // Change main on the final check after the planner loses its reviewer.
-    let endpoint = "git/ref/heads/main";
-    let original = json!({"object":{"sha":"a".repeat(40)}}).to_string();
-    let moved = json!({"object":{"sha":"b".repeat(40)}}).to_string();
-    let mut script = FakeGh::default();
-    for _ in 0..4 {
-        script = script.once(endpoint, &original);
-    }
-    let gh = f.gh(script.on(endpoint, &moved));
-    f.run(&gh, &()).await.unwrap();
+    let endpoint = "branches/main";
+    let fx = f.fixture();
+    fx.api
+        .change_on_read(endpoint, 5, |r| r.main = "b".repeat(40));
+    f.run(&fx, &()).await.unwrap();
     assert_eq!(
-        gh.calls().iter().filter(|c| c.contains(endpoint)).count(),
+        fx.api
+            .calls()
+            .iter()
+            .filter(|c| c.path.contains(endpoint))
+            .count(),
         5
     );
     assert!(f.outputs(seq).await.is_empty());
-    f.run(&gh, &()).await.unwrap();
+    f.run(&fx, &()).await.unwrap();
     let outputs = f.outputs(seq).await;
     assert_eq!(outputs.len(), 2);
     assert_eq!(outputs[0].kind, Kind::Ready);
@@ -1330,7 +1363,7 @@ async fn capacity_handoff_survives_interruptions_and_concurrent_rounds() {
         review.head = Some(head);
         f.bus.send(&review).await.unwrap();
     }
-    let gh = FakeGh::default();
+    let fx = f.fixture();
     for published in [false, true] {
         let seq = f
             .ready(&format!(
@@ -1371,7 +1404,7 @@ async fn capacity_handoff_survives_interruptions_and_concurrent_rounds() {
             )
             .await
             .unwrap();
-        let (first, second) = tokio::join!(f.run(&gh, &()), f.run(&gh, &()));
+        let (first, second) = tokio::join!(f.run(&fx, &()), f.run(&fx, &()));
         first.unwrap();
         second.unwrap();
         let outputs = f.outputs(seq).await;
@@ -1380,10 +1413,10 @@ async fn capacity_handoff_survives_interruptions_and_concurrent_rounds() {
         assert!(outputs[1].body.contains(&format!(
             "alpha#7 at {HEAD} → forwarded to controller (prior reviewer full; round 1; prior reviewer r1)"
         )));
-        f.run(&gh, &()).await.unwrap();
+        f.run(&fx, &()).await.unwrap();
         assert_eq!(f.outputs(seq).await, outputs);
     }
-    assert!(gh.calls().is_empty());
+    assert!(fx.api.calls().is_empty());
 }
 
 #[tokio::test]
@@ -1461,22 +1494,14 @@ async fn no_review_alert_survives_a_cursor_advance_and_a_controller_handoff() {
         )
         .await
         .unwrap();
-    let gh = FakeGh::default()
-        .on("pulls/7", &fixture("pr-open.json"))
-        .on(
-            "pulls/8",
-            &fixture("pr-open.json")
-                .replace(HEAD, &other)
-                .replace("\"number\": 7", "\"number\": 8"),
-        )
-        .on(
-            "pulls/11",
-            &fixture("pr-open.json")
-                .replace(HEAD, &other)
-                .replace("\"number\": 7", "\"number\": 11"),
-        );
-    f.run(&gh, &()).await.unwrap();
-    f.run(&gh, &()).await.unwrap();
+    let fx = f.fixture();
+    fx.api.set(|r| {
+        for n in [8, 11] {
+            r.pull(n, &other).branch = Some("codex/980-format-patterns".into());
+        }
+    });
+    f.run(&fx, &()).await.unwrap();
+    f.run(&fx, &()).await.unwrap();
     let outputs = f.outputs(seq).await;
     let alerts: Vec<_> = outputs.iter().filter(|n| n.kind == Kind::Note).collect();
     assert_eq!(alerts.len(), 2, "{outputs:?}");
@@ -1491,7 +1516,11 @@ async fn no_review_alert_survives_a_cursor_advance_and_a_controller_handoff() {
     );
     assert!(!alerts[0].body.contains("private Ready text"));
     assert_eq!(
-        gh.calls().iter().filter(|c| c.contains("pulls/7")).count(),
+        fx.api
+            .calls()
+            .iter()
+            .filter(|c| c.path.contains("pulls/7"))
+            .count(),
         1
     );
 }
@@ -1502,12 +1531,12 @@ async fn watchdog_reports_a_parked_ready_without_a_bot_deadline() {
         return;
     };
     let seq = f.aged_ready(5, 60).await;
-    let gh = f.gh(FakeGh::default());
-    f.run(&gh, &Pending).await.unwrap();
+    let fx = f.fixture();
+    f.run(&fx, &Pending).await.unwrap();
     let checkpoint = f.bus.state_get("coord.routing").await.unwrap().unwrap();
     let state: Value = serde_json::from_str(&checkpoint.value).unwrap();
     assert_eq!(state["waiting"][seq.to_string()], 7);
-    f.run(&gh, &Pending).await.unwrap();
+    f.run(&fx, &Pending).await.unwrap();
     let outputs = f.outputs(seq).await;
     assert_eq!(outputs.len(), 1);
     assert!(outputs[0].body.contains("without a review request"));
@@ -1519,8 +1548,8 @@ async fn watchdog_recognizes_sendback_of_a_ready_sent_before_its_github_comment(
         return;
     };
     let seq = f.aged_ready(120, 60).await;
-    let gh = f.gh(FakeGh::default().on("-X POST", "{}"));
-    f.run(&gh, &()).await.unwrap();
+    let fx = f.fixture();
+    f.run(&fx, &()).await.unwrap();
     let outputs = f.outputs(seq).await;
     assert_eq!(outputs.len(), 1, "{outputs:?}");
     assert_eq!(outputs[0].kind, Kind::Sendback);
@@ -1533,9 +1562,16 @@ async fn watchdog_recognizes_sendback_of_a_ready_sent_before_its_github_comment(
             .as_str()
     );
     // The next pass can still see the old GitHub snapshot after a restart.
-    f.run(&gh, &()).await.unwrap();
+    f.run(&fx, &()).await.unwrap();
     assert_eq!(f.outputs(seq).await, outputs);
-    assert_eq!(posts(&gh, "comments"), 1);
+    assert_eq!(
+        fx.api
+            .calls()
+            .iter()
+            .filter(|c| c.method == Method::Post && c.path.ends_with("/comments"))
+            .count(),
+        1
+    );
 }
 
 fn purge_routing_lease(url: &str) {
@@ -1560,35 +1596,36 @@ async fn watchdog_stops_before_rechecks_if_routing_loses_the_lease_or_auth() {
         };
         let note_age = if first_read.is_none() { 5 } else { 120 };
         let seq = f.aged_ready(note_age, 60).await;
-        let (script, trigger) = match first_read {
-            // The advisory read is followed by a check that the route still owns its lease.
-            None => (FakeGh::default(), "reviewThreads"),
-            Some(error) => (
-                FakeGh::default()
-                    .push_fail_once("pulls/7", error)
-                    .fail("pulls/7", "API rate limit exceeded"),
-                "pulls/7",
-            ),
+        let fx = f.fixture();
+        let trigger = if first_read.is_none() {
+            "pulls/7/reviews"
+        } else {
+            "pulls/7"
         };
         let auth = first_read.is_some_and(|error| error.contains("401"));
         let url = f._hub.url.clone();
-        let gh = Before::new(f.gh(script), trigger, async move {
-            if !auth {
-                purge_routing_lease(&url);
-            }
-        });
-        let err =
-            crate::routing::round_with(&gh, &f.settings, &f.bus, &f.infos, &(), chrono::Utc::now())
-                .await
-                .unwrap_err();
+        let hook = if first_read.is_some() {
+            fx.api
+                .on(Method::Get, trigger, 2, Hook::Fail(Reply::new(429, "")));
+            Hook::After(Box::new(move |_| {
+                if !auth {
+                    purge_routing_lease(&url);
+                }
+                Ok(Reply::new(if auth { 401 } else { 502 }, "private response"))
+            }))
+        } else {
+            Hook::Before(Box::new(move || purge_routing_lease(&url)))
+        };
+        fx.api.on(Method::Get, trigger, 1, hook);
+        let err = f.run(&fx, &()).await.unwrap_err();
         if auth {
             assert!(matches!(err, Error::Auth(_)), "{err}");
             assert!(!err.to_string().contains("private response"));
         } else {
             assert!(matches!(err, Error::LeaseLost(_)), "{err}");
         }
-        let calls = gh.gh.calls();
-        assert!(calls.last().unwrap().contains(trigger), "{calls:?}");
+        let calls = fx.api.calls();
+        assert!(calls.last().unwrap().path.ends_with(trigger), "{calls:?}");
         if first_read.is_some() {
             assert_eq!(calls.len(), 1, "{calls:?}");
         }
@@ -1610,17 +1647,19 @@ async fn watchdog_recheck_rate_limit_cannot_hide_a_lost_routing_lease() {
         .await
         .unwrap();
     let url = f._hub.url.clone();
-    let gh = Before::new(
-        FakeGh::default().fail("pulls/7", "API rate limit exceeded"),
+    let fx = f.fixture();
+    fx.api.on(
+        Method::Get,
         "pulls/7",
-        async move { purge_routing_lease(&url) },
+        1,
+        Hook::After(Box::new(move |_| {
+            purge_routing_lease(&url);
+            Ok(Reply::new(429, ""))
+        })),
     );
-    let err =
-        crate::routing::round_with(&gh, &f.settings, &f.bus, &f.infos, &(), chrono::Utc::now())
-            .await
-            .unwrap_err();
+    let err = f.run(&fx, &()).await.unwrap_err();
     assert!(matches!(err, Error::LeaseLost(_)), "{err}");
-    assert_eq!(gh.gh.calls().len(), 1);
+    assert_eq!(fx.api.calls().len(), 1);
     assert!(f.outputs(seq).await.is_empty());
 }
 
@@ -1639,7 +1678,7 @@ async fn precheck_ledger_replays_once_and_counts_only_exact_authenticated_receip
     };
     let judge = Judge::default();
     let seq = f.ready("missing validation").await;
-    let failed = f.gh(FakeGh::default().fail("-X POST", "lost response"));
+    let failed = f.lost_post();
     assert!(f.run(&failed, &judge).await.is_err());
     let checkpoint = f
         .bus
@@ -1649,8 +1688,8 @@ async fn precheck_ledger_replays_once_and_counts_only_exact_authenticated_receip
         .unwrap()
         .value;
     f.comment("fleet", &post(&failed));
-    let gh = f.gh(FakeGh::default());
-    f.run(&gh, &judge).await.unwrap();
+    let fx = f.fixture();
+    f.run(&fx, &judge).await.unwrap();
 
     // Stop after publishing the sendback but before the observation or waiting
     // queue acknowledges it. Two coordinators resume the same Ready.
@@ -1664,7 +1703,7 @@ async fn precheck_ledger_replays_once_and_counts_only_exact_authenticated_receip
         .await
         .unwrap();
     f.bus.state_put("coord.routing", &checkpoint).await.unwrap();
-    let (a, b) = tokio::join!(f.run(&gh, &judge), f.run(&gh, &judge));
+    let (a, b) = tokio::join!(f.run(&fx, &judge), f.run(&fx, &judge));
     a.unwrap();
     b.unwrap();
     assert_eq!(f.outputs(seq).await.len(), 1);
@@ -1675,14 +1714,14 @@ async fn precheck_ledger_replays_once_and_counts_only_exact_authenticated_receip
         "gpt-6.2-astra unit tests passed\nPC-5 fixed in {HEAD}"
     ))
     .await;
-    let gh = f.gh(FakeGh::default().on("-X POST", "{}"));
-    f.run(&gh, &judge).await.unwrap();
-    f.comment("fleet", &post(&gh));
+    let fx = f.fixture();
+    f.run(&fx, &judge).await.unwrap();
+    f.comment("fleet", &post(&fx));
     let last = f
         .ready("gpt-6.2-astra unit tests passed\nPC-10 disputed: already tested")
         .await;
-    let gh = f.gh(FakeGh::default());
-    f.run(&gh, &judge).await.unwrap();
+    let fx = f.fixture();
+    f.run(&fx, &judge).await.unwrap();
     assert!(f.outputs(seq).await.iter().any(|n| n.kind == Kind::Review));
 
     let reviewer = Seat::new("r1").unwrap();
@@ -1784,45 +1823,25 @@ async fn precheck_ledger_replays_once_and_counts_only_exact_authenticated_receip
             .await
             .unwrap();
     }
-    let gh = f.gh(FakeGh::default().on(
-        "pulls/7/comments?per_page",
-        &json!([
-            {"user": {"login": "testbot[bot]"}, "created_at": "2026-01-01T00:00:00Z",
-             "original_commit_id": HEAD, "original_line": 12, "path": "lib.rs"},
-            {"user": {"login": "foreign"}, "created_at": "2026-01-01T00:00:00Z",
-             "original_commit_id": HEAD, "original_line": 13, "path": "lib.rs"},
-        ])
-        .to_string(),
-    ));
+    let fx = f.fixture();
+    for (login, line) in [("testbot[bot]", 12), ("foreign", 13)] {
+        fx.api.thread(7, login);
+        fx.api.set(|r| {
+            let c = &mut r.reviews.last_mut().unwrap().2;
+            c["position"] = json!(line);
+            c["path"] = json!("lib.rs");
+            c["created_at"] = json!("2026-01-01T00:00:00Z");
+        });
+    }
     let mut merged = crate::landing::LandedMerge::for_test(HEAD, &"c".repeat(40));
     merged.merged_at = Some(chrono::Utc::now());
     merged.review_tier = Some(2);
     let lock = crate::lock::LandLock::acquire(&f.bus, "alpha", "test", Duration::ZERO)
         .await
         .unwrap();
-    let line = crate::review_record::landed_line(
-        &crate::forge::for_repo(&gh, &f.settings, "alpha").unwrap(),
-        &f.settings,
-        &f.bus,
-        "alpha",
-        7,
-        &merged,
-        &lock,
-    )
-    .await
-    .unwrap();
+    let line = f.landed_line(&fx, &merged, &lock).await;
     // Stop before appending the landing line, then retry the aggregation.
-    let again = crate::review_record::landed_line(
-        &crate::forge::for_repo(&gh, &f.settings, "alpha").unwrap(),
-        &f.settings,
-        &f.bus,
-        "alpha",
-        7,
-        &merged,
-        &lock,
-    )
-    .await
-    .unwrap();
+    let again = f.landed_line(&fx, &merged, &lock).await;
     assert_eq!(line, again);
     lock.release().await;
     f.bus.append_line(state::KEY_LANDED, &line).await.unwrap();
@@ -1875,14 +1894,14 @@ async fn tier_one_controller_adjudication_survives_a_later_head() {
     };
     let judge = Judge::default();
     f.ready("gpt-6.2-astra unit tests passed").await;
-    let gh = f.gh(FakeGh::default().on("-X POST", "{}"));
-    f.run(&gh, &judge).await.unwrap();
-    f.comment("fleet", &post(&gh));
+    let fx = f.fixture();
+    f.run(&fx, &judge).await.unwrap();
+    f.comment("fleet", &post(&fx));
 
     let seq = f
         .ready("gpt-6.2-astra unit tests passed\nPC-10 disputed: covered")
         .await;
-    f.run(&f.gh(FakeGh::default()), &Pending).await.unwrap();
+    f.run(&f.fixture(), &Pending).await.unwrap();
     let checkpoint = f
         .bus
         .state_get("coord.routing")
@@ -1893,10 +1912,10 @@ async fn tier_one_controller_adjudication_survives_a_later_head() {
     let mut host = f.bus.hosts().await.unwrap().pop().unwrap();
     host.seats.clear();
     f.bus.host_put(&host).await.unwrap();
-    let gh = f.gh(FakeGh::default());
-    f.run(&gh, &judge).await.unwrap();
+    let fx = f.fixture();
+    f.run(&fx, &judge).await.unwrap();
     f.bus.state_put("coord.routing", &checkpoint).await.unwrap();
-    f.run(&gh, &judge).await.unwrap();
+    f.run(&fx, &judge).await.unwrap();
     let forwarded = f.outputs(seq).await;
     assert_eq!(forwarded.len(), 2);
     assert_eq!(forwarded[0].kind, Kind::Ready);
@@ -1926,17 +1945,7 @@ async fn tier_one_controller_adjudication_survives_a_later_head() {
     let lock = crate::lock::LandLock::acquire(&f.bus, "alpha", "test", Duration::ZERO)
         .await
         .unwrap();
-    let line = crate::review_record::landed_line(
-        &crate::forge::for_repo(&gh, &f.settings, "alpha").unwrap(),
-        &f.settings,
-        &f.bus,
-        "alpha",
-        7,
-        &merged,
-        &lock,
-    )
-    .await
-    .unwrap();
+    let line = f.landed_line(&fx, &merged, &lock).await;
     lock.release().await;
     f.bus.append_line(state::KEY_LANDED, &line).await.unwrap();
     let report: Value = serde_json::from_str(
@@ -1957,7 +1966,7 @@ async fn landing_recovers_only_the_expected_retained_precheck_delivery() {
             return;
         };
         let seq = f.ready("missing validation").await;
-        let failed = f.gh(FakeGh::default().fail("-X POST", "stopped after reserving sendback"));
+        let failed = f.lost_post();
         assert!(f.run(&failed, &()).await.is_err());
 
         let mut sendback = Note::new(
@@ -1986,18 +1995,8 @@ async fn landing_recovers_only_the_expected_retained_precheck_delivery() {
         let lock = crate::lock::LandLock::acquire(&f.bus, "alpha", "test", Duration::ZERO)
             .await
             .unwrap();
-        let gh = f.gh(FakeGh::default());
-        let line = crate::review_record::landed_line(
-            &crate::forge::for_repo(&gh, &f.settings, "alpha").unwrap(),
-            &f.settings,
-            &f.bus,
-            "alpha",
-            7,
-            &merged,
-            &lock,
-        )
-        .await
-        .unwrap();
+        let fx = f.fixture();
+        let line = f.landed_line(&fx, &merged, &lock).await;
         lock.release().await;
         f.bus.append_line(state::KEY_LANDED, &line).await.unwrap();
         let report: Value = serde_json::from_str(

@@ -38,24 +38,29 @@ async fn gate_builds_write_verdicts_and_a_moved_main_is_built_again() {
     );
     // Judged: not asked again.
     assert_eq!(r.state(Some(&builds), &head, &m1).await, first);
-    // `build gate` by hand: the pull request's head on GitHub's `main`.
-    let mut st = crate::testutil::settings();
+    // `build gate` by hand at the live head and main.
+    let fx = crate::testutil::forgejo::Fixture::new(&["demo"]);
+    fx.api.set(|r| {
+        r.main = m1.clone();
+        r.pull(7, &head);
+    });
+    let mut st = fx.s.clone();
     st.gates.entry("demo".into()).or_default().verdicts = vec![name.to_string()];
-    let pr = fixture("pr-open.json").replace("1f461fa77bba922fe81383df4c475feb58b7c233", &head);
-    let fake = FakeGh::default().on("pulls/7", &pr).on(
-        "git/ref/heads/main",
-        &format!("{{\"object\":{{\"sha\":\"{m1}\"}}}}"),
-    );
-    let (h0, m0, by_hand) = crate::builds::gate(&fake, &st, b, &builds, "demo", 7, None)
+    let (h0, m0, by_hand) = fx
+        .run(crate::builds::gate(
+            &fx.gh, &st, b, &builds, "demo", 7, None,
+        ))
         .await
         .unwrap();
     assert_eq!((h0.as_str(), m0.as_str()), (head.as_str(), m1.as_str()));
     assert_eq!(by_hand, vec![(name.to_string(), first.clone())]);
     st.gates.get_mut("demo").unwrap().verdicts.clear();
     assert!(
-        crate::builds::gate(&fake, &st, b, &builds, "demo", 7, None)
-            .await
-            .is_err()
+        fx.run(crate::builds::gate(
+            &fx.gh, &st, b, &builds, "demo", 7, None
+        ))
+        .await
+        .is_err()
     );
     // `main` moves: m2's key is empty, so the gate waits and asks; m1's pass stays its own.
     git(&r.seed, &["checkout", "--quiet", "main"]);

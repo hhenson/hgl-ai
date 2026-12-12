@@ -3153,7 +3153,12 @@ pub(crate) use owner_questions::check as check_owner_questions;
 mod tests {
     use super::*;
     use crate::exec::fake::FakeGh;
-    use crate::testutil::{fixture, json, settings, tiered_pr, without_receipts};
+    use crate::forge::http::{Method, Reply};
+    use crate::testutil::{
+        fixture,
+        forgejo::{Fixture, Hook},
+        json, settings, without_receipts,
+    };
 
     const HEAD: &str = "1f461fa77bba922fe81383df4c475feb58b7c233";
     const MAIN: &str = "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a";
@@ -3991,29 +3996,48 @@ mod tests {
                 }]}}]
             }}}}});
             let gh = FakeGh::default().on("reviewThreads", &response.to_string());
-            let mut f = allowed();
-            assert_eq!(
-                blocking_threads(&gh, &s, REPO, &f.pr).await.unwrap(),
-                blocked
-            );
-            let threads = forge::for_repo(&gh, &s, REPO)
-                .unwrap()
-                .review_threads(REPO, f.pr.number)
-                .await
-                .unwrap();
-            f.threads = Some(unresolved_threads(&threads, &s.review_bot));
-            for train in [false, true] {
-                let opts = Opts {
-                    train,
-                    ..Opts::default()
-                };
-                match decide(&f, REPO, HEAD, &rules(), &opts) {
-                    Step::Merge(_) if blocked == 0 => {}
-                    Step::Done(o) if blocked == 1 && o.kind == Kind::Blocked => {
-                        assert!(o.line.contains("unresolved threads") && !o.approved());
-                    }
-                    other => panic!("{other:?}"),
+            check_thread(&gh, &s, blocked).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn human_findings_block_even_at_the_bot_login_or_with_the_bot_disabled() {
+        for disabled in [false, true] {
+            let mut fx = gate_fixture(REPO);
+            let login = if disabled {
+                fx.s.review_bot.clear();
+                "reviewer"
+            } else {
+                assert!(!fx.s.review_bot.is_empty());
+                &fx.s.review_bot
+            };
+            fx.api.thread(7, login);
+            fx.api.state().reviews[0].2["body"] = "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-orange?style=flat)</sub></sub> A finding**".into();
+            fx.run(check_thread(&fx.gh, &fx.s, 1)).await;
+            fx.api.assert_read_only();
+        }
+    }
+
+    async fn check_thread(gh: &impl Gh, s: &Settings, blocked: u64) {
+        let mut f = allowed();
+        assert_eq!(blocking_threads(gh, s, REPO, &f.pr).await.unwrap(), blocked);
+        let threads = forge::for_repo(gh, s, REPO)
+            .unwrap()
+            .review_threads(REPO, f.pr.number)
+            .await
+            .unwrap();
+        f.threads = Some(unresolved_threads(&threads, &s.review_bot));
+        for train in [false, true] {
+            let opts = Opts {
+                train,
+                ..Opts::default()
+            };
+            match decide(&f, REPO, HEAD, &rules(), &opts) {
+                Step::Merge(_) if blocked == 0 => {}
+                Step::Done(o) if blocked == 1 && o.kind == Kind::Blocked => {
+                    assert!(o.line.contains("unresolved threads") && !o.approved());
                 }
+                other => panic!("{other:?}"),
             }
         }
     }
@@ -4235,26 +4259,128 @@ mod tests {
         let code = json!({"filename": "crates/gh/src/lib.rs", "status": "removed"});
         let moved =
             json!({"filename": "doc.md", "status": "renamed", "previous_filename": "src/lib.rs"});
-        let incomplete = json!({"filename": "doc.md", "status": "renamed"});
         for (files, configured, skip) in [
-            (vec![doc.clone(), md.clone()], true, true),
+            (vec![doc.clone(), md], true, true),
             (vec![workflow], true, true),
             (vec![doc.clone(), code], true, false),
-            (vec![doc.clone()], false, false),
+            (vec![doc], false, false),
             (vec![moved], true, false),
-            (vec![incomplete], true, false),
             (vec![], true, false),
-            (
-                vec![md; crate::forge::github::COMPARE_FILE_LIMIT],
-                true,
-                false,
-            ),
         ] {
             let mut s = settings();
             let mut config = s.gates["hgl-ai"].clone();
             if !configured {
                 config.verdicts_skip_paths.clear();
             }
+            s.gates.insert(REPO.into(), config);
+            for train in [false, true] {
+                let mut rules = s.gate_rules(REPO);
+                let opts = Opts {
+                    train,
+                    ..Opts::default()
+                };
+                let mut f = allowed();
+                f.pr_files = Some(pr_files(&files));
+                f.verdict_base = train.then(|| "b".repeat(40));
+                let base = f.verdict_base.as_deref().unwrap_or(MAIN);
+                let mut fx = Fixture::new(&[REPO]);
+                fx.s.gates.clone_from(&s.gates);
+                fx.api.set(|r| {
+                    r.main = base.into();
+                    r.pull(7, HEAD);
+                    for file in &files {
+                        let path = file["filename"].as_str().unwrap();
+                        if file["status"] != "added" {
+                            r.file(
+                                base,
+                                file["previous_filename"].as_str().unwrap_or(path),
+                                "before",
+                            );
+                        }
+                        if file["status"] != "removed" {
+                            r.file(
+                                HEAD,
+                                path,
+                                if file["status"] == "renamed" {
+                                    "before"
+                                } else {
+                                    "after"
+                                },
+                            );
+                        }
+                    }
+                });
+                let tree = format!("git/trees/{base}");
+                fx.run(async {
+                    let forge = forge::for_repo(&fx.gh, &fx.s, REPO).unwrap();
+                    fill(
+                        &forge,
+                        &fx.s,
+                        None,
+                        REPO,
+                        &mut f,
+                        &mut rules,
+                        Need::Verdicts,
+                        None,
+                        Requests::Train(None),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                })
+                .await;
+                assert_eq!(
+                    fx.api
+                        .calls()
+                        .iter()
+                        .filter(|c| c.path.ends_with(&tree))
+                        .count(),
+                    usize::from(configured)
+                );
+                if !configured {
+                    assert!(fx.api.calls().is_empty());
+                }
+                assert_eq!(rules.verdicts_skipped, skip);
+                if !skip {
+                    assert!(outcome(&f, &rules, &opts).waiting_for_verdict);
+                    continue;
+                }
+                f.checks = Some(
+                    ["lint", "test (ubuntu-latest)"]
+                        .into_iter()
+                        .map(|name| run(name, "completed", Some("success")))
+                        .collect(),
+                );
+                assert!(
+                    outcome(&f, &rules, &opts)
+                        .line
+                        .contains("required-checks-missing: web")
+                );
+                f.checks
+                    .as_mut()
+                    .unwrap()
+                    .push(run("web", "completed", Some("success")));
+                assert!(
+                    matches!(decide(&f, REPO, HEAD, &rules, &opts), Step::Merge(line) if line.contains("local-verdicts-skipped:paths-only") && !line.contains("local-build-pass"))
+                );
+                f.receipts = Some(Ok(Vec::new()));
+                assert_eq!(outcome(&f, &rules, &opts).kind, Kind::Blocked);
+            }
+        }
+    }
+
+    // GitHub's compare response alone can lose rename metadata or hit the file limit (#1782).
+    #[tokio::test]
+    async fn github_incomplete_comparisons_do_not_skip_verdicts() {
+        use serde_json::json;
+        let md = json!({"filename":"README.md","status":"added"});
+        let incomplete = json!({"filename":"doc.md","status":"renamed"});
+        for files in [
+            vec![incomplete],
+            vec![md; crate::forge::github::COMPARE_FILE_LIMIT],
+        ] {
+            let mut s = settings();
+            let config = s.gates["hgl-ai"].clone();
             s.gates.insert(REPO.into(), config);
             for train in [false, true] {
                 let mut rules = s.gate_rules(REPO);
@@ -4285,32 +4411,9 @@ mod tests {
                 )
                 .await
                 .unwrap();
-                assert_eq!(gh.calls().len(), usize::from(configured));
-                assert_eq!(rules.verdicts_skipped, skip);
-                if !skip {
-                    assert!(outcome(&f, &rules, &opts).waiting_for_verdict);
-                    continue;
-                }
-                f.checks = Some(
-                    ["lint", "test (ubuntu-latest)"]
-                        .into_iter()
-                        .map(|name| run(name, "completed", Some("success")))
-                        .collect(),
-                );
-                assert!(
-                    outcome(&f, &rules, &opts)
-                        .line
-                        .contains("required-checks-missing: web")
-                );
-                f.checks
-                    .as_mut()
-                    .unwrap()
-                    .push(run("web", "completed", Some("success")));
-                assert!(
-                    matches!(decide(&f, REPO, HEAD, &rules, &opts), Step::Merge(line) if line.contains("local-verdicts-skipped:paths-only") && !line.contains("local-build-pass"))
-                );
-                f.receipts = Some(Ok(Vec::new()));
-                assert_eq!(outcome(&f, &rules, &opts).kind, Kind::Blocked);
+                assert_eq!(gh.calls().len(), 1);
+                assert!(!rules.verdicts_skipped);
+                assert!(outcome(&f, &rules, &opts).waiting_for_verdict);
             }
         }
     }
@@ -4778,9 +4881,8 @@ mod tests {
 
     #[tokio::test]
     async fn evaluate_reads_check_runs_and_commit_statuses() {
-        let s = without_receipts(settings(), &[REPO]);
-        let mut s = s;
-        s.gates.insert(
+        let mut fx = gate_fixture(REPO);
+        fx.s.gates.insert(
             REPO.into(),
             hgl_ai_config::github::RepoGate {
                 checks: vec!["docs/readthedocs.org:hgl-project".into()],
@@ -4788,28 +4890,11 @@ mod tests {
                 ..Default::default()
             },
         );
-        let gh = FakeGh::default()
-            .on(
-                "/status?per_page",
-                &serde_json::json!({"total_count":1,"state":"pending","sha":HEAD,"statuses":[{"id":1,"context":"docs/readthedocs.org:hgl-project","state":"pending"}]}).to_string(),
-            )
-            .on("check-runs", r#"{"total_count":0,"check_runs":[]}"#);
-        let gh = fake_with(gh, &["pr-open.json"]);
-        let gh = crate::exec::ReadOnly(gh);
-        let o = read_then_evaluate(
-            &gh,
-            &s,
-            None,
-            REPO,
-            7,
-            HEAD,
-            &Opts::default(),
-            false,
-            None,
-            None,
-        )
-        .await
-        .unwrap();
+        fx.api.state().statuses.insert(HEAD.into(),vec![serde_json::json!({"id":1,"context":"docs/readthedocs.org:hgl-project","status":"pending"})]);
+        let o = check_gate(&fx, None, REPO, HEAD, &Opts::default(), false)
+            .await
+            .unwrap();
+        fx.api.assert_read_only();
         assert_eq!(o.kind, Kind::Wait, "{}", o.line);
         assert!(
             o.line
@@ -4818,9 +4903,10 @@ mod tests {
             o.line
         );
         assert!(
-            gh.0.calls()
+            fx.api
+                .calls()
                 .iter()
-                .any(|c| c.contains(&format!("commits/{HEAD}/status")))
+                .any(|c| c.path.ends_with(&format!("commits/{HEAD}/status")))
         );
     }
 
@@ -5022,48 +5108,28 @@ mod tests {
 
     #[tokio::test]
     async fn delegated_gate_refuses_moved_head_or_main_before_writes() {
-        let s = settings();
         let other = "b".repeat(40);
         for (asked, pinned) in [(other.as_str(), MAIN), (HEAD, other.as_str())] {
-            let gh = tier_gh(FakeGh::default(), "docs/help.md", false).on(
-                "pulls/7",
-                &tiered_pr(&s, HEAD, MAIN, &["tier-1"]).to_string(),
-            );
-            let gh = gh.on(
-                "git/commits/",
-                &serde_json::json!({"sha":HEAD, "parents":[{"sha": MAIN}]}).to_string(),
-            );
+            let fx = tier_fixture("docs/help.md", &["tier-1"], false);
             let opts = Opts {
                 pinned_main: Some(pinned.as_bytes().try_into().unwrap()),
                 ..Opts::default()
             };
-            let outcome = read_then_evaluate(
-                &gh,
-                &s,
-                None,
-                tier::LANDING_REPO,
-                7,
-                asked,
-                &opts,
-                true,
-                None,
-                None,
-            )
-            .await
-            .unwrap();
+            let outcome = check_gate(&fx, None, tier::LANDING_REPO, asked, &opts, true)
+                .await
+                .unwrap();
             assert_eq!(outcome.kind(), Kind::Blocked, "{}", outcome.line);
             assert!(
                 outcome.line.contains("helper target changed"),
                 "{}",
                 outcome.line
             );
-            assert!(gh.inputs.lock().unwrap().is_empty());
+            fx.api.assert_read_only();
         }
     }
 
     #[tokio::test]
     async fn tier_gate_requires_the_label_and_receipts_at_every_tier() {
-        let s = settings();
         let repo = tier::LANDING_REPO;
         for (labels, path, issue_risk, want) in [
             (&[][..], "docs/help.md", false, "missing tier label"),
@@ -5110,45 +5176,45 @@ mod tests {
                 "authors' families not read",
             ),
         ] {
-            let gh = tier_gh(FakeGh::default(), path, issue_risk)
-                .on("pulls/7", &tiered_pr(&s, HEAD, MAIN, labels).to_string());
-            let outcome = read_then_evaluate(
-                &gh,
-                &s,
-                None,
-                repo,
-                7,
-                HEAD,
-                &Opts::default(),
-                false,
-                None,
-                None,
-            )
-            .await
-            .unwrap();
+            let fx = tier_fixture(path, labels, issue_risk);
+            let outcome = check_gate(&fx, None, repo, HEAD, &Opts::default(), false)
+                .await
+                .unwrap();
+            fx.api.assert_read_only();
             assert_eq!(outcome.kind(), Kind::Blocked, "{}", outcome.line);
             assert!(outcome.line.contains(want), "{}", outcome.line);
         }
     }
 
-    fn tier_gh(first: FakeGh, file: &str, issue_risk: bool) -> FakeGh {
-        let labels = if issue_risk {
-            vec![serde_json::json!({"name": "risk-high"})]
-        } else {
-            vec![]
-        };
-        let gh = first
-            .on("closingIssuesReferences", &serde_json::json!({"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"pageInfo":{"hasNextPage":false},"nodes":[{"number":980,"repository":{"nameWithOwner":settings().full("hgl-ai")}}]}}}}}).to_string())
-            .on("/events?per_page=100", "[]")
-            .on("issues/7/comments", &fixture("comments-clean.json"))
-            .on("issues/7", &serde_json::json!({"number": 7, "labels": [], "pull_request": {}, "repository_url": format!("https://api.github.com/repos/{}", settings().full("hgl-ai"))}).to_string())
-            .on("issues/980", &serde_json::json!({"number": 980, "labels": labels, "repository_url": format!("https://api.github.com/repos/{}", settings().full("hgl-ai"))}).to_string())
-            .on(&format!("compare/{MAIN}...{HEAD}?per_page=1"), &serde_json::json!({"files": [{"filename": file, "status": "modified", "additions": 1, "deletions": 0}]}).to_string());
-        gh.rules
-            .lock()
-            .unwrap()
-            .extend(fake().rules.into_inner().unwrap());
-        gh
+    fn gate_fixture(repo: &str) -> Fixture {
+        let fx = Fixture::new(&[repo]);
+        fx.api.set(|r| r.gate_pull());
+        fx
+    }
+    async fn check_gate(
+        fx: &Fixture,
+        bus: Option<&Bus>,
+        repo: &str,
+        asked: &str,
+        opts: &Opts,
+        act: bool,
+    ) -> Result<Outcome> {
+        fx.run(Box::pin(read_then_evaluate(
+            &fx.gh, &fx.s, bus, repo, 7, asked, opts, act, None, None,
+        )))
+        .await
+    }
+    fn tier_fixture(file: &str, labels: &[&str], issue_risk: bool) -> Fixture {
+        let fx = gate_fixture(tier::LANDING_REPO);
+        fx.api.set(|r| {
+            r.closes(7, 980);
+            r.set_labels(7, labels);
+            if issue_risk {
+                r.set_labels(980, &["risk-high"]);
+            }
+            r.change_file(7, file, "", "after");
+        });
+        fx
     }
 
     #[cfg(feature = "integration-tests")]
@@ -5158,52 +5224,33 @@ mod tests {
             return;
         };
         let bus = crate::live_tests::bus(&hub).await;
-        let mut s = without_receipts(settings(), &[tier::LANDING_REPO]);
         let repo = tier::LANDING_REPO;
-        let gate = s.gates.get_mut(repo).unwrap();
-        gate.checks.clear();
-        gate.relax_required.clear();
-        let pr = tiered_pr(&s, HEAD, MAIN, &["tier-1"]);
-        let other = "b".repeat(40);
-        for (latest, main, kind) in [
-            (tiered_pr(&s, &other, MAIN, &["tier-1"]), MAIN, Kind::Wait),
-            (
-                tiered_pr(&s, HEAD, MAIN, &["tier-1", "risk-high"]),
-                MAIN,
-                Kind::Blocked,
-            ),
-            (pr.clone(), &other, Kind::Wait),
+        for (change, kind) in [
+            ("head", Kind::Wait),
+            ("label", Kind::Blocked),
+            ("main", Kind::Wait),
         ] {
-            let gh = tier_gh(
-                FakeGh::default()
-                    .once(
-                        "git/ref/heads/main",
-                        &serde_json::json!({"object": {"sha": MAIN}}).to_string(),
-                    )
-                    .on(
-                        "git/ref/heads/main",
-                        &serde_json::json!({"object": {"sha": main}}).to_string(),
-                    ),
-                "docs/help.md",
-                false,
-            );
-            let gh = (0..3)
-                .fold(gh, |gh, _| gh.once("pulls/7", &pr.to_string()))
-                .on("pulls/7", &latest.to_string());
-            let outcome = read_then_evaluate(
-                &gh,
-                &s,
-                Some(&bus),
-                repo,
-                7,
-                HEAD,
-                &Opts::default(),
-                true,
-                None,
-                None,
-            )
-            .await
-            .unwrap();
+            let mut fx = tier_fixture("docs/help.md", &["tier-1"], false);
+            let gate = fx.s.gates.get_mut(repo).unwrap();
+            gate.review_receipt = false;
+            gate.checks.clear();
+            gate.relax_required.clear();
+            // Change state after the initial assessment, before the pre-write recheck.
+            fx.api
+                .change_on_read("issues/7/timeline", 1, move |r| match change {
+                    "head" => {
+                        r.commit(&"b".repeat(40), HEAD);
+                        r.pulls.get_mut(&7).unwrap().head = "b".repeat(40);
+                    }
+                    "label" => r.set_labels(7, &["tier-1", "risk-high"]),
+                    _ => {
+                        r.commit(&"b".repeat(40), MAIN);
+                        r.main = "b".repeat(40);
+                    }
+                });
+            let outcome = check_gate(&fx, Some(&bus), repo, HEAD, &Opts::default(), true)
+                .await
+                .unwrap();
             assert_eq!(outcome.kind(), kind, "{}", outcome.line);
             assert_eq!(outcome.retry, kind == Kind::Wait);
             assert!(
@@ -5211,7 +5258,7 @@ mod tests {
                 "{}",
                 outcome.line
             );
-            assert!(gh.inputs.lock().unwrap().is_empty());
+            fx.api.assert_read_only();
         }
     }
 
@@ -5222,19 +5269,99 @@ mod tests {
             return;
         };
         let bus = crate::live_tests::bus(&hub).await;
+        let repo = tier::LANDING_REPO;
+        let mut fx = tier_fixture("docs/help.md", &["tier-1"], false);
+        let gate = fx.s.gates.get_mut(repo).unwrap();
+        gate.review_receipt = false;
+        gate.verdicts.clear();
+        let lag = "b".repeat(40);
+        fx.api.set(|r| {
+            r.commit(HEAD, &lag);
+            r.commit(MAIN, &lag);
+            let old = r.trees.remove(MAIN).unwrap();
+            r.trees.insert(lag.clone(), old);
+            r.file(MAIN, "docs/help.md", "main");
+            r.pulls.get_mut(&7).unwrap().base = Some(lag);
+        });
+        let out = check_gate(&fx, Some(&bus), repo, HEAD, &Opts::default(), true)
+            .await
+            .unwrap();
+        assert_eq!(out.kind(), Kind::Updated, "{}", out.line);
+        let calls = fx.api.calls();
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|c| c.path.ends_with("/pulls/7/files"))
+                .count(),
+            2
+        );
+        assert!(
+            calls
+                .iter()
+                .filter(|c| c.url.contains(&format!("sha={HEAD}&not={MAIN}")))
+                .count()
+                >= 2
+        );
+        assert_update(&fx);
+    }
+
+    #[tokio::test]
+    async fn a_lagging_pr_base_refuses_tier_counts_for_a_different_merge_base() {
+        let repo = tier::LANDING_REPO;
+        let mut fx = tier_fixture("docs/help.md", &["tier-1"], false);
+        fx.s = without_receipts(fx.s, &[repo]);
+        fx.s.gates.get_mut(repo).unwrap().verdicts.clear();
+        // HEAD already contains MAIN. The advertised diff still starts at its parent.
+        fx.api.set(|r| {
+            let cached = "b".repeat(40);
+            r.commit(MAIN, &cached);
+            r.pulls.get_mut(&7).unwrap().base = Some(cached);
+        });
+        let err = check_gate(&fx, None, repo, HEAD, &Opts::default(), true)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("could not verify the landing tier"),
+            "{err}"
+        );
+        fx.api.assert_read_only();
+        assert!(
+            !fx.api
+                .calls()
+                .iter()
+                .any(|c| c.path.ends_with("/pulls/7/files"))
+        );
+    }
+
+    // GitHub can count a live comparison independently and pin the update PUT (#1782).
+    #[cfg(feature = "integration-tests")]
+    #[tokio::test]
+    async fn github_lagging_base_compares_one_live_file_and_pins_the_update() {
+        let Some(hub) = crate::live_tests::hub() else {
+            return;
+        };
+        let bus = crate::live_tests::bus(&hub).await;
         let mut s = without_receipts(settings(), &[tier::LANDING_REPO]);
         let repo = tier::LANDING_REPO;
         s.gates.get_mut(repo).unwrap().verdicts.clear();
-        let mut pr = tiered_pr(&s, HEAD, &"b".repeat(40), &["tier-1"]);
+        let mut pr = crate::testutil::tiered_pr(&s, HEAD, &"b".repeat(40), &["tier-1"]);
         pr["changed_files"] = 2.into();
-        let gh = tier_gh(
-            FakeGh::default()
-                .on(&format!("compare/{MAIN}...{HEAD}"), r#"{"files":[{"filename":"docs/help.md","status":"modified","additions":1,"deletions":0}]}"#)
-                .on(&format!("compare/{HEAD}...{MAIN}"), r#"{"ahead_by":1,"files":[{"filename":"docs/help.md"}]}"#)
-                .on("update-branch", "{}"),
-            "docs/help.md",
-            false,
-        ).on("pulls/7", &pr.to_string());
+        let full = s.full(repo);
+        let gh = FakeGh::default()
+            .on(&format!("compare/{MAIN}...{HEAD}"), r#"{"files":[{"filename":"docs/help.md","status":"modified","additions":1,"deletions":0}]}"#)
+            .on(&format!("compare/{HEAD}...{MAIN}"), r#"{"ahead_by":1,"files":[{"filename":"docs/help.md"}]}"#)
+            .on("update-branch", "{}")
+            .on("closingIssuesReferences", &serde_json::json!({"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"pageInfo":{"hasNextPage":false},"nodes":[{"number":980,"repository":{"nameWithOwner":full}}]}}}}}).to_string())
+            .on("/events?per_page=100", "[]")
+            .on("issues/7/comments", &fixture("comments-clean.json"))
+            .on("issues/7", &serde_json::json!({"number": 7, "labels": [], "pull_request": {}, "repository_url": format!("https://api.github.com/repos/{full}")}).to_string())
+            .on("issues/980", &serde_json::json!({"number": 980, "labels": [], "repository_url": format!("https://api.github.com/repos/{full}")}).to_string());
+        gh.rules
+            .lock()
+            .unwrap()
+            .extend(fake().rules.into_inner().unwrap());
+        let gh = gh.on("pulls/7", &pr.to_string());
         let out = read_then_evaluate(
             &gh,
             &s,
@@ -5310,38 +5437,43 @@ mod tests {
 
     #[tokio::test]
     async fn tier_gate_does_not_echo_untrusted_diagnostics_or_accept_a_foreign_review() {
-        let mut s = settings();
         let repo = tier::LANDING_REPO;
-        s.gates.get_mut(repo).unwrap().checks.clear();
         let marker = "private-marker";
-        let mut pr = tiered_pr(&s, HEAD, MAIN, &["tier-1"]);
-        pr["title"] = marker.into();
-        pr["head"]["ref"] = format!("{marker}\nforged output").into();
+        let make = || {
+            let mut fx = tier_fixture("docs/help.md", &["tier-1"], false);
+            fx.s.gates.get_mut(repo).unwrap().checks.clear();
+            fx.api.set(|r| {
+                let p = r.pulls.get_mut(&7).unwrap();
+                p.title = marker.into();
+                p.branch = Some(format!("{marker}\nforged output"));
+            });
+            fx
+        };
+        let fx = make();
         let comments = fixture("comments-clean.json")
             .replace("chatgpt-codex-connector[bot]", "foreign")
             .replace("Didn't find", &format!("{marker} Didn't find"));
-        let gh = tier_gh(
-            FakeGh::default().on("issues/7/comments", &comments),
-            "docs/help.md",
-            false,
-        )
-        .on("pulls/7", &pr.to_string());
+        fx.api.state().issue(7).comments = serde_json::from_str(&comments).unwrap();
         let opts = Opts::default();
-        let out = read_then_evaluate(&gh, &s, None, repo, 7, HEAD, &opts, true, None, None)
+        let out = check_gate(&fx, None, repo, HEAD, &opts, true)
             .await
             .unwrap();
-        assert!(out.line.contains("authors' families not read"));
+        assert!(
+            out.line.contains("authors' families not read"),
+            "{}",
+            out.line
+        );
         assert!(!out.line.contains(marker));
-        assert!(gh.inputs.lock().unwrap().is_empty());
-
-        for endpoint in ["closingIssuesReferences", "issues/7/events?"] {
-            let gh = tier_gh(
-                FakeGh::default().fail(endpoint, &format!("{marker}\n{}", "x".repeat(4096))),
-                "docs/help.md",
-                false,
-            )
-            .on("pulls/7", &pr.to_string());
-            let error = read_then_evaluate(&gh, &s, None, repo, 7, HEAD, &opts, true, None, None)
+        fx.api.assert_read_only();
+        for endpoint in ["issues/980/timeline", "issues/7/timeline"] {
+            let fx = make();
+            fx.api.on(
+                Method::Get,
+                endpoint,
+                1,
+                Hook::Fail(Reply::new(500, format!("{marker}\n{}", "x".repeat(4096)))),
+            );
+            let error = check_gate(&fx, None, repo, HEAD, &opts, true)
                 .await
                 .unwrap_err()
                 .to_string();
@@ -5349,31 +5481,41 @@ mod tests {
                 error,
                 "could not verify the landing tier at the current head and main"
             );
-            assert!(gh.inputs.lock().unwrap().is_empty());
+            fx.api.assert_read_only();
         }
     }
 
     #[tokio::test]
     async fn evaluate_acts_only_when_asked() {
-        let s = without_receipts(settings(), &[REPO]);
-        // A dry run on a read-only runner: the decision, and no write.
-        let gh = crate::exec::ReadOnly(fake().on("pulls/7", &fixture("pr-open.json")));
-        let o = read_then_evaluate(
-            &gh,
-            &s,
-            None,
-            REPO,
-            7,
-            HEAD,
-            &Opts::default(),
-            false,
-            None,
-            None,
-        )
-        .await
-        .unwrap();
+        let mut fx = gate_fixture(REPO);
+        fx.s = without_receipts(fx.s, &[REPO]);
+        let opts = Opts::default();
+        let o = check_gate(&fx, None, REPO, HEAD, &opts, false)
+            .await
+            .unwrap();
         assert_eq!(o.kind, Kind::WouldMerge, "{}", o.line);
-        assert!(gh.0.calls().iter().all(|c| !c.contains("-X PUT")));
+        fx.api.assert_read_only();
+        fx.api.state().pulls.get_mut(&7).unwrap().merged = Some("c".repeat(40));
+        assert_eq!(
+            check_gate(&fx, None, REPO, HEAD, &opts, true)
+                .await
+                .unwrap()
+                .kind,
+            Kind::Blocked
+        );
+        let before = fx.api.calls().len();
+        assert!(
+            check_gate(&fx, None, REPO, "1f461fa7", &opts, true)
+                .await
+                .is_err()
+        );
+        assert_eq!(fx.api.calls().len(), before);
+        fx.api.assert_read_only();
+    }
+
+    #[tokio::test]
+    async fn github_acting_sends_one_pinned_merge_async_request() {
+        let s = without_receipts(settings(), &[REPO]);
         // Acting: merged at the head, and the merge commit read back.
         let gh = fake()
             .once("pulls/7", &fixture("pr-open.json"))
@@ -5414,43 +5556,6 @@ mod tests {
         let body: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(body, crate::forge::github::merge_body(HEAD));
         assert!(body.get("bypass_rules").is_none());
-        // A merged pull request is not the gate's to judge (the landing's verdict is):
-        // BLOCKED; a short head is refused before any call.
-        let gh = fake().on("pulls/7", &fixture("pr-merged.json"));
-        assert_eq!(
-            read_then_evaluate(
-                &gh,
-                &s,
-                None,
-                REPO,
-                7,
-                HEAD,
-                &Opts::default(),
-                true,
-                None,
-                None
-            )
-            .await
-            .unwrap()
-            .kind,
-            Kind::Blocked
-        );
-        assert!(
-            read_then_evaluate(
-                &gh,
-                &s,
-                None,
-                REPO,
-                7,
-                "1f461fa7",
-                &Opts::default(),
-                true,
-                None,
-                None
-            )
-            .await
-            .is_err()
-        );
     }
 
     /// The fake with the merge rules `first` answering before its own, and the pull
@@ -5658,8 +5763,67 @@ mod tests {
         assert!(o.line.contains("asynchronous merge failed: conflict"));
     }
 
+    fn behind_main_fixture() -> Fixture {
+        let mut fx = gate_fixture(REPO);
+        fx.s = without_receipts(fx.s, &[REPO]);
+        fx.api.set(|r| {
+            let root = "c".repeat(40);
+            r.commit(HEAD, &root);
+            r.commit(MAIN, &root);
+            r.file(MAIN, "crates/x/src/lib.rs", "main");
+            r.file(HEAD, "crates/x/src/lib.rs", "head");
+        });
+        fx
+    }
+
     #[tokio::test]
     async fn evaluate_brings_up_to_date() {
+        let fx = behind_main_fixture();
+        let o = check_gate(&fx, None, REPO, HEAD, &Opts::default(), true)
+            .await
+            .unwrap();
+        assert_eq!(o.kind, Kind::Updated, "{}", o.line);
+        assert!(o.retry);
+        assert_update(&fx);
+    }
+
+    #[tokio::test]
+    async fn forgejo_refuses_a_push_at_the_last_read_before_update() {
+        let fx = behind_main_fixture();
+        // Replay the successful path up to its last pull read, immediately before POST.
+        let out = check_gate(&fx, None, REPO, HEAD, &Opts::default(), true)
+            .await
+            .unwrap();
+        assert_eq!(out.kind(), Kind::Updated, "{}", out.line);
+        assert_update(&fx);
+        let reads = fx
+            .api
+            .calls()
+            .iter()
+            .take_while(|c| c.method == Method::Get)
+            .filter(|c| c.path.ends_with("/pulls/7"))
+            .count();
+        let fx = behind_main_fixture();
+        fx.api.change_on_read("pulls/7", reads, |r| {
+            let new = "d".repeat(40);
+            r.commit(&new, HEAD);
+            r.pulls.get_mut(&7).unwrap().head = new;
+        });
+        let out = check_gate(&fx, None, REPO, HEAD, &Opts::default(), true)
+            .await
+            .unwrap();
+        assert_eq!(out.kind(), Kind::Blocked, "{}", out.line);
+        assert!(
+            out.line.contains("head moved before its update"),
+            "{}",
+            out.line
+        );
+        fx.api.assert_read_only();
+    }
+
+    // The Forgejo update POST has no expected_head_sha (#1862). Keep GitHub's pin for #1782.
+    #[tokio::test]
+    async fn github_update_pins_the_head_and_does_not_merge() {
         let s = without_receipts(settings(), &[REPO]);
         let gh = FakeGh::default()
             .on(
@@ -5708,6 +5872,23 @@ mod tests {
             .unwrap();
         assert!(up.contains(&format!("expected_head_sha={HEAD}")));
         assert!(!gh.calls().iter().any(|c| c.contains("/merge")));
+    }
+
+    fn assert_update(fx: &Fixture) {
+        // Forgejo checks the live head immediately before requesting a merge-style update.
+        let calls = fx.api.calls();
+        let writes = calls
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.method != Method::Get)
+            .collect::<Vec<_>>();
+        let [(i, update)] = writes.as_slice() else {
+            panic!("{calls:?}")
+        };
+        assert_eq!(update.method, Method::Post);
+        assert!(update.url.ends_with("/pulls/7/update?style=merge"));
+        assert!(calls[i - 1].path.ends_with("/pulls/7"));
+        assert_eq!(fx.api.state().updates, ["7"]);
     }
 
     #[test]
@@ -5810,8 +5991,12 @@ mod tests {
 
     #[tokio::test]
     async fn gate_blocks_negated_and_undeclared_closing_keywords_and_allows_declared() {
-        let mut s = settings();
-        s.owner = "hhenson".into();
+        let fx = gate_fixture(REPO);
+        fx.run(Box::pin(check_closing_keywords(&fx))).await;
+    }
+
+    async fn check_closing_keywords(fx: &Fixture) {
+        let s = fx.s.clone();
         let mut rules = s.gate_rules("alpha");
         rules.required_checks.clear();
         rules.verdicts.clear();
@@ -5826,9 +6011,9 @@ mod tests {
                 ..Opts::default()
             };
             let s = s.clone();
+            let gh = fx.gh.clone();
             let rules = rules.clone();
             async move {
-                let gh = FakeGh::default();
                 let forge = forge::for_repo(&gh, &s, REPO).unwrap();
                 let mut f = f;
                 loop {
@@ -5914,7 +6099,7 @@ mod tests {
         // Configured custom `branch_prefix` (`agent/`) works in gate.
         let mut s_custom = s.clone();
         s_custom.branch_prefix = "agent/".into();
-        let gh = FakeGh::default();
+        let gh = fx.gh.clone();
         let forge_custom = forge::for_repo(&gh, &s_custom, REPO).unwrap();
         let mut pr = base_pr.clone();
         pr.branch = "agent/q980-custom".into();
@@ -6070,7 +6255,7 @@ mod tests {
         // Empty configured branch prefix disables branch-derived task declarations in the gate.
         let mut s_empty = s.clone();
         s_empty.branch_prefix = "".into();
-        let gh_empty = FakeGh::default();
+        let gh_empty = fx.gh.clone();
         let forge_empty = forge::for_repo(&gh_empty, &s_empty, REPO).unwrap();
         let mut pr_q42 = base_pr;
         pr_q42.branch = "q42-docs".into();

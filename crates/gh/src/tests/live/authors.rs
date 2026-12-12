@@ -64,25 +64,34 @@ fn stamped_ready(head: &str) -> Note {
     note
 }
 
+async fn route(s: &crate::Settings, b: &Bus, infos: &[PrInfo]) -> crate::Result<()> {
+    let fx = forgejo::gate(s, "alpha");
+    fx.run(Box::pin(crate::routing::round(&fx.gh, &fx.s, b, infos)))
+        .await
+}
+
 async fn gate(b: &Bus) -> crate::gate::Outcome {
-    let s = settings();
-    let gh = entry_reads_gh(1, |g| g);
-    let pr = crate::gate::fetch_pr(&gh, &s, "alpha", 7).await.unwrap();
-    crate::gate::evaluate(
-        &gh,
-        &s,
-        Some(b),
-        "alpha",
-        7,
-        HEAD,
-        pr,
-        &Default::default(),
-        false,
-        None,
-        None,
-    )
+    let fx = forgejo::entry_reads(1);
+    fx.run(async {
+        let (gh, s) = (&fx.gh, &fx.s);
+        let pr = crate::gate::fetch_pr(gh, s, "alpha", 7).await.unwrap();
+        crate::gate::evaluate(
+            gh,
+            s,
+            Some(b),
+            "alpha",
+            7,
+            HEAD,
+            pr,
+            &Default::default(),
+            false,
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+    })
     .await
-    .unwrap()
 }
 
 fn assert_claude_blocked(outcome: &crate::gate::Outcome) {
@@ -109,14 +118,9 @@ async fn coordinator_preserves_authorship_through_moves_removal_and_new_heads() 
     b.tree_put(&tree).await.unwrap();
     let gpt = "[codex] Ready: alpha#7 at 1f461fa7\nAuthor w1, family gpt, model gpt-6.2-astra.";
     let original = info(7, HEAD, "codex/980-format-patterns", &[comment(1, gpt)]);
-    crate::routing::round(
-        &FakeGh::default(),
-        &settings(),
-        &b,
-        std::slice::from_ref(&original),
-    )
-    .await
-    .unwrap();
+    route(&settings(), &b, std::slice::from_ref(&original))
+        .await
+        .unwrap();
     let key = crate::authors::key("alpha", 7);
     let first = b.state_get(&key).await.unwrap().unwrap();
     assert_eq!(first.value, "family claude\nfamily gpt\ntask 980\n");
@@ -125,14 +129,9 @@ async fn coordinator_preserves_authorship_through_moves_removal_and_new_heads() 
     tree.branch = Some("codex/980-sibling".into());
     b.tree_put(&tree).await.unwrap();
     let sibling = info(8, &"8".repeat(40), "codex/980-sibling", &[]);
-    crate::routing::round(
-        &FakeGh::default(),
-        &settings(),
-        &b,
-        &[original.clone(), sibling],
-    )
-    .await
-    .unwrap();
+    route(&settings(), &b, &[original.clone(), sibling])
+        .await
+        .unwrap();
     assert_claude_blocked(&gate(&b).await);
     assert_eq!(
         b.state_get(&crate::authors::key("alpha", 8))
@@ -151,9 +150,7 @@ async fn coordinator_preserves_authorship_through_moves_removal_and_new_heads() 
     let new_head = "3".repeat(40);
     let new_info = info(7, &new_head, "codex/980-format-patterns", &[]);
     b.send(&stamped_ready(&new_head)).await.unwrap();
-    crate::routing::round(&FakeGh::default(), &settings(), &b, &[new_info])
-        .await
-        .unwrap();
+    route(&settings(), &b, &[new_info]).await.unwrap();
     let after = b.state_get(&key).await.unwrap().unwrap();
     assert_eq!((after.value, after.revision), (first.value, first.revision));
 }
@@ -195,23 +192,16 @@ async fn restart_after_record_replays_ready_without_growing_the_ledger() {
         .await
         .unwrap();
     assert!(
-        crate::routing::round(
-            &FakeGh::default(),
-            &settings(),
-            &b,
-            std::slice::from_ref(&original)
-        )
-        .await
-        .is_err()
+        route(&settings(), &b, std::slice::from_ref(&original))
+            .await
+            .is_err()
     );
     let key = crate::authors::key("alpha", 7);
     let before = b.state_get(&key).await.unwrap().unwrap();
     b.state_del("test.fault.ready-authors").await.unwrap();
 
     let restarted = bus(&h).await;
-    crate::routing::round(&FakeGh::default(), &settings(), &restarted, &[original])
-        .await
-        .unwrap();
+    route(&settings(), &restarted, &[original]).await.unwrap();
     let after = restarted.state_get(&key).await.unwrap().unwrap();
     assert_eq!(
         (after.value, after.revision),
@@ -248,9 +238,7 @@ async fn ready_566_comment_alone_records_family_but_leaves_task_unknown() {
     let b = bus(&h).await;
     let body = fixture("ready-566.txt");
     let original = info(7, HEAD, "unregistered", &[comment(1, &body)]);
-    crate::routing::round(&FakeGh::default(), &settings(), &b, &[original])
-        .await
-        .unwrap();
+    route(&settings(), &b, &[original]).await.unwrap();
     assert_eq!(
         b.state_get(&crate::authors::key("alpha", 7))
             .await
@@ -304,9 +292,7 @@ async fn stale_stamp_does_not_hold_a_later_ready() {
     b.tree_del(&tree.key()).await.unwrap();
     let gpt = "[codex] Ready: alpha#7 at 1f461fa7\nAuthor w1, family gpt, model gpt-6.2-astra.";
     let current = info(7, HEAD, "codex/980-format-patterns", &[comment(1, gpt)]);
-    crate::routing::round(&FakeGh::default(), &settings(), &b, &[current])
-        .await
-        .unwrap();
+    route(&settings(), &b, &[current]).await.unwrap();
     assert!(
         b.state_get(&crate::authors::key("alpha", 8))
             .await
@@ -348,10 +334,7 @@ async fn controller_addressed_ready_survives_a_routing_mode_change() {
             ..Default::default()
         },
     );
-    let watchdog_gh = FakeGh::default().on("pulls/7", &fixture("pr-open.json"));
-    crate::routing::round(&watchdog_gh, &routed, &b, &[current])
-        .await
-        .unwrap();
+    route(&routed, &b, &[current]).await.unwrap();
     assert_eq!(
         b.state_get(&crate::authors::key("alpha", 7))
             .await
@@ -384,14 +367,9 @@ async fn ready_pr_number_disambiguates_prs_at_the_same_head() {
     task_ready.issue = 980;
     task_ready.ready_authors.as_mut().unwrap().families = vec![Family::Gpt, Family::Claude];
     b.send(&task_ready).await.unwrap();
-    crate::routing::round(
-        &FakeGh::default(),
-        &settings(),
-        &b,
-        &[seven.clone(), eight.clone()],
-    )
-    .await
-    .unwrap();
+    route(&settings(), &b, &[seven.clone(), eight.clone()])
+        .await
+        .unwrap();
     for pr in [7, 8] {
         assert!(
             crate::authors::authors(&b, "alpha", pr, "branch", None)
@@ -403,9 +381,7 @@ async fn ready_pr_number_disambiguates_prs_at_the_same_head() {
     let mut pr_ready = stamped_ready(HEAD);
     pr_ready.ready_authors.as_mut().unwrap().families = vec![Family::Gpt, Family::Claude];
     b.send(&pr_ready).await.unwrap();
-    crate::routing::round(&FakeGh::default(), &settings(), &b, &[seven, eight])
-        .await
-        .unwrap();
+    route(&settings(), &b, &[seven, eight]).await.unwrap();
     assert_claude_blocked(&gate(&b).await);
     assert!(
         crate::authors::authors(&b, "alpha", 8, "branch", None)
@@ -425,9 +401,7 @@ async fn task_ready_preserves_families_but_only_pr_ready_binds_the_pull_request(
     let mut task_ready = stamped_ready(HEAD);
     task_ready.issue = 980;
     b.send(&task_ready).await.unwrap();
-    crate::routing::round(&FakeGh::default(), &settings(), &b, &[])
-        .await
-        .unwrap();
+    route(&settings(), &b, &[]).await.unwrap();
     b.tree_del(&tree.key()).await.unwrap();
     assert_eq!(
         b.state_get(&crate::authors::key("alpha", 980))
@@ -440,14 +414,9 @@ async fn task_ready_preserves_families_but_only_pr_ready_binds_the_pull_request(
 
     let gpt = "[codex] Ready: alpha#7 at 1f461fa7\nAuthor w1, family gpt, model gpt-6.2-astra.";
     let current = info(7, HEAD, "codex/980-format-patterns", &[comment(1, gpt)]);
-    crate::routing::round(
-        &FakeGh::default(),
-        &settings(),
-        &b,
-        std::slice::from_ref(&current),
-    )
-    .await
-    .unwrap();
+    route(&settings(), &b, std::slice::from_ref(&current))
+        .await
+        .unwrap();
     let unbound = gate(&b).await;
     assert_eq!(
         unbound.kind(),
@@ -462,9 +431,7 @@ async fn task_ready_preserves_families_but_only_pr_ready_binds_the_pull_request(
     );
 
     b.send(&stamped_ready(HEAD)).await.unwrap();
-    crate::routing::round(&FakeGh::default(), &settings(), &b, &[current])
-        .await
-        .unwrap();
+    route(&settings(), &b, &[current]).await.unwrap();
     assert_claude_blocked(&gate(&b).await);
 }
 
@@ -488,14 +455,9 @@ async fn manual_routing_still_records_ready_stamps(coord: Option<Seat>) {
     let tree = b.trees().await.unwrap().pop().unwrap();
     let gpt = "[codex] Ready: alpha#7 at 1f461fa7\nAuthor w1, family gpt, model gpt-6.2-astra.";
     let current = info(7, HEAD, "codex/980-format-patterns", &[comment(1, gpt)]);
-    crate::routing::round(
-        &FakeGh::default(),
-        &settings(),
-        &b,
-        std::slice::from_ref(&current),
-    )
-    .await
-    .unwrap();
+    route(&settings(), &b, std::slice::from_ref(&current))
+        .await
+        .unwrap();
     b.tree_del(&tree.key()).await.unwrap();
     assert_eq!(
         b.state_get(&crate::authors::key("alpha", 7))
@@ -512,9 +474,7 @@ async fn manual_routing_still_records_ready_stamps(coord: Option<Seat>) {
     ready.recipient = shared.controller.clone();
     ready.ready_authors.as_mut().unwrap().families = vec![Family::Gpt, Family::Claude];
     b.send(&ready).await.unwrap();
-    crate::routing::round(&FakeGh::default(), &shared, &b, &[current])
-        .await
-        .unwrap();
+    route(&shared, &b, &[current]).await.unwrap();
     assert_eq!(
         b.state_get(&crate::authors::key("alpha", 7))
             .await
