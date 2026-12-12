@@ -48,7 +48,8 @@ const FRESH: TimeDelta = TimeDelta::hours(6);
 /// A pull request's record is dropped this long after its ask, built or not.
 const KEEP: TimeDelta = TimeDelta::hours(48);
 /// An unfinished ask that a newer Ready overtook may still send a build; its stop is kept
-/// this long, and the ask itself, finishing, cancels what it sent.
+/// this long, to find one a process sent and stopped on. An ask still in the gate cancels
+/// what it sent when it finishes, whatever has become of the stop ([`ask`]).
 const GRACE: TimeDelta = TimeDelta::minutes(10);
 /// A claim not asked after this long is asked again by the next look.
 const RESUME: TimeDelta = TimeDelta::seconds(60);
@@ -440,8 +441,28 @@ async fn ask<P: Ports>(
         }
     })
     .await?;
-    // A newer Ready may have overtaken this ask while it was in the gate: what it sent
-    // for the older head is cancelled against the stop that Ready ordered.
+    // A newer Ready may have overtaken this ask while it was in the gate, however long
+    // that took and whatever became of the stop that Ready ordered: the claim is then no
+    // longer the pull request's, and what the ask sent is cancelled here, with a stop of
+    // its own to retry until each build is cancelled, started or ended.
+    if ledger.prs.get(name).is_none_or(|e| e.head != claim.head) {
+        let stop = Stop {
+            key: name.to_string(),
+            head: claim.head.clone(),
+            at: utc_stamp(at.clock.now()),
+            open: false,
+        };
+        commit(at.bus, ledger, revision, |l| {
+            if !l
+                .stopping
+                .iter()
+                .any(|s| s.key == stop.key && s.head == stop.head && !s.open)
+            {
+                l.stopping.push(stop.clone());
+            }
+        })
+        .await?;
+    }
     drain_stops(at, ledger, revision).await
 }
 

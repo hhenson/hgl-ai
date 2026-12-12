@@ -31,9 +31,14 @@ impl Clock for Scripted {
 }
 
 /// The forge a test scripts, and the gate as `build gate` reaches it.
+/// What runs once, as the gate call begins: the rest of the world while an ask is in flight.
+type Before<'a> =
+    Box<dyn FnOnce() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'a>> + 'a>;
+
 struct TestPorts<'a> {
     gh: &'a FakeGh,
     s: &'a crate::Settings,
+    before: Mutex<Option<Before<'a>>>,
     /// Cancellations that fail, as a hub that does not answer.
     cancel_fails: &'a AtomicUsize,
 }
@@ -55,6 +60,10 @@ impl Ports for TestPorts<'_> {
         pr: u64,
         head: &str,
     ) -> crate::Result<(String, Vec<(String, VerdictState)>)> {
+        let before = self.before.lock().unwrap().take();
+        if let Some(before) = before {
+            before().await;
+        }
         let (_, main, states) =
             crate::builds::gate(self.gh, self.s, bus, builds, repo, pr, Some(head)).await?;
         Ok((main, states))
@@ -126,6 +135,7 @@ impl Rig {
             gh,
             s: &self.s,
             cancel_fails: &self.cancel_fails,
+            before: Mutex::new(None),
         };
         at_ready::look(&ports, &self.r.b, &self.s, &self.s.coord_seat, &self.clock)
             .await
@@ -249,6 +259,7 @@ async fn two_coordinators_and_a_restart_ask_once() {
         gh: &gh,
         s: &t.s,
         cancel_fails: &t.cancel_fails,
+        before: Mutex::new(None),
     };
     let (a, b) = tokio::join!(
         at_ready::look(&ports, &t.r.b, &t.s, &t.s.coord_seat, &t.clock),
@@ -330,6 +341,7 @@ async fn a_build_sent_before_a_restart_is_still_stopped_by_a_newer_ready() {
         gh: &gh,
         s: &t.s,
         cancel_fails: &t.cancel_fails,
+        before: Mutex::new(None),
     };
     let builds = GateBuilds::at_ready(t.s.coord_seat.clone(), "lost");
     ports.gate(&t.r.b, &builds, "demo", 7, &h1).await.unwrap();
@@ -582,6 +594,7 @@ async fn a_stop_is_kept_while_the_older_ask_may_still_send_a_build() {
         gh: &late,
         s: &t.s,
         cancel_fails: &t.cancel_fails,
+        before: Mutex::new(None),
     };
     let builds = GateBuilds::at_ready(t.s.coord_seat.clone(), "late");
     ports.gate(&t.r.b, &builds, "demo", 7, &h1).await.unwrap();
@@ -595,5 +608,70 @@ async fn a_stop_is_kept_while_the_older_ask_may_still_send_a_build() {
     t.clock.advance(TimeDelta::minutes(11));
     t.look(&t.forge(&h2, &m1)).await;
     assert!(t.ledger().await.contains("\"stopping\":[]"));
+    t.r.stop().await;
+}
+
+/// An ask is in the gate while a newer Ready claims, its stop passes its grace and goes:
+/// the ask, coming out, finds its claim gone and cancels what it sent.
+#[tokio::test]
+async fn a_late_ask_cancels_its_own_build_after_its_stop_is_gone() {
+    let Some(t) = Rig::start().await else { return };
+    let (h1, m1) = (t.r.head.clone(), t.r.m1.clone());
+    let h2 = commit_on(&t.r.seed, "feature", &m1, "g.txt", "two\n");
+    t.put_ledger(serde_json::json!({
+        "cursor": 1,
+        "prs": {"demo#7": {"head": h1, "author": "w1", "at": hgl_ai_proto::utc_stamp(t.clock.now())}},
+    }))
+    .await;
+    t.clock.advance(TimeDelta::seconds(61));
+    let (old, new) = (t.forge(&h1, &m1), t.forge(&h2, &m1));
+    let h2_built = h2.clone();
+    let newer = TestPorts {
+        gh: &new,
+        s: &t.s,
+        cancel_fails: &t.cancel_fails,
+        before: Mutex::new(None),
+    };
+    let older = TestPorts {
+        gh: &old,
+        s: &t.s,
+        cancel_fails: &t.cancel_fails,
+        before: Mutex::new(None),
+    };
+    let (t_ref, newer_ref) = (&t, &newer);
+    *older.before.lock().unwrap() = Some(Box::new(move || {
+        Box::pin(async move {
+            // While the older ask waits in the gate: the newer Ready claims and orders
+            // the stop, the grace passes with nothing to find, and the stop goes.
+            t_ref.ready(&h2, "[codex] Ready two").await;
+            let look = || {
+                at_ready::look(
+                    newer_ref,
+                    &t_ref.r.b,
+                    &t_ref.s,
+                    &t_ref.s.coord_seat,
+                    &t_ref.clock,
+                )
+            };
+            look().await.unwrap();
+            assert!(t_ref.ledger().await.contains("\"open\":true"));
+            t_ref.clock.advance(TimeDelta::minutes(11));
+            look().await.unwrap();
+            assert!(t_ref.ledger().await.contains("\"stopping\":[]"));
+        })
+    }));
+    at_ready::look(&older, &t.r.b, &t.s, &t.s.coord_seat, &t.clock)
+        .await
+        .unwrap();
+    let jobs = t.jobs().await;
+    assert_eq!(jobs.len(), 2, "{jobs:?}");
+    let by_head = |h: &str| jobs.iter().find(|(j, _)| j.head == h).unwrap();
+    assert_eq!(
+        by_head(&t.r.head).1.as_ref().unwrap().status,
+        BuildStatus::NotRun
+    );
+    assert!(queued(&by_head(&h2_built).1));
+    drop(older);
+    drop(newer);
     t.r.stop().await;
 }
