@@ -263,6 +263,47 @@ impl Repo {
         self.parents.insert(sha.into(), vec![parent.into()]);
     }
 
+    pub fn file(&mut self, rev: &str, path: &str, text: &str) {
+        use sha1::{Digest, Sha1};
+        let id = hex::encode(Sha1::digest(format!("blob {}\0{text}", text.len())));
+        self.blobs.insert(id.clone(), text.into());
+        self.trees
+            .entry(rev.into())
+            .or_default()
+            .push(json!({"type":"blob","mode":"100644","path":path,"sha":id}));
+    }
+
+    pub fn gitlink(&mut self, rev: &str, path: &str, id: &str) {
+        self.trees
+            .entry(rev.into())
+            .or_default()
+            .push(json!({"type":"commit","mode":"160000","path":path,"sha":id}));
+    }
+
+    fn contents(&self, path: &str, rev: &str) -> Reply {
+        use base64::Engine as _;
+        let rev = if rev == "main" { &self.main } else { rev };
+        let Some(entry) = self
+            .trees
+            .get(rev)
+            .and_then(|t| t.iter().find(|e| e["path"] == path))
+        else {
+            return missing();
+        };
+        let sha = entry["sha"].as_str().unwrap();
+        match entry["type"].as_str().unwrap() {
+            "commit" => ok(json!({"type":"submodule", "sha":sha})),
+            "blob" => {
+                let text = &self.blobs[sha];
+                ok(
+                    json!({"type":"file","encoding":"base64","sha":sha,"size":text.len(),
+                    "content":base64::engine::general_purpose::STANDARD.encode(text)}),
+                )
+            }
+            other => panic!("unmodelled contents type {other}"),
+        }
+    }
+
     fn known_commit(&self, sha: &str) -> bool {
         // Roots can be named only as parents after main advances.
         sha == self.main
@@ -270,23 +311,24 @@ impl Repo {
             || self.parents.values().flatten().any(|p| p == sha)
     }
 
-    pub(super) fn merge_base<'a>(&'a self, head: &'a str) -> Option<&'a str> {
+    pub(super) fn merge_base(&self, base: &str, head: &str) -> Option<String> {
         if let Some(local) = &self.local {
-            return Some(&local.base);
+            let bases = git(&local.forge, &["merge-base", "--all", base, head]);
+            return (bases.lines().count() == 1).then_some(bases);
         }
-        let main: BTreeSet<_> = self.history(&self.main).into_iter().collect();
+        let base: BTreeSet<_> = self.history(base).into_iter().collect();
         let head: BTreeSet<_> = self.history(head).into_iter().collect();
-        let mut common: BTreeSet<_> = main.intersection(&head).copied().collect();
+        let mut common: BTreeSet<_> = base.intersection(&head).copied().collect();
         // Every ancestor of a common commit is common too. Remove all such parents
         // and report a base only if the graph has a unique best common ancestor.
-        for child in main.intersection(&head) {
+        for child in base.intersection(&head) {
             if let Some(parents) = self.parents.get(*child) {
                 for parent in parents {
                     common.remove(parent.as_str());
                 }
             }
         }
-        (common.len() == 1).then(|| common.pop_first().unwrap())
+        (common.len() == 1).then(|| common.pop_first().unwrap().to_owned())
     }
 
     fn commit_json(&self, sha: &str) -> Value {
@@ -315,6 +357,38 @@ impl Repo {
         commits
     }
 
+    // Recursive listings store complete paths. A commit read requests only the root
+    // and reconstructs its Git ID, so directories must carry real child tree IDs.
+    fn root_tree(entries: &[Value]) -> Vec<Value> {
+        use sha1::{Digest, Sha1};
+        let mut children: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
+        let mut root = BTreeMap::new();
+        for entry in entries {
+            let path = entry["path"].as_str().unwrap();
+            if let Some((dir, rest)) = path.split_once('/') {
+                let mut child = entry.clone();
+                child["path"] = json!(rest);
+                children.entry(dir).or_default().push(child);
+            } else {
+                root.insert(path.to_owned(), entry.clone());
+            }
+        }
+        for (dir, files) in children {
+            let mut bytes = vec![];
+            for e in Self::root_tree(&files) {
+                let mode = e["mode"].as_str().unwrap().trim_start_matches('0');
+                let name = e["path"].as_str().unwrap();
+                bytes.extend(format!("{mode} {name}\0").as_bytes());
+                bytes.extend(hex::decode(e["sha"].as_str().unwrap()).unwrap());
+            }
+            let mut hash = Sha1::new();
+            hash.update(format!("tree {}\0", bytes.len()));
+            hash.update(bytes);
+            root.insert(format!("{dir}/"),json!({"type":"tree","mode":"040000","path":dir,"sha":hex::encode(hash.finalize())}));
+        }
+        root.into_values().collect()
+    }
+
     pub(super) fn git(&self, req: Request<'_>, path: &[&str]) -> Reply {
         let q = |k| query(req.url, k).unwrap();
         if let Some(local) = &self.local {
@@ -332,8 +406,11 @@ impl Repo {
                 ["git", "commits", sha] if local.at(&local.forge, sha).is_some() => {
                     ok(local.commit_json(sha))
                 }
-                ["contents", file @ ..] => local.contents(&file.join("/"), q("ref")),
-                _ => missing(),
+                ["contents", file @ ..] if !file.is_empty() => {
+                    local.contents(&file.join("/"), q("ref"))
+                }
+                ["git", "commits", _] => missing(),
+                _ => panic!("unrouted local Git request {req:?}"),
             };
         }
         match path {
@@ -354,7 +431,14 @@ impl Repo {
             }
             ["git", "commits", sha] if self.known_commit(sha) => ok(self.commit_json(sha)),
             ["git", "trees", sha] if self.known_commit(sha) => {
-                let tree = self.trees.get(*sha).map_or(&[][..], Vec::as_slice);
+                let entries = self.trees.get(*sha).map_or(&[][..], Vec::as_slice);
+                let root;
+                let tree = if query(req.url, "recursive") == Some("true") {
+                    entries
+                } else {
+                    root = Self::root_tree(entries);
+                    &root
+                };
                 ok(
                     json!({"sha":sha,"page":1,"total_count":tree.len(),"truncated":false,"tree":tree}),
                 )
@@ -367,9 +451,17 @@ impl Repo {
                 ok(json!({"sha":sha,"encoding":"base64","size":text.len(),
                     "content":base64::engine::general_purpose::STANDARD.encode(text)}))
             }
-            _ => missing(),
+            ["git", "trees" | "commits", _] => missing(),
+            ["contents", file @ ..] if !file.is_empty() => self.contents(&file.join("/"), q("ref")),
+            _ => panic!("unrouted Git request {req:?}"),
         }
     }
+}
+
+#[tokio::test]
+#[should_panic(expected = "unrouted Git request")]
+async fn an_unmodelled_git_route_is_not_an_absent_object() {
+    Fixture::new(&["alpha"]).get("git/typo/unknown").await;
 }
 
 #[tokio::test]

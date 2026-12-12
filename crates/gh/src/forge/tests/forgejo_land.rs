@@ -339,6 +339,31 @@ async fn two_landers_race_one_tip_and_one_lands() {
     assert_eq!(fx.fake.merged(15 - winner), None);
 }
 
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn failed_dispatch_record_stops_the_forgejo_push_to_main() {
+    struct Stop;
+    impl LandingChecks for Stop {
+        async fn before_dispatch(&self) -> Result<()> {
+            Err(crate::invalid("could not record dispatch"))
+        }
+    }
+    let fx = Fx::new();
+    let base = fx.repos.base.clone();
+    let err = fx
+        .forge()
+        .merge_at_head(&fx.target(7), &base, Guard::new(None, None), &Stop)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("could not record dispatch"),
+        "{err}"
+    );
+    assert!(fx.repos.staged(7).is_some());
+    assert_eq!(fx.repos.main(), base);
+    assert_eq!(fx.fake.merged(7), None);
+}
+
 /// PC-10, stopped after the merge was staged and before `main` moved: the restart lands the
 /// same staged merge once.
 #[tokio::test]
@@ -1527,16 +1552,7 @@ async fn pr_body_closing_keywords_guard_land_at_head() {
         ),
         (None, "Closes #1039", "\"Closes #1039\""),
         (None, "Fixes other/repo#7", "\"Fixes other/repo#7\""),
-        (
-            None,
-            "Resolves hgl-compiler#7",
-            "\"Resolves hgl-compiler#7\"",
-        ),
-        (
-            None,
-            "Closes https://forge.example.test/forge/other/repo/issues/7",
-            "\"Closes https://forge.example.test/forge/other/repo/issues/7\"",
-        ),
+        (None, "Closes #1039, #7", "\"Closes #1039\""),
     ] {
         let fx = Fx::new();
         fx.fake.set(|s| {
@@ -1584,6 +1600,30 @@ async fn pr_body_closing_keywords_guard_land_at_head() {
         Merge::Merged { uuid: None }
     );
     assert_landed_once(&fx, 7, &fx.repos.base);
+}
+
+/// hgl-ai#1787: named references Forgejo does not act on (`repo#N` without an owner, a full
+/// URL, a later item after one keyword) are warnings and do not refuse the merge.
+#[tokio::test]
+async fn named_but_not_acted_on_references_land_without_refusal() {
+    for body in [
+        "Resolves hgl-compiler#7",
+        "Closes https://forge.example.test/forge/other/repo/issues/7",
+        "Fixes #7, #1039",
+    ] {
+        let fx = Fx::new();
+        fx.fake.set(|s| {
+            s.pulls.get_mut(&7).unwrap().body = Some(body.to_owned());
+        });
+        assert_eq!(
+            merge(&fx.forge(), &fx.target(7), &fx.repos.base)
+                .await
+                .unwrap(),
+            Merge::Merged { uuid: None },
+            "{body:?}"
+        );
+        assert_landed_once(&fx, 7, &fx.repos.base);
+    }
 }
 
 /// PC-1: a PR body edited to introduce an undeclared closing keyword between the initial

@@ -56,14 +56,6 @@ fn deploy_paths(root: &Path, hub: &Hub, old_body: &str) -> (PathBuf, PathBuf, Pa
     (a, b, cfg)
 }
 
-fn isolate_runtime(c: &mut Command, dir: &Path) {
-    // An empty runtime directory avoids shared host systemd-run / user.control contention
-    // across concurrent Linux integration builds (hgl-ai#1301).
-    let runtime = dir.join("runtime");
-    std::fs::create_dir_all(&runtime).unwrap();
-    c.env("XDG_RUNTIME_DIR", runtime);
-}
-
 fn start_bridge(root: &Path, dir: &Path, p: &Path) -> Daemon {
     start_bridge_with(root, dir, p, &["--seat", "w1"])
 }
@@ -892,7 +884,37 @@ fn daemon_without_seats_logs_once_stays_idle_and_reloads_when_seats_are_added() 
         logs().contains("no seats configured")
     });
     conf.seats.push(seat);
-    conf.save(&cfg).unwrap();
+    // The config poll must not load the seats first: it would reload without the signal,
+    // which would then drain the serving bridge (hgl-ai#1591). So the new file arrives
+    // broken and, once the poll has rejected it, is repaired where the poll cannot tell.
+    let next = cfg.with_extension("next");
+    conf.save(&next).unwrap();
+    let valid = std::fs::read(&next).unwrap();
+    let mut broken = valid.clone();
+    broken[0] = b'=';
+    std::fs::write(&next, broken).unwrap();
+    std::fs::rename(&next, &cfg).unwrap();
+    until("the config poll rejects the new file", 15, &logs, || {
+        logs().contains("ignoring invalid configuration while idle")
+    });
+    let id = hgl_ai_bus::upgrade::BinaryId::of(&cfg).unwrap();
+    let mtime = std::fs::metadata(&cfg).unwrap().modified().unwrap();
+    // Stopped, so that no poll sees the file between the write and its old mtime.
+    signal(&daemon, "-STOP");
+    // `kill` only queues the signal: a poll in flight could still sample the file.
+    let pid = libc::pid_t::try_from(daemon.0.id()).unwrap();
+    until("the daemon has stopped", 15, &logs, || {
+        let mut status = 0;
+        // SAFETY: waitpid writes only the status of this test's own child.
+        let waited = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG | libc::WUNTRACED) };
+        waited == pid && libc::WIFSTOPPED(status)
+    });
+    let mut file = std::fs::File::options().write(true).open(&cfg).unwrap();
+    std::io::Write::write_all(&mut file, &valid[..1]).unwrap();
+    file.set_modified(mtime).unwrap();
+    drop(file);
+    assert_eq!(hgl_ai_bus::upgrade::BinaryId::of(&cfg).unwrap(), id);
+    signal(&daemon, "-CONT");
     signal(&daemon, "-HUP");
     until(
         "daemon reloads on SIGHUP and serves seat",

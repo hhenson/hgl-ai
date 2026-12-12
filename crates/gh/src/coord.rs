@@ -34,6 +34,7 @@ mod harvest;
 mod idle;
 mod repo_idle;
 mod tiers;
+mod unread_ready;
 
 pub use fleet_health::watch as watch_fleet_health;
 pub use harvest::watch as watch_harvest;
@@ -140,6 +141,8 @@ async fn publish(
         .map_or_else(Default::default, |e| (e.value, e.revision));
     let prev = Table::parse(&previous_table).rows;
     let trees = b.trees().await?;
+    let unread = unread_ready::reports(s, &previous_table, infos, pending);
+    pending.extend(unread);
     let queue = alerts::stage(
         b,
         s,
@@ -149,6 +152,7 @@ async fn publish(
     )
     .await?;
     let mut rendered = t.render();
+    rendered.push_str(&unread_ready::lines(&previous_table, infos, round));
     for (repo, issue, pr) in table::task_prs(&trees, infos) {
         rendered.push_str(&format!("# taskpr\t{repo}\t{issue}\t{pr}\n"));
     }
@@ -995,6 +999,42 @@ mod tests {
             1,
             "do not consume more pages or publish partial rows"
         );
+    }
+
+    #[tokio::test]
+    async fn publication_tap_is_absent_from_fleet_reads_and_explicit_landing() {
+        let mut cfg = hgl_ai_config::Config::new("test");
+        cfg.github.repos = ["alpha", "beta", "gamma"].map(String::from).to_vec();
+        cfg.github.tap.repo = "packages".into();
+        cfg.validate().unwrap();
+        let s = Settings::from_config(&cfg).unwrap();
+        let gh = crate::exec::ReadOnly(both(&fixture("coord-batch.json")));
+        run(&gh, &s, None, &ONCE_DRY, &mut Vec::new())
+            .await
+            .unwrap();
+        let calls = gh.0.calls();
+        assert!(calls.iter().any(|c| c.contains("query Intake")));
+        assert!(calls.iter().all(|c| !c.contains(&s.tap.repo)));
+        assert!(!s.train_allowed(&s.tap.repo));
+        assert!(
+            crate::gate::fetch_pr(&gh, &s, &s.tap.repo, 7)
+                .await
+                .is_err()
+        );
+        assert!(
+            crate::land::plan(
+                &gh,
+                &s,
+                None,
+                "Packages",
+                7,
+                &"a".repeat(40),
+                &Default::default()
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(gh.0.calls(), calls);
     }
 
     #[tokio::test]

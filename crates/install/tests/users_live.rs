@@ -176,8 +176,11 @@ impl Hub {
             ) + &ports_file_dir(&self.ports_dir),
         )
         .unwrap();
-        let env =
-            hgl_ai_install::Env::from_process(self.conf.with_file_name("config.toml")).unwrap();
+        let env = hgl_ai_install::Env::with_profile(
+            self.conf.with_file_name("config.toml"),
+            hgl_ai_config::install::InstallProfile::legacy().clone(),
+        )
+        .unwrap();
         let sys = hgl_ai_install::RealSystem::new(env);
         assert!(hgl_ai_install::service::reload_hub(&sys, &self.conf, &self.store).unwrap());
     }
@@ -248,6 +251,26 @@ async fn active_configuration_writes_require_the_lander_or_admin() {
         let seat = hub.bus("build-1").await;
         let controller = hub.bus("hub-controller").await;
         let bridge = hub.bus("controller-bridge").await;
+        // The build epoch follows the landing lease on both layouts.
+        // Moving it can fence an import but cannot grant configuration writes.
+        let fence = hgl_ai_bus::LandingBuildFence::install(&lander, "Beta", "one", 0)
+            .await
+            .unwrap();
+        let key = "release.beta";
+        let initial = fence.update(&lander, key, b"first", 0).await.unwrap();
+        assert!(matches!(
+            fence.update(&lander, key, b"stale", 0).await,
+            Err(hgl_ai_bus::BusError::Conflict { .. })
+        ));
+        let epoch = seat.build_revision("landing.beta").await.unwrap();
+        hgl_ai_bus::LandingBuildFence::install(&seat, "beta", "two", epoch)
+            .await
+            .unwrap();
+        assert!(matches!(
+            fence.update(&lander, key, b"late", initial).await,
+            Err(hgl_ai_bus::BusError::LeaseLost { .. })
+        ));
+        assert_eq!(lander.build_revision(key).await.unwrap(), initial);
         for key in ["recipe.alpha", "release.alpha"] {
             let first = lander.build_update(key, b"initial", 0).await.unwrap();
             let second = lander.build_update(key, b"updated", first).await.unwrap();

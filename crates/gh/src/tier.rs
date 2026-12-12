@@ -672,7 +672,9 @@ pub(crate) use crate::forge::landing_read_error;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::exec::{ReadOnly, fake::FakeGh};
+    use crate::exec::fake::FakeGh;
+    use crate::forge::http::{Method, Reply};
+    use crate::testutil::forgejo::{Fixture, Hook};
     use crate::testutil::settings;
     use serde_json::{Value, json};
 
@@ -991,207 +993,163 @@ mod tests {
         })
     }
 
-    fn fake(links: &[(&str, u64)]) -> FakeGh {
-        let nodes: Vec<_> = links
-            .iter()
-            .map(|(repo, number)| json!({"number": number, "repository": {"nameWithOwner": repo}}))
-            .collect();
-        FakeGh::default()
-            .on("/events?per_page=100", "[]")
-            .on(
-                &format!("compare/{BASE}...{HEAD}?per_page=1"),
-                r#"{"files":[{"filename":"src/lib.rs","status":"modified","additions":2,"deletions":1}]}"#,
-            )
-            .on(
-                "closingIssuesReferences",
-                &json!({"data":{"repository":{"pullRequest":{"closingIssuesReferences":{
-                    "pageInfo": {"hasNextPage": false},
-                    "nodes": nodes
-                }}}}}).to_string(),
-            )
+    fn tier(labels: &[&str]) -> Fixture {
+        let fx = Fixture::new(&["hgl-ai"]);
+        fx.api.set(|r| {
+            r.main = BASE.into();
+            r.pull(7, HEAD).branch = Some("codex/q41-fix".into());
+            r.set_labels(7, labels);
+            r.issue(41);
+            r.change_file(7, "src/lib.rs", "before", "one\ntwo");
+        });
+        fx
     }
 
-    fn issue(repo: &str, number: u64, label: Option<&str>) -> String {
-        let labels: Vec<_> = label
-            .into_iter()
-            .map(|name| json!({"name": name}))
-            .collect();
-        json!({
-            "number": number,
-            "labels": labels,
-            "repository_url": format!("https://api.github.com/repos/{repo}"),
-        })
-        .to_string()
+    async fn assess(fx: &Fixture) -> Result<Assessment> {
+        let result = fx.run(evaluate(&fx.gh, &fx.s, "hgl-ai", 7, HEAD)).await;
+        fx.api.assert_read_only();
+        result
     }
 
     #[tokio::test]
     async fn auto_landing_checks_labels_and_refuses_unreadable_or_moved_heads() {
-        let mut s = settings();
-        s.gates
-            .entry("hgl-ai".into())
-            .or_default()
-            .auto_land_block_labels = vec!["hold".into(), "needs-native-check".into()];
-        let repo = s.full("hgl-ai");
-        let pull = pr(HEAD, 1, &[]).to_string();
-        for (label, expected) in [
-            ("hold", "hold"),
-            ("needs-native-check", "needs-native-check"),
-            ("risk-high", "risk-high"),
-        ] {
-            let gh = ReadOnly(
-                fake(&[])
-                    .on(PR_PATH, &pull)
-                    .on(
-                        "issues/7/labels?per_page=100",
-                        &json!([{"name":label}]).to_string(),
-                    )
-                    .on("issues/41/labels?per_page=100", "[]")
-                    .on("issues/41", &issue(&repo, 41, None)),
-            );
-            assert_eq!(
-                auto_land_block(&gh, &s, "hgl-ai", 7, HEAD, None, None)
-                    .await
-                    .unwrap()
-                    .as_deref(),
-                Some(expected)
-            );
+        let make = || {
+            let mut fx = tier(&[]);
+            fx.s.gates
+                .entry("hgl-ai".into())
+                .or_default()
+                .auto_land_block_labels = vec!["hold".into(), "needs-native-check".into()];
+            fx
+        };
+        async fn block(fx: &Fixture) -> Result<Option<String>> {
+            let result = fx
+                .run(auto_land_block(
+                    &fx.gh, &fx.s, "hgl-ai", 7, HEAD, None, None,
+                ))
+                .await;
+            fx.api.assert_read_only();
+            result
         }
-        let gh = ReadOnly(
-            fake(&[(&repo, 53)])
-                .on(PR_PATH, &pull)
-                .on("issues/7/labels?per_page=100", "[]")
-                .on("issues/41/labels?per_page=100", "[]")
-                .on("issues/53/labels?per_page=100", r#"[{"name":"risk-high"}]"#)
-                .on("issues/41", &issue(&repo, 41, None))
-                .on("issues/53", &issue(&repo, 53, Some("risk-high"))),
+        for label in ["hold", "needs-native-check", "risk-high"] {
+            let fx = make();
+            fx.api.state().set_labels(7, &[label]);
+            assert_eq!(block(&fx).await.unwrap().as_deref(), Some(label));
+        }
+        let fx = make();
+        fx.api.set(|r| {
+            r.closes(7, 53);
+            r.set_labels(53, &["risk-high"]);
+        });
+        assert_eq!(block(&fx).await.unwrap().as_deref(), Some("risk-high"));
+        let unreadable = make();
+        unreadable.api.on(
+            Method::Get,
+            "issues/7/labels",
+            1,
+            Hook::Fail(Reply::new(200, "{}")),
         );
-        assert_eq!(
-            auto_land_block(&gh, &s, "hgl-ai", 7, HEAD, None, None)
-                .await
-                .unwrap()
-                .as_deref(),
-            Some("risk-high")
-        );
-        let unreadable = ReadOnly(
-            fake(&[])
-                .on(PR_PATH, &pull)
-                .on("issues/7/labels?per_page=100", "{}"),
-        );
-        assert!(
-            auto_land_block(&unreadable, &s, "hgl-ai", 7, HEAD, None, None)
-                .await
-                .is_err()
-        );
-        let moved = ReadOnly(fake(&[]).on(PR_PATH, &pr(BASE, 1, &[]).to_string()));
-        assert!(
-            auto_land_block(&moved, &s, "hgl-ai", 7, HEAD, None, None)
-                .await
-                .is_err()
-        );
+        assert!(block(&unreadable).await.is_err());
+        let moved = make();
+        moved.api.state().pull(7, BASE);
+        assert!(block(&moved).await.is_err());
     }
 
     #[tokio::test]
     async fn only_issue_bug_lowers_and_risk_high_raises() {
-        let s = settings();
-        let repo = s.full("hgl-ai");
+        let repo = settings().full("hgl-ai");
         let uppercase = repo.to_ascii_uppercase();
-        let plain = pr(HEAD, 1, &[json!({"name":"tier-1"}), json!({"name":"bug"})]);
-        let risk = pr(HEAD, 1, &[json!({"name":"risk-high"})]);
-        let bug = Some("bug");
-        let mut local = plain.clone();
-        local["head"]["repo"]["full_name"] = json!(uppercase);
-        for (pr, task, linked, expected) in [
-            (&local, bug, bug, 1),
-            (&plain, bug, None, 2),
-            (&plain, None, bug, 2),
-            (&plain, bug, Some("risk-high"), 3),
-            (&risk, None, None, 3),
+        let bug = &["bug"][..];
+        let plain = &["tier-1", "bug"][..];
+        for (labels, source, task, linked, expected) in [
+            (plain, &uppercase, bug, bug, 1),
+            (plain, &repo, bug, &[], 2),
+            (plain, &repo, &[], bug, 2),
+            (plain, &repo, bug, &["risk-high"], 3),
+            (&["risk-high"], &repo, &[], &[], 3),
         ] {
-            let gh = ReadOnly(
-                fake(&[(&uppercase, 53), (&repo, 54)])
-                    .on(PR_PATH, &pr.to_string())
-                    .on("issues/41", &issue(&repo, 41, task))
-                    .on("issues/53", &issue(&repo, 53, linked))
-                    .on("issues/54", &issue(&repo, 54, bug)),
-            );
-            let a = evaluate(&gh, &s, "hgl-ai", 7, HEAD).await.unwrap();
+            let fx = tier(labels);
+            fx.api.set(|r| {
+                r.closes(7, 53);
+                r.closes(7, 54);
+                let p = r.pulls.get_mut(&7).unwrap();
+                p.head_repo = Some(source.clone());
+                p.body = Some(format!("Closes {uppercase}#53\nCloses #54"));
+                r.set_labels(41, task);
+                r.set_labels(53, linked);
+                r.set_labels(54, bug);
+            });
+            let a = assess(&fx).await.unwrap();
             assert_eq!(a.head, HEAD);
             assert_eq!(a.tier, expected);
             assert_eq!(a.risk_high, expected == 3);
             assert_eq!(a.paths.is_empty(), expected == 3);
         }
-        let mut without_task = plain.clone();
-        without_task["head"]["ref"] = json!("topic");
-        for (linked_repo, returned_repo, label, expected) in [
+        for (linked, returned, label, expected) in [
             (repo.as_str(), uppercase.as_str(), "bug", 1),
             ("another/hgl-ai", "another/hgl-ai", "bug", 2),
             ("another/hgl-ai", "another/hgl-ai", "risk-high", 3),
             (repo.as_str(), "another/hgl-ai", "bug", 2),
         ] {
-            let gh = ReadOnly(
-                fake(&[(linked_repo, 53)])
-                    .on(PR_PATH, &without_task.to_string())
-                    .on("issues/53", &issue(returned_repo, 53, Some(label))),
-            );
-            assert_eq!(
-                evaluate(&gh, &s, "hgl-ai", 7, HEAD).await.unwrap().tier,
-                expected
-            );
+            let mut fx = tier(plain);
+            fx.add_external("another/hgl-ai");
+            fx.api.set(|r| {
+                let p = r.pulls.get_mut(&7).unwrap();
+                p.branch = Some("topic".into());
+                p.body = Some(format!("Closes {linked}#53"));
+            });
+            {
+                let mut r = fx.api.repo(linked);
+                r.set_labels(53, &[label]);
+                r.issue(53).timeline.push(json!({"id":1,"ref_action":"closes","ref_issue":{"number":7,"repository":{"full_name":repo}}}));
+            }
+            fx.api.repo(&returned.to_ascii_lowercase()).issue(53);
+            let returned = returned.to_owned();
+            fx.api
+                .edit_reply(&format!("repos/{linked}/issues/53"), 1, move |v| {
+                    v["repository"]["full_name"] = json!(returned)
+                });
+            assert_eq!(assess(&fx).await.unwrap().tier, expected);
         }
-        let mut fork = plain;
-        fork["head"]["repo"]["full_name"] = json!("another/hgl-ai");
-        let gh = ReadOnly(
-            fake(&[(&repo, 53)])
-                .on(PR_PATH, &fork.to_string())
-                .on("issues/41", &issue(&repo, 41, bug))
-                .on("issues/53", &issue(&repo, 53, bug)),
-        );
-        assert_eq!(evaluate(&gh, &s, "hgl-ai", 7, HEAD).await.unwrap().tier, 2);
-        assert!(gh.0.calls().iter().all(|call| !call.contains("issues/41")));
+        let fx = tier(plain);
+        fx.api.set(|r| {
+            r.pulls.get_mut(&7).unwrap().head_repo = Some("another/hgl-ai".into());
+            r.closes(7, 53);
+            r.set_labels(41, bug);
+            r.set_labels(53, bug);
+        });
+        assert_eq!(assess(&fx).await.unwrap().tier, 2);
+        assert!(fx.api.calls().iter().all(|c| !c.path.contains("issues/41")));
     }
 
     #[tokio::test]
     async fn only_the_owner_can_clear_risk_high_on_a_pr_or_issue() {
-        let s = settings();
-        let repo = s.full("hgl-ai");
-        let task = issue(&repo, 41, Some("bug"));
-        let pr = pr(HEAD, 1, &[json!({"name":"tier-1"})]);
-        for endpoint in ["issues/7/events?", "issues/41/events?"] {
+        let owner = settings().owner;
+        for issue in [7, 41] {
             for (actor, expected) in [
                 (Some("someone-else"), 3),
                 (None, 3),
-                (Some(s.owner.as_str()), 1),
+                (Some(owner.as_str()), 1),
             ] {
-                let event = |id, kind, login: Option<&str>| {
+                let fx = tier(&["tier-1"]);
+                let event = |id, body, login: Option<&str>| {
                     json!({
-                        "id": id,
-                        "event": kind,
-                        "created_at": "2026-11-28T17:18:39Z",
-                        "actor": login.map(|login| json!({"login": login})),
-                        "label": {"name": "risk-high"}
+                        "id":id, "type":"label","body":body,"created_at":"2026-11-28T17:18:39Z",
+                        "user":login.map(|login| json!({"login":login})), "label":{"name":"risk-high"}
                     })
                 };
-                // Pages are intentionally out of order with tied timestamps. A prior owner
-                // removal cannot clear a more recent application and foreign removal.
-                let pages = format!(
-                    "{}{}",
-                    json!([
-                        event(4, "unlabeled", actor),
-                        event(2, "unlabeled", Some(&s.owner))
-                    ]),
-                    json!([
-                        event(3, "labeled", Some("someone-else")),
-                        event(1, "labeled", Some("someone-else"))
-                    ])
-                );
-                let gh = FakeGh::default().on(endpoint, &pages);
-                gh.rules
-                    .lock()
-                    .unwrap()
-                    .extend(fake(&[]).rules.into_inner().unwrap());
-                let gh = gh.on(PR_PATH, &pr.to_string()).on("issues/41", &task);
-                let result = evaluate(&gh, &s, "hgl-ai", 7, HEAD).await.unwrap();
-                assert_eq!(result.tier, expected, "{endpoint} {actor:?}");
+                // Out-of-order pages, tied timestamps. Only the last removal counts.
+                fx.api.set(|r| {
+                    r.page_size = Some(2);
+                    r.set_labels(41, &["bug"]);
+                    r.issue(issue).timeline = vec![
+                        event(4, "", actor),
+                        event(2, "", Some(&owner)),
+                        event(3, "1", Some("someone-else")),
+                        event(1, "1", Some("someone-else")),
+                    ];
+                });
+                let result = assess(&fx).await.unwrap();
+                assert_eq!(result.tier, expected, "{issue} {actor:?}");
                 assert_eq!(result.risk_high, expected == 3);
             }
         }
@@ -1199,30 +1157,44 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_stale_head_and_partial_diff() {
-        let s = settings();
-        let stale = fake(&[]).on(PR_PATH, &pr(BASE, 1, &[]).to_string());
+        let stale = tier(&[]);
+        stale.api.state().pull(7, BASE);
         assert!(
-            evaluate(&stale, &s, "hgl-ai", 7, HEAD)
+            assess(&stale)
                 .await
                 .unwrap_err()
                 .to_string()
                 .contains("moved")
         );
-        assert_eq!(stale.calls().len(), 1);
-        let partial = fake(&[]).on(PR_PATH, &pr(HEAD, 2, &[]).to_string());
+        assert_eq!(stale.api.calls().len(), 1);
+
+        let partial = tier(&[]);
+        partial
+            .api
+            .state()
+            .pulls
+            .get_mut(&7)
+            .unwrap()
+            .files
+            .push(json!({"filename":"second.rs","status":"added","additions":1,"deletions":0}));
+        partial.api.edit_reply("pulls/7/files", 1, |list| {
+            list.as_array_mut().unwrap().pop();
+        });
         assert!(
-            evaluate(&partial, &s, "hgl-ai", 7, HEAD)
+            assess(&partial)
                 .await
                 .unwrap_err()
                 .to_string()
                 .contains("incomplete")
         );
-        let race = fake(&[])
-            .once(PR_PATH, &pr(HEAD, 1, &[]).to_string())
-            .on(PR_PATH, &pr(BASE, 1, &[]).to_string())
-            .on("issues/41", &issue(&s.full("hgl-ai"), 41, None));
+
+        let race = tier(&[]);
+        // Between reading the task and the final tier snapshot.
+        race.api.change_on_read("issues/41/timeline", 1, |r| {
+            r.pulls.get_mut(&7).unwrap().head = BASE.into()
+        });
         assert!(
-            evaluate(&race, &s, "hgl-ai", 7, HEAD)
+            assess(&race)
                 .await
                 .unwrap_err()
                 .to_string()
@@ -1232,35 +1204,24 @@ mod tests {
 
     #[tokio::test]
     async fn release_tier_one_requires_an_allowed_non_owner_author() {
-        use base64::{Engine, engine::general_purpose::STANDARD};
-        let s = settings();
-        let contents = |text: &str| {
-            json!({"type": "file", "encoding": "base64", "content": STANDARD.encode(text)})
-                .to_string()
-        };
-        let tree = |sha: &str| {
-            json!({"truncated":false, "tree":[{"path":"VERSION","type":"blob","mode":"100644","sha":sha}]}).to_string()
-        };
         let config = "[[release]]\n[release.version]\nscheme='semver'\ntag='v{version}'\nsources=[{kind='file',path='VERSION'}]\n[release.trigger]\nkind='tag'\ntimeout='1m'";
-        for (author, tier) in [("Octo", 1), ("hhenson", 2), ("unlisted", 2)] {
-            let mut pull = pr(HEAD, 1, &[]);
-            pull["user"] = json!({"login":author});
-            pull["head"]["ref"] = json!(format!("release-bump/hgl-ai/1.2.4/{BASE}"));
-            let gh = fake(&[])
-                .on(PR_PATH, &pull.to_string())
-                .on("contents/release.toml", &contents(config))
-                .on(&format!("git/trees/{BASE}"), &tree(BASE))
-                .on(&format!("git/trees/{HEAD}"), &tree(HEAD))
-                .on(&format!("contents/VERSION?ref={BASE}"), &contents("1.2.3"))
-                .on(&format!("contents/VERSION?ref={HEAD}"), &contents("1.2.4"));
-            assert_eq!(
-                evaluate(&gh, &s, "hgl-ai", 7, HEAD).await.unwrap().tier,
-                tier,
-                "{author}"
-            );
+        for (author, expected) in [("Octo", 1), ("hhenson", 2), ("unlisted", 2)] {
+            let fx = Fixture::new(&["hgl-ai"]);
+            fx.api.set(|r| {
+                r.main = BASE.into();
+                let p = r.pull(7, HEAD);
+                p.author = Some(author.into());
+                p.branch = Some(format!("release-bump/hgl-ai/1.2.4/{BASE}"));
+                r.change_file(7, "VERSION", "1.2.3", "1.2.4");
+                for rev in [BASE, HEAD] {
+                    r.file(rev, "release.toml", config);
+                }
+            });
+            assert_eq!(assess(&fx).await.unwrap().tier, expected, "{author}");
         }
     }
 
+    // GitHub's comparison endpoint alone has this 300-file limit (#1782).
     #[tokio::test]
     async fn landing_tier_refuses_a_lagging_pr_comparison_at_the_file_limit() {
         let s = settings();
@@ -1268,10 +1229,12 @@ mod tests {
         let files: Vec<_> = (0..crate::forge::github::COMPARE_FILE_LIMIT)
             .map(|i| json!({"filename": format!("docs/{i}.md"), "status": "modified", "additions": 1, "deletions": 0}))
             .collect();
-        let gh = fake(&[]).on(PR_PATH, &pr(HEAD, 1, &[]).to_string()).on(
-            &format!("compare/{main}...{HEAD}?per_page=1"),
-            &json!({"files": files}).to_string(),
-        );
+        let gh = FakeGh::default()
+            .on(PR_PATH, &pr(HEAD, 1, &[]).to_string())
+            .on(
+                &format!("compare/{main}...{HEAD}?per_page=1"),
+                &json!({"files": files}).to_string(),
+            );
         let forge = forge::for_repo(&gh, &s, "hgl-ai").unwrap();
         let error = assess_with_forge(&forge, &s, "hgl-ai", 7, HEAD, Some(&main), None)
             .await
@@ -1286,88 +1249,69 @@ mod tests {
 
     #[tokio::test]
     async fn landing_task_overrides_the_issue_encoded_in_the_branch() {
-        let s = settings();
-        let repo = s.full("hgl-ai");
-        let gh = fake(&[])
-            .on(
-                PR_PATH,
-                &pr(HEAD, 1, &[json!({"name":"tier-1"})]).to_string(),
-            )
-            .on("issues/41", &issue(&repo, 41, Some("bug")))
-            .on("issues/53", &issue(&repo, 53, Some("risk-high")));
-        let forge = forge::for_repo(&gh, &s, "hgl-ai").unwrap();
-        let (assessment, _) =
-            assess_with_forge(&forge, &s, "hgl-ai", 7, HEAD, Some(BASE), Some(53))
-                .await
-                .unwrap()
-                .unwrap();
-        assert_eq!(assessment.tier, 3);
-        assert!(gh.calls().iter().all(|call| !call.contains("issues/41")));
+        let fx = tier(&["tier-1"]);
+        fx.api.set(|r| {
+            r.set_labels(41, &["bug"]);
+            r.set_labels(53, &["risk-high"]);
+        });
+        fx.run(async {
+            let forge = forge::for_repo(&fx.gh, &fx.s, "hgl-ai").unwrap();
+            let (assessment, _) =
+                assess_with_forge(&forge, &fx.s, "hgl-ai", 7, HEAD, Some(BASE), Some(53))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(assessment.tier, 3);
+        })
+        .await;
+        assert!(fx.api.calls().iter().all(|c| !c.path.contains("issues/41")));
     }
 
     #[tokio::test]
     async fn landing_uses_explicit_and_linked_issues_without_pr_fallback() {
-        let s = settings();
-        let repo = s.full("hgl-ai");
-        let mut raw = pr(HEAD, 1, &[json!({"name":"tier-1"})]);
-        for (key, value) in [
-            ("number", json!(7)),
-            ("state", json!("open")),
-            ("merged", json!(false)),
-            ("merge_commit_sha", Value::Null),
-            ("draft", json!(false)),
-            ("mergeable", json!(true)),
-            ("mergeable_state", json!("clean")),
-        ] {
-            raw[key] = value;
-        }
-        let pr = crate::gate::Pr::from_rest(&raw).unwrap();
-        let gh = fake(&[(&repo, 54)])
-            .on(PR_PATH, &raw.to_string())
-            .on("issues/41", &issue(&repo, 41, Some("bug")))
-            .on("issues/53", &issue(&repo, 53, Some("risk-high")))
-            .on("issues/54", &issue(&repo, 54, Some("bug")))
-            .on("issues/7", &json!({"number":7,"labels":[], "repository_url":format!("https://api.github.com/repos/{repo}"), "pull_request": {}}).to_string());
-        assert_eq!(
-            for_landing(&gh, &s, "hgl-ai", &pr, BASE, None, Some(53))
+        let fx = tier(&["tier-1"]);
+        fx.api.set(|r| {
+            r.closes(7, 54);
+            r.set_labels(41, &["bug"]);
+            r.set_labels(53, &["risk-high"]);
+            r.set_labels(54, &["bug"]);
+        });
+        fx.run(async {
+            let pr = crate::gate::fetch_pr(&fx.gh, &fx.s, "hgl-ai", 7)
                 .await
-                .unwrap(),
-            LandingTier::TooLow {
-                label: 1,
-                minimum: 3
-            }
-        );
-        assert_eq!(
-            for_landing(&gh, &s, "hgl-ai", &pr, BASE, None, None)
-                .await
-                .unwrap(),
-            LandingTier::Labeled(1)
-        );
-        assert!(gh.calls().iter().all(|call| !call.contains("issues/41")));
-        assert!(gh.calls().iter().all(|call| !call.ends_with("/issues/7")));
-
-        let gh = fake(&[(&repo, 54)])
-            .on(PR_PATH, &raw.to_string())
-            .on("issues/54", &issue(&repo, 54, None));
-        assert_eq!(
-            for_landing(&gh, &s, "hgl-ai", &pr, BASE, None, None)
-                .await
-                .unwrap(),
-            LandingTier::TooLow {
-                label: 1,
-                minimum: 2
-            }
-        );
-
-        let gh = fake(&[]).on(PR_PATH, &raw.to_string());
-        assert_eq!(
-            for_landing(&gh, &s, "hgl-ai", &pr, BASE, None, None)
-                .await
-                .unwrap(),
-            LandingTier::TooLow {
-                label: 1,
-                minimum: 2
-            }
-        );
+                .unwrap();
+            let read = |task| for_landing(&fx.gh, &fx.s, "hgl-ai", &pr, BASE, None, task);
+            assert_eq!(
+                read(Some(53)).await.unwrap(),
+                LandingTier::TooLow {
+                    label: 1,
+                    minimum: 3
+                }
+            );
+            assert_eq!(read(None).await.unwrap(), LandingTier::Labeled(1));
+            assert!(
+                fx.api
+                    .calls()
+                    .iter()
+                    .all(|c| !c.path.contains("issues/41") && !c.path.ends_with("/issues/7"))
+            );
+            fx.api.state().set_labels(54, &[]);
+            assert_eq!(
+                read(None).await.unwrap(),
+                LandingTier::TooLow {
+                    label: 1,
+                    minimum: 2
+                }
+            );
+            fx.api.state().pulls.get_mut(&7).unwrap().body = None;
+            assert_eq!(
+                read(None).await.unwrap(),
+                LandingTier::TooLow {
+                    label: 1,
+                    minimum: 2
+                }
+            );
+        })
+        .await;
     }
 }

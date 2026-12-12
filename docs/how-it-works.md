@@ -251,8 +251,9 @@ approve and merge in GitHub.
 A **review receipt** is structured data: repository, pull request, commit, the
 `main` it was reviewed on, reviewer, model, verdict, evidence and limitations.
 The gate reads it from the hub and checks the family against the authors'. A new
-commit needs a new receipt. On `hgl-ai`, the exception is a merge of `main`
-that is clean, or conflicts only in documents ([ROLE-11](roles.md#2-gates)).
+commit needs a new receipt unless [ROLE-11](roles.md#2-gates) allows it to carry.
+That includes automatic merges with an unchanged patch and passing builds of the
+exact landing tree under trial E.
 
 **Pre-checks** (`PC-1`, `PC-2`, …) are rules drawn from past review findings, so
 the same mistake is caught before a reviewer spends time on it.
