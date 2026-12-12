@@ -234,19 +234,29 @@ impl ReleaseWorkspace {
                 "recorded release base is missing from the working fork",
             ));
         }
-        let spec = format!("{base}:release.toml");
-        let size = ws
-            .run_checked(&["cat-file", "-s", &spec], None, None)
+        // Match the Contents API at bump time. Git resolves links inside
+        // the recorded tree and reports escaping or broken links as non-blobs.
+        let spec = format!("{base}:release.toml\n");
+        let info = ws
+            .run_checked(
+                &["cat-file", "--batch-check", "--follow-symlinks"],
+                None,
+                Some(spec.as_bytes()),
+            )
             .await?;
+        let invalid_blob = || invalid("release.toml must resolve to a blob in the recorded tree");
+        let (oid, size) = info
+            .trim_end()
+            .split_once(" blob ")
+            .ok_or_else(invalid_blob)?;
+        hgl_ai_proto::check_head(oid).map_err(|_| invalid_blob())?;
         if !size
-            .trim()
             .parse::<usize>()
             .is_ok_and(|n| n <= hgl_ai_bus::MAX_VALUE_BYTES)
         {
             return Err(invalid("invalid release.toml size at the recorded base"));
         }
-        ws.run_checked(&["cat-file", "blob", &spec], None, None)
-            .await
+        ws.run_checked(&["cat-file", "blob", oid], None, None).await
     }
 
     /// Parse `.gitmodules` at `commit` using Git's own config parser (`git config --blob`),

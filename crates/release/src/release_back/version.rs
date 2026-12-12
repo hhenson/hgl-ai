@@ -305,26 +305,29 @@ impl TapJournal for VersionTapJournal<'_> {
                         else {
                             return Err(conflict);
                         };
-                        // A parallel pass can also record a run or alert for
-                        // this publication. Preserve those changes on retry.
-                        if let (Some(ours), Some(theirs)) =
-                            (&mut next.publication, &latest.publication)
-                        {
-                            ours.runs.clone_from(&theirs.runs);
-                            ours.alerted.clone_from(&theirs.alerted);
+                        // The publication identity is (tag, R, id). Rebase only
+                        // this confirmation onto the latest dispatch/run progress.
+                        let same_publication = matches!(
+                            (&self.rec.publication, &latest.publication),
+                            (Some(ours), Some(theirs)) if ours.tag == theirs.tag
+                                && ours.release_commit == theirs.release_commit
+                                && ours.id == theirs.id
+                        );
+                        if current <= rev || latest.done || latest.superseded || !same_publication {
+                            return Err(conflict);
                         }
-                        if latest == next {
+                        if latest.rest.get(&key) == Some(&value) {
                             *self.rec = latest;
                             *self.rev = current;
                             return Ok(());
                         }
                         let mut pending = value.clone();
                         pending["confirmed"] = false.into();
-                        let mut expected = next.clone();
-                        expected.rest.insert(key.clone(), pending);
-                        if current <= rev || latest != expected {
+                        if latest.rest.get(&key) != Some(&pending) {
                             return Err(conflict);
                         }
+                        next = latest;
+                        next.rest.insert(key.clone(), value.clone());
                         rev = current;
                     }
                     Err(e) => return Err(e),

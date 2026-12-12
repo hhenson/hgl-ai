@@ -5,7 +5,7 @@ use super::*;
 use crate::exec::{BranchUpdate, BranchUpdated, Output};
 use crate::release_back::{
     store::{MemoryReleaseStore, ReleaseStore},
-    version::{VersionRecord, VersionTapJournal},
+    version::{Dispatch, VersionRecord, VersionTapJournal},
 };
 use crate::testutil::settings;
 
@@ -26,6 +26,7 @@ enum Case {
     LostPushReply,
     ResavedIntent,
     ReplacedIntent,
+    ReplacedPublication,
     WrongAuthor,
     OtherPath,
     StaleCheck,
@@ -319,13 +320,23 @@ impl Gh for Remote {
         assert_eq!(update.url, "https://github.com/hhenson/packages.git");
         assert_eq!(update.branch, "main");
         assert_eq!(guards.len(), 1);
-        if matches!(self.case, Case::ResavedIntent | Case::ReplacedIntent) {
+        if matches!(
+            self.case,
+            Case::ResavedIntent | Case::ReplacedIntent | Case::ReplacedPublication
+        ) {
             // A second publisher checkpoints and then stops. The pusher's
             // confirmation must lose its first CAS and reload the winner.
-            if self.case == Case::ReplacedIntent {
-                record.rest["tap"]["head"] = UPDATED.into();
-            } else {
-                record.publication.as_mut().unwrap().runs.push(73);
+            let publication = record.publication.as_mut().unwrap();
+            match self.case {
+                Case::ReplacedIntent => record.rest["tap"]["head"] = UPDATED.into(),
+                Case::ReplacedPublication => publication.id = "version-2".into(),
+                _ => {
+                    publication.runs.push(73);
+                    publication.dispatches.push(Dispatch {
+                        workflow: "Release".into(),
+                        at: "2026-12-12T08:00:00Z".into(),
+                    });
+                }
             }
             self.store
                 .save_version("tool", &record, revision)
@@ -421,7 +432,10 @@ async fn readback_reconciles_only_the_same_intent_after_a_stale_cas() {
     assert_eq!(remote.run().await.unwrap(), 8);
     let (record, revision) = remote.version().await;
     assert_eq!(revision, 3);
-    assert_eq!(record.publication.unwrap().runs, [73]);
+    let publication = record.publication.unwrap();
+    assert_eq!(publication.runs, [73]);
+    assert_eq!(publication.dispatches.len(), 1);
+    assert_eq!(publication.dispatches[0].workflow, "Release");
     assert_eq!(record.rest["tap"]["confirmed"], true);
     remote.state.lock().unwrap().main = OWNER;
     assert_eq!(remote.run().await.unwrap(), 8);
@@ -432,6 +446,16 @@ async fn readback_reconciles_only_the_same_intent_after_a_stale_cas() {
     let (record, revision) = other.version().await;
     assert_eq!(revision, 2);
     assert_eq!(record.rest["tap"]["head"], UPDATED);
+    assert_eq!(record.rest["tap"]["confirmed"], false);
+
+    let replaced = Remote::new(Case::ReplacedPublication);
+    assert!(matches!(
+        replaced.run().await,
+        Err(Error::LandingStopped(_))
+    ));
+    let (record, revision) = replaced.version().await;
+    assert_eq!(revision, 2);
+    assert_eq!(record.publication.unwrap().id, "version-2");
     assert_eq!(record.rest["tap"]["confirmed"], false);
 }
 
