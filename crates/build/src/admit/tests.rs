@@ -108,6 +108,7 @@ impl Hub for Fake {
 
 fn job(id: &str) -> BuildJob {
     BuildJob {
+        worktree_trigger: None,
         at_ready: false,
         train_base: Vec::new(),
         v: BUILD_VERSION,
@@ -148,6 +149,8 @@ fn ident(j: &BuildJob) -> Identity {
 
 fn me(id: &str, label: &str) -> Me {
     Me {
+        handover: None,
+        has_slot: true,
         id: id.into(),
         label: label.into(),
         budget: Duration::from_secs(3600),
@@ -165,6 +168,7 @@ fn summary(id: &str, host: &str, status: BuildStatus, ended: DateTime<Utc>) -> S
         id: id.into(),
         repo: "demo".into(),
         head: Some(HEAD.into()),
+        source_head: None,
         checkout_sha: Some(HEAD.into()),
         tree: Some("3".repeat(40)),
         base: None,
@@ -261,6 +265,168 @@ async fn identical_jobs_attach_to_the_one_running_build() {
     assert_eq!(hub.followed.borrow().len(), 3);
     // One record write for the leader and one for its end: no follower wrote.
     assert_eq!(hub.world.borrow().writes, 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn submission_hits_are_rechecked_and_cannot_take_a_slot() {
+    let mut hub = Fake::new();
+    let j = job("a");
+    let identity = ident(&j);
+    let mut sub = me("b", "lab1");
+    sub.has_slot = false;
+    run(&mut hub, "a", "lab1", &j).await;
+    assert_eq!(
+        matching(&mut hub, &sub, &identity, &POLICY).await.unwrap(),
+        Match::Hit("a".into(), ReuseKind::Attached)
+    );
+    let disabled = Policy {
+        dedupe: false,
+        ..POLICY
+    };
+    assert_eq!(
+        matching(&mut hub, &sub, &identity, &disabled)
+            .await
+            .unwrap(),
+        Match::Miss(None)
+    );
+    let mut s = summary("a", "lab1", BuildStatus::Pass, hub.now());
+    conclude(&mut hub, &identity.key(), &s).await.unwrap();
+    assert_eq!(
+        matching(&mut hub, &sub, &identity, &POLICY).await.unwrap(),
+        Match::Hit("a".into(), ReuseKind::Pass)
+    );
+    tokio::time::advance(POLICY.reuse_pass.unwrap()).await;
+    assert_eq!(
+        admit(&mut hub, &sub, &identity, &POLICY, None, || false)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(hub.record(&identity.key()).unwrap().leader, "a");
+
+    // A legacy result naming only HEAD cannot be evidence.
+    let mut hub = Fake::new();
+    run(&mut hub, "a", "lab1", &j).await;
+    s.tree = None;
+    conclude(&mut hub, &identity.key(), &s).await.unwrap();
+    assert_eq!(
+        matching(&mut hub, &sub, &identity, &POLICY).await.unwrap(),
+        Match::Miss(Some("a".into()))
+    );
+    assert_eq!(
+        run(&mut hub, "b", "lab1", &job("b")).await,
+        Outcome::Run(Some(identity.key()))
+    );
+}
+
+/// A second outgoing slot still drains, so no last-release poll intervenes.
+#[tokio::test(start_paused = true)]
+async fn the_claim_observes_a_leader_that_started_and_ended_between_polls() {
+    let policy = Policy {
+        reuse_pass: None,
+        ..POLICY
+    };
+    for verdict in [BuildStatus::Pass, BuildStatus::Fail] {
+        let mut hub = Fake::new();
+        let identity = ident(&job("a"));
+        let mut repeat = me("b", "lab1");
+        let Match::Miss(previous) = matching(&mut hub, &repeat, &identity, &policy)
+            .await
+            .unwrap()
+        else {
+            panic!("expected an empty record");
+        };
+        repeat.handover = Some(HandoverCheck { previous });
+        run(&mut hub, "a", "lab1", &job("a")).await;
+        let judged = summary("a", "lab1", verdict, hub.now());
+        conclude(&mut hub, &identity.key(), &judged).await.unwrap();
+        let answer = admit(&mut hub, &repeat, &identity, &policy, None, || false)
+            .await
+            .unwrap();
+        assert!(
+            matches!(answer, Some(Outcome::Answer(s, ReuseKind::Attached)) if s.id == "a" && s.status == verdict)
+        );
+        // The same result was already visible to a later request. Neither
+        // a failure nor a pass outside the reuse policy may answer it.
+        let mut later = me("c", "lab1");
+        let Match::Miss(previous) = matching(&mut hub, &later, &identity, &policy)
+            .await
+            .unwrap()
+        else {
+            panic!("a new request got a stale answer");
+        };
+        later.handover = Some(HandoverCheck { previous });
+        assert_eq!(
+            admit(&mut hub, &later, &identity, &policy, None, || false)
+                .await
+                .unwrap(),
+            Some(Outcome::Run(Some(identity.key())))
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_handover_attachment_cannot_inherit_a_replacements_failure() {
+    let policy = Policy {
+        reuse_pass: None,
+        ..POLICY
+    };
+    for supplied in [false, true] {
+        let mut hub = Fake::new();
+        let id = ident(&job("a"));
+        let key = id.key();
+        let mut repeat = me("b", "lab1");
+        repeat.handover = Some(HandoverCheck { previous: None });
+        run(&mut hub, "a", "lab1", &job("a")).await;
+        let mut writer = hub.clone();
+        let replace = async {
+            let a = summary("a", "lab1", BuildStatus::Pass, writer.now());
+            conclude(&mut writer, &key, &a).await.unwrap();
+            let c = admit(&mut writer, &me("c", "lab1"), &id, &policy, None, || false)
+                .await
+                .unwrap();
+            assert_eq!(c, Some(Outcome::Run(Some(key.clone()))));
+            let c = summary("c", "lab1", BuildStatus::Fail, writer.now());
+            conclude(&mut writer, &key, &c).await.unwrap();
+        };
+        let attached = supplied.then(|| "a".to_string());
+        let claim = admit(&mut hub, &repeat, &id, &policy, attached, || false);
+        let outcome = if supplied {
+            // The queue already attached B to A before the first claim read.
+            replace.await;
+            claim.await
+        } else {
+            // Poll B first so it follows A, then replace A before B wakes.
+            let (answer, ()) = tokio::join!(biased; claim, replace);
+            assert_eq!(*hub.followed.borrow(), ["a"]);
+            answer
+        };
+        assert_eq!(outcome.unwrap(), Some(Outcome::Run(Some(key))));
+    }
+}
+
+#[test]
+fn an_explicit_trigger_is_part_of_the_snapshot_identity() {
+    use hgl_ai_proto::build::Trigger;
+    let mut j = job("a");
+    j.worktree = true;
+    let pr = ident(&j);
+    j.worktree_trigger = Some(Trigger::Full);
+    let main = ident(&j);
+    assert_ne!(pr, main);
+    j.issue = 0;
+    assert_eq!(main, ident(&j));
+    j.worktree_trigger = Some(Trigger::Nightly);
+    assert_ne!(main, ident(&j));
+}
+
+#[test]
+fn naming_every_step_bypasses_base_path_selection() {
+    let mut j = job("a");
+    j.base = Some(BASE.into());
+    let filtered = ident(&j);
+    j.steps = Some(vec!["fmt".into(), "test".into()]);
+    assert_ne!(filtered, ident(&j));
 }
 
 #[tokio::test(start_paused = true)]
