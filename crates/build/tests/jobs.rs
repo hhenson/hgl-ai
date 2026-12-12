@@ -2518,12 +2518,28 @@ async fn reply_and_notify_share_one_verdict_event() {
     let Some(r) = Rig::start().await else { return };
     let mut job = r.job("20261127-110100-aaaaaa", &r.heads[0]);
     job.notify = Some(Seat::new("w5").unwrap());
+    let pause = r
+        .bus
+        .pause_write_fixture(&job.notify.as_ref().unwrap().subject(), 0);
     r.send(&job).await;
     assert_eq!(r.receipt(&job.id).await.status, BuildStatus::Pass);
+    tokio::time::timeout(Duration::from_secs(60), pause.wait())
+        .await
+        .unwrap();
+    assert_eq!(store::trim(&r.bus, 0).await.unwrap(), 1);
+    service::prune_logs(&r.lane.logs, 0);
+    let dir = r.lane.logs.join(&job.id);
+    assert!(
+        dir.join(store::SUMMARY_FILE).is_file(),
+        "notify still pending"
+    );
+    pause.wait().await;
     until("notify receipt", || async {
-        r.last_seq("w5").await.is_some()
+        r.last_seq("w5").await.is_some() && r.inbox_counts().await.0 == 0
     })
     .await;
+    service::prune_logs(&r.lane.logs, 0);
+    assert!(!dir.exists(), "published results can be pruned");
     let events = r
         .bus
         .history(
@@ -5393,8 +5409,8 @@ async fn a_final_redelivery_can_settle_while_a_younger_build_waits() {
         .unwrap();
 }
 
-/// X still has its saved result, Y only its delivery receipt. Neither
-/// redelivery gets a place or covers for A after the original ACKs land.
+/// X still owes a notification after restart, Y has only its receipt. Neither
+/// redelivery gets a place or covers for A after Y's original ACK lands.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn trimmed_replays_take_neither_queue_positions_nor_pending_credit() {
     let Some(mut r) = Rig::start().await else {
@@ -5405,7 +5421,8 @@ async fn trimmed_replays_take_neither_queue_positions_nor_pending_credit() {
         .await
         .unwrap();
     let a = step_job(&r, "20261212-130001-aaaaaa", "quick");
-    let x = step_job(&r, "20261212-130002-bbbbbb", "quick");
+    let mut x = step_job(&r, "20261212-130002-bbbbbb", "quick");
+    x.notify = Some(Seat::new("w5").unwrap());
     let y = step_job(&r, "20261212-130003-cccccc", "quick");
     let b = step_job(&r, "20261212-130004-dddddd", "quick");
     for j in [&a, &x, &y, &b] {
@@ -5417,9 +5434,20 @@ async fn trimmed_replays_take_neither_queue_positions_nor_pending_credit() {
     let mut saved = hgl_ai_build::request::queued(&x, &r.lane.record());
     saved.status = BuildStatus::Pass;
     store::run_put(&r.bus, &saved).await.unwrap();
+    store::publish_receipt(
+        &r.bus,
+        &r.lane.inbox,
+        &x.reply_to,
+        &saved,
+        x.issue,
+        Some(store::ReceiptGeneration::Delivery(dx.seq)),
+    )
+    .await
+    .unwrap();
     let dir = r.lane.logs.join(&x.id);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("request.json"), serde_json::to_vec(&x).unwrap()).unwrap();
+    std::fs::write(dir.join("publishing"), b"").unwrap();
     let mut result = serde_json::to_value(&saved).unwrap();
     result["delivery"] = dx.seq.into();
     std::fs::write(
@@ -5441,6 +5469,7 @@ async fn trimmed_replays_take_neither_queue_positions_nor_pending_credit() {
     .await
     .unwrap();
     assert_eq!(store::trim(&r.bus, 0).await.unwrap(), 2);
+    service::prune_logs(&r.lane.logs, 0);
 
     let gate = service::gate_key("lab1");
     r.bus.state_put(&gate, "drain").await.unwrap();
@@ -5460,15 +5489,24 @@ async fn trimmed_replays_take_neither_queue_positions_nor_pending_credit() {
     for j in [&x, &y] {
         assert!(store::run_get(&r.bus, &j.id).await.unwrap().is_none());
     }
-    dx.ack().await.unwrap();
+    // Only Y completed publication before the restart. X needs redelivery.
     dy.ack().await.unwrap();
     r.bus.state_del(&gate).await.unwrap();
+    until(
+        "the saved result did not reach the requesting turn",
+        || async { r.last_seq("w5").await.is_some() },
+    )
+    .await;
     assert_eq!(r.receipt(&x.id).await.status, BuildStatus::Pass);
     let why = "waiting for 1 earlier jobs a former builder process took to come back";
-    until("B did not wait for A after both late ACKs", || async {
+    until("B did not wait for A after the late ACK", || async {
         queued(&r, &b.id).await == Some((1, why.into()))
     })
     .await;
+    assert!(
+        !lane.logs.join(&y.id).exists(),
+        "receipt replay recreated logs"
+    );
     assert!(marks(&r).is_empty());
     da.nak(Duration::ZERO).await.unwrap();
     for j in [&a, &b] {

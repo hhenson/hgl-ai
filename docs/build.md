@@ -418,8 +418,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   Each retained sequence counts once across held, handed-back and running jobs.
   A redelivery during a run goes back without a second credit. After release, a
   final job can replay publication without credit or a queue position because its ACK
-  may arrive late. If the hub trimmed the run, the builder checks the saved result
-  and, after log cleanup, the receipt for that delivery.
+  may arrive late. The builder keeps the saved result through publication of
+  both the reply and any turn notification so redelivery can finish either.
+  After hub and log cleanup, the builder checks each receipt for that delivery.
   The bound: the builder inbox hands out at most H + slots + 4 jobs unacknowledged (H = its held limit,
   64; held, running, handed back and held elsewhere alike), set on the durable as
   `max_ack_pending`, so the lane holds at most H and remembers at most that many handed

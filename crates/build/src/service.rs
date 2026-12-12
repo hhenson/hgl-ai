@@ -1668,7 +1668,7 @@ async fn lane_loop(
             }
             Ok(m) => m.map(|_| d.seq),
         };
-        let claim = match claim(&lane, &job, required_delivery) {
+        let claim = match claim(&lane, &job, required_delivery, replay) {
             Ok(c) => c,
             Err(e) => {
                 tracing::warn!(builder = %lane.label, seq = d.seq, from = %d.note.sender, "terminating a build job: {e}");
@@ -2413,6 +2413,15 @@ async fn run_job(
                     return JobOutcome::Done;
                 }
                 if let Some(reason) = store::recorded_refusal(previous) {
+                    // A replay without logs only needs a directory if it
+                    // actually has a result to publish.
+                    if replay
+                        && !log_dir.exists()
+                        && let Err(e) = save_request(&log_dir, job)
+                    {
+                        tracing::warn!("saving the request for {}: {e}", job.id);
+                        return JobOutcome::Retry;
+                    }
                     // Construct the refusal from the validated job. Never publish a
                     // verdict or receipt derived from an untrusted hub run summary.
                     return JobOutcome::Publish(Box::new(driver::not_run(s0, reason)));
@@ -2426,14 +2435,20 @@ async fn run_job(
                     return JobOutcome::Done;
                 }
             }
-            // Both copies can be pruned before ACK. A retained receipt for
-            // this delivery settles it without recreating a result from a note.
+            // Both copies can be pruned before ACK. Require every receipt
+            // without recreating a result from an untrusted note.
             // Otherwise retry through normal admission before executing.
             if replay {
                 if entry.is_none()
                     && revision != 0
-                    && Box::pin(delivery_receipted(bus, lane, job, seq)).await == Some(true)
+                    && Box::pin(delivery_receipted(bus, lane, job, seq, &job.reply_to)).await
+                        == Some(true)
                 {
+                    if let Some(to) = &job.notify
+                        && Box::pin(delivery_receipted(bus, lane, job, seq, to)).await != Some(true)
+                    {
+                        return JobOutcome::Retry;
+                    }
                     return JobOutcome::Done;
                 }
                 return JobOutcome::Retry;
@@ -3168,8 +3183,15 @@ const REQUEUE_GRACE: Duration = hgl_ai_bus::NOTES_MAX_AGE;
 /// idle guard: the job writes its marker before it releases the guard, so a check made
 /// while holding it cannot miss a marker that is on its way.
 fn requeued(log_dir: &Path, _idle: &orphan::Idle) -> bool {
-    let Ok(meta) = std::fs::metadata(log_dir.join(REQUEUED_MARKER)) else {
-        return false;
+    marker_live(&log_dir.join(REQUEUED_MARKER))
+}
+
+/// An interrupted claim or publication can still be recovered while the
+/// stream retains the request. On an uncertain read, keep the evidence.
+fn marker_live(path: &Path) -> bool {
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(e) => return e.kind() != std::io::ErrorKind::NotFound,
     };
     meta.modified()
         .ok()
@@ -3513,7 +3535,7 @@ async fn replay_only(bus: &Bus, lane: &Lane, job: &BuildJob, d: &Delivery) -> Op
             if bus.build_revision(&key).await.ok()? == 0 {
                 return Some(false);
             }
-            delivery_receipted(bus, lane, job, d.seq).await
+            delivery_receipted(bus, lane, job, d.seq, &job.reply_to).await
         }
         Err(e) => {
             tracing::warn!("reading redelivered build {}: {e}", job.id);
@@ -3524,12 +3546,15 @@ async fn replay_only(bus: &Bus, lane: &Lane, job: &BuildJob, d: &Delivery) -> Op
 
 /// Check the same per-delivery identity used by publish_receipt. The reply
 /// outlives the request in the stream. A read error must withhold credit.
-async fn delivery_receipted(bus: &Bus, lane: &Lane, job: &BuildJob, seq: u64) -> Option<bool> {
-    let id = store::ReceiptGeneration::Delivery(seq).message_id(&job.reply_to);
-    let reply = bus
-        .retained_note(Some(&job.reply_to), seq, &id)
-        .await
-        .ok()?;
+async fn delivery_receipted(
+    bus: &Bus,
+    lane: &Lane,
+    job: &BuildJob,
+    seq: u64,
+    to: &Seat,
+) -> Option<bool> {
+    let id = store::ReceiptGeneration::Delivery(seq).message_id(to);
+    let reply = bus.retained_note(Some(to), seq, &id).await.ok()?;
     Some(reply.is_some_and(|r| {
         r.note.sender == lane.inbox
             && store::parse_receipt(&r.note, &job.id).is_ok_and(|s| {
@@ -3770,7 +3795,12 @@ async fn record_queued(
 /// a known id is this request again only if the request is the same (a redelivery or a
 /// retry), and is refused when it is another, so no result answers a request it was not
 /// built for.
-fn claim(lane: &Lane, job: &BuildJob, required_delivery: Option<u64>) -> Result<Claim, String> {
+fn claim(
+    lane: &Lane,
+    job: &BuildJob,
+    required_delivery: Option<u64>,
+    replay: bool,
+) -> Result<Claim, String> {
     let dir = lane.logs.join(&job.id);
     let req = dir.join(REQUEST_FILE);
     match std::fs::read(&req) {
@@ -3791,13 +3821,22 @@ fn claim(lane: &Lane, job: &BuildJob, required_delivery: Option<u64>) -> Result<
             job.id
         )),
         Err(_) => {
-            let bytes = serde_json::to_vec(job).map_err(|e| e.to_string())?;
-            std::fs::create_dir_all(&dir)
-                .and_then(|()| std::fs::write(&req, bytes))
-                .map_err(|e| format!("{}: {e}", req.display()))?;
+            // A receipt-only replay has nothing to log. Recreating a bare
+            // request directory would make it look unfinished forever.
+            if !replay {
+                save_request(&dir, job)?;
+            }
             Ok(Claim::Run)
         }
     }
+}
+
+fn save_request(dir: &Path, job: &BuildJob) -> Result<(), String> {
+    let bytes = serde_json::to_vec(job).map_err(|e| e.to_string())?;
+    let req = dir.join(REQUEST_FILE);
+    std::fs::create_dir_all(dir)
+        .and_then(|()| std::fs::write(&req, bytes))
+        .map_err(|e| format!("{}: {e}", req.display()))
 }
 
 /// The hub may recover or the competing writer may finish before the next attempt.
@@ -3812,6 +3851,10 @@ fn transient(e: &store::StoreError) -> bool {
     )
 }
 
+/// Protect a saved result from concurrent log pruning until all recipients
+/// have their receipts. The marker survives a restart and a retry.
+const PUBLISHING: &str = "publishing";
+
 /// Keep the summary (log directory first, then a gate build's verdict, then the hub) and
 /// send the receipts, retrying what fails until it is all published (`true`) or `cancel`
 /// (`false`: the job is redelivered and its saved result published then).
@@ -3824,8 +3867,13 @@ async fn finish(
     seq: u64,
 ) -> bool {
     let dir = lane.logs.join(&job.id);
+    let protected = std::fs::write(dir.join(PUBLISHING), b"");
     if let Err(e) = store::write_builder_final(&dir, s, seq) {
         tracing::warn!("writing {}: {e}", dir.display());
+    }
+    if let Err(e) = protected {
+        tracing::warn!("protecting the result of {}: {e}", job.id);
+        return false;
     }
     // The cancellation/recovery CAS already stored the full run. Preserve its steps
     // and timestamps when acknowledging a subsequent delivery.
@@ -3912,11 +3960,18 @@ async fn finish(
                         tracing::warn!("sending the receipt of {} to {seat}: {e}; retrying", s.id);
                         left.push(seat);
                     }
-                    Err(e) => tracing::warn!("the receipt of {} to {seat}: {e}; not retried", s.id),
+                    Err(e) => {
+                        tracing::warn!(
+                            "the receipt of {} to {seat}: {e}; leaving delivery unacknowledged",
+                            s.id
+                        );
+                        return false;
+                    }
                 }
             }
             to = left;
             if to.is_empty() {
+                let _ = std::fs::remove_file(dir.join(PUBLISHING));
                 prune_logs(&lane.logs, LOGS_KEPT);
                 return true;
             }
@@ -3950,6 +4005,11 @@ pub fn prune_logs(root: &std::path::Path, keep: usize) {
     dirs.sort();
     let n = dirs.len().saturating_sub(keep);
     for d in &dirs[..n] {
+        // The summary precedes the last notification. Allow redelivery
+        // to finish publication as long as the stream can keep the job.
+        if marker_live(&d.join(PUBLISHING)) {
+            continue;
+        }
         let _ = std::fs::remove_dir_all(d);
     }
 }
