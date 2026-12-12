@@ -566,12 +566,12 @@ async fn separate_caller_cannot_read_the_lander_token() {
     use std::os::unix::fs::PermissionsExt;
     let caller = || {
         let mut cmd = Command::new("unshare");
+        // --map-root-user denies setgroups, which --setgid would call.
+        // Keep the caller's groups. Mode 0600 isolates by UID alone.
         cmd.env_clear().env("PATH", "/usr/bin:/bin").args([
             "--map-root-user",
             "--map-auto",
             "--setuid",
-            "1",
-            "--setgid",
             "1",
         ]);
         cmd
