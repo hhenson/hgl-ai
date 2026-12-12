@@ -648,37 +648,54 @@ async fn protected_landing_and_restart_without_github() {
     assert_eq!(d.main().await, d.base);
     std::fs::rename(&away, &d.mirror).unwrap();
 
+    let staged = interrupt_after_forge_push(&d).await;
+    ok(&d.helper());
+    ok(&d.helper());
+    ok(&d.land());
+    assert_eq!(d.main().await, staged.merge);
+    assert_eq!(git(&d.mirror, &["rev-parse", "main"]), staged.merge);
+    d.acknowledged_once(&staged, None).await;
+}
+
+async fn interrupt_after_forge_push(d: &Drill) -> Landing {
     // Allow staging but stop the mirror's main update, after the forge push.
     let stop = d.mirror.join("refs/heads/main.lock");
     std::fs::write(&stop, "").unwrap();
     refused(d.helper(), "main moved");
-    let merged = d.main().await;
-    assert_ne!(merged, d.base);
+    let staged = d.landing().await;
+    assert_ne!(staged.merge, d.base);
     assert_eq!(git(&d.mirror, &["rev-parse", "main"]), d.base);
     assert_eq!(
         git(&d.mirror, &["rev-parse", &format!("refs/landing/{}", d.pr)]),
-        merged
+        staged.merge
     );
-    let alerts = d
+    let controller = Seat::new("controller").unwrap();
+    let notes = d
         .bus
-        .read_notes(&[Seat::new("controller").unwrap()], 1, 100, Duration::ZERO)
+        .read_notes(
+            &[
+                controller.clone(),
+                Seat::broadcast(),
+                Seat::new("w1").unwrap(),
+            ],
+            1,
+            100,
+            Duration::ZERO,
+        )
         .await
         .unwrap();
     assert_eq!(
-        alerts
+        notes
             .iter()
-            .filter(|n| n.note.body.contains("second host failed"))
+            .filter(|n| n.note.recipient == controller && n.note.body.contains("second host failed"))
             .count(),
         1
     );
+    assert!(!notes.iter().any(|n| n.note.kind == Kind::Landed));
+    assert_eq!(d.get(&format!("issues/{}/comments", d.pr)).await, json!([]));
     assert!(d.bus.state_get("landed.log").await.unwrap().is_none());
     std::fs::remove_file(stop).unwrap();
-    ok(&d.helper());
-    ok(&d.helper());
-    ok(&d.land());
-    assert_eq!(d.main().await, merged);
-    assert_eq!(git(&d.mirror, &["rev-parse", "main"]), merged);
-    d.acknowledged_once(&d.landing().await, None).await;
+    staged
 }
 
 #[tokio::test]
@@ -731,12 +748,13 @@ async fn operator_rollback_preserves_the_lander_record() {
         return;
     };
     let mut d = Drill::start(fleet).await;
-    // Finish a landing before changing the protection. Its
-    // record, notes and comment must survive the handover and the retry.
     d.passing_builds().await;
     d.receipt().await;
+    let first = interrupt_after_forge_push(&d).await;
+    // Reconcile the staged merge while the lander still controls main.
     ok(&d.helper());
-    let first = d.landing().await;
+    assert_eq!(d.main().await, first.merge);
+    assert_eq!(git(&d.mirror, &["rev-parse", "main"]), first.merge);
     d.acknowledged_once(&first, None).await;
     d.base = first.merge.clone();
     let admin = &d.fleet.forge_token;
