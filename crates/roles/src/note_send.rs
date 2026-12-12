@@ -166,8 +166,9 @@ fn hands_on(note: &Note, controller: &Seat) -> bool {
     }
 }
 
-/// `Ready:`, `Blocked:`, `Done:`, `Receipt:` or `Signoff:` opens `body`; behind a
-/// `[runtime]` tag the colon may be left out (`[codex] Ready`).
+/// `Ready:`, `Blocked:`, `Done:`, `Receipt:` or `Signoff:` opens `body`, after any tags.
+/// Without the colon only a tagged word alone on its line counts (`[codex] Ready`), so
+/// progress such as `[codex] Ready to start` does not.
 fn names_a_handoff(body: &str) -> bool {
     let mut line = body.trim_start().lines().next().unwrap_or("");
     let tagged = line.starts_with('[');
@@ -183,8 +184,7 @@ fn names_a_handoff(body: &str) -> bool {
         .unwrap_or(line.len());
     let (word, rest) = line.split_at(end);
     matches!(word, "Ready" | "Blocked" | "Done" | "Receipt" | "Signoff")
-        && (rest.starts_with(':')
-            || tagged && (rest.is_empty() || rest.starts_with(char::is_whitespace)))
+        && (rest.starts_with(':') || tagged && rest.trim().is_empty())
 }
 
 /// The set member a receipt body (PROTO-19 JSON) names by repository and pull request.
@@ -338,6 +338,8 @@ mod tests {
             (Kind::Note, "Ready: demo#1 head abc"),
             (Kind::Note, "Blocked: no SDK"),
             (Kind::Note, "[codex] Ready"),
+            (Kind::Note, "[codex] Ready\nhead abc"),
+            (Kind::Note, "[codex] Ready: demo#1 head abc"),
             (Kind::Note, "[claude] (architect) Signoff: demo#1"),
         ] {
             assert!(hands_on(&note("controller", kind, body), &boss), "{body}");
@@ -346,6 +348,8 @@ mod tests {
         for (kind, body) in [
             (Kind::Note, "the disk is filling"),
             (Kind::Note, "Ready to start on it"),
+            (Kind::Note, "[codex] Ready to start on it"),
+            (Kind::Note, "[codex] Ready to start investigating"),
             (Kind::Note, "Done with step one, continuing"),
             (Kind::Note, "[claude] Readying the branch"),
             (Kind::Note, "progress\nReady: not the first line"),

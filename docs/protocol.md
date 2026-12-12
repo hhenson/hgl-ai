@@ -1508,7 +1508,8 @@ one build event.
   asked no owner question and left no build pending. A handoff note gives a seat work
   (`assign`, `review`, `sendback`, `approved`) or goes to the controller as `ready`,
   `blocked`, `done`, `receipt`, `question`, or a `note` that opens with `Ready:`,
-  `Blocked:`, `Done:`, `Receipt:` or `Signoff:`. The bridge's Claude turns wait for
+  `Blocked:`, `Done:`, `Receipt:` or `Signoff:` (after any tags; a tagged line that is
+  the word alone needs no colon). The bridge's Claude turns wait for
   background tasks up to the turn's time limit. An `allowance-spent` event carries
   `ending: {"kind":"allowance-spent"}` and the same task, note and progress fields.
   A `failed` or `allowance-spent` event without its ending is refused. A note's final
