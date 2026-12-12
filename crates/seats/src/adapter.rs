@@ -202,6 +202,12 @@ fn cargo_path(
     std::env::join_paths(parts).ok()
 }
 
+/// Whether a headless turn of `runtime` can end with work it started still unfinished:
+/// Claude's print mode leaves background tasks, and stops them itself (hgl-ai#1864).
+pub fn leaves_background_tasks(runtime: Runtime) -> bool {
+    runtime == Runtime::Claude
+}
+
 /// agy's `stream-json` input: one user message holding the prompt, on one line.
 fn agy_input(prompt: &str) -> Vec<u8> {
     let msg = serde_json::json!({

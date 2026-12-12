@@ -6,8 +6,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use hgl_ai_config::RetryCause;
+#[cfg(test)]
+use hgl_ai_proto::Runtime;
 use hgl_ai_proto::redact::single_line;
-use hgl_ai_proto::{Kind, Note, Role, Runtime, Seat, TaskClass, TaskKey, TreeRecord};
+use hgl_ai_proto::{Kind, Note, Role, Seat, TaskClass, TaskKey, TreeRecord};
 use hgl_ai_tree::{Create, Refresh, TASK_FILE};
 
 use crate::record::{self, Draft};
@@ -1414,7 +1416,7 @@ impl<B: BusApi> Execution<'_, B> {
                     .notes
                     .iter()
                     .any(|(_, _, n)| matches!(n.kind, Kind::Assign | Kind::Sendback)));
-        let silent = (r.runtime == Runtime::Claude && !handed_off)
+        let silent = (adapter::leaves_background_tasks(r.runtime) && !handed_off)
             .then(|| silent_ending(owes, &run.stderr_tail))
             .flatten();
         match run.ended {
