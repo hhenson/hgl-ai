@@ -117,6 +117,9 @@ pub struct Lane {
     pub logs: PathBuf,
     snapshot_root: Option<PathBuf>,
     busy: AtomicU32,
+    /// First job given a slot, before its worker can race another worker.
+    #[cfg(feature = "integration-tests")]
+    pub first_dispatch: std::sync::OnceLock<String>,
     /// The cleanup of leftover job directories and cache slots ran once; no job is taken
     /// before. One that failed is retried each heartbeat beside the jobs (hgl-ai#1250).
     swept: AtomicBool,
@@ -198,6 +201,8 @@ impl Lane {
             conn: None,
             kick: None,
             busy: AtomicU32::new(0),
+            #[cfg(feature = "integration-tests")]
+            first_dispatch: Default::default(),
             swept: AtomicBool::new(false),
             cleaned: AtomicBool::new(false),
             leftovers: Mutex::new(None),
@@ -1700,6 +1705,8 @@ async fn lane_loop(
         let uses_slot = submission.share.is_none();
         if uses_slot {
             lane.busy.fetch_add(1, Ordering::SeqCst);
+            #[cfg(feature = "integration-tests")]
+            lane.first_dispatch.get_or_init(|| job.id.clone());
             if let Some(key) = &submission.key {
                 starting.retain(|_, rx| rx.has_changed().is_ok());
                 let (tx, rx) = watch::channel(job.id.clone());
