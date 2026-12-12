@@ -4863,6 +4863,7 @@ base = "https://api.kimi.example.test/coding/v1"
             updated_at: "20261128T000000Z".into(),
             bridge: None,
             accounts_capable,
+            seat_builds: None,
         }
     }
 

@@ -185,9 +185,9 @@ an idle seat from `github.implementor_pool` can handle a new front-car conflict
 if the author is running another task. A timed-out car yields its place until
 a fresh Ready passes readmission.
 
-Set `small_lines` in the same table to change the 40-line limit under which a
-pull request is small and never held for a batch (`docs/roles.md`, Small
-change); `0` means no pull request is small.
+With `verdicts` set, the coordinator asks for those builds when a Ready arrives,
+beside the review. Set `at_ready = false` in the same table to leave them to the
+landing and `build gate`; the default is on.
 
 Where configured, require the repository's builder verdicts at the PR head on
 current `main`. Keep hosted checks running on PRs and `main`. Triage a failure

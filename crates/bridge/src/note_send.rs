@@ -66,6 +66,10 @@ pub struct Draft {
     pub head: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<Seat>,
+    /// A `review` request's round, earlier head and findings, which `hgl-ai note send`
+    /// stamps from the pull request's history (hgl-ai#1798). Only a review request keeps it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<hgl_ai_proto::ReviewStamp>,
 }
 
 /// A note the bridge sent, with the header it stamped into it.
@@ -202,7 +206,7 @@ impl Endpoint {
         } else {
             match serde_json::from_slice::<Request>(&line) {
                 Ok(request) if tokens_equal(&request.token, &self.token) => match request.command {
-                    Command::Note { draft } => encode_reply(handler.send(draft).await),
+                    Command::Note { draft } => encode_reply(handler.send(*draft).await),
                     Command::Recipe { review_recipe } => {
                         encode_reply(handler.import_review(review_recipe).await)
                     }
@@ -229,7 +233,7 @@ struct Request {
 #[derive(Serialize, Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 enum Command {
-    Note { draft: Draft },
+    Note { draft: Box<Draft> },
     Recipe { review_recipe: ReviewRecipe },
 }
 
@@ -256,7 +260,14 @@ fn encode_reply<T: Serialize>(result: Result<T, String>) -> serde_json::Result<V
 
 /// Submit `draft` to the turn's bridge endpoint and return what it sent.
 pub async fn submit(endpoint: &str, token: &str, draft: Draft) -> Result<Sent, String> {
-    exchange(endpoint, token, Command::Note { draft }).await
+    exchange(
+        endpoint,
+        token,
+        Command::Note {
+            draft: Box::new(draft),
+        },
+    )
+    .await
 }
 
 pub async fn submit_review(
