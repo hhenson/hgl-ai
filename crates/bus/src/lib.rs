@@ -73,7 +73,7 @@ pub use inbox_release::{
     SlotAllocator, encoded_inbox_release_size, generate_release_seed, inbox_release_key,
     inbox_release_notice_slot_key,
 };
-pub use inbox_wait::{CHECK_BUDGET, InboxHeld, MAX_LISTED, inbox_held_key};
+pub use inbox_wait::{CHECK_BUDGET, Deadline, InboxHeld, MAX_LISTED, WallDeadline, inbox_held_key};
 pub use screen::{ScreenAnswer, ScreenRuleEntry};
 pub use tick::{
     BusTickSource, ScriptedClock, TickClock, TickDelivery, TickMessage, TickMode, TickSource,

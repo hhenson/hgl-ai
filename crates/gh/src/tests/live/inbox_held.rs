@@ -6,6 +6,7 @@ use super::*;
 use chrono::{DateTime, Utc};
 use hgl_ai_bus::{InboxCheck, InboxCheckResult, InboxHeld, inbox_check_key, inbox_held_key};
 use hgl_ai_owner::{self as owner};
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
 use crate::tasks::inbox_watch::check_at;
 
@@ -32,6 +33,47 @@ async fn take(inbox: &mut hgl_ai_bus::Inbox, n: usize) -> Vec<hgl_ai_bus::Delive
     ds.sort_by_key(|d| d.seq);
     ds
 }
+
+/// A [`hgl_ai_bus::Deadline`] that a lookup passes (hgl-ai#1375): which lookups fit is the
+/// test's to say, not the hub's latency under load.
+struct Scripted(tokio::sync::watch::Sender<bool>);
+
+impl Scripted {
+    fn new() -> Self {
+        Self(tokio::sync::watch::Sender::new(false))
+    }
+
+    fn pass(&self) {
+        self.0.send_replace(true);
+    }
+}
+
+impl hgl_ai_bus::Deadline for Scripted {
+    fn passed(&self) -> bool {
+        *self.0.borrow()
+    }
+
+    async fn cut<F: std::future::Future>(&self, read: F) -> Option<F::Output> {
+        let mut passed = self.0.subscribe();
+        tokio::select! {
+            biased;
+            read = read => Some(read),
+            _ = passed.wait_for(|p| *p) => None,
+        }
+    }
+}
+
+/// A lookup that fits while `fit` lookups have not yet run; the next passes the deadline
+/// and never answers, so only the deadline ends it. Counts every lookup started.
+async fn lookup_past(deadline: &Scripted, started: &AtomicUsize, fit: usize) {
+    if started.fetch_add(1, SeqCst) >= fit {
+        deadline.pass();
+        std::future::pending::<()>().await;
+    }
+}
+
+/// A generous watchdog: a lookup the deadline failed to cut would hang the check.
+const WATCHDOG: Duration = Duration::from_secs(60);
 
 fn minutes(m: i64) -> chrono::Duration {
     chrono::Duration::minutes(m)
@@ -631,7 +673,8 @@ async fn owed_evidence_keeps_the_restart_date() {
 }
 
 /// r6 6156880875: owed evidence is read before the listing, so a listing that runs out
-/// of time still returns the known overdue decision.
+/// of time still returns the known overdue decision. The deadline is scripted: on the
+/// wall clock, a loaded hub's snapshot reads could spend the budget first (hgl-ai#1375).
 #[tokio::test]
 async fn owed_evidence_survives_a_listing_out_of_time() {
     let Some(h) = hub() else { return };
@@ -654,19 +697,27 @@ async fn owed_evidence_survives_a_listing_out_of_time() {
         ..Default::default()
     };
     bus.inbox_held_put(controller, &rec).await.unwrap();
-    let note = bus
-        .oldest_waiting_note_between(
-            controller,
-            hgl_ai_bus::MAX_LISTED,
-            // One slow lookup fits; the listing does not.
-            Duration::from_millis(300),
-            async || {},
-            async || tokio::time::sleep(Duration::from_millis(200)).await,
-        )
+    // One lookup fits; the listing's first runs out of time.
+    let deadline = Scripted::new();
+    let started = AtomicUsize::new(0);
+    let read = bus.oldest_waiting_note_until(
+        controller,
+        hgl_ai_bus::MAX_LISTED,
+        &deadline,
+        async || {},
+        async || lookup_past(&deadline, &started, 1).await,
+    );
+    let note = tokio::time::timeout(WATCHDOG, read)
         .await
+        .expect("a lookup outlived the deadline")
         .unwrap()
         .unwrap();
     assert_eq!((note.seq, note.known), (unread, true));
+    assert_eq!(
+        started.load(SeqCst),
+        2,
+        "the evidence, then the listing's first"
+    );
 }
 
 /// r6 6158102452: the whole check, owed evidence included, keeps to its budget, and the
@@ -716,8 +767,8 @@ async fn a_slow_hub_still_reports_found_evidence_within_the_budget() {
 }
 
 /// r6 6159253333: every lookup, the newest-note fallback included, runs under what is
-/// left of the budget. Lookups slower than the budget still return the evidence found
-/// first, without starting the fallback after the deadline.
+/// left of the budget. A lookup in flight at the deadline is cut, the evidence found
+/// first still stands, and no fallback starts after the deadline. Scripted, as above.
 #[tokio::test]
 async fn no_lookup_outlives_the_budget() {
     let Some(h) = hub() else { return };
@@ -742,22 +793,24 @@ async fn no_lookup_outlives_the_budget() {
         ..Default::default()
     };
     bus.inbox_held_put(controller, &rec).await.unwrap();
-    let budget = Duration::from_secs(2);
-    let started = std::time::Instant::now();
-    let note = bus
-        .oldest_waiting_note_between(
-            controller,
-            hgl_ai_bus::MAX_LISTED,
-            budget,
-            async || {},
-            async || tokio::time::sleep(Duration::from_millis(1_500)).await,
-        )
+    // The first evidence read fits; the second is in flight when the deadline passes.
+    let deadline = Scripted::new();
+    let started = AtomicUsize::new(0);
+    let read = bus.oldest_waiting_note_until(
+        controller,
+        hgl_ai_bus::MAX_LISTED,
+        &deadline,
+        async || {},
+        async || lookup_past(&deadline, &started, 1).await,
+    );
+    let note = tokio::time::timeout(WATCHDOG, read)
         .await
+        .expect("a lookup outlived the deadline")
         .unwrap()
         .unwrap();
-    let took = started.elapsed();
     assert_eq!((note.seq, note.known), (first, true));
-    assert!(took < budget + Duration::from_millis(700), "took {took:?}");
+    // Neither the listing nor the newest-note fallback started a lookup after it.
+    assert_eq!(started.load(SeqCst), 2, "no lookup after the deadline");
 }
 
 /// r6 6160003185: when the deadline leaves pending work undated and nothing else dates
