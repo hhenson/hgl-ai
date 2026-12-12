@@ -579,11 +579,87 @@ async fn same_patch_carries_a_review_across_two_merges_only_after_a_fresh_signof
         evaluate(&gh, &s, &b, &head).await.kind(),
         gate::Kind::WouldMerge
     );
+    // PC-10: resume a trial E intent left before its first submission.
+    // The forge definitively refuses it and still shows the PR open.
+    let mut prior = crate::progress::Progress::intent(&head);
+    prior.same_patch = true;
+    crate::progress::put_for_test(&b, "alpha", 7, &prior)
+        .await
+        .unwrap();
+    let at_head = |file: &str| fixture(file).replace(HEAD, &head).replace(MAIN, &main);
+    let open = at_head("pr-open.json");
+    let landing = || github_at("alpha", &head, &main, &[&parent, &main], Some(&tree), true);
+    let refused = landing()
+        .fail("merge-async", "gh: Validation Failed (HTTP 422)")
+        .approved_landing("hhenson/alpha", &head, &main, &open);
+    let opts = land::LandOpts {
+        gate: Opts {
+            train: true,
+            ..Opts::default()
+        },
+        comment: false,
+        notify: false,
+        ..Default::default()
+    };
+    let attempt = land::merge_once(&refused, &s, &b, "alpha", 7, &head, &opts)
+        .await
+        .unwrap();
+    assert_eq!(
+        attempt.outcome.kind(),
+        gate::Kind::Blocked,
+        "{}",
+        attempt.outcome.line
+    );
+    assert_eq!(posts(&refused, "merge-async"), 1);
+    assert!(
+        crate::progress::read(&b, "alpha", 7)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
     s.gates.get_mut("alpha").unwrap().carry_same_patch = false;
     assert_eq!(
         evaluate(&gh, &s, &b, &head).await.kind(),
         gate::Kind::Blocked
     );
+
+    // The exact review arrives after the refusal. No trial marker may survive.
+    s.gates.get_mut("alpha").unwrap().carry_same_patch = true;
+    send_receipt(
+        &s,
+        &b,
+        "r3",
+        "r3",
+        &head,
+        ReceiptKind::Review,
+        Family::Gemini,
+    )
+    .await;
+    let accepted = landing().on("merge-async", MERGED_ASYNC).approved_landing(
+        "hhenson/alpha",
+        &head,
+        &main,
+        &open,
+    );
+    // The entry read is open. The read-back after the PUT shows the merge.
+    let pull = "api repos/hhenson/alpha/pulls/7";
+    accepted
+        .rules
+        .lock()
+        .unwrap()
+        .iter_mut()
+        .find(|r| r.0 == pull)
+        .unwrap()
+        .2 = true;
+    let accepted = accepted.on(pull, &at_head("pr-merged.json"));
+    let landed = land::merge_once(&accepted, &s, &b, "alpha", 7, &head, &opts)
+        .await
+        .unwrap();
+    assert!(landed.outcome.satisfied(), "{}", landed.outcome.line);
+    let log = b.state_get(state::KEY_LANDED).await.unwrap().unwrap().value;
+    assert_eq!(log.lines().count(), 1);
+    assert!(!log.contains("same-patch"), "{log}");
 }
 
 #[tokio::test]

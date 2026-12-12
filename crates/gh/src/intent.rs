@@ -260,9 +260,8 @@ pub fn resolve(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Begun {
     pub change: Change,
-    /// Written now: a refusal of this attempt's request deletes it (row 2). An intent found
-    /// there, a previous attempt's, may have a request in even when it is not `sent` (the
-    /// attempt may have stopped between its request and recording it): kept (row 2a).
+    /// Written by this attempt. A recovered intent can still prove no earlier
+    /// request went out if it retains its pre-dispatch marker.
     pub fresh: bool,
 }
 
@@ -413,11 +412,10 @@ pub(crate) fn failed_poll(p: &Progress, res: &Merge, refused: bool) -> Change {
     }
 }
 
-/// Rows 2, 2a and 6, on the verdict REFUSED only (rule 9: open, nothing claimed): the
-/// intent goes when it is `fresh` (this attempt's) and no request of it may be in, or when
-/// GitHub failed the very request it records (`uuid`); a refusal or failure of another
-/// request says nothing about the recorded one.
-pub fn refused(p: &Progress, res: &Merge, fresh: bool) -> Change {
+/// Rows 2, 2a and 6, after read-back confirms refusal. A definitive refusal
+/// retires the first submission even if a prior attempt wrote the intent.
+/// An uncertain earlier submission still needs its own recorded poll result.
+pub fn refused(p: &Progress, res: &Merge, first_request: bool) -> Change {
     match res {
         // Row 6: a poll of the recorded request said it failed (and the read after it shows
         // the pull request open: this verdict). A PUT's answer naming that id is not a poll.
@@ -425,7 +423,7 @@ pub fn refused(p: &Progress, res: &Merge, fresh: bool) -> Change {
         // Row 2: this invocation's own first request refused (HTTP 4xx): nothing of the
         // intent is in. A success that says `failed` is no refusal: its id is recorded and
         // only its poll's failure retires the intent (row 6; r5's finding 8 on #257).
-        Merge::Refused { .. } if fresh && !p.sent => Change::Delete,
+        Merge::Refused { .. } if first_request && !p.sent => Change::Delete,
         _ => Change::Keep,
     }
 }
@@ -944,7 +942,7 @@ mod tests {
             Change::Write(p) => assert_eq!((p.sent, p.uuid), (true, None)),
             c => panic!("{c:?}"),
         }
-        // Row 2: refused, new and this attempt's: deleted. Recovered (not fresh): kept.
+        // Row 2: first request refused, including after a confirmed unsent restart.
         // Row 2a: sent: kept. Row 6: its own poll failed: retired.
         assert_eq!(super::refused(&new, &refused, true), Change::Delete);
         // r5's finding 8 on #257: an answer to the request (not a poll) that says `failed`

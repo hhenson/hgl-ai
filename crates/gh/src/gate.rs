@@ -3003,6 +3003,9 @@ async fn merge_step<F: Forge>(
     }
     let until = merge::until(tokio::time::Instant::now(), opts.merge_until, lease);
     let target = LandingTarget::new(s, repo, number, head)?;
+    // A restart may be about to make the first request on a recovered intent.
+    // Remember that proof before dispatch clears it in the durable record.
+    let first_request = rec.as_ref().is_some_and(|p| p.pre_dispatch && !p.sent);
     let (submission, approval_id) = match Box::pin(merge::approved_request_with(
         forge,
         &target,
@@ -3186,7 +3189,7 @@ async fn merge_step<F: Forge>(
         // credentials and a rate limit the caller's.
         v @ Landing::Refused(_) => {
             if let Some(p) = record.as_ref() {
-                settle(&intent::refused(p, &res, begun.fresh)).await?;
+                settle(&intent::refused(p, &res, first_request)).await?;
             }
             match stop {
                 Some(stop) => Err(stop.into_error()),
