@@ -356,7 +356,11 @@ pub(super) async fn predict_position(
     token: Option<&str>,
 ) -> Result<Prediction> {
     let dir = fetch_commits(url, &[head, ahead], token).await?;
-    let path = dir.path();
+    predict_in(dir.path(), head, ahead).await
+}
+
+/// As `predict_position` for a scratch repository that already has both commits.
+pub(crate) async fn predict_in(path: &Path, head: &str, ahead: &str) -> Result<Prediction> {
     let ancestor = run(path, &["merge-base", "--is-ancestor", ahead, head], None).await?;
     match ancestor.status.code() {
         Some(0) => return Ok(Prediction::Contained),
