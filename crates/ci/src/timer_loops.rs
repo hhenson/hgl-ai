@@ -481,8 +481,8 @@ const ALLOWED_WAITS: &[(&str, &str, &str)] = &[
     ),
     (
         "crates/install/src/server.rs",
-        "run_hub",
-        "hub process restart backoff",
+        "provision_locked",
+        "hub start: registry lock wait and provisioning retry (run_hub)",
     ),
     (
         "crates/install/src/service/ab_units.rs",
