@@ -23,7 +23,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use hgl_ai_bus::{Bus, BusError, Lease};
+use hgl_ai_bus::{Bus, BusError, LandingBuildFence, Lease};
 use hgl_ai_proto::{check_state_key, land_lock_key};
 use tokio::sync::{Mutex, oneshot};
 use tokio::task::JoinHandle;
@@ -54,6 +54,8 @@ pub struct LandLock {
 
 /// The holder's fence over `landing.<repo>.`.
 struct Fence {
+    /// The same ownership transition fences release writes in HGL_BUILD.
+    build: LandingBuildFence,
     /// `landing.<repo>.`
     prefix: String,
     /// [`probe_key`]
@@ -241,9 +243,10 @@ impl LandLock {
             "locks": self.identity.to_string(),
         })
         .to_string();
-        let mut token = None;
+        let mut installed = None;
         for _ in 0..EPOCH_ATTEMPTS {
             let (cur, rev) = bus.state_last(&key).await?;
+            let build_rev = bus.build_revision(&LandingBuildFence::key(repo)).await?;
             // After the read: the lease, in its own bucket, confirmed ours.
             if !self.shared.refresh().await? {
                 return Err(Error::LeaseLost(format!(
@@ -260,16 +263,23 @@ impl LandLock {
                     self.name, self.generation
                 )));
             }
+            // Install the build fence first. Even an ordinary landing must
+            // displace a paused importer or bump before it can advance main.
+            let build = match LandingBuildFence::install(bus, repo, &epoch, build_rev).await {
+                Ok(build) => build,
+                Err(BusError::Conflict { .. }) => continue,
+                Err(e) => return Err(e.into()),
+            };
             match bus.state_replace(&key, &epoch, rev).await {
                 Ok(seq) => {
-                    token = Some(seq);
+                    installed = Some((seq, build));
                     break;
                 }
                 Err(BusError::Conflict { .. }) => continue,
                 Err(e) => return Err(e.into()),
             }
         }
-        let Some(token) = token else {
+        let Some((token, build)) = installed else {
             return Err(Error::LeaseLost(format!(
                 "{}: {key} kept changing while the epoch was installed; not installed",
                 self.name
@@ -278,6 +288,7 @@ impl LandLock {
         let probe = probe_key(repo);
         bus.fence_check(&filter, &probe).await?;
         Ok(Fence {
+            build,
             prefix,
             probe,
             identity: self.identity,
@@ -545,6 +556,13 @@ impl crate::guard::LeaseCheck for LandLock {
 }
 
 impl crate::release::ReleaseLock for LandLock {
+    fn build_fence(&self) -> Result<&LandingBuildFence> {
+        self.fence
+            .as_ref()
+            .map(|f| &f.build)
+            .ok_or_else(|| crate::invalid(format!("{} is not a landing lock", self.name)))
+    }
+
     async fn release(self) {
         LandLock::release(self).await
     }

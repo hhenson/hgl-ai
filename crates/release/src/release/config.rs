@@ -44,7 +44,7 @@ pub async fn import_config(
         .await?;
     let result = async {
         lock.confirm("importing the release configuration").await?;
-        let revision = match bus.build_update(&key, bytes, expected).await {
+        let revision = match lock.build_fence()?.update(bus, &key, bytes, expected).await {
             Err(conflict @ BusError::Conflict { .. }) => match bus.build_get(&key).await? {
                 Some(entry) if entry.value == bytes => entry.revision,
                 _ => return Err(conflict.into()),

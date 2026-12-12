@@ -1013,6 +1013,13 @@ triggers dismissal of the gate's identified approval for the old commit.
 Only the approval, merge, and dismissal of that stale approval use the
 owner's token. Reads and bookkeeping use the bot.
 
+Every landing lock first installs its epoch in `HGL_BUILD/landing.<repo>` (lowercase
+repository), using the revision read before lease confirmation. Release imports and
+the bump report with its status cursor check this epoch and their target revision
+against one `HGL_BUILD` stream sequence. A publish asserts that sequence with
+`Nats-Expected-Last-Sequence`. A conflict requires a fresh snapshot of both keys.
+Thus a successor fences those writes before it can prepare a tag or move main.
+
 The landing lock fences the landing record (hgl-ai#123, the fencing design). Taking it
 writes the epoch `landing.<repo>.e`; that write's sequence is the holder's token. A lease
 is bound to the identity of the `HGL_LOCKS` it was taken in, its stream's creation time

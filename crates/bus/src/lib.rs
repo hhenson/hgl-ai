@@ -114,8 +114,8 @@ pub use builder::{
 mod release_fence;
 use hgl_ai_proto::build::KV_VERDICTS;
 pub use release_fence::{
-    ReleaseBackEpoch, ReleaseBackFence, release_back_claim_key, release_back_epoch_key,
-    release_back_lease_key, validate_fork_binding,
+    LandingBuildFence, ReleaseBackEpoch, ReleaseBackFence, release_back_claim_key,
+    release_back_epoch_key, release_back_lease_key, validate_fork_binding,
 };
 
 #[derive(Debug, thiserror::Error)]

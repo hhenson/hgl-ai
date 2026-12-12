@@ -7,6 +7,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
+use tokio::sync::Notify;
 
 use super::{bus, hub};
 use crate::{
@@ -66,6 +67,8 @@ struct Remote {
     approved: bool,
     orphan_closed: bool,
     main_moved: bool,
+    later_main: Option<&'static str>,
+    preparing: Option<Arc<(Notify, Notify)>>,
     fail_workflow: bool,
     wrong_formula: bool,
     missing_vars: bool,
@@ -150,6 +153,11 @@ impl Gh for Github {
         let bus = guard.bus().unwrap();
         let key = release::config_key("tool");
         let before = bus.build_get(&key).await?.unwrap().revision;
+        let preparing = self.0.lock().unwrap().preparing.take();
+        if let Some(preparing) = preparing {
+            preparing.0.notify_one();
+            preparing.1.notified().await;
+        }
         let changed = CONFIG.replace("10m", "12m");
         let result = super::import_config(bus, "Tool", &changed).await;
         assert!(matches!(result, Err(Error::Locked(_))), "{result:?}");
@@ -219,7 +227,7 @@ impl Gh for Github {
             match route {
                 "user" => json!({"login":self.1}),
                 "git/ref/heads/main" => {
-                    json!({"object":{"sha":if !tap && (r.merges>0 || r.main_moved){MERGE}else{BASE}}})
+                    json!({"object":{"sha":if !tap && (r.merges>0 || r.main_moved){r.later_main.unwrap_or(MERGE)}else{BASE}}})
                 }
                 x if x.starts_with("git/ref/heads/release-bump/") && r.refs > 0 => {
                     json!({"object":{"sha":HEAD}})
@@ -565,10 +573,56 @@ async fn recover() {
             "M is recorded for FORGE-17 and the version stays open"
         );
     }
-    let error = run_bump(&gh, &fleet, &s, &b, options(&config, rev), never_land)
-        .await
-        .unwrap_err()
-        .to_string();
+    // Pause a real import after its successful confirmation. Give the
+    // successor the lease and run it through the last revision check.
+    let confirmed = Notify::new();
+    let resume = Notify::new();
+    let locks = CheckpointLocks {
+        bus: &b,
+        step: Step::Import(&confirmed, &resume),
+    };
+    let replacement = CONFIG.replace("10m", "12m");
+    let mut import = Box::pin(release::import_config(
+        &b,
+        &s,
+        &locks,
+        "Tool",
+        &replacement,
+        false,
+    ));
+    tokio::select! {
+        result = &mut import => panic!("import did not pause: {result:?}"),
+        () = confirmed.notified() => {}
+    }
+    let preparing = Arc::new((Notify::new(), Notify::new()));
+    gh.0.lock().unwrap().preparing = Some(preparing.clone());
+    let mut successor = Box::pin(run_bump(
+        &gh,
+        &fleet,
+        &s,
+        &b,
+        options(&config, rev),
+        never_land,
+    ));
+    tokio::select! {
+        result = &mut successor => panic!("bump did not reach tag preparation: {result:?}"),
+        () = preparing.0.notified() => {}
+    }
+    resume.notify_one();
+    let result = import.await;
+    assert!(
+        matches!(
+            result,
+            Err(Error::Bus(hgl_ai_bus::BusError::LeaseLost { .. }))
+        ),
+        "{result:?}"
+    );
+    assert_eq!(
+        b.build_get("release.tool").await.unwrap().unwrap().revision,
+        rev
+    );
+    preparing.1.notify_one();
+    let error = successor.await.unwrap_err().to_string();
     assert!(
         error.contains("tag push failed") && !error.contains("ghp_"),
         "{error}"
@@ -649,7 +703,8 @@ async fn recover() {
             v["done"] == false && v["report"].is_object()
         })
         .unwrap();
-    b.build_update("bump.tool", &before.value, history.last().unwrap().revision)
+    let pending = b
+        .build_update("bump.tool", &before.value, history.last().unwrap().revision)
         .await
         .unwrap();
     let restarted = bus(&h).await;
@@ -663,6 +718,22 @@ async fn recover() {
         merge: None,
         ..options(&active, revision)
     };
+    for opts in [
+        bump::Execution {
+            merge: Some("other"),
+            ..retry()
+        },
+        bump::Execution {
+            merge_tap: true,
+            ..retry()
+        },
+    ] {
+        let error = run_bump(&gh, &fleet, &s, &restarted, opts, never_land)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("status replay"), "{error}");
+        assert_eq!(b.build_revision("bump.tool").await.unwrap(), pending);
+    }
     assert_eq!(
         run_bump(&gh, &fleet, &s, &restarted, retry(), never_land)
             .await
@@ -779,10 +850,10 @@ async fn assets_only_release_loses_landing_lease_during_verification() {
         );
     }
 
-    // Also displace the holder at its last lease check, after the tag
-    // read. On success inspect the durable verdict *before* release.
-    for displace in [true, false] {
-        let locks = CheckpointLocks { bus: &b, displace };
+    // Displace the holder on either side of its last successful lease
+    // check. On success inspect the durable verdict *before* release.
+    for step in [Step::Before, Step::After(&remote), Step::Success] {
+        let locks = CheckpointLocks { bus: &b, step };
         let gh = client("hhenson", "never");
         let opts = bump::Execution {
             merge: None,
@@ -795,8 +866,19 @@ async fn assets_only_release_loses_landing_lease_during_verification() {
             async |_, _| panic!("repeated landing"),
         );
         let result = Box::pin(bump::execute(&gh, &fleet, &fleet, &s, &b, opts, hooks)).await;
-        if displace {
-            assert!(matches!(result, Err(Error::LeaseLost(_))), "{result:?}");
+        if !matches!(step, Step::Success) {
+            if matches!(step, Step::After(_)) {
+                assert_eq!(remote.lock().unwrap().later_main.take(), Some(TREE));
+                assert!(
+                    matches!(
+                        result,
+                        Err(Error::Bus(hgl_ai_bus::BusError::LeaseLost { .. }))
+                    ),
+                    "{result:?}"
+                );
+            } else {
+                assert!(matches!(result, Err(Error::LeaseLost(_))), "{result:?}");
+            }
             assert_eq!(
                 b.build_get("bump.tool").await.unwrap().unwrap().revision,
                 rev
@@ -817,9 +899,17 @@ async fn assets_only_release_loses_landing_lease_during_verification() {
 }
 
 #[derive(Clone, Copy)]
+enum Step<'a> {
+    Import(&'a Notify, &'a Notify),
+    Before,
+    After(&'a Mutex<Remote>),
+    Success,
+}
+
+#[derive(Clone, Copy)]
 struct CheckpointLocks<'a> {
     bus: &'a hgl_ai_bus::Bus,
-    displace: bool,
+    step: Step<'a>,
 }
 
 struct CheckpointLock<'a>(crate::lock::LandLock, Option<CheckpointLocks<'a>>);
@@ -865,10 +955,10 @@ impl crate::guard::LeaseCheck for CheckpointLock<'_> {
         before: &'a str,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
         Box::pin(async move {
-            if let Some(test) = self.1
-                && test.displace
-                && before == "recording the release report"
-            {
+            let Some(test) = self.1 else {
+                return self.0.confirm(before).await;
+            };
+            let displace = async || -> Result<()> {
                 let key = "lock.land.tool";
                 let holder = test.bus.lock_get(key).await?.unwrap().holder;
                 test.bus
@@ -876,16 +966,45 @@ impl crate::guard::LeaseCheck for CheckpointLock<'_> {
                     .await?
                     .release()
                     .await?;
+                Ok(())
+            };
+            if matches!(test.step, Step::Before) && before == "recording the release report" {
+                displace().await?;
             }
-            self.0.confirm(before).await
+            self.0.confirm(before).await?;
+            match (test.step, before) {
+                (Step::Import(confirmed, resume), "importing the release configuration") => {
+                    displace().await?;
+                    confirmed.notify_one();
+                    resume.notified().await;
+                }
+                (Step::After(remote), "recording the release report") => {
+                    displace().await?;
+                    let next = crate::lock::LandLock::acquire(
+                        test.bus,
+                        "tool",
+                        "next landing",
+                        Duration::ZERO,
+                    )
+                    .await?;
+                    remote.lock().unwrap().later_main = Some(TREE);
+                    next.release().await;
+                }
+                _ => {}
+            }
+            Ok(())
         })
     }
 }
 
 impl release::ReleaseLock for CheckpointLock<'_> {
+    fn build_fence(&self) -> Result<&hgl_ai_bus::LandingBuildFence> {
+        self.0.build_fence()
+    }
+
     async fn release(self) {
         if let Some(test) = self.1
-            && !test.displace
+            && matches!(test.step, Step::Success)
         {
             let entry = test.bus.build_get("bump.tool").await.unwrap().unwrap();
             let record: Value = serde_json::from_slice(&entry.value).unwrap();

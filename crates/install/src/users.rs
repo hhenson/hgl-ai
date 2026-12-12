@@ -1028,6 +1028,7 @@ mod tests {
         assert_eq!(
             writes(Role::Seat),
             [
+                "$KV.HGL_BUILD.landing.>",
                 "$KV.HGL_BUILD.run.>",
                 "$KV.HGL_ENDED.>",
                 "$KV.HGL_HOSTS.>",
@@ -1054,7 +1055,7 @@ mod tests {
         );
         let mut lander = writes(Role::Seat);
         lander.splice(
-            0..0,
+            1..1,
             [
                 "$KV.HGL_BUILD.recipe.>".into(),
                 "$KV.HGL_BUILD.release-back-epoch.>".into(),
@@ -1087,7 +1088,7 @@ mod tests {
         // The controller's account is a seat's plus review imports (hgl-ai#866); unlike the
         // controller bridge it holds no release authority, and no active recipe write.
         let mut controller = writes(Role::Seat);
-        controller.insert(0, "$KV.HGL_BUILD.review-recipe.>".into());
+        controller.insert(1, "$KV.HGL_BUILD.review-recipe.>".into());
         // It resolves review threads: FORGE-5's finding records (hgl-ai#833).
         let at = controller
             .iter()

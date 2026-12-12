@@ -15,6 +15,9 @@ use crate::{Result, Settings, invalid, short};
 
 /// A held hub lock that confirms its lease before writes and releases cleanly when done.
 pub trait ReleaseLock: LeaseCheck {
+    /// Only a landing lease carries an epoch in the release record's stream.
+    fn build_fence(&self) -> Result<&hgl_ai_bus::LandingBuildFence>;
+
     fn release(self) -> impl std::future::Future<Output = ()> + Send;
 }
 
@@ -433,6 +436,10 @@ mod tests {
         }
 
         impl ReleaseLock for DummyLock {
+            fn build_fence(&self) -> Result<&hgl_ai_bus::LandingBuildFence> {
+                panic!("release watch never writes build records")
+            }
+
             async fn release(self) {}
         }
 

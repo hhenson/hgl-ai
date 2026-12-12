@@ -252,9 +252,20 @@ impl Journal<'_> {
     }
 
     async fn save(&mut self, record: &Record) -> Result<()> {
+        self.write(record, None).await
+    }
+
+    async fn write(
+        &mut self,
+        record: &Record,
+        fence: Option<&hgl_ai_bus::LandingBuildFence>,
+    ) -> Result<()> {
         let bytes =
             serde_json::to_vec(record).map_err(|_| invalid("cannot encode release progress"))?;
-        self.rev = self.bus.build_update(&self.key, &bytes, self.rev).await?;
+        self.rev = match fence {
+            Some(fence) => fence.update(self.bus, &self.key, &bytes, self.rev).await?,
+            None => self.bus.build_update(&self.key, &bytes, self.rev).await?,
+        };
         Ok(())
     }
 }
@@ -474,6 +485,11 @@ async fn run<G: Gh, L: LockAcquire, P: LandingProgress>(
     if let Some(r) = saved.take_if(|r| !r.done && r.report.is_some()) {
         if r.name != name {
             return Err(invalid("an unfinished release requires its original name"));
+        }
+        if opts.merge.is_some() || opts.merge_tap {
+            return Err(invalid(
+                "release status replay cannot merge taps. Rerun gh bump without --merge or --merge-tap",
+            ));
         }
         return finish_status(&mut journal, r, s, guard).await;
     }
@@ -1041,7 +1057,7 @@ impl<G: Gh> Operation<'_, G> {
             release_guard
                 .confirm_lock("recording the release report")
                 .await?;
-            journal.save(r).await
+            journal.write(r, Some(tag_lock.build_fence()?)).await
         }
         .await;
         tag_lock.release().await;

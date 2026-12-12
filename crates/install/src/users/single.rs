@@ -199,6 +199,7 @@ pub fn permissions(role: Role) -> Option<Permissions> {
             allow.push(format!("{}.>", hgl_ai_proto::turns::TURNS_PREFIX));
             // `HGL_BUILD`: run summaries, and active configuration for the dedicated lander.
             allow.push(format!("$KV.{KV_BUILD}.run.>"));
+            allow.push(format!("$KV.{KV_BUILD}.landing.>"));
             if role == Role::Lander {
                 allow.extend([
                     format!("$KV.{KV_BUILD}.recipe.>"),
