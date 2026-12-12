@@ -594,10 +594,10 @@ mod tests {
         assert!(permissions(Role::Admin).is_none());
     }
 
-    /// hgl-ai#728 phase 3: a bridge publishes one record per captured turn, and only the
-    /// console's hub user reads them.
+    /// hgl-ai#728 phase 3: a bridge publishes one record per captured turn. The console,
+    /// the controller and the coordinator read them (hgl-ai#1861), and only read.
     #[test]
-    fn turn_records_are_published_by_bridges_and_read_by_the_console_only() {
+    fn turn_records_are_published_by_bridges_and_read_by_three_roles() {
         assert!(
             permissions(Role::Seat)
                 .unwrap()
@@ -625,14 +625,47 @@ mod tests {
                 .iter()
                 .any(|a| a.starts_with("hgl.turns."))
         );
-        for role in [Role::Viewer, Role::Coord, Role::Builder, Role::Slack] {
+        for role in [Role::Controller, Role::Coord] {
+            let p = permissions(role).unwrap();
+            for s in [
+                format!("$JS.API.CONSUMER.CREATE.{STREAM_TURNS}"),
+                format!("$JS.API.CONSUMER.MSG.NEXT.{STREAM_TURNS}.*"),
+            ] {
+                assert!(p.publish_allow.contains(&s), "{role} {s}");
+            }
+        }
+        for role in [
+            Role::Seat,
+            Role::Lander,
+            Role::Viewer,
+            Role::Builder,
+            Role::Slack,
+        ] {
             let p = permissions(role).unwrap();
             assert!(
                 !p.publish_allow.iter().any(|a| a.contains("HGL_TURNS")),
                 "{role}"
             );
         }
-        assert!(stream_reads(Role::Console).contains(STREAM_TURNS));
+        // The account layout agrees, and the readers gain no write.
+        let turns = access_table()
+            .into_iter()
+            .find(|r| matches!(&r.target, Target::Stream(s) if s == STREAM_TURNS))
+            .expect("no row for the turn records");
+        for role in Role::ALL.into_iter().filter(|r| *r != Role::Admin) {
+            assert_eq!(
+                turns.of(role),
+                if matches!(role, Role::Console | Role::Controller | Role::Coord) {
+                    Access::R
+                } else {
+                    Access::No
+                },
+                "{role}"
+            );
+        }
+        for role in [Role::Console, Role::Controller, Role::Coord] {
+            assert!(stream_reads(role).contains(STREAM_TURNS), "{role}");
+        }
         assert!(!stream_reads(Role::Viewer).contains(STREAM_TURNS));
         assert!(
             role_services(Role::Console)

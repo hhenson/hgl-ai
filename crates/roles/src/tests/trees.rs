@@ -835,7 +835,7 @@ async fn adoption_lookup_errors_and_hold_keep_tree_blocked() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn unproven_task_branch_blocks_adoption_before_and_after_turn() {
+async fn unproven_task_branch_is_registered_only_by_the_turn_that_pushed_it() {
     struct Proof {
         old: String,
         head: String,
@@ -904,8 +904,15 @@ async fn unproven_task_branch_blocks_adoption_before_and_after_turn() {
             })
             .await;
         }
-        assert_eq!(hgl_ai_tree::read_task(&dir).unwrap().branch, before.branch);
-        assert_eq!(h.bus.trees()["build-1.w1.demo-231"].branch, before.branch);
+        // The turn that pushed the task's own new branch registers it (hgl-ai#1859); a
+        // branch already there before the turn still needs its proof.
+        let want = if at_end {
+            Some("codex/q231-new".to_string())
+        } else {
+            before.branch.clone()
+        };
+        assert_eq!(hgl_ai_tree::read_task(&dir).unwrap().branch, want);
+        assert_eq!(h.bus.trees()["build-1.w1.demo-231"].branch, want);
         stop(tx, j).await;
     }
 }
