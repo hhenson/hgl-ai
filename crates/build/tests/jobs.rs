@@ -5020,6 +5020,42 @@ async fn a_drain_records_new_builds_and_starts_them_on_resume() {
     r.stop().await;
 }
 
+/// The live gate can close even after the last read before the Running CAS.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_drain_during_the_running_claim_keeps_the_job_queued() {
+    let Some(r) = Rig::start().await else { return };
+    store::recipe_put(&r.bus, &queue_recipe(&r.root), None)
+        .await
+        .unwrap();
+    until("the builder did not register", || async {
+        r.bus.builders().await.unwrap().iter().any(|b| b.ready())
+    })
+    .await;
+    let j = step_job(&r, "20261212-120002-bbbbbb", "quick");
+    store::run_put(&r.bus, &hgl_ai_build::request::queued(&j, &r.lane.record()))
+        .await
+        .unwrap();
+    let pause = r
+        .bus
+        .pause_write_fixture(&hgl_ai_proto::build::run_key(&j.id), 0);
+    r.send(&j).await;
+    tokio::time::timeout(Duration::from_secs(60), pause.wait())
+        .await
+        .unwrap();
+    let gate = service::gate_key("lab1");
+    r.bus.state_put(&gate, "drain").await.unwrap();
+    pause.wait().await;
+    until("the claim did not return to the drained queue", || async {
+        queued(&r, &j.id).await == Some((1, "the builder is draining".into()))
+    })
+    .await;
+    assert!(marks(&r).is_empty());
+    r.bus.state_del(&gate).await.unwrap();
+    assert_eq!(r.receipt(&j.id).await.status, BuildStatus::Pass);
+    assert_eq!(marks(&r), [format!("quick {}", j.id)]);
+    r.stop().await;
+}
+
 /// hgl-ai#1530 r23, on a handover (two slots, no pool). The outgoing builder runs X1 and
 /// X2 and holds A, sent after them. Retirement returns A, which a former process then
 /// takes. The incoming builder holds B, sent later. B waits for A when X1 ends and is

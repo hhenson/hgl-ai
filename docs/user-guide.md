@@ -312,8 +312,8 @@ hgl-ai build list --failed
 A host missing from `hosts` has no running bridge, or cannot reach the hub.
 
 Use `hgl-ai builder drain <label>` to finish running jobs and queue new ones.
-Start queued work with `hgl-ai builder resume <label>`. To stop the whole fleet taking new work,
-ask the controller to set `drain` mode.
+Start queued work with `hgl-ai builder resume <label>`. Fleet-wide `drain` mode
+pauses build starts on all builders. They still accept requests into their queues.
 
 ### Doctor
 

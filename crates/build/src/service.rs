@@ -1559,12 +1559,8 @@ async fn lane_loop(
             .filter(|_| !paused);
         // A submission can see a drain before the next heartbeat, even while
         // this lane is in a pull. Check before starting, including subscribers.
-        if next.is_some() {
-            let gate = Box::pin(read_gate(&bus, &lane.label)).await;
-            if gate != Gate::Active {
-                *lane.gate.lock().unwrap_or_else(|e| e.into_inner()) = gate;
-                continue;
-            }
+        if next.is_some() && !Box::pin(can_start(&bus, &lane)).await {
+            continue;
         }
         let Some(Held {
             d,
@@ -2124,6 +2120,15 @@ async fn reconcile_runs(
     Ok(())
 }
 
+async fn can_start(bus: &Bus, lane: &Lane) -> bool {
+    let gate = read_gate(bus, &lane.label).await;
+    if gate != Gate::Active {
+        *lane.gate.lock().unwrap_or_else(|e| e.into_inner()) = gate;
+        return false;
+    }
+    lane.gate() == Gate::Active
+}
+
 async fn read_gate(bus: &Bus, label: &str) -> Gate {
     let Ok(own) = bus.state_get(&gate_key(label)).await else {
         return Gate::Draining;
@@ -2436,14 +2441,35 @@ async fn run_job(
                         Ok(false) => return Err(JobOutcome::Done),
                         Err(_) => return Err(JobOutcome::Retry),
                     }
-                    store::run_update_revision(bus, &s0, revision)
-                        .await
-                        .map_err(|e| {
-                            tracing::warn!("claiming build {}: {e}", job.id);
-                            // The write may have landed: the hub can show the build running.
-                            mark_requeued(&log_dir);
-                            JobOutcome::Retry
-                        })
+                    // Gate and run live in different buckets. Check on both
+                    // sides of the claim and undo only our own write if drain
+                    // arrived while the CAS was in flight.
+                    let claimed = if Box::pin(can_start(bus, lane)).await {
+                        let rev = store::run_update_revision(bus, &s0, revision)
+                            .await
+                            .map_err(|e| {
+                                tracing::warn!("claiming build {}: {e}", job.id);
+                                // The write may have landed: the hub can show the build running.
+                                mark_requeued(&log_dir);
+                                JobOutcome::Retry
+                            })?;
+                        if Box::pin(can_start(bus, lane)).await {
+                            return Ok(());
+                        }
+                        rev
+                    } else {
+                        revision
+                    };
+                    let mut queued = match entry {
+                        Some((prev, _)) if prev.status == BuildStatus::Queued => prev,
+                        _ => crate::request::queued(job, &lane.record()),
+                    };
+                    queued.recipe_rev = queued.recipe_rev.or(s0.recipe_rev);
+                    if let Err(e) = store::run_update_revision(bus, &queued, claimed).await {
+                        tracing::warn!("returning build {} to the queue: {e}", job.id);
+                        mark_requeued(&log_dir);
+                    }
+                    Err(JobOutcome::Retry)
                 })
                 .await;
             match claimed {

@@ -322,8 +322,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   and `hgl-ai build wait ID` report progress and the summary. A long build costs an agent no
   tokens while it runs. Inside an agent turn a local `--detach` is refused (the bridge
   ends the turn's processes with it): `--platform P --detach` hands it to a builder.
-  Every `--platform P` request inside a turn returns once the builder records the job
-  (queued or started; an error when none does, hgl-ai#1530) and notifies that seat;
+  A `--platform P` request inside a turn returns once the builder records the job
+  or JetStream confirms a new submission during drain. The builder notifies that seat and
   its receipt resumes the existing task session with a rendered summary. Outside a turn the
   existing waiting behavior is unchanged.
 - **BUILD-6 — Elsewhere.** `--platform macos` (or `windows`) sends the build to a host of
@@ -428,9 +428,11 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   hub counts and the lane cannot account for keeps the oldest waiting. An inbox read
   never drops what it took: it bounds itself and
   returns those jobs on a stall or an error. `build run --platform P
-  --detach`, and a remote or worktree build inside a turn, return once the hub records the
-  job and fail when nothing records it within 60 s; the job may still start later. The
-  coordinator/lander comparison path still records its queued run before sending.
+  --detach`, and a remote or worktree build inside a turn, normally wait up to 60 s
+  for a run record. During drain a fresh JetStream publish acknowledgement returns
+  the job ID even when all 64 places are taken. Its position appears in `build status`
+  once the lane pulls it. The coordinator/lander comparison path still records
+  its queued run before sending.
   Every builder job's summary has `queued_ms`, from its note's stamp (whole seconds) to the
   start of execution; the builder record's `queue` and `hgl-ai builder list` show the last,
   mean and longest wait of its last 32 jobs.

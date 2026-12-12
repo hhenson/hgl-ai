@@ -1321,8 +1321,8 @@ async fn run_worktree(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     // Cancellation during publish is ambiguous too. From here only a
     // confirmed rejection can retire the input before the builder does.
     discard.retain();
-    match bus.send_tracked(&note).await {
-        Ok(_) => {}
+    let sent = match bus.send_tracked(&note).await {
+        Ok(sent) => sent,
         Err(hgl_ai_bus::NoteSendError::Rejected(e)) => {
             drop(hgl_ai_build::worktree::ConsumedSnapshot::of(
                 snapshot.source.parent(),
@@ -1336,8 +1336,8 @@ async fn run_worktree(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
                 b.label
             );
         }
-    }
-    await_record(&bus, &job, &b.label).await?;
+    };
+    await_record(&bus, &job, &b, sent).await?;
     if ctx.json {
         println!(
             "{}",
@@ -1453,9 +1453,11 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
             b.reason.as_deref().unwrap_or("no reason given")
         );
     }
-    hgl_ai_build::request::send(&bus, sender(&cfg)?, &b, &job).await?;
+    let note = hgl_ai_build::request::note(sender(&cfg)?, &b, &job)?;
+    job.check(&note).map_err(anyhow::Error::msg)?;
+    let sent = bus.send(&note).await?;
     if a.detach || turn {
-        await_record(&bus, &job, &b.label).await?;
+        await_record(&bus, &job, &b, sent).await?;
         if ctx.json {
             println!("{}", serde_json::json!({ "id": id, "builder": b.label }));
         } else {
@@ -1527,24 +1529,50 @@ const RECORD_WAIT: Duration = Duration::from_secs(60);
 /// How often [`await_record`] looks.
 const RECORD_POLL: Duration = Duration::from_millis(500);
 
-/// Return once the hub records build `id`, queued or started; fail when no builder has
-/// recorded it within [`RECORD_WAIT`], rather than report it sent.
-async fn await_record(bus: &Bus, job: &BuildJob, builder: &str) -> anyhow::Result<()> {
-    recorded_within(&job.id, builder, || async {
-        let Some(s) = store::run_get(bus, &job.id).await? else {
-            return Ok(false);
-        };
-        anyhow::ensure!(
-            s.builder_job
-                && s.id == job.id
-                && s.repo == job.repo
-                && s.head.as_ref() == Some(&job.head)
-                && s.base == job.base
-                && s.worktree == job.worktree
-                && s.requester.as_ref() == Some(&job.requester),
-            "the recorded build belongs to another request"
-        );
-        Ok(s.status != BuildStatus::Queued || s.queue_position.is_some())
+/// An active lane must record the job. During drain its bounded queue can
+/// stay full until resume. A fresh JetStream publish ACK proves this exact
+/// request is durable even before the lane can assign a queue position.
+async fn await_record(
+    bus: &Bus,
+    job: &BuildJob,
+    builder: &hgl_ai_proto::build::BuilderRecord,
+    sent: hgl_ai_bus::SendReceipt,
+) -> anyhow::Result<()> {
+    let fresh = sent.seq > 0 && !sent.duplicate;
+    let mut recheck = tokio::time::Instant::now() + Duration::from_secs(5);
+    recorded_within(&job.id, &builder.label, || {
+        let check_drain = tokio::time::Instant::now() >= recheck;
+        if check_drain {
+            recheck = tokio::time::Instant::now() + Duration::from_secs(5);
+        }
+        async move {
+            if let Some(s) = store::run_get(bus, &job.id).await? {
+                anyhow::ensure!(
+                    s.builder_job
+                        && s.id == job.id
+                        && s.repo == job.repo
+                        && s.head.as_ref() == Some(&job.head)
+                        && s.base == job.base
+                        && s.worktree == job.worktree
+                        && s.requester.as_ref() == Some(&job.requester),
+                    "the recorded build belongs to another request"
+                );
+                if s.status != BuildStatus::Queued || s.queue_position.is_some() {
+                    return Ok(true);
+                }
+            }
+            let draining = builder.state == "draining"
+                || check_drain && Box::pin(bus.builders()).await.is_ok_and(|lanes| {
+                    lanes.iter().any(|b| b.inbox == builder.inbox && b.state == "draining")
+                });
+            if fresh && draining {
+                eprintln!(
+                    "hgl-ai: build {} queued in {}'s inbox during drain. Its position will appear when the builder takes it.",
+                    job.id, builder.label
+                );
+            }
+            Ok(fresh && draining)
+        }
     })
     .await
 }
