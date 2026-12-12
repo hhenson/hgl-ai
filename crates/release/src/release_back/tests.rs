@@ -249,6 +249,29 @@ fn run_git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8(out.stdout).unwrap().trim().to_string()
 }
 
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn evicted_release_revision_recovers_the_checked_base_not_the_new_import() {
+    let fork = GitFixture::new("config");
+    let original = include_str!("../../../../release.toml");
+    let base = fork.commit_file("release.toml", original, "checked configuration");
+    fork.commit_file(
+        "release.toml",
+        &original.replace("merge = false", "merge = true"),
+        "later defaults",
+    );
+    let endpoint = GitEndpoint::unauthenticated(fork.url());
+    let recovered = super::git::ReleaseWorkspace::release_config_at_base(&endpoint, &base)
+        .await
+        .unwrap();
+    assert_eq!(recovered, original);
+    assert!(
+        super::git::ReleaseWorkspace::release_config_at_base(&endpoint, &"a".repeat(40))
+            .await
+            .is_err()
+    );
+}
+
 /// Scripted `ReleaseForgePort` backed by local bare repositories and an in-memory PR table.
 struct ScriptedPort {
     urls: BTreeMap<String, String>,

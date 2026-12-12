@@ -3965,6 +3965,11 @@ hdr() {{
 }}
 MAIN_SHA="$(cat "{main_sha}")"
 case "$*" in
+  *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/installation/repositories?per_page=2")
+    hdr
+    test "${{GH_ENTERPRISE_TOKEN:-}}" = "fixture-tap-fleet"
+    printf '{{"total_count":1,"repositories":[{{"full_name":"ent-owner/tap-other"}}]}}'
+    ;;
   *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/user")
     hdr
     if [ "${{GH_ENTERPRISE_TOKEN:-}}" = "release-ent-owner-tok" ]; then

@@ -3,6 +3,10 @@ use std::sync::Mutex;
 
 use super::*;
 use crate::exec::{BranchUpdate, BranchUpdated, Output};
+use crate::release_back::{
+    store::{MemoryReleaseStore, ReleaseStore},
+    version::{VersionRecord, VersionTapJournal},
+};
 use crate::testutil::settings;
 
 const BASE: &str = "1111111111111111111111111111111111111111";
@@ -20,6 +24,8 @@ enum Case {
     OwnerMerge,
     LostReadback,
     LostPushReply,
+    ResavedIntent,
+    ReplacedIntent,
     WrongAuthor,
     OtherPath,
     StaleCheck,
@@ -50,24 +56,27 @@ struct Remote {
     case: Case,
     state: Mutex<State>,
     race: Option<tokio::sync::Barrier>,
-    saved: Mutex<Option<Value>>,
+    store: MemoryReleaseStore,
     files: Mutex<Option<(std::path::PathBuf, std::path::PathBuf)>>,
 }
 
-impl TapJournal for &Remote {
-    fn save_tap(
-        &mut self,
-        _: String,
-        value: Value,
-    ) -> crate::release_back::port::BoxFuture<'_, Result<()>> {
-        Box::pin(async move {
-            *self.saved.lock().unwrap() = Some(value);
-            Ok(())
-        })
-    }
-}
-
 impl Remote {
+    async fn version(&self) -> (VersionRecord, u64) {
+        self.store
+            .load_version("tool")
+            .await
+            .unwrap()
+            .unwrap_or_else(|| {
+                (
+                    serde_json::from_value(json!({
+                        "next":"1.0", "tag":"1.0", "release_commit":BASE,
+                        "publication":{"id":"version-1","tag":"1.0","release_commit":BASE,"stored_at":"fixture"}
+                    })).unwrap(),
+                    0,
+                )
+            })
+    }
+
     fn new(case: Case) -> Self {
         Self {
             case,
@@ -82,7 +91,7 @@ impl Remote {
                 formulas: vec![],
             }),
             race: None,
-            saved: Mutex::default(),
+            store: MemoryReleaseStore::new(),
             files: Mutex::default(),
         }
     }
@@ -120,8 +129,14 @@ impl Remote {
             digest: Some(DIGEST),
         };
         let interval = Duration::from_secs(10);
-        let saved = self.saved.lock().unwrap().clone();
-        let mut journal = self;
+        let (mut rec, mut rev) = self.version().await;
+        let saved = rec.rest.get("tap").cloned();
+        let mut journal = VersionTapJournal {
+            store: &self.store,
+            repo: "tool",
+            rec: &mut rec,
+            rev: &mut rev,
+        };
         tap.verify(
             self,
             &s,
@@ -169,7 +184,8 @@ impl Gh for Remote {
         let body = match route {
             p if p.starts_with("pulls?") => json!([{"number":8,"head":{"sha":head}}]),
             "pulls/8" => {
-                let reported = self.case == Case::FalseMerge || state.moves > 0;
+                // GitHub may still show the PR open after the push.
+                let reported = self.case == Case::FalseMerge;
                 let changed = self.case == Case::ChangedHead && !state.checked.is_empty();
                 let repo = json!({"full_name":"hhenson/packages"});
                 json!({
@@ -201,6 +217,11 @@ impl Gh for Remote {
                     return Err(invalid("remote diagnostic"));
                 }
                 json!({"object":{"sha":main}})
+            }
+            p if p == format!("compare/{HEAD}...{OWNER}?per_page=1") => {
+                let contains = state.moves > 0;
+                json!({"base_commit":{"sha":HEAD},"merge_base_commit":{"sha":if contains {HEAD} else {BASE}},
+                    "status":if contains {"ahead"} else {"diverged"}})
             }
             p if p == format!("compare/{main}...{head}?per_page=1") => {
                 let stale = main == OWNER && head == HEAD;
@@ -290,13 +311,31 @@ impl Gh for Remote {
                 "fixture-release"
             })
         );
-        let intent = self.saved.lock().unwrap().clone().unwrap();
+        let (mut record, revision) = self.version().await;
+        let intent = &record.rest["tap"];
         assert_eq!(intent["base"], update.expected);
         assert_eq!(intent["head"], update.commit.unwrap());
         assert_eq!(intent["confirmed"], false);
         assert_eq!(update.url, "https://github.com/hhenson/packages.git");
         assert_eq!(update.branch, "main");
         assert_eq!(guards.len(), 1);
+        if matches!(self.case, Case::ResavedIntent | Case::ReplacedIntent) {
+            // A second publisher checkpoints and then stops. The pusher's
+            // confirmation must lose its first CAS and reload the winner.
+            if self.case == Case::ReplacedIntent {
+                record.rest["tap"]["head"] = UPDATED.into();
+            } else {
+                record.publication.as_mut().unwrap().runs.push(73);
+            }
+            self.store
+                .save_version("tool", &record, revision)
+                .await
+                .unwrap();
+            assert!(matches!(
+                self.store.save_version("tool", &record, revision).await,
+                Err(Error::Bus(hgl_ai_bus::BusError::Conflict { .. }))
+            ));
+        }
         if let Some(barrier) = &self.race {
             barrier.wait().await;
         }
@@ -346,10 +385,7 @@ async fn readback_is_proof_even_with_lost_reply_and_restart_before_record() {
     let remote = Remote::new(Case::LostReadback);
     assert!(matches!(remote.run().await, Err(Error::LandingStopped(_))));
     assert_eq!(remote.run().await.unwrap(), 8);
-    assert_eq!(
-        remote.saved.lock().unwrap().as_ref().unwrap()["confirmed"],
-        true
-    );
+    assert_eq!(remote.version().await.0.rest["tap"]["confirmed"], true);
     remote.state.lock().unwrap().main = OWNER;
     assert_eq!(remote.run().await.unwrap(), 8);
     {
@@ -366,7 +402,10 @@ async fn readback_is_proof_even_with_lost_reply_and_restart_before_record() {
         uncertain.run().await,
         Err(Error::LandingStopped(_))
     ));
-    assert_eq!(uncertain.state.lock().unwrap().pushes, 1);
+    {
+        let s = uncertain.state.lock().unwrap();
+        assert_eq!((s.pushes, s.updates), (1, 0));
+    }
 
     let lost = Remote::new(Case::LostPushReply);
     assert_eq!(lost.run().await.unwrap(), 8);
@@ -374,6 +413,26 @@ async fn readback_is_proof_even_with_lost_reply_and_restart_before_record() {
     assert_eq!(lost.run().await.unwrap(), 8);
     assert_eq!(lost.state.lock().unwrap().pushes, 1);
     assert_eq!(lost.state.lock().unwrap().moves, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn readback_reconciles_only_the_same_intent_after_a_stale_cas() {
+    let remote = Remote::new(Case::ResavedIntent);
+    assert_eq!(remote.run().await.unwrap(), 8);
+    let (record, revision) = remote.version().await;
+    assert_eq!(revision, 3);
+    assert_eq!(record.publication.unwrap().runs, [73]);
+    assert_eq!(record.rest["tap"]["confirmed"], true);
+    remote.state.lock().unwrap().main = OWNER;
+    assert_eq!(remote.run().await.unwrap(), 8);
+    assert_eq!(remote.state.lock().unwrap().pushes, 1);
+
+    let other = Remote::new(Case::ReplacedIntent);
+    assert!(matches!(other.run().await, Err(Error::LandingStopped(_))));
+    let (record, revision) = other.version().await;
+    assert_eq!(revision, 2);
+    assert_eq!(record.rest["tap"]["head"], UPDATED);
+    assert_eq!(record.rest["tap"]["confirmed"], false);
 }
 
 #[tokio::test(start_paused = true)]

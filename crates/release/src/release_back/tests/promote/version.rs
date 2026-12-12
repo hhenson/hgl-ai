@@ -198,11 +198,13 @@ impl VersionPublicPort for ScriptedVersion {
         })
     }
 
-    fn preflight(&self, _: &str, record: &VersionRecord) -> Result<()> {
-        if record.rest.contains_key("missing_tap_grant") {
-            return Err(invalid("missing tap grant"));
-        }
-        Ok(())
+    fn preflight<'a>(&'a self, _: &'a str, record: &'a VersionRecord) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            if record.rest.contains_key("missing_tap_grant") {
+                return Err(invalid("missing tap grant"));
+            }
+            Ok(())
+        })
     }
 
     fn verify_publication<'a>(

@@ -153,11 +153,13 @@ pub(super) async fn validate_targets<G: Gh>(
                 ..
             } => {
                 let target = resolve_authorized_tap(gh, repo_target, s, repo)?;
-                crate::forge::github::app::TapAccess::load(
+                crate::forge::github::app::TapAccess::preflight(
+                    gh,
                     s,
                     &target.resolved,
                     r.merge_targets.contains(name),
-                )?;
+                )
+                .await?;
                 let _ =
                     render_tap_branch(branch.as_deref(), &s.branch_prefix, formula_name, &r.next)?;
                 let path = template

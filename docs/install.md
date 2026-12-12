@@ -167,7 +167,8 @@ Once, before the first release:
    write, Checks and Commit statuses read, and the release grant Contents write.
 
 Before `gh bump` and `gh release publish`, [refresh and install the grants](release-back-install.md#manual-publication).
-Repeat this step before retrying after an hour or an expired grant. Scheduled
+Both commands check each required installation grant against the configured tap
+before source writes. Refresh again before retrying after expiry (one hour). Scheduled
 release-back ticks refresh only source grants. The tap verifier rereads its
 files after each wait.
 
@@ -178,6 +179,8 @@ and checks, then advances tap `main` only from the verified base to that head.
 If another change lands first, rerun the release. The command updates a stale
 PR branch and verifies the new head before trying again. Publication at R
 uses the named configuration revision and merge choice recorded by the bump.
+If that revision has expired from hub history, publication reads `release.toml`
+from the recorded base on the working fork.
 If the command reports an incomplete tap landing, inspect the recorded base
 and head against tap history. A retry can confirm an exact head still on
 `main`. If it has moved on without a recorded readback, stop for owner review.

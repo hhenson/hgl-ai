@@ -212,6 +212,9 @@ impl Gh for Github {
         } else {
             match route {
                 "user" => json!({"login":self.1}),
+                "installation/repositories?per_page=2" => {
+                    json!({"total_count":1,"repositories":[{"full_name":"hhenson/packages"}]})
+                }
                 "git/ref/heads/main" if tap && r.tap_merges > 0 => json!({"object":{"sha":TAP}}),
                 "git/ref/heads/main" => {
                     json!({"object":{"sha":if !tap && (r.merges>0 || r.main_moved){MERGE}else{BASE}}})

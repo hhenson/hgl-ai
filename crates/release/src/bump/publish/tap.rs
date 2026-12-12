@@ -24,7 +24,7 @@ pub(super) struct Checkpoint<'a> {
     pub journal: &'a mut dyn TapJournal,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Landing {
     target: String,
     number: u64,
@@ -97,7 +97,7 @@ impl Tap<'_> {
         );
         // Only a prior, fully verified pair can explain an already-landed head.
         // Once confirmed, even a later main advance or branch deletion is harmless.
-        if self.land
+        let recovery = if self.land
             && let Some(saved) = progress.saved
         {
             let previous: Landing = serde_json::from_value(saved.clone())
@@ -112,10 +112,25 @@ impl Tap<'_> {
             if previous.confirmed {
                 return Ok(previous.number);
             }
-            if self.target.main_head(gh).await.map_err(|_| incomplete())? == previous.head {
+            let main = self.target.main_head(gh).await.map_err(|_| incomplete())?;
+            if main == previous.head {
                 return progress.confirm(previous).await;
             }
-        }
+            // Containment cannot prove an exact readback. A stale open PR
+            // must not cause a second update once main has passed our head.
+            let reads = Reads { gh, api: &api };
+            if main != previous.base
+                && reads
+                    .descends(&previous.head, &main)
+                    .await
+                    .map_err(|_| incomplete())?
+            {
+                return Err(incomplete());
+            }
+            Some((main, previous))
+        } else {
+            None
+        };
         let matches: Vec<Value> = get(
             gh,
             &format!(
@@ -159,14 +174,19 @@ impl Tap<'_> {
             check_pull(&pr, &full, self.branch, &head, author)?;
             let base = sha(&pr["base"]["sha"])?;
             let main = self.target.main_head(gh).await?;
+            if let Some((seen, previous)) = &recovery {
+                if main == previous.head {
+                    return progress.confirm(previous.clone()).await;
+                }
+                if seen != &main || pr["state"] == "closed" {
+                    return Err(incomplete());
+                }
+            }
             let landed = main == head;
             if self.land && landed {
                 return Err(invalid(
                     "tap main already at head without a matching verified landing",
                 ));
-            }
-            if self.land && progress.saved.is_some() && pr["state"] == "closed" {
-                return Err(incomplete());
             }
             let reported_merge = !self.land && pr["merged"] == true;
             if !landed && !reported_merge {

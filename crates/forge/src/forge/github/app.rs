@@ -77,6 +77,46 @@ impl TapAccess {
         Ok(Self { api, push, url })
     }
 
+    /// Ask each installation which repositories its grant can access. This
+    /// authenticated endpoint cannot silently fall back to a public tap read.
+    pub async fn preflight<G: crate::exec::Gh>(
+        gh: &G,
+        settings: &crate::Settings,
+        target: &super::ResolvedRepo,
+        land: bool,
+    ) -> Result<()> {
+        let access = Self::load(settings, target, land)?;
+        let route = "installation/repositories?per_page=2";
+        let path = if target.is_default_github_api() {
+            route.to_owned()
+        } else {
+            format!("{}/{route}", target.api_base.trim_end_matches('/'))
+        };
+        let expected = target.full_name();
+        for token in std::iter::once(&access.api).chain(access.push.as_ref()) {
+            let body = gh
+                .read_bounded_page_with_token(&path, false, 256 << 10, Some(token))
+                .await
+                .map_err(crate::redacted_gh_error(
+                    "cannot verify tap installation grant. Refresh the grants and retry",
+                ))?;
+            let grant: Value = serde_json::from_str(&body)
+                .map_err(|_| invalid("invalid tap installation response"))?;
+            let repo = match grant["repositories"].as_array().map(Vec::as_slice) {
+                Some([repo]) => repo["full_name"].as_str(),
+                _ => None,
+            };
+            if grant["total_count"] != 1
+                || !repo.is_some_and(|name| name.eq_ignore_ascii_case(&expected))
+            {
+                return Err(invalid(
+                    "installation grant must select only the configured tap",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn api<'a, G: crate::exec::Gh>(&'a self, gh: &'a G) -> impl crate::exec::Gh + 'a {
         super::ScopedGh {
             gh,

@@ -220,6 +220,35 @@ impl ReleaseWorkspace {
         Ok(links)
     }
 
+    /// Bump checked release.toml byte for byte at this immutable fork base.
+    /// Fetch history by branch so the server need not allow raw SHA fetches.
+    pub(crate) async fn release_config_at_base(fork: &GitEndpoint, base: &str) -> Result<String> {
+        hgl_ai_proto::check_head(base)?;
+        let ws = Self::new().await?;
+        let main = ws
+            .fetch_branch(fork, "main", "refs/remotes/fork/main")
+            .await?
+            .ok_or_else(|| invalid("missing fork main for release configuration recovery"))?;
+        if !ws.is_ancestor(base, &main).await? {
+            return Err(invalid(
+                "recorded release base is missing from the working fork",
+            ));
+        }
+        let spec = format!("{base}:release.toml");
+        let size = ws
+            .run_checked(&["cat-file", "-s", &spec], None, None)
+            .await?;
+        if !size
+            .trim()
+            .parse::<usize>()
+            .is_ok_and(|n| n <= hgl_ai_bus::MAX_VALUE_BYTES)
+        {
+            return Err(invalid("invalid release.toml size at the recorded base"));
+        }
+        ws.run_checked(&["cat-file", "blob", &spec], None, None)
+            .await
+    }
+
     /// Parse `.gitmodules` at `commit` using Git's own config parser (`git config --blob`),
     /// returning `Ok(None)` when `.gitmodules` does not exist, `Ok(Some(map))` mapping
     /// `submodule_path -> url`, or an error when `.gitmodules` is malformed (FORGE-8).

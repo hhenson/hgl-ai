@@ -270,15 +270,15 @@ impl Owner {
         let cfg = ctx.load_config()?;
         let settings = Settings::from_config(&cfg)?;
         let bus = Bus::connect(&cfg).await?;
+        let providers = release_providers(&cfg, &settings);
         let (config, revision, name) = if publishing {
-            hgl_ai_gh::release::load_publication(&bus, repo)
+            hgl_ai_gh::release::load_publication(&bus, repo, &providers.fork)
                 .await
                 .map_err(lift)?
         } else {
             let (config, revision) = hgl_ai_gh::release::load(&bus, repo).await.map_err(lift)?;
             (config, revision, None)
         };
-        let providers = release_providers(&cfg, &settings);
         let public = hgl_ai_gh::forge::ResolvedRepo::from_config(
             providers.public.resolved_target(repo).map_err(lift)?,
         );

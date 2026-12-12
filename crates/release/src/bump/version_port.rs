@@ -97,20 +97,32 @@ impl<G: Gh> VersionPublicPort for GhVersionPort<'_, G> {
         })
     }
 
-    fn preflight(&self, repo: &str, record: &VersionRecord) -> Result<()> {
-        let r = self.recorded(repo, record)?;
-        for target in &self.release.targets {
-            if let super::Target::HomebrewTap { name, repo, .. } = target {
-                let tap =
-                    publish::resolve_authorized_tap(self.app, &self.target, self.settings, repo)?;
-                crate::forge::github::app::TapAccess::load(
-                    self.settings,
-                    &tap.resolved,
-                    r.merge_targets.contains(name),
-                )?;
+    fn preflight<'a>(
+        &'a self,
+        repo: &'a str,
+        record: &'a VersionRecord,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let r = self.recorded(repo, record)?;
+            for target in &self.release.targets {
+                if let super::Target::HomebrewTap { name, repo, .. } = target {
+                    let tap = publish::resolve_authorized_tap(
+                        self.app,
+                        &self.target,
+                        self.settings,
+                        repo,
+                    )?;
+                    crate::forge::github::app::TapAccess::preflight(
+                        self.app,
+                        self.settings,
+                        &tap.resolved,
+                        r.merge_targets.contains(name),
+                    )
+                    .await?;
+                }
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     fn workflows(&self) -> Vec<String> {
@@ -285,39 +297,46 @@ mod tests {
         .unwrap()
     }
 
+    const GRANTS: &str = "installation/repositories?per_page=2";
+    const VALID: &str =
+        r#"{"total_count":1,"repositories":[{"full_name":"hhenson/homebrew-hgraph"}]}"#;
+
     #[tokio::test]
     async fn publication_requires_the_checked_revision_and_recorded_choice_before_source_writes() {
-        let gh = FakeGh::default();
+        let gh = FakeGh::default().on(GRANTS, VALID);
         let mut s = settings();
         let api = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(api.path(), "fixture-fleet").unwrap();
         let cfg = config();
-        let preflight =
-            |s: &Settings, record: &VersionRecord, config: &crate::release::Config, revision| {
-                let port = GhVersionPort::new(
-                    &gh,
-                    &gh,
-                    s,
-                    (sources(config), revision),
-                    Guard::new(None, None),
-                    Duration::from_secs(1),
-                    s.resolved_repo("hgl-ai"),
-                )
-                .unwrap();
-                port.preflight("hgl-ai", record)
-            };
+        let preflight = async |s: &Settings,
+                               record: &VersionRecord,
+                               config: &crate::release::Config,
+                               revision| {
+            let port = GhVersionPort::new(
+                &gh,
+                &gh,
+                s,
+                (sources(config), revision),
+                Guard::new(None, None),
+                Duration::from_secs(1),
+                s.resolved_repo("hgl-ai"),
+            )
+            .unwrap();
+            port.preflight("hgl-ai", record).await
+        };
         let source = BumpRepo::resolve(&s, "hgl-ai").unwrap();
         let verification: execute::Record = serde_json::from_value(json!(recorded(false))).unwrap();
         let error = publish::validate_targets(&gh, &source, &s, sources(&cfg), &verification, R)
             .await
             .unwrap_err();
         assert!(error.to_string().contains("api_token_file"));
-        assert!(preflight(&s, &recorded(false), &cfg, 7).is_err());
+        assert!(preflight(&s, &recorded(false), &cfg, 7).await.is_err());
         s.tap.api_token_file = Some(api.path().display().to_string());
-        preflight(&s, &recorded(false), &cfg, 7).unwrap();
+        preflight(&s, &recorded(false), &cfg, 7).await.unwrap();
         s.tap.pr_author = Some("tap[bot]".into());
         assert!(
             preflight(&s, &recorded(true), &cfg, 7)
+                .await
                 .unwrap_err()
                 .to_string()
                 .contains("push_token_file")
@@ -329,13 +348,73 @@ mod tests {
         .unwrap();
         assert!(
             preflight(&s, &recorded(false), &newer, 8)
+                .await
                 .unwrap_err()
                 .to_string()
                 .contains("revision")
         );
         s.tap.repo = "different".into();
-        assert!(preflight(&s, &recorded(false), &cfg, 7).is_err());
-        assert!(gh.calls().is_empty());
+        assert!(preflight(&s, &recorded(false), &cfg, 7).await.is_err());
+        assert_eq!(gh.calls().len(), 1);
+        assert!(gh.calls()[0].ends_with(GRANTS));
+    }
+
+    #[tokio::test]
+    async fn both_publication_paths_probe_expired_grants_before_source_writes() {
+        let cfg = config();
+        let mut s = settings();
+        let api = tempfile::NamedTempFile::new().unwrap();
+        let push = tempfile::NamedTempFile::new().unwrap();
+        let fleet = "fixture-tap-fleet-grant";
+        let release = "fixture-tap-release-grant";
+        std::fs::write(api.path(), fleet).unwrap();
+        std::fs::write(push.path(), release).unwrap();
+        s.tap.api_token_file = Some(api.path().display().to_string());
+        s.tap.push_token_file = Some(push.path().display().to_string());
+        s.tap.pr_author = Some("tap[bot]".into());
+
+        for land in [false, true] {
+            for at_r in [false, true] {
+                // Verification needs the fleet grant. For landing let that grant
+                // pass, then reject the still-readable release grant.
+                let gh = if land {
+                    FakeGh::default().once(GRANTS, VALID)
+                } else {
+                    FakeGh::default()
+                }
+                .fail(GRANTS, "expired installation token (HTTP 401)");
+                let record = recorded(land);
+                let error = if at_r {
+                    let port = GhVersionPort::new(
+                        &gh,
+                        &gh,
+                        &s,
+                        (sources(&cfg), 7),
+                        Guard::new(None, None),
+                        Duration::from_secs(1),
+                        s.resolved_repo("hgl-ai"),
+                    )
+                    .unwrap();
+                    port.preflight("hgl-ai", &record).await.unwrap_err()
+                } else {
+                    let source = BumpRepo::resolve(&s, "hgl-ai").unwrap();
+                    let bump = serde_json::from_value(json!(record)).unwrap();
+                    publish::validate_targets(&gh, &source, &s, sources(&cfg), &bump, R)
+                        .await
+                        .unwrap_err()
+                };
+                assert!(error.to_string().contains("Refresh the grants"), "{error}");
+                let calls = gh.recorded_tokens();
+                assert!(calls.iter().all(
+                    |(args, _)| args.starts_with("api --method GET ") && args.ends_with(GRANTS)
+                ));
+                assert_eq!(calls.len(), if land { 2 } else { 1 });
+                assert_eq!(calls[0].1.as_deref(), Some(fleet));
+                if land {
+                    assert_eq!(calls[1].1.as_deref(), Some(release));
+                }
+            }
+        }
     }
 
     fn workflows(gh: FakeGh) -> FakeGh {
