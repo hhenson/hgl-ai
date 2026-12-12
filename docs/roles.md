@@ -304,9 +304,10 @@ In practice:
   batch pull request from current `main` and send one Land ask. For either
   kind of landing batch, the following rules apply.
   - A member enters at its reviewed head. A head that moved only by merging `main`
-    keeps its review only under ROLE-10 and ROLE-11: what `main` changed since the
-    reviewed merge base touches no file the member changes (documentation
-    excepted, as in ROLE-11) and no global path. Otherwise the member gets a merge-only review at its new head first.
+    keeps its review only as ROLE-10 and ROLE-11 allow: main's changes since the
+    reviewed merge base touch no file the member changes, or the merge meets
+    ROLE-11's same-patch or generated-file carry conditions. Any other moved head
+    gets a merge-only review at its new head first.
   - A reviewer from another family than the members' authors reviews the batch
     head before the Land ask: how the members interact, even where Git merged them
     without a conflict, and every hand resolution, which it replays and records in
