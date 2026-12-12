@@ -1529,6 +1529,16 @@ const RECORD_WAIT: Duration = Duration::from_secs(60);
 /// How often [`await_record`] looks.
 const RECORD_POLL: Duration = Duration::from_millis(500);
 
+/// Selection can predate a long snapshot stage. Only a fresh listing after
+/// publish can confirm the selected inbox still accepts work during drain.
+fn still_draining(
+    selected: &hgl_ai_proto::build::BuilderRecord,
+    current: &[hgl_ai_proto::build::BuilderRecord],
+) -> bool {
+    choose(current, selected.platform, Some(&selected.label), None)
+        .is_some_and(|b| b.inbox == selected.inbox && b.state == "draining")
+}
+
 /// An active lane must record the job. During drain its bounded queue can
 /// stay full until resume. A fresh JetStream publish ACK proves this exact
 /// request is durable even before the lane can assign a queue position.
@@ -1539,11 +1549,15 @@ async fn await_record(
     sent: hgl_ai_bus::SendReceipt,
 ) -> anyhow::Result<()> {
     let fresh = sent.seq > 0 && !sent.duplicate;
-    let mut recheck = tokio::time::Instant::now() + Duration::from_secs(5);
+    let poll = Duration::from_secs(5);
+    let mut recheck = tokio::time::Instant::now();
+    if builder.state != "draining" {
+        recheck += poll;
+    }
     recorded_within(&job.id, &builder.label, || {
-        let check_drain = tokio::time::Instant::now() >= recheck;
+        let check_drain = fresh && tokio::time::Instant::now() >= recheck;
         if check_drain {
-            recheck = tokio::time::Instant::now() + Duration::from_secs(5);
+            recheck = tokio::time::Instant::now() + poll;
         }
         async move {
             if let Some(s) = store::run_get(bus, &job.id).await? {
@@ -1561,17 +1575,15 @@ async fn await_record(
                     return Ok(true);
                 }
             }
-            let draining = builder.state == "draining"
-                || check_drain && Box::pin(bus.builders()).await.is_ok_and(|lanes| {
-                    lanes.iter().any(|b| b.inbox == builder.inbox && b.state == "draining")
-                });
-            if fresh && draining {
+            let draining = check_drain && Box::pin(bus.builders()).await
+                .is_ok_and(|lanes| still_draining(builder, &lanes));
+            if draining {
                 eprintln!(
                     "hgl-ai: build {} queued in {}'s inbox during drain. Its position will appear when the builder takes it.",
                     job.id, builder.label
                 );
             }
-            Ok(fresh && draining)
+            Ok(draining)
         }
     })
     .await
@@ -3115,6 +3127,20 @@ mod tests {
                 assert!(choose(std::slice::from_ref(&b), Platform::Linux, label, None).is_none());
             }
         }
+    }
+
+    #[test]
+    fn a_publish_ack_needs_the_selected_lane_to_still_be_draining() {
+        let mut selected = rec("a", Platform::Linux, true, 0);
+        selected.state = "draining".into();
+        assert!(still_draining(&selected, std::slice::from_ref(&selected)));
+        assert!(!still_draining(&selected, &[]));
+        let mut current = selected.clone();
+        current.state = "retired".into();
+        assert!(!still_draining(&selected, &[current]));
+        let mut replacement = selected.clone();
+        replacement.inbox = Seat::new("builder-b").unwrap();
+        assert!(!still_draining(&selected, &[replacement]));
     }
 
     #[test]

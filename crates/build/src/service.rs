@@ -2451,12 +2451,18 @@ async fn run_job(
                     // sides of the claim and undo only our own write if drain
                     // arrived while the CAS was in flight.
                     let claimed = if Box::pin(can_start(bus, lane)).await {
+                        // A restart between this write and the gate recheck
+                        // must leave the provisional claim for redelivery.
+                        if let Err(e) =
+                            std::fs::write(log_dir.join(REQUEUED_MARKER), seq.to_be_bytes())
+                        {
+                            tracing::warn!("preparing the claim of {}: {e}", job.id);
+                            return Err(JobOutcome::Retry);
+                        }
                         let rev = store::run_update_revision(bus, &s0, revision)
                             .await
                             .map_err(|e| {
                                 tracing::warn!("claiming build {}: {e}", job.id);
-                                // The write may have landed: the hub can show the build running.
-                                mark_requeued(&log_dir);
                                 JobOutcome::Retry
                             })?;
                         if Box::pin(can_start(bus, lane)).await {
@@ -2473,7 +2479,6 @@ async fn run_job(
                     queued.recipe_rev = queued.recipe_rev.or(s0.recipe_rev);
                     if let Err(e) = store::run_update_revision(bus, &queued, claimed).await {
                         tracing::warn!("returning build {} to the queue: {e}", job.id);
-                        mark_requeued(&log_dir);
                     }
                     Err(JobOutcome::Retry)
                 })
@@ -2483,7 +2488,6 @@ async fn run_job(
                 Some(Err(outcome)) => return outcome,
                 None => {
                     tracing::warn!("claiming build {}: no answer in time", job.id);
-                    mark_requeued(&log_dir);
                     return JobOutcome::Retry;
                 }
             }
@@ -2493,8 +2497,12 @@ async fn run_job(
             return JobOutcome::Retry;
         }
     }
-    // Claimed again: the hub's record is this run's now.
-    let _ = std::fs::remove_file(lane.logs.join(&job.id).join(REQUEUED_MARKER));
+    // Commit locally before the first step. A stale marker would let a
+    // restart re-execute a job which really did start.
+    if let Err(e) = std::fs::remove_file(log_dir.join(REQUEUED_MARKER)) {
+        tracing::warn!("committing the claim of {}: {e}", job.id);
+        return JobOutcome::Retry;
+    }
     if submission.share.is_none()
         && let Some(ms) = meta.queued_ms
     {
@@ -3136,8 +3144,9 @@ const HELD_MAX: usize = 64;
 /// The longest a lane spends signalling the hub about all the jobs it holds at once.
 const HUB_SIGNALS: Duration = Duration::from_secs(5);
 
-/// In a job's log directory: the builder stopped it to run it again, and the hub's record
-/// may still show it running (the queued write may not land). A start of the builder
+/// In a job's log directory: a provisional claim (delivery sequence) or a
+/// job stopped to run again (empty). The hub may still show it running
+/// if the queued write did not land. A start of the builder
 /// leaves that record for the redelivery to claim, where it would stop it as `owner
 /// restarted`, and a sweep as stale, for [`REQUEUE_GRACE`], after which the delivery is
 /// gone (hgl-ai#1699). Cleared when the job is claimed again.
@@ -3467,19 +3476,36 @@ async fn replay_only(bus: &Bus, lane: &Lane, job: &BuildJob, d: &Delivery) -> Op
     if d.delivered <= 1 {
         return Some(false);
     }
-    match lane.runs.try_idle(&job.id) {
-        Ok(Some(_)) => {}
+    let _idle = match lane.runs.try_idle(&job.id) {
+        Ok(Some(guard)) => guard,
         Ok(None) => return None,
         Err(e) => {
             tracing::warn!("checking redelivered build {}: {e}", job.id);
             return None;
         }
-    }
-    if store::saved_builder_result(&lane.logs.join(&job.id), &job.id, Some(d.seq)).is_some() {
+    };
+    let dir = lane.logs.join(&job.id);
+    if store::saved_builder_result(&dir, &job.id, Some(d.seq)).is_some() {
         return Some(true);
     }
-    match store::run_get(bus, &job.id).await {
-        Ok(Some(s)) => Some(s.status.is_final()),
+    match store::run_revision(bus, &job.id).await {
+        Ok(Some((s, rev))) => {
+            // A restart interrupted the gate check or rollback. Restore
+            // queue visibility under the idle guard for this delivery only.
+            if s.status == BuildStatus::Running
+                && s.host == lane.label
+                && std::fs::read(dir.join(REQUEUED_MARKER)).is_ok_and(|v| v == d.seq.to_be_bytes())
+                && has_request(&dir, &s)
+                && crate::request::owns_delivery(bus, job, &lane.label, d.seq)
+                    .await
+                    .ok()?
+            {
+                let mut queued = crate::request::queued(job, &lane.record());
+                queued.recipe_rev = s.recipe_rev;
+                store::run_update_revision(bus, &queued, rev).await.ok()?;
+            }
+            Some(s.status.is_final())
+        }
         Ok(None) => {
             // trim leaves a tombstone. For an old enough job, prune_logs
             // can remove the local result in the same publication pass.

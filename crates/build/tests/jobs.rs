@@ -5023,7 +5023,9 @@ async fn a_drain_records_new_builds_and_starts_them_on_resume() {
 /// The live gate can close even after the last read before the Running CAS.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_drain_during_the_running_claim_keeps_the_job_queued() {
-    let Some(r) = Rig::start().await else { return };
+    let Some(mut r) = Rig::start().await else {
+        return;
+    };
     store::recipe_put(&r.bus, &queue_recipe(&r.root), None)
         .await
         .unwrap();
@@ -5044,8 +5046,36 @@ async fn a_drain_during_the_running_claim_keeps_the_job_queued() {
         .unwrap();
     let gate = service::gate_key("lab1");
     r.bus.state_put(&gate, "drain").await.unwrap();
+    let marker = r.lane.logs.join(&j.id).join("requeued");
+    assert!(
+        marker.is_file(),
+        "a claim must be recoverable before it can land"
+    );
+    let rollback = r
+        .bus
+        .pause_write_fixture(&hgl_ai_proto::build::run_key(&j.id), 0);
     pause.wait().await;
+    tokio::time::timeout(Duration::from_secs(60), rollback.wait())
+        .await
+        .unwrap();
+    let provisional = store::run_get(&r.bus, &j.id).await.unwrap().unwrap();
+    assert_eq!(provisional.status, BuildStatus::Running);
+    assert!(marker.is_file());
+    rollback.wait().await;
     until("the claim did not return to the drained queue", || async {
+        queued(&r, &j.id).await == Some((1, "the builder is draining".into()))
+    })
+    .await;
+    assert!(marks(&r).is_empty());
+
+    // Restart with the hub record captured before rollback and the real
+    // on-disk marker. The stopped lane returns the same pending delivery.
+    r.halt().await;
+    store::run_put(&r.bus, &provisional).await.unwrap();
+    let (stop, svc) = r.second();
+    r.stop = stop;
+    r.svc = Some(svc);
+    until("the restarted lane did not hold the job", || async {
         queued(&r, &j.id).await == Some((1, "the builder is draining".into()))
     })
     .await;
@@ -5053,6 +5083,7 @@ async fn a_drain_during_the_running_claim_keeps_the_job_queued() {
     r.bus.state_del(&gate).await.unwrap();
     assert_eq!(r.receipt(&j.id).await.status, BuildStatus::Pass);
     assert_eq!(marks(&r), [format!("quick {}", j.id)]);
+    assert!(!marker.exists());
     r.stop().await;
 }
 
