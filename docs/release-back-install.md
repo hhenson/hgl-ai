@@ -34,6 +34,25 @@ retries the tick before any repository pass. The scheduler runs under its existi
    durable on `HGL_EVENTS`. Provide the working forge's **release** role
    credential for reading fork metadata and writing `public` and release refs.
 
+## Version publication
+
+For `gh bump` and `gh release publish`, grant the fleet App Actions write,
+Contents read, Issues read, Variables read and Secrets read on the public
+destination. The signer requests these permissions for one repository. The
+watcher still receives Actions read and Issues write only.
+
+Set `[release.repos.REPO] publication_token_file` to a separate absolute file
+in a private directory. As the fleet signer, run
+
+```sh
+hgl-ai gh release-back-fleet-token --apps "$APPS" --publication REPO
+```
+
+Deliver the resulting private file to the operator's configured
+`publication_token_file` through the existing credential channel. Refresh it
+before expiry and resume publication if necessary. Keep the signing key on
+the signer. The tap uses [separate grants](#manual-publication).
+
 ## Configure the destinations
 
 Start from [the watcher configuration](../examples/release-back.toml) and

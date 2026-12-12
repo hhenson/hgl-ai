@@ -151,7 +151,6 @@ crates/proto/src/events.rs	controller	1	protocol	controller is a protocol role o
 crates/proto/src/kinds.rs	architect	1	protocol	architect is a protocol role or documentation label in crates/proto/src/kinds.rs; only routing identities are deployment settings
 crates/proto/src/kinds.rs	controller	1	protocol	controller is a protocol role or documentation label in crates/proto/src/kinds.rs; only routing identities are deployment settings
 crates/proto/src/kinds.rs	triage	1	protocol	triage is a protocol role or documentation label in crates/proto/src/kinds.rs; only routing identities are deployment settings
-crates/release/src/bump/execute.rs	users.noreply.github.com	1	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
 crates/release/src/tap.rs	github.com	2	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
 crates/seatbelt/src/deps.rs	github.com	2	provenance	Cargo's fixed crates.io index identity determines its cache directory; it is not a fleet endpoint
 crates/seatbelt/src/deps.rs	index.crates.io	1	provenance	Cargo's fixed crates.io sparse index identity determines its cache directory; it is not a fleet endpoint
