@@ -607,9 +607,12 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     intents, which name the repository and are written before the send, so one is cancelled
     whoever sent it and whenever its sender stopped. Reads per look: one listing of
     `gate.build.*`, one run read per `at_ready` dispatch, one forge read per pull request
-    with such a build still queued (none without one), and one dispatch read per build to
-    cancel. A landing marks the pair its own (`at_ready` false) before it sends, and the look
-    reads the dispatch again just before the cancel, so a landing's job is never cancelled.
+    with such a build still queued (none without one), and, per build to
+    cancel, one dispatch read and one compare-and-swap write of it (as sent). A landing marks
+    the pair its own (`at_ready` false) before it sends; the look's swap and a landing's
+    marker write are fenced against each other by the dispatch's revision, so whichever comes
+    first wins: a landing's job is never cancelled, and one that finds the at-Ready build
+    sent and queued cancels it and asks as its own.
     A failed cancellation is tried again by the next look. It stops none a
     landing asked for, and none that a builder has started (a running build is not yet
     stopped: hgl-ai#1806). A builder starts the jobs it holds that are not `at_ready`

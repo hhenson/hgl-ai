@@ -39,7 +39,7 @@ use hgl_ai_proto::build::{BuildStatus, VerdictValue};
 use hgl_ai_proto::{Kind, Note, Seat, parse_stamp, utc_stamp};
 use serde::{Deserialize, Serialize};
 
-use super::{Dispatch, GateBuilds, VerdictState, verdict_state};
+use super::{Dispatch, GateBuilds, VerdictState, save_dispatch, verdict_state};
 use crate::{Error, Result, Settings, invalid, short};
 
 /// `HGL_STATE` key of the cursor and of what each pull request was asked at.
@@ -71,6 +71,9 @@ pub trait Ports {
         pr: u64,
         head: &str,
     ) -> Result<(String, Vec<(String, VerdictState)>)>;
+    /// Called with a build's dispatch read and not yet fenced ([`cancel_obsolete`]). It does
+    /// nothing; a test scripts the rest of the world here.
+    async fn after_read(&self, _id: &str) {}
     /// Cancel the queued build `id` (`hgl-ai build cancel`).
     async fn cancel(&self, bus: &Bus, id: &str) -> Result<()> {
         store::cancel_queued(bus, id)
@@ -455,14 +458,18 @@ async fn resume<P: Ports>(
 /// it and whenever its sender stopped (its dispatch intent is written before the send).
 ///
 /// Reads per look: one listing of `gate.build.`, one run read per at-Ready dispatch, one
-/// forge read per pull request with such a build still queued, and one dispatch read per
-/// build to cancel. A cancellation that failed is left for the next look; a build started,
+/// forge read per pull request with such a build still queued, and, per build to cancel,
+/// one dispatch read and one compare-and-swap write of it. A cancellation that failed is left for the next look; a build started,
 /// ended or not yet made is left.
 ///
-/// A landing's job is never cancelled: a landing takes a pair over by writing the dispatch
-/// marker (`at_ready` false) before it sends, and this look reads the run first and the
-/// dispatch again just before the cancel, cancelling only a build whose dispatch is still
-/// at Ready. A job read queued while the marker still said Ready was therefore sent at Ready.
+/// A landing's job is never cancelled. A landing takes a pair over by writing the dispatch
+/// marker (`at_ready` false) before it sends, and one that finds the pair's intent unsent
+/// may adopt a queued run its sender left. So before a cancel this look reads the run, then
+/// the dispatch, and writes the dispatch back as sent (a compare-and-swap on the revision it
+/// read), and only then cancels. Whichever write comes first wins: a takeover first makes
+/// the swap fail and the look leaves the build; the swap first makes the landing's marker
+/// write fail, and a landing that reads the intent again finds an at-Ready build already
+/// sent and queued, which it cancels and asks for again as its own, never adopts.
 async fn cancel_obsolete<P: Ports>(at: &Look<'_, P>) -> Result<()> {
     // `<repo>#<pr>` to the (dispatch key, head, build id) queued and asked at Ready.
     let mut owed: BTreeMap<String, Vec<(String, String, String)>> = BTreeMap::new();
@@ -499,14 +506,26 @@ async fn cancel_obsolete<P: Ports>(at: &Look<'_, P>) -> Result<()> {
             if pull.open && pull.head == head {
                 continue;
             }
-            // Still the build asked at Ready: not taken over by a landing since it was read.
-            let at_ready = match at.bus.state_get(&dispatch_key).await? {
-                Some(e) => serde_json::from_str::<Dispatch>(&e.value)
-                    .is_ok_and(|d| d.at_ready && d.asked.id == id),
-                None => false,
-            };
-            if !at_ready {
+            // Still the build asked at Ready, and fenced against a landing's takeover.
+            let Some(e) = at.bus.state_get(&dispatch_key).await? else {
                 continue;
+            };
+            let Ok(mut d) = serde_json::from_str::<Dispatch>(&e.value) else {
+                continue;
+            };
+            if !d.at_ready || d.asked.id != id {
+                continue;
+            }
+            at.ports.after_read(&id).await;
+            d.sent = true;
+            match save_dispatch(at.bus, &dispatch_key, &d, e.revision, None).await {
+                Ok(_) => {}
+                // A landing, or the sender, wrote first: the next look reads it as it is.
+                Err(err) if conflict(&err) => continue,
+                Err(err) => {
+                    tracing::info!(repo, pr, id, "obsolete gate build not fenced: {err}");
+                    continue;
+                }
             }
             if let Err(e) = at.ports.cancel(at.bus, &id).await {
                 tracing::info!(repo, pr, id, "obsolete gate build not cancelled: {e}");

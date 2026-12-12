@@ -723,11 +723,25 @@ async fn an_older_ask_whose_gate_fails_after_the_send_is_cancelled_by_a_look() {
     t.r.stop().await;
 }
 
-/// The forge as a test scripts it, with something done in the middle of its read: the rest
-/// of the world between a look's read of the run and its cancel.
+/// The forge as a test scripts it, with something done in the middle of a look: the rest of
+/// the world during its forge read, after it has read a build's dispatch, and just before it
+/// cancels.
 struct OnPull<'a> {
     inner: TestPorts<'a>,
     during: Mutex<Option<Before<'a>>>,
+    after_read: Mutex<Option<Before<'a>>>,
+    on_cancel: Mutex<Option<Before<'a>>>,
+}
+
+impl<'a> OnPull<'a> {
+    fn new(inner: TestPorts<'a>) -> Self {
+        OnPull {
+            inner,
+            during: Mutex::new(None),
+            after_read: Mutex::new(None),
+            on_cancel: Mutex::new(None),
+        }
+    }
 }
 
 impl Ports for OnPull<'_> {
@@ -750,7 +764,18 @@ impl Ports for OnPull<'_> {
         self.inner.gate(bus, builds, repo, pr, head).await
     }
 
+    async fn after_read(&self, _id: &str) {
+        let hook = self.after_read.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook().await;
+        }
+    }
+
     async fn cancel(&self, bus: &Bus, id: &str) -> crate::Result<()> {
+        let hook = self.on_cancel.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook().await;
+        }
         self.inner.cancel(bus, id).await
     }
 }
@@ -873,15 +898,13 @@ async fn a_look_never_cancels_a_build_a_landing_took_over() {
         d["at_ready"] = false.into();
         b.state_put(&dkey, &d.to_string()).await.unwrap();
     };
-    let ports = OnPull {
-        inner: TestPorts {
-            gh: &gh,
-            s: &t.s,
-            cancel_fails: &t.cancel_fails,
-            before: Mutex::new(None),
-        },
-        during: Mutex::new(Some(Box::new(move || Box::pin(during)))),
-    };
+    let ports = OnPull::new(TestPorts {
+        gh: &gh,
+        s: &t.s,
+        cancel_fails: &t.cancel_fails,
+        before: Mutex::new(None),
+    });
+    *ports.during.lock().unwrap() = Some(Box::new(move || Box::pin(during)));
     at_ready::look(&ports, &t.r.b, &t.s, &t.s.coord_seat, &t.clock)
         .await
         .unwrap();
@@ -933,5 +956,91 @@ async fn a_ledger_with_a_stopping_list_loads() {
     assert_eq!(t.jobs().await.len(), 1);
     assert!(queued(&t.jobs().await[0].1));
     assert!(!t.ledger().await.contains("stopping"));
+    t.r.stop().await;
+}
+
+/// An at-Ready sender made its run and stopped before it marked the intent sent: the pair
+/// is queued and unsent, and the pull request has moved on. Returns the rig, the intent's key,
+/// and a forge showing the pull request elsewhere.
+async fn queued_unsent(t: &Rig) -> (String, FakeGh) {
+    let (h1, m1) = (t.r.head.clone(), t.r.m1.clone());
+    t.ready(&h1, "[codex] Ready").await;
+    t.look(&t.forge(&h1, &m1)).await;
+    let key = t.r.b.state_keys("gate.build.").await.unwrap().remove(0);
+    let e = t.r.b.state_get(&key).await.unwrap().unwrap();
+    let mut d: serde_json::Value = serde_json::from_str(&e.value).unwrap();
+    d["sent"] = false.into();
+    t.r.b.state_put(&key, &d.to_string()).await.unwrap();
+    (key, t.forge(&"2".repeat(40), &m1))
+}
+
+/// hgl-ai#1810, review 8720: a landing takes the unsent pair over, adopting the queued run,
+/// after the look has read the dispatch and before it fences it. The look's swap fails on
+/// the revision and the adopted job is left.
+#[tokio::test]
+async fn a_takeover_after_the_look_read_the_dispatch_leaves_the_adopted_job() {
+    let Some(t) = Rig::start().await else { return };
+    let (h1, m1) = (t.r.head.clone(), t.r.m1.clone());
+    let (key, gh) = queued_unsent(&t).await;
+    let t_ref = &t;
+    let ports = OnPull::new(TestPorts {
+        gh: &gh,
+        s: &t.s,
+        cancel_fails: &t.cancel_fails,
+        before: Mutex::new(None),
+    });
+    *ports.after_read.lock().unwrap() = Some(Box::new(move || {
+        Box::pin(async move {
+            t_ref.landing(&h1, &m1).await;
+        })
+    }));
+    at_ready::look(&ports, &t.r.b, &t.s, &t.s.coord_seat, &t.clock)
+        .await
+        .unwrap();
+    let jobs = t.jobs().await;
+    assert_eq!(jobs.len(), 1, "the landing adopted the queued job");
+    assert!(queued(&jobs[0].1), "and it was not cancelled");
+    let d: serde_json::Value =
+        serde_json::from_str(&t.r.b.state_get(&key).await.unwrap().unwrap().value).unwrap();
+    assert!(d.get("at_ready").is_none(), "{d}");
+    drop(ports);
+    t.look(&gh).await;
+    assert!(queued(&t.jobs().await[0].1));
+    t.r.stop().await;
+}
+
+/// The other order: the look fences the intent (as sent) first, and the landing that comes
+/// after finds an at-Ready build sent and queued: it cancels that one and asks as its own,
+/// and its job stays queued.
+#[tokio::test]
+async fn a_takeover_after_the_look_fenced_the_dispatch_asks_its_own_job() {
+    let Some(t) = Rig::start().await else { return };
+    let (h1, m1) = (t.r.head.clone(), t.r.m1.clone());
+    let (_key, gh) = queued_unsent(&t).await;
+    let t_ref = &t;
+    let ports = OnPull::new(TestPorts {
+        gh: &gh,
+        s: &t.s,
+        cancel_fails: &t.cancel_fails,
+        before: Mutex::new(None),
+    });
+    *ports.on_cancel.lock().unwrap() = Some(Box::new(move || {
+        Box::pin(async move {
+            t_ref.landing(&h1, &m1).await;
+        })
+    }));
+    at_ready::look(&ports, &t.r.b, &t.s, &t.s.coord_seat, &t.clock)
+        .await
+        .unwrap();
+    let jobs = t.jobs().await;
+    assert_eq!(jobs.len(), 2, "{jobs:?}");
+    assert_eq!(jobs[0].1.as_ref().unwrap().status, BuildStatus::NotRun);
+    assert!(
+        !jobs[1].0.at_ready && queued(&jobs[1].1),
+        "the landing's own job"
+    );
+    drop(ports);
+    t.look(&gh).await;
+    assert!(queued(&t.jobs().await[1].1));
     t.r.stop().await;
 }
