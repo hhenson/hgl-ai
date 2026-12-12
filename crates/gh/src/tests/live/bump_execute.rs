@@ -662,6 +662,104 @@ async fn recover() {
     );
 }
 
+/// Take over only the landing lease, leaving the bump lease and the tag intact.
+#[tokio::test]
+async fn assets_only_release_loses_landing_lease_during_verification() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct Takeover<'a> {
+        github: Github,
+        bus: &'a hgl_ai_bus::Bus,
+        during: &'static str,
+        assets_read: AtomicBool,
+        lost: AtomicBool,
+    }
+    impl Gh for Takeover<'_> {
+        async fn exec(&self, args: Vec<String>, stdin: Option<Vec<u8>>) -> Result<Output> {
+            assert!(
+                !self.lost.load(Ordering::SeqCst),
+                "read after losing the landing lease"
+            );
+            let path = args.last().unwrap();
+            if path.contains("releases/9/assets?") {
+                self.assets_read.store(true, Ordering::SeqCst);
+            }
+            let take = path.contains(self.during)
+                && (!self.during.starts_with("git/") || self.assets_read.load(Ordering::SeqCst));
+            let answer = self.github.exec(args, stdin).await?;
+            if take {
+                let key = "lock.land.tool";
+                let holder = self.bus.lock_get(key).await?.unwrap().holder;
+                self.bus
+                    .lock_take_over(key, "other", &holder)
+                    .await?
+                    .release()
+                    .await?;
+                self.lost.store(true, Ordering::SeqCst);
+            }
+            Ok(answer)
+        }
+    }
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut s = settings();
+    s.repos.push("tool".into());
+    let config = CONFIG.replace("[[release.target]]\nname=\"tap\"\nkind=\"homebrew-tap\"\nrepo=\"packages\"\nformula=\"tool\"\nflow=\"workflow-pr\"\n", "");
+    release::import_config(&b, "tool", &config, false)
+        .await
+        .unwrap();
+    let (config, revision) = release::load(&b, "tool").await.unwrap();
+    let checkpoint = json!({
+        "name":"tool", "base":BASE, "current":"1.2.3", "next":"1.2.4", "tag":"v1.2.4",
+        "revision":revision, "created":"2026-11-30T12:00:00Z", "merge_targets":[],
+        "head":HEAD, "pr":7, "landed":MERGE, "tag_intent":true, "tagged":true, "done":false
+    });
+    let rev = b
+        .build_update("bump.tool", checkpoint.to_string().as_bytes(), 0)
+        .await
+        .unwrap();
+    let remote = Arc::new(Mutex::new(Remote {
+        author: Some("octo"),
+        merges: 1,
+        pushes: 1,
+        ..Default::default()
+    }));
+    let client = |login, during| Takeover {
+        github: Github(remote.clone(), login),
+        bus: &b,
+        during,
+        assets_read: AtomicBool::new(false),
+        lost: AtomicBool::new(false),
+    };
+    let fleet = client("octo", "never");
+    for during in ["/runs?event=", "releases/9/assets?", "git/ref/tags/"] {
+        let gh = client("hhenson", during);
+        let opts = bump::Execution {
+            merge: None,
+            ..options(&config, revision)
+        };
+        let result = run_bump(&gh, &fleet, &s, &b, opts, async |_, _| {
+            panic!("repeated landing")
+        })
+        .await;
+        assert!(
+            matches!(result, Err(Error::LeaseLost(_))),
+            "{during}: {result:?}"
+        );
+        assert!(gh.lost.load(Ordering::SeqCst));
+        assert_eq!(
+            b.build_get("bump.tool").await.unwrap().unwrap().revision,
+            rev
+        );
+        assert!(
+            b.owner_event_last(&hgl_ai_owner::event::status_subject())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
 #[tokio::test]
 async fn missing_workflow_variables_and_secrets_refuse_before_any_tag_push() {
     Box::pin(refused()).await;

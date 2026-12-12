@@ -928,6 +928,9 @@ impl<G: Gh> Operation<'_, G> {
             .acquire_landing(bus, s, repo, "release tag and workflows", Duration::ZERO)
             .await?;
         let release_guard = Guard::new(Some(bus), Some(&tag_lock));
+        // The inner client already checks the bump lease and hub hold. Check
+        // the landing lease too, including on each workflow and asset page.
+        let gh = &crate::guard::Checked::new(gh, Guard::new(None, Some(&tag_lock)));
         let result = async {
             guard.check("authorising the release tag").await?;
             let refpath = format!("{api}/git/ref/tags/{}", r.tag);
@@ -1007,6 +1010,10 @@ impl<G: Gh> Operation<'_, G> {
             )
             .await?;
             confirm_tag(gh, &refpath, &merged).await?;
+            guard.confirm_lock("recording the release report").await?;
+            release_guard
+                .confirm_lock("recording the release report")
+                .await?;
             Ok::<_, Error>(Report {
                 repo: repo.into(),
                 release: r.name.clone(),

@@ -3,13 +3,14 @@
 //! finishes, so `main` does not move under a release. Prints each run and the jobs of the
 //! release workflows; the last line is `ALL GREEN on <sha8>` or `NOT ALL GREEN on <sha8>`.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 
 use hgl_ai_bus::Bus;
 use serde_json::Value;
 
 use crate::exec::{self, Gh};
-use crate::guard::LeaseCheck;
+use crate::guard::{Checked, Guard, LeaseCheck};
 use crate::{Result, Settings, invalid, short};
 
 /// A held hub lock that confirms its lease before writes and releases cleanly when done.
@@ -197,7 +198,11 @@ pub async fn watch<G: Gh, L: LockAcquire>(
         }
         None => return Err(invalid("release watch takes the landing lock on the hub")),
     };
-    let watched = watch_runs(gh, s, sha, o).await;
+    let guard = match &lock {
+        Some(lock) => Guard::new(bus, Some(lock)),
+        None => Guard::new(None, None),
+    };
+    let watched = watch_runs(gh, s, sha, o, guard).await;
     if let Some(lock) = lock {
         lock.release().await;
     }
@@ -209,7 +214,9 @@ async fn watch_runs<G: Gh>(
     s: &Settings,
     sha: &str,
     o: &WatchOpts,
+    guard: Guard<'_>,
 ) -> Result<(String, bool)> {
+    let gh = &Checked::new(gh, guard);
     let path = format!(
         "repos/{}/actions/runs?head_sha={sha}&event={}&per_page=50",
         s.full(&o.repo),
@@ -250,6 +257,9 @@ async fn watch_runs<G: Gh>(
         .await?;
         report.push_str(&render_jobs(&jobs));
     }
+    guard
+        .confirm_lock("reporting the release workflow verdict")
+        .await?;
     report.push_str(&verdict_line(green, sha));
     report.push('\n');
     Ok((report, green))
@@ -334,9 +344,15 @@ mod tests {
         let failed = serde_json::json!({"total_count":3,"workflow_runs":[last]});
         let sha = "7".repeat(40);
         let opts = watch_options();
-        let (report, green) = watch_runs(&gh().on("&page=2", &failed.to_string()), &s, &sha, &opts)
-            .await
-            .unwrap();
+        let (report, green) = watch_runs(
+            &gh().on("&page=2", &failed.to_string()),
+            &s,
+            &sha,
+            &opts,
+            Guard::new(None, None),
+        )
+        .await
+        .unwrap();
         assert!(
             !green && report.contains("103\tCI\tcompleted\tfailure"),
             "{report}"
@@ -351,8 +367,51 @@ mod tests {
             ),
             FakeGh::default().on(&path, &first.to_string()),
         ] {
-            let error = watch_runs(&incomplete, &s, &sha, &opts).await.unwrap_err();
+            let error = watch_runs(&incomplete, &s, &sha, &opts, Guard::new(None, None))
+                .await
+                .unwrap_err();
             assert!(!error.to_string().contains("untrusted"));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn losing_the_lease_between_polls_or_during_the_final_read_stops_watch() {
+        use crate::exec::fake::FakeGh;
+
+        // The lease is taken over during the first request. No second read
+        // or successful verdict may follow, even if that request was green.
+        struct TakenOver<'a>(&'a FakeGh);
+        impl LeaseCheck for TakenOver<'_> {
+            fn confirm<'a>(
+                &'a self,
+                before: &'a str,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>>
+            {
+                Box::pin(async move {
+                    if !self.0.calls().is_empty() {
+                        return Err(crate::Error::LeaseLost(before.into()));
+                    }
+                    Ok(())
+                })
+            }
+        }
+        let mut s = settings();
+        s.release.list_jobs.clear();
+        let sha = "7".repeat(40);
+        let mut opts = watch_options();
+        opts.dry_run = false;
+        let green = crate::testutil::fixture("runs-green.json");
+        for first in [r#"{"total_count":0,"workflow_runs":[]}"#, &green] {
+            let gh = FakeGh::default()
+                .once("actions/runs?", first)
+                .on("actions/runs?", &green);
+            let lease = TakenOver(&gh);
+            let result = watch_runs(&gh, &s, &sha, &opts, Guard::new(None, Some(&lease))).await;
+            assert!(
+                matches!(result, Err(crate::Error::LeaseLost(_))),
+                "{result:?}"
+            );
+            assert_eq!(gh.calls().len(), 1);
         }
     }
 
