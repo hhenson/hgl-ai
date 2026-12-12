@@ -136,18 +136,32 @@ fn probes_state(condition: &str) -> bool {
     .is_match(condition)
 }
 
+fn braces_open(code: &str) -> usize {
+    code.matches('{')
+        .count()
+        .saturating_sub(code.matches('}').count())
+}
+
 /// Whether each retry waits for an event: a blocking or awaited receive in the
-/// loop's condition or directly in its body. A wait in a branch or a nested block,
-/// and any other await, leave the loop spinning.
+/// loop's condition or directly in its body, which no path to the next pass skips.
+/// A wait in a branch or a nested block, after `||`, `else` or `continue`, and any
+/// other await, leave the loop spinning.
 fn event_gated(header: &str, block: &str) -> Result<bool> {
     let wait = re!(
         r"\.\s*(?:recv|wait|wait_while)\s*\(|\.\s*(?:notified|changed|next|next_line|next_message|accept|join_next|wait_for|acquire|acquire_owned)\s*\([^;{}]*\)\s*\.\s*await\b|\.\s*(?:read|read_exact|read_buf|read_line)\s*\(\s*&mut\b[^;{}]*\)\s*\.\s*await\b"
     );
+    // A false `&&` ends the loop, so in the condition only `||` skips a wait.
+    let tested = |at: usize| braces_open(&header[..at]) == 0 && !header[..at].contains("||");
     let direct = |at: usize| {
         let before = &block[..at];
-        before.matches('{').count() == before.matches('}').count() + 1
+        let statement = &before[before.rfind([';', '{', '}']).map_or(0, |end| end + 1)..];
+        braces_open(before) == 1
+            && !re!(r"\|\||&&|\belse\b").is_match(statement)
+            && !re!(r"\bcontinue\b").is_match(before)
     };
-    if wait.is_match(header) || wait.find_iter(block).any(|found| direct(found.start())) {
+    if wait.find_iter(header).any(|found| tested(found.start()))
+        || wait.find_iter(block).any(|found| direct(found.start()))
+    {
         return Ok(true);
     }
     // A notification made first, so that no signal is lost, and awaited later.
@@ -259,10 +273,10 @@ fn child_sleeps(text: &str, code: &str) -> Vec<usize> {
         }
         for word in re!(r"\bsleep[ \t]+").find_iter(&literal) {
             // A command starts the script or a line, or follows an operator or a
-            // keyword, possibly through a wrapper such as `env`; or it is named by
-            // its path. Prose does none of these.
+            // keyword, possibly after assignments and a wrapper such as `env`; or it
+            // is named by its path. Prose does none of these.
             let command = re!(
-                r#"(?:(?:(?m:^)|[;&|({)`]|(?:=|-c|\btrap)\s*["']|\b(?:do|then|else|while|until|if)\b)[ \t]*(?:(?:(?:/usr)?/bin/)?\b(?:env|command|builtin|exec|nohup|setsid|nice|sudo|time|timeout|stdbuf)(?:[ \t]+(?:-\S+|\w+=\S*|\d[\d.]*[smhd]?))*[ \t]+)*(?:(?:/usr)?/bin/)?|(?:/usr)?/bin/)\z"#
+                r#"(?:(?:(?m:^)|[;&|({)`]|(?:=|-c|\btrap)\s*["']|\b(?:do|then|else|while|until|if)\b)[ \t]*(?:\w+=(?:"[^"\n]*"|'[^'\n]*'|[^\s;&|"']*)[ \t]+)*(?:(?:(?:/usr)?/bin/)?\b(?:env|command|builtin|exec|nohup|setsid|nice|sudo|time|timeout|stdbuf)(?:[ \t]+(?:-\S+|\w+=\S*|\d[\d.]*[smhd]?))*[ \t]+)*(?:(?:/usr)?/bin/)?|(?:/usr)?/bin/)\z"#
             )
             .is_match(&literal[..word.start()]);
             let duration = re!(

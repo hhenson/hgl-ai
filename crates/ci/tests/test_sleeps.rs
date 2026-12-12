@@ -275,10 +275,17 @@ async fn ready() { while !path.exists() { std::future::ready(()).await; } }
 async fn branch() { while !path.exists() { if first { events.recv().await; } } }
 async fn other() { loop { if path.exists() { break; } flush().await; } }
 async fn lock() { while !path.exists() { state.read().await; } }
+async fn either() { while !path.exists() || rx.recv().await.is_some() {} }
+async fn unless() { loop { if path.exists() || rx.recv().await.is_none() { break; } } }
+async fn both() { loop { if path.exists() { break; } let _ = first && rx.recv().await.is_some(); } }
+async fn otherwise() { while !path.exists() { if a {} else if rx.recv().await.is_some() {} } }
+async fn skipped() { while !path.exists() { if early { continue; } rx.recv().await; } }
 "#;
     let gated = r#"
 async fn changed() { while !path.exists() { watcher.changed().await; } }
 fn blocked() { loop { if path.exists() { break; } events.recv(); } }
+async fn first() { while rx.recv().await.is_some() || done() { if path.exists() { break; } } }
+async fn and() { while !path.exists() && rx.recv().await.is_some() {} }
 fn condvar() { while !flag.load(SeqCst) { guard = ready.wait(guard).unwrap(); } }
 async fn proxy() { loop { let n = socket.read(&mut buffer).await; if stop.load(SeqCst) { break; } } }
 async fn armed() { loop { let saw = seen.notified(); tokio::pin!(saw); if flag.load(SeqCst) { break; } saw.await; } }
@@ -288,7 +295,7 @@ async fn armed() { loop { let saw = seen.notified(); tokio::pin!(saw); if flag.l
             ("crates/demo/tests/gated.rs", gated),
             ("crates/demo/tests/spins.rs", spins),
         ]),
-        ["poll crates/demo/tests/spins.rs 4"]
+        ["poll crates/demo/tests/spins.rs 9"]
     );
 }
 
@@ -314,12 +321,15 @@ fn a_wrapped_shell_sleep_is_still_a_command() {
 const ENV: &str = "env SLEEP 2";
 const COMMAND: &str = "command SLEEP 2";
 const OPTIONS: &str = "do /usr/bin/env -i A=1 nice -n 5 SLEEP 2; done";
+const ASSIGNED: &str = "LC_ALL=C exec SLEEP 2";
+const QUOTED: &str = "true; NAME='a b' X= env SLEEP 2";
 const ECHO: &str = "echo env SLEEP 2";
+const ECHOED: &str = "echo LC_ALL=C exec SLEEP 2";
 const PROSE: &str = "the command SLEEP 2";
 "##;
     assert_eq!(
         counted(&[("crates/demo/tests/scripts.rs", scripts)]),
-        ["sleep crates/demo/tests/scripts.rs 3"]
+        ["sleep crates/demo/tests/scripts.rs 5"]
     );
 }
 
