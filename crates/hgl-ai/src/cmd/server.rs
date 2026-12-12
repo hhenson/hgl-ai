@@ -193,6 +193,10 @@ struct InstallArgs {
     /// Version lock for pinned downloads, readable by the server user.
     #[arg(long, value_name = "FILE")]
     artifact_lock: Option<String>,
+    /// Replace the handoff ID of an interrupted system install of this hub (hub-user
+    /// changes wait for it); refused while another install's handoff is active.
+    #[arg(long, value_name = "ID")]
+    take_over_handoff: Option<String>,
     /// The `nats-server` the system install chose for the hub unit.
     #[arg(long, hide = true, value_name = "FILE")]
     nats_server: Option<std::path::PathBuf>,
@@ -212,6 +216,7 @@ impl InstallArgs {
         opt("--store", &self.store);
         opt("--artifact-lock", &self.artifact_lock);
         opt("--console-url", &self.console_url);
+        opt("--take-over-handoff", &self.take_over_handoff);
         if let Some(p) = self.port {
             v.push("--port".into());
             v.push(p.to_string());
@@ -349,6 +354,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 nats_server: a.nats_server,
                 artifact_lock: a.artifact_lock,
                 handoff: a.handoff,
+                take_over_handoff: a.take_over_handoff,
                 ..server::ServerOpts::default()
             };
             let cfg = server::install(pick(a.dry_run), &BusHub, &o)

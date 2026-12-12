@@ -59,6 +59,8 @@ pub struct ServerOpts {
     /// A system install's handoff id: the server step marks the registry with it, and
     /// only `server user apply` with the same id ends the handoff (hgl-ai#1624).
     pub handoff: Option<String>,
+    /// The handoff ID of an interrupted system install this one replaces.
+    pub take_over_handoff: Option<String>,
     /// How long to wait for the fresh hub to answer.
     pub wait: Duration,
 }
@@ -88,6 +90,7 @@ impl Default for ServerOpts {
             nats_server: None,
             artifact_lock: None,
             handoff: None,
+            take_over_handoff: None,
             wait: Duration::from_secs(HUB_WAIT_SECS),
         }
     }
@@ -393,6 +396,18 @@ pub async fn install(sys: &dyn System, hub: &impl Hub, o: &ServerOpts) -> Result
         }
         HubAuth::Users => {
             let mut reg = Registry::load(sys, &data_dir)?;
+            // Another install's handoff is active: replacing its mark would let a user
+            // change land before that install provisions (hgl-ai#1624).
+            if let Some(active) = reg.installing.as_deref()
+                && o.handoff.as_deref() != Some(active)
+                && o.take_over_handoff.as_deref() != Some(active)
+            {
+                return Err(other(format!(
+                    "a system install of this hub is still handing over (handoff {active}); \
+                     nothing changed. Let it finish, or, if it stopped, rerun the install \
+                     with `--take-over-handoff {active}`"
+                )));
+            }
             let cdir = env.config_dir();
             let admin = format!("{}-admin", cfg.host);
             creds.admin = Some(ensure_user(
@@ -854,10 +869,10 @@ fn locked_for_change(
         drop(guard);
         if waited >= REGISTRY_WAIT {
             return Err(other(format!(
-                "the system install of this hub has not finished after {} s: nothing \
-                 changed. Its last step, `hgl-ai server user apply` as the server user \
-                 once the hub runs and is provisioned, has not run; rerun the install \
-                 (or that step), then this",
+                "the system install of this hub (handoff {}) has not finished after {} s: \
+                 nothing changed. If it stopped, rerun the install with \
+                 `--take-over-handoff {0}`, then this",
+                reg.installing.as_deref().unwrap_or_default(),
                 REGISTRY_WAIT.as_secs()
             )));
         }
@@ -1734,7 +1749,7 @@ mod tests {
                 .unwrap_err()
                 .to_string();
             assert!(
-                err.contains("the system install of this hub has not finished"),
+                err.contains("the system install of this hub (handoff h1) has not finished"),
                 "{err}"
             );
             let err = user_apply(&f, Some("h1")).unwrap_err().to_string();
@@ -2704,9 +2719,98 @@ mod tests {
         assert!(before.installing.is_some());
         let err = user_remove(&f, "hub-admin").unwrap_err().to_string();
         assert!(err.contains("has not finished"), "{err}");
-        assert!(err.contains("`hgl-ai server user apply`"), "{err}");
+        assert!(err.contains("`--take-over-handoff h1`"), "{err}");
         assert_eq!(Registry::load(&f, &data).unwrap(), before);
         assert!(admin.exists());
+    }
+
+    /// hgl-ai#1624, round 5: while one system install hands over, another install's
+    /// server step is refused (an ID-less one too) and the waiting removal still waits for
+    /// the first install's own last step; `--take-over-handoff` replaces a stopped one.
+    #[tokio::test]
+    async fn a_second_install_cannot_replace_an_active_handoff() {
+        let d = tempfile::tempdir().unwrap();
+        let f = fake(d.path(), Os::Linux);
+        let hub = FakeHub::up();
+        let step = |id: &str| ServerOpts {
+            services: false,
+            brew: false,
+            units: hgl_ai_config::Units::System,
+            nats_server: Some(PathBuf::from("/usr/bin/nats-server")),
+            handoff: Some(id.into()),
+            ..ServerOpts::default()
+        };
+        install(&f, &hub, &step("a")).await.unwrap();
+        let data = f.env.home.join(".local/share/hgl-ai");
+        let admin = users::cred_path(&f.env.config_dir(), "hub-admin");
+        let marked = |f: &Fake| Registry::load(f, &data).unwrap().installing;
+        let before = std::fs::read(&admin).unwrap();
+
+        // Install B's server step, and a same-user install: both refused, nothing changed.
+        for o in [step("b"), ServerOpts::default()] {
+            let err = install(&f, &hub, &o).await.unwrap_err().to_string();
+            assert!(err.contains("still handing over (handoff a)"), "{err}");
+            assert!(err.contains("`--take-over-handoff a`"), "{err}");
+        }
+        assert_eq!(marked(&f).as_deref(), Some("a"));
+        assert_eq!(std::fs::read(&admin).unwrap(), before);
+
+        // Root starts the hub. A removal of the admin waits through B's apply, and goes
+        // on only once A's own last step ends the handoff.
+        let system = |f: &Fake| {
+            f.system_files.borrow_mut().insert(
+                service::system_unit_path(f, Service::Hub),
+                "written by the root step".into(),
+            );
+            f.procs.borrow_mut().insert(
+                4242,
+                crate::sys::Identity {
+                    exe: "/usr/bin/nats-server".into(),
+                    args: vec![
+                        "nats-server".into(),
+                        "-c".into(),
+                        f.env.home.join(".local/share/hgl-ai/nats.conf").into(),
+                    ],
+                },
+            );
+        };
+        system(&f);
+        std::fs::write(crate::nats::pid_path(&data.join("nats")), "4242\n").unwrap();
+        let mut g = fake(d.path(), Os::Linux);
+        g.held_locks = f.held_locks.clone();
+        system(&g);
+        let waits = std::rc::Rc::new(std::cell::Cell::new(0));
+        let (n, a) = (waits.clone(), admin.clone());
+        *f.on_sleep.borrow_mut() = Some(Box::new(move || {
+            assert!(
+                a.exists(),
+                "the admin's credential stays while A hands over"
+            );
+            n.set(n.get() + 1);
+            match n.get() {
+                1 => user_apply(&g, Some("b")).unwrap(),
+                2 => user_apply(&g, Some("a")).unwrap(),
+                _ => {}
+            }
+        }));
+        assert!(user_remove(&f, "hub-admin").unwrap());
+        assert_eq!(waits.get(), 2, "B's id ended nothing; A's did");
+        assert!(!admin.exists());
+        assert_eq!(marked(&f), None);
+        *f.on_sleep.borrow_mut() = None;
+
+        // A stopped install is taken over: the new id holds, the old one no longer ends it.
+        install(&f, &hub, &step("c")).await.unwrap();
+        let o = ServerOpts {
+            take_over_handoff: Some("c".into()),
+            ..step("d")
+        };
+        install(&f, &hub, &o).await.unwrap();
+        assert_eq!(marked(&f).as_deref(), Some("d"));
+        user_apply(&f, Some("c")).unwrap();
+        assert_eq!(marked(&f).as_deref(), Some("d"));
+        user_apply(&f, Some("d")).unwrap();
+        assert_eq!(marked(&f), None);
     }
 
     /// hgl-ai#1624, round 3: an install lets the registry go once the hub is provisioned,
