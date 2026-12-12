@@ -8,7 +8,7 @@
 //! requester writes no verdict: the builder's hub user alone may.
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use hgl_ai_build::request;
 use hgl_ai_build::store;
@@ -21,6 +21,7 @@ use hgl_ai_proto::{Seat, utc_now_stamp};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+pub mod ahead;
 pub mod at_ready;
 
 use crate::{Error, Result, lock::LandLock};
@@ -73,11 +74,15 @@ struct Dispatch {
     pr: Option<u64>,
     #[serde(default)]
     name: Option<String>,
-    /// Asked by the coordinator at a Ready (hgl-ai#1741), not for a landing: the only
-    /// builds a later Ready of the same pull request may stop, and queued behind any
-    /// landing's. A landing that needs the same pair takes it over ([`resolve`]).
+    /// Owned by the coordinator's Ready ask (hgl-ai#1741).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     at_ready: bool,
+    /// Owned by build gate --ahead, separately from the coordinator's Ready asks.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    asked_ahead: bool,
+    /// The --ahead job stays low priority even if a landing takes ownership.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    ahead_priority: bool,
     /// The repository `pr` belongs to. The key is a hash of repository, head, `main` and
     /// recipe, so without it two repositories' same-numbered pull requests at one head
     /// could not be told apart when a build is found by its dispatch.
@@ -109,6 +114,7 @@ pub(crate) async fn requested_bases_on_hold(
 pub(crate) enum Requests<'a> {
     Landing(Option<&'a GateBuilds>),
     Train(Option<(&'a GateBuilds, &'a LandLock)>),
+    Ahead(&'a GateBuilds, &'a LandLock),
 }
 
 /// The gate builds one `gh land`, `gh merge-if-clean` or `build gate` has asked for. While
@@ -120,9 +126,9 @@ pub struct GateBuilds {
     pub sender: Seat,
     /// Who asked, in the summaries.
     pub requester: String,
-    asked: Mutex<BTreeMap<String, Asked>>,
+    asked: Arc<Mutex<BTreeMap<String, Asked>>>,
     ahead: Option<Vec<String>>,
-    /// Its builds are the coordinator's, asked at Ready (hgl-ai#1741).
+    /// Queue behind landing builds, at Ready or on an explicit --ahead list.
     at_ready: bool,
 }
 
@@ -173,7 +179,7 @@ impl GateBuilds {
         GateBuilds {
             sender,
             requester: requester.into(),
-            asked: Mutex::new(BTreeMap::new()),
+            asked: Arc::default(),
             ahead: None,
             at_ready: false,
         }
@@ -267,9 +273,10 @@ impl GateBuilds {
             && self.ahead.is_some()
             && (self.ahead.as_ref().is_some_and(|parts| !parts.is_empty())
                 && !builder.projected_bases
-                || Box::pin(spare_builders(bus, vec![builder.clone()], builder.platform))
-                    .await?
-                    .is_empty())
+                || !self.at_ready
+                    && Box::pin(spare_builders(bus, vec![builder.clone()], builder.platform))
+                        .await?
+                        .is_empty())
         {
             return Ok(false);
         }
@@ -753,21 +760,31 @@ pub(crate) async fn verdict_state_with(
         main,
         recipe: recipe.revision,
     };
+    verdict_for(bus, requests, trees, &w).await
+}
+
+async fn verdict_for(
+    bus: &Bus,
+    requests: Requests<'_>,
+    trees: Option<&LandingTrees>,
+    w: &Want<'_>,
+) -> Result<VerdictState> {
     // Losing the compare-and-set means another requester chose the build first.
     // Re-read its intent, including the original PR whose builder verdict we need.
     for _ in 0..16 {
-        let (raw, value) = read(bus, &w.key(), &w).await?;
-        if let Some(j) = judged(&raw, &value, &w) {
+        let (raw, value) = read(bus, &w.key(), w).await?;
+        if let Some(j) = judged(&raw, &value, w) {
             return Ok(j);
         }
         if let Some(trees) = trees
-            && let Some(reused) = same_tree(bus, trees, &w).await?
+            && let Some(reused) = same_tree(bus, trees, w).await?
         {
             return Ok(reused);
         }
-        let Some(platform) = verdict_platform(name) else {
+        let Some(platform) = verdict_platform(w.name) else {
             return Ok(VerdictState::Missing(Some(format!(
-                "{name} is not a builder platform"
+                "{} is not a builder platform",
+                w.name
             ))));
         };
         let pair = w.pair(platform);
@@ -798,9 +815,9 @@ pub(crate) async fn verdict_state_with(
         let result = Box::pin(resolve(
             bus,
             requests,
-            &w,
+            w,
             &pair,
-            value.filter(|v| v.is_for(head, main)),
+            value.filter(|v| v.is_for(w.head, w.main)),
             capacity.as_ref(),
         ))
         .await;
@@ -882,6 +899,8 @@ async fn pending_legacy(
                     pr: Some(job.issue),
                     name: job.verdict,
                     at_ready: job.at_ready,
+                    asked_ahead: false,
+                    ahead_priority: false,
                     repo: Some(job.repo),
                 }));
             }
@@ -990,7 +1009,9 @@ async fn resolve(
 ) -> Result<VerdictState> {
     let (builds, lock) = match requests {
         Requests::Landing(builds) => (builds, None),
-        Requests::Train(Some((builds, lock))) => (Some(builds), Some(lock)),
+        Requests::Train(Some((builds, lock))) | Requests::Ahead(builds, lock) => {
+            (Some(builds), Some(lock))
+        }
         Requests::Train(None) => (None, None),
     };
     let train = matches!(requests, Requests::Train(_));
@@ -1167,8 +1188,8 @@ async fn resolve(
             // A landing never waits behind a build asked at Ready (hgl-ai#1741): one not yet
             // started is cancelled and asked again as the landing's, ahead of them in the
             // builder's queue. One that has started is waited for as it is.
-            if d.at_ready
-                && d.sent
+            // Unsent Ready intents can be adopted in place (hgl-ai#1809).
+            if (d.at_ready && d.sent || d.ahead_priority)
                 && builds.is_some_and(|b| !b.at_ready)
                 && run
                     .as_ref()
@@ -1188,6 +1209,16 @@ async fn resolve(
                     Err(e) => Err(store_err(e)),
                 };
             }
+            if d.asked_ahead && builds.is_some_and(|b| !b.at_ready) {
+                // A landing takes ownership by CAS against a queue replacement.
+                let mut taken = dispatch.expect("observed request");
+                taken.asked_ahead = false;
+                save_dispatch(bus, pair, &taken, revision, lock).await?;
+                return Err(Error::Bus(BusError::Conflict {
+                    key: pair.into(),
+                    expected: revision,
+                }));
+            }
             if !d.sent
                 && !moved
                 && let Some(builds) = builds
@@ -1196,12 +1227,11 @@ async fn resolve(
                     .iter()
                     .find(|b| b.label == label)
                     .expect("live builder");
-                // Whoever sends it decides its place in the queue: a landing's is never an
-                // at-Ready build, and a Ready never makes a landing's one.
-                let at_ready = d.at_ready && builds.at_ready;
+                // Request landing priority when recovering a landing's intent.
+                let at_ready = (d.at_ready || d.asked_ahead) && builds.at_ready;
                 let mut d = d.clone();
                 let took_over = d.at_ready && !at_ready;
-                d.at_ready = at_ready;
+                d.at_ready &= at_ready;
                 d.repo.get_or_insert_with(|| w.repo.into());
                 d.pr.get_or_insert(w.pr);
                 d.name.get_or_insert_with(|| w.name.into());
@@ -1219,6 +1249,22 @@ async fn resolve(
                     return Ok(VerdictState::Missing(Some(format!(
                         "waiting for a free slot on {label}"
                     ))));
+                }
+                // Recovery may have found the original delivery or lost the
+                // publish race to it. Only clear the priority marker when the
+                // retained job actually has landing priority.
+                if d.ahead_priority
+                    && !at_ready
+                    && let Some(delivery) = bus
+                        .retained_note(Some(&builder.inbox), 1, &format!("train-build-{id}"))
+                        .await?
+                {
+                    let job: BuildJob = serde_json::from_str(&delivery.note.body)
+                        .map_err(|_| crate::invalid("unreadable gate build delivery"))?;
+                    if job.id != id {
+                        return Err(crate::invalid("gate build delivery changed ID"));
+                    }
+                    d.ahead_priority = job.at_ready;
                 }
                 d.sent = true;
                 save_dispatch(bus, pair, &d, revision, lock).await?;
@@ -1238,6 +1284,8 @@ async fn resolve(
                         pr: Some(origin.pr),
                         name: Some(origin.name.into()),
                         at_ready: d.at_ready,
+                        asked_ahead: d.asked_ahead,
+                        ahead_priority: d.ahead_priority,
                         repo: Some(origin.repo.into()),
                     };
                     save_dispatch(bus, pair, &promoted, 0, lock).await?;
@@ -1279,7 +1327,7 @@ async fn resolve(
         .filter(|b| Some(b.label.as_str()) != avoid)
         .filter(|b| builds.ahead.as_ref().is_none_or(|parts| parts.is_empty()) || b.projected_bases)
         .collect();
-    let live = if builds.ahead.is_some() {
+    let live = if train && builds.ahead.is_some() {
         let free = Box::pin(spare_builders(bus, live, platform)).await?;
         if free.is_empty() {
             return Ok(VerdictState::Missing(Some(format!(
@@ -1368,7 +1416,9 @@ async fn resolve(
         name: Some(w.name.into()),
         sent: false,
         exhausted: false,
-        at_ready: builds.at_ready,
+        at_ready: builds.at_ready && !matches!(requests, Requests::Ahead(..)),
+        asked_ahead: matches!(requests, Requests::Ahead(..)),
+        ahead_priority: matches!(requests, Requests::Ahead(..)),
         repo: Some(w.repo.into()),
     };
     let revision = save_dispatch(bus, pair, &d, revision, lock).await?;

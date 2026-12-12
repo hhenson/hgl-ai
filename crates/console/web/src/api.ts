@@ -139,6 +139,15 @@ export interface RunbookPage {
 export const getRunbook = () => request<RunbookPage>("/api/runbook");
 export const getRunbookRevision = (revision: number) => request<RunbookDoc>(`/api/runbook/${revision}`);
 
+export interface ScreenRulesPage {
+  text: string;
+  truncated: boolean;
+  rules: number;
+  at: string;
+}
+
+export const getScreenRules = () => request<ScreenRulesPage>("/api/screen-rules");
+
 export interface TurnTrigger {
   seq: number;
   delivery: number;

@@ -356,7 +356,11 @@ pub(super) async fn predict_position(
     token: Option<&str>,
 ) -> Result<Prediction> {
     let dir = fetch_commits(url, &[head, ahead], token).await?;
-    let path = dir.path();
+    predict_in(dir.path(), head, ahead).await
+}
+
+/// As `predict_position` for a scratch repository that already has both commits.
+pub(crate) async fn predict_in(path: &Path, head: &str, ahead: &str) -> Result<Prediction> {
     let ancestor = run(path, &["merge-base", "--is-ancestor", ahead, head], None).await?;
     match ancestor.status.code() {
         Some(0) => return Ok(Prediction::Contained),
@@ -445,7 +449,7 @@ pub(super) async fn predict_chain_with_token(
 
 /// A scratch repository containing each fetchable head and the clean merges
 /// before the next car. Only source SHAs travel to the builder.
-pub(super) struct Projection {
+pub(crate) struct Projection {
     dir: tempfile::TempDir,
     pub base: String,
     pub parts: Vec<String>,
@@ -458,13 +462,31 @@ impl Projection {
         cars: &[(u64, String)],
         token: Option<&str>,
     ) -> Result<Self> {
+        Self::fetch_as(url, main, cars, GitRead::Github(token)).await
+    }
+
+    pub(crate) async fn fetch_as(
+        url: &str,
+        main: &str,
+        cars: &[(u64, String)],
+        auth: GitRead<'_>,
+    ) -> Result<Self> {
         let mut shas = vec![main];
         shas.extend(cars.iter().map(|(_, head)| head.as_str()));
         Ok(Self {
-            dir: fetch_commits(url, &shas, token).await?,
+            dir: fetch_commits_as(url, &shas, auth).await?,
             base: main.into(),
             parts: Vec::new(),
         })
+    }
+
+    /// The builder merges head into base. The train makes the next synthetic
+    /// commit in the opposite order, which can differ for merge=union.
+    pub(crate) async fn landing_tree(&self, head: &str) -> Result<Option<String>> {
+        match merge_tree(self.dir.path(), &self.base, head).await? {
+            Prediction::Clean(tree) => Ok(Some(tree)),
+            _ => Ok(None),
+        }
     }
 
     pub fn url(&self) -> Result<&str> {

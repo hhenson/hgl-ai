@@ -16,7 +16,7 @@ pub(super) fn rows() -> Vec<Row> {
         ),
         row(
             keys(KV_SCREEN, SCREEN_RULE_KEYS),
-            [No, No, No, No, No, R, RW, No, No],
+            [No, No, No, R, No, R, RW, No, No],
         ),
         row(
             keys(KV_SCREEN, SCREEN_LOG_KEYS),

@@ -243,6 +243,13 @@ and different: neither counts). A first line `Findings:`, `Signoff withheld:` or
 withheld:` with the same reference is an objection at that head; a later sign-off by the same
 seat withdraws it. `hgl-ai land check REPO PR [HEAD]` reads these, besides typed receipts, and
 only from a seat every live record of which has the architect role (hgl-ai#1761).
+When the head merges current `main` into the reviewed parent, `land check` uses the
+gate's Git proof and names the parent on each carried line (hgl-ai#1789). Changes
+on `main` to global paths or shared files block carry. Only hgl-ai allows shared
+documentation and documentation conflict resolutions for reviews. Other repositories
+require Git's clean automatic merge. Only a typed architect receipt can carry a
+sign-off, and the file changes and objects must be identical.
+The build verdicts still apply to the exact merge tree.
 
 #### Ordered tasks
 
@@ -527,7 +534,9 @@ standing Ready while it is retained.
   a clean tree on a different branch may adopt it only when GitHub identifies an open
   task PR and origin confirms its exact head; or when the recorded branch's PR has
   merged with none open on it, and the branch is pushed and named `<prefix>q<issue>-*`
-  (a task's next PR, hgl-ai#1094). `hgl-ai tree set-branch TREE BRANCH` does the same by
+  (a task's next PR, hgl-ai#1094). At turn end the bridge also registers, without PR
+  proof, a `<prefix>q<issue>-*` branch checked out clean at its pushed head
+  (hgl-ai#1859). `hgl-ai tree set-branch TREE BRANCH` does the same for any branch by
   the operator's word for a clean checkout on the pushed BRANCH. For a detached checkout,
   turn preparation and `set-branch` with the registered branch restore the tree's local
   branch at the registered origin tip. The checkout must be clean and both HEAD and the
@@ -1418,7 +1427,7 @@ family appears in records.
 
 A bridge publishes one immutable record per completed turn of a controller, architect
 or triage seat (and of any seat `[turns] seats` adds) to `hgl.turns.record.<turn-id>`;
-the console's hub user alone reads `HGL_TURNS`. The turn id is
+the console's, controller's and coordinator's hub users read `HGL_TURNS`. The turn id is
 `<UTC>-<host>-<seat>-<pid>-<n>`; it is also the `HGL_AI_TURN` marker of the turn's
 processes. A record has `v` 1, `id`, `host`, `seat`, `role`, `runtime`, `family`,
 `model`, optional `effort`, `target` (`{"kind":"inbox"}` or
@@ -1497,10 +1506,18 @@ one build event.
 - A `failed` event says how the run ended and carries its role's task and progress
   (hgl-ai#1023, `design/components/roles.md` 8):
   `task` (`repo`, `issue`), `note` (`seq`, `kind`, `from`), `ending` (`crashed` with
-  its `exit`, `limit` = `time`|`memory`, `start-failed` with its `why`, or
+  its `exit` or `why`, `limit` = `time`|`memory`, `start-failed` with its `why`, or
   `controller-ended` with its redacted `reason`), `progress`
   (redacted, at most 4 KiB) and, when a written rule retries it, `retry` (`cause`,
-  `attempt`, `count`, `wait_secs`). An `allowance-spent` event carries
+  `attempt`, `count`, `wait_secs`). A Claude turn that ends well but leaves no handoff
+  is `crashed` with a `why` (hgl-ai#1864): the runtime stopped background tasks it left,
+  or an implementor's `assign`, `sendback` or build receipt turn sent no handoff note,
+  asked no owner question and left no build pending. A handoff note gives a seat work
+  (`assign`, `review`, `sendback`, `approved`) or goes to the controller as `ready`,
+  `blocked`, `done`, `receipt`, `question`, or a `note` that opens with `Ready:`,
+  `Blocked:`, `Done:`, `Receipt:` or `Signoff:` (after any tags; a tagged line that is
+  the word alone needs no colon). The bridge's Claude turns wait for
+  background tasks up to the turn's time limit. An `allowance-spent` event carries
   `ending: {"kind":"allowance-spent"}` and the same task, note and progress fields.
   A `failed` or `allowance-spent` event without its ending is refused. A note's final
   report has the stable id `<seat>-<seq>-failed`, so republishing it after a lost

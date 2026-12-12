@@ -418,6 +418,44 @@ async fn author_ledger_writes_require_the_coord() {
     }
 }
 
+/// hgl-ai#1861: the controller's and the coordinator's users read the turn records as the
+/// console's does, through the ordered consumer `backtest archive` uses; a seat's does not.
+#[tokio::test]
+async fn turn_records_are_read_by_the_controller_and_the_coord() {
+    for accounts in [false, true] {
+        let Some(hub) = Hub::start_layout(accounts, &[], |_, conf| conf) else {
+            return;
+        };
+        hub.bus("hub-admin").await.provision().await.unwrap();
+        let subject = format!("{}.t1", hgl_ai_proto::turns::TURNS_PREFIX);
+        hub.admin_js()
+            .await
+            .publish(subject.clone(), "{}".into())
+            .await
+            .unwrap()
+            .await
+            .unwrap();
+        for who in ["hub-controller", "hub-coord", "console", "build-1"] {
+            let found = hub
+                .bus(who)
+                .await
+                .history_find(
+                    hgl_ai_proto::STREAM_TURNS,
+                    &subject,
+                    chrono::DateTime::UNIX_EPOCH,
+                    |_| true,
+                )
+                .await;
+            let what = format!("accounts {accounts}: {who}");
+            if who == "build-1" {
+                assert!(found.is_err(), "{what}");
+            } else {
+                assert!(found.unwrap().is_some(), "{what}");
+            }
+        }
+    }
+}
+
 /// hgl-ai#721: only the lander publishes the controller's runbook and its history; every
 /// other role that writes `HGL_STATE` is refused both keys, in both layouts. (The
 /// accounts write sweep cannot see this: a seat's own `HGL_STATE.>` covers the keys.)
@@ -1066,6 +1104,25 @@ async fn ask(c: &async_nats::Client, subject: &str, body: serde_json::Value) -> 
         Ok(Ok(m)) => Some(String::from_utf8_lossy(&m.payload).into_owned()),
         _ => None,
     }
+}
+
+/// The payload a pull request on `subject` delivers within a second: `None` when nothing
+/// comes. A pulled message carries its stream subject, which `request` does not match, so
+/// this subscribes to the reply itself.
+async fn pull_once(c: &async_nats::Client, subject: &str) -> Option<String> {
+    let reply = c.new_inbox();
+    let mut replies = c.subscribe(reply.clone()).await.unwrap();
+    let body = serde_json::json!({"batch": 1, "no_wait": true}).to_string();
+    c.publish_with_reply(subject.to_string(), reply, body.into())
+        .await
+        .unwrap();
+    c.flush().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(1), replies.next())
+        .await
+        .ok()
+        .flatten()
+        .filter(|m| m.status.is_none())
+        .map(|m| String::from_utf8_lossy(&m.payload).into_owned())
 }
 
 /// Each request gets no answer (asked all at once).

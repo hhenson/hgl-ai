@@ -1,6 +1,6 @@
 //! The agent activity reader (hgl-ai#728 phase 3): completed turn records from
 //! `HGL_TURNS`, newest first, filtered and paged; one record for the turn page. The
-//! console's hub user is the only reader. Every text is redacted again here before the
+//! console reads them with its own hub user. Every text is redacted again here before the
 //! API serves it, and reading never changes the hub.
 
 use std::sync::Arc;

@@ -8,21 +8,25 @@ use std::io::Write as _;
 use std::path::Path;
 
 use hgl_ai_proto::Note;
-use hgl_ai_proto::turns::{ACTION_TEXT_MAX, TurnAction, is_head, sanitize_field};
+use hgl_ai_proto::turns::{ACTION_TEXT_MAX, PENDING_FILE, TurnAction, is_head, sanitize_field};
 
 /// One serialized line; a longer one is dropped rather than truncated into invalid JSON.
 const LINE_MAX: usize = 4096;
 
 /// Append `action` when this process runs inside a turn.
 pub(crate) fn record(action: TurnAction) {
-    let Some(dir) = std::env::var_os("HGL_AI_TURN")
-        .filter(|v| !v.is_empty())
-        .and_then(|_| std::env::var_os("HGL_AI_TASK_DIR"))
-        .filter(|d| !d.is_empty())
-    else {
+    let Some(dir) = turn_dir() else {
         return;
     };
     append(Path::new(&dir), &action);
+}
+
+/// The turn's directory, when this process runs inside a turn.
+fn turn_dir() -> Option<std::ffi::OsString> {
+    std::env::var_os("HGL_AI_TURN")
+        .filter(|v| !v.is_empty())
+        .and_then(|_| std::env::var_os("HGL_AI_TASK_DIR"))
+        .filter(|d| !d.is_empty())
 }
 
 fn append(dir: &Path, action: &TurnAction) {
@@ -46,6 +50,16 @@ fn append(dir: &Path, action: &TurnAction) {
 fn repo(repo: Option<&str>) -> Option<String> {
     repo.filter(|r| !r.is_empty())
         .map(|r| sanitize_field(r, None, 100))
+}
+
+/// This turn left something that starts the task's next turn (a build sent to a
+/// builder, a question to the owner), so ending without a note is a handoff
+/// (hgl-ai#1864).
+pub(crate) fn pending(what: &str) {
+    let Some(dir) = turn_dir() else {
+        return;
+    };
+    let _ = std::fs::write(Path::new(&dir).join(PENDING_FILE), what);
 }
 
 /// A note this turn sent.

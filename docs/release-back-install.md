@@ -34,6 +34,25 @@ retries the tick before any repository pass. The scheduler runs under its existi
    durable on `HGL_EVENTS`. Provide the working forge's **release** role
    credential for reading fork metadata and writing `public` and release refs.
 
+## Version publication
+
+For `gh bump` and `gh release publish`, grant the fleet App Actions write,
+Contents read, Issues read, Variables read and Secrets read on the public
+destination. The signer requests these permissions for one repository. The
+watcher still receives Actions read and Issues write only.
+
+Set `[release.repos.REPO] publication_token_file` to a separate absolute file
+in a private directory. As the fleet signer, run
+
+```sh
+hgl-ai gh release-back-fleet-token --apps "$APPS" --publication REPO
+```
+
+Deliver the resulting private file to the operator's configured
+`publication_token_file` through the existing credential channel. Refresh it
+before expiry and resume publication if necessary. Keep the signing key on
+the signer. The tap uses [separate grants](#manual-publication).
+
 ## Configure the destinations
 
 Start from [the watcher configuration](../examples/release-back.toml) and
@@ -81,9 +100,33 @@ Verification checks unit syntax and account separation. The watcher names each
 missing release entry or incomplete workflow/job pair before requesting both App
 grants. Each signer checks the granted repository names, owner, permissions and
 expiry. Verification exits before subscribing, writing token files or pushing.
-The fleet socket accepts only the release user and always returns its configured
-scope. At runtime the release user writes the two mode-0600 tokens under its
-private runtime directory.
+The fleet socket accepts only the release user. It issues one configured source
+or tap grant per connection. Upgrade the watcher and socket service together.
+Scheduled passes request only the source pair and write mode-0600 files under
+the private runtime directory.
+
+## Manual publication
+
+Use the [tap App checklist](install.md#tap-app-checklist). Set both
+`[github.tap]` token paths in the watcher configuration beside the source
+files, with distinct names. With the private socket and runtime directory
+available, run this before a manual bump or publication and again before
+retrying after grant expiry (one hour).
+
+```sh
+sudo -u hgl-release /usr/local/bin/hgl-ai --config /etc/hgl-release/watch.toml \
+  gh release-back-watch --apps /etc/hgl-release/apps.toml --refresh-tap
+```
+
+This refreshes source grants and the two single-repository tap grants, then
+exits before subscribing. As administrator, install the fresh tap API file
+and, for landing, the tap push file as mode 0600 under the publishing owner's
+private runtime directory. Use the paths in the owner's `[github.tap]` settings.
+For release-back publication also refresh the owner's corresponding
+`[release]` source files. Keep the signing keys under their service accounts.
+During a long wait replace the files atomically. If a grant has already
+expired, repeat the refresh and installation, then rerun the same publishing
+command.
 
 ## Activate and observe
 

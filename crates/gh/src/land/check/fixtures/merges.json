@@ -1,0 +1,381 @@
+{
+ "source": "Land asks and relevant earlier notes (abridged), parent commits and changed files from the forge. None of these historical heads is a merge of just the reviewed head and then-current main. The positive cases model that merge separately.",
+ "owner": "hhenson",
+ "controller": "controller",
+ "cases": [
+  {
+   "repo": "hgl_core",
+   "pr": 430,
+   "ask_seq": 65397,
+   "head": "64bcc9a94603e7f91d5bf0d77128130409b63e2b",
+   "parents": [
+    "6bd684d25a370c852bcc0098032127bc51f8e2e0",
+    "d5f3cca75b4d6c4c057a1609340d8d2b5a303fa8"
+   ],
+   "main": "72fe763dd6f86acf77f8d7c456a6475a28476ca7",
+   "branch": "codex/q421-declare-the-graph-candidate-of-debug",
+   "author": "hgl-bot",
+   "labels": [],
+   "authors": [
+    "claude"
+   ],
+   "seats": {
+    "r25": [
+     "reviewer",
+     "gpt"
+    ],
+    "architect": [
+     "architect",
+     "claude"
+    ]
+   },
+   "verdicts": [
+    "macos",
+    "linux"
+   ],
+   "files": [
+    {
+     "path": "hgl/core/diagnostics.hgl",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "scripts/known_redirectable_calls.json",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "spec/diagnostics.md",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "spec/temporal-endpoints.md",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "tests/conformance/language/accepted/scheduled_names.hgl",
+     "previous_path": null,
+     "status": "added"
+    },
+    {
+     "path": "tests/conformance/language/rejected/programs/scheduled_export/wharf.hgl",
+     "previous_path": null,
+     "status": "added"
+    },
+    {
+     "path": "tests/conformance/language/rejected/scheduled_function.hgl",
+     "previous_path": null,
+     "status": "added"
+    },
+    {
+     "path": "tests/conformance/language/rejected/scheduled_local.hgl",
+     "previous_path": null,
+     "status": "added"
+    },
+    {
+     "path": "tests/conformance/language/rejected/scheduled_parameter.hgl",
+     "previous_path": null,
+     "status": "added"
+    },
+    {
+     "path": "tests/conformance/rule-map.json",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "tests/core_conformance/README.md",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "tests/core_conformance/diagnostics.hgl",
+     "previous_path": null,
+     "status": "changed"
+    }
+   ],
+   "notes": [
+    {
+     "note": {
+      "body": "{\"repo\":\"hgl_core\",\"pr\":430,\"head\":\"74f32a778b2e9696db7d3089ead53f4c0aaecab6\",\"main\":\"bc60c1e310f92226dc85120f1e4093b5f20b5702\",\"reviewer\":\"r25\",\"family\":\"gpt\",\"model\":\"gpt-6.1-terra\",\"verdict\":\"clean\",\"evidence\":\"Focused review of architect review 8396 and diff since 2e3b24a54b490f92c88284abc28cb0fa13b18680: both requires match format, the guard checks the previously failing selection, and candidate Raises and specification status address the findings.\",\"limitations\":\"Abridged for fixture\"}",
+      "created_at": "20261211T122620Z",
+      "head": "74f32a778b2e9696db7d3089ead53f4c0aaecab6",
+      "issue": 430,
+      "kind": "receipt",
+      "recipient": "controller",
+      "repo": "hgl_core",
+      "sender": "r25",
+      "v": 1
+     },
+     "seq": 64848
+    },
+    {
+     "note": {
+      "body": "[claude] Signoff: hgl_core#430 at 74f32a778b2e9696db7d3089ead53f4c0aaecab6",
+      "created_at": "20261211T125301Z",
+      "head": "74f32a778b2e9696db7d3089ead53f4c0aaecab6",
+      "issue": 430,
+      "kind": "note",
+      "recipient": "controller",
+      "repo": "hgl_core",
+      "sender": "architect",
+      "v": 1
+     },
+     "seq": 65057
+    }
+   ]
+  },
+  {
+   "repo": "hgl_core",
+   "pr": 424,
+   "ask_seq": 65713,
+   "head": "19675a2930fb106df161ed6530bfb856bf35170e",
+   "parents": [
+    "58e0c267abb997caaa6e74bef8aa9c4024fd0d41",
+    "64bcc9a94603e7f91d5bf0d77128130409b63e2b"
+   ],
+   "main": "72fe763dd6f86acf77f8d7c456a6475a28476ca7",
+   "branch": "codex/q402-conformance-cases-for-the-17-declared",
+   "author": "hgl-bot",
+   "labels": [],
+   "authors": [
+    "claude"
+   ],
+   "seats": {
+    "r24": [
+     "reviewer",
+     "gpt"
+    ],
+    "architect": [
+     "architect",
+     "claude"
+    ]
+   },
+   "verdicts": [
+    "macos",
+    "linux"
+   ],
+   "files": [
+    {
+     "path": "tests/conformance/language/rejected/boolean_operands.hgl",
+     "previous_path": null,
+     "status": "added"
+    },
+    {
+     "path": "tests/conformance/language/rejected/identity_operands.hgl",
+     "previous_path": null,
+     "status": "added"
+    },
+    {
+     "path": "tests/conformance/rule-map.json",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "tests/conformance/runtime/capability_members.hgl",
+     "previous_path": null,
+     "status": "added"
+    },
+    {
+     "path": "tests/conformance/runtime/collection_ticks.hgl",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "tests/conformance/runtime/endpoint_reads.hgl",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "tests/conformance/runtime/eval_entry.hgl",
+     "previous_path": null,
+     "status": "added"
+    },
+    {
+     "path": "tests/conformance/runtime/input_bindings.hgl",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "tests/conformance/runtime/lifted_inputs.hgl",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "tests/conformance/runtime/lifted_observations.hgl",
+     "previous_path": null,
+     "status": "added"
+    },
+    {
+     "path": "tests/conformance/runtime/window_ticks.hgl",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "tests/core_conformance/approximate_closeness.hgl",
+     "previous_path": null,
+     "status": "added"
+    },
+    {
+     "path": "tests/core_conformance/boolean_chains.hgl",
+     "previous_path": null,
+     "status": "added"
+    },
+    {
+     "path": "tests/core_conformance/identity_arithmetic.hgl",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "tests/core_conformance/member_reads.hgl",
+     "previous_path": null,
+     "status": "added"
+    },
+    {
+     "path": "tests/core_conformance/positional_mapping.hgl",
+     "previous_path": null,
+     "status": "added"
+    }
+   ],
+   "notes": [
+    {
+     "note": {
+      "body": "{\"repo\":\"hgl_core\",\"pr\":424,\"head\":\"7c1d1eedfdb8fe8f9cde1700d27d9e553df63c2d\",\"main\":\"bc60c1e310f92226dc85120f1e4093b5f20b5702\",\"reviewer\":\"r24\",\"family\":\"gpt\",\"model\":\"gpt-6.1-terra\",\"verdict\":\"clean\",\"evidence\":\"Reviewed architect finding and diff since 547a3e82; candidate-dependent assertions removed, endpoint observations retained, rule map updated.\",\"limitations\":\"Abridged for fixture\"}",
+      "created_at": "20261211T122526Z",
+      "head": "7c1d1eedfdb8fe8f9cde1700d27d9e553df63c2d",
+      "issue": 424,
+      "kind": "receipt",
+      "recipient": "controller",
+      "repo": "hgl_core",
+      "sender": "r24",
+      "v": 1
+     },
+     "seq": 64840
+    },
+    {
+     "note": {
+      "body": "[claude] Signoff: hgl_core#424 at 7c1d1eedfdb8fe8f9cde1700d27d9e553df63c2d",
+      "created_at": "20261211T125535Z",
+      "head": "7c1d1eedfdb8fe8f9cde1700d27d9e553df63c2d",
+      "issue": 424,
+      "kind": "note",
+      "recipient": "controller",
+      "repo": "hgl_core",
+      "sender": "architect",
+      "v": 1
+     },
+     "seq": 65073
+    }
+   ]
+  },
+  {
+   "repo": "hgl-compiler",
+   "pr": 1551,
+   "ask_seq": 64535,
+   "head": "a38e953b69062fd9bc2d4ecc9f9afc616d4614d6",
+   "parents": [
+    "d93e81d7c8979982b95f18f3cc60124b787df826"
+   ],
+   "main": "b7247109f23caa3d8cca7685d11cef9baae1d6b5",
+   "branch": "codex/q1502-p1-c1-an-exhaustive-enum-switch-is",
+   "author": "hgl-bot",
+   "labels": [],
+   "authors": [
+    "claude"
+   ],
+   "seats": {
+    "r6": [
+     "reviewer",
+     "gpt"
+    ]
+   },
+   "verdicts": [
+    "macos",
+    "linux"
+   ],
+   "files": [
+    {
+     "path": "crates/hgl_cli/tests/hgraph/graph_control.rs",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "crates/hgl_hgraph/ci/eval_run_fixtures.txt",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "crates/hgl_hgraph/src/emit/control.rs",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "crates/hgl_hgraph/src/emit/statements.rs",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "crates/hgl_hgraph/tests/emit.rs",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "crates/hgl_hgraph/tests/fixtures/audit.covered_switch_loop_return.hgl",
+     "previous_path": null,
+     "status": "added"
+    },
+    {
+     "path": "crates/hgl_lower/src/graphs.rs",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "crates/hgl_lower/src/selection.rs",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "crates/hgl_lower/src/tests/selection.rs",
+     "previous_path": null,
+     "status": "changed"
+    },
+    {
+     "path": "docs/rules/control-flow-and-sources.md",
+     "previous_path": null,
+     "status": "changed"
+    }
+   ],
+   "notes": [
+    {
+     "note": {
+      "body": "{\"repo\":\"hgl-compiler\",\"pr\":1551,\"head\":\"6e71911879062a047ad96fc2b9d705fe37b1f4b7\",\"main\":\"352a63b1081b62a09fad1742d85f60be24c1d895\",\"reviewer\":\"r6\",\"family\":\"gpt\",\"model\":\"gpt-6.2-astra\",\"verdict\":\"clean\",\"evidence\":\"Reviewed the full merged diff against main.\",\"limitations\":\"Abridged for fixture\"}",
+      "created_at": "20261211T102311Z",
+      "head": "6e71911879062a047ad96fc2b9d705fe37b1f4b7",
+      "issue": 1551,
+      "kind": "receipt",
+      "recipient": "controller",
+      "repo": "hgl-compiler",
+      "sender": "r6",
+      "v": 1
+     },
+     "seq": 63990
+    },
+    {
+     "note": {
+      "body": "{\"repo\":\"hgl-compiler\",\"pr\":1551,\"head\":\"a38e953b69062fd9bc2d4ecc9f9afc616d4614d6\",\"main\":\"b7247109f23caa3d8cca7685d11cef9baae1d6b5\",\"reviewer\":\"r6\",\"family\":\"gpt\",\"model\":\"gpt-6.2-astra\",\"verdict\":\"clean\",\"evidence\":\"Reviewed the merge conflict resolutions and test change since 6e719118.\",\"limitations\":\"Abridged for fixture\"}",
+      "created_at": "20261211T113835Z",
+      "head": "6e71911879062a047ad96fc2b9d705fe37b1f4b7",
+      "issue": 1551,
+      "kind": "note",
+      "recipient": "controller",
+      "repo": "hgl-compiler",
+      "sender": "r6",
+      "v": 1
+     },
+     "seq": 64523
+    }
+   ]
+  }
+ ]
+}

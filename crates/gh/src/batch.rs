@@ -1,6 +1,7 @@
 //! Review batches. The repository's landing lock serializes changes, and a
 //! fenced state record journals each intent before it reaches GitHub.
 
+mod clean;
 mod git;
 mod github;
 mod receipts;
@@ -203,7 +204,57 @@ impl<G: Gh> Service<'_, G> {
             .await
     }
 
-    async fn open(&self, requested: Vec<MemberHead>, lock: Option<&LandLock>) -> Result<Batch> {
+    async fn check_clean(
+        &self,
+        git: &Git,
+        batch: &Batch,
+        reason: Option<&str>,
+        lock: Option<&LandLock>,
+    ) -> Result<()> {
+        if self.settings.batch_landing(self.repo) {
+            return Ok(());
+        }
+        let reviews = crate::gate::clean::Reviews::read(self.bus, self.settings, self.repo).await?;
+        let mut clean = Vec::new();
+        for member in &batch.members {
+            if reviews.has_candidate(member.pr, &member.head)
+                && reviews
+                    .clean(git.path(), &batch.main, &self.current_member(member).await?)
+                    .await?
+            {
+                clean.push(&member.at);
+            }
+        }
+        if let Some(line) = clean::exception(self.repo, batch.id, &clean, reason)?
+            && let Some(lock) = lock
+        {
+            self.guard(lock).await?;
+            self.bus.decision_once(&line).await?;
+        }
+        Ok(())
+    }
+
+    /// The landing lock does not fence receipt writers. Read evidence again
+    /// after the member checks, immediately before each publication.
+    async fn before_publication(
+        &self,
+        git: &Git,
+        batch: &Batch,
+        reason: Option<&str>,
+        lock: &LandLock,
+    ) -> Result<()> {
+        self.verify_members(&batch.main, &batch.members, true)
+            .await?;
+        self.check_clean(git, batch, reason, Some(lock)).await?;
+        self.guard(lock).await
+    }
+
+    async fn open(
+        &self,
+        requested: Vec<MemberHead>,
+        with_clean: Option<&str>,
+        lock: Option<&LandLock>,
+    ) -> Result<Batch> {
         self.available().await?;
         if lock.is_some() {
             self.writer_preflight().await?;
@@ -237,6 +288,7 @@ impl<G: Gh> Service<'_, G> {
             // reports the same small members as the first.
             let url = self.settings.clone_url_for(self.repo);
             let git = Git::fetch(&url, &main, &b.members, self.gh.git_read_token()).await?;
+            self.check_clean(&git, b, with_clean, lock).await?;
             let mut batch = b.clone();
             batch.small = small_members(
                 &git,
@@ -305,8 +357,11 @@ impl<G: Gh> Service<'_, G> {
         let Some(lock) = lock else {
             self.verify_members(&batch.main, &batch.members, true)
                 .await?;
+            self.check_clean(&git, &batch, with_clean, None).await?;
             return Ok(batch);
         };
+        self.check_clean(&git, &batch, with_clean, Some(lock))
+            .await?;
         let token = self.push_credential()?;
         self.save(lock, &batch).await?;
         let branch = batch.branch(self.repo);
@@ -315,9 +370,8 @@ impl<G: Gh> Service<'_, G> {
             Some(at) if at == batch.tip => (),
             Some(_) => return Err(invalid("batch branch is at an unexpected commit")),
             None => {
-                self.verify_members(&batch.main, &batch.members, true)
+                self.before_publication(&git, &batch, with_clean, lock)
                     .await?;
-                self.guard(lock).await?;
                 git.push(&url, &branch, "", &batch.tip, token.as_deref())
                     .await?;
             }
@@ -325,15 +379,19 @@ impl<G: Gh> Service<'_, G> {
         let number = match self.find_draft(&batch).await? {
             Some(number) => number,
             None => {
-                self.verify_members(&batch.main, &batch.members, true)
+                self.before_publication(&git, &batch, with_clean, lock)
                     .await?;
-                self.guard(lock).await?;
                 self.create_draft(&batch).await?
             }
         };
         batch.draft_pr = Some(number);
         self.verify_draft(&batch, &[&batch.tip]).await?;
         self.verify_members(&batch.main, &batch.members, false)
+            .await?;
+        // A receipt can race the draft POST. Reconcile after publication, including
+        // on recovery, before recording the draft as open. On refusal the saved
+        // batch still has no draft number and a retry can adopt the same draft.
+        self.check_clean(&git, &batch, with_clean, Some(lock))
             .await?;
         self.save(lock, &batch).await?;
         Ok(batch)
@@ -628,9 +686,11 @@ pub async fn open<G: Gh>(
     bus: &Bus,
     repo: &str,
     mut members: Vec<MemberHead>,
+    with_clean: Option<&str>,
     dry_run: bool,
 ) -> Result<Batch> {
     validate_repo(settings, repo)?;
+    let with_clean = with_clean.map(clean::reason).transpose()?;
     members.sort_by_key(|m| m.pr);
     if !(3..=5).contains(&members.len()) || members.windows(2).any(|w| w[0].pr == w[1].pr) {
         return Err(invalid("give three to five distinct batch members"));
@@ -645,10 +705,10 @@ pub async fn open<G: Gh>(
         repo,
     };
     if dry_run {
-        return service.open(members, None).await;
+        return service.open(members, with_clean, None).await;
     }
     let lock = service.lock().await?;
-    let result = service.open(members, Some(&lock)).await;
+    let result = service.open(members, with_clean, Some(&lock)).await;
     lock.release().await;
     result
 }

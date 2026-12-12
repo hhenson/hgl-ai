@@ -14,6 +14,7 @@ mod digest;
 mod html;
 pub mod jwt;
 mod pages;
+mod rules;
 mod runbook;
 mod schedules;
 pub mod service;
@@ -246,6 +247,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/t/{id}", get(spa))
         .route("/decisions", get(spa))
         .route("/runbook", get(spa))
+        .route("/screen-rules", get(spa))
         .route("/schedules", get(spa))
         .route("/turns", get(spa))
         .route("/turns/{id}", get(spa))
@@ -262,6 +264,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/decisions", get(threads::decisions))
         .route("/api/runbook", get(threads::runbook))
         .route("/api/runbook/{revision}", get(threads::runbook_revision))
+        .route("/api/screen-rules", get(rules::list))
         .route("/api/schedules", get(schedules::list).post(schedules::add))
         .route("/api/schedules/{name}/remove", post(schedules::remove))
         .route("/api/schedules/{name}/trigger", post(schedules::trigger))

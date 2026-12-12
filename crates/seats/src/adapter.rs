@@ -149,6 +149,11 @@ fn command_with_env(
     if let Some((key, value)) = hgl_ai_config::model_env(t.resolved) {
         env.push((key.into(), value.into()));
     }
+    if t.resolved.runtime == Runtime::Claude {
+        // Print mode stops background tasks still running 10 minutes after its last
+        // message (hgl-ai#1864). Wait for them; the turn's time limit bounds the wait.
+        env.push(("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS".into(), "0".into()));
+    }
     if t.resolved.runtime == Runtime::Kimi {
         env.push(("NO_COLOR".into(), "1".into()));
     }
@@ -195,6 +200,12 @@ fn cargo_path(
         parts.push(bin);
     }
     std::env::join_paths(parts).ok()
+}
+
+/// Whether a headless turn of `runtime` can end with work it started still unfinished:
+/// Claude's print mode leaves background tasks, and stops them itself (hgl-ai#1864).
+pub fn leaves_background_tasks(runtime: Runtime) -> bool {
+    runtime == Runtime::Claude
 }
 
 /// agy's `stream-json` input: one user message holding the prompt, on one line.
@@ -785,6 +796,11 @@ mod tests {
             ]
         );
         assert_eq!(c.cwd, PathBuf::from("/w/w1/r-1/src"));
+        // Background subagents are waited for, inside the turn's time limit (hgl-ai#1864).
+        assert!(
+            c.env
+                .contains(&("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS".into(), "0".into()))
+        );
         let plain = resolved(Runtime::Claude, Family::Claude, "claude-opus-5-5", None);
         let fresh = TurnInput {
             resume: None,
