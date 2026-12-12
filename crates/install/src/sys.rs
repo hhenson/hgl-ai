@@ -1126,6 +1126,8 @@ pub(crate) mod fake {
         pub confirms: std::cell::Cell<bool>,
         /// How often [`System::sleep`] was asked for; nothing waits.
         pub slept: std::cell::Cell<u32>,
+        /// Run at each [`System::sleep`]: what another process does while this one waits.
+        pub on_sleep: RefCell<Option<Box<dyn Fn()>>>,
         /// Paths outside the fake's root that exist (installed system units).
         pub present: std::rc::Rc<RefCell<std::collections::BTreeSet<PathBuf>>>,
         /// Paths outside the fake's root this process may read.
@@ -1161,6 +1163,7 @@ pub(crate) mod fake {
                 same_dirs: RefCell::new(Vec::new()),
                 confirms: std::cell::Cell::new(true),
                 slept: Default::default(),
+                on_sleep: RefCell::new(None),
                 present: Default::default(),
                 readable: RefCell::new(std::collections::BTreeSet::new()),
                 secrets: RefCell::new(std::collections::VecDeque::new()),
@@ -1318,6 +1321,9 @@ pub(crate) mod fake {
         }
         fn sleep(&self, _d: Duration) {
             self.slept.set(self.slept.get() + 1);
+            if let Some(f) = self.on_sleep.borrow().as_ref() {
+                f();
+            }
         }
         fn write(&self, p: &Path, data: &[u8], mode: u32) -> io::Result<()> {
             self.guard(p);

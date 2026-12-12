@@ -87,6 +87,15 @@ enum UserCmd {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Make the hub serve the registry and finish removals it has not confirmed; changes
+    /// no user.
+    Apply {
+        /// A system installer's handoff id: this run ends that install's handoff.
+        #[arg(long, hide = true)]
+        handoff: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(clap::Args)]
@@ -171,6 +180,10 @@ struct InstallArgs {
     /// Return the public listener settings to the calling system installer.
     #[arg(long, hide = true, requires = "no_services")]
     report_network: bool,
+    /// The calling system installer's handoff id: user changes wait until its last
+    /// step, `server user apply --handoff ID`.
+    #[arg(long, hide = true, requires = "no_services")]
+    handoff: Option<String>,
     #[arg(long, hide = true)]
     no_brew: bool,
     #[arg(long, hide = true, value_name = "user|system")]
@@ -180,6 +193,10 @@ struct InstallArgs {
     /// Version lock for pinned downloads, readable by the server user.
     #[arg(long, value_name = "FILE")]
     artifact_lock: Option<String>,
+    /// Replace the handoff ID of an interrupted system install of this hub (hub-user
+    /// changes wait for it); refused while another install's handoff is active.
+    #[arg(long, value_name = "ID")]
+    take_over_handoff: Option<String>,
     /// The `nats-server` the system install chose for the hub unit.
     #[arg(long, hide = true, value_name = "FILE")]
     nats_server: Option<std::path::PathBuf>,
@@ -199,6 +216,7 @@ impl InstallArgs {
         opt("--store", &self.store);
         opt("--artifact-lock", &self.artifact_lock);
         opt("--console-url", &self.console_url);
+        opt("--take-over-handoff", &self.take_over_handoff);
         if let Some(p) = self.port {
             v.push("--port".into());
             v.push(p.to_string());
@@ -335,6 +353,8 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 github_token_file: a.github_token_file,
                 nats_server: a.nats_server,
                 artifact_lock: a.artifact_lock,
+                handoff: a.handoff,
+                take_over_handoff: a.take_over_handoff,
                 ..server::ServerOpts::default()
             };
             let cfg = server::install(pick(a.dry_run), &BusHub, &o)
@@ -428,6 +448,9 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                         println!("{}\t{}\t{}", u.name, u.role, u.created_at);
                     }
                 }
+            }
+            UserCmd::Apply { handoff, dry_run } => {
+                server::user_apply(pick(dry_run), handoff.as_deref()).map_err(lift)?;
             }
             UserCmd::Remove { name, dry_run } => {
                 if !server::user_remove(pick(dry_run), &name).map_err(lift)? {

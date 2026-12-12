@@ -53,10 +53,11 @@ The script is quoted for `sh` and names absolute paths (no `~`):
 | the server user | `useradd --system --user-group --home-dir /var/lib/hgl-ai --shell /usr/sbin/nologin hgl-ai` | Create a hidden role account and register its home with `dscl` |
 | its home | `install -d -o hgl-ai -m 0700 /var/lib/hgl-ai`, `chown hgl-ai:hgl-ai` | `install -d -o SERVER_USER -m 0700 SERVER_HOME` |
 | `hgl-ai` it can run, when yours is under your home | `install -m 0755 <yours> /usr/local/bin/hgl-ai` | same |
-| its files, as the server user | `sudo -u hgl-ai env HOME=... hgl-ai server install --same-user --no-services --github-token-file /var/lib/hgl-ai/.config/hgl-ai/github.token --nats-server <chosen> ...` | same |
+| its files, as the server user | `sudo -u hgl-ai env HOME=... hgl-ai server install --same-user --no-services --github-token-file /var/lib/hgl-ai/.config/hgl-ai/github.token --nats-server <chosen> ... --handoff ID` (ID: this install's handoff) | same |
 | their logs | none: the journal | `install -d -o root -g wheel -m 0755 /Library/Logs/hgl-ai` |
 | units | Atomically publish rendered units mode 0644 in the system unit directory, `systemctl daemon-reload`, `enable`, `restart` | `<namespace>.*.plist`, `launchctl bootout system/...` when loaded, `bootstrap system`, `kickstart` |
 | provisioning, as the server user's admin hub user | `sudo -u hgl-ai env ... HGL_AI_HUB_CREDENTIAL=.../<hub>-admin.cred hgl-ai init` | same |
+| the registry, as the server user, under its lock, ending the handoff | `sudo -u hgl-ai env ... hgl-ai server user apply --handoff ID` (the same ID) | same |
 | the coordinator's GitHub token (not `--no-coord`), before it starts | `hgl-ai` (the script: its shell) reads it from your terminal without echo and pipes it to `sudo -u hgl-ai sh -c '...' sh <its home>/.config/hgl-ai/github.token`, which writes it mode 0600; nothing under `sudo` reads the terminal. Enter keeps the current one and runs nothing; `--keep-token` does not ask | same |
 | this host’s client credential, for you | The server user reads the file named by its own `hub.token_file`. Your account writes it to your configured credential path with mode 0600. | same |
 | with `--client-user NAME` | The named account receives `hub.token` in its own config directory. New directories have mode 0700 and the file has mode 0600. | same |
@@ -648,7 +649,29 @@ hgl-ai server user add build-2 --role seat --nkey U...   # a host's own key; no 
 hgl-ai server user add lab1-builder --role builder # its builder: [builder] credential
 hgl-ai server user list
 hgl-ai server user remove build-1                  # the hub refuses it from then on
+hgl-ai server user apply                           # finish removals the hub has not confirmed
 ```
+
+Registry changes take turns under `<data_dir>/hub-users.lock`, held until the
+hub serves the result: `server install` (any auth mode), `server uninstall`,
+and `server user add|remove|apply`. Each reads its configuration once it holds
+the lock. A removed key the hub has not confirmed stays pending in
+`hub-users.toml` (`revoking`, with its key) and `doctor` warns. Any change the hub
+confirms finishes it and removes the old credential file; a token hub keeps it.
+`server user apply` does that without changing a user; a later user of the same
+name keeps its key, and the pending key itself is refused until then. The hub's
+own provisioning at start (`server run`) takes the lock too. A system install's
+server step marks the registry `installing` with the install's handoff id; user
+changes wait until its last step, `server user apply --handoff ID` after `init`,
+clears it. No other `apply` does, and the printed script stops at a failed `init`.
+While that handoff is active, any other server step is refused before it installs
+anything, even one with the same ID (a saved script run twice), and the printed
+server step stops the script. If the install stopped, rerun it with
+`--take-over-handoff ID` (the ID the refusal names). `server install` and
+`server uninstall` also exclude each other through `hub-install.lock` until the
+last unit change. A users hub's writer
+refuses when `hub-users.toml` is missing rather than render an empty `nats.conf`.
+`server install` saves the configuration before `nats.conf`.
 
 Generate the `screen-rules` credential in the owner's OS account on the hub host.
 Keep the seed in that account's private configuration. Only the public key goes

@@ -426,18 +426,39 @@ async fn run_inner(
                 "give each client its own hub user: docs/install-profiles.md, Hub users",
             )
         } else {
-            let n = c.server.as_ref().map(|_| {
-                crate::users::Registry::load(sys, &env.expand(&c.paths.data_dir))
-                    .map(|r| r.users.len())
-                    .unwrap_or(0)
-            });
-            Check::ok(
-                "hub auth",
-                match n {
-                    Some(n) => format!("hub users ({n} registered)"),
-                    None => "hub user".to_string(),
-                },
-            )
+            let reg = c
+                .server
+                .as_ref()
+                .map(|_| crate::users::Registry::load(sys, &env.expand(&c.paths.data_dir)));
+            match reg {
+                Some(Err(e)) => Check::warn(
+                    "hub auth",
+                    format!(
+                        "cannot read the hub-user registry, so pending removals are unchecked: {e}"
+                    ),
+                    "check hub-users.toml in the server's data directory",
+                ),
+                // A removal the hub has not confirmed serving: the old credential may
+                // still work (hgl-ai#1623).
+                Some(Ok(r)) if !r.revoking.is_empty() => Check::warn(
+                    "hub auth",
+                    format!(
+                        "hub users ({} registered); removal not confirmed by the hub: {}",
+                        r.users.len(),
+                        r.revoking
+                            .iter()
+                            .map(|r| format!("{} ({})", r.name, crate::users::fingerprint(&r.nkey)))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                    "`hgl-ai server user apply` on the hub host finishes them",
+                ),
+                Some(Ok(r)) => Check::ok(
+                    "hub auth",
+                    format!("hub users ({} registered)", r.users.len()),
+                ),
+                None => Check::ok("hub auth", "hub user"),
+            }
         });
         let mut health_cfg = c.clone();
         health_cfg.hub.token_file = env.expand(shown).display().to_string();
@@ -5482,6 +5503,41 @@ base = "https://api.kimi.example.test/coding/v1"
         assert_eq!(auth.level, Level::Warn);
         assert!(auth.detail.contains("publish as the owner"), "{auth:?}");
         assert!(!any_fail(&cs));
+    }
+
+    /// hgl-ai#1623: on the hub host, a removal the hub has not confirmed is a warning.
+    #[tokio::test]
+    async fn warns_on_an_unconfirmed_hub_user_removal() {
+        let d = tempfile::tempdir().unwrap();
+        let f = healthy(d.path());
+        let mut cfg = crate::load_config(&f, &f.env).unwrap().unwrap();
+        cfg.server = Some(hgl_ai_config::Server {
+            auth: hgl_ai_config::HubAuth::Users,
+            ..Default::default()
+        });
+        crate::save_config(&f, &f.env, &cfg).unwrap();
+        let auth = |cs: &[Check]| cs.iter().find(|c| c.name == "hub auth").cloned().unwrap();
+        assert_eq!(auth(&run(&f, &FakeHub::up()).await).level, Level::Ok);
+        let data = f.env.expand(&cfg.paths.data_dir);
+        let mut reg = crate::users::Registry::default();
+        let key = nkeys::KeyPair::new_user().public_key();
+        reg.revoke("gone", &key);
+        reg.save(&f, &data).unwrap();
+        let w = auth(&run(&f, &FakeHub::up()).await);
+        assert_eq!(w.level, Level::Warn);
+        assert!(
+            w.detail.contains("not confirmed by the hub: gone ("),
+            "{w:?}"
+        );
+        assert!(
+            w.fix.as_deref().unwrap().contains("server user apply"),
+            "{w:?}"
+        );
+        // A registry that cannot be read is not an empty one.
+        std::fs::write(crate::users::registry_path(&data), "user = 1\n").unwrap();
+        let w = auth(&run(&f, &FakeHub::up()).await);
+        assert_eq!(w.level, Level::Warn);
+        assert!(w.detail.contains("pending removals are unchecked"), "{w:?}");
     }
 
     #[tokio::test]
