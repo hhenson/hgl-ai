@@ -256,18 +256,49 @@ impl Bus {
         .await?;
         let mut gone = Vec::new();
         for key in names {
-            if live_entry(store, &key).await?.is_none() {
-                continue;
-            }
             let subject = self.kv_subject(KV_USAGE, &key);
-            self.guarded(&subject, async {
-                store
-                    .purge(&key)
-                    .await
-                    .map_err(|e| nats(&format!("deleting {key}"), e))
-            })
-            .await?;
-            gone.push(key);
+            for attempt in 0..APPEND_ATTEMPTS {
+                let Some(e) = live_entry(store, &key).await? else {
+                    break;
+                };
+                // The history keeps what the KV loses: a winner whose writer has not yet
+                // published it gets its row first, and only that revision is purged
+                // (hgl-ai#1922).
+                if let Some(held) = winning(&e.value, &key) {
+                    match self
+                        .usage_history_repair(store, &held, &e.value, e.revision)
+                        .await
+                    {
+                        Ok(Repair::Recorded(_)) => {}
+                        Ok(Repair::Moved) | Err(BusError::Conflict { .. }) => {
+                            tokio::time::sleep(backoff(attempt)).await;
+                            continue;
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+                let res = self
+                    .guarded(&subject, async {
+                        store
+                            .purge_expect_revision(&key, Some(e.revision))
+                            .await
+                            .map_err(|err| match err.kind() {
+                                kv::UpdateErrorKind::WrongLastRevision => {
+                                    conflict(&key, e.revision)
+                                }
+                                _ => nats(&format!("deleting {key}"), err),
+                            })
+                    })
+                    .await;
+                match res {
+                    Ok(()) => {
+                        gone.push(key.clone());
+                        break;
+                    }
+                    Err(BusError::Conflict { .. }) => tokio::time::sleep(backoff(attempt)).await,
+                    Err(err) => return Err(err),
+                }
+            }
         }
         Ok(gone)
     }
@@ -344,8 +375,8 @@ impl Bus {
     /// Publish the record this writer put at `revision` to the history, under the same
     /// guard as a repair: a writer that resumes after another published its record, even
     /// past the duplicate window, adds no second row or event. Returns the record's
-    /// history sequence, or 0 when it has since left the KV and the history moved past it
-    /// (whoever replaced or marked it published it first).
+    /// history sequence, or 0 when it has since left the KV unpublished by this writer
+    /// (whoever replaced, marked or forgot it published it first).
     async fn usage_history_written(
         &self,
         store: &kv::Store,
@@ -368,10 +399,11 @@ impl Bus {
     /// at `revision`; `value` is its encoding there) out of the history: publish it and its
     /// event when the history lacks it. The publish expects the subject's last sequence as
     /// read, so a writer that advanced the history meanwhile turns it into
-    /// [`BusError::Conflict`] and the caller retries from fresh state. A newer row does
-    /// not prove the read stale, as the history outlives `usage_forget`: the record is
-    /// published while the KV still holds it at `revision`, and is [`Repair::Moved`]
-    /// otherwise. A replaced mark is not part of the observation and is left out.
+    /// [`BusError::Conflict`] and the caller retries from fresh state. Whatever the history
+    /// holds (it outlives `usage_forget`), the KV decides: the record is published while
+    /// the KV still holds it at `revision`, and is [`Repair::Moved`] otherwise, as every
+    /// writer that moves a record on (a newer put, a mark, a forget) publishes it first.
+    /// A replaced mark is not part of the observation and is left out.
     async fn usage_history_repair(
         &self,
         store: &kv::Store,
@@ -382,14 +414,13 @@ impl Bus {
         let last = match self.usage_history_state(held).await? {
             HistoryState::Has { seq } => return Ok(Repair::Recorded(seq)),
             HistoryState::Lacks { last } => last,
-            HistoryState::Newer { last } => {
-                let current = live_entry(store, &held.key()).await?;
-                if current.map(|e| e.revision) != Some(revision) {
-                    return Ok(Repair::Moved);
-                }
-                last
-            }
         };
+        // Read after the history: a writer that moves the record on publishes it first,
+        // so a record the KV no longer holds at `revision` needs nothing from this caller.
+        let current = live_entry(store, &held.key()).await?;
+        if current.map(|e| e.revision) != Some(revision) {
+            return Ok(Repair::Moved);
+        }
         let (observed, value) = if held.replaced_by.is_some() {
             let mut unmarked = held.clone();
             unmarked.replaced_by = None;
@@ -410,9 +441,8 @@ impl Bus {
         Ok(Repair::Recorded(seq))
     }
 
-    /// Where the history stands for `rec`: its latest retained observation, even when quota
-    /// events follow it or the deduplication window has elapsed, is `rec`, newer, or
-    /// neither.
+    /// Where the history stands for `rec`: whether its latest retained observation, even
+    /// when quota events follow it or the deduplication window has elapsed, is `rec`.
     async fn usage_history_state(&self, rec: &UsageRecord) -> Result<HistoryState> {
         let stream = self.usage_stream().await?;
         let subject = rec.subject();
@@ -441,15 +471,7 @@ impl Bus {
                 seq: observed.sequence,
             });
         }
-        match (
-            parse_stamp(&history.observed_at),
-            parse_stamp(&rec.observed_at),
-        ) {
-            (Some(history_at), Some(rec_at)) if history_at > rec_at => {
-                Ok(HistoryState::Newer { last })
-            }
-            _ => Ok(lacks),
-        }
+        Ok(lacks)
     }
 
     async fn publish_usage(
@@ -579,12 +601,9 @@ fn observation_sequence(m: &StreamMessage) -> u64 {
 /// Where the history stands for a held record; `last` is the subject's last sequence
 /// (0 for none).
 enum HistoryState {
-    /// The history has the observation, at `seq`.
+    /// The history's latest observation of the key is this one, at `seq`.
     Has { seq: u64 },
-    /// The history's latest observation of the key is newer: the held record was read
-    /// before another writer replaced it, or won the key again after `usage_forget`.
-    Newer { last: u64 },
-    /// The history lacks it.
+    /// The history's latest observation of the key is another, or there is none.
     Lacks { last: u64 },
 }
 
@@ -592,8 +611,8 @@ enum HistoryState {
 enum Repair {
     /// The history has the record at this sequence, or now has it there.
     Recorded(u64),
-    /// The KV no longer holds the record as read, and the history has a newer
-    /// observation: the caller's read is stale.
+    /// The KV no longer holds the record at the revision read: whoever moved it published
+    /// it first, and the caller's read is stale.
     Moved,
 }
 

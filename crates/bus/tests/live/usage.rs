@@ -706,6 +706,52 @@ async fn usage_a_winner_after_forget_reaches_the_history(layout: Layout) {
     );
 }
 
+/// hgl-ai#1922 review round 3: `usage_forget` publishes a winner whose writer is held
+/// before its history publish, then purges only that revision; a newer observation on
+/// the recreated key and the resumed writer leave each row and event once.
+async fn usage_forget_publishes_a_held_winner_first(layout: Layout) {
+    use hgl_ai_bus::UsagePut;
+    let Some(hub) = Hub::start(layout) else {
+        return;
+    };
+    let bus = hub.ready().await;
+    let eleven = usage("host-2", "20261127T110000Z");
+    let proxy = SlowAck::start(&hub.url).await;
+    let slow = hub.connect_at(&proxy.url, HubRole::Seat).await;
+    let (seen, release) = proxy.hold_next_outbound(eleven.subject());
+    let task = {
+        let eleven = eleven.clone();
+        tokio::spawn(async move { slow.usage_put(&eleven).await })
+    };
+    tokio::time::timeout(LONG, seen)
+        .await
+        .expect("the writer publishes after its KV commit")
+        .unwrap();
+    assert_eq!(
+        bus.usage_forget(&eleven.account).await.unwrap(),
+        [eleven.key()]
+    );
+    let noon = usage("host-1", "20261127T120000Z");
+    assert!(matches!(
+        bus.usage_put(&noon).await.unwrap(),
+        UsagePut::Written { .. }
+    ));
+    release.send(()).unwrap();
+    assert!(matches!(
+        task.await.unwrap().unwrap(),
+        UsagePut::Written { .. }
+    ));
+    assert_eq!(
+        usage_rows(&bus, &eleven.subject()).await,
+        [eleven.clone(), noon.clone()]
+    );
+    assert_eq!(
+        usage_events(&bus).await,
+        [&eleven, &noon].map(hgl_ai_proto::Event::for_usage)
+    );
+    assert_eq!(bus.usage().await.unwrap(), std::slice::from_ref(&noon));
+}
+
 /// hgl-ai#1922 review round 2: a writer held after its KV commit, at its history
 /// publish, while another login publishes and marks its record and a newer observation
 /// of the login follows, resumes past both duplicate windows without a second row or
@@ -754,6 +800,49 @@ async fn usage_a_resumed_writer_never_duplicates_its_row(layout: Layout) {
     assert_eq!(
         usage_events(&bus).await,
         [&b, &a, &newer_a].map(hgl_ai_proto::Event::for_usage)
+    );
+    assert!(
+        matches!(put, UsagePut::Written { history_seq: 0, .. }),
+        "{put:?}"
+    );
+
+    // Round 3: the held 12:00 writer's record is published and marked, its key forgotten
+    // and an older 11:00 written there; resumed, it adds nothing to [12:00, 11:00].
+    let login2 = |id: &str, at: &str| {
+        let mut r = usage("host-2", at);
+        r.account = hgl_ai_proto::account_fingerprint(id);
+        r
+    };
+    let noon = login2("c", "20261127T120000Z");
+    let slow = hub.connect_at(&proxy.url, HubRole::Seat).await;
+    let (seen, release) = proxy.hold_next_outbound(noon.subject());
+    let task = {
+        let noon = noon.clone();
+        tokio::spawn(async move { slow.usage_put(&noon).await })
+    };
+    tokio::time::timeout(LONG, seen)
+        .await
+        .expect("the writer publishes after its KV commit")
+        .unwrap();
+    let d = login2("d", "20261127T130000Z");
+    bus.usage_put(&d).await.unwrap();
+    assert_eq!(bus.usage_supersede(&d).await.unwrap(), [noon.key()]);
+    assert_eq!(bus.usage_forget(&noon.account).await.unwrap(), [noon.key()]);
+    let eleven = login2("c", "20261127T110000Z");
+    assert!(matches!(
+        bus.usage_put(&eleven).await.unwrap(),
+        UsagePut::Written { .. }
+    ));
+    expire_duplicate_windows(&js).await;
+    release.send(()).unwrap();
+    let put = task.await.unwrap().unwrap();
+    assert_eq!(
+        usage_rows(&bus, &noon.subject()).await,
+        [noon.clone(), eleven.clone()]
+    );
+    assert_eq!(
+        usage_events(&bus).await,
+        [&b, &a, &newer_a, &d, &noon, &eleven].map(hgl_ai_proto::Event::for_usage)
     );
     assert!(
         matches!(put, UsagePut::Written { history_seq: 0, .. }),
@@ -894,4 +983,5 @@ live_cases! { shared_token: Token, single_account: Users, role_accounts: Account
     usage_a_mark_never_changes_the_recovered_observation,
     usage_a_winner_after_forget_reaches_the_history,
     usage_a_resumed_writer_never_duplicates_its_row,
+    usage_forget_publishes_a_held_winner_first,
 } }
