@@ -313,7 +313,7 @@ impl Gh for Github {
                     json!([{"filename":"Formula/tool.rb","status":"modified"}])
                 }
                 x if x.contains("/check-runs?") => {
-                    json!({"total_count":1,"check_runs":[{"head_sha":TAP,"name":"ci","status":"completed","conclusion":"success"}]})
+                    json!({"total_count":1,"check_runs":[{"head_sha":TAP,"app":{"slug":"github-actions"},"name":"ci","status":"completed","conclusion":"success"}]})
                 }
                 x if x.contains("/status?") => json!({"sha":TAP,"statuses":[],"total_count":0}),
                 _ => panic!("unexpected read: {route}"),

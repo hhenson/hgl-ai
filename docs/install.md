@@ -161,16 +161,26 @@ Once, before the first release:
    `[github.tap] pr_author = "<app-slug>[bot]"`.
 6. For tap verification set `[github.tap] api_token_file` to the fleet App's
    tap-only grant. For landing also set `push_token_file` to the release App's
-   tap-only grant. The [watcher](release-back-install.md) mints both when
-   configured with two distinct files beside its other runtime tokens.
+   tap-only grant. Configure two distinct runtime files in the signer
+   configuration for [manual refresh](release-back-install.md#manual-publication).
    Install both Apps on the tap. Give the fleet grant Contents and Pull requests
    write, Checks and Commit statuses read, and the release grant Contents write.
 
-A Homebrew target's `checks` lists required check names or status contexts.
+Before `gh bump` and `gh release publish`, [refresh and install the grants](release-back-install.md#manual-publication).
+Repeat this step before retrying after an hour or an expired grant. Scheduled
+release-back ticks refresh only source grants. The tap verifier rereads its
+files after each wait.
+
+A Homebrew target's `checks` lists required GitHub Actions check run names.
+Same-named commit statuses and other Apps' checks cannot satisfy them.
 With `merge = true` or the bump merge option the command verifies the formula
 and checks, then advances tap `main` only from the verified base to that head.
 If another change lands first, rerun the release. The command updates a stale
-PR branch and verifies the new head before trying again.
+PR branch and verifies the new head before trying again. Publication at R
+uses the named configuration revision and merge choice recorded by the bump.
+If the command reports an incomplete tap landing, inspect the recorded base
+and head against tap history. A retry can confirm an exact head still on
+`main`. If it has moved on without a recorded readback, stop for owner review.
 
 Re-run the same command after an interruption. If main advances before the
 bump lands, close the obsolete bump PR and rerun to plan from the new base.

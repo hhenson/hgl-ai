@@ -2,6 +2,7 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
@@ -14,7 +15,43 @@ use crate::bump::{
     get,
 };
 use crate::forge::{github::app::TapAccess, version_only::tree};
-use crate::{Result, Settings, exec::Gh, guard::Guard, invalid, redacted_gh_error};
+use crate::release_back::version::TapJournal;
+use crate::{Error, Result, Settings, exec::Gh, guard::Guard, invalid};
+
+pub(super) struct Checkpoint<'a> {
+    pub key: String,
+    pub saved: Option<&'a Value>,
+    pub journal: &'a mut dyn TapJournal,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Landing {
+    target: String,
+    number: u64,
+    base: String,
+    head: String,
+    confirmed: bool,
+}
+
+fn incomplete() -> Error {
+    Error::LandingStopped(
+        "Tap landing incomplete. The push may have succeeded without a recorded exact readback. Inspect tap main and rerun release.".into(),
+    )
+}
+
+impl Checkpoint<'_> {
+    async fn save(&mut self, landing: &Landing) -> Result<()> {
+        self.journal
+            .save_tap(self.key.clone(), json!(landing))
+            .await
+    }
+
+    async fn confirm(&mut self, mut landing: Landing) -> Result<u64> {
+        landing.confirmed = true;
+        self.save(&landing).await.map_err(|_| incomplete())?;
+        Ok(landing.number)
+    }
+}
 
 pub(super) struct Tap<'a> {
     pub target: &'a BumpRepo,
@@ -35,19 +72,50 @@ impl Tap<'_> {
         guard: Guard<'_>,
         deadline: Instant,
         interval: Duration,
+        mut progress: Checkpoint<'_>,
     ) -> Result<u64> {
         let access = TapAccess::load(s, &self.target.resolved, self.land)?;
         let gh = &access.api(runner);
         let api = self.target.api();
         let full = self.target.full();
-        let reads = Reads {
-            gh,
-            api: &api,
-            target: self.target,
-        };
         let owner = self.target.owner();
         let author = s.tap.pr_author_or(owner);
         let path = format!("Formula/{}.rb", self.formula);
+        let target = crate::tap::sha256_hex(
+            json!([
+                self.target.identity(),
+                self.branch,
+                path,
+                author,
+                self.expected,
+                self.bottle,
+                self.digest,
+                self.checks
+            ])
+            .to_string()
+            .as_bytes(),
+        );
+        // Only a prior, fully verified pair can explain an already-landed head.
+        // Once confirmed, even a later main advance or branch deletion is harmless.
+        if self.land
+            && let Some(saved) = progress.saved
+        {
+            let previous: Landing = serde_json::from_value(saved.clone())
+                .map_err(|_| invalid("invalid tap landing progress"))?;
+            hgl_ai_proto::check_head(&previous.base)?;
+            hgl_ai_proto::check_head(&previous.head)?;
+            if previous.target != target || previous.base == previous.head || previous.number == 0 {
+                return Err(invalid(
+                    "tap landing progress differs from the verified target",
+                ));
+            }
+            if previous.confirmed {
+                return Ok(previous.number);
+            }
+            if self.target.main_head(gh).await.map_err(|_| incomplete())? == previous.head {
+                return progress.confirm(previous).await;
+            }
+        }
         let matches: Vec<Value> = get(
             gh,
             &format!(
@@ -70,6 +138,10 @@ impl Tap<'_> {
         let mut head = sha(&summary["head"]["sha"])?.to_owned();
         let mut updating = false;
         loop {
+            // A manual refresh can replace the installation grants during a long wait.
+            let access = TapAccess::load(s, &self.target.resolved, self.land)?;
+            let gh = &access.api(runner);
+            let reads = Reads { gh, api: &api };
             let pr: Value = get(gh, &pr_path, 1 << 20).await?;
             if updating {
                 let next = sha(&pr["head"]["sha"])?;
@@ -88,6 +160,14 @@ impl Tap<'_> {
             let base = sha(&pr["base"]["sha"])?;
             let main = self.target.main_head(gh).await?;
             let landed = main == head;
+            if self.land && landed {
+                return Err(invalid(
+                    "tap main already at head without a matching verified landing",
+                ));
+            }
+            if self.land && progress.saved.is_some() && pr["state"] == "closed" {
+                return Err(incomplete());
+            }
             let reported_merge = !self.land && pr["merged"] == true;
             if !landed && !reported_merge {
                 open_at(&pr, &main)?;
@@ -119,7 +199,7 @@ impl Tap<'_> {
                     reads.only_formula(base, &head, &path).await?;
                 }
             }
-            if !self.land && !landed {
+            if !self.land {
                 // Verification-only targets also report manually merged PRs. GitHub
                 // retains their original diff even when main has moved on.
                 let files: Vec<Value> =
@@ -131,25 +211,43 @@ impl Tap<'_> {
                 {
                     return Err(invalid("tap PR must change only the configured formula"));
                 }
-            }
-            if !self.land || landed {
                 regular_formula(gh, &api, &head, &path).await?;
             }
             let found = self.verify_formula(gh, s, &pr_path, &head, &path).await?;
+            // Poll only the immutable head's checks. Reopen the grants after
+            // each wait and use the last pair for the final reads and push.
+            let mut refreshed;
+            let mut current = &access;
             if self.land {
-                while !reads.green(&head, self.checks).await? {
+                loop {
+                    let passing = Reads {
+                        gh: &current.api(runner),
+                        api: &api,
+                    }
+                    .green(&head, self.checks)
+                    .await?;
+                    if passing {
+                        break;
+                    }
                     wait(
                         deadline,
                         interval,
                         "tap checks missing or pending; rerun release",
                     )
                     .await?;
+                    refreshed = TapAccess::load(s, &self.target.resolved, true)?;
+                    current = &refreshed;
                 }
             }
+            let access = current;
+            let gh = &access.api(runner);
             let latest: Value = get(gh, &pr_path, 1 << 20).await?;
             check_pull(&latest, &full, self.branch, &head, author)?;
             if landed {
-                return reads.confirm(number, &head).await;
+                if self.target.main_head(gh).await? != head {
+                    return Err(invalid("tap main moved while verifying; rerun release"));
+                }
+                return Ok(number);
             }
             if reported_merge {
                 let commit = sha(&pr["merge_commit_sha"])?;
@@ -163,14 +261,26 @@ impl Tap<'_> {
                 return Ok(number);
             }
             let current = self.target.main_head(gh).await?;
+            let landing = Landing {
+                target,
+                number,
+                base: base.into(),
+                head: head.clone(),
+                confirmed: false,
+            };
             if current == head {
-                return Ok(number);
+                return if self.land {
+                    progress.confirm(landing).await
+                } else {
+                    Ok(number)
+                };
             }
             if current != base {
                 return Err(invalid("tap main moved while verifying; rerun release"));
             }
             open_at(&latest, base)?;
             if self.land {
+                progress.save(&landing).await?;
                 // Even a failed push may have reached the server, or another command
                 // may have won. Never retry a write on a different base here.
                 if let Err(error) = access.advance(runner, base, &head, guard).await
@@ -178,7 +288,10 @@ impl Tap<'_> {
                 {
                     return Err(error);
                 }
-                return reads.confirm(number, &head).await;
+                if self.target.main_head(gh).await.map_err(|_| incomplete())? != head {
+                    return Err(incomplete());
+                }
+                return progress.confirm(landing).await;
             }
             return Ok(number);
         }
@@ -236,25 +349,9 @@ fn open_at(pr: &Value, main: &str) -> Result<()> {
 struct Reads<'a, G> {
     gh: &'a G,
     api: &'a str,
-    target: &'a BumpRepo,
 }
 
 impl<G: Gh> Reads<'_, G> {
-    async fn confirm(&self, number: u64, head: &str) -> Result<u64> {
-        if self
-            .target
-            .main_head(self.gh)
-            .await
-            .map_err(redacted_gh_error("cannot confirm tap main; rerun release"))?
-            != head
-        {
-            return Err(invalid(
-                "tap main is not at the verified head; rerun release",
-            ));
-        }
-        Ok(number)
-    }
-
     async fn descends(&self, base: &str, head: &str) -> Result<bool> {
         let (gh, api) = (self.gh, self.api);
         let comparison: Value = get(
@@ -336,26 +433,20 @@ impl<G: Gh> Reads<'_, G> {
                 continue;
             }
             match c["conclusion"].as_str() {
-                Some("success") => {
+                Some("success") if c["app"]["slug"] == "github-actions" => {
                     passed.insert(
                         c["name"]
                             .as_str()
                             .ok_or_else(|| invalid("unnamed tap check"))?,
                     );
                 }
-                Some("neutral" | "skipped") => (),
+                Some("success" | "neutral" | "skipped") => (),
                 _ => return Err(invalid("tap check failed")),
             }
         }
         for status in list {
             match status["state"].as_str() {
-                Some("success") => {
-                    passed.insert(
-                        status["context"]
-                            .as_str()
-                            .ok_or_else(|| invalid("unnamed tap status"))?,
-                    );
-                }
+                Some("success") => (),
                 Some("pending") => pending = true,
                 _ => return Err(invalid("tap status failed")),
             }

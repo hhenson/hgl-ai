@@ -99,7 +99,7 @@ impl std::fmt::Display for Report {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Record {
     pub name: String,
     pub base: String,
@@ -108,7 +108,7 @@ pub(super) struct Record {
     pub tag: String,
     #[serde(default)]
     target: Option<TargetIdentity>,
-    revision: u64,
+    pub(super) revision: u64,
     created: String,
     pub(super) merge_targets: Vec<String>,
     head: Option<String>,
@@ -121,7 +121,7 @@ pub(super) struct Record {
     done: bool,
     /// FORGE-17's fields (M's tree, R, the publication intent, supersession), kept as written.
     #[serde(flatten, default)]
-    extra: serde_json::Map<String, Value>,
+    pub(super) extra: serde_json::Map<String, Value>,
 }
 impl Record {
     fn branch(&self) -> String {
@@ -148,38 +148,18 @@ impl Record {
             }
         }
     }
+}
 
-    /// The fields publication checks read, for a version FORGE-17 publishes at R.
-    pub(super) fn for_publication(release: &Release, repo: &str, next: &str, tag: &str) -> Self {
-        Record {
-            name: release.name(repo).into(),
-            base: String::new(),
-            current: String::new(),
-            next: next.into(),
-            tag: tag.into(),
-            target: None,
-            revision: 0,
-            created: String::new(),
-            merge_targets: release
-                .targets
-                .iter()
-                .filter_map(|target| match target {
-                    super::Target::HomebrewTap {
-                        name, merge: true, ..
-                    } => Some(name.clone()),
-                    _ => None,
-                })
-                .collect(),
-            head: None,
-            pr: None,
-            landed: None,
-            tag_intent: false,
-            tagged: false,
-            status_after: None,
-            report: None,
-            done: false,
-            extra: serde_json::Map::new(),
-        }
+impl crate::release_back::version::TapJournal for (&mut Journal<'_>, &mut Record) {
+    fn save_tap(
+        &mut self,
+        key: String,
+        value: Value,
+    ) -> crate::release_back::port::BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            self.1.extra.insert(key, value);
+            self.0.save(self.1).await
+        })
     }
 }
 
@@ -831,7 +811,8 @@ impl<G: Gh> Operation<'_, G> {
                 release_guard,
                 release,
                 target,
-                r,
+                &r.clone(),
+                &mut (journal, &mut *r),
                 &merged,
                 deadline,
                 self.interval,

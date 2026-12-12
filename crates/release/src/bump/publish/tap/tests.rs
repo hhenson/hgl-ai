@@ -24,6 +24,9 @@ enum Case {
     OtherPath,
     StaleCheck,
     MissingCheck,
+    OtherPublisher,
+    SameStatus,
+    Rotate,
     FailedCheck,
     FailedStatus,
     ChangedHead,
@@ -47,6 +50,21 @@ struct Remote {
     case: Case,
     state: Mutex<State>,
     race: Option<tokio::sync::Barrier>,
+    saved: Mutex<Option<Value>>,
+    files: Mutex<Option<(std::path::PathBuf, std::path::PathBuf)>>,
+}
+
+impl TapJournal for &Remote {
+    fn save_tap(
+        &mut self,
+        _: String,
+        value: Value,
+    ) -> crate::release_back::port::BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            *self.saved.lock().unwrap() = Some(value);
+            Ok(())
+        })
+    }
 }
 
 impl Remote {
@@ -64,10 +82,16 @@ impl Remote {
                 formulas: vec![],
             }),
             race: None,
+            saved: Mutex::default(),
+            files: Mutex::default(),
         }
     }
 
     async fn run(&self) -> Result<u64> {
+        self.verify(true).await
+    }
+
+    async fn verify(&self, land: bool) -> Result<u64> {
         let mut s = settings();
         s.tap.repo = "packages".into();
         s.tap.pr_author = Some(APP.into());
@@ -77,6 +101,7 @@ impl Remote {
         std::fs::write(push.path(), "fixture-release").unwrap();
         s.tap.api_token_file = Some(api.path().display().to_string());
         s.tap.push_token_file = Some(push.path().display().to_string());
+        *self.files.lock().unwrap() = Some((api.path().into(), push.path().into()));
         let target = BumpRepo::resolve(&s, "packages")?;
         let bottle = matches!(self.case, Case::NoStanza | Case::Bottle).then(|| {
             serde_json::from_value(json!({
@@ -90,17 +115,24 @@ impl Remote {
             formula: "tool",
             expected: FORMULA,
             checks: &["linux".into()],
-            land: true,
+            land,
             bottle: bottle.as_ref(),
             digest: Some(DIGEST),
         };
         let interval = Duration::from_secs(10);
+        let saved = self.saved.lock().unwrap().clone();
+        let mut journal = self;
         tap.verify(
             self,
             &s,
             Guard::new(None, None),
             tokio::time::Instant::now() + 4 * interval,
             interval,
+            Checkpoint {
+                key: "tap".into(),
+                saved: saved.as_ref(),
+                journal: &mut journal,
+            },
         )
         .await
     }
@@ -117,8 +149,16 @@ impl Gh for Remote {
         input: Option<Vec<u8>>,
         token: Option<&str>,
     ) -> Result<Output> {
-        assert_eq!(token, Some("fixture-fleet"));
         let mut state = self.state.lock().unwrap();
+        let rotated = self.case == Case::Rotate && state.lost;
+        assert_eq!(
+            token,
+            Some(if rotated {
+                "fresh-fleet"
+            } else {
+                "fixture-fleet"
+            })
+        );
         let State { main, head, .. } = *state;
         let route = if input.is_some() {
             &args[3]
@@ -129,16 +169,21 @@ impl Gh for Remote {
         let body = match route {
             p if p.starts_with("pulls?") => json!([{"number":8,"head":{"sha":head}}]),
             "pulls/8" => {
-                let reported = self.case == Case::FalseMerge;
+                let reported = self.case == Case::FalseMerge || state.moves > 0;
                 let changed = self.case == Case::ChangedHead && !state.checked.is_empty();
                 let repo = json!({"full_name":"hhenson/packages"});
                 json!({
+                    "changed_files":if self.case == Case::OtherPath {2} else {1},
                     "number":8, "user":{"login":if self.case == Case::WrongAuthor {"owner"} else {APP}},
                     "state":if reported {"closed"} else {"open"}, "merged":reported, "draft":false,
                     "base":{"sha":main,"repo":repo,"ref":"main"},
                     "head":{"sha":if changed {UPDATED} else {head},"repo":repo,"ref":"release/tool"},
                 })
             }
+            "pulls/8/files?per_page=2" => json!([
+                {"filename":"Formula/tool.rb","status":"modified"},
+                {"filename":"README","status":"modified"}
+            ]),
             "pulls/8/update-branch" => {
                 assert_eq!(args[2], "PUT");
                 assert_eq!(
@@ -191,11 +236,13 @@ impl Gh for Remote {
             }
             p if p.starts_with(&format!("commits/{head}/check-runs?")) => {
                 state.checked.push(head);
-                let pending =
-                    head == UPDATED && state.checked.iter().filter(|&&h| h == UPDATED).count() == 1;
+                let pending = (head == UPDATED
+                    && state.checked.iter().filter(|&&h| h == UPDATED).count() == 1)
+                    || (self.case == Case::Rotate && !rotated);
                 let mut runs = vec![json!({
                     "head_sha":if self.case == Case::StaleCheck {BASE} else {head},
-                    "name":if self.case == Case::MissingCheck {"other"} else {"linux"},
+                    "app":{"slug":if self.case == Case::OtherPublisher {"another"} else {"github-actions"}},
+                    "name":if matches!(self.case, Case::MissingCheck | Case::SameStatus) {"other"} else {"linux"},
                     "status":if pending {"in_progress"} else {"completed"}, "conclusion":"success"
                 })];
                 if self.case == Case::FailedCheck {
@@ -204,13 +251,22 @@ impl Gh for Remote {
                 json!({"check_runs":runs,"total_count":runs.len()})
             }
             p if p.starts_with(&format!("commits/{head}/status?")) => {
+                if self.case == Case::Rotate && !rotated {
+                    let files = self.files.lock().unwrap();
+                    let (api, push) = files.as_ref().unwrap();
+                    std::fs::write(api, "fresh-fleet").unwrap();
+                    std::fs::write(push, "fresh-release").unwrap();
+                    state.lost = true;
+                }
                 let failed = self.case == Case::FailedStatus;
                 let statuses = if failed {
                     vec![json!({"context":"other","state":"failure"})]
+                } else if self.case == Case::SameStatus {
+                    vec![json!({"context":"linux","state":"success"})]
                 } else {
                     vec![]
                 };
-                json!({"sha":head,"statuses":statuses,"total_count":statuses.len(),"state":if failed {"failure"} else {"pending"}})
+                json!({"sha":head,"statuses":statuses,"total_count":statuses.len(),"state":if failed {"failure"} else {"success"}})
             }
             _ => panic!("unexpected tap operation {args:?}"),
         };
@@ -226,7 +282,18 @@ impl Gh for Remote {
         update: &BranchUpdate<'_>,
         guards: &[Guard<'_>],
     ) -> Result<BranchUpdated> {
-        assert_eq!(update.token, Some("fixture-release"));
+        assert_eq!(
+            update.token,
+            Some(if self.case == Case::Rotate {
+                "fresh-release"
+            } else {
+                "fixture-release"
+            })
+        );
+        let intent = self.saved.lock().unwrap().clone().unwrap();
+        assert_eq!(intent["base"], update.expected);
+        assert_eq!(intent["head"], update.commit.unwrap());
+        assert_eq!(intent["confirmed"], false);
         assert_eq!(update.url, "https://github.com/hhenson/packages.git");
         assert_eq!(update.branch, "main");
         assert_eq!(guards.len(), 1);
@@ -277,14 +344,35 @@ async fn owner_advances_base_with_fixed_head_then_rerun_refreshes_and_rechecks_o
 #[tokio::test(start_paused = true)]
 async fn readback_is_proof_even_with_lost_reply_and_restart_before_record() {
     let remote = Remote::new(Case::LostReadback);
-    assert!(remote.run().await.is_err());
+    assert!(matches!(remote.run().await, Err(Error::LandingStopped(_))));
+    assert_eq!(remote.run().await.unwrap(), 8);
+    assert_eq!(
+        remote.saved.lock().unwrap().as_ref().unwrap()["confirmed"],
+        true
+    );
+    remote.state.lock().unwrap().main = OWNER;
     assert_eq!(remote.run().await.unwrap(), 8);
     {
         let state = remote.state.lock().unwrap();
         assert_eq!((state.moves, state.pushes), (1, 1));
     }
+    let uncertain = Remote::new(Case::LostReadback);
+    assert!(matches!(
+        uncertain.run().await,
+        Err(Error::LandingStopped(_))
+    ));
+    uncertain.state.lock().unwrap().main = OWNER;
+    assert!(matches!(
+        uncertain.run().await,
+        Err(Error::LandingStopped(_))
+    ));
+    assert_eq!(uncertain.state.lock().unwrap().pushes, 1);
+
     let lost = Remote::new(Case::LostPushReply);
     assert_eq!(lost.run().await.unwrap(), 8);
+    lost.state.lock().unwrap().main = OWNER;
+    assert_eq!(lost.run().await.unwrap(), 8);
+    assert_eq!(lost.state.lock().unwrap().pushes, 1);
     assert_eq!(lost.state.lock().unwrap().moves, 1);
 }
 
@@ -306,6 +394,8 @@ async fn invalid_identity_tree_checks_or_bottle_never_reach_the_push() {
         Case::ChangedHead,
         Case::StaleCheck,
         Case::MissingCheck,
+        Case::SameStatus,
+        Case::OtherPublisher,
         Case::FailedCheck,
         Case::FailedStatus,
         Case::NoStanza,
@@ -323,4 +413,34 @@ async fn bottle_target_uses_its_own_tag_and_verifies_first_commit() {
     let remote = Remote::new(Case::Bottle);
     assert_eq!(remote.run().await.unwrap(), 8);
     assert_eq!(remote.state.lock().unwrap().main, HEAD);
+}
+
+#[tokio::test(start_paused = true)]
+async fn first_run_at_main_cannot_adopt_an_unverified_pair_or_skip_files() {
+    let remote = Remote::new(Case::OtherPath);
+    remote.state.lock().unwrap().main = HEAD;
+    assert!(
+        remote
+            .verify(false)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("only the configured formula")
+    );
+    assert!(
+        remote
+            .run()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("without a matching verified landing")
+    );
+    assert_eq!(remote.state.lock().unwrap().pushes, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn checks_and_push_pick_up_replaced_grants_after_waiting() {
+    let remote = Remote::new(Case::Rotate);
+    assert_eq!(remote.run().await.unwrap(), 8);
+    assert_eq!(remote.state.lock().unwrap().checked, [HEAD, HEAD]);
 }

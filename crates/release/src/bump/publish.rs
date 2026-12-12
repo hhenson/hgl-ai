@@ -58,7 +58,7 @@ fn archives(target: &Target, version: &str) -> Vec<(String, String)> {
 
 /// Resolve and authorize a Homebrew tap target against the source release's host and owner
 /// credential so unsupported providers or cross-host taps fail before any tag is pushed.
-fn resolve_authorized_tap<G: Gh>(
+pub(super) fn resolve_authorized_tap<G: Gh>(
     gh: &G,
     repo_target: &BumpRepo,
     s: &Settings,
@@ -153,9 +153,11 @@ pub(super) async fn validate_targets<G: Gh>(
                 ..
             } => {
                 let target = resolve_authorized_tap(gh, repo_target, s, repo)?;
-                if r.merge_targets.contains(name) {
-                    crate::forge::github::app::TapAccess::load(s, &target.resolved, true)?;
-                }
+                crate::forge::github::app::TapAccess::load(
+                    s,
+                    &target.resolved,
+                    r.merge_targets.contains(name),
+                )?;
                 let _ =
                     render_tap_branch(branch.as_deref(), &s.branch_prefix, formula_name, &r.next)?;
                 let path = template
@@ -431,6 +433,7 @@ pub(super) async fn verify<G: Gh>(
     release: &Release,
     repo_target: &BumpRepo,
     r: &Record,
+    journal: &mut dyn crate::release_back::version::TapJournal,
     commit: &str,
     deadline: tokio::time::Instant,
     interval: Duration,
@@ -486,7 +489,14 @@ pub(super) async fn verify<G: Gh>(
                     checks,
                     land: r.merge_targets.contains(name),
                 };
-                let number = Box::pin(tap.verify(gh, s, guard, deadline, interval)).await?;
+                let key = format!("tap_progress.{name}");
+                let progress = tap::Checkpoint {
+                    saved: r.extra.get(&key),
+                    key,
+                    journal,
+                };
+                let number =
+                    Box::pin(tap.verify(gh, s, guard, deadline, interval, progress)).await?;
                 taps.push(tap_target.pull_url(number));
             }
         }
@@ -689,6 +699,16 @@ esac
                 .on("git/trees/", &tree.to_string())
                 .on("contents/Formula/hgl-ai.rb", &file.to_string())
         };
+        struct Unused;
+        impl crate::release_back::version::TapJournal for Unused {
+            fn save_tap(
+                &mut self,
+                _: String,
+                _: Value,
+            ) -> crate::release_back::port::BoxFuture<'_, Result<()>> {
+                panic!("verification alone never records a landing")
+            }
+        }
         let verify = async |s: &Settings, author: &str| {
             let gh = gh_for(author);
             let target = BumpRepo::resolve(s, "homebrew-hgraph").unwrap();
@@ -709,6 +729,11 @@ esac
                 Guard::new(None, None),
                 deadline,
                 Duration::from_millis(1),
+                tap::Checkpoint {
+                    saved: None,
+                    key: "tap".into(),
+                    journal: &mut Unused,
+                },
             )
             .await
         };

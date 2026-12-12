@@ -4107,6 +4107,10 @@ esac
     );
     s.resolved_repos.insert("beta".into(), ent_source);
     s.resolved_repos.insert("tap-other".into(), ent_tap.clone());
+    s.tap.repo = "tap-other".into();
+    let tap_api = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(tap_api.path(), "fixture-tap-fleet").unwrap();
+    s.tap.api_token_file = Some(tap_api.path().display().to_string());
 
     let base_cli = exec::GhCli {
         launch: exec::GhLaunch::Release,

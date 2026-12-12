@@ -94,7 +94,7 @@ pub enum Target {
         branch: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bottle: Option<Bottle>,
-        /// Check run names or status contexts required at the exact head before landing.
+        /// GitHub Actions check run names required at the exact head before landing.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         checks: Vec<String>,
         #[serde(default)]

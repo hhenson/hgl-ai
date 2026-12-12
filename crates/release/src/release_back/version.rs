@@ -152,10 +152,17 @@ pub struct PublicationProof {
     pub taps: Vec<String>,
 }
 
+/// Checkpoint a verified tap intent or its exact readback in the same version CAS.
+pub trait TapJournal: Send {
+    fn save_tap(&mut self, key: String, value: Value) -> BoxFuture<'_, Result<()>>;
+}
+
 /// The public provider's entries a version publication needs (FORGE-2: results, not means).
 pub trait VersionPublicPort: Send + Sync {
     /// The login the provider's writes are authenticated as.
     fn login(&self) -> BoxFuture<'_, Result<String>>;
+    /// Check prerequisites before requesting a release back or starting publication.
+    fn preflight(&self, repo: &str, record: &VersionRecord) -> Result<()>;
     /// The monitored release workflows.
     fn workflows(&self) -> Vec<String>;
     /// The commit `tag` names, if it exists.
@@ -191,9 +198,9 @@ pub trait VersionPublicPort: Send + Sync {
     fn verify_publication<'a>(
         &'a self,
         repo: &'a str,
-        version: &'a str,
-        tag: &'a str,
+        record: &'a VersionRecord,
         commit: &'a str,
+        journal: &'a mut dyn TapJournal,
     ) -> BoxFuture<'a, Result<PublicationProof>>;
 }
 
@@ -261,6 +268,15 @@ struct State<'a> {
     repo: String,
     rec: VersionRecord,
     rev: u64,
+}
+
+impl TapJournal for State<'_> {
+    fn save_tap(&mut self, key: String, value: Value) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            self.rec.rest.insert(key, value);
+            self.save().await
+        })
+    }
 }
 
 impl State<'_> {
@@ -381,6 +397,8 @@ pub async fn publish_pass(
         rec,
         rev,
     };
+
+    port.preflight(&repo, &st.rec)?;
 
     // M's tree, carried with the request.
     if st.rec.tree.is_none() {
@@ -624,7 +642,7 @@ pub async fn publish_pass(
 
     // Proof of publication: the assets and the tap pull request, verified at R.
     let proof = match port
-        .verify_publication(&repo, &st.rec.next.clone(), &tag, &r)
+        .verify_publication(&repo, &st.rec.clone(), &r, &mut st)
         .await
     {
         Ok(proof) => proof,

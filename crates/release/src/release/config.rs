@@ -54,3 +54,36 @@ pub async fn load(bus: &Bus, repo: &str) -> Result<(Config, u64)> {
         std::str::from_utf8(&entry.value).map_err(|_| invalid("release.toml is not UTF-8"))?;
     Ok((Config::parse(repo, text)?, entry.revision))
 }
+
+/// A publication inherits the named configuration checked by the bump at its base.
+/// Never substitute a newer import if the recorded revision has expired.
+pub async fn load_publication(bus: &Bus, repo: &str) -> Result<(Config, u64, Option<String>)> {
+    use crate::release_back::store::{BusReleaseStore, ReleaseStore};
+
+    bump::check_repo(repo)?;
+    let store = BusReleaseStore::new(bus);
+    if let Some((record, _)) = store.load_version(repo).await?
+        && !record.done
+        && !record.superseded
+    {
+        let name = record
+            .rest
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| invalid("missing recorded release name"))?;
+        let revision = record
+            .rest
+            .get("revision")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| invalid("missing recorded release revision"))?;
+        let entry = bus
+            .build_get_revision(&config_key(repo), revision)
+            .await?
+            .ok_or_else(|| invalid("recorded release configuration is unavailable"))?;
+        let text =
+            std::str::from_utf8(&entry.value).map_err(|_| invalid("release.toml is not UTF-8"))?;
+        return Ok((Config::parse(repo, text)?, revision, Some(name.into())));
+    }
+    let (config, revision) = load(bus, repo).await?;
+    Ok((config, revision, None))
+}
