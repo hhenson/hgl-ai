@@ -595,6 +595,9 @@ async fn pass_held(
             "release-back tick already handled".into(),
         ));
     }
+    if rec.attempt.is_none() {
+        super::version::retire_closed(fork_port, store, repo, lease).await?;
+    }
     let mut pass = Pass {
         lease,
         store,
@@ -619,11 +622,11 @@ async fn pass_held(
             pass.save("recording the scheduled pass on the active attempt")
                 .await?;
         }
-        drive(&mut pass, &mut remotes, public_api, now).await?
+        drive(&mut pass, &mut remotes, fork_port, public_api, now).await?
     } else {
         match start_attempt(&mut pass, &mut remotes, fork_port, public_port, opts).await? {
             Some(stop) => stop,
-            None => drive(&mut pass, &mut remotes, public_api, now).await?,
+            None => drive(&mut pass, &mut remotes, fork_port, public_api, now).await?,
         }
     };
     if !matches!(outcome, PassOutcome::Stopped(_)) {
@@ -771,6 +774,7 @@ async fn start_attempt(
 async fn drive(
     pass: &mut Pass<'_>,
     remotes: &mut Remotes<'_>,
+    fork_port: &dyn ReleaseForgePort,
     public_api: &dyn ReleasePublicPort,
     now: DateTime<Utc>,
 ) -> Result<PassOutcome> {
@@ -898,6 +902,9 @@ async fn drive(
                 if main.as_deref() == Some(p.as_str()) {
                     // The update did not arrive: send the same conditional update again.
                     remotes.ensure_release_commit(&a).await?;
+                    if a.tag.is_some() {
+                        fork_port.check_version_blockers(&pass.repo).await?;
+                    }
                     pass.lease.confirm("updating the public main").await?;
                     let public = remotes.public.clone();
                     let target = format!("refs/heads/{}", remotes.opts.prepare.branch);

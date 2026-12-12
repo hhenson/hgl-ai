@@ -29,6 +29,7 @@ pub struct ReleaseCredentials {
     repos: Vec<String>,
     push_file: PathBuf,
     api_file: PathBuf,
+    publications: std::collections::BTreeMap<String, PathBuf>,
 }
 
 impl ReleaseCredentials {
@@ -86,6 +87,7 @@ impl ReleaseCredentials {
             .release
             .as_ref()
             .ok_or_else(|| invalid("configure [release]"))?;
+        release.validate().map_err(invalid)?;
         let profile = cfg.resolve_forge_profile(
             release
                 .profile
@@ -149,14 +151,30 @@ impl ReleaseCredentials {
             repos: release.repos.keys().cloned().collect(),
             push_file: push.into(),
             api_file: api.into(),
+            publications: release
+                .repos
+                .iter()
+                .filter_map(|(repo, mapping)| {
+                    Some((
+                        repo.clone(),
+                        PathBuf::from(mapping.publication_token_file.as_ref()?),
+                    ))
+                })
+                .collect(),
         })
     }
 
     /// Mint separately from the socket service. Only the fleet signer needs
     /// access to its key, and only the named release destination is in scope.
-    pub async fn publication_token(&self, repo: &str, path: &Path) -> Result<()> {
-        if !self.repos.iter().any(|r| r == repo)
-            || !path.is_absolute()
+    pub async fn publication_token(&self, repo: &str) -> Result<()> {
+        let path = self
+            .publications
+            .get(repo)
+            .ok_or_else(|| {
+                invalid("configure a publication_token_file for this release repository")
+            })?
+            .as_path();
+        if !path.is_absolute()
             || path == self.api_file
             || path == self.push_file
             || path

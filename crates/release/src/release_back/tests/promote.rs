@@ -352,6 +352,17 @@ impl ReleaseStore for CrashStore {
         self.inner.load_version(repo)
     }
 
+    fn save_version_fenced<'a>(
+        &'a self,
+        repo: &'a str,
+        record: &'a VersionRecord,
+        expected_revision: u64,
+        lease: &'a ReleaseLease,
+    ) -> BoxFuture<'a, Result<u64>> {
+        self.inner
+            .save_version_fenced(repo, record, expected_revision, lease)
+    }
+
     /// Version writes crash at `version_crash_at`, before or (with `after`) after the write.
     fn save_version<'a>(
         &'a self,

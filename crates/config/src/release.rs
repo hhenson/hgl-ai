@@ -195,6 +195,7 @@ impl ReleaseConfig {
                 ));
             }
         }
+        let mut publications = std::collections::BTreeSet::new();
         for (repo, cfg) in &self.repos {
             if repo.chars().any(char::is_uppercase) {
                 return Err("release.repos: repository names must be lower case".into());
@@ -202,6 +203,7 @@ impl ReleaseConfig {
             if let Some(path) = &cfg.publication_token_file
                 && (path.trim().is_empty()
                     || path.chars().any(char::is_control)
+                    || !publications.insert(std::path::Path::new(path))
                     || Some(path) == self.api_token_file.as_ref()
                     || self.credentials.values().any(|p| p == path))
             {

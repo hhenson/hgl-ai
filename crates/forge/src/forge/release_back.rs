@@ -110,6 +110,23 @@ pub trait ReleaseForgePort: Send + Sync {
     /// Configured Git remote URL and provider-owned authentication for `repo`.
     fn git_endpoint(&self, repo: &str) -> Result<GitEndpoint>;
 
+    /// Version promotion requires a complete blocker read on the working forge.
+    fn check_version_blockers<'a>(&'a self, _repo: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Err(Error::Unsupported("working release blockers".into())) })
+    }
+
+    /// Only a verified closed, unmerged version PR releases a pending reservation.
+    /// Missing evidence leaves it reserved.
+    fn closed_version_pull<'a>(
+        &'a self,
+        _repo: &'a str,
+        _number: u64,
+        _branch: &'a str,
+        _head: &'a str,
+    ) -> BoxFuture<'a, Result<bool>> {
+        Box::pin(async { Ok(false) })
+    }
+
     /// Look up merged pull requests / changes corresponding to `merges` in `repo`.
     ///
     /// Providers must return complete results for every commit in `merges` (exhausting
@@ -639,6 +656,23 @@ impl ProfileRoutingPort {
         None
     }
 
+    /// Read working metadata using the release service's fork credential.
+    /// Never fall back to an ambient login or the public App.
+    fn version_fork(&self, repo: &str) -> Result<super::Adapter<'static, GhCli>> {
+        if self.role != PortRole::WorkingFork {
+            return Err(invalid("version gate requires the working forge"));
+        }
+        let target = self.resolved_target(repo)?;
+        let file = self
+            .credential_file_for(&target)
+            .ok_or_else(|| Error::Auth("missing working release credential".into()))?;
+        let credential = super::RoleCredential {
+            token_file: Some(hgl_ai_config::expand(file)?),
+            ..Default::default()
+        };
+        super::for_resolved_http(super::ResolvedRepo::from_config(target), credential)
+    }
+
     fn provider_for(&self, repo: &str) -> Result<Box<dyn ReleaseForgePort>> {
         let key = repo_key(repo);
         let override_url = self.url_override(&key);
@@ -741,6 +775,35 @@ impl ProfileRoutingPort {
 }
 
 impl ReleaseForgePort for ProfileRoutingPort {
+    fn check_version_blockers<'a>(&'a self, repo: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move { self.version_fork(repo)?.check_release_blockers(repo).await })
+    }
+
+    fn closed_version_pull<'a>(
+        &'a self,
+        repo: &'a str,
+        number: u64,
+        branch: &'a str,
+        head: &'a str,
+    ) -> BoxFuture<'a, Result<bool>> {
+        use super::Forge;
+        Box::pin(async move {
+            let full = self.version_target(repo)?.full_name();
+            let found = self.version_fork(repo)?.pull_identity(repo, number).await?;
+            let pr = found.pr;
+            Ok(pr.state == "closed"
+                && !pr.merged
+                && pr.number == number
+                && pr.branch == branch
+                && pr.head == head
+                && pr.base == "main"
+                && pr.head_is_on(&full)
+                && found
+                    .base_repo
+                    .is_some_and(|b| b.eq_ignore_ascii_case(&full)))
+        })
+    }
+
     fn git_endpoint(&self, repo: &str) -> Result<GitEndpoint> {
         let key = repo_key(repo);
         // An explicit URL override on `[release.repos.<repo>]` never inherits another

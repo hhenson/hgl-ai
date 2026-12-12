@@ -726,10 +726,12 @@ async fn fork_bump_recovers_the_version_branch_and_hands_off_only_the_verified_m
     let head = Arc::new(Mutex::new(None::<String>));
     let merged = Arc::new(Mutex::new(None::<String>));
     let blocked = Arc::new(Mutex::new(false));
+    let closed = Arc::new(Mutex::new(false));
     let http = {
         let head = head.clone();
         let merged = merged.clone();
         let blocked = blocked.clone();
+        let closed = closed.clone();
         let branch = branch.clone();
         let base = base.clone();
         let tip = fork.path().join(&reference);
@@ -746,7 +748,7 @@ async fn fork_bump_recovers_the_version_branch_and_hands_off_only_the_verified_m
             let mut head = head.lock().unwrap();
             let merged = merged.lock().unwrap();
             let pull = json!({"number":7,"user":{"login":"octo"},"draft":false,"mergeable":true,
-                "state":if merged.is_some(){"closed"}else{"open"},"merged":merged.is_some(),"merge_commit_sha":*merged,
+                "state":if merged.is_some() || *closed.lock().unwrap() {"closed"}else{"open"},"merged":merged.is_some(),"merge_commit_sha":*merged,
                 "head":{"ref":branch,"sha":*head,"repo":{"full_name":"team/tool"}},
                 "base":{"ref":"main","repo":{"full_name":"team/tool"}},"labels":[]});
             let body = match (req.method, route) {
@@ -833,6 +835,34 @@ async fn fork_bump_recovers_the_version_branch_and_hands_off_only_the_verified_m
         .await
         .unwrap_err();
     assert!(error.to_string().contains("public release tag"), "{error}");
+    // Fork main still equals base. An unresolved PR must keep its reservation;
+    // an exact closed-unmerged reply releases it even with the public tag taken.
+    let reserved = b.build_get("bump.tool").await.unwrap().unwrap();
+    *closed.lock().unwrap() = true;
+    *head.lock().unwrap() = Some(HEAD.into());
+    let err = Box::pin(CURRENT.scope(http.clone(), run()))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("exact head"), "{err}");
+    assert_eq!(
+        b.build_get("bump.tool").await.unwrap().unwrap().revision,
+        reserved.revision
+    );
+    *head.lock().unwrap() = Some(commit.clone());
+    let err = Box::pin(CURRENT.scope(http.clone(), run()))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("reservation released"), "{err}");
+    let retired = b.build_get("bump.tool").await.unwrap().unwrap();
+    let cancelled: Value = serde_json::from_slice(&retired.value).unwrap();
+    assert_eq!(cancelled["done"], true);
+    assert_eq!(cancelled["cancelled"], true);
+    assert!(cancelled["landed"].is_null());
+    // Replay the pending snapshot for the independent merge-recovery case.
+    b.build_update("bump.tool", &reserved.value, retired.revision)
+        .await
+        .unwrap();
+    *closed.lock().unwrap() = false;
     fleet.0.lock().unwrap().tag_taken = false;
     *blocked.lock().unwrap() = true;
     let error = Box::pin(CURRENT.scope(http.clone(), run()))

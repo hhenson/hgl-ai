@@ -64,18 +64,7 @@ pub(super) async fn fleet_token(
     let cfg = ctx.load_config()?;
     let signer = ReleaseCredentials::load(&cfg, &path).map_err(lift)?;
     if let Some(repo) = publication {
-        let file = cfg
-            .release
-            .as_ref()
-            .and_then(|r| r.repos.get(&repo))
-            .and_then(|r| r.publication_token_file.as_deref())
-            .ok_or_else(|| {
-                anyhow::anyhow!("configure release.repos.{repo}.publication_token_file")
-            })?;
-        signer
-            .publication_token(&repo, file.as_ref())
-            .await
-            .map_err(lift)?;
+        signer.publication_token(&repo).await.map_err(lift)?;
     } else {
         signer.serve().await.map_err(lift)?;
     }

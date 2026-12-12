@@ -80,8 +80,27 @@ async fn fixture_signers_refresh_both_files_and_refuse_a_broader_fleet_grant() {
         .insert("github".into(), push.display().to_string());
     release.api_token_file = Some(api.display().to_string());
 
+    let publication = dir.path().join("publication");
+    let other = dir.path().join("other");
+    let repo = &expected[0];
+    let second = &expected[1];
+    for name in [repo, second] {
+        release.repos.get_mut(name).unwrap().publication_token_file =
+            Some(publication.display().to_string());
+    }
     let apps = dir.path().join("apps.toml");
     std::fs::write(&apps, APPS).unwrap();
+    assert!(cfg.validate().is_err());
+    assert!(ReleaseCredentials::load(&cfg, &apps).is_err());
+    assert!(!publication.exists());
+    cfg.release
+        .as_mut()
+        .unwrap()
+        .repos
+        .get_mut(second)
+        .unwrap()
+        .publication_token_file = Some(other.display().to_string());
+    cfg.validate().unwrap();
     let mut service = ReleaseCredentials::load(&cfg, &apps).unwrap();
     let mut signer = ReleaseCredentials::load(&cfg, &apps).unwrap();
     for (name, app) in [
@@ -101,27 +120,25 @@ async fn fixture_signers_refresh_both_files_and_refuse_a_broader_fleet_grant() {
                 .success()
         );
     }
-    let repo = signer.repos[0].clone();
-    let publication = dir.path().join("publication");
-    signer.http = Box::new(Exchange {
-        repos: vec![repo.clone()],
-        owner: signer.profile.owner.clone(),
-        generation: 0,
-        overscope: false,
-        publication: true,
-    });
-    signer.publication_token(&repo, &publication).await.unwrap();
+    for (generation, name) in [repo, second].into_iter().enumerate() {
+        signer.http = Box::new(Exchange {
+            repos: vec![name.clone()],
+            owner: signer.profile.owner.clone(),
+            generation,
+            overscope: false,
+            publication: true,
+        });
+        signer.publication_token(name).await.unwrap();
+    }
     assert_eq!(
         std::fs::read_to_string(&publication).unwrap(),
         "fixture-installation-fleet-0"
     );
-    assert!(signer.publication_token(&repo, &api).await.is_err());
-    assert!(
-        signer
-            .publication_token("unconfigured", &publication)
-            .await
-            .is_err()
+    assert_eq!(
+        std::fs::read_to_string(&other).unwrap(),
+        "fixture-installation-fleet-1"
     );
+    assert!(signer.publication_token("unconfigured").await.is_err());
     // Verification mints and validates both tokens without publishing either. A failed tick
     // leaves both old files alone; a redelivery gets an entirely fresh pair.
     for (generation, verify, overscope) in [

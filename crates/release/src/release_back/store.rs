@@ -549,6 +549,18 @@ pub trait ReleaseStore: Send + Sync {
         Box::pin(async { Err(Error::Unsupported("version records".into())) })
     }
 
+    /// For release-lease decisions, require the ownership epoch and bump revision
+    /// to match atomically at commit, even if promotion left the bump unchanged.
+    fn save_version_fenced<'a>(
+        &'a self,
+        _repo: &'a str,
+        _record: &'a VersionRecord,
+        _expected_revision: u64,
+        _lease: &'a ReleaseLease,
+    ) -> BoxFuture<'a, Result<u64>> {
+        Box::pin(async { Err(Error::Unsupported("fenced version records".into())) })
+    }
+
     /// Compare-and-set write of `HGL_BUILD/bump.<repo>`; fields it does not name are kept.
     fn save_version<'a>(
         &'a self,
@@ -637,6 +649,35 @@ pub struct BusReleaseStore<'a> {
 impl<'a> BusReleaseStore<'a> {
     pub fn new(bus: &'a Bus) -> Self {
         Self { bus }
+    }
+
+    async fn put_fenced(
+        &self,
+        repo: &str,
+        key: &str,
+        bytes: &[u8],
+        expected_revision: u64,
+        lease: &ReleaseLease,
+    ) -> Result<u64> {
+        lease.confirm("writing fenced release-back record").await?;
+        let repo_k = repo_key(repo);
+        let fence = lease
+            .bus_fence()
+            .filter(|f| f.repo() == repo_k)
+            .ok_or_else(|| {
+                Error::LeaseLost(format!(
+                    "release lease for {repo_k} lacks a matching hub epoch fence"
+                ))
+            })?;
+        let seq = self
+            .bus
+            .release_back_build_fenced_put(fence, key, bytes, expected_revision)
+            .await
+            .map_err(map_fence_error)?;
+        lease
+            .confirm("confirming fenced release-back record write")
+            .await?;
+        Ok(seq)
     }
 
     /// Compare-and-set write of `HGL_BUILD/release-back.<repo>` (used by slice 4b and tests).
@@ -1009,35 +1050,26 @@ impl ReleaseStore for BusReleaseStore<'_> {
     ) -> BoxFuture<'a, Result<u64>> {
         Box::pin(async move {
             record.validate()?;
-            lease.confirm("writing fenced release-back record").await?;
-            let repo_k = repo_key(repo);
-            let Some(fence) = lease.bus_fence() else {
-                return Err(Error::LeaseLost(format!(
-                    "release lease for {repo_k} lacks an installed hub epoch fence"
-                )));
-            };
-            if fence.repo() != repo_k {
-                return Err(Error::LeaseLost(format!(
-                    "release lease epoch belongs to {}, not {repo_k}",
-                    fence.repo()
-                )));
-            }
             let bytes = serde_json::to_vec(record)
                 .map_err(|_| invalid("cannot encode release-back record"))?;
-            let seq = self
-                .bus
-                .release_back_build_fenced_put(
-                    fence,
-                    &record_key(&repo_k),
-                    &bytes,
-                    expected_revision,
-                )
+            self.put_fenced(repo, &record_key(repo), &bytes, expected_revision, lease)
                 .await
-                .map_err(map_fence_error)?;
-            lease
-                .confirm("confirming fenced release-back record write")
-                .await?;
-            Ok(seq)
+        })
+    }
+
+    fn save_version_fenced<'a>(
+        &'a self,
+        repo: &'a str,
+        record: &'a VersionRecord,
+        expected_revision: u64,
+        lease: &'a ReleaseLease,
+    ) -> BoxFuture<'a, Result<u64>> {
+        Box::pin(async move {
+            record.validate()?;
+            let bytes = serde_json::to_vec(record)
+                .map_err(|_| invalid("cannot encode the version record"))?;
+            self.put_fenced(repo, &bump_key(repo), &bytes, expected_revision, lease)
+                .await
         })
     }
 
@@ -1531,20 +1563,55 @@ impl ReleaseStore for MemoryReleaseStore {
         record: &'a VersionRecord,
         expected_revision: u64,
     ) -> BoxFuture<'a, Result<u64>> {
+        Box::pin(async move { self.write_version(repo, record, expected_revision) })
+    }
+
+    fn save_version_fenced<'a>(
+        &'a self,
+        repo: &'a str,
+        record: &'a VersionRecord,
+        expected_revision: u64,
+        lease: &'a ReleaseLease,
+    ) -> BoxFuture<'a, Result<u64>> {
         Box::pin(async move {
-            record.validate()?;
-            let value = serde_json::to_value(record)
-                .map_err(|_| invalid("cannot encode the version record"))?;
-            let mut bumps = self.bumps.lock().expect("lock poisoned");
-            let current = bumps.get(&repo_key(repo)).map_or(0, |(_, r)| *r);
-            if current != expected_revision {
-                return Err(Error::Bus(BusError::Conflict {
-                    key: bump_key(repo),
-                    expected: expected_revision,
-                }));
+            let id = lease.identity()?;
+            let leases = self.leases.lock().expect("lock poisoned");
+            if id.locks != self.locks_id
+                || !leases
+                    .get(&lease_key(repo))
+                    .is_some_and(|(h, t)| h == &id.holder && *t == id.epoch)
+            {
+                return Err(Error::LeaseLost(
+                    "version write lost its release lease".into(),
+                ));
             }
-            bumps.insert(repo_key(repo), (value, current + 1));
-            Ok(current + 1)
+            // Keep ownership locked until the bump revision has been compared and advanced.
+            let result = self.write_version(repo, record, expected_revision);
+            drop(leases);
+            result
         })
+    }
+}
+
+impl MemoryReleaseStore {
+    fn write_version(
+        &self,
+        repo: &str,
+        record: &VersionRecord,
+        expected_revision: u64,
+    ) -> Result<u64> {
+        record.validate()?;
+        let value = serde_json::to_value(record)
+            .map_err(|_| invalid("cannot encode the version record"))?;
+        let mut bumps = self.bumps.lock().expect("lock poisoned");
+        let current = bumps.get(&repo_key(repo)).map_or(0, |(_, r)| *r);
+        if current != expected_revision {
+            return Err(Error::Bus(BusError::Conflict {
+                key: bump_key(repo),
+                expected: expected_revision,
+            }));
+        }
+        bumps.insert(repo_key(repo), (value, current + 1));
+        Ok(current + 1)
     }
 }

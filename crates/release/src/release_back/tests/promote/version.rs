@@ -387,6 +387,104 @@ async fn release_pass_honours_the_reservation_and_rechecks_the_requested_version
     );
 }
 
+#[tokio::test]
+async fn only_a_verified_closed_unmerged_pull_releases_the_reservation() {
+    let f = Fixture::new();
+    let h = &f.h;
+    let mut pending = version("2026.12.1", &h.m);
+    pending.landed = None;
+    pending.rest.insert("name".into(), "alpha".into());
+    pending.rest.insert("base".into(), h.m.clone().into());
+    pending.rest.insert("head".into(), h.p.clone().into());
+    f.record_version(&pending).await;
+    let branch = format!("release-bump/alpha/2026.12.1/{}", h.m);
+    *h.fork_port.closed_version.lock().unwrap() = Some((41, branch.clone(), h.m.clone()));
+    assert!(h.pass().await.unwrap_err().to_string().contains("reserved"));
+    assert_eq!(f.version().await, pending);
+    *h.fork_port.closed_version.lock().unwrap() = Some((41, branch, h.p.clone()));
+    assert!(matches!(h.pass().await.unwrap(), PassOutcome::Waiting(_)));
+    let retired = f.version().await;
+    assert!(retired.done && retired.landed.is_none());
+    assert_eq!(retired.rest["cancelled"], true);
+    assert_eq!(h.record().await.attempt.unwrap().tag, None);
+}
+
+#[tokio::test]
+async fn green_version_waits_for_working_blockers_on_scheduled_and_manual_promotion() {
+    use super::super::super::{promote::pass_with_tick, schedule::ScheduledTick};
+    let f = Fixture::new();
+    let h = &f.h;
+    f.record_version(&version("2026.12.1", &h.m)).await;
+    assert!(matches!(h.pass().await.unwrap(), PassOutcome::Waiting(_)));
+    let (id, r, _) = h.attempt().await;
+    *h.fork_port.version_blocked.lock().unwrap() = true;
+    h.api.green(&id, &r);
+    let now = h.advance(1);
+    let clock = hgl_ai_bus::ScriptedClock::new(now.timestamp());
+    let tick = ScheduledTick::scripted("version-blocker", now, &clock);
+    let err = pass_with_tick(
+        &h.fork_port,
+        &h.public_port,
+        &h.api,
+        &h.store,
+        &h.alerts,
+        &h.pass_opts("scheduled"),
+        Some(tick),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("release-blocker"), "{err}");
+    assert_eq!(h.public_main(), h.p);
+    assert!(
+        h.pass()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("release-blocker")
+    );
+    assert_eq!(h.public_main(), h.p);
+    *h.fork_port.version_blocked.lock().unwrap() = false;
+    assert!(matches!(
+        h.pass().await.unwrap(),
+        PassOutcome::Released { .. }
+    ));
+    assert_eq!(h.public_main(), r);
+}
+
+#[tokio::test]
+async fn supersession_requires_both_current_lease_and_version_revision() {
+    use super::super::super::store::MemoryReleaseStore;
+    let store = MemoryReleaseStore::new();
+    let mut rec = version("2026.12.1", &"a".repeat(40));
+    let rev = store.save_version("alpha", &rec, 0).await.unwrap();
+    let old = store
+        .acquire_release_lease("alpha", "old", None)
+        .await
+        .unwrap();
+    old.confirm("superseding the version").await.unwrap();
+    let current = store
+        .take_over_release_lease("alpha", "new", "old", None)
+        .await
+        .unwrap();
+    rec.done = true;
+    rec.superseded = true;
+    assert!(matches!(
+        store.save_version_fenced("alpha", &rec, rev, &old).await,
+        Err(crate::Error::LeaseLost(_))
+    ));
+    store
+        .save_version_fenced("alpha", &rec, rev, &current)
+        .await
+        .unwrap();
+    assert!(matches!(
+        store
+            .save_version_fenced("alpha", &rec, rev, &current)
+            .await,
+        Err(crate::Error::Bus(hgl_ai_bus::BusError::Conflict { .. }))
+    ));
+    current.release().await.unwrap();
+}
+
 /// FORGE-17: a change landed after the version change and before its release, in both
 /// histories: the tag's tree is the version commit's, and the runs and assets are verified
 /// at the release commit.

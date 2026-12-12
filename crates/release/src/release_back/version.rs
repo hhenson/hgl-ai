@@ -353,6 +353,46 @@ async fn drop_handoffs(
     out
 }
 
+/// A delegated landing may still be completing. Only retire the reservation
+/// if the working forge confirms this exact PR closed without merging.
+pub(super) async fn retire_closed(
+    fork: &dyn ReleaseForgePort,
+    store: &dyn ReleaseStore,
+    repo: &str,
+    lease: &super::store::ReleaseLease,
+) -> Result<()> {
+    let Some(binding) = store.load_bump(repo).await? else {
+        return Ok(());
+    };
+    if binding.done || binding.superseded || binding.landed.is_some() || binding.pr.is_none() {
+        return Ok(());
+    }
+    let Some((mut rec, rev)) = store.load_version(repo).await? else {
+        return Ok(());
+    };
+    if rec.done || rec.superseded || rec.landed.is_some() {
+        return Ok(());
+    }
+    let (Some(number), Some(head), Some(name), Some(base)) = (
+        rec.rest.get("pr").and_then(Value::as_u64),
+        rec.rest.get("head").and_then(Value::as_str),
+        rec.rest.get("name").and_then(Value::as_str),
+        rec.rest.get("base").and_then(Value::as_str),
+    ) else {
+        return Ok(());
+    };
+    let branch = format!("release-bump/{name}/{}/{base}", rec.next);
+    if fork
+        .closed_version_pull(repo, number, &branch, head)
+        .await?
+    {
+        rec.done = true;
+        rec.rest.insert("cancelled".into(), Value::Bool(true));
+        store.save_version_fenced(repo, &rec, rev, lease).await?;
+    }
+    Ok(())
+}
+
 /// One publication pass for the version recorded in `HGL_BUILD/bump.<repo>`. Safe to run
 /// again at any point (PC-10).
 pub async fn publish_pass(
@@ -376,6 +416,12 @@ pub async fn publish_pass(
         drop_handoffs(fork_port, store, &repo, opts.holder, |h| h.tag != tag).await?;
         return Ok(VersionOutcome::Nothing(format!(
             "{} was superseded and is never published",
+            rec.next
+        )));
+    }
+    if rec.done && rec.rest.get("cancelled") == Some(&Value::Bool(true)) {
+        return Ok(VersionOutcome::Nothing(format!(
+            "{} was closed without merging",
             rec.next
         )));
     }
@@ -729,11 +775,7 @@ pub async fn supersede(
         let lease =
             acquire_release_lease_waiting(store, &repo, opts.holder, Some(&fork), LEASE_WAIT)
                 .await?;
-        let result = async {
-            lease.confirm("superseding the version").await?;
-            store.save_version(&repo, &rec, rev).await
-        }
-        .await;
+        let result = store.save_version_fenced(&repo, &rec, rev, &lease).await;
         let _ = lease.release().await;
         result?;
     }

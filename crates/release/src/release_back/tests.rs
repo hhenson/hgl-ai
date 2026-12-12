@@ -251,6 +251,8 @@ fn run_git(dir: &Path, args: &[&str]) -> String {
 
 /// Scripted `ReleaseForgePort` backed by local bare repositories and an in-memory PR table.
 struct ScriptedPort {
+    version_blocked: Mutex<bool>,
+    closed_version: Mutex<Option<(u64, String, String)>>,
     urls: BTreeMap<String, String>,
     prs: Mutex<BTreeMap<(String, String), MergedPullRequest>>,
     strict_prs: bool,
@@ -259,6 +261,8 @@ struct ScriptedPort {
 impl ScriptedPort {
     fn new(urls: impl IntoIterator<Item = (&'static str, String)>) -> Self {
         Self {
+            version_blocked: Mutex::new(false),
+            closed_version: Mutex::new(None),
             urls: urls.into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
             prs: Mutex::new(BTreeMap::new()),
             strict_prs: false,
@@ -279,6 +283,32 @@ impl ScriptedPort {
 }
 
 impl ReleaseForgePort for ScriptedPort {
+    fn check_version_blockers<'a>(&'a self, _repo: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            if *self.version_blocked.lock().unwrap() {
+                return Err(crate::invalid("open release-blocker"));
+            }
+            Ok(())
+        })
+    }
+
+    fn closed_version_pull<'a>(
+        &'a self,
+        _repo: &'a str,
+        number: u64,
+        branch: &'a str,
+        head: &'a str,
+    ) -> BoxFuture<'a, Result<bool>> {
+        Box::pin(async move {
+            Ok(self
+                .closed_version
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|(n, b, h)| *n == number && b == branch && h == head))
+        })
+    }
+
     fn git_endpoint(&self, repo: &str) -> Result<GitEndpoint> {
         let url = self
             .urls
@@ -4152,6 +4182,11 @@ async fn fenced_inflight_record_write_and_atomic_git_push_reject_displaced_holde
         .acquire_release_lease("fenced-rec", "holder-1", None)
         .await
         .unwrap();
+    let mut version: super::version::VersionRecord =
+        serde_json::from_value(serde_json::json!({"next":"1.2.3", "tag":"v1.2.3", "landed":c0}))
+            .unwrap();
+    let bump_rev = store.save_version("fenced-rec", &version, 0).await.unwrap();
+    l1.confirm("superseding the version").await.unwrap();
     let fence1 = l1
         .bus_fence()
         .expect("live lease must carry installed HGL_BUILD fence")
@@ -4209,6 +4244,27 @@ async fn fenced_inflight_record_write_and_atomic_git_push_reject_displaced_holde
     );
 
     // Holder 2's fenced write succeeds cleanly on the empty destination.
+    version.done = true;
+    version.superseded = true;
+    assert!(matches!(
+        store
+            .save_version_fenced("fenced-rec", &version, bump_rev, &l1)
+            .await,
+        Err(Error::LeaseLost(_))
+    ));
+    let (_, unchanged) = store.load_version("fenced-rec").await.unwrap().unwrap();
+    assert_eq!(unchanged, bump_rev);
+    store
+        .save_version_fenced("fenced-rec", &version, bump_rev, &l2)
+        .await
+        .unwrap();
+    assert!(matches!(
+        store
+            .save_version_fenced("fenced-rec", &version, bump_rev, &l2)
+            .await,
+        Err(Error::Bus(hgl_ai_bus::BusError::Conflict { .. }))
+    ));
+
     let rev = store
         .save_record_fenced("fenced-rec", &rec1, 0, &l2)
         .await

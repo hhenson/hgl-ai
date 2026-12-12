@@ -231,6 +231,16 @@ struct Journal<'a> {
     rev: u64,
 }
 impl Journal<'_> {
+    /// Only called after bump_pull verified the recorded PR identity and closure.
+    async fn retire_closed(&mut self, record: &mut Record) -> Result<()> {
+        if record.landed.is_some() {
+            return Err(invalid("recorded bump landing changed"));
+        }
+        record.done = true;
+        record.extra.insert("cancelled".into(), Value::Bool(true));
+        self.save(record).await
+    }
+
     async fn save(&mut self, record: &Record) -> Result<()> {
         let bytes =
             serde_json::to_vec(record).map_err(|_| invalid("cannot encode release progress"))?;
@@ -498,7 +508,7 @@ async fn run<G: Gh, L: LockAcquire, P: LandingProgress>(
     if let Some(r) = &saved
         && !r.done
         && r.name == name
-        && r.base != latest
+        && (r.base != latest || (fork && r.pr.is_some()))
         && r.landed.is_none()
     {
         let prior = match r.pr {
@@ -510,6 +520,16 @@ async fn run<G: Gh, L: LockAcquire, P: LandingProgress>(
             let pr = bump_pull(forge, repo, n, r, &full, &author.login).await?;
             recovering_merge = fork && pr.merged;
             if pr.state == "closed" && !pr.merged {
+                if fork {
+                    let record = saved.as_mut().unwrap();
+                    record.pr = Some(n);
+                    journal.retire_closed(record).await?;
+                    if record.base == latest {
+                        return Err(invalid(
+                            "bump PR closed without merging; reservation released",
+                        ));
+                    }
+                }
                 true
             } else {
                 if r.pr.is_none() {
@@ -764,6 +784,9 @@ impl<G: Gh> Operation<'_, G> {
                 return Ok(merged);
             }
             if pull.state != "open" {
+                if pull.state == "closed" && released_back(self.s, repo) {
+                    journal.retire_closed(r).await?;
+                }
                 return Err(invalid("bump PR closed without merging; tag refused"));
             }
             fresh(forge, r, bus, repo).await?;
@@ -780,6 +803,9 @@ impl<G: Gh> Operation<'_, G> {
                 continue;
             }
             if pull.state != "open" {
+                if pull.state == "closed" && released_back(self.s, repo) {
+                    journal.retire_closed(r).await?;
+                }
                 return Err(invalid("bump PR closed without merging; tag refused"));
             }
             fresh(forge, r, bus, repo).await?;
