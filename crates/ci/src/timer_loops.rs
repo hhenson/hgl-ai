@@ -5,7 +5,7 @@ use anyhow::Result;
 use crate::{
     common::{CountCheck, Counts, line_of, prefix, read, tracked},
     rust_source::{cfg_spans, mask, matching_delimiter, production_files},
-    test_time::{feature_only, inner_cfg},
+    test_time::{feature_only, integration_only_file},
 };
 
 const CHECK: CountCheck = CountCheck {
@@ -676,7 +676,7 @@ fn scan(root: &Path) -> Result<Counts> {
         .collect();
     let mut found = Counts::new();
     for (path, source) in production_files(root, &rust_files, None)? {
-        if inner_cfg(&source.no_comments).is_some_and(feature_only) {
+        if integration_only_file(&source.code, &source.no_comments) {
             continue;
         }
         let spans = cfg_spans(&source.no_comments, feature_only);
