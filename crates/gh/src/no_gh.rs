@@ -21,16 +21,27 @@ async fn no_repository_on_github_means_no_gh_process() {
     let gh = &fx.gh;
     fx.api.set(|r| {
         r.main = MAIN.into();
-        let p = r.pull(7,HEAD);
+        let p = r.pull(7, HEAD);
         p.branch = Some("codex/q980-fix".into());
         p.title = "Fix the retry".into();
         p.body = Some("Fixes #980.".into());
-        p.files.push(json!({"filename":"src/a.rs","status":"modified","additions":1,"deletions":0}));
-        p.diff = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1,2 @@\n fn a() {}\n+fn b() {}\n".into();
+        p.files
+            .push(json!({"filename":"src/a.rs","status":"modified","additions":1,"deletions":0}));
+        p.diff = concat!(
+            "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n",
+            "@@ -1 +1,2 @@\n fn a() {}\n+fn b() {}\n",
+        )
+        .into();
         r.issue(980).title = "Fix the retry".into();
-        for (sha, blob, text) in [(MAIN, "b".repeat(40), "fn a() {}\n"), (HEAD,"c".repeat(40),"fn a() {}\nfn b() {}\n")] {
-            r.trees.insert(sha.into(), vec![json!({"path":"src/a.rs","mode":"100644","type":"blob","sha":blob})]);
-            r.blobs.insert(blob,text.into());
+        for (sha, blob, text) in [
+            (MAIN, "b".repeat(40), "fn a() {}\n"),
+            (HEAD, "c".repeat(40), "fn a() {}\nfn b() {}\n"),
+        ] {
+            r.trees.insert(
+                sha.into(),
+                vec![json!({"path":"src/a.rs","mode":"100644","type":"blob","sha":blob})],
+            );
+            r.blobs.insert(blob, text.into());
         }
     });
     let mut out = Vec::new();

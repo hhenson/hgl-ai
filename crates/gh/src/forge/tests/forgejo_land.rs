@@ -45,7 +45,7 @@ impl Fx {
         let dir = tempfile::tempdir().unwrap();
         let tok = write_secret_file(dir.path(), "lander.tok", TOKEN);
         Self {
-            fake: Fake::new(repos.clone(), owner, API),
+            fake: Fake::landing(repos.clone(), owner, API),
             repos,
             owner: owner.into(),
             _dir: dir,
@@ -272,17 +272,15 @@ async fn main_moved_to_an_ancestor_of_the_merge_is_still_refused() {
         "branches/main",
         2,
         Hook::After(Box::new(move |reply| {
-            {
-                let spec = format!("{h}:refs/heads/main");
-                git(
-                    &repos.work,
-                    &["fetch", "-q", repos.forge.to_str().unwrap(), &h],
-                );
-                git(
-                    &repos.work,
-                    &["push", "-q", repos.forge.to_str().unwrap(), &spec],
-                );
-            };
+            let spec = format!("{h}:refs/heads/main");
+            git(
+                &repos.work,
+                &["fetch", "-q", repos.forge.to_str().unwrap(), &h],
+            );
+            git(
+                &repos.work,
+                &["push", "-q", repos.forge.to_str().unwrap(), &spec],
+            );
             Ok(reply)
         })),
     );

@@ -1,12 +1,26 @@
 use super::*;
 
 impl Repo {
-    pub(super) fn reviews(&self, req: Request<'_>, n: u64, rest: &[&str]) -> Reply {
+    pub(super) fn reviews(
+        &mut self,
+        req: Request<'_>,
+        n: u64,
+        rest: &[&str],
+        login: &str,
+    ) -> Reply {
         if !self.pulls.contains_key(&n) {
             return missing();
         }
         let reviews = self.reviews.iter().filter(|(p, _, _)| *p == n);
         match (req.method, rest) {
+            (Method::Post, []) => {
+                let body = req.body.unwrap();
+                self.next += 1;
+                let review = json!({"id":self.next, "state":body["event"],"body":body["body"],
+                    "user":{"login":login}, "comments_count":0,"commit_id":body["commit_id"]});
+                self.reviews.push((n, review.clone(), Value::Null));
+                Reply::new(201, review.to_string())
+            }
             (Method::Get, []) => {
                 let list: Vec<_> = reviews.map(|(_, r, _)| r.clone()).collect();
                 if self.reviews_short {

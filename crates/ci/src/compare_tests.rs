@@ -32,11 +32,14 @@ fn compare<'a>(before: &'a str, after: &'a str) -> Result<[Vec<&'a str>; 3]> {
     Ok(groups)
 }
 
-pub(crate) fn run(before: &Path, after: &Path) -> Result<u8> {
+pub(crate) fn run(before: &Path, after: &Path, summary: bool) -> Result<u8> {
     let read = |path: &Path| fs::read_to_string(path).with_context(|| path.display().to_string());
     let (before, after) = (read(before)?, read(after)?);
     let groups = compare(&before, &after)?;
     for (kind, names) in ["lost", "added", "kept"].into_iter().zip(&groups) {
+        if summary && kind == "kept" {
+            continue;
+        }
         for name in names {
             println!("{kind} {name}");
         }

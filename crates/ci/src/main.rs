@@ -43,6 +43,9 @@ enum Check {
     CompareTests {
         before: PathBuf,
         after: PathBuf,
+        /// Omit individual kept names for pull request reports.
+        #[arg(long)]
+        summary: bool,
     },
     /// Role image tooling (containers/).
     Image {
@@ -85,9 +88,15 @@ fn main() -> ExitCode {
             timer_loops::run(&root(scan.root), scan.print),
         ),
         Check::TestWorkspace(options) => ("", 1, workspace::run(&options)),
-        Check::CompareTests { before, after } => {
-            ("compare-tests: ", 2, compare_tests::run(&before, &after))
-        }
+        Check::CompareTests {
+            before,
+            after,
+            summary,
+        } => (
+            "compare-tests: ",
+            2,
+            compare_tests::run(&before, &after, summary),
+        ),
         Check::Image { command } => ("image: ", 1, image::run(&root(None), command)),
     };
     match result {

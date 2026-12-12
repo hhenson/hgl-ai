@@ -503,48 +503,49 @@ mod tests {
         let s = &fx.s;
         let gh = crate::exec::ReadOnly(fx.gh.clone());
         fx.run(async {
-        let r = verdict(&gh, s, None, "alpha", 7, HEAD, &opts(Kind::Approved))
+            let r = verdict(&gh, s, None, "alpha", 7, HEAD, &opts(Kind::Approved))
+                .await
+                .unwrap();
+            assert_eq!(
+                r,
+                VerdictOutcome::Would("would comment on alpha#7 and send approved for alpha-7 at 1f461fa7 to the author's seat".into())
+            );
+            let moved = verdict(
+                &gh,
+                s,
+                None,
+                "alpha",
+                7,
+                &"e".repeat(40),
+                &opts(Kind::Sendback),
+            )
             .await
             .unwrap();
-        assert_eq!(
-            r,
-            VerdictOutcome::Would("would comment on alpha#7 and send approved for alpha-7 at 1f461fa7 to the author's seat".into())
-        );
-        let moved = verdict(
-            &gh,
-            s,
-            None,
-            "alpha",
-            7,
-            &"e".repeat(40),
-            &opts(Kind::Sendback),
-        )
-        .await
-        .unwrap();
-        assert!(matches!(moved, VerdictOutcome::Refused(l) if l.contains("head moved")));
-        fx.api.set(|r| r.pulls.get_mut(&7).unwrap().merged = Some("2".repeat(40)));
-        assert!(matches!(
-            verdict(&gh, s, None, "alpha", 7, HEAD, &opts(Kind::Approved))
-                .await
-                .unwrap(),
-            VerdictOutcome::Refused(_)
-        ));
-        fx.api.set(|r| r.pulls.get_mut(&7).unwrap().merged = None);
-        assert!(
-            verdict(&gh, s, None, "alpha", 7, HEAD, &opts(Kind::Landed))
-                .await
-                .is_err()
-        );
-        let mut up = opts(Kind::Sendback);
-        up.class = Some(TaskClass::Complex);
-        up.issue = Some(980);
-        assert_eq!(
-            verdict(&gh, s, None, "alpha", 7, HEAD, &up).await.unwrap(),
-            VerdictOutcome::Would("would comment on alpha#7 and send sendback (class complex) for alpha-980 at 1f461fa7 to the author's seat".into())
-        );
-        up.kind = Kind::Approved;
-        assert!(verdict(&gh, s, None, "alpha", 7, HEAD, &up).await.is_err());
-        }).await;
+            assert!(matches!(moved, VerdictOutcome::Refused(l) if l.contains("head moved")));
+            fx.api.set(|r| r.pulls.get_mut(&7).unwrap().merged = Some("2".repeat(40)));
+            assert!(matches!(
+                verdict(&gh, s, None, "alpha", 7, HEAD, &opts(Kind::Approved))
+                    .await
+                    .unwrap(),
+                VerdictOutcome::Refused(_)
+            ));
+            fx.api.set(|r| r.pulls.get_mut(&7).unwrap().merged = None);
+            assert!(
+                verdict(&gh, s, None, "alpha", 7, HEAD, &opts(Kind::Landed))
+                    .await
+                    .is_err()
+            );
+            let mut up = opts(Kind::Sendback);
+            up.class = Some(TaskClass::Complex);
+            up.issue = Some(980);
+            assert_eq!(
+                verdict(&gh, s, None, "alpha", 7, HEAD, &up).await.unwrap(),
+                VerdictOutcome::Would("would comment on alpha#7 and send sendback (class complex) for alpha-980 at 1f461fa7 to the author's seat".into())
+            );
+            up.kind = Kind::Approved;
+            assert!(verdict(&gh, s, None, "alpha", 7, HEAD, &up).await.is_err());
+        })
+        .await;
         assert!(fx.api.calls().iter().all(|c| c.method == Method::Get));
     }
 

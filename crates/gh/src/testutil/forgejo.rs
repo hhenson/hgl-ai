@@ -19,6 +19,7 @@ mod reviews;
 mod statuses;
 
 use git::Repos;
+
 /// A `gh` that must not run: each run is recorded and fails.
 #[derive(Clone, Default)]
 pub(crate) struct NoGh(Arc<Mutex<Vec<String>>>);
@@ -44,6 +45,8 @@ pub(crate) struct Fixture {
 }
 
 impl Fixture {
+    /// The first repository is the default for `api.set` and relative route hooks.
+    /// Use `api.repo(&s.full(name))` for cross-repository evidence.
     pub fn new(names: &[&str]) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let mut s = settings();
@@ -52,7 +55,11 @@ impl Fixture {
             on_forgejo(&mut s, name, dir.path());
         }
         assert!(!s.github_serves_any());
-        let api = Fake::memory(names.iter().map(|name| s.full(name)), &s.note_authors[0]);
+        let api = Fake::memory(
+            names.iter().map(|name| s.full(name)),
+            &s.note_authors[0],
+            FORGEJO_API,
+        );
         Self {
             s,
             api,
@@ -109,7 +116,9 @@ impl Repo {
             (Method::Get, ["branches", "main"]) => {
                 ok(json!({"name": "main", "commit": {"id": self.main()}}))
             }
-            (_, ["pulls", n, "reviews", rest @ ..]) => self.reviews(req, n.parse().unwrap(), rest),
+            (_, ["pulls", n, "reviews", rest @ ..]) => {
+                self.reviews(req, n.parse().unwrap(), rest, login)
+            }
             (_, ["pulls", rest @ ..]) => self.pulls(req, rest),
             (_, ["issues" | "labels", ..]) => self.issues(req, path, login),
             (_, ["commits", sha, "status"]) => self.status(req, sha),
@@ -190,7 +199,7 @@ pub(crate) struct Fake {
 }
 
 impl Fake {
-    fn memory(names: impl Iterator<Item = String>, login: &str) -> Arc<Self> {
+    fn memory(names: impl Iterator<Item = String>, login: &str, api: &'static str) -> Arc<Self> {
         let mut names = names.peekable();
         let primary = names.peek().unwrap().clone();
         let repos = names
@@ -205,7 +214,7 @@ impl Fake {
             })
             .collect();
         Arc::new(Self {
-            api: FORGEJO_API,
+            api,
             login: login.into(),
             primary,
             repos,
@@ -213,9 +222,8 @@ impl Fake {
         })
     }
 
-    pub fn new(repos: Arc<Repos>, owner: &str, api: &'static str) -> Arc<Self> {
-        let mut fake = Self::memory(std::iter::once(format!("{owner}/alpha")), "hgl-bot");
-        Arc::get_mut(&mut fake).unwrap().api = api;
+    pub fn landing(repos: Arc<Repos>, owner: &str, api: &'static str) -> Arc<Self> {
+        let fake = Self::memory(std::iter::once(format!("{owner}/alpha")), "hgl-bot", api);
         fake.set(|s| {
             s.local = Some(repos);
             for n in [7, 8] {
@@ -363,4 +371,36 @@ async fn holding_the_second_read_allows_concurrent_changes_and_records_each_atte
     })
     .await;
     assert_eq!(fx.api.calls().len(), 3);
+}
+
+#[tokio::test]
+async fn issue_labels_and_reviews_are_read_back_after_writes() {
+    use crate::forge::{Fence, Forge, ForgeWrite, IssueRef, ReviewVerdict};
+    let fx = Fixture::new(&["alpha"]);
+    let head = "b".repeat(40);
+    fx.api.set(|r| {
+        r.pull(7, &head);
+        r.labels.insert(17, "ready".into());
+    });
+    fx.run(async {
+        let f = forge::for_repo(&fx.gh, &fx.s, "alpha").unwrap();
+        let issue = IssueRef::new(fx.s.full("alpha"), 7);
+        f.add_label("alpha", 7, "ready").await.unwrap();
+        assert_eq!(f.issue_labels(&issue).await.unwrap().unwrap(), ["ready"]);
+        f.remove_label("alpha", 7, "ready").await.unwrap();
+        assert!(f.issue_labels(&issue).await.unwrap().unwrap().is_empty());
+        f.submit_review(
+            "alpha",
+            7,
+            &head,
+            ReviewVerdict::Approve,
+            "reviewed",
+            &Fence::none(),
+        )
+        .await
+        .unwrap();
+        let activity = f.review_activity("alpha", 7, true).await.unwrap();
+        assert_eq!(activity.reviews.len(), 1);
+    })
+    .await;
 }

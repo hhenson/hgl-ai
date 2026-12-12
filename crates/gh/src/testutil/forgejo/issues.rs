@@ -24,6 +24,8 @@ impl Repo {
     fn issue_json(&self, n: u64) -> Value {
         let pull = self.pulls.contains_key(&n);
         json!({"id":n, "number":n, "state":"open", "title":self.issues[&n].title,
+            "created_at":"2026-12-06T09:00:00Z", "updated_at":"2026-12-06T09:00:00Z",
+            "assignees":[],
             "body":"", "labels": self.issue_labels(n), "user":{"login":"octo"},
             "pull_request":pull.then(|| json!({})), "repository":{"full_name":self.full},
             "html_url":format!("https://forge.example.test/{}/issues/{n}",self.full)})
@@ -50,7 +52,10 @@ impl Repo {
                 req,
                 self.issues
                     .keys()
-                    .filter(|n| !self.pulls.contains_key(n))
+                    .filter(|n| {
+                        self.pulls.contains_key(n) == (query(req.url, "type") == Some("pulls"))
+                    })
+                    .filter(|n| self.pulls.get(n).is_none_or(|p| p.merged.is_none()))
                     .map(|n| self.issue_json(*n))
                     .collect(),
             ),
@@ -62,6 +67,24 @@ impl Repo {
                 match (req.method, rest) {
                     (Method::Get, []) => ok(self.issue_json(n)),
                     (Method::Get, ["labels"]) => ok(json!(self.issue_labels(n))),
+                    (Method::Post, ["labels"]) => {
+                        for name in req.body.unwrap()["labels"].as_array().unwrap() {
+                            if let Some((&id, _)) = self
+                                .labels
+                                .iter()
+                                .find(|(_, label)| name.as_str() == Some(label.as_str()))
+                                && !self.issues[&n].labels.contains(&id)
+                            {
+                                self.issue(n).labels.push(id);
+                            }
+                        }
+                        ok(json!(self.issue_labels(n)))
+                    }
+                    (Method::Delete, ["labels", id]) => {
+                        let id = id.parse::<u64>().unwrap();
+                        self.issue(n).labels.retain(|&label| label != id);
+                        Reply::new(204, "")
+                    }
                     (Method::Get, ["timeline"]) => self.page(req, issue.timeline.clone()),
                     (Method::Get, ["comments"]) => self.page(req, issue.comments.clone()),
                     (Method::Post, ["comments"]) => {

@@ -201,7 +201,7 @@ mod tests {
         let labels = fx.s.gate_rules(REPO).owner_question_labels;
         let closes = Some(21);
         let owner_question = async || {
-            question(&fx, Some(&bus), REPO, &pr, &labels, closes)
+            question(&fx, Some(&bus), &pr, &labels, closes)
                 .await
                 .unwrap()
         };
@@ -279,10 +279,11 @@ mod tests {
         let fx = linked();
         fx.api.state().issue(980);
         let route = "repos/hhenson/beta/issues/42/timeline";
-        let mut beta = fx.api.repo(&fx.s.full("beta"));
-        beta.page_size = Some(1);
-        beta.issue(42).timeline.push(json!({"id":2}));
-        drop(beta);
+        {
+            let mut beta = fx.api.repo(&fx.s.full("beta"));
+            beta.page_size = Some(1);
+            beta.issue(42).timeline.push(json!({"id":2}));
+        }
         fx.api
             .on(Method::Get, route, 2, Hook::Fail(Reply::new(404, "{}")));
         assert!(question(&fx, Some(&bus), &pr, &labels, None).await.is_err());
