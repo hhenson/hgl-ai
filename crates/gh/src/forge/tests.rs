@@ -3752,8 +3752,8 @@ esac
         "bump::execute must reach bot_request comment POST on resolved enterprise host:\n{exec_log}"
     );
 
-    // 3. Tap preflight authorization & enterprise asset URL rendering: a tap on Forgejo or a
-    // different GitHub host fails in preflight BEFORE creating any PR or pushing a tag.
+    // 3. An unrelated release-back profile cannot override this direct source.
+    // Preflight must reach the missing tap grant before creating a PR or tag.
     let tap_release_toml = r#"[[release]]
 [release.version]
 scheme="semver"
@@ -3795,7 +3795,7 @@ flow="workflow-pr"
 
     for (label, tap_resolved) in [
         (
-            "Forgejo tap",
+            "unrelated Forgejo profile",
             ResolvedRepo::new(
                 "tap-other",
                 ForgeProvider::Forgejo,
@@ -3806,7 +3806,7 @@ flow="workflow-pr"
             ),
         ),
         (
-            "cross-host GitHub tap",
+            "unrelated GitHub profile",
             ResolvedRepo::from_legacy_github(
                 "pub-owner",
                 "tap-other",
@@ -3815,9 +3815,8 @@ flow="workflow-pr"
         ),
     ] {
         let mut s_tap = s.clone();
-        s_tap
-            .resolved_repos
-            .insert("tap-other".into(), tap_resolved);
+        s_tap.tap.repo = "tap-other".into();
+        s_tap.release_profile = Some(tap_profile(&tap_resolved));
         std::fs::write(&log_path, "").unwrap();
         let err = run_bump(
             &ent_owner_gh,
@@ -3840,14 +3839,27 @@ flow="workflow-pr"
         .await
         .unwrap_err();
         assert!(
-            matches!(err, Error::Unsupported(_)),
-            "{label} must fail closed in preflight with Unsupported, got: {err}"
+            err.to_string().contains("api_token_file"),
+            "{label} must leave direct tap preflight on the source route, got: {err}"
         );
         let preflight_log = std::fs::read_to_string(&log_path).unwrap();
         assert!(
             !preflight_log.contains("-X POST"),
             "{label} must fail before any write:\n{preflight_log}"
         );
+    }
+}
+
+#[cfg(feature = "integration-tests")]
+fn tap_profile(target: &ResolvedRepo) -> hgl_ai_config::ResolvedProfile {
+    hgl_ai_config::ResolvedProfile {
+        profile_id: "public".into(),
+        provider: target.provider,
+        owner: target.owner.clone(),
+        web_base: target.web_base.clone(),
+        api_base: target.api_base.clone(),
+        clone_url: target.clone_url.replace("tap-other", "{repo}"),
+        legacy_github: target.legacy_github,
     }
 }
 
@@ -3968,8 +3980,12 @@ MAIN_SHA="$(cat "{main_sha}")"
 case "$*" in
   *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/installation/repositories?per_page=2")
     hdr
-    test "${{GH_ENTERPRISE_TOKEN:-}}" = "fixture-tap-fleet"
-    printf '{{"total_count":1,"repositories":[{{"full_name":"ent-owner/tap-other"}}]}}'
+    if [ "${{GH_ENTERPRISE_TOKEN:-}}" = "fixture-other-owner" ]; then
+      printf '{{"total_count":1,"repositories":[{{"full_name":"pub-owner/tap-other"}}]}}'
+    else
+      test "${{GH_ENTERPRISE_TOKEN:-}}" = "fixture-tap-fleet"
+      printf '{{"total_count":1,"repositories":[{{"full_name":"ent-owner/tap-other"}}]}}'
+    fi
     ;;
   *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/user")
     hdr
@@ -4094,7 +4110,7 @@ esac
     s.owner = "ent-owner".into();
     s.note_authors = vec!["fleet-bot".into()];
     s.review_bot = String::new();
-    s.repos = vec!["beta".into(), "tap-other".into()];
+    s.repos = vec!["beta".into()];
     let ent_source = ResolvedRepo::new(
         "beta",
         ForgeProvider::Github,
@@ -4103,16 +4119,14 @@ esac
         "https://forge-ent.example.test/service/v3",
         "https://forge-ent.example.test/service/ent-owner/beta.git",
     );
-    let ent_tap = ResolvedRepo::new(
-        "tap-other",
-        ForgeProvider::Github,
-        "ent-owner",
-        "https://forge-ent.example.test/service",
-        "https://forge-ent.example.test/service/v3",
-        "https://forge-ent.example.test/service/ent-owner/tap-other.git",
-    );
     s.resolved_repos.insert("beta".into(), ent_source);
-    s.resolved_repos.insert("tap-other".into(), ent_tap.clone());
+    // This unrelated public release-back destination must never receive a
+    // direct bump's enterprise grant or determine the tap's owner.
+    s.release_profile = Some(tap_profile(&ResolvedRepo::from_legacy_github(
+        "pub-owner",
+        "tap-other",
+        "https://github.com/pub-owner/tap-other.git",
+    )));
     s.tap.repo = "tap-other".into();
     let tap_api = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(tap_api.path(), "fixture-tap-fleet").unwrap();
@@ -4161,6 +4175,42 @@ esac
         Box::pin(crate::bump::execute(gh, fleet, fleet, s, bus, opts, hooks)).await
     }
 
+    let execution = || crate::bump::Execution {
+        plan: crate::bump::PlanOpts {
+            repo: "beta",
+            release,
+            revision: rev,
+            today: chrono::NaiveDate::from_ymd_opt(2026, 12, 3).unwrap(),
+            part: None,
+            merge: None,
+        },
+        interval: Duration::from_millis(10),
+    };
+    // Test this before creating a journal. A changed source on resume
+    // would fail the journal identity check before reaching tap preflight.
+    let mut missing_web = s.clone();
+    let source = missing_web.resolved_repos.get_mut("beta").unwrap();
+    source.profile_id = "enterprise".into();
+    source.web_base.clear();
+    let err = run_bump(
+        &ent_owner_gh,
+        &ent_fleet_gh,
+        &missing_web,
+        &bus,
+        execution(),
+        async |_, _| panic!("empty source web_base must block landing"),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("web_base on source profile \"enterprise\""),
+        "expected the source profile's missing web_base, got: {err}"
+    );
+    assert!(bus.build_get("bump.beta").await.unwrap().is_none());
+    let log = std::fs::read_to_string(&log_path).unwrap();
+    assert!(!log.contains("-X POST") && !log.contains("-X PUT"), "{log}");
+
     // Stage A: Create a real unfinished journal record with a valid same-host tap, then stop
     // before landing the bump PR.
     let err = run_bump(
@@ -4168,17 +4218,7 @@ esac
         &ent_fleet_gh,
         &s,
         &bus,
-        crate::bump::Execution {
-            plan: crate::bump::PlanOpts {
-                repo: "beta",
-                release,
-                revision: rev,
-                today: chrono::NaiveDate::from_ymd_opt(2026, 12, 3).unwrap(),
-                part: None,
-                merge: None,
-            },
-            interval: Duration::from_millis(10),
-        },
+        execution(),
         async |_, _| Err(Error::Invalid("stop before landing".into())),
     )
     .await
@@ -4193,41 +4233,26 @@ esac
     assert_eq!(journal_val["pr"], 7);
     assert_eq!(journal_val["tag_intent"], false);
 
-    let mut empty_web_tap = ent_tap.clone();
-    empty_web_tap.web_base.clear();
-    let bad_taps: [(&str, ResolvedRepo, bool); 3] = [
+    let mut renamed = s.tap.clone();
+    renamed.repo = "renamed".into();
+    let mut missing = s.tap.clone();
+    missing.api_token_file = None;
+    let mut wrong_owner = s.tap.clone();
+    let other_grant = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(other_grant.path(), "fixture-other-owner").unwrap();
+    wrong_owner.api_token_file = Some(other_grant.path().display().to_string());
+    let bad_taps = [
+        ("github.tap.repo", renamed),
+        ("api_token_file", missing),
         (
-            "Forgejo tap",
-            ResolvedRepo::new(
-                "tap-other",
-                ForgeProvider::Forgejo,
-                "fj-owner",
-                "https://forgejo.example.test/forge",
-                "https://forgejo.example.test/forge/api/v1",
-                "https://forgejo.example.test/forge/fj-owner/tap-other.git",
-            ),
-            true,
+            "installation grant must select only the configured tap",
+            wrong_owner,
         ),
-        (
-            "cross-host GitHub tap",
-            ResolvedRepo::new(
-                "tap-other",
-                ForgeProvider::Github,
-                "other-owner",
-                "https://forge-other.example.test/service",
-                "https://forge-other.example.test/service/v3",
-                "https://forge-other.example.test/service/other-owner/tap-other.git",
-            ),
-            true,
-        ),
-        ("empty tap web_base", empty_web_tap, false),
     ];
 
-    for (label, tap_resolved, expect_unsupported) in &bad_taps {
+    for (label, tap) in &bad_taps {
         let mut s_mut = s.clone();
-        s_mut
-            .resolved_repos
-            .insert("tap-other".into(), tap_resolved.clone());
+        s_mut.tap = tap.clone();
         std::fs::write(&log_path, "").unwrap();
         let land_calls = AtomicUsize::new(0);
         let err = run_bump(
@@ -4253,17 +4278,10 @@ esac
         )
         .await
         .unwrap_err();
-        if *expect_unsupported {
-            assert!(
-                matches!(err, Error::Unsupported(_)),
-                "pre-landing resume ({label}) must fail with Unsupported, got: {err}"
-            );
-        } else {
-            assert!(
-                matches!(err, Error::Invalid(_)) && err.to_string().contains("web_base"),
-                "pre-landing resume ({label}) must fail with web_base error, got: {err}"
-            );
-        }
+        assert!(
+            err.to_string().contains(label),
+            "expected {label}, got: {err}"
+        );
         assert_eq!(
             land_calls.load(Ordering::SeqCst),
             0,
@@ -4347,7 +4365,7 @@ branch="{ok_branch}"
     }
 
     // Stage B: Advance the unfinished journal to post-landing / pre-tag (`landed: Some(merged)`,
-    // `tag_intent: false`, `tagged: false`) and verify changed tap profiles AND a broken landed
+    // `tag_intent: false`, `tagged: false`) and verify changed tap settings and a broken landed
     // template are rejected before setting `tag_intent` or pushing any tag.
     let mut landed_record = journal_val;
     landed_record["landed"] = json!(merged_sha);
@@ -4386,11 +4404,9 @@ branch="{ok_branch}"
     .to_string();
     std::fs::write(&pull_json_path, &merged_pull_json).unwrap();
 
-    for (label, tap_resolved, expect_unsupported) in &bad_taps {
+    for (label, tap) in &bad_taps {
         let mut s_mut = s.clone();
-        s_mut
-            .resolved_repos
-            .insert("tap-other".into(), tap_resolved.clone());
+        s_mut.tap = tap.clone();
         std::fs::write(&log_path, "").unwrap();
         let err = run_bump(
             &ent_owner_gh,
@@ -4412,17 +4428,10 @@ branch="{ok_branch}"
         )
         .await
         .unwrap_err();
-        if *expect_unsupported {
-            assert!(
-                matches!(err, Error::Unsupported(_)),
-                "pre-tag resume ({label}) must fail with Unsupported, got: {err}"
-            );
-        } else {
-            assert!(
-                matches!(err, Error::Invalid(_)) && err.to_string().contains("web_base"),
-                "pre-tag resume ({label}) must fail with web_base error, got: {err}"
-            );
-        }
+        assert!(
+            err.to_string().contains(label),
+            "expected {label}, got: {err}"
+        );
         let after: Value =
             serde_json::from_slice(&bus.build_get("bump.beta").await.unwrap().unwrap().value)
                 .unwrap();

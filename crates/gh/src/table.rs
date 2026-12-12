@@ -445,8 +445,19 @@ pub struct PrInfo {
     /// Ready order on a verified train merge, allowing the author's own head.
     pub(crate) train_ready_at: Option<String>,
     pub(crate) comment_gap: bool,
+    /// The latest fleet comment with the stamped header for this head that is not read as
+    /// Ready, when later than the Ready standing here (hgl-ai#1905).
+    pub unread_ready: Option<UnreadReady>,
     pub url: String,
     pub review_url: Option<String>,
+}
+
+/// A fleet comment that carries the stamped header for a head but is not read as Ready there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnreadReady {
+    /// `created_at` of the comment.
+    pub at: String,
+    pub why: crate::bot::Unread,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -551,6 +562,13 @@ pub(crate) fn pr_info(
     let notes = by_note_authors(read_notes, note_authors);
     let carried_ready_at = crate::bot::carried_ready_at(&notes, &head).map(str::to_owned);
     let mark = ready_mark_across(&notes, &head, gap.as_deref());
+    let unread_ready =
+        crate::bot::unread_stamped(&notes, &head, mark.at.as_deref()).map(|(comment, why)| {
+            UnreadReady {
+                at: comment.created_at.clone(),
+                why,
+            }
+        });
     let train_merge = p
         .head_commit
         .as_ref()
@@ -621,6 +639,7 @@ pub(crate) fn pr_info(
         train_merge,
         train_ready_at,
         comment_gap: gap.is_some(),
+        unread_ready,
         url: p.url.clone(),
         review_url: view.review_url(&head).map(String::from),
     }

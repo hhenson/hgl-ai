@@ -176,8 +176,11 @@ impl Hub {
             ) + &ports_file_dir(&self.ports_dir),
         )
         .unwrap();
-        let env =
-            hgl_ai_install::Env::from_process(self.conf.with_file_name("config.toml")).unwrap();
+        let env = hgl_ai_install::Env::with_profile(
+            self.conf.with_file_name("config.toml"),
+            hgl_ai_config::install::InstallProfile::legacy().clone(),
+        )
+        .unwrap();
         let sys = hgl_ai_install::RealSystem::new(env);
         assert!(hgl_ai_install::service::reload_hub(&sys, &self.conf, &self.store).unwrap());
     }

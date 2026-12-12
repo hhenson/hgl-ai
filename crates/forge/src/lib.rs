@@ -520,6 +520,14 @@ impl Settings {
             .auto_land_block_labels
     }
 
+    /// Reject explicit working-repository overrides before any hub or forge access.
+    pub fn ensure_not_tap(&self, repo: &str) -> Result<()> {
+        if repo.eq_ignore_ascii_case(&self.tap.repo) {
+            return Err(invalid("the tap is a publication target only"));
+        }
+        Ok(())
+    }
+
     /// Whether the train is allowed to operate on this configured repository.
     pub fn train_allowed(&self, repo: &str) -> bool {
         self.repos.iter().any(|r| r == repo) && self.gates.get(repo).is_some_and(|g| g.train)

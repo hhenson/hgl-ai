@@ -172,6 +172,7 @@ pub struct PullRequest {
     pub head_repo: Option<String>,
     pub base: String,
     pub draft: bool,
+    /// The title as given: a provider that marks a draft in it leaves the mark out.
     pub title: String,
     pub body: String,
     pub merge_commit: Option<String>,
@@ -1301,7 +1302,8 @@ pub trait Forge: Sync {
         reviews: bool,
     ) -> impl Future<Output = Result<ReviewActivity>> + Send;
 
-    /// Post a comment on issue or pull request `number`.
+    /// Post a comment on issue or pull request `number`. What an error leaves is as for
+    /// [`ForgeWrite::post_comment_unless_declined`].
     fn post_comment(
         &self,
         repo: &str,
@@ -1668,6 +1670,8 @@ pub fn for_repo<'a, G: Gh>(
     settings: &'a Settings,
     repo: &str,
 ) -> Result<Adapter<'a, G>> {
+    // Explicit gate and land requests must not reach the legacy fallback for the tap.
+    settings.ensure_not_tap(repo)?;
     let adapter = for_resolved(
         Some(gh),
         settings.resolved_repo(repo),

@@ -65,6 +65,28 @@ impl<B: BusApi> RoleService<B> for Service {
         self.trees.existing(seat, task, review)
     }
 
+    fn assignment_file(
+        &self,
+        seat: &Seat,
+        task: &TaskKey,
+    ) -> hgl_ai_bridge::Result<Option<TaskFile>> {
+        let tree_error = |e| hgl_ai_bridge::BridgeError::Tree(Box::new(e));
+        let dir = self
+            .trees
+            .layout()
+            .task_dir(seat, task, false)
+            .map_err(tree_error)?;
+        match hgl_ai_tree::read_task(&dir) {
+            Ok(file) => Ok(Some(file)),
+            Err(hgl_ai_tree::TreeError::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::NotFound =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(tree_error(e)),
+        }
+    }
+
     fn read_task(&self, dir: &Path) -> Option<TaskFile> {
         hgl_ai_tree::read_task(dir).ok()
     }
@@ -150,7 +172,7 @@ impl<B: BusApi> RoleService<B> for Service {
         seat: &'a Seat,
         task: &'a TaskKey,
         seq: u64,
-    ) -> BoxFuture<'a, ()> {
+    ) -> BoxFuture<'a, hgl_ai_bridge::Result<()>> {
         self.finish_assign(host, seat, task, seq).boxed()
     }
 

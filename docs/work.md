@@ -58,7 +58,10 @@ preserve label history. If both names exist, resolve the collision before applyi
    tests in unit testing ... split these kinds of tests into an integration test
    that we can run when we explicitly touch that code", hgl-ai#342).
 6. Open the pull request: what changed, the rule ids, the checks with counts, and
-   `Closes #N` (in another repository `Part of hhenson/hgl-compiler#N`). Where Core and
+   `Closes #N` for this repository's issues, one keyword per issue. Forgejo acts only on
+   the first `#N` or `owner/repo#N` after a keyword (`Fixes #1, #2` closes `#1` alone);
+   `repo#N` and full URLs close nothing. In another repository write
+   `Part of hhenson/hgl-compiler#N`. Where Core and
    the compiler both change, Core's pull request comes first and the compiler pins it.
 7. Address open P0 and P1 bot threads at the current head or along its receipt-carry chain.
    Fix defects in the change or link a follow-up issue and resolve the thread.

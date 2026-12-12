@@ -310,11 +310,27 @@ impl PollSchedule {
                 if let Ok(next) = POLL_TICKS.try_with(|ticks| ticks.borrow_mut().next().is_some()) {
                     return next;
                 }
-                tokio::time::sleep((*every).min(*deadline - now)).await;
-                true
+                tokio::time::sleep_until(now + (*every).min(*deadline - now)).await;
+                Instant::now() < *deadline
             }
             #[cfg(test)]
             Self::Ticks(ticks) => ticks.next().is_some(),
+        }
+    }
+
+    /// The hold read and provider share the tick's remaining budget.
+    async fn within_budget<F: Future>(&self, call: F) -> Option<F::Output> {
+        match self {
+            Self::Until { deadline, .. } => {
+                if Instant::now() >= *deadline {
+                    return None;
+                }
+                let result = tokio::time::timeout_at(*deadline, call).await.ok()?;
+                // A ready reply can win the timeout race at the deadline.
+                (Instant::now() < *deadline).then_some(result)
+            }
+            #[cfg(test)]
+            Self::Ticks(_) => Some(call.await),
         }
     }
 }
@@ -336,7 +352,10 @@ pub(crate) async fn poll_on<F: Forge>(
     };
     while schedule.next().await {
         if let Some(b) = bus {
-            match crate::intent::hold_now(b).await {
+            let Some(hold) = schedule.within_budget(crate::intent::hold_now(b)).await else {
+                break;
+            };
+            match hold {
                 Ok(Some(until)) => {
                     return Merge::Held {
                         uuid: id.to_string(),
@@ -353,7 +372,13 @@ pub(crate) async fn poll_on<F: Forge>(
                 }
             }
         }
-        match forge.poll_merge(repo, number, id).await {
+        let Some(reply) = schedule
+            .within_budget(forge.poll_merge(repo, number, id))
+            .await
+        else {
+            break;
+        };
+        match reply {
             Ok(MergePoll::Done(done)) => return done,
             Ok(MergePoll::InProgress { status }) => last = status,
             Ok(MergePoll::Retryable { detail }) => last = detail,
@@ -405,6 +430,7 @@ mod tests {
     use crate::forge::github::{
         APPROVAL_BODY, GithubForge, GithubOwnerReview, merge_failure_reason as failure_reason,
     };
+    use crate::testutil::forgejo::Fixture;
     use serde_json::{Value, json};
 
     pub(crate) async fn approve_and_merge<G: Gh>(
@@ -757,65 +783,107 @@ mod tests {
 
     #[tokio::test]
     async fn a_predecessor_opened_since_the_gate_prevents_merge_dispatch() {
-        let target = LandingTarget::from_full("o/r", 7, HEAD).unwrap();
-        let peer = "c".repeat(40);
-        let gh = FakeGh::default()
-            .on(
-                "/reviews?",
-                &json!([{"user":{"login":"o"}, "state":"APPROVED", "commit_id":HEAD}]).to_string(),
-            )
-            .on(
-                "pulls?state=open",
-                &json!([{"number":8, "head":{"sha":peer}}]).to_string(),
-            )
-            .on(
-                &format!("compare/{OTHER}...{HEAD}"),
-                &json!({"ahead_by":2,"commits":[{"sha":peer},{"sha":HEAD}]}).to_string(),
-            );
-        let forge = GithubForge::new(&gh, "o");
-        let (submission, _) = approved_request(&forge, &target, OTHER, None, None, None, "")
-            .await
-            .unwrap();
-        assert!(
-            matches!(submission.asked, Asked::Done(Merge::Refused { why, .. }) if why == "stacked on #8 (not landed)")
-        );
-        assert_eq!(calls(&gh, "-X PUT"), 0);
+        let fx = Fixture::new(&["r"]);
+        let target = LandingTarget::from_full(&fx.s.full("r"), 7, HEAD).unwrap();
+        fx.api.set(|r| {
+            let peer = "c".repeat(40);
+            r.main = OTHER.into();
+            r.pull(8, &peer);
+            r.pull(7, HEAD);
+            r.commit(HEAD, &peer);
+            r.reviews.push((
+                7,
+                json!({"id":1,"user":{"login":fx.s.owner},"state":"APPROVED","commit_id":HEAD}),
+                Value::Null,
+            ));
+        });
+        fx.run(async {
+            let forge = crate::forge::for_repo(&fx.gh,&fx.s,"r").unwrap();
+            let (submission, _) = approved_request(&forge, &target, OTHER, None, None, None, "")
+                .await.unwrap();
+            assert!(matches!(submission.asked, Asked::Done(Merge::Refused { why, .. }) if why == "stacked on #8 (not landed)"));
+        }).await;
+        fx.api.assert_read_only();
     }
 
     #[tokio::test]
     async fn owner_signoff_requires_a_current_explicit_owner_approval() {
-        let target = LandingTarget::from_full("o/r", 7, HEAD).unwrap();
-        for (login, commit, body, accepted) in [
-            ("o", HEAD, "agreed", true),
-            ("other", HEAD, "agreed", false),
-            ("o", OTHER, "agreed", false),
-            ("o", HEAD, APPROVAL_BODY, false),
+        let fx = Fixture::new(&["r"]);
+        let target = LandingTarget::from_full(&fx.s.full("r"), 7, HEAD).unwrap();
+        fx.api.state().pull(7, HEAD);
+        for (login, commit, accepted) in [
+            (&*fx.s.owner, HEAD, true),
+            ("other", HEAD, false),
+            (&*fx.s.owner, OTHER, false),
         ] {
-            let gh = FakeGh::default().on(
-                "/reviews?",
-                &json!([{"user":{"login":login},"commit_id":commit,"state":"APPROVED","body":body}]).to_string(),
-            );
-            let forge = GithubForge::new(&gh, "o");
-            assert_eq!(owner_signoff(&forge, &target).await.unwrap(), accepted);
+            fx.api.state().reviews = vec![(
+                7,
+                json!({"id":1,"user":{"login":login},"commit_id":commit,"state":"APPROVED","body":"agreed"}),
+                Value::Null,
+            )];
+            fx.run(async {
+                let forge = crate::forge::for_repo(&fx.gh, &fx.s, "r").unwrap();
+                assert_eq!(owner_signoff(&forge, &target).await.unwrap(), accepted);
+            })
+            .await;
         }
+    }
+
+    // Only GitHub posts and filters a synthetic owner approval (#1782).
+    #[tokio::test]
+    async fn github_gate_approval_is_not_explicit_signoff() {
+        let target = LandingTarget::from_full("o/r", 7, HEAD).unwrap();
+        let gh = FakeGh::default().on("/reviews?", &json!([{"user":{"login":"o"},"commit_id":HEAD,"state":"APPROVED","body":APPROVAL_BODY}]).to_string());
+        assert!(
+            !owner_signoff(&GithubForge::new(&gh, "o"), &target)
+                .await
+                .unwrap()
+        );
     }
 
     #[tokio::test]
     async fn owner_changes_request_survives_a_push_until_resolved() {
-        let target = MergeRequest::new("o/r", 7, HEAD).unwrap();
-        let change = json!({"user":{"login":"o"}, "commit_id":OTHER, "state":"CHANGES_REQUESTED"});
+        let fx = Fixture::new(&["r"]);
+        let target = LandingTarget::from_full(&fx.s.full("r"), 7, HEAD).unwrap();
+        fx.api.set(|r| {
+            r.pull(7, HEAD);
+            for (id, login, commit, state) in [
+                (1, &*fx.s.owner, OTHER, "REQUEST_CHANGES"),
+                (2, "outside", HEAD, "APPROVED"),
+                (3, &*fx.s.owner, HEAD, "COMMENT"),
+            ] {
+                r.reviews.push((
+                    7,
+                    json!({"id":id,"user":{"login":login},"commit_id":commit,"state":state}),
+                    Value::Null,
+                ));
+            }
+        });
+        fx.run(async {
+            let forge = crate::forge::for_repo(&fx.gh,&fx.s,"r").unwrap();
+            let result = approve_and_merge_with_forge(&forge, &target, OTHER, None, None, soon(MS), MS).await.unwrap();
+            assert!(matches!(result, Merge::Refused { .. }));
+            for (state, commit, dismissed, expected) in [
+                ("REQUEST_CHANGES", OTHER, true, ReviewState::Dismissed),
+                ("APPROVED", OTHER, false, ReviewState::Approved),
+                ("APPROVED", HEAD, false, ReviewState::Approved),
+            ] {
+                fx.api.state().reviews.push((7,json!({"id":4,"user":{"login":fx.s.owner},"commit_id":commit,"state":state,"dismissed":dismissed}),Value::Null));
+                assert_eq!(forge.latest_owner_review(&target).await.unwrap().unwrap().state, expected);
+                assert_eq!(owner_signoff(&forge,&target).await.unwrap(), commit == HEAD);
+                fx.api.state().reviews.pop();
+            }
+        }).await;
+        fx.api.assert_read_only();
+    }
+
+    #[tokio::test]
+    async fn github_owner_review_for_landing_after_changes_requested() {
         let mut reviews = vec![
-            change,
+            json!({"user":{"login":"o"}, "commit_id":OTHER, "state":"CHANGES_REQUESTED"}),
             json!({"user":{"login":"outside"}, "commit_id":HEAD, "state":"APPROVED"}),
             json!({"user":{"login":"o"}, "commit_id":HEAD, "state":"COMMENTED"}),
         ];
-        let gh = FakeGh::default().on("/reviews?", &json!(reviews).to_string());
-        let result = approve_and_merge(&gh, &target, OTHER, None, None, soon(MS), MS)
-            .await
-            .unwrap();
-        assert!(matches!(result, Merge::Refused { .. }));
-        assert_eq!(calls(&gh, "-X"), 0);
-
         let landing_target = LandingTarget::from_full("o/r", 7, HEAD).unwrap();
         for (state, commit, want) in [
             ("DISMISSED", OTHER, GithubOwnerReview::Needed),
@@ -1120,6 +1188,72 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn no_poll_at_or_after_the_deadline() {
+        for budget in [Duration::ZERO, POLL_EVERY / 2, POLL_EVERY] {
+            let gh = accepted().on(POLL, &answer("merged", "{}"));
+            let result = merge(&gh, "o/r", 7, HEAD, soon(budget), POLL_EVERY).await;
+            assert!(
+                matches!(result, Merge::Pending { uuid: Some(id), stop: None, .. } if id == "u-1")
+            );
+            assert_eq!(calls(&gh, POLL), 0);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reply_ready_at_the_deadline_is_too_late() {
+        let deadline = soon(POLL_EVERY);
+        let schedule = PollSchedule::Until {
+            deadline,
+            every: POLL_EVERY,
+        };
+        let reply = schedule
+            .within_budget(tokio::time::sleep_until(deadline))
+            .await;
+        assert_eq!(reply, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn in_flight_poll_is_cancelled_with_the_accepted_id_intact() {
+        use tokio::sync::{mpsc, oneshot};
+
+        struct Stalled(mpsc::UnboundedSender<oneshot::Sender<Output>>);
+        impl Gh for Stalled {
+            async fn exec(&self, args: Vec<String>, _: Option<Vec<u8>>) -> Result<Output> {
+                assert!(args.join(" ").contains(POLL));
+                let (send, reply) = oneshot::channel();
+                self.0.send(send).unwrap();
+                Ok(reply.await.unwrap())
+            }
+        }
+
+        let (send, mut calls) = mpsc::unbounded_channel();
+        let gh = Stalled(send);
+        let forge = GithubForge::new(&gh, "o");
+        let deadline = soon(POLL_EVERY + POLL_EVERY / 2);
+        let result = tokio::time::timeout(
+            POLL_LIMIT,
+            poll(
+                &forge,
+                None,
+                "r",
+                7,
+                "u-1",
+                "accepted".into(),
+                deadline,
+                POLL_EVERY,
+            ),
+        )
+        .await
+        .expect("the stalled call must be cancelled");
+        assert_eq!(Instant::now(), deadline);
+        assert!(calls.try_recv().unwrap().is_closed());
+        assert!(
+            matches!(result, Merge::Pending { uuid: Some(id), why, stop: None }
+            if id == "u-1" && why.contains("accepted at the deadline"))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn pending_at_the_deadline() {
         let gh = accepted().on(POLL, &pending());
         let start = Instant::now();
@@ -1129,8 +1263,8 @@ mod tests {
             matches!(&m, Merge::Pending { uuid: Some(_), why, .. } if why.contains("pending at the deadline")),
             "{m:?}"
         );
-        // Sleeps of 3, 3, 3, then 1 (clamped): four polls, ending at the deadline exactly.
-        assert_eq!(calls(&gh, POLL), 4);
+        // The final second reaches the deadline without scheduling a fourth poll.
+        assert_eq!(calls(&gh, POLL), 3);
         assert_eq!(Instant::now() - start, d);
         // A poll that keeps failing ends pending too, saying why.
         let gh = accepted().fail(POLL, "gh: Server Error (HTTP 502)");
