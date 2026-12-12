@@ -5,24 +5,66 @@
 use std::collections::BTreeSet;
 
 use serde::Deserialize;
+use serde_json::Value;
+use url::Url;
 
 use crate::{Result, invalid, redacted_gh_error};
 
 use super::Gh;
 
+/// The pager checks the API base. A continuation must also preserve the
+/// endpoint and every filter. GitHub can replace /repos/OWNER/REPO with
+/// /repositories/ID, bound here to the first run's repository (not its fork).
+fn check_run_page(first: &Url, next: &str, number: usize, initial: Option<&Value>) -> Result<()> {
+    let changed = || invalid("release workflow pagination changed the query");
+    let next = Url::parse(next).map_err(|_| changed())?;
+    if !next.path().eq_ignore_ascii_case(first.path()) {
+        let (repository, suffix) = first.path().rsplit_once("/actions/").ok_or_else(changed)?;
+        let (prefix, full) = repository.split_once("/repos/").ok_or_else(changed)?;
+        let repo = &initial.ok_or_else(changed)?["repository"];
+        let id = repo["id"]
+            .as_u64()
+            .filter(|id| *id > 0)
+            .ok_or_else(changed)?;
+        if !repo["full_name"]
+            .as_str()
+            .is_some_and(|name| name.eq_ignore_ascii_case(full))
+            || next.path() != format!("{prefix}/repositories/{id}/actions/{suffix}")
+        {
+            return Err(changed());
+        }
+    }
+    let mut expected = first.query_pairs().into_owned().collect::<Vec<_>>();
+    expected.push(("page".into(), number.to_string()));
+    let mut actual = next.query_pairs().into_owned().collect::<Vec<_>>();
+    actual.sort_unstable();
+    expected.sort_unstable();
+    if actual != expected || next.fragment().is_some() {
+        return Err(changed());
+    }
+    Ok(())
+}
+
 /// Read the complete run list before callers filter by tag or event. A limited
 /// search result or a run repeated across pages cannot prove a green release.
-pub async fn workflow_runs<G: Gh>(gh: &G, path: &str) -> Result<Vec<serde_json::Value>> {
+pub async fn workflow_runs<G: Gh>(gh: &G, path: &str) -> Result<Vec<Value>> {
     use crate::forge::http::{Flow, Links, Pages, Paging, Reply};
     #[derive(Deserialize)]
     struct Page {
         total_count: usize,
-        workflow_runs: Vec<serde_json::Value>,
+        workflow_runs: Vec<Value>,
     }
 
-    let base = path
-        .split_once("/repos/")
-        .map_or(super::API_ORIGIN, |(base, _)| base);
+    let first = Url::parse(super::API_ORIGIN)
+        .and_then(|api| api.join(path))
+        .map_err(|_| invalid("invalid release workflow query"))?;
+    let base = if path.starts_with("repos/") {
+        super::API_ORIGIN
+    } else {
+        path.split_once("/repos/")
+            .ok_or_else(|| invalid("invalid release workflow endpoint"))?
+            .0
+    };
     let mut pages = Pages::new(
         path.to_owned(),
         Paging {
@@ -37,6 +79,9 @@ pub async fn workflow_runs<G: Gh>(gh: &G, path: &str) -> Result<Vec<serde_json::
     let mut ids = BTreeSet::new();
     let mut total = None;
     while let Some(url) = pages.next_url()? {
+        if pages.number() > 1 {
+            check_run_page(&first, &url, pages.number(), runs.first())?;
+        }
         let raw = gh
             .read_bounded_page(&url, true, 4 << 20)
             .await
@@ -175,6 +220,53 @@ mod tests {
     use serde_json::json;
 
     const NAMES: &[&str] = &["Release"];
+
+    #[tokio::test]
+    async fn continuation_must_preserve_repository_workflow_and_filters() {
+        let path = "repos/o/r/actions/workflows/7/runs?head_sha=abc&event=push&per_page=100";
+        let canonical = format!(
+            "{}/repositories/42/actions/workflows/7/runs?event=push&page=2&per_page=100&head_sha=abc",
+            crate::exec::GITHUB_API_BASE
+        );
+        let page = |id| {
+            json!({"total_count":2,"workflow_runs":[{
+                "id":id, "head_sha":"abc", "event":"push",
+                "repository":{"id":42,"full_name":"o/r"}
+            }]})
+        };
+        let reader = |link: &str| {
+            FakeGh::default()
+                .once(
+                    path,
+                    &format!(
+                        "HTTP/2 200 OK\r\nLink: <{link}>; rel=next\r\n\r\n{}",
+                        page(1)
+                    ),
+                )
+                .on(link, &page(2).to_string())
+        };
+        assert_eq!(
+            workflow_runs(&reader(&canonical), path)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+        for other in [
+            canonical.replace("/42/", "/43/"),
+            canonical.replace("repositories/42", "repos/o/other"),
+            canonical.replace("/7/", "/8/"),
+            canonical.replace("event=push&", ""),
+            canonical.replace("head_sha=abc", "head_sha=def"),
+            canonical.replace("page=2", "page=3"),
+            format!("{canonical}&event=push"),
+        ] {
+            let gh = reader(&other);
+            let error = workflow_runs(&gh, path).await.unwrap_err();
+            assert!(error.to_string().contains("changed the query"), "{error}");
+            assert_eq!(gh.calls().len(), 1);
+        }
+    }
 
     #[tokio::test]
     async fn workflows_returns_ids_and_paths_in_configuration_order() {

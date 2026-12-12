@@ -345,8 +345,9 @@ mod tests {
             {"id": 4, "workflow_id": 8, "head_branch": "2026.12.1", "head_sha": R, "event": "push", "status": "completed", "conclusion": "success"}
         ]});
         let next = format!(
-            "{}/repos/o/r/actions/workflows/7/runs?head_sha={R}&page=2",
-            crate::exec::GITHUB_API_BASE
+            "{}/repos/{}/actions/workflows/7/runs?head_sha={R}&per_page=100&page=2",
+            crate::exec::GITHUB_API_BASE,
+            s.full("hgl-ai")
         );
         let gh = workflows(FakeGh::default())
             .once(
