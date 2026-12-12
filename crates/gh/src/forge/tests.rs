@@ -3498,22 +3498,26 @@ esac
     };
     let bus: Bus = crate::live_tests::bus(&h).await;
     let cfg_parsed = crate::release::Config::parse("beta", release_toml).unwrap();
-    let crate::release::Entry::Sources(release) = cfg_parsed.select("beta", None).unwrap() else {
-        panic!("expected release sources");
-    };
-    let revision = crate::release::import_config(&bus, "beta", release_toml, false)
-        .await
-        .unwrap()
-        .unwrap();
+    let revision = crate::release::import_config(
+        &bus,
+        &settings(),
+        &crate::lock::HubLocks,
+        "beta",
+        release_toml,
+        false,
+    )
+    .await
+    .unwrap()
+    .unwrap();
     let make_exec = |repo_name: &'static str| crate::bump::Execution {
-        plan: crate::bump::PlanOpts {
-            repo: repo_name,
-            release,
-            revision,
-            today: chrono::NaiveDate::from_ymd_opt(2026, 12, 3).unwrap(),
-            part: None,
-            merge: None,
-        },
+        repo: repo_name,
+        name: None,
+        config: &cfg_parsed,
+        revision,
+        today: chrono::NaiveDate::from_ymd_opt(2026, 12, 3).unwrap(),
+        part: None,
+        merge: None,
+        merge_tap: false,
         interval: Duration::from_millis(10),
     };
 
@@ -3525,7 +3529,7 @@ esac
         opts: crate::bump::Execution<'_>,
         land: impl AsyncFn(u64, &str) -> Result<bool>,
     ) -> Result<crate::bump::Outcome> {
-        let repo = opts.plan.repo;
+        let repo = opts.repo;
         let hooks = crate::bump::Hooks::new(
             &crate::lock::HubLocks,
             &crate::progress::HubProgress,
@@ -3777,14 +3781,18 @@ flow="workflow-pr"
 "#;
     let tap_hub = crate::live_tests::hub().unwrap();
     let tap_bus: Bus = crate::live_tests::bus(&tap_hub).await;
-    let tap_rev = crate::release::import_config(&tap_bus, "beta", tap_release_toml, false)
-        .await
-        .unwrap()
-        .unwrap();
+    let tap_rev = crate::release::import_config(
+        &tap_bus,
+        &settings(),
+        &crate::lock::HubLocks,
+        "beta",
+        tap_release_toml,
+        false,
+    )
+    .await
+    .unwrap()
+    .unwrap();
     let tap_cfg = crate::release::Config::parse("beta", tap_release_toml).unwrap();
-    let crate::release::Entry::Sources(tap_release) = tap_cfg.select("beta", None).unwrap() else {
-        panic!("expected release sources");
-    };
     let tap_release_content = json!({
         "type": "file",
         "encoding": "base64",
@@ -3824,14 +3832,14 @@ flow="workflow-pr"
             &s_tap,
             &tap_bus,
             crate::bump::Execution {
-                plan: crate::bump::PlanOpts {
-                    repo: "beta",
-                    release: tap_release,
-                    revision: tap_rev,
-                    today: chrono::NaiveDate::from_ymd_opt(2026, 12, 3).unwrap(),
-                    part: None,
-                    merge: None,
-                },
+                repo: "beta",
+                name: None,
+                config: &tap_cfg,
+                revision: tap_rev,
+                today: chrono::NaiveDate::from_ymd_opt(2026, 12, 3).unwrap(),
+                part: None,
+                merge: None,
+                merge_tap: false,
                 interval: Duration::from_millis(10),
             },
             async |_, _| Ok(false),
@@ -3898,14 +3906,18 @@ repo="tap-other"
 formula="beta"
 flow="workflow-pr"
 "#;
-    let rev = crate::release::import_config(&bus, "beta", release_toml, false)
-        .await
-        .unwrap()
-        .unwrap();
+    let rev = crate::release::import_config(
+        &bus,
+        &settings(),
+        &crate::lock::HubLocks,
+        "beta",
+        release_toml,
+        false,
+    )
+    .await
+    .unwrap()
+    .unwrap();
     let cfg_parsed = crate::release::Config::parse("beta", release_toml).unwrap();
-    let crate::release::Entry::Sources(release) = cfg_parsed.select("beta", None).unwrap() else {
-        panic!("expected release sources");
-    };
 
     let b64 = |text: &str| base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
     let content_blob = |text: &str| {
@@ -4160,7 +4172,7 @@ esac
         opts: crate::bump::Execution<'_>,
         land: impl AsyncFn(u64, &str) -> Result<bool>,
     ) -> Result<crate::bump::Outcome> {
-        let repo = opts.plan.repo;
+        let repo = opts.repo;
         let hooks = crate::bump::Hooks::new(
             &crate::lock::HubLocks,
             &crate::progress::HubProgress,
@@ -4176,14 +4188,14 @@ esac
     }
 
     let execution = || crate::bump::Execution {
-        plan: crate::bump::PlanOpts {
-            repo: "beta",
-            release,
-            revision: rev,
-            today: chrono::NaiveDate::from_ymd_opt(2026, 12, 3).unwrap(),
-            part: None,
-            merge: None,
-        },
+        repo: "beta",
+        name: None,
+        config: &cfg_parsed,
+        revision: rev,
+        today: chrono::NaiveDate::from_ymd_opt(2026, 12, 3).unwrap(),
+        part: None,
+        merge: None,
+        merge_tap: false,
         interval: Duration::from_millis(10),
     };
     // Test this before creating a journal. A changed source on resume
@@ -4261,14 +4273,14 @@ esac
             &s_mut,
             &bus,
             crate::bump::Execution {
-                plan: crate::bump::PlanOpts {
-                    repo: "beta",
-                    release,
-                    revision: rev,
-                    today: chrono::NaiveDate::from_ymd_opt(2026, 12, 3).unwrap(),
-                    part: None,
-                    merge: None,
-                },
+                repo: "beta",
+                name: None,
+                config: &cfg_parsed,
+                revision: rev,
+                today: chrono::NaiveDate::from_ymd_opt(2026, 12, 3).unwrap(),
+                part: None,
+                merge: None,
+                merge_tap: false,
                 interval: Duration::from_millis(10),
             },
             async |_, _| {
@@ -4322,10 +4334,6 @@ branch="{ok_branch}"
 "#
         );
         let upper_cfg = crate::release::Config::parse("beta", &upper_lock_toml).unwrap();
-        let crate::release::Entry::Sources(upper_release) = upper_cfg.select("beta", None).unwrap()
-        else {
-            panic!("expected release sources");
-        };
         let land_calls = AtomicUsize::new(0);
         let err = run_bump(
             &ent_owner_gh,
@@ -4333,14 +4341,14 @@ branch="{ok_branch}"
             &s,
             &bus,
             crate::bump::Execution {
-                plan: crate::bump::PlanOpts {
-                    repo: "beta",
-                    release: upper_release,
-                    revision: rev,
-                    today: chrono::NaiveDate::from_ymd_opt(2026, 12, 3).unwrap(),
-                    part: None,
-                    merge: None,
-                },
+                repo: "beta",
+                name: None,
+                config: &upper_cfg,
+                revision: rev,
+                today: chrono::NaiveDate::from_ymd_opt(2026, 12, 3).unwrap(),
+                part: None,
+                merge: None,
+                merge_tap: false,
                 interval: Duration::from_millis(10),
             },
             async |_, _| {
@@ -4414,14 +4422,14 @@ branch="{ok_branch}"
             &s_mut,
             &bus,
             crate::bump::Execution {
-                plan: crate::bump::PlanOpts {
-                    repo: "beta",
-                    release,
-                    revision: rev,
-                    today: chrono::NaiveDate::from_ymd_opt(2026, 12, 3).unwrap(),
-                    part: None,
-                    merge: None,
-                },
+                repo: "beta",
+                name: None,
+                config: &cfg_parsed,
+                revision: rev,
+                today: chrono::NaiveDate::from_ymd_opt(2026, 12, 3).unwrap(),
+                part: None,
+                merge: None,
+                merge_tap: false,
                 interval: Duration::from_millis(10),
             },
             async |_, _| Ok(true),
@@ -4460,14 +4468,14 @@ branch="{ok_branch}"
         &s,
         &bus,
         crate::bump::Execution {
-            plan: crate::bump::PlanOpts {
-                repo: "beta",
-                release,
-                revision: rev,
-                today: chrono::NaiveDate::from_ymd_opt(2026, 12, 3).unwrap(),
-                part: None,
-                merge: None,
-            },
+            repo: "beta",
+            name: None,
+            config: &cfg_parsed,
+            revision: rev,
+            today: chrono::NaiveDate::from_ymd_opt(2026, 12, 3).unwrap(),
+            part: None,
+            merge: None,
+            merge_tap: false,
             interval: Duration::from_millis(10),
         },
         async |_, _| Ok(true),
@@ -4512,10 +4520,6 @@ branch="{bad_branch}"
 "#
         );
         let lock_cfg = crate::release::Config::parse("beta", &lock_release_toml).unwrap();
-        let crate::release::Entry::Sources(lock_release) = lock_cfg.select("beta", None).unwrap()
-        else {
-            panic!("expected release sources");
-        };
 
         // Resumed post-landing / pre-tag path: reject before setting tag_intent or pushing tag.
         std::fs::write(&log_path, "").unwrap();
@@ -4525,14 +4529,14 @@ branch="{bad_branch}"
             &s,
             &bus,
             crate::bump::Execution {
-                plan: crate::bump::PlanOpts {
-                    repo: "beta",
-                    release: lock_release,
-                    revision: rev,
-                    today: chrono::NaiveDate::from_ymd_opt(2026, 12, 3).unwrap(),
-                    part: None,
-                    merge: None,
-                },
+                repo: "beta",
+                name: None,
+                config: &lock_cfg,
+                revision: rev,
+                today: chrono::NaiveDate::from_ymd_opt(2026, 12, 3).unwrap(),
+                part: None,
+                merge: None,
+                merge_tap: false,
                 interval: Duration::from_millis(10),
             },
             async |_, _| Ok(true),
@@ -4557,10 +4561,17 @@ branch="{bad_branch}"
         // Fresh plan path: reject before journalling, creating a PR, or pushing a tag.
         let lock_hub = crate::live_tests::hub().unwrap();
         let lock_bus: Bus = crate::live_tests::bus(&lock_hub).await;
-        let lock_rev = crate::release::import_config(&lock_bus, "beta", &lock_release_toml, false)
-            .await
-            .unwrap()
-            .unwrap();
+        let lock_rev = crate::release::import_config(
+            &lock_bus,
+            &settings(),
+            &crate::lock::HubLocks,
+            "beta",
+            &lock_release_toml,
+            false,
+        )
+        .await
+        .unwrap()
+        .unwrap();
         std::fs::write(&main_sha_path, MAIN).unwrap();
         std::fs::write(&release_json_path, content_blob(&lock_release_toml)).unwrap();
         std::fs::write(&log_path, "").unwrap();
@@ -4570,14 +4581,14 @@ branch="{bad_branch}"
             &s,
             &lock_bus,
             crate::bump::Execution {
-                plan: crate::bump::PlanOpts {
-                    repo: "beta",
-                    release: lock_release,
-                    revision: lock_rev,
-                    today: chrono::NaiveDate::from_ymd_opt(2026, 12, 3).unwrap(),
-                    part: None,
-                    merge: None,
-                },
+                repo: "beta",
+                name: None,
+                config: &lock_cfg,
+                revision: lock_rev,
+                today: chrono::NaiveDate::from_ymd_opt(2026, 12, 3).unwrap(),
+                part: None,
+                merge: None,
+                merge_tap: false,
                 interval: Duration::from_millis(10),
             },
             async |_, _| Ok(true),

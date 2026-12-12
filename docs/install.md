@@ -206,7 +206,9 @@ If the command reports an incomplete tap landing, inspect the recorded base
 and head against tap history. A retry can confirm an exact head still on
 `main`. If it has moved on without a recorded readback, stop for owner review.
 
-Re-run the same command after an interruption. If main advances before the
+Re-run the same command after an interruption. If only status replay remains,
+omit `--merge` and `--merge-tap`. The saved report fixes the tap results.
+If main advances before the
 bump lands, close the obsolete bump PR and rerun to plan from the new base.
 An open `release-blocker` issue or PR, or an active release workflow, defers
 a new release. Resolve the blocker or wait for the run to finish.

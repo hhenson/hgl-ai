@@ -71,59 +71,14 @@ pub(super) async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     let settings = Settings::from_config(&cfg)?;
     settings.ensure_not_tap(&repo).map_err(lift)?;
     let bus = Bus::connect(&cfg).await?;
-    let (mut file, mut revision) = release::load(&bus, &repo).await.map_err(lift)?;
-    if !args.dry_run && bump::released_back(&settings, &repo) {
-        use hgl_ai_gh::release_back::store::{BusReleaseStore, ReleaseStore};
-        if let Some((record, _)) = BusReleaseStore::new(&bus)
-            .load_version(&repo)
-            .await
-            .map_err(lift)?
-        {
-            let working = repo_gh(&cfg, &settings, &repo, GhLaunch::Operator)?;
-            revision = bump::recover_config(
-                &working,
-                &settings,
-                &repo,
-                name.as_deref(),
-                &record,
-                &mut file,
-                revision,
-            )
-            .await
-            .map_err(lift)?;
-        }
-    }
-    let release = file.select(&repo, name.as_deref()).map_err(lift)?;
-    let release::Entry::Sources(release) = release else {
-        anyhow::ensure!(
-            args.dry_run && args.part.is_none() && args.merge.is_none() && !args.merge_tap,
-            "execution, --part and --merge require explicit version sources"
-        );
-        let summary = release.summary(&repo, revision);
-        if ctx.json {
-            println!("{summary}");
-        } else {
-            println!("{}", serde_json::to_string_pretty(&summary)?);
-        }
-        return Ok(EXIT_OK);
+    let (file, revision) = release::load(&bus, &repo).await.map_err(lift)?;
+    let publication_client = || {
+        bump::released_back(&settings, &repo)
+            .then(|| super::release_back::publication_client(&settings, &repo))
+            .transpose()
     };
-    let merge = if args.merge_tap {
-        Some(release.single_tap_name().map_err(lift)?)
-    } else {
-        args.merge.as_deref()
-    };
-    let options = bump::PlanOpts {
-        repo: &repo,
-        release,
-        revision,
-        today: chrono::Utc::now().date_naive(),
-        part: args.part,
-        merge,
-    };
-    let app = bump::released_back(&settings, &repo)
-        .then(|| super::release_back::publication_client(&settings, &repo))
-        .transpose()?;
     if !args.dry_run {
+        let app = publication_client()?;
         let gh = owner_client(&settings, &repo).await?;
         let fleet = if bump::released_back(&settings, &repo) {
             repo_gh(&cfg, &settings, &repo, GhLaunch::Release)?
@@ -133,7 +88,14 @@ pub(super) async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         let config = ctx.config_path()?;
         let binary = std::env::current_exe()?;
         let execution = bump::Execution {
-            plan: options,
+            repo: &repo,
+            config: &file,
+            name: name.as_deref(),
+            revision,
+            today: chrono::Utc::now().date_naive(),
+            part: args.part,
+            merge: args.merge.as_deref(),
+            merge_tap: args.merge_tap,
             interval: std::time::Duration::from_secs(30),
         };
         let hooks = bump::Hooks::new(
@@ -175,8 +137,35 @@ pub(super) async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         }
         return Ok(EXIT_OK);
     }
+    let release = file.select(&repo, name.as_deref()).map_err(lift)?;
+    let release::Entry::Sources(release) = release else {
+        anyhow::ensure!(
+            args.part.is_none() && args.merge.is_none() && !args.merge_tap,
+            "execution, --part and --merge require explicit version sources"
+        );
+        let summary = release.summary(&repo, revision);
+        if ctx.json {
+            println!("{summary}");
+        } else {
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+        }
+        return Ok(EXIT_OK);
+    };
+    let merge = if args.merge_tap {
+        Some(release.single_tap_name().map_err(lift)?)
+    } else {
+        args.merge.as_deref()
+    };
+    let options = bump::PlanOpts {
+        repo: &repo,
+        release,
+        revision,
+        today: chrono::Utc::now().date_naive(),
+        part: args.part,
+        merge,
+    };
     let gh = repo_gh(&cfg, &settings, &repo, GhLaunch::Operator)?;
-    let app = app.map(ReadOnly);
+    let app = publication_client()?.map(ReadOnly);
     let plan = bump::plan(&ReadOnly(gh), app.as_ref(), &settings, options)
         .await
         .map_err(lift)?;
@@ -289,11 +278,10 @@ pub(super) async fn import(ctx: &Ctx, args: ImportArgs) -> anyhow::Result<i32> {
         None
     } else {
         let cfg = ctx.load_config()?;
-        Settings::from_config(&cfg)?
-            .ensure_not_tap(&repo)
-            .map_err(lift)?;
+        let settings = Settings::from_config(&cfg)?;
+        settings.ensure_not_tap(&repo).map_err(lift)?;
         let bus = Bus::connect(&cfg).await?;
-        release::import_config(&bus, &repo, &text, false)
+        release::import_config(&bus, &settings, &HubLocks, &repo, &text, false)
             .await
             .map_err(|error| match error {
                 Error::Bus(BusError::Conflict { .. }) => {

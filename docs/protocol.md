@@ -1005,7 +1005,9 @@ key moved and the record, token included, still its own (a rewrite whose answer 
 never saw) takes that revision once, so only another record, or none, is a lost
 lease.
 `builder.<label>` is held by the one process serving that builder (`docs/build.md`).
-`lock.land.<repo>` is the landing lock: `gh land`,
+`lock.land.<repo>` requires the lowercase repository key. Other spellings are
+refused before lease acquisition so they cannot replace the same build epoch.
+`gh land`,
 `gh merge-if-clean` and `gh release watch` hold it from before the gate until
 the merge, `landed.log`, `main` and the `landed` notes are done.
 
@@ -1025,6 +1027,13 @@ PUT pins the same head and obeys repository rules. An observed racing push
 triggers dismissal of the gate's identified approval for the old commit.
 Only the approval, merge, and dismissal of that stale approval use the
 owner's token. Reads and bookkeeping use the bot.
+
+Every landing lock first installs its epoch in `HGL_BUILD/landing.<repo>` (lowercase
+repository), using the revision read before lease confirmation. Release imports and
+the bump report with its status cursor check this epoch and their target revision
+against one `HGL_BUILD` stream sequence. A publish asserts that sequence with
+`Nats-Expected-Last-Sequence`. A conflict requires a fresh snapshot of both keys.
+Thus a successor fences those writes before it can prepare a tag or move main.
 
 The landing lock fences the landing record (hgl-ai#123, the fencing design). Taking it
 writes the epoch `landing.<repo>.e`; that write's sequence is the holder's token. A lease

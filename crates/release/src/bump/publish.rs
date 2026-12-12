@@ -280,6 +280,35 @@ pub async fn release_variables_at_main(
     super::preflight::missing(&required, &variables, &secrets)
 }
 
+/// A push of main and the tag can share a commit. Discard only a known
+/// mismatch. An unresolved row could be the failed or pending tag run.
+pub(super) fn tag_runs<'a>(
+    runs: &'a [Value],
+    tag: &str,
+    commit: &str,
+    workflow: u64,
+    event: Option<&str>,
+) -> Result<Vec<&'a Value>> {
+    let mut selected = Vec::new();
+    for run in runs {
+        if run["head_sha"] != commit || event.is_some_and(|e| run["event"] != e) {
+            continue;
+        }
+        let branch = run["head_branch"]
+            .as_str()
+            .filter(|b| *b == tag || hgl_ai_proto::check_branch(b).is_ok());
+        let id = run["workflow_id"].as_u64().filter(|id| *id > 0);
+        if branch.is_some_and(|b| b != tag) || id.is_some_and(|id| id != workflow) {
+            continue;
+        }
+        if branch.is_none() || id.is_none() {
+            return Err(invalid("unresolved tag workflow run identity"));
+        }
+        selected.push(run);
+    }
+    Ok(selected)
+}
+
 pub(super) async fn watch<G: Gh>(
     gh: &G,
     api: &str,
@@ -291,27 +320,14 @@ pub(super) async fn watch<G: Gh>(
 ) -> Result<()> {
     for id in workflow_ids(gh, api, r).await? {
         loop {
-            let page: Value = get(
+            let runs = exec::actions::workflow_runs(
                 gh,
                 &format!(
                     "{api}/actions/workflows/{id}/runs?event=push&head_sha={commit}&per_page=100"
                 ),
-                4 << 20,
             )
             .await?;
-            let runs = page["workflow_runs"]
-                .as_array()
-                .ok_or_else(|| invalid("invalid release workflow runs response"))?;
-            // A push of main and the tag may use the same SHA. Require the tag run.
-            let runs: Vec<_> = runs
-                .iter()
-                .filter(|run| {
-                    run["event"] == "push"
-                        && run["head_branch"] == tag
-                        && run["head_sha"] == commit
-                        && run["workflow_id"] == id
-                })
-                .collect();
+            let runs = tag_runs(&runs, tag, commit, id, Some("push"))?;
             if let Some(run) = runs
                 .iter()
                 .find(|r| r["status"] == "completed" && r["conclusion"] != "success")
@@ -568,6 +584,75 @@ mod tests {
             .on("contents/.github/workflows/release.yml", &file(WORKFLOW))
             .on("actions/variables?", &variables.to_string())
             .on("actions/secrets?", &secrets.to_string())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tag_watch_never_advances_on_a_partial_green_result() {
+        let config = crate::release::Config::parse("hgl-ai", CONFIG).unwrap();
+        let crate::release::Entry::Sources(release) = config.select("hgl-ai", None).unwrap() else {
+            panic!("expected explicit version sources")
+        };
+        let path =
+            format!("repos/o/r/actions/workflows/4/runs?event=push&head_sha={MAIN}&per_page=100");
+        let row = |id, status, conclusion| {
+            json!({
+                "id":id, "head_branch":"v1", "head_sha":MAIN, "workflow_id":4, "event":"push",
+                "status":status, "conclusion":conclusion
+            })
+        };
+        let first = json!({"total_count":2,"workflow_runs":[row(1,"completed","success")]});
+        let linked = format!(
+            "HTTP/2 200 OK\r\nLink: <{}/{path}&page=2>; rel=next\r\n\r\n{first}",
+            exec::GITHUB_API_BASE
+        );
+        let gh = || scripted(false).once(&path, &linked);
+        let last = |status, conclusion| {
+            json!({"total_count":2,"workflow_runs":[row(2,status,conclusion)]}).to_string()
+        };
+        let malformed = |key: &str, value: Value| {
+            let mut failed = row(2, "completed", "failure");
+            failed[key] = value;
+            let body = json!({"total_count":2, "workflow_runs":[failed]});
+            (
+                gh().on("&page=2", &body.to_string()),
+                "unresolved tag workflow",
+            )
+        };
+        for (reader, reason) in [
+            malformed("head_branch", Value::Null),
+            malformed("head_branch", json!("")),
+            malformed("head_branch", json!(3)),
+            malformed("workflow_id", Value::Null),
+            malformed("workflow_id", json!("4")),
+            malformed("workflow_id", json!(0)),
+            (gh().fail("&page=2", "untrusted"), "could not read all"),
+            (
+                gh().on("&page=2", &last("completed", "failure")),
+                "failed in run 2",
+            ),
+            (gh().on("&page=2", &last("in_progress", "")), "timed out"),
+        ] {
+            let error = watch(
+                &reader,
+                "repos/o/r",
+                release,
+                "v1",
+                MAIN,
+                tokio::time::Instant::now(),
+                Duration::ZERO,
+            )
+            .await
+            .unwrap_err();
+            assert!(error.to_string().contains(reason), "{error}");
+            assert_eq!(
+                reader
+                    .calls()
+                    .iter()
+                    .filter(|call| call.ends_with("&page=2"))
+                    .count(),
+                1
+            );
+        }
     }
 
     #[tokio::test]
