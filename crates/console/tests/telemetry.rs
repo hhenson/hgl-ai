@@ -403,6 +403,7 @@ async fn telemetry_builders_reads_bus_builders_and_build_records() {
 
     // New running build with issue and total_steps.
     let s_new = Summary {
+        reused: None,
         builder_job: true,
         slot: None,
         worktree: false,
@@ -513,6 +514,7 @@ async fn telemetry_builders_reads_bus_builders_and_build_records() {
         ),
     ] {
         let job = BuildJob {
+            at_ready: false,
             v: BUILD_VERSION,
             id: id.into(),
             repo: "hgl-ai".into(),

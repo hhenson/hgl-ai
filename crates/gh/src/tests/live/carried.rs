@@ -162,6 +162,7 @@ async fn scenarios() {
         bridge: None,
         accounts_capable: false,
         updated_at: utc_now_stamp(),
+        seat_builds: None,
     })
     .await
     .unwrap();

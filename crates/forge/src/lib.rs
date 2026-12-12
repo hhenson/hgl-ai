@@ -489,6 +489,14 @@ impl Settings {
         }
     }
 
+    /// Whether the coordinator asks for `repo`'s gate builds at a Ready (`[github.gate.<repo>]
+    /// at_ready`, default on).
+    pub fn gate_at_ready(&self, repo: &str) -> bool {
+        self.gates
+            .get(&self.repo_name(repo))
+            .is_none_or(|g| g.at_ready)
+    }
+
     /// Whether the coordinator lands `repo`'s pull requests (`[github.gate.<repo>]
     /// coordinator_lands`).
     pub fn coordinator_lands(&self, repo: &str) -> bool {

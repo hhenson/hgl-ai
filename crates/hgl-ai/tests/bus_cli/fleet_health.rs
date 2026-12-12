@@ -83,6 +83,7 @@ async fn fleet_health_cli_reports_an_idle_seat_holding_an_owner_priority_task() 
         free_measured: true,
         updated_at: hgl_ai_proto::utc_now_stamp(),
         accounts_capable: true,
+        seat_builds: None,
     };
     let health = || {
         let out = hub.run(&["--json", "fleet", "health"]);
@@ -210,6 +211,7 @@ async fn fleet_health_cli_exits_and_reports_requeues_after_builds_resume() {
             free_measured: true,
             updated_at: hgl_ai_proto::utc_now_stamp(),
             accounts_capable: true,
+            seat_builds: None,
         };
         bus.host_put(&host).await.unwrap();
         assert_eq!(ok(&hub.run(&["fleet", "health"])).trim(), "fleet healthy");

@@ -378,6 +378,7 @@ async fn register(bus: &Bus, repo: &Repo) {
             held: None,
             activity: None,
         }],
+        seat_builds: None,
     })
     .await
     .unwrap();
