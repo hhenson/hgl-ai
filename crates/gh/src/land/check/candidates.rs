@@ -113,9 +113,9 @@ impl Candidates {
             bus,
             repo,
             main: Ok(main.into()),
-            git: Ok(git),
+            git: Ok(git.path()),
             trees: LandingTrees::new(url, forge.git_read_token()),
-            evidence,
+            evidence: &evidence,
             rules,
         };
         let mut list = Vec::new();

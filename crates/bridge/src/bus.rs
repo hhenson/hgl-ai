@@ -28,6 +28,12 @@ pub enum BuildDelivery {
 }
 
 pub trait BusApi: Registry + Send + Sync + 'static {
+    /// Dispatch uses this bridge's connection for the lease and publication.
+    /// In-memory test buses have no hub.
+    fn assignment_hub(&self) -> Option<&hgl_ai_bus::Bus> {
+        None
+    }
+
     type Inbox: InboxApi<Delivery = Self::Delivery>;
     type Delivery: DeliveryApi;
     type Lease: LeaseApi;
@@ -353,6 +359,10 @@ async fn remember_bridge_seen(bus: &hgl_ai_bus::Bus, host: &str, stamp: &str) {
 }
 
 impl BusApi for hgl_ai_bus::Bus {
+    fn assignment_hub(&self) -> Option<&hgl_ai_bus::Bus> {
+        Some(self)
+    }
+
     type Inbox = hgl_ai_bus::Inbox;
     type Delivery = hgl_ai_bus::Delivery;
     type Lease = hgl_ai_bus::Lease;

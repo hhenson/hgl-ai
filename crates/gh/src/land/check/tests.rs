@@ -1245,3 +1245,81 @@ fn controller_hosts_from_live_records() {
     let hosts = [host("hub", "controller"), host("builder", "w1")];
     assert_eq!(controller_hosts(&hosts, &controller), ["hub"]);
 }
+
+#[test]
+fn capacity_releases_only_clean_current_heads_even_while_builds_wait() {
+    let r = recorded();
+    let mut base = facts(&r, case(&r, "hgl-ai", 1714));
+    let shared = shared(&base.repo);
+    let counts = |f: &Facts| crate::cap::counted(f, &shared).0;
+    base.verdicts = Ok(Verdicts::States(vec![(
+        "test".into(),
+        VerdictState::Missing(None),
+    )]));
+    assert!(!counts(&base));
+    assert!(
+        crate::cap::counted(&base, &shared)
+            .1
+            .contains("waits for: gate")
+    );
+    let mut f = base.clone();
+    f.verdicts = Ok(Verdicts::States(vec![(
+        "test".into(),
+        VerdictState::Fail("failed".into()),
+    )]));
+    assert!(counts(&f));
+    let mut f = base.clone();
+    f.pull.as_mut().unwrap().draft = true;
+    assert!(counts(&f));
+    let mut f = base.clone();
+    f.merges = Ok(Merge::Conflict(vec![]));
+    assert!(counts(&f));
+    let mut f = base.clone();
+    f.asked = Some(OTHER.into());
+    f.pull.as_mut().unwrap().head = OTHER.into();
+    assert!(counts(&f));
+    let mut f = base.clone();
+    f.evidence.unread.push(base.asked.clone());
+    assert!(counts(&f));
+    let mut f = base.clone();
+    f.evidence.reviews.clear();
+    assert!(counts(&f));
+    let mut f = base.clone();
+    f.evidence.reviews.push(Review {
+        seq: u64::MAX,
+        reviewer: "reviewer".into(),
+        family: Family::Gpt,
+        head: f.head().unwrap().into(),
+        clean: false,
+        review_base: None,
+    });
+    assert!(counts(&f));
+    let mut f = base.clone();
+    f.threads = Err("unreadable".into());
+    assert!(counts(&f));
+    // Each invalidates the earlier release without a push or note.
+    let mut f = base.clone();
+    f.pull.as_mut().unwrap().base = "other".into();
+    assert!(counts(&f));
+    let mut f = base.clone();
+    f.threads = Ok(Threads {
+        other: 1,
+        bot_at_head: 0,
+        bot_at_parent: 0,
+        bot_on_patch: 0,
+    });
+    assert!(counts(&f));
+    let mut f = base.clone();
+    f.rest.checks = Ok(vec![CheckRun {
+        id: 1,
+        name: "CI".into(),
+        status: "completed".into(),
+        conclusion: Some("failure".into()),
+        commit_status: false,
+    }]);
+    let mut required = shared.clone();
+    required.hosted.advisory = false;
+    assert!(crate::cap::counted(&f, &required).0);
+    base.verdicts = Err("unreadable".into());
+    assert!(counts(&base));
+}

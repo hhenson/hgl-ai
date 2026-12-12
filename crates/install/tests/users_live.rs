@@ -388,6 +388,14 @@ async fn author_ledger_writes_require_the_coord() {
         let admin = hub.bus("hub-admin").await;
         admin.provision().await.unwrap();
         let coord = hub.bus("hub-coord").await;
+        let caps = hgl_ai_proto::capacity::KEY;
+        coord.state_create(caps, "observed").await.unwrap();
+        let seat = hub.bus("build-1").await;
+        assert!(seat.state_put(caps, "forged").await.is_err());
+        assert_eq!(
+            seat.state_get(caps).await.unwrap().unwrap().value,
+            "observed"
+        );
         let key = "authors.alpha.7";
         let first = coord.state_create(key, "family gpt\n").await.unwrap();
         let mut others = vec!["build-1", "lab2", "lab1-builder", "hub-lander"];
@@ -1384,6 +1392,7 @@ async fn seeded(hub: &Hub) -> jetstream::Context {
                 "links.a.b",
                 "d.a.b.c",
                 "authors.seed",
+                hgl_ai_proto::capacity::KEY,
                 "idle-intake.seed",
                 "idle-intake-ack.seed",
                 "controller.runbook",

@@ -26,6 +26,9 @@
 //! The decision is [`decide`], a pure function over [`Facts`] that names the next fact it
 //! needs; [`evaluate`] fetches facts until it decides, and acts unless it is a dry run.
 
+// Share the Land prerequisites with dispatch through the gate interface.
+pub(crate) use crate::land::check as land_check;
+
 pub(crate) mod carry;
 pub(crate) mod clean;
 pub(crate) mod generated;

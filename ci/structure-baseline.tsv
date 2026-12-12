@@ -77,7 +77,7 @@ gh-bound	crates/gh/src/review_record/report.rs	2	gate group's runner use; reads 
 gh-bound	crates/gh/src/routing.rs	15	coordinator's runner use; reads move to the port (slice 2b, #871)
 gh-bound	crates/gh/src/routing/checks.rs	7	coordinator's runner use; reads move to the port (slice 2b, #871)
 gh-bound	crates/gh/src/routing/watchdog.rs	1	coordinator's runner use; reads move to the port (slice 2b, #871)
-gh-bound	crates/gh/src/routing/worker.rs	3	coordinator's runner use; reads move to the port (slice 2b, #871)
+gh-bound	crates/gh/src/routing/worker.rs	2	coordinator's runner use; reads move to the port (slice 2b, #871)
 gh-bound	crates/gh/src/tier.rs	6	gate group's runner use; reads move to the port (slice 2b, #871)
 gh-bound	crates/gh/src/train.rs	47	train's runner use; reads move to the port (slice 2b, #871)
 gh-bound	crates/gh/src/train/ahead.rs	4	train's runner use; reads move to the port (slice 2b, #871)

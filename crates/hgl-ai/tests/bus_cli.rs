@@ -4089,6 +4089,148 @@ async fn assign_and_pick_worker_refuse_held_task_naming_seat_and_allow_after_end
     assert!(rec.seat.is_some(), "expected free seat after end: {rec:?}");
     assert!(rec.held_by.is_empty());
     ok(&send_assign("w2"));
+    // An assign in transit occupies the seat before its bridge has created a tree.
+    ok(&send_assign("w2"));
+    let next = [
+        "note",
+        "send",
+        "--from",
+        "controller",
+        "--to",
+        "w2",
+        "--kind",
+        "assign",
+        "--repo",
+        "demo",
+        "--issue",
+        "468",
+        "--body",
+        "next",
+    ];
+    let refused = hub.run(&next);
+    assert_eq!(refused.status.code(), Some(3));
+    assert!(
+        err(&refused).contains("w2: holds demo#467"),
+        "{}",
+        err(&refused)
+    );
+    let mut bypass = next.to_vec();
+    bypass.extend(["--second-task", "paired follow-up"]);
+    ok(&hub.run(&bypass));
+    assert!(
+        bus.state_get("decisions.log")
+            .await
+            .unwrap()
+            .unwrap()
+            .value
+            .contains("--second-task paired follow-up")
+    );
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn assign_ninth_in_flight_refused_before_any_bridge_creates_a_tree() {
+    let Some(hub) = Hub::start("assign-cap") else {
+        return;
+    };
+    ok(&hub.run(&["init"]));
+    let mut cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
+    cfg.github.owner = "owner".into();
+    cfg.github.repos = vec!["demo".into()];
+    cfg.github.implementor_pool.seats = (1..=8)
+        .map(|i| hgl_ai_proto::Seat::new(format!("w{i}")).unwrap())
+        .collect();
+    cfg.fleet.open_prs.insert("demo".into(), 8);
+    cfg.save(&hub.config).unwrap();
+    let bus = Bus::connect_url(&hub.url, Some(hub.token())).await.unwrap();
+    hub.install_configured_gh(r#"#!/bin/sh
+case "$*" in
+  *pulls?state=open*) echo '[{"number":101,"state":"open","head":{"ref":"work","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","repo":{"full_name":"owner/demo"}},"draft":true}]' ;;
+  *) exit 2 ;;
+esac
+"#);
+    let run = |args: &[&str]| hub.cmd(args).env("PATH", &hub.dir.0).output().unwrap();
+    let assign = |i: u64, extra: &[&str]| {
+        let seat = format!("w{i}");
+        let issue = i.to_string();
+        let mut args = vec![
+            "note",
+            "send",
+            "--from",
+            "controller",
+            "--to",
+            &seat,
+            "--kind",
+            "assign",
+            "--repo",
+            "demo",
+            "--issue",
+            &issue,
+            "--body",
+            "work",
+        ];
+        args.extend_from_slice(extra);
+        run(&args)
+    };
+    let missing = assign(1, &[]);
+    assert_eq!(missing.status.code(), Some(3), "{}", err(&missing));
+    assert!(err(&missing).contains("cap not read: demo"));
+    let head = "a".repeat(40);
+    let row = serde_json::json!({
+        "observed":chrono::Utc::now().timestamp(), "cadence_secs":300, "through":0, "pending":[],
+        "repos":{"demo":{"cap":8, "count":1, "main":head, "tasks":[],
+            "pulls":[{"number":101, "head":head, "branch":"work", "ready":false,
+                     "clean":false, "exempt":false, "reason":"draft"}]}}
+    });
+    bus.state_put("caps", &row.to_string()).await.unwrap();
+    for i in 1..=7 {
+        ok(&assign(i, &[]));
+    }
+    let ninth = assign(8, &[]);
+    assert_eq!(ninth.status.code(), Some(3), "{}", err(&ninth));
+    let pick = run(&["gh", "pick-worker", "demo", "8"]);
+    assert_eq!(pick.status.code(), Some(3), "{}", err(&pick));
+    let line = out(&pick);
+    assert!(
+        line.starts_with("cap reached: demo 8 of 8 (#101 draft"),
+        "{line}"
+    );
+    assert!(line.contains("task #7 no open pull request"));
+    assert!(err(&ninth).contains(line.trim()), "{}", err(&ninth));
+    ok(&assign(7, &[]));
+    assert!(
+        !assign(8, &["--over-cap", "   ", "--second-task", "valid"])
+            .status
+            .success()
+    );
+    assert!(bus.state_get("decisions.log").await.unwrap().is_none());
+    ok(&assign(8, &["--over-cap", "owner exception"]));
+    assert!(
+        bus.state_get("decisions.log")
+            .await
+            .unwrap()
+            .unwrap()
+            .value
+            .contains("--over-cap owner exception")
+    );
+    ok(&hub.run(&[
+        "note",
+        "send",
+        "--from",
+        "controller",
+        "--to",
+        "w8",
+        "--kind",
+        "sendback",
+        "--repo",
+        "demo",
+        "--issue",
+        "8",
+        "--head",
+        &head,
+        "--body",
+        "fix findings",
+    ]));
 }
 
 #[cfg(feature = "integration-tests")]

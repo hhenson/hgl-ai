@@ -9,6 +9,7 @@ use hgl_ai_proto::{
 };
 use serde::{Deserialize, Serialize};
 
+pub mod cap;
 mod checks;
 pub(crate) mod class;
 pub(crate) mod events;

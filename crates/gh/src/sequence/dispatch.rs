@@ -303,6 +303,44 @@ impl<F: Forge> TaskSequence<'_, F> {
             .map(|hold| single_line(&hold.describe(), 300))
     }
 
+    /// Re-read the serving host and its dispatch gates after the forge reads.
+    pub(super) async fn publication_blocks(
+        &self,
+        settings: &Settings,
+        seat: &Seat,
+        now: impl Fn() -> DateTime<Utc>,
+    ) -> Vec<Block> {
+        let hosts = self.bus.dispatch_hosts(now()).await;
+        let (mode, holds) = tokio::join!(
+            self.bus.state_get("mode"),
+            self.bus.state_get(dispatch_hold::KEY),
+        );
+        // A heartbeat can advance during the pass, even during the host read.
+        let mut checks = Checks {
+            now: now(),
+            reasons: vec![],
+        };
+        match mode {
+            Ok(mode) => checks.mode(mode.as_ref()),
+            Err(_) => checks.unavailable("HGL_STATE/mode"),
+        }
+        match (holds, hosts) {
+            (Ok(holds), Ok(hosts)) => {
+                if let Some((host, _)) = checks.serving(&hosts, seat) {
+                    checks.holds(
+                        holds.as_ref().map(|entry| entry.value.as_str()),
+                        &host.host,
+                        seat,
+                        &settings.controller,
+                    );
+                }
+            }
+            (Err(_), _) => checks.unavailable("HGL_STATE/dispatch.hold"),
+            (_, Err(_)) => checks.unavailable("HGL_HOSTS"),
+        }
+        checks.reasons
+    }
+
     pub(super) async fn due_dispatch(
         &self,
         settings: &Settings,

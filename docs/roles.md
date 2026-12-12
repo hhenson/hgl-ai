@@ -93,8 +93,8 @@ In practice:
   scripts alone, which needs a clean receipt from another family and the gate. A file
   list that cannot be read counts as needing it. Owner ruling 2026-12-11, relayed by the
   operator (note 66308, quoted on hgl-ai#1751).
-- **ROLE-5 — Implementor** (`w1`..`wN`). One bounded issue at a time in the
-  worktree its bridge made. Runs formatting, lints and tests under the memory
+- **ROLE-5 — Implementor** (`w1`..`wN`). One task until its pull request is clean
+  (`[github.implementor_pool] free_when = "clean"`). Takes sendbacks first. Runs formatting, lints and tests under the memory
   cap before `ready` with the exact head. Answers a `sendback` with new
   commits. Never force-pushes reviewed history unless told.
 - **ROLE-6 — Reviewer** (`r1`..`rN`). Starts from a fresh context for each
@@ -506,10 +506,12 @@ labels and `hgl-ai gh pick-worker REPO ISSUE` before an
 implementation assignment. Configure `[github.implementor_pool]` with an allowlist,
 exclusions and optional `prefer_balanced`. Excluded seats are neither recommended nor
 idle-alerted by the coordinator. A free seat has one live implementor
-heartbeat, no running turn and fewer than `max_active` active tasks (default 2).
-Each distinct task with a current implementor tree counts once. A task with a
-standing Ready at the head of its open PR doesn't count unless `count_in_review`
-is enabled. `--json` lists every pool seat in order, with `excluded_by` naming its
+heartbeat, no running turn and fewer than `max_active` active tasks (default 1).
+Each assignment counts once. `free_when` releases a slot at a trusted Ready
+(`ready`), a clean current head under ROLE-26 (`clean`, default), or task end
+(`closed`). An unreadable PR counts. For one release `count_in_review` maps
+false to `ready` and true to `closed`. `--second-task REASON` records a seat
+exception in `decisions.log`. `--json` lists every pool seat in order, with `excluded_by` naming its
 first exclusion rule or `null` if eligible, and the live record's `family` and
 `model` when it has one (for the controller's `[[fleet.prefer]]` rows). With tier preference enabled, routine
 issues prefer a balanced model and `complexity:complex` or `risk:sensitive` issues prefer
@@ -578,6 +580,12 @@ within ROLE-11's eligibility rules.
   raised; raise priority instead. Order: P1 faults seen in the last 7 days, with the
   evidence on the issue (keep 1-2 hgl-ai slots for them); then delivery speed-up work;
   then the rest.
+  `hgl-ai gh pick-worker REPO ISSUE` and `note send --kind assign` count drafts,
+  open PRs needing an implementor or reviewer and assigned tasks without an open PR.
+  A clean review at the current head frees the slot if findings are clear, the gate
+  has not failed and the head merges with main. A pending gate, sign-off or hold can wait.
+  Missing or stale capacity stops new work. `--over-cap REASON` records an exception
+  in `decisions.log`. Follow-ups and same-seat retries keep their slot.
 - **ROLE-15 — Escalate once.** A task whose work is sent back twice for the same
   finding moves up a class (simple to standard, standard to complex). The controller
   judges "the same finding" and sends that second sendback with the next class and a
