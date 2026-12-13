@@ -92,21 +92,13 @@ pub async fn branch_pr_head(
     Ok(found)
 }
 
-/// Highest forge comment id on `repo#pr` (0 when empty), for pre-turn Ready attribution
-/// without relying on wall clocks (hgl-ai#1945).
-pub async fn pr_comment_watermark(
-    forge: &impl Forge,
-    repo: &str,
-    pr: u64,
-) -> std::result::Result<u64, String> {
-    let records = forge
-        .comment_records(repo, pr)
-        .await
-        .map_err(|_| "PR comment lookup failed".to_string())?;
-    Ok(records.iter().map(|r| r.id).max().unwrap_or(0))
-}
+/// Maximum number of candidate PR hints verified directly before falling back to
+/// open-branch discovery (hgl-ai#1945).
+const MAX_HINT_PRS: usize = 4;
 
 /// Verify that `repo#pr` is an open same-repository PR on `branch` at exact `head`.
+/// Missing (HTTP 404, e.g. a plain issue number), closed, fork, wrong-branch, or
+/// moved-head PRs return `Ok(false)` so stale hints fall back cleanly.
 async fn open_pr_matches(
     forge: &impl Forge,
     owner: &str,
@@ -115,10 +107,12 @@ async fn open_pr_matches(
     branch: &str,
     head: &str,
 ) -> std::result::Result<bool, String> {
-    let pull = forge
-        .pull_source(repo, pr)
-        .await
-        .map_err(|_| "PR lookup failed".to_string())?;
+    let pull = match forge.pull_source(repo, pr).await {
+        Ok(pull) => pull,
+        Err(e) if crate::land::queue::missing(&e) => return Ok(false),
+        Err(crate::Error::Invalid(why)) => return Err(why),
+        Err(_) => return Err("PR lookup failed".to_string()),
+    };
     if pull.state != "open" || pull.branch != branch || !pull.head.eq_ignore_ascii_case(head) {
         return Ok(false);
     }
@@ -129,8 +123,7 @@ async fn open_pr_matches(
 }
 
 /// Check the standing fleet `Ready` comment record on `owner/repo#pr` at `head`: must be
-/// strictly after `after_comment_id`, signed by `seat`, and name that PR on its first line.
-#[allow(clippy::too_many_arguments)]
+/// signed by `seat` and name that PR (including owner when supplied) on its first line.
 fn matching_standing_ready<'a>(
     records: &'a [crate::forge::CommentRecord],
     note_authors: &[String],
@@ -139,7 +132,6 @@ fn matching_standing_ready<'a>(
     pr: u64,
     head: &str,
     seat: &str,
-    after_comment_id: u64,
 ) -> Option<&'a crate::forge::CommentRecord> {
     let fleet: Vec<_> = records
         .iter()
@@ -147,9 +139,6 @@ fn matching_standing_ready<'a>(
         .cloned()
         .collect();
     let standing = crate::bot::standing_ready_record(&fleet, head)?;
-    if standing.id <= after_comment_id {
-        return None;
-    }
     let signer = crate::bot::ready_signer(&standing.comment)?;
     if !signer.eq_ignore_ascii_case(seat) {
         return None;
@@ -162,10 +151,11 @@ fn matching_standing_ready<'a>(
 }
 
 /// If an open same-repository pull request for `branch` stands at `head` with a
-/// standing fleet `Ready` comment strictly after `after_comment_id`, signed by `seat`
-/// and naming that PR on its first line, return `(pr, head, comment_id)` (hgl-ai#1945).
-/// Uses `known_pr` directly when available; only scans open branch PRs when `known_pr`
-/// is `None` and `allow_branch_scan` is `true`.
+/// standing fleet `Ready` comment signed by `seat` and naming that PR (including owner
+/// when supplied) on its first line, return `Some((pr, head))` (hgl-ai#1945).
+///
+/// Verifies up to [`MAX_HINT_PRS`] candidate `pr_hints` against `(owner, repo, branch,
+/// head)` first, falling back to `branch_pulls` only when no hint matches.
 #[allow(clippy::too_many_arguments)]
 pub async fn posted_ready(
     forge: &impl Forge,
@@ -175,21 +165,31 @@ pub async fn posted_ready(
     branch: &str,
     head: &str,
     seat: &str,
-    known_pr: Option<u64>,
-    after_comment_id: u64,
-    allow_branch_scan: bool,
-) -> std::result::Result<Option<(u64, String, u64)>, String> {
+    pr_hints: &[u64],
+) -> std::result::Result<Option<(u64, String)>, String> {
     if hgl_ai_proto::check_head(head).is_err() {
         return Ok(None);
     }
-    let pr = match known_pr {
-        Some(pr) => {
-            if !open_pr_matches(forge, owner, repo, pr, branch, head).await? {
-                return Ok(None);
-            }
-            pr
+    let mut seen = Vec::new();
+    let mut matched_hint = None;
+    for &candidate in pr_hints {
+        if candidate == 0 || seen.contains(&candidate) {
+            continue;
         }
-        None if allow_branch_scan => {
+        if seen.len() >= MAX_HINT_PRS {
+            break;
+        }
+        seen.push(candidate);
+        if open_pr_matches(forge, owner, repo, candidate, branch, head).await? {
+            if matched_hint.is_some() {
+                return Err("multiple open PRs on this branch at this head".into());
+            }
+            matched_hint = Some(candidate);
+        }
+    }
+    let pr = match matched_hint {
+        Some(pr) => pr,
+        None => {
             let pulls = forge
                 .branch_pulls(repo, branch, BranchPulls::Open)
                 .await
@@ -208,56 +208,15 @@ pub async fn posted_ready(
             }
             pr.number
         }
-        None => return Ok(None),
     };
     let records = forge
         .comment_records(repo, pr)
         .await
         .map_err(|_| "PR comment lookup failed".to_string())?;
-    let Some(standing) = matching_standing_ready(
-        &records,
-        note_authors,
-        owner,
-        repo,
-        pr,
-        head,
-        seat,
-        after_comment_id,
-    ) else {
+    if matching_standing_ready(&records, note_authors, owner, repo, pr, head, seat).is_none() {
         return Ok(None);
-    };
-    Ok(Some((pr, head.to_ascii_lowercase(), standing.id)))
-}
-
-/// Fence immediately before Ready recovery publication: confirm `repo#pr` is still open
-/// on `branch` at exact `head` and that `comment_id` is still the standing fleet `Ready`
-/// comment for `seat` naming `repo#pr` (hgl-ai#1945).
-#[allow(clippy::too_many_arguments)]
-pub async fn confirm_ready(
-    forge: &impl Forge,
-    owner: &str,
-    note_authors: &[String],
-    repo: &str,
-    pr: u64,
-    branch: &str,
-    head: &str,
-    seat: &str,
-    comment_id: u64,
-) -> std::result::Result<bool, String> {
-    if hgl_ai_proto::check_head(head).is_err() {
-        return Ok(false);
     }
-    if !open_pr_matches(forge, owner, repo, pr, branch, head).await? {
-        return Ok(false);
-    }
-    let records = forge
-        .comment_records(repo, pr)
-        .await
-        .map_err(|_| "PR comment lookup failed".to_string())?;
-    Ok(
-        matching_standing_ready(&records, note_authors, owner, repo, pr, head, seat, 0)
-            .is_some_and(|standing| standing.id == comment_id),
-    )
+    Ok(Some((pr, head.to_ascii_lowercase())))
 }
 
 #[cfg(test)]
@@ -310,12 +269,12 @@ mod tests {
         .unwrap()
     }
 
-    /// hgl-ai#1945: a standing fleet Ready comment at the pushed head attributed by forge
-    /// comment id, current seat, and selected PR is detected; known-PR lookups avoid
-    /// repo-wide PR scans, and unsigned, wrong-PR, wrong-seat, foreign, stale, cleared,
-    /// closed, and moved-head cases are rejected.
+    /// hgl-ai#1945: a standing fleet Ready comment at the pushed head is verified via
+    /// bounded PR hints first (falling back on 404/closed/wrong-branch/fork stale hints),
+    /// rejecting unsigned, other-seat, wrong-PR, wrong-repo, wrong-owner, PR-less, foreign,
+    /// withdrawn, and ambiguous cases while surfacing lookup failures.
     #[tokio::test]
-    async fn posted_ready_requires_comment_id_seat_and_selected_pr_and_fences_withdrawal() {
+    async fn posted_ready_verifies_hints_falls_back_on_stale_and_enforces_identity() {
         const API: &str = "https://forge.example.test/forge/api/v1";
         let head = "2feb0ba7".repeat(5);
         let other = "f2990857".repeat(5);
@@ -323,10 +282,10 @@ mod tests {
         let authors = vec!["hgl-bot".to_string()];
         let dir = tempfile::tempdir().unwrap();
 
-        let single_pr = |state: &str, sha: &str| {
+        let single_pr = |number: u64, state: &str, pr_branch: &str, sha: &str, head_repo: &str| {
             let main = "a".repeat(40);
             format!(
-                r#"{{"id":1,"number":1943,"state":"{state}","merged":false,"mergeable":true,"draft":false,"merge_commit_sha":null,"title":"Test PR","body":"Closes #1941","html_url":"https://forge.example.test/forge/o/r/pulls/1943","head":{{"ref":"{branch}","sha":"{sha}","repo":{{"full_name":"o/r"}}}},"base":{{"ref":"main","sha":"{main}","repo":{{"full_name":"o/r"}}}},"labels":[],"user":{{"login":"hgl-bot"}},"changed_files":1,"additions":1,"deletions":0,"merged_at":null,"merge_base":"{main}"}}"#
+                r#"{{"id":1,"number":{number},"state":"{state}","merged":false,"mergeable":true,"draft":false,"merge_commit_sha":null,"title":"Test PR","body":"Closes #1941","html_url":"https://forge.example.test/forge/o/r/pulls/{number}","head":{{"ref":"{pr_branch}","sha":"{sha}","repo":{{"full_name":"{head_repo}"}}}},"base":{{"ref":"main","sha":"{main}","repo":{{"full_name":"o/r"}}}},"labels":[],"user":{{"login":"hgl-bot"}},"changed_files":1,"additions":1,"deletions":0,"merged_at":null,"merge_base":"{main}"}}"#
             )
         };
         let list_pr = |sha: &str| {
@@ -334,19 +293,19 @@ mod tests {
                 r#"[{{"id":1,"number":1943,"body":"Closes #1941","head":{{"ref":"{branch}","sha":"{sha}","repo":{{"full_name":"o/r"}}}}}}]"#
             )
         };
-
-        // 1. Known PR uses single-PR pull_source + comment_records (no pulls?state=open route).
         let ok_comments = format!(
             r#"[{{"id":10,"user":{{"login":"hgl-bot"}},"created_at":"2026-12-13T01:00:00Z","body":"[claude] (w35) Ready: r#1943 at {head}\nchecks pass"}}]"#
         );
-        let f_known = forgejo(
+
+        // 1. Valid PR hint uses single-PR pull_source + comment_records (no pulls?state=open scan).
+        let f_hint = forgejo(
             dir.path(),
             Arc::new(
                 Scripted::new(API)
                     .reply(
                         "repos/o/r/pulls/1943",
                         200,
-                        &single_pr("open", &head),
+                        &single_pr(1943, "open", branch, &head, "o/r"),
                         None,
                         None,
                     )
@@ -359,58 +318,47 @@ mod tests {
                     ),
             ),
         );
-        assert_eq!(pr_comment_watermark(&f_known, "r", 1943).await.unwrap(), 10);
-        // Strictly after watermark 9 passes (even with an older wall-clock timestamp).
         assert_eq!(
-            posted_ready(
-                &f_known,
-                "o",
-                &authors,
-                "r",
-                branch,
-                &head,
-                "w35",
-                Some(1943),
-                9,
-                false,
-            )
-            .await
-            .unwrap(),
-            Some((1943, head.clone(), 10))
-        );
-        // At or before watermark 10 is rejected (no same-second/pre-turn attribution).
-        assert_eq!(
-            posted_ready(
-                &f_known,
-                "o",
-                &authors,
-                "r",
-                branch,
-                &head,
-                "w35",
-                Some(1943),
-                10,
-                false,
-            )
-            .await
-            .unwrap(),
-            None
-        );
-        // Unknown PR with allow_branch_scan=false does zero scans and returns None.
-        assert_eq!(
-            posted_ready(
-                &f_known, "o", &authors, "r", branch, &head, "w35", None, 0, false,
-            )
-            .await
-            .unwrap(),
-            None
+            posted_ready(&f_hint, "o", &authors, "r", branch, &head, "w35", &[1943])
+                .await
+                .unwrap(),
+            Some((1943, head.clone()))
         );
 
-        // 2. First-discovery branch scan when known_pr is None and allow_branch_scan is true.
-        let f_scan = forgejo(
+        // 2. Stale hints (404 plain issue #1945, closed PR #1940, wrong-branch #1941,
+        //    fork PR #1942) fall back cleanly to open-branch discovery and find #1943.
+        let f_fallback = forgejo(
             dir.path(),
             Arc::new(
                 Scripted::new(API)
+                    .reply(
+                        "repos/o/r/pulls/1945",
+                        404,
+                        r#"{"message":"Not Found"}"#,
+                        None,
+                        None,
+                    )
+                    .reply(
+                        "repos/o/r/pulls/1940",
+                        200,
+                        &single_pr(1940, "closed", branch, &head, "o/r"),
+                        None,
+                        None,
+                    )
+                    .reply(
+                        "repos/o/r/pulls/1941",
+                        200,
+                        &single_pr(1941, "open", "other-branch", &head, "o/r"),
+                        None,
+                        None,
+                    )
+                    .reply(
+                        "repos/o/r/pulls/1942",
+                        200,
+                        &single_pr(1942, "open", branch, &head, "fork/r"),
+                        None,
+                        None,
+                    )
                     .reply(
                         "repos/o/r/pulls?state=open&limit=50",
                         200,
@@ -429,15 +377,57 @@ mod tests {
         );
         assert_eq!(
             posted_ready(
-                &f_scan, "o", &authors, "r", branch, &head, "w35", None, 0, true,
+                &f_fallback,
+                "o",
+                &authors,
+                "r",
+                branch,
+                &head,
+                "w35",
+                &[1945, 1940, 1941, 1942, 9999],
             )
             .await
             .unwrap(),
-            Some((1943, head.clone(), 10))
+            Some((1943, head.clone()))
         );
 
-        // 3. Rejection cases: unsigned, other seat, other PR, other repo, no PR, foreign,
-        //    cleared by Sent back, closed PR, and moved head.
+        // 3. Ambiguous branch (two open PRs at the same head) and transient 500 lookup
+        //    errors surface Err instead of silently succeeding.
+        let dup_list = format!(
+            r#"[{{"id":1,"number":1943,"body":"","head":{{"ref":"{branch}","sha":"{head}","repo":{{"full_name":"o/r"}}}}}},{{"id":2,"number":1944,"body":"","head":{{"ref":"{branch}","sha":"{head}","repo":{{"full_name":"o/r"}}}}}}]"#
+        );
+        let f_ambig = forgejo(
+            dir.path(),
+            Arc::new(Scripted::new(API).reply(
+                "repos/o/r/pulls?state=open&limit=50",
+                200,
+                &dup_list,
+                Some(2),
+                None,
+            )),
+        );
+        let err = posted_ready(&f_ambig, "o", &authors, "r", branch, &head, "w35", &[])
+            .await
+            .unwrap_err();
+        assert!(err.contains("multiple open PRs"), "{err}");
+
+        let f_err = forgejo(
+            dir.path(),
+            Arc::new(Scripted::new(API).reply(
+                "repos/o/r/pulls/1943",
+                500,
+                r#"{"message":"boom"}"#,
+                None,
+                None,
+            )),
+        );
+        let err = posted_ready(&f_err, "o", &authors, "r", branch, &head, "w35", &[1943])
+            .await
+            .unwrap_err();
+        assert!(err.contains("PR lookup failed"), "{err}");
+
+        // 4. Identity & clearing checks: unsigned, other seat, other PR, other repo,
+        //    wrong owner, PR-less, foreign author, withdrawn by Sent back, closed, moved.
         let check = |state: &str, sha: &str, comments: &str, count: usize, seat: &str| {
             let f = forgejo(
                 dir.path(),
@@ -446,8 +436,15 @@ mod tests {
                         .reply(
                             "repos/o/r/pulls/1943",
                             200,
-                            &single_pr(state, sha),
+                            &single_pr(1943, state, branch, sha, "o/r"),
                             None,
+                            None,
+                        )
+                        .reply(
+                            "repos/o/r/pulls?state=open&limit=50",
+                            200,
+                            "[]",
+                            Some(0),
                             None,
                         )
                         .reply(
@@ -463,20 +460,9 @@ mod tests {
             let head = head.clone();
             let seat = seat.to_string();
             async move {
-                posted_ready(
-                    &f,
-                    "o",
-                    &authors,
-                    "r",
-                    branch,
-                    &head,
-                    &seat,
-                    Some(1943),
-                    0,
-                    false,
-                )
-                .await
-                .unwrap()
+                posted_ready(&f, "o", &authors, "r", branch, &head, &seat, &[1943])
+                    .await
+                    .unwrap()
             }
         };
 
@@ -506,7 +492,7 @@ mod tests {
         );
         assert_eq!(
             check("open", &head, &qualified_owner, 1, "w35").await,
-            Some((1943, head.clone(), 132))
+            Some((1943, head.clone()))
         );
 
         let no_pr = format!(
@@ -525,65 +511,5 @@ mod tests {
         assert_eq!(check("open", &head, &cleared, 2, "w35").await, None);
         assert_eq!(check("closed", &head, &ok_comments, 1, "w35").await, None);
         assert_eq!(check("open", &other, &ok_comments, 1, "w35").await, None);
-
-        // 4. confirm_ready fence accepts standing comment 10 and rejects same-head withdrawal
-        //    or PR closure between lookup and send.
-        assert!(
-            confirm_ready(&f_known, "o", &authors, "r", 1943, branch, &head, "w35", 10)
-                .await
-                .unwrap()
-        );
-        let f_withdrawn = forgejo(
-            dir.path(),
-            Arc::new(
-                Scripted::new(API)
-                    .reply(
-                        "repos/o/r/pulls/1943",
-                        200,
-                        &single_pr("open", &head),
-                        None,
-                        None,
-                    )
-                    .reply(
-                        "repos/o/r/issues/1943/comments?limit=50",
-                        200,
-                        &cleared,
-                        Some(2),
-                        None,
-                    ),
-            ),
-        );
-        assert!(
-            !confirm_ready(
-                &f_withdrawn,
-                "o",
-                &authors,
-                "r",
-                1943,
-                branch,
-                &head,
-                "w35",
-                16
-            )
-            .await
-            .unwrap()
-        );
-        let f_closed = forgejo(
-            dir.path(),
-            Arc::new(Scripted::new(API).reply(
-                "repos/o/r/pulls/1943",
-                200,
-                &single_pr("closed", &head),
-                None,
-                None,
-            )),
-        );
-        assert!(
-            !confirm_ready(
-                &f_closed, "o", &authors, "r", 1943, branch, &head, "w35", 10
-            )
-            .await
-            .unwrap()
-        );
     }
 }

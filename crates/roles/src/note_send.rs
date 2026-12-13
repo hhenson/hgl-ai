@@ -9,7 +9,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use futures::FutureExt as _;
 use hgl_ai_bridge::BusApi;
 use hgl_ai_bridge::note_send::{Draft, Handler, ImportedRecipe, ReviewRecipe, Sent, refusal};
-use hgl_ai_proto::task_tree::PendingReady;
 use hgl_ai_proto::{Kind, Note, NotePriority, ReadyAuthors, Seat};
 use hgl_ai_tree::{Git, TaskFile};
 
@@ -21,6 +20,9 @@ pub trait LandCheck: Send + Sync {
 /// A Ready handoff confirmed on the hub during this turn (hgl-ai#1945).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ConfirmedReady {
+    kind: Kind,
+    recipient: Seat,
+    repo: String,
     pr: u64,
     head: String,
 }
@@ -50,9 +52,8 @@ pub struct TurnContext {
     pub land_check: Option<std::sync::Arc<dyn LandCheck>>,
     /// Set once the turn publishes a note that [`hands_on`] its task (hgl-ai#1864).
     pub handed_on: AtomicBool,
-    /// Confirmed Ready handoffs sent during this turn, positively bound by PR and head
-    /// (hgl-ai#1945): only a confirmed Ready for this PR and head suppresses turn-end
-    /// Ready recovery.
+    /// Confirmed Ready handoffs acknowledged by the hub during this turn, positively bound
+    /// by recipient, repo, PR and full head (hgl-ai#1945).
     pub(crate) ready_sent: Mutex<Vec<ConfirmedReady>>,
 }
 
@@ -214,77 +215,72 @@ impl TurnContext {
             .push(confirmed);
     }
 
-    /// Whether a confirmed Ready handoff was already published during this turn for
-    /// exact `pr` and `head` (hgl-ai#1945).
-    pub(crate) fn has_confirmed_ready_for(&self, pr: u64, head: &str) -> bool {
+    /// Whether a hub-acknowledged Ready handoff was published during this turn for exact
+    /// `(repo, pr, head)` to the proper recipient: either a typed `Kind::Ready` to
+    /// `ready_recipient` (routed coordinator when configured, else controller) or a forge
+    /// `Kind::Note` opening with `Ready:` to `self.controller` (hgl-ai#1945).
+    pub(crate) fn has_confirmed_ready_for(
+        &self,
+        repo: &str,
+        pr: u64,
+        head: &str,
+        ready_recipient: &Seat,
+    ) -> bool {
+        let want_repo = hgl_ai_proto::repo_key(repo);
         self.ready_sent
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .any(|r| r.head.eq_ignore_ascii_case(head) && r.pr == pr)
+            .any(|r| {
+                let recipient_ok = match r.kind {
+                    Kind::Ready => r.recipient == *ready_recipient,
+                    Kind::Note => r.recipient == self.controller,
+                    _ => false,
+                };
+                recipient_ok
+                    && hgl_ai_proto::repo_key(&r.repo) == want_repo
+                    && r.pr == pr
+                    && r.head.eq_ignore_ascii_case(head)
+            })
     }
 
-    /// Whether a confirmed Ready handoff already covers `head` for `known_pr` without
-    /// needing a forge lookup. When `known_pr` is `None`, recovery is not suppressed
-    /// until the PR number is known and positively matched.
-    pub(crate) fn has_confirmed_ready_for_known(&self, known_pr: Option<u64>, head: &str) -> bool {
-        known_pr.is_some_and(|pr| self.has_confirmed_ready_for(pr, head))
+    /// Unique PR numbers positively named in confirmed Ready handoffs for `(repo, head)`
+    /// during this turn, used as O(1) verification hints (hgl-ai#1945).
+    pub(crate) fn confirmed_ready_prs_for(&self, repo: &str, head: &str) -> Vec<u64> {
+        let want_repo = hgl_ai_proto::repo_key(repo);
+        let mut out = Vec::new();
+        for r in self
+            .ready_sent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+        {
+            if hgl_ai_proto::repo_key(&r.repo) == want_repo
+                && r.head.eq_ignore_ascii_case(head)
+                && !out.contains(&r.pr)
+            {
+                out.push(r.pr);
+            }
+        }
+        out
     }
 
-    /// Publish a persisted turn-end Ready recovery note with its stable `msg_id`,
-    /// reconciling against retained notes first so a restart after a lost acknowledgement
-    /// publishes at most once (hgl-ai#1945). Returns `Ok(true)` if newly published and
-    /// `Ok(false)` if already retained on the hub.
-    pub(crate) async fn publish_recovered_ready<B: BusApi>(
-        &self,
-        bus: &B,
-        task: &TaskFile,
-        pending: &PendingReady,
-    ) -> Result<bool, String> {
-        let existing = bus
-            .retained_note(&pending.recipient, pending.floor.max(1), &pending.msg_id)
-            .boxed()
-            .await
-            .map_err(|e| format!("checking retained Ready note: {e}"))?;
-        if existing.is_some() {
-            self.handed_on.store(true, Ordering::Relaxed);
-            self.record_confirmed_ready(ConfirmedReady {
-                pr: pending.pr,
-                head: pending.head.to_ascii_lowercase(),
-            });
-            return Ok(false);
+    /// Short description of any Ready handoffs confirmed by the hub during this turn, for
+    /// failure diagnostics when none matched the standing PR Ready (hgl-ai#1945).
+    pub(crate) fn confirmed_ready_summary(&self) -> Option<String> {
+        let sent = self.ready_sent.lock().unwrap_or_else(|e| e.into_inner());
+        if sent.is_empty() {
+            return None;
         }
-        let mut note = Note::new(
-            self.seat.clone(),
-            pending.recipient.clone(),
-            Kind::Ready,
-            pending.body.clone(),
-        );
-        note.repo = Some(task.repo.clone());
-        note.issue = task.issue;
-        note.head = Some(pending.head.clone());
-        let mut families = task.families.clone();
-        families.sort();
-        families.dedup();
-        note.ready_authors = Some(ReadyAuthors {
-            task: task.task(),
-            families,
-        });
-        note.validate().map_err(refusal)?;
-        note.check_send().map_err(refusal)?;
-        bus.send_with_id(&note, &pending.msg_id)
-            .boxed()
-            .await
-            .map_err(|e| refusal(format!("the hub refused the note: {e}")))?;
-        self.handed_on.store(true, Ordering::Relaxed);
-        self.record_confirmed_ready(ConfirmedReady {
-            pr: pending.pr,
-            head: pending.head.to_ascii_lowercase(),
-        });
-        if let Some(event) = hgl_ai_proto::Event::for_note(&note) {
-            bus.publish_event_best_effort(event).boxed().await;
+        let mut parts = Vec::new();
+        for r in sent.iter().take(3) {
+            let short = r.head.get(..12).unwrap_or(&r.head);
+            parts.push(format!("{}#{}@{}->{}", r.repo, r.pr, short, r.recipient));
         }
-        Ok(true)
+        if sent.len() > 3 {
+            parts.push(format!("+{} more", sent.len() - 3));
+        }
+        Some(parts.join(", "))
     }
 
     /// `HGL_STATE` `main` at send, when it names the task's repository.
@@ -373,6 +369,7 @@ fn confirmed_ready_from_note(
     if !is_ready {
         return None;
     }
+    let stamped_repo = note.repo.as_deref()?;
     let stamped_head = note.head.as_deref()?;
     let mut pr = None;
     if let Some(("Ready", rest)) = handoff_action(&note.body) {
@@ -382,33 +379,28 @@ fn confirmed_ready_from_note(
                 .trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | ';' | '.' | ':'));
             if let Some((repo_part, num_part)) = token.split_once('#') {
                 let n = num_part.parse::<u64>().ok().filter(|n| *n > 0)?;
-                let repo_matches = if repo_part.is_empty() {
-                    note.repo.is_some()
-                } else {
-                    note.repo.as_deref().is_some_and(|expected_repo| {
-                        let bare = match repo_part.split_once('/') {
-                            Some((owner_part, repo_only)) => {
-                                if owner_part.is_empty()
-                                    || repo_only.contains('/')
-                                    || !owner_part.eq_ignore_ascii_case(expected_owner)
-                                {
-                                    return false;
-                                }
-                                repo_only
+                if !repo_part.is_empty() {
+                    let bare = match repo_part.split_once('/') {
+                        Some((owner_part, repo_only)) => {
+                            if owner_part.is_empty()
+                                || repo_only.contains('/')
+                                || !owner_part.eq_ignore_ascii_case(expected_owner)
+                            {
+                                return None;
                             }
-                            None => repo_part,
-                        };
-                        hgl_ai_proto::repo_key(bare) == hgl_ai_proto::repo_key(expected_repo)
-                    })
-                };
-                if !repo_matches {
-                    return None;
+                            repo_only
+                        }
+                        None => repo_part,
+                    };
+                    if hgl_ai_proto::repo_key(bare) != hgl_ai_proto::repo_key(stamped_repo) {
+                        return None;
+                    }
                 }
                 pr = Some(n);
             }
         }
         // If the first line declares `head <hex>` or `at <hex>`, require it to match the
-        // stamped head so a stale-head Ready note cannot suppress recovery for a new head.
+        // stamped head so a stale-head Ready note cannot cover a new head.
         let mut iter = rest.split_whitespace();
         while let Some(w) = iter.next() {
             if w.eq_ignore_ascii_case("head") || w.eq_ignore_ascii_case("at") {
@@ -430,8 +422,11 @@ fn confirmed_ready_from_note(
             }
         }
     }
-    let pr = pr.or_else(|| (note.repo.is_some() && note.issue > 0).then_some(note.issue))?;
+    let pr = pr.or_else(|| (note.issue > 0).then_some(note.issue))?;
     Some(ConfirmedReady {
+        kind: note.kind,
+        recipient: note.recipient.clone(),
+        repo: stamped_repo.to_string(),
         pr,
         head: stamped_head.to_ascii_lowercase(),
     })
@@ -1203,15 +1198,18 @@ mod tests {
         );
     }
 
-    /// hgl-ai#1945: confirmed Ready suppression requires positive PR binding (no wildcard).
+    /// hgl-ai#1945: confirmed Ready matching requires hub acknowledgement, proper recipient,
+    /// matching repo, positive PR binding (no wildcard), and matching full head.
     #[tokio::test]
     async fn confirmed_ready_requires_positive_pr_binding() {
         let f = fixture();
         let head = f.head.clone();
         let other_head = "9".repeat(40);
+        let boss = seat("controller");
+        let coord = seat("claude");
 
         // 1. Task is issue #1 (PR #1943): Ready naming another repo, another owner,
-        //    another PR, or no PR at all must NOT suppress recovery for PR #1943.
+        //    another PR, no PR, or another head must NOT match PR #1943.
         for body in [
             "[codex] Ready: other#17\n",
             "[codex] Ready: unrelated/demo#1943\n",
@@ -1225,18 +1223,14 @@ mod tests {
             draft.body = body.into();
             ctx.send(&f.bus, draft).await.unwrap();
             assert!(
-                !ctx.has_confirmed_ready_for(1943, &head),
-                "must not suppress PR #1943 for body {body:?}"
-            );
-            assert!(
-                !ctx.has_confirmed_ready_for_known(None, &head),
-                "must not suppress unknown PR for body {body:?}"
+                !ctx.has_confirmed_ready_for("demo", 1943, &head, &boss),
+                "must not match PR #1943 for body {body:?}"
             );
         }
 
         // 2. Explicit matching PR (`demo#1943`, `o/demo#1943`, `#1943`) positively binds to
-        //    #1943 at the stamped head, and never suppresses another PR, another head, or
-        //    an unknown PR.
+        //    (demo, 1943, head) for the proper recipient and never another repo, PR, head,
+        //    or recipient.
         for body in [
             "[codex] Ready: demo#1943\n",
             "[codex] Ready: o/demo#1943\n",
@@ -1247,16 +1241,58 @@ mod tests {
             draft.body = body.into();
             ctx.send(&f.bus, draft).await.unwrap();
             assert!(
-                ctx.has_confirmed_ready_for(1943, &head),
+                ctx.has_confirmed_ready_for("demo", 1943, &head, &boss),
                 "should confirm PR #1943 for body {body:?}"
             );
-            assert!(ctx.has_confirmed_ready_for_known(Some(1943), &head));
-            assert!(!ctx.has_confirmed_ready_for(1944, &head));
-            assert!(!ctx.has_confirmed_ready_for(1943, &other_head));
-            assert!(!ctx.has_confirmed_ready_for_known(None, &head));
+            assert!(!ctx.has_confirmed_ready_for("other", 1943, &head, &boss));
+            assert!(!ctx.has_confirmed_ready_for("demo", 1944, &head, &boss));
+            assert!(!ctx.has_confirmed_ready_for("demo", 1943, &other_head, &boss));
+            assert!(!ctx.has_confirmed_ready_for("demo", 1943, &head, &coord));
         }
 
-        // 3. When the task envelope itself identifies PR #1943 (`task.issue == 1943`), a
+        // 3. Routed typed Ready to coord counts only when routed to coord; forge Ready note
+        //    to controller counts even on routed repos, while forge note to coord does not.
+        let mut ctx_routed = context(&f, Some(task_file(false, &f.branch, None, &head)));
+        ctx_routed.coord = Some(coord.clone());
+        let mut routed = ready_draft();
+        routed.to = coord.clone();
+        routed.body = "[codex] Ready: demo#1943\n".into();
+        ctx_routed.send(&f.bus, routed).await.unwrap();
+        assert!(ctx_routed.has_confirmed_ready_for("demo", 1943, &head, &coord));
+        assert!(!ctx_routed.has_confirmed_ready_for("demo", 1943, &head, &boss));
+
+        let mut ctx_note = context(&f, Some(task_file(false, &f.branch, None, &head)));
+        ctx_note.coord = Some(coord.clone());
+        let mut forge_note = ready_draft();
+        forge_note.kind = Kind::Note;
+        forge_note.to = boss.clone();
+        forge_note.body = "[codex] Ready: demo#1943\n".into();
+        ctx_note.send(&f.bus, forge_note).await.unwrap();
+        assert!(ctx_note.has_confirmed_ready_for("demo", 1943, &head, &coord));
+        assert!(ctx_note.has_confirmed_ready_for("demo", 1943, &head, &boss));
+
+        let mut ctx_bad_note = context(&f, Some(task_file(false, &f.branch, None, &head)));
+        ctx_bad_note.coord = Some(coord.clone());
+        let mut note_to_coord = ready_draft();
+        note_to_coord.kind = Kind::Note;
+        note_to_coord.to = coord.clone();
+        note_to_coord.body = "[codex] Ready: demo#1943\n".into();
+        ctx_bad_note.send(&f.bus, note_to_coord).await.unwrap();
+        assert!(!ctx_bad_note.has_confirmed_ready_for("demo", 1943, &head, &coord));
+
+        // 4. Unacknowledged send (lost ack / hub refusal) is NOT confirmed.
+        let f_lost = fixture();
+        f_lost.bus.fail_sends(Kind::Ready, 1);
+        let ctx_lost = context(
+            &f_lost,
+            Some(task_file(false, &f_lost.branch, None, &f_lost.head)),
+        );
+        let mut lost = ready_draft();
+        lost.body = "[codex] Ready: demo#1943\n".into();
+        assert!(ctx_lost.send(&f_lost.bus, lost).await.is_err());
+        assert!(!ctx_lost.has_confirmed_ready_for("demo", 1943, &f_lost.head, &boss));
+
+        // 5. When the task envelope itself identifies PR #1943 (`task.issue == 1943`), a
         //    PR-less Ready binds to #1943, while a foreign-repo Ready still binds nothing.
         let mut pr_task = task_file(false, &f.branch, None, &head);
         pr_task.issue = 1943;
@@ -1264,13 +1300,13 @@ mod tests {
         let mut bare_ready = ready_draft();
         bare_ready.body = "[codex] Ready\n".into();
         ctx_pr.send(&f.bus, bare_ready).await.unwrap();
-        assert!(ctx_pr.has_confirmed_ready_for(1943, &head));
-        assert!(!ctx_pr.has_confirmed_ready_for(1944, &head));
+        assert!(ctx_pr.has_confirmed_ready_for("demo", 1943, &head, &boss));
+        assert!(!ctx_pr.has_confirmed_ready_for("demo", 1944, &head, &boss));
 
         let ctx_foreign = context(&f, Some(pr_task));
         let mut foreign_ready = ready_draft();
         foreign_ready.body = "[codex] Ready: other#17\n".into();
         ctx_foreign.send(&f.bus, foreign_ready).await.unwrap();
-        assert!(!ctx_foreign.has_confirmed_ready_for(1943, &head));
+        assert!(!ctx_foreign.has_confirmed_ready_for("demo", 1943, &head, &boss));
     }
 }

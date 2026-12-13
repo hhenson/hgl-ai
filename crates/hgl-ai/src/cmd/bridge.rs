@@ -13,10 +13,7 @@ use hgl_ai_config::{Config, SeatConfig};
 use hgl_ai_gh::Settings;
 use hgl_ai_gh::exec::{GhCli, GhLaunch};
 use hgl_ai_gh::forge::{self, BranchPulls, Forge};
-use hgl_ai_gh::task_pr::{
-    branch_pr_head, confirm_ready, merged_branch, posted_ready, pr_comment_watermark,
-    task_branch_head,
-};
+use hgl_ai_gh::task_pr::{branch_pr_head, merged_branch, posted_ready, task_branch_head};
 use hgl_ai_install::service::{Service, Slot, daemon_pair};
 use hgl_ai_install::{DryRun, Os, RealSystem, System};
 use hgl_ai_proto::Seat;
@@ -873,21 +870,13 @@ impl IssueTitle for GhTitle {
         })
     }
 
-    fn pr_comment_watermark(&self, repo: &str, pr: u64) -> std::result::Result<u64, String> {
-        self.lookup(repo, async move |forge, _| {
-            pr_comment_watermark(forge, repo, pr).await
-        })
-    }
-
     fn posted_ready(
         &self,
         repo: &str,
         branch: &str,
         head: &str,
         seat: &str,
-        known_pr: Option<u64>,
-        after_comment_id: u64,
-        allow_branch_scan: bool,
+        pr_hints: &[u64],
     ) -> std::result::Result<Option<PostedReady>, String> {
         let authors = self
             .settings
@@ -895,48 +884,13 @@ impl IssueTitle for GhTitle {
             .map_err(Clone::clone)?
             .note_authors
             .clone();
+        let hints = pr_hints.to_vec();
         self.lookup(repo, async move |forge, owner| {
-            Ok(posted_ready(
-                forge,
-                owner,
-                &authors,
-                repo,
-                branch,
-                head,
-                seat,
-                known_pr,
-                after_comment_id,
-                allow_branch_scan,
+            Ok(
+                posted_ready(forge, owner, &authors, repo, branch, head, seat, &hints)
+                    .await?
+                    .map(|(pr, head)| PostedReady { pr, head }),
             )
-            .await?
-            .map(|(pr, head, comment_id)| PostedReady {
-                pr,
-                head,
-                comment_id,
-            }))
-        })
-    }
-
-    fn confirm_ready(
-        &self,
-        repo: &str,
-        pr: u64,
-        branch: &str,
-        head: &str,
-        seat: &str,
-        comment_id: u64,
-    ) -> std::result::Result<bool, String> {
-        let authors = self
-            .settings
-            .as_ref()
-            .map_err(Clone::clone)?
-            .note_authors
-            .clone();
-        self.lookup(repo, async move |forge, owner| {
-            confirm_ready(
-                forge, owner, &authors, repo, pr, branch, head, seat, comment_id,
-            )
-            .await
         })
     }
 }

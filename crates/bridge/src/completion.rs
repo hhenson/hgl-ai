@@ -414,7 +414,7 @@ impl<B: BusApi> Bridge<B> {
         // the notice already delivered stands (hgl-ai#89).
         if !matches!(
             out.outcome,
-            Outcome::PrepFailed(_) | Outcome::Blocked(_) | Outcome::Busy(_) | Outcome::Deferred(_)
+            Outcome::PrepFailed(_) | Outcome::Blocked(_) | Outcome::Busy(_)
         ) {
             lock(&seat.prep_told).remove(&r.target);
             lock(&seat.blocked_told).remove(&r.target);
@@ -599,19 +599,6 @@ impl<B: BusApi> Bridge<B> {
                     );
                     self.tell(seat.name(), Kind::Note, r.target.task(), body)
                         .await;
-                }
-            }
-            Outcome::Deferred(why) => {
-                tracing::info!(
-                    target: "hgl_ai_bridge",
-                    seat = %seat.name(),
-                    target = %r.target,
-                    "turn recovery deferred ({why}); retrying after {:?}",
-                    self.opts.hub_retry
-                );
-                let at = Instant::now() + self.opts.hub_retry;
-                for d in newest(ds) {
-                    st.deferred.push((d, at));
                 }
             }
         }

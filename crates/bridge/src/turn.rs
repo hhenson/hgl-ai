@@ -171,9 +171,6 @@ pub enum Outcome {
     Blocked(String),
     /// Another process holds the turn lock (who, as far as known).
     Busy(String),
-    /// Turn-end Ready recovery could not read the forge because a hold is active
-    /// (hgl-ai#1945); keep the deliveries deferred and resume recovery once the hold clears.
-    Deferred(String),
     PrepFailed(String),
     /// The agent can never start as given (`proc::Ended::CannotStart`).
     CannotStart(String),

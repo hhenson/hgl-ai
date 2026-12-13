@@ -447,8 +447,8 @@ impl<B: BusApi> Execution<'_, B> {
             turn_id.clone(),
         );
         let outcome = self.turn_inner(&mut job, &turn_id, &mut draft).await;
-        // A busy or hold-deferred attempt ran no finished turn: the bridge retries it.
-        if draft.capture && !matches!(outcome, Outcome::Busy(_) | Outcome::Deferred(_)) {
+        // A busy attempt ran no turn: the bridge retries it, and it is not a record.
+        if draft.capture && !matches!(outcome, Outcome::Busy(_)) {
             draft.finish(&outcome);
             if let Err(e) = self.bus.turn_put(&draft.record).await {
                 tracing::warn!(seat = %job.seat.name(), turn = %turn_id, "publishing the turn record: {e}");
@@ -1095,41 +1095,6 @@ impl<B: BusApi> Execution<'_, B> {
         // A previous turn's audit lines must never be read as this turn's actions.
         record::reset_audit(&dir);
         let before = if added_author { clean_head(&cwd) } else { None };
-        let trigger_seq = job.notes.iter().map(|(s, _, _)| *s).min().unwrap_or(0);
-        let note_ref = job
-            .notes
-            .iter()
-            .min_by_key(|(seq, _, _)| *seq)
-            .map(|(seq, _, n)| (*seq, n.kind, n.sender.clone()));
-        // hgl-ai#1945: before spawning an implementor turn, resume any persisted pending
-        // Ready recovery (lost-ack / restart / hold-deferred) or reconstruct an owed
-        // Ready from an interrupted attempt of the same trigger; otherwise persist the
-        // pre-turn forge comment watermark so attribution never depends on wall clocks.
-        if seat.config().role == Role::Implementor
-            && let (
-                Some(f),
-                Target::Tree {
-                    task,
-                    review: false,
-                },
-            ) = (file.as_mut(), &job.target)
-            && let Some(outcome) = self
-                .prepare_ready_recovery(
-                    &name,
-                    &dir,
-                    f,
-                    task,
-                    &turn_send,
-                    job,
-                    pr_verdict,
-                    trigger_seq,
-                    &note_ref,
-                    turn_id,
-                )
-                .await
-        {
-            return outcome;
-        }
         // Running from here: the task is valid, its tree ready and its lock ours (hgl-ai#173).
         let _running = self.host.mark_turn(
             &job.seat,
@@ -1282,8 +1247,7 @@ impl<B: BusApi> Execution<'_, B> {
         draft.set_captured(captured);
         draft.add_audit(record::read_audit(&dir));
         // Tracked beside the audit, which is bounded for display (hgl-ai#1864).
-        let mut handed_off =
-            turn_send.handed_on.load(Ordering::Relaxed) || record::left_pending(&dir);
+        let handed_off = turn_send.handed_on.load(Ordering::Relaxed) || record::left_pending(&dir);
         if seat.config().headless
             && !matches!(run.ended, Ended::CannotStart(_) | Ended::SpawnFailed(_))
         {
@@ -1424,12 +1388,10 @@ impl<B: BusApi> Execution<'_, B> {
         {
             self.work_turn_end(&name, &dir, f).await;
         }
-        if let (Some(id), Target::Tree { .. }) = (&parsed.session_id, &job.target) {
-            if let Err(e) = save_session(&dir, &session_key, id) {
-                tracing::warn!(dir = %dir.display(), "saving the session id: {e}");
-            } else if let Some(f) = file.as_mut() {
-                f.sessions.insert(session_key.clone(), id.clone());
-            }
+        if let (Some(id), Target::Tree { .. }) = (&parsed.session_id, &job.target)
+            && let Err(e) = save_session(&dir, &session_key, id)
+        {
+            tracing::warn!(dir = %dir.display(), "saving the session id: {e}");
         }
         // A turn that owes its task an answer (hgl-ai#1864).
         let owes = seat.config().role == Role::Implementor
@@ -1439,61 +1401,29 @@ impl<B: BusApi> Execution<'_, B> {
                     .notes
                     .iter()
                     .any(|(_, _, n)| matches!(n.kind, Kind::Assign | Kind::Sendback)));
-        let silent_before_recovery = (hgl_ai_bridge::adapter::leaves_background_tasks(r.runtime)
-            && !handed_off)
-            .then(|| silent_ending(owes, &run.stderr_tail))
-            .flatten();
-        // hgl-ai#1945: if an implementor turn posted a standing Ready comment on its PR
-        // at the pushed head without confirming a Ready handoff for that PR and head,
-        // send the fenced Ready note with a stable msg_id, defer under a forge hold, or
-        // fail naming the lookup/send failure.
-        let mut ready_send_error: Option<String> = None;
-        let mut ready_deferred: Option<String> = None;
-        if run.reaped
+        // hgl-ai#1945: check local push state under the turn lock for otherwise-successful
+        // implementor task turns, then run any hold/forge verification after releasing the lock.
+        let push_check = if run.reaped
             && matches!(run.ended, Ended::Exited(_))
             && parsed.success(exited_ok)
             && rollback_error.is_none()
             && seat.config().role == Role::Implementor
-            && let (
-                Some(f),
-                Target::Tree {
-                    task,
-                    review: false,
-                },
-            ) = (file.as_mut(), &job.target)
+            && let (Some(f), Target::Tree { review: false, .. }) = (file.as_ref(), &job.target)
         {
-            match self
-                .recover_posted_ready(
-                    &name,
-                    &dir,
-                    f,
-                    task,
-                    &turn_send,
-                    job,
-                    trigger_seq,
-                    false,
-                    silent_before_recovery.map(String::from),
-                )
-                .await
-            {
-                ReadyRecovery::Recovered => {
-                    handed_off = true;
-                }
-                ReadyRecovery::AlreadyConfirmed
-                | ReadyRecovery::NonePosted
-                | ReadyRecovery::Withdrawn => {}
-                ReadyRecovery::Deferred(why) => {
-                    ready_deferred = Some(why);
-                }
-                ReadyRecovery::Failed(why) => {
-                    ready_send_error = Some(why);
-                }
-            }
-        }
+            Some(turn_send.check_push_state(f).await)
+        } else {
+            None
+        };
         if !run.reaped {
             tracing::error!(seat = %name, "a process of the turn survived; the turn lock stays held by it");
         }
         drop(held);
+        let ready_check_error = if let (Some(push_state), Some(f)) = (push_check, file.as_ref()) {
+            self.check_unconfirmed_ready(&name, f, &turn_send, &job.notes, push_state)
+                .await
+        } else {
+            None
+        };
         let quota =
             matches!(run.ended, Ended::Exited(_)) && parsed.quota && !parsed.success(exited_ok);
         if !matches!(
@@ -1586,9 +1516,7 @@ impl<B: BusApi> Execution<'_, B> {
                 Outcome::PrepFailed(rollback_error.unwrap())
             }
             Ended::Exited(_) if parsed.success(exited_ok) => {
-                if let Some(why) = ready_deferred {
-                    Outcome::Deferred(why)
-                } else if let Some(why) = ready_send_error {
+                if let Some(why) = ready_check_error {
                     fail(why.clone(), Ending::NoHandoff { why }, None)
                 } else if let Some(why) = silent {
                     fail(why.into(), Ending::NoHandoff { why: why.into() }, None)
@@ -1653,477 +1581,133 @@ impl<B: BusApi> Execution<'_, B> {
         controller.clone()
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn prepare_ready_recovery(
+    /// At an otherwise successful implementor task turn end, check whether a standing fleet
+    /// `Ready` comment on the open same-repository branch PR at the pushed head lacks a
+    /// hub-confirmed matching Ready note send in this turn (hgl-ai#1945).
+    ///
+    /// Returns `Some(why)` for `Ending::NoHandoff` when a standing Ready is unconfirmed or
+    /// when verification is blocked (active forge hold), ambiguous, or fails; returns `None`
+    /// to preserve ordinary behavior when no Ready qualifies or a matching Ready was confirmed.
+    async fn check_unconfirmed_ready(
         &self,
         name: &Seat,
-        dir: &Path,
-        f: &mut hgl_ai_tree::TaskFile,
-        task: &TaskKey,
+        f: &hgl_ai_tree::TaskFile,
         turn_send: &crate::note_send::TurnContext,
-        job: &Job,
-        pr_verdict: bool,
-        trigger_seq: u64,
-        note_ref: &Option<(u64, Kind, Seat)>,
-        turn_id: &str,
-    ) -> Option<Outcome> {
-        let fail_outcome = |why: String, f: &hgl_ai_tree::TaskFile| {
-            Outcome::Failed(Box::new(Failure {
-                why: why.clone(),
-                ending: Ending::NoHandoff { why },
-                cause: None,
-                progress: tree_progress(f),
-                note: note_ref.clone(),
-                task: Some(task.clone()),
-                turn_id: turn_id.to_string(),
-            }))
-        };
-        // 1. Resume any pending Ready recovery persisted before hub send or lost ack.
-        if let Some(pending) = f.pending_ready.clone() {
-            match self
-                .finish_pending_ready(name, dir, f, task, turn_send, job, &pending)
-                .await
-            {
-                ReadyRecovery::Recovered => return Some(Outcome::Clean),
-                ReadyRecovery::Deferred(why) => return Some(Outcome::Deferred(why)),
-                ReadyRecovery::Failed(why) => return Some(fail_outcome(why, f)),
-                ReadyRecovery::Withdrawn
-                | ReadyRecovery::AlreadyConfirmed
-                | ReadyRecovery::NonePosted => {}
-            }
-        }
-        // 2. Redelivery / hold-deferred retry of the same trigger: preserve the original
-        //    pre-turn watermark and check whether the previous attempt already posted Ready.
-        if let Some(baseline) = f.ready_baseline.clone()
-            && baseline.seq == trigger_seq
-        {
-            if job.hold.is_some() {
-                if baseline.deferred_head.is_some() {
-                    return Some(Outcome::Deferred(
-                        "forge hold active; Ready recovery deferred".into(),
-                    ));
-                }
-                return None;
-            }
-            match self
-                .recover_posted_ready(
-                    name,
-                    dir,
-                    f,
-                    task,
-                    turn_send,
-                    job,
-                    trigger_seq,
-                    true,
-                    baseline.deferred_silent.clone(),
-                )
-                .await
-            {
-                ReadyRecovery::Recovered => return Some(Outcome::Clean),
-                ReadyRecovery::Deferred(why) => return Some(Outcome::Deferred(why)),
-                ReadyRecovery::Failed(why) => return Some(fail_outcome(why, f)),
-                ReadyRecovery::Withdrawn
-                | ReadyRecovery::NonePosted
-                | ReadyRecovery::AlreadyConfirmed => {
-                    if baseline.deferred_head.is_some() {
-                        f.ready_baseline = None;
-                        let _ = hgl_ai_tree::write_task(dir, f);
-                        return Some(match baseline.deferred_silent {
-                            Some(why) => fail_outcome(why, f),
-                            None => Outcome::Clean,
-                        });
-                    }
-                    return None;
-                }
-            }
-        }
-        // 3. New turn: snapshot the pre-turn forge comment watermark for any known PR so
-        //    attribution uses monotonic forge comment ids instead of wall clocks.
-        let known_pr = f
-            .ready_pr
-            .or_else(|| unique_named_pr(&job.notes, &task.repo))
-            .or_else(|| pr_verdict.then_some(task.issue));
-        let mut comment_id = if known_pr.is_some() && f.ready_pr == known_pr {
-            f.ready_comment_id.unwrap_or(0)
-        } else {
-            0
-        };
-        if let Some(pr) = known_pr
-            && job.hold.is_none()
-        {
-            let lookup = self.deps.title.clone();
-            let repo = task.repo.clone();
-            match tokio::task::spawn_blocking(move || lookup.pr_comment_watermark(&repo, pr)).await
-            {
-                Ok(Ok(wm)) => {
-                    comment_id = comment_id.max(wm);
-                    f.ready_pr = Some(pr);
-                    f.ready_comment_id = Some(comment_id);
-                }
-                Ok(Err(e)) => {
-                    tracing::warn!(
-                        seat = %name,
-                        task = %task,
-                        pr,
-                        error = %single_line(&e, 240),
-                        "pre-turn: could not snapshot PR comment watermark"
-                    );
-                }
-                Err(e) => {
-                    tracing::warn!(seat = %name, task = %task, pr, "pre-turn: watermark task failed: {e}");
-                }
-            }
-        }
-        let before_head = turn_send.tree_head().await.ok();
-        f.ready_baseline = Some(hgl_ai_proto::task_tree::ReadyBaseline {
-            seq: trigger_seq,
-            pr: known_pr,
-            comment_id,
-            head: before_head,
-            deferred_head: None,
-            deferred_silent: None,
-        });
-        if let Err(e) = hgl_ai_tree::write_task(dir, f) {
-            tracing::warn!(seat = %name, task = %task, "persisting ready baseline: {e}");
-        }
-        None
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn recover_posted_ready(
-        &self,
-        name: &Seat,
-        dir: &Path,
-        f: &mut hgl_ai_tree::TaskFile,
-        task: &TaskKey,
-        turn_send: &crate::note_send::TurnContext,
-        job: &Job,
-        trigger_seq: u64,
-        is_pre_turn: bool,
-        deferred_silent: Option<String>,
-    ) -> ReadyRecovery {
-        let baseline = f.ready_baseline.clone();
-        let keep_baseline_on_none =
-            is_pre_turn && baseline.as_ref().is_none_or(|b| b.deferred_head.is_none());
-        let clear_baseline = |f: &mut hgl_ai_tree::TaskFile| {
-            if !keep_baseline_on_none && f.ready_baseline.take().is_some() {
-                let _ = hgl_ai_tree::write_task(dir, f);
-            }
-        };
-        let head = match turn_send.check_push_state(f).await {
+        notes: &[(u64, u64, Note)],
+        push_state: Result<crate::note_checks::PushState, String>,
+    ) -> Option<String> {
+        let recipient = self.ready_recipient(&f.repo, &turn_send.controller);
+        let branch_label = f
+            .branch
+            .as_deref()
+            .filter(|b| !b.is_empty())
+            .unwrap_or("unknown");
+        let head = match push_state {
             Ok(crate::note_checks::PushState::Pushed(head)) => head,
-            Ok(crate::note_checks::PushState::NotPushed) => {
-                clear_baseline(f);
-                return ReadyRecovery::NonePosted;
-            }
+            Ok(crate::note_checks::PushState::NotPushed) => return None,
             Err(why) => {
-                return ReadyRecovery::Failed(format!(
-                    "no handoff: could not verify pushed head for Ready recovery: {}",
-                    single_line(&why, 240)
+                let hints = collect_pr_hints(&f.repo, f.issue, &self.cfg.github.owner, notes, &[]);
+                return Some(format!(
+                    "Ready send unverified for {}#{} (branch {branch_label}, recipient {recipient}{}): {}",
+                    f.repo,
+                    f.issue,
+                    format_pr_hints(&f.repo, f.issue, &hints),
+                    single_line(&why, 200),
                 ));
             }
         };
-        let Some(branch) = f.branch.clone().filter(|b| !b.is_empty()) else {
-            clear_baseline(f);
-            return ReadyRecovery::NonePosted;
-        };
-        let known_pr = f
-            .ready_pr
-            .or_else(|| baseline.as_ref().and_then(|b| b.pr))
-            .or_else(|| unique_named_pr(&job.notes, &task.repo));
-        if turn_send.has_confirmed_ready_for_known(known_pr, &head) {
-            clear_baseline(f);
-            return ReadyRecovery::AlreadyConfirmed;
-        }
-        if job.hold.is_some() {
-            let mut b = baseline.unwrap_or(hgl_ai_proto::task_tree::ReadyBaseline {
-                seq: trigger_seq,
-                pr: known_pr,
-                comment_id: if known_pr.is_some() && f.ready_pr == known_pr {
-                    f.ready_comment_id.unwrap_or(0)
+        let branch = f.branch.clone().filter(|b| !b.is_empty())?;
+        let confirmed_prs = turn_send.confirmed_ready_prs_for(&f.repo, &head);
+        let hints = collect_pr_hints(
+            &f.repo,
+            f.issue,
+            &self.cfg.github.owner,
+            notes,
+            &confirmed_prs,
+        );
+        let hints_text = format_pr_hints(&f.repo, f.issue, &hints);
+        // Recheck the current hold right before any forge call; skip forge under hold.
+        match self.bus.state_get("hold").await {
+            Ok(Some(hold)) => {
+                let reason = if hold.trim().is_empty() {
+                    "set".to_string()
                 } else {
-                    0
-                },
-                head: None,
-                deferred_head: None,
-                deferred_silent: None,
-            });
-            b.deferred_head = Some(head);
-            b.deferred_silent = deferred_silent;
-            f.ready_baseline = Some(b);
-            if let Err(e) = hgl_ai_tree::write_task(dir, f) {
-                return ReadyRecovery::Failed(format!(
-                    "no handoff: could not persist deferred Ready recovery under forge hold: {e}"
-                ));
-            }
-            return ReadyRecovery::Deferred("forge hold active; Ready recovery deferred".into());
-        }
-        let after_comment_id = match known_pr {
-            Some(pr) => {
-                let from_baseline = baseline
-                    .as_ref()
-                    .filter(|b| b.pr == Some(pr))
-                    .map_or(0, |b| b.comment_id);
-                let from_task = if f.ready_pr == Some(pr) {
-                    f.ready_comment_id.unwrap_or(0)
-                } else {
-                    0
+                    single_line(&hold, 120)
                 };
-                from_baseline.max(from_task)
+                return Some(format!(
+                    "Ready send unverified for {}#{} at {head} (branch {branch}, recipient {recipient}{hints_text}): forge hold active ({reason})",
+                    f.repo, f.issue,
+                ));
             }
-            None => 0,
-        };
-        let allow_branch_scan = known_pr.is_none()
-            && (baseline
-                .as_ref()
-                .and_then(|b| b.head.as_deref())
-                .is_some_and(|before| before != head.as_str())
-                || head != f.start);
+            Err(e) => {
+                return Some(format!(
+                    "Ready send unverified for {}#{} at {head} (branch {branch}, recipient {recipient}{hints_text}): cannot read hold state ({})",
+                    f.repo,
+                    f.issue,
+                    single_line(&e.to_string(), 120),
+                ));
+            }
+            Ok(None) => {}
+        }
         let lookup = self.deps.title.clone();
-        let repo = task.repo.clone();
+        let repo = f.repo.clone();
+        let branch_for_lookup = branch.clone();
         let head_for_lookup = head.clone();
         let seat_name = name.as_str().to_string();
+        let hints_for_lookup = hints.clone();
         let found = tokio::task::spawn_blocking(move || {
             lookup.posted_ready(
                 &repo,
-                &branch,
+                &branch_for_lookup,
                 &head_for_lookup,
                 &seat_name,
-                known_pr,
-                after_comment_id,
-                allow_branch_scan,
+                &hints_for_lookup,
             )
         })
         .await;
         let posted = match found {
             Ok(Ok(Some(posted))) => posted,
-            Ok(Ok(None)) => {
-                clear_baseline(f);
-                return ReadyRecovery::NonePosted;
-            }
+            Ok(Ok(None)) => return None,
             Ok(Err(e)) => {
                 tracing::warn!(
                     seat = %name,
-                    task = %task,
+                    task = %f.task(),
                     head = %head,
                     error = %single_line(&e, 240),
-                    "turn end: could not check for a posted Ready comment"
+                    "turn end: could not check for a standing Ready comment"
                 );
-                return ReadyRecovery::Failed(format!(
-                    "no handoff: checking for a posted Ready comment at {} failed: {}",
-                    &head[..8.min(head.len())],
-                    single_line(&e, 240),
+                return Some(format!(
+                    "Ready send unverified for {}#{} at {head} (branch {branch}, recipient {recipient}{hints_text}): {}",
+                    f.repo,
+                    f.issue,
+                    single_line(&e, 200),
                 ));
             }
             Err(e) => {
                 tracing::warn!(
                     seat = %name,
-                    task = %task,
-                    "turn end: posted Ready check failed: {e}"
+                    task = %f.task(),
+                    "turn end: standing Ready check failed: {e}"
                 );
-                return ReadyRecovery::Failed(format!(
-                    "no handoff: checking for a posted Ready comment failed: {}",
-                    single_line(&e.to_string(), 240),
+                return Some(format!(
+                    "Ready send unverified for {}#{} at {head} (branch {branch}, recipient {recipient}{hints_text}): {}",
+                    f.repo,
+                    f.issue,
+                    single_line(&e.to_string(), 200),
                 ));
             }
         };
-        f.ready_pr = Some(posted.pr);
-        if turn_send.has_confirmed_ready_for(posted.pr, &posted.head) {
-            f.ready_comment_id = Some(f.ready_comment_id.unwrap_or(0).max(posted.comment_id));
-            f.ready_baseline = None;
-            let _ = hgl_ai_tree::write_task(dir, f);
-            return ReadyRecovery::AlreadyConfirmed;
+        if turn_send.has_confirmed_ready_for(&f.repo, posted.pr, &posted.head, &recipient) {
+            return None;
         }
-        let recipient = self.ready_recipient(&task.repo, &turn_send.controller);
-        let msg_id = ready_recovery_msg_id(
-            name,
-            &task.repo,
-            task.issue,
-            posted.pr,
-            &posted.head,
-            posted.comment_id,
-        );
-        let body = format!(
-            "[{}] ({}) Ready: {}#{} at {} (family {}, model {})\n\
-             Ready comment {} posted on {}#{} at {} (task #{}); handoff note sent by \
-             bridge at turn end.",
-            turn_send.runtime,
-            name,
-            task.repo,
-            posted.pr,
-            posted.head,
-            turn_send.family,
-            turn_send.model,
-            posted.comment_id,
-            task.repo,
-            posted.pr,
-            posted.head,
-            task.issue,
-        );
-        let pending = hgl_ai_proto::task_tree::PendingReady {
-            pr: posted.pr,
-            head: posted.head,
-            comment_id: posted.comment_id,
-            msg_id,
-            recipient,
-            body,
-            floor: trigger_seq.max(1),
+        let confirmed = match turn_send.confirmed_ready_summary() {
+            Some(summary) => format!("this turn confirmed {summary}"),
+            None => "this turn confirmed no matching Ready".to_string(),
         };
-        f.pending_ready = Some(pending.clone());
-        if let Err(e) = hgl_ai_tree::write_task(dir, f) {
-            return ReadyRecovery::Failed(format!(
-                "no handoff: PR {}#{} has a Ready comment at {}, but persisting recovery state failed: {e}",
-                task.repo,
-                pending.pr,
-                &pending.head[..8.min(pending.head.len())],
-            ));
-        }
-        self.finish_pending_ready(name, dir, f, task, turn_send, job, &pending)
-            .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn finish_pending_ready(
-        &self,
-        name: &Seat,
-        dir: &Path,
-        f: &mut hgl_ai_tree::TaskFile,
-        task: &TaskKey,
-        turn_send: &crate::note_send::TurnContext,
-        job: &Job,
-        pending: &hgl_ai_proto::task_tree::PendingReady,
-    ) -> ReadyRecovery {
-        // Reconcile retained publication first (covers lost ack beyond the duplicate window).
-        match self
-            .bus
-            .retained_note(&pending.recipient, pending.floor.max(1), &pending.msg_id)
-            .await
-        {
-            Ok(Some(_seq)) => {
-                f.ready_pr = Some(pending.pr);
-                f.ready_comment_id = Some(f.ready_comment_id.unwrap_or(0).max(pending.comment_id));
-                f.pending_ready = None;
-                f.ready_baseline = None;
-                let _ = hgl_ai_tree::write_task(dir, f);
-                return ReadyRecovery::Recovered;
-            }
-            Ok(None) => {}
-            Err(e) => {
-                return ReadyRecovery::Failed(format!(
-                    "no handoff: checking retained Ready note for {}#{} failed: {}",
-                    task.repo,
-                    pending.pr,
-                    single_line(&e.to_string(), 240),
-                ));
-            }
-        }
-        if job.hold.is_some() {
-            return ReadyRecovery::Deferred(
-                "forge hold active while confirming pending Ready recovery".into(),
-            );
-        }
-        match turn_send.check_push_state(f).await {
-            Ok(crate::note_checks::PushState::Pushed(head))
-                if head.eq_ignore_ascii_case(&pending.head) => {}
-            Ok(_) => {
-                f.ready_pr = Some(pending.pr);
-                f.ready_comment_id = Some(f.ready_comment_id.unwrap_or(0).max(pending.comment_id));
-                f.pending_ready = None;
-                f.ready_baseline = None;
-                let _ = hgl_ai_tree::write_task(dir, f);
-                return ReadyRecovery::Withdrawn;
-            }
-            Err(why) => {
-                return ReadyRecovery::Failed(format!(
-                    "no handoff: could not verify pushed head for Ready recovery: {}",
-                    single_line(&why, 240)
-                ));
-            }
-        }
-        let Some(branch) = f.branch.clone().filter(|b| !b.is_empty()) else {
-            f.pending_ready = None;
-            f.ready_baseline = None;
-            let _ = hgl_ai_tree::write_task(dir, f);
-            return ReadyRecovery::Withdrawn;
-        };
-        // Fence immediately before hub publication: PR must still be open at exact head and
-        // `comment_id` must still be the standing Ready (not withdrawn by a same-head sendback).
-        let lookup = self.deps.title.clone();
-        let repo = task.repo.clone();
-        let pr = pending.pr;
-        let head = pending.head.clone();
-        let seat_name = name.as_str().to_string();
-        let comment_id = pending.comment_id;
-        let confirmed = tokio::task::spawn_blocking(move || {
-            lookup.confirm_ready(&repo, pr, &branch, &head, &seat_name, comment_id)
-        })
-        .await;
-        match confirmed {
-            Ok(Ok(true)) => {}
-            Ok(Ok(false)) => {
-                tracing::info!(
-                    seat = %name,
-                    task = %task,
-                    pr = pending.pr,
-                    head = %pending.head,
-                    comment_id = pending.comment_id,
-                    "Ready recovery fenced: PR closed, moved, or Ready comment withdrawn before send"
-                );
-                f.ready_pr = Some(pending.pr);
-                f.ready_comment_id = Some(f.ready_comment_id.unwrap_or(0).max(pending.comment_id));
-                f.pending_ready = None;
-                f.ready_baseline = None;
-                let _ = hgl_ai_tree::write_task(dir, f);
-                return ReadyRecovery::Withdrawn;
-            }
-            Ok(Err(e)) => {
-                return ReadyRecovery::Failed(format!(
-                    "no handoff: could not confirm posted Ready comment on {}#{} at {}: {}",
-                    task.repo,
-                    pending.pr,
-                    &pending.head[..8.min(pending.head.len())],
-                    single_line(&e, 240),
-                ));
-            }
-            Err(e) => {
-                return ReadyRecovery::Failed(format!(
-                    "no handoff: confirming posted Ready comment on {}#{} failed: {}",
-                    task.repo,
-                    pending.pr,
-                    single_line(&e.to_string(), 240),
-                ));
-            }
-        }
-        match turn_send
-            .publish_recovered_ready(self.bus, f, pending)
-            .await
-        {
-            Ok(published) => {
-                tracing::info!(
-                    seat = %name,
-                    task = %task,
-                    pr = pending.pr,
-                    head = %pending.head,
-                    comment_id = pending.comment_id,
-                    published,
-                    "turn end: delivered Ready handoff note for PR comment"
-                );
-                f.ready_pr = Some(pending.pr);
-                f.ready_comment_id = Some(f.ready_comment_id.unwrap_or(0).max(pending.comment_id));
-                f.pending_ready = None;
-                f.ready_baseline = None;
-                let _ = hgl_ai_tree::write_task(dir, f);
-                ReadyRecovery::Recovered
-            }
-            Err(e) => ReadyRecovery::Failed(format!(
-                "no handoff: PR {}#{} has a Ready comment at {}, but sending the Ready handoff \
-                 note failed: {}",
-                task.repo,
-                pending.pr,
-                &pending.head[..8.min(pending.head.len())],
-                single_line(&e, 240),
-            )),
-        }
+        Some(format!(
+            "standing Ready on {}#{} at {}: missing or unconfirmed Ready note send to {recipient} ({confirmed})",
+            f.repo, posted.pr, posted.head,
+        ))
     }
 
     /// The rule a passing cause is retried by, if the configuration writes one
@@ -2133,33 +1717,92 @@ impl<B: BusApi> Execution<'_, B> {
     }
 }
 
-/// Outcome of checking or finishing turn-end Ready recovery (hgl-ai#1945).
-enum ReadyRecovery {
-    Recovered,
-    AlreadyConfirmed,
-    NonePosted,
-    Withdrawn,
-    Deferred(String),
-    Failed(String),
-}
-
-fn unique_named_pr(notes: &[(u64, u64, Note)], repo: &str) -> Option<u64> {
-    let prs = named_prs(notes, repo);
-    (prs.len() == 1).then(|| prs[0])
-}
-
-fn ready_recovery_msg_id(
-    seat: &Seat,
+/// Bounded candidate PR hints for turn-end Ready verification, ordered from most specific
+/// (PRs positively named in this turn's confirmed Ready notes, then distinct PR refs from
+/// trigger notes, then the task number itself for PR-numbered tasks).
+fn collect_pr_hints(
     repo: &str,
     issue: u64,
-    pr: u64,
-    head: &str,
-    comment_id: u64,
-) -> String {
-    format!(
-        "ready-recovery-{seat}-{repo}-{issue}-{pr}-{}-{comment_id}",
-        &head[..12.min(head.len())]
-    )
+    owner: &str,
+    notes: &[(u64, u64, Note)],
+    confirmed_prs: &[u64],
+) -> Vec<u64> {
+    const MAX_HINTS: usize = 4;
+    let mut out = Vec::new();
+    let mut push = |n: u64| {
+        if n > 0 && out.len() < MAX_HINTS && !out.contains(&n) {
+            out.push(n);
+        }
+    };
+    for &pr in confirmed_prs {
+        push(pr);
+    }
+    for (_, _, note) in notes {
+        for n in extract_repo_pr_refs(&note.body, owner, repo) {
+            if n != issue {
+                push(n);
+            }
+        }
+    }
+    push(issue);
+    out
+}
+
+fn extract_repo_pr_refs(body: &str, expected_owner: &str, expected_repo: &str) -> Vec<u64> {
+    let want_repo = hgl_ai_proto::repo_key(expected_repo);
+    let mut out = Vec::new();
+    for raw in body.split_whitespace() {
+        let token = raw.trim_matches(|c: char| {
+            matches!(
+                c,
+                '(' | ')' | '[' | ']' | ',' | ';' | '.' | ':' | '\'' | '"'
+            )
+        });
+        let Some((repo_part, num_part)) = token.split_once('#') else {
+            continue;
+        };
+        let Ok(n) = num_part.parse::<u64>() else {
+            continue;
+        };
+        if n == 0 {
+            continue;
+        }
+        if !repo_part.is_empty() {
+            let bare = match repo_part.split_once('/') {
+                Some((owner_part, repo_only)) => {
+                    if owner_part.is_empty()
+                        || repo_only.contains('/')
+                        || !owner_part.eq_ignore_ascii_case(expected_owner)
+                    {
+                        continue;
+                    }
+                    repo_only
+                }
+                None => repo_part,
+            };
+            if hgl_ai_proto::repo_key(bare) != want_repo {
+                continue;
+            }
+        }
+        if !out.contains(&n) {
+            out.push(n);
+        }
+    }
+    out
+}
+
+fn format_pr_hints(repo: &str, issue: u64, hints: &[u64]) -> String {
+    let extra: Vec<_> = hints
+        .iter()
+        .copied()
+        .filter(|&n| n != issue)
+        .map(|n| format!("{repo}#{n}"))
+        .collect();
+    if extra.is_empty() {
+        String::new()
+    } else {
+        format!(", hints {}", extra.join(", "))
+    }
 }
 
 /// Why a turn that ended well with no handoff is still a failure: the runtime stopped
@@ -2409,10 +2052,6 @@ mod tests {
             assign_done_seq: None,
             sequence_start: None,
             local_branch: None,
-            ready_pr: None,
-            ready_comment_id: None,
-            ready_baseline: None,
-            pending_ready: None,
         };
         hgl_ai_tree::write_task(dir.path(), &task).unwrap();
         // The masker a provider launch builds: every secret-shaped value of the provider

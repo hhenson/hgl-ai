@@ -143,7 +143,6 @@ struct Inner {
     turns: Mutex<Vec<hgl_ai_proto::turns::TurnRecord>>,
     usage: Mutex<Vec<UsageRecord>>,
     state: Mutex<HashMap<String, String>>,
-    state_countdown: Mutex<HashMap<String, usize>>,
     /// Hub events published through [`BusApi::publish_event`], with their sequence and
     /// publish time.
     events_published: Mutex<Vec<(u64, chrono::DateTime<chrono::Utc>, hgl_ai_proto::Event)>>,
@@ -791,13 +790,6 @@ impl FakeBus {
 
     pub fn clear_state(&self, k: &str) {
         g(&self.0.state).remove(k);
-        g(&self.0.state_countdown).remove(k);
-    }
-
-    #[cfg(feature = "integration-tests")]
-    pub fn set_state_for_reads(&self, k: &str, v: &str, reads: usize) {
-        g(&self.0.state).insert(k.into(), v.into());
-        g(&self.0.state_countdown).insert(k.into(), reads);
     }
 
     pub fn completed_assignment(&self, seat: &Seat, task: &TaskKey) -> Option<u64> {
@@ -1477,17 +1469,7 @@ impl BusApi for FakeBus {
             return Err(no_responders());
         }
         drop(failures);
-        let value = g(&self.0.state).get(key).cloned();
-        let mut counts = g(&self.0.state_countdown);
-        if let Some(remaining) = counts.get_mut(key) {
-            if *remaining <= 1 {
-                counts.remove(key);
-                g(&self.0.state).remove(key);
-            } else {
-                *remaining -= 1;
-            }
-        }
-        Ok(value)
+        Ok(g(&self.0.state).get(key).cloned())
     }
     async fn state_put(&self, key: &str, value: &str) -> Result<()> {
         if self.0.state_down.load(Ordering::SeqCst) {
