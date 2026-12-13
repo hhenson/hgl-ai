@@ -508,7 +508,7 @@ fn ready_run(d: &Dispatch, run: &hgl_ai_proto::build::Summary) -> bool {
 /// it and whenever its sender stopped (its dispatch intent is written before the send).
 ///
 /// Reads per look: one listing of `gate.build.`, one run read per at-Ready dispatch, one
-/// forge read per pull request with such a build, and one dispatch read and CAS per
+/// forge read per pull request with such a build, and one dispatch read, CAS and forge recheck per
 /// cancellation. A cancellation that failed is left for the next look.
 ///
 /// A landing's job is never cancelled. A landing takes a pair over by writing the dispatch
@@ -588,10 +588,15 @@ async fn cancel_obsolete<P: Ports>(at: &Look<'_, P>) -> Result<()> {
             }
             let result = async {
                 at.ports.before_cancel().await?;
+                let current = at.ports.pull(repo, pr).await?;
+                if current.open != pull.open || current.head != pull.head {
+                    return Ok(());
+                }
                 let reason =
                     moved.then(|| format!("superseded by a Ready at {}", &pull.head[..12]));
                 store::cancel(at.bus, &id, reason.as_deref(), |run| ready_run(&d, run))
                     .await
+                    .map(drop)
                     .map_err(super::store_err)
             }
             .await;

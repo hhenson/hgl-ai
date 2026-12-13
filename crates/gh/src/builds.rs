@@ -1212,6 +1212,9 @@ async fn resolve(
                 .chain(request::missing_sdk(&reason).map(str::to_owned))
                 .collect();
             match reason.as_str() {
+                // A requested stop loses one attempt, regardless of any
+                // SDK information left by that attempt or a prior one.
+                why if store::requested_stop(why) => {}
                 // A spent retry without its final summary cannot show it lacked no SDK,
                 // whatever its first reason, a cache miss included (r22).
                 _ if sdk_retried && done.is_none() => {
@@ -1232,7 +1235,6 @@ async fn resolve(
                 }
                 store::CARGO_CACHE_MISS => avoid = Some(label),
                 store::ABANDONED | store::CANCELLED => {}
-                why if store::requested_stop(why) => {}
                 _ if moved || train || memory.as_ref().is_some_and(|a| a.id == id) => {
                     return Ok(VerdictState::NotRun(reason));
                 }

@@ -598,12 +598,18 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     says what is left. The requester can run `hgl-ai build cancel ID` on its
     own builder jobs. A controller or console hub credential can cancel any job.
     A queued job becomes `not-run` atomically. If the builder claimed it first,
-    the command records the request and caller on `run.<id>`. The builder watches
+    the command records the request and caller on `run.<id>`. A builder advertises
+    running stops on each claim and progress write with `stop_delivery`. During
+    upgrades the command refuses running stops on older builders. The builder watches
     that key, signals active step process groups and waits for cleanup. It publishes
     `stopped` with reason `cancelled by <seat>` and releases the slot. An earlier
-    failed step keeps the result `fail`. A requested stop survives redelivery.
-    The builder fences publication on the same revision before writing a verdict
-    or completion. A later request is refused. Use `build wait ID` for the result.
+    failed step of this job keeps the result `fail`. On redelivery the builder
+    recovers its own steps from the matching delivery's local status file.
+    Sleep grace expiry settles a pending stop without asking another builder.
+    The builder saves the result locally or, if that fails, in the builder-only
+    `completion.pending.<delivery>` key. It then fences publication on the run
+    revision before writing a verdict or completion. A later request is refused.
+    Use `build wait ID` for the result.
     Foreground builds stop with their turn or a signal.
     On the host that ran a foreground or native builder job, use
     `hgl-ai build stop --stale ID` to close a confirmed orphan without waiting for
@@ -727,7 +733,7 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     `at_ready`. `HGL_STATE/coord.atready` claims the head by compare-and-set before the
     ask, so a redelivered Ready, two coordinators or a restart start one build (PC-10,
     PC-11). A Ready older than 6 h is left to the controller. Each look checks
-    the forge once per PR with a queued or running Ready dispatch. A new PR
+    the forge for each PR with a queued or running Ready dispatch. A new PR
     head cancels the coordinator's Ready jobs for the old head. A running one
     ends `stopped` with reason `superseded by a Ready at <12-digit head>`.
     A stopped gate writes `not-run` with its reason. A gate that still needs
@@ -735,7 +741,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     A closure still cancels only queued Ready jobs. A landing marks its dispatch
     `at_ready` false before sending. The coordinator checks the dispatch revision
     with a compare-and-set before cancellation, so a takeover wins or the landing
-    asks for its own job. The next look retries failed cancellations.
+    asks for its own job. After that fence the coordinator rechecks the PR
+    head and open state before each stop. The next look retries failed cancellations.
     A builder starts the jobs it holds that are not `at_ready`
     first, so a landing's build is never behind one asked at Ready; a landing that finds
     the pair's build queued as `at_ready` cancels it and asks as its own, and waits for

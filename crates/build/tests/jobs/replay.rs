@@ -179,9 +179,11 @@ async fn a_refused_reply_still_delivers_the_notification() {
 }
 
 async fn failed_save(block_marker: bool) {
+    use hgl_ai_proto::build::{BuildCompletion, completion_delivery_key};
     let Some(mut r) = Rig::start().await else {
         return;
     };
+    r.halt().await;
     let mut job = r.job("20261212-150005-eeeeee", &r.heads[0]);
     job.notify = Some(Seat::new("w5").unwrap());
     let dir = r.lane.logs.join(&job.id);
@@ -192,6 +194,25 @@ async fn failed_save(block_marker: bool) {
         std::fs::create_dir(dir.join("publishing")).unwrap();
     }
     r.send(&job).await;
+    let delivery = take_as_former(&r, &job.id).await;
+    let seq = delivery.seq;
+    let pause = r.bus.pause_write_fixture(&completion_delivery_key(seq), 0);
+    delivery.nak(Duration::ZERO).await.unwrap();
+    let (stop, svc) = r.second();
+    r.stop = stop;
+    r.svc = Some(svc);
+    // With no local summary, refusing a stop already owes a durable answer
+    // even though the completion write is still in flight.
+    pause.wait().await;
+    let candidate = r.bus.build_get(&format!("completion.pending.{seq}")).await;
+    let late = store::cancel(&r.bus, &job.id, Some("cancelled by w1"), |_| true).await;
+    pause.wait().await;
+    assert!(late.unwrap_err().to_string().contains("already ended"));
+    let candidate: BuildCompletion =
+        serde_json::from_slice(&candidate.unwrap().unwrap().value).unwrap();
+    assert_eq!(candidate.delivery, seq);
+    assert_eq!(candidate.job, job);
+    assert_eq!(candidate.summary.status, BuildStatus::Pass);
     assert_eq!(r.receipt(&job.id).await.status, BuildStatus::Pass);
     r.halt().await;
     assert!(r.last_seq("w5").await.is_some());
@@ -254,6 +275,15 @@ async fn a_handoff_during_publication_retires_the_old_delivery() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn failed_local_save_with_written_completion_recovers_after_restart() {
+    restart_after_failed_save(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_local_save_with_only_the_publication_fence_recovers_after_restart() {
+    restart_after_failed_save(true).await;
+}
+
+async fn restart_after_failed_save(pending: bool) {
     use hgl_ai_proto::build::{
         BUILD_COMPLETION_VERSION, BuildCompletion, RunRecord, completion_delivery_key,
         completion_digest, run_key,
@@ -274,16 +304,15 @@ async fn failed_local_save_with_written_completion_recovers_after_restart() {
     r.send(&job).await;
     let d = take_as_former(&r, &job.id).await;
 
-    // Simulate a crash after failed local final save and durable completion.<seq> create,
-    // before the terminal run.<id> CAS could run.
+    // Crash after the fence, either side of committing completion.<seq>.
     let dir = r.lane.logs.join(&job.id);
     std::fs::create_dir_all(dir.join("summary.json.tmp")).unwrap();
     std::fs::write(dir.join("request.json"), serde_json::to_vec(&job).unwrap()).unwrap();
     let mut running = hgl_ai_build::request::queued(&job, &r.lane.record());
     running.status = BuildStatus::Running;
-    store::run_put(&r.bus, &running).await.unwrap();
-
     let mut saved = running.clone();
+    running.reason = Some("publishing build result".into());
+    store::run_put(&r.bus, &running).await.unwrap();
     saved.status = BuildStatus::Pass;
     saved.started_at = "20261213T060000Z".into();
     saved.ended_at = Some("20261213T060005Z".into());
@@ -295,7 +324,11 @@ async fn failed_local_save_with_written_completion_recovers_after_restart() {
         summary: saved.clone(),
     };
     let comp_bytes = serde_json::to_vec(&completion).unwrap();
-    let comp_key = completion_delivery_key(d.seq);
+    let comp_key = if pending {
+        format!("completion.pending.{}", d.seq)
+    } else {
+        completion_delivery_key(d.seq)
+    };
     let comp_rev = r
         .bus
         .build_update_revision(&comp_key, &comp_bytes, 0)
@@ -334,7 +367,11 @@ async fn failed_local_save_with_written_completion_recovers_after_restart() {
     assert_eq!(record.summary, saved);
     let proof = record.completion.expect("recovered completion provenance");
     assert_eq!(proof.delivery, d.seq);
-    assert_eq!(proof.completion_rev, comp_rev);
+    if pending {
+        assert!(proof.completion_rev > comp_rev);
+    } else {
+        assert_eq!(proof.completion_rev, comp_rev);
+    }
     assert_eq!(proof.digest, completion_digest(&comp_bytes));
     assert!(proof.completion_rev < run_entry.revision);
 

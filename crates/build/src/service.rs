@@ -2264,6 +2264,7 @@ async fn reconcile_runs(
         if !orphan::active(s.status)
             // Redelivery publishes the requested stop, including its receipt.
             || store::cancelling(s)
+            || store::finishing(s)
             || record.completion.is_some()
             || timeout.is_some_and(|age| !orphan::overdue(s, now, age))
         {
@@ -2688,7 +2689,14 @@ async fn run_job(
                 }
                 if let Some(reason) = store::stop_reason(previous) {
                     // The request survived a shutdown or a lost claim response.
-                    return JobOutcome::Publish(Box::new(driver::cancelled(s0, reason)));
+                    let own = match store::saved_candidate(bus, &lane.label, job, seq).await {
+                        Ok(Some(saved)) => saved,
+                        Ok(None) => {
+                            store::saved_progress(&log_dir, job, &lane.label, seq).unwrap_or(s0)
+                        }
+                        Err(_) => return JobOutcome::Retry,
+                    };
+                    return JobOutcome::Publish(Box::new(driver::cancelled(own, reason)));
                 }
                 if previous.status.is_final() {
                     return JobOutcome::Recover;
@@ -2702,6 +2710,12 @@ async fn run_job(
                 Ok(Some((saved, _))) => return JobOutcome::Publish(Box::new(saved)),
                 Ok(None) => {}
                 Err(_) => return JobOutcome::Retry,
+            }
+            if entry.as_ref().is_some_and(|(s, _)| store::finishing(s)) {
+                return match store::saved_candidate(bus, &lane.label, job, seq).await {
+                    Ok(Some(saved)) => JobOutcome::Publish(Box::new(saved)),
+                    _ => JobOutcome::Retry,
+                };
             }
             if replay {
                 // A non-final run needs normal admission before execution.
@@ -2728,7 +2742,7 @@ async fn run_job(
                             tracing::warn!("preparing the claim of {}: {e}", job.id);
                             return Err(JobOutcome::Retry);
                         }
-                        let rev = store::run_update_revision(bus, &s0, revision)
+                        let rev = store::claim_running(bus, &s0, revision, seq)
                             .await
                             .map_err(|e| {
                                 tracing::warn!("claiming build {}: {e}", job.id);
@@ -2801,7 +2815,12 @@ async fn run_job(
     let (result, requested) =
         Box::pin(store::cancellable(bus, &job.id, &execution, renew, work)).await;
     if let Some(reason) = requested {
-        return JobOutcome::Publish(Box::new(driver::cancelled(result.unwrap_or(s0), &reason)));
+        // Concurrent shutdown may have returned an unfinished iteration
+        // for requeue. The accepted stop still owns its completed steps.
+        let own = result
+            .or_else(|| store::saved_progress(&log_dir, job, &lane.label, seq))
+            .unwrap_or(s0);
+        return JobOutcome::Publish(Box::new(driver::cancelled(own, &reason)));
     }
     match result {
         Some(summary) => JobOutcome::Publish(Box::new(summary)),
@@ -2998,11 +3017,9 @@ async fn execute_job(
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Summary>();
         let fwd = {
             let job = job.clone();
-            let (bus, dir, lane, budget) =
-                (bus.clone(), log_dir.clone(), lane.clone(), budget.clone());
+            let (bus, lane, budget) = (bus.clone(), lane.clone(), budget.clone());
             tokio::spawn(async move {
                 while let Some(s) = rx.recv().await {
-                    let _ = store::write_status(&dir, &s);
                     let put = budget.run(async {
                         if lane.awake(&bus).await {
                             store::run_put_claimed(&bus, &s, &job, seq).await.err()
@@ -3116,6 +3133,10 @@ async fn execute_job(
         });
         let drive = blocking(move || {
             driver::drive(ex.as_ref(), &w, &recipe, &m, &opts, &c, &mut |s| {
+                // Persist the completed steps before waiting on wake or hub I/O.
+                if let Err(e) = store::write_builder_progress(&opts.log_dir, s, seq) {
+                    tracing::warn!("saving progress for {}: {e}", s.id);
+                }
                 if let Some((rt, lane, bus, budget, shutdown)) = &check
                     && !rt.block_on(budget.holds(lane.await_wake(bus, &c)))
                     && !c.is_cancelled()
@@ -3167,7 +3188,11 @@ async fn execute_job(
                     keep,
                 });
         }
-        if cancel.is_cancelled() && !shutdown.is_cancelled() {
+        // Fail-fast interrupts siblings too. A simultaneous shutdown
+        // must not return this established gate failure to the inbox.
+        if settle_failed_gate(job.verdict.is_some(), &mut driven.summary)
+            || (cancel.is_cancelled() && !shutdown.is_cancelled())
+        {
             return Some(driven.summary);
         }
         if closed && driven.unreachable {
@@ -3219,6 +3244,16 @@ async fn execute_job(
         }
         return Some(driven.summary);
     }
+}
+
+fn settle_failed_gate(gate: bool, summary: &mut Summary) -> bool {
+    if !gate || !summary.steps.iter().any(|s| s.status == StepStatus::Fail) {
+        return false;
+    }
+    // A sibling may have lost its connection and left a partial aggregate.
+    summary.status = BuildStatus::Fail;
+    summary.ended_at.get_or_insert_with(utc_now_stamp);
+    true
 }
 
 /// A dropped remote returns a partial summary. A closed PR never needs
@@ -3908,10 +3943,12 @@ async fn replay_only(bus: &Bus, lane: &Lane, job: &BuildJob, d: &Delivery) -> Op
     }
     match store::run_revision(bus, &job.id).await {
         Ok(Some((s, rev))) => {
+            if s.status.is_final() || store::finishing(&s) || store::cancelling(&s) {
+                return Some(true);
+            }
             // A restart interrupted the gate check or rollback. Restore
             // queue visibility under the idle guard for this delivery only.
             if s.status == BuildStatus::Running
-                && !store::cancelling(&s)
                 && s.host == lane.label
                 && std::fs::read(dir.join(REQUEUED_MARKER)).is_ok_and(|v| v == d.seq.to_be_bytes())
                 && has_request(&dir, &s)
@@ -3924,7 +3961,7 @@ async fn replay_only(bus: &Bus, lane: &Lane, job: &BuildJob, d: &Delivery) -> Op
                 queued.reoffered_from = s.reoffered_from;
                 store::run_update_revision(bus, &queued, rev).await.ok()?;
             }
-            Some(s.status.is_final())
+            Some(false)
         }
         Ok(None) => {
             // trim keeps active and queued runs while the job is retained.
@@ -4261,6 +4298,7 @@ async fn finish(
     let dir = lane.logs.join(&job.id);
     // A queued refusal or a concurrent prune can leave no log directory.
     // Never recreate one with just a summary and no binding to the request.
+    let mut saved = false;
     if !dir.exists()
         && let Err(e) = save_request(&dir, job)
     {
@@ -4271,6 +4309,8 @@ async fn finish(
         }
         if let Err(e) = store::write_builder_final(&dir, s, seq) {
             tracing::warn!("writing {}: {e}", dir.display());
+        } else {
+            saved = true;
         }
     }
     // The cancellation/recovery CAS already stored the full run. Preserve its steps
@@ -4301,7 +4341,7 @@ async fn finish(
             return Settlement::Retry;
         }
         if !sealed {
-            match Box::pin(store::begin_publication(bus, job, seq, s)).await {
+            match Box::pin(store::begin_publication(bus, job, seq, s, saved)).await {
                 Ok(replacement) => {
                     resolved = replacement;
                     if let Some(result) = &resolved
@@ -4353,7 +4393,12 @@ async fn finish(
         }
         if !run_kept && verdict_kept {
             match store::run_put_claimed(bus, s, job, seq).await {
-                Ok(true) => run_kept = true,
+                Ok(true) => {
+                    run_kept = true;
+                    if !saved {
+                        let _ = bus.build_del(&store::candidate_key(seq)).await;
+                    }
+                }
                 Ok(false) => return Settlement::Ack,
                 Err(e) if transient(&e) => tracing::warn!("writing run {}: {e}; retrying", s.id),
                 // A refusal or a malformed value stays so: not retried.
@@ -5338,6 +5383,35 @@ mod tests {
         assert_eq!(end.status, BuildStatus::Fail);
         assert_eq!(end.steps[1].status, StepStatus::Stopped);
         assert_eq!(end.reason.as_deref(), Some("cancelled by w1"));
+    }
+
+    #[test]
+    fn a_failed_gate_with_a_stopped_sibling_settles_before_shutdown_requeue() {
+        let mut run = summary(vec![
+            step("failed", StepStatus::Fail, Some(1)),
+            step("interrupted", StepStatus::Stopped, None),
+        ]);
+        assert!(!settle_failed_gate(false, &mut run));
+        assert!(settle_failed_gate(true, &mut run));
+        assert_eq!(run.status, BuildStatus::Fail);
+        assert!(run.ended_at.is_some());
+    }
+
+    #[test]
+    fn a_cancelled_follower_does_not_inherit_the_leaders_failure() {
+        let mut leader = summary(vec![step("bad", StepStatus::Fail, Some(1))]);
+        leader.status = BuildStatus::Fail;
+        let follower = crate::admit::answer(
+            summary(vec![]),
+            &leader,
+            hgl_ai_proto::build::ReuseKind::Attached,
+            hgl_ai_proto::parse_stamp("20261213T120000Z").unwrap(),
+        );
+        let end = driver::cancelled(follower, "cancelled by w1");
+        assert_eq!(end.status, BuildStatus::Stopped);
+        assert!(end.reused.is_none());
+        assert!(end.steps.is_empty());
+        assert_eq!(leader.steps[0].status, StepStatus::Fail);
     }
 
     #[test]

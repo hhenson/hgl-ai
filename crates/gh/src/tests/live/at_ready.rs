@@ -407,8 +407,17 @@ async fn a_failed_cancellation_is_retried_and_a_started_build_is_signalled() {
     let h3 = commit_on(&t.r.seed, "feature", &m1, "g.txt", "three\n");
     let mut run = jobs[1].1.clone().unwrap();
     run.status = BuildStatus::Running;
+    // An old owner does not advertise running stops. The coordinator
+    // leaves the run untouched until an upgraded owner claims it.
     hgl_ai_build::store::run_put(&t.r.b, &run).await.unwrap();
     t.ready(&h3, "[codex] Ready three").await;
+    t.look(&t.forge(&h3, &m1)).await;
+    assert_eq!(t.jobs().await[1].1.as_ref(), Some(&run));
+    assert!(
+        hgl_ai_build::store::run_put_claimed(&t.r.b, &run, &jobs[1].0, 1)
+            .await
+            .unwrap()
+    );
     t.look(&t.forge(&h3, &m1)).await;
     let jobs = t.jobs().await;
     assert_eq!(jobs.len(), 3);
@@ -864,7 +873,7 @@ async fn a_look_reads_the_forge_once_for_a_queued_build_and_leaves_an_open_head(
     // Nothing queued is left: no read.
     let closed = t.closed_forge(&h1);
     t.look(&closed).await;
-    assert_eq!(pulls_read(&closed), 1);
+    assert_eq!(pulls_read(&closed), 2, "confirm after fencing the dispatch");
     assert_eq!(
         t.jobs().await[0].1.as_ref().unwrap().status,
         BuildStatus::NotRun
@@ -1010,6 +1019,31 @@ async fn queued_unsent(t: &Rig) -> (String, Fixture) {
     d["sent"] = false.into();
     t.r.b.state_put(&key, &d.to_string()).await.unwrap();
     (key, t.forge(&"2".repeat(40), &m1))
+}
+
+#[tokio::test]
+async fn restoring_the_head_after_the_dispatch_fence_spares_its_job() {
+    let Some(t) = Rig::start().await else { return };
+    let (_key, fx) = queued_unsent(&t).await;
+    let ports = OnPull::new(TestPorts {
+        fx: &fx,
+        s: &t.s,
+        cancel_fails: &t.cancel_fails,
+        before: Mutex::new(None),
+    });
+    *ports.on_cancel.lock().unwrap() = Some(Box::new(|| {
+        Box::pin(async {
+            fx.api.set(|r| {
+                r.pull(7, &t.r.head);
+            });
+        })
+    }));
+    at_ready::look(&ports, &t.r.b, &t.s, &t.s.coord_seat, &t.clock)
+        .await
+        .unwrap();
+    assert!(queued(&t.jobs().await[0].1));
+    drop(ports);
+    t.r.stop().await;
 }
 
 /// hgl-ai#1810, review 8720: a landing takes the unsent pair over, adopting the queued run,
