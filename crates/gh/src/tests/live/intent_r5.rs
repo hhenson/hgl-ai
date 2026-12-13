@@ -890,6 +890,45 @@ async fn f11_an_entry_record_error_uses_the_pr_evidence() {
     );
 }
 
+/// A helper signal during the sent write must leave a recoverable intent,
+/// a PARTIAL about the confirmed head and an independent release result.
+#[tokio::test]
+async fn interrupted_helper_drains_the_lease_and_resumes_without_resubmitting() {
+    use crate::gate::{STALL_SENT, interruptible};
+    use crate::lock::{LeaseRelease, drain_on_exit};
+    use std::sync::Arc;
+
+    let Some((_h, b, s)) = setup().await else {
+        return;
+    };
+    let b = Arc::new(b);
+    let gh = entry_reads_gh(1, |g| g);
+    let mut o = opts(Lander::Controller);
+    o.gate.pinned_main = Some("0a".repeat(20).as_bytes().try_into().unwrap());
+    o.gate.merge_until = Some(tokio::time::Instant::now() + crate::merge::POLL_LIMIT);
+    let (result, release) = drain_on_exit(b.clone(), Duration::from_secs(30), async {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let work = STALL_SENT.scope(
+            started.clone(),
+            Box::pin(land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &o)),
+        );
+        interruptible(work, started.notified()).await
+    })
+    .await;
+    let Err(((), Some(merged))) = result else {
+        panic!("expected a signal during the sent write");
+    };
+    let outcome = merged.interrupted("SIGTERM").unwrap();
+    assert_eq!(outcome.kind(), G::Partial);
+    assert_eq!(outcome.to_json()["head"], HEAD);
+    assert!(outcome.approved() && outcome.line.contains("SIGTERM"));
+    assert_eq!(release, LeaseRelease::Released);
+    assert_eq!(posts(&gh, "merge-async"), 1);
+    let intent = record(&b).await.unwrap();
+    assert!(!intent.pre_dispatch && !intent.sent);
+    lands_once(&b, &s, Lander::Controller).await;
+}
+
 /// F11: the sent write failing right after GitHub reported the merge is PARTIAL.
 #[tokio::test]
 async fn f11_a_failed_sent_write_after_a_reported_merge_is_partial() {

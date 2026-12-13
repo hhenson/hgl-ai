@@ -86,6 +86,7 @@ fn wait_then_provision(dir: &Path, timeout: &str) -> Command {
         "-i",
         &format!("HOME={}", dir.display()),
         &format!("HGL_AI_CONFIG={}", dir.join("config.toml").display()),
+        &format!("{}=1", hgl_ai_config::install::TEST_BUNDLED_PROFILE),
         env!("CARGO_BIN_EXE_hgl-ai"),
     ]);
     let step = hgl_ai_install::system::hub_wait_step(server);

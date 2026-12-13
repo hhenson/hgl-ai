@@ -58,6 +58,10 @@ const PAGE: usize = 256;
 /// reached and a test scripts them.
 #[allow(async_fn_in_trait)]
 pub trait Ports {
+    /// Reconcile clean receipts before settling any overlapping Ready failures.
+    async fn ahead(&self, _bus: &Bus, _sender: &Seat) -> Vec<String> {
+        Vec::new()
+    }
     /// The pull request as the forge shows it now.
     async fn pull(&self, repo: &str, pr: u64) -> Result<Pull>;
     /// Ask for the gate's builds of `repo#pr` at `head`, as `hgl-ai build gate` does
@@ -238,12 +242,13 @@ pub async fn look(
     sender: &Seat,
     clock: &dyn Clock,
 ) -> Result<()> {
+    let deferred = Box::pin(ports.ahead(bus, sender)).await;
     if s.repos.iter().all(|r| !wants(s, r)) {
         return Ok(());
     }
     // A lost compare-and-set is another coordinator's write: it has the look, and the
     // next one starts from what it wrote.
-    match Box::pin(serve(ports, bus, s, sender, clock)).await {
+    match Box::pin(serve(ports, bus, s, sender, clock, &deferred)).await {
         Err(e) if conflict(&e) => Ok(()),
         done => done,
     }
@@ -267,6 +272,7 @@ async fn serve(
     s: &Settings,
     sender: &Seat,
     clock: &dyn Clock,
+    deferred: &[String],
 ) -> Result<()> {
     let at = Look {
         ports,
@@ -306,7 +312,7 @@ async fn serve(
     // made one may have stopped, and the Ready that made it is already behind the cursor.
     resume(&at, s, &mut ledger, &mut revision).await?;
     cancel_obsolete(&at).await?;
-    check(bus, s, clock, &mut ledger, &mut revision).await
+    check(bus, s, clock, deferred, &mut ledger, &mut revision).await
 }
 
 /// A Ready note at a head, fresh enough to act on.
@@ -540,6 +546,7 @@ async fn check(
     bus: &Bus,
     s: &Settings,
     clock: &dyn Clock,
+    deferred: &[String],
     ledger: &mut Ledger,
     revision: &mut u64,
 ) -> Result<()> {
@@ -547,6 +554,10 @@ async fn check(
     let mut changes: Vec<(String, String, Option<Entry>)> = Vec::new();
     for (name, entry) in ledger.prs.clone() {
         let (repo, pr) = split(&name)?;
+        // A competing coordinator may still be installing the first snapshot.
+        if deferred.iter().any(|r| r == repo) {
+            continue;
+        }
         let aged = parse_stamp(&entry.at).is_none_or(|at| now - at > KEEP);
         // A claim whose ask never finished goes with its window, as one whose builds never end.
         if !entry.asked {
@@ -565,7 +576,26 @@ async fn check(
             match state {
                 VerdictState::Pass(_) => next.settled.push(verdict.clone()),
                 VerdictState::Fail(raw) => {
-                    tell(bus, s, repo, pr, verdict, &entry, &raw).await?;
+                    // Once on a clean queue only a failure of its projected tree counts.
+                    if !s.gate_ahead(repo)
+                        || !super::ahead::managed(bus, repo, pr, &entry.head).await?
+                    {
+                        tell(
+                            bus,
+                            s,
+                            repo,
+                            pr,
+                            verdict,
+                            &Failure {
+                                author: &Seat::new(&entry.author)?,
+                                head: &entry.head,
+                                main: &entry.main,
+                                base_parts: None,
+                            },
+                            &raw,
+                        )
+                        .await?;
+                    }
                     next.settled.push(verdict.clone());
                 }
                 VerdictState::Building(_) | VerdictState::NotRun(_) | VerdictState::Missing(_) => {}
@@ -599,30 +629,50 @@ async fn check(
     .await
 }
 
+pub(super) struct Failure<'a> {
+    pub author: &'a Seat,
+    pub head: &'a str,
+    pub main: &'a str,
+    pub base_parts: Option<(&'a str, &'a [super::ahead::Part])>,
+}
+
 /// The note to the author of a failed build: the verdict and what failed, sent under an id
 /// fixed by the build, so a restart or a second coordinator sends it once.
-async fn tell(
+pub(super) async fn tell(
     bus: &Bus,
     s: &Settings,
     repo: &str,
     pr: u64,
     verdict: &str,
-    entry: &Entry,
+    entry: &Failure<'_>,
     raw: &str,
 ) -> Result<()> {
-    let author = Seat::new(&entry.author)?;
+    let author = entry.author.clone();
+    let value = VerdictValue::parse(raw);
+    let recipe = value.as_ref().and_then(|v| v.recipe).unwrap_or_default();
+    let build = value.and_then(|v| v.id).unwrap_or_default();
     let id = format!(
-        "atready-fail/{repo}/{pr}/{verdict}/{}/{}",
-        short(&entry.head),
-        short(&entry.main)
+        "atready-fail/{repo}/{pr}/{verdict}/{}/{}/{recipe}/{build}",
+        short(entry.head),
+        short(entry.main)
     );
     if bus.retained_note(Some(&author), 1, &id).await?.is_some() {
         return Ok(());
     }
+    let on = match entry.base_parts {
+        Some((main, parts)) if !parts.is_empty() => {
+            let list = parts
+                .iter()
+                .map(|p| format!("#{} {}", p.pr, short(&p.head)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("main {} + {list}", short(main))
+        }
+        _ => short(entry.main).to_owned(),
+    };
     let mut body = format!(
-        "[coord] Gate build failed: {repo}#{pr} at {} ({verdict}, on {}).\n{raw}\n",
-        short(&entry.head),
-        short(&entry.main)
+        "[coord] Gate build failed: {repo}#{pr} at {} ({verdict}, on {on}).\n{raw}\n",
+        short(entry.head),
     );
     if let Some(run) = failed_run(bus, raw).await? {
         body.push_str(&summary_text(&run));
@@ -630,7 +680,7 @@ async fn tell(
     let mut note = Note::new(s.coord_seat.clone(), author, Kind::Note, body);
     note.repo = Some(repo.to_string());
     note.issue = pr;
-    note.head = Some(entry.head.clone());
+    note.head = Some(entry.head.to_owned());
     bus.send_with_id(&note, &id).await?;
     Ok(())
 }

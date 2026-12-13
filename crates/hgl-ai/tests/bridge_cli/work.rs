@@ -193,7 +193,7 @@ fn the_work_commands_commit_push_and_report_in_the_turns_tree() {
     )
     .unwrap();
     let (mut cfg, p) = config(&d.0, "nats://127.0.0.1:1", &d.0.join("none.token"));
-    let trees = Trees::new(&cfg, g.clone()).unwrap();
+    let trees = trees_of(&cfg, g.clone());
     let made = trees
         .create(
             &Seat::new("w1").unwrap(),
@@ -321,7 +321,7 @@ fn a_checkpoint_in_a_sandboxed_pid_namespace_defers() {
     let (mut cfg, p) = config(&d.0, "nats://127.0.0.1:1", &d.0.join("none.token"));
     cfg.bridge.work = hgl_ai_config::WorkMode::Assist;
     cfg.save(&p).unwrap();
-    let trees = Trees::new(&cfg, g.clone()).unwrap();
+    let trees = trees_of(&cfg, g.clone());
     let made = trees
         .create(
             &Seat::new("w1").unwrap(),
@@ -366,6 +366,7 @@ fn a_checkpoint_in_a_sandboxed_pid_namespace_defers() {
             .env_remove("HGL_AI_CONFIG")
             .env("HGL_AI_TASK_DIR", &made.dir)
             .env(hgl_ai_tree::work::PIDNS_ENV, &ns)
+            .env(hgl_ai_config::install::TEST_BUNDLED_PROFILE, "1")
             .stdin(Stdio::null());
         isolate(&mut c, &d.0);
         c.output().unwrap()

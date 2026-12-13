@@ -86,6 +86,12 @@ struct SendArgs {
     /// a `sendback` moves the task up to (ROLE-15).
     #[arg(long, value_name = "CLASS")]
     class: Option<TaskClass>,
+    /// Assign above the repository cap and record the reason in decisions.log.
+    #[arg(long, value_name = "REASON")]
+    over_cap: Option<String>,
+    /// Assign over the seat's task limit and record why in decisions.log.
+    #[arg(long, value_name = "REASON")]
+    second_task: Option<String>,
     /// Markdown body.
     #[arg(long, value_name = "TEXT")]
     body: Option<String>,
@@ -494,31 +500,43 @@ async fn stamp_review(
     Ok(())
 }
 
-async fn check_target(cfg: &hgl_ai_config::Config, bus: &Bus, note: &Note) -> anyhow::Result<()> {
-    if matches!(note.kind, Kind::Assign | Kind::Review) {
-        let hosts = bus.hosts().await?;
-        if hgl_ai_proto::HostRecord::sleeping_seat(&hosts, &note.recipient) {
-            bail!("seat {} is asleep; select an awake host", note.recipient);
-        }
-        if note.kind == Kind::Assign
-            && let Some(task) = note.task()
-        {
-            let trees = bus.trees().await?;
-            let held_by = hgl_ai_gh::routing::worker::live_holders(
-                bus, &trees, &hosts, &task.repo, task.issue,
-            )
-            .await?;
-            if !held_by.is_empty() {
-                let names: Vec<&str> = held_by.iter().map(Seat::as_str).collect();
-                bail!(
-                    "task {}#{} is already held by {} (live worktree registered); send `closed` first or use `hgl-ai gh sendback --to` to move it",
-                    task.repo,
-                    task.issue,
-                    names.join(", ")
-                );
-            }
-        }
+async fn send_assignment(
+    cfg: &hgl_ai_config::Config,
+    bus: &Bus,
+    note: &Note,
+    over_cap: Option<&str>,
+    second_task: Option<&str>,
+    launch: hgl_ai_gh::exec::GhLaunch,
+) -> anyhow::Result<hgl_ai_bus::SendReceipt> {
+    let settings = hgl_ai_gh::Settings::from_config(cfg)?;
+    let dispatch = hgl_ai_gh::cap::Dispatch::new(&settings, bus, launch);
+    match Box::pin(dispatch.send(note, over_cap, second_task, bus.send(note))).await? {
+        hgl_ai_gh::cap::Admission::Sent(receipt) => Ok(receipt),
+        hgl_ai_gh::cap::Admission::Refused(why) => Err(NotReady(why).into()),
     }
+}
+
+pub(super) fn bridge_assignment<'a>(
+    cfg: &'a hgl_ai_config::Config,
+    bus: &'a Bus,
+    note: &'a Note,
+    draft: &'a hgl_ai_bridge::note_send::Draft,
+) -> std::pin::Pin<Box<dyn Future<Output = Result<hgl_ai_bus::SendReceipt, String>> + Send + 'a>> {
+    Box::pin(async move {
+        send_assignment(
+            cfg,
+            bus,
+            note,
+            draft.over_cap.as_deref(),
+            draft.second_task.as_deref(),
+            hgl_ai_gh::exec::GhLaunch::Unattended,
+        )
+        .await
+        .map_err(hgl_ai_bridge::note_send::refusal)
+    })
+}
+
+async fn check_target(cfg: &hgl_ai_config::Config, bus: &Bus, note: &Note) -> anyhow::Result<()> {
     if note.priority == NotePriority::High {
         if note.sender == note.recipient {
             bail!("high priority cannot be sent to yourself");
@@ -542,6 +560,12 @@ async fn check_target(cfg: &hgl_ai_config::Config, bus: &Bus, note: &Note) -> an
             bail!(
                 "high priority is reserved for the controller and triage assignments, never self-sent"
             );
+        }
+    }
+    if matches!(note.kind, Kind::Assign | Kind::Review) {
+        let hosts = bus.hosts().await?;
+        if hgl_ai_proto::HostRecord::sleeping_seat(&hosts, &note.recipient) {
+            bail!("seat {} is asleep; select an awake host", note.recipient);
         }
     }
     Ok(())
@@ -613,6 +637,9 @@ fn send_output(ctx: &Ctx, seq: u64, duplicate: bool) {
 }
 
 async fn send(ctx: &Ctx, mut a: SendArgs) -> anyhow::Result<i32> {
+    if (a.over_cap.is_some() || a.second_task.is_some()) && a.kind != Kind::Assign {
+        bail!("--over-cap and --second-task are only for assign");
+    }
     let body = match (a.body.take(), a.body_file.take()) {
         (Some(b), _) => b,
         (None, Some(p)) if p.as_os_str() == "-" => {
@@ -673,7 +700,7 @@ async fn send_in_turn(ctx: &Ctx, a: SendArgs, turn: TurnSend, body: String) -> a
         Vec::new()
     };
     hgl_ai_gh::routing::redirect(&cfg.github, &mut note, &review_task)?;
-    if note.priority == NotePriority::High || matches!(note.kind, Kind::Assign | Kind::Review) {
+    if note.priority == NotePriority::High || note.kind == Kind::Review {
         let bus = Bus::connect(&cfg).await?;
         check_target(&cfg, &bus, &note).await?;
         stamp_review(&cfg, &bus, &mut note).await?;
@@ -687,6 +714,8 @@ async fn send_in_turn(ctx: &Ctx, a: SendArgs, turn: TurnSend, body: String) -> a
     let (repo, issue) = draft_target(turn.in_task_turn(), &a, &note);
     let draft = hgl_ai_bridge::note_send::Draft {
         to: note.recipient.clone(),
+        over_cap: a.over_cap,
+        second_task: a.second_task,
         kind: note.kind,
         priority: note.priority,
         body,
@@ -701,7 +730,13 @@ async fn send_in_turn(ctx: &Ctx, a: SendArgs, turn: TurnSend, body: String) -> a
     };
     let sent = hgl_ai_bridge::note_send::submit(&turn.endpoint, &turn.token, draft)
         .await
-        .map_err(anyhow::Error::msg)?;
+        .map_err(|msg| {
+            if let Some(why) = msg.strip_prefix("not ready: ") {
+                anyhow::Error::new(NotReady(why.to_owned()))
+            } else {
+                anyhow::Error::msg(msg)
+            }
+        })?;
     if ctx.json {
         println!(
             "{}",
@@ -715,11 +750,19 @@ async fn send_in_turn(ctx: &Ctx, a: SendArgs, turn: TurnSend, body: String) -> a
                 "family": sent.family,
                 "model": sent.model,
                 "runtime": sent.runtime,
+                "comment_head": sent.comment_head(),
             })
         );
     } else {
         send_output(ctx, sent.seq, sent.duplicate);
-        println!("stamped {}", sent.stamped());
+        match sent.comment_head() {
+            // The coordinator reads Ready only from this first line (hgl-ai#1905).
+            Some(head) => {
+                println!("post the pull request comment starting with these lines, as printed:");
+                println!("{head}");
+            }
+            None => println!("stamped {}", sent.stamped()),
+        }
     }
     super::audit::note(&sent.note);
     Ok(EXIT_OK)
@@ -778,10 +821,23 @@ async fn send_outside_turn(ctx: &Ctx, a: SendArgs, body: String) -> anyhow::Resu
     };
     hgl_ai_gh::routing::redirect(&cfg.github, &mut note, &review_task)?;
     let bus = Bus::connect(&cfg).await?;
-    check_target(&cfg, &bus, &note).await?;
     stamp_review(&cfg, &bus, &mut note).await?;
     note.validate()?;
-    let r = bus.send(&note).await?;
+    check_target(&cfg, &bus, &note).await?;
+    Box::pin(super::land::check_note(&cfg, &note, Some(&bus))).await?;
+    let r = if note.kind == Kind::Assign {
+        Box::pin(send_assignment(
+            &cfg,
+            &bus,
+            &note,
+            a.over_cap.as_deref(),
+            a.second_task.as_deref(),
+            hgl_ai_gh::exec::GhLaunch::Operator,
+        ))
+        .await?
+    } else {
+        bus.send(&note).await?
+    };
     if let Some(event) = hgl_ai_proto::Event::for_note(&note) {
         bus.publish_hub_event_best_effort(&event).await;
     }
@@ -1404,6 +1460,8 @@ mod tests {
             branch: None,
             base: None,
             class: None,
+            over_cap: None,
+            second_task: None,
             body: Some("body".into()),
             body_file: None,
         }

@@ -4,12 +4,14 @@ use clap::{Args, Parser, Subcommand};
 
 #[macro_use]
 mod common;
+mod compare_tests;
 mod deployment;
 mod image;
 mod rust_source;
 mod scripts;
 mod select;
 mod structure;
+mod test_sleeps;
 mod test_time;
 mod timer_loops;
 mod workspace;
@@ -35,9 +37,23 @@ enum Check {
         #[arg(long, env = "HGL_AI_STRUCTURE_BASE")]
         base: Option<String>,
     },
+    TestSleeps {
+        #[command(flatten)]
+        scan: ScanArgs,
+        #[arg(long, env = "HGL_AI_STRUCTURE_BASE")]
+        base: Option<String>,
+    },
     TestTime(ScanArgs),
     TimerLoops(ScanArgs),
     TestWorkspace(workspace::Options),
+    /// Compare two `cargo test -- --list` outputs. Exit 1 if any test was lost.
+    CompareTests {
+        before: PathBuf,
+        after: PathBuf,
+        /// Omit individual kept names for pull request reports.
+        #[arg(long)]
+        summary: bool,
+    },
     /// Role image tooling (containers/).
     Image {
         #[command(subcommand)]
@@ -68,6 +84,11 @@ fn main() -> ExitCode {
             2,
             structure::run(&root(scan.root), base.as_deref(), scan.print),
         ),
+        Check::TestSleeps { scan, base } => (
+            "test-sleeps: ",
+            2,
+            test_sleeps::run(&root(scan.root), base.as_deref(), scan.print),
+        ),
         Check::TestTime(scan) => (
             "test-time: ",
             2,
@@ -79,6 +100,15 @@ fn main() -> ExitCode {
             timer_loops::run(&root(scan.root), scan.print),
         ),
         Check::TestWorkspace(options) => ("", 1, workspace::run(&options)),
+        Check::CompareTests {
+            before,
+            after,
+            summary,
+        } => (
+            "compare-tests: ",
+            2,
+            compare_tests::run(&before, &after, summary),
+        ),
         Check::Image { command } => ("image: ", 1, image::run(&root(None), command)),
     };
     match result {

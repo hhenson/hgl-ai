@@ -55,6 +55,8 @@ impl Checkpoint<'_> {
 
 pub(super) struct Tap<'a> {
     pub target: &'a BumpRepo,
+    /// Original release.toml spelling for recovery of legacy checkpoints.
+    pub configured_repo: &'a str,
     pub branch: &'a str,
     pub formula: &'a str,
     pub expected: &'a str,
@@ -84,27 +86,31 @@ impl Tap<'_> {
         // Keep the six fields hashed by existing tap checkpoints (#1634).
         // The bump journal also pins a Git URL digest, which would change this hash.
         let resolved = &self.target.resolved;
-        let target = crate::tap::sha256_hex(
-            json!([
-                {
-                    "provider": resolved.provider,
-                    "profile_id": resolved.profile_id,
-                    "api_base": resolved.api_base.trim_end_matches('/'),
-                    "web_base": self.target.web_base(),
-                    "owner": owner,
-                    "repo": resolved.repo,
-                },
-                self.branch,
-                path,
-                author,
-                self.expected,
-                self.bottle,
-                self.digest,
-                self.checks
-            ])
-            .to_string()
-            .as_bytes(),
-        );
+        let fingerprint = |profile_id: &str, repo: &str| {
+            crate::tap::sha256_hex(
+                json!([
+                    {
+                        "provider": resolved.provider,
+                        "profile_id": profile_id,
+                        "api_base": resolved.api_base.trim_end_matches('/'),
+                        "web_base": self.target.web_base(),
+                        "owner": owner,
+                        "repo": repo,
+                    },
+                    self.branch,
+                    path,
+                    author,
+                    self.expected,
+                    self.bottle,
+                    self.digest,
+                    self.checks
+                ])
+                .to_string()
+                .as_bytes(),
+            )
+        };
+        let canonical = resolved.repo.as_str();
+        let target = fingerprint("", canonical);
         // Only a prior, fully verified pair can explain an already-landed head.
         // Once confirmed, even a later main advance or branch deletion is harmless.
         let recovery = if self.land
@@ -114,7 +120,20 @@ impl Tap<'_> {
                 .map_err(|_| invalid("invalid tap landing progress"))?;
             hgl_ai_proto::check_head(&previous.base)?;
             hgl_ai_proto::check_head(&previous.head)?;
-            if previous.target != target || previous.base == previous.head || previous.number == 0 {
+            // #1849 hashed the profile id and inventory key. Outside the
+            // inventory its legacy fallback kept the release.toml spelling.
+            let matches = previous.target == target
+                || (self.configured_repo != canonical
+                    && self.configured_repo.eq_ignore_ascii_case(canonical)
+                    && previous.target == fingerprint("legacy", self.configured_repo))
+                || std::iter::once("legacy")
+                    .chain(
+                        s.forge
+                            .iter()
+                            .flat_map(|f| f.profiles.keys().map(String::as_str)),
+                    )
+                    .any(|id| previous.target == fingerprint(id, canonical));
+            if !matches || previous.base == previous.head || previous.number == 0 {
                 return Err(invalid(
                     "tap landing progress differs from the verified target",
                 ));

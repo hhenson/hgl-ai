@@ -1,10 +1,13 @@
 //! `hgl-ai land`: the operator's open landing requests, and the Land prerequisites of one
 //! pull request (`land check`, hgl-ai#1761).
 
+use std::collections::BTreeSet;
+
 use hgl_ai_bus::Bus;
 use hgl_ai_gh::Settings;
 use hgl_ai_gh::exec::GhLaunch;
 use hgl_ai_gh::land::check as land_check;
+use hgl_ai_gh::land::citations;
 use hgl_ai_gh::land::queue as land_queue;
 
 use super::{Ctx, EXIT_OK, EXIT_UNREACHABLE};
@@ -19,6 +22,19 @@ pub struct Args {
 enum Cmd {
     /// List open Land asks, oldest first, with their age at the current head.
     Pending,
+    /// Check every cited build against the live landing tree before a hand landing.
+    VerifyBuilds {
+        #[arg(value_parser = crate::cmd::repo_arg)]
+        repo: String,
+        pr: u64,
+        head: String,
+        /// Full build IDs or unique six-hex suffixes, as cited in the Land ask.
+        #[arg(required_unless_present = "tree", num_args = 1..)]
+        builds: Vec<String>,
+        /// Require this validated tree. With no IDs, read the exact open Land ask.
+        #[arg(long)]
+        tree: Option<String>,
+    },
     /// Check the Land prerequisites of REPO#PR at HEAD (default: its present head) and print
     /// one line for each: `holds`, `missing` or `fails`, with the record read. Reads only.
     /// Exit 0: all hold; 3: something is missing or a landing batch is required;
@@ -76,6 +92,46 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             }
             Ok(report.outcome.exit_code())
         }
+        Cmd::VerifyBuilds {
+            repo,
+            pr,
+            head,
+            builds,
+            tree,
+        } => {
+            let cfg = ctx.load_config()?;
+            let bus = Bus::connect(&cfg).await?;
+            let ids = if builds.is_empty() {
+                let settings = Settings::from_config(&cfg)?;
+                let ask = land_queue::history(&bus, &settings)
+                    .await
+                    .map_err(super::gh::lift)?
+                    .into_iter()
+                    .find(|a| {
+                        a.repo == hgl_ai_proto::repo_key(&repo) && a.pr == pr && a.head == head
+                    })
+                    .ok_or_else(|| anyhow::anyhow!("no open Land ask at this head"))?;
+                citations::citations(&ask.body)
+            } else {
+                builds.into_iter().collect()
+            };
+            let report = verify(&cfg, &bus, &repo, pr, &head, &ids).await?;
+            if let Some(tree) = tree {
+                hgl_ai_proto::check_head(&tree)
+                    .map_err(|_| anyhow::anyhow!("expected a full tree ID"))?;
+                anyhow::ensure!(
+                    tree == report.tree,
+                    "refused: main moved (validated {tree}, live {})",
+                    report.tree
+                );
+            }
+            if ctx.json {
+                println!("{}", serde_json::to_string(&report)?);
+            } else {
+                println!("{}", report.text());
+            }
+            Ok(EXIT_OK)
+        }
         Cmd::Pending => {
             let cfg = ctx.load_config()?;
             let settings = Settings::from_config(&cfg)?;
@@ -105,4 +161,78 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             Ok(EXIT_OK)
         }
     }
+}
+
+/// A controller turn submits drafts to the bridge. Check the actual stamped
+/// note there, just before publication, including drafts from older clients.
+pub(super) struct LandGuard(pub hgl_ai_config::Config);
+
+impl hgl_ai_roles::LandCheck for LandGuard {
+    fn check<'a>(
+        &'a self,
+        note: &'a hgl_ai_proto::Note,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            check_note(&self.0, note, None)
+                .await
+                .map_err(hgl_ai_bridge::note_send::refusal)
+        })
+    }
+}
+
+pub(super) async fn check_note(
+    cfg: &hgl_ai_config::Config,
+    note: &hgl_ai_proto::Note,
+    bus: Option<&Bus>,
+) -> anyhow::Result<()> {
+    let Some(parsed) = citations::from_note(note, &cfg.controller()?).map_err(super::gh::lift)?
+    else {
+        return Ok(());
+    };
+    let settings = Settings::from_config(cfg)?;
+    citations::check_builds_line(&settings, &parsed).map_err(super::gh::lift)?;
+    let rules = settings.gate_rules(&parsed.ask.repo);
+    if rules.verdicts.is_empty() && parsed.ids.is_empty() {
+        return Ok(());
+    }
+    let connection;
+    let bus = match bus {
+        Some(bus) => bus,
+        None => {
+            connection = Bus::connect(cfg).await?;
+            &connection
+        }
+    };
+    let gh = super::gh::repo_gh(cfg, &settings, &parsed.ask.repo, GhLaunch::Operator)?;
+    let forge =
+        hgl_ai_gh::forge::for_repo(&gh, &settings, &parsed.ask.repo).map_err(super::gh::lift)?;
+    let forge =
+        hgl_ai_gh::forge::Guarded::new(&forge, hgl_ai_gh::guard::Guard::new(Some(bus), None));
+    if let Some(report) = Box::pin(citations::verify_ask(&forge, &settings, bus, &parsed))
+        .await
+        .map_err(super::gh::lift)?
+    {
+        tracing::info!("{}", report.text());
+    }
+    Ok(())
+}
+
+async fn verify(
+    cfg: &hgl_ai_config::Config,
+    bus: &Bus,
+    repo: &str,
+    pr: u64,
+    head: &str,
+    ids: &BTreeSet<String>,
+) -> anyhow::Result<citations::Verified> {
+    let settings = Settings::from_config(cfg)?;
+    let gh = super::gh::repo_gh(cfg, &settings, repo, GhLaunch::Operator)?;
+    let forge = hgl_ai_gh::forge::for_repo(&gh, &settings, repo).map_err(super::gh::lift)?;
+    let forge =
+        hgl_ai_gh::forge::Guarded::new(&forge, hgl_ai_gh::guard::Guard::new(Some(bus), None));
+    Box::pin(citations::verify(
+        &forge, &settings, bus, repo, pr, head, ids,
+    ))
+    .await
+    .map_err(super::gh::lift)
 }

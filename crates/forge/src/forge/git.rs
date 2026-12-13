@@ -427,6 +427,39 @@ impl GitWorkspace {
     }
 }
 
+/// Drain output while writing input. Dropping the wait future on timeout
+/// also drops the child, which is configured with kill_on_drop.
+async fn communicate<T>(
+    mut pipe: impl tokio::io::AsyncWrite + Unpin,
+    input: &[u8],
+    wait: impl Future<Output = std::io::Result<T>>,
+    subcmd: &str,
+) -> Result<T> {
+    let write = async move {
+        pipe.write_all(input)
+            .await
+            .map_err(|_| Error::Invalid(format!("writing stdin for git {subcmd} failed")))
+    };
+    let read = async {
+        wait.await
+            .map_err(|_| Error::Invalid(format!("git {subcmd} failed")))
+    };
+    tokio::time::timeout(GIT_TIMEOUT, async { tokio::try_join!(write, read) })
+        .await
+        .map_err(|_| Error::Invalid(format!("git {subcmd} timed out")))?
+        .map(|((), output)| output)
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn stalled_patch_input_is_bounded_by_the_git_deadline() {
+    let (pipe, _unread) = tokio::io::duplex(1);
+    let err = communicate(pipe, b"patch", async { Ok(()) }, "patch-id")
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("git patch-id timed out"));
+}
+
 async fn exec_with_timeout(
     mut cmd: tokio::process::Command,
     stdin: Option<&[u8]>,
@@ -437,15 +470,8 @@ async fn exec_with_timeout(
         let mut child = cmd
             .spawn()
             .map_err(|_| Error::Invalid(format!("could not run git {subcmd}")))?;
-        if let Some(mut pipe) = child.stdin.take() {
-            pipe.write_all(input)
-                .await
-                .map_err(|_| Error::Invalid(format!("writing stdin for git {subcmd} failed")))?;
-        }
-        tokio::time::timeout(GIT_TIMEOUT, child.wait_with_output())
-            .await
-            .map_err(|_| Error::Invalid(format!("git {subcmd} timed out")))?
-            .map_err(|_| Error::Invalid(format!("git {subcmd} failed")))
+        let pipe = child.stdin.take().expect("stdin configured as piped");
+        communicate(pipe, input, child.wait_with_output(), subcmd).await
     } else {
         cmd.stdin(Stdio::null());
         tokio::time::timeout(GIT_TIMEOUT, cmd.output())
@@ -647,6 +673,38 @@ pub async fn run_as(
     source: Option<&str>,
     auth: GitRead<'_>,
 ) -> Result<Output> {
+    let mut cmd = isolated_command(path, remote_url, args, source, auth)?;
+    tokio::time::timeout(GIT_TIMEOUT, cmd.output())
+        .await
+        .map_err(|_| Error::Invalid(format!("git {} timed out", args[0])))?
+        .map_err(|_| Error::Invalid(format!("could not run git {}", args[0])))
+}
+
+/// The whitespace-sensitive ID of a single diff, in the same isolated Git environment.
+pub async fn patch_id(path: &Path, diff: &[u8]) -> Result<String> {
+    let args = ["patch-id", "--verbatim"];
+    let mut cmd = isolated_command(path, None, &args, None, GitRead::Github(None))?;
+    cmd.stdout(Stdio::piped()).stderr(Stdio::null());
+    let out = exec_with_timeout(cmd, Some(diff), "patch-id").await?;
+    let invalid_id = || invalid("git patch-id failed to identify a single patch");
+    let text = std::str::from_utf8(&out.stdout).map_err(|_| invalid_id())?;
+    let [id, commit] = text.split_whitespace().collect::<Vec<_>>()[..] else {
+        return Err(invalid_id());
+    };
+    if !out.status.success() || commit != "0000000000000000000000000000000000000000" {
+        return Err(invalid_id());
+    }
+    hgl_ai_proto::check_head(id).map_err(|_| invalid_id())?;
+    Ok(id.to_owned())
+}
+
+fn isolated_command(
+    path: &Path,
+    remote_url: Option<&str>,
+    args: &[&str],
+    source: Option<&str>,
+    auth: GitRead<'_>,
+) -> Result<tokio::process::Command> {
     let mut cmd = tokio::process::Command::new("git");
     cmd.current_dir(path)
         .arg("--git-dir=.")
@@ -674,6 +732,7 @@ pub async fn run_as(
     }
     if args[0] != "fetch" && args[0] != "ls-remote" {
         cmd.args(["-c", "core.attributesFile=/dev/null"])
+            .env_remove("GIT_DIFF_OPTS")
             .env_remove("GIT_CONFIG_PARAMETERS")
             .env_remove("GIT_CONFIG_COUNT")
             .env_remove("GIT_ATTR_SOURCE")
@@ -692,8 +751,6 @@ pub async fn run_as(
             .env("GIT_AUTHOR_DATE", "2000-01-01T00:00:00Z")
             .env("GIT_COMMITTER_DATE", "2000-01-01T00:00:00Z");
     }
-    tokio::time::timeout(GIT_TIMEOUT, cmd.args(args).output())
-        .await
-        .map_err(|_| Error::Invalid(format!("git {} timed out", args[0])))?
-        .map_err(|_| Error::Invalid(format!("could not run git {}", args[0])))
+    cmd.args(args);
+    Ok(cmd)
 }

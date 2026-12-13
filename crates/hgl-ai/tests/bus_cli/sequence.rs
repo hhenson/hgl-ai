@@ -19,12 +19,21 @@ const NEXT: &str = "3333333333333333333333333333333333333333";
 const MERGE: &str = "4444444444444444444444444444444444444444";
 const NEXT_MERGE: &str = "5555555555555555555555555555555555555555";
 
+struct Pause {
+    path: &'static str,
+    skip: usize,
+    entered: tokio::sync::oneshot::Sender<()>,
+    resume: tokio::sync::oneshot::Receiver<()>,
+}
+
 #[derive(Default)]
 pub(super) struct Fixture {
     pulls: Mutex<BTreeMap<u64, Value>>,
     pub(super) parent: Mutex<Value>,
     labels: Mutex<BTreeMap<u64, Value>>,
     race: Mutex<Option<Arc<Barrier>>>,
+    pause: Mutex<Option<Pause>>,
+    main: Mutex<Option<String>>,
 }
 
 impl Fixture {
@@ -53,6 +62,24 @@ pub(super) async fn serve(fixture: Arc<Fixture>) -> String {
                 let mut line = String::new();
                 socket.read_line(&mut line).await.unwrap();
                 let path = line.split_whitespace().nth(1).unwrap();
+                let pause = {
+                    let mut guard = fixture.pause.lock().unwrap();
+                    match guard.as_mut() {
+                        Some(p) if path.ends_with(p.path) => {
+                            if p.skip > 0 {
+                                p.skip -= 1;
+                                None
+                            } else {
+                                guard.take()
+                            }
+                        }
+                        _ => None,
+                    }
+                };
+                if let Some(pause) = pause {
+                    pause.entered.send(()).unwrap();
+                    pause.resume.await.unwrap();
+                }
                 let value = if path == "/api/v1/repos/example/alpha/issues/7" {
                     let barrier = fixture.race.lock().unwrap().clone();
                     if let Some(barrier) = barrier {
@@ -61,6 +88,26 @@ pub(super) async fn serve(fixture: Arc<Fixture>) -> String {
                             .unwrap();
                     }
                     Some(fixture.parent.lock().unwrap().clone())
+                } else if path.starts_with("/api/v1/repos/example/alpha/pulls?state=open") {
+                    let pulls = fixture.pulls.lock().unwrap();
+                    Some(json!(
+                        pulls
+                            .iter()
+                            .filter(|&(&number, p)| number >= 77 && p["state"] == "open")
+                            .map(|(_, p)| p)
+                            .collect::<Vec<_>>()
+                    ))
+                } else if path.ends_with("/branches/main") {
+                    fixture
+                        .main
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .map(|sha| json!({"commit":{"id":sha}}))
+                } else if path.contains("/pulls/") && path.contains("/reviews?") {
+                    Some(json!([]))
+                } else if path.contains("/commits/") && path.contains("/status?") {
+                    Some(json!({}))
                 } else if let Some(number) = path
                     .strip_prefix("/api/v1/repos/example/alpha/issues/")
                     .and_then(|path| path.strip_suffix("/labels"))
@@ -77,9 +124,13 @@ pub(super) async fn serve(fixture: Arc<Fixture>) -> String {
                 } else {
                     "404 Not Found"
                 };
+                let total = value
+                    .as_ref()
+                    .and_then(|v| v.as_array())
+                    .map_or(0, Vec::len);
                 let body = value.unwrap_or(Value::Null).to_string();
                 let response = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nX-Total-Count: {total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 socket

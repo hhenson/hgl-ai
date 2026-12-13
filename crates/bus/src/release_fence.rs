@@ -1,3 +1,4 @@
+//! Landing and release-back writes share a stream-sequence CAS in HGL_BUILD.
 //! Release-back storage ownership: one monotonic epoch per repository in a disjoint
 //! `HGL_BUILD/release-back-epoch.<repo>` namespace, and compare-and-set writes fenced by
 //! the bucket stream's last sequence (mirroring `builder.rs` / hgl-ai#774).
@@ -17,6 +18,59 @@ use serde::{Deserialize, Serialize};
 use super::{Bus, BusError, Lease, Result, check_kv_key, check_value_size, nats, utc_now_stamp};
 
 const STEP_ATTEMPTS: u32 = 16;
+
+/// Copy of the landing epoch in the stream containing the release configuration
+/// and bump journal. The state bucket's fence cannot guard a build publish.
+pub struct LandingBuildFence {
+    key: String,
+    revision: u64,
+    value: Vec<u8>,
+}
+
+impl LandingBuildFence {
+    pub fn key(repo: &str) -> String {
+        format!("landing.{}", repo_key(repo))
+    }
+
+    /// The caller reads the revision before confirming the landing lease.
+    pub async fn install(bus: &Bus, repo: &str, epoch: &str, expected: u64) -> Result<Self> {
+        let key = Self::key(repo);
+        let value = epoch.as_bytes().to_vec();
+        let revision = bus.build_update_revision(&key, &value, expected).await?;
+        Ok(Self {
+            key,
+            revision,
+            value,
+        })
+    }
+
+    /// Require both the exact installed epoch and the target revision at commit.
+    pub async fn update(&self, bus: &Bus, key: &str, value: &[u8], expected: u64) -> Result<u64> {
+        if !matches!(key.split_once('.'), Some(("release" | "bump", repo)) if Self::key(repo) == self.key)
+        {
+            return Err(BusError::Nats(format!("{} does not fence {key}", self.key)));
+        }
+        bus.build_epoch_put(
+            &self.key,
+            |entry| {
+                if entry.is_some_and(|e| {
+                    e.revision == self.revision && e.value.as_ref() == Some(&self.value)
+                }) {
+                    Ok(())
+                } else {
+                    Err(BusError::LeaseLost {
+                        name: self.key.clone(),
+                    })
+                }
+            },
+            key,
+            value,
+            expected,
+            || async {},
+        )
+        .await
+    }
+}
 
 /// `HGL_LOCKS/release-back.<repo>` lease key.
 pub fn release_back_lease_key(repo: &str) -> String {
@@ -321,38 +375,60 @@ impl Bus {
         key: &str,
         value: &[u8],
         expected_revision: u64,
-        mut before_publish: F,
+        before_publish: F,
     ) -> Result<u64>
     where
         F: FnMut() -> Fut,
         Fut: std::future::Future<Output = ()>,
     {
+        let epoch_key = release_back_epoch_key(&fence.repo);
+        self.build_epoch_put(
+            &epoch_key,
+            |entry| {
+                let current = entry
+                    .and_then(|e| e.value.as_deref())
+                    .and_then(|bytes| serde_json::from_slice::<ReleaseBackEpoch>(bytes).ok());
+                if current.is_some_and(|epoch| fence.epoch.same_owner(&epoch)) {
+                    Ok(())
+                } else {
+                    Err(fence.lost())
+                }
+            },
+            key,
+            value,
+            expected_revision,
+            before_publish,
+        )
+        .await
+    }
+
+    // Snapshot the stream before reading either key. Any intervening write
+    // invalidates the publish, so each retry must validate both keys again.
+    async fn build_epoch_put<Fut: std::future::Future<Output = ()>>(
+        &self,
+        epoch_key: &str,
+        check_epoch: impl Fn(Option<&Entry>) -> Result<()>,
+        key: &str,
+        value: &[u8],
+        expected_revision: u64,
+        mut before_publish: impl FnMut() -> Fut,
+    ) -> Result<u64> {
         check_kv_key(key)?;
         check_value_size(key, value.len())?;
         let store = self.store(&self.build, KV_BUILD).await?;
-        let epoch_key = release_back_epoch_key(&fence.repo);
         let mut last = None;
 
         for _ in 0..STEP_ATTEMPTS {
             let sequence = bucket_sequence(self, store).await?;
-            let current_epoch = read_entry(self, store, &epoch_key).await?;
+            let current_epoch = read_entry(self, store, epoch_key).await?;
             if current_epoch
                 .as_ref()
                 .is_some_and(|e| e.revision > sequence)
             {
-                last = Some(sequence_conflict(&epoch_key, sequence));
+                last = Some(sequence_conflict(epoch_key, sequence));
                 continue;
             }
-            let current_epoch = current_epoch
-                .and_then(|e| e.value)
-                .ok_or_else(|| fence.lost())?;
-            let Ok(current_epoch) = serde_json::from_slice::<ReleaseBackEpoch>(&current_epoch)
-            else {
-                return Err(fence.lost());
-            };
-            if !fence.epoch.same_owner(&current_epoch) {
-                return Err(fence.lost());
-            }
+            check_epoch(current_epoch.as_ref())?;
 
             let entry = read_entry(self, store, key).await?;
             if entry.as_ref().is_some_and(|e| e.revision > sequence) {

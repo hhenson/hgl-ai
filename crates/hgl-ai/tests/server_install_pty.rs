@@ -109,6 +109,7 @@ impl Fixture {
             ])
             .args(["--host", "ptyhost"])
             .env_clear()
+            .env(hgl_ai_config::install::TEST_BUNDLED_PROFILE, "1")
             .env("HOME", self.root.join("home"))
             .env(
                 "HGL_AI_CONFIG",

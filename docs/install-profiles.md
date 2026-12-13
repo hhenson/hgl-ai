@@ -53,10 +53,11 @@ The script is quoted for `sh` and names absolute paths (no `~`):
 | the server user | `useradd --system --user-group --home-dir /var/lib/hgl-ai --shell /usr/sbin/nologin hgl-ai` | Create a hidden role account and register its home with `dscl` |
 | its home | `install -d -o hgl-ai -m 0700 /var/lib/hgl-ai`, `chown hgl-ai:hgl-ai` | `install -d -o SERVER_USER -m 0700 SERVER_HOME` |
 | `hgl-ai` it can run, when yours is under your home | `install -m 0755 <yours> /usr/local/bin/hgl-ai` | same |
-| its files, as the server user | `sudo -u hgl-ai env HOME=... hgl-ai server install --same-user --no-services --github-token-file /var/lib/hgl-ai/.config/hgl-ai/github.token --nats-server <chosen> ...` | same |
+| its files, as the server user | `sudo -u hgl-ai env HOME=... hgl-ai server install --same-user --no-services --github-token-file /var/lib/hgl-ai/.config/hgl-ai/github.token --nats-server <chosen> ... --handoff ID` (ID: this install's handoff) | same |
 | their logs | none: the journal | `install -d -o root -g wheel -m 0755 /Library/Logs/hgl-ai` |
 | units | Atomically publish rendered units mode 0644 in the system unit directory, `systemctl daemon-reload`, `enable`, `restart` | `<namespace>.*.plist`, `launchctl bootout system/...` when loaded, `bootstrap system`, `kickstart` |
 | provisioning, as the server user's admin hub user | `sudo -u hgl-ai env ... HGL_AI_HUB_CREDENTIAL=.../<hub>-admin.cred hgl-ai init` | same |
+| the registry, as the server user, under its lock, ending the handoff | `sudo -u hgl-ai env ... hgl-ai server user apply --handoff ID` (the same ID) | same |
 | the coordinator's GitHub token (not `--no-coord`), before it starts | `hgl-ai` (the script: its shell) reads it from your terminal without echo and pipes it to `sudo -u hgl-ai sh -c '...' sh <its home>/.config/hgl-ai/github.token`, which writes it mode 0600; nothing under `sudo` reads the terminal. Enter keeps the current one and runs nothing; `--keep-token` does not ask | same |
 | this host’s client credential, for you | The server user reads the file named by its own `hub.token_file`. Your account writes it to your configured credential path with mode 0600. | same |
 | with `--client-user NAME` | The named account receives `hub.token` in its own config directory. New directories have mode 0700 and the file has mode 0600. | same |
@@ -182,12 +183,27 @@ built-in gate map. In the lander's `landing.toml`, the coordinator config and
 the controller config, include an explicit table for every repository in use.
 Set `train = true` for each train repository.
 
-```toml
-[github.gate.hgl-ai]
-verdicts = ["macos", "linux"]
-hosted = "advisory"
-train = true
-```
+For hgl-ai on Forgejo use the [landing gate](../examples/forge-landing.toml)
+in all three configurations. Keep the train and coordinator landing off.
+The controller runs `hgl-ai gh land hgl-ai PR HEAD` one PR at a time.
+The [recipe](../recipes/hgl-ai.toml) supplies this FORGE-5 coverage.
+
+| Required check | Builder verdicts | Recipe steps |
+| --- | --- | --- |
+| `lint` | Linux and macOS | `deployment-literals`, `structure`, `test-time`, `timer-loops`, `fmt`, `clippy` |
+| `test (ubuntu-latest)` | Linux, plus macOS on supported steps | `test-workspace`, `test` with `HGL_AI_OOM_TESTS=1` on Linux, and path-selected integration steps |
+| `web` | Linux and macOS | `web` checks types, tests and the checked-in build |
+| Every path, including docs and workflows | Linux and macOS | `deployment-literals` and `structure` have no path filter |
+
+Keep `verdicts_skip_paths` empty. Both verdicts must pass for the head on
+current main under the active recipe before hosted checks become advisory.
+The Linux `forge-reads-integration` step rehearses the gate, restart and
+rollback on disposable services. It runs the caller with
+`podman unshare unshare --setuid 1`. The recipe sets `HGL_AI_REQUIRE_TWO_UID=1`
+so an unavailable caller fails the step. Check the Linux verdict log at the
+landing head for `PASSED two-UID landing rehearsal`.
+Also verify account separation and a missing receipt refusal through the
+installed helper before switching protection.
 
 Set `train_wait_minutes` in the same table to change the 20-minute limit
 for a front car waiting on a merge-only Ready. With coordinator landing,
@@ -200,7 +216,7 @@ beside the review. Set `at_ready = false` in the same table to leave them to the
 landing and `build gate`; the default is on.
 
 Where configured, require the repository's builder verdicts at the PR head on
-current `main`. Keep hosted checks running on PRs and `main`. Triage a failure
+current `main`. On GitHub keep hosted checks running on PRs and `main`. Triage a failure
 on `main` and fix forward. Revert only if the change is fundamentally wrong.
 
 Give the lander access to the train state.
@@ -506,6 +522,10 @@ in `<data_dir>/logs`; the server user may delete them (`sudo -u hgl-ai rm -r
 
 ## Hub users
 
+Before upgrading landing clients, refresh the hub permissions for
+`HGL_BUILD/landing.>`. Upgrade all landing clients before resuming releases.
+Older clients do not advance the release write fence.
+
 Every client has its own NKey user (OWN-5). `<data_dir>/hub-users.toml` lists
 names, roles and public keys; a credential (`user`, `role`, `seed`, mode 0600) is
 written once to `~/.config/hgl-ai/hub-users/<name>.cred` (the server user's home in
@@ -514,7 +534,7 @@ hgl-ai server user ...`).
 
 | Role | May publish |
 | --- | --- |
-| `seat` | `hgl.notes.<seat>`, `hgl.console.>`, `hgl.turns.record.>`, `HGL_STATE`, `HGL_HOSTS`, `HGL_TREES`, `HGL_LOCKS`, `HGL_ENDED`, `HGL_SCREEN/intake.>`, `HGL_BUILD/run.*`, `HGL_USAGE`, `hgl.usage.>`; never `hgl.owner.>`, `hgl.notes.owner.>`, `HGL_THREADS`, recipes (`HGL_BUILD/recipe.*`), verdicts (`HGL_STATE/verdict.*`, `HGL_VERDICTS`), stream changes |
+| `seat` | `hgl.notes.<seat>`, `hgl.console.>`, `hgl.turns.record.>`, `HGL_STATE`, `HGL_HOSTS`, `HGL_TREES`, `HGL_LOCKS`, `HGL_ENDED`, `HGL_SCREEN/intake.>`, `HGL_BUILD/run.*`, `HGL_BUILD/landing.*`, `HGL_USAGE`, `hgl.usage.>`; never `hgl.owner.>`, `hgl.notes.owner.>`, `HGL_THREADS`, recipes (`HGL_BUILD/recipe.*`), verdicts (`HGL_STATE/verdict.*`, `HGL_VERDICTS`), stream changes |
 | `lander` | a seat's, the active `HGL_BUILD/recipe.*` and `release.*`, review imports `HGL_BUILD/review-recipe.*`, release records `HGL_BUILD/release-back.*` and `release-back-epoch.*`, and the controller's runbook |
 | `forge-adaptor` | `hgl.events.issue`, `hgl.events.comment`, `hgl.events.review`, `hgl.events.push`, `hgl.events.pull-request` and `hgl.events.merged` |
 | `controller` | a seat's, the review imports `HGL_BUILD/review-recipe.*`, the capability table `HGL_CAPS` and ordered task plans; never the active `recipe.*`, release decisions or the runbook. Reads `HGL_TURNS`. |
@@ -629,7 +649,29 @@ hgl-ai server user add build-2 --role seat --nkey U...   # a host's own key; no 
 hgl-ai server user add lab1-builder --role builder # its builder: [builder] credential
 hgl-ai server user list
 hgl-ai server user remove build-1                  # the hub refuses it from then on
+hgl-ai server user apply                           # finish removals the hub has not confirmed
 ```
+
+Registry changes take turns under `<data_dir>/hub-users.lock`, held until the
+hub serves the result: `server install` (any auth mode), `server uninstall`,
+and `server user add|remove|apply`. Each reads its configuration once it holds
+the lock. A removed key the hub has not confirmed stays pending in
+`hub-users.toml` (`revoking`, with its key) and `doctor` warns. Any change the hub
+confirms finishes it and removes the old credential file; a token hub keeps it.
+`server user apply` does that without changing a user; a later user of the same
+name keeps its key, and the pending key itself is refused until then. The hub's
+own provisioning at start (`server run`) takes the lock too. A system install's
+server step marks the registry `installing` with the install's handoff id; user
+changes wait until its last step, `server user apply --handoff ID` after `init`,
+clears it. No other `apply` does, and the printed script stops at a failed `init`.
+While that handoff is active, any other server step is refused before it installs
+anything, even one with the same ID (a saved script run twice), and the printed
+server step stops the script. If the install stopped, rerun it with
+`--take-over-handoff ID` (the ID the refusal names). `server install` and
+`server uninstall` also exclude each other through `hub-install.lock` until the
+last unit change. A users hub's writer
+refuses when `hub-users.toml` is missing rather than render an empty `nats.conf`.
+`server install` saves the configuration before `nats.conf`.
 
 Generate the `screen-rules` credential in the owner's OS account on the hub host.
 Keep the seed in that account's private configuration. Only the public key goes
@@ -1236,12 +1278,23 @@ under that account. Doctor checks the system service or the named user's service
 when its service manager is accessible. Remove any old client-user builder
 service when moving it to the separate account.
 
-For the one-host-first worktree-builder trial, set `worktree = true` in that host's seat
-configuration's `[builder]`, and use the same absolute `paths.work_root` in the seat and
-builder configurations so both name `<work_root>/snapshots`. Leave it false on every other
-host. On an opted-in host with seats, seat-side doctor fails unless the builder's effective UID
-differs, the seat credential lacks the builder role, and the builder's credential path is
-unreadable by the seat (a private builder home suffices; no seat-side `lstat` is required).
+Leave `[builder] worktree = false` on hosts with separate work roots. The seat runs
+local builds in the turn and needs no shared directory or change to home permissions.
+Explicit `--platform` builds still use the builder queue.
+
+For the one-host worktree-builder trial, set `worktree = true` in that host's seat
+configuration's `[builder]`, and set the same absolute `[builder] snapshot_dir` in the seat
+and builder configurations (default `<work_root>/snapshots`). The builder user must search
+every directory down to it and write it; seats write it too. Where `work_root` is under a
+private seat home, put it outside, e.g. a directory group-owned by a group both users
+share, mode 2770 (no sticky bit: the builder removes seat-owned bundles); do not open the
+seat home (hgl-ai#1926). Leave `worktree` false on every other host. On an opted-in host
+with seats, seat-side doctor fails unless the builder's effective UID differs, the seat
+credential lacks the builder role, the builder's credential path is unreadable by the seat
+(a private builder home suffices; no seat-side `lstat` is required), and the builder
+user's owner, group and mode bits reach the snapshot directory, symlinks resolved, and
+let it write there (no sticky bit unless the builder owns it); `config check` refuses the
+same directory.
 Builder-only doctor verifies its regular mode-0600 credential and ownership. The service check
 warns when an unprivileged seat cannot query the other user's manager; run doctor as the
 builder too, rather than treating that warning as proof the service is running.
@@ -1411,6 +1464,13 @@ off_host_dir = "<backup-user>@<backup-host>:<dumps-dir>"
 # hub_store_dir = "<hub-store-dir>"
 # max_dump_age_secs = 7200
 ```
+
+**Note authors.** `[github] note_authors` names the fleet account of each forge that serves
+a repository: the account whose token posts the fleet's comments there (the forge's is
+`hgl-bot`; GitHub's was `hhenson-hgl-bot`). The coordinator reads Ready and the other note
+comments only from these accounts and the owner. `hgl-ai doctor` fails a forge profile that
+serves a configured repository when its `[github.profile_tokens]` token belongs to an account
+not in the list (hgl-ai#1905).
 
 1. **Install** (root, on the forge's host). `sudo hgl-ai forge install` makes the service
    user, downloads the release and checks its SHA-256 against the one published beside it

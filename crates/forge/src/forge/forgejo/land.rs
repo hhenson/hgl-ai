@@ -294,13 +294,18 @@ impl ForgejoForge<'_> {
             declared.push(task);
         }
         declared.extend(closing::parse_closes_task_fields(&full, &confirmed.body));
-        closing::check_landing_closing_keywords(
+        let findings = closing::closing_findings(
             &full,
             &confirmed.body,
             Some(&confirmed.title),
             commits,
             &declared,
-        )
+        );
+        if let Some(warnings) = &findings.warnings {
+            // Named references Forgejo will not act on: reported, never a refusal (hgl-ai#1787).
+            tracing::warn!("{full}: {warnings}");
+        }
+        findings.refusal
     }
 
     /// [`Forge::merge_at_head`]: the owner's word, the caller's checks, the target confirmed,
@@ -340,7 +345,8 @@ impl ForgejoForge<'_> {
             return refused(why);
         }
         let merged =
-            Box::pin(self.stage_and_move(target, main, guard, confirmed, &declared)).await?;
+            Box::pin(self.stage_and_move(target, main, guard, confirmed, &declared, checks))
+                .await?;
         done(merged)
     }
 
@@ -351,6 +357,7 @@ impl ForgejoForge<'_> {
         guard: Guard<'_>,
         initial: ConfirmedPull,
         declared: &[IssueRef],
+        checks: &impl LandingChecks,
     ) -> Result<Merge> {
         let repo = target.repo.as_str();
         let head = target.head.to_ascii_lowercase();
@@ -446,6 +453,7 @@ impl ForgejoForge<'_> {
                 return Ok(Merge::Refused { why, stop: None });
             }
         }
+        checks.before_dispatch().await?;
         if let Err(e) =
             r.ws.push_ref(&r.forge, &merge, "refs/heads/main", Some(main))
                 .await

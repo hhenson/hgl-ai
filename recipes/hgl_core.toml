@@ -300,3 +300,35 @@ memcap_gb = 20
 time = "40m"
 parser = "hgl-test"
 needs = ["tool:python3", "step:compiler", "sdk:hgraph-deps", "tool:g++-15"]
+
+[[step]]
+name = "core-run-output"
+run = '''
+set -eu
+env_file="$HGL_AI_BUILD_DIR/hgl-core-compiler.env"
+[ -f "$env_file" ] || { echo "core-run-output: $env_file missing" >&2; exit 1; }
+hgl=$(sed -n 's/^HGL_BIN=//p' "$env_file" | head -n 1)
+sdk=$(sed -n 's/^HGL_HGRAPH_SDK=//p' "$env_file" | head -n 1)
+[ -x "$hgl" ] || { echo "core-run-output: missing hgl at $hgl" >&2; exit 1; }
+[ -f "$sdk/hgl-sdk.txt" ] || { echo "core-run-output: missing SDK at $sdk" >&2; exit 1; }
+export HGL_HGRAPH_SDK="$sdk"
+export PATH="$HGL_SDK_HGRAPH_DEPS/bin:$PATH"
+python3 -B scripts/test_check_run_output.py
+python3 -B scripts/check_run_output.py --hgl "$hgl" --keep "$HGL_AI_BUILD_DIR/core-run-output"
+'''
+platforms = ["linux"]
+paths = [
+  "hgl/**",
+  "native/**",
+  "tests/core_conformance/**/*.hgl",
+  "tests/core_conformance/run_output.json",
+  "scripts/check_run_output.py",
+  "scripts/test_check_run_output.py",
+  "recipes/**",
+]
+env = { CXX = "g++-15", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", LD_LIBRARY_PATH = "$HGL_SDK_HGRAPH_DEPS/lib" }
+cargo_group = "core-run-output"
+memcap_gb = 20
+time = "30m"
+parser = "lines"
+needs = ["tool:python3", "step:compiler", "sdk:hgraph-deps", "tool:g++-15"]

@@ -15,7 +15,7 @@ use hgl_ai_build::store;
 use hgl_ai_bus::{Bus, BusError};
 use hgl_ai_proto::build::{
     BUILD_VERSION, BuildJob, BuildStatus, BuilderRecord, VerdictValue, VerdictWord, new_build_id,
-    reply_seat, train_build_prefix, verdict_key, verdict_platform, verdict_prefix,
+    reply_seat, run_key, train_build_prefix, verdict_key, verdict_platform, verdict_prefix,
 };
 use hgl_ai_proto::{Seat, utc_now_stamp};
 use serde::{Deserialize, Serialize};
@@ -60,6 +60,24 @@ struct Asked {
     /// is made once (hgl-ai#1690).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     sdk_retried: bool,
+    /// Why `builder` was chosen (hgl-ai#1928).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    why: String,
+}
+
+impl Asked {
+    /// The request as a gate reports it.
+    fn report(&self) -> String {
+        format!("asked {} of {}{}", self.id, self.builder, self.because())
+    }
+
+    fn because(&self) -> String {
+        if self.why.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", self.why)
+        }
+    }
 }
 
 /// Dispatch intent shared across commands. Older train slots omit the originating
@@ -115,6 +133,8 @@ pub(crate) enum Requests<'a> {
     Landing(Option<&'a GateBuilds>),
     Train(Option<(&'a GateBuilds, &'a LandLock)>),
     Ahead(&'a GateBuilds, &'a LandLock),
+    /// Read-only ahead poll. An unfinished dispatch needs the writer back.
+    InspectAhead,
 }
 
 /// The gate builds one `gh land`, `gh merge-if-clean` or `build gate` has asked for. While
@@ -212,6 +232,7 @@ impl GateBuilds {
 
     fn job(&self, w: &Want<'_>, id: &str) -> Result<BuildJob> {
         Ok(BuildJob {
+            worktree_trigger: None,
             at_ready: self.at_ready,
             train_base: self.ahead.clone().unwrap_or_default(),
             v: BUILD_VERSION,
@@ -323,27 +344,86 @@ fn alive(builders: &[BuilderRecord], label: &str) -> bool {
         .any(|b| b.label == label && b.power.awake() && b.state != "retired")
 }
 
-/// Takes queued jobs: active and reachable.
-fn taking(builders: &[BuilderRecord], label: &str) -> bool {
-    builders
-        .iter()
-        .any(|b| b.label == label && b.power.awake() && b.state == "active" && b.reachable)
+/// A drain keeps its queue, including across a scheduled remote outage.
+fn keeps_queue(builders: &[BuilderRecord], label: &str) -> bool {
+    builders.iter().any(|b| {
+        b.label == label
+            && b.power.awake()
+            && (b.state == "draining" || (b.state == "active" && b.reachable))
+    })
 }
 
 /// The trees that would land, read from the repository's remote once per (head, base)
 /// (hgl-ai#600). One gate evaluation shares one across its verdict names.
 pub(crate) struct LandingTrees {
     url: String,
-    token: Option<String>,
+    /// `None`: the repository's credential cannot be read, so no tree is read.
+    auth: Option<crate::forge::FetchAuth>,
     seen: Mutex<BTreeMap<(String, String), Option<String>>>,
 }
 
+/// Whether `url` uses HTTP(S) transport (where another forge carries its profile
+/// `Authorization` header; SSH and local URLs use their own transport credentials).
+fn is_http_url(url: &str) -> bool {
+    url.get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        || url
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+}
+
+/// The Git fetch credential for `repo` at `url`: a Forgejo HTTP(S) remote uses the
+/// profile's `Authorization` header (never GitHub's token); a Forgejo SSH or local URL
+/// uses its own transport credentials with no HTTP header and no `gh` helper; a GitHub
+/// repository uses its own profile token or `token` (hgl-ai#1894, hgl-ai#1898).
+pub(crate) fn remote_fetch_auth(
+    s: &crate::Settings,
+    repo: &str,
+    token: Option<&str>,
+    url: &str,
+) -> crate::Result<crate::forge::FetchAuth> {
+    if !s.github_serves(repo) && !is_http_url(url) {
+        return Ok(crate::forge::FetchAuth::Github(None));
+    }
+    crate::forge::fetch_auth(token, s, repo)
+}
+
 impl LandingTrees {
-    pub(crate) fn new(url: String, token: Option<&str>) -> LandingTrees {
+    /// Read from a local repository (such as a projected merge-train base), with no remote
+    /// credential (hgl-ai#1898).
+    pub(crate) fn local(url: String) -> LandingTrees {
         LandingTrees {
             url,
-            token: token.map(String::from),
+            auth: Some(crate::forge::FetchAuth::Github(None)),
             seen: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// The trees read from `repo`'s own remote with its Git read credential: another
+    /// forge's profile header for HTTP(S), transport credentials for SSH, never GitHub's
+    /// `token` (hgl-ai#1894, hgl-ai#1898).
+    pub(crate) fn for_repo(s: &crate::Settings, repo: &str, token: Option<&str>) -> LandingTrees {
+        let url = s.clone_url_for(repo);
+        let auth = remote_fetch_auth(s, repo, token, &url).ok();
+        LandingTrees {
+            url,
+            auth,
+            seen: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// Read from `projected` when present (a local projected repository, which needs no
+    /// remote header), else from `repo`'s own remote with its Git read credential
+    /// (hgl-ai#1898).
+    pub(crate) fn for_repo_or_local(
+        s: &crate::Settings,
+        repo: &str,
+        token: Option<&str>,
+        projected: Option<&str>,
+    ) -> LandingTrees {
+        match projected {
+            Some(url) => Self::local(url.to_owned()),
+            None => Self::for_repo(s, repo, token),
         }
     }
 
@@ -359,10 +439,15 @@ impl LandingTrees {
         {
             return t.clone();
         }
-        let tree = crate::train::history::merged_tree(&self.url, head, base, self.token.as_deref())
-            .await
-            .ok()
-            .flatten();
+        let tree = match &self.auth {
+            Some(auth) => {
+                crate::train::history::merged_tree_as(&self.url, head, base, auth.git_read())
+                    .await
+                    .ok()
+                    .flatten()
+            }
+            None => None,
+        };
         self.seen
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -379,11 +464,26 @@ impl LandingTrees {
 /// reuse, so the gate builds again as it would without this. Git is read only when a
 /// candidate exists.
 async fn same_tree(bus: &Bus, trees: &LandingTrees, w: &Want<'_>) -> Result<Option<VerdictState>> {
+    let found = tree_verdicts(bus, w, false).await?;
+    if found.is_empty() {
+        return Ok(None);
+    }
+    let Some(tree) = trees.of(w.head, w.main).await else {
+        return Ok(None);
+    };
+    Ok(reuse(&found, &tree))
+}
+
+async fn tree_verdicts(
+    bus: &Bus,
+    w: &Want<'_>,
+    include_own: bool,
+) -> Result<Vec<(String, VerdictValue)>> {
     let prefix = format!("{}{}.", verdict_prefix(w.repo, w.pr), w.name);
     let own = w.key();
     let mut found = Vec::new();
     for key in bus.verdict_keys(&prefix).await? {
-        if key == own || key[prefix.len()..].contains('.') {
+        if (!include_own && key == own) || key[prefix.len()..].contains('.') {
             continue;
         }
         let Some(e) = bus.verdict_get(&key).await? else {
@@ -405,13 +505,7 @@ async fn same_tree(bus: &Bus, trees: &LandingTrees, w: &Want<'_>) -> Result<Opti
             found.push((raw, v));
         }
     }
-    if found.is_empty() {
-        return Ok(None);
-    }
-    let Some(tree) = trees.of(w.head, w.main).await else {
-        return Ok(None);
-    };
-    Ok(reuse(&found, &tree))
+    Ok(found)
 }
 
 /// The reused state among judged `found` values for `tree`: a `pass` when no `fail` of the
@@ -667,7 +761,7 @@ pub(crate) async fn observe(
             .map_or_else(Observed::missing, |v| judged_of(&v)));
     }
     let queued = status == Some(BuildStatus::Queued);
-    if !alive(&builders, &label) || (queued && !taking(&builders, &label)) {
+    if !alive(&builders, &label) || (queued && !keeps_queue(&builders, &label)) {
         return Ok(Observed::missing());
     }
     let running = status == Some(BuildStatus::Running)
@@ -893,6 +987,7 @@ async fn pending_legacy(
                         builder: builder.label.clone(),
                         asks: 1,
                         sdk_retried: false,
+                        why: String::new(),
                     },
                     sent: true,
                     exhausted: false,
@@ -938,18 +1033,34 @@ pub(crate) async fn free_builders(bus: &Bus, names: &[String]) -> Result<Vec<Bui
     Ok(free)
 }
 
-/// Heartbeats cover running slots. Also count outstanding deliveries whose
-/// summaries are still queued, including jobs just sent in this pass.
+/// Those of `builders` that can start another job of `platform` now ([`committed`]).
 async fn spare_builders(
     bus: &Bus,
     builders: Vec<BuilderRecord>,
     platform: hgl_ai_proto::build::Platform,
 ) -> Result<Vec<BuilderRecord>> {
-    let mut free = Vec::new();
-    for mut builder in builders
-        .into_iter()
-        .filter(|b| b.platform == platform && b.ready())
-    {
+    let ready = builders.into_iter().filter(BuilderRecord::ready).collect();
+    let mut builders = committed(bus, ready, platform).await?;
+    builders.retain(BuilderRecord::ready);
+    Ok(builders)
+}
+
+/// The builders of `platform`, `busy` counting all each has been sent and not finished.
+/// Heartbeats cover running slots. Also count outstanding deliveries not started:
+/// those recorded as queued, including jobs just sent in this pass, and those not yet
+/// recorded.
+async fn committed(
+    bus: &Bus,
+    builders: Vec<BuilderRecord>,
+    platform: hgl_ai_proto::build::Platform,
+) -> Result<Vec<BuilderRecord>> {
+    let mut out = Vec::new();
+    for mut builder in builders.into_iter().filter(|b| b.platform == platform) {
+        // No other lane is chosen for a new job.
+        if !matches!(builder.state.as_str(), "active" | "draining") || !builder.power.awake() {
+            out.push(builder);
+            continue;
+        }
         let mut queued = std::collections::BTreeSet::new();
         let mut running = std::collections::BTreeSet::new();
         if let Some(first) = bus.oldest_inbox_note(&builder.inbox).await? {
@@ -969,11 +1080,10 @@ async fn spare_builders(
                     if job.check(&n).is_err() {
                         continue;
                     }
-                    let Some(run) = store::run_get(bus, &job.id).await.map_err(store_err)? else {
-                        continue;
-                    };
-                    if run.host == builder.label {
-                        match run.status {
+                    // Read before the record: one written in between is not taken for none.
+                    let revision = bus.build_revision(&run_key(&job.id)).await?;
+                    match store::run_get(bus, &job.id).await.map_err(store_err)? {
+                        Some(run) if run.host == builder.label => match run.status {
                             BuildStatus::Queued => {
                                 queued.insert(job.id);
                             }
@@ -981,7 +1091,17 @@ async fn spare_builders(
                                 running.insert(job.id);
                             }
                             _ => {}
+                        },
+                        // Never recorded: `build run --platform` leaves that to the
+                        // builder that takes the job. A trimmed record keeps a revision.
+                        None if revision == 0
+                            && request::owns_delivery(bus, &job, &builder.label, item.seq)
+                                .await
+                                .map_err(store_err)? =>
+                        {
+                            queued.insert(job.id);
                         }
+                        _ => {}
                     }
                 }
                 let Some(seq) = last else { break };
@@ -992,11 +1112,9 @@ async fn spare_builders(
             .busy
             .max(running.len() as u32)
             .saturating_add(queued.len() as u32);
-        if builder.ready() {
-            free.push(builder);
-        }
+        out.push(builder);
     }
-    Ok(free)
+    Ok(out)
 }
 
 async fn resolve(
@@ -1012,7 +1130,7 @@ async fn resolve(
         Requests::Train(Some((builds, lock))) | Requests::Ahead(builds, lock) => {
             (Some(builds), Some(lock))
         }
-        Requests::Train(None) => (None, None),
+        Requests::Train(None) | Requests::InspectAhead => (None, None),
     };
     let train = matches!(requests, Requests::Train(_));
     let entry = bus.state_get(pair).await?;
@@ -1178,7 +1296,7 @@ async fn resolve(
         } else if run
             .as_ref()
             .is_some_and(|s| s.status == BuildStatus::Queued)
-            && !taking(&builders, label)
+            && !keeps_queue(&builders, label)
         {
             avoid = Some(label);
             lost = Some(format!(
@@ -1218,6 +1336,11 @@ async fn resolve(
                     key: pair.into(),
                     expected: revision,
                 }));
+            }
+            if !d.sent && !moved && matches!(requests, Requests::InspectAhead) {
+                // Recover by the same ID even if the builder is still live.
+                // dispatch() checks whether the publish actually made it.
+                return Ok(VerdictState::Missing(None));
             }
             if !d.sent
                 && !moved
@@ -1268,10 +1391,7 @@ async fn resolve(
                 }
                 d.sent = true;
                 save_dispatch(bus, pair, &d, revision, lock).await?;
-                return Ok(VerdictState::Building(format!(
-                    "asked {} of {}",
-                    d.asked.id, d.asked.builder
-                )));
+                return Ok(VerdictState::Building(d.asked.report()));
             }
             if let Some(builds) = builds {
                 if revision == 0 {
@@ -1296,7 +1416,15 @@ async fn resolve(
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(w.slot(), d.asked.clone());
             }
-            return Ok(VerdictState::Building(format!("asked {id} of {label}")));
+            // Why it went there, unless the job has since moved.
+            let why = if d.asked.builder == label {
+                d.asked.because()
+            } else {
+                String::new()
+            };
+            return Ok(VerdictState::Building(format!(
+                "asked {id} of {label}{why}"
+            )));
         } else {
             return Ok(VerdictState::Building(format!("building {id} on {label}")));
         }
@@ -1327,17 +1455,16 @@ async fn resolve(
         .filter(|b| Some(b.label.as_str()) != avoid)
         .filter(|b| builds.ahead.as_ref().is_none_or(|parts| parts.is_empty()) || b.projected_bases)
         .collect();
-    let live = if train && builds.ahead.is_some() {
-        let free = Box::pin(spare_builders(bus, live, platform)).await?;
-        if free.is_empty() {
+    // A burst of requests lands between heartbeats (hgl-ai#1928).
+    let mut live = Box::pin(committed(bus, live, platform)).await?;
+    if train && builds.ahead.is_some() {
+        live.retain(BuilderRecord::ready);
+        if live.is_empty() {
             return Ok(VerdictState::Missing(Some(format!(
                 "no free {platform} builder slot"
             ))));
         }
-        free
-    } else {
-        live
-    };
+    }
     let slot = hgl_ai_proto::build::ChangeSlot::of(w.repo, w.pr, w.head);
     let id = new_build_id();
     // The keys the builder's own plan of this gate build may need (hgl-ai#1690).
@@ -1397,6 +1524,7 @@ async fn resolve(
     if let Some(capacity) = capacity {
         capacity.confirm("train build slot").await?;
     }
+    let why = request::why(&live, &builder, None, Some(&slot));
     let a = Asked {
         head: w.head.into(),
         main: w.main.into(),
@@ -1409,6 +1537,7 @@ async fn resolve(
             attempts + 1
         },
         sdk_retried,
+        why,
     };
     let mut d = Dispatch {
         asked: a.clone(),
@@ -1432,7 +1561,7 @@ async fn resolve(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(w.slot(), a.clone());
-    let msg = format!("asked {} of {}", a.id, a.builder);
+    let msg = a.report();
     Ok(VerdictState::Building(match lost {
         Some(l) => format!("{l}; {msg}"),
         None => msg,
@@ -1496,7 +1625,7 @@ pub async fn gate<G: crate::exec::Gh>(
     {
         return Ok((p.head, main, out));
     }
-    let trees = LandingTrees::new(s.clone_url_for(repo), gh.git_read_token());
+    let trees = LandingTrees::for_repo(s, repo, gh.git_read_token());
     for name in rules.verdicts {
         let st = verdict_state_with(
             Some(bus),
@@ -1565,5 +1694,90 @@ mod tests {
         assert!(job.steps.is_none());
         assert_eq!(job.verdict.as_deref(), Some("linux"));
         assert_eq!(job.base.as_deref(), Some(main.as_str()));
+    }
+
+    /// hgl-ai#1898: a Forgejo repository's landing-tree reader carries its profile header
+    /// (never GitHub's token), refuses reads when its token cannot be read, and skips the
+    /// remote header when reading from a projected local repository.
+    #[test]
+    fn landing_trees_selects_credential_for_repo_and_local_projection() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = crate::testutil::settings();
+        crate::testutil::on_forgejo(&mut s, "demo", dir.path());
+
+        let header = crate::forge::git_read_header(&s, "demo").unwrap();
+        let remote = LandingTrees::for_repo(&s, "demo", Some("gh-fleet-token"));
+        assert_eq!(remote.url, s.clone_url_for("demo"));
+        assert_eq!(
+            remote.auth,
+            Some(crate::forge::FetchAuth::Header(header.clone()))
+        );
+
+        let projected = LandingTrees::for_repo_or_local(
+            &s,
+            "demo",
+            Some("gh-fleet-token"),
+            Some("/local/proj"),
+        );
+        assert_eq!(projected.url, "/local/proj");
+        assert_eq!(projected.auth, Some(crate::forge::FetchAuth::Github(None)));
+
+        let fallback = LandingTrees::for_repo_or_local(&s, "demo", Some("gh-fleet-token"), None);
+        assert_eq!(fallback.url, s.clone_url_for("demo"));
+        assert_eq!(fallback.auth, Some(crate::forge::FetchAuth::Header(header)));
+
+        // Unreadable Forgejo token file: auth is None rather than falling back to GitHub's token.
+        let mut broken = s.clone();
+        broken.repo_credentials.get_mut("demo").unwrap().token_file =
+            Some(dir.path().join("missing.token"));
+        let unreadable = LandingTrees::for_repo(&broken, "demo", Some("gh-fleet-token"));
+        assert_eq!(unreadable.auth, None);
+
+        // Forgejo SSH remotes use SSH transport credentials: no HTTP header and no GitHub token.
+        for ssh_url in [
+            "ssh://git@forge.example.test/acme/demo.git",
+            "git@forge.example.test:acme/demo.git",
+        ] {
+            let mut ssh = s.clone();
+            ssh.resolved_repos.get_mut("demo").unwrap().clone_url = ssh_url.into();
+            let trees = LandingTrees::for_repo(&ssh, "demo", Some("gh-fleet-token"));
+            assert_eq!(trees.url, ssh_url);
+            assert_eq!(trees.auth, Some(crate::forge::FetchAuth::Github(None)));
+        }
+
+        // GitHub repository without its own profile credential uses the fleet token.
+        let github = LandingTrees::for_repo(&s, "hgl-ai", Some("gh-fleet-token"));
+        assert_eq!(github.url, s.clone_url_for("hgl-ai"));
+        assert_eq!(
+            github.auth,
+            Some(crate::forge::FetchAuth::Github(Some(
+                "gh-fleet-token".into()
+            )))
+        );
+
+        // GitHub repository with its own profile credential uses that token, not the fleet token.
+        let own_path = dir.path().join("hgl-ai.token");
+        std::fs::write(&own_path, "gh-profile-token\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&own_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let mut own = s.clone();
+        own.repo_credentials.insert(
+            "hgl-ai".into(),
+            crate::forge::RoleCredential {
+                role: Some("coordinator".into()),
+                token_file: Some(own_path),
+                landing_token_file: None,
+            },
+        );
+        let github_own = LandingTrees::for_repo(&own, "hgl-ai", Some("gh-fleet-token"));
+        assert_eq!(
+            github_own.auth,
+            Some(crate::forge::FetchAuth::Github(Some(
+                "gh-profile-token".into()
+            )))
+        );
     }
 }

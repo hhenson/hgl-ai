@@ -11,6 +11,7 @@
 //! success with them undone.
 
 pub mod check;
+pub mod citations;
 pub mod queue;
 
 use std::time::{Duration, Instant};
@@ -245,10 +246,21 @@ pub(crate) async fn land_acquired<G: Gh>(
         }
         other => other,
     };
-    lock.release().await;
+    let pinned = o.sync_pins && s.pin_sources().contains(&repo);
+    // A delegated land can drain its final pin purge on exit. The train
+    // must wait for that purge before reacquiring the lock to advance.
+    let final_source = (lock.tracked() && front.is_none()).then_some(repo);
+    // Pin sync and train advancement can reacquire this lock. Wait before
+    // continuing those operations, but let the helper drain the final release.
+    if held.as_ref().is_ok_and(|(l, _)| l.outcome.is_landed())
+        && (pinned || front.is_some() || o.gate.tool_made)
+    {
+        lock.release().await;
+    } else {
+        lock.release_on_exit().await;
+    }
     let (Landing { outcome, mut after }, what) = held?;
     let approved = outcome.approved();
-    let pinned = o.sync_pins && s.pin_sources().contains(&repo);
     // What is said of the record is said when this returns, after the pins (r5's finding
     // 16 on #257).
     let kept_line =
@@ -275,7 +287,16 @@ pub(crate) async fn land_acquired<G: Gh>(
     // Boxed: a pin pull request is landed by `land` itself. The sync, once the pins are
     // current or landed, marks `PINS` on the evidence and retires the records that owe them
     // ([`pins::discharge`]), this one included.
-    let r = match Box::pin(pins::sync(gh, s, Some(bus), &po, false)).await {
+    let (r, source_lock) = match Box::pin(pins::sync_holding_source(
+        gh,
+        s,
+        Some(bus),
+        &po,
+        false,
+        final_source,
+    ))
+    .await
+    {
         Ok(r) => r,
         Err(e) => {
             if let Error::Unsupported(ref op) = e {
@@ -307,7 +328,11 @@ pub(crate) async fn land_acquired<G: Gh>(
         }
         return Ok(Landing { outcome, after });
     }
-    if progress::record_exists(bus, repo, number).await? {
+    let owes_pins = progress::record_exists(bus, repo, number).await;
+    if let Some(lock) = source_lock {
+        lock.release_on_exit().await;
+    }
+    if owes_pins? {
         let outcome = outcome.into_partial(format!(
             "{repo} #{number} is merged{at} and the {} pins are synced, but its record {} still owes them; run the same `hgl-ai gh land` again to finish PARTIAL",
             s.wrapper,
@@ -866,7 +891,7 @@ pub async fn merge_once<G: Gh>(
     let who = holder(s, &format!("merge-if-clean {repo}#{number}"));
     let lock = LandLock::acquire(bus, repo, &who, o.lock_wait).await?;
     let held = merge_locked(gh, s, bus, repo, number, head, o, &lock).await;
-    lock.release().await;
+    lock.release_on_exit().await;
     held
 }
 
@@ -1715,17 +1740,25 @@ mod tests {
 
     #[tokio::test]
     async fn closure_claim_requires_a_closed_issue() {
-        let s = settings();
-        for (body, expected) in [
-            (r#"{"state":"closed"}"#, true),
-            (r#"{"state":"open"}"#, false),
-            (r#"{"state":"closed","pull_request":{}}"#, false),
-            ("{}", false),
-        ] {
-            let gh = FakeGh::default().on("issues/7", body);
-            let forge = forge::for_repo(&gh, &s, "alpha").unwrap();
-            assert_eq!(forge.is_closed_issue("alpha", 7).await.unwrap(), expected);
-        }
+        let fx = Fixture::new(&["alpha"]);
+        fx.api.set(|r| {
+            r.issue(7).closed = true;
+            r.issue(8);
+            r.pull(9, HEAD).merged = Some("c".repeat(40));
+        });
+        fx.api.on(
+            Method::Get,
+            "issues/10",
+            1,
+            Hook::Fail(Reply::new(200, "{}")),
+        );
+        fx.run(async {
+            let forge = forge::for_repo(&fx.gh, &fx.s, "alpha").unwrap();
+            for (n, expected) in [(7, true), (8, false), (9, false), (10, false)] {
+                assert_eq!(forge.is_closed_issue("alpha", n).await.unwrap(), expected);
+            }
+        })
+        .await;
     }
 
     #[test]
@@ -1753,48 +1786,50 @@ mod tests {
         let both: Vec<_> = stranger.iter().chain(&own).cloned().collect();
         assert_eq!(note_signers(&both, &fleet), ["w2"]);
     }
-    use crate::exec::fake::FakeGh;
-    use crate::testutil::{fixture, settings, without_receipts};
+    use crate::forge::http::{Method, Reply};
+    use crate::testutil::{
+        forgejo::{Fixture, Hook},
+        without_receipts,
+    };
 
     const HEAD: &str = "1f461fa77bba922fe81383df4c475feb58b7c233";
 
     /// `main` never leaves a repository out on a failure a retry may cure (Carbon's #5): it
     /// is read again, then the whole text fails; only a repository with no `main` is left out.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn main_is_whole_or_not_written() {
-        let mut s = settings();
-        s.repos = vec!["alpha".into(), "beta".into()];
-        s.pins = vec![];
-        let sha = |c: char| {
-            format!(
-                "{{\"object\":{{\"sha\":\"{}\"}}}}",
-                c.to_string().repeat(40)
-            )
+        let failing = |count, status| {
+            let mut fx = Fixture::new(&["alpha", "beta"]);
+            fx.s.pins.clear();
+            fx.api.repo(&fx.s.full("beta")).main = "b".repeat(40);
+            for n in 1..=count {
+                fx.api.on(
+                    Method::Get,
+                    &format!("repos/{}/branches/main", fx.s.full("beta")),
+                    n,
+                    Hook::Fail(Reply::new(status, "{}")),
+                );
+            }
+            fx
         };
-        // One 502, then an answer.
-        let gh = FakeGh::default()
-            .on("alpha/git/ref/heads/main", &sha('a'))
-            .push_fail_once("beta/git/ref/heads/main", "gh: Server Error (HTTP 502)")
-            .on("beta/git/ref/heads/main", &sha('b'));
-        let t = main_text(&gh, &s).await.unwrap();
+        let fx = failing(1, 502);
+        let t = fx.run(main_text(&fx.gh, &fx.s)).await.unwrap();
         assert!(t.contains(&format!("alpha main {}", "a".repeat(40))), "{t}");
         assert!(t.contains(&format!("beta main {}", "b".repeat(40))), "{t}");
-        // Failing every time: no text, not a text without beta.
-        let gh = FakeGh::default()
-            .on("alpha/git/ref/heads/main", &sha('a'))
-            .fail("beta/git/ref/heads/main", "gh: Server Error (HTTP 502)");
-        let e = main_text(&gh, &s).await.unwrap_err();
+        let fx = failing(3, 502);
+        let e = fx.run(main_text(&fx.gh, &fx.s)).await.unwrap_err();
         assert!(e.to_string().contains("HTTP 502"), "{e}");
         assert_eq!(
-            gh.calls().iter().filter(|c| c.contains("beta/")).count(),
+            fx.api
+                .calls()
+                .iter()
+                .filter(|c| c.path.contains("beta/"))
+                .count(),
             3,
             "tried three times"
         );
-        // A repository with no main is left out.
-        let gh = FakeGh::default()
-            .on("alpha/git/ref/heads/main", &sha('a'))
-            .fail("beta/git/ref/heads/main", "gh: Not Found (HTTP 404)");
-        let t = main_text(&gh, &s).await.unwrap();
+        let fx = failing(1, 404);
+        let t = fx.run(main_text(&fx.gh, &fx.s)).await.unwrap();
         assert!(!t.contains("beta"), "{t}");
     }
 
@@ -1887,67 +1922,55 @@ mod tests {
 
     #[tokio::test]
     async fn plan_lists_the_steps_after_a_merge() {
-        let main = format!("{{\"object\":{{\"sha\":\"{}\"}}}}", "0a".repeat(20));
-        let gh = crate::exec::ReadOnly(
-            FakeGh::default()
-                .on("pulls/7/files", &fixture("pr-files.json"))
-                .on("Accept: application/vnd.github.v3.diff", &fixture("pr.diff"))
-                .on("pulls/7", &fixture("pr-open.json"))
-                .on("issues/7/comments", &fixture("comments-clean.json"))
-                .on("compare/", "{\"ahead_by\":0,\"files\":[]}")
-                .on("check-runs", "{\"total_count\":0,\"check_runs\":[]}")
-                .on("/status?per_page", "{\"total_count\":0,\"statuses\":[]}")
-                .on("git/ref/heads/main", &main)
-                .on("graphql", "{\"data\":{\"repository\":{\"pullRequest\":{\"reviewThreads\":{\"pageInfo\":{\"hasNextPage\":false},\"nodes\":[]}}}}}"),
-        );
-        // Without a hub, no receipt can be read: blocked, saying so.
-        let l = plan(
-            &gh,
-            &settings(),
-            None,
-            "hgl_spec",
-            7,
-            HEAD,
-            &LandOpts::default(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(l.outcome.kind(), Kind::Blocked, "{}", l.outcome.line);
-        assert!(
-            l.outcome
-                .line
-                .contains("the authors' families not read (no hub connection)"),
-            "{}",
-            l.outcome.line
-        );
-        let s = without_receipts(settings(), &["hgl_spec", "hgl-compiler"]);
-        let l = plan(&gh, &s, None, "hgl_spec", 7, HEAD, &LandOpts::default())
+        let fx = Fixture::new(&["hgl_spec", "hgl-compiler"]);
+        for repo in &fx.s.repos {
+            fx.api.repo(&fx.s.full(repo)).gate_pull();
+        }
+        let gh = &fx.gh;
+        fx.run(async {
+            // Without a hub, no receipt can be read: blocked, saying so.
+            let l = plan(gh, &fx.s, None, "hgl_spec", 7, HEAD, &LandOpts::default())
+                .await
+                .unwrap();
+            assert_eq!(l.outcome.kind(), Kind::Blocked, "{}", l.outcome.line);
+            assert!(
+                l.outcome
+                    .line
+                    .contains("the authors' families not read (no hub connection)"),
+                "{}",
+                l.outcome.line
+            );
+            let s = without_receipts(fx.s.clone(), &["hgl_spec", "hgl-compiler"]);
+            let l = plan(gh, &s, None, "hgl_spec", 7, HEAD, &LandOpts::default())
+                .await
+                .unwrap();
+            assert_eq!(l.outcome.kind(), Kind::WouldMerge, "{}", l.outcome.line);
+            assert_eq!(l.after.len(), 4, "{:?}", l.after);
+            assert_eq!(l.after[1], "would import changed repository configuration");
+            assert!(
+                l.after[2].contains("landed for hgl_spec-7"),
+                "{:?}",
+                l.after
+            );
+            let l = plan(
+                gh,
+                &s,
+                None,
+                "hgl-compiler",
+                7,
+                HEAD,
+                &LandOpts {
+                    gate: Opts::default(),
+                    ..LandOpts::default()
+                },
+            )
             .await
             .unwrap();
-        assert_eq!(l.outcome.kind(), Kind::WouldMerge, "{}", l.outcome.line);
-        assert_eq!(l.after.len(), 4, "{:?}", l.after);
-        assert_eq!(l.after[1], "would import changed repository configuration");
-        assert!(
-            l.after[2].contains("landed for hgl_spec-7"),
-            "{:?}",
-            l.after
-        );
-        let l = plan(
-            &gh,
-            &s,
-            None,
-            "hgl-compiler",
-            7,
-            HEAD,
-            &LandOpts {
-                gate: Opts::default(),
-                ..LandOpts::default()
-            },
-        )
-        .await
-        .unwrap();
-        // The compiler needs its local build verdicts, which a dry run does not read.
-        assert_eq!(l.outcome.kind(), Kind::Wait, "{}", l.outcome.line);
-        assert!(l.after.is_empty());
+            // The compiler needs its local build verdicts, which a dry run does not read.
+            assert_eq!(l.outcome.kind(), Kind::Wait, "{}", l.outcome.line);
+            assert!(l.after.is_empty());
+        })
+        .await;
+        fx.api.assert_read_only();
     }
 }

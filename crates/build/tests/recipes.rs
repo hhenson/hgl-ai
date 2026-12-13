@@ -1283,6 +1283,7 @@ fn hgl_core_recipe_pins_compiler_and_filters_doc_changes() {
             "core-conformance-rejections",
             "conformance-cpp",
             "core-conformance-cpp",
+            "core-run-output",
         ]
     );
 
@@ -1438,6 +1439,7 @@ fn hgl_core_recipe_pins_compiler_and_filters_doc_changes() {
             "compiler",
             "core-conformance-rejections",
             "core-conformance-cpp",
+            "core-run-output",
         ]
     );
     assert_eq!(
@@ -1449,7 +1451,91 @@ fn hgl_core_recipe_pins_compiler_and_filters_doc_changes() {
             "core-conformance-rejections",
             "conformance-cpp",
             "core-conformance-cpp",
+            "core-run-output",
         ]
+    );
+}
+
+/// hgl-ai#1940: hgl_core runs the run-output checker and its unit tests on Linux
+/// with the compiler step's environment, gated to Core, native, core_conformance
+/// cases/expectations, the checker scripts and recipes.
+#[test]
+fn hgl_core_run_output_step_and_selection() {
+    use hgl_ai_build::recipe::{Need, ParserKind};
+    use hgl_ai_proto::build::Platform;
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../recipes/hgl_core.toml");
+    let r = Recipe::parse(&std::fs::read_to_string(p).unwrap()).unwrap();
+
+    let step = step_of(&r, "core-run-output");
+    assert_eq!(step.platforms.as_deref(), Some(&[Platform::Linux][..]));
+    assert_eq!(step.cargo_group.as_deref(), Some("core-run-output"));
+    assert_eq!(step.memcap_gb, Some(20));
+    assert_eq!(step.time.as_deref(), Some("30m"));
+    assert_eq!(step.parser, ParserKind::Lines);
+    assert_eq!(
+        step.needs(),
+        vec![
+            Need::Tool("python3".into()),
+            Need::Step("compiler".into()),
+            Need::Sdk("hgraph-deps".into()),
+            Need::Tool("g++-15".into()),
+        ]
+    );
+    assert_eq!(step.env, step_of(&r, "core-conformance-cpp").env);
+
+    let run = step.run_for(Platform::Linux).unwrap();
+    assert!(
+        run.contains("env_file=\"$HGL_AI_BUILD_DIR/hgl-core-compiler.env\"")
+            && run.contains("export HGL_HGRAPH_SDK=\"$sdk\"")
+            && run.contains("python3 -B scripts/test_check_run_output.py")
+            && run.contains(
+                "python3 -B scripts/check_run_output.py --hgl \"$hgl\" --keep \"$HGL_AI_BUILD_DIR/core-run-output\""
+            ),
+        "{run}"
+    );
+
+    assert_eq!(
+        selected(
+            &r,
+            Platform::Linux,
+            &["tests/core_conformance/run_output.json"]
+        ),
+        ["conformance-map", "compiler", "core-run-output"]
+    );
+    for path in [
+        "scripts/check_run_output.py",
+        "scripts/test_check_run_output.py",
+    ] {
+        assert_eq!(
+            selected(&r, Platform::Linux, &[path]),
+            ["compiler", "core-run-output"],
+            "{path}"
+        );
+        assert!(
+            selected(&r, Platform::Macos, &[path]).is_empty(),
+            "{path} does not select macOS compiler"
+        );
+    }
+    assert!(
+        selected(
+            &r,
+            Platform::Macos,
+            &["tests/core_conformance/run_output.json"]
+        )
+        .is_empty()
+    );
+    assert_eq!(
+        selected(&r, Platform::Linux, &["native/core/print.cpp"]),
+        [
+            "compiler",
+            "conformance-cpp",
+            "core-conformance-cpp",
+            "core-run-output",
+        ]
+    );
+    assert_eq!(
+        selected(&r, Platform::Linux, &["tests/core_conformance/README.md"]),
+        ["conformance-map"]
     );
 }
 
@@ -1600,6 +1686,7 @@ fn hgl_core_conformance_map_step_and_selection() {
             "core-conformance-rejections",
             "conformance-cpp",
             "core-conformance-cpp",
+            "core-run-output",
         ]
     );
     assert!(selected(&r, Platform::Linux, &["explanations/overview.md"]).is_empty());
@@ -2124,8 +2211,8 @@ fn hgl_ai_recipe_builds_the_x86_64_linux_release_package() {
     let linux_plan = r.plan(Platform::Linux, None).unwrap();
     assert_eq!(
         linux_plan.len(),
-        65,
-        "65 Linux steps in recipes/hgl-ai.toml"
+        67,
+        "67 Linux steps in recipes/hgl-ai.toml"
     );
     let pr_applicable: Vec<_> = linux_plan
         .iter()
@@ -2137,8 +2224,8 @@ fn hgl_ai_recipe_builds_the_x86_64_linux_release_package() {
         .collect();
     assert_eq!(
         pr_applicable.len(),
-        64,
-        "64 applicable Linux steps for PR builds (excluding main/release-only musl)"
+        66,
+        "66 applicable Linux steps for PR builds (excluding main/release-only musl)"
     );
     assert!(
         pr_applicable
@@ -2300,6 +2387,7 @@ fn hgl_compiler_and_core_steps_can_overlap() {
         "core-conformance-rejections",
         "conformance-cpp",
         "core-conformance-cpp",
+        "core-run-output",
     ]
     .map(|n| (n, Some(n)));
     // (reader, the step whose `${CARGO_TARGET_DIR:-target}/debug/hgl` it runs)

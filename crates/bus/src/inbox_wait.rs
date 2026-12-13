@@ -168,7 +168,23 @@ impl Bus {
         between: impl AsyncFn(),
         lookup: impl AsyncFn(),
     ) -> Result<Option<InboxNote>> {
-        let deadline = std::time::Instant::now() + budget;
+        let deadline = WallDeadline::after(budget);
+        self.oldest_waiting_note_until(seat, max_listed, &deadline, between, lookup)
+            .await
+    }
+
+    /// [`Bus::oldest_waiting_note_between`], with the stream lookups cut at `deadline`
+    /// rather than a span of the wall clock: a test ends it from `lookup` to decide
+    /// which lookups fit, whatever the hub's latency (hgl-ai#1375).
+    #[doc(hidden)]
+    pub async fn oldest_waiting_note_until(
+        &self,
+        seat: &Seat,
+        max_listed: usize,
+        deadline: &impl Deadline,
+        between: impl AsyncFn(),
+        lookup: impl AsyncFn(),
+    ) -> Result<Option<InboxNote>> {
         let (stream, info, rec) = {
             let mut tries = 0;
             loop {
@@ -320,7 +336,7 @@ impl Bus {
         subjects: &[(String, Option<time::OffsetDateTime>)],
         rec: &InboxHeld,
         (floor, delivered, owed): (u64, u64, usize),
-        deadline: std::time::Instant,
+        deadline: &impl Deadline,
         lookup: &impl AsyncFn(),
     ) -> Result<Option<InboxNote>> {
         let listed: Vec<u64> = rec
@@ -377,7 +393,7 @@ impl Bus {
         &self,
         stream: &async_nats::jetstream::stream::Stream<()>,
         subjects: &[(String, Option<time::OffsetDateTime>)],
-        deadline: std::time::Instant,
+        deadline: &impl Deadline,
         lookup: &impl AsyncFn(),
     ) -> Result<Option<Option<InboxNote>>> {
         let mut newest: Option<InboxNote> = None;
@@ -418,16 +434,48 @@ impl Bus {
 
 /// `read` if it finishes before `deadline`; `None` once the deadline has passed.
 async fn within<T>(
-    deadline: std::time::Instant,
+    deadline: &impl Deadline,
     read: impl std::future::Future<Output = Result<T>>,
 ) -> Result<Option<T>> {
-    let left = deadline.saturating_duration_since(std::time::Instant::now());
-    if left.is_zero() {
+    if deadline.passed() {
         return Ok(None);
     }
-    match tokio::time::timeout(left, read).await {
-        Ok(read) => read.map(Some),
-        Err(_) => Ok(None),
+    deadline.cut(read).await.transpose()
+}
+
+/// When a check's stream lookups must stop (hgl-ai#1375): a lookup is not started once
+/// it has passed, and one in flight is cut when it passes.
+#[doc(hidden)]
+pub trait Deadline: Sync {
+    /// Whether the deadline has passed.
+    fn passed(&self) -> bool;
+    /// `read`, or `None` if the deadline passes first. A read ready when first polled
+    /// stands.
+    fn cut<F: std::future::Future>(
+        &self,
+        read: F,
+    ) -> impl std::future::Future<Output = Option<F::Output>>;
+}
+
+/// A [`Deadline`] on the wall clock: the one a check keeps in service.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy)]
+pub struct WallDeadline(std::time::Instant);
+
+impl WallDeadline {
+    /// `budget` from now.
+    pub fn after(budget: std::time::Duration) -> Self {
+        Self(std::time::Instant::now() + budget)
+    }
+}
+
+impl Deadline for WallDeadline {
+    fn passed(&self) -> bool {
+        std::time::Instant::now() >= self.0
+    }
+
+    async fn cut<F: std::future::Future>(&self, read: F) -> Option<F::Output> {
+        tokio::time::timeout_at(self.0.into(), read).await.ok()
     }
 }
 

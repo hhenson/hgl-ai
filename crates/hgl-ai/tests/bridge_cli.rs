@@ -92,8 +92,15 @@ fn hgl(config: &Path, args: &[&str]) -> Command {
         .env("CODEX_HOME", codex_home(config.parent().unwrap()))
         .env("HGL_AI_USAGE_CLAUDE", config.with_extension("claude-usage"))
         .env("HGL_AI_USAGE_AGY", config.with_extension("agy-usage"))
+        .env(hgl_ai_config::install::TEST_BUNDLED_PROFILE, "1")
         .stdin(Stdio::null());
     c
+}
+
+/// [`Trees::new`] without the host's install profile (hgl-ai#1871).
+fn trees_of(cfg: &Config, git: hgl_ai_tree::Git) -> Trees {
+    let layout = hgl_ai_tree::Layout::new(cfg.work_root().unwrap()).unwrap();
+    Trees::with(layout, &cfg.host, &cfg.github, git)
 }
 
 fn out(o: &Output) -> String {
@@ -205,6 +212,15 @@ esac
 fn isolate(c: &mut Command, dir: &Path) {
     c.env("GIT_CONFIG_GLOBAL", dir.join("gitconfig"))
         .env("GIT_CONFIG_NOSYSTEM", "1");
+}
+
+#[cfg(feature = "integration-tests")]
+fn isolate_runtime(c: &mut Command, dir: &Path) {
+    // An empty runtime directory avoids shared host systemd-run / user.control contention
+    // across concurrent Linux integration builds (hgl-ai#1301).
+    let runtime = dir.join("runtime");
+    std::fs::create_dir_all(&runtime).unwrap();
+    c.env("XDG_RUNTIME_DIR", runtime);
 }
 
 #[test]
@@ -383,7 +399,7 @@ fn trees_are_listed_and_removed_on_this_host() {
     let g = git(&d.0);
     remote(&g, &d.0, "demo");
     let (cfg, p) = config(&d.0, "nats://127.0.0.1:1", &d.0.join("none.token"));
-    let trees = Trees::new(&cfg, g.clone()).unwrap();
+    let trees = trees_of(&cfg, g.clone());
     let w1 = Seat::new("w1").unwrap();
     let t3 = TaskKey {
         repo: "demo".into(),
@@ -474,7 +490,7 @@ async fn tree_remove_waits_for_the_registry_lock() {
     let g = git(&d.0);
     remote(&g, &d.0, "demo");
     let (cfg, p) = config(&d.0, "nats://127.0.0.1:1", &d.0.join("none.token"));
-    let trees = Trees::new(&cfg, g).unwrap();
+    let trees = trees_of(&cfg, g);
     let seat = Seat::new("w1").unwrap();
     let task = TaskKey {
         repo: "demo".into(),
@@ -530,7 +546,7 @@ fn tree_set_branch_refuses_until_it_names_the_checked_out_branch() {
     assert!(init.status.success(), "{}", err(&init));
     let g = git(&d.0);
     remote(&g, &d.0, "demo");
-    let trees = Trees::new(&cfg, g.clone()).unwrap();
+    let trees = trees_of(&cfg, g.clone());
     let seat = Seat::new("w1").unwrap();
     let task = TaskKey {
         repo: "demo".into(),

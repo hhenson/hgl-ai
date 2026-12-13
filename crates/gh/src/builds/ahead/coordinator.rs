@@ -1,0 +1,549 @@
+//! One receipt-ordered queue per repository. Hold H1's lease from reading
+//! the candidates through recording a completed replacement. An interrupted
+//! replacement resumes through H1's durable dispatch IDs.
+use hgl_ai_proto::{
+    Seat,
+    build::{VerdictValue, VerdictWord},
+};
+use serde::{Deserialize, Serialize};
+
+use super::*;
+use crate::builds::{VerdictState, at_ready, reuse, tree_verdicts};
+use crate::land::check::{Candidate, Candidates};
+
+#[derive(Default)]
+pub struct Coordinator {
+    candidates: Candidates,
+}
+
+#[derive(Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct Snapshot {
+    main: String,
+    recipe: u64,
+    targets: Vec<Target>,
+    /// The buildable prefix, excluding path skips. A landing can change
+    /// every base commit without changing any of these trees.
+    positions: Vec<Position>,
+    /// After a landing we can have two exact keys for one tree: the
+    /// retained dispatch's base and the base the gate now sees.
+    live_bases: BTreeMap<u64, String>,
+    #[serde(default)]
+    live_positions: Vec<Position>,
+    /// Parts for every projected base whose tree is still active, so
+    /// delayed failures from earlier projections can still name main and
+    /// the preceding PR heads.
+    #[serde(default)]
+    bases: BTreeMap<String, BaseParts>,
+    names: Vec<String>,
+    skip_paths: Vec<String>,
+    queue_revision: u64,
+    failed: BTreeMap<u64, Failure>,
+    /// A single initial candidate needs no ahead build. A single survivor
+    /// of a replacement can need one on a different base.
+    active: bool,
+}
+
+#[derive(Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct Failure {
+    stream: String,
+    pending: BTreeMap<String, Notice>,
+    head: String,
+    through: u64,
+    seen: BTreeSet<String>,
+}
+
+#[derive(Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct BaseParts {
+    trees: BTreeSet<String>,
+    main: String,
+    ahead: Vec<Part>,
+}
+
+fn record_bases(bases: &mut BTreeMap<String, BaseParts>, positions: &[Position]) {
+    for pos in positions {
+        let Some(main) = &pos.base_main else {
+            continue;
+        };
+        if pos.ahead.is_empty() {
+            continue;
+        }
+        let entry = bases.entry(pos.base.clone()).or_insert_with(|| BaseParts {
+            trees: BTreeSet::new(),
+            main: main.clone(),
+            ahead: pos.ahead.clone(),
+        });
+        entry.trees.insert(pos.tree.clone());
+        entry.main.clone_from(main);
+        entry.ahead.clone_from(&pos.ahead);
+    }
+}
+
+#[derive(Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct Notice {
+    name: String,
+    raw: String,
+    base: String,
+    tree: String,
+    base_main: Option<String>,
+    ahead: Vec<Part>,
+}
+
+impl Failure {
+    fn excludes(&self, c: &Candidate, stream: &str) -> bool {
+        self.stream == stream && c.seq <= self.through
+    }
+}
+
+fn key(repo: &str) -> String {
+    format!("coord.ahead.{repo}")
+}
+
+async fn load(bus: &Bus, repo: &str) -> Result<(Snapshot, u64)> {
+    let (entry, rev) = bus.state_last(&key(repo)).await?;
+    let saved = entry
+        .map(|e| serde_json::from_str(&e.value))
+        .transpose()
+        .map_err(|_| invalid("invalid coordinator ahead record"))?
+        .unwrap_or_default();
+    Ok((saved, rev))
+}
+
+#[derive(PartialEq, Eq)]
+enum QueueChange {
+    Unchanged,
+    Interrupted,
+    Manual,
+}
+
+pub(in crate::builds) async fn managed(bus: &Bus, repo: &str, pr: u64, head: &str) -> Result<bool> {
+    let (saved, _) = load(bus, repo).await?;
+    Ok(saved
+        .targets
+        .iter()
+        .any(|t| t.pr == pr && t.expected.as_deref() == Some(head))
+        || saved.failed.get(&pr).is_some_and(|f| f.head == head))
+}
+
+impl Coordinator {
+    pub async fn look(
+        &mut self,
+        forge: &impl Forge,
+        s: &Settings,
+        bus: &Bus,
+        sender: &Seat,
+        repo: &str,
+    ) -> Result<()> {
+        if !s.gate_ahead(repo) {
+            return Ok(());
+        }
+        let lock = LandLock::acquire_named(
+            bus,
+            &format!("lock.gate.ahead.{repo}"),
+            sender.as_str(),
+            Duration::ZERO,
+        )
+        .await?;
+        let result = async {
+            let (mut old, revision) = load(bus, repo).await?;
+            let main = forge.main_head(repo).await?;
+            let list = self.candidates.read(forge, s, bus, repo, &main).await?;
+            let (entry, queue_revision) = bus.state_last(&format!("gate.ahead.{repo}")).await?;
+            // H1 can commit before we checkpoint. Even a return to the old
+            // list (including an empty one) must retire the intervening jobs.
+            let change = if queue_revision == old.queue_revision {
+                QueueChange::Unchanged
+            } else {
+                let record = entry
+                    .map(|e| serde_json::from_str::<Record>(&e.value))
+                    .transpose()
+                    .map_err(|_| invalid("unreadable build queue"))?;
+                match record {
+                    Some(r) if !r.coordinator => QueueChange::Manual,
+                    Some(r) if !r.targets.is_empty() => QueueChange::Interrupted,
+                    _ if old.active => QueueChange::Interrupted,
+                    _ => QueueChange::Unchanged,
+                }
+            };
+            if change != QueueChange::Interrupted
+                && list.is_empty()
+                && old.targets.is_empty()
+                && old.failed.is_empty()
+            {
+                return Ok(());
+            }
+            let builds = GateBuilds::at_ready(sender.clone(), format!("{sender}, ahead"));
+            let request = Replacement {
+                bus,
+                repo,
+                lock: &lock,
+                builds: &builds,
+                recipe: recipe(bus, repo).await?,
+                names: s.gate_rules(repo).verdicts,
+            };
+            let mut round = Round {
+                revision,
+                forge,
+                s,
+                list: &list,
+                stream: self.candidates.stream().to_owned(),
+                candidates: &mut self.candidates,
+            };
+            let next = Box::pin(request.reconcile(&mut round, main, &mut old, change)).await?;
+            if next != old {
+                request.save(&next, &mut round.revision).await?;
+            }
+            Ok(())
+        }
+        .await;
+        lock.release().await;
+        result
+    }
+}
+
+struct Round<'a, F> {
+    revision: u64,
+    forge: &'a F,
+    s: &'a Settings,
+    list: &'a [Candidate],
+    stream: String,
+    candidates: &'a mut Candidates,
+}
+
+impl<F: Forge> Round<'_, F> {
+    /// Holds, receipt changes and loss of sign-off need no head change.
+    async fn confirm(&mut self, bus: &Bus, repo: &str, main: &str) -> Result<()> {
+        let fresh = self
+            .candidates
+            .read(self.forge, self.s, bus, repo, main)
+            .await?;
+        if fresh != self.list
+            || self.candidates.stream() != self.stream
+            || self.forge.main_head(repo).await? != main
+        {
+            return Err(Error::Locked(format!("{repo}: clean queue changed")));
+        }
+        Ok(())
+    }
+}
+
+impl Replacement<'_> {
+    async fn save(&self, snapshot: &Snapshot, revision: &mut u64) -> Result<()> {
+        self.lock.confirm("record clean queue").await?;
+        *revision = self
+            .bus
+            .state_replace(
+                &key(self.repo),
+                &serde_json::to_string(snapshot).expect("queue encodes"),
+                *revision,
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn reconcile(
+        &self,
+        round: &mut Round<'_, impl Forge>,
+        main: String,
+        old: &mut Snapshot,
+        change: QueueChange,
+    ) -> Result<Snapshot> {
+        let drift = change == QueueChange::Interrupted;
+        let repo = self.repo;
+        let forge = round.forge;
+        let mut next = Snapshot {
+            main,
+            recipe: self.recipe,
+            names: self.names.clone(),
+            skip_paths: round
+                .s
+                .gate_rules(repo)
+                .verdicts_skip_paths
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
+            queue_revision: old.queue_revision,
+            failed: old.failed.clone(),
+            bases: old.bases.clone(),
+            ..Snapshot::default()
+        };
+        record_bases(&mut next.bases, &old.positions);
+        record_bases(&mut next.bases, &old.live_positions);
+        for &pr in old.failed.keys() {
+            if !round.list.iter().any(|c| c.pr == pr) {
+                let p = forge.land_pull(repo, pr).await?;
+                if p.merged || p.state != "open" {
+                    next.failed.remove(&pr);
+                }
+            }
+        }
+        for c in round.list {
+            if let Some(f) = next.failed.get(&c.pr)
+                && f.excludes(c, &round.stream)
+                && (f.pending.is_empty() || c.author(self.bus, repo).await?.is_none())
+            {
+                continue;
+            }
+            next.targets.push(Target {
+                pr: c.pr,
+                expected: Some(c.head.clone()),
+            });
+        }
+        let policy_changed = old.recipe != next.recipe
+            || old.names != next.names
+            || old.skip_paths != next.skip_paths;
+        // Reproject the suffix after each eviction. A pending notice can
+        // temporarily reinsert a failed member solely to recheck its tree.
+        loop {
+            let changed = policy_changed || old.main != next.main || old.targets != next.targets;
+            let mut report = if changed {
+                project(forge, round.s, repo, &next.main, &next.targets).await?
+            } else {
+                Report {
+                    positions: old.positions.clone(),
+                    ..Report::default()
+                }
+            };
+            if report.pin_changed {
+                return Err(Error::Locked(report.stopped.unwrap_or_default()));
+            }
+            let landing = changed
+                && !policy_changed
+                && !drift
+                && only_landing(forge, repo, old, &next, &report).await?;
+            next.live_bases = if landing {
+                report
+                    .positions
+                    .iter()
+                    .map(|p| (p.pr, p.base.clone()))
+                    .collect()
+            } else if changed {
+                BTreeMap::new()
+            } else {
+                old.live_bases.clone()
+            };
+            next.live_positions = if landing {
+                report.positions.clone()
+            } else if changed {
+                Vec::new()
+            } else {
+                old.live_positions.clone()
+            };
+            for p in &mut next.live_positions {
+                p.states.clear();
+            }
+            if landing {
+                // Keep following the original dispatches, including for lost
+                // builders and exact-pair failures after the first PR lands.
+                report.positions = old.positions.iter().skip(1).cloned().collect();
+            }
+            record_bases(&mut next.bases, &report.positions);
+            record_bases(&mut next.bases, &next.live_positions);
+            let mut retry = false;
+            let mut evict = None;
+            for target in &next.targets {
+                let pr = target.pr;
+                let c = round
+                    .list
+                    .iter()
+                    .find(|c| c.pr == pr)
+                    .expect("target from list");
+                let pos = report.positions.iter().find(|p| p.pr == pr && !p.skip);
+                let live = next.live_positions.iter().find(|p| p.pr == pr);
+                let notices = if let Some(pos) = pos {
+                    Box::pin(self.inspect(
+                        pos,
+                        next.live_bases.get(&pr).map(String::as_str),
+                        live,
+                        &next.bases,
+                        &mut retry,
+                    ))
+                    .await?
+                } else {
+                    BTreeMap::new()
+                };
+                let prior = next.failed.get(&pr);
+                let excluded = prior.is_some_and(|f| f.excludes(c, &round.stream));
+                let new_failure = notices
+                    .keys()
+                    .any(|id| prior.is_none_or(|f| !f.seen.contains(id)));
+                if !new_failure && !excluded && prior.is_none_or(|f| f.pending.is_empty()) {
+                    continue;
+                }
+                Box::pin(round.confirm(self.bus, repo, &next.main)).await?;
+                self.lock.confirm("report ahead failure").await?;
+                let f = next.failed.entry(pr).or_default();
+                if f.head != c.head {
+                    f.pending.clear();
+                }
+                if new_failure {
+                    f.head.clone_from(&c.head);
+                    f.stream.clone_from(&round.stream);
+                    f.through = c.seq;
+                    for (id, notice) in notices {
+                        if f.seen.insert(id.clone()) {
+                            f.pending.insert(id, notice);
+                        }
+                    }
+                }
+                f.pending
+                    .retain(|_, n| pos.is_some_and(|p| p.tree == n.tree));
+                if new_failure {
+                    // Commit the original cutoff, IDs and outbox before the
+                    // author can reply. Keep the last completed H1 projection
+                    // until the replacement succeeds, even on a lost lease.
+                    old.failed.insert(pr, f.clone());
+                    self.save(old, &mut round.revision).await?;
+                }
+                if let Some(author) = c.author(self.bus, repo).await? {
+                    for n in f.pending.values() {
+                        let failure = at_ready::Failure {
+                            author: &author,
+                            head: &c.head,
+                            main: &n.base,
+                            base_parts: n
+                                .base_main
+                                .as_deref()
+                                .filter(|_| !n.ahead.is_empty())
+                                .map(|main| (main, n.ahead.as_slice())),
+                        };
+                        at_ready::tell(self.bus, round.s, repo, pr, &n.name, &failure, &n.raw)
+                            .await?;
+                    }
+                    f.pending.clear();
+                }
+                if excluded || new_failure {
+                    evict = Some(pr);
+                    break;
+                }
+            }
+            if let Some(pr) = evict {
+                next.targets.retain(|t| t.pr != pr);
+                continue;
+            }
+            next.active =
+                next.targets.len() >= 2 || ((old.active || drift) && !next.targets.is_empty());
+            // A manual queue can deliberately cancel one of our jobs.
+            // Its absence must not fence the CLI's next --wait poll.
+            let resume = retry && change != QueueChange::Manual;
+            if drift || ((old.active || next.active) && ((changed && !landing) || resume)) {
+                Box::pin(round.confirm(self.bus, repo, &next.main)).await?;
+                revalidate(forge, repo, &next.main, &mut report).await?;
+                if report.pin_changed {
+                    return Err(Error::Locked(report.stopped.unwrap_or_default()));
+                }
+                let mut queue = Queue::default();
+                Box::pin(queue.replace(self, &next.targets, &mut report)).await?;
+                next.queue_revision = queue.revision.expect("replaced queue");
+                for id in report.still_running {
+                    tracing::info!(repo, id, "superseded ahead build still running");
+                }
+            }
+            next.positions = report.positions;
+            for p in &mut next.positions {
+                p.states.clear();
+            }
+            let active_trees: BTreeSet<&str> = next
+                .positions
+                .iter()
+                .chain(&next.live_positions)
+                .map(|p| p.tree.as_str())
+                .collect();
+            for b in next.bases.values_mut() {
+                b.trees.retain(|t| active_trees.contains(t.as_str()));
+            }
+            next.bases.retain(|_, b| !b.trees.is_empty());
+            return Ok(next);
+        }
+    }
+
+    /// Read the same exact pair (including legacy and shared dispatches)
+    /// as the gate. Also consider earlier projections of this very tree.
+    async fn inspect(
+        &self,
+        pos: &Position,
+        live_base: Option<&str>,
+        live: Option<&Position>,
+        bases: &BTreeMap<String, BaseParts>,
+        retry: &mut bool,
+    ) -> Result<BTreeMap<String, Notice>> {
+        let mut notices = BTreeMap::new();
+        for name in &self.names {
+            let want = pos.want(self.repo, name, self.recipe);
+            let mut found = tree_verdicts(self.bus, &want, true).await?;
+            let mut missing = true;
+            for base in std::iter::once(want.main).chain(live_base.filter(|b| *b != want.main)) {
+                let pair = Want { main: base, ..want };
+                let exact =
+                    Box::pin(verdict_for(self.bus, Requests::InspectAhead, None, &pair)).await?;
+                missing &= matches!(exact, VerdictState::Missing(_));
+                if let VerdictState::Fail(raw) = exact
+                    && let Some(v) = VerdictValue::parse(&raw)
+                {
+                    found.push((raw, v));
+                }
+            }
+            *retry |= missing && reuse(&found, &pos.tree).is_none();
+            for (raw, v) in found {
+                if v.word == VerdictWord::Fail
+                    && v.head == pos.head
+                    && v.tree.as_ref() == Some(&pos.tree)
+                {
+                    let (base_main, ahead) = if v.main == pos.base {
+                        (pos.base_main.clone(), pos.ahead.clone())
+                    } else if let Some(lp) = live.filter(|lp| v.main == lp.base) {
+                        (lp.base_main.clone(), lp.ahead.clone())
+                    } else if let Some(bp) =
+                        bases.get(&v.main).filter(|bp| bp.trees.contains(&pos.tree))
+                    {
+                        (Some(bp.main.clone()), bp.ahead.clone())
+                    } else {
+                        (None, Vec::new())
+                    };
+                    let id = v.id.unwrap_or_else(|| raw.clone());
+                    notices.insert(
+                        id,
+                        Notice {
+                            name: name.clone(),
+                            raw,
+                            base: v.main,
+                            tree: pos.tree.clone(),
+                            base_main,
+                            ahead,
+                        },
+                    );
+                }
+            }
+        }
+        Ok(notices)
+    }
+}
+
+async fn only_landing(
+    forge: &impl Forge,
+    repo: &str,
+    old: &Snapshot,
+    next: &Snapshot,
+    report: &Report,
+) -> Result<bool> {
+    let Some((first, rest)) = old.targets.split_first() else {
+        return Ok(false);
+    };
+    let identity = |p: &Position| (p.pr, p.tree.clone(), p.skip);
+    if old.main == next.main
+        || rest != next.targets
+        || !old
+            .positions
+            .iter()
+            .skip(1)
+            .map(identity)
+            .eq(report.positions.iter().map(identity))
+    {
+        return Ok(false);
+    }
+    let landed = forge.land_pull(repo, first.pr).await?;
+    Ok(landed.merged && first.expected.as_ref() == Some(&landed.head))
+}

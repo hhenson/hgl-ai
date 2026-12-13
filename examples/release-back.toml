@@ -22,12 +22,9 @@ web_base = "https://github.com"
 api_base = "https://api.github.com"
 clone_url = "https://github.com/{owner}/{repo}.git"
 
-# The tap stays on GitHub (FORGE-12) and receives neither release-back token.
-[forge.repos.homebrew-hgraph]
-profile = "github"
-
+# The tap uses the public release profile and separate grants (FORGE-12).
 [github]
-repos = ["hgl-ai", "hgl-compiler", "hgl-project", "hgl-runtime", "hgl_core", "hgl_jetbrains_plugin", "hgl_spec", "hgl_std", "hgraph", "hgraph_spec", "homebrew-hgraph"]
+repos = ["hgl-ai", "hgl-compiler", "hgl-project", "hgl-runtime", "hgl_core", "hgl_jetbrains_plugin", "hgl_spec", "hgl_std", "hgraph", "hgraph_spec"]
 branch_prefix = "codex/"
 wrapper = "hgl-project"
 

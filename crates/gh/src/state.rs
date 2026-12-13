@@ -299,6 +299,17 @@ fn bind_batch_receipt(
     .ok_or_else(|| invalid("batch review receipt has invalid or mismatched draft PR, repository, reviewer, tip, main, model or members"))
 }
 
+/// The source sequence a coordinator output names in its `Nats-Msg-Id`.
+pub(crate) fn forwarded_from(id: Option<&str>) -> Option<u64> {
+    id?.strip_prefix("coord-routing-")?.parse().ok()
+}
+
+/// A delayed coordinator copy still answers at its source sequence. Any
+/// publisher can set the header, so cap it at the actual delivery sequence.
+pub(crate) fn review_sequence(delivery: u64, id: Option<&str>) -> u64 {
+    forwarded_from(id).map_or(delivery, |source| source.min(delivery))
+}
+
 /// A review receipt whose payload agrees with the routed note's envelope.
 pub fn routed_receipt(owner: &str, note: &Note) -> Option<ReviewReceipt> {
     bound_receipt(owner, note, false).filter(|r| r.kind == ReceiptKind::Review)

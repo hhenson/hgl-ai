@@ -274,17 +274,83 @@ fn write_item_line(item: &Item, s: &Settings, trees: &[TreeRecord], body: &mut S
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::exec::fake::FakeGh;
-    use crate::testutil::{empty_intake, intake_node, settings};
+    use crate::testutil::forgejo::Fixture;
+    use crate::testutil::{empty_intake, intake_node};
     use serde_json::json;
 
     #[tokio::test]
     async fn follows_recent_pages_and_uses_open_and_reopen_events() {
-        let mut s = settings();
-        s.repos = vec!["alpha".into(), "beta".into()];
+        let fx = Fixture::new(&["alpha", "beta"]);
+        let s = &fx.s;
         let now = crate::table::parse_time("2026-11-28T12:00:00Z").unwrap();
+        let at = |t: DateTime<Utc>| Some(t.format("%Y-%m-%dT%H:%M:%SZ").to_string());
         let recent = now - TimeDelta::minutes(1);
         let old = now - TimeDelta::hours(1);
+        // One item a page: alpha's recent issues take two.
+        fx.api.set(|r| {
+            r.page_size = Some(1);
+            for (n, created) in [(10, old), (12, recent)] {
+                let issue = r.issue(n);
+                (issue.created, issue.updated) = (at(created), at(recent));
+            }
+        });
+        {
+            let mut r = fx.api.repo(&s.full("beta"));
+            r.page_size = Some(1);
+            // Old issues: the forge leaves them out of a list since the scan's start.
+            for n in [11, 13] {
+                let issue = r.issue(n);
+                (issue.created, issue.updated) = (at(old), at(old));
+            }
+            r.pull(15, &"f".repeat(40));
+            let reopened = r.issue(15);
+            (reopened.created, reopened.updated) = (at(old), at(recent));
+            reopened.timeline = vec![json!({"id": 7, "type": "reopen", "created_at": at(recent)})];
+        }
+        let round = Round::load(None, now).await.unwrap();
+        let from = round.from().unwrap();
+        let result = fx
+            .run(async {
+                let fleet = crate::forge::for_fleet(&fx.gh, s).unwrap();
+                crate::forge::FleetReads::changed_since(&fleet, from).await
+            })
+            .await
+            .unwrap();
+        let mut out = Vec::new();
+        round
+            .finish(None, s, result.items.unwrap(), &mut out)
+            .await
+            .unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.starts_with("would send to triage\n"));
+        assert!(!out.contains("#10"), "an update alone is not an opening");
+        assert!(!out.contains("#11"));
+        assert!(out.contains("alpha#12 [new issue]"), "{out}");
+        assert!(out.contains("beta#15 [reopened PR]"), "{out}");
+        let lists: Vec<String> = fx
+            .api
+            .calls()
+            .into_iter()
+            .filter(|c| c.path.ends_with("/issues"))
+            .map(|c| c.url)
+            .collect();
+        let since = format!("since={}", at(from).unwrap());
+        assert!(lists.iter().all(|u| u.contains(&since)), "{lists:?}");
+        let pages = |repo: &str, page: &str| {
+            let path = format!("repos/{}/issues?state=open&type=issues&", s.full(repo));
+            lists
+                .iter()
+                .filter(|u| u.contains(&path) && u.contains(page))
+                .count()
+        };
+        assert_eq!(pages("alpha", "page=2"), 1, "{lists:?}");
+        assert_eq!(pages("beta", "page=2"), 0, "{lists:?}");
+
+        // GitHub states the same scan as GraphQL cursors: a second cursor for alpha, and no
+        // further page once beta's updates are old. Its allowance reserve pauses a scan, which
+        // Forgejo cannot state (it meters no reads). Both stay on the fake for hgl-ai#1782.
+        let mut s = crate::testutil::settings();
+        s.repos = vec!["alpha".into(), "beta".into()];
         let mut first = empty_intake(2);
         first["data"]["r0"]["items"] = json!({
             "pageInfo": { "hasNextPage": true, "endCursor": "second" },
@@ -300,7 +366,7 @@ mod tests {
         first["data"]["r3"]["items"]["nodes"] = json!([reopened]);
         let mut second = empty_intake(1);
         second["data"]["r0"]["items"]["nodes"] = json!([intake_node(12, recent, recent)]);
-        let gh = FakeGh::default()
+        let gh = crate::exec::fake::FakeGh::default()
             .on("after0=second", &second.to_string())
             .on("query Intake", &first.to_string());
         let round = Round::load(None, now).await.unwrap();
@@ -328,7 +394,7 @@ mod tests {
         assert!(!calls[1].contains("old-issues"));
 
         first["data"]["rateLimit"]["remaining"] = json!(s.hold_below);
-        let gh = FakeGh::default().on("query Intake", &first.to_string());
+        let gh = crate::exec::fake::FakeGh::default().on("query Intake", &first.to_string());
         let result = crate::forge::FleetReads::changed_since(
             &crate::forge::for_fleet(&gh, &s).unwrap(),
             now - LOOKBACK,

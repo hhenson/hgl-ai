@@ -108,7 +108,9 @@ fn hgl_ai() -> Command {
 }
 
 fn bin_cmd() -> Command {
-    in_scratch(Command::new(env!("CARGO_BIN_EXE_hgl-ai")))
+    let mut c = in_scratch(Command::new(env!("CARGO_BIN_EXE_hgl-ai")));
+    c.env(hgl_ai_config::install::TEST_BUNDLED_PROFILE, "1");
+    c
 }
 
 /// Bounds `c`'s Git discovery to the scratch tree (hgl-ai#1196): a plain fixture
@@ -1416,6 +1418,60 @@ fn builder_runs_a_remote_build_through_the_hub() {
     assert_eq!(String::from_utf8_lossy(&o.stdout), "", "{}", text(&o));
 }
 
+/// A seat with a private home and a separate builder account can run the
+/// imported recipe on its edits without staging anything for that account.
+#[cfg(feature = "integration-tests")]
+#[test]
+fn separate_builder_user_turn_builds_locally_without_snapshots() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let Some(hub) = Hub::start("private-seat") else {
+        return;
+    };
+    let init = hub.run(&["init"]);
+    assert!(init.status.success(), "{}", text(&init));
+    let mut cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
+    cfg.builder.user = Some("fixture-builder".into());
+    assert!(!cfg.builder.worktree);
+    let home = hub.dir.0.join("seat-home");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let work = home.join("work");
+    cfg.paths.work_root = work.display().to_string();
+    cfg.save(&hub.config).unwrap();
+    let task = work.join("w1/demo-7");
+    let src = task.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    git(&src, &["init", "--quiet", "-b", "main"]);
+    git(
+        &src,
+        &["commit", "--quiet", "--allow-empty", "-m", "initial"],
+    );
+    std::fs::write(src.join("main.c"), "local edit").unwrap();
+    let recipe = task.join("demo.toml");
+    std::fs::write(&recipe, RECIPE).unwrap();
+    let import = hub.run(&["build", "recipe", "import", recipe.to_str().unwrap()]);
+    assert!(import.status.success(), "{}", text(&import));
+    assert!(!work.join("snapshots").exists());
+    let output = hub
+        .cmd(&["--json", "build", "run", "demo", "--steps", "prepare"])
+        .env("HGL_AI_TASK_DIR", &task)
+        .env("HGL_AI_TURN", "foreground")
+        .env("HGL_AI_SEAT", "w1")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", text(&output));
+    let run: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(run["status"], "pass", "{run}");
+    assert_eq!(run["steps"][0]["status"], "pass", "{run}");
+    assert_eq!(run["dirty"], true, "{run}");
+    assert!(
+        run["builder_job"].is_null() && run["worktree"].is_null(),
+        "{run}"
+    );
+    assert!(run["tree"].is_null() && run["reused"].is_null(), "{run}");
+    assert!(!work.join("snapshots").exists());
+}
+
 /// B2b's opt-in path: a dirty task snapshot goes only to its own host builder, returns an
 /// id without waiting, and ends with a task-addressed receipt after the bundle is consumed.
 #[cfg(feature = "integration-tests")]
@@ -1428,6 +1484,7 @@ fn worktree_submission_and_turn_platform_run_return_for_a_session_receipt() {
     assert!(o.status.success(), "{}", text(&o));
     let mut cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
     cfg.builder.worktree = true;
+    cfg.builder.dedupe = true;
     cfg.save(&hub.config).unwrap();
 
     let remotes = hub.dir.0.join("remotes");
@@ -1549,6 +1606,47 @@ fn worktree_submission_and_turn_platform_run_return_for_a_session_receipt() {
     assert_eq!(summary["status"], "pass", "{summary}");
     assert_eq!(summary["worktree"], true);
     assert_eq!(summary["head"], snapshot);
+    assert_eq!(summary["source_head"], pushed);
+    assert_eq!(
+        summary["tree"],
+        git(&src, &["rev-parse", &format!("{snapshot}^{{tree}}")])
+    );
+    assert_eq!(submitted["tree"], summary["tree"]);
+    let rejected = |dir: &Path, seat: &str| {
+        hub.cmd(&["build", "run", "demo", "--steps", "snapshot", "--dir"])
+            .arg(dir)
+            .env("HGL_AI_TASK_DIR", &task)
+            .env("HGL_AI_SEAT", seat)
+            .env("HGL_AI_TURN", "trial")
+            .output()
+            .unwrap()
+    };
+    let origin = git(&src, &["remote", "get-url", "origin"]);
+    git(&src, &["remote", "set-url", "origin", "other.git"]);
+    let nested = src.join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    for dir in [&src, &nested] {
+        let mismatch = rejected(dir, "w1");
+        assert!(
+            !mismatch.status.success() && text(&mismatch).contains("checkout belongs to other"),
+            "{}",
+            text(&mismatch)
+        );
+    }
+    git(&src, &["remote", "set-url", "origin", &origin]);
+    // The caller has staged a bundle when the envelope check rejects notify.
+    let invalid = rejected(&src, "owner");
+    assert!(
+        !invalid.status.success() && text(&invalid).contains("notify"),
+        "{}",
+        text(&invalid)
+    );
+    let leftovers = std::fs::read_dir(hub.dir.0.join("work/snapshots"))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name() != format!("{id}.bundle").as_str())
+        .count();
+    assert_eq!(leftovers, 0);
     let staged = hub
         .dir
         .0
@@ -1573,6 +1671,36 @@ fn worktree_submission_and_turn_platform_run_return_for_a_session_receipt() {
         );
         std::thread::sleep(Duration::from_millis(100));
     }
+
+    // Reusing the finished run's hidden --id with a different plan must
+    // yield a fresh submission, even though the snapshot is identical.
+    let o = hub
+        .cmd(&[
+            "--json", "build", "run", "demo", "--steps", "pushed", "--id", id, "--dir",
+        ])
+        .arg(&src)
+        .env("HGL_AI_TASK_DIR", &task)
+        .env("HGL_AI_SEAT", "w1")
+        .env("HGL_AI_TURN", "trial")
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", text(&o));
+    let changed: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(changed["head"], snapshot);
+    let fresh = changed["id"].as_str().unwrap();
+    assert_ne!(fresh, id);
+    let o = hub.run(&["--json", "build", "wait", fresh, "--timeout", "60s"]);
+    assert!(o.status.success(), "{}", text(&o));
+    let result: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(result["id"], fresh);
+    assert!(
+        result["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|step| step["name"] == "pushed" && step["status"] == "pass"),
+        "{result}"
+    );
 
     // A pushed --platform request in a turn uses the same non-waiting session receipt flow.
     let o = hub
@@ -1617,7 +1745,7 @@ fn worktree_submission_and_turn_platform_run_return_for_a_session_receipt() {
             Duration::ZERO,
         ))
         .unwrap();
-    assert_eq!(notes.len(), 2, "{notes:?}");
+    assert_eq!(notes.len(), 3, "{notes:?}");
     for note in notes {
         let note = note.note;
         assert_eq!(note.kind, hgl_ai_proto::Kind::Receipt);
@@ -3371,6 +3499,351 @@ fn seat_submits_a_recipe_build_under_its_profile() {
         std::fs::read_to_string(snapshots.join("probe")).unwrap(),
         "snapshot"
     );
+}
+
+/// hgl-ai#1963: a foreground local build in a task directory (and under Seatbelt
+/// confinement) caches verified `[[source]]` archives under `<task>/builder/sources/archives`
+/// (single `sources` segment) instead of `<work_root>/builder/sources/sources/archives`,
+/// which Seatbelt and seat sandboxes deny writing.
+#[cfg(feature = "integration-tests")]
+#[test]
+fn local_task_build_stages_sources_without_writing_work_root_builder() {
+    use sha2::Digest as _;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    struct RestorePermissions(PathBuf);
+    impl Drop for RestorePermissions {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    let dir = Scratch::new("local-source-cache");
+    let work_root = dir.0.join("work");
+    let task = work_root.join("w1/demo-1");
+    let src = task.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("README.md"), "fixture\n").unwrap();
+    git(&src, &["init", "-q"]);
+    git(&src, &["add", "."]);
+    git(&src, &["commit", "-qm", "fixture"]);
+
+    // Build a real .tar.gz fixture archive and a bin directory with the tracked
+    // curl-fixture script so the test needs no network and avoids ETXTBSY.
+    let payload_root = dir.0.join("payload");
+    let payload_dir = payload_root.join("fixture-1.0");
+    std::fs::create_dir_all(&payload_dir).unwrap();
+    std::fs::write(payload_dir.join("marker.txt"), "staged-ok\n").unwrap();
+
+    let bin = dir.0.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let archive = bin.join("archive.tar.gz");
+    let tar_ok = Command::new("tar")
+        .args(["-czf"])
+        .arg(&archive)
+        .arg("-C")
+        .arg(&payload_root)
+        .arg("fixture-1.0")
+        .status()
+        .unwrap();
+    assert!(tar_ok.success(), "creating fixture archive");
+    let archive_bytes = std::fs::read(&archive).unwrap();
+    let sha256 = hex::encode(sha2::Sha256::digest(&archive_bytes));
+    let stub = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/build_cli/curl-fixture");
+    symlink(&stub, bin.join("curl")).unwrap();
+
+    // Mirror a seat's mapped home (`~/hgl-ai/work -> <work_root>`) and config.
+    let seat_home = task.join("seat-home");
+    std::fs::create_dir_all(seat_home.join("hgl-ai")).unwrap();
+    symlink(&work_root, seat_home.join("hgl-ai/work")).unwrap();
+
+    let cfg_path = dir.0.join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "host = \"fixture\"\n\
+             [hub]\n\
+             url = \"nats://127.0.0.1:4222\"\n\
+             token_file = {}\n\
+             [paths]\n\
+             work_root = \"~/hgl-ai/work\"\n\
+             data_dir = \"~/.local/share/hgl-ai\"\n",
+            toml::Value::String(dir.0.join("missing.token").display().to_string()),
+        ),
+    )
+    .unwrap();
+
+    let recipe = task.join("recipe.toml");
+    std::fs::write(
+        &recipe,
+        format!(
+            "repo = \"demo\"\n\
+             [[source]]\n\
+             name = \"fixture\"\n\
+             url = \"https://example.invalid/fixture-1.0.tar.gz\"\n\
+             sha256 = \"{sha256}\"\n\
+             [[step]]\n\
+             name = \"check\"\n\
+             needs = [\"source:fixture\"]\n\
+             run = 'grep -qx staged-ok \"$HGL_AI_SOURCE_FIXTURE/fixture-1.0/marker.txt\"'\n"
+        ),
+    )
+    .unwrap();
+
+    let mut path_entries = vec![bin.clone()];
+    if let Some(existing) = std::env::var_os("PATH") {
+        path_entries.extend(std::env::split_paths(&existing));
+    }
+    let test_path = std::env::join_paths(path_entries).unwrap();
+
+    // Deny writes to `<work_root>` (while keeping `<task>` writable): POSIX read-only
+    // everywhere, plus real Seatbelt EPERM on macOS when outside an enclosing sandbox.
+    #[cfg(target_os = "macos")]
+    let (work_root_real, task_real) = (
+        work_root.canonicalize().unwrap(),
+        task.canonicalize().unwrap(),
+    );
+    std::fs::set_permissions(&work_root, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let _restore = RestorePermissions(work_root.clone());
+
+    let run_build = |with_task: bool, extra: &[&str]| {
+        let mut cmd = hgl_ai();
+        #[cfg(target_os = "macos")]
+        if !hgl_ai_seatbelt::probe::is_confined().unwrap() {
+            cmd = in_scratch(Command::new(hgl_ai_seatbelt::EXEC));
+            cmd.arg("-D")
+                .arg(format!("DENIED_WORK={}", work_root_real.display()))
+                .arg("-D")
+                .arg(format!("ALLOWED_TASK={}", task_real.display()))
+                .args([
+                    "-p",
+                    concat!(
+                        "(version 1)",
+                        "(allow default)",
+                        "(deny file-write* (subpath (param \"DENIED_WORK\")))",
+                        "(allow file-write* (subpath (param \"ALLOWED_TASK\")))"
+                    ),
+                ])
+                .arg(env!("CARGO_BIN_EXE_hgl-ai"));
+        }
+        cmd.args(["--json", "build", "run", "demo", "--recipe"])
+            .arg(&recipe)
+            .args(extra)
+            .current_dir(&src)
+            .env("HOME", &seat_home)
+            .env("PATH", &test_path)
+            .env("HGL_AI_CONFIG", &cfg_path)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env_remove("CARGO_HOME")
+            .env_remove("HGL_AI_HUB_CREDENTIAL")
+            .env_remove("HGL_AI_TURN")
+            .env_remove("HGL_AI_LOG");
+        if with_task {
+            cmd.env("HGL_AI_TASK_DIR", &task);
+        } else {
+            cmd.env_remove("HGL_AI_TASK_DIR");
+        }
+        cmd.output().unwrap()
+    };
+
+    // First run downloads through curl-fixture and caches under <task>/builder/sources/archives.
+    let first = run_build(true, &[]);
+    assert!(first.status.success(), "{}", text(&first));
+    let summary: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert_eq!(summary["status"], "pass", "{}", text(&first));
+    assert!(
+        task.join("builder/sources/archives")
+            .join(&sha256)
+            .is_file(),
+        "verified archive must be cached at <task>/builder/sources/archives/<sha256>"
+    );
+    assert!(
+        !task.join("builder/sources/sources").exists(),
+        "archive cache path must not double the sources segment"
+    );
+    assert!(
+        !work_root.join("builder").exists(),
+        "in-seat local build must not create <work_root>/builder"
+    );
+
+    // Second run with the fake curl offline still passes from the task's archive cache.
+    std::fs::remove_file(&archive).unwrap();
+    let second = run_build(true, &[]);
+    assert!(second.status.success(), "{}", text(&second));
+    let summary: serde_json::Value = serde_json::from_slice(&second.stdout).unwrap();
+    assert_eq!(summary["status"], "pass", "{}", text(&second));
+
+    // Under Seatbelt without HGL_AI_TASK_DIR, the fallback stays inside --build-dir.
+    #[cfg(target_os = "macos")]
+    {
+        std::fs::write(&archive, &archive_bytes).unwrap();
+        let no_task_build = task.join("no-task-build");
+        let no_task_logs = task.join("no-task-logs");
+        let third = run_build(
+            false,
+            &[
+                "--dir",
+                src.to_str().unwrap(),
+                "--build-dir",
+                no_task_build.to_str().unwrap(),
+                "--log-dir",
+                no_task_logs.to_str().unwrap(),
+            ],
+        );
+        assert!(third.status.success(), "{}", text(&third));
+        let summary: serde_json::Value = serde_json::from_slice(&third.stdout).unwrap();
+        assert_eq!(summary["status"], "pass", "{}", text(&third));
+        assert!(
+            no_task_build
+                .join("hgl-ai-builder/sources/archives")
+                .join(&sha256)
+                .is_file()
+        );
+        assert!(!work_root.join("builder").exists());
+    }
+}
+
+/// hgl-ai#1963 round 1: an offline local build after upgrading from the doubled
+/// `<sources>/sources/archives` path reuses and verifies the legacy archive and
+/// promotes it into `<sources>/archives` without touching the network.
+#[cfg(feature = "integration-tests")]
+#[test]
+fn local_build_reuses_legacy_doubled_source_cache_offline() {
+    use sha2::Digest as _;
+    use std::os::unix::fs::symlink;
+
+    let dir = Scratch::new("legacy-source-cache");
+    let work_root = dir.0.join("work");
+    let task = work_root.join("w1/demo-1");
+    let src = task.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("README.md"), "fixture\n").unwrap();
+    git(&src, &["init", "-q"]);
+    git(&src, &["add", "."]);
+    git(&src, &["commit", "-qm", "fixture"]);
+
+    let payload_root = dir.0.join("payload");
+    let payload_dir = payload_root.join("fixture-1.0");
+    std::fs::create_dir_all(&payload_dir).unwrap();
+    std::fs::write(payload_dir.join("marker.txt"), "legacy-ok\n").unwrap();
+
+    // `bin/curl` has no `archive.tar.gz`, so any download attempt fails offline (exit 22).
+    let bin = dir.0.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let stub = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/build_cli/curl-fixture");
+    symlink(&stub, bin.join("curl")).unwrap();
+
+    let tmp_archive = dir.0.join("fixture.tar.gz");
+    let tar_ok = Command::new("tar")
+        .args(["-czf"])
+        .arg(&tmp_archive)
+        .arg("-C")
+        .arg(&payload_root)
+        .arg("fixture-1.0")
+        .status()
+        .unwrap();
+    assert!(tar_ok.success(), "creating fixture archive");
+    let archive_bytes = std::fs::read(&tmp_archive).unwrap();
+    let sha256 = hex::encode(sha2::Sha256::digest(&archive_bytes));
+
+    let cfg_path = dir.0.join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "host = \"fixture\"\n\
+             [hub]\n\
+             url = \"nats://127.0.0.1:4222\"\n\
+             token_file = {}\n\
+             [paths]\n\
+             work_root = {}\n\
+             data_dir = {}\n",
+            toml::Value::String(dir.0.join("missing.token").display().to_string()),
+            toml::Value::String(work_root.display().to_string()),
+            toml::Value::String(dir.0.join("data").display().to_string()),
+        ),
+    )
+    .unwrap();
+
+    let recipe = task.join("recipe.toml");
+    std::fs::write(
+        &recipe,
+        format!(
+            "repo = \"demo\"\n\
+             [[source]]\n\
+             name = \"fixture\"\n\
+             url = \"https://example.invalid/fixture-1.0.tar.gz\"\n\
+             sha256 = \"{sha256}\"\n\
+             [[step]]\n\
+             name = \"check\"\n\
+             needs = [\"source:fixture\"]\n\
+             run = 'grep -qx legacy-ok \"$HGL_AI_SOURCE_FIXTURE/fixture-1.0/marker.txt\"'\n"
+        ),
+    )
+    .unwrap();
+
+    let mut path_entries = vec![bin];
+    if let Some(existing) = std::env::var_os("PATH") {
+        path_entries.extend(std::env::split_paths(&existing));
+    }
+    let test_path = std::env::join_paths(path_entries).unwrap();
+
+    // Case 1 (all platforms): task-local legacy doubled cache works offline and promotes.
+    let task_legacy = task.join("builder/sources/sources/archives");
+    std::fs::create_dir_all(&task_legacy).unwrap();
+    std::fs::write(task_legacy.join(&sha256), &archive_bytes).unwrap();
+    let run_offline = |with_task: bool| {
+        let mut cmd = hgl_ai();
+        #[cfg(target_os = "macos")]
+        if !hgl_ai_seatbelt::probe::is_confined().unwrap() {
+            cmd = in_scratch(Command::new(hgl_ai_seatbelt::EXEC));
+            cmd.args(["-p", "(version 1)(allow default)"])
+                .arg(env!("CARGO_BIN_EXE_hgl-ai"));
+        }
+        cmd.args(["--json", "build", "run", "demo", "--recipe"])
+            .arg(&recipe)
+            .current_dir(&src)
+            .env("PATH", &test_path)
+            .env("HGL_AI_CONFIG", &cfg_path)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env_remove("CARGO_HOME")
+            .env_remove("HGL_AI_HUB_CREDENTIAL")
+            .env_remove("HGL_AI_TURN")
+            .env_remove("HGL_AI_LOG");
+        if with_task {
+            cmd.env("HGL_AI_TASK_DIR", &task);
+        } else {
+            cmd.env_remove("HGL_AI_TASK_DIR");
+        }
+        cmd.output().unwrap()
+    };
+
+    let task_run = run_offline(true);
+    assert!(task_run.status.success(), "{}", text(&task_run));
+    let summary: serde_json::Value = serde_json::from_slice(&task_run.stdout).unwrap();
+    assert_eq!(summary["status"], "pass", "{}", text(&task_run));
+    assert_eq!(
+        std::fs::read(task.join("builder/sources/archives").join(&sha256)).unwrap(),
+        archive_bytes
+    );
+
+    // Case 2 (Linux unconfined non-task build): `<work_root>/builder/sources/sources/archives`
+    // is reused offline and promoted to `<work_root>/builder/sources/archives`.
+    #[cfg(target_os = "linux")]
+    {
+        let host_legacy = work_root.join("builder/sources/sources/archives");
+        std::fs::create_dir_all(&host_legacy).unwrap();
+        std::fs::write(host_legacy.join(&sha256), &archive_bytes).unwrap();
+        let host_run = run_offline(false);
+        assert!(host_run.status.success(), "{}", text(&host_run));
+        let summary: serde_json::Value = serde_json::from_slice(&host_run.stdout).unwrap();
+        assert_eq!(summary["status"], "pass", "{}", text(&host_run));
+        assert_eq!(
+            std::fs::read(work_root.join("builder/sources/archives").join(&sha256)).unwrap(),
+            archive_bytes
+        );
+    }
 }
 
 #[test]

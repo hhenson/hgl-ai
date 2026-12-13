@@ -3,6 +3,8 @@
 
 use std::path::{Component, Path, PathBuf};
 
+use hgl_ai_config::install::InstallProfile;
+
 use crate::sys::System;
 use crate::{Result, other};
 
@@ -24,7 +26,7 @@ impl Os {
 
 #[derive(Debug, Clone)]
 pub struct Env {
-    pub install: hgl_ai_config::install::InstallProfile,
+    pub install: InstallProfile,
     pub probe_credentials: hgl_ai_usage::auth::ProbeCredentials,
     pub home: PathBuf,
     /// The `config.toml` in use.
@@ -48,6 +50,12 @@ pub struct Env {
 impl Env {
     /// The real process environment.
     pub fn from_process(config_path: PathBuf) -> Result<Env> {
+        Self::with_profile(config_path, InstallProfile::load()?)
+    }
+
+    /// [`Env::from_process`] with `install` in place of the host's profile: a fixture
+    /// passes the bundled one (hgl-ai#1871).
+    pub fn with_profile(config_path: PathBuf, install: InstallProfile) -> Result<Env> {
         let home = std::env::var_os("HOME")
             .filter(|h| !h.is_empty())
             .map(PathBuf::from)
@@ -63,7 +71,7 @@ impl Env {
             .map_err(|e| other(format!("locating the hgl-ai executable: {e}")))?;
         let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
         Ok(Env {
-            install: hgl_ai_config::install::InstallProfile::load()?,
+            install,
             probe_credentials: hgl_ai_usage::auth::ProbeCredentials::new(Some(&home), |k| {
                 std::env::var_os(k)
             }),

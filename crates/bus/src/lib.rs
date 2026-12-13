@@ -49,6 +49,7 @@ mod fence;
 mod inbox_release;
 mod inbox_wait;
 mod kv_read;
+mod reader;
 pub mod scheduler;
 mod screen;
 mod startup;
@@ -73,7 +74,7 @@ pub use inbox_release::{
     SlotAllocator, encoded_inbox_release_size, generate_release_seed, inbox_release_key,
     inbox_release_notice_slot_key,
 };
-pub use inbox_wait::{CHECK_BUDGET, InboxHeld, MAX_LISTED, inbox_held_key};
+pub use inbox_wait::{CHECK_BUDGET, Deadline, InboxHeld, MAX_LISTED, WallDeadline, inbox_held_key};
 pub use screen::{ScreenAnswer, ScreenRuleEntry};
 pub use tick::{
     BusTickSource, ScriptedClock, TickClock, TickDelivery, TickMessage, TickMode, TickSource,
@@ -98,6 +99,7 @@ use time::OffsetDateTime;
 use tokio::sync::OnceCell;
 
 use kv_read::keys;
+use reader::READER_IDLE;
 
 mod build;
 pub use build::{
@@ -114,8 +116,8 @@ pub use builder::{
 mod release_fence;
 use hgl_ai_proto::build::KV_VERDICTS;
 pub use release_fence::{
-    ReleaseBackEpoch, ReleaseBackFence, release_back_claim_key, release_back_epoch_key,
-    release_back_lease_key, validate_fork_binding,
+    LandingBuildFence, ReleaseBackEpoch, ReleaseBackFence, release_back_claim_key,
+    release_back_epoch_key, release_back_lease_key, validate_fork_binding,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -229,8 +231,6 @@ const STREAM_NOT_FOUND: &str = "error code 10059";
 const SIGNAL_WAIT: Duration = Duration::from_secs(10);
 /// Largest batch one stream read asks for.
 const READ_BATCH: usize = 256;
-/// How long an ephemeral reader outlives its last use, should it not be deleted.
-const READER_IDLE: Duration = Duration::from_secs(30);
 
 /// A read-only snapshot of a durable inbox consumer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -310,6 +310,23 @@ pub enum InboxCheckResult {
 
 pub fn inbox_check_key(seat: &Seat) -> String {
     format!("coord.inbox.{seat}")
+}
+
+/// A caller retaining an input for delivery may discard it only on rejection.
+#[derive(Debug, thiserror::Error)]
+pub enum NoteSendError {
+    #[error(transparent)]
+    Rejected(#[from] BusError),
+    #[error(transparent)]
+    Unconfirmed(BusError),
+}
+
+impl NoteSendError {
+    fn into_error(self) -> BusError {
+        match self {
+            Self::Rejected(e) | Self::Unconfirmed(e) => e,
+        }
+    }
 }
 
 /// What a send returned: the stream sequence (the bus receipt id) and whether
@@ -720,6 +737,26 @@ impl Bus {
         expected: Option<NoteFence<'_>>,
         origin: Option<(&Seat, &str)>,
     ) -> Result<SendReceipt> {
+        self.publish_tracked(note, msg_id, expected, origin)
+            .await
+            .map_err(NoteSendError::into_error)
+    }
+
+    /// As [`Self::send`], preserving whether an error leaves delivery possible.
+    pub async fn send_tracked(
+        &self,
+        note: &Note,
+    ) -> std::result::Result<SendReceipt, NoteSendError> {
+        self.publish_tracked(note, &note.msg_id(), None, None).await
+    }
+
+    async fn publish_tracked(
+        &self,
+        note: &Note,
+        msg_id: &str,
+        expected: Option<NoteFence<'_>>,
+        origin: Option<(&Seat, &str)>,
+    ) -> std::result::Result<SendReceipt, NoteSendError> {
         let payload = encode_note(note)?;
         let subject = note.subject();
         let mut publish = Publish::build().message_id(msg_id);
@@ -755,30 +792,49 @@ impl Bus {
         }
         #[cfg(feature = "integration-tests")]
         self.before_write(&subject).await;
+        // Once the client accepts the publish, losing or failing to decode
+        // its ack is ambiguous. An explicit server rejection is conclusive.
+        let mut submitted = false;
         let ack = self
             .guarded(&subject, async {
-                self.js
+                let pending = self
+                    .js
                     .send_publish(subject.clone(), publish)
                     .await
-                    .map_err(|e| publish_error(&subject, e))?
-                    .await
-                    .map_err(|e| match expected {
-                        Some(NoteFence::Stream(position))
-                            if matches!(
-                                e.kind(),
-                                jetstream::context::PublishErrorKind::WrongLastSequence
-                                    | jetstream::context::PublishErrorKind::WrongLastMessageId
-                            ) =>
-                        {
-                            BusError::Conflict {
-                                key: STREAM_NOTES.into(),
-                                expected: position.after,
-                            }
-                        }
-                        _ => publish_error(&subject, e),
-                    })
+                    .map_err(|e| publish_error(&subject, e))?;
+                submitted = true;
+                pending.await.map_err(|e| {
+                    use std::error::Error as _;
+                    if let Some(NoteFence::Stream(position)) = expected
+                        && matches!(
+                            e.kind(),
+                            jetstream::context::PublishErrorKind::WrongLastSequence
+                                | jetstream::context::PublishErrorKind::WrongLastMessageId
+                        )
+                    {
+                        submitted = false;
+                        return BusError::Conflict {
+                            key: STREAM_NOTES.into(),
+                            expected: position.after,
+                        };
+                    }
+                    if e.kind() == jetstream::context::PublishErrorKind::StreamNotFound
+                        || e.source()
+                            .is_some_and(|cause| cause.is::<jetstream::Error>())
+                    {
+                        submitted = false;
+                    }
+                    publish_error(&subject, e)
+                })
             })
-            .await?;
+            .await
+            .map_err(|e| {
+                if submitted && !matches!(e, BusError::Denied { .. }) {
+                    NoteSendError::Unconfirmed(e)
+                } else {
+                    NoteSendError::Rejected(e)
+                }
+            })?;
         Ok(SendReceipt {
             seq: ack.sequence,
             duplicate: ack.duplicate,
@@ -908,18 +964,18 @@ impl Bus {
             .get_stream(STREAM_NOTES)
             .await
             .map_err(|e| missing(&format!("stream {STREAM_NOTES}"), e))?;
-        let reader = stream
-            .create_consumer(pull::Config {
-                description: Some("hgl-ai reader".to_string()),
-                deliver_policy: DeliverPolicy::ByStartSequence {
-                    start_sequence: from.max(1),
-                },
-                ack_policy: AckPolicy::None,
-                filter_subjects: subjects,
-                inactive_threshold: READER_IDLE,
-                memory_storage: true,
-                ..Default::default()
-            })
+        let config = pull::Config {
+            description: Some("hgl-ai reader".to_string()),
+            deliver_policy: DeliverPolicy::ByStartSequence {
+                start_sequence: from.max(1),
+            },
+            ack_policy: AckPolicy::None,
+            filter_subjects: subjects,
+            inactive_threshold: READER_IDLE,
+            memory_storage: true,
+            ..Default::default()
+        };
+        let reader = reader::open(&stream, config)
             .await
             .map_err(|e| nats("opening a stream reader", e))?;
         let mut last = None;
