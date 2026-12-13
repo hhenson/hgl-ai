@@ -1142,6 +1142,7 @@ mod tests {
             builder_job: true,
             slot: None,
             worktree: job.worktree,
+            reoffered_from: None,
             queued_ms: None,
             queue_position: None,
             source_head: None,

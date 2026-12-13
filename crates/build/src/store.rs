@@ -341,7 +341,21 @@ pub async fn cancel_queued_revision(
         return Err(StoreError::Other(format!("build {} is {}", s.id, s.status)));
     }
     let cancelled = crate::driver::not_run(s, CANCELLED);
-    run_update(bus, &cancelled, revision).await?;
+    // A move can be committed but not yet republished. Keep its fence
+    // through cancellation so recovery sends the winning delivery to
+    // publish the cancellation receipt.
+    let key = run_key(&cancelled.id);
+    if let Some(raw) = bus.build_get(&key).await?
+        && raw.revision == revision
+        && let Ok(mut record) = serde_json::from_slice::<hgl_ai_proto::build::RunRecord>(&raw.value)
+        && record.handoff.is_some()
+    {
+        record.summary = bounded(&cancelled);
+        let bytes = serde_json::to_vec(&record).map_err(|e| StoreError::Other(e.to_string()))?;
+        bus.build_update(&key, &bytes, revision).await?;
+    } else {
+        run_update(bus, &cancelled, revision).await?;
+    }
     Ok(cancelled)
 }
 

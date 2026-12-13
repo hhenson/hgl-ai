@@ -583,6 +583,7 @@ pub fn build(c: &Context, notes: &[Item]) -> String {
             "Read the repository’s work labels with `hgl-ai gh labels show REPO`. Write the names it reports. Assign claimable or priority issues only. The PR-ready label belongs on a pull request at its Ready head.\n",
         ),
         Role::Implementor => {
+            s.push_str("On a clean, pushed task checkout, `hgl-ai build run` uses the least-loaded eligible builder. End the turn when it returns a build ID. Its receipt resumes the task.\n");
             s.push_str(if c.builder_worktree {
                 BUILDS_TO_BUILDER
             } else {

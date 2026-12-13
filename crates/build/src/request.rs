@@ -2,6 +2,8 @@
 //! queued summary on the hub, and the note. `build run --platform` and the merge gate's
 //! gate builds (BUILD-15) send through here.
 
+mod load;
+pub use load::{Load, Queued, automatic, committed, live_builders, load, queue_depth};
 use std::collections::BTreeSet;
 
 use hgl_ai_bus::Bus;
@@ -255,6 +257,65 @@ fn sdk_refusal(
     )
 }
 
+/// Automatic placement needs a nonempty plan. Include every potentially
+/// matched path, but not steps excluded by the trigger.
+pub fn eligible(recipe: &Recipe, job: &BuildJob, b: &BuilderRecord) -> bool {
+    use hgl_ai_proto::build::StepSelection;
+    if !job.train_base.is_empty() && !b.projected_bases {
+        return false;
+    }
+    let Ok(steps) = recipe.plan(b.platform, job.steps.as_deref()) else {
+        return false;
+    };
+    let trigger = crate::selection::job_trigger(job, None);
+    let plan = crate::selection::plan_by(steps, &trigger, |_| StepSelection::Matched);
+    let mut any = false;
+    for (step, selected) in plan {
+        if selected.is_skipped() {
+            continue;
+        }
+        any = true;
+        for need in step.needs() {
+            match need {
+                Need::Tool(tool) if b.missing_toolchains.contains(&tool) => return false,
+                Need::Sdk(key) if !b.sdks.as_ref().is_some_and(|keys| keys.contains(&key)) => {
+                    return false;
+                }
+                _ => {}
+            }
+        }
+    }
+    any
+}
+
+/// Non-gating jobs can choose across platforms. A warm cache only breaks
+/// ties at the same fraction of occupied slots.
+pub fn least_loaded<'a>(
+    builders: &'a [BuilderRecord],
+    recipe: &Recipe,
+    job: &BuildJob,
+    change: Option<&ChangeSlot>,
+) -> Option<&'a BuilderRecord> {
+    builders
+        .iter()
+        .filter(|b| {
+            b.power.awake()
+                && b.reachable
+                && (b.state == "active" || b.state == "draining" && b.image_digest.is_none())
+        })
+        .filter(|b| eligible(recipe, job, b))
+        .min_by_key(|b| {
+            (
+                b.state == "draining",
+                !b.ready(),
+                b.takeover_pending,
+                u64::from(b.busy) * (1 << 32) / u64::from(b.slots.max(1)),
+                !change.is_some_and(|slot| b.change_slots.contains(slot)),
+                &b.label,
+            )
+        })
+}
+
 /// The SDK keys a finished build's own plan selected (hgl-ai#1690 r22): those of every
 /// step of `recipe` it did not skip by trigger or path, and every key it reports missing.
 /// Its builder compared the paths the sender could not, so a retry knows what will run.
@@ -319,6 +380,7 @@ pub fn queued(job: &BuildJob, b: &BuilderRecord) -> Summary {
         builder_job: true,
         slot: None,
         worktree: job.worktree,
+        reoffered_from: None,
         queued_ms: None,
         queue_position: None,
         source_head: None,
@@ -486,6 +548,45 @@ needs = ["sdk:linux-sdk"]
             notify: None,
             requester: "w48".into(),
         }
+    }
+
+    #[test]
+    fn iteration_picks_least_fraction_loaded_with_a_runnable_plan() {
+        let mut j = job();
+        j.steps = Some(vec!["unit".into()]);
+        let mut linux = builder("a", 1, None);
+        linux.platform = Platform::Linux;
+        linux
+            .change_slots
+            .push(ChangeSlot::of(&j.repo, 11, &j.head));
+        let mut mac = builder("b", 2, None);
+        mac.slots = 12;
+        let mut windows = builder("c", 0, None);
+        windows.platform = Platform::Windows;
+        windows.state = "draining".into();
+        let mut lanes = [linux, mac, windows];
+        let slot = lanes[0].change_slots[0].clone();
+        let pick = |lanes: &[BuilderRecord], j: &BuildJob| {
+            least_loaded(lanes, &recipe(), j, Some(&slot)).map(|b| b.platform)
+        };
+        assert_eq!(pick(&lanes, &j), Some(Platform::Macos));
+        lanes[1].busy = 3;
+        assert_eq!(pick(&lanes, &j), Some(Platform::Linux));
+        j.steps = Some(vec!["compiler".into()]);
+        assert_eq!(pick(&lanes, &j), None);
+        lanes[1].sdks = Some(keys(&["hgraph-sdks"]));
+        assert_eq!(pick(&lanes, &j), Some(Platform::Macos));
+        lanes[1].missing_toolchains.insert("cmake".into());
+        assert_eq!(pick(&lanes, &j), None);
+        lanes[1].missing_toolchains.clear();
+        lanes[1].takeover_pending = true;
+        j.steps = Some(vec!["unit".into()]);
+        assert_eq!(pick(&lanes, &j), Some(Platform::Linux));
+        j.steps = Some(vec!["linux-only".into()]);
+        lanes[0].sdks = Some(keys(&["linux-sdk"]));
+        assert_eq!(pick(&lanes, &j), Some(Platform::Linux));
+        j.steps = Some(vec!["missing".into()]);
+        assert_eq!(pick(&lanes, &j), None);
     }
 
     fn not_run(host: &str, reason: &str) -> Summary {

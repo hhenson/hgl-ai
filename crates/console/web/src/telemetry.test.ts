@@ -118,6 +118,8 @@ it("renders the builders table with nested running builds", () => {
   const html = renderToStaticMarkup(createElement(BuildersTable, { store, timezone: "UTC" }));
   expect(html).toContain("linux192");
   expect(html).toContain("1/7");
+  expect(html).toContain("Queued builds by platform");
+  expect(html).toContain("linux 2");
   expect(html).toContain("test 9/59");
   expect(html).toContain("171823-a2aad9");
   expect(html).toContain("hgl-ai#1389 Show builder status");

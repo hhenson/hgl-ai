@@ -13,6 +13,8 @@ use hgl_ai_proto::{
     build::{BuilderRecord, run_key},
 };
 
+pub mod reoffer;
+
 pub async fn run(bus: &Bus, settings: &Settings, hub: Option<(&str, bool)>) {
     loop {
         let unit = hgl_ai_bus::upgrade::work().unit().await;
@@ -31,6 +33,9 @@ pub async fn run(bus: &Bus, settings: &Settings, hub: Option<(&str, bool)>) {
         }
         if let Err(e) = reconcile(bus, settings, chrono::Utc::now().timestamp()).await {
             tracing::warn!("power recovery: {e}");
+        }
+        if let Err(e) = Box::pin(reoffer::sweep(bus, &settings.coord_seat)).await {
+            tracing::warn!("queued build re-offer: {e}");
         }
         drop(unit);
         tokio::time::sleep(crate::tasks::TASKS_EVERY).await;
@@ -454,6 +459,6 @@ async fn publish_result(
 fn build_err(e: store::StoreError) -> Error {
     match e {
         store::StoreError::Bus(b) => Error::Bus(b),
-        _ => invalid("recovering displaced build"),
+        other => invalid(other.to_string()),
     }
 }

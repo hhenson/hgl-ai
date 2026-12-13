@@ -1591,6 +1591,27 @@ async fn lane_loop(
                 for h in held.values() {
                     let _ = tokio::time::timeout_at(by, h.d.in_progress()).await;
                 }
+                // A full or drained lane may not reach the claim check for
+                // a long time. Release retired deliveries within this same
+                // maintenance budget so they stop occupying inbox credit.
+                let mut retired = Vec::new();
+                for (&seq, h) in &held {
+                    if !crate::request::automatic(&h.job.id, h.d.msg_id.as_deref()) {
+                        continue;
+                    }
+                    let owner = crate::request::owns_delivery(&bus, &h.job, &lane.label, seq);
+                    match tokio::time::timeout_at(by, owner).await {
+                        Ok(Ok(false)) => {
+                            let _ = tokio::time::timeout_at(by, h.d.ack()).await;
+                            retired.push(seq);
+                        }
+                        Err(_) => break,
+                        _ => {}
+                    }
+                }
+                for seq in retired {
+                    held.remove(&seq);
+                }
                 kept_at = tokio::time::Instant::now();
             }
             if !accepting || (held.len() >= held_max && !older_elsewhere) {
@@ -2404,7 +2425,7 @@ async fn run_job(
     enqueued: &str,
     submission: &mut Submission,
 ) -> JobOutcome {
-    let meta = Meta {
+    let mut meta = Meta {
         builder_job: true,
         id: job.id.clone(),
         repo: job.repo.clone(),
@@ -2419,6 +2440,7 @@ async fn run_job(
         recipe_rev: None,
         slot: None,
         worktree: job.worktree,
+        reoffered_from: None,
         queued_ms: queued_ms(enqueued, chrono::Utc::now()),
     };
     if !budget.holds(lane.await_wake(bus, cancel)).await {
@@ -2448,6 +2470,14 @@ async fn run_job(
                         job.id
                     );
                     return JobOutcome::Done;
+                }
+                // Keep placement through queue updates and retries. Only
+                // carry a builder label into the builder-authored result.
+                if let Some(from) = &previous.reoffered_from
+                    && hgl_ai_proto::build::builder_inbox(from).is_ok()
+                {
+                    meta.reoffered_from = Some(from.clone());
+                    s0.reoffered_from.clone_from(&meta.reoffered_from);
                 }
                 if let Some(reason) = store::recorded_refusal(previous) {
                     // A replay without logs only needs a directory if it
@@ -3561,6 +3591,7 @@ async fn replay_only(bus: &Bus, lane: &Lane, job: &BuildJob, d: &Delivery) -> Op
             {
                 let mut queued = crate::request::queued(job, &lane.record());
                 queued.recipe_rev = s.recipe_rev;
+                queued.reoffered_from = s.reoffered_from;
                 store::run_update_revision(bus, &queued, rev).await.ok()?;
             }
             Some(s.status.is_final())

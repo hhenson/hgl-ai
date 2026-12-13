@@ -407,6 +407,7 @@ async fn telemetry_builders_reads_bus_builders_and_build_records() {
         builder_job: true,
         slot: None,
         worktree: false,
+        reoffered_from: None,
         queued_ms: None,
         queue_position: None,
         source_head: None,

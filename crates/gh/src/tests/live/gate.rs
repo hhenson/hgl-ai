@@ -1432,3 +1432,268 @@ async fn a_pending_cold_job_is_not_adopted_by_a_warm_gate_request() {
     assert!(jobs.iter().any(|job| job.cold));
     assert!(jobs.iter().any(|job| !job.cold));
 }
+
+/// A real destination lane and a full source. Restart with the source's
+/// delivery still outstanding, after winning the run CAS and before dispatch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_gate_reoffer_resumes_and_produces_one_terminal_receipt() {
+    use crate::{builds::VerdictState, power::reoffer};
+    use hgl_ai_build::{request, store};
+    let Some(r) = GateRig::start(true).await else {
+        return;
+    };
+    let b = &r.b;
+    let sender = settings().coord_seat;
+    let key = hgl_ai_build::service::gate_key("lab1");
+    b.state_put(&key, "drain").await.unwrap();
+    let old = super::train::parked_builder(&r).await;
+    let asks = controller_builds();
+    assert!(matches!(r.state(Some(&asks), &r.head, &r.m1).await,
+        VerdictState::Building(why) if why.contains("of parked")));
+    let source = request::load(b, old.clone()).await.unwrap();
+    let q = &source.queued[0];
+    assert!(q.automatic);
+    let job = &q.job;
+    b.state_put(&key, "").await.unwrap();
+    let peer = b
+        .builders()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|l| l.label == "lab1")
+        .unwrap();
+    assert!(reoffer::commit(b, &source, q, &peer).await.unwrap());
+    assert!(
+        b.state_get(&request::move_key(&job.id))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        !request::owns_delivery(b, job, &old.label, q.seq)
+            .await
+            .unwrap()
+    );
+    let mut running = q.run.clone();
+    running.status = hgl_ai_proto::build::BuildStatus::Running;
+    assert!(matches!(
+        store::run_update(b, &running, q.revision).await,
+        Err(store::StoreError::Bus(
+            hgl_ai_bus::BusError::Conflict { .. }
+        ))
+    ));
+    let restart = bus(&r.h).await;
+    reoffer::recover(&restart, &sender).await.unwrap();
+    reoffer::sweep(&restart, &sender).await.unwrap();
+    let (reply, msg) = b
+        .next_build_reply(&job.reply_to, 0, Duration::from_secs(60))
+        .await
+        .unwrap()
+        .expect("terminal receipt");
+    assert!(matches!(
+        store::resolve_receipt(b, &reply, msg.as_deref(), Some(&job.id))
+            .await
+            .unwrap(),
+        store::ReceiptCheck::Valid(_)
+    ));
+    let run = store::run_get(b, &job.id).await.unwrap().unwrap();
+    assert_eq!(run.host, peer.label);
+    assert_eq!(
+        run.placement().as_deref(),
+        Some("re-offered from parked for free capacity")
+    );
+    assert_eq!(run.requester.as_deref(), Some(job.requester.as_str()));
+    assert_eq!(
+        run.status,
+        hgl_ai_proto::build::BuildStatus::Pass,
+        "{run:?}"
+    );
+    assert!(matches!(
+        r.state(Some(&asks), &r.head, &r.m1).await,
+        VerdictState::Pass(_)
+    ));
+    let sent = b
+        .read_notes(&[peer.inbox], 1, 8, Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        serde_json::from_str::<BuildJob>(&sent[0].note.body).unwrap(),
+        *job
+    );
+    assert!(
+        b.next_build_reply(&job.reply_to, reply.seq, Duration::ZERO)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    r.stop().await;
+}
+
+#[tokio::test]
+async fn queued_reoffer_respects_drain_last_slot_pins_and_a_concurrent_claim() {
+    use crate::power::reoffer;
+    use hgl_ai_build::{request, store};
+    let Some(r) = GateRig::start(false).await else {
+        return;
+    };
+    let b = &r.b;
+    let old = super::train::parked_builder(&r).await;
+    let _ = building(&r, 7).await;
+    let source = request::load(b, old.clone()).await.unwrap();
+    let q = &source.queued[0];
+    let mut peer = idle_peer(&r, &old, "spare").await;
+    peer.busy = 0;
+    b.builder_put(&peer).await.unwrap();
+    let key = hgl_ai_build::service::gate_key(&peer.label);
+    b.state_put(&key, "drain").await.unwrap();
+    assert!(!reoffer::commit(b, &source, q, &peer).await.unwrap());
+    b.state_put(&key, "").await.unwrap();
+    let mut pinned = q.job.clone();
+    pinned.id = hgl_ai_proto::build::new_build_id();
+    pinned.reply_to = hgl_ai_proto::build::reply_seat(&pinned.id).unwrap();
+    request::send(b, settings().coord_seat.clone(), &peer, &pinned)
+        .await
+        .unwrap();
+    assert!(!reoffer::commit(b, &source, q, &peer).await.unwrap());
+    let lanes = b.builders().await.unwrap();
+    assert_eq!(
+        request::queue_depth(b, &lanes).await.unwrap()[&old.platform],
+        2
+    );
+    store::run_put(b, &request::queued(&pinned, &peer))
+        .await
+        .unwrap();
+    let mut running = q.run.clone();
+    running.status = hgl_ai_proto::build::BuildStatus::Running;
+    store::run_update(b, &running, q.revision).await.unwrap();
+    let mut other = idle_peer(&r, &old, "other").await;
+    other.busy = 0;
+    b.builder_put(&other).await.unwrap();
+    assert!(!reoffer::commit(b, &source, q, &other).await.unwrap());
+    reoffer::sweep(b, &settings().coord_seat).await.unwrap();
+    assert_eq!(
+        store::run_get(b, &q.job.id).await.unwrap().unwrap().host,
+        old.label
+    );
+    assert_eq!(
+        store::run_get(b, &pinned.id).await.unwrap().unwrap().host,
+        peer.label
+    );
+    assert!(
+        b.read_notes(&[other.inbox], 1, 8, Duration::ZERO)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    r.stop().await;
+}
+
+#[tokio::test]
+async fn queued_reoffer_moves_an_unrecorded_iteration_and_recovers_a_late_drain() {
+    use crate::power::reoffer;
+    use hgl_ai_build::{request, store};
+    use hgl_ai_proto::build::{new_build_id, reply_seat};
+    let Some(r) = GateRig::start(false).await else {
+        return;
+    };
+    let b = &r.b;
+    let sender = settings().coord_seat;
+    let mut first = super::train::parked_builder(&r).await;
+    let mut peer = idle_peer(&r, &first, "spare").await;
+    peer.busy = 0;
+    b.builder_put(&peer).await.unwrap();
+    let id = new_build_id();
+    let job = BuildJob {
+        v: 1,
+        id: id.clone(),
+        repo: "demo".into(),
+        issue: 7,
+        requester: "w1".into(),
+        notify: Some(Seat::new("w1").unwrap()),
+        reply_to: reply_seat(&id).unwrap(),
+        head: r.head.clone(),
+        base: None,
+        verdict: None,
+        worktree: false,
+        worktree_trigger: None,
+        source: None,
+        train_base: vec![],
+        at_ready: false,
+        full: false,
+        cold: false,
+        keep_going: true,
+        recipe_rev: Some(r.rev().await),
+        steps: Some(vec!["check".into()]),
+    };
+    let note = request::note(sender.clone(), &first, &job).unwrap();
+    b.send_with_id(&note, &format!("auto-build-{id}"))
+        .await
+        .unwrap();
+    let source = request::load(b, first.clone()).await.unwrap();
+    let q = &source.queued[0];
+    assert_eq!(q.revision, 0);
+    assert!(reoffer::commit(b, &source, q, &peer).await.unwrap());
+    b.state_put(&hgl_ai_build::service::gate_key(&peer.label), "drain")
+        .await
+        .unwrap();
+    first.busy = 0;
+    b.builder_put(&first).await.unwrap();
+    let restart = bus(&r.h).await;
+    reoffer::sweep(&restart, &sender).await.unwrap();
+    let run = store::run_get(b, &id).await.unwrap().unwrap();
+    assert_eq!(run.host, first.label);
+    assert_eq!(run.reoffered_from.as_ref(), Some(&peer.label));
+    assert_eq!(run.recipe_rev, job.recipe_rev);
+    let returned = request::load(b, first.clone()).await.unwrap();
+    assert_eq!(returned.queued.len(), 1);
+    let latest = &returned.queued[0];
+    assert!(latest.seq > q.seq);
+    assert_eq!(latest.job, job);
+    assert!(
+        !request::owns_delivery(b, &job, &first.label, q.seq)
+            .await
+            .unwrap()
+    );
+    assert!(
+        request::owns_delivery(b, &job, &first.label, latest.seq)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        request::queue_depth(b, &b.builders().await.unwrap())
+            .await
+            .unwrap()[&first.platform],
+        1
+    );
+    // Cancellation after a subsequent move must preserve its fence until
+    // the replacement receives the job and can answer the cancellation.
+    b.state_put(&hgl_ai_build::service::gate_key(&first.label), "drain")
+        .await
+        .unwrap();
+    b.state_put(&hgl_ai_build::service::gate_key(&peer.label), "")
+        .await
+        .unwrap();
+    let mut draining = returned;
+    draining.lane.state = "draining".into();
+    let latest = &draining.queued[0];
+    assert!(reoffer::commit(b, &draining, latest, &peer).await.unwrap());
+    store::cancel_queued(b, &id).await.unwrap();
+    assert!(
+        !request::owns_delivery(b, &job, &first.label, latest.seq)
+            .await
+            .unwrap()
+    );
+    reoffer::recover(&restart, &sender).await.unwrap();
+    let cancelled = store::run_get(b, &id).await.unwrap().unwrap();
+    assert_eq!(cancelled.reason.as_deref(), Some(store::CANCELLED));
+    assert_eq!(cancelled.host, peer.label);
+    assert_eq!(
+        b.read_notes(&[peer.inbox], latest.seq + 1, 8, Duration::ZERO)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    r.stop().await;
+}

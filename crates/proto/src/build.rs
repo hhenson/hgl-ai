@@ -410,6 +410,9 @@ pub struct Summary {
     /// (BUILD-26, hgl-ai#1662).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reused: Option<Reused>,
+    /// Previous builder when the coordinator found free capacity on a peer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reoffered_from: Option<String>,
     /// How long the job waited, from its note's stamp (whole seconds) to the start of its
     /// execution on the builder, in milliseconds (hgl-ai#1321). `None` for a local run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -451,6 +454,15 @@ pub struct Summary {
 }
 
 impl Summary {
+    pub fn placement(&self) -> Option<String> {
+        self.reoffered_from.as_ref().map(|from| {
+            format!(
+                "re-offered from {} for free capacity",
+                crate::redact::single_line(from, 60)
+            )
+        })
+    }
+
     /// How long it has run as of `now`. A running build's record is written at step
     /// boundaries, so its `wall_ms` stands still through a long step; this counts on from
     /// `started_at` (hgl-ai#1712). In any other state, `wall_ms`.
@@ -2432,6 +2444,7 @@ mod tests {
             builder_job: true,
             slot: None,
             worktree: false,
+            reoffered_from: None,
             queued_ms: None,
             queue_position: None,
             source_head: None,
@@ -2552,6 +2565,7 @@ mod tests {
             builder_job: false,
             slot: None,
             worktree: false,
+            reoffered_from: None,
             queued_ms: None,
             queue_position: None,
             source_head: None,
@@ -2652,6 +2666,7 @@ mod tests {
             builder_job: true,
             slot: None,
             worktree: job.worktree,
+            reoffered_from: None,
             queued_ms: None,
             queue_position: None,
             source_head: None,

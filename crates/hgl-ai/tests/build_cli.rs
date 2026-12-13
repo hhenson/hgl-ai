@@ -1753,6 +1753,36 @@ fn worktree_submission_and_turn_platform_run_return_for_a_session_receipt() {
         assert_eq!(note.repo.as_deref(), Some("demo"));
         assert_eq!(note.sender.as_str(), "builder-lab1");
     }
+
+    // A clean published task HEAD needs no snapshot, even on a host
+    // opted into the worktree trial. The local edits above still did.
+    git(&task, &["clone", "--quiet", &origin, "src"]);
+    let o = hub
+        .cmd(&["--json", "build", "run", "demo", "--steps", "pushed"])
+        .env("HGL_AI_TASK_DIR", &task)
+        .env("HGL_AI_SEAT", "w1")
+        .env("HGL_AI_TURN", "turn-3")
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", text(&o));
+    let sent: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(sent["builder"], "lab1");
+    assert!(sent.get("worktree").is_none());
+    let id = sent["id"].as_str().unwrap();
+    let msg = runtime
+        .block_on(bus.retained_note(
+            Some(&hgl_ai_proto::Seat::new("builder-lab1").unwrap()),
+            1,
+            &format!("auto-build-{id}"),
+        ))
+        .unwrap()
+        .expect("automatic, movable delivery");
+    let job: hgl_ai_proto::build::BuildJob = serde_json::from_str(&msg.note.body).unwrap();
+    assert!(!job.worktree);
+    assert_eq!(job.head, pushed);
+    assert_eq!(job.notify.unwrap().as_str(), "w1");
+    let o = hub.run(&["--json", "build", "wait", id, "--timeout", "60s"]);
+    assert!(o.status.success(), "{}", text(&o));
 }
 
 /// Carbon's finding 7 on #12: a detached build inside an agent turn would end with the

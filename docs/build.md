@@ -335,8 +335,15 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
 - **BUILD-6 — Elsewhere.** `--platform macos` (or `windows`) sends the build to a host of
   that platform through the bus (a `build` job); the builder service there runs it and
   returns the summary as a `receipt`. The agent's own host need not have that platform.
+  - `--platform auto` selects across platforms for iteration and pre-Ready checks
+    (hgl-ai#1657). The plan must include a runnable step, support all requested
+    names, advertise the SDKs that could be needed and have no known missing
+    tool. Among ready builders the lowest fraction of slots committed wins.
+    A warm slot breaks ties. With no free slot, prefer an active queue to a
+    draining one. A named platform limits the search to that platform.
+    `--builder LABEL` pins a job. Landing still requires each configured platform.
   - Builders advertise in `HGL_HOSTS/builder.<label>` (platform, reachable, active,
-    draining or retired, busy of slots, free disk, tool versions). The sender picks a ready
+    draining or retired, busy of slots, free disk, tool versions). The gate picks a ready
     one (it can start the job now), the one holding the change's build slot first, then the
     least busy (`--builder LABEL` to choose); with none ready, the job queues: the holder
     first, and an unreachable one holds the job until it is back. If no active builder can
@@ -346,7 +353,26 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     finished against its slots, as the heartbeat's busy counts only running ones
     (hgl-ai#1928). The sender and the gate say why a builder was chosen: explicit choice,
     free capacity or queue fallback, its load, and the slot holder.
-    Builders also advertise their `[builder.sdk]` key names, not paths (hgl-ai#1690;
+  - The coordinator checks queued jobs on its recovery pass (hgl-ai#1931).
+    It considers ordinary and landing jobs before at-Ready jobs, then follows
+    publication order. A free peer of the same platform must meet the recipe,
+    SDK, tool and projected-base constraints. The coordinator leaves shared
+    admission ranks together. Explicit pins, host-local snapshots and unmarked
+    older CLI requests stay on their builder.
+    The coordinator records the source revision and delivery in
+    `HGL_STATE/reoffer.pending` before comparing and setting the queued
+    `run.<id>`. A start or cancellation that won the revision ends the attempt.
+    A winning move fences the original delivery in that same write. Recovery
+    copies the fence to `moved.build.<id>` and publishes the verified job
+    once with the same ID, notification, reply address, original enqueue time
+    and gate context. The destination checks drain at claim as usual. If it
+    fills or drains, a later pass can move the still-queued job again.
+    `reoffered_from` explains a capacity move in the summary, the build list
+    and the console. The build list, builder list, fleet health and console
+    show queue depth by platform. Each queued ID counts once, including
+    requests awaiting intake. `builder list --json` reports `platform_queued`
+    on each row. Fleet health JSON keeps its findings-only format.
+  - Builders also advertise their `[builder.sdk]` key names, not paths (hgl-ai#1690;
     `builder list` shows them). The sender, `build compare` and the gate place a job only
     on a builder whose keys cover the `sdk:` needs of the steps the builder will run: its
     step selection, its trigger's `on` exclusions and the steps a running step needs. A
@@ -376,8 +402,11 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   summary says `worktree` (text `+worktree`). Worktree jobs use version 3 by default.
   Pinned worktree reviews use version 4 to carry the full trigger separately
   from the task number so older builders refuse an unsupported trigger.
-  In a bridge turn, `build run` without `--platform` runs in the turn's own
-  processes by default. The seat waits for the summary. Local builds bypass
+  In a bridge turn, a plain `build run` on a clean task checkout whose HEAD
+  matches an origin tracking ref uses `--platform auto`. Local-only options,
+  including `--dir`, keep the existing local behavior. For local edits and
+  unpushed changes the default is a foreground run in the turn. The seat
+  waits for that summary. Local builds bypass
   builder admission and need no snapshot directory. A dirty local checkout
   has no verified tested tree.
   Only the host opted into the worktree trial with `[builder] worktree = true`
