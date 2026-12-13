@@ -468,7 +468,7 @@ fn a_rejected_step_request_is_marked_but_a_blocked_step_is_not() {
     let tmp = tempfile::tempdir().unwrap();
     let src = tmp.path().join("src");
     std::fs::create_dir_all(&src).unwrap();
-    let ex = Local::new(tmp.path().join("builder"), BTreeMap::new(), Git::default());
+    let ex = OfflineFetch::plain(tmp.path());
     let recipe = hgl_ai_build::Recipe::parse(
         "repo = \"demo\"\n[[step]]\nname = \"check\"\nrun = \"true\"\nmemcap_gb = 1\nneeds = [\"tool:no-such-tool-for-hgl-ai-tests\"]\n",
     )
@@ -529,7 +529,7 @@ fn rejected_step_request_lists_valid_steps_and_inspection_command() {
     let tmp = tempfile::tempdir().unwrap();
     let src = tmp.path().join("src");
     std::fs::create_dir_all(&src).unwrap();
-    let ex = Local::new(tmp.path().join("builder"), BTreeMap::new(), Git::default());
+    let ex = OfflineFetch::plain(tmp.path());
     let platform = ex.platform();
     let other_platform = match platform {
         Platform::Linux => Platform::Macos,
@@ -620,6 +620,18 @@ enum Fetch {
     CacheMiss,
 }
 
+impl OfflineFetch {
+    fn plain(root: &Path) -> Self {
+        Self {
+            inner: Local::new(root.join("builder"), BTreeMap::new(), Git::default()),
+            fetched: Default::default(),
+            fetch: Fetch::Offline,
+            asked: Default::default(),
+            origin_url: None,
+        }
+    }
+}
+
 impl Executor for OfflineFetch {
     fn kind(&self) -> &'static str {
         self.inner.kind()
@@ -656,7 +668,19 @@ impl Executor for OfflineFetch {
                 },
             });
         }
-        self.inner.git(cwd, args)
+        #[cfg(feature = "integration-tests")]
+        {
+            self.inner.git(cwd, args)
+        }
+        #[cfg(not(feature = "integration-tests"))]
+        {
+            // checkout_repo probes the prefix even for a plain directory.
+            assert_eq!(args, ["rev-parse", "--show-prefix"], "{cwd}");
+            Ok(hgl_ai_build::exec::Out {
+                code: Some(128),
+                ..Default::default()
+            })
+        }
     }
     fn prepare(
         &self,
@@ -790,13 +814,7 @@ fn a_failed_dependency_fetch_is_not_run_not_fail() {
     let tmp = tempfile::tempdir().unwrap();
     let src = tmp.path().join("src");
     std::fs::create_dir_all(&src).unwrap();
-    let ex = OfflineFetch {
-        inner: Local::new(tmp.path().join("builder"), BTreeMap::new(), Git::default()),
-        fetched: Default::default(),
-        fetch: Fetch::Offline,
-        asked: Default::default(),
-        origin_url: None,
-    };
+    let ex = OfflineFetch::plain(tmp.path());
     let ws = Workspace {
         src: src.display().to_string(),
         build: tmp.path().join("build").display().to_string(),
