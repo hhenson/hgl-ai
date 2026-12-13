@@ -1696,6 +1696,7 @@ async fn a_passing_nongate_repo_build_verifies_via_builder_completion_and_names_
     summary.status = BuildStatus::Pass;
     summary.tree = Some(report.positions[0].tree.clone());
     summary.base_sha.clone_from(&job.base);
+    summary.executor = "local".into();
 
     // Repository with no configured local verdicts (like hgraph).
     let mut fx = t.queue_forge(false);
@@ -1713,7 +1714,28 @@ async fn a_passing_nongate_repo_build_verifies_via_builder_completion_and_names_
         .unwrap_err()
         .to_string();
     assert!(
-        err.contains(&job.id) && err.contains("no completion proof"),
+        err.contains(&job.id) && err.contains("no completion proof") && !err.contains("foreground"),
+        "{err}"
+    );
+
+    // A foreground run and a native builder both use the local executor.
+    let mut foreground = summary.clone();
+    foreground.builder_job = false;
+    foreground.issue = None;
+    foreground.base = None;
+    foreground.base_sha = None;
+    runs::run_put(bus, &foreground).await.unwrap();
+    let err = verify_ask(&fx, bus, 7, &t.r.head, ask.clone())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains(&job.id)
+            && err.contains("foreground run")
+            && err.contains(&format!(
+                "hgl-ai build run --platform {}",
+                foreground.platform
+            )),
         "{err}"
     );
 

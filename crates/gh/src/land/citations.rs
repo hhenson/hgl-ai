@@ -263,6 +263,13 @@ async fn completion_confirms(
     revision: u64,
 ) -> Result<std::result::Result<(), String>> {
     let Some(proof) = &record.completion else {
+        let run = &record.summary;
+        if !run.builder_job && run.executor == "local" {
+            return Ok(Err(format!(
+                "foreground run has no builder proof. Use `hgl-ai build run --platform {}` and cite the resulting build ID",
+                run.platform
+            )));
+        }
         return Ok(Err("no completion proof".into()));
     };
     if record.handoff.is_some() {
