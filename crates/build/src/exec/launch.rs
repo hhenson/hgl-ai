@@ -50,7 +50,7 @@ struct Recorder {
 pub struct Launch {
     recorded: Option<(Held, Method)>,
     slice: Option<container::StepSlice>,
-    pub(super) registration: Option<crate::driver::SliceRegistration>,
+    pub(crate) registration: Option<crate::driver::SliceRegistration>,
 }
 
 /// What a takeover found in the records of former holders.
@@ -391,6 +391,10 @@ impl Launch {
         cancel: &Cancel,
         mut r: StepRun,
     ) -> StepRun {
+        let slice = self
+            .slice
+            .as_ref()
+            .and_then(|_| self.nonce().map(container::record_slice));
         let before = children_cpu();
         let ((child, started), _hook) = match cancel.launch(|| {
             self.spawn(cmd, spec, stdout, stderr).map(|child| {
@@ -412,10 +416,6 @@ impl Launch {
         };
         r.launched = Some(started);
         if let Some(registration) = &self.registration {
-            let slice = self
-                .slice
-                .as_ref()
-                .and_then(|_| self.nonce().map(container::record_slice));
             registration.started(slice);
         }
         match child.wait() {

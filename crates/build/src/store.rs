@@ -1138,6 +1138,8 @@ pub async fn run_get(bus: &Bus, id: &str) -> Result<Option<Summary>, StoreError>
 /// Measurements for actual executions in the retained run records (BUILD-7).
 #[derive(Default, Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct AdmissionStats {
+    /// The key scan cannot prove coverage of every completion in the window.
+    pub incomplete: bool,
     pub host_oom: usize,
     pub median_admission_wait_ms: Option<u64>,
 }
@@ -1182,6 +1184,9 @@ impl AdmissionSamples {
         waits.sort_unstable();
         let n = waits.len();
         AdmissionStats {
+            // Both key filters are bounded by a proxy for completion time.
+            // Even an empty sample cannot establish a zero count.
+            incomplete: true,
             host_oom,
             median_admission_wait_ms: (n > 0).then(|| waits[(n - 1) / 2].midpoint(waits[n / 2])),
         }

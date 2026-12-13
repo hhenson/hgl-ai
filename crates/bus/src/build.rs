@@ -295,9 +295,9 @@ impl Bus {
         keys(self, store, |key| key.starts_with(prefix)).await
     }
 
-    /// Restrict full summary reads to the reporting window. Use the last
-    /// publication time so a build spanning midnight is found on its end day.
-    /// The summary's ended_at remains authoritative.
+    /// Candidates only. Delayed publication and, on legacy grants, long runs
+    /// can fall outside this scan. Filter by ended_at and report incomplete
+    /// coverage until there is an index by completion time.
     pub async fn build_run_keys_in(
         &self,
         include: impl Fn(chrono::DateTime<chrono::Utc>) -> bool,

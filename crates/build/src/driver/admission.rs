@@ -84,7 +84,10 @@ impl Running {
     }
 }
 
+type Start = (SliceRegistration, Option<String>, Duration);
+
 pub(crate) struct Host {
+    starts: std::sync::mpsc::Sender<Start>,
     pub total: u64,
     sample: Box<dyn Fn() -> std::io::Result<Capacity> + Send + Sync>,
     pub allows_slices: bool,
@@ -185,7 +188,22 @@ impl Host {
         allows_slices: bool,
         ledger: Option<Ledger>,
     ) -> Arc<Self> {
+        // Never wait on a pool lock or ledger I/O between spawn and child.wait().
+        // The worker holds only weak registrations while idle. If unavailable,
+        // the full byte and job reservations remain in force until release.
+        let (starts, reports) = std::sync::mpsc::channel::<Start>();
+        if let Err(e) = std::thread::Builder::new()
+            .name("step-usage".into())
+            .spawn(move || {
+                for (registration, slice, at) in reports {
+                    registration.record_start(slice, at);
+                }
+            })
+        {
+            tracing::warn!("step usage worker unavailable: {e}");
+        }
         Arc::new(Self {
+            starts,
             total,
             sample: Box::new(sample),
             session_jobs: None,
@@ -365,7 +383,7 @@ impl Client {
             return Err(minimum);
         }
         Ok(
-            self.request(&mut state, index, minimum, monotonic(), true, |free| {
+            self.request(&mut state, index, minimum, monotonic, true, |free| {
                 let jobs = match self.host.session_jobs {
                     Some(share) => step.job_budget_mib.map_or(share, |mib| {
                         share.min(((u64::from(mib) << 20) / step.job_bytes()) as usize)
@@ -389,7 +407,7 @@ impl Client {
             &mut self.host.state.lock().unwrap(),
             bytes as usize,
             bytes,
-            Duration::ZERO,
+            || Duration::ZERO,
             queue,
             |_| (0, bytes),
         )
@@ -402,17 +420,18 @@ impl Client {
         state: &mut State,
         index: usize,
         minimum: u64,
-        now: Duration,
+        clock: impl Fn() -> Duration,
         queue: bool,
         size: impl FnOnce(Capacity) -> (usize, u64),
     ) -> Option<Permit> {
+        let requested = clock();
         let key = (self.id, index);
         let before = state.head();
         let ledger = self.host.ledger.as_ref();
         let gate = ledger.map(Ledger::gate).transpose();
         let permit = match &gate {
             Ok(_) => self
-                .reserve(state, key, minimum, now, size)
+                .reserve(state, key, minimum, clock(), size)
                 .unwrap_or_else(|e| {
                     tracing::warn!("step admission unavailable: {e}");
                     None
@@ -429,7 +448,7 @@ impl Client {
                 state.queue.push_back(Waiting {
                     key,
                     minimum,
-                    since: now,
+                    since: requested,
                 });
                 #[cfg(test)]
                 self.host.queued.notify_all();
@@ -523,7 +542,9 @@ pub struct SliceRegistration {
 
 impl SliceRegistration {
     pub(crate) fn started(&self, slice: Option<String>) {
-        self.record_start(slice, monotonic());
+        if let Some(host) = self.host.upgrade() {
+            let _ = host.starts.send((self.clone(), slice, monotonic()));
+        }
     }
 
     fn record_start(&self, slice: Option<String>, now: Duration) {
@@ -921,7 +942,7 @@ mod tests {
                 &mut host.state.lock().unwrap(),
                 index,
                 bytes,
-                Duration::from_secs(seconds),
+                || Duration::from_secs(seconds),
                 true,
                 |_| (1, bytes),
             )
@@ -1032,7 +1053,7 @@ mod tests {
                 &mut c.host.state.lock().unwrap(),
                 bytes as usize,
                 bytes,
-                Duration::from_secs(sec),
+                || Duration::from_secs(sec),
                 true,
                 |_| (1, bytes),
             )
@@ -1050,6 +1071,30 @@ mod tests {
         drop(old);
         assert!(ask(&new, 10, 246).is_some());
         drop(held);
+    }
+
+    #[test]
+    fn gate_wait_counts_toward_both_backfill_age_and_the_new_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let outgoing = shared_pool(dir.path());
+        let incoming = shared_pool(dir.path());
+        let old = outgoing.build().client(|| {});
+        let new = incoming.build().client(|| {});
+        let _busy = old.take(60, false).unwrap();
+        assert!(old.take(70, true).is_none());
+        let clock = || {
+            // The other pool's head ages past the bound while we wait for the gate.
+            let held = crate::lock::FileLock::try_lock(&dir.path().join(LEDGER_GATE))
+                .unwrap()
+                .is_none();
+            Duration::from_secs(if held { 121 } else { 119 })
+        };
+        let mut state = incoming.state.lock().unwrap();
+        assert!(
+            new.request(&mut state, 0, 10, clock, true, |_| (1, 10))
+                .is_none()
+        );
+        assert_eq!(state.head(), Some(Duration::from_secs(119)));
     }
 
     #[test]
@@ -1237,6 +1282,43 @@ mod tests {
             false,
             Some(Ledger::open(dir).unwrap()),
         )
+    }
+
+    #[cfg(feature = "integration-tests")]
+    #[test]
+    fn stalled_usage_ledger_does_not_block_supervising_a_running_step() {
+        use crate::exec::{Cancel, launch::Launcher};
+        let dir = tempfile::tempdir().unwrap();
+        let pool = shared_pool(dir.path());
+        let client = pool.build().client(|| {});
+        let permit = client.take(10, false).unwrap();
+        let mut launch = Launcher::unrecorded().start("step", &[]).unwrap();
+        launch.registration = Some(permit.registration());
+        let fifo = dir.path().join("started");
+        let path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: a NUL-terminated path in this test's directory.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        let cancel = Cancel::default();
+        // The shell opens the FIFO for writing to announce startup, then
+        // waits for input. Keep the ledger locked through cancellation AND reap.
+        let _gate = pool.ledger.as_ref().unwrap().gate().unwrap();
+        std::thread::scope(|s| {
+            let run = s.spawn(|| {
+                let mut cmd = std::process::Command::new("sh");
+                cmd.args(["-c", r#"exec 3>"$1"; read line <"$1""#, "step"])
+                    .arg(&fifo);
+                launch.run(
+                    &cmd,
+                    hgl_ai_cap::CapSpec::new(1 << 30).with_address_limit(false),
+                    &dir.path().join("log"),
+                    &cancel,
+                )
+            });
+            let _started = std::fs::File::open(&fifo).unwrap();
+            cancel.cancel();
+            let result = run.join().unwrap();
+            assert!(result.stopped, "{result:?}");
+        });
     }
 
     /// hgl-ai#1530 r24: the registry's gate cannot be taken. No pool checks or writes

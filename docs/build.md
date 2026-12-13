@@ -536,25 +536,30 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     Smaller requests may pass a
     blocked step until it has waited `step_backfill_seconds` (default 120).
     A minimum charge above the pool maximum yields `not-run`.
-    Launched steps report `start_offset_ms` from build start. Pooled steps
+    Launched steps report `start_offset_ms` from build start. For Windows
+    payloads sent on stdin, both offset and duration start at the bootstrap
+    acknowledgement. A missing acknowledgement leaves no offset. Pooled steps
     also report `admission_wait_ms` from first capacity request to dispatch.
     A host OOM below the step limit stops the build as `not-run` with
     reason `host out of memory`. A recorded OOM kill needs local OOM evidence
     in the scope or step slice to count as a cap failure. A handled nested
-    cap failure leaves a successful step intact. Doctor warns on host OOM in the past
-    24 hours. The daily table includes the count and median admission wait
-    from retained builder runs. A missing admission report leaves the PR
-    table available. Queries select the last publication by header with five
+    cap failure leaves a successful step intact. If a failed step lost its
+    scope victim report, nested pressure alone cannot rule out a host OOM.
+    Doctor warns on host OOM in the past 24 hours. The daily table includes
+    the count and median admission wait from retained builder runs.
+    A missing admission report leaves the PR table available.
+    Queries select the last publication by header with five
     minutes for final publication after the window. Older single-account
     readers use submission IDs with a day of carry-in. Both filter on the
-    actual completion timestamp.
+    actual completion timestamp. The daily report marks these metrics
+    incomplete since delayed publications and long runs can escape the scan.
     During handover the incoming builder takes jobs up to `concurrency` less
     the outgoing builder's running builds (hgl-ai#1530). The pools publish
     reserved bytes in `logs/<label>.live/.pool.<pid>.<n>` (held with `flock`).
     Matching `.usage.pool.<pid>.<n>` files let peers credit resident memory
     and count assigned jobs. Missing or inconsistent details give no credit.
-    Registering a launched slice updates only these details. Each pool also
-    publishes its oldest wait and backfill deadline in `.wait.pool.<pid>.<n>`
+    A pool worker updates these details after launch so registration cannot
+    delay supervision. Each pool publishes its oldest wait and backfill deadline in `.wait.pool.<pid>.<n>`
     on the same host monotonic clock, so handover preserves the age bound.
     The ledger fails closed: each check and write is made under the registry's
     `.gate`, a reservation counts only once written, and a gate, directory, read or
