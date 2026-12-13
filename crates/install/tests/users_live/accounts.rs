@@ -515,6 +515,8 @@ async fn check_write_rows(roles: &[(Role, &str)]) {
         refuse_publishes(&c, &mut rx, who, &subjects).await;
 
         // By the reply route: requests the role may make, replying onto each subject.
+        // Synchronize each request family on broker-side completion before inspecting
+        // snapshots so no reply can still be in flight (hgl-ai#1971).
         let request = match role {
             Role::PrecheckRules => {
                 Some("$JS.API.DIRECT.GET.KV_HGL_PRECHECK.$KV.HGL_PRECHECK.rules")
@@ -527,12 +529,53 @@ async fn check_write_rows(roles: &[(Role, &str)]) {
             Role::ForgeAdaptor => None,
             _ => Some("$JS.API.INFO"),
         };
-        let mut requests = Vec::new();
         if let Some(req) = request {
-            requests.push((local_subject(req), String::new()));
+            let local_req = local_subject(req);
+            for s in &denied {
+                for reply in [s.clone(), local_subject(s)] {
+                    c.publish_with_reply(local_req.clone(), reply, "".into())
+                        .await
+                        .unwrap();
+                }
+            }
+            // Same API handler / FIFO queue as the requests above: its reply proves every
+            // earlier API request on this connection has finished and published its reply.
+            c.request(local_req, "".into()).await.unwrap();
         }
         if let Some(w) = mine.first() {
-            requests.push((local_subject(&sample(w, &format!("ok-{role}"))), "x".into()));
+            let sync_subject = sample(w, &format!("ok-{role}-sync"));
+            let stream_name = admin.stream_by_subject(&sync_subject).await.unwrap();
+            let seq_before = admin
+                .get_stream(&stream_name)
+                .await
+                .unwrap()
+                .info()
+                .await
+                .unwrap()
+                .state
+                .last_sequence;
+            let mut reply_count = 0u64;
+            for s in &denied {
+                for reply in [s.clone(), local_subject(s)] {
+                    let pub_subject =
+                        local_subject(&sample(w, &format!("ok-{role}-{reply_count}")));
+                    c.publish_with_reply(pub_subject, reply, "x".into())
+                        .await
+                        .unwrap();
+                    reply_count += 1;
+                }
+            }
+            let sync_ack = js
+                .publish(local_subject(&sync_subject), "x".into())
+                .await
+                .unwrap()
+                .await
+                .unwrap();
+            assert_eq!(
+                sync_ack.sequence,
+                seq_before + reply_count + 1,
+                "{who}: all reply-route publishes must commit before snapshot inspection"
+            );
         }
         let pullable = access_table().into_iter().find_map(|r| match r.target {
             Target::Stream(s) if r.of(role).reads() => Some((s, format!("probe-{role}"), true)),
@@ -557,37 +600,49 @@ async fn check_write_rows(roles: &[(Role, &str)]) {
                     .await
                     .unwrap();
             }
-            requests.push((
-                format!(
-                    "{}.CONSUMER.MSG.NEXT.{stream}.{durable}",
-                    hgl_ai_proto::HUB_API_PREFIX
-                ),
-                r#"{"batch":5,"expires":500000000}"#.into(),
-            ));
-        }
-        for (req, body) in &requests {
+            let next_subject = format!(
+                "{}.CONSUMER.MSG.NEXT.{stream}.{durable}",
+                hgl_ai_proto::HUB_API_PREFIX
+            );
+            // `no_wait: true` finishes every pull immediately (delivering seeded messages
+            // and status replies onto each `reply`) without leaving pending pull timers.
+            let pull_body = r#"{"batch":5,"no_wait":true}"#;
             for s in &denied {
                 for reply in [s.clone(), local_subject(s)] {
-                    c.publish_with_reply(req.clone(), reply, body.clone().into())
+                    c.publish_with_reply(next_subject.clone(), reply, pull_body.into())
                         .await
                         .unwrap();
                 }
             }
-        }
-        // Round-trip a permitted request (or JetStream publish for write-only roles) on
-        // the same connection so the hub processes every reply-route request above before
-        // we inspect the streams and buckets.
-        if let Some(req) = request {
-            c.request(local_subject(req), "".into()).await.unwrap();
-        } else if let Some(w) = mine.first() {
-            js.publish(
-                local_subject(&sample(w, &format!("ok-{role}-sync"))),
-                "x".into(),
+            // A trailing `no_wait` request on the same consumer proves every earlier pull
+            // has been processed by that consumer and emitted its reply. Use an explicit
+            // reply subscription because `CONSUMER.MSG.NEXT` is a stream-response service.
+            let sync_reply = c.new_inbox();
+            let mut sync_sub = c.subscribe(sync_reply.clone()).await.unwrap();
+            c.publish_with_reply(
+                next_subject,
+                sync_reply,
+                r#"{"batch":1,"no_wait":true}"#.into(),
             )
             .await
-            .unwrap()
-            .await
             .unwrap();
+            c.flush().await.unwrap();
+            sync_sub
+                .next()
+                .await
+                .unwrap_or_else(|| panic!("{who}: {stream}/{durable} pull sync stream closed"));
+            let info = admin
+                .get_stream(&stream)
+                .await
+                .unwrap()
+                .consumer_info(&durable)
+                .await
+                .unwrap();
+            assert_eq!(info.num_waiting, 0, "{who}: {stream}/{durable}");
+            assert!(
+                info.delivered.stream_sequence >= 1,
+                "{who}: {stream}/{durable} delivered nothing"
+            );
         }
         // A push consumer delivering a stored value onto each subject. A consumer's
         // create request does not say push or pull in its subject, so the hub creates it;
@@ -817,6 +872,7 @@ async fn accounts_ack_batch_and_leases_work_across_accounts() {
             let locks = expect_ok_or_denied(
                 &mut rx,
                 &format!("{}.STREAM.INFO.KV_HGL_LOCKS", hgl_ai_proto::HUB_API_PREFIX),
+                who,
                 js.get_key_value("HGL_LOCKS"),
             )
             .await;

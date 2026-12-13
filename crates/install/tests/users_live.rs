@@ -20,39 +20,6 @@ fn ports_file_dir(dir: &std::path::Path) -> String {
     format!("ports_file_dir: {:?}\n", dir.display().to_string())
 }
 
-/// Cap simultaneous live `nats-server` processes in this binary so parallel gate runs do
-/// not saturate disk fsync queues during JetStream provisioning (hgl-ai#1971).
-const MAX_LIVE_HUBS: usize = 4;
-
-fn hub_gate() -> &'static (std::sync::Mutex<usize>, std::sync::Condvar) {
-    static GATE: std::sync::OnceLock<(std::sync::Mutex<usize>, std::sync::Condvar)> =
-        std::sync::OnceLock::new();
-    GATE.get_or_init(|| (std::sync::Mutex::new(0), std::sync::Condvar::new()))
-}
-
-struct HubPermit;
-
-impl HubPermit {
-    fn acquire() -> Self {
-        let (lock, cvar) = hub_gate();
-        let active = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut active = cvar
-            .wait_while(active, |count| *count >= MAX_LIVE_HUBS)
-            .unwrap_or_else(|e| e.into_inner());
-        *active += 1;
-        Self
-    }
-}
-
-impl Drop for HubPermit {
-    fn drop(&mut self) {
-        let (lock, cvar) = hub_gate();
-        let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
-        *active = active.saturating_sub(1);
-        cvar.notify_one();
-    }
-}
-
 struct Hub {
     _inner: TestHub,
     _dir: tempfile::TempDir,
@@ -70,8 +37,6 @@ struct Hub {
     ws: Websocket,
     /// Set once JetStream in HUB has answered an account info probe (hgl-ai#1971).
     js_ready: std::sync::atomic::AtomicBool,
-    /// Released after `_inner` stops and reaps `nats-server` (Rust drops fields in order).
-    _permit: HubPermit,
 }
 
 impl Hub {
@@ -109,7 +74,6 @@ impl Hub {
         edit: impl Fn(&Registry, String) -> String,
     ) -> Option<Hub> {
         hgl_ai_test_hub::nats_server(cfg!(feature = "integration-tests"))?;
-        let permit = HubPermit::acquire();
         let d = tempfile::tempdir().unwrap();
         let mut reg = Registry::default();
         let mut creds = std::collections::BTreeMap::new();
@@ -178,7 +142,6 @@ impl Hub {
             accounts,
             ws,
             js_ready: std::sync::atomic::AtomicBool::new(false),
-            _permit: permit,
         })
     }
 
@@ -1347,25 +1310,26 @@ async fn refuse_publishes(
 }
 
 /// Run an operation expected to be refused by NATS publish permissions on `subject`.
-/// Fails immediately if the operation succeeds; returns as soon as the server reports the
-/// matching permissions violation or the operation itself errors (hgl-ai#1971).
-async fn expect_denied<T, E>(
+/// Fails immediately if the operation succeeds, fails without a matching permissions
+/// violation, or if the server error stream closes (hgl-ai#1971).
+async fn expect_denied<T, E: std::fmt::Display>(
     rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
     subject: &str,
     what: &str,
     fut: impl std::future::Future<Output = Result<T, E>>,
 ) {
-    if expect_ok_or_denied(rx, subject, fut).await.is_some() {
+    if expect_ok_or_denied(rx, subject, what, fut).await.is_some() {
         panic!("{what}: expected refusal for {subject}, got Ok");
     }
 }
 
-/// Run an operation that either succeeds or is refused on `subject`, returning `None`
-/// as soon as the server reports the matching permissions violation or an error instead
-/// of waiting out a JetStream request timeout (hgl-ai#1971).
-async fn expect_ok_or_denied<T, E>(
+/// Run an operation that either succeeds or is refused by NATS publish permissions on
+/// `subject`. Returns `None` ONLY when the server reports the matching permissions
+/// violation; panics on any unrelated operation error or closed error channel (hgl-ai#1971).
+async fn expect_ok_or_denied<T, E: std::fmt::Display>(
     rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
     subject: &str,
+    what: &str,
     fut: impl std::future::Future<Output = Result<T, E>>,
 ) -> Option<T> {
     while rx.try_recv().is_ok() {}
@@ -1373,12 +1337,22 @@ async fn expect_ok_or_denied<T, E>(
     tokio::pin!(fut);
     loop {
         tokio::select! {
-            res = &mut fut => return res.ok(),
+            res = &mut fut => match res {
+                Ok(v) => return Some(v),
+                Err(e) => {
+                    while let Ok(err) = rx.try_recv() {
+                        if err.contains(&needle) {
+                            return None;
+                        }
+                    }
+                    panic!("{what}: operation failed without a permissions violation for {subject}: {e}");
+                }
+            },
             ev = rx.recv() => {
                 match ev {
                     Some(err) if err.contains(&needle) => return None,
                     Some(_) => {}
-                    None => return None,
+                    None => panic!("{what}: error stream closed before permissions violation for {subject}"),
                 }
             }
         }

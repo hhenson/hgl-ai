@@ -721,19 +721,24 @@ async fn b2c2_compatible_readers_preserve_order_floors_and_shadow_on_both_layout
         let seq2 = seat_bus.send(&m2).await.unwrap().seq;
 
         // Ack msg 1 (sets ack_floor >= seq1) and fetch msg 2 leaving it unacked.
-        // Use a waiting batch pull instead of `no_wait: true` (`fetch`) so delivery
-        // synchronizes on the broker's stream-to-consumer notification (hgl-ai#1523).
-        let mut batch = legacy_consumer
-            .batch()
-            .max_messages(2)
-            .expires(Duration::from_secs(20))
+        // Stream delivery events directly instead of `no_wait: true` (`fetch`) or a
+        // fixed expiry deadline (hgl-ai#1523, hgl-ai#1941).
+        let mut messages = legacy_consumer
+            .stream()
+            .max_messages_per_batch(2)
             .messages()
             .await
             .unwrap();
-        let mut fetched = Vec::new();
-        while let Some(msg) = futures::StreamExt::next(&mut batch).await {
-            fetched.push(msg.unwrap());
-        }
+        let first = futures::StreamExt::next(&mut messages)
+            .await
+            .expect("legacy consumer stream ended before first pre-upgrade note")
+            .unwrap();
+        let second = futures::StreamExt::next(&mut messages)
+            .await
+            .expect("legacy consumer stream ended before second pre-upgrade note")
+            .unwrap();
+        drop(messages);
+        let fetched = [first, second];
         assert_eq!(
             fetched
                 .iter()
@@ -916,16 +921,16 @@ async fn b2c2_compatible_readers_preserve_order_floors_and_shadow_on_both_layout
             "before upgrade",
         );
         let ctrl_seq = seat_bus.send(&ctrl_msg).await.unwrap().seq;
-        // Wait event-driven on the broker for the pre-upgrade controller note instead of
-        // polling `consumer_info` + `fetch()` (`no_wait: true`) (hgl-ai#1523).
-        let mut sbatch = old_screen_consumer
-            .batch()
-            .max_messages(1)
-            .expires(Duration::from_secs(20))
+        // Stream the pre-upgrade controller note directly on the broker instead of
+        // polling `consumer_info`, using `no_wait: true` (`fetch`), or bounding delivery
+        // with a deadline assertion (hgl-ai#1523, hgl-ai#1941).
+        let mut smessages = old_screen_consumer
+            .stream()
+            .max_messages_per_batch(1)
             .messages()
             .await
             .unwrap();
-        let sfirst = match futures::StreamExt::next(&mut sbatch).await {
+        let sfirst = match futures::StreamExt::next(&mut smessages).await {
             Some(message) => message.unwrap(),
             None => {
                 let info = stream
@@ -937,6 +942,7 @@ async fn b2c2_compatible_readers_preserve_order_floors_and_shadow_on_both_layout
                 );
             }
         };
+        drop(smessages);
         assert_eq!(sfirst.info().unwrap().stream_sequence, ctrl_seq);
         sfirst.double_ack().await.unwrap();
 
