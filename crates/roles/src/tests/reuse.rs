@@ -893,9 +893,10 @@ async fn an_interrupted_reassignment_in_a_retained_tree_runs_after_a_solo_follow
     s3_rx.read_exact(&mut byte).await.unwrap();
 
     // Deliver assign 3 while solo sendback 4 is held open (`Running.start == sb4`).
+    let before = h.bus.progress_count(a3);
     h.bus.redeliver("w1", a3, assign);
     h.bus
-        .wait_until(|| h.bus.has_progress(a3) || h.bus.events(a3).contains(&Ev::Ack))
+        .wait_until(|| h.bus.progress_count(a3) > before || h.bus.events(a3).contains(&Ev::Ack))
         .await;
     assert!(
         !h.bus.events(a3).contains(&Ev::Ack),

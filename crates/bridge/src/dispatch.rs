@@ -483,7 +483,7 @@ impl<B: BusApi> Bridge<B> {
         {
             // The same assignment in a running turn (or interrupted in this tree
             // while a follow-up runs ahead of its replay) must wait, not drop.
-            if r.assign == Some(seq) {
+            if r.start == Some(seq) || r.assign == Some(seq) {
                 return Err(BridgeError::Invalid("assignment tree in use".into()));
             }
             return Ok(Some(format!(

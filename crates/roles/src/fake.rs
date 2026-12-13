@@ -767,10 +767,11 @@ impl FakeBus {
             .collect()
     }
 
-    pub fn has_progress(&self, seq: u64) -> bool {
+    pub fn progress_count(&self, seq: u64) -> usize {
         g(&self.0.events)
             .iter()
-            .any(|(s, e)| *s == seq && *e == Ev::Progress)
+            .filter(|(s, e)| *s == seq && *e == Ev::Progress)
+            .count()
     }
 
     #[cfg(feature = "integration-tests")]
