@@ -13,14 +13,14 @@ pub const SNAPSHOTS: &str = "snapshots";
 /// The directory of a seat's turns that belong to no task.
 pub const INBOX: &str = "_inbox";
 
-/// The shared, canonical snapshot directory. Existing provisioning is left unchanged;
-/// newly created parents are traversable and only a newly created snapshot root is made
-/// writable by the builder for consumed-bundle removal.
-pub fn ensure_snapshot_root(work_root: &Path) -> Result<PathBuf> {
+/// The shared snapshot directory `dir` (`[builder] snapshot_dir`, default
+/// `<work_root>/snapshots`), canonical. Existing provisioning is left unchanged; newly
+/// created parents are traversable and only a newly created snapshot root is made writable
+/// by the builder for consumed-bundle removal.
+pub fn ensure_snapshot_root(dir: &Path) -> Result<PathBuf> {
     use std::os::unix::fs::PermissionsExt as _;
 
-    let root =
-        std::path::absolute(work_root.join(SNAPSHOTS)).map_err(|e| TreeError::io(work_root, e))?;
+    let root = std::path::absolute(dir).map_err(|e| TreeError::io(dir, e))?;
     let mut missing = Vec::new();
     let mut current = root.as_path();
     while !current
@@ -220,7 +220,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let work = dir.path().join("work");
         let relative = relative(&work, &std::env::current_dir().unwrap());
-        let root = ensure_snapshot_root(&relative).unwrap();
+        let root = ensure_snapshot_root(&relative.join(SNAPSHOTS)).unwrap();
         assert_eq!(root, work.join("snapshots").canonicalize().unwrap());
         assert_eq!(
             std::fs::metadata(&work).unwrap().permissions().mode() & 0o777,
@@ -235,7 +235,7 @@ mod tests {
             std::thread::scope(|scope| {
                 for _ in 0..8 {
                     scope.spawn(|| {
-                        ensure_snapshot_root(&work).unwrap();
+                        ensure_snapshot_root(&work.join(SNAPSHOTS)).unwrap();
                     });
                 }
             });
@@ -306,7 +306,7 @@ mod tests {
             std::os::unix::fs::PermissionsExt::from_mode(0o700),
         )
         .unwrap();
-        ensure_snapshot_root(l.root()).unwrap();
+        ensure_snapshot_root(&l.root().join(SNAPSHOTS)).unwrap();
         assert_eq!(
             std::fs::metadata(l.root().join("snapshots"))
                 .unwrap()

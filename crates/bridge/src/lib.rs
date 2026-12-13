@@ -442,6 +442,8 @@ struct SeatState<D> {
     /// Failed runs whose `failed` event the hub has not confirmed yet: their notes are
     /// held, not settled, until the event is published (hgl-ai#1023, r14 P1).
     failed_reports: Vec<FailedReport<D>>,
+    /// Published terminal failures whose ordinary-seat ACK did not confirm.
+    failed_acks: HashMap<u64, Instant>,
     running: Option<Running<D>>,
     /// Targets not started before the time: a turn lock held elsewhere, a tree that could
     /// not be prepared.
@@ -450,6 +452,8 @@ struct SeatState<D> {
     set_gather: HashMap<(String, u64), Instant>,
     /// Notes whose end the hub could not answer or record, looked at again then.
     deferred: Vec<(Arc<D>, Instant)>,
+    /// Clean assignments in `deferred` retry only their completion writes.
+    finishing_assigns: HashMap<TaskKey, u64>,
     /// Failed preparations in a row, per target: the retry backs off.
     prep_failures: HashMap<Target, u32>,
     /// The dispatch hold as last read (hgl-ai#1154).
@@ -473,10 +477,12 @@ impl<D> SeatState<D> {
             release: Default::default(),
             releasing: Vec::new(),
             failed_reports: Vec::new(),
+            failed_acks: HashMap::new(),
             running: None,
             busy: HashMap::new(),
             set_gather: HashMap::new(),
             deferred: Vec::new(),
+            finishing_assigns: HashMap::new(),
             prep_failures: HashMap::new(),
             hold: Default::default(),
             hold_deferred: Default::default(),

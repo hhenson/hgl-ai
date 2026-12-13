@@ -76,10 +76,10 @@ fn block_end(bytes: &[u8], mut i: usize) -> usize {
 }
 
 // Strings (including byte/raw strings), nested comments, chars, and lifetimes.
-pub(crate) fn strip_comments(text: &str) -> (String, String) {
+/// Each comment and literal as its span and whether it is a comment.
+fn comments_and_literals(text: &str) -> Vec<(usize, usize, bool)> {
     let bytes = text.as_bytes();
-    let mut no_comments = bytes.to_vec();
-    let mut code = bytes.to_vec();
+    let mut found = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
         let (end, comment) = match bytes[i] {
@@ -131,13 +131,80 @@ pub(crate) fn strip_comments(text: &str) -> (String, String) {
                 continue;
             }
         };
-        blank(&mut code[i..end]);
-        if comment {
-            blank(&mut no_comments[i..end]);
-        }
+        found.push((i, end, comment));
         i = end;
     }
+    found
+}
+
+pub(crate) fn strip_comments(text: &str) -> (String, String) {
+    let mut no_comments = text.as_bytes().to_vec();
+    let mut code = no_comments.clone();
+    for (start, end, comment) in comments_and_literals(text) {
+        blank(&mut code[start..end]);
+        if comment {
+            blank(&mut no_comments[start..end]);
+        }
+    }
     (masked_string(no_comments), masked_string(code))
+}
+
+/// Each string literal as its offset and the text it denotes.
+pub(crate) fn string_literals(text: &str) -> Vec<(usize, String)> {
+    comments_and_literals(text)
+        .into_iter()
+        .filter(|&(_, _, comment)| !comment)
+        .filter_map(|(start, end, _)| {
+            let literal = &text[start..end];
+            let opening = literal.find('"')?;
+            let prefix = &literal[..opening];
+            // A character literal such as `'"'` has a quote before its `"`.
+            if prefix.contains('\'') {
+                return None;
+            }
+            let body = &literal[opening + 1..];
+            let hashes = prefix.matches('#').count();
+            let body = body
+                .get(..body.len().checked_sub(hashes + 1)?)
+                .unwrap_or(body);
+            Some((
+                start,
+                if prefix.contains('r') {
+                    body.to_owned()
+                } else {
+                    unescape(body)
+                },
+            ))
+        })
+        .collect()
+}
+
+fn unescape(body: &str) -> String {
+    let mut text = String::with_capacity(body.len());
+    let mut chars = body.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            text.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n' | 'r') => text.push('\n'),
+            Some('t') => text.push('\t'),
+            // A continued line drops the break and the next line's indentation.
+            Some('\n') => while chars.next_if(|c| c.is_whitespace()).is_some() {},
+            Some(other @ ('"' | '\'' | '\\')) => text.push(other),
+            Some('x') => {
+                let hex: String = chars.by_ref().take(2).collect();
+                text.push(u8::from_str_radix(&hex, 16).map_or('\0', char::from));
+            }
+            Some('u') => {
+                chars.by_ref().take_while(|&c| c != '}').for_each(drop);
+                text.push('\0');
+            }
+            _ => text.push('\0'),
+        }
+    }
+    text
 }
 
 pub(crate) fn matching_delimiter(
@@ -179,7 +246,10 @@ pub(crate) fn split_predicates(text: &str) -> Vec<&str> {
             _ => {}
         }
     }
-    parts.push(&text[start..]);
+    // A trailing comma adds no predicate.
+    if !text[start..].trim().is_empty() {
+        parts.push(&text[start..]);
+    }
     parts
 }
 
@@ -251,18 +321,32 @@ pub(crate) fn rust_construct_end(code: &str, start: usize) -> Option<usize> {
     None
 }
 
+/// The predicate inside `cfg(...)`, without the trailing comma Rust allows.
+pub(crate) fn cfg_predicate(inside: &str) -> &str {
+    let inside = inside.trim_end();
+    inside.strip_suffix(',').unwrap_or(inside)
+}
+
 pub(crate) fn cfg_spans(code: &str, keep: impl Fn(&str) -> bool) -> Vec<Span> {
+    cfg_spans_in(code, code, keep)
+}
+
+/// Finds attributes and their items in `code` and reads each predicate from `text`,
+/// which has the same offsets.
+pub(crate) fn cfg_spans_in(code: &str, text: &str, keep: impl Fn(&str) -> bool) -> Vec<Span> {
     re!(r"(?m)^[ \t]*#\s*\[\s*cfg\s*\(")
         .find_iter(code)
         .filter_map(|attr| {
             let opening = attr.end() - 1;
             let closing = matching_delimiter(code, opening, b'(', b')')?;
-            if !keep(&code[opening + 1..closing]) {
+            if !keep(cfg_predicate(&text[opening + 1..closing])) {
                 return None;
             }
             let bracket = attr.start() + attr.as_str().find('[')?;
             let end = matching_delimiter(code, bracket, b'[', b']')? + 1;
-            Some((attr.start(), rust_construct_end(code, end)?))
+            // From the `#`: blanked text before it may close a comment in the source.
+            let hash = attr.start() + attr.as_str().find('#')?;
+            Some((hash, rust_construct_end(code, end)?))
         })
         .collect()
 }

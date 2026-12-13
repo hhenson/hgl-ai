@@ -9,7 +9,8 @@ more machines.
 
 - You set priorities, answer questions and cut releases.
 - Agents triage, implement, review and land changes.
-- GitHub is the record: issues, pull requests, reviews and merges.
+- The forge, an internal Forgejo on the hub host, is the record: issues, pull requests,
+  reviews and merges. GitHub is only the public mirror and the release target.
 - A hub on one machine passes messages ("notes") between agents.
 - One program, `hgl-ai`, does everything: install, run, report.
 
@@ -24,8 +25,8 @@ A **seat** is one agent position, such as `w1` or `r1`. It has a role and a mode
 | A hub host | Always on and reachable. Linux is the simplest. |
 | Client hosts | Where agents work and builds run. The hub host can be one. |
 | A private network | A tailnet, WireGuard or an SSH forward between hosts. |
-| Two GitHub identities | Yours, and a separate bot account for agents. |
-| `git` 2.43 or newer, `gh` | On every client. Sign `gh` in as the bot where agents run. |
+| The forge | Forgejo on the hub host ([setup](install-profiles.md#forge-hub-host)), with your account and the fleet's. |
+| `git` 2.43 or newer | On every client. Seat users reach the forge with the token `hgl-ai forge credential` places. |
 | Agent CLIs | `claude`, `codex` or `agy`, signed in by the user that runs the seats. |
 | `tmux` | Only for an interactive seat. |
 
@@ -38,7 +39,7 @@ brew install hhenson/hgraph/hgl-ai
 The package is for Apple Silicon Macs and Linux (x86_64, arm64). It needs the
 formula to be merged in the tap. At the time of writing that pull request
 (homebrew-hgraph#16) is still open. Until it merges, build from source with Rust
-1.89 or newer:
+1.89 or newer, from the public mirror:
 
 ```sh
 cargo install --locked --git https://github.com/hhenson/hgl-ai hgl-ai
@@ -68,7 +69,13 @@ hgl-ai server install --listen <tailnet-address>
 - They run as their own [configured OS user](install-profiles.md#service-identities).
 - Run it as yourself. It shows each root step and asks before running it.
   `--print-root-steps` prints them instead.
-- It asks for the coordinator's GitHub token. See [credentials](install.md#credentials).
+- For a Forgejo profile, pass `--keep-token` to skip the installer's legacy
+  GitHub coordinator token prompt, and set `[github.profile_tokens].<profile>`
+  to the path to the coordinator's mode-0600 token file (Forgejo ignores
+  `[github] token_file`; see [Forge setup](install-profiles.md#forge-hub-host)
+  and [credentials](install.md#credentials)). For a legacy GitHub profile, omit
+  `--keep-token` and enter the token value when prompted (or press Enter to keep
+  the current one); the installer writes it to `[github] token_file`.
 - It prints the client command to use next.
 - Preview with `--dry-run`.
 
@@ -113,7 +120,8 @@ hgl-ai client install --hub nats://<hub>:4222 --host mac-1 \
 
 Review the script, then run it, or repeat without `--print-root-steps` and
 confirm. Add `--no-builder` (and drop the builder credential) for seats only.
-Then, in the new seat account, sign in the agent CLIs, and `gh` as the bot:
+Then, in the new seat account, sign in the agent CLIs and place its forge token
+(`hgl-ai forge credential`):
 [macOS setup](install-profiles.md#macos-seat-host-and-builder).
 
 ### Multi-user or single-user Mac
@@ -123,7 +131,7 @@ Then, in the new seat account, sign in the agent CLIs, and `gh` as the bot:
 | Who runs agents | Separate non-admin accounts: seats and builder | Your own login |
 | Admin rights to install | Yes (`sudo`) | No |
 | Agent sign-ins | Separate, made once in each account | Separate, kept apart from your own |
-| Your keychain, SSH keys, `gh` login | Out of reach by account separation | To be held back by a sandbox |
+| Your keychain, SSH keys, forge token | Out of reach by account separation | To be held back by a sandbox |
 | Runs without you logged in | Yes | No |
 
 Both modes are meant to stay. Today `client install` on a Mac sets up
@@ -155,7 +163,8 @@ hgl-ai seat add r1 --role reviewer --runtime claude --tier frontier --effort xhi
 
 ### 5. Point it at your repositories
 
-Set `[github] owner` and `repos` in `config.toml` for the hub's server user and
+Set `[github] owner` and `repos`, and each repository's forge profile under `[forge]`
+([forge](install-profiles.md#forge-hub-host)), in `config.toml` for the hub's server user and
 for each client. On a multi-user Mac, each service account has its own file. The
 defaults name this fleet. See [configuration](design.md#3-configuration).
 
@@ -227,8 +236,8 @@ Phone push (ntfy), Slack webhook or email for urgent questions. See
 
 Lets the controller merge through a locked-down helper that holds your merge
 token. Agents never see the token. Follow
-[auto-land setup](install-profiles.md#auto-land-owner-setup). Without it, you
-approve and merge in GitHub. Each repository's landing train needs one
+[auto-land setup](install-profiles.md#auto-land-owner-setup). Without it, the
+operator merges on the forge on the controller's Land ask. Each repository's landing train needs one
 runner to run without an operator: a
 [train timer](install-profiles.md#landing-train-timer), or the coordinator
 where `coordinator_lands` opts in, never both. Before the first helper landing, set the repository's rules as in
@@ -277,10 +286,10 @@ order, so the alert reaches Slack only if no earlier channel accepts it.
    hourly. `p3` can wait and sends no notification of its own.
 3. You accept the suggestion, pick another option, reject, or write your own.
 4. The answer goes back to the agent that asked.
-5. If it decides something, the controller quotes your words on the GitHub issue,
+5. If it decides something, the controller quotes your words on the forge issue,
    with your handle and the date. Until then it is not a rule.
 
-You can also comment on GitHub. A comment with no agent tag is yours, and it
+You can also comment on the forge. A comment with no agent tag is yours, and it
 decides.
 
 ```sh
@@ -311,9 +320,9 @@ hgl-ai build list --failed
 
 A host missing from `hosts` has no running bridge, or cannot reach the hub.
 
-Take a builder out of service with `hgl-ai builder drain <label>`; bring it back
-with `hgl-ai builder resume <label>`. To stop the whole fleet taking new work,
-ask the controller to set `drain` mode.
+Use `hgl-ai builder drain <label>` to finish running jobs and queue new ones.
+Start queued work with `hgl-ai builder resume <label>`. Fleet-wide `drain` mode
+pauses build starts on all builders. They still accept requests into their queues.
 
 ### Doctor
 
@@ -342,13 +351,13 @@ flowchart LR
 
 | Step | Who | What you see |
 | --- | --- | --- |
-| Issue | You or an agent | A GitHub issue. |
+| Issue | You or an agent | A forge issue. |
 | Triage | Triage seat | Default labels (see `hgl-ai gh labels show REPO`). `ready`: ready to take. `needs-owner`: waiting for you. `blocked`: waiting for something else. `priority`: goes first. |
 | Assignment | Triage or controller | A task class (simple, standard, complex) picks the seat. `claimed` on the issue. |
 | Implementation | Implementor | A `codex/` branch and a pull request. |
 | Ready | Implementor | A `Ready` comment with the exact commit, and `pr-ready`. |
-| Review | Review bot, then a reviewer | A `tier-N` label and review comments. Findings come back as `Sent back`. |
-| Landing | Controller and the gate | The merge and a `Landed` comment. Configured submodule pins are updated where needed; `projects.toml` entries are not pin-bumped. The task's directory is removed. |
+| Review | A reviewer of another model family | A `tier-N` label and review comments. Findings come back as `Sent back`. |
+| Landing | Controller, the gate and the operator | The controller's Land ask, the operator's merge on the forge, and a `Landed` comment. Configured submodule pins are updated where needed; `projects.toml` entries are not pin-bumped. The task's directory is removed. |
 | Deploy | Controller | For `hgl-ai` itself only. See below. |
 
 What you decide: priorities, `needs-owner` questions, and release tags. On
@@ -366,20 +375,17 @@ Rules: [landing gates](owner.md#landing-gates).
 - **One train per repository**, no admin merges ([ROLE-2](roles.md#1-team)).
   Cars go in Ready order unless `gh train order` sets another; the console
   Landings tab shows each train's real order.
-- **Our builders decide** where a repository names builder verdicts and sets
-  hosted checks advisory; a failure on `main` is fixed forward. A change that
-  skips every builder verdict, such as docs only, is judged by the hosted
-  checks ([ROLE-20](roles.md#2-gates)). Settings as of 2026-12-02: `hgl-ai` macOS and
-  Linux, `hgl-compiler` Linux and macOS. `hgraph` has no builder verdicts and
-  is gated by its hosted checks; Windows builds run for `hgraph` only.
+- **Our builders decide.** The forge runs no hosted checks: each repository's
+  gate builds (`hgl-ai build gate REPO PR`, judged as in ROLE-20) are its checks,
+  and a failure on `main` is fixed forward ([ROLE-20](roles.md#2-gates)).
+  GitHub's hosted checks gate a release instead.
 - **Specification owner bar** (`hgl_spec`, `hgl_core`): the architect's sign-off
   or your exact-head approval, an independent review (Astra high, else Carbon
   high), and no open owner question or owner-question label (such as
   `needs-owner`) on the pull request or its task issues. `hgl_std` needs only
   the independent review.
-- **Not your own pull requests.** One you authored or last pushed cannot get
-  the required approval, and nothing bypasses it. Have an agent open and push
-  it from the bot account ([ROLE-2](roles.md#1-team)).
+- **Not your own pull requests.** Have an agent open and push them; nothing
+  bypasses the gate for one you authored or last pushed ([ROLE-2](roles.md#1-team)).
 - **Your caps** (2026-12-02). Open pull requests: `hgl-ai` 6, drafts included,
   landing-machinery fixes exempt; `hgraph` 2 (3 during model trials);
   `hgl-compiler` 2 feature pull requests, gate-machinery fixes exempt. `hgraph`
@@ -403,19 +409,38 @@ the check prints each problem with its fix.
 
 Versions are `YEAR.MONTH.COUNT`, for example `2026.11.1`.
 
-1. A pull request sets the version ([how to get the next one](design.md#8-release)).
-2. After it lands, you push the tag. Tagging is your only step:
+Follow the operator release procedure in [Cut a release](install.md#cut-a-release)
+for automatic verification, release-back publication and optional tap landing.
 
-```sh
-git fetch origin main
-git tag YEAR.MONTH.COUNT origin/main && git push origin YEAR.MONTH.COUNT
-```
+- **Release-back repositories** (working origin on Forgejo, public release target
+  on GitHub under `[release.repos.<repo>]`): run `hgl-ai gh bump REPO` for the
+  start-to-finish release (it opens and lands the version-bump PR on the working
+  forge, publishes release commit `R` to GitHub, and pushes the GitHub version tag
+  at `R`). Use `hgl-ai gh release publish REPO` to publish or resume publication
+  after the version-bump PR has already landed on the working forge
+  ([Cut a release](install.md#cut-a-release) and
+  [version publication](release-back-install.md#version-publication)). Do not tag
+  and push working `origin/main` by hand: on a Forgejo origin that pushes the tag
+  to Forgejo rather than GitHub and does not trigger GitHub Actions.
+- **Direct-release repositories** (where `origin` is GitHub directly, not a
+  Forgejo working fork): the manual tagging procedure has three steps:
+  1. Open a pull request to set the [next version](design.md#8-release).
+  2. After it lands on GitHub, tag the exact verified version-bump merge commit
+     and push the tag directly to GitHub (never tag `origin/main` blindly, as
+     another pull request may have landed after the bump):
 
-3. GitHub Actions builds, publishes the release and opens the Homebrew formula
-   pull request in the tap. Merge that for `brew` to see the version.
+     ```sh
+     git fetch origin main
+     git tag YEAR.MONTH.COUNT <version-bump-merge-sha> && git push origin YEAR.MONTH.COUNT
+     ```
 
-Never run `gh release create` by hand. If a run fails, see
-[cut a release](install.md#cut-a-release).
+  3. GitHub, the release target, builds with GitHub Actions, publishes the
+     release and opens the Homebrew formula pull request in the public tap.
+     Review the formula and any bottle stanza against the release assets. Once
+     checks pass, merge the PR on GitHub so `brew` sees the new version.
+
+In both flows, never run `gh release create` by hand. If a run fails or a tag
+points to the wrong commit, see [Cut a release](install.md#cut-a-release).
 
 ## Common problems
 
@@ -445,5 +470,4 @@ Never run `gh release create` by hand. If a run fails, see
 
 Known limits are open issues, for example local Linux builds failing on a
 read-only Cargo cache (#405) and a landing refused because the branch is behind
-(#324). The [roadmap](https://github.com/hhenson/hgl-ai/issues/422) lists what is
-coming.
+(#324). The roadmap, hgl-ai#422, lists what is coming.

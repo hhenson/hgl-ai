@@ -42,12 +42,17 @@ const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_IN_FLIGHT: usize = 8;
 
 /// A note an agent asks the bridge to send. Only these fields come from the agent:
-/// `to`, `kind`, `body`, `priority`, `class`, `branch` and `base`. `repo`, `issue`,
+/// `to`, `kind`, `body`, `priority`, `class`, `branch`, `base` and assignment override reasons.
+/// `repo`, `issue`,
 /// `head` and `from` are legacy task headers that an older caller may still pass: a task
 /// turn drops them, and a turn with no task record uses the first three as its target.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Draft {
     pub to: Seat,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub over_cap: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub second_task: Option<String>,
     pub kind: Kind,
     #[serde(default)]
     pub priority: NotePriority,
@@ -89,15 +94,45 @@ pub struct Sent {
 }
 
 impl Sent {
-    /// The header a Ready or Blocked comment uses, e.g.
-    /// `hgl-ai#475 head=<sha> main=<sha> family=gpt model=<model>`.
-    pub fn stamped(&self) -> String {
-        let mut s = match (&self.note.repo, self.note.issue) {
+    /// The first lines of a Ready or Blocked comment on the pull request, posted as printed
+    /// (hgl-ai#1905): the note line the coordinator reads, then [`Sent::stamped`], e.g.
+    /// `[codex] (w1) Ready: hgl-ai#475 at <full head> (family gpt, model <model>)`.
+    /// `None` for another kind, or a Ready with no head.
+    pub fn comment_head(&self) -> Option<String> {
+        let action = match self.note.kind {
+            Kind::Ready => "Ready",
+            Kind::Blocked => "Blocked",
+            _ => return None,
+        };
+        if self.note.kind == Kind::Ready && self.note.head.is_none() {
+            return None;
+        }
+        let mut line = format!("[{}] ({}) {action}:", self.runtime, self.note.sender);
+        let target = self.target();
+        if !target.is_empty() {
+            let _ = write!(line, " {target}");
+        }
+        if let Some(head) = &self.note.head {
+            let _ = write!(line, " at {head}");
+        }
+        let _ = write!(line, " (family {}, model {})", self.family, self.model);
+        Some(format!("{line}\n{}", self.stamped()))
+    }
+
+    /// `repo#issue`, `repo`, `#issue` or nothing.
+    fn target(&self) -> String {
+        match (&self.note.repo, self.note.issue) {
             (Some(repo), issue) if issue > 0 => format!("{repo}#{issue}"),
             (Some(repo), _) => repo.clone(),
             (None, issue) if issue > 0 => format!("#{issue}"),
             (None, _) => String::new(),
-        };
+        }
+    }
+
+    /// The header a Ready or Blocked comment uses, e.g.
+    /// `hgl-ai#475 head=<sha> main=<sha> family=gpt model=<model>`.
+    pub fn stamped(&self) -> String {
+        let mut s = self.target();
         if let Some(head) = &self.note.head {
             let _ = write!(s, " head={head}");
         }
@@ -173,7 +208,7 @@ impl Endpoint {
                 _ = stop.changed() => break,
                 accepted = self.listener.accept() => match accepted {
                     Ok((stream, _)) if in_flight.len() < MAX_IN_FLIGHT => {
-                        in_flight.push(Box::pin(self.exchange(stream, handler)));
+                        in_flight.push(Box::pin(self.serve_exchange(stream, handler, stop.clone())));
                     }
                     Ok(_) => {
                         // More connections than a turn ever makes: refuse by closing.
@@ -189,27 +224,50 @@ impl Endpoint {
         while in_flight.next().await.is_some() {}
     }
 
-    async fn exchange<H: Handler + ?Sized>(&self, stream: TcpStream, handler: &H) {
-        let _ = tokio::time::timeout(EXCHANGE_TIMEOUT, self.exchange_inner(stream, handler)).await;
-    }
-
-    async fn exchange_inner<H: Handler + ?Sized>(&self, stream: TcpStream, handler: &H) {
+    async fn serve_exchange<H: Handler + ?Sized>(
+        &self,
+        stream: TcpStream,
+        handler: &H,
+        mut stop: watch::Receiver<bool>,
+    ) {
+        // Keep the exchange deadline and the turn's drain grace for all
+        // cancellable work, including a peer that never completes a request.
+        let deadline = async {
+            let _ = tokio::time::timeout(EXCHANGE_TIMEOUT, async {
+                let _ = stop.changed().await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            })
+            .await;
+        };
+        tokio::pin!(deadline);
         let (read, mut write) = stream.into_split();
         let mut reader = BufReader::new(read.take(MAX_REQUEST as u64 + 1));
         let mut line = Vec::new();
-        let read = match reader.read_until(b'\n', &mut line).await {
-            Ok(n) => n,
-            Err(_) => return,
+        let read = tokio::select! {
+            () = &mut deadline => return,
+            result = reader.read_until(b'\n', &mut line) => match result {
+                Ok(n) => n,
+                Err(_) => return,
+            }
         };
         let reply = if read > MAX_REQUEST {
             encode_reply::<()>(Err("the turn request is over the size limit".into()))
         } else {
             match serde_json::from_slice::<Request>(&line) {
                 Ok(request) if tokens_equal(&request.token, &self.token) => match request.command {
-                    Command::Note { draft } => encode_reply(handler.send(*draft).await),
-                    Command::Recipe { review_recipe } => {
-                        encode_reply(handler.import_review(review_recipe).await)
+                    // A caller timeout cannot revoke an in-flight assignment.
+                    // Finish the broker acknowledgement before dropping its lease.
+                    Command::Note { draft } if draft.kind == Kind::Assign => {
+                        encode_reply(handler.send(*draft).await)
                     }
+                    Command::Note { draft } => tokio::select! {
+                        () = &mut deadline => return,
+                        result = handler.send(*draft) => encode_reply(result),
+                    },
+                    Command::Recipe { review_recipe } => tokio::select! {
+                        () = &mut deadline => return,
+                        result = handler.import_review(review_recipe) => encode_reply(result),
+                    },
                 },
                 Ok(_) => encode_reply::<()>(Err("the send endpoint refused the turn token".into())),
                 Err(e) => encode_reply::<()>(Err(format!("not a turn request: {e}"))),
@@ -217,8 +275,10 @@ impl Endpoint {
         };
         if let Ok(mut encoded) = reply {
             encoded.push(b'\n');
-            let _ = write.write_all(&encoded).await;
-            let _ = write.flush().await;
+            tokio::select! {
+                () = &mut deadline => {},
+                _ = write.write_all(&encoded) => {},
+            }
         }
     }
 }
@@ -363,6 +423,111 @@ fn token_from(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "integration-tests")]
+    #[tokio::test]
+    async fn assignment_finishes_after_the_client_exchange_expires() {
+        use futures::FutureExt;
+        use tokio::sync::Notify;
+        struct Publisher {
+            started: Notify,
+            resume: Notify,
+            finished: Notify,
+        }
+        impl Handler for Publisher {
+            fn send<'a>(
+                &'a self,
+                _: Draft,
+            ) -> Pin<Box<dyn Future<Output = Result<Sent, String>> + Send + 'a>> {
+                Box::pin(async {
+                    self.started.notify_one();
+                    self.resume.notified().await;
+                    self.finished.notify_one();
+                    Err("publish failed".into())
+                })
+            }
+        }
+        let handler = Publisher {
+            started: Notify::new(),
+            resume: Notify::new(),
+            finished: Notify::new(),
+        };
+        let endpoint = Endpoint::bind().await.unwrap();
+        let (stop, rx) = watch::channel(false);
+        let client = async {
+            let draft = serde_json::from_value(serde_json::json!({
+                "kind": "assign", "to": "w1", "body": "work"
+            }))
+            .unwrap();
+            let address = endpoint.address();
+            let request = submit(&address, endpoint.token(), draft);
+            tokio::pin!(request);
+            tokio::select! {
+                _ = handler.started.notified() => {}
+                result = &mut request => panic!("premature response: {result:?}"),
+            }
+            tokio::time::pause();
+            stop.send(true).unwrap();
+            tokio::time::advance(EXCHANGE_TIMEOUT + Duration::from_secs(1)).await;
+            assert!(
+                request
+                    .await
+                    .unwrap_err()
+                    .contains("did not answer in time")
+            );
+            handler.resume.notify_one();
+        };
+        tokio::join!(endpoint.serve(rx, &handler), client);
+        assert!(handler.finished.notified().now_or_never().is_some());
+    }
+
+    fn sent(kind: Kind, head: Option<&str>) -> Sent {
+        let mut note = Note::new(
+            Seat::new("w1").unwrap(),
+            Seat::new("controller").unwrap(),
+            kind,
+            "[codex] Ready",
+        );
+        note.repo = Some("demo".into());
+        note.issue = 7;
+        note.head = head.map(str::to_string);
+        Sent {
+            seq: 1,
+            duplicate: false,
+            note,
+            main: Some("b".repeat(40)),
+            family: "gpt".into(),
+            model: "gpt-6.2-sol".into(),
+            runtime: "codex".into(),
+        }
+    }
+
+    /// hgl-ai#1905: the comment head is the note line at the full head, then the stamped
+    /// header; only Ready and Blocked have one, and a Ready only with its head.
+    #[test]
+    fn a_ready_comment_head_is_the_note_line_then_the_stamped_header() {
+        let head = "a".repeat(40);
+        let ready = sent(Kind::Ready, Some(&head));
+        assert_eq!(
+            ready.comment_head().unwrap(),
+            format!(
+                "[codex] (w1) Ready: demo#7 at {head} (family gpt, model gpt-6.2-sol)\n{}",
+                ready.stamped()
+            )
+        );
+        assert!(
+            ready
+                .stamped()
+                .starts_with(&format!("demo#7 head={head} main="))
+        );
+        let blocked = sent(Kind::Blocked, None).comment_head().unwrap();
+        assert!(
+            blocked.starts_with("[codex] (w1) Blocked: demo#7 (family gpt"),
+            "{blocked}"
+        );
+        assert_eq!(sent(Kind::Ready, None).comment_head(), None);
+        assert_eq!(sent(Kind::Done, Some(&head)).comment_head(), None);
+    }
 
     #[test]
     fn a_review_request_has_no_active_import_variant() {

@@ -6,9 +6,16 @@ description: Coordinate with the other agents of the HGL fleet through the `hgl-
 # hgl-ai
 
 You are seat `$HGL_AI_SEAT`, role `$HGL_AI_ROLE`. The controller seat defaults to
-`controller` and can be changed with `[github] controller`. GitHub is the record; the
-bus only carries notes and state. The bridge puts incoming notes in your
-prompt: never poll.
+`controller` and can be changed with `[github] controller`. The forge (the fleet's
+own, on the hub host) is the record: issues, pull requests, comments, reviews and merges. GitHub is
+only the public mirror and the release target; never call it. Git fetches and pushes
+reach the forge; use the forge's client (its own skill) for issues, pull requests,
+comments and reviews. The bus only carries notes and state. The bridge puts incoming
+notes in your prompt: never poll.
+
+For working repositories, commands and config sections whose names still say `gh` or
+GitHub act on the forge; the names change in a later release (hgl-ai#1725). The release
+commands below are the exception: they act on the public release target.
 
 ## Commands
 
@@ -16,6 +23,8 @@ prompt: never poll.
 hgl-ai note send --to SEAT --kind KIND [--class C] --body-file F   the bridge sets the sender, task and head
 hgl-ai note wait SEAT [--timeout DUR]   interactive controller only: block, print, ack
 hgl-ai state get KEY                    main, prs, landed.log, hold, mode
+hgl-ai land verify-builds REPO PR HEAD BUILD...  check cited builds against the live merge tree
+hgl-ai land verify-builds REPO PR HEAD --tree TREE  recheck the open ask and validated tree
 hgl-ai land pending                     open operator Land asks, oldest first, with age
 hgl-ai land check REPO PR [HEAD]        the Land prerequisites at HEAD, each holds|missing|fails;
                                         reads only; exit 0 ready, 3 missing or batch required,
@@ -71,21 +80,25 @@ hgl-ai state append KEY LINE|-
 hgl-ai fleet capability set SEAT ROLE [--complexity C --risk R] [--family F] [--if-revision N] --reason TEXT
 hgl-ai fleet capability unset SEAT ROLE [--if-revision N] --reason TEXT
 hgl-ai fleet capability list          the capability rows, one cell per line
-hgl-ai gh approve|sendback REPO PR HEAD --body-file F   one GitHub comment, then the note
+hgl-ai gh approve|sendback REPO PR HEAD --body-file F   one forge comment, then the note
                                         (sendback --class C --to SEAT: moves the task up a
                                         class to SEAT in one step, ROLE-15; no assign)
-hgl-ai gh merge-if-clean REPO PR HEAD   one gate attempt; merges if every gate holds
-hgl-ai build gate REPO PR [--wait]      the local build verdicts the gate needs; asks the missing
+hgl-ai build run REPO --platform P --head SHA --base main --issue PR [--detach]
+                                        run a recipe build of the head merged onto forge main
+                                        (non-verdict; use `build gate` for BUILD-15 verdicts)
+hgl-ai build gate REPO PR               ask and judge the BUILD-15 gate verdicts for the head on forge main
 hgl-ai build gate REPO --ahead PR... [--wait]
                                         gate each PR or PR@HEAD on the clean merges before it
-hgl-ai gh land REPO PR HEAD             the gate until it decides; then landed.log, main,
-                                        the landed notes, the comment and the pins
-hgl-ai gh batch open REPO PR@HEAD ...   draft of 3–5 green tier 2 PRs
-                                        --with-clean REASON records a single-landing exception
-hgl-ai gh batch drop REPO N PR@HEAD     send back a finding and rebuild batch N
-hgl-ai gh pins sync                     raise configured submodule pins; no-op without them
-hgl-ai gh release watch SHA             every workflow run on SHA, under the landing lock
-hgl-ai gh tap release VERSION           the Homebrew bottle flow
+hgl-ai build recipe history|export REPO the recipe revisions; the newest one's text
+hgl-ai gh batch open REPO PR@HEAD ... --with-clean REASON
+                                        a landing batch of clean PRs; records the exception
+                                        to single landing. Not on the forge: its batch push
+                                        is unsupported there, so build the batch by hand
+                                        (docs/roles.md, Batch landing)
+hgl-ai gh release watch SHA             operator, with the release target's own credential:
+                                        every GitHub workflow run on a release SHA
+hgl-ai gh tap formula --version V --checksums DIR
+hgl-ai gh tap check --rendered FILE --found FILE [--bottle FILE]
 ```
 
 Run `screen` commands with the owner's `screen-rules` NKey through
@@ -98,7 +111,7 @@ any role's credential. Pass `--if-revision N` with the revision read: a cell
 another writer changed is refused (exit 3, naming its revision) unless it
 already holds the wanted state, which reports `unchanged`.
 
-Every `gh` command takes `--dry-run`. `--json` gives machine output. Exit 3: a
+Every `hgl-ai gh` command takes `--dry-run`. `--json` gives machine output. Exit 3: a
 gate is not met, or `PARTIAL` (merged, a step after it not done: run the same
 command again to finish); the message says which. Exit 10: hub unreachable;
 retry later, never work around it.
@@ -130,10 +143,15 @@ Use the JSON body below for `receipt`.
   recurring error or manual step; its fix is a gate, check or automation, not a note or
   workaround. Stay generic by design: HGL's needs drive features, nothing is hard-coded
   to them.
-- A new commit voids every verdict. Inside a turn the bridge sets the sender, the task
+- A new commit needs fresh verdicts. Review carry follows `docs/roles.md` ROLE-11,
+  including trial E for automatic merges with the same patch and passing builds
+  of the landing tree. Inside a turn the bridge sets the sender, the task
   (repository and issue), the head and the Ready authorship; never pass or restate them,
-  and a note about another issue names it in the body. `note send` prints the stamped
-  header (`repo#issue`, head, main and model) to use in the Ready or Blocked comment.
+  and a note about another issue names it in the body. For `ready` and `blocked`,
+  `note send` prints the comment's first lines: the note line (`[runtime] (seat) Ready:
+  repo#issue at <full head>`) and the stamped header (head, main and model). Post them as
+  printed at the top of the pull request comment: the coordinator reads Ready only from
+  that first line, and alerts the controller once for a comment it cannot read.
 - A turn with no task record (the controller's and triage's inbox turns) names its target
   with `--repo`, `--issue` and, when the operation has one, `--head`. The bridge sets the
   sender there too. Outside a turn, `--from` picks the sender, and it is validated and
@@ -152,9 +170,14 @@ Use the JSON body below for `receipt`.
   `--platform P --detach`, then `build wait ID`.
   Not run (a missing SDK, tool or recipe) goes to the controller as `blocked`; never work
   around it. A recipe change is a pull request to the repository's `recipes/`.
-- Use scripted or virtual time in unit tests. Put real-time and real-process tests
-  in the path-gated integration tier (hgl-ai#305). Fix flakes by moving the test or
-  fixing its race without widening the timeout (HPH, 2026-11-29, "I dislike realtime
+- Tests wait on events or use scripted/virtual time; no sleeps or generic time-outs in
+  any tier (owner 2026-12-12, hgl-ai#1941). For hgl-ai, the owner's 2026-12-13 direction
+  supersedes the path-gated integration part of hgl-ai#305: real-time and real-process
+  tests move to a periodic integration tier outside the merge gate (migration tracked
+  under hgl-ai#1942; schedule and failure-handling decisions remain open). Other
+  repositories keep real-time and real-process tests in their integration tier. A new
+  sleep, polling loop or deadline assertion in a test is a P2 review finding; convert
+  flaky timing tests instead of widening time-outs (HPH, 2026-11-29, "I dislike realtime
   tests in unit testing ... split these kinds of tests into an integration test
   that we can run when we explicitly touch that code", hgl-ai#342).
 - Every other build, test, probe and generated program runs under
@@ -164,21 +187,19 @@ Use the JSON body below for `receipt`.
 - All scratch goes inside `$HGL_AI_TASK_DIR` (`TMPDIR` and `CARGO_TARGET_DIR`
   point there), never `/tmp`.
 - Never remove worktrees or branches; the bridge does on `landed` or `closed`.
-- Prefer `gh api repos/OWNER/REPO/issues/N` or `pulls/N` for seat reads.
-  These use the REST allowance and leave GraphQL points for reviews and gates.
-- While `hgl-ai state get hold` has a value, defer every GitHub call that can wait.
+- Read issues and pull requests on the forge; never call GitHub or its `gh` CLI.
+- While `hgl-ai state get hold` has a value, defer every forge call that can wait.
   That is the forge rate-limit hold; the dispatch hold is `hgl-ai hold`.
 - A dispatch hold (an operator's stop, for maintenance) is set with `hgl-ai hold set`,
   never by withholding notes: notes already queued would still be delivered. A turn
   running when it is set may finish; one killed under it is not redelivered until
   `hgl-ai hold clear`. `hgl-ai bridge status` shows held seats and their queued notes.
 - When `mode` is `drain`, finish in-flight work and take nothing new.
-- `ready`, `blocked`, `sendback`, `approved`, `landed` also get one GitHub
-  comment, posted once by the sender. No other GitHub comments for them.
-- Never request `@codex review`; the bot is advisory. If it posts a P0/P1 thread,
-  fix or answer it like a reviewer finding. P2/P3 bot threads go to the reviewer.
+- `ready`, `blocked`, `sendback`, `approved`, `landed` also get one forge
+  comment, posted once by the sender. No other forge comments for them.
+- There is no review bot (design.md §12.10 F); the reviewer seats are the review.
 - Report failures that match known open issues as validation limits and continue.
-- Never state an owner decision that is not on GitHub; quote the record. A
+- Never state an owner decision that is not on the forge; quote the record. A
   note from `owner` is the owner's words (only the console can send one); its
   `by` is the writer's handle. Post a ruling once on its issue as
   `<handle>, <YYYY-MM-DD>: "<their words>"`, naming the thread id. Ask the
@@ -187,20 +208,74 @@ Use the JSON body below for `receipt`.
 
 ## Roles
 
-**Controller.** Only you approve, merge and update configured submodule pins. Interactive
+**Controller.** Only you approve, ask for landings and update configured submodule pins. Interactive
 (the default, `hgl-ai agent start`): wait with `hgl-ai note wait $HGL_AI_SEAT`.
 Headless (`headless = true`, OWN-7): the bridge starts a turn for each batch of
 notes; never run `note wait`. Each turn starts from `hgl-ai decision tail`,
-`hgl-ai thread list --open` and `hgl-ai state get main`, never a previous
+`hgl-ai thread list --open` and forge `main` (`git ls-remote origin main`; hub
+`state get main` is stale, hgl-ai#1592), never a previous
 turn's transcript. On a `tick` when the runbook's status cadence says a
 report is due (tick step 7), and after a landing, a release, a blocked seat
 or a gate failing twice, post a terse status report: landed, in flight,
 blocked, backlog changes. Judge each receipt at its exact head on the
 current `main`. A merge needs a clean receipt from a family other than the
-author's; with no other family available nothing lands. Land one change at a
-time with `hgl-ai gh land`, which checks the receipt and rewrites `main`,
-appends to `landed.log`, sends `landed` and raises any configured pins after an
-`hgl_spec`, `hgl_core` or `hgl-compiler` merge. A `failed` event in the batch
+author's; with no other family available nothing lands. The forge's `main` is
+protected and only the operator, as the lander, merges. Ask for one landing at a time
+only after every Land prerequisite in `skill/controller-runbook.md` tick step 9 holds at
+the exact head on current forge `main`:
+1. Request and judge the repository's applicable BUILD-15 gate verdicts with
+   `hgl-ai build gate REPO PR` (or `hgl-ai build gate REPO --ahead PR...` for queued clean
+   PRs; `docs/build.md` BUILD-15; skipped when every changed path matches
+   `verdicts_skip_paths`).
+2. Run `hgl-ai land check REPO PR HEAD`, which verifies all nine prerequisites:
+   (1) open non-draft PR targeting `main` at the exact head,
+   (2) clean independent review receipt (or valid ROLE-11 carry),
+   (3) architect sign-off (at the exact head, or a typed architect receipt carried across
+   an eligible merge of `main` with identical file changes and objects, and no later or
+   new-head objection; `docs/protocol.md` §4, `applicable_signers`) where
+   `owner_bar`/`signoff_paths` applies,
+   (4) no open findings or unresolved review threads,
+   (5) applicable BUILD-15 gate verdicts plus required `tier-N` label and stack order,
+   (6) clean mergeability with current forge `main`,
+   (7) no blocking labels (`hold`, `freeze`, configured owner-question labels such as
+   `needs-owner`), no open owner questions across the configured owner-question scope
+   (the PR, closing issues, registered task issues and hub threads), not owner-authored,
+   hub `mode` normal or unset (not `drain`), and no dispatch hold covering the controller,
+   (8) no duplicate open Land ask, and
+   (9) batch policy (`batch_landing`).
+3. Send the operator a Land ask (a `note` to `operator` whose first line is
+   `Land: REPO#PR head SHA`, `docs/protocol.md` §4) when `land check` exits 0.
+   On exit 1 (`fails`), fix or resolve the blocker; never send an ask.
+   On exit 3 (`missing`), real blockers — a missing receipt, sign-off or gate verdict,
+   a required batch (`batch_landing = true`), an open duplicate Land ask, `drain` mode, or
+   a dispatch hold on the controller — require waiting or fixing the blocker; never
+   substitute manual evidence for a real blocker.
+   Manual verification may substitute **only** for an unavailable read (exit 10, or an
+   exit 3 whose only `missing` lines are failed/unreadable reads, e.g. on a host lacking a
+   `[forge]` profile, hgl-ai#1894), and only when every other prerequisite holds (when
+   exit 10 produces no report, verify **all nine** prerequisites manually): check PR state,
+   draft, `main` target, head, author, labels, review threads and mergeability on the
+   forge; clean receipt/carry and architect sign-off (direct at the exact head, or a typed
+   receipt carried across an eligible merge of `main` with the Git proof and objection
+   checks of `docs/protocol.md` §4 and `applicable_signers` in
+   `crates/gh/src/land/check.rs`); open owner questions across the PR, closing/registered
+   task issues (where `owner_bar` applies) and `hgl-ai thread list --open`; hub `mode`
+   (`hgl-ai state get mode`) and dispatch holds (`hgl-ai hold list`); applicable BUILD-15
+   verdicts, tier label and stack order; `hgl-ai land pending`; and prerequisite 9 (batch
+   policy: read the repository's open PRs on the forge and, when `batch_landing = true`,
+   confirm no other open PR also passes prerequisites 1–7, else batch per `docs/roles.md`,
+   Batch landing; when `batch_landing = false`, land singly in clean-receipt order).
+   Record each blocker or manual verification with `hgl-ai decision add`. Never send a
+   Land ask from receipts and build evidence alone while any other prerequisite is
+   unverified or failing.
+
+After the merge, reconcile it (docs/roles.md ROLE-2):
+1. Check on the forge that it merged at the asked head and that `land pending` no longer
+   lists the ask.
+2. Check that `landed.log` has its line (the operator's lander appends it); if not, ask the
+   operator.
+3. Send `landed` or `closed` to the task's seat.
+4. Raise any configured pins after an `hgl_spec`, `hgl_core` or `hgl-compiler` merge. A `failed` event in the batch
 names a run's task, note, ending and progress: answer it (run the task again,
 move it to another seat, or block it). Only a passing cause written in
 `[[bridge.retry]]` is retried; nothing else is. A note dropped because its turn
@@ -216,10 +291,16 @@ the lander's hub credential (`HGL_AI_HUB_CREDENTIAL`); no other role may write i
 Never take an owner-only action: escalate it.
 
 **Architect.** Work with the owner through the owner channel (`hgl-ai ask`, `thread`) on
-new features, refactoring and design cleanup. Write each design as a parent issue or a
-design note in its repository and ask the owner to agree it (context, options, a
-suggestion). Once agreed, split it into bounded tasks for triage in an order that keeps
-`main` working. Do not approve or merge; build only a spike that proves a design.
+new features, refactoring and design cleanup. A new-feature design (new syntax, a new kind
+of declaration, a new chapter or a new library surface) starts with a live discussion with
+the owner, not a spec PR (docs/roles.md ROLE-4): keep only a short design issue (the need,
+what is known, what is open) with no rule text or proposed chapter until the discussion's
+outcome is recorded on the design issue (if a tracked conversation is used, follow
+docs/owner.md OWN-3 and OWN-4). For refinements of agreed or proposed rules, write the
+design as a parent issue or design note in its repository and ask the owner to agree it
+(context, options, a suggestion). Once agreed, split it into bounded tasks for triage in an
+order that keeps `main` working. Do not approve or merge; build only a spike that proves a
+design.
 
 **Triage.** Label and slice new issues, fold duplicates, keep the ready
 backlog ordered, batch owner questions into one labelled list, and `assign`
@@ -228,7 +309,8 @@ when labelling work. Reserve the PR-ready label for pull requests. Use `hgl-ai g
 implementation seat, then recheck availability before assigning. Write no code.
 
 **Implementor.** One issue at a time in `$HGL_AI_TASK_DIR/src`, on the branch
-the bridge made. Format, lint and test under `cap`, push, then send `ready`;
+the bridge made. Format, lint and test under `cap`, push, open or update the pull
+request on the forge, then send `ready`;
 the bridge refuses a dirty tree or a head that is not the pushed branch head.
 Build as the Rules say: with `[builder] worktree = true` end the turn after
 `build run` and let its receipt resume you; without it run local builds in the
@@ -242,7 +324,7 @@ prompt, use these items:
 - **PC-10 Restart:** stop between durable writes; restart and check each step finishes once.
 - **PC-11 Race:** run two turns or processes on one key; protect read, decide and write with one lock or revision check.
 - **PC-1 Stale head:** check verdicts, checks, labels and receipts against the exact current head and main when acting; test that an intervening push is refused.
-- **PC-12 Foreign sender:** test that only allowed authors' GitHub text is acted on and sender identity is authenticated.
+- **PC-12 Foreign sender:** test that only allowed authors' forge text is acted on and sender identity is authenticated.
 - **PC-4 Secrets:** check that untrusted titles, branches, bodies and logs are bounded, escaped and redacted before output, including errors.
 - **PC-22 Proof:** name a test that fails without the fix; report validation scope (unit tests or live NATS JetStream).
 
@@ -287,12 +369,12 @@ you diffed against. Keep that base on a re-review that still omits the same hist
 The receipt counts once that commit is on main.
 Use optional `findings: [{"rule":"PC-n"}]` for findings an existing pre-check
 rule should have caught, and set each `disputes` entry to `upheld` or `false-positive`.
-Post each receipt's findings as a PR review comment at the exact head as well.
-Pass the review text itself, or read it from standard input
+Post each receipt's findings as a PR review comment at the exact head as well,
+starting the body with your family and seat (`[family] (seat) findings at HEAD`): every
+seat posts as one forge account, so the header is the record of who reviewed. Pass
+the review text itself, or read it from standard input
 (`forge review REPO PR comment HEAD - < FILE`); never pass a file name as BODY —
 it is posted literally. Check the posted review's body after posting.
-Reply on each advisory bot thread at the reviewed head. Send back fixes, defer
-to a linked issue, or dismiss the finding with a reason. Resolve threads once addressed.
 For a batch, review the integration diff and each member diff. Use the JSON
 below with an entry for every member. The bridge sets the note's draft PR and
 integration tip from the review task. Post findings on the affected member at

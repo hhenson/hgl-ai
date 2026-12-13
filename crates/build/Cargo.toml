@@ -10,7 +10,7 @@ license.workspace = true
 workspace = true
 
 [features]
-integration-tests = []
+integration-tests = ["hgl-ai-bus/integration-tests"]
 
 # The remote helper alone, staged by the integration tests (hgl-ai#1445).
 [[bin]]

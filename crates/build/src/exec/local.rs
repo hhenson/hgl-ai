@@ -15,8 +15,8 @@ use hgl_ai_tree::Git;
 use super::launch::Launcher;
 use super::{
     ARTIFACT_FILES, ARTIFACT_LIMIT, Cancel, CargoPaths, Checkout, Executor, HostError, HostOps,
-    Out, Prep, Probe, StepRun, StepSpec, Takeover, Workspace, checkout, expand_vars, remove_job,
-    wildcard,
+    Out, Prep, Probe, StepRun, StepSpec, Takeover, Unremoved, Workspace, checkout, expand_vars,
+    remove_job, wildcard,
 };
 
 pub struct Local {
@@ -54,6 +54,9 @@ pub struct Local {
 
 /// The file naming a recorded lane's generation of roots.
 const GENERATION: &str = "generation";
+/// How long `podman info` may take before its step is not run (hgl-ai#1842), and its cap.
+const PODMAN_PROBE_LIMIT: Duration = Duration::from_secs(60);
+const PODMAN_PROBE_MEM: u64 = 2 << 30;
 
 impl Local {
     pub fn new(root: PathBuf, sdk: BTreeMap<String, String>, git: Git) -> Local {
@@ -434,6 +437,54 @@ impl Local {
     /// its worktrees are in.
     fn git_roots(&self) -> [PathBuf; 3] {
         [self.clones_dir(), self.jobs_dir(), self.cargo_cache_dir()]
+    }
+
+    /// Podman writes under `XDG_RUNTIME_DIR` before any command, which a seat's turn
+    /// sandbox holds read-only: ask it for anything, and report its last error line.
+    /// Scheduling waits for the answer, so it has `limit` and ends with the build.
+    fn podman_blocked(
+        &self,
+        podman: &Path,
+        limit: Duration,
+        log: &Path,
+        cancel: &Cancel,
+    ) -> Option<String> {
+        let mut cmd = Command::new(podman);
+        cmd.args(["info", "--format", "{{.Host.Arch}}"]);
+        let spec = CapSpec::new(PODMAN_PROBE_MEM)
+            .with_time(limit)
+            .with_address_limit(false);
+        let run = match self.launcher.start("tool", &[]) {
+            Ok(launch) => launch.run(&cmd, spec, log, cancel),
+            Err(e) => StepRun {
+                error: Some(e.to_string()),
+                ..StepRun::default()
+            },
+        };
+        let why = if let Some(limit_reached) = run.limit {
+            format!(
+                "reached its {limit_reached} limit ({} allowed)",
+                hgl_ai_cap::format_duration(limit)
+            )
+        } else if let Some(error) = run.error {
+            error
+        } else if run.exit == Some(0) && !run.stopped {
+            return None;
+        } else {
+            std::fs::read(log)
+                .ok()
+                .and_then(|bytes| {
+                    String::from_utf8_lossy(&bytes)
+                        .lines()
+                        .rfind(|l| !l.trim().is_empty())
+                        .map(|l| l.trim().to_string())
+                })
+                .unwrap_or_else(|| format!("exit {:?}", run.exit))
+        };
+        Some(format!(
+            "`podman info` failed here ({why}); run this step on a builder \
+             (`build run --platform linux`)"
+        ))
     }
 
     fn capture_git(&self, cmd: &Command) -> std::io::Result<std::process::Output> {
@@ -1021,12 +1072,55 @@ impl HostOps for Local {
         match std::fs::symlink_metadata(path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(HostError::Failed(format!("reading {path}: {e}"))),
-            Ok(m) if m.is_dir() => std::fs::remove_dir_all(path)
-                .map_err(|e| HostError::Failed(format!("removing {path}: {e}"))),
+            Ok(m) if m.is_dir() => remove_dir(Path::new(path)),
             Ok(_) => std::fs::remove_file(path)
                 .map_err(|e| HostError::Failed(format!("removing {path}: {e}"))),
         }
     }
+}
+
+/// Remove the directory `path` and everything below it. A test can leave directories
+/// their owner cannot change (hgl-ai#1594, hgl-ai#1707): this user's directories get
+/// those rights first, and no link is followed.
+fn remove_dir(path: &Path) -> Result<(), HostError> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let failed =
+        |e: &dyn std::fmt::Display| HostError::Failed(format!("removing {}: {e}", path.display()));
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(failed(&"not a directory that can be removed"));
+    };
+    let dir = std::fs::File::open(parent).map_err(|e| failed(&e))?;
+    let name = std::ffi::CString::new(name.as_bytes()).map_err(|e| failed(&e))?;
+    removal(path, hgl_ai_seatbelt::remove_at_detailed(&dir, &name))
+}
+
+/// The outcome of removing `path`. `ENOENT` also means an entry that went during the walk,
+/// which leaves the rest: it is success only where `path` itself is gone.
+fn removal(path: &Path, done: Result<(), hgl_ai_seatbelt::RemoveError>) -> Result<(), HostError> {
+    match done {
+        Ok(()) => Ok(()),
+        Err(e) if e.errno == rustix::io::Errno::NOENT && gone(path) => Ok(()),
+        Err(e) => {
+            let at = if e.parent {
+                Path::new("..")
+            } else if e.path.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                &e.path
+            };
+            Err(HostError::Failed(format!(
+                "removing {}: {} at {} (uid {})",
+                path.display(),
+                std::io::Error::from(e.errno),
+                at.display(),
+                e.uid
+            )))
+        }
+    }
+}
+
+fn gone(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// Largest bundle a worktree job may name.
@@ -1199,6 +1293,13 @@ impl Executor for Local {
 
     fn has_tool(&self, tool: &str) -> Result<bool, HostError> {
         Ok(find_on_path(tool).is_some())
+    }
+
+    fn tool_blocked(&self, tool: &str, log: &Path, cancel: &Cancel) -> Option<String> {
+        if tool != "podman" || self.platform != Platform::Linux {
+            return None;
+        }
+        self.podman_blocked(&find_on_path(tool)?, PODMAN_PROBE_LIMIT, log, cancel)
     }
 
     fn git(&self, cwd: &str, args: &[&str]) -> Result<Out, HostError> {
@@ -1545,24 +1646,40 @@ cargo fetch --offline --locked --target "$host""#;
                 old_roots.push(name);
             }
         }
+        // What cannot be listed or removed stops none of the rest; all are reported.
+        let mut unremoved = Unremoved::default();
         let mut kept_old = false;
         for jobs in &jobs_dirs {
-            let Ok(rd) = std::fs::read_dir(jobs) else {
-                continue;
+            let rd = match std::fs::read_dir(jobs) {
+                Ok(rd) => rd,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    let why = format!("listing {}: {e}", jobs.display());
+                    unremoved.note(Err(HostError::Failed(why)))?;
+                    // With nothing to keep, an older one goes whole.
+                    if *jobs != current {
+                        if keep.is_empty() {
+                            unremoved.note(self.remove(&jobs.display().to_string()))?;
+                        } else {
+                            kept_old = true;
+                        }
+                    }
+                    continue;
+                }
             };
-            let mut kept = false;
+            let (mut kept, mut stuck) = (false, false);
             for e in rd.flatten() {
                 if keep.contains(&*e.file_name().to_string_lossy()) {
                     kept = true;
                     continue;
                 }
-                self.remove(&e.path().display().to_string())?;
+                stuck |= !unremoved.note(self.remove(&e.path().display().to_string()))?;
             }
             if *jobs != current {
                 if kept {
                     kept_old = true;
-                } else {
-                    self.remove(&jobs.display().to_string())?;
+                } else if !stuck {
+                    unremoved.note(self.remove(&jobs.display().to_string()))?;
                 }
             }
         }
@@ -1570,7 +1687,7 @@ cargo fetch --offline --locked --target "$host""#;
             // Through directory handles: a fetch's or an install's files may have left
             // their modes as they made them (hgl-ai#863).
             for name in &old_roots {
-                remove_root(&self.root, name)?;
+                unremoved.note(remove_root(&self.root, name))?;
             }
             for (k, hold) in held {
                 // Still held: nobody else has it open.
@@ -1589,17 +1706,17 @@ cargo fetch --offline --locked --target "$host""#;
                 .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
             {
                 let clone = e.path().display().to_string();
-                if let Some(_guard) = self.try_lock_clone(&clone)? {
+                if let Some(_guard) = unremoved.take(self.try_lock_clone(&clone))?.flatten() {
                     let _ = self.git(&clone, &["worktree", "prune"]);
                 }
             }
         }
-        match busy.first() {
-            None => Ok(()),
-            Some(k) => Err(HostError::Failed(format!(
+        if let Some(k) = busy.first() {
+            unremoved.note(Err(HostError::Failed(format!(
                 "generation {k} of this builder's roots is still used by another builder process; it is removed once that ends"
-            ))),
+            ))))?;
         }
+        unremoved.into_result()
     }
 
     fn take_over(&self, cancel: &Cancel) -> Result<Takeover, HostError> {
@@ -1743,9 +1860,10 @@ fn remove_root(root: &Path, name: &str) -> Result<(), HostError> {
         Mode::empty(),
     )
     .map_err(|e| failed(&e))?;
-    let name = std::ffi::CString::new(name).map_err(|e| failed(&e))?;
-    match hgl_ai_seatbelt::remove_at(&dir, &name) {
-        Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(()),
+    let entry = std::ffi::CString::new(name).map_err(|e| failed(&e))?;
+    match hgl_ai_seatbelt::remove_at(&dir, &entry) {
+        Ok(()) => Ok(()),
+        Err(rustix::io::Errno::NOENT) if gone(&root.join(name)) => Ok(()),
         Err(e) => Err(failed(&e)),
     }
 }
@@ -1859,6 +1977,141 @@ mod tests {
         assert!(is_dir(&dir));
         assert!(!is_dir(&link));
         assert!(!is_dir(&fixture.path().join("absent")));
+    }
+
+    /// hgl-ai#1842: a podman that cannot start is reported with its error and the builder
+    /// route; one that answers blocks nothing. A hung one ends at the probe's limit, and a
+    /// stopped build does not wait for it.
+    #[cfg(all(unix, feature = "integration-tests"))]
+    #[test]
+    fn podman_probe_reports_errors_and_is_bounded_and_cancellable() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let fixture = tempfile::tempdir().unwrap();
+        let local = Local::new(fixture.path().into(), BTreeMap::new(), Git::default());
+        let log = fixture.path().join("probe.log");
+        let podman = |name: &str, script: &str, limit: Duration, cancel: &Cancel| {
+            let path = fixture.path().join(name);
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            local.podman_blocked(&path, limit, &log, cancel)
+        };
+        // Watchdogs, not timing assertions.
+        let ample = Duration::from_secs(600);
+        let live = Cancel::default();
+        assert_eq!(
+            podman("works", "#!/bin/sh\necho amd64\n", ample, &live),
+            None
+        );
+        let why = podman(
+            "sandboxed",
+            "#!/bin/sh\necho warning >&2\necho 'chmod: read-only file system' >&2\nexit 1\n",
+            ample,
+            &live,
+        )
+        .unwrap();
+        assert!(
+            why.contains("(chmod: read-only file system)") && why.contains("on a builder"),
+            "{why}"
+        );
+        let why = podman(
+            "hung",
+            "#!/bin/sh\nexec sleep 600\n",
+            Duration::from_secs(1),
+            &live,
+        )
+        .unwrap();
+        assert!(why.contains("reached its time limit"), "{why}");
+
+        let stop = Cancel::default();
+        let started = fixture.path().join("started");
+        let script = format!("#!/bin/sh\n: > '{}'\nexec sleep 600\n", started.display());
+        std::thread::scope(|scope| {
+            // Dropped when the probe returns or panics, which releases the helper even
+            // where the script never started.
+            let (probing, ended) = std::sync::mpsc::channel::<()>();
+            let (started, stop) = (&started, &stop);
+            scope.spawn(move || {
+                use std::sync::mpsc::RecvTimeoutError::Timeout;
+                while !started.exists() {
+                    if ended.recv_timeout(Duration::from_millis(20)) != Err(Timeout) {
+                        return;
+                    }
+                }
+                stop.cancel();
+            });
+            let why = podman("stopped", &script, ample, stop);
+            drop(probing);
+            assert!(started.exists(), "the probe never started: {why:?}");
+            assert!(why.is_some());
+        });
+    }
+
+    /// hgl-ai#1594, hgl-ai#1707: a job directory holding the read-only tree a test left is
+    /// removed. One that cannot be removed stops none of the others, and each is named.
+    #[test]
+    fn clean_all_removes_read_only_trees_and_reports_what_it_cannot() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |p: &Path, m: u32| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap()
+        };
+        let read_only_tree = |job: &Path| {
+            let layer = job.join("tmp/s01/storage/overlay/layer");
+            std::fs::create_dir_all(&layer).unwrap();
+            std::fs::write(layer.join("file"), "").unwrap();
+            mode(&layer, 0o555);
+            mode(layer.parent().unwrap(), 0o500);
+        };
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("builder");
+        write_generation(&root, 2).unwrap();
+        let local = Local::new(root.clone(), BTreeMap::new(), Git::default())
+            .recorded_with(Method::Rlimit)
+            .unwrap();
+        let (older, current) = (root.join("jobs.1"), local.jobs_dir());
+        for job in [older.join("old"), current.join("a"), current.join("b")] {
+            read_only_tree(&job);
+        }
+        // Outside a job directory nothing is changed: these two cannot be unlinked.
+        mode(&current, 0o555);
+        let err = local.clean_all(&Default::default()).unwrap_err();
+        mode(&current, 0o755);
+        let HostError::Failed(why) = err else {
+            panic!("{err:?}")
+        };
+        assert_eq!(why.lines().count(), 2, "{why}");
+        for job in ["a", "b"] {
+            let path = current.join(job);
+            assert!(
+                why.contains(&format!("removing {}: ", path.display())),
+                "{why}"
+            );
+        }
+        assert!(
+            !older.exists(),
+            "the older generation is removed all the same"
+        );
+        local.clean_all(&Default::default()).unwrap();
+        assert_eq!(std::fs::read_dir(&current).unwrap().count(), 0);
+    }
+
+    /// r25 on #1851: an entry gone during the walk leaves the rest of the directory.
+    #[test]
+    fn a_vanished_entry_is_not_a_removed_directory() {
+        let fixture = tempfile::tempdir().unwrap();
+        let vanished = |path: &Path| {
+            let error = hgl_ai_seatbelt::RemoveError {
+                errno: rustix::io::Errno::NOENT,
+                path: "inner".into(),
+                uid: 0,
+                parent: false,
+            };
+            removal(path, Err(error))
+        };
+        assert!(matches!(
+            vanished(fixture.path()),
+            Err(HostError::Failed(_))
+        ));
+        vanished(&fixture.path().join("absent")).unwrap();
     }
 
     fn record(nonce: &str, roots: &[&Path]) -> crate::exec::record::Record {

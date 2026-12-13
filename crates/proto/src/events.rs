@@ -134,17 +134,19 @@ pub fn responder_consumer(name: &str) -> String {
 
 /// The publisher's stamp: a seat, or a service (the forge adaptor, the usage service,
 /// the watcher, the scheduler, a host). 1 to 63 lowercase letters, digits or `._-`,
-/// starting with a letter.
+/// starting with a letter or digit, as seat names and host labels may (hgl-ai#1587).
 pub fn check_publisher(p: &str) -> Result<(), ProtoError> {
     let ok = (1..=63).contains(&p.len())
-        && p.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
+        && p.bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
         && p.bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b));
     if ok {
         Ok(())
     } else {
         Err(ProtoError::Note(format!(
-            "publisher {p:?}: 1 to 63 lowercase letters, digits or ._- starting with a letter"
+            "publisher {p:?}: 1 to 63 lowercase letters, digits or ._- starting with a letter or digit"
         )))
     }
 }
@@ -833,7 +835,7 @@ mod tests {
             ("at", "20261205T246100Z".into()),
             ("by", String::new()),
             ("by", "W5".into()),
-            ("by", "1abc".into()),
+            ("by", "-abc".into()),
             ("by", "x".repeat(64)),
             ("commit", "8a5c3d26".into()),
             ("commit", "F53393F1A64070639CDB34A8AD9EF0A752CE3101".into()),
@@ -1269,11 +1271,55 @@ mod tests {
 
     #[test]
     fn publisher_stamps_accept_seats_and_services() {
-        for ok in ["w5", "builder-1", "console", "forge-adaptor", "a.b"] {
+        for ok in [
+            "w5",
+            "builder-1",
+            "console",
+            "forge-adaptor",
+            "a.b",
+            "1x",
+            "9host",
+        ] {
             assert!(check_publisher(ok).is_ok(), "{ok}");
         }
-        for bad in ["", "W5", "1x", "-x", ".x", "x y", &"x".repeat(64)] {
+        for bad in ["", "W5", "-x", ".x", "_x", "x y", &"x".repeat(64)] {
             assert!(check_publisher(bad).is_err(), "{bad}");
         }
+    }
+
+    /// hgl-ai#1587: every seat name and host label is a publisher, so a Ready from a
+    /// digit-leading seat and a usage record from a digit-leading host keep their events.
+    #[test]
+    fn digit_leading_seats_and_hosts_publish_their_events() {
+        let seat = Seat::new("9w").unwrap();
+        crate::dispatch_hold::check_host("9host").unwrap();
+        let mut ready = Note::new(seat, Seat::new("controller").unwrap(), Kind::Ready, "ready");
+        ready.created_at = "20261205T041100Z".into();
+        ready.repo = Some("hgl-ai".into());
+        ready.issue = 1587;
+        ready.head = Some("f".repeat(40));
+        let event = Event::for_note(&ready).unwrap();
+        assert_eq!(event.by, "9w");
+        event.check().unwrap();
+        let usage = UsageRecord {
+            runtime: Runtime::Claude,
+            profile: None,
+            account: account_fingerprint("account"),
+            label: None,
+            host: "9host".into(),
+            plan: None,
+            observed_at: "20261205T041000Z".into(),
+            collected_at: "20261205T041100Z".into(),
+            source_age_s: 0,
+            buckets: vec![],
+            exhaustion: vec![],
+            limit_reached: None,
+            unparsed: vec![],
+            replaced_by: None,
+        };
+        usage.validate().unwrap();
+        let event = Event::for_usage(&usage);
+        assert_eq!(event.by, "9host");
+        event.check().unwrap();
     }
 }

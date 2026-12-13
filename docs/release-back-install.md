@@ -63,10 +63,11 @@ installation ID for the public owner. Keep credential values in the four private
 files referenced by the units and configuration.
 
 The owner selected all ten release-back destinations (#923, comment 47122).
-Use the operator's full `[github].repos` inventory. Its eleventh repository,
-the tap, resolves to the GitHub working profile under FORGE-12. The ten
-Forgejo entries keep the same slug under the public owner. The watcher example
-lists each destination and identifies the two builder-only imports.
+The ten Forgejo entries in `github.repos` keep the same slug under the public
+owner. The watcher example lists each destination and the two builder-only
+imports. Keep the tap out of the working inventory and `release.repos`.
+The `homebrew-tap` target uses the public `release.profile` and the separate
+grants in `[github.tap]` (FORGE-12).
 
 At rollout review, six of the ten fork main trees had relevant Actions workflows
 restricted to main for branch pushes. The other four had no Actions workflow

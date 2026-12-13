@@ -12,7 +12,7 @@ use hgl_ai_proto::{
     review_stamp::MAX_STAMP_FINDINGS,
 };
 
-use super::{HISTORY_PAGE, forwarded_from, original};
+use super::{HISTORY_PAGE, original, review_sequence};
 use crate::{Result, Settings, forge, state};
 
 /// A merge-only review (ROLE-11) has its own request, and is not a round.
@@ -85,7 +85,7 @@ impl StampHistory {
                     repo: receipt.repo.clone(),
                     issue: receipt.pr,
                 };
-                let seq = forwarded_from(id).map_or(item.seq, |source| source.min(item.seq));
+                let seq = review_sequence(item.seq, id);
                 let seen = self
                     .pulls
                     .entry(key)

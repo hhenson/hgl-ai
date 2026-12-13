@@ -141,13 +141,13 @@ pub async fn land_front<G: Gh>(
     let snapshot = match read(bus, repo).await {
         Ok(snapshot) => snapshot,
         Err(error) => {
-            lock.release().await;
+            lock.release_on_exit().await;
             return Err(error);
         }
     };
     let Some(car) = front.car(&snapshot) else {
         eprintln!("train front or queue revision changed before landing");
-        lock.release().await;
+        lock.release_on_exit().await;
         return Ok(Kind::Wait);
     };
     let opts = LandOpts {
@@ -203,6 +203,6 @@ pub async fn land_front<G: Gh>(
         Ok(kind)
     }
     .await;
-    lock.release().await;
+    lock.release_on_exit().await;
     result
 }

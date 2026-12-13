@@ -11,7 +11,11 @@ use crate::testutil::forgejo::{Fixture, Hook};
 use hgl_ai_build::store as runs;
 use hgl_ai_proto::build::{BuildStatus, Summary, builder_inbox};
 
+#[path = "ahead/coordinator.rs"]
+mod coordinator;
+
 struct Rig {
+    s: crate::Settings,
     git: GitHttp,
     r: GateRig,
     main: String,
@@ -27,17 +31,26 @@ impl Rig {
         if !live {
             super::train::parked_builder(&r).await;
         }
+        let mut s = settings();
+        s.gates.entry("demo".into()).or_default().verdicts = vec![r.name.into()];
         let b = commit_on(&r.seed, "b", &r.m1, "b.txt", "b");
         let c = commit_on(&r.seed, "c", &r.m1, "c.txt", "c");
         // All three heads diverge from main, so even B needs a synthetic base.
         let main = commit_on(&r.seed, "main", &r.m1, "main.txt", "main");
         let git = GitHttp::start(r._tmp.path().join("origin.git")).await;
-        Self { git, r, main, b, c }
+        Self {
+            s,
+            git,
+            r,
+            main,
+            b,
+            c,
+        }
     }
 
     fn forge(&self, main: &str) -> Fixture {
         let mut fx = Fixture::with_clone_url("demo", &self.git.url);
-        fx.s.gates.entry("demo".into()).or_default().verdicts = vec![self.r.name.into()];
+        fx.s.gates.clone_from(&self.s.gates);
         fx.api.set(|r| {
             r.main = main.into();
             for (pr, head) in [(7, &self.r.head), (8, &self.b), (9, &self.c)] {

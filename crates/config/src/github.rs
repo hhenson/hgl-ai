@@ -7,6 +7,30 @@ use std::collections::BTreeMap;
 use hgl_ai_proto::Seat;
 use serde::{Deserialize, Serialize};
 
+/// When an assigned task stops occupying an implementor slot.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FreeWhen {
+    Ready,
+    #[default]
+    Clean,
+    Closed,
+}
+
+fn free_when<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<FreeWhen, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Setting {
+        When(FreeWhen),
+        Legacy(bool),
+    }
+    Ok(match Setting::deserialize(deserializer)? {
+        Setting::When(value) => value,
+        Setting::Legacy(true) => FreeWhen::Closed,
+        Setting::Legacy(false) => FreeWhen::Ready,
+    })
+}
+
 /// Seats considered by the read-only implementation assignment picker and the
 /// coordinator's idle-seat alert.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -18,8 +42,9 @@ pub struct ImplementorPool {
     pub exclude: Vec<Seat>,
     /// A seat is free below this many active tasks. Zero disables recommendations.
     pub max_active: usize,
-    /// Include tasks whose pull request is waiting on review.
-    pub count_in_review: bool,
+    /// Read count_in_review for one transition release. Write only free_when.
+    #[serde(alias = "count_in_review", deserialize_with = "free_when")]
+    pub free_when: FreeWhen,
     pub prefer_balanced: bool,
     /// Additional model slugs treated as balanced or frontier by the picker.
     pub balanced_models: Vec<String>,
@@ -31,8 +56,8 @@ impl Default for ImplementorPool {
         Self {
             seats: Vec::new(),
             exclude: Vec::new(),
-            max_active: 2,
-            count_in_review: false,
+            max_active: 1,
+            free_when: FreeWhen::Clean,
             prefer_balanced: false,
             balanced_models: Vec::new(),
             frontier_models: Vec::new(),
@@ -166,6 +191,9 @@ pub struct RepoGate {
     /// from a model family other than the author's (docs/roles.md ROLE-11). Default `true`.
     #[serde(default = "yes", skip_serializing_if = "is_yes")]
     pub review_receipt: bool,
+    /// ROLE-11 trial (hgl-ai#1794 E). Require a fresh review on overlap when disabled.
+    #[serde(default = "yes", skip_serializing_if = "is_yes")]
+    pub carry_same_patch: bool,
     /// Hold ready pull requests for a landing batch. Clean heads land singly by default.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub batch_landing: bool,
@@ -207,6 +235,9 @@ pub struct RepoGate {
     /// the landing and to `build gate`.
     #[serde(default = "yes", skip_serializing_if = "is_yes")]
     pub at_ready: bool,
+    /// Project the clean receipt queue and ask for its gate builds (BUILD-15).
+    #[serde(default = "yes", skip_serializing_if = "is_yes")]
+    pub ahead: bool,
     /// Advisory checks are reported once all configured local build verdicts pass.
     #[serde(default, skip_serializing_if = "HostedChecks::is_required")]
     pub hosted: HostedChecks,
@@ -308,6 +339,7 @@ impl Default for RepoGate {
     fn default() -> Self {
         RepoGate {
             review_receipt: true,
+            carry_same_patch: true,
             owner_bar: false,
             batch_landing: false,
             signoff_paths: Vec::new(),
@@ -318,6 +350,7 @@ impl Default for RepoGate {
             verdicts_skip_paths: Vec::new(),
             verdicts: Vec::new(),
             at_ready: true,
+            ahead: true,
             hosted: HostedChecks::Required,
             checks: Vec::new(),
             relax_paths: Vec::new(),
@@ -376,16 +409,13 @@ impl Default for ReleaseWatch {
     }
 }
 
-/// `[github.tap]`: the Homebrew tap and the bottle flow of `gh tap release`.
+/// `[github.tap]`: Homebrew publication and formula verification.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Tap {
     pub repo: String,
     /// Formula that gets the bottle stanza (`Formula/<formula>.rb`).
     pub formula: String,
-    /// Repository whose release holds the bottle and which runs the bottle workflow.
-    pub source_repo: String,
-    pub bottle_workflow: String,
     pub bottle_tag: String,
     /// The formula text the stanza is placed after; it must occur exactly once.
     pub anchor: String,
@@ -414,8 +444,6 @@ impl Default for Tap {
         Tap {
             repo: "homebrew-hgraph".into(),
             formula: "hgl".into(),
-            source_repo: "hgl-compiler".into(),
-            bottle_workflow: "homebrew-bottle.yml".into(),
             bottle_tag: "arm64_tahoe".into(),
             anchor: "  license \"MIT\"\n\n".into(),
             pr_author: None,
@@ -612,7 +640,6 @@ fn default_gates() -> BTreeMap<String, RepoGate> {
         // Judge the hosted runs on the head while hgraph's builders are being provisioned.
         ("hgraph".to_string(), RepoGate::default()),
         ("hgl-runtime".to_string(), RepoGate::default()),
-        ("homebrew-hgraph".to_string(), checks(&["linux-formula"])),
     ])
 }
 
@@ -686,6 +713,10 @@ mod tests {
     #[test]
     fn gate_builds_start_at_ready_unless_turned_off() {
         let on: RepoGate = toml::from_str("verdicts = [\"linux\"]").unwrap();
+        assert!(on.ahead && RepoGate::default().ahead);
+        assert!(!toml::to_string(&on).unwrap().contains("ahead"));
+        let disabled: RepoGate = toml::from_str("ahead = false").unwrap();
+        assert!(!disabled.ahead && disabled.at_ready);
         assert!(on.at_ready && RepoGate::default().at_ready);
         assert!(!toml::to_string(&on).unwrap().contains("at_ready"));
         let off: RepoGate = toml::from_str("at_ready = false").unwrap();
@@ -731,12 +762,23 @@ mod tests {
     #[test]
     fn implementor_pool_load_settings_default_and_round_trip() {
         let old: ImplementorPool = toml::from_str(r#"seats = ["w1"]"#).unwrap();
-        assert_eq!(old.max_active, 2);
-        assert!(!old.count_in_review);
+        assert_eq!(old.max_active, 1);
+        assert_eq!(old.free_when, FreeWhen::Clean);
+        let ready: ImplementorPool = toml::from_str("count_in_review = false").unwrap();
+        assert_eq!(ready.free_when, FreeWhen::Ready);
+        assert!(
+            toml::to_string(&ready)
+                .unwrap()
+                .contains("free_when = \"ready\"")
+        );
+        assert!(
+            toml::from_str::<ImplementorPool>("count_in_review = false\nfree_when = \"closed\"")
+                .is_err()
+        );
         let explicit: ImplementorPool =
             toml::from_str("max_active = 3\ncount_in_review = true").unwrap();
         assert_eq!(explicit.max_active, 3);
-        assert!(explicit.count_in_review);
+        assert_eq!(explicit.free_when, FreeWhen::Closed);
         assert_eq!(
             toml::from_str::<ImplementorPool>(&toml::to_string(&explicit).unwrap()).unwrap(),
             explicit
@@ -823,7 +865,7 @@ tier3 = []"#,
         );
         assert!(all["hgl-ai"].train);
         assert_eq!(of("hgl-project"), ["docs/readthedocs.org:hgl-project"]);
-        assert_eq!(of("homebrew-hgraph"), ["linux-formula"]);
+        assert!(!all.contains_key(&Tap::default().repo));
         for repo in ["hgl_spec", "hgl_core", "hgl_std", "hgl-runtime", "hgraph"] {
             let rules = &all[repo];
             assert!(rules.review_receipt, "{repo}");

@@ -140,11 +140,11 @@ mod tests {
 
     #[tokio::test]
     async fn an_unreadable_forge_token_skips_its_repository_only() {
+        use crate::forge::http::{Method, Reply};
+        use crate::testutil::forgejo::{Fixture, Hook};
         use std::os::unix::fs::PermissionsExt as _;
-        let dir = tempfile::tempdir().unwrap();
-        let mut s = testutil::settings();
-        s.repos = vec!["alpha".into(), "beta".into()];
-        testutil::on_forgejo(&mut s, "alpha", dir.path());
+        let fx = Fixture::new(&["alpha", "beta"]);
+        let s = &fx.s;
         let file = s.role_credential_for("alpha").token_file.unwrap();
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
         // With and without more open pull requests than the round listed: the first builds
@@ -161,12 +161,13 @@ mod tests {
                 missing: Vec::new(),
                 allowance: crate::table::RateLimit::unmetered(),
             };
-            let gh = exec::fake::FakeGh::default();
-            let counts = survey(&gh, &s, &round, &mut Cache::default())
+            let counts = fx
+                .run(survey(&fx.gh, s, &round, &mut Cache::default()))
                 .await
                 .unwrap();
             assert_eq!(counts, Some((0, 0)), "beta is still counted (more: {more})");
         }
+        assert!(fx.api.calls().is_empty(), "alpha was never read");
         // The forge's own rate limit on a listing still stops the survey.
         let round = Round {
             repos: vec![RepoRound {
@@ -176,8 +177,14 @@ mod tests {
             missing: Vec::new(),
             allowance: crate::table::RateLimit::unmetered(),
         };
-        let refused = exec::fake::FakeGh::default().fail("", "HTTP 403: API rate limit exceeded");
-        let e = survey(&refused, &s, &round, &mut Cache::default())
+        fx.api.on(
+            Method::Get,
+            &format!("repos/{}/pulls", s.full("beta")),
+            1,
+            Hook::Fail(Reply::new(429, r#"{"message":"rate limit exceeded"}"#)),
+        );
+        let e = fx
+            .run(survey(&fx.gh, s, &round, &mut Cache::default()))
             .await
             .unwrap_err();
         assert!(matches!(e, Error::RateLimited(_)), "{e:?}");
