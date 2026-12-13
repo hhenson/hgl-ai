@@ -48,8 +48,8 @@ async fn only_account_layout_serves_orders_and_unsafe_layouts_report_why() {
         cfg.paths.data_dir = d.path().join("agent").display().to_string();
         let signer = sender.nkey_keypair().unwrap().unwrap();
         cfg.host_keys = Some(HostKeys {
-            controller: vec![signer.public_key()],
-            coord: vec![],
+            install: vec![signer.public_key()],
+            restart: vec![],
         });
         let admin_bus = hgl_ai_bus::Bus::connect_with(server.url(), Some(admin.clone()))
             .await

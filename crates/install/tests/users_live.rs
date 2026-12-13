@@ -78,6 +78,7 @@ impl Hub {
         let mut reg = Registry::default();
         let mut creds = std::collections::BTreeMap::new();
         for (name, role) in [
+            ("operator", Role::HostRestart),
             ("alpha-host", Role::Host),
             ("beta-host", Role::Host),
             ("build-1", Role::Seat),

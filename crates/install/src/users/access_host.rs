@@ -35,9 +35,11 @@ fn host_rows(label: Option<&str>) -> Vec<Row> {
 pub(super) fn rows() -> Vec<Row> {
     use Access::{No, R, W};
     let mut rows = host_rows(None);
-    for (target, coord, controller) in [
-        (subj(subject("*", false)), W, W),
-        (subj(subject("*", true)), W, No),
+    for (target, controller, host_restart, coord) in [
+        // Bus::connect uses account info to discover the imported API.
+        (Target::AccountInfo, No, R, No),
+        (subj(subject("*", false)), W, No, No),
+        (subj(subject("*", true)), No, W, No),
         (
             Target::DirectKeys {
                 bucket: BUCKET.into(),
@@ -45,11 +47,13 @@ pub(super) fn rows() -> Vec<Row> {
             },
             R,
             R,
+            R,
         ),
     ] {
         let mut grant = row(target, [No; 9]);
         grant.access[1] = coord;
         grant.controller = controller;
+        grant.host_restart = host_restart;
         rows.push(grant);
     }
     rows
@@ -90,20 +94,27 @@ mod tests {
             reg.issue(name, Role::Host, false).unwrap();
         }
         reg.issue("seat", Role::Seat, false).unwrap();
+        reg.issue("scheduler-client", Role::Coord, false).unwrap();
+        reg.issue("issuer", Role::Controller, false).unwrap();
+        reg.issue("operator", Role::HostRestart, false).unwrap();
         let conf = render_accounts(&reg);
         let clean = audit(&conf, &reg).unwrap();
         assert_eq!(clean.layout, Layout::Accounts);
         assert!(clean.problems.is_empty(), "{clean:?}");
         let key = local_subject(&format!("$KV.{BUCKET}.host.a"));
         let get = local_subject(&format!("$JS.API.STREAM.MSG.GET.{ORDERS}"));
+        let extra_grant = |role: Role, target: &str| {
+            let start = format!("{}_PUBLISH = {{ allow = [", role.account());
+            conf.replacen(&start, &format!("{start}\"{target}\", "), 1)
+        };
         for bad in [
             conf.replacen(&key, "", 1),
             conf.replacen(&key, &format!("{key}\", \"{get}"), 1),
-            conf.replacen(
-                "SEAT_PUBLISH = { allow = [",
-                &format!("SEAT_PUBLISH = {{ allow = [\"{key}\", "),
-                1,
-            ),
+            extra_grant(Role::Seat, &key),
+            extra_grant(Role::Coord, &subject("*", false)),
+            extra_grant(Role::Coord, &subject("*", true)),
+            extra_grant(Role::Controller, &subject("*", true)),
+            extra_grant(Role::HostRestart, &subject("*", false)),
             conf.replacen("host-a", "host-b", 1),
             conf.replacen(
                 &subscribe_allow(Role::Host, &reg.get("a-host").unwrap().nkey)[0],
@@ -111,6 +122,7 @@ mod tests {
                 1,
             ),
         ] {
+            assert!(bad != conf);
             assert!(!audit(&bad, &reg).unwrap().problems.is_empty());
         }
     }

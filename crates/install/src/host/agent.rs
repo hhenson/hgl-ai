@@ -160,11 +160,11 @@ impl Journal {
         }
         let signer = match order.verify(label, subject, keys) {
             Ok(authority) => {
-                let role = match authority {
-                    Authority::Controller => crate::users::Role::Controller,
-                    Authority::Coord => crate::users::Role::Coord,
+                let list = match authority {
+                    Authority::Install => "install",
+                    Authority::Restart => "restart",
                 };
-                format!("{role}/{}", order.signer)
+                format!("{list}/{}", order.signer)
             }
             Err(why) => {
                 self.set(id, why);

@@ -143,7 +143,7 @@ fn conf_list(items: &[String]) -> String {
 /// inherits the seat column except for its dedicated configuration writes, and the
 /// controller the seat column except for review recipe imports; the controller bridge
 /// owns only `HGL_STATE/inbox.release.>`.
-pub const ACCOUNT_ROLES: [Role; 17] = [
+pub const ACCOUNT_ROLES: [Role; 18] = [
     Role::Seat,
     Role::Coord,
     Role::Builder,
@@ -161,6 +161,7 @@ pub const ACCOUNT_ROLES: [Role; 17] = [
     Role::ForgeAdaptor,
     Role::ReviewRecipe,
     Role::Host,
+    Role::HostRestart,
 ];
 
 /// What a role may do with a [`Target`].
@@ -215,7 +216,7 @@ pub enum Target {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Row {
     pub target: Target,
-    pub access: [Access; ACCOUNT_ROLES.len() - 8],
+    pub access: [Access; ACCOUNT_ROLES.len() - 9],
     lander: Access,
     controller: Access,
     controller_bridge: Access,
@@ -224,6 +225,7 @@ pub struct Row {
     forge_adaptor: Access,
     review_recipe: Access,
     host: Access,
+    host_restart: Access,
 }
 
 impl Row {
@@ -248,6 +250,9 @@ impl Row {
         }
         if role == Role::Host {
             return self.host;
+        }
+        if role == Role::HostRestart {
+            return self.host_restart;
         }
         if role == Role::ReviewRecipe {
             return self.review_recipe;
@@ -287,7 +292,7 @@ fn subj(s: String) -> Target {
     Target::Subjects(s)
 }
 
-fn row(target: Target, access: [Access; ACCOUNT_ROLES.len() - 8]) -> Row {
+fn row(target: Target, access: [Access; ACCOUNT_ROLES.len() - 9]) -> Row {
     Row {
         target,
         lander: access[0],
@@ -298,6 +303,7 @@ fn row(target: Target, access: [Access; ACCOUNT_ROLES.len() - 8]) -> Row {
         forge_adaptor: Access::No,
         review_recipe: Access::No,
         host: Access::No,
+        host_restart: Access::No,
         access,
     }
 }
@@ -849,6 +855,7 @@ mod tests {
         for (n, r) in [
             ("hub", Role::Seat),
             ("lab2", Role::Seat),
+            ("operator", Role::HostRestart),
             ("hub-lander", Role::Lander),
             ("hub-controller", Role::Controller),
             ("hub-coord", Role::Coord),
@@ -1203,9 +1210,9 @@ mod tests {
             // The sequence responder's claims and recorded blocks (hgl-ai#1466).
             "$KV.HGL_STATE.sequence.>".into(),
         ]);
-        coord.extend(["hgl.host.*.order".into(), "hgl.host.*.restart".into()]);
         coord.sort();
         assert_eq!(writes(Role::Coord), coord);
+        assert_eq!(writes(Role::HostRestart), ["hgl.host.*.restart"]);
         let mut builder: Vec<String> = writes(Role::Seat)
             .into_iter()
             .filter(|s| s != "hgl.turns.record.>" && !s.starts_with("hgl.events."))
@@ -1408,6 +1415,7 @@ mod tests {
                     | Role::ForgeBackup
                     | Role::ReviewRecipe
                     | Role::Host
+                    | Role::HostRestart
             ) {
                 for b in VIEWER_BUCKETS {
                     assert!(has(r, &format!("$JS.API.CONSUMER.LIST.KV_{b}")), "{r}: {b}");

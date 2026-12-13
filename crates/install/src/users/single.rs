@@ -71,8 +71,8 @@ pub fn permissions(role: Role) -> Option<Permissions> {
     match role {
         Role::Admin => return None,
         Role::Viewer => return Some(viewer()),
-        // Delegated recipe writes require isolated JetStream replies.
-        Role::Host | Role::ReviewRecipe => {
+        // Host operations and delegated recipe writes require isolated replies.
+        Role::Host | Role::HostRestart | Role::ReviewRecipe => {
             return Some(Permissions {
                 publish_allow: Vec::new(),
                 publish_deny: vec![">".into()],
@@ -358,6 +358,7 @@ pub fn permissions(role: Role) -> Option<Permissions> {
         | Role::ForgeBackup
         | Role::ReviewRecipe
         | Role::Host
+        | Role::HostRestart
         | Role::Admin => {
             unreachable!()
         }

@@ -2,7 +2,7 @@ use super::*;
 use hgl_ai_proto::host::{BUCKET, ORDERS, consumer, subject};
 
 #[tokio::test]
-async fn provisioned_hosts_are_isolated_and_only_coord_publishes_restarts() {
+async fn provisioned_hosts_are_isolated_and_order_publishers_are_separate() {
     let hub = Hub::accounts().unwrap();
     let admin = hub.bus("hub-admin").await;
     admin.provision().await.unwrap();
@@ -11,13 +11,14 @@ async fn provisioned_hosts_are_isolated_and_only_coord_publishes_restarts() {
     }
     let (_, controller) = hub.js_of("hub-controller").await;
     let (_, coord) = hub.js_of("hub-coord").await;
+    let (_, operator) = hub.js_of("operator").await;
     controller
         .publish(subject("beta", false), "install".into())
         .await
         .unwrap()
         .await
         .unwrap();
-    coord
+    operator
         .publish(subject("alpha", true), "restart".into())
         .await
         .unwrap()
@@ -25,6 +26,27 @@ async fn provisioned_hosts_are_isolated_and_only_coord_publishes_restarts() {
         .unwrap();
     let (c, mut rx) = spy(&hub, "hub-controller").await;
     refuse_publishes(&c, &mut rx, "controller", &[subject("beta", true)]).await;
+    let (c, mut rx) = spy(&hub, "hub-coord").await;
+    refuse_publishes(
+        &c,
+        &mut rx,
+        "coordinator",
+        &[subject("beta", false), subject("beta", true)],
+    )
+    .await;
+    let (c, mut rx) = spy(&hub, "operator").await;
+    refuse_publishes(
+        &c,
+        &mut rx,
+        "operator",
+        &[
+            subject("beta", false),
+            local_subject(&format!("$KV.{BUCKET}.host.beta")),
+            local_subject("$KV.HGL_STATE.probe"),
+            "hgl.notes.example".into(),
+        ],
+    )
+    .await;
     let (c, mut rx) = spy(&hub, "alpha-host").await;
     let denied = [
         format!("$JS.API.STREAM.MSG.GET.{ORDERS}"),
@@ -54,17 +76,19 @@ async fn provisioned_hosts_are_isolated_and_only_coord_publishes_restarts() {
         .unwrap()
         .await
         .unwrap();
-        assert_eq!(
-            controller
-                .get_key_value(BUCKET)
-                .await
-                .unwrap()
-                .get(format!("host.{label}"))
-                .await
-                .unwrap()
-                .unwrap(),
-            "ready"
-        );
+        for reader in [&controller, &operator, &coord] {
+            assert_eq!(
+                reader
+                    .get_key_value(BUCKET)
+                    .await
+                    .unwrap()
+                    .get(format!("host.{label}"))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                "ready"
+            );
+        }
     }
 }
 

@@ -537,9 +537,10 @@ hgl-ai server user ...`).
 | `seat` | `hgl.notes.<seat>`, `hgl.console.>`, `hgl.turns.record.>`, `HGL_STATE`, `HGL_HOSTS`, `HGL_TREES`, `HGL_LOCKS`, `HGL_ENDED`, `HGL_SCREEN/intake.>`, `HGL_BUILD/run.*`, `HGL_BUILD/landing.*`, `HGL_USAGE`, `hgl.usage.>`; never `hgl.owner.>`, `hgl.notes.owner.>`, `HGL_THREADS`, recipes (`HGL_BUILD/recipe.*`), verdicts (`HGL_STATE/verdict.*`, `HGL_VERDICTS`), stream changes |
 | `lander` | a seat's, the active `HGL_BUILD/recipe.*` and `release.*`, review imports `HGL_BUILD/review-recipe.*`, release records `HGL_BUILD/release-back.*` and `release-back-epoch.*`, and the controller's runbook |
 | `forge-adaptor` | `hgl.events.issue`, `hgl.events.comment`, `hgl.events.review`, `hgl.events.push`, `hgl.events.pull-request` and `hgl.events.merged` |
-| `controller` | a seat's, the review imports `HGL_BUILD/review-recipe.*`, the capability table `HGL_CAPS` and ordered task plans; never the active `recipe.*`, release decisions or the runbook. Reads `HGL_TURNS`. |
+| `controller` | a seat's, the review imports `HGL_BUILD/review-recipe.*`, the capability table `HGL_CAPS` and ordered task plans; never the active `recipe.*`, release decisions or the runbook. Publishes `hgl.host.*.order` and reads `HGL_MANAGEMENT` by key on the role-account layout. Reads `HGL_TURNS`. |
 | `review-recipe` | `HGL_BUILD/review-recipe.*` on the role-account layout, for supervised macOS bridges |
-| `coord` | a seat's, `HGL_METRICS`, `HGL_PRECHECK/counter.>`, judgement requests in `HGL_PRECHECK_REQUESTS`, and `hgl.notes.build-recovery.*`. Reads `HGL_TURNS` (the operator's credential). |
+| `coord` | a seat's, `HGL_METRICS`, `HGL_PRECHECK/counter.>`, judgement requests in `HGL_PRECHECK_REQUESTS`, and `hgl.notes.build-recovery.*`. Reads `HGL_TURNS` and reads `HGL_MANAGEMENT` by key on the role-account layout. Cannot publish host orders. |
+| `host-restart` | Publishes `hgl.host.*.restart` and reads `HGL_MANAGEMENT` by key on the role-account layout. No seat rights. |
 | `host` | One provisioned consumer `HGL_ORDERS/host-LABEL`, writes to `HGL_MANAGEMENT/host.LABEL` and `host.LABEL.result.ID`, its inbox and two canary reads |
 | `builder` | a seat's, the local build verdicts `HGL_STATE/verdict.*` and `HGL_VERDICTS` (BUILD-15), `hgl.notes.builder.*`, and `HGL_BUILD/completion.>`; a builder starts only as this role (BUILD-16) |
 | `console` | `hgl.owner.thread.<id>`, `hgl.owner.digest.<team>.<channel>`, `hgl.notes.owner.<seat>`, `tick` notes, `HGL_THREADS`, `decisions.log`, the capability table `HGL_CAPS` and ordered task plans. Reads `HGL_TURNS`, and `HGL_SCREEN/rule.>` by key (no log or intake record, no stream info, no consumer; writes none). |
@@ -558,14 +559,18 @@ on the hub to provision the filtered consumers. Adding a user preserves the
 layout. Account cutover is separate (#147). A shared token or single account
 disables orders and the agent reports the reason in its record.
 
-Use a dedicated OS account with its own configuration, data directory and
-credential. Bootstrap supplies separate public NKey lists in `[host_keys]`
-for the controller and coordinator. Both can sign install and rollback on
-`hgl.host.LABEL.order`. Only the coordinator can sign and publish on
-`hgl.host.LABEL.restart`. The signature covers the destination, verb, operation
-ID and arguments. Restart times are Unix seconds. IDs are 1–96 ASCII letters,
-digits, hyphens or underscores. Keep the local journal across upgrades to
-reject repeats.
+Issue the operator a separate credential with
+`hgl-ai server user add NAME --role host-restart`. Run the host agent under
+a dedicated OS account with its own configuration, data directory and
+credential. Bootstrap supplies two lists of public NKeys in `[host_keys]`.
+The `install` list authorizes controller signatures for install and rollback
+on `hgl.host.LABEL.order`. The `restart` list authorizes operator signatures
+for restart on `hgl.host.LABEL.restart`. The agent rejects a key listed in
+both. Keep the coordinator service's key off both lists.
+
+The signature covers the destination, verb, operation ID and arguments.
+Restart times are Unix seconds. IDs are 1–96 ASCII letters, digits, hyphens
+or underscores. Keep the local journal across upgrades to reject repeats.
 
 `hgl-ai host probe` connects without taking an order. `hgl-ai host run`
 requires the fixed helper (#2043). Its `status` JSON gives `installed`,

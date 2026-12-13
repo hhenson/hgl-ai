@@ -27,13 +27,13 @@ fn initial() -> Status {
 }
 
 fn keys() -> (KeyPair, KeyPair, HostKeys) {
-    let controller = KeyPair::new_user();
-    let coord = KeyPair::new_user();
+    let installer = KeyPair::new_user();
+    let operator = KeyPair::new_user();
     let keys = HostKeys {
-        controller: vec![controller.public_key()],
-        coord: vec![coord.public_key()],
+        install: vec![installer.public_key()],
+        restart: vec![operator.public_key()],
     };
-    (controller, coord, keys)
+    (installer, operator, keys)
 }
 
 fn signed(id: &str, operation: Operation, key: &KeyPair) -> SignedOrder {
@@ -74,8 +74,8 @@ fn take(
 }
 
 #[test]
-fn reboot_resumes_drain_and_coord_can_end_it_without_repeating_install() {
-    let (controller, coord, keys) = keys();
+fn reboot_resumes_drain_and_restart_can_end_it_without_repeating_install() {
+    let (installer, operator, keys) = keys();
     let root = tempfile::tempdir().unwrap();
     let sys = Fake::new(root.path(), Os::Linux);
     sys.on(|cmd| {
@@ -91,7 +91,7 @@ fn reboot_resumes_drain_and_coord_can_end_it_without_repeating_install() {
     };
     let mut j = store.load().unwrap();
     let mut s = initial();
-    let action = take(&mut j, signed("i", install(), &controller), &keys, &s, 0).unwrap();
+    let action = take(&mut j, signed("i", install(), &installer), &keys, &s, 0).unwrap();
     store.apply(&mut j, action).unwrap();
     s.installed = NEW.into();
     s.previous = Some(OLD.into());
@@ -100,7 +100,7 @@ fn reboot_resumes_drain_and_coord_can_end_it_without_repeating_install() {
     assert_eq!(j.observe(&s, 5000), None);
     assert!(!j.idle());
     assert!(j.results["i"].state.contains("builder draining"));
-    let order = signed("r", restart(22, 4400), &coord);
+    let order = signed("r", restart(22, 4400), &operator);
     let action = take(&mut j, order.clone(), &keys, &s, 5000).unwrap();
     store.apply(&mut j, action).unwrap();
     let mut j = store.load().unwrap();
@@ -111,6 +111,14 @@ fn reboot_resumes_drain_and_coord_can_end_it_without_repeating_install() {
     assert_eq!(j.observe(&s, 5001), None);
     assert!(j.idle());
     assert_eq!(j.results["i"].state, "running");
+    assert_eq!(
+        j.results["i"].signer,
+        Some(format!("install/{}", installer.public_key()))
+    );
+    assert_eq!(
+        j.results["r"].signer,
+        Some(format!("restart/{}", operator.public_key()))
+    );
     assert_eq!(j.results["r"].stopped_work, ["job"]);
     assert_eq!(j.results["r"].replacement.as_ref().unwrap().pid, 33);
     assert_eq!(j.results["r"].signal.as_deref(), Some("SIGTERM"));
@@ -125,10 +133,10 @@ fn reboot_resumes_drain_and_coord_can_end_it_without_repeating_install() {
 
 #[test]
 fn unready_start_survives_reboot_and_rolls_back_once_while_other_daemon_drains() {
-    let (controller, _, keys) = keys();
+    let (installer, _, keys) = keys();
     let mut j = Journal::default();
     let mut s = initial();
-    let action = take(&mut j, signed("i", install(), &controller), &keys, &s, 0).unwrap();
+    let action = take(&mut j, signed("i", install(), &installer), &keys, &s, 0).unwrap();
     j.called(&action, Ok(String::new()));
     s.installed = NEW.into();
     s.bridge = Some(Daemon {
@@ -149,31 +157,32 @@ fn unready_start_survives_reboot_and_rolls_back_once_while_other_daemon_drains()
 
 #[test]
 fn refused_orders_have_results_and_no_helper_action() {
-    let (controller, coord, keys) = keys();
+    let (installer, operator, keys) = keys();
     let mut j = Journal::default();
     let s = initial();
-    let mut bad = signed("bad", install(), &controller);
+    let mut bad = signed("bad", install(), &installer);
     bad.signature = "abcd".into();
-    let mut unsigned = signed("missing", install(), &controller);
+    let mut unsigned = signed("missing", install(), &installer);
     unsigned.signature.clear();
-    let mut tampered = signed("changed", restart(22, 1000), &coord);
+    let mut tampered = signed("changed", restart(22, 1000), &operator);
     tampered.order.operation = restart(22, 999);
     for order in [
         bad,
         unsigned,
         tampered,
         signed("wrong-key", install(), &KeyPair::new_user()),
-        signed("controller", restart(22, 1000), &controller),
-        signed("old", restart(22, 399), &coord),
-        signed("future", restart(22, 1001), &coord),
-        signed("pid", restart(11, 1000), &coord),
+        signed("installer", restart(22, 1000), &installer),
+        signed("operator", install(), &operator),
+        signed("old", restart(22, 399), &operator),
+        signed("future", restart(22, 1001), &operator),
+        signed("pid", restart(11, 1000), &operator),
         signed(
             "prior",
             Operation::Install {
                 version: NEW.into(),
                 prior: "1.2.3".into(),
             },
-            &coord,
+            &installer,
         ),
         signed(
             "invalid",
@@ -181,7 +190,7 @@ fn refused_orders_have_results_and_no_helper_action() {
                 version: "-v".into(),
                 prior: OLD.into(),
             },
-            &coord,
+            &installer,
         ),
         signed(
             "older",
@@ -189,7 +198,7 @@ fn refused_orders_have_results_and_no_helper_action() {
                 version: "1.0.0".into(),
                 prior: OLD.into(),
             },
-            &coord,
+            &installer,
         ),
         signed(
             "wrong-rollback",
@@ -197,14 +206,14 @@ fn refused_orders_have_results_and_no_helper_action() {
                 version: NEW.into(),
                 prior: OLD.into(),
             },
-            &coord,
+            &installer,
         ),
     ] {
         let id = order.order.id.clone();
         assert_eq!(take(&mut j, order, &keys, &s, 1000), None, "{id}");
         assert!(j.dirty.contains(&id) && j.idle());
     }
-    let order = signed("route", restart(22, 1000), &coord);
+    let order = signed("route", restart(22, 1000), &operator);
     assert!(order.verify("beta", &subject("beta", true), &keys).is_err());
     assert!(
         order
@@ -214,8 +223,48 @@ fn refused_orders_have_results_and_no_helper_action() {
 }
 
 #[test]
+fn signing_lists_are_disjoint_and_named_by_verb() {
+    let (installer, operator, mut keys) = keys();
+    let wire = serde_json::json!({
+        "install": [installer.public_key()],
+        "restart": [operator.public_key()],
+    });
+    assert_eq!(serde_json::from_value::<HostKeys>(wire).unwrap(), keys);
+    assert!(serde_json::from_value::<HostKeys>(serde_json::json!({"unknown": []})).is_err());
+    let unrelated = KeyPair::new_user();
+    let shared = KeyPair::new_user();
+    keys.restart.push(shared.public_key());
+    keys.install.push(shared.public_key());
+    let rollback = Operation::Rollback {
+        version: OLD.into(),
+        prior: OLD.into(),
+    };
+    for (key, expected) in [
+        (&installer, [true, true, false]),
+        (&operator, [false, false, true]),
+        (&unrelated, [false; 3]),
+        (&shared, [false; 3]),
+    ] {
+        for (op, allowed) in [install(), rollback.clone(), restart(22, 1000)]
+            .into_iter()
+            .zip(expected)
+        {
+            let order = signed("test", op, key);
+            assert_eq!(
+                order
+                    .verify("alpha", &order.order.subject("alpha"), &keys)
+                    .is_ok(),
+                allowed,
+                "{:?}",
+                order.order.operation
+            );
+        }
+    }
+}
+
+#[test]
 fn rollback_names_the_install_being_undone_and_serializes_changes() {
-    let (controller, _, keys) = keys();
+    let (installer, _, keys) = keys();
     let mut j = Journal::default();
     let mut s = initial();
     s.installed = NEW.into();
@@ -227,7 +276,7 @@ fn rollback_names_the_install_being_undone_and_serializes_changes() {
     assert_eq!(
         take(
             &mut j,
-            signed("first", rollback.clone(), &controller),
+            signed("first", rollback.clone(), &installer),
             &keys,
             &s,
             1
@@ -235,7 +284,7 @@ fn rollback_names_the_install_being_undone_and_serializes_changes() {
         Some(Action::Rollback(NEW.into()))
     );
     assert_eq!(
-        take(&mut j, signed("next", rollback, &controller), &keys, &s, 2),
+        take(&mut j, signed("next", rollback, &installer), &keys, &s, 2),
         None
     );
     s.installed = OLD.into();

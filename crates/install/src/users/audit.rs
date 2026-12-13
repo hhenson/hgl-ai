@@ -112,7 +112,12 @@ pub fn audit(text: &str, reg: &Registry) -> std::result::Result<Audit, String> {
                         }
                     } else if matches!(
                         user.role,
-                        Role::Seat | Role::Lander | Role::Builder | Role::Controller | Role::Coord
+                        Role::Seat
+                            | Role::Lander
+                            | Role::Builder
+                            | Role::Controller
+                            | Role::Coord
+                            | Role::HostRestart
                     ) {
                         let want = role_services(user.role);
                         if publish.is_empty()

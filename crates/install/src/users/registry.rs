@@ -9,6 +9,9 @@ pub enum Role {
     Seat,
     /// Dedicated host management agent. Its user name binds it to one label.
     Host,
+    /// Operator credential for host restarts and management reads only.
+    #[serde(rename = "host-restart")]
+    HostRestart,
     /// The delegated landing service: a seat's rights and active repository configuration writes.
     Lander,
     /// A controller process's own credential on a shared host (hgl-ai#866): a seat's rights
@@ -59,9 +62,10 @@ pub enum Role {
 }
 
 impl Role {
-    pub const ALL: [Role; 19] = [
+    pub const ALL: [Role; 20] = [
         Role::Seat,
         Role::Host,
+        Role::HostRestart,
         Role::Lander,
         Role::Controller,
         Role::Coord,
@@ -85,6 +89,7 @@ impl Role {
         match self {
             Role::Seat => "seat",
             Role::Host => "host",
+            Role::HostRestart => "host-restart",
             Role::Lander => "lander",
             Role::Controller => "controller",
             Role::Coord => "coord",
@@ -120,7 +125,7 @@ impl FromStr for Role {
             .find(|r| r.as_str() == s)
             .ok_or_else(|| {
                 format!(
-                    "unknown hub role {s:?}: seat, host, lander, coord, builder, console, viewer, slack, screen, screen-rules, precheck-rules, precheck, controller, controller-bridge, scheduler, forge-adaptor, forge-backup, review-recipe or admin"
+                    "unknown hub role {s:?}: seat, host, host-restart, lander, coord, builder, console, viewer, slack, screen, screen-rules, precheck-rules, precheck, controller, controller-bridge, scheduler, forge-adaptor, forge-backup, review-recipe or admin"
                 )
             })
     }

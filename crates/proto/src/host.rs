@@ -61,12 +61,12 @@ pub struct SignedOrder {
     pub signature: String,
 }
 
-/// Bootstrap configuration. Only the operator's key may authorize a restart.
+/// Bootstrap supplies disjoint public key lists. Install also covers rollback.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct HostKeys {
-    pub controller: Vec<String>,
-    pub coord: Vec<String>,
+    pub install: Vec<String>,
+    pub restart: Vec<String>,
 }
 
 impl Order {
@@ -92,8 +92,8 @@ impl Order {
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Authority {
-    Controller,
-    Coord,
+    Install,
+    Restart,
 }
 
 impl SignedOrder {
@@ -106,14 +106,15 @@ impl SignedOrder {
         if route != self.order.subject(label) {
             return Err("wrong order subject");
         }
-        let role = match (
-            keys.controller.contains(&self.signer),
-            keys.coord.contains(&self.signer),
+        let authority = match (
+            keys.install.contains(&self.signer),
+            keys.restart.contains(&self.signer),
+            &self.order.operation,
         ) {
-            (true, false) if !matches!(self.order.operation, Operation::Restart { .. }) => {
-                Authority::Controller
+            (true, false, Operation::Install { .. } | Operation::Rollback { .. }) => {
+                Authority::Install
             }
-            (false, true) => Authority::Coord,
+            (false, true, Operation::Restart { .. }) => Authority::Restart,
             _ => return Err("signer not authorized for verb"),
         };
         let key = KeyPair::from_public_key(&self.signer).map_err(|_| "bad public key")?;
@@ -123,6 +124,6 @@ impl SignedOrder {
         {
             return Err("bad signature");
         }
-        Ok(role)
+        Ok(authority)
     }
 }
