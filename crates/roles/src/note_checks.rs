@@ -25,10 +25,7 @@ impl TurnContext {
     /// A Ready is only sent from a clean tree at the branch's pushed head (hgl-ai#475):
     /// the bridge names both commits when they differ.
     pub(crate) async fn check_ready(&self, task: &TaskFile, head: &str) -> Result<(), String> {
-        require_pushed(task.branch.as_deref(), head, async |args| {
-            self.git_run(args).await
-        })
-        .await
+        require_pushed(task.branch.as_deref(), head, |args| self.git_run(args)).await
     }
 
     async fn git_run(&self, args: Vec<String>) -> Result<String, String> {
@@ -43,10 +40,10 @@ impl TurnContext {
     }
 }
 
-async fn require_pushed(
+async fn require_pushed<F: Future<Output = Result<String, String>> + Send>(
     branch: Option<&str>,
     head: &str,
-    git: impl AsyncFn(Vec<String>) -> Result<String, String>,
+    git: impl Fn(Vec<String>) -> F,
 ) -> Result<(), String> {
     let status = git(vec!["status".into(), "--porcelain".into()])
         .await
@@ -101,7 +98,8 @@ async fn ready_requires_a_clean_tree_and_its_exact_pushed_branch() {
         (false, String::new(), false),
         (true, String::new(), false),
     ] {
-        let result = require_pushed(Some("topic"), &head, async |args| {
+        let remote = &remote;
+        let result = require_pushed(Some("topic"), &head, |args| async move {
             if args == ["status", "--porcelain"] {
                 return Ok(if dirty {
                     " M file".into()

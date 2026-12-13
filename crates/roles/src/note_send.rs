@@ -286,7 +286,9 @@ impl<B: BusApi> Handler for TurnHandler<'_, B> {
 mod tests {
     use super::*;
     use hgl_ai_bridge::note_send::{Endpoint, submit};
-    use hgl_ai_proto::{Family, NotePriority, TaskClass};
+    #[cfg(feature = "integration-tests")]
+    use hgl_ai_proto::Family;
+    use hgl_ai_proto::{NotePriority, TaskClass};
     #[cfg(feature = "integration-tests")]
     use hgl_ai_tree::testing::{commit, git, remote};
     use tokio::sync::watch;
