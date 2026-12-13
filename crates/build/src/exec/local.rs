@@ -631,12 +631,13 @@ impl Local {
             Some(CargoPaths::Task { home }) => grant(home, true)?,
             None => {}
         }
-        let cache = hgraph_sdk::Cache::configured(self);
-        if let Some(cache) = &cache {
+        if let Some(cache) = hgraph_sdk::Cache::configured(self)
+            && let Some(inventory) = cache.inventory()
+        {
             if cache.deps_ready() {
                 grant(&cache.deps, false)?;
             }
-            for tag in cache.inventory().unwrap_or_default().keys() {
+            for tag in inventory.keys() {
                 grant(&cache.sdk(tag), false)?;
             }
         }
@@ -644,7 +645,8 @@ impl Local {
             .sdk
             .keys()
             .filter(|key| {
-                key.as_str() != "hgraph-sdks" && (cache.is_none() || key.as_str() != "hgraph-deps")
+                key.as_str() != "hgraph-sdks"
+                    && (!self.sdk.contains_key("hgraph-sdks") || key.as_str() != "hgraph-deps")
             })
             .filter_map(|k| self.sdk(k))
         {

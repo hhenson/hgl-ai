@@ -50,10 +50,20 @@ pub struct Meta {
     pub queued_ms: Option<u64>,
 }
 
+/// Only the service's active recipe lookup can authorize a cache writer.
+#[derive(Debug, Clone, Default)]
+pub enum SdkAuthority {
+    #[default]
+    ReadOnly,
+    /// The job itself uses the current active revision.
+    Current,
+    /// A review or historical job has a separate active recipe.
+    Active(Box<Recipe>),
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Options {
-    /// Only the service sets this, after matching the current active revision.
-    pub active_recipe: bool,
+    pub sdk_authority: SdkAuthority,
     /// Resource policy supplied by a native builder lane.
     pub admission: Option<BuildAdmission>,
     /// Only these steps.
@@ -586,15 +596,6 @@ fn drive_at_width<const WIDTH: usize>(
         && planned
             .iter()
             .any(|(step, p)| !p.is_skipped() && needs_hgraph(step));
-    if needs_sdk && !opts.active_recipe && !cancel.is_cancelled() {
-        return Driven {
-            summary: not_run(
-                s,
-                "sdk:hgraph-sdks requires the current active recipe, not a review import or historical revision",
-            ),
-            unreachable: false,
-        };
-    }
     let mut mirrors = BTreeMap::new();
     for dep in &recipe.git_dependencies {
         if cancel.is_cancelled()

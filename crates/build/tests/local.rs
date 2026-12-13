@@ -1351,7 +1351,10 @@ fn remote_macos_prepare_and_shell_refuse_before_ssh() {
 #[cfg(feature = "integration-tests")]
 #[test]
 fn builder_provisions_only_the_selected_hgraph_tag() {
-    use hgl_ai_build::driver::{self, Meta, Options};
+    use hgl_ai_build::driver::{
+        self, Meta, Options, SdkAuthority,
+        SdkAuthority::{Active, Current, ReadOnly},
+    };
     use hgl_ai_build::exec::{Cancel, Workspace};
     use hgl_ai_build::recipe::Recipe;
     use hgl_ai_proto::build::BuildStatus;
@@ -1359,7 +1362,7 @@ fn builder_provisions_only_the_selected_hgraph_tag() {
     use std::fs;
 
     let tmp = tempfile::tempdir().unwrap();
-    let root = &tmp.path().canonicalize().unwrap();
+    let root = tmp.path();
     let checkout = root.join("job");
     let compiler = root.join("hgl-compiler");
     let hgraph = root.join("hgraph");
@@ -1404,7 +1407,8 @@ printf 'tag=%s\ncommit=%s\narrow=off\ndependencies=%s\n' "$1" "$HGL_HGRAPH_COMMI
     let pin = commit(&compiler);
     let tree = git(&compiler, &["rev-parse", "HEAD:scripts"]);
     fs::write(compiler.join(script), "exit 24").unwrap();
-    commit(&compiler);
+    fs::write(compiler.join("HGRAPH_TAG"), "1.2.3\n").unwrap();
+    let review_pin = commit(&compiler);
     fs::write(hgraph.join("version"), "1.2.3\n").unwrap();
     let first = commit(&hgraph);
     git(&hgraph, &["tag", "-a", "1.2.3", "-m", "release"]);
@@ -1468,7 +1472,12 @@ needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps"]
 "#
     ))
     .unwrap();
-    let build = |recipe: &Recipe, id: &str, step: &str, expected: &str| {
+    let build = |recipe: &Recipe, authority: SdkAuthority, id: &str, step: &str, expected: &str| {
+        let urls = |r: &Recipe| driver::git_urls(r, |repo| root.join(repo).display().to_string());
+        let mut git_urls = urls(recipe);
+        if let Active(active) = &authority {
+            git_urls.extend(urls(active));
+        }
         let job = root.join(id);
         fs::create_dir_all(job.join("tmp")).unwrap();
         fs::create_dir_all(job.join("build")).unwrap();
@@ -1493,11 +1502,11 @@ needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps"]
                 ..Default::default()
             },
             &Options {
-                active_recipe: id != "review",
+                sdk_authority: authority,
                 only: Some(vec![step.into()]),
                 log_dir: logs.clone(),
                 env: vec![("EXPECTED".into(), expected.into())],
-                git_urls: driver::git_urls(recipe, |repo| root.join(repo).display().to_string()),
+                git_urls,
                 ..Default::default()
             },
             &Cancel::default(),
@@ -1525,25 +1534,41 @@ needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps"]
             result.summary
         );
     };
-    build(&recipe, "skip", "lint", "");
+    build(&recipe, Current, "skip", "lint", "");
     assert!(ex.probe(&[]).unwrap().hgraph_sdk_tags.unwrap().is_empty());
-    build(&recipe, "review", "sdk", "reject:active recipe");
+    build(&recipe, ReadOnly, "review", "sdk", "reject:active recipe");
+    assert!(!sdk.exists());
     fs::write(checkout.join("HGRAPH_TAG"), "../x\n").unwrap();
     commit(&checkout);
-    build(&recipe, "attack", "sdk", "reject:numeric release");
+    build(&recipe, Current, "attack", "sdk", "reject:numeric release");
     fs::write(checkout.join("HGRAPH_TAG"), "1.2.3\r\n").unwrap();
     commit(&checkout);
     let key = "HGL_HGRAPH_SCRIPTS_TREE".to_owned();
     recipe.env.insert(key.clone(), "a".repeat(40));
-    build(&recipe, "changed", "sdk", "reject:tree mismatch");
+    build(&recipe, Current, "changed", "sdk", "reject:tree mismatch");
     recipe.env.insert(key, tree);
     recipe.steps[1].needs.push("git:compiler".into());
-    build(&recipe, "cold", "sdk", "1.2.3");
+    build(&recipe, Current, "cold", "sdk", "1.2.3");
     assert_eq!(ex.hgraph_inventory().unwrap()["1.2.3"], first);
+    let mut review = recipe.clone();
+    review.git_dependencies[0].rev = review_pin;
+    review.sources.clear();
+    review.env.remove("HGL_HGRAPH_SCRIPTS_TREE");
+    review
+        .env
+        .insert("HGL_HGRAPH_REPO".into(), "unavailable".into());
     recipe
         .env
         .insert("HGL_HGRAPH_TAG_FILE".into(), "compiler:HGRAPH_TAG".into());
-    build(&recipe, "pinned", "sdk", "1.2.4");
+    // Neither the review's tag selector nor its staged compiler names 1.2.4.
+    build(
+        &review,
+        Active(Box::new(recipe.clone())),
+        "review-cold",
+        "sdk",
+        "1.2.4",
+    );
+    build(&recipe, Current, "pinned", "sdk", "1.2.4");
     assert_eq!(
         ex.probe(&[]).unwrap().hgraph_sdk_tags.unwrap(),
         ["1.2.3".into(), "1.2.4".into()].into()
@@ -1553,5 +1578,11 @@ needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps"]
         .env
         .insert("HGL_HGRAPH_TAG_FILE".into(), "HGRAPH_TAG".into());
     fs::rename(hgraph, root.join("offline")).unwrap();
-    build(&recipe, "warm", "sdk", "1.2.3");
+    build(&recipe, Current, "warm", "sdk", "1.2.3");
+    review.steps[1].needs.pop();
+    review.git_dependencies.clear();
+    let lock = sdk.join(".hgraph-sdk-1.2.3.lock");
+    fs::remove_file(&lock).unwrap();
+    build(&review, ReadOnly, "review-warm", "sdk", "1.2.3");
+    assert!(!lock.exists(), "read-only selection created a writer lock");
 }

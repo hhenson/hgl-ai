@@ -568,6 +568,15 @@ impl Lane {
         let promoting = self.promoting.load(Ordering::SeqCst);
         let ready = self.conn.is_none()
             || (self.swept.load(Ordering::SeqCst) && (!promoting || self.busy() > 0));
+        let mut sdks: BTreeSet<_> = self.exec.sdk_names().into_iter().collect();
+        // Admission also considers configured keys. Suppress a broken local
+        // cache here as well as in the on-demand capabilities.
+        if self.exec.kind() == "local"
+            && probe.hgraph_sdk_tags.is_none()
+            && sdks.remove("hgraph-sdks")
+        {
+            sdks.remove("hgraph-deps");
+        }
         BuilderRecord {
             projected_bases: true,
             power: Default::default(),
@@ -614,7 +623,7 @@ impl Lane {
             free_gb: probe.free_gb,
             toolchains: probe.toolchains,
             missing_toolchains: probe.missing_toolchains,
-            sdks: Some(self.exec.sdk_names().into_iter().collect()),
+            sdks: Some(sdks),
             provisions: if probe.hgraph_sdk_tags.is_some() {
                 ["hgraph-sdks".to_owned(), "hgraph-deps".to_owned()].into()
             } else {
@@ -2819,12 +2828,6 @@ async fn execute_job(
         ));
     }
     s0.recipe_rev = Some(stored.revision);
-    // Explicit revisions can be review-only imports, and even an old active
-    // revision must not authorize a writer of the host's shared SDK cache.
-    let active_recipe = job.recipe_rev.is_none()
-        || (stored.key == hgl_ai_proto::build::recipe_key(&job.repo)
-            && stored.recipe.steps.iter().any(driver::needs_hgraph)
-            && matches!(store::recipe_get(bus, &job.repo, None).await, Ok(Some(current)) if current.revision == stored.revision));
     match store::verdict_exists(bus, job, stored.revision).await {
         Ok(true) => return Some(driver::not_run(s0, "gate verdict already recorded")),
         Ok(false) => {}
@@ -3026,8 +3029,35 @@ async fn execute_job(
             "HGL_AI_BUILD_COLD".into(),
             if job.cold { "1" } else { "0" }.into(),
         ));
+        let urls =
+            |recipe: &crate::Recipe| driver::git_urls(recipe, |repo| (settings.clone_url)(repo));
+        let mut git_urls = urls(&stored.recipe);
+        // An explicit revision selects the steps, never the cache writer.
+        // The release and compiler repos may be absent from the review.
+        use driver::SdkAuthority;
+        let sdk_authority = if !stored.recipe.steps.iter().any(driver::needs_hgraph) {
+            SdkAuthority::ReadOnly
+        } else if job.recipe_rev.is_none() {
+            SdkAuthority::Current
+        } else {
+            match store::recipe_get(bus, &job.repo, None).await {
+                Ok(Some(active))
+                    if active.revision == stored.revision && active.key == stored.key =>
+                {
+                    SdkAuthority::Current
+                }
+                Ok(Some(active))
+                    if active.recipe.steps.iter().any(driver::needs_hgraph)
+                        && active.recipe.hgraph_repo().is_some() =>
+                {
+                    git_urls.extend(urls(&active.recipe));
+                    SdkAuthority::Active(Box::new(active.recipe))
+                }
+                _ => SdkAuthority::ReadOnly,
+            }
+        };
         let opts = Options {
-            active_recipe,
+            sdk_authority,
             admission: lane
                 .step_pool
                 .as_ref()
@@ -3039,7 +3069,7 @@ async fn execute_job(
             trigger: crate::selection::job_trigger(job, ws.base_sha.clone()),
             gate: job.verdict.is_some(),
             env,
-            git_urls: driver::git_urls(&stored.recipe, |repo| (settings.clone_url)(repo)),
+            git_urls,
             cargo: lease
                 .as_ref()
                 .map(|lease| CargoPaths::BuilderLease((&lease.path).into())),
@@ -5310,6 +5340,41 @@ mod tests {
         let again = cache.reserve("demo", "pr/1", &ex).unwrap().unwrap();
         assert_eq!(again.path, path, "kept for the change's next build");
         assert!(again.warm());
+    }
+
+    #[test]
+    fn broken_sdk_prefixes_do_not_route_jobs_by_configured_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("sdk");
+        let ex = crate::exec::local::Local::new(
+            dir.path().join("builder"),
+            [
+                ("hgraph-sdks".into(), root.display().to_string()),
+                (
+                    "hgraph-deps".into(),
+                    root.join("deps").display().to_string(),
+                ),
+            ]
+            .into(),
+            Default::default(),
+        );
+        let lane = Lane::new(
+            "lab1".into(),
+            hgl_ai_proto::build::builder_inbox("lab1").unwrap(),
+            Arc::new(ex),
+            1,
+            dir.path().join("logs"),
+        );
+        let record = || {
+            *lane.probe.lock().unwrap() = lane.exec.probe(&[]).unwrap();
+            lane.record()
+        };
+        let keys = ["hgraph-sdks".to_string(), "hgraph-deps".to_string()].into();
+        assert_eq!(record().provisions, keys);
+        std::fs::write(root, "broken").unwrap();
+        let broken = record();
+        assert!(broken.provisions.is_empty());
+        assert_eq!(crate::request::serves(&broken, &keys), Some(false));
     }
 
     /// hgl-ai#1321: a builder's record shows the wait of its last jobs and no more than a

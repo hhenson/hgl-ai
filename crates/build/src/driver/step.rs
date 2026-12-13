@@ -48,7 +48,10 @@ impl StepContext<'_> {
 
     pub fn prepare(&self, index: usize, step: &Step) -> Result<StepSpec, HostError> {
         let exec = self.exec;
-        if super::needs_hgraph(step)
+        if step
+            .needs
+            .iter()
+            .any(|n| matches!(n.as_str(), "sdk:hgraph-sdks" | "sdk:hgraph-deps"))
             && let Some((tag, commit)) = &self.selected_sdk
             && exec.hgraph_inventory().as_ref().and_then(|m| m.get(tag)) != Some(commit)
         {

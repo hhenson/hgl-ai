@@ -171,6 +171,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   - Only the active recipe authorizes provisioning. `HGL_HGRAPH_TAG_FILE`
     selects `HGRAPH_TAG` in the checkout or `compiler:HGRAPH_TAG` in the
     compiler pin. The value must be three decimal numbers separated by dots.
+    With `--recipe-rev`, the requested revision supplies the steps. The active
+    recipe supplies all installer inputs, including its own compiler pin.
+    Without an active provisioner a review can select a marked SDK read-only.
+    Builders omit unusable SDK layouts from their advertised capabilities.
   - On a miss under the tag lock, the builder checks that the recipe's
     `git:compiler` commit belongs to main and that its `scripts/` tree matches
     `HGL_HGRAPH_SCRIPTS_TREE`. It exports those scripts and the peeled tag

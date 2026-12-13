@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use super::{Local, MacStepMode};
 use crate::Recipe;
-use crate::driver::Options;
+use crate::driver::{Options, SdkAuthority};
 use crate::exec::{Cancel, Executor, ResourceWait as Wait, Workspace};
 pub(super) use cache::Cache;
 use hgl_ai_proto::build::Platform;
@@ -82,37 +82,12 @@ struct Provision<'a> {
     cache: Cache,
 }
 
-pub(super) fn ensure(
+fn read_tag(
     local: &Local,
     ws: &Workspace,
     recipe: &Recipe,
-    opts: &Options,
     compiler: Option<&str>,
-    cancel: &Cancel,
-) -> Result<Option<(String, String)>, String> {
-    if !opts.active_recipe {
-        return Err("requires the active recipe".into());
-    }
-    let Some(cache) = Cache::configured(local) else {
-        // The step's needs check names the missing prefix for rerouting.
-        if local.sdk("hgraph-sdks").is_some() {
-            return Err(crate::request::missing_sdk_reason("hgraph-deps"));
-        }
-        return Ok(None);
-    };
-    let pin = recipe
-        .git_dependencies
-        .iter()
-        .find(|dep| dep.name == "compiler")
-        .ok_or("missing compiler pin")?;
-    if pin.repo != COMPILER {
-        return Err(format!("expected installer repository {COMPILER}"));
-    }
-    let tree = recipe
-        .env
-        .get("HGL_HGRAPH_SCRIPTS_TREE")
-        .ok_or("missing scripts tree pin")?;
-    hgl_ai_proto::check_head(tree).map_err(|_| "invalid scripts tree pin")?;
+) -> Result<String, String> {
     let text = match recipe.env.get("HGL_HGRAPH_TAG_FILE").map(String::as_str) {
         Some("HGRAPH_TAG") => read_file(&Path::new(&ws.src).join("HGRAPH_TAG"), 66)
             .map_err(|e| format!("reading HGRAPH_TAG: {e}"))?,
@@ -129,6 +104,81 @@ pub(super) fn ensure(
         .unwrap_or(&text);
     if !release(tag) {
         return Err("expected a numeric release in HGRAPH_TAG".into());
+    }
+    Ok(tag.to_owned())
+}
+
+pub(super) fn ensure(
+    local: &Local,
+    ws: &Workspace,
+    recipe: &Recipe,
+    opts: &Options,
+    compiler: Option<&str>,
+    cancel: &Cancel,
+) -> Result<Option<(String, String)>, String> {
+    let Some(cache) = Cache::configured(local) else {
+        // The step's needs check names the missing prefix for rerouting.
+        if local.sdk("hgraph-sdks").is_some() {
+            return Err(crate::request::missing_sdk_reason("hgraph-deps"));
+        }
+        return Ok(None);
+    };
+    let recipe = match &opts.sdk_authority {
+        SdkAuthority::ReadOnly => {
+            let tag = read_tag(local, ws, recipe, compiler)?;
+            let commit = cache
+                .inventory()
+                .and_then(|mut m| m.remove(&tag))
+                .ok_or_else(|| {
+                    format!("no marked SDK for {tag} and no active recipe authorizes installation")
+                })?;
+            return Ok(Some((tag, commit)));
+        }
+        SdkAuthority::Current => recipe,
+        SdkAuthority::Active(active) => active.as_ref(),
+    };
+    let pin = recipe
+        .git_dependencies
+        .iter()
+        .find(|dep| dep.name == "compiler")
+        .ok_or("missing compiler pin")?;
+    if pin.repo != COMPILER {
+        return Err(format!("expected installer repository {COMPILER}"));
+    }
+    let tree = recipe
+        .env
+        .get("HGL_HGRAPH_SCRIPTS_TREE")
+        .ok_or("missing scripts tree pin")?;
+    hgl_ai_proto::check_head(tree).map_err(|_| "invalid scripts tree pin")?;
+    // A review's mirror can point at a different compiler. Give the active
+    // pin a private namespace so the review's steps still get their own pin.
+    let tag = if matches!(opts.sdk_authority, SdkAuthority::Active(_))
+        && recipe
+            .env
+            .get("HGL_HGRAPH_TAG_FILE")
+            .is_some_and(|s| s == "compiler:HGRAPH_TAG")
+    {
+        let scratch = tempfile::tempdir_in(&ws.tmp).map_err(|e| e.to_string())?;
+        let mut private = ws.clone();
+        private.tmp = scratch.path().display().to_string();
+        let url = opts
+            .git_urls
+            .get(COMPILER)
+            .ok_or("missing configured compiler URL")?;
+        let mirror = local
+            .stage_git(&private, pin, url)
+            .map_err(|_| "could not stage the active compiler pin")?;
+        read_tag(local, ws, recipe, Some(&mirror))?
+    } else {
+        read_tag(local, ws, recipe, compiler)?
+    };
+    let tag = tag.as_str();
+    if let Some(commit) = cache.inventory().and_then(|mut m| m.remove(tag)) {
+        return Ok(Some((tag.to_owned(), commit)));
+    }
+    recipe.hgraph_repo().ok_or("missing HGL_HGRAPH_REPO")?;
+    if !recipe.sources.iter().any(|s| s.name == "date") {
+        return Err("no date source pin".into());
     }
     let job = Provision {
         local,

@@ -28,6 +28,46 @@ fn real_dir(dir: &Path) -> bool {
         && dir.canonicalize().is_ok_and(|resolved| resolved == dir)
 }
 
+// Resolve OS aliases in the existing ancestors, preserving missing components
+// for first use. Never follow the final component of a configured prefix.
+fn existing_ancestor(path: &Path) -> io::Result<&Path> {
+    for ancestor in path.ancestors() {
+        match ancestor.symlink_metadata() {
+            Ok(_) => return Ok(ancestor),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::other("missing SDK parent"))
+}
+
+fn prefix(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+    {
+        return None;
+    }
+    let parent = existing_ancestor(path.parent()?).ok()?;
+    Some(
+        parent
+            .canonicalize()
+            .ok()?
+            .join(path.strip_prefix(parent).ok()?),
+    )
+}
+
+fn writable_dir_or_missing(path: &Path) -> io::Result<()> {
+    use rustix::fs::{Access, access};
+    let dir = existing_ancestor(path)?;
+    if !real_dir(dir) {
+        return Err(io::Error::other("invalid SDK directory"));
+    }
+    access(dir, Access::WRITE_OK | Access::EXEC_OK)?;
+    Ok(())
+}
+
 fn stamp(dir: &Path, tag: &str, deps: &Path) -> Option<String> {
     if !real_dir(dir) {
         return None;
@@ -66,8 +106,8 @@ pub struct Cache {
 impl Cache {
     pub fn configured(local: &Local) -> Option<Self> {
         Some(Self {
-            root: local.sdk("hgraph-sdks")?.into(),
-            deps: local.sdk("hgraph-deps")?.into(),
+            root: prefix(Path::new(&local.sdk("hgraph-sdks")?))?,
+            deps: prefix(Path::new(&local.sdk("hgraph-deps")?))?,
         })
     }
 
@@ -100,7 +140,8 @@ impl Cache {
     }
 
     pub fn inventory(&self) -> Option<BTreeMap<String, String>> {
-        if !self.deps_ready() {
+        self.validate_layout().ok()?;
+        if !self.root.try_exists().ok()? || !self.deps_ready() {
             return Some(BTreeMap::new());
         }
         Some(
@@ -167,19 +208,34 @@ impl Cache {
         Ok(())
     }
 
-    fn prepare(&self) -> io::Result<()> {
-        fs::create_dir_all(&self.root)?;
+    // Shared by the read-only probe and the writer. A missing prefix is
+    // provisionable only when its closest existing ancestor is usable.
+    fn validate_layout(&self) -> io::Result<()> {
         let staging = self.stage_root()?;
-        fs::create_dir_all(&staging)?;
-        if !real_dir(&self.root)
-            || !real_dir(&staging)
-            || self.deps == self.root
-            || self.root.starts_with(&self.deps)
+        if self.root.starts_with(&self.deps)
             || staging.starts_with(&self.deps)
             || self.deps.starts_with(&staging)
+            || self
+                .deps
+                .strip_prefix(&self.root)
+                .ok()
+                .and_then(|p| p.iter().next())
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(PREFIX))
         {
             return Err(io::Error::other("invalid or overlapping SDK directories"));
         }
+        writable_dir_or_missing(&self.root)?;
+        writable_dir_or_missing(&staging)?;
+        writable_dir_or_missing(&self.deps)?;
+        Ok(())
+    }
+
+    fn prepare(&self) -> io::Result<()> {
+        self.validate_layout()?;
+        fs::create_dir_all(&self.root)?;
+        fs::create_dir_all(self.stage_root()?)?;
+        self.validate_layout()?;
         Ok(())
     }
 
@@ -313,6 +369,73 @@ mod tests {
             ),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn probes_allow_aliased_parents_but_never_linked_prefixes() {
+        let (tmp, c) = fixture();
+        let alias = tmp.path().join("alias");
+        let parent = c.root.parent().unwrap();
+        symlink(parent, &alias).unwrap();
+        let local = Local::new(
+            tmp.path().into(),
+            [
+                (
+                    "hgraph-sdks".into(),
+                    alias.join("sdk").display().to_string(),
+                ),
+                (
+                    "hgraph-deps".into(),
+                    alias.join("sdk/deps").display().to_string(),
+                ),
+            ]
+            .into(),
+            Default::default(),
+        );
+        let resolved = Cache::configured(&local).unwrap();
+        assert_eq!(resolved.root, c.root);
+        assert_eq!(resolved.deps, c.deps);
+        assert_eq!(local.hgraph_inventory(), Some(BTreeMap::new()));
+        assert!(!c.root.exists(), "a probe created the missing root");
+        let outside = parent.join("outside");
+        fs::create_dir(&outside).unwrap();
+        for path in [&c.root, &c.stage_root().unwrap(), &c.deps] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            symlink(&outside, path).unwrap();
+            assert!(local.hgraph_inventory().is_none());
+            assert!(c.prepare().is_err());
+            fs::remove_file(path).unwrap();
+        }
+        tools(&c);
+        write(&c, &c.sdk(TAG));
+        resolved.startup().unwrap();
+        assert_eq!(local.hgraph_inventory().unwrap()[TAG], SHA);
+    }
+
+    #[test]
+    fn cannot_offer_a_broken_or_overlapping_cache() {
+        let (_tmp, mut c) = fixture();
+        fs::write(&c.root, "file").unwrap();
+        assert!(c.inventory().is_none());
+        fs::remove_file(&c.root).unwrap();
+        fs::create_dir(&c.root).unwrap();
+        let original = fs::metadata(&c.root).unwrap().permissions();
+        let mut readonly = original.clone();
+        readonly.set_readonly(true);
+        fs::set_permissions(&c.root, readonly).unwrap();
+        let inventory = c.inventory();
+        fs::set_permissions(&c.root, original).unwrap();
+        assert!(inventory.is_none());
+        for path in [
+            c.root.clone(),
+            c.root.parent().unwrap().into(),
+            c.stage_root().unwrap().join("deps"),
+            c.sdk(TAG).join("deps"),
+        ] {
+            c.deps = path;
+            assert!(c.inventory().is_none());
+            assert!(c.prepare().is_err());
+        }
     }
 
     #[test]
