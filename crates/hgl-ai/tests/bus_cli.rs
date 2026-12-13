@@ -201,6 +201,7 @@ impl Hub {
         c.arg("--config")
             .arg(&self.config)
             .args(args)
+            .env("XDG_CONFIG_HOME", self.dir.0.join("xdg"))
             // These tests are the tool outside a bridge turn, even when the suite runs
             // inside one (hgl-ai#475).
             .env_remove("HGL_AI_SEAT")
