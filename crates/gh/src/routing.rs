@@ -1628,7 +1628,7 @@ impl<'a, G: Gh, J: Judgement> Coordinator<'a, G, J> {
         }
     }
     /// Watch both destinations without taking deliveries from either seat.
-    pub async fn watch_readys(&self) {
+    pub async fn watch_readys(&self, notes_read: &tokio::sync::Notify) {
         let s = self.settings;
         let bus = self.bus;
         if s.coord_seat.is_reserved() {
@@ -1639,7 +1639,9 @@ impl<'a, G: Gh, J: Judgement> Coordinator<'a, G, J> {
         loop {
             if let Err(e) = ready::next(s, bus, &mut after, retry).await {
                 tracing::warn!("waiting for Ready notes: {e}");
-                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                // Resume when the task index can read the notes stream again.
+                // Keep our position so a Ready published during recovery wakes us.
+                notes_read.notified().await;
                 continue;
             }
             let _unit = hgl_ai_bus::upgrade::work().unit().await;
