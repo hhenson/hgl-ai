@@ -14,6 +14,7 @@ export RELEASE_TARGETS='x86_64-unknown-linux-musl aarch64-apple-darwin'
 export RELEASE_COMMIT=0123456789abcdef0123456789abcdef01234567
 export GITHUB_REF_TYPE=tag GITHUB_REF_NAME=$VERSION GITHUB_EVENT_NAME=push GITHUB_RUN_ID=500 GITHUB_RUN_ATTEMPT=1
 export GITHUB_WORKFLOW_REF="$GITHUB_REPOSITORY/.github/workflows/release.yml@refs/tags/$VERSION"
+export GITHUB_REF="refs/tags/$VERSION" BUILD_RUN=''
 export GITHUB_SERVER_URL=https://github.example GITHUB_API_URL=https://api.example
 export GH_TOKEN=repo-token TAP_APP_TOKEN=tap-token
 musl=x86_64-unknown-linux-musl
@@ -44,8 +45,20 @@ chmod +x "$bin"
   for t in $musl $darwin; do sha256sum "hgl-ai-$VERSION-$t.tar.gz" > "hgl-ai-$VERSION-$t.tar.gz.sha256"; done
   rm -r "hgl-ai-$VERSION-$musl"
 )
-files=("hgl-ai-$VERSION-$musl.tar.gz" "hgl-ai-$VERSION-$musl.tar.gz.sha256"
-  "hgl-ai-$VERSION-$darwin.tar.gz" "hgl-ai-$VERSION-$darwin.tar.gz.sha256")
+files=()
+for t in $musl $darwin; do
+  archive="hgl-ai-$VERSION-$t.tar.gz"
+  files+=("$archive" "$archive.sha256" "$archive.sigstore.json")
+done
+# Scripted proof binds the digest and full ref. The last field identifies the build.
+bundles() {
+  local t archive
+  for t in $musl $darwin; do
+    archive="$dist/hgl-ai-$VERSION-$t.tar.gz"
+    printf '%s %s %s\n' "$(sha "$archive")" "$1" "$2" > "$archive.sigstore.json"
+  done
+}
+: > "$root/empty"
 bottle_name="hgl-ai-$VERSION.arm64_tahoe.bottle.tar.gz"
 printf 'bottle\n' > "$root/bottle"
 printf 'other bytes\n' > "$root/other"
@@ -73,7 +86,8 @@ put_asset() {
     digest="\"sha256:$(sha "$2")\""
   fi
   jq -c --arg name "$1" --argjson id "$id" --arg state "${3:-uploaded}" --argjson digest "$digest" \
-    '. + [{id: $id, name: $name, state: $state, digest: $digest}]' "$STUB/assets" > "$STUB/assets.new"
+    --argjson size "$(wc -c < "$STUB/blobs/$id")" \
+    '. + [{id: $id, name: $name, state: $state, digest: $digest, size: $size}]' "$STUB/assets" > "$STUB/assets.new"
   mv "$STUB/assets.new" "$STUB/assets"
 }
 export -f put_asset
@@ -145,6 +159,18 @@ stub_api() {
 gh() {
   local method='' path='' accept='' query='' fields=()
   printf '%s\n' "$*" >> "$STUB/calls"
+  if [[ $1 == attestation ]]; then
+    local archive=$3 digest ref run
+    [[ $# == 13 && $2 == verify && $4 == --bundle && $5 == "$archive.sigstore.json" &&
+       $6 == --repo && $7 == "$GITHUB_REPOSITORY" && $8 == --cert-identity &&
+       $9 == "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/.github/workflows/release.yml@$GITHUB_REF" &&
+       ${10} == --source-ref && ${11} == "$GITHUB_REF" &&
+       ${12} == --cert-oidc-issuer && ${13} == https://token.actions.githubusercontent.com ]] ||
+      { stub_fail "$@"; return; }
+    read -r digest ref run < "$5" || return 1
+    [[ $digest == "$(sha "$archive")" && $ref == "$GITHUB_REF" && -n $run ]]
+    return
+  fi
   if [[ $1 == release ]]; then stub_release "${@:2}"; return; fi
   [[ $1 == api ]] || { stub_fail "$@"; return; }
   shift
@@ -190,7 +216,16 @@ draft_with() { reset; put_release true; while (($#)); do put_asset "$1" "$2" ${3
 published_all() {
   reset; put_release false
   local f
-  for f in "${files[@]}"; do put_asset "$f" "$dist/$f"; done
+  for f in "${files[@]}"; do
+    if [[ $f == "${files[5]}" ]]; then
+      case ${1:-present} in
+        missing) continue ;;
+        empty) put_asset "$f" "$root/empty"; continue ;;
+        starter) put_asset "$f" '' starter; continue ;;
+      esac
+    fi
+    put_asset "$f" "$dist/$f"
+  done
 }
 uploads() { local f; for f in "$@"; do echo "release upload $f"; done; }
 # A run of this workflow at R on the tag: run ID [BUILD_CONCLUSION] [ARTIFACTS_EXPIRED]
@@ -212,68 +247,158 @@ grep -Fqx '  group: release-${{ github.ref }}' .github/workflows/release.yml || 
 pass 'a run by push and one by hand for one tag share one concurrency group (the ref alone, no cancel)'
 ! grep -rn 'TAP_TOKEN' .github/workflows ci --exclude=test-release.sh || die 'TAP_TOKEN is still read'
 pass 'TAP_TOKEN is not read by the workflow or its scripts'
+awk '
+  /^  [a-z]+:$/ { job = $1 }
+  /id-token: write/ { if (job != "build:") exit 1; oidc++ }
+  /attestations: write/ { if (job != "build:") exit 1; grants++ }
+  /uses: actions\/attest@/ { if (job != "build:") exit 1; sign++ }
+  /run: bash ci\/verify-release.sh/ { if (job != "verify:") exit 1; verify++ }
+  END { if (oidc != 1 || grants != 1 || sign != 1 || verify != 1) exit 1 }
+' .github/workflows/release.yml || die 'unexpected attestation job or permissions'
+pass 'only build can attest and verify checks the downloaded build'
+
+## Verification, including adoption of a run on a same-named branch.
+reset
+bundles "refs/heads/$VERSION" 401
+GITHUB_REF="refs/heads/$VERSION" run verify-release.sh
+[[ $(grep -c '^attestation verify ' "$STUB/calls") == 2 ]] || die 'did not verify both targets'
+pass 'a manual branch build verifies against its branch'
+reset
+BUILD_RUN=401 run verify-release.sh 1
+has "Adopted run 401"
+has "delete that run's build artifacts and re-run all jobs"
+[[ ! -s $GITHUB_OUTPUT ]] || die 'verified a branch bundle on the tag'
+pass 'a branch named like the tag cannot supply a tag build, and the error explains recovery'
+
+reset
+bundles "$GITHUB_REF" 401
+cp "$dist/${files[1]}" "$dist/${files[4]}"
+run verify-release.sh 1
+has "Checksum verification failed for ${files[3]}"
+(cd "$dist" && sha256sum "${files[3]}" > "${files[4]}")
+pass 'a sidecar naming another valid archive cannot verify this one'
+cp "$dist/${files[2]}" "$dist/${files[5]}"
+BUILD_RUN=401 run verify-release.sh 1
+has "Build provenance verification failed for ${files[3]}"
+pass 'verification rejects a bundle for the other archive'
+rm "$dist/${files[5]}"
+for condition in missing empty; do
+  if [[ $condition == empty ]]; then : > "$dist/${files[5]}"; fi
+  BUILD_RUN=401 run verify-release.sh 1
+  has "Missing or empty ${files[5]}"
+  has 'Adopted run 401'
+  pass "verification refuses the last target when its bundle is $condition"
+done
+bundles "$GITHUB_REF" 401
+BUILD_RUN=401 run verify-release.sh
+VERIFIED_MANIFEST=$(sed '1d;$d' "$GITHUB_OUTPUT")
+export VERIFIED_MANIFEST
+[[ $VERIFIED_MANIFEST == "$(cd "$dist" && sha256sum "${files[@]}")" ]] || die 'wrong verified files'
+pass 'a tag verifies all three files per target from the adopted run'
 
 ## Publish (ci/publish-release.sh): the preflight changes nothing unless all passes.
 reset
-run publish-release.sh
+bundles "$GITHUB_REF" 500
+run publish-release.sh 1
+has 'Release files differ from the verified build'
+[[ ! -s $STUB/calls ]] || die 'changed download reached publication'
+pass 'a different bundle on the second download stops publication'
+bundles "$GITHUB_REF" 401
+
+# Exercise every publication state with a missing, empty and intact local bundle.
+publish() {
+  local file="$dist/${files[5]}" condition
+  mv "$file" "$root/saved"
+  for condition in missing empty; do
+    if [[ $condition == empty ]]; then : > "$file"; fi
+    cp "$STUB/calls" "$root/before-calls"
+    run publish-release.sh 1
+    has 'Missing or empty attestation bundle'
+    cmp -s "$root/before-calls" "$STUB/calls" || die 'incomplete build reached publication'
+    pass "publication stops before any GitHub call when the bundle is $condition (line ${BASH_LINENO[0]})"
+  done
+  mv "$root/saved" "$file"
+  run publish-release.sh "$@"
+}
+
+published_all missing
+put_release true
+add_run 401
+run release-plan.sh
+plan_is false false 401
+publish
+log_is "release upload ${files[5]}
+release edit --draft=false"
+cmp -s "$STUB/blobs/105" "$dist/${files[5]}" || die 'lost the adopted bundle'
+pass 'a draft with archives and sidecars is finished with just the missing bundle from run 401'
+
+published_all empty
+put_release true
+publish 1
+has "Release asset ${files[5]} differs"
+log_is ''
+pass 'an empty uploaded bundle conflicts and leaves the draft untouched'
+
+reset
+publish
 log_is "release create
 $(uploads "${files[@]}")
 release edit --draft=false"
 pass 'a tag with no release: the run publishes every asset once'
 
 draft_with "${files[0]}" "$dist/${files[0]}" '' "${files[1]}" '' starter
-run publish-release.sh
+publish
 log_is "DELETE repos/$GITHUB_REPOSITORY/releases/assets/101
 $(uploads "${files[@]:1}")
 release edit --draft=false"
 pass 'a draft holding only the first archive (and a starter) is finished: starter replaced, only missing ones uploaded'
 : > "$STUB/log"
-run publish-release.sh
+publish
 log_is ''
 has 'nothing to change'
 pass 'a re-run of the finished release changes nothing'
 
 draft_with "${files[0]}" "$root/other" ''
 cp "$STUB/assets" "$root/before"
-run publish-release.sh 1
+publish 1
 has "::error::Release asset ${files[0]} differs from the verified package."
 log_is ''
 cmp -s "$STUB/assets" "$root/before" || die 'assets changed'
 pass 'a draft with a conflicting digest fails, alerts and is unchanged'
 
 draft_with "${files[1]}" "$root/other" ''
-run publish-release.sh 1
+publish 1
 has "::error::Release asset ${files[1]} differs"
 log_is ''
 pass 'a draft with a conflicting sidecar and a missing archive fails before the archive is uploaded'
 
 draft_with "${files[0]}" '' starter "${files[1]}" "$root/other" ''
 cp "$STUB/assets" "$root/before"
-run publish-release.sh 1
+publish 1
 has "::error::Release asset ${files[1]} differs"
 log_is ''
 cmp -s "$STUB/assets" "$root/before" || die 'assets changed'
 pass 'a draft with a starter and a conflicting sidecar: the preflight fails and both are untouched'
 
 published_all
-run publish-release.sh
+publish
 log_is ''
 pass 'a run on a published release with the verified assets ends green and changes nothing'
 
 reset; put_release false
-run publish-release.sh 1
+publish 1
 [[ $out == "::error::Release $VERSION is published with no assets. Run the command below to delete the release and keep the tag, then re-run the failed jobs.
 gh release delete $VERSION --yes --repo $GITHUB_REPOSITORY" ]] || die "$out"
 pass 'an empty published release prints the tag-preserving recovery command'
 
 reset; put_release false; put_asset other.tar.gz "$root/other"
-run publish-release.sh 1
+publish 1
 has "::error::Published release $VERSION lacks"
 log_is ''
 pass 'a published release lacking the verified assets fails and changes nothing'
 
 reset; echo 89abcdef0123456789abcdef0123456789abcdef > "$STUB/tag"
-run publish-release.sh 1
+publish 1
 has 'no longer points to the verified commit'
 log_is ''
 pass 'a tag moved off R publishes nothing'
@@ -285,12 +410,25 @@ plan_is true false ''
 log_is ''
 pass 'a published release whose assets match their sidecars: build and publish are skipped as done'
 
-published_all
-cp "$root/other" "$STUB/blobs/101"
-run release-plan.sh 1
-has "::error::Release $VERSION holds 4 assets"
-log_is ''
-pass 'a published release whose archive does not match its sidecar is not skipped as done (and with no build run, fails)'
+for condition in missing empty starter; do
+  published_all "$condition"
+  add_run 401
+  run release-plan.sh
+  plan_is false false 401
+  publish 1
+  has "${files[5]}"
+  log_is ''
+  pass "published release remains incomplete and unchanged when the bundle is $condition"
+done
+
+for condition in present missing empty; do
+  published_all "$condition"
+  cp "$root/other" "$STUB/blobs/101"
+  run release-plan.sh 1
+  has "::error::Release $VERSION holds $(jq length "$STUB/assets") assets"
+  log_is ''
+  pass "a mismatched archive and sidecar with bundle $condition and no build run fails"
+done
 
 draft_with "${files[0]}" "$dist/${files[0]}" ''
 add_run 398 success true
@@ -356,7 +494,7 @@ pass 'a manual start on a branch builds and verifies without asking GitHub'
 
 ## Tap (ci/release-tap.sh): run from the tagged checkout.
 tap_ready() {
-  published_all
+  published_all "$tap_bundle"
   put_asset "$bottle_name" "$root/bottle"
 }
 rendered() { { echo "formula $VERSION"; cat "$dist"/*.sha256; } > "$1"; }
@@ -379,6 +517,8 @@ stanza "$root/bad-stanza.rb" "$(sha "$root/other")"
 { cat "$root/exact.rb"; echo '  # edited'; } > "$root/edited.rb"
 { echo 'formula changed'; } > "$root/changed.rb"
 
+for tap_bundle in present missing empty; do
+echo "Tap checks with bundle $tap_bundle"
 tap_ready
 run release-tap.sh
 log_is "POST $t/git/refs
@@ -428,6 +568,7 @@ run release-tap.sh 1
 has '::error::2 tap pull requests'
 log_is ''
 pass 'more than one tap pull request fails and alerts'
+done
 
 draft_with "${files[0]}" "$dist/${files[0]}" ''
 run release-tap.sh 1

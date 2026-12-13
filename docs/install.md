@@ -135,7 +135,8 @@ hgl-ai gh bump hgl-ai
 The second command authorises the release. It opens the version PR and waits
 for the landing gate. Direct releases tag the verified merge commit. Releases
 back from a fork follow the publication steps below. It waits for the tag workflows, checks each published archive's
-SHA-256 against its sidecar, and verifies the tap PR against the formula
+SHA-256 against its sidecar, requires every configured companion to be uploaded
+and nonempty, and verifies the tap PR against the formula
 template from that commit. Direct releases report the commit, assets and tap PR
 in the status digest. Fork publication prints the results and saves them in the journal. Use `--merge tap` on the initial invocation to merge that target
 after its CI passes, or `--merge-tap` when there is one tap target. The tap job mints its
@@ -213,13 +214,24 @@ bump lands, close the obsolete bump PR and rerun to plan from the new base.
 An open `release-blocker` issue or PR, or an active release workflow, defers
 a new release. Resolve the blocker or wait for the run to finish.
 
+### Release recovery
+
 The [Release workflow](../.github/workflows/release.yml) builds the Linux x86_64
-and arm64 and macOS arm64 archives, verifies their SHA-256 sidecars, and checks
-the Homebrew formula. Runs of one tag never overlap. Each tag run first asks GitHub
-(`ci/release-plan.sh`): a published release whose assets match their sidecars skips
-building and publishing; an earlier run at the tag's commit with a successful build and
-live artifacts is adopted, so one tag is built once; otherwise it builds, unless the
-draft already holds assets. Publishing checks every asset already in the draft before
+and arm64 and macOS arm64 archives. Each build uploads its archive, SHA-256
+sidecar and signed build provenance in `hgl-ai-VERSION-TARGET.tar.gz.sigstore.json`.
+The [verification step](../ci/verify-release.sh) checks the checksum and the
+Sigstore bundle before running the packaged binary to render the Homebrew formula.
+The Mac helper needs the bundle from this repository's Release workflow at
+`refs/tags/VERSION`, with that source ref and the GitHub Actions OIDC issuer.
+Homebrew uses the archive checksum alone.
+
+Runs of one tag never overlap. A published release with matching sidecars and
+nonempty uploaded bundles skips building and publishing. Otherwise the plan
+adopts an earlier successful build at the tag's commit with its original bundles.
+If verification identifies a same-named branch build, delete the named run's build
+artifacts and re-run all jobs. A new build requires an empty or absent draft and
+no remaining eligible build. With a partial draft, preserve the original build
+and refer conflicts to the owner. Publishing checks every asset already in the draft before
 it changes any (`ci/publish-release.sh`). Every tag run ends with the tap step
 (`ci/release-tap.sh`): it opens the formula PR when there is none and checks one found,
 open or merged, for the rendered formula or that plus a verified bottle stanza. A manual
