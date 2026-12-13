@@ -29,6 +29,7 @@ impl Flow {
             "alpha".into(),
             ReviewPool {
                 seats: vec![Seat::new("r1").unwrap()],
+                review_window_minutes: 0,
                 ..Default::default()
             },
         );
@@ -1705,6 +1706,82 @@ async fn no_review_alert_survives_a_cursor_advance_and_a_controller_handoff() {
 }
 
 #[tokio::test]
+async fn prechecks_keep_the_first_review_window() {
+    let Some(mut f) = Flow::new(&[]).await else {
+        return;
+    };
+    f.settings
+        .review_pools
+        .get_mut("alpha")
+        .unwrap()
+        .review_window_minutes = 10;
+    f.settings
+        .gates
+        .entry("alpha".into())
+        .or_default()
+        .small_lines = 0;
+    let seq = f.ready("unit tests").await;
+    let fx = f.fixture();
+    let pass = async |stamp: &str| {
+        fx.run(crate::routing::round_at(
+            &fx.gh,
+            &fx.s,
+            &f.bus,
+            &f.infos,
+            hgl_ai_proto::parse_stamp(stamp).unwrap(),
+        ))
+        .await
+        .unwrap();
+    };
+    pass("20261213T120000Z").await;
+    let checkpoint = f.bus.state_get("coord.routing").await.unwrap().unwrap();
+    let state: Value = serde_json::from_str(&checkpoint.value).unwrap();
+    assert_eq!(state["sets"]["alpha"]["members"][0]["seq"], seq);
+    assert!(state.get("waiting").is_none());
+    pass("20261213T121000Z").await;
+    pass("20261213T121100Z").await;
+    assert_eq!(
+        f.outputs(seq)
+            .await
+            .iter()
+            .filter(|n| n.kind == Kind::Review)
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_direct_ready_without_a_pool_or_mirror_has_one_reasoned_alert() {
+    let Some(mut f) = Flow::new(&[]).await else {
+        return;
+    };
+    f.settings.review_pools.clear();
+    let mut note = f.ready_note(HEAD, "private text");
+    note.recipient = f.settings.controller.clone();
+    note.created_at = "20261213T120000Z".into();
+    let seq = f.bus.send(&note).await.unwrap().seq;
+    f.comments.clear();
+    let fx = f.fixture();
+    for stamp in ["20261213T121500Z", "20261213T122500Z"] {
+        fx.run(crate::routing::round_at(
+            &fx.gh,
+            &fx.s,
+            &f.bus,
+            &f.infos,
+            hgl_ai_proto::parse_stamp(stamp).unwrap(),
+        ))
+        .await
+        .unwrap();
+    }
+    let alerts = f.outputs(seq + 1).await;
+    assert_eq!(alerts.len(), 1, "{alerts:?}");
+    assert_eq!(alerts[0].issue, 7);
+    assert_eq!(alerts[0].head.as_deref(), Some(HEAD));
+    assert!(alerts[0].body.contains("no review pool"));
+    assert!(!alerts[0].body.contains("private text"));
+}
+
+#[tokio::test]
 async fn watchdog_reports_a_parked_ready_without_a_bot_deadline() {
     let Some(mut f) = Flow::new(&[]).await else {
         return;
@@ -1719,6 +1796,7 @@ async fn watchdog_reports_a_parked_ready_without_a_bot_deadline() {
     let outputs = f.outputs(seq).await;
     assert_eq!(outputs.len(), 1);
     assert!(outputs[0].body.contains("without a review request"));
+    assert!(outputs[0].body.contains("pre-check pending"));
 }
 
 #[tokio::test]

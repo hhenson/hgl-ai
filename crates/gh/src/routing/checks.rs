@@ -455,6 +455,8 @@ impl FindingState {
 }
 
 struct Job<'a, G> {
+    at_ready: bool,
+    set: Option<&'a sets::Plan>,
     gh: &'a G,
     s: &'a Settings,
     bus: &'a Bus,
@@ -542,6 +544,8 @@ impl<G: Gh> Job<'_, G> {
         merge_carried: &mut BTreeSet<u64>,
     ) -> Result<bool> {
         let Self {
+            at_ready,
+            set,
             gh,
             s,
             bus,
@@ -631,6 +635,11 @@ impl<G: Gh> Job<'_, G> {
         let (id, ready) = comments.snapshot(s, head, seq);
         if id == 0 && comments.withdrawn(s, seq, &item.note.created_at) {
             return Ok(true);
+        }
+        // The author gets the comment header only after publishing the note.
+        // Let the scheduled pass enforce a missing mirror, never the event racing it.
+        if at_ready && id == 0 {
+            return Ok(false);
         }
         if let Some((_, c)) = comments.ready(&s.note_authors, head, seq) {
             let signers = bot::ready_signers(std::slice::from_ref(c));
@@ -757,6 +766,19 @@ impl<G: Gh> Job<'_, G> {
         }
         let facts = Facts::load(bus, s, infos).await?;
         let action = facts.plan(gh, &item.note).await?;
+        let action = match set {
+            Some(plan) => facts.set_member(
+                &item.note,
+                &sets::Member {
+                    seq,
+                    pr,
+                    head: head.into(),
+                },
+                plan,
+                action,
+            ),
+            None => action,
+        };
         if let Action::Forward {
             ready: Some(route), ..
         } = &action
@@ -1208,17 +1230,21 @@ impl<G: Gh> Job<'_, G> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn drain(
-    gh: &impl Gh,
-    s: &Settings,
-    bus: &Bus,
-    infos: &[PrInfo],
-    lease: &LandLock,
+    route: &Route<'_, impl Gh>,
     judgement: &impl Judgement,
     c: &mut Checkpoint,
     revision: &mut u64,
 ) -> Result<()> {
+    let Route {
+        gh,
+        settings: s,
+        bus,
+        infos,
+        lease,
+        at_ready,
+        ..
+    } = *route;
     let mut error = None;
     let mut failed_prs = BTreeSet::new();
     for (seq, pr) in c.waiting.clone() {
@@ -1232,6 +1258,8 @@ pub(super) async fn drain(
                 continue;
             }
             let job = Job {
+                at_ready,
+                set: c.checked_sets.get(&seq),
                 gh,
                 s,
                 bus,
@@ -1267,6 +1295,7 @@ pub(super) async fn drain(
             }
         }
         c.waiting.remove(&seq);
+        c.checked_sets.remove(&seq);
         c.save(bus, lease, revision).await?;
         if c.digest.len() == ROUND_NOTES {
             c.flush(bus, s, lease, revision, false).await?;

@@ -1552,10 +1552,12 @@ async fn run_github_inner(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                         s: &s,
                         ahead: Default::default(),
                     };
+                    let routing = hgl_ai_gh::routing::Coordinator::new(&gh, &s, &bus, &judgement);
                     tokio::select! {
                         r = round => r.map_err(lift)?,
                         () = hgl_ai_gh::tasks::run(&bus) => {}
                         () = judgement.shadow_worker(&gh,&bus,&s) => {}
+                        () = Box::pin(routing.watch_readys()) => {}
                         () = at_ready::watch(&ports, &bus, &s, &sender) => {}
                     }
                 }

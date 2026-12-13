@@ -369,6 +369,28 @@ async fn round(gh: &FakeGh, s: &Settings, b: &Bus, forgejo: &Arc<Forgejo>) {
     );
 }
 
+/// The event reader is independent of inbox delivery and uses the scheduled
+/// round's checkpoint.
+async fn event(gh: &impl crate::exec::Gh, s: &Settings, b: &Bus, forgejo: &Arc<Forgejo>) {
+    let transport: Arc<dyn Transport> = forgejo.clone();
+    crate::forge::test_transport::CURRENT
+        .scope(transport, async {
+            crate::routing::ready::Wake::default()
+                .next(s, b)
+                .await
+                .unwrap();
+            Box::pin(crate::routing::Coordinator::new(gh, s, b, &()).route_ready())
+                .await
+                .unwrap();
+        })
+        .await;
+    assert!(
+        forgejo.unscripted().is_empty(),
+        "{:?}",
+        forgejo.unscripted()
+    );
+}
+
 async fn notes_since(b: &Bus, seq: u64, seats: &[&str]) -> Vec<Note> {
     let seats: Vec<Seat> = seats.iter().map(|s| seat(s)).collect();
     b.read_notes(&seats, seq, 20, Duration::ZERO)
@@ -429,6 +451,19 @@ async fn review_path(rules: Option<&str>) {
         &format!("[gpt] Ready: alpha#7 at {H1}\nmodel: gpt-test; unit tests\nPC-5: fixed in {H1}"),
     );
     let first = send(&b, &cfg, ready("alpha", H1)).await;
+    // A scheduled read that began before Ready must leave the new note alone.
+    Box::pin(
+        crate::routing::Coordinator::new(&gh, &s, &b, &()).route_through(
+            &[],
+            chrono::Utc::now(),
+            first - 1,
+        ),
+    )
+    .await
+    .unwrap();
+    event(&gh, &s, &b, &forgejo).await;
+    let requests = notes_since(&b, first, ALL).await;
+    assert_eq!(of_kind(&requests, Kind::Review).len(), 1);
     round(&gh, &s, &b, &forgejo).await;
     let notes = notes_since(&b, first, ALL).await;
     let reviews = of_kind(&notes, Kind::Review);
@@ -494,6 +529,13 @@ async fn review_path(rules: Option<&str>) {
         &format!("[gpt] Ready: alpha#7 at {H2}\nmodel: gpt-test; unit tests"),
     );
     let seq = send(&b, &cfg, ready("alpha", H2)).await;
+    event(&gh, &s, &b, &forgejo).await;
+    let requests = notes_since(&b, seq, ALL).await;
+    let request = of_kind(&requests, Kind::Review)[0];
+    let stamp = request.review.as_ref().unwrap();
+    assert_eq!(stamp.round, 2);
+    assert_eq!(stamp.earlier.as_deref(), Some(H1));
+    assert!(!stamp.findings.is_empty());
     round(&gh, &s, &b, &forgejo).await;
     let notes = notes_since(&b, seq, ALL).await;
     let reviews = of_kind(&notes, Kind::Review);
@@ -539,6 +581,44 @@ async fn review_path(rules: Option<&str>) {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn direct_ready_before_its_comment_survives_a_hold_and_racing_round() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (_, s) = fleet(&["alpha"], dir.path());
+    b.precheck_rules_set(&mechanical_rules(), 0).await.unwrap();
+    hosts_and_trees(&b, &["alpha"]).await;
+    let forgejo = Forgejo::new(&s.full("alpha"));
+    let gh = no_github();
+    let seq = b.send(&ready("alpha", H1)).await.unwrap().seq;
+    b.state_put(crate::state::KEY_HOLD, "2100-01-01T00:00:00Z")
+        .await
+        .unwrap();
+    event(&gh, &s, &b, &forgejo).await;
+    assert!(forgejo.calls().is_empty());
+    b.state_del(crate::state::KEY_HOLD).await.unwrap();
+    event(&gh, &s, &b, &forgejo).await;
+    let notes = notes_since(&b, seq, ALL).await;
+    assert!(of_kind(&notes, Kind::Review).is_empty());
+    assert!(of_kind(&notes, Kind::Sendback).is_empty());
+    assert!(forgejo.posted().is_empty());
+    forgejo.comment(
+        FLEET,
+        &format!("[gpt] Ready: alpha#7 at {H1}\nmodel: gpt-test; unit tests"),
+    );
+    let transport: Arc<dyn Transport> = forgejo.clone();
+    let router = crate::routing::Coordinator::new(&gh, &s, &b, &());
+    let retry =
+        crate::forge::test_transport::CURRENT.scope(transport, Box::pin(router.route_ready()));
+    let (result, ()) = tokio::join!(retry, Box::pin(round(&gh, &s, &b, &forgejo)));
+    result.unwrap();
+    round(&gh, &s, &b, &forgejo).await;
+    let notes = notes_since(&b, seq, ALL).await;
+    assert_eq!(of_kind(&notes, Kind::Review).len(), 1, "{notes:?}");
+    assert!(of_kind(&notes, Kind::Sendback).is_empty());
 }
 
 #[tokio::test]

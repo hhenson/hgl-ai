@@ -266,6 +266,18 @@ impl Fleet {
 /// Upper bound of the rendered fleet policy.
 pub const MAX_POLICY: usize = 8 << 10;
 
+/// Working repositories without an explicit review destination. A missing pool
+/// still falls back to the controller, but config check should flag the omission.
+pub fn missing_review_routes(cfg: &crate::Config) -> impl Iterator<Item = &str> {
+    let g = &cfg.github;
+    g.repos.iter().map(String::as_str).filter(|repo| {
+        !g.spec_repos.iter().any(|r| r == repo)
+            && g.review_pools
+                .get(*repo)
+                .is_none_or(|p| !p.manual && p.all_seats().next().is_none())
+    })
+}
+
 /// The fleet policy a headless controller reads (OWN-7): `[fleet]`, the pools and gates of
 /// `[github]` and the tick cadence of `[console]`. Owner-only actions and family rules are
 /// whole; the rest is cut to [`MAX_POLICY`], work preferences last.
@@ -315,11 +327,29 @@ pub fn render(cfg: &crate::Config) -> String {
         }
         s.push_str(".\n");
     }
+    let manual = cfg
+        .github
+        .repos
+        .iter()
+        .filter(|repo| !cfg.github.routes_notes(repo))
+        .map(|repo| text(repo))
+        .collect::<Vec<_>>();
+    if !manual.is_empty() {
+        let _ = writeln!(
+            s,
+            "- Reviews by hand via {}: {}.",
+            text(&cfg.github.controller),
+            manual.join(", ")
+        );
+    }
     if cfg.github.review_pools.is_empty() {
         s.push_str("- Reviewer pools: none; route every review by hand.\n");
     } else {
         s.push_str("- Reviewer pools:\n");
         for (repo, p) in &cfg.github.review_pools {
+            if !p.automatic(repo, &cfg.github.spec_repos) {
+                continue;
+            }
             let mut parts = Vec::new();
             for (name, v) in [
                 ("tier1", &p.tier1),
@@ -332,9 +362,6 @@ pub fn render(cfg: &crate::Config) -> String {
             }
             if !p.seats.is_empty() {
                 parts.push(format!("fallback {}", seats(&p.seats)));
-            }
-            if p.manual {
-                parts.push("manual".into());
             }
             let _ = writeln!(s, "  - {}: {}", text(repo), parts.join("; "));
         }
@@ -535,6 +562,34 @@ mod tests {
             toml::from_str(&format!("host = \"h\"\n{extra}")).map_err(|e| e.to_string())?;
         c.validate().map_err(|e| e.to_string())?;
         Ok(c)
+    }
+
+    #[test]
+    fn policy_names_the_controller_for_missing_and_manual_review_routes() {
+        let c = parse(
+            r#"
+[github]
+branch_prefix = "codex/"
+wrapper = "w"
+repos = ["app","manual","spec","empty","missing"]
+spec_repos = ["spec"]
+controller = "lead"
+[github.review_pools.app]
+tier2 = ["r1"]
+[github.review_pools.manual]
+manual = true
+[github.review_pools.empty]
+seats = []
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            missing_review_routes(&c).collect::<Vec<_>>(),
+            ["empty", "missing"]
+        );
+        let policy = render(&c);
+        assert!(policy.contains("Reviews by hand via lead: manual, spec, empty, missing."));
+        assert!(policy.contains("app: tier2 r1"));
     }
 
     #[test]

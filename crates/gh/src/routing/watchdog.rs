@@ -1,4 +1,4 @@
-//! Check standing GitHub Readys for a retained review request, independently of the cursor.
+//! Check standing Readys against retained requests, independently of the routing cursor.
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -6,62 +6,137 @@ use sha2::{Digest, Sha256};
 
 use super::*;
 
-const READY_ALERT_AFTER: Duration = Duration::from_secs(30 * 60);
+pub(super) const READY_ALERT_AFTER: Duration = Duration::from_secs(15 * 60);
 
 struct Waiting<'a> {
     pr: &'a PrInfo,
-    since: DateTime<Utc>,
     issue: u64,
-    alert_id: String,
+    authors: Vec<Seat>,
+    comment: Option<DateTime<Utc>>,
+    source: Option<(u64, DateTime<Utc>)>,
+    handoff: Option<ReadyHandoff>,
+    sent_back: Option<DateTime<Utc>>,
 }
 
 impl<'a> Waiting<'a> {
-    fn new(pr: &'a PrInfo, now: DateTime<Utc>, age: Duration, s: &Settings) -> Option<Self> {
+    fn new(pr: &'a PrInfo, trees: &[TreeRecord]) -> Option<Self> {
         let row = &pr.row;
-        if row.draft
-            || pr.base != "main"
-            || pr.note != Some(NoteState::Ready)
-            || !automatic(s, &row.repo)
+        if row.draft || pr.base != "main"
+            || matches!(pr.note, Some(NoteState::Approved | NoteState::Landed))
+            // The coordinator's unread-ready queue already reports malformed headers.
+            || pr.unread_ready.is_some()
             || hgl_ai_proto::build::check_repo(&row.repo).is_err()
             || hgl_ai_proto::check_head(&row.head).is_err()
         {
             return None;
         }
-        let since = crate::table::parse_time(pr.ready_at.as_deref()?)?;
-        if (now - since).to_std().ok()? < age {
-            return None;
-        }
-        let key = format!("{}#{} {} {since}", row.repo, row.number, row.head);
-        let alert_id = format!("coord-ready-stalled-{}", hex::encode(Sha256::digest(key)));
-        Some(Self {
+        let issue = state::pr_task(trees, &row.repo, &pr.branch, row.number);
+        let authors = Pull { pr, issue }.current_seats(trees);
+        let comment = pr
+            .ready_at
+            .as_deref()
+            .and_then(crate::table::parse_time)
+            .filter(|_| pr.note == Some(NoteState::Ready));
+        (comment.is_some() || !authors.is_empty()).then_some(Self {
             pr,
-            since,
-            issue: row.number,
-            alert_id,
+            issue,
+            authors,
+            comment,
+            source: None,
+            handoff: None,
+            sent_back: None,
         })
     }
 
-    fn resolved_by(&self, item: &Note, id: Option<&str>, s: &Settings) -> bool {
+    fn since(&self) -> Option<DateTime<Utc>> {
+        self.source
+            .map(|(_, at)| at)
+            .into_iter()
+            .chain(self.comment)
+            .min()
+    }
+
+    fn alert_id(&self, since: DateTime<Utc>) -> String {
         let row = &self.pr.row;
-        match item.kind {
-            Kind::Note => {
-                id == Some(&self.alert_id)
-                    && item.sender == s.coord_seat
-                    && item.recipient == s.controller
-                    && item.issue == row.number
-            }
-            Kind::Review => {
-                (item.sender == s.controller || item.sender == s.coord_seat)
-                    && item.issue == row.number
-            }
-            Kind::Sendback => {
-                (item.sender == s.controller || item.sender == s.coord_seat)
-                    && [row.number, self.issue].contains(&item.issue)
-                    && hgl_ai_proto::parse_stamp(&item.created_at)
-                        .is_some_and(|at| at >= self.since)
-            }
-            _ => false,
+        let key = format!("{}#{} {} {since}", row.repo, row.number, row.head);
+        format!("coord-ready-stalled-{}", hex::encode(Sha256::digest(key)))
+    }
+
+    fn reason(&self, s: &Settings, c: &Checkpoint) -> String {
+        let repo = &self.pr.row.repo;
+        if !automatic(s, repo) {
+            return if s
+                .review_pools
+                .get(repo)
+                .is_none_or(|p| !p.manual && p.all_seats().next().is_none())
+            {
+                "no review pool".into()
+            } else {
+                format!("manual review by {}", s.controller)
+            };
         }
+        if let Some(route) = &self.handoff {
+            return route.detail();
+        }
+        if let Some((seq, _)) = self.source {
+            if c.waiting.contains_key(&seq) {
+                return "pre-check pending".into();
+            }
+            if c.merge_wait.contains_key(&seq) {
+                return "merge review pending".into();
+            }
+            if c.sets
+                .get(repo)
+                .is_some_and(|set| set.members.iter().any(|m| m.seq == seq))
+            {
+                return "review set pending".into();
+            }
+        }
+        "not read as Ready".into()
+    }
+
+    fn resolved_by(&mut self, item: &StreamNote, id: Option<&str>, s: &Settings) -> bool {
+        let row = &self.pr.row;
+        let n = &item.note;
+        let by_router = n.sender == s.controller || n.sender == s.coord_seat;
+        match n.kind {
+            Kind::Ready if n.recipient == s.controller || n.recipient == s.coord_seat => {
+                if forwarded_from(id).is_some() {
+                    if let Some(h) = ReadyHandoff::from_header(n, row.number) {
+                        self.handoff = Some(h);
+                    }
+                } else if [row.number, self.issue].contains(&n.issue)
+                    && self.authors.contains(&n.sender)
+                    && let Some(at) = hgl_ai_proto::parse_stamp(&n.created_at)
+                    && self
+                        .pr
+                        .ready_cleared
+                        .as_deref()
+                        .and_then(crate::table::parse_time)
+                        .is_none_or(|cleared| cleared < at)
+                {
+                    self.source = Some((item.seq, at));
+                    self.handoff = None;
+                }
+            }
+            Kind::Note
+                if n.sender == s.coord_seat
+                    && n.recipient == s.controller
+                    && n.issue == row.number =>
+            {
+                return self
+                    .since()
+                    .into_iter()
+                    .chain(self.comment)
+                    .any(|at| id == Some(&self.alert_id(at)));
+            }
+            Kind::Review if by_router && n.issue == row.number => return true,
+            Kind::Sendback if by_router && [row.number, self.issue].contains(&n.issue) => {
+                self.sent_back = hgl_ai_proto::parse_stamp(&n.created_at);
+            }
+            _ => {}
+        }
+        false
     }
 }
 
@@ -73,9 +148,12 @@ pub(super) async fn alert(
     lease: &LandLock,
     now: DateTime<Utc>,
 ) -> Result<()> {
-    let age = READY_ALERT_AFTER;
+    if infos.is_empty() {
+        return Ok(());
+    }
+    let trees = bus.trees().await?;
     let mut waiting = BTreeMap::<_, BTreeMap<_, Vec<_>>>::new();
-    for w in infos.iter().filter_map(|pr| Waiting::new(pr, now, age, s)) {
+    for w in infos.iter().filter_map(|pr| Waiting::new(pr, &trees)) {
         let row = &w.pr.row;
         waiting
             .entry(row.repo.as_str())
@@ -87,15 +165,6 @@ pub(super) async fn alert(
     if waiting.is_empty() {
         return Ok(());
     }
-    let trees = bus.trees().await?;
-    for w in waiting
-        .values_mut()
-        .flat_map(BTreeMap::values_mut)
-        .flatten()
-    {
-        let pr = w.pr;
-        w.issue = state::pr_task(&trees, &pr.row.repo, &pr.branch, pr.row.number);
-    }
     let mut from = 1;
     while let (notes, Some(last)) = bus
         .read_note_history_page_with_ids(from, HISTORY_PAGE)
@@ -106,7 +175,7 @@ pub(super) async fn alert(
             if let (Some(repo), Some(head)) = (n.repo.as_deref(), n.head.as_deref())
                 && let Some(matches) = waiting.get_mut(repo).and_then(|prs| prs.get_mut(head))
             {
-                matches.retain(|w| !w.resolved_by(n, id.as_deref(), s));
+                matches.retain_mut(|w| !w.resolved_by(&item, id.as_deref(), s));
             }
         }
         if waiting
@@ -118,8 +187,20 @@ pub(super) async fn alert(
         }
         from = last + 1;
     }
+    let (c, _) = Checkpoint::load(bus).await?;
     let mut error = None;
     for w in waiting.values().flat_map(BTreeMap::values).flatten() {
+        let Some(since) = w.since() else { continue };
+        // A comment alone older than note retention can no longer be checked
+        // for a request or a previous report. Do not re-alert it on every expiry.
+        if now < since + READY_ALERT_AFTER
+            || (w.source.is_none() && now >= since + hgl_ai_bus::NOTES_MAX_AGE)
+            || w.sent_back.is_some_and(|at| at >= since)
+            || w.source
+                .is_some_and(|(seq, _)| c.merge_carried.contains(&seq))
+        {
+            continue;
+        }
         let (repo, pr, head) = (&w.pr.row.repo, w.pr.row.number, &w.pr.row.head);
         lease.confirm("rechecking stalled Ready PR").await?;
         let current =
@@ -148,20 +229,21 @@ pub(super) async fn alert(
         {
             continue;
         }
-        let minutes = age.as_secs() / 60;
+        let minutes = READY_ALERT_AFTER.as_secs() / 60;
         let mut note = Note::new(
             s.coord_seat.clone(),
             s.controller.clone(),
             Kind::Note,
             format!(
-                "[coord] Alert: {repo}#{pr} at {head} has been Ready for at least {minutes} minutes without a review request."
+                "[coord] Alert: {repo}#{pr} at {head} has been Ready for at least {minutes} minutes without a review request. Reason: {}.",
+                w.reason(s, &c)
             ),
         );
         note.repo = Some(repo.clone());
         note.issue = pr;
         note.head = Some(head.clone());
         lease.confirm("alerting on stalled Ready").await?;
-        let sent = bus.send_with_id(&note, &w.alert_id).await?;
+        let sent = bus.send_with_id(&note, &w.alert_id(since)).await?;
         if !sent.duplicate {
             tracing::warn!(%repo, pr, %head, "Ready has no review request");
         }

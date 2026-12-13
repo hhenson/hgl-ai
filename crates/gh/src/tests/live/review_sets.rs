@@ -160,6 +160,7 @@ impl Sets {
             "[codex] Ready",
         );
         n.repo = Some("alpha".into());
+        n.created_at = hgl_ai_proto::utc_stamp(at(0));
         n.issue = *issue;
         n.head = Some(self.heads[&pr].clone());
         self.b.send(&n).await.unwrap().seq
