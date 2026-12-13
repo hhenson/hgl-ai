@@ -403,7 +403,16 @@ impl LandingTrees {
     /// forge's profile header for HTTP(S), transport credentials for SSH, never GitHub's
     /// `token` (hgl-ai#1894, hgl-ai#1898).
     pub(crate) fn for_repo(s: &crate::Settings, repo: &str, token: Option<&str>) -> LandingTrees {
-        let url = s.clone_url_for(repo);
+        Self::for_url(s, repo, token, s.clone_url_for(repo))
+    }
+
+    /// The trees read from `url` using `repo`'s repository-scoped Git read credential.
+    pub(crate) fn for_url(
+        s: &crate::Settings,
+        repo: &str,
+        token: Option<&str>,
+        url: String,
+    ) -> LandingTrees {
         let auth = remote_fetch_auth(s, repo, token, &url).ok();
         LandingTrees {
             url,

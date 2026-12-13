@@ -1513,20 +1513,28 @@ async fn merge_carry_status<F: Forge>(
     if verdicts.get(head) == Some(&Verdict::Findings) {
         return Ok(carry_ask());
     }
-    if try_ordinary
-        && carry::from_remote(
+    if try_ordinary {
+        let auth = crate::builds::remote_fetch_auth(
+            s,
+            repo,
+            forge.git_read_token(),
+            &s.receipt_carry_url,
+        )?;
+        if carry::from_remote_declared_as(
             &s.receipt_carry_url,
             head,
             &[ahead],
             &verdicts,
-            forge.git_read_token(),
+            auth.git_read(),
             carry::Policy::Review,
+            &[],
         )
         .await
         .map_err(Error::Invalid)?
         .is_some()
-    {
-        return Ok(MergeCarry::Ordinary);
+        {
+            return Ok(MergeCarry::Ordinary);
+        }
     }
     if !try_same_patch {
         return Ok(carry_ask());
@@ -1619,9 +1627,7 @@ async fn same_patch_carry_status_with_forge<F: Forge>(
     if skip_local_verdicts_with_forge(forge, repo, main, head, &rules.verdicts_skip_paths).await? {
         return Ok(carry_ask());
     }
-    let projected = (repo == RECEIPT_CARRY_REPO).then_some(s.receipt_carry_url.as_str());
-    let trees =
-        crate::builds::LandingTrees::for_repo_or_local(s, repo, forge.git_read_token(), projected);
+    let trees = crate::builds::LandingTrees::for_url(s, repo, forge.git_read_token(), url);
     let mut states = Vec::with_capacity(rules.verdicts.len());
     for name in &rules.verdicts {
         let st = Box::pin(crate::builds::verdict_state_with(

@@ -8534,6 +8534,19 @@ async fn offline_reviewer_author_merged_car_across_compatible_advance_hands_off_
             1,
             "controller handoff sent once: {handoffs:?}"
         );
+        assert!(
+            handoffs[0]
+                .note
+                .body
+                .contains(&format!("route a full review at {head}")),
+            "replacement reviewer handoff must request a full round-1 review: {}",
+            handoffs[0].note.body
+        );
+        assert!(
+            !handoffs[0].note.body.contains("route a merge-only review"),
+            "replacement reviewer handoff must not request a merge-only review: {}",
+            handoffs[0].note.body
+        );
 
         // Next pass sees recorded review obligation and lets the failed car leave cleanly.
         let left = fx

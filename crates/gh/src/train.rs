@@ -3066,13 +3066,14 @@ pub async fn request_review<G: crate::exec::Gh>(
                 settings.controller.clone(),
                 Kind::Note,
                 format!(
-                    "[{}] Review handoff: {}#{} at {}\n\nOriginal reviewer {} for {} cannot be routed; route a merge-only review of the changes since {} before landing.\n",
+                    "[{}] Review handoff: {}#{} at {}\n\nOriginal reviewer {} for {} cannot be routed; route a full review at {} when the receiving reviewer is new to the PR (round 1), or a merge-only review of changes since {} if the prior reviewer becomes available.\n",
                     settings.controller_runtime,
                     repo,
                     car.pr,
                     car.head,
                     accepted.receipt.reviewer,
                     car.own,
+                    car.head,
                     car.own,
                 ),
             )
