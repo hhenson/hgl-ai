@@ -298,7 +298,8 @@ cargo test --locked -p hgl-ai-install --features integration-tests --lib -- \
 cargo test --locked -p hgl-ai --features integration-tests --bin hgl-ai -- \
   cmd::bridge::tests::a_failed_gh cmd::bridge::tests::a_gh_that_hangs cmd::bridge::tests::bad_json \
   cmd::bridge::tests::graphql_closing cmd::bridge::tests::merged_branch cmd::bridge::tests::open_branch \
-  cmd::bridge::tests::reused_branch cmd::bridge::tests::task_branch cmd::bridge::tests::task_pr_ \
+  cmd::bridge::tests::reused_branch cmd::bridge::tests::task_branch \
+  cmd::bridge::tests::task_pr_identifies cmd::bridge::tests::task_pr_tells \
   cmd::bridge::tests::the_blocking_lookup cmd::bridge::tests::the_title_from \
   cmd::gh::crossing::tests::client_sends_term cmd::gh::crossing::tests::installed_helper_executes \
   cmd::gh::crossing::tests::stale_recovery_requires cmd::gh::bump::tests::owner_client_binds \
