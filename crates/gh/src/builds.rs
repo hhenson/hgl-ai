@@ -1297,10 +1297,10 @@ async fn resolve(
                 "{id} is queued again with builder {label}, which takes no jobs"
             ));
         } else if let Some(d) = dispatch.as_ref() {
-            // A manual gate can retry a lost Ready job above, but must leave
-            // a live Ready dispatch at its original priority.
-            let builds =
-                builds.filter(|_| !d.at_ready || !matches!(requests, Requests::Manual(..)));
+            // A manual gate leaves a sent Ready job alone. Before publication
+            // it can finish the original dispatch with its ID and priority.
+            let manual_ready = d.at_ready && matches!(requests, Requests::Manual(..));
+            let builds = builds.filter(|_| !(manual_ready && d.sent));
             // A landing never waits behind a build asked at Ready (hgl-ai#1741): one not yet
             // started is cancelled and asked again as the landing's, ahead of them in the
             // builder's queue. One that has started is waited for as it is.
@@ -1349,7 +1349,7 @@ async fn resolve(
                     .find(|b| b.label == label)
                     .expect("live builder");
                 // Request landing priority when recovering a landing's intent.
-                let at_ready = (d.at_ready || d.asked_ahead) && builds.at_ready;
+                let at_ready = manual_ready || (d.at_ready || d.asked_ahead) && builds.at_ready;
                 let mut d = d.clone();
                 let took_over = d.at_ready && !at_ready;
                 d.at_ready &= at_ready;

@@ -827,6 +827,55 @@ async fn manual_gate_dispatches_a_lone_candidate_but_leaves_an_active_survivor_t
 }
 
 #[tokio::test]
+async fn manual_gate_publishes_a_lone_candidates_unsent_ready_intent_once_at_ready_priority() {
+    use sha2::{Digest, Sha256};
+
+    let t = Rig::start(false).await;
+    let bus = &t.r.b;
+    t.review(7, &t.r.head, Verdict::Clean).await;
+    t.reconcile(&mut Coordinator::default(), false)
+        .await
+        .unwrap();
+    let lone = t.snapshot().await;
+    assert_eq!(lone["active"], false);
+
+    // The Ready requester stopped before writing the queued run or publishing.
+    let id = hgl_ai_proto::build::new_build_id();
+    let recipe = lone["recipe"].as_u64().unwrap();
+    let pair = Sha256::digest(format!(
+        "demo {} {} r{recipe} {}",
+        t.r.head, t.main, t.r.name
+    ));
+    let key = format!("gate.build.{}", hex::encode(&pair[..16]));
+    let intent = json!({
+        "asked": {"head": t.r.head, "main": t.main, "recipe": recipe,
+                  "id": id, "builder": "parked", "asks": 1},
+        "pr": 7, "repo": "demo", "name": t.r.name, "sent": false, "at_ready": true
+    });
+    bus.state_put(&key, &intent.to_string()).await.unwrap();
+    assert!(runs::run_get(bus, &id).await.unwrap().is_none());
+    assert!(t.jobs().await.is_empty());
+
+    let report = t.ask("7").await;
+    assert!(
+        matches!(&report.positions[0].states[0].1, VerdictState::Building(msg) if msg.contains(&id))
+    );
+    let entry = bus.state_get(&key).await.unwrap().unwrap();
+    let sent: Value = serde_json::from_str(&entry.value).unwrap();
+    assert_eq!(sent["sent"], true);
+    assert_eq!(sent["at_ready"], true);
+    assert_eq!(sent["asked"], intent["asked"]);
+    t.ask("7").await;
+    let jobs = t.jobs().await;
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].id, id);
+    assert!(jobs[0].at_ready);
+    assert_eq!(t.run(&jobs[0]).await.status, BuildStatus::Queued);
+    assert_eq!(t.snapshot().await, lone);
+    t.r.stop().await;
+}
+
+#[tokio::test]
 async fn manual_gate_reuses_then_replaces_an_expired_ready_build_for_a_lone_candidate() {
     let t = Rig::start(false).await;
     let bus = &t.r.b;
