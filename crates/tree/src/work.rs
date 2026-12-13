@@ -245,7 +245,7 @@ pub struct Status {
 pub(crate) enum Until {
     Push,
     /// After the commit is the branch head and owed.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "integration-tests"))]
     Commit,
     /// After the journal is written, before the branch moves.
     #[cfg(test)]
@@ -906,23 +906,12 @@ impl Trees {
             self.finish_moved(src, git_dir, j, None, locks, Until::Push)?;
         }
         // Every ancestry lookup the record needs succeeds before the journal goes.
-        let replaces = match &rec.pending {
-            None => true,
-            Some(p) => self.holds(src, &j.commit, p)?,
-        };
-        if let Some(p) = &rec.pushed {
-            self.holds(src, &j.commit, p)?;
-        }
-        if !replaces {
-            return Err(TreeError::Invalid(format!(
-                "the journaled commit {} lacks the owed {}",
-                j.commit,
-                rec.pending.as_deref().unwrap_or_default()
-            )));
-        }
-        self.keep(src, local, Some(&j.commit))?;
-        rec.pending = Some(j.commit.clone());
-        rec.committing = None;
+        recover_owed(
+            rec,
+            j,
+            |p| self.holds(src, &j.commit, p),
+            |id| self.keep(src, local, Some(id)),
+        )?;
         write_work(dir, rec)
     }
 
@@ -1766,5 +1755,133 @@ pub fn task_dir_from_env() -> Result<PathBuf> {
     Ok(d)
 }
 
+fn recover_owed(
+    rec: &mut WorkRecord,
+    j: &Journal,
+    mut holds: impl FnMut(&str) -> Result<bool>,
+    pin: impl FnOnce(&str) -> Result<()>,
+) -> Result<()> {
+    let replaces = match &rec.pending {
+        None => true,
+        Some(p) => holds(p)?,
+    };
+    if let Some(p) = &rec.pushed {
+        holds(p)?;
+    }
+    if !replaces {
+        return Err(TreeError::Invalid(format!(
+            "the journaled commit {} lacks the owed {}",
+            j.commit,
+            rec.pending.as_deref().unwrap_or_default()
+        )));
+    }
+    pin(&j.commit)?;
+    rec.pending = Some(j.commit.clone());
+    rec.committing = None;
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn recovery_keeps_the_journal_until_ancestry_and_the_pin_succeed() {
+    let j = Journal {
+        commit: "next".into(),
+        parent: "parent".into(),
+        merged: vec![],
+        index: None,
+    };
+    let original = WorkRecord {
+        pending: Some("owed".into()),
+        pushed: Some("remote".into()),
+        committing: Some(j.clone()),
+        ..Default::default()
+    };
+    for failure in ["owed", "remote", "diverged", "pin", "none"] {
+        let mut rec = original.clone();
+        let mut calls = vec![];
+        let mut pinned = false;
+        let result = recover_owed(
+            &mut rec,
+            &j,
+            |at| {
+                calls.push(at.to_owned());
+                if failure == at {
+                    return Err(TreeError::Invalid("lookup".into()));
+                }
+                Ok(failure != "diverged")
+            },
+            |id| {
+                assert_eq!(id, "next");
+                if failure == "pin" {
+                    return Err(TreeError::Invalid("update-ref".into()));
+                }
+                pinned = true;
+                Ok(())
+            },
+        );
+        assert_eq!(result.is_ok(), failure == "none");
+        assert_eq!(pinned, result.is_ok());
+        if pinned {
+            assert_eq!(calls, ["owed", "remote"]);
+            assert_eq!(rec.pending.as_deref(), Some("next"));
+            assert!(rec.committing.is_none());
+        } else {
+            assert_eq!(rec, original);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;
+
+#[test]
+fn locked_head_keeps_the_journal_and_only_the_matching_merge_is_finished() {
+    let f = crate::scripted::fixture();
+    let src = f.dir.join("src");
+    let git = src.join(".git");
+    let head = "b".repeat(40);
+    let merged = "c".repeat(40);
+    let j = Journal {
+        commit: head.clone(),
+        parent: f.file.start.clone(),
+        merged: vec![merged.clone()],
+        index: None,
+    };
+    let mut rec = WorkRecord {
+        committing: Some(j.clone()),
+        ..Default::default()
+    };
+    std::fs::write(git.join("index.lock"), "busy").unwrap();
+    assert!(CheckoutLocks::take(&git).unwrap().is_none());
+    std::fs::remove_file(git.join("index.lock")).unwrap();
+    let mut locks = CheckoutLocks::take(&git).unwrap().unwrap();
+    std::fs::write(git.join("HEAD.lock"), "busy").unwrap();
+    f.script
+        .expect(&[("rev-parse --verify refs/heads/topic", 0, &head)]);
+    let rules = Rules::new(&hgl_ai_config::Config::new("test")).unwrap();
+    assert!(
+        f.trees
+            .finish_journal(
+                &f.dir, &src, &git, "topic", &j, &mut rec, &mut locks, &rules
+            )
+            .is_err()
+    );
+    assert_eq!(rec.committing.as_ref(), Some(&j));
+    let staged = git.join("prepared");
+    std::fs::write(&staged, "new index").unwrap();
+    for (other, unmerged) in [(true, false), (false, true), (false, false)] {
+        std::fs::write(git.join("MERGE_HEAD"), if other { &head } else { &merged }).unwrap();
+        f.script
+            .expect(&[("ls-files -u -z", 0, if unmerged { "conflict" } else { "" })]);
+        f.trees
+            .finish_moved(&src, &git, &j, Some(&staged), &locks, Until::Push)
+            .unwrap();
+        assert_eq!(git.join("MERGE_HEAD").exists(), other || unmerged);
+        assert_eq!(git.join("index").exists(), !other && !unmerged);
+    }
+    assert_eq!(
+        std::fs::read_to_string(git.join("index")).unwrap(),
+        "new index"
+    );
+    f.script.done();
+}

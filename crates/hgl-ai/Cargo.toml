@@ -55,3 +55,27 @@ hex.workspace = true
 async-nats.workspace = true
 hgl-ai-config = { workspace = true, features = ["test-profile"] }
 hgl-ai-test-hub.workspace = true
+
+[[test]]
+name = "bridge_cli"
+required-features = ["integration-tests"]
+
+[[test]]
+name = "build_cli"
+required-features = ["integration-tests"]
+
+[[test]]
+name = "bus_cli"
+required-features = ["integration-tests"]
+
+[[test]]
+name = "non_utf8_args"
+required-features = ["integration-tests"]
+
+[[test]]
+name = "server_install_args"
+required-features = ["integration-tests"]
+
+[[test]]
+name = "server_install_pty"
+required-features = ["integration-tests"]

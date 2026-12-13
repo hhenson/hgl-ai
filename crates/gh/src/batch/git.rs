@@ -283,6 +283,7 @@ fn sha(bytes: &[u8]) -> Result<String> {
     Ok(sha.into())
 }
 
+#[cfg(feature = "integration-tests")]
 #[cfg(test)]
 mod tests {
     use super::*;

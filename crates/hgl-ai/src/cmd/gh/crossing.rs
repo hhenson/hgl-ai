@@ -926,6 +926,7 @@ other = "/nonexistent/other.token"
     }
 
     #[tokio::test]
+    #[cfg(feature = "integration-tests")]
     async fn client_sends_term_and_reaps_child_after_timeout() {
         let dir = tempfile::tempdir().unwrap();
         let mut cmd = tokio::process::Command::new("/bin/sh");
@@ -1023,6 +1024,7 @@ other = "/nonexistent/other.token"
     }
 
     #[test]
+    #[cfg(feature = "integration-tests")]
     fn stale_recovery_requires_a_dead_positive_local_pid() {
         let mut child = std::process::Command::new("true").spawn().unwrap();
         let pid = child.id();
@@ -1110,6 +1112,7 @@ other = "/nonexistent/other.token"
     }
 
     #[test]
+    #[cfg(feature = "integration-tests")]
     fn installed_helper_executes_only_fixed_command_with_clean_environment() {
         use std::process::Command;
         let script = include_str!("../../../../../packaging/hgl-approve-and-merge");

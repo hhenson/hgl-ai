@@ -1,5 +1,7 @@
 //! Argument rejection happens before either install path writes anything.
 
+#![cfg(feature = "integration-tests")]
+
 use std::process::Command;
 
 #[test]

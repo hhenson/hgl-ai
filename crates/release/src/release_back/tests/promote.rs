@@ -1,37 +1,54 @@
 //! Scripted acceptance for slice 4b (§12.6, FORGE-9, FORGE-11's release replies; #836).
 //!
-//! Unit tier: local bare Git repositories, an in-memory store, a scripted public API and
-//! scripted time. The live GitHub checks (rulesets, the release App) are in the integration tier.
+//! Most cases need local bare Git repositories. Credential selection runs in process.
 
 use std::collections::BTreeMap;
+#[cfg(feature = "integration-tests")]
 use std::process::Command;
 use std::sync::Mutex;
+#[cfg(feature = "integration-tests")]
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
+#[cfg(feature = "integration-tests")]
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
+#[cfg(feature = "integration-tests")]
 use hgl_ai_config::{CommitIdentity, ReleaseCheck};
 
+#[cfg(feature = "integration-tests")]
 use super::super::checks::{JobResult, WorkflowRun, candidate_branch};
+#[cfg(feature = "integration-tests")]
 use super::super::git::{GitEndpoint, RELEASE_EPOCH_REF};
 use super::super::port::BoxFuture;
-use super::super::promote::{PassOpts, PassOutcome, ReleaseAlerts, fork_release_ref, release_pass};
+use super::super::promote::ReleaseAlerts;
+#[cfg(feature = "integration-tests")]
+use super::super::promote::{PassOpts, PassOutcome, fork_release_ref, release_pass};
+#[cfg(feature = "integration-tests")]
 use super::super::public::{ItemState, PublicComment, ReleasePublicPort};
+#[cfg(feature = "integration-tests")]
 use super::super::replies::marker;
+#[cfg(feature = "integration-tests")]
 use super::super::store::{
     BumpBinding, IntakeRecord, MemoryReleaseStore, ReleaseLease, ReleaseStore,
 };
+#[cfg(feature = "integration-tests")]
 use super::super::version::VersionRecord;
+#[cfg(feature = "integration-tests")]
 use super::super::{AttemptState, History, PrepareOpts, ReleaseBackRecord};
-use super::{GitFixture, ScriptedPort, fixed_time, run_git, seed_cutover_baseline, test_identity};
-use crate::{Error, Result};
+use super::test_identity;
+#[cfg(feature = "integration-tests")]
+use super::{GitFixture, ScriptedPort, fixed_time, run_git, seed_cutover_baseline};
+use crate::Error;
+use crate::Result;
 
 /// Slice 4c: FORGE-17 and FORGE-12 on the hub, over this module's harness.
 mod version;
 
 const REPLY_AUTHOR: &str = "release-app[bot]";
+#[cfg(feature = "integration-tests")]
 const PUBLIC_ISSUE: u64 = 501;
 
 /// Scripted public API: workflow runs at a commit, comments, and item state.
+#[cfg(feature = "integration-tests")]
 #[derive(Default)]
 struct ScriptedPublic {
     runs: Mutex<Vec<WorkflowRun>>,
@@ -46,6 +63,7 @@ struct ScriptedPublic {
     posts: AtomicUsize,
 }
 
+#[cfg(feature = "integration-tests")]
 impl ScriptedPublic {
     fn set_now(&self, t: DateTime<Utc>) {
         *self.now.lock().unwrap() = Some(t);
@@ -118,6 +136,7 @@ impl ScriptedPublic {
     }
 }
 
+#[cfg(feature = "integration-tests")]
 impl ReleasePublicPort for ScriptedPublic {
     fn runs_at<'a>(
         &'a self,
@@ -243,6 +262,7 @@ impl ReleaseAlerts for Alerts {
 }
 
 /// A store that stops the process at one write: before it lands, or just after (PC-10).
+#[cfg(feature = "integration-tests")]
 #[derive(Default)]
 struct CrashStore {
     inner: MemoryReleaseStore,
@@ -257,6 +277,7 @@ struct CrashStore {
     version_crash_at: AtomicUsize,
 }
 
+#[cfg(feature = "integration-tests")]
 impl CrashStore {
     fn arm(&self, at: usize, after: bool) {
         self.writes.store(0, Ordering::SeqCst);
@@ -265,6 +286,7 @@ impl CrashStore {
     }
 }
 
+#[cfg(feature = "integration-tests")]
 impl ReleaseStore for CrashStore {
     fn load_record<'a>(
         &'a self,
@@ -388,6 +410,7 @@ impl ReleaseStore for CrashStore {
     }
 }
 
+#[cfg(feature = "integration-tests")]
 fn ref_of(fix: &GitFixture, full_ref: &str) -> Option<String> {
     let out = Command::new("git")
         .current_dir(&fix.bare)
@@ -403,6 +426,7 @@ fn ref_of(fix: &GitFixture, full_ref: &str) -> Option<String> {
 
 /// A released-back repository: fork and public bare repositories at a cut-over baseline P,
 /// one fork change M that fixes a public issue taken in as forge issue 77.
+#[cfg(feature = "integration-tests")]
 struct Harness {
     builds: Mutex<crate::builds::Verdict>,
     fork: GitFixture,
@@ -422,6 +446,7 @@ struct Harness {
     history: Mutex<History>,
 }
 
+#[cfg(feature = "integration-tests")]
 impl Harness {
     fn new() -> Self {
         let fork = GitFixture::new("alpha-fork");
@@ -553,6 +578,7 @@ impl Harness {
     }
 }
 
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn green_candidate_promotes_then_moves_public_and_replies_once() {
     let h = Harness::new();
@@ -629,6 +655,7 @@ async fn green_candidate_promotes_then_moves_public_and_replies_once() {
     assert_eq!(h.api.posts.load(Ordering::SeqCst), 1);
 }
 
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn failed_skipped_and_absent_jobs_leave_main_unmoved_and_alert_once() {
     let h = Harness::new();
@@ -694,6 +721,7 @@ async fn failed_skipped_and_absent_jobs_leave_main_unmoved_and_alert_once() {
     assert!(h.record().await.failures.is_empty() || h.record().await.failures.len() <= 3);
 }
 
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn green_run_from_another_ref_or_same_named_job_of_another_workflow_does_not_release() {
     let h = Harness::new();
@@ -727,6 +755,7 @@ async fn green_run_from_another_ref_or_same_named_job_of_another_workflow_does_n
     assert_eq!(h.alerts.count(), 1);
 }
 
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn stopped_in_promoting_with_the_update_lost_or_arrived() {
     for arrived in [false, true] {
@@ -763,6 +792,7 @@ async fn stopped_in_promoting_with_the_update_lost_or_arrived() {
 
 /// PC-10: stopped at each durable write, before it lands and just after, the restart
 /// finishes the release once: one R on main, `public` at R, one reply, no alert.
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn stopped_at_each_step_a_restart_finishes_once() {
     /// Run passes, greening each stored attempt's candidate, until the reply settles.
@@ -862,6 +892,7 @@ async fn stopped_at_each_step_a_restart_finishes_once() {
 
 /// FORGE-11: the first reply request held until after the recovery read: both arrive, and the
 /// next pass keeps the older and deletes the newer. Outside text with the marker is ignored.
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn held_first_reply_request_ends_with_one_reply() {
     let h = Harness::new();
@@ -930,6 +961,7 @@ async fn held_first_reply_request_ends_with_one_reply() {
     assert_eq!(h.api.posts.load(Ordering::SeqCst), 2);
 }
 
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn a_main_that_is_neither_p_nor_r_is_never_forced() {
     // While checking: someone else moved main.
@@ -967,6 +999,7 @@ async fn a_main_that_is_neither_p_nor_r_is_never_forced() {
     assert_eq!(h.alerts.count(), 1);
 }
 
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn unsupported_checks_and_missing_configuration_stop() {
     let h = Harness::new();
@@ -985,6 +1018,7 @@ async fn unsupported_checks_and_missing_configuration_stop() {
 }
 
 /// PC-11: two releases race one lease; one attempt is made and both passes end.
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn two_releases_race_one_lease() {
     let h = Harness::new();
@@ -1021,6 +1055,7 @@ async fn two_releases_race_one_lease() {
 
 /// Review 5859 with #857's epoch fence: a holder whose lease is taken over before a write
 /// writes nothing more, and the next holder finishes the attempt from what was stored.
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn a_displaced_holder_writes_nothing_and_the_next_holder_finishes() {
     // Taken over before `promoting` is stored: nothing is sent to main.
@@ -1069,6 +1104,7 @@ async fn a_displaced_holder_writes_nothing_and_the_next_holder_finishes() {
 
 /// FORGE-6 and FORGE-16 through the candidate path (#857's squash/full restore): a squash
 /// release, the record lost and rebuilt from the trailer on public main, then a full release.
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn squash_then_record_loss_then_full_through_the_candidate_path() {
     let h = Harness::new();
@@ -1228,6 +1264,7 @@ fn release_git_and_public_api_use_separate_credentials() {
 
 /// Review of #878: the required jobs are stored with the attempt, so a restart with the
 /// repository's checks missing from configuration does not promote without a counted job.
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn a_restart_judges_the_checks_stored_with_the_attempt() {
     let mut h = Harness::new();
@@ -1242,6 +1279,7 @@ async fn a_restart_judges_the_checks_stored_with_the_attempt() {
 
 /// Review of #878: recovery stops on a foreign main before cleaning up a failed attempt, and a
 /// confirmed attempt needs main at R exactly, before and after `public` moved.
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn foreign_main_stops_failed_cleanup_and_confirmed_steps() {
     // Failed, stored, then main moved elsewhere: the candidate is kept and nothing closes.
@@ -1307,6 +1345,7 @@ async fn foreign_main_stops_failed_cleanup_and_confirmed_steps() {
 
 /// Review of #878: a stop after the alert was delivered and before it was recorded resends it
 /// under the same identity, so the controller sees one alert.
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn an_alert_delivered_before_a_stop_is_not_raised_twice() {
     let h = Harness::new();
@@ -1352,6 +1391,7 @@ async fn an_alert_delivered_before_a_stop_is_not_raised_twice() {
 }
 
 /// Review of #878: a closed item reopened before its final scan goes back to open-item scans.
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn a_reopened_item_is_scanned_again_and_not_dropped() {
     let h = Harness::new();
@@ -1396,6 +1436,7 @@ async fn a_reopened_item_is_scanned_again_and_not_dropped() {
 
 /// Review of #878: a displaced holder's delayed create-only push that brings a cleaned-up
 /// candidate back is deleted again by the next pass.
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn a_recreated_candidate_is_deleted_again() {
     let h = Harness::new();
@@ -1443,6 +1484,7 @@ async fn a_recreated_candidate_is_deleted_again() {
 
 /// Review 5956: with a later attempt checking and main foreign, an older candidate brought
 /// back at its R is left alone; nothing is deleted on a foreign main.
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn no_candidate_cleanup_on_a_foreign_main() {
     let h = Harness::new();
@@ -1478,6 +1520,7 @@ async fn no_candidate_cleanup_on_a_foreign_main() {
 
 /// Review 5956: an item reopened and closed again between passes waits a day from its latest
 /// closure, and the record stays until that final scan.
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn a_reclosed_item_waits_a_day_from_its_latest_closure() {
     let h = Harness::new();
@@ -1986,6 +2029,7 @@ async fn live_daily_release_tick_and_manual_trigger_recover_without_repeating_a_
 
 /// Review 5976: the sweep leaves nested branches under the candidate prefix alone; only a ref
 /// whose whole suffix is an attempt id is a candidate.
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn the_sweep_preserves_nested_branches_under_the_candidate_prefix() {
     let h = Harness::new();
@@ -2008,6 +2052,7 @@ async fn the_sweep_preserves_nested_branches_under_the_candidate_prefix() {
 
 /// Review 5976: an owed alert that outlived the sink's delivery evidence is not replayed under
 /// its identity; one distinct notice says its delivery cannot be confirmed.
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn an_owed_alert_past_its_evidence_is_resolved_by_one_labelled_notice() {
     let h = Harness::new();

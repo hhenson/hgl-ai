@@ -40,7 +40,7 @@ pub mod fleet_priority;
 pub mod exec {
     pub use hgl_ai_forge::exec::*;
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "integration-tests"))]
     mod controller_merge {
         mod tests {
             use std::time::Duration;
@@ -259,6 +259,7 @@ pub(crate) mod testutil {
         }
     }
 
+    #[cfg(feature = "integration-tests")]
     pub fn tiered_pr(s: &Settings, head: &str, main: &str, labels: &[&str]) -> serde_json::Value {
         let full = s.full("hgl-ai");
         let mut pr = json("pr-open.json");

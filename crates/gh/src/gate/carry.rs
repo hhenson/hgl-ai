@@ -6,7 +6,7 @@ use std::path::Path;
 use hgl_ai_proto::Verdict;
 
 use super::{FileList, RECEIPT_CARRY_REPO, matches_update, moved_in};
-use crate::train::history::{GitRead, fetch_commits_as, predict_in, run};
+use crate::train::history::{GitRead, Prediction, fetch_commits_as, predict_in, run};
 
 type Proof<T> = Result<T, String>;
 
@@ -118,6 +118,17 @@ pub(crate) async fn main_merge(
     global_paths: &[String],
     check_signoff: bool,
 ) -> Proof<Option<MainMerge>> {
+    main_merge_in(git, repo, head, main, global_paths, check_signoff).await
+}
+
+async fn main_merge_in(
+    git: &(impl HistoryRead + ?Sized),
+    repo: &str,
+    head: &str,
+    main: &str,
+    global_paths: &[String],
+    check_signoff: bool,
+) -> Proof<Option<MainMerge>> {
     let metadata = success(
         git,
         &["show", "-s", "--no-notes", "--format=%H %T %P", head, "--"],
@@ -159,7 +170,7 @@ pub(crate) async fn main_merge(
             parents: vec![parent.into(), merged.into()],
         };
         if moved_in(&mine, &theirs, global_paths).is_some()
-            || !matches_update(&commit, parent, main, head, predict_in(git, parent, main))
+            || !matches_update(&commit, parent, main, head, git.predict(parent, main))
                 .await
                 .map_err(|e| e.to_string())?
         {
@@ -174,7 +185,7 @@ pub(crate) async fn main_merge(
     }))
 }
 
-async fn files_since(git: &Path, base: &str, to: &str) -> Proof<FileList> {
+async fn files_since(git: &(impl HistoryRead + ?Sized), base: &str, to: &str) -> Proof<FileList> {
     let files = changed_paths(git, base, to)
         .await?
         .into_iter()
@@ -184,8 +195,48 @@ async fn files_since(git: &Path, base: &str, to: &str) -> Proof<FileList> {
     Ok(FileList { files, whole: true })
 }
 
+trait HistoryRead: Sync {
+    fn predict(
+        &self,
+        head: &str,
+        main: &str,
+    ) -> impl Future<Output = crate::Result<Prediction>> + Send;
+    fn merge_tree(
+        &self,
+        head: &str,
+        main: &str,
+    ) -> impl Future<Output = crate::Result<Prediction>> + Send;
+    fn patch_id(&self, diff: &[u8]) -> impl Future<Output = Proof<String>> + Send;
+    fn read(
+        &self,
+        args: &[&str],
+        source: Option<&str>,
+    ) -> impl Future<Output = crate::Result<std::process::Output>> + Send;
+}
+
+impl HistoryRead for Path {
+    async fn predict(&self, head: &str, main: &str) -> crate::Result<Prediction> {
+        predict_in(self, head, main).await
+    }
+    async fn merge_tree(&self, head: &str, main: &str) -> crate::Result<Prediction> {
+        crate::train::history::merge_tree(self, head, main).await
+    }
+    async fn patch_id(&self, diff: &[u8]) -> Proof<String> {
+        crate::forge::git::patch_id(self, diff)
+            .await
+            .map_err(|e| e.to_string())
+    }
+    async fn read(
+        &self,
+        args: &[&str],
+        source: Option<&str>,
+    ) -> crate::Result<std::process::Output> {
+        run(self, args, source).await
+    }
+}
+
 async fn prove(
-    git: &Path,
+    git: &(impl HistoryRead + ?Sized),
     head: &str,
     bases: &[&str],
     base_history: &BTreeSet<&str>,
@@ -259,20 +310,20 @@ async fn prove(
         // Inspect both the conflict paths and the difference from Git's automatic tree.
         // Checking the latter alone would miss a non-documentation conflict resolved by
         // committing the temporary conflict-marker tree.
-        let automatic = run(
-            git,
-            &[
-                "merge-tree",
-                "--write-tree",
-                "--name-only",
-                "-z",
-                parent,
-                merged,
-            ],
-            Some(parent),
-        )
-        .await
-        .map_err(|e| e.to_string())?;
+        let automatic = git
+            .read(
+                &[
+                    "merge-tree",
+                    "--write-tree",
+                    "--name-only",
+                    "-z",
+                    parent,
+                    merged,
+                ],
+                Some(parent),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
         if !matches!(automatic.status.code(), Some(0 | 1)) {
             return Err(format!("git merge-tree exited with {}", automatic.status));
         }
@@ -360,7 +411,12 @@ async fn prove(
 
 /// A clean auto-merge can still change an approved file. Compare the PR's
 /// changes on both bases, including paths, modes and full object IDs.
-async fn same_changes(git: &Path, parent: &str, merged: &str, tree: &str) -> Proof<bool> {
+async fn same_changes(
+    git: &(impl HistoryRead + ?Sized),
+    parent: &str,
+    merged: &str,
+    tree: &str,
+) -> Proof<bool> {
     let bases = success(git, &["merge-base", "--all", parent, merged]).await?;
     let [base] = bases.split_whitespace().collect::<Vec<_>>()[..] else {
         return Ok(false);
@@ -412,7 +468,7 @@ fn chain(ancestors: Vec<String>, relied: BTreeSet<Vec<u8>>) -> Chain {
 /// ruling, hgl-ai#215) and declared generated files. `None` when another file overlaps. With
 /// no single merge base nothing is shown, so nothing carries.
 async fn disjoint_changes(
-    git: &Path,
+    git: &(impl HistoryRead + ?Sized),
     parent: &str,
     merged: &str,
     declared: &BTreeSet<&[u8]>,
@@ -430,7 +486,11 @@ async fn disjoint_changes(
         .then_some(overlap))
 }
 
-async fn changed_paths(git: &Path, base: &str, to: &str) -> Proof<BTreeSet<Vec<u8>>> {
+async fn changed_paths(
+    git: &(impl HistoryRead + ?Sized),
+    base: &str,
+    to: &str,
+) -> Proof<BTreeSet<Vec<u8>>> {
     let paths = output(
         git,
         &[
@@ -457,13 +517,13 @@ fn documentation(path: &[u8]) -> bool {
     path.starts_with(b"docs/") || path.ends_with(b".md")
 }
 
-async fn success(git: &Path, args: &[&str]) -> Proof<String> {
+async fn success(git: &(impl HistoryRead + ?Sized), args: &[&str]) -> Proof<String> {
     String::from_utf8(output(git, args).await?)
         .map_err(|_| format!("git {} gave invalid output", args[0]))
 }
 
-async fn output(git: &Path, args: &[&str]) -> Proof<Vec<u8>> {
-    let out = run(git, args, None).await.map_err(|e| e.to_string())?;
+async fn output(git: &(impl HistoryRead + ?Sized), args: &[&str]) -> Proof<Vec<u8>> {
+    let out = git.read(args, None).await.map_err(|e| e.to_string())?;
     if !out.status.success() {
         // Git errors can contain the clone URL, including embedded credentials.
         return Err(format!("git {} exited with {}", args[0], out.status));
@@ -472,6 +532,212 @@ async fn output(git: &Path, args: &[&str]) -> Proof<Vec<u8>> {
 }
 
 #[cfg(test)]
+mod scripted {
+    use super::*;
+    use std::os::unix::process::ExitStatusExt;
+
+    #[derive(Default)]
+    struct Git<'a> {
+        parents: &'a str,
+        theirs: &'a str,
+        conflict: &'a str,
+        edits: &'a str,
+        changed: bool,
+    }
+
+    impl HistoryRead for Git<'_> {
+        async fn predict(&self, _: &str, _: &str) -> crate::Result<Prediction> {
+            Ok(Prediction::Clean("a".repeat(40)))
+        }
+        async fn merge_tree(&self, a: &str, b: &str) -> crate::Result<Prediction> {
+            self.predict(a, b).await
+        }
+        async fn patch_id(&self, diff: &[u8]) -> Proof<String> {
+            Ok(String::from_utf8(diff.to_vec()).unwrap())
+        }
+        async fn read(
+            &self,
+            args: &[&str],
+            source: Option<&str>,
+        ) -> crate::Result<std::process::Output> {
+            let tree = "a".repeat(40);
+            let mut status = 0;
+            let stdout = match args {
+                ["show", .., "--format=%H %T %P", head, "--"] => {
+                    format!("{head} {tree} {}", self.parents)
+                }
+                ["show", .., "--format=%T %P", _, "--"] => format!("{tree} {}", self.parents),
+                ["diff-tree", "-r", "--raw", .., from, _, "--"] | ["diff", .., from, _, "--"] => {
+                    if self.changed && *from != "base" {
+                        "changed".into()
+                    } else {
+                        "same".into()
+                    }
+                }
+                ["diff-tree", .., "reviewed", "head", "--"] => format!("{}\0", self.edits),
+                ["diff-tree", .., to] if *to == tree => format!("{}\0", self.edits),
+                ["merge-tree", .., "reviewed", "main"] => {
+                    assert_eq!(source, Some("reviewed"));
+                    status = i32::from(!self.conflict.is_empty());
+                    let auto = if self.edits.is_empty() {
+                        tree
+                    } else {
+                        "b".repeat(40)
+                    };
+                    format!("{auto}\0{}\0\0", self.conflict)
+                }
+                ["merge-base", "--all", _, _] => "base".into(),
+                ["diff-tree", .., "base", "reviewed" | "head", "--"] => "lib.rs\0".into(),
+                ["diff-tree", .., "base", _, "--"] => format!("{}\0", self.theirs),
+                _ => panic!("unexpected read {args:?}"),
+            };
+            Ok(std::process::Output {
+                status: std::process::ExitStatus::from_raw(status << 8),
+                stdout: stdout.into(),
+                stderr: vec![],
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn remerge_edits_and_regeneration_require_the_declared_files() {
+        let verdicts = BTreeMap::from([("reviewed", Verdict::Clean)]);
+        for parents in ["reviewed main", "reviewed"] {
+            for (edits, ok) in [
+                ("index.json", true),
+                ("code.rs", false),
+                ("notes.md", false),
+            ] {
+                let git = Git {
+                    parents,
+                    edits,
+                    theirs: "other.rs",
+                    ..Default::default()
+                };
+                let result = prove(
+                    &git,
+                    "head",
+                    &["main"],
+                    &BTreeSet::from(["main"]),
+                    &verdicts,
+                    Policy::Review,
+                    &["index.json".into()],
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    result.map(|c| c.generated),
+                    ok.then(|| BTreeSet::from(["index.json".into()]))
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn main_merge_checks_the_global_paths_and_signoff_objects() {
+        for changed in [false, true] {
+            let git = Git {
+                parents: "reviewed main",
+                theirs: "deps/lib.rs",
+                changed,
+                ..Default::default()
+            };
+            let carried = main_merge_in(&git, RECEIPT_CARRY_REPO, "head", "main", &[], true)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(carried.signoff, !changed);
+            assert!(
+                main_merge_in(
+                    &git,
+                    RECEIPT_CARRY_REPO,
+                    "head",
+                    "main",
+                    &["deps/".into()],
+                    true
+                )
+                .await
+                .unwrap()
+                .is_none()
+            );
+            assert!(
+                main_merge_in(&git, "alpha", "head", "other", &[], true)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_file_needs_an_identical_patch_and_no_global_overlap() {
+        let head = "a".repeat(40);
+        let main = "d".repeat(40);
+        let parents = format!("reviewed {main}");
+        let verdicts = BTreeMap::from([("reviewed", Verdict::Clean)]);
+        for (changed, global, ok) in [
+            (false, vec![], true),
+            (true, vec![], false),
+            (false, vec!["lib".into()], false),
+        ] {
+            let git = Git {
+                parents: &parents,
+                theirs: "lib.rs",
+                changed,
+                ..Default::default()
+            };
+            assert_eq!(
+                patch::same_patch_in(&git, &head, &main, &global, &verdicts)
+                    .await
+                    .unwrap()
+                    .is_some(),
+                ok
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn carry_requires_a_reviewed_first_parent_and_disjoint_code() {
+        for (parents, theirs, conflict, verdict, allowed) in [
+            ("reviewed main", "other.rs", "", Verdict::Clean, true),
+            (
+                "reviewed main",
+                "other.rs",
+                "notes.md",
+                Verdict::Clean,
+                true,
+            ),
+            ("reviewed main", "other.rs", "lib.rs", Verdict::Clean, false),
+            ("reviewed main", "lib.rs", "", Verdict::Clean, false),
+            ("reviewed main", "other.rs", "", Verdict::Findings, false),
+            ("main reviewed", "other.rs", "", Verdict::Clean, false),
+            ("reviewed topic", "other.rs", "", Verdict::Clean, false),
+        ] {
+            let chain = prove(
+                &Git {
+                    parents,
+                    theirs,
+                    conflict,
+                    ..Default::default()
+                },
+                "head",
+                &["main"],
+                &BTreeSet::from(["main"]),
+                &BTreeMap::from([("reviewed", verdict)]),
+                Policy::Review,
+                &[],
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                chain.map(|c| c.ancestors),
+                allowed.then(|| vec!["reviewed".to_owned()])
+            );
+        }
+    }
+}
+
+#[cfg(all(test, feature = "integration-tests"))]
 mod tests {
     use super::*;
 
@@ -628,7 +894,7 @@ mod tests {
         assert_eq!(proof.shared, "code");
         assert_eq!(proof.tree, repo.git(&["rev-parse", "HEAD^{tree}"]));
         assert!(
-            !same_changes(&git, &reviewed, &main, &proof.tree)
+            !same_changes(git.as_path(), &reviewed, &main, &proof.tree)
                 .await
                 .unwrap()
         );

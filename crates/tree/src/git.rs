@@ -9,6 +9,8 @@ use crate::{Result, TreeError};
 /// How to run `git`: the program and extra environment (tests isolate the user's config).
 #[derive(Debug, Clone)]
 pub struct Git {
+    #[cfg(test)]
+    pub(crate) script: Option<crate::scripted::Script>,
     pub program: PathBuf,
     pub env: Vec<(OsString, OsString)>,
 }
@@ -16,6 +18,8 @@ pub struct Git {
 impl Default for Git {
     fn default() -> Self {
         Git {
+            #[cfg(test)]
+            script: None,
             program: PathBuf::from("git"),
             env: Vec::new(),
         }
@@ -35,6 +39,8 @@ impl Git {
     /// A runner that ignores the user's and the system's git configuration.
     pub fn isolated(global_config: &Path) -> Self {
         Git {
+            #[cfg(test)]
+            script: None,
             program: PathBuf::from("git"),
             env: vec![
                 (
@@ -81,6 +87,10 @@ impl Git {
         S: AsRef<OsStr>,
     {
         let args: Vec<OsString> = args.into_iter().map(|a| a.as_ref().to_owned()).collect();
+        #[cfg(test)]
+        if let Some(script) = &self.script {
+            return Ok(script.next(&args));
+        }
         // A program exec'd while it is open for writing fails with ETXTBSY before it
         // runs (hgl-ai#1083: on a busy build host a just-written test `git` wrapper is
         // opened for writing again by another process between its write and its first

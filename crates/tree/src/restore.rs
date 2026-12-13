@@ -164,21 +164,33 @@ impl Trees {
         if self.git.output(&src, ["symbolic-ref", "-q", "HEAD"])?.code != Some(1) {
             return Err(blocked("HEAD is no longer detached"));
         }
+        self.restore_tip(&src, &local_ref, old.as_deref(), &head, &target)?;
+        tracing::info!(seat = %f.seat, task = %f.task(), %local, %branch, detached = %head, head = %target, "restored detached task checkout");
+        Ok(())
+    }
+
+    fn restore_tip(
+        &self,
+        src: &Path,
+        local_ref: &str,
+        old: Option<&str>,
+        head: &str,
+        target: &str,
+    ) -> Result<()> {
         // Keep HEAD detached until both the checkout and the compare-and-swap succeed.
         // A two-tree read refuses to overwrite local changes. Undo it on a ref failure.
         let checkout = |from: &str, to: &str| {
             self.git.run(
-                &src,
+                src,
                 ["--no-replace-objects", "read-tree", "-m", "-u", from, to],
             )
         };
-        checkout(&head, &target).map_err(|_| blocked("could not check out the origin tip"))?;
-        if let Err(e) = self.attach_restored_branch(&src, &local_ref, old.as_deref(), &target) {
-            checkout(&target, &head)
+        checkout(head, target).map_err(|_| blocked("could not check out the origin tip"))?;
+        if let Err(e) = self.attach_restored_branch(src, local_ref, old, target) {
+            checkout(target, head)
                 .map_err(|_| blocked("could not roll back checkout after ref update failed"))?;
             return Err(e);
         }
-        tracing::info!(seat = %f.seat, task = %f.task(), %local, %branch, detached = %head, head = %target, "restored detached task checkout");
         Ok(())
     }
 
@@ -223,5 +235,34 @@ impl Trees {
             blocked("could not roll back the local branch after HEAD refused attachment")
         })?;
         Err(blocked("could not attach HEAD to the local branch"))
+    }
+}
+
+#[test]
+fn failed_attachment_rolls_back_the_branch_then_the_detached_tree() {
+    for (old, undo) in [
+        (Some("old"), "refs/heads/topic old new"),
+        (None, "-d refs/heads/topic new"),
+    ] {
+        let f = crate::scripted::fixture();
+        f.script.expect(&[
+            ("read-tree -m -u detached new", 0, ""),
+            ("update-ref --no-deref refs/heads/topic new", 0, ""),
+            ("symbolic-ref HEAD refs/heads/topic", 1, ""),
+            (undo, 0, ""),
+            ("read-tree -m -u new detached", 0, ""),
+        ]);
+        let err = f
+            .trees
+            .restore_tip(
+                &f.dir.join("src"),
+                "refs/heads/topic",
+                old,
+                "detached",
+                "new",
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("could not attach HEAD"));
+        f.script.done();
     }
 }
