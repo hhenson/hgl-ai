@@ -173,10 +173,8 @@ pub(crate) async fn evaluate_rules<G: Gh>(
                 if overlapping_crates(&on_main, &feature, &s.gate_rules(repo).global_paths) {
                     let names = s.gate_rules(repo).verdicts;
                     let mut passed = !names.is_empty();
-                    let trees = crate::builds::LandingTrees::new(
-                        s.clone_url_for(repo),
-                        gh.git_read_token(),
-                    );
+                    let trees =
+                        crate::builds::LandingTrees::for_repo(s, repo, forge.git_read_token());
                     for name in names {
                         let state = crate::builds::verdict_state_with(
                             Some(bus),
