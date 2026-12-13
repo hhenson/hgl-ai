@@ -5338,7 +5338,9 @@ async fn step_pass<G: crate::exec::Gh>(
     {
         return Ok(Pass::default());
     }
-    if dry_run {
+    // Keep the dry run's temporaries off the live pass stack. Removing a failed
+    // car re-enters gate evaluation all the way down to the builder inventory.
+    let preview = async || {
         let gate = GateAdapter {
             gh,
             settings,
@@ -5723,7 +5725,10 @@ async fn step_pass<G: crate::exec::Gh>(
                 lines.push(format!("#{pr}: waiting for car ahead"));
             }
         }
-        return Ok(lines.into());
+        Ok(lines.into())
+    };
+    if dry_run {
+        return Box::pin(preview()).await;
     }
     let lock = LandLock::acquire(bus, repo, &holder(settings, "train"), Duration::ZERO).await?;
     let result = async {
