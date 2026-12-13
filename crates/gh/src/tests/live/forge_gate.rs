@@ -915,3 +915,175 @@ async fn forgejo_generated_carry_and_proof_fetch_with_profile_header() {
     );
     r.stop().await;
 }
+
+/// PR #1957 round 4 P2: `RECEIPT_CARRY_REPO` (`hgl-ai`) uses `receipt_carry_url` for
+/// same-tree verdict reuse during Trial E; remote fetches must carry repository-scoped
+/// credentials instead of using the credential-free local reader.
+#[tokio::test]
+async fn trial_e_receipt_carry_repo_reuses_same_tree_verdict_over_authenticated_http_remote() {
+    use hgl_ai_proto::{Family, Verdict};
+    let Some(r) = GateRig::start(false).await else {
+        return;
+    };
+    let original: String = (1..=40).map(|i| format!("line {i}\n")).collect();
+    let repo_work = r._tmp.path().join("hgl-ai-work");
+    let bare = r._tmp.path().join("hgl-ai-origin.git");
+    git(
+        r._tmp.path(),
+        &["init", "--quiet", "--bare", "hgl-ai-origin.git"],
+    );
+    git(&bare, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    git(&bare, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+    git(
+        r._tmp.path(),
+        &[
+            "clone",
+            "--quiet",
+            bare.to_str().unwrap(),
+            repo_work.to_str().unwrap(),
+        ],
+    );
+    git(&repo_work, &["checkout", "-qb", "main"]);
+    std::fs::write(repo_work.join("code"), &original).unwrap();
+    git(&repo_work, &["add", "code"]);
+    git(&repo_work, &["commit", "-qm", "base"]);
+    let base = git(&repo_work, &["rev-parse", "HEAD"]);
+
+    // PR touches line 10 of `code`.
+    git(&repo_work, &["checkout", "-qb", "pr-e", &base]);
+    std::fs::write(
+        repo_work.join("code"),
+        original.replace("line 10", "pr-change"),
+    )
+    .unwrap();
+    git(&repo_work, &["commit", "-qam", "pr"]);
+    let reviewed = git(&repo_work, &["rev-parse", "HEAD"]);
+
+    // `main_1` touches line 30 of `code` (so ordinary carry refuses, while Trial E holds).
+    git(&repo_work, &["checkout", "main"]);
+    std::fs::write(
+        repo_work.join("code"),
+        original.replace("line 30", "main-change"),
+    )
+    .unwrap();
+    git(&repo_work, &["commit", "-qam", "main1"]);
+    let main_1 = git(&repo_work, &["rev-parse", "HEAD"]);
+
+    git(&repo_work, &["checkout", "pr-e"]);
+    git(&repo_work, &["merge", "--no-edit", "main"]);
+    let head = git(&repo_work, &["rev-parse", "HEAD"]);
+    let expected_tree = git(&repo_work, &["rev-parse", &format!("{head}^{{tree}}")]);
+
+    // `main_2` advances `main` with the same tree as `main_1` so same-tree reuse applies.
+    git(&repo_work, &["checkout", "main"]);
+    git(&repo_work, &["commit", "--allow-empty", "-qm", "main2"]);
+    let main_2 = git(&repo_work, &["rev-parse", "HEAD"]);
+    git(
+        &repo_work,
+        &[
+            "push",
+            "-q",
+            "origin",
+            "main:refs/heads/main",
+            &format!("{head}:refs/pull/7/head"),
+        ],
+    );
+
+    let mut s = settings();
+    {
+        let rules = s.gates.entry("hgl-ai".into()).or_default();
+        rules.review_receipt = true;
+        rules.carry_same_patch = true;
+        rules.train = false;
+        rules.verdicts = vec!["linux".into()];
+    }
+
+    let mut fx = crate::testutil::forgejo::Fixture::with_settings(s, &["hgl-ai"]);
+    let owner = fx.s.owner_for("hgl-ai").to_owned();
+    let header = crate::forge::git_read_header(&fx.s, "hgl-ai").unwrap();
+    let remote = GitHttp::serve(&bare, &format!("{owner}/hgl-ai.git"), header.clone()).await;
+    fx.s.resolved_repos.get_mut("hgl-ai").unwrap().clone_url = remote.url.clone();
+    fx.s.receipt_carry_url.clone_from(&remote.url);
+    fx.api.set(|repo| {
+        repo.main = main_2.clone();
+        repo.parents.insert(base.clone(), vec![]);
+        repo.parents.insert(reviewed.clone(), vec![base.clone()]);
+        repo.parents.insert(main_1.clone(), vec![base.clone()]);
+        repo.parents.insert(main_2.clone(), vec![main_1.clone()]);
+        repo.parents
+            .insert(head.clone(), vec![reviewed.clone(), main_1.clone()]);
+        let pr = repo.pull(7, &head);
+        pr.branch = Some("codex/980-format-patterns".into());
+        pr.base = Some(main_2.clone());
+    });
+
+    register_pr_author(&r.b, "hgl-ai").await;
+    crate::authors::record(&r.b, "hgl-ai", 980, [980], [Family::Gpt])
+        .await
+        .unwrap();
+    crate::authors::record(&r.b, "hgl-ai", 7, [980], [Family::Gpt])
+        .await
+        .unwrap();
+
+    let mut receipt: hgl_ai_proto::ReviewReceipt =
+        serde_json::from_str(&fixture("receipt.json")).unwrap();
+    receipt.repo = "hgl-ai".into();
+    receipt.head.clone_from(&reviewed);
+    receipt.main.clone_from(&base);
+    receipt.family = Family::Claude;
+    receipt.verdict = Verdict::Clean;
+    let reviewer = receipt.reviewer.clone();
+    let mut rnote = Note::new(
+        reviewer,
+        fx.s.controller.clone(),
+        Kind::Receipt,
+        serde_json::to_string(&receipt).unwrap(),
+    );
+    rnote.repo = Some("hgl-ai".into());
+    rnote.issue = 7;
+    rnote.head = Some(reviewed.clone());
+    r.b.send(&rnote).await.unwrap();
+
+    // Put a passing verdict for `(head, main_1)` (`expected_tree`), while `(head, main_2)`
+    // has no exact-key verdict and must reuse via remote `LandingTrees` lookup.
+    let (_, rev) =
+        hgl_ai_build::store::recipe_put(&r.b, &GATE_RECIPE.replace("demo", "hgl-ai"), None)
+            .await
+            .unwrap();
+    let build_id = "20261211-120000-111111";
+    let run: hgl_ai_proto::build::Summary = serde_json::from_value(json!({
+        "v": 1, "id": build_id, "repo": "hgl-ai", "pr": 7, "head": head,
+        "base_sha": main_1, "tree": expected_tree, "dirty": false,
+        "host": "linux-1", "platform": "linux", "executor": "local",
+        "status": BuildStatus::Pass, "recipe_rev": rev,
+        "started_at": "20261211T120000Z", "steps": [], "log_dir": "",
+        "reason": "test", "requester": "w1"
+    }))
+    .unwrap();
+    runs::run_put(&r.b, &run).await.unwrap();
+    let old_key = hgl_ai_proto::build::verdict_key("hgl-ai", 7, "linux", &head, &main_1, rev);
+    r.b.verdict_put(
+        &old_key,
+        &format!("{head} {main_1} pass {build_id} linux-1 r{rev} tree={expected_tree}"),
+    )
+    .await
+    .unwrap();
+
+    let carried = fx
+        .run(crate::gate::has_carried_receipt(
+            &fx.gh, &fx.s, &r.b, "hgl-ai", 7, &head, &main_2,
+        ))
+        .await
+        .unwrap();
+    assert!(
+        carried,
+        "Trial E must reuse same-tree verdict over authenticated receipt_carry_url remote"
+    );
+    let seen = remote.seen();
+    assert!(!seen.is_empty());
+    assert!(
+        seen.iter().all(|a| a.as_deref() == Some(header.as_str())),
+        "all git HTTP fetches must send repository-scoped Authorization header: {seen:?}"
+    );
+    r.stop().await;
+}
