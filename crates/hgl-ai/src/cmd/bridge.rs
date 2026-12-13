@@ -142,6 +142,7 @@ async fn serve(ctx: &Ctx, a: RunArgs, notify_socket: Option<OsString>) -> anyhow
             "the installed seat profile cannot be requested for the dedicated precheck service"
         );
         let cfg = ctx.load_config()?;
+        hgl_ai_bus::privilege::check_seats(&cfg)?;
         let path = cfg
             .precheck
             .credential_file
@@ -188,6 +189,7 @@ async fn serve_screen(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         "the screen runs as its own bridge service"
     );
     let cfg = ctx.load_config()?;
+    hgl_ai_bus::privilege::check_seats(&cfg)?;
     super::client::require_legacy_mode(&cfg)?;
     let settings = cfg
         .screen
@@ -211,6 +213,7 @@ async fn serve_screen(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
 }
 
 async fn connect_seat_bus(cfg: &Config, seats: &[Seat]) -> anyhow::Result<Bus> {
+    hgl_ai_bus::privilege::check_seats(cfg)?;
     let mut bus = Bus::connect(cfg).await?;
     let serves_headless = if seats.is_empty() {
         cfg.default_bridge_seats().any(|s| s.headless)
@@ -250,7 +253,10 @@ async fn connect_seat_bus(cfg: &Config, seats: &[Seat]) -> anyhow::Result<Bus> {
             );
         }
         let cred = hgl_ai_bus::read_credential(&expanded)?;
-        bus = bus.with_release_credential(&cfg.hub.url, cred).await?;
+        bus = bus
+            .with_release_credential(&cfg.hub.url, cred)
+            .await?
+            .with_release_predecessor(&expanded)?;
     }
     Ok(bus)
 }
@@ -445,6 +451,7 @@ async fn observe_reloaded_sign_in(
 
 fn config_has_work(path: &std::path::Path, only: &[Seat]) -> std::result::Result<bool, String> {
     let cfg = Config::load(path).map_err(|e| e.to_string())?;
+    hgl_ai_bus::privilege::check_seats(&cfg).map_err(|e| e.to_string())?;
     super::client::require_legacy_mode(&cfg).map_err(|e| e.to_string())?;
     if cfg.node_policy().main_node {
         return Ok(true);

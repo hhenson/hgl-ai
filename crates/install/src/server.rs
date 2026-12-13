@@ -1130,7 +1130,12 @@ pub async fn user_add(
             }
             if role == Role::Controller {
                 sys.say(&format!(
-                    "copy {shown} to the controller host, readable only by the controller's OS user; set HGL_AI_HUB_CREDENTIAL to it for that user's `hgl-ai build recipe import --review`. Do not install it as the host's shared hub.token"
+                    "before copying {shown} run `hgl-ai config check FILE --credential-role controller` as the recipient. Keep it only in that user's hgl-ai config directory, mode 0600. Allow no seats or only the [github] controller seat with role controller. Keep hub.token role seat"
+                ));
+            }
+            if role == Role::HostRestart {
+                sys.say(&format!(
+                    "before copying {shown} run `hgl-ai config check FILE --credential-role host-restart` as the operator. Keep it only in the operator's hgl-ai config directory, mode 0600. That OS account must have no seats"
                 ));
             }
             if role == Role::ControllerBridge {

@@ -229,6 +229,10 @@ impl<'a, B: BusApi> SeatWorkers<'a, B> {
             tracing::warn!("invalid configuration; keeping the current seats");
             return None;
         };
+        if let Err(error) = hgl_ai_bus::privilege::check_seats(&cfg) {
+            tracing::warn!(%error, "keeping the current seats");
+            return None;
+        }
         let seats: Vec<_> = if only.is_empty() {
             cfg.default_bridge_seats().cloned().collect()
         } else {

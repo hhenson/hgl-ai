@@ -25,6 +25,10 @@ use hgl_ai_tree::{Create, Trees};
 mod handover;
 
 #[cfg(feature = "integration-tests")]
+#[path = "bridge_cli/isolation.rs"]
+mod isolation;
+
+#[cfg(feature = "integration-tests")]
 #[path = "bridge_cli/precheck.rs"]
 mod precheck;
 

@@ -98,7 +98,7 @@ impl Credential {
     }
 }
 
-fn unquote(v: &str) -> &str {
+pub(super) fn unquote(v: &str) -> &str {
     let v = v.trim();
     v.strip_prefix('"')
         .and_then(|x| x.strip_suffix('"'))
@@ -129,6 +129,9 @@ pub fn parse_credential(text: &str) -> std::result::Result<Option<Credential>, S
                 user = Some(v)
             }
             "role" => {
+                if role.is_some() {
+                    return Err("duplicate credential role".into());
+                }
                 keyed = true;
                 role = Some(v)
             }

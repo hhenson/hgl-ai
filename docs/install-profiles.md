@@ -602,21 +602,67 @@ The scheduled release-back watcher uses its own `lander` hub user. Installation,
 App provisioning and schedule activation are the operator's steps.
 [Scheduled release back](release-back-install.md)
 
-The `controller` role is for one controller process, not for a host. Seats on a
-shared host use one `seat` credential (`hub.token`), so installing a `controller`
-credential there would let every seat on the host import review recipes. Give it
-its own credential, readable only by the controller's OS user, and select it for
-that user with `HGL_AI_HUB_CREDENTIAL`; keep the host's `hub.token` a `seat`. It is
-separate from `controller-bridge`, which holds only release decisions
-(`[controller] credential_file`); the two are different users and credentials.
+#### Controller and operator accounts
+
+Keep private credentials in the holder's default hgl-ai config directory,
+mode 0600. Run other seats as another OS user. File permissions provide
+isolation. The role check detects installation mistakes.
+
+| Account | Allowed seat rows | Credentials |
+| --- | --- | --- |
+| Operator | None | Operator's own `controller` and `host-restart` |
+| Controller | Only the seat named by `[github] controller`, role `controller` | `[hub] token_file` of role `seat`, `controller.cred` of role `controller`, and `[controller] credential_file` of role `controller-bridge` for release decisions |
+| Shared seats | As configured | Ordinary `seat` credential |
+
+Before placing a privileged credential, run
+`hgl-ai config check FILE --credential-role controller` or
+`--credential-role host-restart` as its recipient. A controller credential
+also permits zero seats. A restart credential always requires zero.
+`doctor`, bridge startup, seat reload and local seat addition check role
+lines in the account directory even with another config file. They also check
+`[hub] token_file` and `HGL_AI_HUB_CREDENTIAL`. Files elsewhere are invisible
+unless named there. `doctor` reports credentials without a role as unknown.
+An invalid reload leaves the serving seats unchanged.
+
+Leave `HGL_AI_HUB_CREDENTIAL` unset for the bridge and ordinary turns.
+Fleet writers use the explicit variable first, otherwise exactly one credential
+beside the active config with role `controller` (upgrade, settings, SDK and
+remote seat changes) or `host-restart` (forced restart). Commands added under
+#2036 call `hgl_ai_bus::privilege::writer_credential` before connecting.
+
+**Moving a headless controller** (#2054, operator setup)
+
+1. Remove only the controller seat row from the old config. Wait for the turn
+   to end and the hub's `seat.<name>` lease to clear.
+2. Prepare a separate OS account, data directory, login profiles, fallbacks
+   and bridge. Keep the host label. Copy the seat row and `[controller]` table.
+   Check the new config, issue the three credentials above and rotate the
+   release key. Save the old **public** user NKey. Before starting the new
+   bridge, write that key, a space and the last pre-cutover `KV_HGL_STATE`
+   stream sequence to `controller-bridge.cred.previous` (append `.previous` to
+   the new release credential path). The bridge uses this pin to verify old
+   decisions and pending notice bodies through that revision. Later writes
+   require the new signature.
+3. Start the new bridge. Verify one lease, one settlement of an outstanding
+   decision and a note in, turn and note out. Run `hgl-ai doctor` in both
+   accounts. Check that the shared user cannot read any private credential.
+4. Remove the old table and release credential and run `hgl-ai bridge handover`
+   in the old account. Remove the pin once no old records remain.
+   To back out before cleanup, stop the new bridge and restore the old seat
+   row. After rotation also install the replacement release credential and pin
+   in the old account and hand over its bridge to load them.
+
+Before host bootstrap, provision the operator's restart user and both
+controller users with their respective grants (#2056). Bootstrap both
+controller public keys on the install list and only the operator's restart
+public key on the restart list.
 
 Re-provisioning after upgrading to the release with this grant (operator, on the hub):
 1. Refresh the hub configuration so the lander's user carries
    `HGL_BUILD/review-recipe.*`. Its credential and registration stay as they are.
 2. `hgl-ai server user add controller-review --role controller` (or `--nkey U...`),
-   copy the credential to the controller host for the controller's OS user, and set
-   `HGL_AI_HUB_CREDENTIAL` to it for that user. Without it the controller's import
-   is refused as before.
+   keep the credential in the operator's seatless account and select it with
+   `HGL_AI_HUB_CREDENTIAL` for the review import alone.
 
 To enable seat imports (hgl-ai#686), provision a `review-recipe` hub user per bridge
 with `hgl-ai server user add <label> --role review-recipe`. Drain the old bridge

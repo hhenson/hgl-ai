@@ -1309,11 +1309,16 @@ impl Config {
         if let Some(p) = std::env::var_os("HGL_AI_CONFIG") {
             return Ok(PathBuf::from(p));
         }
+        Ok(Self::account_config_dir()?.join("config.toml"))
+    }
+
+    /// The account directory, independent of --config and HGL_AI_CONFIG.
+    pub fn account_config_dir() -> Result<PathBuf> {
         let path = AccountPaths::current().config_dir(&home().unwrap_or_default());
         if !path.is_absolute() {
             return Err(ConfigError::NoHome);
         }
-        Ok(path.join("config.toml"))
+        Ok(path)
     }
 
     pub fn load(path: &Path) -> Result<Self> {
@@ -1979,10 +1984,14 @@ impl Config {
     /// The hub credential this process connects with: `HGL_AI_HUB_CREDENTIAL` when set (the
     /// coordinator and console services each get their own hub user), else `hub.token_file`.
     pub fn token_file(&self) -> Result<PathBuf> {
-        match std::env::var_os(CREDENTIAL_ENV) {
-            Some(p) if !p.is_empty() => expand(&p.to_string_lossy()),
-            _ => expand(&self.hub.token_file),
-        }
+        Self::credential_override()?.map_or_else(|| expand(&self.hub.token_file), Ok)
+    }
+
+    pub fn credential_override() -> Result<Option<PathBuf>> {
+        std::env::var_os(CREDENTIAL_ENV)
+            .filter(|p| !p.is_empty())
+            .map(|p| expand(&p.to_string_lossy()))
+            .transpose()
     }
     /// `<data_dir>/console`: the console's passkeys and cookie key.
     pub fn console_dir(&self) -> Result<PathBuf> {

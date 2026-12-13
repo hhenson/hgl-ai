@@ -121,7 +121,7 @@ async fn writer_bus(cfg: &Config) -> anyhow::Result<Bus> {
         "fleet capability writes need the controller's or the owner's hub credential \
          (HGL_AI_HUB_CREDENTIAL): a hub user of role `controller` or `console`"
     );
-    Ok(Bus::connect_with(&cfg.hub.url, cred).await?)
+    Ok(Bus::connect_configured(cfg, cred).await?)
 }
 
 fn check_reason_arg(reason: &str) -> anyhow::Result<()> {
