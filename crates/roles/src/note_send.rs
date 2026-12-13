@@ -287,6 +287,7 @@ mod tests {
     use super::*;
     use hgl_ai_bridge::note_send::{Endpoint, submit};
     use hgl_ai_proto::{Family, NotePriority, TaskClass};
+    #[cfg(feature = "integration-tests")]
     use hgl_ai_tree::testing::{commit, git, remote};
     use tokio::sync::watch;
 
@@ -325,6 +326,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "integration-tests")]
     struct Fixture {
         _tmp: tempfile::TempDir,
         bare: PathBuf,
@@ -335,6 +337,7 @@ mod tests {
         bus: FakeBus,
     }
 
+    #[cfg(feature = "integration-tests")]
     fn fixture() -> Fixture {
         let tmp = tempfile::tempdir().unwrap();
         let git = git(tmp.path());
@@ -356,6 +359,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "integration-tests")]
     fn context(f: &Fixture, task: Option<TaskFile>) -> TurnContext {
         TurnContext {
             seat: seat("w1"),
@@ -412,6 +416,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "integration-tests")]
     async fn a_task_turn_stamps_the_task_and_drops_every_claim() {
         let f = fixture();
         f.bus
@@ -444,6 +449,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "integration-tests")]
     async fn an_event_publish_failure_does_not_undo_an_acknowledged_ready() {
         let f = fixture();
         f.bus.fail_event_publishes(1);
@@ -755,6 +761,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "integration-tests")]
     async fn ready_refuses_a_dirty_tree() {
         let f = fixture();
         let ctx = context(&f, Some(task_file(false, &f.branch, None, &f.head)));
@@ -768,6 +775,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "integration-tests")]
     async fn ready_refuses_a_tree_head_that_is_not_pushed_and_names_both() {
         let f = fixture();
         let ctx = context(&f, Some(task_file(false, &f.branch, None, &f.head)));
@@ -783,6 +791,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "integration-tests")]
     async fn ready_refuses_a_branch_with_no_pushed_head() {
         let f = fixture();
         let task = task_file(false, "q1-other", None, &f.head);
@@ -874,6 +883,7 @@ mod tests {
     /// hgl-ai#876 r5: no token rather than a predictable one when OS randomness fails.
 
     #[tokio::test]
+    #[cfg(feature = "integration-tests")]
     async fn ready_refuses_when_origin_has_moved_ahead_and_names_both() {
         let f = fixture();
         let ctx = context(&f, Some(task_file(false, &f.branch, None, &f.head)));

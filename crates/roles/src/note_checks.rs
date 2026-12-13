@@ -25,47 +25,10 @@ impl TurnContext {
     /// A Ready is only sent from a clean tree at the branch's pushed head (hgl-ai#475):
     /// the bridge names both commits when they differ.
     pub(crate) async fn check_ready(&self, task: &TaskFile, head: &str) -> Result<(), String> {
-        let status = self
-            .git_run(vec!["status".into(), "--porcelain".into()])
-            .await
-            .map_err(|e| refusal(format!("Ready refused: cannot read the task tree: {e}")))?;
-        let changed = status.lines().filter(|line| !line.is_empty()).count();
-        if changed > 0 {
-            return Err(refusal(format!(
-                "Ready refused: the task tree has {changed} uncommitted change(s); commit and \
-                 push them first"
-            )));
-        }
-        let Some(branch) = task.branch.as_deref().filter(|branch| !branch.is_empty()) else {
-            return Err(refusal(format!(
-                "Ready refused: the task's branch is unknown, so tree HEAD {head} cannot be \
-                 checked against origin"
-            )));
-        };
-        let refname = format!("refs/heads/{branch}");
-        let listed = self
-            .git_run(vec!["ls-remote".into(), "origin".into(), refname.clone()])
-            .await
-            .map_err(|e| {
-                refusal(format!(
-                    "Ready refused: cannot read the pushed head of {branch}: {e}"
-                ))
-            })?;
-        let pushed = listed.lines().find_map(|line| {
-            let (sha, name) = line.split_once('\t')?;
-            (name == refname && hgl_ai_proto::turns::is_head(sha)).then(|| sha.to_string())
-        });
-        match pushed {
-            Some(pushed) if pushed == head => Ok(()),
-            Some(pushed) => Err(refusal(format!(
-                "Ready refused: tree HEAD {head} is not the pushed head {pushed} of {branch}; \
-                 push it first"
-            ))),
-            None => Err(refusal(format!(
-                "Ready refused: branch {branch} has no pushed head (tree HEAD {head}); push it \
-                 first"
-            ))),
-        }
+        require_pushed(task.branch.as_deref(), head, async |args| {
+            self.git_run(args).await
+        })
+        .await
     }
 
     async fn git_run(&self, args: Vec<String>) -> Result<String, String> {
@@ -77,5 +40,80 @@ impl TurnContext {
             .map_err(|e| refusal(format!("git {joined}: {e}")))?
             .map_err(|e| refusal(format!("git {joined}: {e}")))?;
         Ok(out)
+    }
+}
+
+async fn require_pushed(
+    branch: Option<&str>,
+    head: &str,
+    git: impl AsyncFn(Vec<String>) -> Result<String, String>,
+) -> Result<(), String> {
+    let status = git(vec!["status".into(), "--porcelain".into()])
+        .await
+        .map_err(|e| refusal(format!("Ready refused: cannot read the task tree: {e}")))?;
+    let changed = status.lines().filter(|line| !line.is_empty()).count();
+    if changed > 0 {
+        return Err(refusal(format!(
+            "Ready refused: the task tree has {changed} uncommitted change(s); commit and \
+                 push them first"
+        )));
+    }
+    let Some(branch) = branch.filter(|branch| !branch.is_empty()) else {
+        return Err(refusal(format!(
+            "Ready refused: the task's branch is unknown, so tree HEAD {head} cannot be \
+                 checked against origin"
+        )));
+    };
+    let refname = format!("refs/heads/{branch}");
+    let listed = git(vec!["ls-remote".into(), "origin".into(), refname.clone()])
+        .await
+        .map_err(|e| {
+            refusal(format!(
+                "Ready refused: cannot read the pushed head of {branch}: {e}"
+            ))
+        })?;
+    let pushed = listed.lines().find_map(|line| {
+        let (sha, name) = line.split_once('\t')?;
+        (name == refname && hgl_ai_proto::turns::is_head(sha)).then(|| sha.to_string())
+    });
+    match pushed {
+        Some(pushed) if pushed == head => Ok(()),
+        Some(pushed) => Err(refusal(format!(
+            "Ready refused: tree HEAD {head} is not the pushed head {pushed} of {branch}; \
+                 push it first"
+        ))),
+        None => Err(refusal(format!(
+            "Ready refused: branch {branch} has no pushed head (tree HEAD {head}); push it \
+                 first"
+        ))),
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn ready_requires_a_clean_tree_and_its_exact_pushed_branch() {
+    let head = "a".repeat(40);
+    let other = "b".repeat(40);
+    for (dirty, remote, allowed) in [
+        (false, format!("{head}\trefs/heads/topic"), true),
+        (false, format!("{head}\trefs/heads/other"), false),
+        (false, format!("{other}\trefs/heads/topic"), false),
+        (false, String::new(), false),
+        (true, String::new(), false),
+    ] {
+        let result = require_pushed(Some("topic"), &head, async |args| {
+            if args == ["status", "--porcelain"] {
+                return Ok(if dirty {
+                    " M file".into()
+                } else {
+                    String::new()
+                });
+            }
+            assert!(!dirty);
+            assert_eq!(args, ["ls-remote", "origin", "refs/heads/topic"]);
+            Ok(remote.clone())
+        })
+        .await;
+        assert_eq!(result.is_ok(), allowed);
     }
 }

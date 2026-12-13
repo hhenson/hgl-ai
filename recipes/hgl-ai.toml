@@ -232,6 +232,8 @@ run = """
 cargo test --locked -p hgl-ai-tree --features integration-tests --lib -- tests:: \
   --skip removal_uses_rootless_podman --skip deep_rename_retries \
   --skip a_stale_index_lock_does_not_stop_the_removal --skip a_turn_end_registers_only_the_tasks_clean_pushed_branch --skip detached_recovery &&
+cargo test --locked -p hgl-ai-roles --features integration-tests --lib -- \
+  note_send::tests::a_task_turn_stamps note_send::tests::an_event_publish_failure note_send::tests::ready_refuses &&
 cargo test --locked -p hgl-ai-gh --features integration-tests --lib -- \
   gate::carry::tests:: train::history::tests:: batch::git::tests:: \
   batch::tests::batch_orders_two_parent batch::tests::batch_rejects_stacked \
