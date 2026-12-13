@@ -28,6 +28,13 @@ struct Snapshot {
     /// After a landing we can have two exact keys for one tree: the
     /// retained dispatch's base and the base the gate now sees.
     live_bases: BTreeMap<u64, String>,
+    #[serde(default)]
+    live_positions: Vec<Position>,
+    /// Parts for every projected base whose tree is still active, so
+    /// delayed failures from earlier projections can still name main and
+    /// the preceding PR heads.
+    #[serde(default)]
+    bases: BTreeMap<String, BaseParts>,
     names: Vec<String>,
     skip_paths: Vec<String>,
     queue_revision: u64,
@@ -47,12 +54,42 @@ struct Failure {
     seen: BTreeSet<String>,
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct BaseParts {
+    trees: BTreeSet<String>,
+    main: String,
+    ahead: Vec<Part>,
+}
+
+fn record_bases(bases: &mut BTreeMap<String, BaseParts>, positions: &[Position]) {
+    for pos in positions {
+        let Some(main) = &pos.base_main else {
+            continue;
+        };
+        if pos.ahead.is_empty() {
+            continue;
+        }
+        let entry = bases.entry(pos.base.clone()).or_insert_with(|| BaseParts {
+            trees: BTreeSet::new(),
+            main: main.clone(),
+            ahead: pos.ahead.clone(),
+        });
+        entry.trees.insert(pos.tree.clone());
+        entry.main.clone_from(main);
+        entry.ahead.clone_from(&pos.ahead);
+    }
+}
+
+#[derive(Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 struct Notice {
     name: String,
     raw: String,
     base: String,
     tree: String,
+    base_main: Option<String>,
+    ahead: Vec<Part>,
 }
 
 impl Failure {
@@ -230,8 +267,11 @@ impl Replacement<'_> {
                 .collect(),
             queue_revision: old.queue_revision,
             failed: old.failed.clone(),
+            bases: old.bases.clone(),
             ..Snapshot::default()
         };
+        record_bases(&mut next.bases, &old.positions);
+        record_bases(&mut next.bases, &old.live_positions);
         for &pr in old.failed.keys() {
             if !round.list.iter().any(|c| c.pr == pr) {
                 let p = forge.land_pull(repo, pr).await?;
@@ -285,11 +325,23 @@ impl Replacement<'_> {
             } else {
                 old.live_bases.clone()
             };
+            next.live_positions = if landing {
+                report.positions.clone()
+            } else if changed {
+                Vec::new()
+            } else {
+                old.live_positions.clone()
+            };
+            for p in &mut next.live_positions {
+                p.states.clear();
+            }
             if landing {
                 // Keep following the original dispatches, including for lost
                 // builders and exact-pair failures after the first PR lands.
                 report.positions = old.positions.iter().skip(1).cloned().collect();
             }
+            record_bases(&mut next.bases, &report.positions);
+            record_bases(&mut next.bases, &next.live_positions);
             let mut retry = false;
             let mut evict = None;
             for target in &next.targets {
@@ -300,10 +352,13 @@ impl Replacement<'_> {
                     .find(|c| c.pr == pr)
                     .expect("target from list");
                 let pos = report.positions.iter().find(|p| p.pr == pr && !p.skip);
+                let live = next.live_positions.iter().find(|p| p.pr == pr);
                 let notices = if let Some(pos) = pos {
                     Box::pin(self.inspect(
                         pos,
                         next.live_bases.get(&pr).map(String::as_str),
+                        live,
+                        &next.bases,
                         &mut retry,
                     ))
                     .await?
@@ -349,6 +404,11 @@ impl Replacement<'_> {
                             author: &author,
                             head: &c.head,
                             main: &n.base,
+                            base_parts: n
+                                .base_main
+                                .as_deref()
+                                .filter(|_| !n.ahead.is_empty())
+                                .map(|main| (main, n.ahead.as_slice())),
                         };
                         at_ready::tell(self.bus, round.s, repo, pr, &n.name, &failure, &n.raw)
                             .await?;
@@ -386,6 +446,16 @@ impl Replacement<'_> {
             for p in &mut next.positions {
                 p.states.clear();
             }
+            let active_trees: BTreeSet<&str> = next
+                .positions
+                .iter()
+                .chain(&next.live_positions)
+                .map(|p| p.tree.as_str())
+                .collect();
+            for b in next.bases.values_mut() {
+                b.trees.retain(|t| active_trees.contains(t.as_str()));
+            }
+            next.bases.retain(|_, b| !b.trees.is_empty());
             return Ok(next);
         }
     }
@@ -396,6 +466,8 @@ impl Replacement<'_> {
         &self,
         pos: &Position,
         live_base: Option<&str>,
+        live: Option<&Position>,
+        bases: &BTreeMap<String, BaseParts>,
         retry: &mut bool,
     ) -> Result<BTreeMap<String, Notice>> {
         let mut notices = BTreeMap::new();
@@ -420,6 +492,17 @@ impl Replacement<'_> {
                     && v.head == pos.head
                     && v.tree.as_ref() == Some(&pos.tree)
                 {
+                    let (base_main, ahead) = if v.main == pos.base {
+                        (pos.base_main.clone(), pos.ahead.clone())
+                    } else if let Some(lp) = live.filter(|lp| v.main == lp.base) {
+                        (lp.base_main.clone(), lp.ahead.clone())
+                    } else if let Some(bp) =
+                        bases.get(&v.main).filter(|bp| bp.trees.contains(&pos.tree))
+                    {
+                        (Some(bp.main.clone()), bp.ahead.clone())
+                    } else {
+                        (None, Vec::new())
+                    };
                     let id = v.id.unwrap_or_else(|| raw.clone());
                     notices.insert(
                         id,
@@ -428,6 +511,8 @@ impl Replacement<'_> {
                             raw,
                             base: v.main,
                             tree: pos.tree.clone(),
+                            base_main,
+                            ahead,
                         },
                     );
                 }
