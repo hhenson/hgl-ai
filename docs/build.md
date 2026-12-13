@@ -605,10 +605,13 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     `stopped` with reason `cancelled by <seat>` and releases the slot. An earlier
     failed step of this job keeps the result `fail`. On redelivery the builder
     recovers its own steps from the matching delivery's local status file.
-    Sleep grace expiry settles a pending stop without asking another builder.
-    The builder saves the result locally or, if that fails, in the builder-only
-    `completion.pending.<delivery>` key. It then fences publication on the run
-    revision before writing a verdict or completion. A later request is refused.
+    If a stop or publication has won the run revision, sleep grace expiry
+    releases the lease and leaves the delivery in its original inbox. The result
+    waits for that builder lane to resume. Only the builder can settle its steps.
+    The builder saves the result locally or, if that fails, stages the outcome
+    including any accepted stop in `completion.pending.<delivery>`. The builder
+    removes that temporary copy before acknowledging the delivery, including
+    on replay. Once publication wins the run revision, later stops are refused.
     Use `build wait ID` for the result.
     Foreground builds stop with their turn or a signal.
     On the host that ran a foreground or native builder job, use
@@ -742,7 +745,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     `at_ready` false before sending. The coordinator checks the dispatch revision
     with a compare-and-set before cancellation, so a takeover wins or the landing
     asks for its own job. After that fence the coordinator rechecks the PR
-    head and open state before each stop. The next look retries failed cancellations.
+    head and open state before each stop. If either changes, an unsent job
+    remains recoverable under its original ID. The next look retries failed cancellations.
     A builder starts the jobs it holds that are not `at_ready`
     first, so a landing's build is never behind one asked at Ready; a landing that finds
     the pair's build queued as `at_ready` cancels it and asks as its own, and waits for

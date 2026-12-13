@@ -359,15 +359,25 @@ pub async fn cancel_queued(bus: &Bus, id: &str) -> Result<Summary, StoreError> {
 const CANCELLING: &str = "cancellation requested: ";
 const FINISHING: &str = "publishing build result";
 
-pub(crate) fn finishing(s: &Summary) -> bool {
+pub fn finishing(s: &Summary) -> bool {
     s.status == BuildStatus::Running && s.reason.as_deref() == Some(FINISHING)
 }
 
 // If the local save failed, put a bounded candidate in the builder-only
 // namespace before fencing the run. Like a saved local summary it is
 // subject to any stop that won the fence. It is never a completion proof.
-pub(crate) fn candidate_key(seq: u64) -> String {
+fn candidate_key(seq: u64) -> String {
     format!("completion.pending.{seq}")
+}
+
+/// Retire the temporary copy before acknowledging the delivery, including
+/// a replay that recovered a local summary or an already terminal run.
+pub(crate) async fn retire_candidate(bus: &Bus, seq: u64) -> Result<(), StoreError> {
+    let key = candidate_key(seq);
+    if let Some(entry) = bus.build_get(&key).await? {
+        bus.build_del_revision(&key, entry.revision).await?;
+    }
+    Ok(())
 }
 
 pub(crate) async fn saved_candidate(
@@ -388,7 +398,7 @@ pub(crate) async fn saved_candidate(
 /// Serialize a stop with the start of final publication. No verdict, admission
 /// result or completion may escape before this CAS. A pending stop wins even
 /// when the watcher lost the race to the last step or the builder restarted.
-pub(crate) async fn begin_publication(
+pub async fn begin_publication(
     bus: &Bus,
     job: &BuildJob,
     seq: u64,
@@ -404,30 +414,36 @@ pub(crate) async fn begin_publication(
     {
         return Ok(None);
     }
-    if let Some(reason) = stop_reason(&run) {
+    let resolved = if let Some(reason) = stop_reason(&run) {
         // A previous publisher's durable completion always wins on replay.
         if let Some((committed, _)) = completion_result(bus, &result.host, job, seq).await? {
             return Ok(Some(committed));
         }
-        return Ok(Some(crate::driver::cancelled(result.clone(), reason)));
-    }
+        Some(crate::driver::cancelled(result.clone(), reason))
+    } else {
+        None
+    };
     if crate::request::owns_delivery(bus, job, &result.host, seq).await? {
+        // A stop already owns the run revision. It needs the same durable
+        // fallback as an ordinary publication if the local save failed.
         if !saved {
             let candidate = BuildCompletion {
                 v: BUILD_COMPLETION_VERSION,
                 delivery: seq,
                 job: job.clone(),
-                summary: bounded(result),
+                summary: bounded(resolved.as_ref().unwrap_or(result)),
             };
             candidate.check().map_err(StoreError::Other)?;
             let bytes =
                 serde_json::to_vec(&candidate).map_err(|e| StoreError::Other(e.to_string()))?;
             bus.build_put(&candidate_key(seq), &bytes).await?;
         }
-        run.reason = Some(FINISHING.into());
-        run_update_revision(bus, &run, revision).await?;
+        if resolved.is_none() {
+            run.reason = Some(FINISHING.into());
+            run_update_revision(bus, &run, revision).await?;
+        }
     }
-    Ok(None)
+    Ok(resolved)
 }
 
 pub use hgl_ai_proto::build::requested_stop;

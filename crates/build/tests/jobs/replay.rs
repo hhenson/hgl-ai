@@ -20,7 +20,30 @@ async fn restart(trim: bool, replied: bool) {
     let mut result = hgl_ai_build::request::queued(&job, &r.lane.record());
     result.status = BuildStatus::Fail;
     result.reason = Some("original failure".into());
-    store::run_put(&r.bus, &result).await.unwrap();
+    let key = format!("completion.pending.{}", d.seq);
+    if !trim {
+        // Crash after the terminal run and first receipt, before retiring
+        // the staged copy or acknowledging the delivery.
+        let mut run = result.clone();
+        run.status = BuildStatus::Running;
+        run.reason = None;
+        assert!(
+            store::run_put_claimed(&r.bus, &run, &job, d.seq)
+                .await
+                .unwrap()
+        );
+        store::begin_publication(&r.bus, &job, d.seq, &result, false)
+            .await
+            .unwrap();
+        assert!(r.bus.build_get(&key).await.unwrap().is_some());
+        assert!(
+            store::run_put_claimed(&r.bus, &result, &job, d.seq)
+                .await
+                .unwrap()
+        );
+    } else {
+        store::run_put(&r.bus, &result).await.unwrap();
+    }
     let dir = r.lane.logs.join(&job.id);
     std::fs::create_dir_all(&dir).unwrap();
     store::write_final(&dir, &result).unwrap();
@@ -48,6 +71,7 @@ async fn restart(trim: bool, replied: bool) {
     svc.await.unwrap().unwrap();
 
     assert_eq!(marks(&r), [format!("quick {}", younger.id)]);
+    assert!(r.bus.build_get(&key).await.unwrap().is_none());
     assert!(!dir.exists());
     assert_eq!(r.inbox_counts().await.0, 0);
     assert_eq!(
@@ -215,6 +239,13 @@ async fn failed_save(block_marker: bool) {
     assert_eq!(candidate.summary.status, BuildStatus::Pass);
     assert_eq!(r.receipt(&job.id).await.status, BuildStatus::Pass);
     r.halt().await;
+    assert!(
+        r.bus
+            .build_get(&format!("completion.pending.{seq}"))
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert!(r.last_seq("w5").await.is_some());
     assert_eq!(r.inbox_counts().await.0, 0);
     assert!(dir.is_dir());
@@ -270,6 +301,63 @@ async fn a_handoff_during_publication_retires_the_old_delivery() {
             .await
             .unwrap()
             .is_none()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_winning_with_no_local_progress_or_summary_replays_the_failed_gate() {
+    use hgl_ai_proto::build::{
+        BuildCompletion, StepStatus, StepSummary, VerdictValue, VerdictWord,
+    };
+    let Some(mut r) = Rig::start().await else {
+        return;
+    };
+    r.halt().await;
+    let job = gate_job(&r, "20261213-080007-aaaaaa", &r.heads[1], mine());
+    send_pr(&r, &job).await;
+    let d = take_as_former(&r, &job.id).await;
+    let mut run = hgl_ai_build::request::queued(&job, &r.lane.record());
+    run.status = BuildStatus::Running;
+    assert!(
+        store::run_put_claimed(&r.bus, &run, &job, d.seq)
+            .await
+            .unwrap()
+    );
+    let reason = "cancelled by w1";
+    store::cancel(&r.bus, &job.id, Some(reason), |_| true)
+        .await
+        .unwrap();
+    run.status = BuildStatus::Fail;
+    run.recipe_rev = Some(recipe_rev(&r).await);
+    run.base_sha = job.base.clone();
+    run.checkout_sha = Some(job.head.clone());
+    run.tree = Some("a".repeat(40));
+    run.steps.push(StepSummary::new("check", StepStatus::Fail));
+    let result = store::begin_publication(&r.bus, &job, d.seq, &run, false)
+        .await
+        .unwrap()
+        .unwrap();
+    let key = format!("completion.pending.{}", d.seq);
+    let staged: BuildCompletion =
+        serde_json::from_slice(&r.bus.build_get(&key).await.unwrap().unwrap().value).unwrap();
+    assert_eq!(staged.summary, result);
+    assert_eq!(result.reason.as_deref(), Some(reason));
+    assert_eq!(result.status, BuildStatus::Fail);
+    // Crash before the verdict. The restarted owner can save locally.
+    let dir = r.lane.logs.join(&job.id);
+    assert!(!dir.exists());
+    d.nak(Duration::ZERO).await.unwrap();
+    let (stop, svc) = r.second();
+    r.stop = stop;
+    r.svc = Some(svc);
+    assert_eq!(r.receipt(&job.id).await, result);
+    r.halt().await;
+    assert!(dir.join(store::SUMMARY_FILE).exists());
+    assert!(r.bus.build_get(&key).await.unwrap().is_none());
+    let (_, raw) = verdict(&r, &r.heads[1], &r.heads[0]).await;
+    assert_eq!(
+        VerdictValue::parse(&raw.unwrap()).unwrap().word,
+        VerdictWord::Fail
     );
 }
 

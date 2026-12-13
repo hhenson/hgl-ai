@@ -1006,25 +1006,27 @@ async fn a_ledger_with_a_stopping_list_loads() {
     t.r.stop().await;
 }
 
-/// An at-Ready sender made its run and stopped before it marked the intent sent: the pair
-/// is queued and unsent, and the pull request has moved on. Returns the rig, the intent's key,
-/// and a forge showing the pull request elsewhere.
+/// Drop the sender between queuing the run and publishing the build note.
 async fn queued_unsent(t: &Rig) -> (String, Fixture) {
     let (h1, m1) = (t.r.head.clone(), t.r.m1.clone());
     t.ready(&h1, "[codex] Ready").await;
-    t.look(&t.forge(&h1, &m1)).await;
+    let fx = t.forge(&h1, &m1);
+    let pause =
+        t.r.b
+            .pause_write_fixture(&builder_inbox("parked").unwrap().subject(), 0);
+    tokio::select! {
+        _ = pause.wait() => {}
+        () = t.look(&fx) => panic!("sender missed the publish barrier"),
+    }
+    assert!(t.jobs().await.is_empty());
     let key = t.r.b.state_keys("gate.build.").await.unwrap().remove(0);
-    let e = t.r.b.state_get(&key).await.unwrap().unwrap();
-    let mut d: serde_json::Value = serde_json::from_str(&e.value).unwrap();
-    d["sent"] = false.into();
-    t.r.b.state_put(&key, &d.to_string()).await.unwrap();
     (key, t.forge(&"2".repeat(40), &m1))
 }
 
 #[tokio::test]
 async fn restoring_the_head_after_the_dispatch_fence_spares_its_job() {
     let Some(t) = Rig::start().await else { return };
-    let (_key, fx) = queued_unsent(&t).await;
+    let (key, fx) = queued_unsent(&t).await;
     let ports = OnPull::new(TestPorts {
         fx: &fx,
         s: &t.s,
@@ -1041,7 +1043,18 @@ async fn restoring_the_head_after_the_dispatch_fence_spares_its_job() {
     at_ready::look(&ports, &t.r.b, &t.s, &t.s.coord_seat, &t.clock)
         .await
         .unwrap();
-    assert!(queued(&t.jobs().await[0].1));
+    let d: serde_json::Value =
+        serde_json::from_str(&t.r.b.state_get(&key).await.unwrap().unwrap().value).unwrap();
+    assert_eq!(d["sent"], false);
+    assert!(t.jobs().await.is_empty());
+    assert!(matches!(
+        t.landing(&t.r.head, &t.r.m1).await,
+        VerdictState::Building(_)
+    ));
+    let jobs = t.jobs().await;
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].0.id, d["asked"]["id"]);
+    assert!(queued(&jobs[0].1));
     drop(ports);
     t.r.stop().await;
 }
@@ -1081,14 +1094,14 @@ async fn a_takeover_after_the_look_read_the_dispatch_leaves_the_adopted_job() {
     t.r.stop().await;
 }
 
-/// The other order: the look fences the intent (as sent) first, and the landing that comes
-/// after finds an at-Ready build sent and queued: it cancels that one and asks as its own,
-/// and its job stays queued.
+/// A landing after the fence of a sent job cancels it and asks for its own.
 #[tokio::test]
 async fn a_takeover_after_the_look_fenced_the_dispatch_asks_its_own_job() {
     let Some(t) = Rig::start().await else { return };
     let (h1, m1) = (t.r.head.clone(), t.r.m1.clone());
-    let (_key, fx) = queued_unsent(&t).await;
+    t.ready(&h1, "[codex] Ready").await;
+    t.look(&t.forge(&h1, &m1)).await;
+    let fx = t.forge(&"2".repeat(40), &m1);
     let t_ref = &t;
     let ports = OnPull::new(TestPorts {
         fx: &fx,

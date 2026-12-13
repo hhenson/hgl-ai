@@ -1849,6 +1849,11 @@ async fn lane_loop(
         let required_delivery = match crate::request::movement(&bus, &job.id).await {
             Ok(Some(m)) if !m.owns_delivery(&job, &lane.label, d.seq) => {
                 // The handoff may have followed an unconfirmed settlement.
+                if let Err(e) = store::retire_candidate(&bus, d.seq).await {
+                    tracing::warn!("retiring displaced result of {}: {e}", job.id);
+                    let _ = d.nak(Duration::from_secs(5)).await;
+                    continue;
+                }
                 if d.ack().await.is_ok() {
                     publication_ended(&lane, &job, d.seq, false);
                 }
@@ -2003,7 +2008,7 @@ async fn lane_loop(
                     }
                 }
             };
-            let settlement = match &out {
+            let mut settlement = match &out {
                 JobOutcome::Publish(s) => {
                     budget
                         .run(finish(&bus, &lane, &job, s, &cancel, d.seq))
@@ -2018,6 +2023,18 @@ async fn lane_loop(
                 JobOutcome::Retry => None,
             }
             .unwrap_or(Settlement::Retry);
+            if !matches!(settlement, Settlement::Retry) {
+                match budget.run(store::retire_candidate(&bus, d.seq)).await {
+                    Some(Ok(())) => {}
+                    Some(Err(e)) => {
+                        tracing::warn!("retiring staged result of {}: {e}", job.id);
+                        if transient(&e) {
+                            settlement = Settlement::Retry;
+                        }
+                    }
+                    None => settlement = Settlement::Retry,
+                }
+            }
             if let Settlement::Lost(why) = &settlement {
                 budget
                     .run(receipts::record_loss(&bus, &lane, &job, &d, why))
@@ -4393,12 +4410,7 @@ async fn finish(
         }
         if !run_kept && verdict_kept {
             match store::run_put_claimed(bus, s, job, seq).await {
-                Ok(true) => {
-                    run_kept = true;
-                    if !saved {
-                        let _ = bus.build_del(&store::candidate_key(seq)).await;
-                    }
-                }
+                Ok(true) => run_kept = true,
                 Ok(false) => return Settlement::Ack,
                 Err(e) if transient(&e) => tracing::warn!("writing run {}: {e}; retrying", s.id),
                 // A refusal or a malformed value stays so: not retried.

@@ -287,11 +287,7 @@ async fn recover_build(
         store::trim(bus, store::RUN_RETENTION)
             .await
             .map_err(build_err)?;
-        if summary.status == hgl_ai_proto::build::BuildStatus::Stopped {
-            "stopped on request".into()
-        } else {
-            "not run".into()
-        }
+        "not run".into()
     };
     let alert = Note::new(
         s.coord_seat.clone(),
@@ -369,15 +365,25 @@ pub(crate) async fn prepare_handoff(
     if original.first().is_some_and(|n| n.seq == active.seq) && !verified {
         return Err(invalid("displaced build differs from retained envelope"));
     }
+    // Only the owning delivery can settle an accepted stop (including
+    // earlier failed steps) or a sealed result. Release the sleep lease,
+    // leaving the inbox and publication evidence intact for redelivery.
+    // A stop or seal after this read makes the handoff CAS below fail.
+    if run
+        .as_ref()
+        .is_some_and(|s| store::cancelling(s) || store::finishing(s))
+    {
+        return Ok(None);
+    }
     if replay.is_none()
-        && let Some(done) = run.as_ref().filter(|s| s.status.is_final())
+        && let Some(done) = run.filter(|s| s.status.is_final())
     {
         if verified {
             publish_result(
                 bus,
                 old,
                 job,
-                done,
+                &done,
                 store::ReceiptGeneration::Delivery(active.seq),
             )
             .await?;
@@ -388,11 +394,7 @@ pub(crate) async fn prepare_handoff(
     builders.retain(|b| {
         b.label != old.label && b.reachable && (job.train_base.is_empty() || b.projected_bases)
     });
-    // A stop which won the run CAS must survive expiry just as it does
-    // redelivery. Retire the old delivery without sending a replacement.
-    let stop = run.as_ref().and_then(store::stop_reason);
     let selected = match &replay {
-        _ if stop.is_some() => None,
         Some(m) => m.to.as_ref().map(|dest| {
             // The persisted destination can be offline at restart.
             builders
@@ -418,10 +420,9 @@ pub(crate) async fn prepare_handoff(
         from: Some(old.label.clone()),
         to: selected.as_ref().map(|b| b.label.clone()),
     };
-    let summary = match (stop, selected) {
-        (Some(reason), _) => driver::cancelled(request::queued(job, old), reason),
-        (_, Some(next)) => request::queued(job, &next),
-        (_, None) => displaced_not_run(job, old),
+    let summary = match selected {
+        Some(next) => request::queued(job, &next),
+        None => displaced_not_run(job, old),
     };
     #[derive(serde::Serialize)]
     struct FencedRun<'a> {

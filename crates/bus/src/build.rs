@@ -1135,12 +1135,7 @@ pub fn current_legacy_receipt(
         }
         (None, Some(ReceiptGeneration::Expired(seq))) => {
             seq == movement.through
-                && (summary.status == BuildStatus::NotRun
-                    || summary.status == BuildStatus::Stopped
-                        && summary
-                            .reason
-                            .as_deref()
-                            .is_some_and(hgl_ai_proto::build::requested_stop))
+                && summary.status == BuildStatus::NotRun
                 && movement
                     .from
                     .as_ref()
