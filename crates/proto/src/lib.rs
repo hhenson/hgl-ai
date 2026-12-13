@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub mod dispatch_hold;
+pub mod host;
 pub mod precheck;
 pub mod redact;
 pub mod render;

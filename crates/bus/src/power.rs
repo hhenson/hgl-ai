@@ -7,7 +7,7 @@ use serde::Deserialize;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ServiceRecord {
-    Bridge(HostRecord),
+    Bridge(Box<HostRecord>),
     Builder(Box<BuilderRecord>),
 }
 
@@ -602,7 +602,7 @@ mod tests {
         }))
         .unwrap();
         Presence {
-            member: ServiceRecord::Bridge(member),
+            member: ServiceRecord::Bridge(Box::new(member)),
             claims: vec![],
             jobs: vec![],
             grace_secs: 2700,

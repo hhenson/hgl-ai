@@ -21,6 +21,12 @@ pub const EXIT_RESTART: i32 = 75;
 /// How often the binary is looked at.
 pub const EVERY: Duration = Duration::from_secs(30);
 
+/// Captured on entry to the binary, shared by all its lanes and heartbeats.
+pub fn started_at() -> &'static str {
+    static START: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    START.get_or_init(hgl_ai_proto::utc_now_stamp)
+}
+
 /// What tells one file from another at a path: a new version is a new inode (an atomic
 /// rename or a switched symlink), or new contents (size or modification time).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

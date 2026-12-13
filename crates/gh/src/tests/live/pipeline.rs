@@ -676,6 +676,9 @@ async fn a_build_reads_as_the_gate_would_take_it() {
     let b = bus(&h).await;
     let rev = 1;
     let builder = BuilderRecord {
+        running_version: String::new(),
+        started_at: String::new(),
+        pid: None,
         projected_bases: true,
         power: Default::default(),
         label: "linux-1".into(),

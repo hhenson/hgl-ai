@@ -492,7 +492,10 @@ fn recipe_import_checks_fixture_builders_and_reports_active_gaps() {
     assert!(o.status.success(), "{}", text(&o));
     let cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    let bus = runtime.block_on(hgl_ai_bus::Bus::connect(&cfg)).unwrap();
+    let fixture = hgl_ai_bus::read_credential(Path::new(&cfg.hub.token_file)).unwrap();
+    let bus = runtime
+        .block_on(hgl_ai_bus::Bus::connect_configured(&cfg, fixture))
+        .unwrap();
     let builder = |label: &str, platform: Platform, tools: &[&str]| {
         serde_json::from_value::<BuilderRecord>(serde_json::json!({
             "label": label,
@@ -677,7 +680,17 @@ needs = ["tool:node"]
     builder_only.hub.token_file = hub.dir.0.join("no-seat-token").display().to_string();
     builder_only.save(&hub.config).unwrap();
     let doctor = hub.run(&["--json", "doctor"]);
+    builder_only.host = "linux-a".into();
+    builder_only.save(&hub.config).unwrap();
+    let local = hub.run(&["--json", "doctor", "--local"]);
     cfg.save(&hub.config).unwrap();
+    let local: Vec<serde_json::Value> = serde_json::from_slice(&local.stdout).unwrap();
+    let gaps: Vec<_> = local
+        .iter()
+        .filter_map(|c| c["name"].as_str())
+        .filter(|name| name.ends_with("recipe demo tools"))
+        .collect();
+    assert_eq!(gaps, ["builder linux-a recipe demo tools"]);
     let checks: Vec<serde_json::Value> = serde_json::from_slice(&doctor.stdout)
         .unwrap_or_else(|e| panic!("doctor JSON: {e}\n{}", text(&doctor)));
     for (label, install) in [

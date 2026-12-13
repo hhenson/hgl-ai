@@ -81,6 +81,13 @@ pub type Result<T> = std::result::Result<T, ConfigError>;
 /// Overrides `hub.token_file` for one process: a service that has a hub user of its own.
 pub const CREDENTIAL_ENV: &str = "HGL_AI_HUB_CREDENTIAL";
 
+/// Unexpanded process override, shared by the hub clients and local doctor.
+pub fn credential_override() -> Option<String> {
+    std::env::var_os(CREDENTIAL_ENV)
+        .filter(|p| !p.is_empty())
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Power {
@@ -122,6 +129,9 @@ impl Power {
 pub struct Config {
     /// A label for this host; never a network name or address.
     pub host: String,
+    /// Host agent trust roots, installed locally at bootstrap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_keys: Option<hgl_ai_proto::host::HostKeys>,
     /// Opt in to the attended macOS client and its restricted note intake.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub single_user: Option<SingleUser>,
@@ -1269,6 +1279,7 @@ impl Config {
     pub fn new(host: impl Into<String>) -> Self {
         Config {
             host: host.into(),
+            host_keys: None,
             single_user: None,
             hub: Hub::default(),
             egress: Default::default(),
@@ -1393,6 +1404,25 @@ impl Config {
 
     pub fn validate(&self) -> Result<()> {
         self.controller.validate()?;
+        if let Some(keys) = &self.host_keys {
+            for public in keys.install.iter().chain(&keys.restart) {
+                if !public.starts_with('U')
+                    || !nkeys::KeyPair::from_public_key(public).is_ok_and(|key| {
+                        key.key_pair_type() == nkeys::KeyPairType::User
+                            && key.public_key() == *public
+                    })
+                {
+                    return Err(ConfigError::Invalid(
+                        "host_keys: expected public user NKeys".into(),
+                    ));
+                }
+            }
+            if keys.install.iter().any(|key| keys.restart.contains(key)) {
+                return Err(ConfigError::Invalid(
+                    "host_keys: install and restart must use separate keys".into(),
+                ));
+            }
+        }
         self.power.grace()?;
         for (i, rule) in self.bridge.retry.iter().enumerate() {
             if !(1..=10).contains(&rule.count) {
@@ -1975,10 +2005,11 @@ impl Config {
     /// The hub credential this process connects with: `HGL_AI_HUB_CREDENTIAL` when set (the
     /// coordinator and console services each get their own hub user), else `hub.token_file`.
     pub fn token_file(&self) -> Result<PathBuf> {
-        match std::env::var_os(CREDENTIAL_ENV) {
-            Some(p) if !p.is_empty() => expand(&p.to_string_lossy()),
-            _ => expand(&self.hub.token_file),
-        }
+        expand(
+            credential_override()
+                .as_deref()
+                .unwrap_or(&self.hub.token_file),
+        )
     }
     /// `<data_dir>/console`: the console's passkeys and cookie key.
     pub fn console_dir(&self) -> Result<PathBuf> {
@@ -2043,6 +2074,47 @@ pub fn parse_duration(s: &str) -> Option<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_keys_must_be_public_user_keys_on_only_one_list() {
+        let mut cfg = Config::new("alpha");
+        let user = nkeys::KeyPair::new_user();
+        let valid = hgl_ai_proto::host::HostKeys {
+            install: vec![user.public_key()],
+            restart: vec![nkeys::KeyPair::new_user().public_key()],
+        };
+        cfg.host_keys = Some(valid.clone());
+        cfg.validate().unwrap();
+        for bad in [
+            "Ubroken".into(),
+            user.seed().unwrap(),
+            nkeys::KeyPair::new_account().public_key(),
+        ] {
+            for install in [false, true] {
+                let mut keys = valid.clone();
+                if install {
+                    keys.install.push(bad.clone());
+                } else {
+                    keys.restart.push(bad.clone());
+                }
+                cfg.host_keys = Some(keys);
+                let error = cfg.validate().unwrap_err().to_string();
+                assert!(error.contains("host_keys") && !error.contains(&bad));
+            }
+        }
+        cfg.host_keys = Some(valid);
+        cfg.host_keys
+            .as_mut()
+            .unwrap()
+            .restart
+            .push(user.public_key());
+        assert!(
+            cfg.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("separate keys")
+        );
+    }
 
     const SAMPLE: &str = r#"
 host = "build-1"

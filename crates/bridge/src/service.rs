@@ -142,6 +142,8 @@ impl<B: BusApi> Bridge<B> {
             power: Default::default(),
             host: self.cfg.host.clone(),
             bridge: Some(BridgeInstance {
+                running_version: env!("CARGO_PKG_VERSION").into(),
+                started_at: hgl_ai_bus::upgrade::started_at().into(),
                 id: self.instance.clone(),
                 pid: std::process::id(),
                 upgrading: drain.as_ref().is_some_and(|(_, upgrading)| *upgrading),
@@ -184,7 +186,7 @@ impl<B: BusApi> Bridge<B> {
                 })
                 .collect::<hgl_ai_bus::Result<_>>()?;
             let next = Presence {
-                member: ServiceRecord::Bridge(rec),
+                member: ServiceRecord::Bridge(Box::new(rec)),
                 claims,
                 grace_secs: self.cfg.power.grace()?.as_secs() as i64,
                 power: Default::default(),
