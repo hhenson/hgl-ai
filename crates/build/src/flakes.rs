@@ -61,12 +61,32 @@ fn key(hour: i64, shard: usize) -> String {
     if shard == 0 {
         slot
     } else {
-        format!("{slot}.{shard}")
+        // Only the head rotates in place. A reader holding an old head
+        // cannot walk into the next generation's overflow (or vice versa).
+        format!("{slot}.{hour}.{shard}")
     }
 }
 
 fn decode(value: &str) -> Result<Samples, StoreError> {
     serde_json::from_str(value).map_err(|_| StoreError::Other("invalid step rate records".into()))
+}
+
+fn generation(samples: &Samples) -> Option<i64> {
+    samples.values().next().map(|s| s.ended.div_euclid(3600))
+}
+
+/// Retire overflow before replacing an expired head. Work backwards so
+/// even after a crash the remaining keys are discoverable on the next trim.
+async fn retire(bus: &Bus, hour: i64) -> Result<(), StoreError> {
+    let mut revisions = Vec::new();
+    while let Some(entry) = bus.state_get(&key(hour, revisions.len() + 1)).await? {
+        revisions.push(entry.revision);
+    }
+    while let Some(revision) = revisions.pop() {
+        bus.state_update(&key(hour, revisions.len() + 1), "", revision)
+            .await?;
+    }
+    Ok(())
 }
 
 // Leave room for headers even on a server with a 1 MiB message limit.
@@ -115,10 +135,14 @@ pub(crate) async fn archive(bus: &Bus, run: &Summary, now: i64) -> Result<(), St
             .map(|e| decode(&e.value))
             .transpose()?
             .unwrap_or_default();
+        let expired = generation(&samples).filter(|old| shard == 0 && *old < hour);
         let Some(value) = append(samples, &run.id, &sample)? else {
             shard += 1;
             continue;
         };
+        if let Some(old) = expired {
+            retire(bus, old).await?;
+        }
         match bus
             .state_update(&key, &value, entry.map_or(0, |e| e.revision))
             .await
@@ -147,6 +171,7 @@ impl Rate {
     }
 }
 
+#[derive(Clone, Copy)]
 pub enum Window {
     LastWeek(DateTime<Utc>),
     ThroughDay(NaiveDate, OwnerTimeZone),
@@ -237,9 +262,19 @@ pub async fn rates_where(
             samples.insert(s.id, sample);
         }
     }
-    let mut archived = stream::iter((0..HOURS).map(|hour| async move {
-        let mut records = Samples::new();
-        let mut shard = 0;
+    let mut archived = stream::iter((0..HOURS).map(|slot| async move {
+        let Some(head) = bus.state_get(&key(slot, 0)).await? else {
+            return Ok::<_, StoreError>(Samples::new());
+        };
+        let mut records = decode(&head.value)?;
+        let Some(hour) = generation(&records) else {
+            return Ok(records);
+        };
+        let start = hour.saturating_mul(3600);
+        if !window.contains(start) && !window.contains(start.saturating_add(3599)) {
+            return Ok(Samples::new());
+        }
+        let mut shard = 1;
         while let Some(entry) = bus.state_get(&key(hour, shard)).await? {
             records.extend(decode(&entry.value)?);
             shard += 1;
@@ -355,7 +390,8 @@ mod tests {
         let next = append(Samples::new(), "more", &sample).unwrap().unwrap();
         assert!(next.len() < hgl_ai_bus::MAX_VALUE_BYTES);
         assert_ne!(key(1, 0), key(1, 1));
-        assert_eq!(key(1, 1), key(1 + HOURS, 1));
+        assert_eq!(key(1, 0), key(1 + HOURS, 0));
+        assert_ne!(key(1, 1), key(1 + HOURS, 1));
         let newer = Sample {
             ended: (1 + HOURS) * 3600,
             ..sample

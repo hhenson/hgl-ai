@@ -313,9 +313,11 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   Shared summaries omit host-local log paths; local status files retain them.
   A failed step gets one retry before dependency and fail-fast decisions, on
   the same builder in the same checkout under the same caps. Time or memory
-  limits, stops and unavailable steps get no retry. A gate verifies the index
-  and tracked files against the original tree before retrying and before
-  accepting a recovery. Unchanged artifacts from the first attempt stay
+  limits, stops and unavailable steps get no retry. First attempts can run
+  together. A gate retry runs alone in the checkout and shares its time
+  limit with the checks before and after it. These compare the index and
+  tracked files with the original tree using a fresh Git index for the
+  files. Unchanged artifacts from the first attempt stay
   with that attempt. A recovered step passes as `flaky`. The verdict names
   up to two flaky and two other retried steps and counts the rest. The summary
   keeps the failure in `first_attempt`, combines resource use and counts

@@ -1555,7 +1555,7 @@ cargo fetch --offline --locked --target "$host""#;
                 .collect();
             names.sort();
             for n in names {
-                if out.len() >= ARTIFACT_FILES || cancel.is_cancelled() {
+                if cancel.is_cancelled() {
                     return out;
                 }
                 use rustix::fs::{Mode, OFlags, openat};
@@ -1582,11 +1582,12 @@ cargo fetch --offline --locked --target "$host""#;
                     continue;
                 }
                 let budget = ARTIFACT_LIMIT - total;
-                if !meta.is_file() || meta.len() > budget {
+                // The copy limit must not truncate the first attempt's inventory.
+                if out.len() >= ARTIFACT_FILES || !meta.is_file() || meta.len() > budget {
                     continue;
                 }
                 if std::fs::create_dir_all(dest).is_err() {
-                    return out;
+                    continue;
                 }
                 // Publish only a complete regular file. Replacing a destination name
                 // atomically also avoids following a pre-existing destination symlink.

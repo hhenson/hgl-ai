@@ -98,6 +98,42 @@ pub enum Dialect {
 }
 
 impl Dialect {
+    /// Check the real index, then compare on-disk files using an index freshly
+    /// populated from the verified tree. No stat cache, assume-unchanged or
+    /// skip-worktree bits from the recipe's index can hide edits.
+    pub(crate) fn verify_tree(self, tree: &str) -> String {
+        let tree = self.quote(tree);
+        let git = "git --no-replace-objects -c core.fsmonitor=false -c core.sparseCheckout=false -c core.ignoreStat=false";
+        let diff = "--quiet --no-ext-diff --no-textconv --ignore-submodules=untracked";
+        match self {
+            Self::Posix => format!(
+                r#"set -e
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
+{git} diff --cached {diff} {tree} --
+d=$(mktemp -d "$TMPDIR/verify.XXXXXXXX")
+trap 'rm -f "$d/index" "$d/index.lock"; rmdir "$d"' EXIT
+export GIT_INDEX_FILE="$d/index"
+{git} read-tree {tree}
+{git} diff {diff} {tree} --"#
+            ),
+            Self::PowerShell => format!(
+                r#"$ErrorActionPreference = 'Stop'
+$env:GIT_DIR = $env:GIT_WORK_TREE = $env:GIT_INDEX_FILE = $env:GIT_COMMON_DIR = $null
+{git} diff --cached {diff} {tree} --
+if ($LASTEXITCODE) {{ exit $LASTEXITCODE }}
+$env:GIT_INDEX_FILE = Join-Path $env:TEMP ([guid]::NewGuid().ToString())
+try {{
+    {git} read-tree {tree}
+    if ($LASTEXITCODE) {{ exit $LASTEXITCODE }}
+    {git} diff {diff} {tree} --
+    exit $LASTEXITCODE
+}} finally {{
+    Remove-Item -LiteralPath $env:GIT_INDEX_FILE -Force -ErrorAction SilentlyContinue
+}}"#
+            ),
+        }
+    }
+
     pub fn parse(s: &str) -> Option<Dialect> {
         match s {
             "powershell" => Some(Dialect::PowerShell),
@@ -2663,6 +2699,10 @@ impl Executor for Ssh {
         Ok(ws.tmp.clone())
     }
 
+    fn step_dialect(&self) -> Dialect {
+        self.dialect
+    }
+
     fn run_step(&self, ws: &Workspace, step: &StepSpec, log: &Path, cancel: &Cancel) -> StepRun {
         if let Err(e) = supported(self.platform) {
             return StepRun {
@@ -3052,7 +3092,7 @@ impl Executor for Ssh {
                 continue;
             };
             for line in o.stdout.lines().map(str::trim).filter(|l| !l.is_empty()) {
-                if out.len() >= ARTIFACT_FILES || total >= self.artifact_limit {
+                if cancel.is_cancelled() {
                     return out;
                 }
                 let Some((size, f)) = line
@@ -3065,6 +3105,9 @@ impl Executor for Ssh {
                     continue;
                 };
                 if !target.seen.insert((f.into(), format!("{size}:{version}"))) {
+                    continue;
+                }
+                if out.len() >= ARTIFACT_FILES || total >= self.artifact_limit {
                     continue;
                 }
                 let budget = self.artifact_limit - total;

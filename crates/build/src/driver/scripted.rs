@@ -36,6 +36,11 @@ impl<F: Fn(&StepSpec, &Path, &Cancel) -> StepRun + Send + Sync> Executor for Scr
         unreachable!()
     }
     fn run_step(&self, _: &Workspace, step: &StepSpec, log: &Path, cancel: &Cancel) -> StepRun {
+        if step.name.ends_with("@verify") {
+            assert!(step.script.contains(&"c".repeat(40)));
+            assert!(step.script.contains("read-tree"));
+            return pass();
+        }
         (self.0)(step, log, cancel)
     }
     fn collect(
@@ -66,10 +71,6 @@ impl<F: Fn(&StepSpec, &Path, &Cancel) -> StepRun + Send + Sync> Executor for Scr
             return answer(0, format!("{}\n", "b".repeat(40)));
         }
         if args.contains(&"merge-base") {
-            return answer(0, String::new());
-        }
-        if args.contains(&"--ignore-submodules=untracked") {
-            assert!(args.contains(&"c".repeat(40).as_str()));
             return answer(0, String::new());
         }
         if args.contains(&"--quiet") {
@@ -534,22 +535,97 @@ fn passes_limits_stops_and_cancellation_do_not_retry() {
 }
 
 #[test]
-fn cancellation_during_retry_setup_prevents_launch() {
+fn only_the_retry_excludes_parallel_checkout_writers() {
     use std::sync::atomic::{AtomicBool, Ordering};
-    let build = Build::new(&[("unit", &[])]);
+    let mut build = Build::new(&[("unit", &[])]);
+    build.opts.gate = true;
+    let (running, release) = (Gate::new(), Gate::new());
     let first = AtomicBool::new(true);
-    let (setup, resume) = (Gate::new(), Gate::new());
-    let external = Cancel::default();
-    let exec = Script(|_: &StepSpec, _: &Path, cancel: &Cancel| {
+    let exec = Script(|_: &StepSpec, _: &Path, _: &Cancel| {
+        running.open();
+        release.wait();
         if first.swap(false, Ordering::SeqCst) {
+            StepRun {
+                exit: Some(1),
+                ..Default::default()
+            }
+        } else {
+            pass()
+        }
+    });
+    let cancel = Cancel::default();
+    let ctx = super::step::StepContext {
+        exec: &exec,
+        ws: &Workspace {
+            src: "src".into(),
+            build: "build".into(),
+            tmp: "scratch".into(),
+            job: None,
+            clone: None,
+            base_sha: None,
+            slot: false,
+        },
+        tree: Some("c".repeat(40)),
+        checkout: Default::default(),
+        build_stop: &cancel,
+        recipe: &build.recipe,
+        opts: &build.opts,
+        build_env: vec![],
+        mirrors: Default::default(),
+        changed: Default::default(),
+        cargo_root: "cargo".into(),
+        scratch_root: "scratch".into(),
+    };
+    let step = &build.recipe.steps[0];
+    let spec = ctx.prepare(0, step).unwrap();
+    let st = hgl_ai_proto::build::StepSummary::new("unit", StepStatus::Running);
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(|| ctx.execute(step, spec, st, &Cancel::default()));
+        running.wait();
+        let shared = ctx.checkout.try_read().is_ok();
+        let guarded = ctx.checkout.try_write().is_err();
+        release.open();
+        running.wait();
+        let exclusive = ctx.checkout.try_read().is_err();
+        release.open();
+        assert!(worker.join().unwrap().summary.flaky);
+        assert!(shared && guarded && exclusive);
+    });
+}
+
+#[test]
+fn build_stop_before_forwarding_prevents_retry_launch() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut build = Build::new(&[("unit", &[])]);
+    build.opts.gate = true;
+    let first = AtomicBool::new(true);
+    let (setup, decided) = (Gate::new(), Gate::new());
+    let release = Arc::new(Gate::new());
+    let external = Cancel::default();
+    // Registered before the scheduler's forwarding hook. The worker tries
+    // to launch while the build has stopped but the child hasn't heard yet.
+    let _block = external.hook({
+        let tx = decided.tx.clone();
+        let release = release.clone();
+        move || {
+            tx.send(()).unwrap();
+            release.wait();
+        }
+    });
+    let exec = Script(|_: &StepSpec, log: &Path, cancel: &Cancel| {
+        if first.swap(false, Ordering::SeqCst) {
+            std::fs::write(log, "original failure").unwrap();
             return StepRun {
                 exit: Some(1),
                 ..Default::default()
             };
         }
+        std::fs::write(log, "").unwrap();
         setup.open();
-        resume.wait();
+        decided.wait();
         let child = cancel.launch(|| Ok::<_, ()>(((), || {}))).unwrap();
+        release.open();
         assert!(child.is_none());
         StepRun {
             stopped: true,
@@ -560,10 +636,15 @@ fn cancellation_during_retry_setup_prevents_launch() {
         scope.spawn(|| {
             setup.wait();
             external.cancel();
-            resume.open();
         });
         let s = build.run::<1>(&exec, &external, |_| {}).summary;
         assert_eq!(s.steps[0].status, StepStatus::Stopped);
+        assert!(s.steps[0].first_attempt.is_none());
+        assert!(!crate::summary::render(&s).contains("retried"));
+        assert_eq!(
+            std::fs::read(build.opts.log_dir.join("unit.log")).unwrap(),
+            b"original failure"
+        );
     });
 }
 

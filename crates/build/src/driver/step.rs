@@ -1,9 +1,11 @@
 //! Preparation, execution and parsing of an individual recipe step.
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::RwLock;
+use std::time::Instant;
 
 use super::{Options, read_log};
-use crate::exec::{Cancel, Executor, HostError, StepSpec, Workspace, expand_vars};
+use crate::exec::{Cancel, Executor, HostError, StepRun, StepSpec, Workspace, expand_vars};
 use crate::parse::{self, Parsed, Reports};
 use crate::recipe::{Need, Recipe, Step, sdk_var};
 use crate::selection::{CHANGED_ALL_ENV, CHANGED_ENV, Offer};
@@ -14,6 +16,8 @@ pub(super) struct StepContext<'a> {
     pub ws: &'a Workspace,
     /// Captured before the first step, even if a command later moves HEAD.
     pub tree: Option<String>,
+    pub checkout: RwLock<()>,
+    pub build_stop: &'a Cancel,
     pub recipe: &'a Recipe,
     pub opts: &'a Options,
     pub build_env: Vec<(String, String)>,
@@ -29,6 +33,20 @@ pub(super) struct Completion {
     pub summary: StepSummary,
     pub parsed: Parsed,
     pub unreachable: bool,
+}
+
+impl Completion {
+    fn verification_failed(&mut self, check: StepRun) {
+        self.unreachable = check.unreachable;
+        self.summary.limit = check.limit.map(String::from);
+        self.summary.status = if check.stopped || check.unreachable {
+            StepStatus::Stopped
+        } else {
+            StepStatus::Fail
+        };
+        self.summary.reason =
+            Some("retry refused: tracked inputs changed or could not be verified".into());
+    }
 }
 
 impl StepContext<'_> {
@@ -157,29 +175,49 @@ impl StepContext<'_> {
         })
     }
 
-    fn retry_inputs_match(&self) -> bool {
+    /// Verification is an ordinary capped, cancellable execution in the same
+    /// checkout. Charge both checks and the retry to one attempt's deadline.
+    fn verify_retry(
+        &self,
+        spec: &StepSpec,
+        cancel: &Cancel,
+        started: Instant,
+    ) -> Result<(), StepRun> {
         let Some(tree) = self.tree.as_deref() else {
-            // Local iterations can start with uncommitted edits. A gate must
-            // always have a verified tree.
-            return !self.opts.gate;
+            // An iteration can start with local edits and no verified tree.
+            return if self.opts.gate {
+                Err(StepRun::default())
+            } else {
+                Ok(())
+            };
         };
-        // Check both the worktree and index against the original object, not
-        // the current HEAD. Never reset the caller's checkout to make it pass.
-        [false, true].into_iter().all(|cached| {
-            let mut args = vec![
-                "--no-replace-objects",
-                "diff",
-                "--quiet",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--ignore-submodules=untracked",
-            ];
-            if cached {
-                args.push("--cached");
-            }
-            args.extend([tree, "--"]);
-            self.exec.git(&self.ws.src, &args).is_ok_and(|out| out.ok)
-        })
+        let mut check = spec.clone();
+        check.name.push_str("@verify");
+        check.cwd = ".".into();
+        check.script = self.exec.step_dialect().verify_tree(tree);
+        check
+            .env
+            .retain(|(k, _)| matches!(k.as_str(), "TMPDIR" | "TMP" | "TEMP"));
+        let log = self.opts.log_dir.join(format!("{}.log", check.name));
+        check.time = spec.time.saturating_sub(started.elapsed());
+        if check.time.is_zero() {
+            return Err(StepRun {
+                limit: Some("time"),
+                ..Default::default()
+            });
+        }
+        let run = self.exec.run_step(self.ws, &check, &log, cancel);
+        let _ = std::fs::remove_file(log);
+        if run.exit == Some(0)
+            && run.error.is_none()
+            && run.limit.is_none()
+            && !run.stopped
+            && !run.unreachable
+        {
+            Ok(())
+        } else {
+            Err(run)
+        }
     }
 
     pub fn execute(
@@ -189,19 +227,32 @@ impl StepContext<'_> {
         st: StepSummary,
         cancel: &Cancel,
     ) -> Completion {
-        // Both attempts own the same permit, checkout and environment. Only the
-        // final result reaches the scheduler's dependency and fail-fast decisions.
+        let cancel = &cancel.for_worker(self.build_stop);
         let mut versions = BTreeSet::new();
-        let mut first = self.attempt(step, &spec, st.clone(), cancel, &mut versions);
+        // First attempts run together. Release the shared guard before trying
+        // to take the exclusive one, including when multiple siblings fail.
+        let run = {
+            let _shared = self.checkout.read().unwrap_or_else(|e| e.into_inner());
+            self.exec.run_step(self.ws, &spec, &self.log(step), cancel)
+        };
+        let mut first = self.finish(step, &spec, st.clone(), cancel, &mut versions, run);
         if first.summary.status != StepStatus::Fail
             || first.summary.limit.is_some()
             || cancel.is_cancelled()
         {
             return first;
         }
-        if !self.retry_inputs_match() {
-            first.summary.reason =
-                Some("retry refused: tracked inputs changed or could not be verified".into());
+        // No sibling can edit and restore tracked files between the checks.
+        let exclusive = self
+            .tree
+            .as_ref()
+            .map(|_| self.checkout.write().unwrap_or_else(|e| e.into_inner()));
+        if cancel.is_cancelled() {
+            return first;
+        }
+        let started = Instant::now();
+        if let Err(check) = self.verify_retry(&spec, cancel, started) {
+            first.verification_failed(check);
             return first;
         }
         if cancel.is_cancelled() {
@@ -210,12 +261,45 @@ impl StepContext<'_> {
         // Keep STEP.log as the source of final diagnostic ranges for old clients.
         // '@' is outside the recipe step alphabet. A start error can leave no log.
         let earlier = self.opts.log_dir.join(format!("{}@first.log", step.name));
-        if let Err(e) = std::fs::rename(self.log(step), earlier)
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            first.summary.reason = Some(format!("could not save the first log for retry: {e}"));
+        let saved = match std::fs::rename(self.log(step), &earlier) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => {
+                first.summary.reason = Some(format!("could not save the first log for retry: {e}"));
+                return first;
+            }
+        };
+        let mut retry_spec = spec.clone();
+        retry_spec.time = spec.time.saturating_sub(started.elapsed());
+        let run = if retry_spec.time.is_zero() {
+            StepRun {
+                limit: Some("time"),
+                ..Default::default()
+            }
+        } else {
+            self.exec
+                .run_step(self.ws, &retry_spec, &self.log(step), cancel)
+        };
+        if run.exit.is_none() && (run.stopped || run.limit.is_some()) {
+            // A launch refused after rotation is not a second execution.
+            if saved && let Err(e) = std::fs::rename(&earlier, self.log(step)) {
+                first.summary.reason = Some(format!("could not restore the first log: {e}"));
+                return first;
+            }
+            first.summary.limit = run.limit.map(String::from);
+            if run.stopped {
+                first.summary.status = StepStatus::Stopped;
+                first.summary.reason = Some("stopped before retry".into());
+            }
             return first;
         }
+        let verified =
+            if run.exit == Some(0) && run.limit.is_none() && !run.stopped && run.error.is_none() {
+                self.verify_retry(&spec, cancel, started)
+            } else {
+                Ok(())
+            };
+        drop(exclusive);
         let failed = first.summary;
         let mut retry = st;
         retry.first_attempt = Some(Box::new(FailedAttempt {
@@ -227,12 +311,11 @@ impl StepContext<'_> {
             warnings: first.parsed.warnings.len() as u64,
             artifacts: failed.artifacts,
         }));
-        let mut done = self.attempt(step, &spec, retry, cancel, &mut versions);
-        let result = &mut done.summary;
-        if result.status == StepStatus::Pass && !self.retry_inputs_match() {
-            result.status = StepStatus::Fail;
-            result.reason = Some("retry changed tracked inputs or could not verify them".into());
+        let mut done = self.finish(step, &retry_spec, retry, cancel, &mut versions, run);
+        if let Err(check) = verified {
+            done.verification_failed(check);
         }
+        let result = &mut done.summary;
         result.flaky = result.status == StepStatus::Pass;
         result.wall_ms = result.wall_ms.saturating_add(failed.wall_ms);
         result.cpu_ms = result
@@ -243,19 +326,19 @@ impl StepContext<'_> {
         done
     }
 
-    fn attempt(
+    fn finish(
         &self,
         step: &Step,
         spec: &StepSpec,
         mut st: StepSummary,
         cancel: &Cancel,
         versions: &mut BTreeSet<(PathBuf, String)>,
+        r: StepRun,
     ) -> Completion {
         let exec = self.exec;
         let ws = self.ws;
         let log_dir = &self.opts.log_dir;
         let log = self.log(step);
-        let r = exec.run_step(ws, spec, &log, cancel);
         if r.unreachable {
             st.status = StepStatus::Stopped;
             st.reason = Some("the remote dropped".into());

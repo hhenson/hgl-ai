@@ -1340,7 +1340,7 @@ async fn a_gate_cannot_retry_on_inputs_repaired_by_the_failed_step() {
 repo = "demo"
 [[step]]
 name = "unit"
-run = 'if grep -q fixed f.txt; then exit 0; fi; echo fixed > f.txt; exit 1'
+run = 'if grep -q fixed f.txt; then exit 0; fi; git update-index --assume-unchanged f.txt && echo fixed > f.txt; exit 1'
 memcap_gb = 1
 "#,
         None,
@@ -1390,7 +1390,9 @@ if test -e marker; then
 else
     touch marker
     echo first
-    echo '<testsuite><testcase name="broken"><failure/></testcase></testsuite>' > stale.xml
+    for n in $(seq 1 101); do
+        echo '<testsuite><testcase name="broken"><failure/></testcase></testsuite>' > "stale$n.xml"
+    done
     exit 1
 fi
 '''
@@ -1420,8 +1422,8 @@ memcap_gb = 1
     assert!(s.steps[0].flaky);
     assert_eq!(s.steps[0].first_attempt.as_ref().unwrap().exit, Some(1));
     assert_eq!(
-        s.steps[0].first_attempt.as_ref().unwrap().artifacts,
-        ["artifacts/unit/stale.xml"]
+        s.steps[0].first_attempt.as_ref().unwrap().artifacts.len(),
+        100
     );
     assert_eq!(s.steps[0].artifacts, ["artifacts/unit@retry/fresh.xml"]);
     assert_eq!((s.tests.passed, s.tests.failed), (1, 0));
@@ -1440,7 +1442,21 @@ memcap_gb = 1
     assert!(!before[0].move_to_integration);
     assert_eq!((before[1].flakes, before[1].runs), (1, 1));
     assert!(before[1].move_to_integration);
+    // A corrupt overflow in the previous generation is outside this window.
+    // Reusing the ring slot retires it without decoding it.
+    let old = end.timestamp().div_euclid(3600) - 9 * 24;
+    let slot = format!("build.flakes.{}", old.rem_euclid(9 * 24));
+    let overflow = format!("{slot}.{old}.1");
+    let expired = serde_json::json!({"old": {"repo":"demo","steps":{"unit":true},
+        "ended":old * 3600,"platform":s.platform}});
+    r.bus
+        .state_update(&slot, &expired.to_string(), 0)
+        .await
+        .unwrap();
+    r.bus.state_update(&overflow, "invalid", 0).await.unwrap();
+    assert_eq!(read_rates().await.unwrap(), before);
     assert_eq!(store::trim(&r.bus, 0).await.unwrap(), 1);
+    assert!(r.bus.state_get(&overflow).await.unwrap().is_none());
     assert_eq!(read_rates().await.unwrap(), before);
     store::run_put(&r.bus, &s).await.unwrap();
     assert_eq!(read_rates().await.unwrap(), before);

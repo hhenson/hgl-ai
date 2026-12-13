@@ -24,7 +24,7 @@ use hgl_ai_proto::build::Platform;
 
 /// A request to stop: hooks run once, at [`Cancel::cancel`] or at once when added after it.
 #[derive(Clone, Default)]
-pub struct Cancel(Arc<Mutex<CancelState>>);
+pub struct Cancel(Arc<Mutex<CancelState>>, Option<Arc<Mutex<CancelState>>>);
 
 #[derive(Default)]
 struct CancelState {
@@ -67,7 +67,20 @@ impl Cancel {
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).cancelled
+        self.1
+            .as_ref()
+            .is_some_and(|build| build.lock().unwrap_or_else(|e| e.into_inner()).cancelled)
+            || self.0.lock().unwrap_or_else(|e| e.into_inner()).cancelled
+    }
+
+    /// The scheduler forwards build stops to the child, but an earlier hook
+    /// may still be running. Consult the original decision at launch, too.
+    pub(crate) fn for_worker(&self, build: &Cancel) -> Self {
+        if self.same(build) {
+            self.clone()
+        } else {
+            Self(self.0.clone(), Some(build.0.clone()))
+        }
     }
 
     /// Serialize the final spawn and stop-hook registration with cancellation.
@@ -76,8 +89,14 @@ impl Cancel {
         &self,
         start: impl FnOnce() -> Result<(T, F), E>,
     ) -> Result<Option<(T, Hook)>, E> {
+        // Always take the build lock first. Both decisions stay fenced until
+        // the child is registered, even before the forwarding hook fires.
+        let build = self
+            .1
+            .as_ref()
+            .map(|b| b.lock().unwrap_or_else(|e| e.into_inner()));
         let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if s.cancelled {
+        if s.cancelled || build.as_ref().is_some_and(|b| b.cancelled) {
             return Ok(None);
         }
         let (child, stop) = start()?;
@@ -364,6 +383,9 @@ pub trait Executor: Send + Sync {
     /// executor's host. In-memory executors do not need filesystem backing.
     fn prepare_step_dirs(&self, ws: &Workspace, _indices: &[usize]) -> Result<String, HostError> {
         Ok(ws.tmp.clone())
+    }
+    fn step_dialect(&self) -> ssh::Dialect {
+        ssh::Dialect::Posix
     }
     /// Run one step, its stdout and stderr together in `log` (a local file).
     fn run_step(&self, ws: &Workspace, step: &StepSpec, log: &Path, cancel: &Cancel) -> StepRun;
