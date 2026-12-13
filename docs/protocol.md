@@ -324,22 +324,27 @@ A second CAS records `publishing` with the `HGL_NOTES` creation time and marker
 sequence, invalidating older edits. JetStream accepts the start only immediately
 after that marker (`Nats-Expected-Last-Sequence` and `Nats-Expected-Last-Msg-Id`).
 Recreating the stream and reusing the sequence cannot reproduce the marker ID.
-Recovery and transfers close the position before reading it, advancing an idle
-stream with another marker. A different message proves the send lost only on
+Recovery, transfers and manual binds close the position before reading it,
+advancing an idle stream with another marker. A different message proves the send lost only on
 the original stream. A matching recipient and ID, even on a legacy claim, become
-`queued` with its broker sequence, then `admitted` when a tree or turn takes the
-note or the item's PR is bound. The responder binds the PR from the coordinator's
+`queued` with its broker sequence, then `admitted` when the bridge records the
+start or the item's PR is bound. The responder binds the PR from the coordinator's
 `# taskpr` row.
 
-A seat change takes the delivery lease. Retry a busy edit with the current
-revision. A retained start stays with its original recipient. An unpublished
+A seat change or a bind with an outstanding start takes the delivery lease.
+Retry a busy edit with the current revision. A bind retires an unresolved
+claim in the binding write and keeps a confirmed publication queued.
+A retained start stays with its original recipient. An unpublished
 start moves as a task note to the new seat's existing tree. An unadmitted
 queued start lost to expiry becomes a `delivery_ambiguous` block. Claims use
 hub time at claim and lookup completion. A missing legacy claim has no reliable
 age and also blocks. The bridge records the latest admitted sequence start's
-message ID and sequence in `task.json` and `HGL_TREES`. An uncertain send
-with missing history needs both values or a validated successor PR to prove
-admission. Check the original seat before
+message ID, sequence and per-tree admission counter in `task.json` and
+`HGL_TREES`. Reports merge by that counter across stream recreations.
+Before advertising a turn the bridge registers the start in its tree.
+Admission requires the exact message ID and sequence there or a validated
+successor PR. Tree and turn watermarks lack a stream identity and can
+outlive `HGL_NOTES`. Check the original seat before
 switching the responder on again to retry. Both recovery and retry try to bind
 an existing successor PR before declaring expiry or sending a fresh generation.
 
