@@ -3253,9 +3253,10 @@ async fn execute_job(
                     keep,
                 });
         }
-        // Fail-fast interrupts siblings too. A simultaneous shutdown
-        // must not return this established gate failure to the inbox.
-        if settle_failed_gate(job.verdict.is_some(), &mut driven.summary)
+        // Fail-fast interrupts siblings too. An ordinary shutdown preserves
+        // the failure, but a sibling that lost local supervision needs takeover.
+        let fenced = driven.unreachable && lane.step_fence().is_some();
+        if settle_failed_gate(job.verdict.is_some(), fenced, &mut driven.summary)
             || (cancel.is_cancelled() && !shutdown.is_cancelled())
         {
             return Some(driven.summary);
@@ -3266,7 +3267,7 @@ async fn execute_job(
         if driven.unreachable {
             // Local profile failures require takeover. A local lane always
             // looks reachable to the SSH retry loop, so requeue directly.
-            if lane.step_fence().is_some() {
+            if fenced {
                 return None;
             }
             if retried {
@@ -3316,8 +3317,8 @@ async fn execute_job(
     }
 }
 
-fn settle_failed_gate(gate: bool, summary: &mut Summary) -> bool {
-    if !gate || !summary.steps.iter().any(|s| s.status == StepStatus::Fail) {
+fn settle_failed_gate(gate: bool, fenced: bool, summary: &mut Summary) -> bool {
+    if !gate || fenced || !summary.steps.iter().any(|s| s.status == StepStatus::Fail) {
         return false;
     }
     // A sibling may have lost its connection and left a partial aggregate.
@@ -5499,8 +5500,9 @@ mod tests {
             step("failed", StepStatus::Fail, Some(1)),
             step("interrupted", StepStatus::Stopped, None),
         ]);
-        assert!(!settle_failed_gate(false, &mut run));
-        assert!(settle_failed_gate(true, &mut run));
+        assert!(!settle_failed_gate(false, false, &mut run));
+        assert!(!settle_failed_gate(true, true, &mut run));
+        assert!(settle_failed_gate(true, false, &mut run));
         assert_eq!(run.status, BuildStatus::Fail);
         assert!(run.ended_at.is_some());
     }
