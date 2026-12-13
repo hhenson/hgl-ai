@@ -166,6 +166,20 @@ struct HelperLocks {
     tasks: TaskTracker,
     outstanding: AtomicUsize,
     superseded: AtomicBool,
+    #[cfg(all(test, feature = "integration-tests"))]
+    purge: std::sync::Mutex<Option<PurgeAck>>,
+}
+
+#[cfg(all(test, feature = "integration-tests"))]
+pub(crate) struct PurgeAck {
+    pub holder: String,
+    pub purged: oneshot::Sender<()>,
+    pub ack: oneshot::Receiver<LeaseRelease>,
+}
+
+#[cfg(all(test, feature = "integration-tests"))]
+pub(crate) fn delay_purge_ack(purge: PurgeAck) {
+    HELPER_LOCKS.with(|(_, locks)| *locks.purge.lock().unwrap() = Some(purge));
 }
 
 impl HelperLocks {
@@ -465,6 +479,18 @@ impl LandLock {
         });
         let (stop, stopped) = oneshot::channel();
         let worker = keep(shared.clone(), refresh, stopped);
+        #[cfg(all(test, feature = "integration-tests"))]
+        let worker = {
+            let purge =
+                locks.and_then(|locks| locks.purge.lock().unwrap().take_if(|p| p.holder == holder));
+            async move {
+                let result = worker.await;
+                let Some(purge) = purge else { return result };
+                assert_eq!(result, LeaseRelease::Released);
+                let _ = purge.purged.send(());
+                purge.ack.await.unwrap()
+            }
+        };
         let task = match locks {
             Some(locks) => locks.spawn_release(worker),
             None => tokio::spawn(worker),

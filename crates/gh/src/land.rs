@@ -284,7 +284,18 @@ pub(crate) async fn land_acquired<G: Gh>(
     // Boxed: a pin pull request is landed by `land` itself. The sync, once the pins are
     // current or landed, marks `PINS` on the evidence and retires the records that owe them
     // ([`pins::discharge`]), this one included.
-    let r = match Box::pin(pins::sync(gh, s, Some(bus), &po, false)).await {
+    // The train must wait for discharge to release this lock before advancing.
+    let source = front.is_none().then_some(repo);
+    let (r, source_lock) = match Box::pin(pins::sync_holding_source(
+        gh,
+        s,
+        Some(bus),
+        &po,
+        false,
+        source,
+    ))
+    .await
+    {
         Ok(r) => r,
         Err(e) => {
             if let Error::Unsupported(ref op) = e {
@@ -316,7 +327,11 @@ pub(crate) async fn land_acquired<G: Gh>(
         }
         return Ok(Landing { outcome, after });
     }
-    if progress::record_exists(bus, repo, number).await? {
+    let owes_pins = progress::record_exists(bus, repo, number).await;
+    if let Some(lock) = source_lock {
+        lock.release_on_exit().await;
+    }
+    if owes_pins? {
         let outcome = outcome.into_partial(format!(
             "{repo} #{number} is merged{at} and the {} pins are synced, but its record {} still owes them; run the same `hgl-ai gh land` again to finish PARTIAL",
             s.wrapper,
