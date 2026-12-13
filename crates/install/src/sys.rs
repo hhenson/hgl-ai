@@ -679,6 +679,53 @@ impl System for DryRun<'_> {
     }
 }
 
+mod probe_loop {
+    use std::future::Future;
+    use std::time::Duration;
+
+    /// Retry `attempt` every 250 ms until it succeeds or `wait` expires.
+    pub(super) async fn probe_hub<F, Fut>(wait: Duration, mut attempt: F) -> bool
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = bool>,
+    {
+        let tries = async {
+            loop {
+                if attempt().await {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        };
+        tokio::time::timeout(wait, tries).await.is_ok()
+    }
+}
+
+/// Wait for the server's permissions-violation event on a probe connection; any
+/// disconnect, close or other error ends the round immediately so `probe_hub`
+/// retries instead of stalling until the outer deadline (hgl-ai#2014).
+async fn await_probe_denial(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<async_nats::Event>,
+) -> bool {
+    while let Some(event) = rx.recv().await {
+        match event {
+            async_nats::Event::ServerError(e)
+                if e.to_string()
+                    .to_lowercase()
+                    .contains("permissions violation") =>
+            {
+                return true;
+            }
+            async_nats::Event::Disconnected
+            | async_nats::Event::Closed
+            | async_nats::Event::ServerError(_)
+            | async_nats::Event::ClientError(_) => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Whether the hub at `url` serves the `nats.conf` that holds the probe key `seed`, by
 /// three answers together: a fresh key the file does not hold is refused as an
 /// authorization violation (so the endpoint checks keys at all: a hub that admits
@@ -695,17 +742,7 @@ pub fn probe_hub(url: &str, seed: &str, wait: Duration) -> bool {
         else {
             return false;
         };
-        rt.block_on(async {
-            let tries = async {
-                loop {
-                    if probe_once(&url, &seed).await {
-                        return;
-                    }
-                    tokio::time::sleep(Duration::from_millis(250)).await;
-                }
-            };
-            tokio::time::timeout(wait, tries).await.is_ok()
-        })
+        rt.block_on(probe_loop::probe_hub(wait, || probe_once(&url, &seed)))
     });
     probe.join().unwrap_or(false)
 }
@@ -743,26 +780,7 @@ async fn probe_once(url: &str, seed: &str) -> bool {
         if c.publish("hgl.probe", "".into()).await.is_err() || c.flush().await.is_err() {
             return Err(());
         }
-        // Wait for the server's permissions-violation event directly; a disconnect,
-        // close or other error ends this round at once so `probe_hub` retries instead
-        // of stalling until the outer deadline (hgl-ai#2014).
-        while let Some(event) = rx.recv().await {
-            match event {
-                async_nats::Event::ServerError(e)
-                    if e.to_string()
-                        .to_lowercase()
-                        .contains("permissions violation") =>
-                {
-                    return Ok(());
-                }
-                async_nats::Event::Disconnected
-                | async_nats::Event::Closed
-                | async_nats::Event::ServerError(_)
-                | async_nats::Event::ClientError(_) => return Err(()),
-                _ => {}
-            }
-        }
-        Err(())
+        await_probe_denial(&mut rx).await.then_some(()).ok_or(())
     };
     tokio::try_join!(check_stranger, check_seed).is_ok()
 }
@@ -1605,82 +1623,47 @@ mod tests {
     }
 
     /// hgl-ai#2014: a probe connection that drops after flush before delivering the
-    /// permissions violation ends its round immediately so `probe_hub` retries instead
-    /// of spinning until the outer deadline expires.
-    #[test]
-    fn probe_hub_retries_when_the_probe_connection_drops_before_denial() {
-        use std::io::{BufRead, BufReader, Write};
-        use std::net::TcpListener;
+    /// permissions violation ends its round immediately so `probe_hub` retries on the
+    /// next 250 ms cadence instead of stalling until the outer deadline expires.
+    #[tokio::test(start_paused = true)]
+    async fn probe_hub_retries_when_the_probe_connection_drops_before_denial() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        let probe = nkeys::KeyPair::new_user();
-        let probe_pub = probe.public_key();
-        let seed = probe.seed().unwrap();
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let url = format!("nats://{addr}");
-        let probe_attempts = std::sync::Arc::new(AtomicUsize::new(0));
-        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
-
-        let attempts = probe_attempts.clone();
-        let expected_pub = probe_pub.clone();
-        let server = std::thread::spawn(move || {
-            let mut workers = Vec::new();
-            while let Ok((mut stream, _)) = listener.accept() {
-                if stop_rx.try_recv().is_ok() {
-                    break;
+        let attempts = AtomicUsize::new(0);
+        let start = tokio::time::Instant::now();
+        let ok = probe_loop::probe_hub(Duration::from_secs(5), || {
+            let round = attempts.fetch_add(1, Ordering::AcqRel);
+            async move {
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                tx.send(async_nats::Event::Connected).unwrap();
+                match round {
+                    0 => tx.send(async_nats::Event::Disconnected).unwrap(),
+                    1 => tx.send(async_nats::Event::Closed).unwrap(),
+                    _ => tx
+                        .send(async_nats::Event::ServerError(
+                            async_nats::ServerError::Other(
+                                "Permissions Violation for Publish to \"hgl.probe\"".into(),
+                            ),
+                        ))
+                        .unwrap(),
                 }
-                let attempts = attempts.clone();
-                let expected_pub = expected_pub.clone();
-                workers.push(std::thread::spawn(move || {
-                    let info = "INFO {\"server_id\":\"S\",\"version\":\"2.10.0\",\"proto\":1,\"max_payload\":1048576,\"auth_required\":true,\"nonce\":\"testnonce123\"}\r\n";
-                    if stream.write_all(info.as_bytes()).is_err() {
-                        return;
-                    }
-                    let mut reader = BufReader::new(stream.try_clone().unwrap());
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).is_err() || !line.starts_with("CONNECT ") {
-                        return;
-                    }
-                    let is_probe = line.contains(&expected_pub);
-                    line.clear();
-                    if reader.read_line(&mut line).is_err() {
-                        return;
-                    }
-                    if !is_probe {
-                        let _ = stream.write_all(b"-ERR 'Authorization Violation'\r\n");
-                        return;
-                    }
-                    if stream.write_all(b"PONG\r\n").is_err() {
-                        return;
-                    }
-                    line.clear();
-                    if reader.read_line(&mut line).is_err() {
-                        return;
-                    }
-                    line.clear();
-                    let _ = reader.read_line(&mut line);
-                    if attempts.fetch_add(1, Ordering::AcqRel) == 0 {
-                        return;
-                    }
-                    let _ = stream.write_all(
-                        b"-ERR 'Permissions Violation for Publish to \"hgl.probe\"'\r\n",
-                    );
-                }));
+                await_probe_denial(&mut rx).await
             }
-            for w in workers {
-                let _ = w.join();
-            }
-        });
+        })
+        .await;
+        assert!(ok, "probe_hub must retry after disconnect and close events");
+        assert_eq!(attempts.load(Ordering::Acquire), 3);
+        assert_eq!(start.elapsed(), Duration::from_millis(500));
 
-        assert!(
-            probe_hub(&url, &seed, Duration::from_secs(5)),
-            "probe_hub must retry after a dropped probe connection"
-        );
-        assert!(probe_attempts.load(Ordering::Acquire) >= 2);
-        let _ = stop_tx.send(());
-        let _ = std::net::TcpStream::connect(addr);
-        server.join().unwrap();
+        // A connection that never reports a denial (e.g. a hub that permits publishing
+        // to `hgl.probe`) does not pass and stops at the outer deadline.
+        let start = tokio::time::Instant::now();
+        let ok = probe_loop::probe_hub(Duration::from_secs(5), || async {
+            let (_tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            await_probe_denial(&mut rx).await
+        })
+        .await;
+        assert!(!ok);
+        assert_eq!(start.elapsed(), Duration::from_secs(5));
     }
 }

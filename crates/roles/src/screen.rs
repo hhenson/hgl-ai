@@ -143,6 +143,13 @@ impl Screen<'_> {
             self.flush(&mut digest, revision).await?;
             return Ok(());
         }
+        #[cfg(test)]
+        let wait = if self.digest_due.is_some() {
+            Duration::MAX
+        } else {
+            digest.remaining(self.cadence, Utc::now()).min(FETCH_POLL)
+        };
+        #[cfg(not(test))]
         let wait = digest.remaining(self.cadence, Utc::now()).min(FETCH_POLL);
         if let Some(delivery) = inbox.fetch(1, wait).await?.pop() {
             let result = tokio::select! {

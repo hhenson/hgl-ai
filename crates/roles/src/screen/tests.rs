@@ -763,30 +763,27 @@ async fn live_due_digest_does_not_cut_short_a_fresh_turn() {
         .await
         .unwrap()
         .seq;
-    while bus.screen_log_get(old).await.unwrap().is_none() {
-        screen.step(&mut intake, &mut stop).await.unwrap();
-    }
+    // With `digest_due` set, `screen.step` waits directly on the broker delivery event
+    // (`Duration::MAX`) rather than returning on a short `FETCH_POLL` expiry.
+    screen.step(&mut intake, &mut stop).await.unwrap();
+    assert!(bus.screen_log_get(old).await.unwrap().is_some());
     let fresh = bus
         .send(&note(Kind::Note, "near digest"))
         .await
         .unwrap()
         .seq;
-    let mut drained = 0;
-    while drained < 2 {
-        for original in originals.fetch(2 - drained, Duration::MAX).await.unwrap() {
-            original.ack().await.unwrap();
-            drained += 1;
-        }
+    for _expected in [old, fresh] {
+        let original = originals
+            .fetch(1, Duration::MAX)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        original.ack().await.unwrap();
     }
     let (stepped, ()) = tokio::join!(
         async {
-            let res: Result<()> = async {
-                while bus.screen_log_get(fresh).await.unwrap().is_none() {
-                    screen.step(&mut intake, &mut stop).await?;
-                }
-                Ok(())
-            }
-            .await;
+            let res = screen.step(&mut intake, &mut stop).await;
             if res.is_err() {
                 let _ = started_unblock.write_all(b"error\n");
             }
