@@ -22,6 +22,12 @@ pub(crate) struct Options {
     /// Compare with a full discovery snapshot from the pre-migration checkout.
     #[arg(long)]
     before: Option<PathBuf>,
+    /// Archive uncovered legacy cases so the destination must account for them.
+    #[arg(long, requires = "list_only", conflicts_with = "before")]
+    baseline: bool,
+    /// Admit new tests once each. Existing names must still preserve parity.
+    #[arg(long, requires = "before")]
+    allow_new_tests: bool,
     /// Write the sorted, machine-readable inventory here.
     output: PathBuf,
 }
@@ -66,35 +72,91 @@ struct Row {
 
 type Cases = BTreeMap<Case, String>;
 
-fn compare(before: &[Row], after: &[Row]) -> Result<()> {
+impl Case {
+    // The workspace feature build is a census, not a second destination
+    // for every unit test compiled into an integration harness.
+    fn identity(&self) -> (&str, &str, &str, &str) {
+        (&self.platform, &self.package, &self.target, &self.name)
+    }
+
+    fn previous(&self) -> Option<Self> {
+        if !self.features.iter().any(|s| s == "integration-tests") {
+            return None;
+        }
+        let mut old = self.clone();
+        old.features.retain(|s| s != "integration-tests");
+        old.step = "test".into();
+        Some(old)
+    }
+}
+
+fn compare(before: &[Row], after: &[Row], allow_new: bool) -> Result<()> {
     ensure!(!before.is_empty(), "empty base inventory");
-    let exact: BTreeSet<_> = after.iter().map(|r| &r.case).collect();
-    let mut moved = BTreeSet::new();
+    let mut pending: BTreeMap<_, _> = before.iter().map(|r| (r.case.clone(), r)).collect();
+    ensure!(pending.len() == before.len(), "duplicate base selection");
+    let known: BTreeSet<_> = before.iter().map(|r| r.case.identity()).collect();
+    let mut additions = BTreeSet::new();
+    let mut moved = 0;
+    let mut scheduled = 0;
+    // First retain the original invocations. A case may already have run
+    // in both tiers, in which case the retained fixture covers the move.
+    let mut extra = vec![];
+    let check = |old: &Row, new: &Row| -> Result<()> {
+        ensure!(
+            new.outcome != "excluded" || old.outcome == "excluded",
+            "new exclusion {:?}",
+            new.case
+        );
+        ensure!(
+            old.outcome != "passed" || new.outcome == "passed",
+            "lost execution {:?}",
+            new.case
+        );
+        Ok(())
+    };
     for row in after {
-        let mut key = row.case.clone();
-        if row.tier == "integration" && key.features.iter().any(|s| s == "integration-tests") {
-            key.features.retain(|s| s != "integration-tests");
-            key.step = "test".into();
-            moved.insert(key);
+        if let Some(old) = pending.remove(&row.case) {
+            check(old, row)?;
+        } else {
+            extra.push(row);
         }
     }
-    let mut lost = 0;
-    let mut changed = 0;
-    for row in before {
-        if !exact.contains(&row.case) {
-            if moved.contains(&row.case) {
-                changed += 1;
-            } else {
-                eprintln!("missing {:?}", row.case);
-                lost += 1;
-            }
+    for row in after.iter().filter(|r| r.tier == "integration") {
+        if let Some(key) = row.case.previous()
+            && let Some(old) = pending.remove(&key)
+        {
+            check(old, row)?;
+            moved += 1;
+            extra.retain(|r| r.case != row.case);
         }
+    }
+    for row in extra {
+        let mut old_key = row.case.clone();
+        old_key.step = "unscheduled".into();
+        if let Some(old) = pending.remove(&old_key) {
+            check(old, row)?;
+            scheduled += 1;
+            continue;
+        }
+        ensure!(
+            allow_new
+                && !known.contains(&row.case.identity())
+                && additions.insert(row.case.identity()),
+            "unexpected or repeated selection {:?}",
+            row.case
+        );
     }
     eprintln!(
-        "{} base selections, {changed} moved, {lost} missing",
-        before.len()
+        "{} base selections, {moved} moved, {scheduled} newly scheduled, {} new tests, {} missing",
+        before.len(),
+        additions.len(),
+        pending.len()
     );
-    ensure!(lost == 0, "unaccounted tests");
+    ensure!(
+        pending.is_empty(),
+        "missing selection {:?}",
+        pending.keys().next()
+    );
     Ok(())
 }
 
@@ -186,7 +248,7 @@ fn parse(text: &str, template: &Case, list: bool) -> Result<Cases> {
             {
                 output_of = Some(name);
             }
-            if line.starts_with("skipped:") {
+            if re!(r"(?i)(?:^|[ :])skipped[:,]").is_match(line) {
                 let mut skipped = harness.clone().context("unattributed skip")?;
                 skipped.name = output_of.context("missing test name for skip")?.into();
                 *cases.get_mut(&skipped).context("skip for unknown test")? = "ignored".to_string();
@@ -224,6 +286,11 @@ fn parse(text: &str, template: &Case, list: bool) -> Result<Cases> {
             continue;
         }
         let Some(case) = &harness else { continue };
+        if !list && re!(r"^running \d+ tests?$").is_match(line) {
+            complete = false;
+            output_of = None;
+            continue;
+        }
         let summary = if list {
             re!(r"^(\d+) tests?, 0 benchmarks?$")
                 .captures(line)
@@ -278,13 +345,58 @@ fn parse(text: &str, template: &Case, list: bool) -> Result<Cases> {
         complete && summaries > 0,
         "missing libtest summary {harness:?}"
     );
-    ensure!(!cases.is_empty(), "empty test selection");
+    ensure!(
+        !cases.is_empty() || template.step == "ignored",
+        "empty test selection"
+    );
     Ok(cases)
 }
 
 fn exclusion(c: &Case) -> Option<&'static str> {
     let name = c.name.rsplit("::").next()?;
     match (c.package.as_str(), name) {
+        (
+            "hgl-ai-tree",
+            "removal_uses_rootless_podman_for_subordinate_uid_storage"
+            | "deep_rename_retries_for_subordinate_parent_or_child",
+        ) => Some("native rootless Podman and subordinate UIDs"),
+        (
+            "hgl-ai-release",
+            "coordinator_token_cannot_update_main_or_a_candidate"
+            | "one_release_pass_against_the_scratch_repository",
+        ) => Some("owner-provisioned release scratch repository"),
+        (
+            "hgl-ai-gh",
+            "live_forgejo_reads_agree_with_git"
+            | "live_forgejo_fleet_reads_agree_with_git_and_counts",
+        ) => Some("manual Forgejo profile and matching repositories"),
+        ("hgl-ai-build", _) if c.platform == "macos" && c.target == "test:takeover" => {
+            Some("native builder account outside Seatbelt, automated on Linux")
+        }
+        ("hgl-ai", _)
+            if c.platform == "macos"
+                && matches!(
+                    c.target.as_str(),
+                    "test:forge_reads_live" | "test:forge_restore_gate_live"
+                ) =>
+        {
+            Some("Linux Forgejo rehearsal")
+        }
+        ("hgl-ai-install", _)
+            if c.platform == "macos"
+                && matches!(
+                    c.target.as_str(),
+                    "test:forge_live" | "test:forge_backup_live"
+                ) =>
+        {
+            Some("Linux Forgejo installation and restore drill")
+        }
+        ("hgl-ai-gh", _)
+            if c.platform == "macos"
+                && c.name.starts_with("forge::tests::forgejo_live_write::") =>
+        {
+            Some("Linux Forgejo write rehearsal")
+        }
         ("hgl-ai-seats", "codex_profile_live") => Some("manual Codex login and Git"),
         ("hgl-ai-seats", "the_portable_listing_finds_a_group_and_a_lock_holder")
             if !c.step.starts_with("bridge-integration-") =>
@@ -360,7 +472,7 @@ fn reconcile(expected: Cases, mut actual: Option<Cases>) -> Result<Vec<Row>> {
             case,
             tier: tier.into(),
             outcome: outcome.into(),
-            reason: reason.map(str::to_owned),
+            reason: reason.filter(|_| outcome == "excluded").map(str::to_owned),
         });
     }
     if let Some(results) = actual {
@@ -471,7 +583,13 @@ fn rust(step: &Step, line: &str, list_only: bool) -> Result<Vec<Row>> {
             "empty filter {arg}"
         );
     }
-    reconcile(expected, (!list_only).then(|| execute(false)).transpose()?)
+    let mut rows = reconcile(expected, (!list_only).then(|| execute(false)).transpose()?)?;
+    if list_only && args.contains(&"--ignored") {
+        for r in &mut rows {
+            r.outcome = "explicit".into();
+        }
+    }
+    Ok(rows)
 }
 
 fn web(list_only: bool) -> Result<Vec<Row>> {
@@ -560,6 +678,114 @@ fn web(list_only: bool) -> Result<Vec<Row>> {
     reconcile(expected, (!list_only).then_some(actual))
 }
 
+fn workspace(step: &Step, list_only: bool) -> Result<Vec<Row>> {
+    ensure!(
+        step.run.contains("test-workspace"),
+        "missing test-workspace invocation"
+    );
+    let root = env::current_dir()?;
+    let mut build = vec![];
+    let discovery = super::discover(&root, true, &mut build)?.context("workspace build failed")?;
+    let template = template("test");
+    let run = |args: &[&str]| -> Result<Cases> {
+        let mut log = build.clone();
+        ensure!(
+            super::execute(&root, &discovery, args, &mut log)?,
+            "workspace harness failed"
+        );
+        parse(
+            std::str::from_utf8(&log)?,
+            &template,
+            args.contains(&"--list"),
+        )
+    };
+    let expected = run(&["--list"])?;
+    reconcile(
+        expected,
+        (!list_only).then(|| run(&["--show-output"])).transpose()?,
+    )
+}
+
+fn template(step: &str) -> Case {
+    Case {
+        platform: env::consts::OS.into(),
+        step: step.into(),
+        layout: "default".into(),
+        profile: "test".into(),
+        package: String::new(),
+        target: String::new(),
+        features: vec![],
+        name: String::new(),
+    }
+}
+
+fn census(integration: bool, ignored: bool) -> Result<Cases> {
+    let mut command = super::cargo_tests();
+    command.args(["--message-format=json", "--color", "never"]);
+    if integration {
+        command.args(["--features", "integration-tests"]);
+    }
+    command.args(["--", "--list"]);
+    if ignored {
+        command.arg("--ignored");
+    }
+    parse(
+        &capture(&mut command)?,
+        &template(if ignored { "ignored" } else { "unscheduled" }),
+        true,
+    )
+}
+
+fn account(rows: &mut Vec<Row>, compiled: Cases, baseline: bool) -> Result<()> {
+    let selected: BTreeSet<_> = rows.iter().map(|r| r.case.identity()).collect();
+    let mut missing = vec![];
+    for (mut case, _) in compiled {
+        if selected.contains(&case.identity()) {
+            continue;
+        }
+        let reason = exclusion(&case);
+        if reason.is_some() {
+            case.step = "manual".into();
+        } else if !baseline {
+            bail!("unscheduled compiled case {case:?}");
+        }
+        missing.push(Row {
+            case,
+            tier: if reason.is_some() {
+                "manual"
+            } else {
+                "unscheduled"
+            }
+            .into(),
+            outcome: if reason.is_some() {
+                "excluded"
+            } else {
+                "unscheduled"
+            }
+            .into(),
+            reason: reason.map(str::to_owned),
+        });
+    }
+    rows.extend(missing);
+    Ok(())
+}
+
+fn mark_ignored(rows: &mut [Row], ignored: &Cases, integration: bool) -> Result<()> {
+    let names: BTreeSet<_> = ignored.keys().map(Case::identity).collect();
+    for row in rows.iter_mut().filter(|r| {
+        r.outcome == "listed"
+            && r.case.features.iter().any(|f| f == "integration-tests") == integration
+    }) {
+        if names.contains(&row.case.identity()) {
+            let why = exclusion(&row.case)
+                .with_context(|| format!("unexpected ignore {:?}", row.case))?;
+            row.outcome = "excluded".into();
+            row.reason = Some(why.into());
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn run(options: Options) -> Result<u8> {
     let recipe: Recipe = toml::from_str(&fs::read_to_string("recipes/hgl-ai.toml")?)?;
     let mut rows = vec![];
@@ -568,7 +794,7 @@ pub(crate) fn run(options: Options) -> Result<u8> {
         .into_iter()
         .filter(|s| {
             s.platforms.iter().any(|p| p == env::consts::OS)
-                && (s.run.contains("cargo test ") || s.name == "web")
+                && (s.run.contains("cargo test ") || matches!(s.name.as_str(), "web" | "test"))
         })
         .collect::<Vec<_>>();
     ensure!(
@@ -586,7 +812,9 @@ pub(crate) fn run(options: Options) -> Result<u8> {
     steps.sort_by_key(|s| s.name != "web");
     for step in steps {
         eprintln!("inventory {}", step.name);
-        if step.name == "web" {
+        if step.name == "test" {
+            rows.extend(workspace(&step, options.list_only)?);
+        } else if step.name == "web" {
             if !Path::new("crates/console/web/node_modules").exists() {
                 capture(child("npm").current_dir("crates/console/web").args([
                     "ci",
@@ -607,6 +835,18 @@ pub(crate) fn run(options: Options) -> Result<u8> {
             }
         }
     }
+    eprintln!("inventory compiled workspace targets");
+    if options.list_only {
+        for integration in [false, true] {
+            mark_ignored(&mut rows, &census(integration, true)?, integration)?;
+        }
+        for row in &mut rows {
+            if row.outcome == "explicit" {
+                row.outcome = "listed".into();
+            }
+        }
+    }
+    account(&mut rows, census(true, false)?, options.baseline)?;
     let wrapper = rows
         .iter()
         .find(|r| {
@@ -632,6 +872,7 @@ pub(crate) fn run(options: Options) -> Result<u8> {
         compare(
             &serde_json::from_slice::<Vec<Row>>(&fs::read(before)?)?,
             &rows,
+            options.allow_new_tests,
         )?;
     }
     fs::write(options.output, serde_json::to_vec_pretty(&rows)?)?;
@@ -703,8 +944,68 @@ mod tests {
         let report = format!(
             "{header}test works ... ok\n---- works stdout ----\nskipped: missing prerequisite\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"
         );
-        let results = parse(&report, &case(), false).unwrap();
-        assert!(reconcile(results.clone(), Some(results)).is_err());
+        for skip in [
+            "skipped: missing prerequisite",
+            "fixture: SKIPPED, no PID namespaces",
+            "scope path skipped: unavailable",
+        ] {
+            let results = parse(
+                &report.replace("skipped: missing prerequisite", skip),
+                &case(),
+                false,
+            )
+            .unwrap();
+            assert!(reconcile(results.clone(), Some(results)).is_err());
+        }
+        let truncated = format!(
+            "{header}test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured;\n   Doc-tests demo\ntest a ... ok\n{summary}\nrunning 1 test"
+        );
+        assert!(parse(&truncated, &case(), false).is_err());
+    }
+
+    #[test]
+    fn compiled_cases_need_destinations_and_exclusions_need_evidence() {
+        let mut manual = case();
+        manual.package = "hgl-ai-tree".into();
+        manual.name = "tests::deep_rename_retries_for_subordinate_parent_or_child".into();
+        let mut rows = vec![];
+        let compiled = Cases::from([(case(), "listed".into())]);
+        assert!(account(&mut rows, compiled.clone(), false).is_err());
+        account(&mut rows, compiled, true).unwrap();
+        assert_eq!(rows[0].outcome, "unscheduled");
+        let selected = Cases::from([(manual.clone(), "listed".into())]);
+        account(&mut rows, selected.clone(), false).unwrap();
+        assert_eq!(rows[1].outcome, "excluded");
+        assert!(rows[1].reason.is_some());
+        let passed =
+            reconcile(selected.clone(), Some(Cases::from([(manual, "ok".into())]))).unwrap();
+        assert!(passed[0].reason.is_none());
+        let mut ignored = reconcile(selected.clone(), None).unwrap();
+        mark_ignored(&mut ignored, &selected, false).unwrap();
+        assert!(compare(&passed, &ignored, false).is_err());
+        assert!(compare(&reconcile(selected, None).unwrap(), &ignored, false).is_err());
+    }
+    #[test]
+    fn parity_rejects_extra_invocations_even_when_new_tests_are_allowed() {
+        let before = reconcile(Cases::from([(case(), "listed".into())]), None).unwrap();
+        let mut fixture = case();
+        fixture.step = "fixture".into();
+        fixture.features.push("integration-tests".into());
+        let after = reconcile(
+            Cases::from([(case(), "listed".into()), (fixture, "listed".into())]),
+            None,
+        )
+        .unwrap();
+        assert!(compare(&before, &after, true).is_err());
+        let mut new = case();
+        new.name = "new".into();
+        let after = reconcile(
+            Cases::from([(case(), "listed".into()), (new, "listed".into())]),
+            None,
+        )
+        .unwrap();
+        assert!(compare(&before, &after, false).is_err());
+        assert!(compare(&before, &after, true).is_ok());
     }
 
     #[test]
@@ -714,7 +1015,7 @@ mod tests {
         let mut moved = case();
         moved.step = "fixture-integration".into();
         moved.features.push("integration-tests".into());
-        assert!(compare(&before, &rows(moved.clone())).is_ok());
+        assert!(compare(&before, &rows(moved.clone()), false).is_ok());
         for key in [
             "package", "target", "layout", "platform", "profile", "features",
         ] {
@@ -727,7 +1028,7 @@ mod tests {
                 "profile" => changed.profile.push('x'),
                 _ => changed.features.push("extra".into()),
             }
-            assert!(compare(&before, &rows(changed)).is_err());
+            assert!(compare(&before, &rows(changed), false).is_err());
         }
     }
 }

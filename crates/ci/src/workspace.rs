@@ -364,12 +364,19 @@ fn capture(mut command: Command, log: &File) -> Result<ExitStatus> {
     Ok(status)
 }
 
-fn run_harness(harness: &Harness, bins: &Binaries, base: &Env, log: &Path) -> Result<bool> {
+fn run_harness(
+    harness: &Harness,
+    bins: &Binaries,
+    base: &Env,
+    log: &Path,
+    args: &[&str],
+) -> Result<bool> {
     let mut log = File::create(log)?;
     let exe = &harness.executable;
     writeln!(log, "     Running {} ({})", harness.label(), exe.display())?;
     let mut command = select::child(exe);
     command
+        .args(args)
         .current_dir(harness.manifest_dir())
         .envs(harness_env(harness, bins, base));
     let status = capture(command, &log).with_context(|| format!("run {}", exe.display()))?;
@@ -405,6 +412,7 @@ fn run_harnesses(
     discovery: &Discovery,
     base: &Env,
     dir: &Path,
+    args: &[&str],
     out: &mut impl Write,
 ) -> Result<bool> {
     let next = AtomicUsize::new(0);
@@ -420,7 +428,7 @@ fn run_harnesses(
                         break;
                     };
                     let log = dir.join(i.to_string());
-                    let result = run_harness(harness, &discovery.package_bins, base, &log);
+                    let result = run_harness(harness, &discovery.package_bins, base, &log, args);
                     if send.send((log, result)).is_err() {
                         break;
                     }
@@ -614,28 +622,40 @@ pub(crate) fn run(options: &Options) -> Result<u8> {
         verify_test_list(&discovery, &root, &mut out)?;
     }
     narrow(&mut discovery, &root, &mut out)?;
+    Ok(u8::from(!execute(&root, &discovery, &[], &mut out)?))
+}
+
+fn execute(
+    root: &Path,
+    discovery: &Discovery,
+    args: &[&str],
+    out: &mut impl Write,
+) -> Result<bool> {
     let mut base: Env = env::vars_os().collect();
     // The tests run as in the full suite, whatever chose them.
     base.remove(std::ffi::OsStr::new(select::CHANGED_ENV));
     base.remove(std::ffi::OsStr::new(select::CHANGED_ALL_ENV));
-    ensure_target_tmpdir(&root, &base)?;
+    ensure_target_tmpdir(root, &base)?;
     base.entry("RUST_TEST_THREADS".into()).or_insert_with(|| {
         thread::available_parallelism()
             .map_or(1, |n| n.get().min(8))
             .to_string()
             .into()
     });
-    apply_cargo_env(&mut base, &root)?;
+    apply_cargo_env(&mut base, root)?;
     let dir = tempfile::tempdir()?;
-    let mut passed = run_harnesses(&discovery, &base, dir.path(), &mut out)?;
+    let mut passed = run_harnesses(discovery, &base, dir.path(), args, out)?;
     if discovery.doctests {
         let path = dir.path().join("doc");
         let mut cargo = cargo_tests();
         cargo.arg("--doc").current_dir(root).envs(base);
+        if !args.is_empty() {
+            cargo.arg("--").args(args);
+        }
         passed &= capture(cargo, &File::create(&path)?)?.success();
-        print_log(&path, &mut out)?;
+        print_log(&path, out)?;
     }
-    Ok(u8::from(!passed))
+    Ok(passed)
 }
 
 #[cfg(test)]
