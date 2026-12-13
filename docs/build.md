@@ -149,9 +149,11 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   When auditing the pre-#1998 recipe, remove its empty
   `coord::harvest::tests::harvest_two_coordinators_share_one_schedule_and_follow_period_changes`
   filter first. It selected no cases and the audit rejects empty filters.
-  Use the same platform and a shared output location. Discovery alone gives
-  no execution evidence. A moved workspace case must retain its harness,
-  profile, layout and features with only `integration-tests` added.
+  Share the JSON file on the same platform. Give each checkout separate
+  `CARGO_TARGET_DIR` and `CARGO_BUILD_BUILD_DIR` directories so Cargo cannot
+  reuse the other checkout’s harnesses. Discovery alone gives no execution
+  evidence. A moved workspace case must retain its harness, profile, layout
+  and features with only `integration-tests` added.
 - BUILD-15 compares the exact base commit to the prepared pull request merge.
   For a local or CI pull request build, check out that merge with its base available
   and pass `hgl-ai build run --pr-base SHA`. An absent or unusable comparison, including
