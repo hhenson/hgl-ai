@@ -1,9 +1,10 @@
 # Faster checks before merge
 
 The owner approved all six decisions on 2026-12-13 in hgl-ai#1942.
-Run deterministic checks on Linux and macOS for every PR. Run tests that
-depend on real time, processes or external services only in the nightly
-batch. This replaces the path rule in hgl-ai#305.
+Run deterministic checks on Linux and macOS for every PR. Keep tests that
+depend on real time, processes or external services out of automatic PR and
+ordinary `main` builds. Run them nightly, on demand for releases and by
+explicit request for targeted checks. This replaces the path rule in hgl-ai#305.
 
 **Prioritize the split.** Integration and fixture steps took **29m20s** in
 the cited Linux run. The five smaller repository checks took **59s** combined.
@@ -17,11 +18,11 @@ A broken interaction can then land and go undetected until the next nightly run.
    PRs for a confirmed serious regression. Fixes and unrelated work proceed.
    Releases require complete passing results for the exact release commit.
 3. **Role images — decided 2026-12-13.** Check required files at merge.
-   Compile the filtered image from scratch in the nightly batch, including
-   for the release commit before publication.
+   Compile the filtered image from scratch nightly and on the exact release
+   commit before publication.
 4. **macOS on every PR — decided 2026-12-13.** Keep macOS alongside Linux
-   on every PR only because the integration tier runs exclusively in the
-   nightly batch, never per PR. Changed paths make no exception.
+   on every PR only because routine integration testing runs in the nightly
+   batch, never per PR. Changed paths make no exception.
 5. **Stacked PRs — decided 2026-12-13.** Check each distinct proposed merge
    tree. Reuse results only under the existing tree and recipe rules. A
    passing tip or matching patch ID alone cannot establish an earlier pass.
@@ -49,7 +50,7 @@ been benchmarked yet.
 | Rank | Work in that run | Change and cost | First detected later |
 | --- | --- | --- | --- |
 | 1 | 29m20s, 740 CPU-min | Split 46 passing steps after `test`, excluding `web` and packaging. Inventory mixed targets, extract deterministic cases and build fake services. | Real JetStream delivery and permissions, Git and forge transactions, CLI and installer behaviour, signals, process cleanup, network and OS races |
-| 2 | 2m06s, 24 CPU-min | Split `role-image-context`. Check required files against the copy rules at merge. Build from the filtered copy nightly, including Linux base source checks (`role-image-sources` skipped here). | Missing embedded inputs that only a build exposes, image tooling and base source failures |
+| 2 | 2m06s, 24 CPU-min | Split `role-image-context`. Check required files against the copy rules at merge. Build from the filtered copy nightly and before release, including Linux base source checks (`role-image-sources` skipped here). | Missing embedded inputs that only a build exposes, image tooling and base source failures |
 | 3 | 59s, 31 CPU-min | Share the checker build. Keep all scans, including the newer `test-sleeps`. Add in-process rejection tests before moving subprocess self-tests and `test-workspace` fixtures. | Broken checker CLI, Git fixtures and warm runner behaviour |
 | Unmeasured | Part of `test` | Replace local Git calls with scripted results at merge. Keep real repositories in nightly tests. | Worktree lifecycle, Git merge and patch identity, atomic release ref updates |
 
@@ -146,35 +147,38 @@ timer design in `docs/build.md` (BUILD-21–24). Builders currently
 handle sweep and probe ticks only. Register a nightly schedule in
 `[[scheduler.schedules]]`. Add a durable subscriber in the coordinator.
 For each nightly batch, pin live forge `main` once for both platforms (hub
-`main` can be stale, hgl-ai#1592). Include queued release commits in the
-same batch. Verify the imported recipe for each commit. Record the period,
-commit, recipe revision and one request per distinct commit and platform
+`main` can be stale, hgl-ai#1592). Verify the imported recipe against that
+commit. Record the period, commit, recipe revision and one request per platform
 on the hub before dispatch. Resume the same requests on restart or duplicate
 ticks. Record build IDs, start times and final results.
 
-Extend remote jobs and `crates/build/src/selection.rs` to identify the
-nightly batch explicitly. A plain remote job without PR fields maps to
-`main` today. Select live steps only in the nightly batch, ignore paths
-there and keep results separate from PR verdicts.
+Extend remote jobs and `crates/build/src/selection.rs` to distinguish
+nightly, release and explicit manual runs. A plain remote job without PR
+fields maps to `main` today. Run the full suite regardless of paths for
+nightly and release builds. Preserve `hgl-ai build run --steps STEP` for
+targeted checks, including staged recipes with `--recipe-rev REV`, locally
+and on builders. Keep all three kinds of results separate from PR verdicts.
 
 **Release enforcement.** Add a shared check in `crates/release`. In
-`release_back/promote.rs`, queue the prepared commit from
-`refs/release/<attempt>` for the next nightly batch. Wait for full Linux
-and macOS passes before pushing the hosted candidate. Run the required
-deterministic mirror checks on candidate pushes and require them to pass
-before updating public `main`. Apply the same fleet check before
-tag publication through `bump`. Recheck on resume. Match trusted nightly
-results to commit, recipe revision, platform and complete required step
-list. Missing, skipped, failed or stale evidence blocks publication. A
-release that misses the batch waits for the next one.
+`release_back/promote.rs`, request full Linux and macOS builds as soon as
+the release commit is available at `refs/release/<attempt>`. Each attempt
+creates a new commit. Run the required hosted checks on candidate pushes.
+Require those checks and both fleet passes before updating public `main`.
+For direct `gh bump`, request the same builds on the landed version commit
+and require both passes before tagging. Recheck on resume.
+Match trusted results to the exact commit,
+recipe revision, platform and complete required step list. Missing,
+skipped, failed or stale evidence blocks publication.
 
 **Before switching**, test duplicate and missed ticks, restart, a missing
 receipt, a changed release commit and a failed platform. Show that only two
 complete matching platform passes permit release. Compare actual case lists
-on both platforms. Verify that full PRs, matching paths, recipe edits,
-unavailable diffs, main pushes, manual runs and release requests never
-start integration tests. Update the recipe, mirror workflow, design rule,
-agent instructions and build guide together. Verify activation on the fleet.
+on both platforms. Verify that full PR gates, matching paths, recipe edits,
+unavailable diffs and ordinary `main` pushes never start integration tests.
+Show that a named integration step runs on a staged recipe before merge
+and that a fresh release commit triggers both builds immediately.
+Update the recipe, mirror workflow, design rule, agent instructions and
+build guide together. Verify activation on the fleet.
 
 ### 4. Parallelize within the available capacity
 
@@ -193,8 +197,8 @@ agent instructions and build guide together. Verify activation on the fleet.
   including web and packaging. Reuse builds within compatible feature sets.
   Check name and outcome parity before combining filters. Keep both `build_cli`
   target layouts, feature-only `install_lock` and `closed_stdout`, and the
-  extra owner-question tests in `gh-gate-integration`. Schedule focused
-  reproductions within the nightly batch.
+  extra owner-question tests in `gh-gate-integration`. Keep targeted reruns
+  available when combining steps.
   A single all-features archive changes what compiles.
 
 Keep coverage unchanged in this phase. Shared builds, smaller debug
@@ -221,17 +225,18 @@ before each new ask and at the operator's final merge check. Clear them
 only on verified recovery recorded on the issue.
 
 Use the recorded evidence to narrow the intervening merges. Reproduce the
-failure with scripted inputs and queue live reproduction at the failing
-revision for the nightly batch. Revert or fix a regression promptly.
+failure with scripted inputs and run the affected integration step on
+demand at the failing revision. Revert or fix a regression promptly.
 For a missing image input, add it to the file check. For a checker bug,
 add a minimal input it must reject.
 For a fixture race, fix synchronization. A green retry alone leaves the issue
-open. Verify the fix on the affected platform in the nightly batch and
-close after the full suite passes.
+open. Verify the fix immediately on the affected platform with a targeted
+run. Record recovery to lift the hold and close the issue after the full
+suite passes.
 
 Compare before and after on the same trees, cache state and load per platform.
 Report median and 95th percentile wall time, queue and setup time, CPU, peak
 memory, retries, missed cases and time to repair. Include daily scheduled cost.
-Run the ten pairs of concurrent full runs within nightly batches.
+Run the ten pairs of concurrent full runs on demand outside the merge gate.
 Keep optimizations only if they reduce measured time without lost cases or
 new failures. Revert a bad parallel or cache setting independently of the split.
