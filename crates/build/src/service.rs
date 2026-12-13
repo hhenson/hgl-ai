@@ -2306,17 +2306,11 @@ async fn reconcile_runs(
             Err(e) => return Err(e),
         };
         let s = &record.summary;
-        // A fence can outlive the delivery even after the queued write
-        // succeeds. Only a matching local marker authorizes its cleanup.
-        let queued_fence = s.status == BuildStatus::Queued
-            && s.reason
-                .as_deref()
-                .is_some_and(|why| why.starts_with(store::FENCE_REQUEUE));
-        if (!queued_fence && !orphan::active(s.status))
+        if !orphan::active(s.status)
             // Redelivery publishes the requested stop, including its receipt.
             || store::cancelling(s)
             || record.completion.is_some()
-            || (!queued_fence && timeout.is_some_and(|age| !orphan::overdue(s, now, age)))
+            || timeout.is_some_and(|age| !orphan::overdue(s, now, age))
         {
             continue;
         }
@@ -2327,23 +2321,9 @@ async fn reconcile_runs(
         };
         // A build stopped to run again, whose redelivery claims it: checked under the run's
         // guard, which its job releases only after it has marked it.
-        let dir = lane.logs.join(id);
-        let fenced = if queued_fence || requeued(&dir, &idle) {
-            // The NAK can expire with the queued write. Restore the fence
-            // on startup even while the delivery is still outstanding.
-            let Some(marker) = Requeue::read(&dir) else {
-                continue;
-            };
-            if marker.reason.is_none()
-                || (queued_fence && marker.reason != s.reason)
-                || !matches!(idle, orphan::Idle::Builder { .. })
-            {
-                continue;
-            }
-            Some(marker)
-        } else {
-            None
-        };
+        if requeued(&lane.logs.join(id), &idle) {
+            continue;
+        }
         let _cleanup = if let Some((conn, generation)) = remote
             && matches!(idle, orphan::Idle::Builder { .. })
         {
@@ -2392,11 +2372,6 @@ async fn reconcile_runs(
             return Err(store::StoreError::Other(
                 "the owning remote is unavailable".into(),
             ));
-        }
-        if let Some(marker) = fenced
-            && marker.restore(bus, lane, s, revision, None).await? != RetryState::Expired
-        {
-            continue;
         }
         let reason = if timeout.is_none() {
             orphan::RESTARTED
@@ -2881,8 +2856,8 @@ async fn run_job(
             // answer): the hub still shows it running, and this run's recovery must not
             // stop it as `owner restarted`. Under the run's guard, which the caller
             // holds until the delivery is settled.
-            let fence = mark_requeued(&log_dir, seq, lane.step_fence());
-            if let Some(reason) = fence.as_deref().or_else(|| {
+            mark_requeued(&log_dir);
+            if let Some(reason) = lane.step_fence().or_else(|| {
                 submission
                     .share
                     .is_some()
@@ -3276,10 +3251,6 @@ async fn execute_job(
             return stopped_at_deadline(lane, Some(driven.summary));
         }
         if cancel.is_cancelled() && unfinished {
-            if lane.step_fence().is_some() {
-                // run_job records the fence before attempting any hub write.
-                return None;
-            }
             // Not the partial aggregate (a failed step before it under --keep-going): the
             // job runs again, so what waiters see is that it is queued.
             let mut s = driven.summary;
@@ -3289,7 +3260,7 @@ async fn execute_job(
             // The retry intent first, before any wait on the hub: until the delivery is
             // claimed again, a restart or a sweep leaves the hub's running record for it,
             // whether or not the write below lands.
-            mark_requeued(&log_dir, seq, None);
+            mark_requeued(&log_dir);
             let _ = budget
                 .run(async {
                     if lane.awake(bus).await {
@@ -3576,14 +3547,10 @@ fn check_verdict(lane: &Lane, job: &BuildJob) -> Result<(), String> {
 const REQUEST_FILE: &str = "request.json";
 
 pub(crate) fn has_request(dir: &Path, run: &Summary) -> bool {
-    matching_request(dir, run).is_some()
-}
-
-fn matching_request(dir: &Path, run: &Summary) -> Option<BuildJob> {
     std::fs::read(dir.join(REQUEST_FILE))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<BuildJob>(&bytes).ok())
-        .filter(|job| {
+        .is_some_and(|job| {
             job.id == run.id
                 && job.repo == run.repo
                 && Some(&job.head) == run.head.as_ref()
@@ -3606,95 +3573,17 @@ const HELD_MAX: usize = 64;
 const HUB_SIGNALS: Duration = Duration::from_secs(5);
 
 /// In a job's log directory: a provisional claim (delivery sequence) or a
-/// job stopped to run again (empty, or sequence and a fence reason).
-/// If shutdown lost the queued write, startup restores a recorded fence.
-/// Startup and sweeps leave the job for redelivery for [`REQUEUE_GRACE`]
-/// (hgl-ai#1699). Cleared when the job is claimed again.
+/// job stopped to run again (empty). The hub may still show it running
+/// if the queued write did not land. A start of the builder
+/// leaves that record for the redelivery to claim, where it would stop it as `owner
+/// restarted`, and a sweep as stale, for [`REQUEUE_GRACE`], after which the delivery is
+/// gone (hgl-ai#1699). Cleared when the job is claimed again.
 const REQUEUED_MARKER: &str = "requeued";
 
-fn mark_requeued(log_dir: &Path, seq: u64, fence: Option<&str>) -> Option<String> {
-    let reason = fence.map(|why| {
-        format!(
-            "{}{}",
-            store::FENCE_REQUEUE,
-            hgl_ai_proto::redact::single_line(why, 500)
-        )
-    });
-    let mut bytes = Vec::new();
-    if let Some(why) = &reason {
-        bytes.extend_from_slice(&seq.to_be_bytes());
-        bytes.extend_from_slice(why.as_bytes());
-    }
+fn mark_requeued(log_dir: &Path) {
     // Never creates the directory: one without the request file is another request's.
-    if let Err(e) = std::fs::write(log_dir.join(REQUEUED_MARKER), bytes) {
+    if let Err(e) = std::fs::write(log_dir.join(REQUEUED_MARKER), b"") {
         tracing::warn!("marking {} to run again: {e}", log_dir.display());
-    }
-    reason
-}
-
-struct Requeue {
-    seq: u64,
-    reason: Option<String>,
-}
-
-#[derive(PartialEq, Eq)]
-enum RetryState {
-    Keep,
-    Expired,
-}
-
-impl Requeue {
-    fn read(dir: &Path) -> Option<Self> {
-        let bytes = std::fs::read(dir.join(REQUEUED_MARKER)).ok()?;
-        let (seq, suffix) = bytes.split_first_chunk::<8>()?;
-        let reason = match std::str::from_utf8(suffix).ok()? {
-            "" => None, // provisional claim
-            why if why.starts_with(store::FENCE_REQUEUE) => Some(why.to_owned()),
-            _ => return None,
-        };
-        Some(Self {
-            seq: u64::from_be_bytes(*seq),
-            reason,
-        })
-    }
-
-    // Caller holds the idle guard. Check the recorded request and delivery
-    // before the CAS so a stop, handoff or replacement claim always wins.
-    async fn restore(
-        self,
-        bus: &Bus,
-        lane: &Lane,
-        run: &Summary,
-        revision: u64,
-        delivery: Option<(&BuildJob, u64)>,
-    ) -> Result<RetryState, store::StoreError> {
-        if store::allows_progress(run)
-            && run.host == lane.label
-            && let Some(job) = matching_request(&lane.logs.join(&run.id), run)
-            && delivery.is_none_or(|d| d == (&job, self.seq))
-            && crate::request::owns_delivery(bus, &job, &lane.label, self.seq).await?
-        {
-            // The handoff journal proves ownership, not retention. Without
-            // a live delivery, verify the exact note before restoring it.
-            // Another sweep checks again if it expires after this read.
-            if delivery.is_none() {
-                if !bus
-                    .builder_job_retained(&lane.inbox, self.seq, &job)
-                    .await?
-                {
-                    return Ok(RetryState::Expired);
-                }
-                if run.status == BuildStatus::Queued {
-                    return Ok(RetryState::Keep);
-                }
-            }
-            let mut queued = crate::request::queued(&job, &lane.record());
-            queued.recipe_rev = run.recipe_rev;
-            queued.reoffered_from.clone_from(&run.reoffered_from);
-            queued.reason = self.reason;
-            store::run_update_revision(bus, &queued, revision).await?;
-        }
-        Ok(RetryState::Keep)
     }
 }
 
@@ -4072,17 +3961,21 @@ async fn replay_only(bus: &Bus, lane: &Lane, job: &BuildJob, d: &Delivery) -> Op
     }
     match store::run_revision(bus, &job.id).await {
         Ok(Some((s, rev))) => {
-            // A restart interrupted the gate check or a fence outlasted
-            // shutdown's write budget. Restore only this delivery.
-            if !s.status.is_final()
-                && let Some(marker) = Requeue::read(&dir)
-                && (s.status == BuildStatus::Running
-                    || (marker.reason.is_some() && marker.reason != s.reason))
-            {
-                marker
-                    .restore(bus, lane, &s, rev, Some((job, d.seq)))
+            // A restart interrupted the gate check or rollback. Restore
+            // queue visibility under the idle guard for this delivery only.
+            if s.status == BuildStatus::Running
+                && !store::cancelling(&s)
+                && s.host == lane.label
+                && std::fs::read(dir.join(REQUEUED_MARKER)).is_ok_and(|v| v == d.seq.to_be_bytes())
+                && has_request(&dir, &s)
+                && crate::request::owns_delivery(bus, job, &lane.label, d.seq)
                     .await
-                    .ok()?;
+                    .ok()?
+            {
+                let mut queued = crate::request::queued(job, &lane.record());
+                queued.recipe_rev = s.recipe_rev;
+                queued.reoffered_from = s.reoffered_from;
+                store::run_update_revision(bus, &queued, rev).await.ok()?;
             }
             Some(s.status.is_final())
         }
@@ -5791,24 +5684,6 @@ mod tests {
         let before = Instant::now();
         assert_eq!(budget.run(std::future::pending::<()>()).await, None);
         assert_eq!(Instant::now(), before, "waited for the hub");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_fence_outlives_the_shutdown_budget_during_sibling_cleanup() {
-        let dir = tempfile::tempdir().unwrap();
-        let shutdown = Cancel::default();
-        let budget = StopBudget::new(&shutdown);
-        shutdown.cancel();
-        tokio::time::advance(Duration::from_secs(10)).await;
-        let reason = mark_requeued(dir.path(), 42, Some("census failed"));
-        assert_eq!(budget.run(std::future::pending::<()>()).await, None);
-        let marker = Requeue::read(dir.path()).unwrap();
-        assert_eq!(marker.seq, 42);
-        assert_eq!(marker.reason, reason);
-        assert_eq!(
-            reason.as_deref(),
-            Some("step admission fenced: census failed")
-        );
     }
 
     /// hgl-ai#1699: the final publication and a wake renewal held pending across the

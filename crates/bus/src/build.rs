@@ -408,49 +408,6 @@ impl Bus {
         Ok(records)
     }
 
-    /// Check the exact request even if the builder has already pulled it.
-    /// Neither the stream's retention floor nor a later job proves this one exists.
-    pub async fn builder_job_retained(
-        &self,
-        inbox: &Seat,
-        seq: u64,
-        job: &BuildJob,
-    ) -> Result<bool> {
-        let stream = self
-            .js
-            .get_stream_no_info(STREAM_NOTES)
-            .await
-            .map_err(|e| nats("opening the notes stream", e))?;
-        let Some(msg) = self.stream_raw(STREAM_NOTES, &stream, seq, None).await? else {
-            return Ok(false);
-        };
-        Ok(msg.subject.as_str() == inbox.subject()
-            && self
-                .builder_job(&msg)
-                .is_some_and(|(saved, _)| saved == *job))
-    }
-
-    fn builder_job(
-        &self,
-        msg: &async_nats::jetstream::message::StreamMessage,
-    ) -> Option<(BuildJob, String)> {
-        let note = self
-            .intake
-            .parse(
-                msg.subject.as_str(),
-                &msg.payload,
-                Some(&msg.headers),
-                msg.time.unix_timestamp(),
-            )
-            .ok()?;
-        if note.kind != Kind::Build {
-            return None;
-        }
-        let job = serde_json::from_str::<BuildJob>(&note.body).ok()?;
-        job.check(&note).ok()?;
-        Some((job, note.created_at))
-    }
-
     /// Undelivered build requests on this inbox's own subject. A durable's pending
     /// count also includes broadcasts and administrative notes.
     pub async fn builder_pending_jobs(&self, inbox: &Seat) -> Result<Vec<(BuildJob, String)>> {
@@ -564,8 +521,16 @@ impl Bus {
                 break;
             }
             seq = msg.sequence + 1;
-            if let Some((job, stamp)) = self.builder_job(&msg) {
-                jobs.push((msg.sequence, job, stamp));
+            if let Ok(note) = self.intake.parse(
+                &subject,
+                &msg.payload,
+                Some(&msg.headers),
+                msg.time.unix_timestamp(),
+            ) && note.kind == Kind::Build
+                && let Ok(job) = serde_json::from_str::<BuildJob>(&note.body)
+                && job.check(&note).is_ok()
+            {
+                jobs.push((msg.sequence, job, note.created_at));
             }
         }
         Ok(jobs)

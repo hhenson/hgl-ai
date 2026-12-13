@@ -289,7 +289,6 @@ pub const ABANDONED: &str = "abandoned after builder restart";
 pub const CANCELLED: &str = "cancelled while queued";
 /// The queued run revision written when a builder stops an unfinished job on shutdown.
 pub const SHUTDOWN_REQUEUE: &str = "stopped by the builder's shutdown; the job is queued again";
-pub(crate) const FENCE_REQUEUE: &str = "step admission fenced: ";
 pub const CARGO_CACHE_MISS: &str =
     "offline builder Cargo cache cannot satisfy the dependency fetch";
 
@@ -516,15 +515,15 @@ pub async fn run_revision(bus: &Bus, id: &str) -> Result<Option<(Summary, u64)>,
     Ok(Some((s, e.revision)))
 }
 
-/// A progress or requeue write must never erase a stop or a publication.
-pub(crate) fn allows_progress(s: &Summary) -> bool {
-    !cancelling(s) && !s.status.is_final() && s.reason.as_deref() != Some(FINISHING)
-}
-
-/// The CAS also covers a request in flight.
+/// A progress or requeue write must never erase the stop request before
+/// the execution owner sees it. The CAS also covers a request in flight.
 async fn progress_revision(bus: &Bus, id: &str) -> Result<Option<u64>, StoreError> {
     match run_revision(bus, id).await? {
-        Some((s, _)) if !allows_progress(&s) => Ok(None),
+        Some((s, _))
+            if cancelling(&s) || s.status.is_final() || s.reason.as_deref() == Some(FINISHING) =>
+        {
+            Ok(None)
+        }
         Some((_, revision)) => Ok(Some(revision)),
         None => Ok(Some(0)),
     }
@@ -714,10 +713,8 @@ pub async fn run_put_queued(
             }
             let mut next = prev;
             next.queue_position = s.queue_position;
-            // Queue position updates must not erase why the builder handed it back.
-            if !next.reason.as_deref().is_some_and(|reason| {
-                reason == SHUTDOWN_REQUEUE || reason.starts_with(FENCE_REQUEUE)
-            }) {
+            // A job a shutdown requeued keeps saying so (fleet health counts it).
+            if next.reason.as_deref() != Some(SHUTDOWN_REQUEUE) {
                 next.reason = s.reason.clone();
             }
             next
