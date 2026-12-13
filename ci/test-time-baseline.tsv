@@ -21,12 +21,14 @@ sleep	crates/console/tests/common/mod.rs	1	the shared `until` helper sleeps betw
 hub	crates/console/tests/common/mod.rs	1	`start_hub_with` starts the test hub (skips without nats-server in the unit tier)
 process	crates/forge/src/exec/conditional.rs	1	an inline test launches a scripted gh CLI
 process	crates/forge/src/exec/controller_merge.rs	1	an inline test launches a scripted gh CLI
+clock	crates/forge/src/forge/github/backlog.rs	1	an inline cadence test anchors synthetic timestamps at Instant::now (pre-existing, uncovered by hgl-ai#1929)
 process	crates/gh/src/batch/git.rs	2	inline batch tests run scripted git CLIs
 process	crates/gh/src/batch/tests.rs	1	batch tests run scripted git CLIs
 sleep	crates/gh/src/forge/tests.rs	1	a credential test bounds a FIFO open with a real timeout
 process	crates/gh/src/forge/tests.rs	1	a real-process test launches a recording gh CLI
 process	crates/gh/src/testutil/forgejo/git.rs	4	local bare Git repositories for landing tests (from forgejo_land.rs)
 process	crates/gh/src/gate/carry.rs	2	inline carry tests run scripted forge CLIs
+process	crates/gh/src/precheck.rs	2	inline merge-shape tests run git in temporary repositories (pre-existing, uncovered by hgl-ai#1929)
 process	crates/gh/src/train/history.rs	6	inline history tests run scripted forge CLIs
 clock	crates/hgl-ai/src/cmd/bridge.rs	1	an inline test measures elapsed wall time
 process	crates/hgl-ai/src/cmd/bridge.rs	1	an inline test launches a child of the binary
