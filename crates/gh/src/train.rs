@@ -2989,14 +2989,15 @@ pub async fn request_review<G: crate::exec::Gh>(
         if car.review_asked.as_deref() == Some(car.head.as_str()) {
             return Ok(());
         }
-        if !settings.gate_rules(repo).receipt {
+        let rules = settings.gate_rules(repo);
+        if !rules.receipt {
             snapshot.train.cars[index].review_asked = Some(car.head);
             write(bus, repo, lock, snapshot).await?;
             return Ok(());
         }
         let trees = bus.trees().await?;
         let issue = state::pr_task(&trees, repo, &pr.branch, car.pr);
-        let authors = state::author_families(&trees, repo, issue);
+        let mut authors = state::author_families(&trees, repo, issue);
         let hosts = bus.hosts().await?;
         let receipts = crate::gate::receipts_on_main(gh, settings, bus, repo, car.pr).await?;
         // Coordinator routing and the train share review requests. Do not
@@ -3032,6 +3033,17 @@ pub async fn request_review<G: crate::exec::Gh>(
             write(bus, repo, lock, snapshot).await?;
             return Ok(());
         }
+        // A waiver can admit the original car but never carries to a merge.
+        // Include past authors even after their implementation trees disappear.
+        let original_waiver = rules.gpt_review_waiver
+            && receipts.iter().any(|r| {
+                r.receipt.head == car.own
+                    && r.sender == r.receipt.reviewer.as_str()
+                    && crate::gate::waiver::reason(&r.receipt).is_some()
+            });
+        if original_waiver {
+            authors.extend(crate::authors::authors(bus, repo, car.pr, &pr.branch, None).await?);
+        }
         let routable = receipts.iter().rev().find(|r| {
             r.receipt.head == car.own
                 && r.sender == r.receipt.reviewer.as_str()
@@ -3046,6 +3058,15 @@ pub async fn request_review<G: crate::exec::Gh>(
                 format!(
                     "[{}] Review: {}#{} at {}\n\nReview only the merge and its resolution since {}.\n",
                     settings.controller_runtime, repo, car.pr, car.head, car.own
+                ),
+            )
+        } else if original_waiver && authors.contains(&hgl_ai_proto::Family::Gpt) {
+            (
+                settings.controller.clone(),
+                Kind::Note,
+                format!(
+                    "[{}] Review handoff: {}#{} at {}\n\nA same-family waiver at {} cannot carry. Please route a full review at {}.\n",
+                    settings.controller_runtime, repo, car.pr, car.head, car.own, car.head
                 ),
             )
         } else {

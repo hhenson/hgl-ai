@@ -609,18 +609,21 @@ pub(crate) fn clean_at<'a>(
     let clean = evidence
         .reviews
         .iter()
-        .filter(|r| r.head == head && r.clean)
-        .filter(|r| {
-            r.review_base
-                .as_ref()
-                .is_none_or(|b| bases_on_main.contains(b))
-        });
+        .filter(|r| r.head == head && r.clean);
+    let landed = |r: &&Review| {
+        r.review_base
+            .as_ref()
+            .is_none_or(|b| bases_on_main.contains(b))
+    };
+    // A pending delta cannot grant a waiver, but still supersedes the old one.
     let waived = clean
         .clone()
         .filter(|r| r.family == Family::Gpt)
         .max_by_key(|r| r.seq)
+        .filter(landed)
         .filter(|r| r.waiver_reason.is_some() && waiver.permits(&r.reviewer));
     clean
+        .filter(landed)
         .filter(|r| !excluded.contains(&r.family))
         .chain(waived)
         .max_by_key(|r| r.seq)
@@ -1200,8 +1203,8 @@ pub fn judge(f: &Facts, shared: &Shared) -> Vec<Line> {
     decision(f, shared).0
 }
 
-/// The sequence belongs to the receipt item 2 actually selected, including carry.
-fn decision(f: &Facts, shared: &Shared) -> (Vec<Line>, Option<u64>) {
+/// Return the receipt item 2 actually selected, including carry.
+pub(crate) fn decision<'a>(f: &'a Facts, shared: &Shared) -> (Vec<Line>, Option<&'a Review>) {
     let first = pull_line(f);
     let Some(head) = f.head().map(str::to_owned) else {
         let mut lines = vec![first];
@@ -1229,7 +1232,7 @@ fn decision(f: &Facts, shared: &Shared) -> (Vec<Line>, Option<u64>) {
             holds_line(f, shared),
             ask_line(f, &head, shared),
         ],
-        clean.map(|r| r.seq),
+        clean,
     )
 }
 
@@ -1241,8 +1244,8 @@ fn ready_items(lines: &[Line], gate: bool) -> bool {
 }
 
 fn ahead_sequence(f: &Facts, shared: &Shared) -> Option<u64> {
-    let (lines, seq) = decision(f, shared);
-    seq.filter(|_| ready_items(&lines, false))
+    let (lines, clean) = decision(f, shared);
+    clean.filter(|_| ready_items(&lines, false)).map(|r| r.seq)
 }
 
 /// Whether a pull request passes prerequisites 1 to 7 (the batch rule's test).

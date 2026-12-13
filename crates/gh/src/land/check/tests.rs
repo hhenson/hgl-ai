@@ -240,7 +240,8 @@ fn gpt_waiver_counts_at_the_reviewed_head_and_keeps_the_owner_bar() {
         "clean receipt from r23 (gpt), same family, waived: only a pin update"
     );
     assert_eq!(ahead_sequence(&f, &rules), Some(f.evidence.reviews[0].seq));
-    assert!(!crate::cap::counted(&f, &rules).0);
+    let release = crate::cap::assess(&f, &rules).0.unwrap();
+    assert_eq!(release.waiver_authors.as_ref(), Some(&f.gpt_author_seats));
 
     let mut denied = f.clone();
     denied.gpt_author_seats.insert("r23".into());
@@ -260,8 +261,14 @@ fn gpt_waiver_counts_at_the_reviewed_head_and_keeps_the_owner_bar() {
 
     let mut newer = f.evidence.reviews[0].clone();
     newer.seq += 1;
+    newer.review_base = Some(OTHER.into());
+    f.evidence.reviews.push(newer.clone());
+    assert_eq!(line(&check(&f), 2).status, Status::Missing);
+    f.evidence.reviews.pop();
     newer.waiver_reason = None;
     f.evidence.reviews.push(newer);
+    assert_eq!(line(&check(&f), 2).status, Status::Missing);
+    f.bases_on_main.insert(OTHER.into());
     assert_eq!(line(&check(&f), 2).status, Status::Missing);
     f.evidence.reviews.last_mut().unwrap().clean = false;
     assert_eq!(line(&check(&f), 4).status, Status::Fails);

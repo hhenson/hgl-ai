@@ -195,6 +195,80 @@ async fn waiver_requires_seats_for_every_ready_on_the_pr() {
 }
 
 #[tokio::test]
+async fn incomplete_ready_history_blocks_waiver_after_handoff() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut s = settings();
+    s.gates.entry("alpha".into()).or_default().gpt_review_waiver = true;
+    register_pr_author(&b, "alpha").await;
+    let trees = b.trees().await.unwrap();
+    let branch = trees[0].branch.as_deref().unwrap();
+    for (pr, prior) in [
+        (7, Some("[codex] Ready: alpha#7 at 11111111")),
+        (8, Some("[codex] (w2) Ready: alpha#8 at 11111111")),
+        (
+            9,
+            Some("[codex] (w2) Ready: alpha#9 at 11111111 (family ???, model gpt-sol)"),
+        ),
+        (10, None),
+    ] {
+        let comments = prior.map(|body| comment(1, body));
+        let mut old = info(pr, HEAD, branch, comments.as_slice());
+        old.comment_gap = prior.is_none();
+        crate::authors::record_round(&b, &s, &[old], &[])
+            .await
+            .unwrap();
+        let signed = comment(
+            2,
+            &format!("[codex] (w1) Ready: alpha#{pr} at 1f461fa7 (family gpt, model gpt-sol)"),
+        );
+        let current = info(pr, HEAD, branch, &[signed]);
+        crate::authors::record_round(&b, &s, &[current], &trees)
+            .await
+            .unwrap();
+        for authors in [
+            crate::authors::gate_authors(&b, "alpha", pr, branch, None, true)
+                .await
+                .unwrap(),
+            crate::authors::authors_or_branch_tasks(&b, "alpha", pr, branch)
+                .await
+                .unwrap(),
+        ] {
+            assert_eq!(authors.families, [Family::Gpt]);
+            assert!(authors.gpt_seats.is_empty(), "PR {pr}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn unreadable_tree_disables_waiver_without_breaking_family_check() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut s = settings();
+    s.gates.entry("alpha".into()).or_default().gpt_review_waiver = true;
+    register_pr_author(&b, "alpha").await;
+    let trees = b.trees().await.unwrap();
+    let branch = trees[0].branch.as_deref().unwrap();
+    let pr = info(7, HEAD, branch, &[]);
+    crate::authors::record_round(&b, &s, &[pr], &trees)
+        .await
+        .unwrap();
+    let authors = || crate::authors::gate_authors(&b, "alpha", 7, branch, None, true);
+    assert!(authors().await.unwrap().gpt_seats.contains("w1"));
+    let raw = async_nats::connect(&h.url).await.unwrap();
+    async_nats::jetstream::new(raw)
+        .get_key_value(hgl_ai_proto::KV_TREES)
+        .await
+        .unwrap()
+        .put("unrelated", "malformed".into())
+        .await
+        .unwrap();
+    let ordinary = authors().await.unwrap();
+    assert_eq!(ordinary.families, [Family::Gpt]);
+    assert!(ordinary.gpt_seats.is_empty());
+}
+
+#[tokio::test]
 async fn coordinator_preserves_authorship_through_moves_removal_and_new_heads() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;

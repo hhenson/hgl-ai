@@ -4695,6 +4695,69 @@ async fn preferred_ready_admission_skips_waiting_and_appends_late_ready() {
 }
 
 #[tokio::test]
+async fn waived_train_car_requests_a_fresh_review_at_the_merge() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut s = settings();
+    s.gates.entry("alpha".into()).or_default().gpt_review_waiver = true;
+    let fx = super::forgejo::gate(&s, "alpha");
+    let s = &fx.s;
+    let head = "b".repeat(40);
+    register_pr_author(&b, "alpha").await;
+    let trees = b.trees().await.unwrap();
+    crate::authors::record(&b, "alpha", 7, [980], [])
+        .await
+        .unwrap();
+    crate::authors::record_round(&b, s, &[], &trees)
+        .await
+        .unwrap();
+    fx.api.set(|r| {
+        r.pull(7, &head).branch.clone_from(&trees[0].branch);
+    });
+    let mut review = crate::state::parse_receipt(&fixture("receipt.json")).unwrap();
+    review.family = hgl_ai_proto::Family::Gpt;
+    review.model = "gpt-test".into();
+    review.evidence = "second family: not needed (docs only)".into();
+    let mut note = Note::new(
+        review.reviewer.clone(),
+        s.controller.clone(),
+        Kind::Receipt,
+        serde_json::to_string(&review).unwrap(),
+    );
+    note.repo = Some("alpha".into());
+    note.issue = 7;
+    note.head = Some(HEAD.into());
+    b.send(&note).await.unwrap();
+    let lock = LandLock::acquire(&b, "alpha", "test", Duration::ZERO)
+        .await
+        .unwrap();
+    let mut snap = train::read(&b, "alpha").await.unwrap();
+    let mut car = test_car(7, &head);
+    car.own = HEAD.into();
+    car.merge = Some(train::MergeKind::Author);
+    snap.train.cars.push(car);
+    train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
+    fx.run(train::request_review(
+        &fx.gh, s, &b, "alpha", &lock, &mut snap, 0,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(snap.train.cars[0].review_asked.as_ref(), Some(&head));
+    let (notes, _) = b
+        .read_page(std::slice::from_ref(&s.controller), 1, 100)
+        .await
+        .unwrap();
+    assert!(notes.iter().any(|n| {
+        n.note.kind == Kind::Note
+            && n.note.head.as_ref() == Some(&head)
+            && n.note
+                .body
+                .contains(&format!("route a full review at {head}"))
+    }));
+    lock.release().await;
+}
+
+#[tokio::test]
 async fn merge_review_retry_reuses_persisted_note() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;

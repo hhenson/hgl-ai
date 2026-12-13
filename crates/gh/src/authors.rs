@@ -14,6 +14,8 @@ const RECORD_ATTEMPTS: usize = 200;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Ledger {
     pub tasks: BTreeSet<u64>,
+    // Missing Ready history precludes a waiver without asserting a family.
+    incomplete_ready: bool,
     // An observation without a seat is an independent fact. A later tree
     // or stamp can never identify the author of that earlier observation.
     unattributed: BTreeSet<Family>,
@@ -29,6 +31,7 @@ impl Ledger {
         for line in text.lines() {
             let fields = line.split_whitespace().collect::<Vec<_>>();
             match fields.as_slice() {
+                ["incomplete-ready"] => ledger.incomplete_ready = true,
                 ["task", issue] => {
                     let issue = issue.parse().ok()?;
                     if issue == 0 {
@@ -59,6 +62,7 @@ impl Ledger {
             .tasks
             .iter()
             .map(|issue| format!("task {issue}"))
+            .chain(self.incomplete_ready.then(|| "incomplete-ready".to_owned()))
             .chain(
                 self.unattributed
                     .iter()
@@ -100,7 +104,8 @@ impl Ledger {
     }
 
     fn seats_known(&self) -> bool {
-        self.unattributed.is_empty()
+        !self.incomplete_ready
+            && self.unattributed.is_empty()
             && self
                 .family_details
                 .iter()
@@ -155,6 +160,7 @@ async fn merge(bus: &Bus, repo: &str, pr: u64, facts: &Ledger) -> Result<()> {
         };
         let before = ledger.clone();
         ledger.tasks.extend(&facts.tasks);
+        ledger.incomplete_ready |= facts.incomplete_ready;
         ledger.unattributed.extend(&facts.unattributed);
         ledger
             .family_details
@@ -195,11 +201,14 @@ pub(crate) async fn record_round(
         let repo = info.row.repo.as_str();
         let pr = info.row.number;
         let track = track_seats(s, repo);
-        let mut facts = Ledger::default();
+        let mut facts = Ledger {
+            incomplete_ready: track && (info.comment_gap || info.ready_gpt_seats.contains(&None)),
+            ..Ledger::default()
+        };
         for &family in &info.ready_families {
-            if track && family == Family::Gpt && !info.ready_gpt_seats.is_empty() {
-                for seat in &info.ready_gpt_seats {
-                    facts.add(family, seat.as_ref());
+            if track && family == Family::Gpt && info.ready_gpt_seats.iter().any(Option::is_some) {
+                for seat in info.ready_gpt_seats.iter().flatten() {
+                    facts.add(family, Some(seat));
                 }
             } else {
                 facts.add(family, None);
@@ -279,12 +288,19 @@ pub(crate) async fn gate_authors(
     if ledger.tasks.is_empty() {
         return Err(invalid(TASK_UNKNOWN));
     }
-    let trees = if waiver {
-        bus.trees_strict().await?
-    } else {
-        bus.trees().await?
-    };
-    from_ledger(bus, repo, branch, closes, ledger, &trees).await
+    if waiver {
+        match bus.trees_strict().await {
+            Ok(trees) => return from_ledger(bus, repo, branch, closes, ledger, &trees).await,
+            Err(error) => {
+                tracing::warn!(%error, "incomplete tree records, disabling review waiver")
+            }
+        }
+    }
+    // Preserve the ordinary family check even when an unrelated record is
+    // malformed. A real failure of the ordinary hub read still propagates.
+    let mut authors = from_ledger(bus, repo, branch, closes, ledger, &bus.trees().await?).await?;
+    authors.gpt_seats.clear();
+    Ok(authors)
 }
 
 /// Land check can also bind a plain Ready through the registered branch.

@@ -206,12 +206,15 @@ In practice:
   exempt a repository. An architect can sign off on an owner-bar PR they authored.
   **GPT waiver (hgl-ai#2062).** Config validation rejects enabling this
   setting until batch review ships. With `[github.gate.<repo>] gpt_review_waiver = true`
-  (default off), the latest eligible GPT clean review of GPT-only work may waive
+  (default off), the latest GPT clean review of GPT-only work may waive
   a second family at that exact head. The final line of PROTO-19 `evidence` must
   be `second family: not needed (reason)`. A missing, ambiguous or
-  `second family: needed` verdict requires another family. Author seats must be
-  known and exclude the reviewer, including after a handoff. Waivers do not
-  carry. The owner bar and architect's family exclusion still apply.
+  `second family: needed` verdict requires another family. A delta review
+  supersedes an older waiver immediately and can grant one only once its base
+  lands. Author seats must be known and exclude the reviewer, including after
+  a handoff. Waivers do not carry. The train requests a fresh full review
+  through the controller when only a waiver covered the original head.
+  The owner bar and architect's family exclusion still apply.
   The gate needs evidence of an implementation family before adding the signer's
   family to the review exclusions, including for carried receipts. The forge has no
   review bot (design.md §12.10 F). The reviewer seats are the review. When a review

@@ -184,6 +184,8 @@ pub type VerdictResult = (String, VerdictState);
 pub struct SeenReceipt {
     pub sender: String,
     pub receipt: ReviewReceipt,
+    /// A later GPT review at this head was filtered out for an unlanded base.
+    pub waiver_superseded: bool,
 }
 
 /// Everything the gate may read. `None` is not fetched yet.
@@ -1849,7 +1851,7 @@ fn receipt_check<'a>(
             return false;
         }
         saw_gpt = true;
-        waiver.permits(&r.sender) && waiver::reason(&r.receipt).is_some()
+        !r.waiver_superseded && waiver.permits(&r.sender) && waiver::reason(&r.receipt).is_some()
     });
     if let Some(r) = latest_eligible.filter(|r| r.receipt.verdict == Verdict::Clean) {
         return Ok(r);
@@ -2135,6 +2137,7 @@ async fn read_receipts_for_owner(
                 let seen = SeenReceipt {
                     sender: sn.note.sender.to_string(),
                     receipt: r,
+                    waiver_superseded: false,
                 };
                 // A genuine reissue can supersede a finding. A delayed copy
                 // must neither supersede it nor roll back a newer reissue.
@@ -3679,6 +3682,7 @@ mod tests {
         SeenReceipt {
             sender: sender.into(),
             receipt,
+            waiver_superseded: false,
         }
     }
 
@@ -4220,8 +4224,19 @@ mod tests {
         assert!(!passes(&f));
         let mut needed = gpt.clone();
         needed.evidence = "second family: needed".into();
-        f.receipts = Some(Ok(vec![seen("r1", gpt.clone()), seen("r1", needed)]));
+        f.receipts = Some(Ok(vec![
+            seen("r1", gpt.clone()),
+            seen("r1", needed.clone()),
+        ]));
         assert!(!passes(&f));
+        for mut delta in [needed, gpt.clone()] {
+            delta.review_base = Some(MAIN.into());
+            let mut reviews = vec![seen("r1", gpt.clone()), seen("r1", delta)];
+            stack::filter_pending(&mut reviews, &[MAIN.to_owned()].into());
+            assert_eq!(reviews.len(), 1);
+            f.receipts = Some(Ok(reviews));
+            assert!(!passes(&f));
+        }
         let mut finding = gpt.clone();
         finding.verdict = Verdict::Findings;
         f.receipts = Some(Ok(vec![seen("r1", gpt), seen("r1", finding)]));
