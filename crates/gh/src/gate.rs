@@ -1983,12 +1983,11 @@ async fn fill<F: Forge>(
                 }
             }
             let mut out = Vec::new();
-            let trees = crate::builds::LandingTrees::new(
-                position
-                    .and_then(|p| p.projected_url())
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| s.clone_url_for(repo)),
+            let trees = crate::builds::LandingTrees::for_repo_or_local(
+                s,
+                repo,
                 forge.git_read_token(),
+                position.and_then(|p| p.projected_url()),
             );
             for name in &rules.verdicts {
                 // Keep the two-bucket verdict read off the merge train's call stack.
@@ -2183,22 +2182,26 @@ async fn fill<F: Forge>(
             } else {
                 s.clone_url_for(repo)
             };
-            let chain = carry::from_remote_declared(
-                &url,
-                &head,
-                &[main],
-                &carry_verdicts(f),
-                forge.git_read_token(),
-                carry::Policy::Review,
-                &paths,
-            )
-            .await
-            .map(|chain| {
-                // A chain that relies on no declared file carries, or not, by the other rules.
-                chain
-                    .filter(|c| !c.generated.is_empty())
-                    .map(|c| generated::GeneratedCarry::new(&f.declared, c.ancestors, &c.generated))
-            });
+            let chain =
+                match crate::builds::remote_fetch_auth(s, repo, forge.git_read_token(), &url) {
+                    Ok(auth) => carry::from_remote_declared_as(
+                        &url,
+                        &head,
+                        &[main],
+                        &carry_verdicts(f),
+                        auth.git_read(),
+                        carry::Policy::Review,
+                        &paths,
+                    )
+                    .await
+                    .map(|chain| {
+                        // A chain that relies on no declared file carries, or not, by the other rules.
+                        chain.filter(|c| !c.generated.is_empty()).map(|c| {
+                            generated::GeneratedCarry::new(&f.declared, c.ancestors, &c.generated)
+                        })
+                    }),
+                    Err(e) => Err(e.to_string()),
+                };
             f.generated_carry = Some(chain);
         }
         Need::GeneratedProof => {
@@ -2206,12 +2209,11 @@ async fn fill<F: Forge>(
                 return Err(resp("generated carry", "no chain"));
             };
             let base = f.verdict_base.as_deref().unwrap_or(main);
-            let trees = crate::builds::LandingTrees::new(
-                position
-                    .and_then(|p| p.projected_url())
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| s.clone_url_for(repo)),
+            let trees = crate::builds::LandingTrees::for_repo_or_local(
+                s,
+                repo,
                 forge.git_read_token(),
+                position.and_then(|p| p.projected_url()),
             );
             let landing = trees.of(&head, base).await;
             let seen =
