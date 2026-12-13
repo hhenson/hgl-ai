@@ -276,8 +276,7 @@ impl FakeBus {
                             Scheduled::Reply(reply) => { let _ = reply.send(()); }
                             Scheduled::Redeliver(seat, message) => {
                                 let Some(inner) = inner.upgrade() else { return };
-                                g(&inner.queues).entry(seat).or_default().push_back(*message);
-                                inner.notify.notify_waiters();
+                                FakeBus(inner).enqueue(seat, *message);
                             }
                         }
                     }
@@ -716,7 +715,7 @@ impl FakeBus {
                 id.clone(),
             ));
         }
-        self.enqueue(Seat::new(to).unwrap(), seq, 1, subject, msg_id, note);
+        self.enqueue(Seat::new(to).unwrap(), (seq, 1, subject, msg_id, note));
         seq
     }
 
@@ -752,7 +751,10 @@ impl FakeBus {
 
     pub fn deliver_again(&self, to: &str, seq: u64, delivered: u64, note: Note) {
         let subject = note.subject();
-        self.enqueue(Seat::new(to).unwrap(), seq, delivered, subject, None, note);
+        self.enqueue(
+            Seat::new(to).unwrap(),
+            (seq, delivered, subject, None, note),
+        );
     }
 
     /// Who holds the lease `name`.
@@ -807,19 +809,11 @@ impl FakeBus {
         })
     }
 
-    fn enqueue(
-        &self,
-        seat: Seat,
-        seq: u64,
-        delivered: u64,
-        subject: String,
-        msg_id: Option<String>,
-        note: Note,
-    ) {
+    fn enqueue(&self, seat: Seat, message: Queued) {
         g(&self.0.queues)
             .entry(seat)
             .or_default()
-            .push_back((seq, delivered, subject, msg_id, note));
+            .push_back(message);
         self.0.notify.notify_waiters();
         self.0.watch.bump();
     }
