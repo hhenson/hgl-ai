@@ -1407,7 +1407,7 @@ printf 'tag=%s\ncommit=%s\narrow=off\ndependencies=%s\n' "$1" "$HGL_HGRAPH_COMMI
     let pin = commit(&compiler);
     let tree = git(&compiler, &["rev-parse", "HEAD:scripts"]);
     fs::write(compiler.join(script), "exit 24").unwrap();
-    fs::write(compiler.join("HGRAPH_TAG"), "1.2.3\n").unwrap();
+    fs::write(compiler.join("HGRAPH_TAG"), "1.2.5\n").unwrap();
     let review_pin = commit(&compiler);
     fs::write(hgraph.join("version"), "1.2.3\n").unwrap();
     let first = commit(&hgraph);
@@ -1416,6 +1416,9 @@ printf 'tag=%s\ncommit=%s\narrow=off\ndependencies=%s\n' "$1" "$HGL_HGRAPH_COMMI
     fs::write(hgraph.join(script), "exit 99").unwrap();
     commit(&hgraph);
     git(&hgraph, &["tag", "1.2.4"]);
+    fs::write(hgraph.join("version"), "1.2.5\n").unwrap();
+    let requested = commit(&hgraph);
+    git(&hgraph, &["tag", "1.2.5"]);
     fs::write(hgraph.join("version"), "moved\n").unwrap();
     commit(&hgraph);
 
@@ -1560,18 +1563,25 @@ needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps"]
     recipe
         .env
         .insert("HGL_HGRAPH_TAG_FILE".into(), "compiler:HGRAPH_TAG".into());
-    // Neither the review's tag selector nor its staged compiler names 1.2.4.
+    // A Core/Std review builds its own compiler (1.2.5). Its installer
+    // exits 24, so only the active scripts can publish the requested SDK.
+    review
+        .env
+        .insert("HGL_HGRAPH_TAG_FILE".into(), "compiler:HGRAPH_TAG".into());
     build(
         &review,
         Active(Box::new(recipe.clone())),
         "review-cold",
         "sdk",
-        "1.2.4",
+        "1.2.5",
     );
+    let inventory = ex.hgraph_inventory().unwrap();
+    assert_eq!(inventory["1.2.5"], requested);
+    assert!(!inventory.contains_key("1.2.4"));
     build(&recipe, Current, "pinned", "sdk", "1.2.4");
     assert_eq!(
         ex.probe(&[]).unwrap().hgraph_sdk_tags.unwrap(),
-        ["1.2.3".into(), "1.2.4".into()].into()
+        ["1.2.3".into(), "1.2.4".into(), "1.2.5".into()].into()
     );
     recipe.steps[1].needs.pop();
     recipe
@@ -1579,10 +1589,14 @@ needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps"]
         .insert("HGL_HGRAPH_TAG_FILE".into(), "HGRAPH_TAG".into());
     fs::rename(hgraph, root.join("offline")).unwrap();
     build(&recipe, Current, "warm", "sdk", "1.2.3");
+    review.env.clear();
+    build(&review, Current, "legacy-core-active", "sdk", "1.2.5");
+    build(&review, ReadOnly, "legacy-core-review", "sdk", "1.2.5");
     review.steps[1].needs.pop();
     review.git_dependencies.clear();
     let lock = sdk.join(".hgraph-sdk-1.2.3.lock");
     fs::remove_file(&lock).unwrap();
+    build(&review, Current, "legacy-compiler", "sdk", "1.2.3");
     build(&review, ReadOnly, "review-warm", "sdk", "1.2.3");
     assert!(!lock.exists(), "read-only selection created a writer lock");
 }

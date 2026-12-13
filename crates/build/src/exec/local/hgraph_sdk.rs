@@ -1,6 +1,6 @@
 //! Only an active recipe can authorize a writer of a builder's SDK cache.
-//! The checkout contributes a numeric tag. Neither it nor the release
-//! supplies any installer scripts.
+//! The job contributes a numeric tag from its checkout or compiler mirror.
+//! Neither the job nor the release supplies any installer scripts.
 mod cache;
 use std::fs;
 use std::io::{self, Read};
@@ -88,15 +88,27 @@ fn read_tag(
     recipe: &Recipe,
     compiler: Option<&str>,
 ) -> Result<String, String> {
-    let text = match recipe.env.get("HGL_HGRAPH_TAG_FILE").map(String::as_str) {
-        Some("HGRAPH_TAG") => read_file(&Path::new(&ws.src).join("HGRAPH_TAG"), 66)
+    // Before tag selectors, Core and Std read their staged compiler's tag.
+    // The compiler recipe read its own checkout. This fallback is for reads
+    // only: installing still requires an explicit selector on the active recipe.
+    let source = recipe
+        .env
+        .get("HGL_HGRAPH_TAG_FILE")
+        .map(String::as_str)
+        .unwrap_or(if compiler.is_some() {
+            "compiler:HGRAPH_TAG"
+        } else {
+            "HGRAPH_TAG"
+        });
+    let text = match source {
+        "HGRAPH_TAG" => read_file(&Path::new(&ws.src).join("HGRAPH_TAG"), 66)
             .map_err(|e| format!("reading HGRAPH_TAG: {e}"))?,
-        Some("compiler:HGRAPH_TAG") => git(
+        "compiler:HGRAPH_TAG" => git(
             local,
             compiler.ok_or("missing compiler mirror")?,
             &["show", "HEAD:HGRAPH_TAG"],
         )?,
-        _ => return Err("invalid or missing HGL_HGRAPH_TAG_FILE".into()),
+        _ => return Err("invalid HGL_HGRAPH_TAG_FILE".into()),
     };
     let tag = text
         .strip_suffix("\r\n")
@@ -123,20 +135,23 @@ pub(super) fn ensure(
         }
         return Ok(None);
     };
-    let recipe = match &opts.sdk_authority {
-        SdkAuthority::ReadOnly => {
-            let tag = read_tag(local, ws, recipe, compiler)?;
-            let commit = cache
-                .inventory()
-                .and_then(|mut m| m.remove(&tag))
-                .ok_or_else(|| {
-                    format!("no marked SDK for {tag} and no active recipe authorizes installation")
-                })?;
-            return Ok(Some((tag, commit)));
-        }
-        SdkAuthority::Current => recipe,
-        SdkAuthority::Active(active) => active.as_ref(),
+    let active = match &opts.sdk_authority {
+        SdkAuthority::ReadOnly => None,
+        SdkAuthority::Current => Some(recipe),
+        SdkAuthority::Active(active) => Some(active.as_ref()),
     };
+    // The active recipe names the file, but the compiler mirror must always
+    // belong to the job: it is the compiler whose runtime will load this SDK.
+    let tag = read_tag(local, ws, active.unwrap_or(recipe), compiler)?;
+    if let Some(commit) = cache.inventory().and_then(|mut m| m.remove(&tag)) {
+        return Ok(Some((tag, commit)));
+    }
+    let recipe = active.ok_or_else(|| {
+        format!("no marked SDK for {tag} and no active recipe authorizes installation")
+    })?;
+    if !recipe.env.contains_key("HGL_HGRAPH_TAG_FILE") {
+        return Err("missing HGL_HGRAPH_TAG_FILE in the active recipe".into());
+    }
     let pin = recipe
         .git_dependencies
         .iter()
@@ -150,32 +165,7 @@ pub(super) fn ensure(
         .get("HGL_HGRAPH_SCRIPTS_TREE")
         .ok_or("missing scripts tree pin")?;
     hgl_ai_proto::check_head(tree).map_err(|_| "invalid scripts tree pin")?;
-    // A review's mirror can point at a different compiler. Give the active
-    // pin a private namespace so the review's steps still get their own pin.
-    let tag = if matches!(opts.sdk_authority, SdkAuthority::Active(_))
-        && recipe
-            .env
-            .get("HGL_HGRAPH_TAG_FILE")
-            .is_some_and(|s| s == "compiler:HGRAPH_TAG")
-    {
-        let scratch = tempfile::tempdir_in(&ws.tmp).map_err(|e| e.to_string())?;
-        let mut private = ws.clone();
-        private.tmp = scratch.path().display().to_string();
-        let url = opts
-            .git_urls
-            .get(COMPILER)
-            .ok_or("missing configured compiler URL")?;
-        let mirror = local
-            .stage_git(&private, pin, url)
-            .map_err(|_| "could not stage the active compiler pin")?;
-        read_tag(local, ws, recipe, Some(&mirror))?
-    } else {
-        read_tag(local, ws, recipe, compiler)?
-    };
     let tag = tag.as_str();
-    if let Some(commit) = cache.inventory().and_then(|mut m| m.remove(tag)) {
-        return Ok(Some((tag.to_owned(), commit)));
-    }
     recipe.hgraph_repo().ok_or("missing HGL_HGRAPH_REPO")?;
     if !recipe.sources.iter().any(|s| s.name == "date") {
         return Err("no date source pin".into());
@@ -216,7 +206,9 @@ impl Provision<'_> {
         repo: &str,
         reference: &str,
         compiler: bool,
+        wait: &Wait,
     ) -> Result<String, String> {
+        wait.check()?;
         let name = if compiler { "installer" } else { "release" };
         let bare = src.join(format!("{name}.git"));
         let out = src.join(name);
@@ -245,7 +237,24 @@ impl Provision<'_> {
             args.push("--depth=1");
         }
         args.extend(["--", url, if compiler { &spec } else { &tagged }]);
-        run(&args).map_err(|e| format!("{e} from {repo} {reference}"))?;
+        let fetch = self.local.git_command(&bare, &args);
+        let remaining = wait.remaining()?;
+        let launch = self
+            .local
+            .launcher
+            .start("git", &[&bare])
+            .map_err(|e| e.to_string())?;
+        let result = launch.fetch_git(&fetch, remaining, self.cancel);
+        wait.check()?;
+        if result.stopped
+            || result.exit != Some(0)
+            || result.limit.is_some()
+            || result.error.is_some()
+        {
+            return Err(format!(
+                "git fetch failed preparing the SDK inputs from {repo} {reference}"
+            ));
+        }
         let rev = if compiler {
             let pin = &self.pin.rev;
             run(&["merge-base", "--is-ancestor", pin, "refs/heads/input"])
@@ -323,9 +332,9 @@ impl Provision<'_> {
         wait: &Wait,
     ) -> Result<String, String> {
         let local = self.local;
-        self.export(src, COMPILER, "refs/heads/main", true)?;
+        self.export(src, COMPILER, "refs/heads/main", true, wait)?;
         let repo = self.recipe.hgraph_repo().ok_or("missing HGL_HGRAPH_REPO")?;
-        let commit = self.export(src, repo, &format!("refs/tags/{tag}"), false)?;
+        let commit = self.export(src, repo, &format!("refs/tags/{tag}"), false, wait)?;
         let profiled = local.platform == Platform::Macos
             && local.mac_mode(self.ws).map_err(|e| e.to_string())? == MacStepMode::MultiUser;
         let date = self.date_source(profiled)?;

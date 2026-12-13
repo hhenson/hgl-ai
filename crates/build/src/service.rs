@@ -5346,14 +5346,12 @@ mod tests {
     fn broken_sdk_prefixes_do_not_route_jobs_by_configured_keys() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("sdk");
+        let deps = dir.path().join("external");
         let ex = crate::exec::local::Local::new(
             dir.path().join("builder"),
             [
                 ("hgraph-sdks".into(), root.display().to_string()),
-                (
-                    "hgraph-deps".into(),
-                    root.join("deps").display().to_string(),
-                ),
+                ("hgraph-deps".into(), deps.display().to_string()),
             ]
             .into(),
             Default::default(),
@@ -5371,10 +5369,15 @@ mod tests {
         };
         let keys = ["hgraph-sdks".to_string(), "hgraph-deps".to_string()].into();
         assert_eq!(record().provisions, keys);
-        std::fs::write(root, "broken").unwrap();
+        std::fs::write(&root, "broken").unwrap();
         let broken = record();
         assert!(broken.provisions.is_empty());
         assert_eq!(crate::request::serves(&broken, &keys), Some(false));
+        std::fs::remove_file(root).unwrap();
+        std::fs::create_dir(deps).unwrap();
+        let unmarked = record();
+        assert!(unmarked.provisions.is_empty());
+        assert_eq!(crate::request::serves(&unmarked, &keys), Some(false));
     }
 
     /// hgl-ai#1321: a builder's record shows the wait of its last jobs and no more than a

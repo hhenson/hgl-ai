@@ -424,6 +424,22 @@ impl Launch {
         r
     }
 
+    /// A network fetch under a cache lock. Discard transport diagnostics
+    /// (they can contain the remote URL) and keep no pipes to descendants.
+    pub(super) fn fetch_git(self, cmd: &Command, remaining: Duration, cancel: &Cancel) -> StepRun {
+        let spec = CapSpec::new(CAPTURE_MEM)
+            .with_address_limit(false)
+            .with_time(remaining.min(Duration::from_secs(30 * 60)));
+        self.capped(
+            cmd,
+            spec,
+            Stdio::null(),
+            Stdio::null(),
+            cancel,
+            StepRun::default(),
+        )
+    }
+
     /// Run `cmd` to its end with its stdout and stderr captured (Git).
     pub fn capture(mut self, cmd: &Command) -> io::Result<Output> {
         if self.recorded.is_none() {

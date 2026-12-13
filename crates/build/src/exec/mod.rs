@@ -119,13 +119,17 @@ impl ResourceWait {
     }
 
     pub fn check(&self) -> Result<(), String> {
+        self.remaining().map(drop)
+    }
+
+    pub fn remaining(&self) -> Result<Duration, String> {
         if self.cancel.is_cancelled() {
             return Err("stopped".into());
         }
-        if std::time::Instant::now() >= self.deadline {
-            return Err("SDK preparation exceeded its wait budget".into());
-        }
-        Ok(())
+        self.deadline
+            .checked_duration_since(std::time::Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| "SDK preparation exceeded its wait budget".into())
     }
 
     pub fn again(&self) -> Result<(), String> {

@@ -103,6 +103,13 @@ pub struct Cache {
     pub deps: PathBuf,
 }
 
+enum Dependencies {
+    Ready,
+    Missing,
+    Recover,
+    Preserve,
+}
+
 impl Cache {
     pub fn configured(local: &Local) -> Option<Self> {
         Some(Self {
@@ -133,6 +140,30 @@ impl Cache {
         real_dir(&self.deps) && marked(&self.deps, &self.deps.to_string_lossy())
     }
 
+    // The probe reads a snapshot. The writer repeats this decision under
+    // the dependency lock before touching an unmarked prefix.
+    fn dependencies(
+        &self,
+        record: impl FnOnce() -> io::Result<String>,
+    ) -> io::Result<Dependencies> {
+        if self.deps_ready() {
+            return Ok(Dependencies::Ready);
+        }
+        match self.deps.symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Dependencies::Missing),
+            Err(e) => return Err(e),
+            Ok(_) if real_dir(&self.deps) => (),
+            _ => return Err(io::Error::other("invalid dependency prefix")),
+        }
+        if record()? == self.deps.to_string_lossy() {
+            Ok(Dependencies::Recover)
+        } else if self.deps.parent() == Some(&self.root) {
+            Ok(Dependencies::Preserve)
+        } else {
+            Err(io::Error::other("unmarked external dependency prefix"))
+        }
+    }
+
     fn complete(&self, tag: &str) -> Option<String> {
         let dir = self.sdk(tag);
         let commit = stamp(&dir, tag, &self.deps)?;
@@ -141,7 +172,13 @@ impl Cache {
 
     pub fn inventory(&self) -> Option<BTreeMap<String, String>> {
         self.validate_layout().ok()?;
-        if !self.root.try_exists().ok()? || !self.deps_ready() {
+        let deps = self
+            .dependencies(|| match read_file(&self.lock("deps"), 4096) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+                result => result,
+            })
+            .ok()?;
+        if !self.root.try_exists().ok()? || !matches!(deps, Dependencies::Ready) {
             return Some(BTreeMap::new());
         }
         Some(
@@ -258,6 +295,15 @@ impl Cache {
         if self.deps_ready() && self.complete(tag).is_some() {
             return Ok(());
         }
+        let writer = if self.deps_ready() {
+            None
+        } else {
+            let lock = wait.lock(&self.lock("deps"))?;
+            let deps = self
+                .dependencies(|| lock.read(4096))
+                .map_err(|e| e.to_string())?;
+            (!matches!(deps, Dependencies::Ready)).then_some((lock, deps))
+        };
         let dest = self.sdk(tag);
         if dest.symlink_metadata().is_ok() {
             if !real_dir(&dest) || self.deps.starts_with(&dest) {
@@ -265,13 +311,7 @@ impl Cache {
             }
             self.set_aside(&dest)?;
         }
-        let guard = if self.deps_ready() {
-            None
-        } else {
-            Some(wait.lock(&self.lock("deps"))?)
-        };
-        let writer = guard.filter(|_| !self.deps_ready());
-        if let Some(lock) = &writer {
+        if let Some((lock, deps)) = &writer {
             let parent = self.deps.parent().ok_or("missing dependency parent")?;
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             if !real_dir(parent) {
@@ -280,9 +320,9 @@ impl Cache {
             // Only discard a prefix we recorded as absent before launching a
             // previous writer. Never remove an unknown configured directory.
             let path = self.deps.to_string_lossy();
-            if lock.read(4096).map_err(|e| e.to_string())? == path {
+            if matches!(deps, Dependencies::Recover) {
                 clean(&self.deps).map_err(|e| e.to_string())?;
-            } else if parent == self.root && real_dir(&self.deps) {
+            } else if matches!(deps, Dependencies::Preserve) {
                 // A partial pre-migration prefix in our SDK directory. Keep
                 // the old contents, and let the installer create a fresh one.
                 self.set_aside(&self.deps)?;
@@ -320,7 +360,7 @@ impl Cache {
             Ok(())
         })();
         let cleanup = clean(&stage);
-        if let Some(lock) = writer {
+        if let Some((lock, _)) = writer {
             if !self.deps_ready() {
                 clean(&self.deps).map_err(|e| e.to_string())?;
             }
@@ -576,6 +616,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_unmarked_external_prefix_requires_a_matching_recovery_record() {
+        let (tmp, mut c) = fixture();
+        c.deps = c.root.with_file_name("external");
+        fs::create_dir(&c.deps).unwrap();
+        c.startup().unwrap();
+        assert!(c.inventory().is_none());
+        let failure = c.install(TAG, &Cancel::default(), |_, _, _| panic!("unknown prefix"));
+        assert!(failure.unwrap_err().contains("unmarked external"));
+        let lock = FileLock::lock(&c.lock("deps")).unwrap();
+        lock.rewrite(tmp.path().to_string_lossy().as_bytes())
+            .unwrap();
+        assert!(c.inventory().is_none());
+        lock.rewrite(c.deps.to_string_lossy().as_bytes()).unwrap();
+        assert_eq!(c.inventory(), Some(BTreeMap::new()));
+        drop(lock);
+        c.install(TAG, &Cancel::default(), |stage, create, _| {
+            assert!(create && !c.deps.exists());
+            tools(&c);
+            write(&c, &stage.join("sdk"));
+            Ok(SHA.into())
+        })
+        .unwrap();
+        assert_eq!(c.inventory().unwrap()[TAG], SHA);
+    }
+
+    #[cfg(feature = "integration-tests")]
     #[test]
     fn concurrent_jobs_install_once() {
         let (_tmp, c) = fixture();

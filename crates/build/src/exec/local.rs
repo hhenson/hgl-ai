@@ -489,6 +489,25 @@ impl Local {
         ))
     }
 
+    /// As `hgl_ai_tree::Git` runs it: its program and environment, none of the
+    /// caller's repository variables, no prompt, the C locale.
+    fn git_command(&self, cwd: &Path, args: &[&str]) -> Command {
+        let mut cmd = Command::new(&self.git.program);
+        cmd.args(args)
+            .current_dir(cwd)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_COMMON_DIR")
+            .envs(self.git.env.iter().map(|(k, v)| (k, v)))
+            .env_remove("GIT_AUTHOR_NAME")
+            .env_remove("GIT_AUTHOR_EMAIL")
+            .env_remove("GIT_COMMITTER_NAME")
+            .env_remove("GIT_COMMITTER_EMAIL")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("LC_ALL", "C");
+        cmd
+    }
+
     fn capture_git(&self, cmd: &Command) -> std::io::Result<std::process::Output> {
         let roots = self.git_roots();
         let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
@@ -1356,21 +1375,7 @@ impl Executor for Local {
     }
 
     fn git(&self, cwd: &str, args: &[&str]) -> Result<Out, HostError> {
-        // As `hgl_ai_tree::Git` runs it: its program and environment, none of the
-        // caller's repository variables, no prompt, the C locale.
-        let mut cmd = Command::new(&self.git.program);
-        cmd.args(args)
-            .current_dir(cwd)
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_COMMON_DIR")
-            .envs(self.git.env.iter().map(|(k, v)| (k, v)))
-            .env_remove("GIT_AUTHOR_NAME")
-            .env_remove("GIT_AUTHOR_EMAIL")
-            .env_remove("GIT_COMMITTER_NAME")
-            .env_remove("GIT_COMMITTER_EMAIL")
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("LC_ALL", "C");
+        let cmd = self.git_command(Path::new(cwd), args);
         let fail =
             |e: std::io::Error| HostError::Failed(format!("{}: {e}", self.git.program.display()));
         let o = self.capture_git(&cmd).map_err(fail)?;
