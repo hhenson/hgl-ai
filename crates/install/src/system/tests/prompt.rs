@@ -5,7 +5,20 @@ use std::fs::File;
 use std::io::{self, Read as _};
 use std::os::fd::{AsRawFd as _, FromRawFd as _};
 use std::os::unix::process::CommandExt as _;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+
+/// Reap the shell even if a terminal assertion fails before we send the input.
+struct Session(Option<Child>);
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.0 {
+            // SAFETY: setsid made the unreaped child its own group leader.
+            unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
+            let _ = child.wait();
+        }
+    }
+}
 
 fn terminal() -> (File, File) {
     let (mut master, mut slave) = (-1, -1);
@@ -63,7 +76,7 @@ pub(super) fn check(input: impl FnOnce(&mut File, libc::pid_t), continues: bool)
     // SAFETY: only child-side session, terminal and signal setup before exec.
     unsafe {
         command.pre_exec(|| {
-            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
+            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
                 return Err(io::Error::last_os_error());
             }
             for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
@@ -81,13 +94,15 @@ pub(super) fn check(input: impl FnOnce(&mut File, libc::pid_t), continues: bool)
     }
 
     let child = command.spawn().unwrap();
+    let group = child.id() as libc::pid_t;
+    let mut session = Session(Some(child));
     // The actual prompt is written only after stty has disabled echo.
     let mut shown = [0; TOKEN_PROMPT.len()];
     master.read_exact(&mut shown).unwrap();
     assert_eq!(shown, TOKEN_PROMPT.as_bytes());
     assert!(!echoes(&slave));
-    input(&mut master, child.id() as libc::pid_t);
-    let output = child.wait_with_output().unwrap();
+    input(&mut master, group);
+    let output = session.0.take().unwrap().wait_with_output().unwrap();
     assert!(echoes(&slave), "echo stayed off: {output:?}");
     assert_eq!(output.status.success(), continues, "{output:?}");
     assert_eq!(output.stdout, if continues { &b"after\n"[..] } else { b"" });
