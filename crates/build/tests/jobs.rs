@@ -173,16 +173,73 @@ async fn a_fenced_pool_requeues_the_claim_instead_of_publishing_not_run() {
     let job = r.job(&hgl_ai_proto::build::new_build_id(), &r.heads[1]);
     let mut run = r.watch_run(&job.id).await;
     r.send(&job).await;
-    run.run("fenced job did not requeue", |s| {
-        assert!(!s.status.is_final(), "{s:?}");
-        (s.status == BuildStatus::Queued
-            && s.reason
-                .as_deref()
-                .is_some_and(|reason| reason.contains("step profile still holds 60 bytes")))
-        .then_some(())
+    let reason = run
+        .run("fenced job did not requeue", |s| {
+            assert!(!s.status.is_final(), "{s:?}");
+            (s.status == BuildStatus::Queued
+                && s.reason
+                    .as_deref()
+                    .is_some_and(|reason| reason.contains("step profile still holds 60 bytes")))
+            .then(|| s.reason.clone().unwrap())
+        })
+        .await;
+    let marker = std::fs::read(r.lane.logs.join(&job.id).join("requeued")).unwrap();
+    assert_eq!(&marker[8..], reason.as_bytes());
+    orphan.remove().unwrap();
+    r.stop().await;
+}
+
+/// A slow cleanup exhausted both the queued write and the NAK. The next
+/// owner can explain the retry before JetStream returns the delivery.
+#[tokio::test]
+async fn a_fence_survives_a_lost_shutdown_write_and_delayed_redelivery() {
+    let Some(mut r) = Rig::start().await else {
+        return;
+    };
+    r.halt().await;
+    let job = r.job(&hgl_ai_proto::build::new_build_id(), &r.heads[0]);
+    r.send(&job).await;
+    let delivery = take_as_former(&r, &job.id).await;
+    let mut running = hgl_ai_build::request::queued(&job, &r.lane.record());
+    running.status = BuildStatus::Running;
+    running.recipe_rev = Some(42);
+    running.reoffered_from = Some("other".into());
+    store::run_put(&r.bus, &running).await.unwrap();
+    let dir = r.lane.logs.join(&job.id);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("request.json"), serde_json::to_vec(&job).unwrap()).unwrap();
+    let reason = "step admission fenced: census failed";
+    let mut marker = delivery.seq.to_be_bytes().to_vec();
+    marker.extend_from_slice(reason.as_bytes());
+    std::fs::write(dir.join("requeued"), marker).unwrap();
+    let gate = service::gate_key("lab1");
+    r.bus.state_put(&gate, "drain").await.unwrap();
+    let mut run = r.watch_run_current(&job.id).await;
+    let (stop, svc) = r.second();
+    r.stop = stop;
+    r.svc = Some(svc);
+    run.run("startup did not recover the fence", |s| {
+        assert_eq!(s.status, BuildStatus::Queued);
+        assert_eq!(s.reason.as_deref(), Some(reason));
+        assert_eq!(s.recipe_rev, running.recipe_rev);
+        assert_eq!(s.reoffered_from, running.reoffered_from);
+        Some(())
     })
     .await;
-    orphan.remove().unwrap();
+
+    // Also exercise redelivery when the startup scan missed the marker.
+    store::run_put(&r.bus, &running).await.unwrap();
+    let mut run = r.watch_run_current(&job.id).await;
+    delivery.nak(Duration::ZERO).await.unwrap();
+    run.run("redelivery lost the fence", |s| {
+        assert_eq!(s.status, BuildStatus::Queued);
+        assert_eq!(s.reason.as_deref(), Some(reason));
+        (s.queue_position == Some(1)).then_some(())
+    })
+    .await;
+    r.bus.state_del(&gate).await.unwrap();
+    assert_eq!(r.receipt(&job.id).await.status, BuildStatus::Pass);
+    assert!(!dir.join("requeued").exists());
     r.stop().await;
 }
 
