@@ -486,8 +486,8 @@ fn run_harnesses(
         if long.is_empty() {
             jobs.push((harness, vec![]));
         } else {
-            let mut command = harness_command(harness, &discovery.package_bins, base);
-            let list = checked_stdout(command.args(["--list", "--format", "terse"]))?;
+            let command = harness_command(harness, &discovery.package_bins, base);
+            let list = test_list(command, "workspace harness")?;
             for args in partitions(long, &list) {
                 jobs.push((harness, args));
             }
@@ -530,10 +530,14 @@ fn run_harnesses(
     })
 }
 
-fn checked_stdout(command: &mut Command) -> Result<String> {
-    let output = command.stderr(Stdio::inherit()).output()?;
+fn test_list(mut command: Command, source: &'static str) -> Result<String> {
+    let output = command
+        .args(["--list", "--format", "terse"])
+        .stderr(Stdio::inherit())
+        .output()?;
     if !output.status.success() {
-        bail!("{command:?}: {}", output.status);
+        // Command's Debug output includes the harness's inherited environment.
+        bail!("{source} --list failed ({})", output.status);
     }
     Ok(String::from_utf8(output.stdout)?)
 }
@@ -542,8 +546,7 @@ fn verify_test_list(discovery: &Discovery, root: &Path, out: &mut impl Write) ->
     let Some(sample) = &discovery.sample else {
         return Ok(());
     };
-    let args = ["--list", "--format", "terse"];
-    let warm = checked_stdout(select::child(&sample.executable).args(args))?;
+    let warm = test_list(select::child(&sample.executable), "reused harness")?;
     let temp = tempfile::tempdir()?;
     let mut cargo = select::child("cargo");
     cargo
@@ -556,7 +559,8 @@ fn verify_test_list(discovery: &Discovery, root: &Path, out: &mut impl Write) ->
     if !sample.artifact.features.is_empty() {
         cargo.args(["--features", &sample.artifact.features.join(",")]);
     }
-    let cold = checked_stdout(cargo.arg("--").args(args))?;
+    cargo.arg("--");
+    let cold = test_list(cargo, "cold build")?;
     let mut actual: Vec<_> = warm.lines().collect();
     let mut expected: Vec<_> = cold.lines().collect();
     actual.sort_unstable();

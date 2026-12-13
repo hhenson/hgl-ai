@@ -151,6 +151,45 @@ fn executable(repo: &Fixture, file: &str, script: &str) {
 }
 
 #[test]
+fn failed_partition_listing_keeps_the_harness_environment_private() {
+    let repo = Fixture::new();
+    let artifact = serde_json::json!({
+        "reason":"compiler-artifact", "package_id":"demo",
+        "manifest_path":repo.root().join("Cargo.toml"),
+        "executable":repo.root().join("harness"),
+        "target":{"kind":["lib"],"name":"hgl_ai_tree","src_path":repo.root().join("src/lib.rs")},
+        "profile":{"test":true}, "fresh":false
+    });
+    repo.write("artifact.jsonl", &format!("{artifact}\n"));
+    executable(&repo, "cargo", "#!/bin/sh\n/bin/cat artifact.jsonl\n");
+    executable(
+        &repo,
+        "harness",
+        r#"#!/bin/sh
+[ "$1" = --list ] && [ "$FIXTURE_PRIVATE" = synthetic-marker ] || exit 2
+exit 37
+"#,
+    );
+    let output = repo
+        .command()
+        .env_clear()
+        .env("PATH", repo.root())
+        .env("TMPDIR", repo.root())
+        .env("FIXTURE_PRIVATE", "synthetic-marker")
+        .arg("test-workspace")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(!stderr.contains("synthetic-marker"));
+    assert!(!stderr.contains("FIXTURE_PRIVATE"));
+    assert!(
+        stderr.contains("--list") && stderr.contains("37"),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn reports_compile_harness_and_stale_test_list_failures() {
     let repo = Fixture::new();
     let manifest = repo.write("Cargo.toml", "[package]\nname='demo'\nversion='0.1.0'\n");
