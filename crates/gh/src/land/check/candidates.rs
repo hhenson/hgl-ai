@@ -114,7 +114,7 @@ impl Candidates {
             repo,
             main: Ok(main.into()),
             git: Ok(git.path()),
-            trees: LandingTrees::new(url, forge.git_read_token()),
+            trees: LandingTrees::for_repo(s, repo, forge.git_read_token()),
             evidence: &evidence,
             rules,
         };
