@@ -1,5 +1,5 @@
 //! Preparation, execution and parsing of an individual recipe step.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use super::{Options, read_log};
@@ -12,6 +12,8 @@ use hgl_ai_proto::build::{FailedAttempt, StepStatus, StepSummary};
 pub(super) struct StepContext<'a> {
     pub exec: &'a dyn Executor,
     pub ws: &'a Workspace,
+    /// Captured before the first step, even if a command later moves HEAD.
+    pub tree: Option<String>,
     pub recipe: &'a Recipe,
     pub opts: &'a Options,
     pub build_env: Vec<(String, String)>,
@@ -155,6 +157,31 @@ impl StepContext<'_> {
         })
     }
 
+    fn retry_inputs_match(&self) -> bool {
+        let Some(tree) = self.tree.as_deref() else {
+            // Local iterations can start with uncommitted edits. A gate must
+            // always have a verified tree.
+            return !self.opts.gate;
+        };
+        // Check both the worktree and index against the original object, not
+        // the current HEAD. Never reset the caller's checkout to make it pass.
+        [false, true].into_iter().all(|cached| {
+            let mut args = vec![
+                "--no-replace-objects",
+                "diff",
+                "--quiet",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--ignore-submodules=untracked",
+            ];
+            if cached {
+                args.push("--cached");
+            }
+            args.extend([tree, "--"]);
+            self.exec.git(&self.ws.src, &args).is_ok_and(|out| out.ok)
+        })
+    }
+
     pub fn execute(
         &self,
         step: &Step,
@@ -164,11 +191,20 @@ impl StepContext<'_> {
     ) -> Completion {
         // Both attempts own the same permit, checkout and environment. Only the
         // final result reaches the scheduler's dependency and fail-fast decisions.
-        let mut first = self.attempt(step, &spec, st.clone(), cancel);
+        let mut versions = BTreeSet::new();
+        let mut first = self.attempt(step, &spec, st.clone(), cancel, &mut versions);
         if first.summary.status != StepStatus::Fail
             || first.summary.limit.is_some()
             || cancel.is_cancelled()
         {
+            return first;
+        }
+        if !self.retry_inputs_match() {
+            first.summary.reason =
+                Some("retry refused: tracked inputs changed or could not be verified".into());
+            return first;
+        }
+        if cancel.is_cancelled() {
             return first;
         }
         // Keep STEP.log as the source of final diagnostic ranges for old clients.
@@ -191,8 +227,12 @@ impl StepContext<'_> {
             warnings: first.parsed.warnings.len() as u64,
             artifacts: failed.artifacts,
         }));
-        let mut done = self.attempt(step, &spec, retry, cancel);
+        let mut done = self.attempt(step, &spec, retry, cancel, &mut versions);
         let result = &mut done.summary;
+        if result.status == StepStatus::Pass && !self.retry_inputs_match() {
+            result.status = StepStatus::Fail;
+            result.reason = Some("retry changed tracked inputs or could not verify them".into());
+        }
         result.flaky = result.status == StepStatus::Pass;
         result.wall_ms = result.wall_ms.saturating_add(failed.wall_ms);
         result.cpu_ms = result
@@ -209,6 +249,7 @@ impl StepContext<'_> {
         spec: &StepSpec,
         mut st: StepSummary,
         cancel: &Cancel,
+        versions: &mut BTreeSet<(PathBuf, String)>,
     ) -> Completion {
         let exec = self.exec;
         let ws = self.ws;
@@ -261,7 +302,11 @@ impl StepContext<'_> {
                 step.name.clone()
             };
             let dest = log_dir.join("artifacts").join(stem);
-            for p in exec.collect(ws, &step.cwd, &step.artifacts, &spec.env, &dest, cancel) {
+            let target = crate::exec::ArtifactTarget {
+                dir: &dest,
+                seen: versions,
+            };
+            for p in exec.collect(ws, &step.cwd, &step.artifacts, &spec.env, target, cancel) {
                 let rel = p
                     .strip_prefix(log_dir)
                     .map(|r| r.display().to_string())

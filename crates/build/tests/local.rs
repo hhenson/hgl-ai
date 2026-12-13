@@ -725,7 +725,7 @@ impl Executor for OfflineFetch {
         cwd: &str,
         patterns: &[String],
         env: &[(String, String)],
-        dest: &Path,
+        dest: hgl_ai_build::exec::ArtifactTarget<'_>,
         cancel: &hgl_ai_build::exec::Cancel,
     ) -> Vec<std::path::PathBuf> {
         self.inner.collect(ws, cwd, patterns, env, dest, cancel)
@@ -1196,7 +1196,11 @@ fn artifacts_are_regular_files_opened_within_the_workspace() {
             slot: false,
         };
         let dest = root.path().join(format!("collected-{daemon}"));
-        let saved = ex.collect(&ws, ".", &patterns, &env, &dest, &Cancel::default());
+        let target = hgl_ai_build::exec::ArtifactTarget {
+            dir: &dest,
+            seen: &mut Default::default(),
+        };
+        let saved = ex.collect(&ws, ".", &patterns, &env, target, &Cancel::default());
         assert_eq!(saved, [dest.join("inside.xml")]);
         assert_eq!(fs::read(&saved[0]).unwrap(), b"inside");
     }

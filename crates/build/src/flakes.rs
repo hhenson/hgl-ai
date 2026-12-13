@@ -56,12 +56,39 @@ impl Sample {
 
 type Samples = BTreeMap<String, Sample>;
 
-fn key(hour: i64) -> String {
-    format!("build.flakes.{}", hour.rem_euclid(HOURS))
+fn key(hour: i64, shard: usize) -> String {
+    let slot = format!("build.flakes.{}", hour.rem_euclid(HOURS));
+    if shard == 0 {
+        slot
+    } else {
+        format!("{slot}.{shard}")
+    }
 }
 
 fn decode(value: &str) -> Result<Samples, StoreError> {
     serde_json::from_str(value).map_err(|_| StoreError::Other("invalid step rate records".into()))
+}
+
+// Leave room for headers even on a server with a 1 MiB message limit.
+const SHARD_BYTES: usize = hgl_ai_bus::MAX_VALUE_BYTES - (64 << 10);
+
+/// None means this shard is full. Shards are contiguous and never shrink
+/// within an hour, so concurrent writers can advance without a separate index.
+fn append(mut samples: Samples, id: &str, sample: &Sample) -> Result<Option<String>, StoreError> {
+    let hour = sample.ended.div_euclid(3600);
+    if samples.values().any(|s| s.ended.div_euclid(3600) > hour) {
+        return Err(StoreError::Other("step rate slot already rotated".into()));
+    }
+    samples.retain(|_, s| s.ended.div_euclid(3600) == hour);
+    samples.insert(id.to_owned(), sample.clone());
+    let value = serde_json::to_string(&samples).map_err(|e| StoreError::Other(e.to_string()))?;
+    if value.len() <= SHARD_BYTES {
+        Ok(Some(value))
+    } else if samples.len() == 1 {
+        Err(StoreError::Other("oversized step rate record".into()))
+    } else {
+        Ok(None)
+    }
 }
 
 /// A crash between archival and the revision-checked purge leaves the same
@@ -72,30 +99,32 @@ pub(crate) async fn archive(bus: &Bus, run: &Summary, now: i64) -> Result<(), St
     };
     let hour = sample.ended.div_euclid(3600);
     let current = now.div_euclid(3600);
-    if !(current - HOURS + 1..=current).contains(&hour) {
+    if sample.ended > now {
+        return Err(StoreError::Other("run ended after trim began".into()));
+    }
+    if hour <= current - HOURS {
         return Ok(());
     }
-    let key = key(hour);
-    for _ in 0..16 {
+    let mut shard = 0;
+    let mut conflicts = 0;
+    while conflicts < 16 {
+        let key = key(hour, shard);
         let entry = bus.state_get(&key).await?;
-        let mut samples = entry
+        let samples = entry
             .as_ref()
             .map(|e| decode(&e.value))
             .transpose()?
             .unwrap_or_default();
-        if samples.values().any(|s| s.ended.div_euclid(3600) > hour) {
-            return Ok(());
-        }
-        samples.retain(|_, s| s.ended.div_euclid(3600) == hour);
-        samples.insert(run.id.clone(), sample.clone());
-        let value =
-            serde_json::to_string(&samples).map_err(|e| StoreError::Other(e.to_string()))?;
+        let Some(value) = append(samples, &run.id, &sample)? else {
+            shard += 1;
+            continue;
+        };
         match bus
             .state_update(&key, &value, entry.map_or(0, |e| e.revision))
             .await
         {
             Ok(_) => return Ok(()),
-            Err(BusError::Conflict { .. }) => continue,
+            Err(BusError::Conflict { .. }) => conflicts += 1,
             Err(e) => return Err(e.into()),
         }
     }
@@ -124,6 +153,18 @@ pub enum Window {
 }
 
 impl Window {
+    /// The first retained hour can be partway through a local date. Only
+    /// recommend steps if all seven dates start inside the retained window.
+    pub fn covered(&self, now: DateTime<Utc>) -> bool {
+        let Self::ThroughDay(day, zone) = self else {
+            return true;
+        };
+        let oldest = (now.timestamp().div_euclid(3600) - HOURS + 1) * 3600;
+        DateTime::from_timestamp(oldest - 1, 0).is_some_and(|before| {
+            *day <= zone.date(now) && (*day - zone.date(before)).num_days() >= 7
+        })
+    }
+
     fn contains(&self, ended: i64) -> bool {
         match self {
             Self::LastWeek(now) => {
@@ -135,12 +176,12 @@ impl Window {
     }
 }
 
-fn aggregate(samples: Samples, window: Window, repo: Option<&str>) -> Vec<Rate> {
+fn aggregate(samples: Samples, window: Window, include: impl Fn(&str) -> bool) -> Vec<Rate> {
     let mut rates = BTreeMap::new();
     for sample in samples.into_values() {
-        if repo.is_some_and(|r| r != sample.repo)
-            || !window.contains(sample.ended)
+        if !window.contains(sample.ended)
             || check_repo(&sample.repo).is_err()
+            || !include(&sample.repo)
         {
             continue;
         }
@@ -171,6 +212,14 @@ fn exceeds(rate: &Rate, policy: FlakePolicy) -> bool {
 }
 
 pub async fn rates(bus: &Bus, repo: Option<&str>, window: Window) -> Result<Vec<Rate>, StoreError> {
+    rates_where(bus, window, |name| repo.is_none_or(|r| r == name)).await
+}
+
+pub async fn rates_where(
+    bus: &Bus,
+    window: Window,
+    include: impl Fn(&str) -> bool,
+) -> Result<Vec<Rate>, StoreError> {
     // Read live records first: a concurrent trim archives before removing one.
     let keys = bus.build_keys("run.").await?;
     let mut live = stream::iter(keys.into_iter().map(|key| async move {
@@ -188,17 +237,22 @@ pub async fn rates(bus: &Bus, repo: Option<&str>, window: Window) -> Result<Vec<
             samples.insert(s.id, sample);
         }
     }
-    let mut archived =
-        stream::iter((0..HOURS).map(|hour| async move { bus.state_get(&key(hour)).await }))
-            .buffer_unordered(READ_WIDTH);
-    while let Some(entry) = archived.try_next().await? {
-        if let Some(entry) = entry {
-            for (id, sample) in decode(&entry.value)? {
-                samples.entry(id).or_insert(sample);
-            }
+    let mut archived = stream::iter((0..HOURS).map(|hour| async move {
+        let mut records = Samples::new();
+        let mut shard = 0;
+        while let Some(entry) = bus.state_get(&key(hour, shard)).await? {
+            records.extend(decode(&entry.value)?);
+            shard += 1;
+        }
+        Ok::<_, StoreError>(records)
+    }))
+    .buffer_unordered(READ_WIDTH);
+    while let Some(records) = archived.try_next().await? {
+        for (id, sample) in records {
+            samples.entry(id).or_insert(sample);
         }
     }
-    let mut rates = aggregate(samples, window, repo);
+    let mut rates = aggregate(samples, window, include);
     let mut policies = BTreeMap::new();
     for rate in &mut rates {
         if !policies.contains_key(&rate.repo) {
@@ -269,7 +323,9 @@ mod tests {
             },
         );
         let now = parse_stamp("20261201T080000Z").unwrap();
-        let rows = aggregate(samples.clone(), Window::LastWeek(now), Some("demo"));
+        let rows = aggregate(samples.clone(), Window::LastWeek(now), |repo| {
+            repo == "demo"
+        });
         assert_eq!(rows.len(), 4);
         for row in rows {
             assert_eq!(row.runs, 1);
@@ -278,10 +334,52 @@ mod tests {
         let daily = aggregate(
             samples,
             Window::ThroughDay(now.date_naive(), OwnerTimeZone::default()),
-            None,
+            |_| true,
         );
         assert_eq!(daily.len(), 6);
         assert_eq!(daily[0].runs, 2);
+    }
+
+    #[test]
+    fn a_full_hour_rolls_over_and_a_rotated_hour_is_replaced() {
+        let sample = Sample {
+            ended: 3600,
+            repo: "demo".into(),
+            platform: Platform::Linux,
+            steps: (0..100).map(|n| (format!("{n:040}"), false)).collect(),
+        };
+        let full = (0..250)
+            .map(|n| (format!("run{n}"), sample.clone()))
+            .collect();
+        assert!(append(full, "more", &sample).unwrap().is_none());
+        let next = append(Samples::new(), "more", &sample).unwrap().unwrap();
+        assert!(next.len() < hgl_ai_bus::MAX_VALUE_BYTES);
+        assert_ne!(key(1, 0), key(1, 1));
+        assert_eq!(key(1, 1), key(1 + HOURS, 1));
+        let newer = Sample {
+            ended: (1 + HOURS) * 3600,
+            ..sample
+        };
+        let rotated = append(decode(&next).unwrap(), "later", &newer)
+            .unwrap()
+            .unwrap();
+        let records = decode(&rotated).unwrap();
+        assert_eq!(records.len(), 1);
+        assert!(records.contains_key("later"));
+    }
+
+    #[test]
+    fn a_partial_first_day_is_outside_archive_coverage() {
+        let now = parse_stamp("20261212T120000Z").unwrap();
+        let through = |days| {
+            Window::ThroughDay(
+                now.date_naive() - chrono::Days::new(days),
+                OwnerTimeZone::default(),
+            )
+        };
+        assert!(through(1).covered(now));
+        assert!(through(2).covered(now));
+        assert!(!through(3).covered(now));
     }
 
     #[test]

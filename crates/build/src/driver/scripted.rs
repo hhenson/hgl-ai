@@ -44,7 +44,7 @@ impl<F: Fn(&StepSpec, &Path, &Cancel) -> StepRun + Send + Sync> Executor for Scr
         _: &str,
         _: &[String],
         _: &[(String, String)],
-        _: &Path,
+        _: crate::exec::ArtifactTarget<'_>,
         _: &Cancel,
     ) -> Vec<PathBuf> {
         Vec::new()
@@ -66,6 +66,10 @@ impl<F: Fn(&StepSpec, &Path, &Cancel) -> StepRun + Send + Sync> Executor for Scr
             return answer(0, format!("{}\n", "b".repeat(40)));
         }
         if args.contains(&"merge-base") {
+            return answer(0, String::new());
+        }
+        if args.contains(&"--ignore-submodules=untracked") {
+            assert!(args.contains(&"c".repeat(40).as_str()));
             return answer(0, String::new());
         }
         if args.contains(&"--quiet") {
@@ -182,7 +186,10 @@ impl Build {
             exec,
             &ws,
             &self.recipe,
-            &Meta::default(),
+            &Meta {
+                head: self.opts.gate.then(|| "a".repeat(40)),
+                ..Default::default()
+            },
             &self.opts,
             cancel,
             &mut progress,
@@ -524,6 +531,40 @@ fn passes_limits_stops_and_cancellation_do_not_retry() {
         assert!(s.steps[0].first_attempt.is_none());
         assert!(!s.steps[0].flaky);
     }
+}
+
+#[test]
+fn cancellation_during_retry_setup_prevents_launch() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let build = Build::new(&[("unit", &[])]);
+    let first = AtomicBool::new(true);
+    let (setup, resume) = (Gate::new(), Gate::new());
+    let external = Cancel::default();
+    let exec = Script(|_: &StepSpec, _: &Path, cancel: &Cancel| {
+        if first.swap(false, Ordering::SeqCst) {
+            return StepRun {
+                exit: Some(1),
+                ..Default::default()
+            };
+        }
+        setup.open();
+        resume.wait();
+        let child = cancel.launch(|| Ok::<_, ()>(((), || {}))).unwrap();
+        assert!(child.is_none());
+        StepRun {
+            stopped: true,
+            ..Default::default()
+        }
+    });
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            setup.wait();
+            external.cancel();
+            resume.open();
+        });
+        let s = build.run::<1>(&exec, &external, |_| {}).summary;
+        assert_eq!(s.steps[0].status, StepStatus::Stopped);
+    });
 }
 
 #[test]

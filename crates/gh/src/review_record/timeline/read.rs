@@ -218,17 +218,17 @@ pub async fn day<F: Forge>(
     }
     let mut report = table::report(day, zone.name(), &timelines, unread);
     let window = hgl_ai_build::flakes::Window::ThroughDay(day, zone);
-    report.flaky_steps = hgl_ai_build::flakes::rates(bus, None, window)
-        .await
-        .map_err(|e| invalid(format!("reading step rates: {e}")))?
-        .into_iter()
-        .filter(|r| {
-            r.move_to_integration
-                && s.repos
-                    .iter()
-                    .any(|repo| repo_key(repo) == repo_key(&r.repo))
-        })
-        .collect();
+    if !window.covered(Utc::now()) {
+        report.flake_notice = Some("Step flake rates incomplete for this seven-day window.");
+    } else {
+        let included = |name: &str| s.repos.iter().any(|repo| repo_key(repo) == repo_key(name));
+        match hgl_ai_build::flakes::rates_where(bus, window, included).await {
+            Ok(rows) => {
+                report.flaky_steps = rows.into_iter().filter(|r| r.move_to_integration).collect()
+            }
+            Err(_) => report.flake_notice = Some("Step flake rates unavailable."),
+        }
+    }
     Ok(report)
 }
 

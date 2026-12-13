@@ -1782,18 +1782,27 @@ impl VerdictValue {
                 .map(|x| format!("step {} failed", x.name)),
             VerdictWord::Running => None,
         };
-        // Keep the existing verdict grammar, including the scope and failure reason.
-        // Put the retry first so even a bounded reason shows it.
+        // Two names per list (40 characters each) leave room under 300 for
+        // the decisive failure. List a failed retry before stopped retries.
         let mut details = Vec::new();
         for (label, flaky) in [("flaky", true), ("retried", false)] {
-            let names: Vec<_> = s
+            let mut steps: Vec<_> = s
                 .steps
                 .iter()
                 .filter(|step| step.first_attempt.is_some() && step.flaky == flaky)
-                .map(|step| step.name.as_str())
                 .collect();
-            if !names.is_empty() {
-                details.push(format!("{label}: {}", names.join(", ")));
+            if !steps.is_empty() {
+                steps.sort_by_key(|step| step.status != StepStatus::Fail);
+                let names: Vec<_> = steps
+                    .iter()
+                    .take(2)
+                    .map(|step| step.name.as_str())
+                    .collect();
+                let mut list = format!("{label}: {}", names.join(", "));
+                if steps.len() > names.len() {
+                    list.push_str(&format!(" (+{} more)", steps.len() - names.len()));
+                }
+                details.push(list);
             }
         }
         details.extend(reason);
@@ -2364,6 +2373,38 @@ mod tests {
         // The mean does not overflow on the largest waits.
         let q = QueueTime::of(&[u64::MAX, u64::MAX]).unwrap();
         assert_eq!((q.mean_ms, q.max_ms), (u64::MAX, u64::MAX));
+    }
+
+    #[test]
+    fn many_flaky_steps_leave_room_for_the_failed_retry() {
+        let job = sample_job("20261127-083000-3fa9c1", None);
+        let mut s = sample_summary(&job, "lab1", BuildStatus::Fail);
+        s.base_sha = Some("b".repeat(40));
+        for n in 0..9 {
+            let status = if n < 8 {
+                StepStatus::Pass
+            } else {
+                StepStatus::Fail
+            };
+            let mut step = StepSummary::new(format!("{n:040}"), status);
+            step.flaky = n < 8;
+            step.first_attempt = Some(Box::new(FailedAttempt {
+                exit: Some(1),
+                reason: None,
+                wall_ms: 1,
+                log_bytes: 0,
+                errors: 0,
+                warnings: 0,
+                artifacts: vec![],
+            }));
+            s.steps.push(step);
+        }
+        let line = VerdictValue::of(&s).unwrap().render();
+        assert!(line.contains("(+6 more)"), "{line}");
+        assert!(
+            line.ends_with(&format!("retried: {0:040}, step {0:040} failed", 8)),
+            "{line}"
+        );
     }
 
     #[test]

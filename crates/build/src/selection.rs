@@ -452,7 +452,7 @@ mod tests {
             _: &str,
             _: &[String],
             _: &[(String, String)],
-            _: &Path,
+            _: crate::exec::ArtifactTarget<'_>,
             _: &Cancel,
         ) -> Vec<std::path::PathBuf> {
             Vec::new()

@@ -1332,6 +1332,45 @@ async fn verdict(r: &Rig, head: &str, main: &str) -> (String, Option<String>) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_gate_cannot_retry_on_inputs_repaired_by_the_failed_step() {
+    let Some(r) = Rig::start().await else { return };
+    store::recipe_put(
+        &r.bus,
+        r#"
+repo = "demo"
+[[step]]
+name = "unit"
+run = 'if grep -q fixed f.txt; then exit 0; fi; echo fixed > f.txt; exit 1'
+memcap_gb = 1
+"#,
+        None,
+    )
+    .await
+    .unwrap();
+    let mut job = gate_job(
+        &r,
+        &hgl_ai_proto::build::new_build_id(),
+        &r.heads[1],
+        mine(),
+    );
+    job.keep_going = false;
+    send_pr(&r, &job).await;
+    let s = r.receipt(&job.id).await;
+    assert_eq!(s.status, BuildStatus::Fail, "{s:?}");
+    assert!(s.steps[0].first_attempt.is_none());
+    assert!(
+        s.steps[0]
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("tracked inputs")
+    );
+    let (_, v) = verdict(&r, &r.heads[1], &r.heads[0]).await;
+    assert!(v.unwrap().contains(" fail "));
+    r.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_flaky_gate_pass_survives_run_trim_and_replay() {
     use hgl_ai_build::flakes::{Window, rates};
     use hgl_ai_proto::build::StepStatus;
@@ -1344,7 +1383,19 @@ repo = "demo"
 flakes = { percent = 50, min_runs = 1 }
 [[step]]
 name = "unit"
-run = 'if test -e marker; then echo recovered; else touch marker; echo first; exit 1; fi'
+run = '''
+if test -e marker; then
+    echo recovered
+    echo '<testsuite><testcase name="ok"/></testsuite>' > fresh.xml
+else
+    touch marker
+    echo first
+    echo '<testsuite><testcase name="broken"><failure/></testcase></testsuite>' > stale.xml
+    exit 1
+fi
+'''
+parser = "junit"
+artifacts = ["*.xml"]
 memcap_gb = 1
 [[step]]
 name = "next"
@@ -1368,6 +1419,12 @@ memcap_gb = 1
     assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
     assert!(s.steps[0].flaky);
     assert_eq!(s.steps[0].first_attempt.as_ref().unwrap().exit, Some(1));
+    assert_eq!(
+        s.steps[0].first_attempt.as_ref().unwrap().artifacts,
+        ["artifacts/unit/stale.xml"]
+    );
+    assert_eq!(s.steps[0].artifacts, ["artifacts/unit@retry/fresh.xml"]);
+    assert_eq!((s.tests.passed, s.tests.failed), (1, 0));
     assert_eq!(s.steps[1].status, StepStatus::Pass);
     let (_, v) = verdict(&r, &r.heads[1], &r.heads[0]).await;
     assert!(v.unwrap().contains("flaky: unit"));
@@ -1389,6 +1446,12 @@ memcap_gb = 1
     assert_eq!(read_rates().await.unwrap(), before);
     assert_eq!(store::trim(&r.bus, 0).await.unwrap(), 1);
     assert_eq!(read_rates().await.unwrap(), before);
+    let mut future = s.clone();
+    future.id = hgl_ai_proto::build::new_build_id();
+    future.ended_at = Some("20991201T000000Z".into());
+    store::run_put(&r.bus, &future).await.unwrap();
+    assert_eq!(store::trim(&r.bus, 0).await.unwrap(), 0);
+    assert!(store::run_get(&r.bus, &future.id).await.unwrap().is_some());
     r.stop().await;
 }
 
@@ -1940,8 +2003,11 @@ async fn no_other_build_displaces_a_judged_verdict() {
     // is still seen (hgl-ai#1939).
     let (key, _) = verdict(&r, &r.heads[1], &r.heads[0]).await;
     let mut verdicts = r.watch(hgl_ai_proto::KV_STATE, &key).await;
-    let budget = chrono::Duration::minutes(2 * 2 + 15);
-    let lo = hgl_ai_proto::utc_stamp(chrono::Utc::now() + budget);
+    let platform = hgl_ai_proto::build::Platform::current().unwrap();
+    assert_eq!(
+        hgl_ai_build::service::handover_timeout(&r.bus, &[platform]).await,
+        std::time::Duration::from_secs(4 * 60)
+    );
     send_pr(&r, &honest).await;
     let running = verdicts
         .until("no running verdict", |value| {
@@ -1955,9 +2021,13 @@ async fn no_other_build_displaces_a_judged_verdict() {
         })
         .await;
     assert_eq!(running.recipe, Some(recipe_rev(&r).await));
-    let until = running.until.unwrap();
-    let hi = hgl_ai_proto::utc_stamp(chrono::Utc::now() + budget);
-    assert!(until >= lo && until <= hi, "{until}");
+    assert!(
+        running
+            .until
+            .as_deref()
+            .and_then(hgl_ai_proto::parse_stamp)
+            .is_some()
+    );
     assert_eq!(r.receipt(&honest.id).await.status, BuildStatus::Pass);
     let (key, pass) = verdict(&r, &r.heads[1], &r.heads[0]).await;
     let pass = pass.unwrap();

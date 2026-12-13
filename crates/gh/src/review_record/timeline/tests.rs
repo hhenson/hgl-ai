@@ -594,6 +594,11 @@ fn a_quiet_day_still_names_flaky_steps() {
             .render()
             .contains("demo linux `unit` 2/20 (10.00%) — move to the integration tier")
     );
+    report.flake_notice = Some("Step flake rates unavailable.");
+    let rendered = report.render();
+    assert!(rendered.contains("Merged pull requests"));
+    assert!(rendered.contains("Step flake rates unavailable."));
+    assert!(!rendered.contains("move to the integration tier"));
 }
 
 #[test]

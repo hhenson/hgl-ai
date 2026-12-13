@@ -42,6 +42,22 @@ async fn a_partial_read_gives_the_status_report_no_table_and_the_next_one_the_wh
     let recovered = answers().on(&format!("{path}/2"), &pull(2));
     let table = section(&recovered).await.unwrap().unwrap();
     assert!(table.contains("2 of 40 changed lines or fewer"), "{table}");
+    assert!(!table.contains("rates unavailable"), "{table}");
+
+    // Step metrics are optional. A bad slot must not lose the merged pulls.
+    store::put_latest(&bus, "build.flakes.0", "bad slot")
+        .await
+        .unwrap();
+    let again = answers().on(&format!("{path}/2"), &pull(2));
+    let with_notice = section(&again).await.unwrap().unwrap();
+    assert!(
+        with_notice.contains("2 of 40 changed lines or fewer"),
+        "{with_notice}"
+    );
+    assert!(
+        with_notice.contains("Step flake rates unavailable"),
+        "{with_notice}"
+    );
 
     // Once a report has it, nothing is read again.
     hgl_ai_owner::status_post(&bus, &s.controller, &table)

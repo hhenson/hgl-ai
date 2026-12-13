@@ -590,6 +590,7 @@ fn windows_checkout_imports_proxy_objects_and_checks_each_stage() {
         &w.root.join("unacknowledged.log"),
         &Cancel::default(),
     );
+    assert_eq!(result.limit, Some("time"), "{result:?}");
     assert!(
         matches!(&result.error, Some(why)
         if why.contains("starting remote step") && why.contains("startup deadline")),
@@ -765,15 +766,33 @@ fn ssh_executor_checks_out_runs_streams_kills_and_cleans_up() {
             .exit,
         Some(0)
     );
+    let mut seen = Default::default();
     let got = ex.collect(
         &ws,
         ".",
         &["$HGL_AI_BUILD_DIR/*.xml".to_string()],
         &env,
-        &logs.join("artifacts"),
+        hgl_ai_build::exec::ArtifactTarget {
+            dir: &logs.join("artifacts"),
+            seen: &mut seen,
+        },
         &Cancel::default(),
     );
     assert_eq!(got.len(), 1);
+    assert!(
+        ex.collect(
+            &ws,
+            ".",
+            &["$HGL_AI_BUILD_DIR/*.xml".to_string()],
+            &env,
+            hgl_ai_build::exec::ArtifactTarget {
+                dir: &logs.join("retry"),
+                seen: &mut seen
+            },
+            &Cancel::default()
+        )
+        .is_empty()
+    );
     assert!(
         std::fs::read_to_string(&got[0])
             .unwrap()
@@ -795,7 +814,10 @@ fn ssh_executor_checks_out_runs_streams_kills_and_cleans_up() {
         ".",
         &["$HGL_AI_BUILD_DIR/*.bin".to_string()],
         &env,
-        &logs.join("bins"),
+        hgl_ai_build::exec::ArtifactTarget {
+            dir: &logs.join("bins"),
+            seen: &mut Default::default(),
+        },
         &Cancel::default(),
     );
     assert_eq!(got, [logs.join("bins/small.bin")]);

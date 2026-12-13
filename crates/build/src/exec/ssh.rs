@@ -387,18 +387,20 @@ rm -rf {p}\n}}",
         }
     }
 
-    /// Prints `SIZE PATH` for each file in `dir` matching the one-segment `pattern`.
+    /// File size, source version and full path, separated by spaces.
     pub fn list(self, dir: &str, pattern: &str) -> String {
         match self {
             Dialect::PowerShell => format!(
-                "Get-ChildItem -LiteralPath {} -File -Filter {} -ErrorAction SilentlyContinue | ForEach-Object {{ \"$($_.Length) $($_.FullName)\" }}",
+                "Get-ChildItem -LiteralPath {} -File -Filter {} -ErrorAction SilentlyContinue | ForEach-Object {{ \"$($_.Length) $($_.LastWriteTimeUtc.Ticks) $($_.FullName)\" }}",
                 self.quote(dir),
                 self.quote(pattern)
             ),
             // The pattern is left unquoted for the shell to expand; recipes refuse quotes
             // and separators in artifacts.
             Dialect::Posix => format!(
-                "cd {} 2>/dev/null && for f in {pattern}; do [ -f \"$f\" ] && printf '%s %s/%s\\n' \"$(wc -c < \"$f\" | tr -d ' ')\" \"$(pwd)\" \"$f\"; done; true",
+                "cd {} 2>/dev/null && for f in {pattern}; do [ -f \"$f\" ] || continue; \
+                 v=$(stat -c '%i:%y' \"./$f\" 2>/dev/null || stat -f '%i:%Fm' \"./$f\") || continue; \
+                 printf '%s %s %s/%s\\n' \"$(wc -c < \"$f\" | tr -d ' ')\" \"$(echo \"$v\" | tr ' ' _)\" \"$(pwd)\" \"$f\"; done; true",
                 self.quote(dir)
             ),
         }
@@ -2787,8 +2789,17 @@ impl Executor for Ssh {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let generation = conn.generation();
-        let mut child = match c.spawn() {
-            Ok(c) => c,
+        let stop = Arc::new(AtomicBool::new(false));
+        let s2 = stop.clone();
+        let (mut child, _hook) = match cancel.launch(|| {
+            c.spawn()
+                .map(|child| (child, move || s2.store(true, Ordering::SeqCst)))
+        }) {
+            Ok(Some(started)) => started,
+            Ok(None) => {
+                r.stopped = true;
+                return r;
+            }
             Err(e) => {
                 r.error = Some(format!("running ssh: {e}"));
                 return r;
@@ -2836,9 +2847,6 @@ impl Executor for Ssh {
             });
         }
         drop(done_tx);
-        let stop = Arc::new(AtomicBool::new(false));
-        let s2 = stop.clone();
-        let _hook = cancel.hook(move || s2.store(true, Ordering::SeqCst));
         let deadline = started + step.time;
         let startup_deadline = started + PS_BOOTSTRAP_TIMEOUT.min(step.time);
         let mut startup_timed_out = false;
@@ -2863,6 +2871,9 @@ impl Executor for Ssh {
                 && waiting_for_bootstrap(ack.as_deref())
             {
                 startup_timed_out = true;
+                if !stop.load(Ordering::SeqCst) && now >= deadline {
+                    r.limit = Some("time");
+                }
                 let _ = child.kill();
                 let _ = child.wait();
                 break None;
@@ -3021,9 +3032,10 @@ impl Executor for Ssh {
         cwd: &str,
         patterns: &[String],
         env: &[(String, String)],
-        dest: &Path,
+        target: super::ArtifactTarget<'_>,
         cancel: &Cancel,
     ) -> Vec<PathBuf> {
+        let dest = target.dir;
         let mut out = Vec::new();
         let mut total = 0u64;
         for p in patterns {
@@ -3049,6 +3061,12 @@ impl Executor for Ssh {
                 else {
                     continue;
                 };
+                let Some((version, f)) = f.split_once(' ') else {
+                    continue;
+                };
+                if !target.seen.insert((f.into(), format!("{size}:{version}"))) {
+                    continue;
+                }
                 let budget = self.artifact_limit - total;
                 if size > budget || std::fs::create_dir_all(dest).is_err() {
                     tracing::warn!("skipped artifact exceeding budget or unavailable destination");

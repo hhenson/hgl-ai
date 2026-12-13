@@ -390,16 +390,24 @@ impl Launch {
     ) -> StepRun {
         let started = Instant::now();
         let before = children_cpu();
-        let child = match self.spawn(cmd, spec, stdout, stderr) {
-            Ok(c) => c,
+        let (child, _hook) = match cancel.launch(|| {
+            self.spawn(cmd, spec, stdout, stderr).map(|child| {
+                let stopper = child.stopper();
+                (child, move || stopper.stop())
+            })
+        }) {
+            Ok(Some(started)) => started,
+            Ok(None) => {
+                self.ended();
+                r.stopped = true;
+                return r;
+            }
             Err(e) => {
                 self.ended();
                 r.error = Some(format!("starting the step: {e}"));
                 return r;
             }
         };
-        let stopper = child.stopper();
-        let _hook = cancel.hook(move || stopper.stop());
         match child.wait() {
             Ok(o) => {
                 r.exit = Some(o.status);

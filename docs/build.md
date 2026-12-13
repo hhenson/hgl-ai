@@ -313,8 +313,11 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   Shared summaries omit host-local log paths; local status files retain them.
   A failed step gets one retry before dependency and fail-fast decisions, on
   the same builder in the same checkout under the same caps. Time or memory
-  limits, stops and unavailable steps get no retry. A recovered step passes
-  as `flaky`. The verdict names flaky and other retried steps. The summary
+  limits, stops and unavailable steps get no retry. A gate verifies the index
+  and tracked files against the original tree before retrying and before
+  accepting a recovery. Unchanged artifacts from the first attempt stay
+  with that attempt. A recovered step passes as `flaky`. The verdict names
+  up to two flaky and two other retried steps and counts the rest. The summary
   keeps the failure in `first_attempt`, combines resource use and counts
   diagnostics and tests from the final attempt. Read the earlier log with
   `hgl-ai build log ID STEP@first` and the final one with `STEP`.
@@ -635,10 +638,15 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   completed step runs by repository, platform and step for the last seven
   days. A passed or failed step counts once, excluding reused builds.
   Before trimming, the hub retains those outcomes by build ID in nine days
-  of rotating hourly slots (`HGL_STATE/build.flakes.*`). The daily landing
-  table uses seven local dates through the reported day. It recommends moving
-  a step to the integration tier above 5% with at least 20 runs. Override
-  either default in the active recipe with the top-level setting
+  of rotating hourly slots (`HGL_STATE/build.flakes.*`), split across keys
+  as they fill. The daily landing table uses seven local dates through the
+  reported day. It flags incomplete or unavailable data and omits recommendations
+  in that case. It recommends moving a step to the integration tier above 5%
+  with at least 20 runs.
+
+  Upgrade all recipe readers, including builders, landers and clients, before
+  activating a recipe with `flakes`. Older readers reject the unknown field.
+  Override either default in the active recipe with the top-level setting
   `flakes = { percent = 5, min_runs = 20 }`.
 
 - **BUILD-15 — Gate builds.** Where `[github.gate.<repo>] verdicts` names local build

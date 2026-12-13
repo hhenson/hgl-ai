@@ -1521,9 +1521,11 @@ cargo fetch --offline --locked --target "$host""#;
         cwd: &str,
         patterns: &[String],
         env: &[(String, String)],
-        dest: &Path,
+        target: super::ArtifactTarget<'_>,
         cancel: &Cancel,
     ) -> Vec<PathBuf> {
+        use std::os::unix::fs::MetadataExt;
+        let dest = target.dir;
         let base = Path::new(&ws.src).join(cwd);
         let mut out = Vec::new();
         let mut total = 0u64;
@@ -1568,6 +1570,17 @@ cargo fetch --offline --locked --target "$host""#;
                 };
                 let file = std::fs::File::from(fd);
                 let Ok(meta) = file.metadata() else { continue };
+                let version = format!(
+                    "{}:{}:{}:{}:{}",
+                    meta.dev(),
+                    meta.ino(),
+                    meta.len(),
+                    meta.mtime(),
+                    meta.mtime_nsec()
+                );
+                if !target.seen.insert((dir.join(&n), version)) {
+                    continue;
+                }
                 let budget = ARTIFACT_LIMIT - total;
                 if !meta.is_file() || meta.len() > budget {
                     continue;

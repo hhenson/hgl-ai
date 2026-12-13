@@ -1326,8 +1326,8 @@ leaves the outgoing one's runs, job directories and cache slots alone. Drop-ins 
 carried as for the bridge. An install interrupted mid-handover is finished or undone by
 the next install.
 
-`builder run --handover-timeout` bounds the wait (default: the longest step `time` of
-the active recipes for the builder's platforms). At the deadline the remaining builds
+`builder run --handover-timeout` bounds the wait. The default covers two attempts
+of the longest step in the active recipes for the builder's platforms. At the deadline the remaining builds
 end `stopped`; the sender may run them again. `hgl-ai builder list` shows a handover in
 progress (`handover: outgoing PID <pid> has <n> jobs left`); `doctor` names the selected
 unit and its PID, and both units of a separate builder account. An install during a

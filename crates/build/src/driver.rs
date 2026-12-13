@@ -668,6 +668,7 @@ fn drive_at_width<const WIDTH: usize>(
     let context = StepContext {
         exec,
         ws,
+        tree: s.tree.clone(),
         recipe,
         opts,
         build_env,

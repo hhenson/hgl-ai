@@ -70,6 +70,29 @@ impl Cancel {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).cancelled
     }
 
+    /// Serialize the final spawn and stop-hook registration with cancellation.
+    /// Do setup before this call and wait for the child only after it returns.
+    pub(super) fn launch<T, E, F: Fn() + Send + 'static>(
+        &self,
+        start: impl FnOnce() -> Result<(T, F), E>,
+    ) -> Result<Option<(T, Hook)>, E> {
+        let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if s.cancelled {
+            return Ok(None);
+        }
+        let (child, stop) = start()?;
+        let id = s.next;
+        s.next += 1;
+        s.hooks.push((id, Box::new(stop)));
+        Ok(Some((
+            child,
+            Hook {
+                cancel: self.clone(),
+                id,
+            },
+        )))
+    }
+
     pub fn hook(&self, f: impl Fn() + Send + 'static) -> Hook {
         let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let id = s.next;
@@ -264,6 +287,13 @@ impl From<HostError> for Prep {
     }
 }
 
+/// Keep the source versions across attempts, while saving each attempt's
+/// copies separately. Never unlink a recipe's files in the checkout.
+pub struct ArtifactTarget<'a> {
+    pub dir: &'a Path,
+    pub seen: &'a mut std::collections::BTreeSet<(PathBuf, String)>,
+}
+
 pub trait Executor: Send + Sync {
     /// `local`, `container` or `ssh`.
     fn kind(&self) -> &'static str;
@@ -345,7 +375,7 @@ pub trait Executor: Send + Sync {
         cwd: &str,
         patterns: &[String],
         env: &[(String, String)],
-        dest: &Path,
+        target: ArtifactTarget<'_>,
         cancel: &Cancel,
     ) -> Vec<PathBuf>;
     /// Remove the job directory and its worktree. Always called after `prepare` succeeded.
