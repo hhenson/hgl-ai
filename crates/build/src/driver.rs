@@ -793,6 +793,11 @@ fn drive_at_width<const WIDTH: usize>(
 mod scripted;
 
 #[cfg(test)]
+fn compiler_recipe() -> Recipe {
+    Recipe::parse(include_str!("../../../recipes/hgl-compiler.toml")).unwrap()
+}
+
+#[cfg(test)]
 mod tests {
     use super::{checkout_ids, repo_from_url, repository_mismatch, step_rejection_reason};
     use crate::recipe::Recipe;
