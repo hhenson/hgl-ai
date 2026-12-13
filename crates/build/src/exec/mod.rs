@@ -154,7 +154,7 @@ pub struct StepSpec {
     /// Verify and drain the per-step macOS profile before releasing the permit.
     pub track_profile: bool,
     /// The native executor publishes the slice name here for live RSS accounting.
-    pub slice: Arc<std::sync::OnceLock<String>>,
+    pub slice: Option<crate::driver::SliceRegistration>,
     /// A supervisor-prepared directory on the execution host. Internal preflight
     /// commands keep their executor's own temporary directory.
     pub scratch: Option<String>,

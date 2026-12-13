@@ -14,10 +14,11 @@ use crate::exec::{Cancel, CargoPaths, Executor, HostError, Workspace};
 use crate::recipe::{Need, Recipe};
 use crate::selection;
 pub(crate) mod admission;
-pub use admission::BuildAdmission;
+pub use admission::{BuildAdmission, SliceRegistration};
 mod capacity;
 #[cfg(target_os = "macos")]
 mod mac_cpu;
+mod peaks;
 mod schedule;
 mod step;
 use step::StepContext;
@@ -150,7 +151,7 @@ pub fn cancelled(mut s: Summary, reason: &str) -> Summary {
     {
         BuildStatus::Fail
     } else {
-        BuildStatus::Cancelled
+        BuildStatus::Stopped
     };
     s.reason = Some(reason.into());
     s.not_run_cause = None;

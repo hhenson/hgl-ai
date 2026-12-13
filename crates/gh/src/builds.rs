@@ -729,12 +729,7 @@ pub(crate) async fn observe(
                 && s.host == label
         });
     let status = run.as_ref().map(|r| r.status);
-    if refused.is_some()
-        || matches!(
-            status,
-            Some(BuildStatus::NotRun | BuildStatus::Stopped | BuildStatus::Cancelled)
-        )
-    {
+    if refused.is_some() || matches!(status, Some(BuildStatus::NotRun | BuildStatus::Stopped)) {
         let reason = run
             .as_ref()
             .and_then(|r| r.not_run_reason())
@@ -1194,23 +1189,16 @@ async fn resolve(
         }
         let reason = run
             .as_ref()
-            .filter(|s| {
-                matches!(
-                    s.status,
-                    BuildStatus::NotRun | BuildStatus::Stopped | BuildStatus::Cancelled
-                )
-            })
+            .filter(|s| matches!(s.status, BuildStatus::NotRun | BuildStatus::Stopped))
             .and_then(|s| s.not_run_reason())
             .or_else(|| {
                 ours.filter(|v| v.word == VerdictWord::NotRun)
                     .and_then(|v| v.reason.clone())
             });
-        let refused = run.as_ref().is_some_and(|s| {
-            matches!(
-                s.status,
-                BuildStatus::NotRun | BuildStatus::Stopped | BuildStatus::Cancelled
-            )
-        }) || ours.is_some_and(|v| v.word == VerdictWord::NotRun);
+        let refused = run
+            .as_ref()
+            .is_some_and(|s| matches!(s.status, BuildStatus::NotRun | BuildStatus::Stopped))
+            || ours.is_some_and(|v| v.word == VerdictWord::NotRun);
         if refused {
             let reason = reason.unwrap_or_else(|| "no reason given".into());
             // The final step data, when written: a stale builder's `Running` record or an

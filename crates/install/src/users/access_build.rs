@@ -14,7 +14,7 @@ pub(super) fn rows() -> Vec<Row> {
             keys(KV_BUILD, "landing.>"),
             [W, W, W, No, No, No, No, No, No],
         ),
-        row(keys(KV_BUILD, "run.>"), [W, W, W, No, No, No, No, No, No]),
+        row(keys(KV_BUILD, "run.>"), [W, W, W, W, No, No, No, No, No]),
         // Durable builder completion evidence (hgl-ai#1362): only builders write it;
         // existing bucket readers keep read access through `all(KV_BUILD)`.
         row(

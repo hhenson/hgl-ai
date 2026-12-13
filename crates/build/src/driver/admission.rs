@@ -1,9 +1,12 @@
 //! One pool for the native builder service on the execution host. During a handover
 //! each builder process's pool also counts the steps the lane's other processes on the
 //! host hold, through their [`Ledger`]s (hgl-ai#1530), instead of waiting for them to end.
-use super::capacity::Capacity;
+use super::capacity::{Capacity, CpuWindow};
+use super::peaks::Peaks;
+use crate::Step;
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
 
 type Wake = Arc<dyn Fn() + Send + Sync>;
 
@@ -16,8 +19,9 @@ struct State {
     reserved: u64,
     next_id: u64,
     running: BTreeMap<u64, Running>,
-    // Prefer the oldest idle build when it fits. Others may use a gap.
-    queue: VecDeque<(u64, u64)>,
+    // Each ready step keeps its place across backfills, even within one build.
+    queue: VecDeque<Waiting>,
+    peaks: Peaks,
     wakes: BTreeMap<u64, Wake>,
 }
 
@@ -29,10 +33,24 @@ impl State {
     }
 }
 
+struct Waiting {
+    key: (u64, usize),
+    minimum: u64,
+    since: Duration,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Running {
     bytes: u64,
-    starting: Option<(std::time::Instant, usize)>,
-    slice: Arc<OnceLock<String>>,
+    jobs: usize,
+    slice: Option<String>,
+}
+
+impl Running {
+    fn deduct(&self, free: &mut Capacity, pool: &mut u64, rss: fn(&str) -> Option<u64>) {
+        let resident = self.slice.as_deref().and_then(rss).unwrap_or(0);
+        free.deduct(pool, self.bytes, resident, self.jobs);
+    }
 }
 
 pub(crate) struct Host {
@@ -40,6 +58,11 @@ pub(crate) struct Host {
     sample: Box<dyn Fn() -> std::io::Result<Capacity> + Send + Sync>,
     pub allows_slices: bool,
     pub profiles: bool,
+    session_jobs: Option<usize>,
+    margin: u32,
+    backfill: Duration,
+    epoch: Instant,
+    rss: fn(&str) -> Option<u64>,
     state: Mutex<State>,
     /// What this pool holds beside the lane's other builder processes on the host.
     ledger: Option<Ledger>,
@@ -51,8 +74,9 @@ impl Host {
     pub fn native(
         profiles: bool,
         gib: u32,
-        reserve_gib: u32,
+        cfg: &hgl_ai_config::Builder,
         ledger: &std::path::Path,
+        logs: &std::path::Path,
     ) -> std::io::Result<Arc<Self>> {
         // SAFETY: sysconf reads immutable host properties and takes no pointers.
         let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
@@ -65,11 +89,9 @@ impl Host {
                 std::io::Error::other("cannot determine physical memory for step admission")
             })?;
         let reserve = if cfg!(target_os = "linux") {
-            u64::from(reserve_gib) << 30
-        } else if cfg!(target_os = "macos") {
-            ram / 8
+            u64::from(cfg.step_reserve_gib.unwrap_or(24)) << 30
         } else {
-            0
+            ram / 8
         };
         let total = (u64::from(gib) << 30).min(ram.saturating_sub(reserve));
         if total == 0 {
@@ -78,23 +100,43 @@ impl Host {
             ));
         }
         let cores = std::thread::available_parallelism()?.get();
+        let epoch = Instant::now();
+        let cpu = Mutex::new(CpuWindow::default());
+        let session = (!cfg!(target_os = "linux")).then(|| cores_per_build(cores, cfg.concurrency));
         let sample = move || {
             #[cfg(target_os = "macos")]
-            let cores = if profiles {
-                super::mac_cpu::free(cores)?
-            } else {
-                cores
-            };
-            Capacity::native(cores, reserve)
+            if profiles {
+                return Ok(Capacity {bytes: total, cores: super::mac_cpu::free(cores)?});
+            }
+            if let Some(share) = session {
+                return Ok(Capacity {
+                    bytes: total,
+                    cores: share,
+                });
+            }
+            let idle = cpu.lock().unwrap().update(
+                cores,
+                epoch.elapsed(),
+                &std::fs::read_to_string("/proc/stat")?,
+            )?;
+            Capacity::linux(idle, reserve, &std::fs::read_to_string("/proc/meminfo")?)
         };
         sample()?;
-        Ok(Self::with_ledger(
+        let mut pool = Self::with_ledger(
             total,
             sample,
             hgl_ai_cap::container::step_slices_supported(),
-            profiles,
             Some(Ledger::open(ledger)?),
-        ))
+        );
+        let host = Arc::get_mut(&mut pool).expect("new pool");
+        host.profiles = profiles;
+        host.session_jobs = session;
+        host.margin = cfg.step_peak_margin_percent.unwrap_or(10);
+        host.backfill = Duration::from_secs(cfg.step_backfill_seconds.unwrap_or(120).into());
+        if session.is_none() {
+            host.state.get_mut().unwrap().peaks = Peaks::load(logs);
+        }
+        Ok(pool)
     }
 
     #[cfg(test)]
@@ -108,7 +150,6 @@ impl Host {
                 })
             },
             allows_slices,
-            false,
             None,
         )
     }
@@ -117,14 +158,18 @@ impl Host {
         total: u64,
         sample: impl Fn() -> std::io::Result<Capacity> + Send + Sync + 'static,
         allows_slices: bool,
-        profiles: bool,
         ledger: Option<Ledger>,
     ) -> Arc<Self> {
         Arc::new(Self {
             total,
             sample: Box::new(sample),
+            profiles: false,
+            session_jobs: None,
+            margin: 10,
+            backfill: Duration::from_secs(120),
+            epoch: Instant::now(),
+            rss: hgl_ai_cap::container::step_rss,
             allows_slices,
-            profiles,
             state: Mutex::default(),
             ledger,
             #[cfg(test)]
@@ -132,27 +177,15 @@ impl Host {
         })
     }
 
-    /// Under the registry gate. Other processes publish their startup floors
-    /// in the existing ledger format. Their actual RSS also lowers MemAvailable.
+    /// The gate covers both ledger generations and the live memory sample.
     fn free(&self, state: &State) -> std::io::Result<Capacity> {
-        let others = self.ledger.as_ref().map_or(Ok(0), Ledger::others)?;
         let mut pool = self.total;
         let mut free = (self.sample)()?;
-        free.deduct(&mut pool, others, 0);
+        if let Some(ledger) = &self.ledger {
+            ledger.deduct_others(&mut free, &mut pool, self.rss)?;
+        }
         for running in state.running.values() {
-            // A simultaneous start has not yet appeared in the host CPU
-            // counters. Once it has, the idle sample accounts for it.
-            if let Some((at, n)) = running.starting
-                && at.elapsed() < std::time::Duration::from_secs(1)
-            {
-                free.cores = free.cores.saturating_sub(n).max(1);
-            }
-            let rss = running
-                .slice
-                .get()
-                .and_then(|s| hgl_ai_cap::container::step_rss(s))
-                .unwrap_or(0);
-            free.deduct(&mut pool, running.bytes, rss);
+            running.deduct(&mut free, &mut pool, self.rss);
         }
         free.bytes = free.bytes.min(pool);
         Ok(free)
@@ -173,12 +206,14 @@ impl Host {
         let Some(ledger) = &self.ledger else {
             return Ok(());
         };
+        // Keep an interval baseline even while the lane is idle.
+        (self.sample)()?;
         if !ledger.stale.load(std::sync::atomic::Ordering::SeqCst) {
             return Ok(());
         }
         let state = self.state.lock().unwrap();
         let _gate = ledger.gate()?;
-        ledger.publish(state.reserved)
+        ledger.publish_state(&state)
     }
 
     #[cfg(test)]
@@ -191,15 +226,15 @@ impl Host {
                 |s| s.queue.is_empty(),
             )
             .unwrap();
-        assert!(!state.queue.is_empty(), "build never queued for its cap");
+        assert!(!state.queue.is_empty(), "build never queued for admission");
+    }
+
+    pub(super) fn record(&self, repo: &str, step: &hgl_ai_proto::build::StepSummary) {
+        self.state.lock().unwrap().peaks.record(repo, step);
     }
 
     pub fn build(self: &Arc<Self>) -> BuildAdmission {
-        let width = if self.allows_slices || self.profiles {
-            8
-        } else {
-            1
-        };
+        let width = if self.allows_slices || self.profiles { 8 } else { 1 };
         BuildAdmission {
             host: self.clone(),
             width,
@@ -244,81 +279,188 @@ pub(super) struct Client {
 }
 
 impl Client {
-    /// Keep the check and the startup charge atomic across a handover.
-    /// An unreadable sample or ledger grants nothing.
-    fn reserve(&self, state: &State, bytes: u64) -> std::io::Result<Option<Capacity>> {
+    pub fn admit(
+        &self,
+        index: usize,
+        repo: &str,
+        step: &Step,
+        starting: usize,
+    ) -> Result<Option<Permit>, u64> {
+        let mut state = self.host.state.lock().unwrap();
+        let expected = state.peaks.expected(repo, &step.name, self.host.margin);
+        let minimum = if self.host.profiles || self.host.session_jobs.is_some() {
+            step.memcap_bytes()
+        } else if step.memory_per_job_mib.is_some() {
+            expected.unwrap_or(0).max(step.job_bytes())
+        } else {
+            expected.unwrap_or_else(|| step.memcap_bytes())
+        };
+        if minimum > self.host.total {
+            state.queue.retain(|w| w.key != (self.id, index));
+            state.notify();
+            return Err(minimum);
+        }
+        Ok(self.request(
+            &mut state,
+            index,
+            minimum,
+            self.host.epoch.elapsed(),
+            true,
+            |free| {
+                let jobs = match self.host.session_jobs.filter(|_| !self.host.profiles) {
+                    Some(share) => step.job_budget_mib.map_or(share, |mib| {
+                        share.min(((u64::from(mib) << 20) / step.job_bytes()) as usize)
+                    }),
+                    None => free.jobs(step, starting),
+                };
+                let bytes = if !self.host.profiles && self.host.session_jobs.is_none() && step.memory_per_job_mib.is_some()
+                {
+                    minimum.max(step.job_bytes().saturating_mul(jobs as u64))
+                } else {
+                    minimum
+                };
+                (jobs, bytes)
+            },
+        ))
+    }
+
+    #[cfg(test)]
+    pub(super) fn take(&self, bytes: u64, queue: bool) -> Option<Permit> {
+        self.request(
+            &mut self.host.state.lock().unwrap(),
+            bytes as usize,
+            bytes,
+            Duration::ZERO,
+            queue,
+            |_| (0, bytes),
+        )
+    }
+
+    /// Keep one queue entry per waiting step, including siblings in a busy
+    /// build. A successful backfill removes only its own entry.
+    fn request(
+        &self,
+        state: &mut State,
+        index: usize,
+        minimum: u64,
+        now: Duration,
+        queue: bool,
+        size: impl FnOnce(Capacity) -> (usize, u64),
+    ) -> Option<Permit> {
+        let key = (self.id, index);
+        let permit = self
+            .reserve(state, key, minimum, now, size)
+            .unwrap_or_else(|e| {
+                tracing::warn!("step admission unavailable: {e}");
+                None
+            });
+        if permit.is_none() {
+            if let Some(waiter) = state.queue.iter_mut().find(|w| w.key == key) {
+                waiter.minimum = minimum;
+            } else if queue {
+                state.queue.push_back(Waiting {
+                    key,
+                    minimum,
+                    since: now,
+                });
+                #[cfg(test)]
+                self.host.queued.notify_all();
+            }
+            state.wakes.insert(self.id, self.wake.clone());
+        } else {
+            if let Some(pos) = state.queue.iter().position(|w| w.key == key) {
+                state.queue.remove(pos);
+                state.notify();
+            }
+            if !state.queue.iter().any(|w| w.key.0 == self.id) {
+                state.wakes.remove(&self.id);
+            }
+        }
+        permit
+    }
+
+    /// Hold the registry lock across the sample, job sizing and publication.
+    fn reserve(
+        &self,
+        state: &mut State,
+        key: (u64, usize),
+        minimum: u64,
+        now: Duration,
+        size: impl FnOnce(Capacity) -> (usize, u64),
+    ) -> std::io::Result<Option<Permit>> {
         let ledger = self.host.ledger.as_ref();
         let _gate = ledger.map(Ledger::gate).transpose()?;
         if let Some(l) = ledger
             && l.stale.load(std::sync::atomic::Ordering::SeqCst)
         {
-            l.publish(state.reserved)?;
+            l.publish_state(state)?;
         }
         let free = self.host.free(state)?;
-        if bytes > free.bytes
-            || state
-                .queue
-                .front()
-                .is_some_and(|&(id, head)| (id, head) != (self.id, bytes) && head <= free.bytes)
+        if minimum > free.bytes
+            || state.queue.iter().take_while(|w| w.key != key).any(|w| {
+                w.minimum <= free.bytes || now.saturating_sub(w.since) >= self.host.backfill
+            })
         {
             return Ok(None);
         }
-        if let Some(l) = ledger
-            && let Err(e) = l.publish(state.reserved + bytes)
-        {
-            let _ = l.publish(state.reserved);
-            return Err(e);
+        let (jobs, bytes) = size(free);
+        if bytes > free.bytes {
+            return Ok(None);
         }
-        Ok(Some(free))
-    }
-
-    #[cfg(test)]
-    pub fn take(&self, bytes: u64, queue: bool) -> Option<Permit> {
-        self.take_step(bytes, queue, 1)
-    }
-
-    pub fn take_step(&self, bytes: u64, queue: bool, shares: usize) -> Option<Permit> {
-        let mut state = self.host.state.lock().unwrap();
-        if queue && !state.queue.iter().any(|&(id, _)| id == self.id) {
-            state.queue.push_back((self.id, bytes));
-            #[cfg(test)]
-            self.host.queued.notify_all();
-        }
-        let Some(mut free) = self.reserve(&state, bytes).unwrap_or_else(|e| {
-            tracing::warn!("step admission unavailable: {e}");
-            None
-        }) else {
-            state.wakes.insert(self.id, self.wake.clone());
-            return None;
-        };
         let id = state.next_id;
         state.next_id += 1;
-        let slice = Arc::new(OnceLock::new());
-        let starting = self.host.profiles.then(|| {
-            free.cores = (free.cores / shares).max(2).min(free.cores);
-            free.bytes = free.bytes.min(bytes);
-            (std::time::Instant::now(), free.cores)
-        });
         state.running.insert(
             id,
             Running {
                 bytes,
-                starting,
-                slice: slice.clone(),
+                jobs,
+                slice: None,
             },
         );
         state.reserved += bytes;
-        state.wakes.remove(&self.id);
-        if let Some(pos) = state.queue.iter().position(|&(id, _)| id == self.id) {
-            state.queue.remove(pos);
-            state.notify();
+        if let Some(l) = ledger
+            && let Err(e) = l.publish_state(state)
+        {
+            state.running.remove(&id);
+            state.reserved -= bytes;
+            let _ = l.publish_state(state);
+            return Err(e);
         }
-        Some(Permit {
+        Ok(Some(Permit {
             host: self.host.clone(),
             id,
-            slice,
+            jobs,
+            #[cfg(test)]
             free,
-        })
+        }))
+    }
+}
+
+/// Publish the kernel slice under the same registry gate as its peak.
+/// Until installation other processes allow no RSS credit for this step.
+#[derive(Clone, Debug)]
+pub struct SliceRegistration {
+    host: Weak<Host>,
+    id: u64,
+}
+
+impl SliceRegistration {
+    pub(crate) fn set(&self, slice: String) -> std::io::Result<()> {
+        let host = self
+            .host
+            .upgrade()
+            .ok_or_else(|| std::io::Error::other("step pool closed"))?;
+        let mut state = host.state.lock().unwrap();
+        state
+            .running
+            .get_mut(&self.id)
+            .ok_or_else(|| std::io::Error::other("released step"))?
+            .slice = Some(slice);
+        if let Some(ledger) = &host.ledger {
+            let _gate = ledger.gate()?;
+            ledger.publish_state(&state)?;
+        }
+        Ok(())
     }
 }
 
@@ -326,8 +468,8 @@ impl Drop for Client {
     fn drop(&mut self) {
         let mut state = self.host.state.lock().unwrap();
         state.wakes.remove(&self.id);
-        let head = state.queue.front().is_some_and(|&(id, _)| id == self.id);
-        state.queue.retain(|&(id, _)| id != self.id);
+        let head = state.queue.front().is_some_and(|w| w.key.0 == self.id);
+        state.queue.retain(|w| w.key.0 != self.id);
         if head {
             state.notify();
         }
@@ -337,8 +479,18 @@ impl Drop for Client {
 pub(super) struct Permit {
     host: Arc<Host>,
     id: u64,
-    pub slice: Arc<OnceLock<String>>,
-    pub free: Capacity,
+    pub jobs: usize,
+    #[cfg(test)]
+    free: Capacity,
+}
+
+impl Permit {
+    pub fn registration(&self) -> SliceRegistration {
+        SliceRegistration {
+            host: Arc::downgrade(&self.host),
+            id: self.id,
+        }
+    }
 }
 
 impl Drop for Permit {
@@ -350,9 +502,7 @@ impl Drop for Permit {
             // A release that is not written leaves the file saying more than this pool
             // holds (or nothing a reader can parse): the other pools admit less, never
             // more, until this pool's next reservation rewrites it.
-            let written = ledger
-                .gate()
-                .and_then(|_gate| ledger.publish(state.reserved));
+            let written = ledger.gate().and_then(|_gate| ledger.publish_state(&state));
             if let Err(e) = written {
                 ledger
                     .stale
@@ -410,6 +560,15 @@ fn parse_count(text: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
+// Old peers must still find exactly one decimal record. A separate file
+// outside their prefix describes how much of it is already resident.
+fn details(path: &std::path::Path) -> std::path::PathBuf {
+    path.with_file_name(format!(
+        ".usage{}",
+        path.file_name().unwrap().to_string_lossy()
+    ))
+}
+
 impl Ledger {
     pub(crate) fn open(dir: &std::path::Path) -> std::io::Result<Ledger> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -424,6 +583,7 @@ impl Ledger {
                 std::io::Error::other(format!("{} is held by another pool", path.display()))
             })?;
         own.rewrite(&record(0))?;
+        let _ = std::fs::remove_file(details(&path));
         Ok(Ledger {
             dir: dir.to_path_buf(),
             path,
@@ -437,6 +597,17 @@ impl Ledger {
     /// Order a check and its reservation against the other pools'.
     fn gate(&self) -> std::io::Result<crate::lock::FileLock> {
         crate::lock::FileLock::lock(&self.dir.join(LEDGER_GATE))
+    }
+
+    fn publish_state(&self, state: &State) -> std::io::Result<()> {
+        let entries: Vec<_> = state.running.values().collect();
+        let data = serde_json::to_vec(&entries)?;
+        // Publish under the gate. Missing or torn details fall back to the
+        // full decimal charge, as with an older writer.
+        self.publish(state.reserved)?;
+        std::fs::write(details(&self.path), data).inspect_err(|_| {
+            self.stale.store(true, std::sync::atomic::Ordering::SeqCst);
+        })
     }
 
     /// Write this pool's reserved bytes. Call it under the gate.
@@ -457,8 +628,12 @@ impl Ledger {
     }
 
     /// The bytes the other pools hold now. Call it under the gate.
-    fn others(&self) -> std::io::Result<u64> {
-        let mut sum = 0u64;
+    fn deduct_others(
+        &self,
+        free: &mut Capacity,
+        pool: &mut u64,
+        rss: fn(&str) -> Option<u64>,
+    ) -> std::io::Result<()> {
         for entry in std::fs::read_dir(&self.dir)? {
             let entry = entry?;
             let path = entry.path();
@@ -473,6 +648,7 @@ impl Ledger {
             if let Some(stale) = crate::lock::FileLock::try_lock_existing(&path)? {
                 if stale.is_at(&path) {
                     std::fs::remove_file(&path)?;
+                    let _ = std::fs::remove_file(details(&path));
                 }
                 continue;
             }
@@ -493,15 +669,28 @@ impl Ledger {
                     ),
                 )
             })?;
-            sum = sum.saturating_add(bytes);
+            let entries = std::fs::read(details(&path))
+                .ok()
+                .and_then(|data| serde_json::from_slice::<Vec<Running>>(&data).ok())
+                .filter(|rows| {
+                    rows.iter().try_fold(0u64, |n, r| n.checked_add(r.bytes)) == Some(bytes)
+                });
+            if let Some(entries) = entries {
+                for entry in entries {
+                    entry.deduct(free, pool, rss);
+                }
+            } else {
+                free.deduct(pool, bytes, 0, 0);
+            }
         }
-        Ok(sum)
+        Ok(())
     }
 }
 
 impl Drop for Ledger {
     fn drop(&mut self) {
         if self.own.is_at(&self.path) {
+            let _ = std::fs::remove_file(details(&self.path));
             let _ = std::fs::remove_file(&self.path);
         }
     }
@@ -511,11 +700,143 @@ impl Drop for Ledger {
 mod tests {
     use super::*;
 
+    fn step(fields: &str) -> Step {
+        crate::Recipe::parse(&format!(
+            "repo='demo'\n[[step]]\nname='compile'\nrun='true'\nmemcap_gb=40\n{fields}"
+        ))
+        .unwrap()
+        .steps
+        .remove(0)
+    }
+
+    #[test]
+    fn expected_peak_is_reserved_before_spawn_in_both_pools() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = || {
+            Host::with_ledger(
+                32 << 30,
+                || {
+                    Ok(Capacity {
+                        bytes: 32 << 30,
+                        cores: 32,
+                    })
+                },
+                true,
+                Some(Ledger::open(dir.path()).unwrap()),
+            )
+        };
+        let (host, peer) = (pool(), pool());
+        let a = host.build().client(|| {});
+        let b = peer.build().client(|| {});
+        let step = step("memory_per_job_mib=1024\njob_budget_mib=24576");
+        let first = a.admit(0, "demo", &step, 2).unwrap().unwrap();
+        assert_eq!(first.jobs, 16);
+        let second = b.admit(0, "demo", &step, 1).unwrap().unwrap();
+        assert_eq!(second.jobs, 16);
+        assert!(a.admit(1, "demo", &step, 1).unwrap().is_none());
+        assert_eq!(host.state.lock().unwrap().reserved, 16 << 30);
+        assert_eq!(peer.state.lock().unwrap().reserved, 16 << 30);
+        drop((first, second));
+        let mut passed =
+            hgl_ai_proto::build::StepSummary::new("compile", hgl_ai_proto::build::StepStatus::Pass);
+        passed.peak_bytes = Some(20 << 30);
+        host.record("demo", &passed);
+        let large = a.admit(1, "demo", &step, 2).unwrap().unwrap();
+        assert_eq!(host.state.lock().unwrap().reserved, 22 << 30);
+        assert!(b.take(11 << 30, false).is_none());
+        drop(large);
+        assert!(b.take(32 << 30, false).is_some());
+    }
+
+    #[test]
+    fn peer_rss_offsets_growth_only_and_old_ledgers_remain_conservative() {
+        let dir = tempfile::tempdir().unwrap();
+        let outgoing = shared_pool(dir.path());
+        let mut incoming = Host::with_ledger(
+            100,
+            || {
+                Ok(Capacity {
+                    bytes: 50,
+                    cores: 16,
+                })
+            },
+            true,
+            Some(Ledger::open(dir.path()).unwrap()),
+        );
+        Arc::get_mut(&mut incoming).unwrap().rss = |name| (name == "resident").then_some(60);
+        let old = outgoing.build().client(|| {});
+        let new = incoming.build().client(|| {});
+        let held = old.take(60, false).unwrap();
+        assert!(new.take(1, false).is_none());
+        held.registration().set("resident".into()).unwrap();
+        assert!(new.take(40, false).is_some());
+        assert!(new.take(41, false).is_none());
+        let path = &outgoing.ledger.as_ref().unwrap().path;
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "60\n");
+        std::fs::remove_file(details(path)).unwrap();
+        assert!(new.take(1, false).is_none());
+    }
+
+    #[test]
+    fn backfill_stops_at_the_age_bound_including_siblings() {
+        let host = Host::new(100, 16, true);
+        let a = host.build().client(|| {});
+        let b = host.build().client(|| {});
+        let first = a.take(60, false).unwrap();
+        let ask = |client: &Client, index, bytes, seconds| {
+            client.request(
+                &mut host.state.lock().unwrap(),
+                index,
+                bytes,
+                Duration::from_secs(seconds),
+                true,
+                |_| (1, bytes),
+            )
+        };
+        assert!(ask(&a, 1, 70, 1).is_none());
+        assert!(ask(&a, 2, 10, 120).is_some());
+        assert!(ask(&b, 0, 5, 121).is_none());
+        assert!(ask(&a, 3, 5, 122).is_none());
+        drop(first);
+        let head = ask(&a, 1, 70, 123).unwrap();
+        assert!(ask(&b, 0, 5, 124).is_some());
+        drop(head);
+    }
+
+    #[test]
+    fn session_lanes_keep_their_cap_and_cpu_share_and_cold_linux_falls_back_to_cap() {
+        let mut host = Host::new(64 << 30, 32, false);
+        Arc::get_mut(&mut host).unwrap().session_jobs = Some(8);
+        let a = host.build().client(|| {});
+        let b = host.build().client(|| {});
+        let held = a
+            .admit(0, "demo", &step("memory_per_job_mib=512"), 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(held.jobs, 8);
+        assert!(b.admit(0, "demo", &step(""), 1).unwrap().is_none());
+        drop(held);
+        let limited = b
+            .admit(
+                0,
+                "demo",
+                &step("memory_per_job_mib=512\njob_budget_mib=1024"),
+                1,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(limited.jobs, 2);
+        let cold = Host::new(64 << 30, 32, true);
+        let c = cold.build().client(|| {});
+        let _held = c.admit(0, "demo", &step(""), 1).unwrap().unwrap();
+        assert_eq!(cold.state.lock().unwrap().reserved, 40 << 30);
+    }
+
     #[test]
     fn waiting_steps_sample_again_at_dispatch() {
         let available = Arc::new(Mutex::new(Capacity { bytes: 5, cores: 2 }));
         let reading = available.clone();
-        let host = Host::with_ledger(100, move || Ok(*reading.lock().unwrap()), true, false, None);
+        let host = Host::with_ledger(100, move || Ok(*reading.lock().unwrap()), true, None);
         let blocked = host.build().client(|| {});
         let other = host.build().client(|| {});
         assert!(blocked.take(6, true).is_none());
@@ -572,7 +893,6 @@ mod tests {
                     })
                 },
                 false,
-                false,
                 Some(Ledger::open(dir).unwrap()),
             )
         };
@@ -625,7 +945,6 @@ mod tests {
                     cores: 8,
                 })
             },
-            false,
             false,
             Some(Ledger::open(dir).unwrap()),
         )

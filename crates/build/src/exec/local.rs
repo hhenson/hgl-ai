@@ -527,8 +527,8 @@ impl Local {
         let mut launch = self.launcher.start("step", &roots)?;
         if step.limit_slice {
             launch.limit_slice(&spec)?;
-            if let Some(nonce) = launch.nonce() {
-                let _ = step.slice.set(hgl_ai_cap::container::record_slice(nonce));
+            if let (Some(registration), Some(nonce)) = (&step.slice, launch.nonce()) {
+                registration.set(hgl_ai_cap::container::record_slice(nonce))?;
             }
         }
         let cmd = cmd(&mut launch)?;

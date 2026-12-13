@@ -238,6 +238,9 @@ pub struct Lane {
     high_water: Mutex<(usize, usize)>,
     /// Identical jobs share one execution (BUILD-26, hgl-ai#1662).
     admission: crate::admit::Policy,
+    /// Completed admission passes in [`lane_loop`]: advances after each pass records
+    /// queue state or dispatches a held job.
+    admission_passes: watch::Sender<u64>,
 }
 
 impl Lane {
@@ -296,6 +299,7 @@ impl Lane {
             return_delay: Mutex::new(RETURN_DELAY),
             high_water: Mutex::new((0, 0)),
             admission: crate::admit::Policy::default(),
+            admission_passes: watch::channel(0).0,
             logs,
             snapshot_root: None,
         }
@@ -511,6 +515,15 @@ impl Lane {
     /// The most jobs it has held, and handed back, at once since it started.
     pub fn queue_high_water(&self) -> (usize, usize) {
         *self.high_water.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Observe completed admission passes in [`lane_loop`].
+    pub fn admission_passes(&self) -> watch::Receiver<u64> {
+        self.admission_passes.subscribe()
+    }
+
+    fn note_admission_pass(&self) {
+        self.admission_passes.send_modify(|n| *n += 1);
     }
 
     /// Hold at most `n` jobs accepted and not started (at least one).
@@ -1659,14 +1672,21 @@ async fn lane_loop(
         }
         let held_max = lane.held_max.load(Ordering::SeqCst);
         // An incoming builder can pull the old queue before its first tool
-        // probe. Reconsider those deliveries once the lane is identifiable.
-        if awaiting_probe && tools_known(&lane.record(), &settings) {
-            awaiting_probe = false;
-            for h in held
-                .values_mut()
-                .filter(|h| !h.replay && h.submission.key.is_none())
-            {
-                h.submission = submit(&bus, &lane, &settings, &h.job, &starting).await;
+        // probe, or hit a retryable hub read timeout during submission. Reconsider
+        // those deliveries once the lane is identifiable, bounding retries so a
+        // persistent failure never blocks later jobs.
+        if tools_known(&lane.record(), &settings) {
+            let first_probe = std::mem::take(&mut awaiting_probe);
+            for h in held.values_mut().filter(|h| {
+                !h.replay && (h.submission.pending() || (first_probe && h.submission.key.is_none()))
+            }) {
+                let retries_left = if h.submission.pending() {
+                    h.submission.retries_left - 1
+                } else {
+                    SUBMIT_RETRIES
+                };
+                h.submission =
+                    submit(&bus, &lane, &settings, &h.job, &starting, retries_left).await;
             }
         }
         // A predecessor can register its slot before its admission CAS.
@@ -1692,7 +1712,7 @@ async fn lane_loop(
                 replay
                     .as_ref()
                     .or(order.first())
-                    .filter(|_| waiting.is_none())
+                    .filter(|&&seq| waiting.is_none() && !held[&seq].submission.pending())
             })
             .filter(|_| !paused);
         // A submission can see a drain before the next heartbeat, even while
@@ -1711,6 +1731,7 @@ async fn lane_loop(
             if let Some(why) = &waiting {
                 record_queued(&bus, &lane, &mut held, &places, why).await;
             }
+            lane.note_admission_pass();
             if !held.is_empty() && kept_at.elapsed() >= KEEPALIVE {
                 let by = tokio::time::Instant::now() + HUB_SIGNALS;
                 for h in held.values() {
@@ -1786,7 +1807,7 @@ async fn lane_loop(
                     let submission = if replay {
                         Submission::default()
                     } else {
-                        submit(&bus, &lane, &settings, &job, &starting).await
+                        submit(&bus, &lane, &settings, &job, &starting, SUBMIT_RETRIES).await
                     };
                     // A redelivery of a held job replaces it: the newer delivery is live.
                     held.insert(
@@ -1824,6 +1845,7 @@ async fn lane_loop(
             }
             continue;
         };
+        lane.note_admission_pass();
         let required_delivery = match crate::request::movement(&bus, &job.id).await {
             Ok(Some(m)) if !m.owns_delivery(&job, &lane.label, d.seq) => {
                 // The handoff may have followed an unconfirmed settlement.
@@ -1930,16 +1952,21 @@ async fn lane_loop(
             let snapshot =
                 crate::worktree::ConsumedSnapshot::of(lane.snapshot_root.as_deref(), &job);
             let d = Arc::new(d);
-            let renewed = Arc::new(Notify::new());
+            let (renew, mut early) = mpsc::channel::<tokio::sync::oneshot::Sender<()>>(1);
             let keep = {
-                let renewed = renewed.clone();
                 let d = d.clone();
                 tokio::spawn(async move {
                     loop {
-                        tokio::time::sleep(KEEPALIVE).await;
-                        if d.in_progress().await.is_ok() {
-                            renewed.notify_one();
+                        tokio::select! {
+                            _ = tokio::time::sleep(KEEPALIVE) => {}
+                            // A lost run subscription needs a fresh reader
+                            // sooner than the normal one-minute renewal.
+                            Some(resume) = early.recv() => {
+                                tokio::time::sleep(Duration::from_secs(1)).await;
+                                let _ = resume.send(());
+                            }
                         }
+                        let _ = d.in_progress().await;
                     }
                 })
             };
@@ -1969,7 +1996,7 @@ async fn lane_loop(
                             replay,
                             &run,
                             &at,
-                            &renewed,
+                            &renew,
                             &mut submission,
                         ))
                         .await
@@ -2235,6 +2262,8 @@ async fn reconcile_runs(
         };
         let s = &record.summary;
         if !orphan::active(s.status)
+            // Redelivery publishes the requested stop, including its receipt.
+            || store::cancelling(s)
             || record.completion.is_some()
             || timeout.is_some_and(|age| !orphan::overdue(s, now, age))
         {
@@ -2583,7 +2612,7 @@ async fn run_job(
     replay: bool,
     run: &Arc<Mutex<live::Run>>,
     enqueued: &str,
-    renewed: &Notify,
+    renew: &mpsc::Sender<tokio::sync::oneshot::Sender<()>>,
     submission: &mut Submission,
 ) -> JobOutcome {
     let mut meta = Meta {
@@ -2770,7 +2799,7 @@ async fn run_job(
         submission,
     ));
     let (result, requested) =
-        Box::pin(store::cancellable(bus, &job.id, &execution, renewed, work)).await;
+        Box::pin(store::cancellable(bus, &job.id, &execution, renew, work)).await;
     if let Some(reason) = requested {
         return JobOutcome::Publish(Box::new(driver::cancelled(result.unwrap_or(s0), &reason)));
     }
@@ -2825,6 +2854,10 @@ async fn execute_job(
                 s0,
                 store::missing_recipe(&job.repo, job.recipe_rev),
             ));
+        }
+        Err(e) if retryable_read(&e) => {
+            tracing::warn!("reading the recipe of {}: {e}; retrying", job.id);
+            return None;
         }
         Err(e) => return Some(driver::not_run(s0, format!("reading the recipe: {e}"))),
     };
@@ -3607,6 +3640,10 @@ enum Share {
     Pass,
 }
 
+/// Maximum loop-pass retries for a retryable hub read error during [`submit`], so a
+/// persistent error never wedges the oldest held job ahead of later work.
+const SUBMIT_RETRIES: u8 = 3;
+
 #[derive(Default)]
 struct Submission {
     key: Option<String>,
@@ -3614,9 +3651,16 @@ struct Submission {
     share: Option<Share>,
     starting: Option<watch::Sender<String>>,
     handover: Option<crate::admit::HandoverCheck>,
+    /// Remaining loop-pass retries after a retryable hub read timeout at intake;
+    /// once zero, queue publication and dispatch proceed normally.
+    retries_left: u8,
 }
 
 impl Submission {
+    fn pending(&self) -> bool {
+        self.retries_left > 0
+    }
+
     /// A slot holder that follows another job has finished claiming. Wake
     /// its subscribers now, naming the actual leader even if it ends before
     /// their next read. Later arrivals can read the admission directly.
@@ -3675,13 +3719,23 @@ async fn submit(
     settings: &Settings,
     job: &BuildJob,
     starting: &Starting,
+    retries_left: u8,
 ) -> Submission {
     use crate::admit;
     if !lane.admission.dedupe || job.verdict.is_some() || job.full {
         return Submission::default();
     }
-    let Ok(Some(stored)) = store::recipe_get(bus, &job.repo, job.recipe_rev).await else {
-        return Submission::default();
+    let stored = match store::recipe_get(bus, &job.repo, job.recipe_rev).await {
+        Ok(Some(stored)) => stored,
+        Ok(None) => return Submission::default(),
+        Err(e) if retryable_read(&e) => {
+            tracing::warn!(builder = %lane.label, "reading recipe for {}: {e}; retrying submission ({retries_left} left)", job.id);
+            return Submission {
+                retries_left,
+                ..Submission::default()
+            };
+        }
+        Err(_) => return Submission::default(),
     };
     let Some((identity, me)) = identity(lane, settings, job, &stored) else {
         return Submission::default();
@@ -3693,6 +3747,7 @@ async fn submit(
     };
     let draining = lane.outgoing().is_some();
     let mut handover = None;
+    let mut retry = 0;
     let share = if let Some(rx) = starting
         .get(&key)
         .filter(|rx| *rx.borrow() != job.id && rx.has_changed().is_ok())
@@ -3710,6 +3765,11 @@ async fn submit(
                 }
                 None
             }
+            Err(e) if retryable_read(&e) => {
+                tracing::warn!(builder = %lane.label, "reading admission for {}: {e}; retrying submission ({retries_left} left)", job.id);
+                retry = retries_left;
+                None
+            }
             Err(_) => None,
         }
     };
@@ -3719,6 +3779,7 @@ async fn submit(
         handover,
         share,
         starting: None,
+        retries_left: retry,
     }
 }
 
@@ -4079,6 +4140,9 @@ async fn record_queued(
             )
         };
         let h = held.get_mut(&seq).expect("a held job");
+        if h.submission.pending() {
+            continue;
+        }
         let place = (n, reason);
         if h.shown.as_ref() == Some(&place) {
             continue;
@@ -4152,6 +4216,15 @@ fn save_request(dir: &Path, job: &BuildJob) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", req.display()))
 }
 
+/// Transport failure on a hub read (not a permanent NATS error such as an invalid KV key
+/// or a permission violation).
+fn retryable_read(e: &store::StoreError) -> bool {
+    matches!(
+        e,
+        store::StoreError::Bus(hgl_ai_bus::BusError::Unreachable { .. })
+    )
+}
+
 /// The hub may recover or the competing writer may finish before the next attempt.
 fn transient(e: &store::StoreError) -> bool {
     matches!(
@@ -4207,13 +4280,42 @@ async fn finish(
     let mut concluded = admission.is_none();
     let mut to: Vec<_> = std::iter::once(&job.reply_to).chain(&job.notify).collect();
     let mut refused = Vec::new();
-    let mut pause = Duration::from_secs(1);
+    let mut pause = Duration::ZERO;
+    let mut sealed = run_kept;
+    let mut resolved = None;
     loop {
+        let deadline = std::time::Instant::now() + pause;
+        while std::time::Instant::now() < deadline {
+            if cancel.is_cancelled() {
+                return Settlement::Retry;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        pause = (pause * 2).clamp(Duration::from_secs(1), Duration::from_secs(30));
         // The verdict before the final run: a requester that sees the run ended finds its
         // verdict written (or refused).
         if !lane.await_wake(bus, cancel).await {
             return Settlement::Retry;
         }
+        if !sealed {
+            match Box::pin(store::begin_publication(bus, job, seq, s)).await {
+                Ok(replacement) => {
+                    resolved = replacement;
+                    if let Some(result) = &resolved
+                        && let Err(e) = store::write_builder_final(&dir, result, seq)
+                    {
+                        tracing::warn!("updating the saved result of {}: {e}", s.id);
+                    }
+                    sealed = true;
+                }
+                Err(e) if transient(&e) => {
+                    tracing::warn!("checking the stop request of {}: {e}; retrying", s.id);
+                    continue;
+                }
+                Err(e) => return Settlement::Lost(format!("checking stop request: {e}")),
+            }
+        }
+        let s = resolved.as_ref().unwrap_or(s);
         if let Some(key) = admission.as_deref().filter(|_| !concluded) {
             let mut hub = crate::admit::BusHub {
                 bus,
@@ -4291,14 +4393,6 @@ async fn finish(
             }
             to = left;
         }
-        let deadline = std::time::Instant::now() + pause;
-        while std::time::Instant::now() < deadline {
-            if cancel.is_cancelled() {
-                return Settlement::Retry;
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-        pause = (pause * 2).min(Duration::from_secs(30));
     }
 }
 
@@ -4480,13 +4574,9 @@ where
                 };
             #[cfg(not(target_os = "macos"))]
             let profiles = false;
-            let pool = driver::admission::Host::native(
-                profiles,
-                gib,
-                cfg.builder.step_reserve_gib.unwrap_or(24),
-                lane.runs.dir(),
-            )
-            .map_err(|e| err(&e))?;
+            let pool =
+                driver::admission::Host::native(profiles, gib, &cfg.builder, lane.runs.dir(), &lane.logs)
+                    .map_err(|e| err(&e))?;
             lane.step_pool = Some(pool);
         }
         out.push(Arc::new(lane));
@@ -5534,5 +5624,34 @@ mod tests {
         let start = Instant::now();
         assert_eq!(budget.run(std::future::pending::<()>()).await, None);
         assert_eq!(Instant::now() - start, HUB_SIGNALS);
+    }
+
+    #[test]
+    fn retryable_read_rejects_permanent_nats_errors() {
+        use hgl_ai_bus::BusError;
+        assert!(retryable_read(&store::StoreError::Bus(unanswered())));
+        assert!(!retryable_read(&store::StoreError::Bus(BusError::Nats(
+            "invalid bucket key \"bad key\"".into()
+        ))));
+        assert!(!retryable_read(&store::StoreError::Bus(BusError::Nats(
+            "permissions violation for subscription".into()
+        ))));
+        assert!(!retryable_read(&store::StoreError::Bus(
+            BusError::Conflict {
+                key: "recipe.demo".into(),
+                expected: 1,
+            }
+        )));
+        assert!(!retryable_read(&store::StoreError::Other("corrupt".into())));
+
+        let mut s = Submission {
+            retries_left: SUBMIT_RETRIES,
+            ..Submission::default()
+        };
+        for _ in 0..SUBMIT_RETRIES {
+            assert!(s.pending());
+            s.retries_left -= 1;
+        }
+        assert!(!s.pending());
     }
 }

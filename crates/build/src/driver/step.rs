@@ -191,7 +191,10 @@ impl StepContext<'_> {
         st.log_bytes = std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0);
         st.status = if r.stopped {
             StepStatus::Stopped
-        } else if r.error.as_deref() == Some(crate::store::CARGO_CACHE_MISS) {
+        } else if matches!(
+            r.error.as_deref(),
+            Some(crate::store::CARGO_CACHE_MISS | hgl_ai_proto::build::HOST_OOM)
+        ) {
             StepStatus::NotRun
         } else if r.error.is_none() && r.exit == Some(0) && r.limit.is_none() {
             StepStatus::Pass

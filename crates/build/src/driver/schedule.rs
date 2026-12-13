@@ -1,10 +1,10 @@
 //! The coordinator owns progress and cancellation. Workers own one log and its artifacts.
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::sync::mpsc;
+use std::sync::{Mutex, mpsc};
 use std::time::Instant;
 
-use hgl_ai_proto::build::{StepStatus, StepSummary, Summary};
+use hgl_ai_proto::build::{BuildStatus, HOST_OOM, StepStatus, StepSummary, Summary};
 use hgl_ai_proto::utc_now_stamp;
 
 use super::Driven;
@@ -121,7 +121,11 @@ impl<'a> Schedule<'a> {
                 .rev()
                 .filter_map(|&dep| self.slots[dep].summary.as_ref())
                 .find(|s| s.status != StepStatus::Pass);
-            match (ctx.prepare(index, step), failed_dep) {
+            let spec = ctx.prepare(index, step);
+            if child.is_cancelled() && !external.is_cancelled() {
+                return false;
+            }
+            match (spec, failed_dep) {
                 (Err(HostError::Unreachable(_)), _) => {
                     self.unreachable = true;
                     child.cancel();
@@ -143,6 +147,7 @@ impl<'a> Schedule<'a> {
                         st.status = StepStatus::Stopped;
                         st.reason = Some("stopped before it started".into());
                     }
+                    _ if child.is_cancelled() => return false,
                     // Not run, and unlike a missing need it stops nothing (hgl-ai#1842).
                     Some(why) => {
                         st.status = StepStatus::NotRun;
@@ -169,8 +174,8 @@ impl<'a> Schedule<'a> {
         let (mut spec, mut st) = slot.prepared.take().expect("prepared step");
         if let Some(permit) = &permit {
             st.admission_wait_ms = slot.waiting.map(|start| start.elapsed().as_millis() as u64);
-            permit.free.bound_jobs(slot.step, &mut spec.env);
-            spec.slice = permit.slice.clone();
+            super::capacity::bound_jobs(permit.jobs, &mut spec.env);
+            spec.slice = Some(permit.registration());
         }
         slot.summary = Some(st.clone());
         Dispatch {
@@ -205,7 +210,20 @@ impl<'a> Schedule<'a> {
             }
             groups.push(slot.step.cargo_group.as_deref().unwrap_or("default"));
         }
-        let mut blocked = None;
+        // Share this look's idle cores among distinct ready groups. Recompute
+        // after each dispatch with the preceding grant already charged.
+        let initial = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.summary.is_none() && !s.plan.is_skipped())
+            .take_while(|(_, s)| s.step.parallel_safe)
+            .filter(|(i, _)| self.ready(*i, false))
+            .map(|(_, s)| s.step.cargo_group.as_deref().unwrap_or("default"))
+            .filter(|g| !groups.contains(g))
+            .collect::<std::collections::HashSet<_>>();
+        let starting = initial.len().min(width - running).max(1);
+        let mut blocked = false;
         let mut earlier_pending = false;
         for i in 0..self.slots.len() {
             let slot = &self.slots[i];
@@ -234,63 +252,31 @@ impl<'a> Schedule<'a> {
             let Some((policy, client)) = admission else {
                 return Ok(self.dispatch(i, None));
             };
-            // Darwin has no MemAvailable or cgroup RSS. Keep the entire
-            // kill limit reserved through the last profile sweep.
-            let bytes = if policy.host.profiles
-                || (cfg!(target_os = "macos") && !policy.host.allows_slices)
-            {
-                step.memcap_bytes().max(step.job_bytes())
-            } else {
-                step.job_bytes()
-            };
-            if bytes > policy.host.total {
-                let (_, mut st) = self.slots[i].prepared.take().unwrap();
-                st.log = None;
-                st.status = StepStatus::NotRun;
-                st.reason = Some(format!(
-                    "requests {} bytes, host step budget is {} bytes",
-                    bytes, policy.host.total
-                ));
-                self.slots[i].summary = Some(st);
-                if !ctx.opts.keep_going || ctx.opts.gate {
-                    self.stop_after(format!("{} did not run", step.name), child);
-                }
-                return Err(Idle::Retry);
-            }
             self.slots[i].waiting.get_or_insert_with(Instant::now);
-            let shares = if policy.host.profiles && step.parallel_safe {
-                let mut pending = groups.clone();
-                for (j, s) in self.slots.iter().enumerate().skip(i) {
-                    if s.summary.is_some() || s.plan.is_skipped() {
-                        continue;
+            match client.admit(i, &ctx.recipe.repo, step, starting) {
+                Ok(Some(permit)) => return Ok(self.dispatch(i, Some(permit))),
+                Ok(None) => blocked = true,
+                Err(bytes) => {
+                    let (_, mut st) = self.slots[i].prepared.take().unwrap();
+                    st.log = None;
+                    st.status = StepStatus::NotRun;
+                    st.reason = Some(format!(
+                        "requests {} bytes, host step budget is {} bytes",
+                        bytes, policy.host.total
+                    ));
+                    self.slots[i].summary = Some(st);
+                    if !ctx.opts.keep_going || ctx.opts.gate {
+                        self.stop_after(format!("{} did not run", step.name), child);
                     }
-                    if !s.step.parallel_safe || pending.len() == width {
-                        break;
-                    }
-                    let group = s.step.cargo_group.as_deref().unwrap_or("default");
-                    if self.ready(j, false) && !pending.contains(&group) {
-                        pending.push(group);
-                    }
+                    return Err(Idle::Retry);
                 }
-                pending.len().saturating_sub(groups.len()).max(1)
-            } else {
-                1
-            };
-            if let Some(permit) = client.take_step(bytes, false, shares) {
-                return Ok(self.dispatch(i, Some(permit)));
             }
-            blocked.get_or_insert((i, bytes, shares));
             // Width one preserves recipe order even when the host is full.
             if width == 1 || !step.parallel_safe {
                 break;
             }
         }
-        if let Some((index, bytes, shares)) = blocked {
-            if running == 0
-                && let Some(permit) = admission.unwrap().1.take_step(bytes, true, shares)
-            {
-                return Ok(self.dispatch(index, Some(permit)));
-            }
+        if blocked {
             return Err(Idle::Wait);
         }
         Err(if running == 0 { Idle::Done } else { Idle::Wait })
@@ -315,19 +301,41 @@ impl<'a> Schedule<'a> {
         cancel.cancel();
     }
 
-    fn finished(&mut self, index: usize, done: Completion, opts: &super::Options, cancel: &Cancel) {
+    fn finished(&mut self, index: usize, done: Completion, ctx: &StepContext<'_>, cancel: &Cancel) {
+        let opts = ctx.opts;
+        if let Some(policy) = &opts.admission {
+            policy.host.record(&ctx.recipe.repo, &done.summary);
+        }
+        let stop = done.stop_reason(opts);
         let mut st = done.summary;
         if done.unreachable {
             self.unreachable = true;
             cancel.cancel();
-        } else if opts.gate && st.status == StepStatus::Fail {
-            self.stop_after("earlier failure".into(), cancel);
-        } else if (!opts.keep_going || opts.gate) && st.status != StepStatus::Pass {
-            self.stop_after(format!("{} did not pass", st.name), cancel);
+        } else if let Some(reason) = stop {
+            if reason == HOST_OOM {
+                self.summary.reason = Some(reason.clone());
+            }
+            self.stop_after(reason, cancel);
         }
         (st.errors, st.warnings) = self.findings[index].add(&st.name, done.parsed);
         self.slots[index].summary = Some(st);
         Collect::fill_ordered(&self.findings, &mut self.summary);
+    }
+}
+
+impl Completion {
+    // Only a final worker outcome (after any retries) can stop its siblings.
+    fn stop_reason(&self, opts: &super::Options) -> Option<String> {
+        let st = &self.summary;
+        if st.status == StepStatus::NotRun && st.reason.as_deref() == Some(HOST_OOM) {
+            Some(HOST_OOM.into())
+        } else if opts.gate && st.status == StepStatus::Fail {
+            Some("earlier failure".into())
+        } else if (!opts.keep_going || opts.gate) && st.status != StepStatus::Pass {
+            Some(format!("{} did not pass", st.name))
+        } else {
+            None
+        }
     }
 }
 
@@ -370,6 +378,9 @@ pub(super) fn run(
     let child = Cancel::default();
     let forward = child.clone();
     let _hook = external.hook(move || forward.cancel());
+    // Serialize the launch decision with delivery of a stopping completion.
+    // Neither preparation nor a potentially blocking progress callback holds this lock.
+    let closing = &Mutex::new(false);
     std::thread::scope(|scope| {
         let _on_unwind = CancelOnUnwind(&child);
         let child = &child;
@@ -413,7 +424,7 @@ pub(super) fn run(
             if let Some((index, result, permit)) = event {
                 running -= 1;
                 let done = result.unwrap_or_else(|panic| resume_unwind(panic));
-                state.finished(index, done, ctx.opts, child);
+                state.finished(index, done, ctx, child);
                 drop(permit);
                 if !state.unreachable {
                     state.publish(progress);
@@ -428,8 +439,15 @@ pub(super) fn run(
             else {
                 continue;
             };
-            state.publish(progress);
-            // Progress may block for wake, or request an external stop.
+            if !*closing.lock().unwrap() {
+                state.publish(progress);
+            }
+            let guard = closing.lock().unwrap();
+            if *guard {
+                // Let the queued completion choose the skip reason.
+                state.slots[index].summary = None;
+                continue;
+            }
             if external.is_cancelled() {
                 st.status = StepStatus::Stopped;
                 st.reason = Some("stopped before it started".into());
@@ -438,10 +456,13 @@ pub(super) fn run(
             }
 
             let step = state.slots[index].step;
+            st.start_offset_ms = Some(started.elapsed().as_millis() as u64);
+            state.slots[index].summary = Some(st.clone());
             if width == 1 {
+                drop(guard);
                 let done = ctx.execute(step, spec, st, child);
+                state.finished(index, done, ctx, child);
                 drop(permit);
-                state.finished(index, done, ctx.opts, child);
                 if !state.unreachable {
                     state.publish(progress);
                 }
@@ -452,7 +473,17 @@ pub(super) fn run(
                         catch_unwind(AssertUnwindSafe(|| ctx.execute(step, spec, st, child)));
                     // Only reuse this worker's capacity after the coordinator
                     // has observed its verdict, including any fail-fast stop.
-                    let _ = tx.send(Some((index, done, permit)));
+                    let stop = done
+                        .as_ref()
+                        .map_or(true, |d| d.unreachable || d.stop_reason(ctx.opts).is_some());
+                    {
+                        let mut guard = closing.lock().unwrap();
+                        *guard |= stop;
+                        let _ = tx.send(Some((index, done, permit)));
+                    }
+                    if stop {
+                        child.cancel();
+                    }
                 });
                 running += 1;
             }
@@ -460,7 +491,11 @@ pub(super) fn run(
     });
     state.snapshot();
     if !state.unreachable {
-        state.summary.status = overall(&state.summary.steps);
+        state.summary.status = if state.summary.reason.as_deref() == Some(HOST_OOM) {
+            BuildStatus::NotRun
+        } else {
+            overall(&state.summary.steps)
+        };
         state.summary.ended_at = Some(utc_now_stamp());
     }
     Driven {

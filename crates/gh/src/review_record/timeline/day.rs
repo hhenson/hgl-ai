@@ -60,6 +60,7 @@ pub struct DayReport {
     pub unread: Vec<String>,
     pub rows: Vec<Row>,
     pub slowest: Vec<Slow>,
+    pub admission: Option<hgl_ai_build::store::AdmissionStats>,
 }
 
 fn at(timeline: &Timeline, stage: Stage) -> Option<DateTime<Utc>> {
@@ -145,6 +146,7 @@ pub(super) fn report(
         unread,
         rows,
         slowest,
+        admission: None,
     }
 }
 
@@ -167,6 +169,12 @@ impl DayReport {
         }
         if !self.unread.is_empty() {
             write!(out, " Not readable: {}.", self.unread.join(", ")).expect("a string");
+        }
+        if let Some(stats) = &self.admission {
+            let wait = stats
+                .median_admission_wait_ms
+                .map_or_else(|| "unknown".into(), |n| format!("{n} ms"));
+            write!(out, "\nThe builder recorded {} runs with “host out of memory”. Median step admission wait was {wait}.", stats.host_oom).expect("a string");
         }
         if self.small + self.rest == 0 {
             out.push('\n');

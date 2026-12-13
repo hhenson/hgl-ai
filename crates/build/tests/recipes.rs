@@ -20,6 +20,17 @@ fn every_recipe_here_validates() {
     assert!(n >= 3, "{n} recipes");
 }
 
+#[test]
+fn compiler_jobs_leave_room_under_the_kill_limit() {
+    let r = Recipe::parse(include_str!("../../../recipes/hgl-compiler.toml")).unwrap();
+    for name in ["test", "clippy", "sdk-plain", "sdk-sanitize"] {
+        let step = r.steps.iter().find(|s| s.name == name).unwrap();
+        let budget = step.job_budget_mib.unwrap();
+        assert!((u64::from(budget) << 20) < step.memcap_bytes(), "{name}");
+        assert!(budget >= step.memory_per_job_mib.unwrap(), "{name}");
+    }
+}
+
 fn hgraph() -> Recipe {
     let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../recipes/hgraph.toml");
     Recipe::parse(&std::fs::read_to_string(p).unwrap()).unwrap()

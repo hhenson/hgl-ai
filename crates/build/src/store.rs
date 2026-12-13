@@ -327,6 +327,39 @@ pub async fn cancel_queued(bus: &Bus, id: &str) -> Result<Summary, StoreError> {
 }
 
 const CANCELLING: &str = "cancellation requested: ";
+const FINISHING: &str = "publishing build result";
+
+/// Serialize a stop with the start of final publication. No verdict, admission
+/// result or completion may escape before this CAS. A pending stop wins even
+/// when the watcher lost the race to the last step or the builder restarted.
+pub(crate) async fn begin_publication(
+    bus: &Bus,
+    job: &BuildJob,
+    seq: u64,
+    result: &Summary,
+) -> Result<Option<Summary>, StoreError> {
+    let Some((mut run, revision)) = run_revision(bus, &job.id).await? else {
+        return Ok(None);
+    };
+    if run.status != BuildStatus::Running
+        || run.host != result.host
+        || run.reason.as_deref() == Some(FINISHING)
+    {
+        return Ok(None);
+    }
+    if let Some(reason) = stop_reason(&run) {
+        // A previous publisher's durable completion always wins on replay.
+        if let Some((committed, _)) = completion_result(bus, &result.host, job, seq).await? {
+            return Ok(Some(committed));
+        }
+        return Ok(Some(crate::driver::cancelled(result.clone(), reason)));
+    }
+    if crate::request::owns_delivery(bus, job, &result.host, seq).await? {
+        run.reason = Some(FINISHING.into());
+        run_update_revision(bus, &run, revision).await?;
+    }
+    Ok(None)
+}
 
 /// Accept only known, bounded stop reasons from the mutable run record.
 pub fn requested_stop(reason: &str) -> bool {
@@ -334,7 +367,7 @@ pub fn requested_stop(reason: &str) -> bool {
         .strip_prefix("cancelled by ")
         .is_some_and(|s| Seat::new(s).is_ok())
         || reason
-            .strip_prefix("superseded by head ")
+            .strip_prefix("superseded by a Ready at ")
             .is_some_and(|h| h.len() == 12 && h.bytes().all(|c| c.is_ascii_hexdigit()))
 }
 
@@ -353,19 +386,22 @@ pub async fn cancellable<T>(
     bus: &Bus,
     id: &str,
     stop: &crate::exec::Cancel,
-    renewed: &tokio::sync::Notify,
+    renew: &tokio::sync::mpsc::Sender<tokio::sync::oneshot::Sender<()>>,
     execution: impl Future<Output = T>,
 ) -> (T, Option<String>) {
     tokio::pin!(execution);
-    // Rearm a broken subscription on the next successful delivery renewal
-    // or foreground progress write. The first event includes the latest value.
+    // Ask the job's keepalive for an early renewal on a broken subscription.
+    // The first event includes the latest value.
     let requested = async {
         loop {
             match bus.wait_run(id, cancelling).await {
                 Ok(s) => break stop_reason(&s).map(str::to_owned),
                 Err(e) => {
                     tracing::warn!(id, "watching cancellation: {e}");
-                    renewed.notified().await;
+                    let (resume, ready) = tokio::sync::oneshot::channel();
+                    if renew.send(resume).await.is_err() || ready.await.is_err() {
+                        return None;
+                    }
                 }
             }
         }
@@ -373,7 +409,9 @@ pub async fn cancellable<T>(
     tokio::select! {
         biased;
         reason = Box::pin(requested) => {
-            stop.cancel();
+            if reason.is_some() {
+                stop.cancel();
+            }
             (execution.await, reason)
         }
         result = &mut execution => (result, None),
@@ -399,8 +437,16 @@ pub async fn cancel(
                 "not allowed to cancel build {id}"
             )));
         }
-        if cancelling(&s) || s.status == BuildStatus::Cancelled {
+        if cancelling(&s) {
             return Ok(s);
+        }
+        if s.status == BuildStatus::Running {
+            if !s.builder_job {
+                return Err(StoreError::Other(format!("build {id} is a foreground run")));
+            }
+            if s.reason.as_deref() == Some(FINISHING) {
+                return Err(StoreError::Other(format!("build {id} has already ended")));
+            }
         }
         let result = if s.status == BuildStatus::Running
             && let Some(reason) = running_reason
@@ -473,17 +519,14 @@ pub async fn run_revision(bus: &Bus, id: &str) -> Result<Option<(Summary, u64)>,
 /// the execution owner sees it. The CAS also covers a request in flight.
 async fn progress_revision(bus: &Bus, id: &str) -> Result<Option<u64>, StoreError> {
     match run_revision(bus, id).await? {
-        Some((s, _)) if cancelling(&s) || s.status.is_final() => Ok(None),
+        Some((s, _))
+            if cancelling(&s) || s.status.is_final() || s.reason.as_deref() == Some(FINISHING) =>
+        {
+            Ok(None)
+        }
         Some((_, revision)) => Ok(Some(revision)),
         None => Ok(Some(0)),
     }
-}
-
-pub async fn foreground_progress(bus: &Bus, s: &Summary) -> Result<(), StoreError> {
-    if let Some(revision) = progress_revision(bus, &s.id).await? {
-        run_update(bus, s, revision).await?;
-    }
-    Ok(())
 }
 
 /// Put `run.<id>` (the bounded copy); a final one also trims to [`RUN_RETENTION`].
@@ -1090,6 +1133,82 @@ pub async fn trim(bus: &Bus, keep: usize) -> Result<usize, StoreError> {
 
 pub async fn run_get(bus: &Bus, id: &str) -> Result<Option<Summary>, StoreError> {
     Ok(run_revision(bus, id).await?.map(|(run, _)| run))
+}
+
+/// Measurements for actual executions in the retained run records (BUILD-7).
+#[derive(Default, Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct AdmissionStats {
+    pub host_oom: usize,
+    pub median_admission_wait_ms: Option<u64>,
+}
+
+#[derive(Default)]
+pub struct AdmissionSamples {
+    host_oom: usize,
+    waits: Vec<u64>,
+}
+
+impl AdmissionSamples {
+    pub fn record(
+        &mut self,
+        s: &Summary,
+        include: impl FnOnce(chrono::DateTime<chrono::Utc>) -> bool,
+    ) {
+        if !s.builder_job
+            || s.reused.is_some()
+            || !s.status.is_final()
+            || !s
+                .ended_at
+                .as_deref()
+                .and_then(hgl_ai_proto::parse_stamp)
+                .is_some_and(include)
+        {
+            return;
+        }
+        if s.status == BuildStatus::NotRun
+            && s.reason.as_deref() == Some(hgl_ai_proto::build::HOST_OOM)
+        {
+            self.host_oom += 1;
+        }
+        self.waits
+            .extend(s.steps.iter().filter_map(|step| step.admission_wait_ms));
+    }
+
+    pub fn finish(self) -> AdmissionStats {
+        let Self {
+            host_oom,
+            mut waits,
+        } = self;
+        waits.sort_unstable();
+        let n = waits.len();
+        AdmissionStats {
+            host_oom,
+            median_admission_wait_ms: (n > 0).then(|| waits[(n - 1) / 2].midpoint(waits[n / 2])),
+        }
+    }
+}
+
+pub async fn admission_stats(
+    bus: &Bus,
+    include: impl Fn(chrono::DateTime<chrono::Utc>) -> bool,
+) -> Result<AdmissionStats, BusError> {
+    use futures::{StreamExt, TryStreamExt};
+    let keys = bus.build_keys("run.").await?;
+    let mut reads = futures::stream::iter(keys.into_iter().map(|key| async move {
+        let entry = bus.build_get(&key).await?;
+        Ok::<_, BusError>((key, entry))
+    }))
+    .buffer_unordered(16);
+    let mut samples = AdmissionSamples::default();
+    while let Some((key, entry)) = reads.try_next().await? {
+        if let Some(entry) = entry
+            && let Ok(s) = serde_json::from_slice::<Summary>(&entry.value)
+            && run_key(&s.id) == key
+        {
+            samples.record(&s, &include);
+        }
+    }
+    Ok(samples.finish())
 }
 
 /// Recent runs, newest first: at most `limit`, of `repo` if given, failed ones only if
