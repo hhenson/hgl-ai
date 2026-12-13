@@ -331,9 +331,9 @@ async fn local_doctor_with_host_credential_skips_fleet_buckets() {
     let installed = hub.dir.0.join("hub.token");
     std::fs::remove_file(&installed).unwrap();
     let override_path = hub.dir.0.join("agent.cred");
-    std::fs::write(&override_path, host).unwrap();
+    std::fs::write(&override_path, &host).unwrap();
     std::fs::set_permissions(&override_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let doctor = |use_override: bool| {
+    let doctor = |hub: &Hub, use_override: bool| {
         let mut cmd = hub.cmd(&["--json", "doctor", "--local"]);
         if use_override {
             cmd.env(hgl_ai_config::CREDENTIAL_ENV, "~/agent.cred");
@@ -356,9 +356,16 @@ async fn local_doctor_with_host_credential_skips_fleet_buckets() {
         check("hub").clone()
     };
 
-    let missing = doctor(true);
+    let missing = doctor(&hub, true);
     assert_eq!(missing["level"], "fail", "{missing}");
     assert!(missing["detail"].as_str().unwrap().contains(&durable));
+    let fix = missing["fix"].as_str().unwrap();
+    assert!(
+        fix.contains("hub admin")
+            && fix.contains("hgl-ai init")
+            && fix.contains("on the hub with its server configuration"),
+        "{fix}"
+    );
 
     let js = nats_for(&hub, &admin).await;
     let stream = js.get_stream(ORDERS).await.unwrap();
@@ -371,9 +378,10 @@ async fn local_doctor_with_host_credential_skips_fleet_buckets() {
         })
         .await
         .unwrap();
-    let wrong = doctor(true);
+    let wrong = doctor(&hub, true);
     assert_eq!(wrong["level"], "fail", "{wrong}");
     assert!(wrong["detail"].as_str().unwrap().contains(&durable));
+    assert_eq!(wrong["fix"], missing["fix"]);
     stream.delete_consumer(&durable).await.unwrap();
 
     let bus = Bus::connect_with(&hub.url, parse_credential(&admin).unwrap())
@@ -387,9 +395,38 @@ async fn local_doctor_with_host_credential_skips_fleet_buckets() {
             .await
             .unwrap();
     }
-    assert_eq!(doctor(true)["level"], "ok");
+    assert_eq!(doctor(&hub, true)["level"], "ok");
     std::fs::rename(&override_path, &installed).unwrap();
-    assert_eq!(doctor(false)["level"], "ok");
+    assert_eq!(doctor(&hub, false)["level"], "ok");
+    let mut cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
+    cfg.host = "other".into();
+    cfg.save(&hub.config).unwrap();
+    let mismatch = doctor(&hub, false);
+    assert_eq!(mismatch["level"], "fail");
+    assert!(
+        mismatch["fix"]
+            .as_str()
+            .unwrap()
+            .contains("other-host credential")
+    );
+
+    let single = Hub::start_users("host-single", &host, &Auth::Users(&registry)).unwrap();
+    std::fs::set_permissions(
+        single.dir.0.join("hub.token"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    let layout = doctor(&single, false);
+    assert_eq!(layout["level"], "fail");
+    assert!(
+        layout["fix"]
+            .as_str()
+            .unwrap()
+            .contains("one account per role")
+    );
+    for check in [mismatch, layout] {
+        assert!(!check["fix"].as_str().unwrap().contains("hgl-ai init"));
+    }
     let info = stream.consumer_info(&durable).await.unwrap();
     assert_eq!(
         (
