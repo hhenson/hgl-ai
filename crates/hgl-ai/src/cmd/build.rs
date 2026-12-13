@@ -503,6 +503,33 @@ fn log_root(arg: Option<PathBuf>, cfg: Option<&Config>) -> PathBuf {
     std::path::absolute(&r).unwrap_or(r)
 }
 
+/// The local executor root for foreground `build run` (hgl-ai#1963):
+/// - Inside a task turn (`HGL_AI_TASK_DIR`), keep local builder state (such as
+///   verified `[[source]]` archives) inside the task directory rather than the
+///   host builder's `<work_root>/builder`, which Seatbelt and seat sandboxes
+///   deny writing.
+/// - Inside a Seatbelt sandbox without `HGL_AI_TASK_DIR`, fall back to a
+///   directory under the writable build directory.
+/// - Outside a task and unconfined, keep `<work_root>/builder`.
+fn local_builder_root(
+    task: Option<&Path>,
+    build: &Path,
+    cfg: Option<&Config>,
+    confined: bool,
+) -> PathBuf {
+    if let Some(task) = task {
+        let dir = task.join("builder");
+        return std::path::absolute(&dir).unwrap_or(dir);
+    }
+    if confined {
+        return build.join("hgl-ai-builder");
+    }
+    let work_root = cfg
+        .and_then(|c| c.work_root().ok())
+        .unwrap_or_else(|| data_dir(None).join("work"));
+    work_root.join("builder")
+}
+
 fn requester(cfg: Option<&Config>) -> String {
     std::env::var("HGL_AI_SEAT")
         .ok()
@@ -1059,12 +1086,9 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         base_sha: None,
         slot: false,
     };
-    let work_root = cfg
-        .as_ref()
-        .and_then(|c| c.work_root().ok())
-        .unwrap_or_else(|| data_dir(None).join("work"));
+    let confined = hgl_ai_seatbelt::probe::is_confined().unwrap_or(false);
     let exec = Local::new(
-        work_root.join("builder"),
+        local_builder_root(task.as_deref(), &build, cfg.as_ref(), confined),
         cfg.as_ref()
             .map(|c| c.builder.sdk.clone())
             .unwrap_or_default(),
@@ -3634,5 +3658,32 @@ mod tests {
         )
         .await;
         assert!(timed.is_err());
+    }
+
+    #[test]
+    fn local_builder_root_uses_task_dir_or_confined_build_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let host_work = dir.path().join("host-work");
+        let task = host_work.join("w47/demo-1");
+        let build = dir.path().join("custom-build");
+        let mut cfg = Config::new("fixture");
+        cfg.paths.work_root = host_work.display().to_string();
+
+        assert_eq!(
+            local_builder_root(Some(&task), &build, Some(&cfg), true),
+            task.join("builder")
+        );
+        assert_eq!(
+            local_builder_root(Some(&task), &build, Some(&cfg), false),
+            task.join("builder")
+        );
+        assert_eq!(
+            local_builder_root(None, &build, Some(&cfg), true),
+            build.join("hgl-ai-builder")
+        );
+        assert_eq!(
+            local_builder_root(None, &build, Some(&cfg), false),
+            host_work.join("builder")
+        );
     }
 }

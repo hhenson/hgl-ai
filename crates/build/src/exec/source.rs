@@ -179,6 +179,18 @@ fn open_dir(path: &Path) -> Result<Fd, String> {
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// Open the legacy doubled archive cache (`<sources>/sources/archives`) beside
+/// `archives` (`<sources>/archives`), if present as real directories, without
+/// following links or creating anything (hgl-ai#1963).
+fn open_legacy_archives(archives: &Path) -> Option<Fd> {
+    if archives.file_name() != Some(std::ffi::OsStr::new("archives")) {
+        return None;
+    }
+    let sources = open_dir(archives.parent()?).ok()?;
+    let nested = rustix::fs::openat(&sources, "sources", DIR, rustix::fs::Mode::empty()).ok()?;
+    rustix::fs::openat(&nested, "archives", DIR, rustix::fs::Mode::empty()).ok()
+}
+
 /// The file type of `name` in `dir`, not following a link; `None` when absent.
 fn kind(dir: &Fd, name: &str) -> Result<Option<rustix::fs::FileType>, String> {
     use rustix::fs::{AtFlags, FileType, statat};
@@ -644,6 +656,7 @@ pub(crate) fn stage(
         .map(open_dir)
         .transpose()
         .map_err(|e| format!("the archive cache: {e}"))?;
+    let legacy_archives_fd = archives.and_then(open_legacy_archives);
     for s in wanted {
         if cancel.is_cancelled() {
             return Err("stopped".into());
@@ -655,7 +668,19 @@ pub(crate) fn stage(
             let ex = runs.create()?;
             let result = (|| {
                 let how = match &archives_fd {
-                    Some(a) => cached_archive(s, a, &ex, &log)?,
+                    Some(a) => match cached_archive(s, a, &ex, &log)? {
+                        Some(how) => Some(how),
+                        None => match &legacy_archives_fd {
+                            Some(legacy) => {
+                                let hit = cached_archive(s, legacy, &ex, &log)?;
+                                if hit.is_some() {
+                                    keep_archive(&ex, a, &s.sha256)?;
+                                }
+                                hit
+                            }
+                            None => None,
+                        },
+                    },
                     None => None,
                 };
                 let how = match how {
@@ -793,9 +818,9 @@ impl Runs for PlainRuns {
     }
 }
 
-/// The unconfined modes' archive cache under `root` (`sources/archives`).
-pub(crate) fn archive_dir(root: &Path) -> Result<PathBuf, String> {
-    let archives = root.join("sources").join("archives");
+/// The unconfined modes' archive cache under `sources` (`<sources>/archives`).
+pub(crate) fn archive_dir(sources: &Path) -> Result<PathBuf, String> {
+    let archives = sources.join("archives");
     std::fs::create_dir_all(&archives).map_err(|e| format!("{}: {e}", archives.display()))?;
     Ok(archives)
 }
@@ -931,7 +956,7 @@ mod tests {
 
     fn fixture() -> Fixture {
         let dir = tempfile::tempdir().unwrap();
-        let archives = archive_dir(dir.path()).unwrap();
+        let archives = archive_dir(&dir.path().join("sources")).unwrap();
         let runs = dir.path().join("runs");
         let shared = dir.path().join("shared");
         let logs = dir.path().join("logs");
@@ -1123,6 +1148,68 @@ mod tests {
             log(&f)
         );
         assert_eq!(fs::read(f.archives.join(sum(ARCHIVE))).unwrap(), ARCHIVE);
+    }
+
+    /// hgl-ai#1963: upgrading from the doubled `<sources>/sources/archives` cache reuses
+    /// and verifies existing archives offline, promotes them into `<sources>/archives`,
+    /// rejects tampered copies, and refuses symlinks along the legacy path.
+    #[test]
+    fn a_legacy_doubled_archive_cache_is_verified_and_promoted_offline() {
+        let f = fixture();
+        let legacy = f.dir.path().join("sources/sources/archives");
+        fs::create_dir_all(&legacy).unwrap();
+        let digest = sum(ARCHIVE);
+        fs::write(legacy.join(&digest), ARCHIVE).unwrap();
+
+        let seen = RefCell::new(Vec::new());
+        let mut offline = |cmd: &Command, log: &Path, run: &Path, phase: Phase| match phase {
+            Phase::Download => {
+                seen.borrow_mut().push(phase);
+                fs::write(log, "offline\n").unwrap();
+                StepRun {
+                    exit: Some(22),
+                    ..StepRun::default()
+                }
+            }
+            _ => scripted(ARCHIVE, &seen)(cmd, log, run, phase),
+        };
+        let (env, _claim) = per_build(&f, "upgrade-ok", &mut offline).unwrap();
+        assert_eq!(*seen.borrow(), [Phase::List, Phase::Extract]);
+        assert_eq!(
+            fs::read_to_string(Path::new(&env[0].1).join("date-3.0.4/CMakeLists.txt")).unwrap(),
+            "project(date)\n"
+        );
+        assert_eq!(fs::read(f.archives.join(&digest)).unwrap(), ARCHIVE);
+
+        // Tampered legacy archive is rejected, removed, and never promoted.
+        fs::remove_file(f.archives.join(&digest)).unwrap();
+        fs::write(legacy.join(&digest), b"tampered").unwrap();
+        seen.borrow_mut().clear();
+        let err = per_build(&f, "upgrade-bad", &mut offline)
+            .err()
+            .expect("tampered legacy archive must fail offline");
+        assert!(err.contains("download:"), "{err}");
+        assert_eq!(*seen.borrow(), [Phase::Download]);
+        assert!(!f.archives.join(&digest).exists());
+        assert!(!legacy.join(&digest).exists());
+
+        // A symlinked legacy `sources` directory is never followed.
+        let outside = f.dir.path().join("outside/archives");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join(&digest), ARCHIVE).unwrap();
+        fs::remove_dir_all(f.dir.path().join("sources/sources")).unwrap();
+        std::os::unix::fs::symlink(
+            f.dir.path().join("outside"),
+            f.dir.path().join("sources/sources"),
+        )
+        .unwrap();
+        seen.borrow_mut().clear();
+        let err = per_build(&f, "upgrade-link", &mut offline)
+            .err()
+            .expect("symlinked legacy cache must be ignored");
+        assert!(err.contains("download:"), "{err}");
+        assert_eq!(*seen.borrow(), [Phase::Download]);
+        assert!(!f.archives.join(&digest).exists());
     }
 
     /// hgl-ai#863 review 5853: two live builds share one build directory (foreground

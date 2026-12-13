@@ -3094,6 +3094,52 @@ fn selected_carried_ancestors(f: &Facts) -> &[String] {
     &[]
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static STALL_SENT: std::sync::Arc<tokio::sync::Notify>;
+}
+
+tokio::task_local! {
+    // Only while the helper waits on the fenced write for a synchronous merge.
+    static RECORDING_MERGE: std::cell::Cell<Option<ReportedMerge>>;
+}
+
+/// Evidence a helper stop must preserve even if it beats the gate's own timer.
+pub struct ReportedMerge {
+    repo: String,
+    number: u64,
+    head: String,
+    left: String,
+}
+
+impl ReportedMerge {
+    pub fn interrupted(self, reason: &str) -> Result<Outcome> {
+        let error = Error::LandingStopped(format!(
+            "{reason} while recording the sent intent for {}",
+            self.head
+        ));
+        Outcome::partial(&self.repo, self.number, &self.head, None, &self.left, error)
+            .map(Outcome::approve)
+    }
+}
+
+/// Stop the delegated operation immediately. Keep evidence of a synchronous
+/// merge if the signal or helper deadline beats the gate's own timer.
+pub async fn interruptible<T, S>(
+    work: impl Future<Output = T>,
+    stop: impl Future<Output = S>,
+) -> std::result::Result<T, (S, Option<ReportedMerge>)> {
+    RECORDING_MERGE
+        .scope(std::cell::Cell::new(None), async {
+            tokio::select! {
+                biased;
+                why = stop => Err((why, RECORDING_MERGE.with(std::cell::Cell::take))),
+                result = work => Ok(result),
+            }
+        })
+        .await
+}
+
 /// The gate's merge, from read point 2 to the record of what it came to (hgl-ai#123, the
 /// fencing design). Every record change is fenced by the landing lock: once another holder
 /// has written its epoch, it fails ([`Error::LeaseLost`]) and nothing more is written. The
@@ -3121,6 +3167,12 @@ async fn merge_step<F: Forge>(
     let g = Guard::new(bus, lock.map(|l| l as _));
     let held = |until: &str| Ok(intent::held(repo, number, head, until));
     let change = async |c: &Change| -> Result<()> {
+        #[cfg(test)]
+        if matches!(c, Change::Write(p) if p.sent && p.merge().is_none())
+            && STALL_SENT.try_with(|started| started.notify_one()).is_ok()
+        {
+            return std::future::pending().await;
+        }
         match (bus, lock) {
             (None, _) => Ok(()),
             (Some(b), Some(l)) => intent::change(b, l, repo, number, c).await,
@@ -3288,7 +3340,27 @@ async fn merge_step<F: Forge>(
     if let Some(p) = rec.as_mut() {
         let c = intent::sent(p, &first, first_request, failure.as_mut());
         if c != Change::Keep {
-            match change(&c).await {
+            // A synchronous success is already evidence. Its fenced sent write
+            // shares the read-back budget, even before we enter reconciliation.
+            let write = change(&c);
+            let written = match (&first, reconcile_until) {
+                (Merge::Merged { .. }, Some(end)) => {
+                    let evidence = ReportedMerge {
+                        repo: repo.into(),
+                        number,
+                        head: head.into(),
+                        left: left_of(None, opts.after, &s.wrapper),
+                    };
+                    let _ = RECORDING_MERGE.try_with(|slot| slot.set(Some(evidence)));
+                    let result = tokio::time::timeout_at(end, write).await;
+                    let _ = RECORDING_MERGE.try_with(std::cell::Cell::take);
+                    result.unwrap_or_else(|_| Err(Error::LandingStopped(format!(
+                        "reconciliation deadline reached while recording the sent intent for {head}"
+                    ))))
+                }
+                _ => write.await,
+            };
+            match written {
                 Ok(()) => {}
                 // Reported merged: the merge is evidenced, a lost lease included (r5's
                 // finding 13 on #257).
@@ -6117,6 +6189,29 @@ mod tests {
         once.iter()
             .fold(first, |g, p| g.once("pulls/7", &fixture(p)))
             .on("pulls/7", &fixture(last))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delegated_synchronous_merge_survives_a_stalled_sent_write() {
+        let s = without_receipts(settings(), &[REPO]);
+        let gh = fake().on("pulls/7", &fixture("pr-open.json"));
+        let opts = Opts {
+            pinned_main: Some(MAIN.as_bytes().try_into().unwrap()),
+            merge_until: Some(tokio::time::Instant::now() + merge::POLL_EVERY),
+            ..Opts::default()
+        };
+        let outcome = STALL_SENT
+            .scope(
+                Default::default(),
+                read_then_evaluate(&gh, &s, None, REPO, 7, HEAD, &opts, true, None, None),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.kind(), Kind::Partial, "{}", outcome.line);
+        assert!(outcome.approved());
+        assert_eq!(outcome.head(), HEAD);
+        assert!(outcome.line.contains(&format!("sent intent for {HEAD}")));
+        assert_eq!(outcome.to_json()["outcome"], "PARTIAL");
     }
 
     #[tokio::test(start_paused = true)]
