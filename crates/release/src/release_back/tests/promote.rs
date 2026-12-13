@@ -1556,9 +1556,17 @@ async fn live_watcher_releases_only_a_verified_closed_unmerged_reservation() {
         &Auth::Accounts(&registry),
     ))
     .start();
-    let admin = Bus::connect_with(hub.url(), Some(admin)).await.unwrap();
+    // Both publishers share a host but sign as distinct hub users.
+    let mut publisher = hgl_ai_config::Config::new("release-hub");
+    publisher.hub.url = hub.url().into();
+    let admin = Bus::connect_configured(&publisher, Some(admin))
+        .await
+        .unwrap();
+    assert_eq!(admin.note_sender().unwrap().as_str(), "fixture-admin");
     admin.provision().await.unwrap();
-    let watcher = Bus::connect_with(hub.url(), Some(watcher)).await.unwrap();
+    let watcher = Bus::connect_configured(&publisher, Some(watcher))
+        .await
+        .unwrap();
     let mut cfg = hgl_ai_config::Config::new("client");
     cfg.hub.url = hub.url().into();
     cfg.github.repos = vec!["alpha".into()];

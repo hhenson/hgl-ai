@@ -50,7 +50,14 @@ impl Bus {
             .ok()
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| cfg.host.clone());
-        let sender = Seat::new(name).ok().or(bus.note_sender.take());
+        // A service and the local seats can publish with different keys on
+        // the same host. Keep the service's hub user for signed intake.
+        let local = Seat::new(name).ok();
+        let user = bus.note_sender.take();
+        let sender = match bus.credential_role() {
+            Some(role) if role != "seat" => user.or(local),
+            _ => local.or(user),
+        };
         bus.note_sender = match (&cfg.single_user, bus.nkey_public()) {
             (Some(policy), Some(key)) => sender
                 .filter(|seat| policy.seat_keys.get(seat) == Some(&key))

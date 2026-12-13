@@ -77,8 +77,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   a protected builder receipt. Each platform needs at least one release step.
   Only steps excluded by `on` may be skipped. The gate requires an NKey hub
   with builder grants and upgraded builders. On single-user builders, map
-  the release sender (`HGL_AI_SEAT` or the publishing host name) to its public
-  NKey in `single_user.seat_keys`. A pending `gh bump` exits 3. Rerun it to
+  each publishing hub user (the `user` in the admin or lander credential)
+  to its public NKey in `single_user.seat_keys`. Keep the host and seat names
+  mapped to their seat keys. A pending `gh bump` exits 3. Rerun it to
   resume. A lost or displaced delivery fails the attempt. Pull request builds
   skip `on = ["main", "release"]` steps as `skipped (main/release only)` even on a
   `full` gate build, and full-step gate counts exclude them unless a selected downstream
