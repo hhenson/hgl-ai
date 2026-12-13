@@ -159,11 +159,12 @@ impl ReviewPool {
         )
     }
 
+    pub fn hand_routed(repo: &str, spec_repos: &[String]) -> bool {
+        matches!(repo, "hgl_spec" | "hgl_core") || spec_repos.iter().any(|spec| spec == repo)
+    }
+
     pub fn automatic(&self, repo: &str, spec_repos: &[String]) -> bool {
-        !matches!(repo, "hgl_spec" | "hgl_core")
-            && !spec_repos.iter().any(|spec| spec == repo)
-            && !self.manual
-            && self.all_seats().next().is_some()
+        !Self::hand_routed(repo, spec_repos) && !self.manual && self.all_seats().next().is_some()
     }
 }
 

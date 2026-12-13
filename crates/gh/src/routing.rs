@@ -162,6 +162,10 @@ impl Pull<'_> {
 #[derive(Default)]
 struct History {
     pulls: BTreeMap<TaskKey, PullHistory>,
+    /// Open PRs from the last scheduled table outside the fresh snapshot.
+    /// They count against capacity but can never be routing targets.
+    load_only: BTreeSet<TaskKey>,
+    ahead: BTreeSet<u64>,
     /// Every reviewer's receipts on every pull request, for the round a request carries.
     stamps: stamp::StampHistory,
 }
@@ -176,6 +180,9 @@ struct PullHistory {
     originals: BTreeMap<u64, u64>,
     sendbacks: BTreeSet<String>,
     earlier: BTreeMap<Seat, EarlierReview>,
+    /// Reviewer who reported findings at the last requested head, even if
+    /// a clean second opinion arrived later.
+    findings_reviewer: Option<Seat>,
     reviewed_heads: BTreeSet<String>,
     /// Unanswered requests at the latest prior head, until a review at the current head.
     older_pending: BTreeSet<Seat>,
@@ -208,12 +215,17 @@ impl PullHistory {
             .filter(|sha| *sha != head && !self.merge_reviews.contains(*sha))
             .count()
             + 1;
-        let prior = self.outstanding.as_ref().map(|(seat, _)| seat).or_else(|| {
-            self.earlier
-                .iter()
-                .max_by_key(|(_, review)| review.seq)
-                .map(|(seat, _)| seat)
-        });
+        let prior = self
+            .outstanding
+            .as_ref()
+            .map(|(seat, _)| seat)
+            .or(self.findings_reviewer.as_ref())
+            .or_else(|| {
+                self.earlier
+                    .iter()
+                    .max_by_key(|(_, review)| review.seq)
+                    .map(|(seat, _)| seat)
+            });
         ReadyHandoff {
             pr,
             reason,
@@ -295,9 +307,14 @@ impl History {
             }
             return;
         }
-        if !pulls
-            .iter()
-            .any(|p| p.pr.row.repo == key.repo && p.number() == key.issue)
+        if n.kind == Kind::Review && forwarded_from(id).is_some_and(|seq| self.ahead.contains(&seq))
+        {
+            self.load_only.insert(key.clone());
+        }
+        if !self.load_only.contains(&key)
+            && !pulls
+                .iter()
+                .any(|p| p.pr.row.repo == key.repo && p.number() == key.issue)
         {
             return;
         }
@@ -388,6 +405,13 @@ impl History {
                 (&review.0 != head && request < seq).then_some((request, seq, review, verdict))
             });
             // Another reviewer's findings at this head prevent a focused review.
+            past.findings_reviewer = answered
+                .clone()
+                .filter(|(_, _, (sha, _), verdict)| {
+                    previous.as_ref() == Some(sha) && **verdict == Verdict::Findings
+                })
+                .max_by_key(|(_, seq, _, _)| *seq)
+                .map(|(_, _, (_, seat), _)| seat.clone());
             past.prior_clean = answered
                 .clone()
                 .max_by_key(|(request, seq, _, _)| (*request, *seq))
@@ -1117,6 +1141,11 @@ impl Facts<'_> {
             .map(|(seat, _)| seat)
             .filter(|seat| eligible(seat))
             .or_else(|| {
+                past.findings_reviewer
+                    .as_ref()
+                    .filter(|seat| eligible(seat))
+            })
+            .or_else(|| {
                 past.earlier
                     .iter()
                     .filter(|(seat, _)| eligible(seat))
@@ -1243,6 +1272,21 @@ impl Facts<'_> {
             })
             .collect();
         let mut history = History::default();
+        if settings.repos.len() > 1 {
+            let (checkpoint, _) = Checkpoint::load(bus).await?;
+            history.ahead = checkpoint.ahead;
+            if let Some(entry) = bus.state_get(state::KEY_PRS).await? {
+                history.load_only = crate::table::Table::parse(&entry.value)
+                    .rows
+                    .into_iter()
+                    .filter(|row| !row.draft && !infos.iter().any(|p| p.row.repo == row.repo))
+                    .map(|row| TaskKey {
+                        repo: row.repo,
+                        issue: row.number,
+                    })
+                    .collect();
+            }
+        }
         let mut from = 1;
         while let (notes, Some(last)) = bus
             .read_note_history_page_with_ids(from, HISTORY_PAGE)
@@ -1393,7 +1437,13 @@ impl Pending {
 #[derive(Default, Serialize, Deserialize)]
 struct Checkpoint {
     after: u64,
+    /// Ready inputs handled out of order. Only the scheduled pass advances
+    /// the shared cursor past unrelated repository traffic.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    ahead: BTreeSet<u64>,
     digest: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    event_digest: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     checked_digest: Option<u64>,
     #[serde(default)]
@@ -1480,7 +1530,13 @@ impl Checkpoint {
             }
         }
         // A parked draft Ready finishes after later notes.
-        self.after = self.after.max(seq);
+        if self.ahead.contains(&seq) {
+            if line.is_some() {
+                self.event_digest = Some(seq);
+            }
+        } else {
+            self.after = self.after.max(seq);
+        }
         self.outbox = None;
         self.add_line(line);
     }
@@ -1512,7 +1568,10 @@ impl Checkpoint {
                 (None, Some(seq), _, _) => format!("coord-routing-digest-undraft-{seq}"),
                 (None, None, Some(seq), _) => format!("coord-routing-digest-set-{seq}"),
                 (None, None, None, Some(seq)) => format!("coord-routing-digest-carry-{seq}"),
-                (None, None, None, None) => format!("coord-routing-digest-{}", self.after),
+                (None, None, None, None) => self.event_digest.map_or_else(
+                    || format!("coord-routing-digest-{}", self.after),
+                    |seq| format!("coord-routing-digest-ready-{seq}"),
+                ),
             };
             if !retry
                 || bus
@@ -1539,6 +1598,7 @@ impl Checkpoint {
                 bus.send_with_id(&note, &id).await?;
             }
             self.digest.clear();
+            self.event_digest = None;
             self.checked_digest = None;
             self.undraft_digest = None;
             self.set_digest = None;
@@ -1612,28 +1672,58 @@ impl<'a, G: Gh, J: Judgement> Coordinator<'a, G, J> {
     }
     /// Watch both destinations without taking deliveries from either seat.
     pub async fn watch_readys(&self) {
-        let s = self.settings;
-        let bus = self.bus;
-        if s.coord_seat == s.controller || s.coord_seat.is_reserved() {
+        if self.settings.coord_seat.is_reserved() {
             std::future::pending::<()>().await;
         }
         let mut wake = ready::Wake::default();
         loop {
-            if let Err(e) = wake.next(s, bus).await {
-                tracing::warn!("waiting for Ready notes: {e}");
-                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                continue;
-            }
+            let mut batch = match wake.next(self.settings, self.bus).await {
+                Ok(batch) => batch,
+                Err(e) => {
+                    tracing::warn!("waiting for Ready notes: {e}");
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    continue;
+                }
+            };
             let _unit = hgl_ai_bus::upgrade::work().unit().await;
-            if let Err(e) = Box::pin(self.route_ready()).await {
+            let result = Box::pin(self.route_ready(&batch)).await;
+            if matches!(result, Ok(true))
+                && !batch.seqs.is_empty()
+                && let Ok((checkpoint, _)) = Checkpoint::load(self.bus).await
+            {
+                batch
+                    .seqs
+                    .retain(|seq| checkpoint.waiting.contains_key(seq));
+            }
+            wake.finish(
+                batch,
+                matches!(result, Ok(true)),
+                chrono::Utc::now().timestamp(),
+            );
+            if let Err(e) = result {
                 tracing::warn!("routing at Ready: {e}");
             }
         }
     }
 
-    /// A Ready needs current heads, labels and cross-repository reviewer load. Only the
-    /// scheduled round publishes tables, applies tiers and drives the train.
-    pub(crate) async fn route_ready(&self) -> Result<()> {
+    async fn acquire(&self) -> Result<Option<LandLock>> {
+        match LandLock::acquire_named(
+            self.bus,
+            LOCK,
+            &crate::lock::holder(self.settings, "review routing"),
+            std::time::Duration::ZERO,
+        )
+        .await
+        {
+            Ok(lease) => Ok(Some(lease)),
+            Err(Error::Locked(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Only a successful leased pass retires a wake. Read the affected repository
+    /// after winning the lease, independently of missing or failing neighbours.
+    pub(crate) async fn route_ready(&self, batch: &ready::Batch) -> Result<bool> {
         use crate::{coord, table};
         use chrono::Utc;
         let (gh, s, bus) = (self.gh, self.settings, self.bus);
@@ -1644,30 +1734,38 @@ impl<'a, G: Gh, J: Judgement> Coordinator<'a, G, J> {
                 .is_some_and(|entry| table::hold_active(&entry.value, Utc::now())))
         };
         if held().await? {
-            return Ok(());
+            return Ok(false);
         }
-        let through = bus.notes_tail().await?.1;
+        let Some(lease) = self.acquire().await? else {
+            return Ok(false);
+        };
         let result = async {
-            let (infos, rate, missing) = coord::round(gh, s).await?;
+            let through = bus.notes_tail().await?.1;
+            let mut scoped = s.clone();
+            scoped.repos = vec![batch.repo.clone()];
+            let (infos, rate, missing) = coord::round(gh, &scoped).await?;
             let change = table::hold_after(&rate, s.hold_below, None, Utc::now());
             if matches!(change, table::HoldChange::Set(_)) {
-                return coord::write_hold(bus, s, &change, &rate, None).await;
+                coord::write_hold(bus, s, &change, &rate, None).await?;
+                return Ok(false);
             }
-            if !missing.is_empty() || held().await? {
-                return Ok(());
+            if missing.contains(&batch.repo) || held().await? {
+                return Ok(false);
             }
-            Box::pin(self.pass(&infos, Utc::now(), through, true)).await
+            Box::pin(self.pass(&infos, Utc::now(), through, Some(batch), &lease)).await?;
+            Ok(true)
         }
         .await;
+        lease.release().await;
         match result {
             Err(Error::GraphqlReserve(rate)) => {
                 coord::hold_incomplete(Some(bus), s, &rate, &mut std::io::sink()).await?;
-                Ok(())
+                Ok(false)
             }
             Err(Error::RateLimited(m)) => {
                 coord::on_rate_limit(gh, s, Some(bus), None, &m, Utc::now(), &mut std::io::sink())
                     .await;
-                Ok(())
+                Ok(false)
             }
             other => other,
         }
@@ -1680,7 +1778,12 @@ impl<'a, G: Gh, J: Judgement> Coordinator<'a, G, J> {
         now: chrono::DateTime<chrono::Utc>,
         through: u64,
     ) -> Result<()> {
-        Box::pin(self.pass(infos, now, through, false)).await
+        let Some(lease) = self.acquire().await? else {
+            return Ok(());
+        };
+        let result = Box::pin(self.pass(infos, now, through, None, &lease)).await;
+        lease.release().await;
+        result
     }
 
     async fn pass(
@@ -1688,7 +1791,8 @@ impl<'a, G: Gh, J: Judgement> Coordinator<'a, G, J> {
         infos: &[PrInfo],
         now: chrono::DateTime<chrono::Utc>,
         through: u64,
-        at_ready: bool,
+        batch: Option<&ready::Batch>,
+        lease: &LandLock,
     ) -> Result<()> {
         let Self {
             gh,
@@ -1696,59 +1800,35 @@ impl<'a, G: Gh, J: Judgement> Coordinator<'a, G, J> {
             bus,
             judgement,
         } = *self;
-        // Without a separate coordinator seat (manual routing: the controller's own seat or a
-        // reserved address) the round only records authorship; it routes nothing.
-        let manual =
-            settings.coord_seat == settings.controller || settings.coord_seat.is_reserved();
-        let lease = match LandLock::acquire_named(
-            bus,
-            LOCK,
-            &crate::lock::holder(settings, "review routing"),
-            std::time::Duration::ZERO,
-        )
-        .await
-        {
-            Ok(lease) => lease,
-            Err(Error::Locked(_)) => return Ok(()),
-            Err(e) => return Err(e),
-        };
         let result = async {
             lease.confirm("recording PR authorship").await?;
             let trees = bus.trees().await?;
             crate::authors::record_round(bus, infos, &trees).await?;
-            record_controller_readys(bus, settings).await?;
-            if manual {
-                Ok(())
-            } else {
-                // Boxed: the routing pass is most of this future, and a debug build gives each
-                // inline await of it a separate stack slot in every caller's poll frame.
-                let route = Route {
-                    at_ready,
-                    gh,
-                    settings,
-                    bus,
-                    lease: &lease,
-                    infos,
-                    now,
-                };
-                Box::pin(run(&route, judgement, through)).await
+            if batch.is_none() {
+                record_controller_readys(bus, settings).await?;
             }
+            if settings.coord_seat == settings.controller || settings.coord_seat.is_reserved() {
+                return Ok(());
+            }
+            let route = Route {
+                batch,
+                gh,
+                settings,
+                bus,
+                lease,
+                infos,
+                now,
+            };
+            Box::pin(run(&route, judgement, through)).await
         }
         .await;
-        if manual {
-            lease.release().await;
+        if settings.coord_seat.is_reserved() || result.as_ref().is_err_and(stop_round) {
             return result;
         }
-        let result = if result.as_ref().is_err_and(stop_round) {
-            result
-        } else {
-            match Box::pin(watchdog::alert(gh, settings, bus, infos, &lease, now)).await {
-                Err(e) if stop_round(&e) => Err(e),
-                alerts => result.and(alerts),
-            }
-        };
-        lease.release().await;
-        result
+        match Box::pin(watchdog::alert(gh, settings, bus, infos, lease, now)).await {
+            Err(e) if stop_round(&e) => Err(e),
+            alerts => result.and(alerts),
+        }
     }
 }
 
@@ -1838,10 +1918,18 @@ async fn run<G: Gh>(route: &Route<'_, G>, judgement: &impl Judgement, through: u
         ..
     } = *route;
     let (mut c, mut revision) = Checkpoint::load(bus).await?;
-    if c.after > through || c.outbox.as_ref().is_some_and(|p| p.seq > through) {
+    if c.after > through
+        || c.outbox.as_ref().is_some_and(|p| p.seq > through)
+        || c.ahead.last().is_some_and(|seq| *seq > through)
+    {
         return Ok(());
     }
+    if route.batch.is_some() && (c.outbox.is_some() || c.legacy.is_some() || c.sending.is_some()) {
+        // The recovery pass needs a complete snapshot. Keep the wake queued.
+        return Err(invalid("routing recovery pending"));
+    }
     c.flush(bus, settings, lease, &mut revision, true).await?;
+    let mut screens = checks::Screens::default();
     let inbox = [settings.coord_seat.clone(), settings.controller.clone()];
     if let Some((seq, action)) = c.legacy.take() {
         let id = routed_id(seq);
@@ -1894,7 +1982,14 @@ async fn run<G: Gh>(route: &Route<'_, G>, judgement: &impl Judgement, through: u
                         c.waiting.insert(seq, pr);
                         c.finish(seq, None);
                         c.save(bus, lease, &mut revision).await?;
-                        return checks::drain(route, judgement, &mut c, &mut revision).await;
+                        return checks::drain(
+                            route,
+                            judgement,
+                            &mut c,
+                            &mut revision,
+                            &mut screens,
+                        )
+                        .await;
                     }
                     if matches!(
                         pending.action,
@@ -1906,7 +2001,14 @@ async fn run<G: Gh>(route: &Route<'_, G>, judgement: &impl Judgement, through: u
                             c.waiting.insert(seq, pr);
                             c.finish(seq, None);
                             c.save(bus, lease, &mut revision).await?;
-                            return checks::drain(route, judgement, &mut c, &mut revision).await;
+                            return checks::drain(
+                                route,
+                                judgement,
+                                &mut c,
+                                &mut revision,
+                                &mut screens,
+                            )
+                            .await;
                         }
                         c.outbox = Some(Pending::new(item, action));
                         c.save(bus, lease, &mut revision).await?;
@@ -1953,6 +2055,23 @@ async fn run<G: Gh>(route: &Route<'_, G>, judgement: &impl Judgement, through: u
     );
     let (mut notes, mut last) = if room == 0 {
         (Vec::new(), None)
+    } else if let Some(batch) = route.batch {
+        let mut selected = Vec::new();
+        for &seq in &batch.seqs {
+            if seq <= c.after || c.ahead.contains(&seq) || seq > through {
+                continue;
+            }
+            let (items, _) = bus.read_page_with_ids(&inbox, seq, 1).await?;
+            selected.extend(items.into_iter().filter(|(item, _)| {
+                item.seq == seq
+                    && item.note.kind == Kind::Ready
+                    && item.note.repo.as_ref() == Some(&batch.repo)
+            }));
+            if selected.len() >= room.min(ROUND_NOTES) {
+                break;
+            }
+        }
+        (selected, None)
     } else {
         bus.read_page_with_ids(&inbox, c.after + 1, ROUND_NOTES.min(room))
             .await?
@@ -1963,12 +2082,15 @@ async fn run<G: Gh>(route: &Route<'_, G>, judgement: &impl Judgement, through: u
     }
     let mut facts = None;
     for (item, id) in notes {
+        if c.ahead.contains(&item.seq) {
+            continue;
+        }
         let n = &item.note;
         if hgl_ai_proto::is_protected_build_subject(&item.subject) {
             continue;
         }
         let direct = n.recipient == settings.controller;
-        if !direct {
+        if !direct || route.batch.is_some() {
             lease.confirm("recording Ready authorship").await?;
             crate::authors::record_ready(bus, n).await?;
             #[cfg(test)]
@@ -1995,30 +2117,44 @@ async fn run<G: Gh>(route: &Route<'_, G>, judgement: &impl Judgement, through: u
             }
             facts.plan(gh, n).await?
         };
+        if route.batch.is_some() {
+            c.ahead.insert(item.seq);
+        }
         // Boxed: two inline copies of this future overflow a test thread's stack.
         Box::pin(route.dispatch(&mut c, &mut revision, &mut facts, &item, action)).await?;
     }
-    for parked in [ParkedKind::Draft, ParkedKind::MergeWait] {
-        Box::pin(route.recheck_parked(parked, &mut c, &mut revision, &mut facts)).await?;
+    if route.batch.is_none() {
+        for parked in [ParkedKind::Draft, ParkedKind::MergeWait] {
+            Box::pin(route.recheck_parked(parked, &mut c, &mut revision, &mut facts)).await?;
+        }
     }
     // Review sets whose window has ended or that are full, and a send a restart cut short.
     if c.sending.is_some() || !c.sets.is_empty() {
+        screens.preparing = true;
+        Box::pin(checks::drain(
+            route,
+            judgement,
+            &mut c,
+            &mut revision,
+            &mut screens,
+        ))
+        .await?;
+        screens.preparing = false;
         Box::pin(route.send_sets(&mut c, &mut revision, &mut facts)).await?;
     }
     // Keep the digest ID tied to its routed input when the page ends with
     // controller inbox traffic. A replay can read the earlier digest itself.
     c.flush(bus, settings, lease, &mut revision, false).await?;
-    if let Some(last) = last
-        && c.after != last
-    {
+    if let Some(last) = last {
+        c.ahead.retain(|seq| *seq > last);
         c.after = last;
         c.save(bus, lease, &mut revision).await?;
     }
-    checks::drain(route, judgement, &mut c, &mut revision).await
+    checks::drain(route, judgement, &mut c, &mut revision, &mut screens).await
 }
 
 struct Route<'r, G> {
-    at_ready: bool,
+    batch: Option<&'r ready::Batch>,
     gh: &'r G,
     settings: &'r Settings,
     bus: &'r Bus,
@@ -2351,6 +2487,7 @@ impl<'r, G: Gh> Route<'r, G> {
         let due: Vec<String> = c
             .sets
             .iter()
+            .filter(|(repo, _)| self.batch.is_none_or(|batch| &batch.repo == *repo))
             .filter(|(repo, set)| {
                 self.settings
                     .review_pools
@@ -2374,6 +2511,9 @@ impl<'r, G: Gh> Route<'r, G> {
             let mut candidates = Vec::new();
             let mut alone = Vec::new();
             for m in &c.sets[&repo].members {
+                if c.waiting.contains_key(&m.seq) {
+                    continue;
+                }
                 let (notes, _) = self.bus.read_page(&inbox, m.seq, 1).await?;
                 let still_first = match notes.first().filter(|item| item.seq == m.seq) {
                     Some(item) if item.note.head.as_deref() == Some(m.head.as_str()) => {
@@ -4531,10 +4671,16 @@ mod tests {
             .extend([(reviewer("r1"), 10), (reviewer("r2"), 11)]);
         past.receipts.extend([
             (reviewer("r1"), (20, Verdict::Findings)),
-            (reviewer("r2"), (15, Verdict::Clean)),
+            (reviewer("r2"), (25, Verdict::Clean)),
         ]);
         facts.history.keep_current(&facts.pulls);
         assert!(facts.history.pulls[&key].prior_clean.is_none());
+        let past = &facts.history.pulls[&key];
+        let pool = [reviewer("r2").1, reviewer("r1").1];
+        assert!(matches!(
+            facts.pick_reviewer(&facts.pulls[0], &pool, &[Family::Gpt], past, None),
+            Action::Review { to, .. } if to == pool[1]
+        ));
     }
 
     fn ready(issue: u64, head: &str) -> Note {

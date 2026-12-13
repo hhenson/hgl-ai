@@ -48,6 +48,7 @@ fn info(number: u64, head: &str, ready: bool) -> PrInfo {
         train_merge: None,
         train_ready_at: None,
         comment_gap: false,
+        approved_head: false,
         unread_ready: None,
         url: String::new(),
         review_url: None,

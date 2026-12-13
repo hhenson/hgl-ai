@@ -113,13 +113,21 @@ impl Flow {
     }
 
     async fn run(&self, fx: &Fixture, judge: &impl Judgement) -> crate::Result<()> {
+        self.run_at(fx, judge, chrono::Utc::now()).await
+    }
+    async fn run_at(
+        &self,
+        fx: &Fixture,
+        judge: &impl Judgement,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> crate::Result<()> {
         fx.run(Box::pin(crate::routing::round_with(
             &fx.gh,
             &fx.s,
             &self.bus,
             &self.infos,
             judge,
-            chrono::Utc::now(),
+            at,
         )))
         .await
     }
@@ -379,8 +387,10 @@ async fn parked_merge_only_ready_routes_instead_of_waiting_forever() {
         note.repo = Some("alpha".into());
         note.issue = 980;
         note.head = Some(HEAD.into());
+        note.created_at = "20261213T120000Z".into();
+        let after_grace = hgl_ai_proto::parse_stamp("20261213T120100Z").unwrap();
         let seq = f.bus.send(&note).await.unwrap().seq;
-        f.run(&f.fixture(), &Pending).await.unwrap();
+        f.run_at(&f.fixture(), &Pending, after_grace).await.unwrap();
         assert!(f.outputs(seq).await.is_empty());
 
         let mut review = Note::new(
@@ -416,7 +426,7 @@ async fn parked_merge_only_ready_routes_instead_of_waiting_forever() {
                 .insert(HEAD.into(), vec![previous.clone(), main.clone()]);
             r.change_file(7, "src/changed.rs", "", "after");
         });
-        f.run(&fx, &())
+        f.run_at(&fx, &(), after_grace)
             .await
             .unwrap_or_else(|error| panic!("{error:?}: {:?}", fx.api.calls()));
         let outputs = f.outputs(seq).await;
@@ -465,7 +475,7 @@ async fn parked_merge_only_ready_routes_instead_of_waiting_forever() {
             observation["expected"]["kind"],
             json!(if trusted_mirror { "review" } else { "ready" })
         );
-        f.run(&fx, &()).await.unwrap();
+        f.run_at(&fx, &(), after_grace).await.unwrap();
         assert_eq!(f.outputs(seq).await, outputs);
     }
 }
@@ -1232,12 +1242,20 @@ async fn only_foreign_ready_fails_pc1_without_echoing_its_text() {
     let Some(mut f) = Flow::new(&[("PC-1", "mechanical", "active")]).await else {
         return;
     };
-    let seq = f.ready("unit tests").await;
+    let mut note = f.ready_note(HEAD, "unit tests");
+    note.created_at = "20261213T120000Z".into();
+    let seq = f.bus.send(&note).await.unwrap().seq;
     f.comments[0]["user"]["login"] = json!("outsider");
     let secret = format!("ghp_{}", "K".repeat(30));
     f.comments[0]["body"] = json!(format!("[codex] Ready: alpha#7 at {HEAD}\n{secret}"));
     let fx = f.fixture();
-    f.run(&fx, &()).await.unwrap();
+    f.run_at(
+        &fx,
+        &(),
+        hgl_ai_proto::parse_stamp("20261213T120100Z").unwrap(),
+    )
+    .await
+    .unwrap();
     assert!(post(&fx).contains("PC-1"));
     assert!(!post(&fx).contains(&secret));
     let sent = f.outputs(seq).await;
@@ -1373,10 +1391,18 @@ async fn later_ready_without_a_trusted_mirror_gets_pc1() {
         return;
     };
     for body in ["first Ready", "second Ready"] {
-        let seq = f.ready(body).await;
+        let mut note = f.ready_note(HEAD, body);
+        note.created_at = "20261213T120000Z".into();
+        let seq = f.bus.send(&note).await.unwrap().seq;
         f.comments.pop();
         let fx = f.fixture();
-        f.run(&fx, &()).await.unwrap();
+        f.run_at(
+            &fx,
+            &(),
+            hgl_ai_proto::parse_stamp("20261213T120100Z").unwrap(),
+        )
+        .await
+        .unwrap();
         let body = post(&fx);
         assert!(body.contains("PC-1") && body.contains("full 40-character SHA"));
         f.comment("fleet", &body);
@@ -1751,6 +1777,134 @@ async fn prechecks_keep_the_first_review_window() {
 }
 
 #[tokio::test]
+async fn a_sent_back_member_leaves_before_the_review_set_is_stamped() {
+    let Some(mut f) = Flow::new(&[("PC-5", "mechanical", "active")]).await else {
+        return;
+    };
+    f.settings
+        .review_pools
+        .get_mut("alpha")
+        .unwrap()
+        .review_window_minutes = 10;
+    f.settings
+        .gates
+        .entry("alpha".into())
+        .or_default()
+        .small_lines = 0;
+    let seq = f.ready("missing validation").await;
+    let mut tree = f.bus.trees().await.unwrap().pop().unwrap();
+    tree.task.issue = 981;
+    tree.branch = Some("codex/981-other".into());
+    tree.path = "tree-981".into();
+    f.bus.tree_put(&tree).await.unwrap();
+    let head = "c".repeat(40);
+    let mut other = f.infos[0].clone();
+    other.row.head.clone_from(&head);
+    other.row.number = 8;
+    other.branch = tree.branch.unwrap();
+    f.infos.push(other);
+    let mut note = f.ready_note(&head, "gpt-6.2-astra unit tests passed");
+    note.issue = 981;
+    note.body = note.body.replace("alpha#7", "alpha#8");
+    let mut mirror = f.comments.pop().unwrap();
+    mirror["body"] = json!(note.body);
+    f.bus.send(&note).await.unwrap();
+    let fx = f.fixture();
+    fx.api.set(|r| {
+        r.pull(8, &head).branch = Some("codex/981-other".into());
+        r.issue(8).comments.push(mirror);
+    });
+    let pass = async |at| {
+        fx.run(Box::pin(crate::routing::round_at(
+            &fx.gh,
+            &fx.s,
+            &f.bus,
+            &f.infos,
+            hgl_ai_proto::parse_stamp(at).unwrap(),
+        )))
+        .await
+        .unwrap();
+    };
+    pass("20261213T120000Z").await;
+    let notes = f.outputs(seq).await;
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.kind == Kind::Sendback && n.issue == 980),
+        "{notes:?}"
+    );
+    assert!(!notes.iter().any(|n| n.kind == Kind::Review));
+    pass("20261213T121000Z").await;
+    pass("20261213T121100Z").await;
+    let reviews: Vec<_> = f
+        .outputs(seq)
+        .await
+        .into_iter()
+        .filter(|n| n.kind == Kind::Review)
+        .collect();
+    assert_eq!(reviews.len(), 1, "{reviews:?}");
+    assert_eq!(reviews[0].issue, 8);
+    assert!(reviews[0].review.as_ref().unwrap().set.is_none());
+}
+
+#[tokio::test]
+async fn watcher_rebuilds_consumed_hand_readys_and_retries_after_a_busy_lease() {
+    use crate::routing::{Coordinator, ready::Wake};
+    let Some(mut f) = Flow::new(&[]).await else {
+        return;
+    };
+    f.settings.review_pools.clear();
+    f.settings.coord_seat = f.settings.controller.clone();
+    let mut note = f.ready_note(HEAD, "first");
+    note.created_at = "20261213T120000Z".into();
+    f.bus.send(&note).await.unwrap();
+    note.created_at = "20261213T121400Z".into();
+    note.body = "resend".into();
+    let seq = f.bus.send(&note).await.unwrap().seq;
+    f.bus
+        .state_put(
+            "coord.routing",
+            &json!({"after":seq,"digest":[]}).to_string(),
+        )
+        .await
+        .unwrap();
+    f.comments.clear();
+    f.comment("fleet", &format!("[codex] Approved at {}", "b".repeat(40)));
+    let fx = f.fixture();
+    let router = Coordinator::new(&fx.gh, &fx.s, &f.bus, &());
+    let mut wake = Wake::default();
+    let at = || hgl_ai_proto::parse_stamp("20261213T121500Z").unwrap();
+    let batch = wake.next_at(&fx.s, &f.bus, at).await.unwrap();
+    assert!(batch.seqs.is_empty());
+    let lease = LandLock::acquire_named(&f.bus, "lock.coord.routing", "round", Duration::ZERO)
+        .await
+        .unwrap();
+    let handled = fx.run(Box::pin(router.route_ready(&batch))).await.unwrap();
+    assert!(!handled);
+    assert!(fx.api.calls().is_empty());
+    wake.finish(batch, handled, at().timestamp());
+    lease.release().await;
+    let retry = wake
+        .next_at(&fx.s, &f.bus, || {
+            hgl_ai_proto::parse_stamp("20261213T121600Z").unwrap()
+        })
+        .await
+        .unwrap();
+    assert_eq!(retry.repo, "alpha");
+    // A scheduled pass also has to alert in this deployment, on the earlier
+    // typed Ready despite the old approval and the resend.
+    f.infos[0].note = Some(crate::bot::NoteState::Approved);
+    fx.run(Box::pin(router.route_through(&f.infos, at(), seq)))
+        .await
+        .unwrap();
+    let alerts = f.outputs(seq + 1).await;
+    assert_eq!(alerts.len(), 1, "{alerts:?}");
+    assert!(alerts[0].body.contains("manual review by controller"));
+    assert!(fx.run(Box::pin(router.route_ready(&retry))).await.unwrap());
+    assert_eq!(f.outputs(seq + 1).await, alerts);
+}
+
+#[tokio::test]
 async fn a_direct_ready_without_a_pool_or_mirror_has_one_reasoned_alert() {
     let Some(mut f) = Flow::new(&[]).await else {
         return;
@@ -1779,6 +1933,34 @@ async fn a_direct_ready_without_a_pool_or_mirror_has_one_reasoned_alert() {
     assert_eq!(alerts[0].head.as_deref(), Some(HEAD));
     assert!(alerts[0].body.contains("no review pool"));
     assert!(!alerts[0].body.contains("private text"));
+    let keys = f.bus.state_keys("coord.ready-stalled.").await.unwrap();
+    assert_eq!(keys.len(), 1);
+    // Model a restart between the alert publish and its durable marker.
+    f.bus.state_del(&keys[0]).await.unwrap();
+    // Only a later mirror remains visible to the watchdog. Its timestamp
+    // must not change the durable identity of this head's alert.
+    f.infos[0].note = Some(crate::bot::NoteState::Ready);
+    f.infos[0].ready_cleared = Some("2026-12-13T12:01:00Z".into());
+    f.infos[0].ready_at = Some("2026-12-13T12:02:00Z".into());
+    fx.run(Box::pin(crate::routing::round_at(
+        &fx.gh,
+        &fx.s,
+        &f.bus,
+        &f.infos,
+        hgl_ai_proto::parse_stamp("20261213T123000Z").unwrap(),
+    )))
+    .await
+    .unwrap();
+    assert_eq!(f.outputs(seq + 1).await, alerts);
+    assert!(f.bus.state_exists(&keys[0]).await.unwrap());
+    assert_eq!(
+        f.bus
+            .state_keys("coord.ready-stalled.")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 #[tokio::test]

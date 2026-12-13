@@ -16,13 +16,15 @@ struct Waiting<'a> {
     source: Option<(u64, DateTime<Utc>)>,
     handoff: Option<ReadyHandoff>,
     sent_back: Option<DateTime<Utc>>,
+    reported: bool,
 }
 
 impl<'a> Waiting<'a> {
     fn new(pr: &'a PrInfo, trees: &[TreeRecord]) -> Option<Self> {
         let row = &pr.row;
         if row.draft || pr.base != "main"
-            || matches!(pr.note, Some(NoteState::Approved | NoteState::Landed))
+            || pr.note == Some(NoteState::Landed)
+            || (pr.note == Some(NoteState::Approved) && pr.approved_head)
             // The coordinator's unread-ready queue already reports malformed headers.
             || pr.unread_ready.is_some()
             || hgl_ai_proto::build::check_repo(&row.repo).is_err()
@@ -45,6 +47,7 @@ impl<'a> Waiting<'a> {
             source: None,
             handoff: None,
             sent_back: None,
+            reported: false,
         })
     }
 
@@ -56,14 +59,23 @@ impl<'a> Waiting<'a> {
             .min()
     }
 
-    fn alert_id(&self, since: DateTime<Utc>) -> String {
+    fn alert_id(&self) -> String {
         let row = &self.pr.row;
-        let key = format!("{}#{} {} {since}", row.repo, row.number, row.head);
-        format!("coord-ready-stalled-{}", hex::encode(Sha256::digest(key)))
+        let key = format!("{}#{} {}", row.repo, row.number, row.head);
+        // Also a hub state key (64 bytes maximum).
+        format!(
+            "coord.ready-stalled.{}",
+            hex::encode(&Sha256::digest(key)[..20])
+        )
     }
 
     fn reason(&self, s: &Settings, c: &Checkpoint) -> String {
         let repo = &self.pr.row.repo;
+        if hgl_ai_config::ReviewPool::hand_routed(repo, &s.spec_repos)
+            || s.coord_seat == s.controller
+        {
+            return format!("manual review by {}", s.controller);
+        }
         if !automatic(s, repo) {
             return if s
                 .review_pools
@@ -108,14 +120,18 @@ impl<'a> Waiting<'a> {
                 } else if [row.number, self.issue].contains(&n.issue)
                     && self.authors.contains(&n.sender)
                     && let Some(at) = hgl_ai_proto::parse_stamp(&n.created_at)
-                    && self
-                        .pr
-                        .ready_cleared
-                        .as_deref()
-                        .and_then(crate::table::parse_time)
-                        .is_none_or(|cleared| cleared < at)
+                    && (self.pr.note == Some(NoteState::Approved)
+                        || self
+                            .pr
+                            .ready_cleared
+                            .as_deref()
+                            .and_then(crate::table::parse_time)
+                            .is_none_or(|cleared| cleared < at))
                 {
-                    self.source = Some((item.seq, at));
+                    // Follow the newest routing attempt, but a resend cannot
+                    // postpone the oldest still-unanswered Ready.
+                    let first = self.source.map_or(at, |(_, first)| first.min(at));
+                    self.source = Some((item.seq, first));
                     self.handoff = None;
                 }
             }
@@ -124,15 +140,16 @@ impl<'a> Waiting<'a> {
                     && n.recipient == s.controller
                     && n.issue == row.number =>
             {
-                return self
-                    .since()
-                    .into_iter()
-                    .chain(self.comment)
-                    .any(|at| id == Some(&self.alert_id(at)));
+                self.reported |= id == Some(&self.alert_id());
             }
             Kind::Review if by_router && n.issue == row.number => return true,
             Kind::Sendback if by_router && [row.number, self.issue].contains(&n.issue) => {
                 self.sent_back = hgl_ai_proto::parse_stamp(&n.created_at);
+                self.source = None;
+                self.handoff = None;
+                self.comment = self
+                    .comment
+                    .filter(|at| self.sent_back.is_none_or(|back| back < *at));
             }
             _ => {}
         }
@@ -190,6 +207,16 @@ pub(super) async fn alert(
     let (c, _) = Checkpoint::load(bus).await?;
     let mut error = None;
     for w in waiting.values().flat_map(BTreeMap::values).flatten() {
+        if w.reported {
+            // The publish may have committed just before a restart. Repair the
+            // durable marker from its retained delivery without another send.
+            let id = w.alert_id();
+            if !bus.state_exists(&id).await? {
+                lease.confirm("recovering stalled Ready alert").await?;
+                bus.state_create(&id, "sent").await?;
+            }
+            continue;
+        }
         let Some(since) = w.since() else { continue };
         // A comment alone older than note retention can no longer be checked
         // for a request or a previous report. Do not re-alert it on every expiry.
@@ -202,6 +229,10 @@ pub(super) async fn alert(
             continue;
         }
         let (repo, pr, head) = (&w.pr.row.repo, w.pr.row.number, &w.pr.row.head);
+        let id = w.alert_id();
+        if bus.state_exists(&id).await? {
+            continue;
+        }
         lease.confirm("rechecking stalled Ready PR").await?;
         let current =
             match crate::gate::fetch_pr(gh, s, repo, pr)
@@ -243,7 +274,9 @@ pub(super) async fn alert(
         note.issue = pr;
         note.head = Some(head.clone());
         lease.confirm("alerting on stalled Ready").await?;
-        let sent = bus.send_with_id(&note, &w.alert_id(since)).await?;
+        let sent = bus.send_with_id(&note, &id).await?;
+        lease.confirm("recording stalled Ready alert").await?;
+        bus.state_create(&id, "sent").await?;
         if !sent.duplicate {
             tracing::warn!(%repo, pr, %head, "Ready has no review request");
         }

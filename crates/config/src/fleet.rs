@@ -271,7 +271,7 @@ pub const MAX_POLICY: usize = 8 << 10;
 pub fn missing_review_routes(cfg: &crate::Config) -> impl Iterator<Item = &str> {
     let g = &cfg.github;
     g.repos.iter().map(String::as_str).filter(|repo| {
-        !g.spec_repos.iter().any(|r| r == repo)
+        !crate::ReviewPool::hand_routed(repo, &g.spec_repos)
             && g.review_pools
                 .get(*repo)
                 .is_none_or(|p| !p.manual && p.all_seats().next().is_none())
@@ -571,7 +571,7 @@ mod tests {
 [github]
 branch_prefix = "codex/"
 wrapper = "w"
-repos = ["app","manual","spec","empty","missing"]
+repos = ["app","manual","spec","empty","missing","hgl_core","hgl_spec"]
 spec_repos = ["spec"]
 controller = "lead"
 [github.review_pools.app]
@@ -588,7 +588,9 @@ seats = []
             ["empty", "missing"]
         );
         let policy = render(&c);
-        assert!(policy.contains("Reviews by hand via lead: manual, spec, empty, missing."));
+        assert!(policy.contains(
+            "Reviews by hand via lead: manual, spec, empty, missing, hgl_core, hgl_spec."
+        ));
         assert!(policy.contains("app: tier2 r1"));
     }
 

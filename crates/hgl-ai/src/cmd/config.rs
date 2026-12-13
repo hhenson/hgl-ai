@@ -56,9 +56,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             let Some(cfg) = check(ctx, &file)? else {
                 return Ok(EXIT_FAIL);
             };
-            for repo in
-                hgl_ai_config::fleet::missing_review_routes(coordinator.as_ref().unwrap_or(&cfg))
-            {
+            for repo in hgl_ai_config::fleet::missing_review_routes(&cfg) {
                 eprintln!(
                     "WARN [github.review_pools.{repo}] no review pool or named hand route. Configure reviewer seats or manual = true."
                 );
