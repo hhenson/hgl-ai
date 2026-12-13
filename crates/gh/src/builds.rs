@@ -1045,6 +1045,33 @@ async fn spare_builders(
     Ok(builders)
 }
 
+/// Read deliveries without consuming them. The acknowledgement floor may
+/// precede finished jobs, so callers must still check the run and its owner.
+async fn outstanding(bus: &Bus, builder: &BuilderRecord) -> Result<Vec<(u64, BuildJob)>> {
+    let mut jobs = Vec::new();
+    let Some(first) = bus.oldest_inbox_note(&builder.inbox).await? else {
+        return Ok(jobs);
+    };
+    let mut from = first.seq;
+    loop {
+        let (notes, last) = bus
+            .read_page(std::slice::from_ref(&builder.inbox), from, 64)
+            .await?;
+        for item in notes {
+            let n = item.note;
+            if n.kind == hgl_ai_proto::Kind::Build
+                && let Ok(job) = serde_json::from_str::<BuildJob>(&n.body)
+                && job.check(&n).is_ok()
+            {
+                jobs.push((item.seq, job));
+            }
+        }
+        let Some(seq) = last else { break };
+        from = seq + 1;
+    }
+    Ok(jobs)
+}
+
 /// The builders of `platform`, `busy` counting all each has been sent and not finished.
 /// Heartbeats cover running slots. Also count outstanding deliveries not started:
 /// those recorded as queued, including jobs just sent in this pass, and those not yet
@@ -1063,49 +1090,29 @@ async fn committed(
         }
         let mut queued = std::collections::BTreeSet::new();
         let mut running = std::collections::BTreeSet::new();
-        if let Some(first) = bus.oldest_inbox_note(&builder.inbox).await? {
-            let mut from = first.seq;
-            loop {
-                let (notes, last) = bus
-                    .read_page(std::slice::from_ref(&builder.inbox), from, 64)
-                    .await?;
-                for item in notes {
-                    let n = item.note;
-                    if n.kind != hgl_ai_proto::Kind::Build {
-                        continue;
+        for (seq, job) in outstanding(bus, &builder).await? {
+            // Read before the record: one written in between is not taken for none.
+            let revision = bus.build_revision(&run_key(&job.id)).await?;
+            match store::run_get(bus, &job.id).await.map_err(store_err)? {
+                Some(run) if run.host == builder.label => match run.status {
+                    BuildStatus::Queued => {
+                        queued.insert(job.id);
                     }
-                    let Ok(job) = serde_json::from_str::<BuildJob>(&n.body) else {
-                        continue;
-                    };
-                    if job.check(&n).is_err() {
-                        continue;
+                    BuildStatus::Running => {
+                        running.insert(job.id);
                     }
-                    // Read before the record: one written in between is not taken for none.
-                    let revision = bus.build_revision(&run_key(&job.id)).await?;
-                    match store::run_get(bus, &job.id).await.map_err(store_err)? {
-                        Some(run) if run.host == builder.label => match run.status {
-                            BuildStatus::Queued => {
-                                queued.insert(job.id);
-                            }
-                            BuildStatus::Running => {
-                                running.insert(job.id);
-                            }
-                            _ => {}
-                        },
-                        // Never recorded: `build run --platform` leaves that to the
-                        // builder that takes the job. A trimmed record keeps a revision.
-                        None if revision == 0
-                            && request::owns_delivery(bus, &job, &builder.label, item.seq)
-                                .await
-                                .map_err(store_err)? =>
-                        {
-                            queued.insert(job.id);
-                        }
-                        _ => {}
-                    }
+                    _ => {}
+                },
+                // Never recorded: `build run --platform` leaves that to the
+                // builder that takes the job. A trimmed record keeps a revision.
+                None if revision == 0
+                    && request::owns_delivery(bus, &job, &builder.label, seq)
+                        .await
+                        .map_err(store_err)? =>
+                {
+                    queued.insert(job.id);
                 }
-                let Some(seq) = last else { break };
-                from = seq + 1;
+                _ => {}
             }
         }
         builder.busy = builder
