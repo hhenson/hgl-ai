@@ -69,20 +69,12 @@ struct Finding {
 
 type Findings = BTreeMap<String, Finding>;
 
-#[derive(Default, Clone)]
+#[derive(Default)]
 struct Assessment {
     fired: BTreeSet<String>,
     findings: Findings,
     checked: BTreeSet<String>,
     missing_judgement: bool,
-}
-
-/// Only the current pass may reuse a successful screen, and only for the
-/// identical head, main, comment and rules. A restart screens the set again.
-#[derive(Default)]
-pub(super) struct Screens {
-    pub preparing: bool,
-    passed: BTreeMap<u64, (CheckRequest, Assessment)>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -464,7 +456,6 @@ impl FindingState {
 
 struct Job<'a, G> {
     now: chrono::DateTime<chrono::Utc>,
-    set: Option<&'a sets::Plan>,
     gh: &'a G,
     s: &'a Settings,
     bus: &'a Bus,
@@ -547,14 +538,13 @@ impl<G: Gh> Job<'_, G> {
         &self,
         infos: &[PrInfo],
         evaluator: &impl Judgement,
-        screens: &mut Screens,
+        retry: &mut bool,
         digest: &mut Option<String>,
         merge_wait: &mut BTreeMap<u64, (String, u64)>,
         merge_carried: &mut BTreeSet<u64>,
     ) -> Result<bool> {
         let Self {
             now,
-            set,
             gh,
             s,
             bus,
@@ -646,11 +636,12 @@ impl<G: Gh> Job<'_, G> {
             return Ok(true);
         }
         // The author gets the comment header only after publishing the note.
-        // Both readers can win the lease before that mirror reaches the forge.
+        // Either reader may win the routing lease before the mirror arrives.
         if id == 0
             && hgl_ai_proto::parse_stamp(&item.note.created_at)
                 .is_some_and(|sent| now < sent + chrono::Duration::seconds(30))
         {
+            *retry = true;
             return Ok(false);
         }
         if let Some((_, c)) = comments.ready(&s.note_authors, head, seq) {
@@ -707,20 +698,12 @@ impl<G: Gh> Job<'_, G> {
             ready_digest: stamp.clone(),
             seq,
         };
-        let assessment = match screens.passed.remove(&seq) {
-            Some((checked, assessment)) if checked == request => assessment,
-            Some(_) => return Ok(false),
-            None => {
-                let Some(assessment) = self
-                    .assess(rules.as_ref(), &request, evaluator, book.rounds.len() >= 2)
-                    .await?
-                else {
-                    return Ok(false);
-                };
-                assessment
-            }
+        let Some(assessment) = self
+            .assess(rules.as_ref(), &request, evaluator, book.rounds.len() >= 2)
+            .await?
+        else {
+            return Ok(false);
         };
-        let screened = screens.preparing.then(|| assessment.clone());
         let mut observation =
             Observation::new(&request, &item.note.created_at, assessment.fired.clone());
         let mut enabled = BTreeSet::new();
@@ -786,19 +769,6 @@ impl<G: Gh> Job<'_, G> {
         }
         let facts = Facts::load(bus, s, infos).await?;
         let action = facts.plan(gh, &item.note).await?;
-        let action = match set {
-            Some(plan) => facts.set_member(
-                &item.note,
-                &sets::Member {
-                    seq,
-                    pr,
-                    head: head.into(),
-                },
-                plan,
-                action,
-            ),
-            None => action,
-        };
         if let Action::Forward {
             ready: Some(route), ..
         } = &action
@@ -973,10 +943,6 @@ impl<G: Gh> Job<'_, G> {
             return self
                 .finish_handoff(handoff(ReadyReason::NoAutomaticRoute), digest)
                 .await;
-        }
-        if let Some(assessment) = screened {
-            screens.passed.insert(seq, (request, assessment));
-            return Ok(true);
         }
         let url = crate::forge::pr_url(s, repo, pr);
         let mut note = review_note(&s.coord_seat, &action, &item.note, &url);
@@ -1259,8 +1225,8 @@ pub(super) async fn drain(
     judgement: &impl Judgement,
     c: &mut Checkpoint,
     revision: &mut u64,
-    screens: &mut Screens,
-) -> Result<()> {
+) -> Result<bool> {
+    let mut retry = false;
     let Route {
         gh,
         settings: s,
@@ -1272,42 +1238,18 @@ pub(super) async fn drain(
     } = *route;
     let mut error = None;
     let mut failed_prs = BTreeSet::new();
-    let members: BTreeMap<_, _> = c
-        .sets
-        .iter()
-        .filter(|(repo, _)| route.batch.is_none_or(|batch| &batch.repo == *repo))
-        .flat_map(|(repo, set)| {
-            set.members
-                .iter()
-                .map(move |m| (m.seq, (repo.clone(), m.pr)))
-        })
-        .collect();
-    if screens.preparing {
-        if members.is_empty() || bus.precheck_rules_get().await?.is_none() {
-            return Ok(());
-        }
-        c.waiting
-            .extend(members.iter().map(|(seq, (_, pr))| (*seq, *pr)));
-    }
     for (seq, pr) in c.waiting.clone() {
-        if members.contains_key(&seq) != screens.preparing {
-            continue;
-        }
         let (notes, _) = bus
             .read_page(&[s.coord_seat.clone(), s.controller.clone()], seq, 1)
             .await?;
         if let Some(item) = notes.first().filter(|item| item.seq == seq)
             && let (Some(repo), Some(head)) = (item.note.repo.as_deref(), item.note.head.as_deref())
         {
-            if route.batch.is_some_and(|batch| batch.repo != repo) {
-                continue;
-            }
             if failed_prs.contains(&(repo.to_owned(), pr)) {
                 continue;
             }
             let job = Job {
                 now,
-                set: c.checked_sets.get(&seq),
                 gh,
                 s,
                 bus,
@@ -1322,7 +1264,7 @@ pub(super) async fn drain(
                 .advance(
                     infos,
                     judgement,
-                    screens,
+                    &mut retry,
                     &mut line,
                     &mut c.merge_wait,
                     &mut c.merge_carried,
@@ -1343,22 +1285,14 @@ pub(super) async fn drain(
                 c.add_line(line);
             }
         }
-        // A sendback, withdrawal or handoff is terminal. A pending member
-        // stays in waiting and cannot enter the set stamp at window close.
-        if let Some((repo, _)) = members.get(&seq)
-            && !screens.passed.contains_key(&seq)
-        {
-            sets::leave(&mut c.sets, repo, pr);
-        }
         c.waiting.remove(&seq);
-        c.checked_sets.remove(&seq);
         c.save(bus, lease, revision).await?;
         if c.digest.len() == ROUND_NOTES {
             c.flush(bus, s, lease, revision, false).await?;
         }
     }
     c.flush(bus, s, lease, revision, false).await?;
-    error.map_or(Ok(()), Err)
+    error.map_or(Ok(retry), Err)
 }
 
 #[cfg(test)]

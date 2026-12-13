@@ -134,6 +134,9 @@ impl Forgejo {
         let (path, _) = rel.split_once('?').unwrap_or((&rel, ""));
         let mut s = self.state.lock().unwrap();
         s.calls.push(format!("{method:?} {rel}"));
+        if path.ends_with("/missing") {
+            return Self::json(404, json!({"message": "not found"}));
+        }
         let r = format!("repos/{}", s.full);
         let rest = if path == r {
             ""
@@ -371,19 +374,14 @@ async fn round(gh: &FakeGh, s: &Settings, b: &Bus, forgejo: &Arc<Forgejo>) {
 
 /// The event reader is independent of inbox delivery and uses the scheduled
 /// round's checkpoint.
-async fn event(gh: &impl crate::exec::Gh, s: &Settings, b: &Bus, forgejo: &Arc<Forgejo>) {
-    // Discovery of the second repository would use the failing GitHub adapter.
-    let mut scoped = s.clone();
-    scoped.repos.push("unavailable".into());
-    let s = &scoped;
+async fn event(gh: &impl crate::exec::Gh, s: &Settings, b: &Bus, forgejo: &Arc<Forgejo>, seq: u64) {
     let transport: Arc<dyn Transport> = forgejo.clone();
     crate::forge::test_transport::CURRENT
         .scope(transport, async {
-            let batch = crate::routing::ready::Wake::default()
-                .next(s, b)
+            crate::routing::ready::next(s, b, &mut Some(seq - 1), false)
                 .await
                 .unwrap();
-            Box::pin(crate::routing::Coordinator::new(gh, s, b, &()).route_ready(&batch))
+            Box::pin(crate::routing::Coordinator::new(gh, s, b, &()).route_ready())
                 .await
                 .unwrap();
         })
@@ -454,6 +452,7 @@ async fn review_path(rules: Option<&str>) {
         FLEET,
         &format!("[gpt] Ready: alpha#7 at {H1}\nmodel: gpt-test; unit tests\nPC-5: fixed in {H1}"),
     );
+    // The event must process the eligible prefix, including non-Ready traffic.
     let mut unrelated = Note::new(
         seat("w1"),
         s.coord_seat.clone(),
@@ -474,10 +473,23 @@ async fn review_path(rules: Option<&str>) {
     )
     .await
     .unwrap();
-    event(&gh, &s, &b, &forgejo).await;
+    assert!(notes_since(&b, first, ALL).await.is_empty());
+    let mut fleet = s.clone();
+    fleet.repos.push("missing".into());
+    crate::testutil::on_forgejo(&mut fleet, "missing", dir.path());
+    event(&gh, &fleet, &b, &forgejo, first).await;
+    assert!(
+        forgejo
+            .calls()
+            .iter()
+            .any(|path| path.ends_with("/missing"))
+    );
     let requests = notes_since(&b, first, ALL).await;
     assert_eq!(of_kind(&requests, Kind::Review).len(), 1);
-    assert!(!requests.iter().any(|n| n.body == unrelated.body));
+    assert_eq!(
+        requests.iter().filter(|n| n.body == unrelated.body).count(),
+        1
+    );
     round(&gh, &s, &b, &forgejo).await;
     let notes = notes_since(&b, first, ALL).await;
     assert_eq!(notes.iter().filter(|n| n.body == unrelated.body).count(), 1);
@@ -544,7 +556,7 @@ async fn review_path(rules: Option<&str>) {
         &format!("[gpt] Ready: alpha#7 at {H2}\nmodel: gpt-test; unit tests"),
     );
     let seq = send(&b, &cfg, ready("alpha", H2)).await;
-    event(&gh, &s, &b, &forgejo).await;
+    event(&gh, &s, &b, &forgejo, seq).await;
     let requests = notes_since(&b, seq, ALL).await;
     let request = of_kind(&requests, Kind::Review)[0];
     let stamp = request.review.as_ref().unwrap();
@@ -580,7 +592,8 @@ async fn review_path(rules: Option<&str>) {
     let full = s.full("alpha");
     let calls = forgejo.calls();
     assert!(
-        calls.iter().all(|c| c.contains(&format!("repos/{full}"))),
+        calls.iter().all(|c| c.contains(&format!("repos/{full}"))
+            || c == &format!("Get repos/{}", fleet.full("missing"))),
         "{calls:?}"
     );
     if rules.is_some() {
@@ -608,15 +621,36 @@ async fn direct_ready_before_its_comment_survives_a_hold_and_racing_round() {
     hosts_and_trees(&b, &["alpha"]).await;
     let forgejo = Forgejo::new(&s.full("alpha"));
     let gh = no_github();
-    let seq = b.send(&ready("alpha", H1)).await.unwrap().seq;
+    let mut note = ready("alpha", H1);
+    note.created_at = "20261213T120000Z".into();
+    let seq = b.send(&note).await.unwrap().seq;
     b.state_put(crate::state::KEY_HOLD, "2100-01-01T00:00:00Z")
         .await
         .unwrap();
-    event(&gh, &s, &b, &forgejo).await;
+    event(&gh, &s, &b, &forgejo, seq).await;
     assert!(forgejo.calls().is_empty());
     b.state_del(crate::state::KEY_HOLD).await.unwrap();
+    // A busy event leaves the input for the scheduled pass.
+    let lease = LandLock::acquire_named(&b, "lock.coord.routing", "round", Duration::ZERO)
+        .await
+        .unwrap();
+    event(&gh, &s, &b, &forgejo, seq).await;
+    assert!(b.state_get("coord.routing").await.unwrap().is_none());
+    lease.release().await;
     // The scheduled pass wins the lease after publication, before the mirror.
-    round(&gh, &s, &b, &forgejo).await;
+    let transport: Arc<dyn Transport> = forgejo.clone();
+    let router = crate::routing::Coordinator::new(&gh, &s, &b, &());
+    let parked = crate::forge::test_transport::CURRENT
+        .scope(transport, async {
+            let through = b.notes_tail().await.unwrap().1;
+            let (infos, _, _) = crate::coord::round(&gh, &s).await.unwrap();
+            let now = hgl_ai_proto::parse_stamp("20261213T120005Z").unwrap();
+            Box::pin(router.route_through(&infos, now, through))
+                .await
+                .unwrap()
+        })
+        .await;
+    assert!(parked);
     let notes = notes_since(&b, seq, ALL).await;
     assert!(of_kind(&notes, Kind::Review).is_empty());
     assert!(of_kind(&notes, Kind::Sendback).is_empty());
@@ -626,13 +660,8 @@ async fn direct_ready_before_its_comment_survives_a_hold_and_racing_round() {
         &format!("[gpt] Ready: alpha#7 at {H1}\nmodel: gpt-test; unit tests"),
     );
     let transport: Arc<dyn Transport> = forgejo.clone();
-    let router = crate::routing::Coordinator::new(&gh, &s, &b, &());
-    let batch = crate::routing::ready::Wake::default()
-        .next(&s, &b)
-        .await
-        .unwrap();
-    let retry = crate::forge::test_transport::CURRENT
-        .scope(transport, Box::pin(router.route_ready(&batch)));
+    let retry =
+        crate::forge::test_transport::CURRENT.scope(transport, Box::pin(router.route_ready()));
     let (result, ()) = tokio::join!(retry, Box::pin(round(&gh, &s, &b, &forgejo)));
     result.unwrap();
     round(&gh, &s, &b, &forgejo).await;

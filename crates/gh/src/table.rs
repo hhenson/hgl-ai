@@ -432,8 +432,6 @@ pub struct PrInfo {
     pub cross_repository: bool,
     pub base: String,
     pub note: Option<NoteState>,
-    /// The latest trusted approval explicitly names this head.
-    pub(crate) approved_head: bool,
     /// Families from every trusted Ready in either comment window, at any head.
     pub ready_families: Vec<Family>,
     /// `created_at` of the `Ready` comment at this head that still stands
@@ -634,18 +632,6 @@ pub(crate) fn pr_info(
         cross_repository: p.cross_repository,
         base: p.base.clone(),
         note: note_state(&notes),
-        approved_head: notes
-            .iter()
-            .filter_map(|c| {
-                let (state, token) = crate::bot::note_header(c.body.lines().next()?.trim())?;
-                (state == NoteState::Approved).then_some((&c.created_at, token))
-            })
-            .max_by_key(|(at, _)| *at)
-            .and_then(|(_, token)| token)
-            .is_some_and(|token| {
-                head.get(..token.len())
-                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(token))
-            }),
         ready_families,
         ready_at: mark.at,
         ready_cleared: mark.cleared,

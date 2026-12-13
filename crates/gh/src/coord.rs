@@ -640,7 +640,10 @@ where
                         "routing",
                         Box::pin(async {
                             let router = routing::Coordinator::new(gh, s, b, judgement);
-                            router.route_through(&infos, Utc::now(), through?).await
+                            router
+                                .route_through(&infos, Utc::now(), through?)
+                                .await
+                                .map(|_| ())
                         })
                         .instrument(
                             tracing::info_span!(target: "hgl_ai_gh::budget", "review_routing"),

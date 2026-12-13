@@ -150,7 +150,6 @@ mod tests {
             train_merge: None,
             train_ready_at: None,
             comment_gap: false,
-            approved_head: false,
             unread_ready: unread.map(|at| UnreadReady {
                 at: at.into(),
                 why: Unread::NoNoteLine,

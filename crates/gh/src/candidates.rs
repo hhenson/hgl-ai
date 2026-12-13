@@ -157,7 +157,6 @@ mod tests {
             train_merge: None,
             train_ready_at: None,
             comment_gap: false,
-            approved_head: false,
             unread_ready: None,
             url: format!("https://github.com/o/{repo}/pull/{number}"),
             review_url: None,
