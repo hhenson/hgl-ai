@@ -844,8 +844,15 @@ impl<B: BusApi> Execution<'_, B> {
                 f.handoff_seq = Some(n);
             }
             let admitted = implementor && job.sequence_start.is_some();
-            if admitted {
-                f.sequence_start.clone_from(&job.sequence_start);
+            if implementor && let Some(mut start) = job.sequence_start.take() {
+                // A delayed report may still carry the previous stream's
+                // higher sequence. Order admissions by the tree's own writes.
+                let previous = f.sequence_start.as_ref().map_or(0, |s| s.ordinal);
+                let Some(next) = previous.checked_add(1) else {
+                    return Outcome::PrepFailed("sequence admission counter exhausted".into());
+                };
+                start.ordinal = next;
+                f.sequence_start = Some(start);
             }
             let reclassed = (f.class, f.class_seq) != (class, class_seq);
             if reclassed {
