@@ -121,7 +121,10 @@ fn compare(before: &[Row], after: &[Row], allow_new: bool) -> Result<()> {
             extra.push(row);
         }
     }
-    for row in after.iter().filter(|r| r.tier == "integration") {
+    for row in after
+        .iter()
+        .filter(|r| matches!(r.tier.as_str(), "integration" | "manual"))
+    {
         if let Some(key) = row.case.previous()
             && let Some(old) = pending.remove(&key)
         {

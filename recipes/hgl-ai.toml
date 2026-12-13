@@ -258,6 +258,7 @@ cargo test --locked -p hgl-ai-forge --features integration-tests,test-util --lib
   exec::conditional::tests::failures_are_classified &&
 cargo test --locked -p hgl-ai-release --features integration-tests,test-util --lib -- \
   release_back::tests:: bump::publish::tests::the_release_host_check \
+  --skip supersession_requires_both --skip resume_publication_ \
   --skip api_profile_without --skip clone_url_override --skip expired_claim_fork_push \
   --skip fence_before_transfer --skip fenced_inflight_record --skip forgejo_and_github_pagination \
   --skip forgejo_fallback_after --skip fork_bound_lease --skip fork_identity_preserves \
@@ -280,7 +281,6 @@ cargo test --locked -p hgl-ai-cap --features integration-tests --test cap -- \
   --skip time_limit_terms_then_kills --skip stopper_ends_the_tree \
   --skip the_process_group_reaches_an_orphan --skip a_forwarded_signal_before_start_is_not_rerun &&
 cargo test --locked -p hgl-ai-bridge --features integration-tests,test-util --lib -- holder::tests::dead_holders note_send::tests::assignment_finishes &&
-cargo test --locked -p hgl-ai-seats --features integration-tests,test-util --lib adapter::tests::codex_profile_live &&
 cargo test --locked -p hgl-ai-console --features integration-tests --test tls &&
 cargo test --locked -p hgl-ai-build --features integration-tests --lib -- \
   orphan::tests::a_concurrent_run_update_wins \

@@ -5,7 +5,6 @@
 use std::collections::BTreeMap;
 #[cfg(feature = "integration-tests")]
 use std::process::Command;
-#[cfg(feature = "integration-tests")]
 use std::sync::Mutex;
 #[cfg(feature = "integration-tests")]
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -19,10 +18,10 @@ use hgl_ai_config::{CommitIdentity, ReleaseCheck};
 use super::super::checks::{JobResult, WorkflowRun, candidate_branch};
 #[cfg(feature = "integration-tests")]
 use super::super::git::{GitEndpoint, RELEASE_EPOCH_REF};
-#[cfg(feature = "integration-tests")]
 use super::super::port::BoxFuture;
+use super::super::promote::ReleaseAlerts;
 #[cfg(feature = "integration-tests")]
-use super::super::promote::{PassOpts, PassOutcome, ReleaseAlerts, fork_release_ref, release_pass};
+use super::super::promote::{PassOpts, PassOutcome, fork_release_ref, release_pass};
 #[cfg(feature = "integration-tests")]
 use super::super::public::{ItemState, PublicComment, ReleasePublicPort};
 #[cfg(feature = "integration-tests")]
@@ -39,11 +38,9 @@ use super::test_identity;
 #[cfg(feature = "integration-tests")]
 use super::{GitFixture, ScriptedPort, fixed_time, run_git, seed_cutover_baseline};
 use crate::Error;
-#[cfg(feature = "integration-tests")]
 use crate::Result;
 
 /// Slice 4c: FORGE-17 and FORGE-12 on the hub, over this module's harness.
-#[cfg(feature = "integration-tests")]
 mod version;
 
 const REPLY_AUTHOR: &str = "release-app[bot]";
@@ -223,11 +220,9 @@ impl ReleasePublicPort for ScriptedPublic {
 }
 
 /// Alerts as the hub keeps them: one per message id (deliveries counted separately).
-#[cfg(feature = "integration-tests")]
 #[derive(Default)]
 struct Alerts(Mutex<Vec<(String, String)>>);
 
-#[cfg(feature = "integration-tests")]
 impl Alerts {
     /// Distinct alerts the controller sees.
     fn count(&self) -> usize {
@@ -246,7 +241,6 @@ impl Alerts {
     }
 }
 
-#[cfg(feature = "integration-tests")]
 impl ReleaseAlerts for Alerts {
     fn alert<'a>(
         &'a self,

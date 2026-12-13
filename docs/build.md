@@ -144,8 +144,16 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   each Cargo and Vitest selection, including the checkout-local Cargo layout
   and the live viewer through `users_live`. Each JSON row identifies the
   expected case, destination, outcome and any exclusion reason.
-  For migration checks, run the same binary with `test-inventory --list-only before.json`
-  at the old checkout, then pass `--before before.json` on the new checkout.
+  The audit uses the workspace runner, checks the unfiltered integration
+  build for unscheduled cases and lists ignored cases separately. A manual
+  exclusion needs a reason. A passing case never carries an exclusion.
+  For migration checks, run the same binary with
+  `test-inventory --list-only --baseline before.json` at the old checkout.
+  Only baseline discovery can record a legacy gap as `unscheduled`.
+  On the new checkout run
+  `test-inventory --list-only --before before.json --allow-new-tests after.json`.
+  By default parity rejects additions. The flag permits one selection per
+  genuinely new test name and rejects repeated selections of existing cases.
   When auditing the pre-#1998 recipe, remove its empty
   `coord::harvest::tests::harvest_two_coordinators_share_one_schedule_and_follow_period_changes`
   filter first. It selected no cases and the audit rejects empty filters.
