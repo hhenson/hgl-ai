@@ -54,20 +54,22 @@ fn answer(
 }
 
 #[cfg(feature = "integration-tests")]
-fn hold_script(h: &H) {
+fn hold_script(h: &H) -> hgl_ai_test_hub::signal::Gate {
     h.script(
         "codex",
         &format!(
-            ": > '{started}'\nwhile [ ! -f '{release}' ]; do sleep 0.05; done\ncat '{ok}'",
+            "echo ready > '{started}'\nread -r token < '{release}'\ncat '{ok}'",
             started = h.calls.join("started").display(),
             release = h.calls.join("release").display(),
             ok = fixture("codex-ok.jsonl"),
         ),
     );
+    hgl_ai_test_hub::signal::Gate::new(&h.calls.join("release"))
 }
 
 #[cfg(feature = "integration-tests")]
 async fn first_warning(h: &H, issue: u64) -> (u64, hgl_ai_proto::Event) {
+    let started = hgl_ai_test_hub::signal::Signal::new(&h.calls.join("started"));
     let a = h.bus.push(
         "w1",
         note(
@@ -77,13 +79,13 @@ async fn first_warning(h: &H, issue: u64) -> (u64, hgl_ai_proto::Event) {
             &format!("[claude] Assign: demo#{issue} Soft limit"),
         ),
     );
-    let started = h.calls.join("started");
-    let advanced = paused_until("the turn running", || started.exists()).await;
-    settle(SOFT.saturating_sub(advanced)).await;
-    paused_until("the first soft-limit warning", || {
-        !soft_events(h).is_empty()
-    })
-    .await;
+    assert_eq!(started.next().await, "ready");
+    tokio::time::advance(SOFT).await;
+    h.bus
+        .until("the first soft-limit warning", || {
+            !soft_events(h).is_empty()
+        })
+        .await;
     let events = soft_events(h);
     assert_eq!(events.len(), 1, "{events:?}");
     (a, events[0].clone())
@@ -95,12 +97,14 @@ async fn a_turn_past_its_soft_limit_publishes_once_and_runs_on() {
     let mut h = soft_harness();
     h.cfg.turns.seats = vec![seat("w1")];
     let release = h.calls.join("release");
+    let gate = hgl_ai_test_hub::signal::Gate::new(&release);
+    let started = hgl_ai_test_hub::signal::Signal::new(&h.calls.join("started"));
     h.script(
         "codex",
         &format!(
             "echo '{{\"type\":\"item.completed\",\"item\":{{\"type\":\"command_execution\",\"command\":\"cargo test -p demo\",\"exit_code\":0}}}}'\n\
-             : > '{started}'\n\
-             while [ ! -f '{release}' ]; do sleep 0.05; done\n\
+             echo ready > '{started}'\n\
+             read -r token < '{release}'\n\
              cat '{ok}'",
             started = h.calls.join("started").display(),
             release = release.display(),
@@ -112,12 +116,13 @@ async fn a_turn_past_its_soft_limit_publishes_once_and_runs_on() {
         "w1",
         note(Kind::Assign, "w1", 5, "[claude] Assign: demo#5 Five"),
     );
-    let started = h.calls.join("started");
-    let advanced = paused_until("the turn running", || started.exists()).await;
-    // The turn started at most `advanced` ago.
-    settle(SOFT - advanced).await;
+    assert_eq!(started.next().await, "ready");
+    h.opts.captured_command.notified().await;
     assert!(soft_events(&h).is_empty(), "nothing before the threshold");
-    settle(advanced + Duration::from_secs(1)).await;
+    tokio::time::advance(SOFT).await;
+    h.bus
+        .until("the warning", || !soft_events(&h).is_empty())
+        .await;
     let events = soft_events(&h);
     assert_eq!(events.len(), 1, "{events:?}");
     let e = &events[0];
@@ -136,14 +141,16 @@ async fn a_turn_past_its_soft_limit_publishes_once_and_runs_on() {
         "{progress}"
     );
 
-    settle(SOFT).await;
+    tokio::time::advance(SOFT).await;
     assert!(h.bus.events(a).is_empty(), "the turn still runs");
     assert_eq!(soft_events(&h).len(), 1);
-    std::fs::write(&release, "").unwrap();
-    paused_until("the assign settled", || h.bus.events(a) == [Ev::Ack]).await;
+    gate.release();
+    h.bus
+        .until("the assign settled", || h.bus.events(a) == [Ev::Ack])
+        .await;
     assert!(h.bus.failed_events().is_empty(), "a clean end");
     assert_eq!(h.calls("codex").len(), 1);
-    stop_paused(tx, j).await;
+    stop_after_fetch(tx, j).await;
 }
 
 #[cfg(feature = "integration-tests")]
@@ -151,7 +158,7 @@ async fn a_turn_past_its_soft_limit_publishes_once_and_runs_on() {
 async fn go_on_applies_to_the_live_turn_and_rejects_foreign_stale_and_duplicate_answers() {
     let mut h = soft_harness();
     h.cfg.turns.seats = vec![seat("w1")];
-    hold_script(&h);
+    let release = hold_script(&h);
     let (tx, j) = h.start(&["w1"]);
     let (a, first) = first_warning(&h, 10).await;
     let mut delivered = Vec::new();
@@ -205,15 +212,20 @@ async fn go_on_applies_to_the_live_turn_and_rejects_foreign_stale_and_duplicate_
     );
     delivered.push(h.bus.push("w1", go_on.clone()));
     delivered.push(h.bus.push("w1", go_on));
-    paused_until("all first-warning answers acknowledged", || {
-        delivered.iter().all(|seq| h.bus.events(*seq) == [Ev::Ack])
-    })
-    .await;
+    h.bus
+        .until("all first-warning answers acknowledged", || {
+            delivered.iter().all(|seq| h.bus.events(*seq) == [Ev::Ack])
+        })
+        .await;
+    h.bus.applied(&first.id).await;
     assert!(h.bus.events(a).is_empty(), "the same process continues");
     assert_eq!(h.calls("codex").len(), 1);
-    settle(Duration::from_secs(119)).await;
+    tokio::time::advance(Duration::from_secs(119)).await;
     assert_eq!(soft_events(&h).len(), 1, "nothing before the new deadline");
-    settle(Duration::from_secs(2)).await;
+    tokio::time::advance(Duration::from_secs(1)).await;
+    h.bus
+        .until("renewed warning", || soft_events(&h).len() > 1)
+        .await;
     let events = soft_events(&h);
     assert_eq!(events.len(), 2, "exactly one renewed warning: {events:?}");
     assert_ne!(events[0].id, events[1].id);
@@ -230,13 +242,16 @@ async fn go_on_applies_to_the_live_turn_and_rejects_foreign_stale_and_duplicate_
             hgl_ai_proto::SoftLimitDecision::End {},
         ),
     );
-    paused_until("the stale answer acknowledged", || {
-        h.bus.events(stale) == [Ev::Ack]
-    })
-    .await;
+    h.bus
+        .until("the stale answer acknowledged", || {
+            h.bus.events(stale) == [Ev::Ack]
+        })
+        .await;
     assert!(h.bus.events(a).is_empty());
-    std::fs::write(h.calls.join("release"), "").unwrap();
-    paused_until("the assign settled", || h.bus.events(a) == [Ev::Ack]).await;
+    release.release();
+    h.bus
+        .until("the assign settled", || h.bus.events(a) == [Ev::Ack])
+        .await;
     assert!(
         h.bus.failed_events().is_empty(),
         "a clean finish keeps its outcome"
@@ -252,21 +267,22 @@ async fn go_on_applies_to_the_live_turn_and_rejects_foreign_stale_and_duplicate_
             hgl_ai_proto::SoftLimitDecision::End {},
         ),
     );
-    paused_until("the late answer acknowledged", || {
-        h.bus.events(late) == [Ev::Ack]
-    })
-    .await;
-    settle(SOFT).await;
+    h.bus
+        .until("the late answer acknowledged", || {
+            h.bus.events(late) == [Ev::Ack]
+        })
+        .await;
+    tokio::time::advance(SOFT).await;
     assert_eq!(h.calls("codex").len(), 1);
     assert!(h.bus.failed_events().is_empty());
-    stop_paused(tx, j).await;
+    stop_after_fetch(tx, j).await;
 }
 
 #[cfg(feature = "integration-tests")]
 #[tokio::test(start_paused = true)]
 async fn end_stops_the_live_turn_once_with_controller_ended_and_no_retry() {
     let h = soft_harness();
-    hold_script(&h);
+    let _release = hold_script(&h);
     let (tx, j) = h.start(&["w1"]);
     let (a, warning) = first_warning(&h, 11).await;
     let answer_seq = h.bus.push(
@@ -278,12 +294,13 @@ async fn end_stops_the_live_turn_once_with_controller_ended_and_no_retry() {
             hgl_ai_proto::SoftLimitDecision::End {},
         ),
     );
-    paused_until("the controller-ended turn settled", || {
-        h.bus.events(a) == [Ev::Ack]
-            && h.bus.events(answer_seq) == [Ev::Ack]
-            && h.bus.failed_events().len() == 1
-    })
-    .await;
+    h.bus
+        .until("the controller-ended turn settled", || {
+            h.bus.events(a) == [Ev::Ack]
+                && h.bus.events(answer_seq) == [Ev::Ack]
+                && h.bus.failed_events().len() == 1
+        })
+        .await;
     let failed = &h.bus.failed_events()[0];
     assert_eq!(failed.task, warning.task);
     assert_eq!(failed.note, warning.note);
@@ -293,10 +310,10 @@ async fn end_stops_the_live_turn_once_with_controller_ended_and_no_retry() {
             reason: "controller test decision".into()
         })
     );
-    settle(SOFT * 2).await;
+    tokio::time::advance(SOFT * 2).await;
     assert_eq!(h.calls("codex").len(), 1);
     assert_eq!(h.bus.failed_events().len(), 1);
-    stop_paused(tx, j).await;
+    stop_after_fetch(tx, j).await;
 }
 
 #[cfg(feature = "integration-tests")]
@@ -309,7 +326,7 @@ async fn controller_ended_failure_is_settled_in_the_next_controller_batch() {
     controller.headless = true;
     h.cfg.seats.push(controller);
     h.cfg.validate().unwrap();
-    hold_script(&h);
+    let _release = hold_script(&h);
     h.script("claude", &format!("cat '{}'", fixture("claude-ok.jsonl")));
     let (tx, j) = h.start(&["w1", "claude"]);
     let (a, warning) = first_warning(&h, 12).await;
@@ -322,12 +339,13 @@ async fn controller_ended_failure_is_settled_in_the_next_controller_batch() {
             hgl_ai_proto::SoftLimitDecision::End {},
         ),
     );
-    paused_until("the worker ended", || {
-        h.bus.events(a) == [Ev::Ack]
-            && h.bus.events(answer_seq) == [Ev::Ack]
-            && h.bus.failed_events().len() == 1
-    })
-    .await;
+    h.bus
+        .until("the worker ended", || {
+            h.bus.events(a) == [Ev::Ack]
+                && h.bus.events(answer_seq) == [Ev::Ack]
+                && h.bus.failed_events().len() == 1
+        })
+        .await;
     let ended = h.bus.failed_events()[0].clone();
     let q = h.bus.push(
         "claude",
@@ -338,10 +356,11 @@ async fn controller_ended_failure_is_settled_in_the_next_controller_batch() {
             "[claude] Question: settled failures",
         ),
     );
-    paused_until("the settled failure reached the controller", || {
-        h.bus.events(q) == [Ev::Ack]
-    })
-    .await;
+    h.bus
+        .until("the settled failure reached the controller", || {
+            h.bus.events(q) == [Ev::Ack]
+        })
+        .await;
     let controller_calls = h.calls("claude");
     let prompt = &controller_calls.last().expect("the controller batch").stdin;
     for part in [
@@ -352,7 +371,7 @@ async fn controller_ended_failure_is_settled_in_the_next_controller_batch() {
     ] {
         assert!(prompt.contains(part), "{part}: {prompt}");
     }
-    settle(SOFT).await;
+    tokio::time::advance(SOFT).await;
     assert_eq!(
         h.calls("codex")
             .iter()
@@ -362,7 +381,7 @@ async fn controller_ended_failure_is_settled_in_the_next_controller_batch() {
         "the settled failure starts no replacement"
     );
     assert_eq!(h.bus.failed_events().len(), 1);
-    stop_paused(tx, j).await;
+    stop_after_fetch(tx, j).await;
 }
 
 #[cfg(feature = "integration-tests")]
@@ -375,7 +394,7 @@ async fn a_decision_recorded_before_a_controller_crash_is_resent_on_replay() {
     controller.headless = true;
     h.cfg.seats.push(controller);
     h.cfg.validate().unwrap();
-    hold_script(&h);
+    let _release = hold_script(&h);
     let (worker_tx, worker_j) = h.start(&["w1"]);
     let (a, warning) = first_warning(&h, 13).await;
     let planned = answer(
@@ -413,19 +432,26 @@ async fn a_decision_recorded_before_a_controller_crash_is_resent_on_replay() {
         "claude",
         note(Kind::Question, "claude", 6, "[claude] Question: decide"),
     );
-    paused_until("the decision was recorded before the crash", || {
-        recorded_path.exists()
-            && crashed_path.exists()
-            && h.bus.events(q1) == [Ev::Ack]
-            && h.bus.failed_events().len() == 1
-    })
-    .await;
+    // The live worker holds a blocking task. Complete the outstanding controller
+    // pull on the paused clock so its catch-up request can run.
+    h.bus
+        .until("controller question queued", || h.bus.admitted(q1))
+        .await;
+    tokio::time::advance(h.opts.fetch_wait).await;
+    h.bus
+        .until("the decision was recorded before the crash", || {
+            recorded_path.exists()
+                && crashed_path.exists()
+                && h.bus.events(q1) == [Ev::Ack]
+                && h.bus.failed_events().len() == 1
+        })
+        .await;
     assert!(h.bus.state("soft-limit.seen.claude").is_none());
     assert!(
         h.bus.events(a).is_empty(),
         "no answer was sent before the crash"
     );
-    stop_paused(controller_tx, controller_j).await;
+    stop_after_fetch(controller_tx, controller_j).await;
 
     // Simulate two hours between the interrupted intake and its restart. Both the original
     // cutoff and warning move into the past together: a fresh one-hour bootstrap would omit
@@ -443,10 +469,15 @@ async fn a_decision_recorded_before_a_controller_crash_is_resent_on_replay() {
         "claude",
         note(Kind::Question, "claude", 6, "[claude] Question: replay"),
     );
-    paused_until("the replay recovered the recorded answer", || {
-        sent_path.exists() && h.bus.events(q2) == [Ev::Ack] && h.calls("claude").len() == 2
-    })
-    .await;
+    h.bus
+        .until("controller question queued", || h.bus.admitted(q2))
+        .await;
+    tokio::time::advance(h.opts.fetch_wait).await;
+    h.bus
+        .until("the replay recovered the recorded answer", || {
+            sent_path.exists() && h.bus.events(q2) == [Ev::Ack] && h.calls("claude").len() == 2
+        })
+        .await;
     let replay = &h.calls("claude")[1].stdin;
     assert_eq!(
         h.bus.state(bootstrap_key).as_deref(),
@@ -466,20 +497,21 @@ async fn a_decision_recorded_before_a_controller_crash_is_resent_on_replay() {
     recovered.repo = Some("demo".into());
     recovered.issue = 13;
     let answer_seq = h.bus.push("w1", recovered);
-    paused_until("the recovered end settled the worker", || {
-        h.bus.events(a) == [Ev::Ack]
-            && h.bus.events(answer_seq) == [Ev::Ack]
-            && h.bus.failed_events().iter().any(|event| {
-                event.ending
-                    == Some(hgl_ai_proto::EventEnding::ControllerEnded {
-                        reason: "controller test decision".into(),
-                    })
-            })
-    })
-    .await;
+    h.bus
+        .until("the recovered end settled the worker", || {
+            h.bus.events(a) == [Ev::Ack]
+                && h.bus.events(answer_seq) == [Ev::Ack]
+                && h.bus.failed_events().iter().any(|event| {
+                    event.ending
+                        == Some(hgl_ai_proto::EventEnding::ControllerEnded {
+                            reason: "controller test decision".into(),
+                        })
+                })
+        })
+        .await;
     assert_eq!(h.calls("codex").len(), 1);
-    stop_paused(controller_tx, controller_j).await;
-    stop_paused(worker_tx, worker_j).await;
+    stop_after_fetch(controller_tx, controller_j).await;
+    stop_after_fetch(worker_tx, worker_j).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -500,10 +532,11 @@ async fn legacy_configuration_consumes_an_answer_without_starting_a_turn() {
             hgl_ai_proto::SoftLimitDecision::End {},
         ),
     );
-    paused_until("the legacy answer acknowledged", || {
-        h.bus.events(answer_seq) == [Ev::Ack]
-    })
-    .await;
+    h.bus
+        .until("the legacy answer acknowledged", || {
+            h.bus.events(answer_seq) == [Ev::Ack]
+        })
+        .await;
     let invalid = h.bus.push(
         "w1",
         answer(
@@ -513,10 +546,11 @@ async fn legacy_configuration_consumes_an_answer_without_starting_a_turn() {
             hgl_ai_proto::SoftLimitDecision::GoOn { after_secs: 0 },
         ),
     );
-    paused_until("the invalid answer acknowledged without work", || {
-        h.bus.events(invalid) == [Ev::Ack]
-    })
-    .await;
+    h.bus
+        .until("the invalid answer acknowledged without work", || {
+            h.bus.events(invalid) == [Ev::Ack]
+        })
+        .await;
     let malformed = h.bus.push(
         "w1",
         note(
@@ -526,15 +560,16 @@ async fn legacy_configuration_consumes_an_answer_without_starting_a_turn() {
             &format!("{}\n{{not json", hgl_ai_proto::SOFT_LIMIT_ANSWER_MARKER),
         ),
     );
-    paused_until("malformed control is acknowledged without work", || {
-        h.bus.events(malformed) == [Ev::Ack]
-    })
-    .await;
-    settle(SOFT).await;
+    h.bus
+        .until("malformed control is acknowledged without work", || {
+            h.bus.events(malformed) == [Ev::Ack]
+        })
+        .await;
+    tokio::time::advance(SOFT).await;
     assert!(h.ready_call_dirs("codex").next().is_none());
     assert!(soft_events(&h).is_empty());
     assert!(h.bus.failed_events().is_empty());
-    stop_paused(tx, j).await;
+    stop_after_fetch(tx, j).await;
 }
 
 #[cfg(feature = "integration-tests")]
@@ -547,10 +582,12 @@ async fn a_turn_that_finishes_early_publishes_no_soft_limit() {
         "w1",
         note(Kind::Assign, "w1", 6, "[claude] Assign: demo#6 Six"),
     );
-    paused_until("the assign settled", || h.bus.events(a) == [Ev::Ack]).await;
-    settle(SOFT + Duration::from_secs(1)).await;
+    h.bus
+        .until("the assign settled", || h.bus.events(a) == [Ev::Ack])
+        .await;
+    tokio::time::advance(SOFT + Duration::from_secs(1)).await;
     assert!(soft_events(&h).is_empty());
-    stop_paused(tx, j).await;
+    stop_after_fetch(tx, j).await;
 }
 
 #[cfg(feature = "integration-tests")]
@@ -585,10 +622,11 @@ async fn controller_intake_carries_one_answerable_warning_and_advances_its_curso
         "claude",
         note(Kind::Question, "claude", 6, "[claude] Question: exceptions"),
     );
-    paused_until("the first controller batch settled", || {
-        h.bus.events(q1) == [Ev::Ack]
-    })
-    .await;
+    h.bus
+        .until("the first controller batch settled", || {
+            h.bus.events(q1) == [Ev::Ack]
+        })
+        .await;
     let prompt = &h.calls("codex")[0].stdin;
     for part in [
         "Soft-limit warnings since your last batch",
@@ -611,12 +649,13 @@ async fn controller_intake_carries_one_answerable_warning_and_advances_its_curso
         "claude",
         note(Kind::Question, "claude", 6, "[claude] Question: next"),
     );
-    paused_until("the second controller batch settled", || {
-        h.bus.events(q2) == [Ev::Ack]
-    })
-    .await;
+    h.bus
+        .until("the second controller batch settled", || {
+            h.bus.events(q2) == [Ev::Ack]
+        })
+        .await;
     assert!(!h.calls("codex")[1].stdin.contains(&warning.id));
-    stop_paused(tx, j).await;
+    stop_after_fetch(tx, j).await;
 }
 
 /// The real cap clock: after the soft event, and with nobody answering it, the hard limit
@@ -627,16 +666,19 @@ async fn the_hard_limit_still_stops_a_turn_after_its_soft_event() {
     let mut h = harness();
     h.opts.turn_soft_timeout = Some(Duration::from_secs(1));
     h.opts.turn_timeout = Duration::from_secs(4);
-    h.script("codex", "exec sleep 60");
+    let path = h.calls.join("hold");
+    let _gate = hgl_ai_test_hub::signal::Gate::new(&path);
+    h.script("codex", &format!("read -r token < '{}'", path.display()));
     let (tx, j) = h.start(&["w1"]);
     let a = h.bus.push(
         "w1",
         note(Kind::Assign, "w1", 7, "[claude] Assign: demo#7 Seven"),
     );
-    eventually("the time-limit event and the settled note", || {
-        h.bus.failed_events().len() == 1 && h.bus.events(a) == [Ev::Ack]
-    })
-    .await;
+    h.bus
+        .until("the time-limit event and the settled note", || {
+            h.bus.failed_events().len() == 1 && h.bus.events(a) == [Ev::Ack]
+        })
+        .await;
     let soft = soft_events(&h);
     let failed = &h.bus.failed_events()[0];
     assert_eq!(soft.len(), 1);

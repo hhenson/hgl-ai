@@ -44,6 +44,11 @@ use receipts::Settlement;
 
 /// Added to a gate build's step time limits to bound its `running` verdict.
 const RUNNING_MARGIN: Duration = Duration::from_secs(15 * 60);
+
+fn running_budget(plan: &[&crate::recipe::Step]) -> Duration {
+    plan.iter().map(|st| st.time_limit()).sum::<Duration>() + RUNNING_MARGIN
+}
+
 /// Verdict keys the hub wrote longer ago than this are swept (the notes' history and a
 /// day).
 const VERDICT_KEEP_DAYS: i64 = 15;
@@ -125,6 +130,8 @@ pub struct Lane {
     /// First job given a slot, before its worker can race another worker.
     #[cfg(feature = "integration-tests")]
     pub first_dispatch: std::sync::OnceLock<String>,
+    #[cfg(feature = "integration-tests")]
+    pub observed: watch::Sender<LaneEvents>,
     /// The cleanup of leftover job directories and cache slots ran once; no job is taken
     /// before. One that failed is retried each heartbeat beside the jobs (hgl-ai#1250).
     swept: AtomicBool,
@@ -192,7 +199,24 @@ pub struct Lane {
     admission_passes: watch::Sender<u64>,
 }
 
+/// Test barriers at the points where the lane has pulled a delivery,
+/// dispatched a build, or stopped pulling. Each lane has its own history.
+#[cfg(feature = "integration-tests")]
+#[derive(Default, Clone)]
+pub struct LaneEvents {
+    pub deliveries: Vec<u64>,
+    pub dispatched: Vec<String>,
+    pub high_water: (usize, usize),
+    pub drained: bool,
+    pub swept: bool,
+}
+
 impl Lane {
+    #[cfg(feature = "integration-tests")]
+    pub async fn step_blocked(&self) {
+        self.step_pool.as_ref().unwrap().blocked.notified().await;
+    }
+
     pub fn new(
         label: String,
         inbox: Seat,
@@ -211,6 +235,8 @@ impl Lane {
             busy: AtomicU32::new(0),
             #[cfg(feature = "integration-tests")]
             first_dispatch: Default::default(),
+            #[cfg(feature = "integration-tests")]
+            observed: watch::channel(LaneEvents::default()).0,
             swept: AtomicBool::new(false),
             cleaned: AtomicBool::new(false),
             leftovers: Mutex::new(None),
@@ -1512,6 +1538,8 @@ async fn lane_loop(
             for bundle in expired {
                 bundle.remove_unclaimed(&keep);
             }
+            #[cfg(feature = "integration-tests")]
+            lane.observed.send_modify(|e| e.swept = true);
         }
         lane.refresh_outgoing(false);
         // With the outgoing builder's running builds: `concurrency` for both processes. The
@@ -1640,6 +1668,8 @@ async fn lane_loop(
                 }
             };
             for d in deliveries {
+                #[cfg(feature = "integration-tests")]
+                lane.observed.send_modify(|e| e.deliveries.push(d.seq));
                 returned.remove(&d.seq);
                 if let Some(job) = accept(&bus, &lane, &settings, &d).await {
                     let Some(replay) = Box::pin(replay_only(&bus, &lane, &job, &d)).await else {
@@ -1684,6 +1714,10 @@ async fn lane_loop(
                 }
                 let mut high = lane.high_water.lock().unwrap_or_else(|e| e.into_inner());
                 *high = (high.0.max(held.len()), high.1.max(returned.len()));
+                #[cfg(feature = "integration-tests")]
+                lane.observed.send_modify(|e| {
+                    e.high_water = *high;
+                });
             }
             continue;
         };
@@ -1771,6 +1805,9 @@ async fn lane_loop(
             lane.busy.fetch_add(1, Ordering::SeqCst);
             #[cfg(feature = "integration-tests")]
             lane.first_dispatch.get_or_init(|| job.id.clone());
+            #[cfg(feature = "integration-tests")]
+            lane.observed
+                .send_modify(|e| e.dispatched.push(job.id.clone()));
             if let Some(key) = &submission.key {
                 starting.retain(|_, rx| rx.has_changed().is_ok());
                 let (tx, rx) = watch::channel(job.id.clone());
@@ -1899,6 +1936,10 @@ async fn lane_loop(
     // Jobs accepted and not started go back to the inbox, for the incoming builder of a
     // handover or this one when it runs again.
     release(&mut held).await;
+    #[cfg(feature = "integration-tests")]
+    if *drain.borrow() {
+        lane.observed.send_modify(|e| e.drained = true);
+    }
     // Draining (hgl-ai#1136): the running builds finish and publish first, unless a
     // shutdown (or a lost lease) comes before they do; a handover keeps them running.
     if !handover.load(Ordering::SeqCst) && !*shutdown.borrow() && !jobs.is_empty() {
@@ -2813,9 +2854,8 @@ async fn execute_job(
             let limit: Duration = stored
                 .recipe
                 .plan(lane.exec.platform(), None)
-                .map(|p| p.iter().map(|st| st.time_limit()).sum::<Duration>())
-                .unwrap_or_default()
-                + RUNNING_MARGIN;
+                .map(|steps| running_budget(&steps))
+                .unwrap_or(RUNNING_MARGIN);
             let until = hgl_ai_proto::utc_stamp(
                 chrono::Utc::now() + chrono::Duration::from_std(limit).unwrap_or_default(),
             );
@@ -3032,7 +3072,7 @@ fn identity(
         has_slot: true,
         id: job.id.clone(),
         label: lane.label.clone(),
-        budget: plan.iter().map(|st| st.time_limit()).sum::<Duration>() + RUNNING_MARGIN,
+        budget: running_budget(&plan),
     };
     Some((identity, me))
 }
@@ -4351,6 +4391,25 @@ mod tests {
     use hgl_ai_proto::build::StepSummary;
 
     use super::*;
+
+    #[test]
+    fn running_verdict_includes_step_limits_and_one_margin() {
+        let recipe = crate::recipe::Recipe::parse(
+            r#"
+repo = "demo"
+[[step]]
+name = "check"
+run = "true"
+time = "2m"
+memcap_gb = 1
+"#,
+        )
+        .unwrap();
+        let plan = recipe
+            .plan(hgl_ai_proto::build::Platform::Linux, None)
+            .unwrap();
+        assert_eq!(running_budget(&plan), Duration::from_secs(17 * 60));
+    }
 
     /// r25 on #1851: every failure of a pass is kept, however long, and in any order; the
     /// record's reason is bounded and counts them.

@@ -7,13 +7,16 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use futures::StreamExt;
 use hgl_ai_bus::Registry;
 use hgl_ai_bus::{BusError, Result};
 use hgl_ai_proto::{
     HostRecord, Kind, Note, ProviderTurnUsage, QuotaRefusal, Seat, TaskKey, TreeRecord,
     UsageRecord, ended_key,
 };
-use tokio::sync::Notify;
+use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::time::Instant;
+use tokio_util::time::DelayQueue;
 
 use hgl_ai_bridge::bus::{BuildDelivery, BusApi, DeliveryApi, InboxApi, LeaseApi};
 use hgl_ai_bridge::disk::DiskProbe;
@@ -53,6 +56,15 @@ pub enum Ev {
 /// (seq, delivery count, subject, msg_id, note)
 type Queued = (u64, u64, String, Option<String>, Note);
 
+/// One server timeline per fake bus, driven by the test's paused Tokio clock.
+/// A cancelled pull drops its receiver. A NAK outlives the pull and the inbox.
+enum Scheduled {
+    Reply(oneshot::Sender<()>),
+    Redeliver(Seat, Box<Queued>),
+}
+
+type Schedule = mpsc::UnboundedSender<(Instant, Scheduled)>;
+
 /// Per-slot signed KV payload and CAS revision.
 type NoticeSlotState = (Option<hgl_ai_bus::PendingNotice>, u64);
 
@@ -63,6 +75,11 @@ type BuildEntries = HashMap<String, Vec<(u64, Vec<u8>)>>;
 struct Inner {
     queues: Mutex<HashMap<Seat, VecDeque<Queued>>>,
     notify: Notify,
+    schedule: std::sync::OnceLock<Schedule>,
+    resumed: Notify,
+    changed: Notify,
+    admitted: Mutex<BTreeSet<u64>>,
+    answered: Mutex<BTreeSet<String>>,
     sent: Mutex<Vec<Note>>,
     sent_ids: Mutex<std::collections::HashSet<String>>,
     /// Every `send_with_id` attempt (message id, note) in call order, including retries.
@@ -187,6 +204,7 @@ struct Inner {
     ended_writes_down: AtomicBool,
     ended_put_attempts: AtomicU64,
     ended_read_delay: Mutex<Duration>,
+    ended_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
     /// The next inbox fetch panics.
     inbox_broken: AtomicBool,
     /// Lease refreshes and takes fail as if the hub did not answer.
@@ -209,6 +227,53 @@ fn g<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl FakeBus {
+    /// Observe the initial state and subsequent bus writes. Subscribe before
+    /// inspecting the state so an intervening write cannot be missed.
+    pub async fn until(&self, what: &str, ready: impl Fn() -> bool) {
+        tracing::debug!("waiting for {what}");
+        loop {
+            let changed = self.0.changed.notified();
+            if ready() {
+                return;
+            }
+            changed.await;
+        }
+    }
+
+    fn schedule(&self, delay: Duration, event: Scheduled) {
+        let tx = self.0.schedule.get_or_init(|| {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let inner = Arc::downgrade(&self.0);
+            tokio::spawn(async move {
+                let mut events = DelayQueue::new();
+                loop {
+                    tokio::select! {
+                        request = rx.recv() => match request {
+                            Some((at, event)) => { events.insert_at(event, at); }
+                            None => return,
+                        },
+                        Some(due) = events.next(), if !events.is_empty() => match due.into_inner() {
+                            Scheduled::Reply(reply) => { let _ = reply.send(()); }
+                            Scheduled::Redeliver(seat, message) => {
+                                let Some(inner) = inner.upgrade() else { return };
+                                g(&inner.queues).entry(seat).or_default().push_back(*message);
+                                inner.notify.notify_waiters();
+                            }
+                        }
+                    }
+                }
+            });
+            tx
+        });
+        tx.send((Instant::now() + delay, event)).unwrap();
+    }
+
+    fn reply_after(&self, delay: Duration) -> oneshot::Receiver<()> {
+        let (tx, rx) = oneshot::channel();
+        self.schedule(delay, Scheduled::Reply(tx));
+        rx
+    }
+
     pub fn queued(&self, seat: &str) -> usize {
         g(&self.0.queues)
             .get(&Seat::new(seat).unwrap())
@@ -684,6 +749,7 @@ impl FakeBus {
         let mut leases = g(&self.0.leases);
         if self.0.refresh_down.load(Ordering::SeqCst) {
             self.0.takes_refused.fetch_add(1, Ordering::SeqCst);
+            self.0.changed.notify_waiters();
             return Err(no_responders());
         }
         if let Some((h, _)) = leases.get(name)
@@ -735,6 +801,19 @@ impl FakeBus {
     #[cfg(feature = "integration-tests")]
     pub fn last_ack_attempt(&self, seq: u64) -> Option<u64> {
         g(&self.0.last_ack_attempt).get(&seq).copied()
+    }
+
+    #[cfg(feature = "integration-tests")]
+    pub async fn applied(&self, warning: &str) {
+        self.until("soft-limit decision applied", || {
+            g(&self.0.answered).contains(warning)
+        })
+        .await;
+    }
+
+    #[cfg(feature = "integration-tests")]
+    pub fn admitted(&self, seq: u64) -> bool {
+        g(&self.0.admitted).contains(&seq)
     }
 
     pub fn progressed(&self, seq: u64) -> bool {
@@ -872,6 +951,13 @@ impl FakeBus {
         self.0.ended_put_attempts.load(Ordering::SeqCst)
     }
 
+    pub fn hold_ended_reads(&self) -> Arc<tokio::sync::Semaphore> {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *g(&self.0.ended_gate) = Some(gate.clone());
+        gate
+    }
+
+    #[cfg(feature = "integration-tests")]
     pub fn delay_ended_reads(&self, delay: Duration) {
         *g(&self.0.ended_read_delay) = delay;
     }
@@ -895,6 +981,9 @@ impl FakeBus {
     pub fn refresh_hangs(&self, hang: bool) -> HashMap<String, tokio::time::Instant> {
         let _leases = g(&self.0.leases);
         self.0.refresh_hangs.store(hang, Ordering::SeqCst);
+        if !hang {
+            self.0.resumed.notify_waiters();
+        }
         g(&self.0.confirmed).clone()
     }
 
@@ -974,6 +1063,16 @@ impl BusApi for FakeBus {
     type Inbox = FakeInbox;
     type Delivery = FakeDelivery;
     type Lease = FakeLease;
+
+    fn soft_limit_applied(&self, warning: &str) {
+        g(&self.0.answered).insert(warning.to_owned());
+        self.0.changed.notify_waiters();
+    }
+
+    fn delivery_queued(&self, seq: u64) {
+        g(&self.0.admitted).insert(seq);
+        self.0.changed.notify_waiters();
+    }
 
     fn seat_lease_stop(&self, seat: &Seat, finished: bool) {
         let mut stops = g(&self.0.lease_stops);
@@ -1363,6 +1462,7 @@ impl BusApi for FakeBus {
             });
         }
         g(&self.0.sent).push(note.clone());
+        self.0.changed.notify_waiters();
         Ok(())
     }
     async fn send_receipt(&self, note: &Note) -> Result<hgl_ai_bus::SendReceipt> {
@@ -1378,6 +1478,7 @@ impl BusApi for FakeBus {
             });
         }
         g(&self.0.sent).push(note.clone());
+        self.0.changed.notify_waiters();
         let seq = self.0.seq.fetch_add(1, Ordering::SeqCst) + 1;
         Ok(hgl_ai_bus::SendReceipt {
             seq,
@@ -1400,6 +1501,7 @@ impl BusApi for FakeBus {
         if g(&self.0.sent_ids).insert(id.to_string()) {
             let seq = self.0.seq.fetch_add(1, Ordering::SeqCst) + 1;
             g(&self.0.sent).push(note.clone());
+            self.0.changed.notify_waiters();
             g(&self.0.retained_notes).push((
                 note.recipient.clone(),
                 note.subject(),
@@ -1436,6 +1538,7 @@ impl BusApi for FakeBus {
         }
         let seq = self.0.event_seq.fetch_add(1, Ordering::SeqCst) + 1;
         g(&self.0.events_published).push((seq, chrono::Utc::now(), event.clone()));
+        self.0.changed.notify_waiters();
         if take_one(&self.0.event_publish_lost_replies) {
             return Err(BusError::Unreachable {
                 url: "fake".into(),
@@ -1500,6 +1603,7 @@ impl BusApi for FakeBus {
     }
     async fn host_put(&self, rec: &HostRecord) -> Result<()> {
         g(&self.0.hosts).push(rec.clone());
+        self.0.changed.notify_waiters();
         Ok(())
     }
     async fn power_event(
@@ -1618,9 +1722,13 @@ impl BusApi for FakeBus {
         Ok(())
     }
     async fn ended_get(&self, seat: &Seat, task: &TaskKey) -> Result<Option<u64>> {
+        let gate = g(&self.0.ended_gate).clone();
+        if let Some(gate) = gate {
+            gate.acquire().await.unwrap().forget();
+        }
         let delay = *g(&self.0.ended_read_delay);
         if !delay.is_zero() {
-            tokio::time::sleep(delay).await;
+            self.reply_after(delay).await.unwrap();
         }
         self.ended_up(&self.0.ended_reads_down)?;
         Ok(g(&self.0.ended).get(&ended_key(seat, task)).copied())
@@ -1684,15 +1792,14 @@ impl LeaseApi for FakeLease {
         }
     }
     async fn refresh(&mut self) -> Result<()> {
+        let bus = self.bus.clone();
         loop {
-            // Wait without the leases' guard (it is not held across an await), then check
-            // again under it: a hang set in between holds this refresh too.
-            while self.bus.0.refresh_hangs.load(Ordering::SeqCst) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+            // Register before checking under the leases' guard.
+            let resumed = bus.0.resumed.notified();
             if let Some(r) = self.refresh_once() {
                 return r;
             }
+            resumed.await;
         }
     }
     async fn release(self) -> Result<bool> {
@@ -1716,7 +1823,7 @@ pub struct FakeInbox {
 impl InboxApi for FakeInbox {
     type Delivery = FakeDelivery;
     async fn fetch(&mut self, max: usize, wait: Duration) -> Result<Vec<FakeDelivery>> {
-        let deadline = tokio::time::Instant::now() + wait;
+        let mut deadline = None;
         loop {
             assert!(
                 !self.bus.0.inbox_broken.swap(false, Ordering::SeqCst),
@@ -1744,9 +1851,13 @@ impl InboxApi for FakeInbox {
                         .collect());
                 }
             }
+            if wait.is_zero() {
+                return Ok(Vec::new());
+            }
+            let expires = deadline.get_or_insert_with(|| self.bus.reply_after(wait));
             tokio::select! {
                 _ = notified => {}
-                _ = tokio::time::sleep_until(deadline) => return Ok(Vec::new()),
+                _ = expires => return Ok(Vec::new()),
             }
         }
     }
@@ -1765,6 +1876,7 @@ pub struct FakeDelivery {
 impl FakeDelivery {
     fn record(&self, e: Ev) {
         g(&self.bus.0.events).push((self.seq, e));
+        self.bus.0.changed.notify_waiters();
     }
 }
 
@@ -1802,19 +1914,19 @@ impl DeliveryApi for FakeDelivery {
     async fn nak(&self, delay: Duration) -> Result<()> {
         self.record(Ev::Nak(delay));
         if self.delivered < MAX_DELIVER {
-            let (bus, seat, seq, n, subject, msg_id, note) = (
-                self.bus.clone(),
-                self.seat.clone(),
-                self.seq,
-                self.delivered + 1,
-                self.subject.clone(),
-                self.msg_id.clone(),
-                self.note.clone(),
+            self.bus.schedule(
+                delay,
+                Scheduled::Redeliver(
+                    self.seat.clone(),
+                    Box::new((
+                        self.seq,
+                        self.delivered + 1,
+                        self.subject.clone(),
+                        self.msg_id.clone(),
+                        self.note.clone(),
+                    )),
+                ),
             );
-            tokio::spawn(async move {
-                tokio::time::sleep(delay).await;
-                bus.enqueue(seat, seq, n, subject, msg_id, note);
-            });
         }
         Ok(())
     }

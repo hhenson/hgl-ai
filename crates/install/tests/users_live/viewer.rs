@@ -254,8 +254,14 @@ async fn the_viewer_reads_the_telemetry_and_nothing_else() {
         ),
     )
     .await;
-    assert!(r.is_some(), "the filtered form is allowed");
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    let info: serde_json::Value =
+        serde_json::from_str(&r.expect("the filtered form receives a reply")).unwrap();
+    // The server either refused creation or confirmed that no subscriber
+    // was bound to the push consumer and nothing was delivered.
+    if info.get("error").is_none() {
+        assert_ne!(info["push_bound"], true, "{info}");
+        assert_eq!(info["delivered"]["consumer_seq"], 0, "{info}");
+    }
     assert_eq!(notes().await, before, "no note from the viewer's consumer");
     assert_eq!(
         seat_bus.state_get("mode").await.unwrap().unwrap().value,
@@ -339,39 +345,17 @@ async fn the_viewer_sees_no_other_clients_replies() {
         .console_put("session.x", &serde_json::json!({"csrf": SECRET}))
         .await
         .unwrap();
-    let (tx, mut events) = tokio::sync::mpsc::unbounded_channel::<String>();
-    let v = hub
-        .raw_with(
-            "viewer",
-            async_nats::ConnectOptions::new()
-                .custom_inbox_prefix(hgl_ai_proto::VIEWER_INBOX)
-                .event_callback(move |e| {
-                    let tx = tx.clone();
-                    async move {
-                        let _ = tx.send(e.to_string());
-                    }
-                }),
-        )
-        .await;
+    let (v, mut events) = spy(&hub, "viewer").await;
     let mut spy = v.subscribe("_INBOX.>").await.unwrap();
     let mut all = v.subscribe(">").await.unwrap();
     v.flush().await.unwrap();
-    let mut refusals = Vec::new();
-    let _ = tokio::time::timeout(Duration::from_secs(3), async {
-        while let Some(e) = events.recv().await {
-            if e.to_ascii_lowercase().contains("permissions violation") {
-                refusals.push(e);
-                if refusals.len() == 2 {
-                    break;
-                }
-            }
-        }
-    })
-    .await;
-    assert!(
-        refusals.iter().any(|e| e.contains("\"_INBOX.>\"")),
-        "{refusals:?}"
-    );
+    let denied = refusals(&mut events, 2).await;
+    for subject in ["_INBOX.>", ">"] {
+        assert!(
+            denied.iter().any(|e| e.contains(&format!("\"{subject}\""))),
+            "{denied:?}"
+        );
+    }
     // The console reads its state; the replies go to its `_INBOX.…`, not to the viewer.
     for _ in 0..3 {
         let s: Option<serde_json::Value> = console.console_get("session.x").await.unwrap();
@@ -382,12 +366,8 @@ async fn the_viewer_sees_no_other_clients_replies() {
             .unwrap();
     }
     for sub in [&mut spy, &mut all] {
-        let r = tokio::time::timeout(Duration::from_secs(1), sub.next()).await;
-        assert!(
-            !matches!(r, Ok(Some(_))),
-            "the viewer saw a message: {:?}",
-            r.ok().flatten().map(|m| m.subject)
-        );
+        sub.drain().await.unwrap();
+        assert!(sub.next().await.is_none(), "the viewer saw a reply");
     }
     // Its own prefix works.
     let r = v
@@ -547,21 +527,13 @@ async fn the_page_watches_as_the_viewer() {
         })
         .await
         .unwrap();
-    // `hold` written again and again, so writes land while the page watches.
-    let writer = {
-        let b = hub.bus("build-1").await;
-        tokio::spawn(async move {
-            loop {
-                let _ = b.state_put("hold", "landing").await;
-                tokio::time::sleep(Duration::from_millis(300)).await;
-            }
-        })
-    };
     let ws = format!("ws://127.0.0.1:{}", hub.ws.port);
     let seed = hub.seed("viewer");
     let (scratch, scratch_dir, config_path) = prepare_vitest_scratch(&web);
+    let ready = scratch.path().join("ready");
+    let signal = hgl_ai_test_hub::signal::Signal::new(&ready);
     let test_file = web.join("src/hub.live.test.ts");
-    let out = tokio::task::spawn_blocking(move || {
+    let mut viewer = tokio::task::spawn_blocking(move || {
         Command::new(vitest)
             .arg("run")
             .arg("--config")
@@ -569,13 +541,20 @@ async fn the_page_watches_as_the_viewer() {
             .arg(&test_file)
             .current_dir(&scratch_dir)
             .env("HGL_AI_LIVE_WS", ws)
+            .env("HGL_AI_LIVE_READY", ready)
             .env("HGL_AI_LIVE_SEED", seed)
             .output()
             .unwrap()
-    })
-    .await
+    });
+    let out = tokio::select! {
+        result = &mut viewer => result,
+        ready = signal.next() => {
+            assert_eq!(ready,"ready");
+            seat_bus.state_put("hold","landing").await.unwrap();
+            viewer.await
+        }
+    }
     .unwrap();
-    writer.abort();
     let text = format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),

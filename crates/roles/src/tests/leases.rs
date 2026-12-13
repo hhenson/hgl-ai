@@ -1,5 +1,13 @@
 use super::*;
 
+async fn next_heartbeat(h: &H) {
+    let writes = h.bus.host_records().len();
+    tokio::time::advance(h.opts.heartbeat_every).await;
+    h.bus
+        .until("next heartbeat", || h.bus.host_records().len() > writes)
+        .await;
+}
+
 #[cfg(feature = "integration-tests")]
 #[tokio::test(start_paused = true)]
 async fn a_seat_whose_lease_another_bridge_holds_is_not_served() {
@@ -11,8 +19,10 @@ async fn a_seat_whose_lease_another_bridge_holds_is_not_served() {
         "w1",
         Note::new(seat("claude"), seat("w1"), Kind::Note, "hello"),
     );
-    paused_until("a heartbeat", || h.bus.last_host().is_some()).await;
-    settle(Duration::from_millis(400)).await;
+    h.bus
+        .until("a heartbeat", || h.bus.last_host().is_some())
+        .await;
+    next_heartbeat(&h).await;
     assert!(h.bus.events(n).is_empty(), "build-2 holds w1");
     assert!(h.calls("codex").is_empty());
     assert!(h.bus.last_host().unwrap().seats.is_empty());
@@ -22,14 +32,14 @@ async fn a_seat_whose_lease_another_bridge_holds_is_not_served() {
     );
     // A live process of this host named as holder (pid 1 always exists): not taken over.
     h.bus.steal_lease("seat.w1", "build-1 pid 1 (bridge)");
-    settle(Duration::from_millis(400)).await;
+    next_heartbeat(&h).await;
     assert!(h.bus.events(n).is_empty());
     // The other bridge lets go: this one takes the seat.
     h.bus.drop_lease("seat.w1");
-    paused_until("served", || h.bus.events(n) == [Ev::Ack]).await;
+    h.bus.until("served", || h.bus.events(n) == [Ev::Ack]).await;
     let ours = format!("build-1 pid {} (bridge) id ", std::process::id());
     assert!(h.bus.lease_holder("seat.w1").unwrap().starts_with(&ours));
-    stop_paused(tx, j).await;
+    stop_after_fetch(tx, j).await;
     assert_eq!(h.bus.lease_holder("seat.w1"), None, "released at shutdown");
 }
 
@@ -46,10 +56,12 @@ async fn the_lease_of_a_crashed_bridge_of_this_host_is_taken_over() {
         "w1",
         Note::new(seat("claude"), seat("w1"), Kind::Note, "hello"),
     );
-    paused_until("served at once", || h.bus.events(n) == [Ev::Ack]).await;
+    h.bus
+        .until("served at once", || h.bus.events(n) == [Ev::Ack])
+        .await;
     let ours = h.bus.lease_holder("seat.w1").unwrap();
     assert!(ours.starts_with(&format!("build-1 pid {} (bridge) id ", std::process::id())));
-    stop_paused(tx, j).await;
+    stop_after_fetch(tx, j).await;
 
     // Likewise the lease of a `note wait` of this host that is gone.
     h.bus
@@ -59,9 +71,11 @@ async fn the_lease_of_a_crashed_bridge_of_this_host_is_taken_over() {
         "w1",
         Note::new(seat("claude"), seat("w1"), Kind::Note, "again"),
     );
-    paused_until("served at once", || h.bus.events(n) == [Ev::Ack]).await;
+    h.bus
+        .until("served at once", || h.bus.events(n) == [Ev::Ack])
+        .await;
     assert_eq!(h.bus.lease_holder("seat.w1"), Some(ours.clone()));
-    stop_paused(tx, j).await;
+    stop_after_fetch(tx, j).await;
 
     // A dead holder of another machine that shares the label (another host id): not ours.
     let id = ours.rsplit(' ').next().unwrap();
@@ -72,16 +86,20 @@ async fn the_lease_of_a_crashed_bridge_of_this_host_is_taken_over() {
         "w1",
         Note::new(seat("claude"), seat("w1"), Kind::Note, "third"),
     );
-    paused_until("a heartbeat", || h.bus.last_host().is_some()).await;
-    settle(Duration::from_millis(400)).await;
+    h.bus
+        .until("a heartbeat", || h.bus.last_host().is_some())
+        .await;
+    next_heartbeat(&h).await;
     assert!(
         h.bus.events(n).is_empty(),
         "not taken from the other machine"
     );
     assert_eq!(h.bus.lease_holder("seat.w1"), Some(other));
     h.bus.drop_lease("seat.w1");
-    paused_until("served once it lets go", || h.bus.events(n) == [Ev::Ack]).await;
-    stop_paused(tx, j).await;
+    h.bus
+        .until("served once it lets go", || h.bus.events(n) == [Ev::Ack])
+        .await;
+    stop_after_fetch(tx, j).await;
 }
 
 #[cfg(feature = "integration-tests")]
@@ -89,10 +107,12 @@ async fn the_lease_of_a_crashed_bridge_of_this_host_is_taken_over() {
 async fn a_lost_seat_lease_stops_the_seat() {
     let h = harness();
     let pid = h.calls.join("pid");
+    let started = hgl_ai_test_hub::signal::Signal::new(&pid);
+    let _hold = hgl_ai_test_hub::signal::Gate::new(&pid.with_extension("hold"));
     h.script(
         "codex",
         &format!(
-            "echo $$ > '{p}.new' && mv '{p}.new' '{p}'; sleep 60",
+            "echo $$ > '{p}'; read -r token < '{p}.hold'",
             p = pid.display()
         ),
     );
@@ -101,28 +121,28 @@ async fn a_lost_seat_lease_stops_the_seat() {
         "w1",
         note(Kind::Assign, "w1", 30, "[claude] Assign: demo#30 Thirty"),
     );
-    paused_until("turn running", || pid.exists()).await;
-    paused_until("advertised", || {
-        h.bus.last_host().is_some_and(|r| r.seats.len() == 1)
-    })
-    .await;
+    let p: i32 = started.next().await.parse().unwrap();
+    tokio::time::advance(h.opts.heartbeat_every).await;
+    h.bus
+        .until("advertised", || {
+            h.bus.last_host().is_some_and(|r| r.seats.len() == 1)
+        })
+        .await;
     h.bus.steal_lease("seat.w1", "build-2 pid 9 (bridge)");
-    paused_until("the turn's note handed back", || {
-        h.bus.events(a) == [Ev::Nak(Duration::from_millis(50))]
-    })
-    .await;
-    let p: i32 = std::fs::read_to_string(&pid)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    paused_until("the turn stopped", || !alive(p)).await;
-    paused_until("the controller told", || {
-        !h.bus
-            .sent_containing("the seat lease seat.w1 is no longer ours")
-            .is_empty()
-    })
-    .await;
+    tokio::time::advance(h.opts.heartbeat_every).await;
+    h.bus
+        .until("the turn's note handed back", || {
+            h.bus.events(a) == [Ev::Nak(Duration::from_millis(50))]
+        })
+        .await;
+    assert!(!alive(p));
+    h.bus
+        .until("the controller told", || {
+            !h.bus
+                .sent_containing("the seat lease seat.w1 is no longer ours")
+                .is_empty()
+        })
+        .await;
     let told = h
         .bus
         .sent_containing("the seat lease seat.w1 is no longer ours");
@@ -133,15 +153,16 @@ async fn a_lost_seat_lease_stops_the_seat() {
         "{}",
         told[0].body
     );
-    paused_until("no longer advertised", || {
-        h.bus.last_host().is_some_and(|r| r.seats.is_empty())
-    })
-    .await;
+    h.bus
+        .until("no longer advertised", || {
+            h.bus.last_host().is_some_and(|r| r.seats.is_empty())
+        })
+        .await;
     // The redelivered note waits for the seat's new holder.
-    settle(Duration::from_millis(400)).await;
+    next_heartbeat(&h).await;
     assert_eq!(h.calls("codex").len(), 1);
     assert_eq!(h.bus.events(a), [Ev::Nak(Duration::from_millis(50))]);
-    stop_paused(tx, j).await;
+    stop_after_fetch(tx, j).await;
     assert_eq!(
         h.bus.lease_holder("seat.w1").as_deref(),
         Some("build-2 pid 9 (bridge)"),
@@ -162,8 +183,10 @@ async fn a_seat_held_elsewhere_is_not_served() {
         "w1",
         Note::new(seat("claude"), seat("w1"), Kind::Note, "hello"),
     );
-    paused_until("a heartbeat", || h.bus.last_host().is_some()).await;
-    settle(Duration::from_millis(400)).await;
+    h.bus
+        .until("a heartbeat", || h.bus.last_host().is_some())
+        .await;
+    next_heartbeat(&h).await;
     assert!(h.bus.events(n).is_empty());
     assert!(h.calls("codex").is_empty());
     assert!(
@@ -171,14 +194,15 @@ async fn a_seat_held_elsewhere_is_not_served() {
         "an unserved seat is not advertised"
     );
     drop(held);
-    paused_until("served", || h.bus.events(n) == [Ev::Ack]).await;
+    h.bus.until("served", || h.bus.events(n) == [Ev::Ack]).await;
     let c = &h.calls("codex")[0];
     assert_eq!(c.cwd, h.work().join("w1/_inbox").display().to_string());
-    paused_until("advertised", || {
-        h.bus.last_host().is_some_and(|r| r.seats.len() == 1)
-    })
-    .await;
-    stop_paused(tx, j).await;
+    h.bus
+        .until("advertised", || {
+            h.bus.last_host().is_some_and(|r| r.seats.len() == 1)
+        })
+        .await;
+    stop_after_fetch(tx, j).await;
 }
 
 #[test]
@@ -289,10 +313,10 @@ async fn a_seat_another_hosts_bridge_serves_is_not_served() {
         "w1",
         Note::new(seat("claude"), seat("w1"), Kind::Note, "hello"),
     );
-    settle(Duration::from_millis(500)).await;
+    next_heartbeat(&h).await;
     assert!(h.bus.events(n).is_empty(), "build-2 serves w1");
     assert!(h.ready_call_dirs("codex").next().is_none());
-    stop_paused(tx, j).await;
+    stop_after_fetch(tx, j).await;
     assert!(
         matches!(h.bus.deleted_hosts().as_slice(), [key] if key.starts_with("bridge.build-1."))
     );
@@ -315,11 +339,12 @@ async fn an_unrefreshed_lease_stops_the_seat_before_it_can_expire() {
     let max_age = Duration::from_secs(3);
     h.bus.set_lease_max_age(max_age);
     let pid = h.calls.join("pid");
-    // Publish the pid only after it is complete: redirection creates an empty file first.
+    let started = hgl_ai_test_hub::signal::Signal::new(&pid);
+    let _hold = hgl_ai_test_hub::signal::Gate::new(&pid.with_extension("hold"));
     h.script(
         "codex",
         &format!(
-            "if [ \"$n\" -eq 1 ]; then echo $$ > '{p}.new' && mv '{p}.new' '{p}'; sleep 60; fi\ncat '{f}'",
+            "if [ \"$n\" -eq 1 ]; then echo $$ > '{p}'; read -r token < '{p}.hold'; fi\ncat '{f}'",
             p = pid.display(),
             f = fixture("codex-ok.jsonl")
         ),
@@ -329,18 +354,21 @@ async fn an_unrefreshed_lease_stops_the_seat_before_it_can_expire() {
         "w1",
         note(Kind::Assign, "w1", 60, "[claude] Assign: demo#60 Sixty"),
     );
-    paused_until("the turn runs", || pid.exists()).await;
-    let agent = pid_in(&pid);
+    let agent: i32 = started.next().await.parse().unwrap();
     h.bus.refresh_down(true);
     let confirmed = h
         .bus
         .lease_confirmed_at("seat.w1")
         .expect("the seat lease held");
-    paused_until("the turn stopped", || !alive(agent)).await;
-    paused_until("its note handed back", || {
-        h.bus.events(a).first() == Some(&Ev::Nak(Duration::from_millis(50)))
-    })
-    .await;
+    // The running process keeps Tokio's blocking pool busy. Drive the
+    // refresh explicitly through the first failed confirmation at half-age.
+    tokio::time::advance(max_age / 2).await;
+    h.bus
+        .until("its note handed back", || {
+            h.bus.events(a).first() == Some(&Ev::Nak(Duration::from_millis(50)))
+        })
+        .await;
+    assert!(!alive(agent));
     // The bus records when the bridge decided the lease was lost, on the runtime's
     // clock: the decision is measured there, not at the moment the test happens to
     // observe the stopped turn (the child's real death takes wall-clock time).
@@ -354,25 +382,29 @@ async fn an_unrefreshed_lease_stops_the_seat_before_it_can_expire() {
         start >= max_age / 2,
         "not before the deadline: {start:?} after the last refresh"
     );
-    paused_until("the seat told", || {
-        !h.bus.sent_containing("was not refreshed for").is_empty()
-    })
-    .await;
+    h.bus
+        .until("the seat told", || {
+            !h.bus.sent_containing("was not refreshed for").is_empty()
+        })
+        .await;
     // While the hub does not answer the seat cannot be taken again: nothing more runs.
-    paused_until("a take refused", || h.bus.lease_takes_refused() > 0).await;
+    h.bus
+        .until("a take refused", || h.bus.lease_takes_refused() > 0)
+        .await;
     assert_eq!(h.calls("codex").len(), 1, "one turn while the hub is down");
     h.bus.refresh_down(false);
-    paused_until("served again, the note run", || {
-        h.bus.events(a).last() == Some(&Ev::Ack)
-    })
-    .await;
+    h.bus
+        .until("served again, the note run", || {
+            h.bus.events(a).last() == Some(&Ev::Ack)
+        })
+        .await;
     assert_eq!(h.calls("codex").len(), 2);
     assert_eq!(
         h.bus.sent_containing("was not refreshed for").len(),
         1,
         "told once"
     );
-    stop_paused(tx, j).await;
+    stop_after_fetch(tx, j).await;
 }
 
 #[tokio::test(start_paused = true)]

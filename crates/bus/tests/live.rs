@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::net::TcpListener;
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_nats::jetstream;
 use futures::StreamExt;
@@ -149,6 +149,52 @@ impl Hub {
         self.bus().await
     }
 
+    /// Have JetStream announce max-age expiry on this fixture's lock bucket.
+    /// The production timer bucket must never gain a marker or advance its tip.
+    async fn observe_expiry(&self) {
+        let js = self.raw().await;
+        let mut config = js
+            .get_stream(format!("KV_{KV_LOCKS}"))
+            .await
+            .unwrap()
+            .cached_info()
+            .config
+            .clone();
+        config.allow_message_ttl = true;
+        config.subject_delete_marker_ttl = Some(Duration::from_secs(60));
+        js.update_stream(config).await.unwrap();
+    }
+
+    /// Once the stale holder expires, let its successor cover the whole
+    /// deliberately unanswered request without a test refresh loop.
+    async fn extend_locks(&self) {
+        let js = self.raw().await;
+        let mut config = js
+            .get_stream(format!("KV_{KV_LOCKS}"))
+            .await
+            .unwrap()
+            .cached_info()
+            .config
+            .clone();
+        config.max_age = Duration::from_secs(60);
+        js.update_stream(config).await.unwrap();
+    }
+
+    async fn expired(&self, key: &str) {
+        let kv = self.raw().await.get_key_value(KV_LOCKS).await.unwrap();
+        let mut events = kv.watch(key).await.unwrap();
+        if kv.get(key).await.unwrap().is_none() {
+            return;
+        }
+        // The watch decodes only KV-Operation. A direct read also
+        // decodes Nats-Marker-Reason on the server's MaxAge marker.
+        events.next().await.unwrap().unwrap();
+        assert!(
+            kv.get(key).await.unwrap().is_none(),
+            "unexpected lease update {key}"
+        );
+    }
+
     async fn raw(&self) -> jetstream::Context {
         jetstream::new(self.admin_client().await)
     }
@@ -194,13 +240,21 @@ macro_rules! live_cases {
 
 const LAND: &str = "lock.land.hgl-compiler";
 
-/// Wait until `f` holds, or fail after `secs`.
-async fn within(secs: u64, what: &str, mut f: impl AsyncFnMut() -> bool) {
-    let end = Instant::now() + Duration::from_secs(secs);
-    while !f().await {
-        assert!(Instant::now() < end, "timed out waiting for: {what}");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+/// Observe a server-side redelivery beyond a retention boundary. This runs on
+/// JetStream's own clock, even when the client's Tokio clock is paused.
+async fn redelivery_after(bus: &Bus, delay: Duration) {
+    let mut inbox = bus.inbox(&seat("clock")).await.unwrap();
+    let seq = bus
+        .send(&note("w1", "clock", &hgl_ai_proto::build::new_build_id()))
+        .await
+        .unwrap()
+        .seq;
+    let original = inbox.fetch(1, LONG).await.unwrap().pop().unwrap();
+    assert_eq!(original.seq, seq);
+    original.nak(delay).await.unwrap();
+    let again = inbox.fetch(1, Duration::MAX).await.unwrap().pop().unwrap();
+    assert_eq!((again.seq, again.delivered), (seq, 2));
+    again.ack().await.unwrap();
 }
 
 fn usage(host: &str, observed_at: &str) -> hgl_ai_proto::UsageRecord {
@@ -244,14 +298,12 @@ struct OutboundGate {
 
 #[derive(Default)]
 struct SlowAckState {
-    /// The subject whose `skip`-th (0-indexed) publish gets a late answer, and how late.
-    armed: Option<(String, usize, Duration)>,
-    /// Reply subjects to hold back, with their delay.
-    held: Vec<(String, Duration)>,
-    /// Answers whose delay started.
+    armed: Option<(String, usize)>,
+    held: Vec<String>,
     delayed: usize,
-    /// Answers held back and then passed on.
-    late: usize,
+    intercepted: std::sync::Arc<tokio::sync::Notify>,
+    // An unanswered request stays here until explicitly released or the proxy drops it.
+    pending: Vec<(tokio::sync::mpsc::UnboundedSender<Vec<u8>>, Vec<u8>)>,
     /// One-shot outbound frame gate: when `skip` hits 0, the proxy notifies `intercepted`
     /// and pauses forwarding until `release`.
     outbound_gate: Option<OutboundGate>,
@@ -282,28 +334,30 @@ impl SlowAck {
         SlowAck { url, state }
     }
 
-    /// Hold back the hub's answer to the next write to this lease.
-    fn delay_next_lease_write(&self, layout: Layout, name: &str, delay: Duration) {
-        self.delay_next_kv_write(layout, KV_LOCKS, name, delay);
-    }
-
-    fn delay_next_kv_write(&self, layout: Layout, bucket: &str, key: &str, delay: Duration) {
+    fn delay_next_kv_write(&self, layout: Layout, bucket: &str, key: &str) {
         let subject = format!("$KV.{bucket}.{key}");
-        let subject = match layout {
+        self.delay_next_subject(match layout {
             Layout::Accounts => format!("{HUB_API_PREFIX}.{subject}"),
             _ => subject,
-        };
-        self.delay_next_subject(subject, delay);
+        });
     }
 
-    /// Hold back the hub's answer to the next publish on `subject`.
-    fn delay_next_subject(&self, subject: String, delay: Duration) {
-        self.delay_nth_subject(subject, 0, delay);
+    fn delay_next_subject(&self, subject: String) {
+        self.delay_nth_subject(subject, 0);
     }
 
-    /// Hold back the hub's answer to the `skip`-th (0-indexed) publish on `subject`.
-    fn delay_nth_subject(&self, subject: String, skip: usize, delay: Duration) {
-        self.state.lock().unwrap().armed = Some((subject, skip, delay));
+    fn delay_nth_subject(&self, subject: String, skip: usize) {
+        self.state.lock().unwrap().armed = Some((subject, skip));
+    }
+
+    async fn intercepted(&self) {
+        let signal = self.state.lock().unwrap().intercepted.clone();
+        signal.notified().await;
+    }
+
+    fn release_reply(&self) {
+        let (tx, frame) = self.state.lock().unwrap().pending.pop().unwrap();
+        tx.send(frame).unwrap();
     }
 
     /// Pause the next outbound PUB/HPUB frame to `subject` right before forwarding it to
@@ -389,10 +443,6 @@ impl SlowAck {
         self.state.lock().unwrap().delayed
     }
 
-    fn late(&self) -> usize {
-        self.state.lock().unwrap().late
-    }
-
     async fn serve(
         client: tokio::net::TcpStream,
         server: tokio::net::TcpStream,
@@ -415,16 +465,16 @@ impl SlowAck {
                         {
                             frame = strip_hpub_header(&frame, header_name);
                         }
-                        if let Some((subject, mut skip, delay)) = s.armed.take() {
+                        if let Some((subject, mut skip)) = s.armed.take() {
                             if words[1] == subject {
                                 if skip == 0 {
-                                    s.held.push((words[2].clone(), delay));
+                                    s.held.push(words[2].clone());
                                 } else {
                                     skip -= 1;
-                                    s.armed = Some((subject, skip, delay));
+                                    s.armed = Some((subject, skip));
                                 }
                             } else {
-                                s.armed = Some((subject, skip, delay));
+                                s.armed = Some((subject, skip));
                             }
                         }
                         if let Some((subject, mut skip, new_total)) = s.armed_rewrite_total.take() {
@@ -483,28 +533,17 @@ impl SlowAck {
                         frame = rewrite_msg_json_total(&frame, new_total);
                     }
                 }
-                let held = matches!(words[0].as_str(), "MSG" | "HMSG")
-                    .then(|| {
-                        let mut s = st.lock().unwrap();
-                        let i = s.held.iter().position(|(r, _)| *r == words[1])?;
-                        let delay = s.held.remove(i).1;
-                        s.delayed += 1;
-                        Some(delay)
-                    })
-                    .flatten();
-                match held {
-                    Some(delay) => {
-                        let (tx, st) = (tx.clone(), st.clone());
-                        tokio::spawn(async move {
-                            tokio::time::sleep(delay).await;
-                            let _ = tx.send(frame);
-                            st.lock().unwrap().late += 1;
-                        });
-                    }
-                    None => {
-                        let _ = tx.send(frame);
+                if matches!(words[0].as_str(), "MSG" | "HMSG") {
+                    let mut state = st.lock().unwrap();
+                    if let Some(i) = state.held.iter().position(|r| *r == words[1]) {
+                        state.held.remove(i);
+                        state.delayed += 1;
+                        state.pending.push((tx.clone(), frame));
+                        state.intercepted.notify_one();
+                        continue;
                     }
                 }
+                let _ = tx.send(frame);
             }
         };
         let write = async move {

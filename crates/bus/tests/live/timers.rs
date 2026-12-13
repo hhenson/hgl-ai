@@ -13,6 +13,9 @@ async fn setup_timers_hub(layout: Layout, locks_max_age: Duration) -> Option<(Hu
         .provision_with(ProvisionOptions { locks_max_age })
         .await
         .unwrap();
+    if locks_max_age == Duration::from_secs(1) {
+        hub.observe_expiry().await;
+    }
     Some((hub, admin))
 }
 
@@ -56,21 +59,8 @@ async fn stalled_holder_is_fenced_on_st_and_first_def_and_stops(layout: Layout) 
         .expect("A sent st HPUB")
         .unwrap();
 
-    let mut store_b = None;
-    within(
-        15,
-        "successor B acquires timer.generator",
-        async || match TimerStore::try_acquire(&b, "gen-b").await {
-            Ok(s) => {
-                store_b = Some(s);
-                true
-            }
-            Err(BusError::Held { .. }) => false,
-            Err(e) => panic!("unexpected acquire error: {e}"),
-        },
-    )
-    .await;
-    let mut store_b = store_b.unwrap();
+    hub.expired(TIMER_GENERATOR_LEASE).await;
+    let mut store_b = TimerStore::try_acquire(&b, "gen-b").await.unwrap();
     assert!(store_b.generation() > gen_a);
 
     // A resumes: store refuses `st` with Fenced, value unchanged, A stops.
@@ -127,21 +117,8 @@ async fn stalled_holder_is_fenced_on_st_and_first_def_and_stops(layout: Layout) 
         .expect("B sent def HPUB")
         .unwrap();
 
-    let mut store_c = None;
-    within(
-        15,
-        "successor C acquires timer.generator",
-        async || match TimerStore::try_acquire(&c, "gen-c").await {
-            Ok(s) => {
-                store_c = Some(s);
-                true
-            }
-            Err(BusError::Held { .. }) => false,
-            Err(e) => panic!("unexpected acquire error: {e}"),
-        },
-    )
-    .await;
-    let mut store_c = store_c.unwrap();
+    hub.expired(TIMER_GENERATOR_LEASE).await;
+    let mut store_c = TimerStore::try_acquire(&c, "gen-c").await.unwrap();
     assert!(store_c.generation() > gen_b);
 
     // B resumes: store refuses its first `def` write, nothing created, B stops.
@@ -210,21 +187,9 @@ async fn writes_succeed_after_32_purge_markers_expire_at_the_tip_and_req_leaves_
     // Hold a stale predecessor A whose lease expires so we can verify it stays fenced
     // even after 32 purge markers expire at the tip.
     let mut stale_a = TimerStore::try_acquire(&a, "gen-a").await.unwrap();
-    let mut store_b = None;
-    within(
-        15,
-        "successor B acquires timer.generator",
-        async || match TimerStore::try_acquire(&b, "gen-b").await {
-            Ok(s) => {
-                store_b = Some(s);
-                true
-            }
-            Err(BusError::Held { .. }) => false,
-            Err(e) => panic!("unexpected acquire error: {e}"),
-        },
-    )
-    .await;
-    let mut store_b = store_b.unwrap();
+    hub.expired(TIMER_GENERATOR_LEASE).await;
+    hub.extend_locks().await;
+    let mut store_b = TimerStore::try_acquire(&b, "gen-b").await.unwrap();
 
     let mut stream = js.get_stream(format!("KV_{KV_TIMERS}")).await.unwrap();
 
@@ -290,22 +255,17 @@ async fn writes_succeed_after_32_purge_markers_expire_at_the_tip_and_req_leaves_
             .unwrap();
     }
     let tip_seq = store_b.token().unwrap();
-    // Refresh B's lease while waiting for the 1 s markers to expire.
-    store_b.refresh().await.unwrap();
-
-    within(15, "all 32+1 short-TTL purge markers expire", async || {
-        store_b.refresh().await.unwrap();
-        let subjects: Vec<String> = stream
-            .info_with_subjects(format!("$KV.{KV_TIMERS}.req.batch.*"))
-            .await
-            .unwrap()
-            .map(|r| r.unwrap().0)
-            .collect()
-            .await;
-        let multi = kv.entry("req.alice.multi").await.unwrap();
-        subjects.is_empty() && multi.is_none()
-    })
-    .await;
+    // A later server redelivery crosses all marker TTLs without writing
+    // another entry to the timer stream.
+    redelivery_after(&hub.bus().await, Duration::from_secs(2)).await;
+    let subjects: Vec<_> = stream
+        .info_with_subjects(format!("$KV.{KV_TIMERS}.req.batch.*"))
+        .await
+        .unwrap()
+        .map(|r| r.unwrap().0)
+        .collect()
+        .await;
+    assert!(subjects.is_empty());
 
     // A purged `req` key leaves no entry, no history, and no subject in the stream.
     assert!(kv.entry("req.alice.multi").await.unwrap().is_none());
@@ -378,7 +338,8 @@ async fn two_generators_one_holds_the_other_waits(layout: Layout) {
     let Some((hub, a)) = setup_timers_hub(layout, Duration::from_secs(30)).await else {
         return;
     };
-    let b = hub.as_role(HubRole::Admin).await;
+    let proxy = SlowAck::start(&hub.url).await;
+    let b = hub.connect_at(&proxy.url, HubRole::Admin).await;
 
     let mut store_a = TimerStore::try_acquire(&a, "gen-a").await.unwrap();
     let gen_a = store_a.generation();
@@ -396,6 +357,9 @@ async fn two_generators_one_holds_the_other_waits(layout: Layout) {
 
     // Second generator waits in the background while A writes and refreshes.
     let (acquired_tx, mut acquired_rx) = tokio::sync::oneshot::channel::<u64>();
+    // The second conditional create proves the waiter received contention.
+    let (attempt, release) =
+        proxy.hold_nth_outbound(format!("$KV.{KV_LOCKS}.{TIMER_GENERATOR_LEASE}"), 1);
     let waiter = tokio::spawn(async move {
         let mut store_b = TimerStore::acquire_with_poll(
             &b,
@@ -420,7 +384,7 @@ async fn two_generators_one_holds_the_other_waits(layout: Layout) {
         .await
         .unwrap();
     store_a.refresh().await.unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    attempt.await.unwrap();
     assert!(
         acquired_rx.try_recv().is_err(),
         "second generator must keep waiting while first holds"
@@ -428,6 +392,7 @@ async fn two_generators_one_holds_the_other_waits(layout: Layout) {
 
     // First generator releases; second acquires promptly with a higher generation.
     assert!(store_a.release().await.unwrap());
+    release.send(()).unwrap();
     let gen_b = tokio::time::timeout(Duration::from_secs(10), waiter)
         .await
         .expect("waiter finished in time")
@@ -457,21 +422,8 @@ async fn delayed_former_holder_cannot_install_epoch_or_hijack_recreated_buckets(
             .lock_acquire(TIMER_GENERATOR_LEASE, "gen-a")
             .await
             .unwrap();
-        let mut store_b = None;
-        within(
-            15,
-            "B acquires after A's lease expires",
-            async || match TimerStore::try_acquire(&b, "gen-b").await {
-                Ok(s) => {
-                    store_b = Some(s);
-                    true
-                }
-                Err(BusError::Held { .. }) => false,
-                Err(e) => panic!("{e}"),
-            },
-        )
-        .await;
-        let mut store_b = store_b.unwrap();
+        hub.expired(TIMER_GENERATOR_LEASE).await;
+        let mut store_b = TimerStore::try_acquire(&b, "gen-b").await.unwrap();
         store_b.put(&b, "st.u.t1", br#"{"by":"b"}"#).await.unwrap();
 
         let late = TimerStore::from_lease(&a, raw_lease_a).await;
@@ -587,12 +539,9 @@ async fn timers_fence_check_fails_closed_and_rechecks_after_reconnect(layout: La
 
     // Restart nats-server on the same port and store (new server_id): the next write
     // re-runs the stream fence check on the new server and succeeds.
+    let mut connections = bus.connections();
     hub.restart_same_port();
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while bus.timers_get("st.u.t1").await.is_err() {
-        assert!(Instant::now() < deadline, "no reconnect");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    connections.wait_for(|n| *n >= 2).await.unwrap();
     store.put(&bus, "st.u.t2", br#"{"v":2}"#).await.unwrap();
     assert_eq!(
         bus.timers_get("st.u.t2").await.unwrap().unwrap().value,
@@ -611,7 +560,7 @@ async fn unanswered_fenced_write_stops_the_holder(layout: Layout) {
     let bus = hub.connect_at(&proxy.url, HubRole::Admin).await;
     let mut store = TimerStore::try_acquire(&bus, "gen-slow").await.unwrap();
 
-    proxy.delay_next_subject(format!("$KV.{KV_TIMERS}.st.u.slow"), Duration::from_secs(7));
+    proxy.delay_next_subject(format!("$KV.{KV_TIMERS}.st.u.slow"));
     let err = store
         .put(&bus, "st.u.slow", br#"{"phase":"firing"}"#)
         .await
@@ -671,21 +620,8 @@ async fn recreated_stream_rejects_in_flight_purge_and_delayed_epoch_preserving_s
         let js = hub.raw().await;
         js.delete_stream(format!("KV_{KV_TIMERS}")).await.unwrap();
         js.create_stream(bucket_config()).await.unwrap();
-        let mut store_b = None;
-        within(
-            15,
-            "B acquires after A's lease expires",
-            async || match TimerStore::try_acquire(&b, "gen-b").await {
-                Ok(s) => {
-                    store_b = Some(s);
-                    true
-                }
-                Err(BusError::Held { .. }) => false,
-                Err(e) => panic!("{e}"),
-            },
-        )
-        .await;
-        let mut store_b = store_b.unwrap();
+        hub.expired(TIMER_GENERATOR_LEASE).await;
+        let mut store_b = TimerStore::try_acquire(&b, "gen-b").await.unwrap();
         let seq_b = store_b
             .put(&b, "req.u.r1", br#"{"owner":"b"}"#)
             .await
@@ -749,21 +685,8 @@ async fn recreated_stream_rejects_in_flight_purge_and_delayed_epoch_preserving_s
         let js = hub.raw().await;
         js.delete_stream(format!("KV_{KV_TIMERS}")).await.unwrap();
         js.create_stream(bucket_config()).await.unwrap();
-        let mut store_b = None;
-        within(
-            15,
-            "B acquires in recreated stream",
-            async || match TimerStore::try_acquire(&b, "gen-b").await {
-                Ok(s) => {
-                    store_b = Some(s);
-                    true
-                }
-                Err(BusError::Held { .. }) => false,
-                Err(e) => panic!("{e}"),
-            },
-        )
-        .await;
-        let mut store_b = store_b.unwrap();
+        hub.expired(TIMER_GENERATOR_LEASE).await;
+        let mut store_b = TimerStore::try_acquire(&b, "gen-b").await.unwrap();
         assert_eq!(store_b.token(), Some(2));
 
         // Release A's delayed epoch HPUB.
@@ -807,30 +730,19 @@ async fn delayed_or_unanswered_refresh_cannot_yield_writer_or_write_under_succes
             .await
             .unwrap();
         // Delay A's lease-refresh PubAck past the 1 s max_age (still under the 5 s timeout).
-        proxy.delay_next_subject(
-            format!("$KV.{KV_LOCKS}.{TIMER_GENERATOR_LEASE}"),
-            Duration::from_millis(1600),
-        );
+        proxy.delay_next_subject(format!("$KV.{KV_LOCKS}.{TIMER_GENERATOR_LEASE}"));
         let a_install = tokio::spawn(async move { TimerStore::from_lease(&a, lease_a).await });
 
+        proxy.intercepted().await;
         // Wait for A's 1 s lease to expire and have B acquire timer.generator WITHOUT
         // installing B's epoch yet.
-        let mut lease_b = None;
-        within(
-            15,
-            "B acquires timer.generator during A's delayed refresh",
-            async || match b.lock_acquire(TIMER_GENERATOR_LEASE, "gen-b").await {
-                Ok(l) => {
-                    lease_b = Some(l);
-                    true
-                }
-                Err(BusError::Held { .. }) => false,
-                Err(e) => panic!("{e}"),
-            },
-        )
-        .await;
-        let lease_b = lease_b.unwrap();
+        hub.expired(TIMER_GENERATOR_LEASE).await;
+        let lease_b = b
+            .lock_acquire(TIMER_GENERATOR_LEASE, "gen-b")
+            .await
+            .unwrap();
 
+        proxy.release_reply();
         let res_a = a_install.await.unwrap();
         assert!(
             matches!(res_a, Err(BusError::LeaseLost { .. })),
@@ -860,10 +772,7 @@ async fn delayed_or_unanswered_refresh_cannot_yield_writer_or_write_under_succes
 
         let mut store_a = TimerStore::try_acquire(&a, "gen-a").await.unwrap();
         // Hold refresh reply past the 5 s timeout so refresh() returns Unreachable.
-        proxy.delay_next_subject(
-            format!("$KV.{KV_LOCKS}.{TIMER_GENERATOR_LEASE}"),
-            Duration::from_secs(7),
-        );
+        proxy.delay_next_subject(format!("$KV.{KV_LOCKS}.{TIMER_GENERATOR_LEASE}"));
         let refresh_err = store_a.refresh().await.unwrap_err();
         assert!(
             matches!(refresh_err, BusError::Unreachable { .. }),
@@ -871,21 +780,11 @@ async fn delayed_or_unanswered_refresh_cannot_yield_writer_or_write_under_succes
         );
 
         // B takes timer.generator (has not installed its epoch yet).
-        let mut lease_b = None;
-        within(
-            15,
-            "B acquires timer.generator after A's unanswered refresh",
-            async || match b.lock_acquire(TIMER_GENERATOR_LEASE, "gen-b").await {
-                Ok(l) => {
-                    lease_b = Some(l);
-                    true
-                }
-                Err(BusError::Held { .. }) => false,
-                Err(e) => panic!("{e}"),
-            },
-        )
-        .await;
-        let lease_b = lease_b.unwrap();
+        hub.expired(TIMER_GENERATOR_LEASE).await;
+        let lease_b = b
+            .lock_acquire(TIMER_GENERATOR_LEASE, "gen-b")
+            .await
+            .unwrap();
 
         // A must reconfirm ownership and fail with LeaseLost without writing to HGL_TIMERS.
         let put_err = store_a
@@ -981,10 +880,9 @@ async fn epoch_and_probe_read_timeouts_preserve_unreachable(layout: Layout) {
     let bus = hub.connect_at(&proxy.url, HubRole::Admin).await;
 
     // Timeout reading `epoch` during acquisition (async-nats client request_timeout is 10 s).
-    proxy.delay_next_subject(
-        format!("$JS.API.DIRECT.GET.KV_{KV_TIMERS}.$KV.{KV_TIMERS}.{TIMER_EPOCH_KEY}"),
-        Duration::from_secs(12),
-    );
+    proxy.delay_next_subject(format!(
+        "$JS.API.DIRECT.GET.KV_{KV_TIMERS}.$KV.{KV_TIMERS}.{TIMER_EPOCH_KEY}"
+    ));
     let err = TimerStore::try_acquire(&bus, "gen-timeout")
         .await
         .unwrap_err();
@@ -996,10 +894,9 @@ async fn epoch_and_probe_read_timeouts_preserve_unreachable(layout: Layout) {
     assert_eq!(direct.lock_get(TIMER_GENERATOR_LEASE).await.unwrap(), None);
 
     // Timeout reading `epoch.p` during stream fence check.
-    proxy.delay_next_subject(
-        format!("$JS.API.DIRECT.GET.KV_{KV_TIMERS}.$KV.{KV_TIMERS}.{TIMER_PROBE_KEY}"),
-        Duration::from_secs(12),
-    );
+    proxy.delay_next_subject(format!(
+        "$JS.API.DIRECT.GET.KV_{KV_TIMERS}.$KV.{KV_TIMERS}.{TIMER_PROBE_KEY}"
+    ));
     let probe_err = bus.timers_fence_check().await.unwrap_err();
     assert!(
         matches!(probe_err, BusError::Unreachable { .. }),
@@ -1027,10 +924,8 @@ async fn expired_restart_and_empty_probe_tips_cannot_overwrite_recreated_success
 
         let js = hub.raw().await;
         let kv = js.get_key_value(KV_TIMERS).await.unwrap();
-        within(15, "req.u.r1 purge marker expires", async || {
-            kv.entry("req.u.r1").await.unwrap().is_none()
-        })
-        .await;
+        redelivery_after(&hub.bus().await, Duration::from_secs(2)).await;
+        assert!(kv.entry("req.u.r1").await.unwrap().is_none());
         hub.restart();
 
         let proxy = SlowAck::start(&hub.url).await;
@@ -1055,21 +950,8 @@ async fn expired_restart_and_empty_probe_tips_cannot_overwrite_recreated_success
         let js2 = hub.raw().await;
         js2.delete_stream(format!("KV_{KV_TIMERS}")).await.unwrap();
         js2.create_stream(bucket_config()).await.unwrap();
-        let mut store_b = None;
-        within(
-            15,
-            "B acquires in recreated stream",
-            async || match TimerStore::try_acquire(&b, "gen-b").await {
-                Ok(s) => {
-                    store_b = Some(s);
-                    true
-                }
-                Err(BusError::Held { .. }) => false,
-                Err(e) => panic!("{e}"),
-            },
-        )
-        .await;
-        let mut store_b = store_b.unwrap();
+        hub.expired(TIMER_GENERATOR_LEASE).await;
+        let mut store_b = TimerStore::try_acquire(&b, "gen-b").await.unwrap();
         store_b.put(&b, "def.u.b", br#"{"b":1}"#).await.unwrap();
         let seq_b = store_b.put(&b, "st.u.b", br#"{"b":2}"#).await.unwrap();
         assert_eq!(seq_b, purged_seq, "replacement stream at equal sequence 4");
@@ -1141,21 +1023,8 @@ async fn expired_restart_and_empty_probe_tips_cannot_overwrite_recreated_success
 
         js.delete_stream(format!("KV_{KV_TIMERS}")).await.unwrap();
         js.create_stream(bucket_config()).await.unwrap();
-        let mut store_b = None;
-        within(
-            15,
-            "B acquires in recreated stream",
-            async || match TimerStore::try_acquire(&b, "gen-b").await {
-                Ok(s) => {
-                    store_b = Some(s);
-                    true
-                }
-                Err(BusError::Held { .. }) => false,
-                Err(e) => panic!("{e}"),
-            },
-        )
-        .await;
-        let mut store_b = store_b.unwrap();
+        hub.expired(TIMER_GENERATOR_LEASE).await;
+        let mut store_b = TimerStore::try_acquire(&b, "gen-b").await.unwrap();
         assert_eq!(store_b.token(), Some(2));
 
         release.send(()).unwrap();
@@ -1214,21 +1083,11 @@ async fn expired_confirmation_during_final_stream_info_cannot_return_writer(layo
 
     // While A's final STREAM.INFO is paused: wait for A's 1 s lease to expire and have B
     // acquire timer.generator WITHOUT installing B's epoch.
-    let mut lease_b = None;
-    within(
-        15,
-        "B acquires timer.generator during final STREAM.INFO pause",
-        async || match b.lock_acquire(TIMER_GENERATOR_LEASE, "gen-b").await {
-            Ok(l) => {
-                lease_b = Some(l);
-                true
-            }
-            Err(BusError::Held { .. }) => false,
-            Err(e) => panic!("{e}"),
-        },
-    )
-    .await;
-    let lease_b = lease_b.unwrap();
+    hub.expired(TIMER_GENERATOR_LEASE).await;
+    let lease_b = b
+        .lock_acquire(TIMER_GENERATOR_LEASE, "gen-b")
+        .await
+        .unwrap();
 
     // Release A's final STREAM.INFO: A's confirmation deadline has expired -> LeaseLost!
     release.send(()).unwrap();
@@ -1313,10 +1172,7 @@ async fn cold_bucket_open_timeout_preserves_unreachable(layout: Layout) {
 
     let proxy = SlowAck::start(&hub.url).await;
     let cold = hub.connect_at(&proxy.url, HubRole::Admin).await;
-    proxy.delay_next_subject(
-        format!("$JS.API.STREAM.INFO.KV_{KV_TIMERS}"),
-        Duration::from_secs(12),
-    );
+    proxy.delay_next_subject(format!("$JS.API.STREAM.INFO.KV_{KV_TIMERS}"));
     let err = cold.timers_get(TIMER_EPOCH_KEY).await.unwrap_err();
     assert!(
         matches!(err, BusError::Unreachable { .. }),
@@ -1362,21 +1218,8 @@ async fn delayed_bootstrap_anchor_cannot_validate_stale_definition_across_recrea
 
     // After A's 1 s lease expires, B bootstraps `id1` with its own anchor nonce (seq 1),
     // installs epoch (seq 2), and writes st (seq 3).
-    let mut store_b = None;
-    within(
-        15,
-        "B acquires on id1",
-        async || match TimerStore::try_acquire(&b, "gen-b").await {
-            Ok(s) => {
-                store_b = Some(s);
-                true
-            }
-            Err(BusError::Held { .. }) => false,
-            Err(e) => panic!("{e}"),
-        },
-    )
-    .await;
-    let mut store_b = store_b.unwrap();
+    hub.expired(TIMER_GENERATOR_LEASE).await;
+    let mut store_b = TimerStore::try_acquire(&b, "gen-b").await.unwrap();
     assert_eq!(
         store_b.put(&b, "st.u.t1", br#"{"by":"b"}"#).await.unwrap(),
         3
@@ -1400,14 +1243,8 @@ async fn delayed_bootstrap_anchor_cannot_validate_stale_definition_across_recrea
     js.delete_stream(format!("KV_{KV_TIMERS}")).await.unwrap();
     js.create_stream(bucket_config()).await.unwrap();
     a_inc_release.send(()).unwrap();
-    within(
-        10,
-        "A's delayed anchor landed at seq 1 of id2",
-        async || direct.timers_last_sequence().await.unwrap_or(0) >= 1,
-    )
-    .await;
-    assert_eq!(direct.timers_last_sequence().await.unwrap(), 1);
     let res_a = a_task.await.unwrap();
+    assert_eq!(direct.timers_last_sequence().await.unwrap(), 1);
     assert!(
         matches!(res_a, Err(BusError::LeaseLost { .. })),
         "A's bootstrap must fail with LeaseLost: {res_a:?}"
@@ -1415,21 +1252,8 @@ async fn delayed_bootstrap_anchor_cannot_validate_stale_definition_across_recrea
 
     // After B's 1 s lease expires, C acquires on `id2`: installs C's anchor at seq 2 and
     // C's epoch at seq 3 (matching B's expected stream sequence 3!).
-    let mut store_c = None;
-    within(
-        15,
-        "C acquires on id2",
-        async || match TimerStore::try_acquire(&c, "gen-c").await {
-            Ok(s) => {
-                store_c = Some(s);
-                true
-            }
-            Err(BusError::Held { .. }) => false,
-            Err(e) => panic!("{e}"),
-        },
-    )
-    .await;
-    let mut store_c = store_c.unwrap();
+    hub.expired(TIMER_GENERATOR_LEASE).await;
+    let mut store_c = TimerStore::try_acquire(&c, "gen-c").await.unwrap();
     assert_eq!(store_c.token(), Some(3), "id2 reached seq 3 matching B");
 
     // Release B's delayed `def.u.stale` HPUB: B's anchor nonce is absent in `id2` so
@@ -1476,10 +1300,7 @@ async fn empty_bucket_probe_rejects_cleanly_with_no_cleanup_and_interrupted_prob
         };
         let proxy = SlowAck::start(&hub.url).await;
         let bus = hub.connect_at(&proxy.url, HubRole::Admin).await;
-        proxy.delay_next_subject(
-            format!("$KV.{KV_TIMERS}.{TIMER_PROBE_KEY}"),
-            Duration::from_secs(60),
-        );
+        proxy.delay_next_subject(format!("$KV.{KV_TIMERS}.{TIMER_PROBE_KEY}"));
         let (seen, release) =
             proxy.hold_next_outbound(format!("$KV.{KV_TIMERS}.{TIMER_PROBE_KEY}"));
         let task = tokio::spawn(async move { bus.timers_fence_check().await });
@@ -1488,8 +1309,8 @@ async fn empty_bucket_probe_rejects_cleanly_with_no_cleanup_and_interrupted_prob
             .expect("empty-bucket Probe 1 sent")
             .unwrap();
         release.send(()).unwrap();
-        // Give the hub time to process Probe 1, then cancel before the delayed ack arrives.
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        // The hub answered, but the proxy has not forwarded the reply.
+        proxy.intercepted().await;
         task.abort();
         let _ = task.await;
 
@@ -1790,21 +1611,8 @@ async fn delayed_capability_probes_cannot_advance_replacement_stream_or_fence_su
         let js = hub.raw().await;
         js.delete_stream(format!("KV_{KV_TIMERS}")).await.unwrap();
         js.create_stream(bucket_config()).await.unwrap();
-        let mut store_b = None;
-        within(
-            15,
-            "B acquires on replacement bucket",
-            async || match TimerStore::try_acquire(&b, "gen-b").await {
-                Ok(s) => {
-                    store_b = Some(s);
-                    true
-                }
-                Err(BusError::Held { .. }) => false,
-                Err(e) => panic!("{e}"),
-            },
-        )
-        .await;
-        let mut store_b = store_b.unwrap();
+        hub.expired(TIMER_GENERATOR_LEASE).await;
+        let mut store_b = TimerStore::try_acquire(&b, "gen-b").await.unwrap();
         assert_eq!(store_b.token(), Some(2));
         let epoch_b_before = direct.timers_get(TIMER_EPOCH_KEY).await.unwrap().unwrap();
 
@@ -2117,21 +1925,8 @@ async fn entry_boundary_replacement_before_fence_check_preserves_successor(layou
         let js = hub.raw().await;
         js.delete_stream(format!("KV_{KV_TIMERS}")).await.unwrap();
         js.create_stream(bucket_config()).await.unwrap();
-        let mut store_b = None;
-        within(
-            15,
-            "B acquires on replacement bucket during from_lease entry window",
-            async || match TimerStore::try_acquire(&b, "gen-b").await {
-                Ok(s) => {
-                    store_b = Some(s);
-                    true
-                }
-                Err(BusError::Held { .. }) => false,
-                Err(e) => panic!("{e}"),
-            },
-        )
-        .await;
-        let mut store_b = store_b.unwrap();
+        hub.expired(TIMER_GENERATOR_LEASE).await;
+        let mut store_b = TimerStore::try_acquire(&b, "gen-b").await.unwrap();
         let id2 = store_b.timers_identity();
         assert_eq!(store_b.token(), Some(2));
         let (anchor_key_b, anchor_rev_before) = anchor_rev(&hub, id2).await;
@@ -2141,11 +1936,7 @@ async fn entry_boundary_replacement_before_fence_check_preserves_successor(layou
         if timeout_followup {
             // Allow skip 0 (`stream_state_with_messages` observing `id2`), then delay any
             // follow-up `STREAM.INFO.KV_HGL_TIMERS` past the 10 s request timeout.
-            proxy.delay_nth_subject(
-                format!("$JS.API.STREAM.INFO.KV_{KV_TIMERS}"),
-                1,
-                Duration::from_secs(12),
-            );
+            proxy.delay_nth_subject(format!("$JS.API.STREAM.INFO.KV_{KV_TIMERS}"), 1);
         }
 
         // Release A: `stream_fence_check_checked` returns `BucketReplaced` directly and
@@ -2225,21 +2016,8 @@ async fn entry_boundary_replacement_before_fence_check_preserves_successor(layou
         let js = hub.raw().await;
         js.delete_stream(format!("KV_{KV_TIMERS}")).await.unwrap();
         js.create_stream(bucket_config()).await.unwrap();
-        let mut store_b = None;
-        within(
-            15,
-            "B acquires on replacement bucket during fenced_write entry window",
-            async || match TimerStore::try_acquire(&b, "gen-b").await {
-                Ok(s) => {
-                    store_b = Some(s);
-                    true
-                }
-                Err(BusError::Held { .. }) => false,
-                Err(e) => panic!("{e}"),
-            },
-        )
-        .await;
-        let mut store_b = store_b.unwrap();
+        hub.expired(TIMER_GENERATOR_LEASE).await;
+        let mut store_b = TimerStore::try_acquire(&b, "gen-b").await.unwrap();
         let id2 = store_b.timers_identity();
         assert_eq!(store_b.token(), Some(2));
         let (anchor_key_b, anchor_rev_before) = anchor_rev(&hub, id2).await;
@@ -2249,11 +2027,7 @@ async fn entry_boundary_replacement_before_fence_check_preserves_successor(layou
         if timeout_followup {
             // Allow skip 0 (`stream_state_with_messages` observing `id2`), then delay any
             // follow-up `STREAM.INFO.KV_HGL_TIMERS` past the 10 s request timeout.
-            proxy.delay_nth_subject(
-                format!("$JS.API.STREAM.INFO.KV_{KV_TIMERS}"),
-                1,
-                Duration::from_secs(12),
-            );
+            proxy.delay_nth_subject(format!("$JS.API.STREAM.INFO.KV_{KV_TIMERS}"), 1);
         }
 
         // Release A: `timers_fence_check_for` returns `BucketReplaced` directly;
@@ -2387,7 +2161,7 @@ async fn filtered_anchor_lookup_replacement_and_timeout_handling(layout: Layout)
             format!("$JS.API.DIRECT.GET.KV_{KV_TIMERS}.$KV.{KV_TIMERS}.{TIMER_PROBE_KEY}"),
             1,
         );
-        let mut a_install = tokio::spawn(async move { TimerStore::from_lease(&a, lease_a).await });
+        let a_install = tokio::spawn(async move { TimerStore::from_lease(&a, lease_a).await });
         tokio::time::timeout(Duration::from_secs(10), before_filter_seen)
             .await
             .expect("A reached Probe 2 right before filtered anchor lookup")
@@ -2399,21 +2173,9 @@ async fn filtered_anchor_lookup_replacement_and_timeout_handling(layout: Layout)
         if matches!(mode, Mode::NonEmptyPageDelayOffset1) {
             seed_old_anchor_in_replacement(&hub, old_id).await;
         }
-        let mut store_b = None;
-        within(
-            15,
-            "B acquires on replacement bucket before filtered anchor lookup",
-            async || match TimerStore::try_acquire(&b, "gen-b").await {
-                Ok(s) => {
-                    store_b = Some(s);
-                    true
-                }
-                Err(BusError::Held { .. }) => false,
-                Err(e) => panic!("{e}"),
-            },
-        )
-        .await;
-        let mut store_b = store_b.unwrap();
+        hub.expired(TIMER_GENERATOR_LEASE).await;
+        hub.extend_locks().await;
+        let mut store_b = TimerStore::try_acquire(&b, "gen-b").await.unwrap();
         let id2 = store_b.timers_identity();
         let expected_tip = if matches!(mode, Mode::NonEmptyPageDelayOffset1) {
             3
@@ -2427,33 +2189,18 @@ async fn filtered_anchor_lookup_replacement_and_timeout_handling(layout: Layout)
 
         match mode {
             Mode::TimeoutInitialFilter => {
-                proxy.delay_nth_subject(
-                    format!("$JS.API.STREAM.INFO.KV_{KV_TIMERS}"),
-                    0,
-                    Duration::from_secs(12),
-                );
+                proxy.delay_nth_subject(format!("$JS.API.STREAM.INFO.KV_{KV_TIMERS}"), 0);
             }
             Mode::EmptyPageDelayFollowup | Mode::NonEmptyPageDelayOffset1 => {
                 // Allow skip 0 = page 1 of filtered `info_with_subjects`, and delay skip 1
                 // (any offset-1 page or follow-up `STREAM.INFO`) past the 10 s timeout.
-                proxy.delay_nth_subject(
-                    format!("$JS.API.STREAM.INFO.KV_{KV_TIMERS}"),
-                    1,
-                    Duration::from_secs(12),
-                );
+                proxy.delay_nth_subject(format!("$JS.API.STREAM.INFO.KV_{KV_TIMERS}"), 1);
             }
         }
 
         before_filter_release.send(()).unwrap();
         if matches!(mode, Mode::TimeoutInitialFilter) {
-            let res_a = loop {
-                tokio::select! {
-                    r = &mut a_install => break r.unwrap(),
-                    _ = tokio::time::sleep(Duration::from_millis(300)) => {
-                        store_b.refresh().await.unwrap();
-                    }
-                }
-            };
+            let res_a = a_install.await.unwrap();
             assert!(
                 matches!(res_a, Err(BusError::Unreachable { .. })),
                 "timed-out filtered lookup must preserve Unreachable: {res_a:?}"
@@ -2512,7 +2259,7 @@ async fn filtered_anchor_lookup_replacement_and_timeout_handling(layout: Layout)
             format!("$JS.API.DIRECT.GET.KV_{KV_TIMERS}.$KV.{KV_TIMERS}.{TIMER_PROBE_KEY}"),
             1,
         );
-        let mut a_write = tokio::spawn(async move {
+        let a_write = tokio::spawn(async move {
             let res = store_a
                 .put(&a_uncached, "st.u.stale-filtered", br#"{"stale":true}"#)
                 .await;
@@ -2529,21 +2276,9 @@ async fn filtered_anchor_lookup_replacement_and_timeout_handling(layout: Layout)
         if matches!(mode, Mode::NonEmptyPageDelayOffset1) {
             seed_old_anchor_in_replacement(&hub, old_id).await;
         }
-        let mut store_b = None;
-        within(
-            15,
-            "B acquires on replacement bucket before filtered anchor lookup",
-            async || match TimerStore::try_acquire(&b, "gen-b").await {
-                Ok(s) => {
-                    store_b = Some(s);
-                    true
-                }
-                Err(BusError::Held { .. }) => false,
-                Err(e) => panic!("{e}"),
-            },
-        )
-        .await;
-        let mut store_b = store_b.unwrap();
+        hub.expired(TIMER_GENERATOR_LEASE).await;
+        hub.extend_locks().await;
+        let mut store_b = TimerStore::try_acquire(&b, "gen-b").await.unwrap();
         let id2 = store_b.timers_identity();
         let expected_tip = if matches!(mode, Mode::NonEmptyPageDelayOffset1) {
             3
@@ -2557,31 +2292,16 @@ async fn filtered_anchor_lookup_replacement_and_timeout_handling(layout: Layout)
 
         match mode {
             Mode::TimeoutInitialFilter => {
-                proxy.delay_nth_subject(
-                    format!("$JS.API.STREAM.INFO.KV_{KV_TIMERS}"),
-                    0,
-                    Duration::from_secs(12),
-                );
+                proxy.delay_nth_subject(format!("$JS.API.STREAM.INFO.KV_{KV_TIMERS}"), 0);
             }
             Mode::EmptyPageDelayFollowup | Mode::NonEmptyPageDelayOffset1 => {
-                proxy.delay_nth_subject(
-                    format!("$JS.API.STREAM.INFO.KV_{KV_TIMERS}"),
-                    1,
-                    Duration::from_secs(12),
-                );
+                proxy.delay_nth_subject(format!("$JS.API.STREAM.INFO.KV_{KV_TIMERS}"), 1);
             }
         }
 
         before_filter_release.send(()).unwrap();
         if matches!(mode, Mode::TimeoutInitialFilter) {
-            let (_store_a, res_a) = loop {
-                tokio::select! {
-                    r = &mut a_write => break r.unwrap(),
-                    _ = tokio::time::sleep(Duration::from_millis(300)) => {
-                        store_b.refresh().await.unwrap();
-                    }
-                }
-            };
+            let (_store_a, res_a) = a_write.await.unwrap();
             assert!(
                 matches!(res_a, Err(BusError::Unreachable { .. })),
                 "timed-out filtered lookup in fenced_write must preserve Unreachable: {res_a:?}"
@@ -2665,21 +2385,8 @@ async fn filtered_anchor_lookup_replacement_and_timeout_handling(layout: Layout)
         if seed_stale_old_anchor {
             seed_old_anchor_in_replacement(&hub, old_id).await;
         }
-        let mut store_b = None;
-        within(
-            15,
-            "B acquires on replacement bucket during pre-publish anchor lookup",
-            async || match TimerStore::try_acquire(&b, "gen-b").await {
-                Ok(s) => {
-                    store_b = Some(s);
-                    true
-                }
-                Err(BusError::Held { .. }) => false,
-                Err(e) => panic!("{e}"),
-            },
-        )
-        .await;
-        let mut store_b = store_b.unwrap();
+        hub.expired(TIMER_GENERATOR_LEASE).await;
+        let mut store_b = TimerStore::try_acquire(&b, "gen-b").await.unwrap();
         let id2 = store_b.timers_identity();
         let expected_tip = if seed_stale_old_anchor { 3 } else { 2 };
         assert_eq!(store_b.token(), Some(expected_tip));
@@ -2689,10 +2396,7 @@ async fn filtered_anchor_lookup_replacement_and_timeout_handling(layout: Layout)
 
         // The paused filtered `STREAM.INFO` already passed `armed`; delay the VERY NEXT
         // `STREAM.INFO.KV_HGL_TIMERS` (offset-1 or retry loop) past the 10 s timeout.
-        proxy.delay_next_subject(
-            format!("$JS.API.STREAM.INFO.KV_{KV_TIMERS}"),
-            Duration::from_secs(12),
-        );
+        proxy.delay_next_subject(format!("$JS.API.STREAM.INFO.KV_{KV_TIMERS}"));
 
         pre_pub_release.send(()).unwrap();
         let res_a = tokio::time::timeout(Duration::from_secs(5), a_install)
@@ -2794,21 +2498,8 @@ async fn between_page_replacement_during_filtered_anchor_lookup_returns_lease_lo
         let js = hub.raw().await;
         js.delete_stream(format!("KV_{KV_TIMERS}")).await.unwrap();
         js.create_stream(bucket_config()).await.unwrap();
-        let mut store_b = None;
-        within(
-            15,
-            "B acquires on replacement bucket between filtered pages",
-            async || match TimerStore::try_acquire(&b, "gen-b").await {
-                Ok(s) => {
-                    store_b = Some(s);
-                    true
-                }
-                Err(BusError::Held { .. }) => false,
-                Err(e) => panic!("{e}"),
-            },
-        )
-        .await;
-        let mut store_b = store_b.unwrap();
+        hub.expired(TIMER_GENERATOR_LEASE).await;
+        let mut store_b = TimerStore::try_acquire(&b, "gen-b").await.unwrap();
         let id2 = store_b.timers_identity();
         assert_eq!(store_b.token(), Some(2));
         let (anchor_key_b, anchor_rev_before) = anchor_rev(&hub, id2).await;
@@ -2816,10 +2507,7 @@ async fn between_page_replacement_during_filtered_anchor_lookup_returns_lease_lo
         let epoch_b_before = direct.timers_get(TIMER_EPOCH_KEY).await.unwrap().unwrap();
 
         // Delay any follow-up `STREAM.INFO` after the paused offset-1 request past 10 s.
-        proxy.delay_next_subject(
-            format!("$JS.API.STREAM.INFO.KV_{KV_TIMERS}"),
-            Duration::from_secs(12),
-        );
+        proxy.delay_next_subject(format!("$JS.API.STREAM.INFO.KV_{KV_TIMERS}"));
 
         page1_release.send(()).unwrap();
         let res_a = tokio::time::timeout(Duration::from_secs(5), a_install)
@@ -2898,31 +2586,15 @@ async fn between_page_replacement_during_filtered_anchor_lookup_returns_lease_lo
         let js = hub.raw().await;
         js.delete_stream(format!("KV_{KV_TIMERS}")).await.unwrap();
         js.create_stream(bucket_config()).await.unwrap();
-        let mut store_b = None;
-        within(
-            15,
-            "B acquires on replacement bucket between filtered pages in fenced_write",
-            async || match TimerStore::try_acquire(&b, "gen-b").await {
-                Ok(s) => {
-                    store_b = Some(s);
-                    true
-                }
-                Err(BusError::Held { .. }) => false,
-                Err(e) => panic!("{e}"),
-            },
-        )
-        .await;
-        let mut store_b = store_b.unwrap();
+        hub.expired(TIMER_GENERATOR_LEASE).await;
+        let mut store_b = TimerStore::try_acquire(&b, "gen-b").await.unwrap();
         let id2 = store_b.timers_identity();
         assert_eq!(store_b.token(), Some(2));
         let (anchor_key_b, anchor_rev_before) = anchor_rev(&hub, id2).await;
         assert_eq!(anchor_rev_before, 1);
         let epoch_b_before = direct.timers_get(TIMER_EPOCH_KEY).await.unwrap().unwrap();
 
-        proxy.delay_next_subject(
-            format!("$JS.API.STREAM.INFO.KV_{KV_TIMERS}"),
-            Duration::from_secs(12),
-        );
+        proxy.delay_next_subject(format!("$JS.API.STREAM.INFO.KV_{KV_TIMERS}"));
 
         page1_release.send(()).unwrap();
         let (store_a, res_a) = tokio::time::timeout(Duration::from_secs(5), a_write)

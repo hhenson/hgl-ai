@@ -60,10 +60,12 @@ if [ -n "$master" ]; then
   fi
   echo $$ > "$state/master"
   echo $$ > "$socket"
+  if [ -p "$state/master-events" ]; then echo up > "$state/master-events"; fi
   trap 'rm -f "$socket"; forget $$; exit 0' TERM
   while [ ! -e "$state/down" ]; do sleep 0.05; done
   rm -f "$socket"
   forget $$
+  if [ -p "$state/master-events" ]; then echo down > "$state/master-events"; fi
   echo "Connection to $alias closed by remote host." >&2
   exit 255
 fi

@@ -456,7 +456,7 @@ async fn an_unanswered_put_retries_and_observes_the_committed_key(layout: Layout
     let bus = hub.connect_at(&proxy.url, HubRole::Builder).await;
     let (mut lease, owner) = acquire(&bus, "slow-step", "holder").await;
     let store = install(&bus, &owner, &mut lease, "slow-step", BuilderBucket::Build).await;
-    proxy.delay_next_kv_write(layout, "HGL_BUILD", "run.slow", Duration::from_millis(5500));
+    proxy.delay_next_kv_write(layout, "HGL_BUILD", "run.slow");
     let attempts = Arc::new(AtomicUsize::new(0));
     let in_attempt = attempts.clone();
     store
@@ -478,7 +478,8 @@ async fn an_unanswered_put_retries_and_observes_the_committed_key(layout: Layout
         .await
         .unwrap();
     assert_eq!(attempts.load(Ordering::SeqCst), 2);
-    within(2, "the held PubAck", async || proxy.late() == 1).await;
+    proxy.intercepted().await;
+    proxy.release_reply();
     let direct = hub.as_role(HubRole::Builder).await;
     assert_eq!(
         direct.build_get("run.slow").await.unwrap().unwrap().value,
@@ -494,19 +495,11 @@ async fn an_unanswered_epoch_install_revalidates_after_turnover(layout: Layout) 
     let proxy = SlowAck::start(&hub.url).await;
     let bus = hub.connect_at(&proxy.url, HubRole::Builder).await;
     let (mut lease, owner) = acquire(&bus, "slow-install", "former").await;
-    proxy.delay_next_kv_write(
-        layout,
-        "HGL_BUILD",
-        "run.e.slow-install",
-        Duration::from_millis(5500),
-    );
+    proxy.delay_next_kv_write(layout, "HGL_BUILD", "run.e.slow-install");
     let install =
         bus.builder_epoch_install(&owner, &mut lease, "slow-install", BuilderBucket::Build);
     let takeover = async {
-        within(2, "the epoch PubAck is delayed", async || {
-            proxy.delayed() == 1
-        })
-        .await;
+        proxy.intercepted().await;
         let direct = hub.as_role(HubRole::Builder).await;
         take_over(&direct, "slow-install", "successor", "former").await
     };
@@ -523,20 +516,12 @@ async fn an_unanswered_publish_preserves_recovery_read_unreachable(layout: Layou
     let bus = hub.connect_at(&proxy.url, HubRole::Builder).await;
     let (mut lease, owner) = acquire(&bus, "recovery", "holder").await;
     let store = install(&bus, &owner, &mut lease, "recovery", BuilderBucket::Build).await;
-    proxy.delay_next_kv_write(
-        layout,
-        "HGL_BUILD",
-        "run.recovery",
-        Duration::from_millis(5500),
-    );
+    proxy.delay_next_kv_write(layout, "HGL_BUILD", "run.recovery");
     let step = store.step(&bus, "run.recovery", |_| async {
         Ok(BuilderDecision::Put(b"committed".to_vec(), ()))
     });
     let stop = async {
-        within(2, "the recovery PubAck is delayed", async || {
-            proxy.delayed() == 1
-        })
-        .await;
+        proxy.intercepted().await;
         hub.stop();
     };
     let (result, ()) = tokio::join!(step, stop);

@@ -15,20 +15,15 @@ const THRESHOLD: Duration = Duration::from_secs(20 * 60);
 /// The next `n` deliveries of `inbox`, in sequence order. Each pull waits for its
 /// note: on a loaded hub a fresh publish can reach a new inbox after a no-wait pull.
 async fn take(inbox: &mut hgl_ai_bus::Inbox, n: usize) -> Vec<hgl_ai_bus::Delivery> {
-    let end = std::time::Instant::now() + Duration::from_secs(10);
     let mut ds = Vec::new();
     while ds.len() < n {
+        let batch = inbox.fetch(n - ds.len(), Duration::MAX).await.unwrap();
         assert!(
-            std::time::Instant::now() < end,
-            "only {} of {n} deliveries arrived",
+            !batch.is_empty(),
+            "inbox closed after {} deliveries",
             ds.len()
         );
-        ds.extend(
-            inbox
-                .fetch(n - ds.len(), Duration::from_millis(500))
-                .await
-                .unwrap(),
-        );
+        ds.extend(batch);
     }
     ds.sort_by_key(|d| d.seq);
     ds
@@ -716,8 +711,8 @@ async fn owed_evidence_survives_a_listing_out_of_time() {
 }
 
 /// r6 6158102452: the whole check, owed evidence included, keeps to its budget, and the
-/// evidence already found stands when the budget runs out. 65 owed decisions, each
-/// lookup slowed to 250 ms.
+/// evidence already found stands when the budget runs out. Of 65 owed decisions,
+/// seven fit the budget and the eighth crosses the deadline.
 #[tokio::test]
 async fn a_slow_hub_still_reports_found_evidence_within_the_budget() {
     let Some(h) = hub() else { return };
@@ -742,23 +737,21 @@ async fn a_slow_hub_still_reports_found_evidence_within_the_budget() {
         ..Default::default()
     };
     bus.inbox_held_put(controller, &rec).await.unwrap();
-    let started = std::time::Instant::now();
+    let deadline = Scripted::new();
+    let started = AtomicUsize::new(0);
     let note = bus
-        .oldest_waiting_note_between(
+        .oldest_waiting_note_until(
             controller,
             hgl_ai_bus::MAX_LISTED,
-            Duration::from_secs(2),
+            &deadline,
             async || {},
-            async || tokio::time::sleep(Duration::from_millis(250)).await,
+            async || lookup_past(&deadline, &started, 7).await,
         )
         .await
         .unwrap()
         .unwrap();
-    let took = started.elapsed();
     assert_eq!((note.seq, note.known), (first, true));
-    // The budget, the lookup that crosses it, and the newest-note lookups of a cut
-    // listing: well under the 16 s that 64 sequential evidence reads would take.
-    assert!(took < Duration::from_secs(5), "took {took:?}");
+    assert_eq!(started.load(SeqCst), 8);
 }
 
 /// r6 6159253333: every lookup, the newest-note fallback included, runs under what is
@@ -816,15 +809,18 @@ async fn pending_work_left_undated_by_the_deadline_is_unavailable_not_clear() {
     bus.send(&decision(controller, "unread")).await.unwrap();
     let ds = take(&mut inbox, 1).await;
     assert_eq!(ds.len(), 1);
+    let deadline = Scripted::new();
+    let started = AtomicUsize::new(0);
     let read = bus
-        .oldest_waiting_note_between(
+        .oldest_waiting_note_until(
             controller,
             hgl_ai_bus::MAX_LISTED,
-            Duration::from_millis(300),
+            &deadline,
             async || {},
-            async || tokio::time::sleep(Duration::from_millis(500)).await,
+            async || lookup_past(&deadline, &started, 0).await,
         )
         .await;
+    assert_eq!(started.load(SeqCst), 1);
     assert!(read.is_err(), "{read:?}");
     // With time to read, the same inbox is dated.
     let note = bus.oldest_waiting_note(controller).await.unwrap().unwrap();

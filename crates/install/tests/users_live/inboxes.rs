@@ -72,12 +72,8 @@ async fn no_user_sees_another_users_replies() {
     }
     for (who, _c, subs) in &mut spies {
         for sub in subs {
-            let r = tokio::time::timeout(Duration::from_millis(300), sub.next()).await;
-            assert!(
-                !matches!(r, Ok(Some(_))),
-                "{who} saw a message: {:?}",
-                r.ok().flatten().map(|m| m.subject)
-            );
+            sub.drain().await.unwrap();
+            assert!(sub.next().await.is_none(), "{who} saw a reply");
         }
     }
 
@@ -92,23 +88,31 @@ async fn no_user_sees_another_users_replies() {
     s.flush().await.unwrap();
     let got = refusals(&mut rx, 1).await;
     assert!(got.iter().any(|e| e.contains(&into)), "{got:?}");
-    let r = tokio::time::timeout(Duration::from_millis(500), own.next()).await;
-    assert!(!matches!(r, Ok(Some(_))), "the forged reply arrived");
+    own.drain().await.unwrap();
+    assert!(own.next().await.is_none(), "the forged reply arrived");
 
     // A client on the shared `_INBOX` (one that predates this) gets no replies.
     let Credential::Nkey { seed, .. } = hub.creds["build-1"].clone() else {
         unreachable!()
     };
+    let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
     let old = async_nats::ConnectOptions::with_nkey(seed)
+        .event_callback(move |e| {
+            let tx = tx.clone();
+            async move {
+                let text = e.to_string();
+                if text.to_ascii_lowercase().contains("permissions violation") {
+                    let _ = tx.send(text);
+                }
+            }
+        })
         .connect(&hub.url)
         .await
         .unwrap();
-    let r = tokio::time::timeout(
-        Duration::from_secs(3),
-        old.request("$JS.API.INFO", "".into()),
-    )
-    .await;
-    assert!(!matches!(r, Ok(Ok(_))), "{r:?}");
+    tokio::select! {
+        result = old.request("$JS.API.INFO", "".into()) => panic!("expected a subscription refusal, got {result:?}"),
+        refusal = events.recv() => assert!(refusal.unwrap().contains("_INBOX.")),
+    }
 
     // `doctor`'s probe: an upgraded hub refuses `_INBOX.>`; the admin and a bare seed
     // cannot tell.

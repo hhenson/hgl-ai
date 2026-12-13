@@ -1139,7 +1139,10 @@ impl<B: BusApi> Execution<'_, B> {
             parsed,
             captured,
         } = {
+            #[cfg(not(test))]
             let live = LiveCapture::default();
+            #[cfg(test)]
+            let live = LiveCapture::observed(self.opts.captured_command.clone());
             let started = tokio::time::Instant::now();
             let limits = Limits {
                 mem_bytes: mem_gb.saturating_mul(1 << 30),

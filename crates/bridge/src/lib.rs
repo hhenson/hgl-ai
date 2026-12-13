@@ -155,6 +155,8 @@ pub struct Options {
     pub require_seatbelt: bool,
     #[cfg(any(test, feature = "test-util"))]
     pub scripted_cli_root: Option<PathBuf>,
+    #[cfg(feature = "test-util")]
+    pub captured_command: Arc<tokio::sync::Notify>,
     pub config_path: Option<PathBuf>,
     pub bins: BTreeMap<Runtime, PathBuf>,
     /// How turns are capped; `None` detects it (`hgl_ai_cap::Method::detect`).
@@ -194,6 +196,8 @@ impl Options {
             require_seatbelt: false,
             #[cfg(any(test, feature = "test-util"))]
             scripted_cli_root: None,
+            #[cfg(feature = "test-util")]
+            captured_command: Arc::default(),
             config_path: Config::default_path().ok(),
             bins: Runtime::ALL
                 .iter()

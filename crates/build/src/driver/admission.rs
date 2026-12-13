@@ -35,6 +35,8 @@ pub(crate) struct Host {
     ledger: Option<Ledger>,
     #[cfg(test)]
     queued: std::sync::Condvar,
+    #[cfg(feature = "integration-tests")]
+    pub(crate) blocked: tokio::sync::Notify,
 }
 
 impl Host {
@@ -98,6 +100,8 @@ impl Host {
             ledger,
             #[cfg(test)]
             queued: Default::default(),
+            #[cfg(feature = "integration-tests")]
+            blocked: Default::default(),
         })
     }
 
@@ -256,6 +260,8 @@ impl Client {
             None => self.host.free(&state).is_ok_and(|free| bytes <= free),
         };
         if !reserved {
+            #[cfg(feature = "integration-tests")]
+            self.host.blocked.notify_one();
             state.wakes.insert(self.id, self.wake.clone());
             return None;
         }

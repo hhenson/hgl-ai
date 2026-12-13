@@ -4,10 +4,42 @@ use super::*;
 use hgl_ai_bridge::{BusApi, InboxApi};
 
 #[tokio::test(start_paused = true)]
+async fn a_cancelled_pull_does_not_cancel_a_scheduled_redelivery() {
+    use hgl_ai_bridge::bus::DeliveryApi;
+    let bus = FakeBus::default();
+    let seat = seat("w1");
+    let mut inbox = bus.inbox(&seat).await.unwrap();
+    let seq = bus.push("w1", note(Kind::Assign, "w1", 1, "retry"));
+    let first = inbox.fetch(1, Duration::ZERO).await.unwrap().pop().unwrap();
+    let tick = Duration::from_millis(1);
+    first.nak(10 * tick).await.unwrap();
+    {
+        let pull = inbox.fetch(1, 100 * tick);
+        tokio::pin!(pull);
+        assert!(futures::poll!(&mut pull).is_pending());
+    }
+    let mut next = bus.inbox(&seat).await.unwrap();
+    let pull = next.fetch(1, 5 * tick);
+    tokio::pin!(pull);
+    assert!(futures::poll!(&mut pull).is_pending());
+    tokio::time::advance(4 * tick).await;
+    assert!(futures::poll!(&mut pull).is_pending());
+    tokio::time::advance(tick).await;
+    assert!(pull.await.unwrap().is_empty());
+    tokio::time::advance(4 * tick).await;
+    assert_eq!(bus.queued("w1"), 0);
+    tokio::time::advance(tick).await;
+    let again = inbox.fetch(1, 10 * tick).await.unwrap().pop().unwrap();
+    assert_eq!(again.seq(), seq);
+    assert_eq!(again.delivered(), 2);
+    again.ack().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
 async fn backlog_batches_allow_ack_extensions_and_lease_loss() {
     let mut h = harness();
     h.opts.in_progress_every = Duration::from_secs(10);
-    h.bus.delay_ended_reads(Duration::from_secs(1));
+    let reads = h.bus.hold_ended_reads();
     let seat = hgl_ai_bridge::testing::new_seat(h.cfg.seats[0].clone());
     let bridge = h.bridge(&h.cfg, h.bus.clone());
     let count = 4 * hgl_ai_bridge::testing::DELIVERY_BATCH;
@@ -38,6 +70,7 @@ async fn backlog_batches_allow_ack_extensions_and_lease_loss() {
     assert!(futures::poll!(&mut serving).is_pending());
     for _ in 0..hgl_ai_bridge::testing::DELIVERY_BATCH {
         tokio::time::advance(Duration::from_secs(2)).await;
+        reads.add_permits(1);
         assert!(futures::poll!(&mut serving).is_pending());
     }
     assert!(
@@ -47,6 +80,7 @@ async fn backlog_batches_allow_ack_extensions_and_lease_loss() {
     assert!(h.bus.events(seqs[count - 1]).is_empty());
 
     hgl_ai_bridge::testing::lose_seat(&seat);
+    reads.add_permits(count);
     assert_eq!(serving.await.lost, Some(false));
     for seq in seqs {
         assert!(h.bus.events(seq).contains(&Ev::Nak(h.opts.nak_delay)));
@@ -57,17 +91,17 @@ async fn backlog_batches_allow_ack_extensions_and_lease_loss() {
 #[tokio::test(start_paused = true)]
 async fn sync_wakes_a_long_idle_fetch() {
     let mut h = harness();
-    // A full idle fetch would outlast the paused_until virtual limit unless the sync
-    // wake interrupts it.
+    // The sync must interrupt an idle pull.
     h.opts.fetch_wait = Duration::from_secs(120);
     h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
     let (tx, j) = h.start(&["w1"]);
     let seq = h.bus.push("w1", note(Kind::Assign, "w1", 7, "work"));
-    paused_until("sync wakes the fetcher and the assignment is acked", || {
-        h.bus.events(seq) == [Ev::Ack]
-    })
-    .await;
-    stop_paused(tx, j).await;
+    h.bus
+        .until("sync wakes the fetcher and the assignment is acked", || {
+            h.bus.events(seq) == [Ev::Ack]
+        })
+        .await;
+    stop_after_fetch(tx, j).await;
 }
 
 #[cfg(feature = "integration-tests")]
@@ -75,29 +109,40 @@ async fn sync_wakes_a_long_idle_fetch() {
 async fn followup_turns_precede_high_priority_new_work() {
     let h = harness();
     let gate = h.calls.join("go");
-    h.script("codex", &format!("case \"$(pwd)\" in *demo-11*) while [ ! -e '{}' ]; do sleep 0.05; done;; esac\ncat '{}'", gate.display(), fixture("codex-ok.jsonl")));
+    let started = hgl_ai_test_hub::signal::Signal::new(&h.calls.join("go.started"));
+    let release = hgl_ai_test_hub::signal::Gate::new(&gate);
+    h.script(
+        "codex",
+        &format!(
+            "case \"$(pwd)\" in *demo-11*) echo ready > '{0}.started'; read -r token < '{0}';; esac\ncat '{1}'",
+            gate.display(),
+            fixture("codex-ok.jsonl")
+        ),
+    );
     let (tx, j) = h.start(&["w1"]);
     let busy = h.bus.push("w1", note(Kind::Assign, "w1", 11, "busy"));
-    paused_until("busy turn", || h.calls("codex").len() == 1).await;
+    assert_eq!(started.next().await, "ready");
     let mut high = note(Kind::Assign, "w1", 12, "new");
     high.priority = hgl_ai_proto::NotePriority::High;
     let new = h.bus.push("w1", high);
     let followup = h.bus.push("w1", note(Kind::Sendback, "w1", 13, "sendback"));
-    paused_until("both queued", || {
-        h.bus.progressed(new) && h.bus.progressed(followup)
-    })
-    .await;
-    std::fs::write(&gate, "go").unwrap();
-    paused_until("all acked", || {
-        h.bus.events(busy) == [Ev::Ack]
-            && h.bus.events(new) == [Ev::Ack]
-            && h.bus.events(followup) == [Ev::Ack]
-    })
-    .await;
+    h.bus
+        .until("both queued", || {
+            h.bus.admitted(new) && h.bus.admitted(followup)
+        })
+        .await;
+    release.release();
+    h.bus
+        .until("all acked", || {
+            h.bus.events(busy) == [Ev::Ack]
+                && h.bus.events(new) == [Ev::Ack]
+                && h.bus.events(followup) == [Ev::Ack]
+        })
+        .await;
     let calls = h.calls("codex");
     assert!(calls[1].cwd.contains("demo-13"), "{}", calls[1].cwd);
     assert!(calls[2].cwd.contains("demo-12"), "{}", calls[2].cwd);
-    stop_paused(tx, j).await;
+    stop_after_fetch(tx, j).await;
 }
 
 #[cfg(feature = "integration-tests")]
@@ -111,7 +156,16 @@ async fn rereview_precedes_high_priority_new_review() {
         .trim()
         .to_string();
     let gate = h.calls.join("go");
-    h.script("claude", &format!("case \"$(pwd)\" in *demo-11*) while [ ! -e '{}' ]; do sleep 0.05; done;; esac\ncat '{}'", gate.display(), fixture("claude-ok.jsonl")));
+    let started = hgl_ai_test_hub::signal::Signal::new(&h.calls.join("go.started"));
+    let release = hgl_ai_test_hub::signal::Gate::new(&gate);
+    h.script(
+        "claude",
+        &format!(
+            "case \"$(pwd)\" in *demo-11*) echo ready > '{0}.started'; read -r token < '{0}';; esac\ncat '{1}'",
+            gate.display(),
+            fixture("claude-ok.jsonl")
+        ),
+    );
     let (tx, j) = h.start(&["r1"]);
     let review = |issue| {
         let mut n = note(Kind::Review, "r1", issue, "review");
@@ -119,28 +173,32 @@ async fn rereview_precedes_high_priority_new_review() {
         n
     };
     let first = h.bus.push("r1", review(13));
-    paused_until("first review", || h.bus.events(first) == [Ev::Ack]).await;
+    h.bus
+        .until("first review", || h.bus.events(first) == [Ev::Ack])
+        .await;
     let busy = h.bus.push("r1", review(11));
-    paused_until("busy turn", || h.calls("claude").len() == 2).await;
+    assert_eq!(started.next().await, "ready");
     let mut high = review(12);
     high.priority = hgl_ai_proto::NotePriority::High;
     let new = h.bus.push("r1", high);
     let again = h.bus.push("r1", review(13));
-    paused_until("both queued", || {
-        h.bus.progressed(new) && h.bus.progressed(again)
-    })
-    .await;
-    std::fs::write(&gate, "go").unwrap();
-    paused_until("all acked", || {
-        h.bus.events(busy) == [Ev::Ack]
-            && h.bus.events(new) == [Ev::Ack]
-            && h.bus.events(again) == [Ev::Ack]
-    })
-    .await;
+    h.bus
+        .until("both queued", || {
+            h.bus.admitted(new) && h.bus.admitted(again)
+        })
+        .await;
+    release.release();
+    h.bus
+        .until("all acked", || {
+            h.bus.events(busy) == [Ev::Ack]
+                && h.bus.events(new) == [Ev::Ack]
+                && h.bus.events(again) == [Ev::Ack]
+        })
+        .await;
     let calls = h.calls("claude");
     assert!(calls[2].cwd.contains("demo-13-review"), "{}", calls[2].cwd);
     assert!(calls[3].cwd.contains("demo-12-review"), "{}", calls[3].cwd);
-    stop_paused(tx, j).await;
+    stop_after_fetch(tx, j).await;
 }
 
 #[cfg(feature = "integration-tests")]
@@ -148,27 +206,33 @@ async fn rereview_precedes_high_priority_new_review() {
 async fn closed_drops_a_queued_high_priority_turn() {
     let h = harness();
     let gate = h.calls.join("go");
+    let started = hgl_ai_test_hub::signal::Signal::new(&h.calls.join("go.started"));
+    let release = hgl_ai_test_hub::signal::Gate::new(&gate);
     h.script(
         "codex",
         &format!(
-            "while [ ! -e '{}' ]; do sleep 0.05; done\ncat '{}'",
+            "echo ready > '{0}.started'; read -r token < '{0}'\ncat '{1}'",
             gate.display(),
             fixture("codex-ok.jsonl")
         ),
     );
     let (tx, j) = h.start(&["w1"]);
     let busy = h.bus.push("w1", note(Kind::Assign, "w1", 11, "busy"));
-    paused_until("busy turn", || h.calls("codex").len() == 1).await;
+    assert_eq!(started.next().await, "ready");
     let mut high = note(Kind::Assign, "w1", 12, "moot");
     high.priority = hgl_ai_proto::NotePriority::High;
     let pending = h.bus.push("w1", high);
     let closed = h.bus.push("w1", note(Kind::Closed, "w1", 12, "closed"));
-    paused_until("closed acked", || h.bus.events(closed) == [Ev::Ack]).await;
+    h.bus
+        .until("closed acked", || h.bus.events(closed) == [Ev::Ack])
+        .await;
     assert_eq!(h.bus.events(pending), [Ev::Ack]);
-    std::fs::write(&gate, "go").unwrap();
-    paused_until("busy acked", || h.bus.events(busy) == [Ev::Ack]).await;
+    release.release();
+    h.bus
+        .until("busy acked", || h.bus.events(busy) == [Ev::Ack])
+        .await;
     assert_eq!(h.calls("codex").len(), 1);
-    stop_paused(tx, j).await;
+    stop_after_fetch(tx, j).await;
 }
 
 #[cfg(feature = "integration-tests")]
@@ -176,30 +240,40 @@ async fn closed_drops_a_queued_high_priority_turn() {
 async fn grouped_notes_keep_stream_order_after_late_delivery() {
     let h = harness();
     let gate = h.calls.join("go");
-    h.script("codex", &format!("case \"$(pwd)\" in *demo-11*) while [ ! -e '{}' ]; do sleep 0.05; done;; esac\ncat '{}'", gate.display(), fixture("codex-ok.jsonl")));
+    let started = hgl_ai_test_hub::signal::Signal::new(&h.calls.join("go.started"));
+    let release = hgl_ai_test_hub::signal::Gate::new(&gate);
+    h.script(
+        "codex",
+        &format!(
+            "case \"$(pwd)\" in *demo-11*) echo ready > '{0}.started'; read -r token < '{0}';; esac\ncat '{1}'",
+            gate.display(),
+            fixture("codex-ok.jsonl")
+        ),
+    );
     let (tx, j) = h.start(&["w1"]);
     let busy = h.bus.push("w1", note(Kind::Assign, "w1", 11, "busy"));
-    paused_until("busy turn", || h.calls("codex").len() == 1).await;
+    assert_eq!(started.next().await, "ready");
     let older = note(Kind::Assign, "w1", 12, "older-marker");
     let a = h.bus.push("nobody", older.clone());
     let b = h
         .bus
         .push("w1", note(Kind::Question, "w1", 12, "newer-marker"));
-    paused_until("newer queued", || h.bus.progressed(b)).await;
+    h.bus.until("newer queued", || h.bus.admitted(b)).await;
     h.bus.redeliver("w1", a, older);
-    paused_until("older queued", || h.bus.progressed(a)).await;
-    std::fs::write(&gate, "go").unwrap();
-    paused_until("both acked", || {
-        h.bus.events(busy) == [Ev::Ack]
-            && h.bus.events(a) == [Ev::Ack]
-            && h.bus.events(b) == [Ev::Ack]
-    })
-    .await;
+    h.bus.until("older queued", || h.bus.admitted(a)).await;
+    release.release();
+    h.bus
+        .until("both acked", || {
+            h.bus.events(busy) == [Ev::Ack]
+                && h.bus.events(a) == [Ev::Ack]
+                && h.bus.events(b) == [Ev::Ack]
+        })
+        .await;
     let calls = h.calls("codex");
     assert!(
         calls[1].stdin.find("older-marker").unwrap() < calls[1].stdin.find("newer-marker").unwrap()
     );
-    stop_paused(tx, j).await;
+    stop_after_fetch(tx, j).await;
 }
 
 #[cfg(feature = "integration-tests")]
@@ -213,10 +287,12 @@ async fn startup_drains_all_batches_before_selecting_or_starting_closed_tasks() 
         .unwrap()
         .trim()
         .to_string();
+    let started = hgl_ai_test_hub::signal::Signal::new(&h.calls.join("go.started"));
+    let release = hgl_ai_test_hub::signal::Gate::new(&h.calls.join("go"));
     h.script(
         "claude",
         &format!(
-            "while [ ! -e '{}' ]; do sleep 0.05; done\ncat '{}'",
+            "echo ready > '{0}.started'; read -r token < '{0}'\ncat '{1}'",
             h.calls.join("go").display(),
             fixture("claude-ok.jsonl")
         ),
@@ -235,18 +311,21 @@ async fn startup_drains_all_batches_before_selecting_or_starting_closed_tasks() 
     let moot_seq = h.bus.push("r1", moot);
     let closed = h.bus.push("r1", note(Kind::Closed, "r1", 88, "closed"));
     let (tx, j) = h.start(&["r1"]);
-    paused_until("closed processed before starting", || {
-        h.bus.events(closed) == [Ev::Ack]
-    })
-    .await;
-    paused_until("priority turn started", || !h.calls("claude").is_empty()).await;
+    h.bus
+        .until("closed processed before starting", || {
+            h.bus.events(closed) == [Ev::Ack]
+        })
+        .await;
+    assert_eq!(started.next().await, "ready");
     assert!(h.calls("claude")[0].cwd.contains("demo-99-review"));
     assert_eq!(h.bus.events(moot_seq), [Ev::Ack]);
     assert!(!h.work().join("r1/demo-88-review").exists());
     assert!(h.bus.events(high_seq).is_empty());
-    std::fs::write(h.calls.join("go"), "go").unwrap();
-    paused_until("priority acked", || h.bus.events(high_seq) == [Ev::Ack]).await;
-    stop_paused(tx, j).await;
+    release.release();
+    h.bus
+        .until("priority acked", || h.bus.events(high_seq) == [Ev::Ack])
+        .await;
+    stop_after_fetch(tx, j).await;
 }
 
 #[cfg(feature = "integration-tests")]
@@ -254,30 +333,39 @@ async fn startup_drains_all_batches_before_selecting_or_starting_closed_tasks() 
 async fn unauthorized_high_priority_does_not_reorder_a_seat() {
     let h = harness();
     let gate = h.calls.join("go");
-    h.script("codex", &format!("case \"$(pwd)\" in *demo-11*) while [ ! -e '{}' ]; do sleep 0.05; done;; esac\ncat '{}'", gate.display(), fixture("codex-ok.jsonl")));
+    let started = hgl_ai_test_hub::signal::Signal::new(&h.calls.join("go.started"));
+    let release = hgl_ai_test_hub::signal::Gate::new(&gate);
+    h.script(
+        "codex",
+        &format!(
+            "case \"$(pwd)\" in *demo-11*) echo ready > '{0}.started'; read -r token < '{0}';; esac\ncat '{1}'",
+            gate.display(),
+            fixture("codex-ok.jsonl")
+        ),
+    );
     let (tx, j) = h.start(&["w1"]);
     let busy = h.bus.push("w1", note(Kind::Assign, "w1", 11, "busy"));
-    paused_until("busy", || h.calls("codex").len() == 1).await;
+    assert_eq!(started.next().await, "ready");
     let normal = h.bus.push("w1", note(Kind::Assign, "w1", 12, "normal"));
     let mut forged = note(Kind::Assign, "w1", 13, "forged");
     forged.sender = seat("w1");
     forged.priority = hgl_ai_proto::NotePriority::High;
     let high = h.bus.push("w1", forged);
-    paused_until("queued", || {
-        h.bus.progressed(normal) && h.bus.progressed(high)
-    })
-    .await;
-    std::fs::write(gate, "go").unwrap();
-    paused_until("finished", || {
-        h.bus.events(busy) == [Ev::Ack]
-            && h.bus.events(normal) == [Ev::Ack]
-            && h.bus.events(high) == [Ev::Ack]
-    })
-    .await;
+    h.bus
+        .until("queued", || h.bus.admitted(normal) && h.bus.admitted(high))
+        .await;
+    release.release();
+    h.bus
+        .until("finished", || {
+            h.bus.events(busy) == [Ev::Ack]
+                && h.bus.events(normal) == [Ev::Ack]
+                && h.bus.events(high) == [Ev::Ack]
+        })
+        .await;
     let calls = h.calls("codex");
     assert!(calls[1].cwd.contains("demo-12"));
     assert!(calls[2].cwd.contains("demo-13"));
-    stop_paused(tx, j).await;
+    stop_after_fetch(tx, j).await;
 }
 
 /// Hold a real JetStream delivery inside a fetch until the test releases it.
@@ -482,9 +570,10 @@ async fn live_wakeup_does_not_cancel_a_fetch_holding_a_closed_note() {
         .expect("closed note acquired by the second fetch");
     sync_tx.send(()).unwrap();
     assert!(
-        tokio::time::timeout(Duration::from_millis(100), rx.recv())
-            .await
-            .is_err(),
+        matches!(
+            rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ),
         "no catch-up marker while a fetch holds the ending"
     );
     release.notify_one();
