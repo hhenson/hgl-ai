@@ -102,12 +102,7 @@ impl Identity {
         // only attribution for a pinned worktree review.
         let trigger = crate::selection::job_trigger(job, job.base.clone());
         // A new period or release must exercise the suite even on an unchanged tree.
-        if !job.worktree
-            && matches!(
-                trigger,
-                hgl_ai_proto::build::Trigger::Nightly | hgl_ai_proto::build::Trigger::ReleaseTag
-            )
-        {
+        if job.is_full_suite() {
             return None;
         }
         // One lane only (hgl-ai#1662 slice 1): what makes a pass on one lane true of

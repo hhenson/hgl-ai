@@ -544,6 +544,9 @@ run = "true"
             bad = j.clone();
             bad.recipe_rev = None;
             assert!(check(&bad).is_err());
+            bad = j.clone();
+            bad.notify = Some(sender.clone());
+            assert!(check(&bad).is_err());
         }
         j.issue = 42;
         j.worktree_trigger = Some(Trigger::Manual);

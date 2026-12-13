@@ -1440,6 +1440,15 @@ impl BuildJob {
         Some(key(&self.repo, self.issue, name, &self.head, base, recipe))
     }
 
+    /// A pinned full suite reports only to its protected reply address.
+    pub fn is_full_suite(&self) -> bool {
+        !self.worktree
+            && matches!(
+                self.worktree_trigger,
+                Some(Trigger::Nightly | Trigger::ReleaseTag)
+            )
+    }
+
     /// Why this job, from the note `n`, cannot be run (it is then terminated): a version,
     /// id, head, repository or base of the wrong form, a disagreement with the note, a
     /// reply address other than its own, or a `notify` seat that may not get receipts.
@@ -1449,19 +1458,18 @@ impl BuildJob {
                 return Err("a manual build needs named steps and gives no verdict".into());
             }
             EXPLICIT_BUILD_VERSION
-        } else if !self.worktree
-            && matches!(
-                self.worktree_trigger,
-                Some(Trigger::Nightly | Trigger::ReleaseTag)
-            )
-        {
+        } else if self.is_full_suite() {
             if self.issue != 0
                 || self.base.is_some()
+                || self.notify.is_some()
                 || self.verdict.is_some()
                 || self.steps.is_some()
                 || self.recipe_rev.unwrap_or_default() == 0
             {
-                return Err("a full suite needs a pinned recipe, every step and no PR".into());
+                return Err(
+                    "a full suite needs a pinned recipe, every step and no PR or notify seat"
+                        .into(),
+                );
             }
             EXPLICIT_BUILD_VERSION
         } else if let Some(trigger) = &self.worktree_trigger {

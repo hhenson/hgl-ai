@@ -3,11 +3,14 @@
 
 use std::time::Duration;
 
-use hgl_ai_build::{fleet_health::Finding, request, store};
+use hgl_ai_build::{
+    fleet_health::{Finding, NightlyProblem},
+    request, store,
+};
 use hgl_ai_bus::{Bus, TickClock, TickSource, TickSubscriber};
 use hgl_ai_proto::build::{
-    BuildJob, BuildStatus, BuilderRecord, EXPLICIT_BUILD_VERSION, Platform, ReceiptCheck,
-    ReceiptGeneration, Summary, Trigger, builder_inbox, new_build_id, reply_seat,
+    BuildJob, BuildStatus, BuilderRecord, EXPLICIT_BUILD_VERSION, Platform, ReceiptCheck, Summary,
+    Trigger, builder_inbox, new_build_id, reply_seat,
 };
 use hgl_ai_proto::timer::{SCHEDULE_NIGHTLY, ScheduleSource, TimerName};
 use hgl_ai_proto::{Seat, check_head, parse_stamp};
@@ -22,6 +25,10 @@ use crate::{Result, Settings, invalid};
 const REPO: &str = "hgl-ai";
 const PLATFORMS: [Platform; 2] = [Platform::Linux, Platform::Macos];
 const DAY: i64 = 86_400;
+
+fn watches_repo(s: &Settings) -> bool {
+    s.repos.iter().any(|r| r.eq_ignore_ascii_case(REPO))
+}
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Batch {
@@ -142,13 +149,23 @@ impl Batch {
                 .retained_note_on(&inbox.subject(), self.after + 1, &id)
                 .await?
             {
-                if saved.note.body != note.body || saved.note.sender != note.sender {
+                if saved.note.kind != note.kind
+                    || saved.note.body != note.body
+                    || saved.note.sender != note.sender
+                    || r.job.check(&saved.note).is_err()
+                {
                     return Err(invalid("nightly dispatch id already in use"));
                 }
                 saved.seq
             } else {
                 lock.confirm("sending nightly job").await?;
-                bus.send_with_id(&note, &id).await?.seq
+                let ack = bus.send_with_id(&note, &id).await?;
+                // IDs deduplicate across subjects. On retry, only a retained
+                // copy on the reserved inbox can establish this delivery.
+                if ack.duplicate || ack.seq <= self.after {
+                    return Err(invalid("nightly dispatch needs reconciliation"));
+                }
+                ack.seq
             };
             self.requests[i].delivery = Some(seq);
             rev = self.save(bus, rev).await?;
@@ -214,49 +231,55 @@ impl Request {
                     && matches!(run.status, BuildStatus::NotRun | BuildStatus::Stopped)))
     }
 
-    // A mutable run can tell us that work started. Require a receipt for
-    // this dispatch (or its fenced handoff) to finish the request.
+    async fn completion(&self, bus: &Bus, seq: u64) -> Result<Option<Summary>> {
+        let to = &self.job.reply_to;
+        let subjects = vec![to.builder_subject(), to.build_recovery_subject()];
+        let mut from = seq + 1;
+        loop {
+            let (replies, last) = bus
+                .read_subjects_page(subjects.clone(), from, 32, None)
+                .await?;
+            for reply in replies {
+                let ReceiptCheck::Valid(receipt) = bus
+                    .resolve_build_receipt(&reply, None, Some(&self.job.id))
+                    .await?
+                else {
+                    continue;
+                };
+                let run = &receipt.summary;
+                if !receipt.trust.is_authenticated()
+                    || !self.matches(run)
+                    || !run.status.is_final()
+                    || self.job.check(&reply.note).is_err()
+                {
+                    continue;
+                }
+                // The resolver also checks displaced deliveries against the fence.
+                let original = builder_inbox(&run.host).ok() == self.inbox
+                    && receipt.dedup_key.is_some_and(|k| k.delivery == seq);
+                if !original
+                    && bus
+                        .build_movement(&self.job.id)
+                        .await?
+                        .is_none_or(|m| m.job != self.job)
+                {
+                    continue;
+                }
+                return Ok(Some(receipt.summary));
+            }
+            let Some(last) = last else { return Ok(None) };
+            from = last + 1;
+        }
+    }
+
+    // A mutable run can tell us that work started. Require a protected receipt
+    // for this dispatch (or its fenced handoff) to finish the request.
     async fn refresh(&mut self, bus: &Bus) -> Result<bool> {
         let Some(seq) = self.delivery.filter(|_| !self.status.is_final()) else {
             return Ok(false);
         };
-        let to = &self.job.reply_to;
-        let subjects = vec![
-            to.subject(),
-            to.builder_subject(),
-            to.build_recovery_subject(),
-        ];
-        let (replies, _) = bus.read_subjects_page(subjects, seq, 32, None).await?;
-        for reply in replies {
-            let ReceiptCheck::Valid(receipt) = bus
-                .resolve_build_receipt(&reply, None, Some(&self.job.id))
-                .await?
-            else {
-                continue;
-            };
-            let run = &receipt.summary;
-            if !self.matches(run) || !run.status.is_final() || self.job.check(&reply.note).is_err()
-            {
-                continue;
-            }
-            // Current builders use ordinary signed notes. Require their exact
-            // delivery generation too. The resolver checks displaced deliveries.
-            let original = builder_inbox(&run.host).ok() == self.inbox
-                && if receipt.trust.is_authenticated() {
-                    receipt.dedup_key.is_some_and(|k| k.delivery == seq)
-                } else {
-                    Some(&reply.note.sender) == self.inbox.as_ref()
-                        && reply.msg_id == Some(ReceiptGeneration::Delivery(seq).message_id(to))
-                };
-            if !original
-                && bus
-                    .build_movement(&self.job.id)
-                    .await?
-                    .is_none_or(|m| m.job != self.job)
-            {
-                continue;
-            }
-            self.started_at = parse_stamp(&run.started_at).map(|_| run.started_at.clone());
+        if let Some(run) = self.completion(bus, seq).await? {
+            self.started_at = parse_stamp(&run.started_at).map(|_| run.started_at);
             self.status = run.status;
             return Ok(true);
         }
@@ -280,7 +303,7 @@ impl Request {
 }
 
 pub(super) async fn watch_ticks(bus: &Bus, s: &Settings) -> Result<()> {
-    if !s.repos.iter().any(|r| r.eq_ignore_ascii_case(REPO)) {
+    if !watches_repo(s) {
         std::future::pending::<()>().await;
     }
     let mut ticks = TickSubscriber::durable(bus, SCHEDULE_NIGHTLY, [SCHEDULE_NIGHTLY]).await?;
@@ -358,14 +381,12 @@ fn findings(due: i64, now: i64, batch: Option<&Batch>) -> Vec<Finding> {
         .filter_map(|(i, platform)| {
             let request = batch.map(|b| &b.requests[i]);
             let problem = match request.map(|r| r.status) {
-                Some(BuildStatus::Fail) => "failed",
-                Some(BuildStatus::NotRun | BuildStatus::Stopped) => "not-run",
+                Some(BuildStatus::Fail) => NightlyProblem::Failed,
+                Some(BuildStatus::NotRun | BuildStatus::Stopped) => NightlyProblem::NotRun,
                 _ if now - due < DAY => return None,
-                _ if request.is_none_or(|r| r.started_at.is_none()) => {
-                    "missing start after 24 hours"
-                }
+                _ if request.is_none_or(|r| r.started_at.is_none()) => NightlyProblem::MissingStart,
                 Some(BuildStatus::Pass) => return None,
-                _ => "missing result after 24 hours",
+                _ => NightlyProblem::MissingResult,
             };
             Some(Finding::Nightly {
                 due,
@@ -388,6 +409,9 @@ pub(super) async fn health(
     through: i64,
     out: &mut Vec<Finding>,
 ) -> Result<i64> {
+    if !watches_repo(s) {
+        return Ok(through);
+    }
     let Some(schedule) = bus
         .schedule_get(&TimerName::new(SCHEDULE_NIGHTLY)?)
         .await?

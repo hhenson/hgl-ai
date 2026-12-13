@@ -234,6 +234,36 @@ async fn accepted_then_a_refused_retry_keeps_the_intent() {
     lands_once(&b, &s, Lander::Controller).await;
 }
 
+#[tokio::test]
+async fn a_hold_at_github_confirmation_retires_the_controller_intent() {
+    let Some((_h, b, s)) = setup().await else {
+        return;
+    };
+    let mut held: serde_json::Value = serde_json::from_str(&open()).unwrap();
+    held["labels"] = serde_json::json!([{"name": "HoLd"}]);
+    let gh = scripted(answer(true, PENDING, ""), None, &open());
+    // Only the privileged confirmation sees the new hold, after the intent write.
+    gh.rules
+        .lock()
+        .unwrap()
+        .iter_mut()
+        .find(|(pattern, _, _)| pattern.ends_with("-- repos/hhenson/alpha/pulls/7"))
+        .unwrap()
+        .1
+        .stdout = held.to_string();
+    let result = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &opts(Lander::Controller))
+        .await
+        .unwrap();
+    assert_eq!(result.outcome.kind(), G::Blocked, "{}", result.outcome.line);
+    assert!(
+        result.outcome.line.contains("merge refused") && result.outcome.line.contains("hold label"),
+        "{}",
+        result.outcome.line
+    );
+    assert_eq!(posts(&gh, "merge-async"), 0);
+    assert!(record(&b).await.is_none());
+}
+
 /// A refused new request is deleted. Its confirmed failed poll leaves a diagnostic.
 #[tokio::test]
 async fn failed_request_retires_the_intent_with_its_reason() {

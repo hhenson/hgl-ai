@@ -74,8 +74,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   `issue > 0` or `base`) or `main` (otherwise). Version 5 jobs use the existing
   `worktree_trigger` wire field for `nightly`, `release_tag` or `manual`. Nightly
   and release jobs pin a recipe, ignore paths and run every applicable step.
-  Explicit `build run --steps` requests run just the named steps regardless of
-  paths and `on`, including with `--recipe-rev` locally or on a builder. None of
+  Manual `build run --steps` requests run just the named steps regardless of
+  paths and `on`, including with `--recipe-rev` locally or on a builder. Local
+  requests with `--pr-base`, `GITHUB_EVENT_NAME` or `GITHUB_REF` retain event
+  and path filters on named steps unless a recipe revision is pinned. None of
   these jobs can write a PR verdict. Pull request builds
   skip `on = ["main", "release"]` steps as `skipped (main/release only)` even on a
   `full` gate build, and full-step gate counts exclude them unless a selected downstream
@@ -1275,11 +1277,13 @@ commit. It reserves both cold jobs in `HGL_BUILD/nightly.<due-unix-seconds>`
 before dispatch. A duplicate or manual tick resumes the same pair. The
 coordinator alone writes the record, including the platform, commit, recipe
 revision, build ID, delivery sequence, start and outcome. A recipe mismatch
-or unavailable lane records `not-run`. A matching delivery receipt confirms completion.
+or unavailable lane records `not-run`. Nightly and release jobs require a protected
+builder receipt or authenticated recovery for the delivery. They take no notify seat.
 
 Each fleet-health tick checks the schedule from registration, including
-periods with no tick. It alerts the controller once per period and platform
-on failure or `not-run`, or after 24 hours without a start or result.
+periods with no tick. For each platform and period the controller gets one
+alert after 24 hours without a start or result. A failure or `not-run` gets
+its own alert, even if the run was already reported missing.
 Send missing runs and builder faults to the operator. For test failures
 record the last good and first bad commits, platform, test, build IDs and
 log excerpt on the issue. For a confirmed serious regression apply the

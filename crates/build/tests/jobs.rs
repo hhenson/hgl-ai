@@ -1492,7 +1492,23 @@ async fn nightly_and_release_builds_execute_their_full_suites_without_a_gate() {
         job.keep_going = true;
         job.cold = true;
         send_pr(&r, &job).await;
-        let run = r.receipt(&job.id).await;
+        let (reply, id) = r
+            .bus
+            .next_build_reply(&job.reply_to, 0, WATCHDOG)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply.subject, job.reply_to.builder_subject());
+        let hgl_ai_proto::build::ReceiptCheck::Valid(receipt) = r
+            .bus
+            .resolve_build_receipt(&reply, id.as_deref(), Some(&job.id))
+            .await
+            .unwrap()
+        else {
+            panic!("invalid full-suite receipt")
+        };
+        assert!(receipt.trust.is_authenticated());
+        let run = receipt.summary;
         assert_eq!(run.recipe_rev, Some(rev));
         assert_eq!(run.status, BuildStatus::Pass, "{run:?}");
         assert_eq!(run.steps[0].exit, Some(0));

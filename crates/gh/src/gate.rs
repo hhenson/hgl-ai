@@ -744,6 +744,13 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
             false,
         );
     }
+    if pr.held {
+        return done(
+            Kind::Blocked,
+            format!("{prefix} {} BLOCKED", crate::forge::LANDING_HOLD),
+            false,
+        );
+    }
     let main = need!(f.main, Need::Main).as_str();
     if head != asked {
         if f.verdict_base.is_some() || pr.branch.starts_with("release-bump/") {
@@ -3483,6 +3490,13 @@ mod tests {
         assert_eq!(o.kind, Kind::Blocked, "{}", o.line);
         assert!(o.line.contains(word), "{}", o.line);
         assert!(o.line.ends_with("BLOCKED"));
+    }
+
+    #[test]
+    fn a_held_pr_cannot_pass_the_gate_even_in_a_dry_run() {
+        let mut f = allowed();
+        f.pr.held = true;
+        blocked(&f, "hold label");
     }
 
     #[test]

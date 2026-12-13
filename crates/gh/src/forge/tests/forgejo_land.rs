@@ -183,14 +183,22 @@ mod live_tests {
         let api = fx.fake.clone();
         fx.fake
             .on_repo_read(2, move || api.set(|r| r.set_labels(7, &["hold"])));
-        let error = merge(&fx.forge(), &fx.target(7), &fx.repos.base)
+        let result = merge(&fx.forge(), &fx.target(7), &fx.repos.base)
             .await
-            .unwrap_err();
-        assert!(error.to_string().contains("hold label"));
+            .unwrap();
+        assert!(matches!(result, Merge::Refused { why, stop: None } if why.contains("hold label")));
         assert!(fx.repos.staged(7).is_some());
         assert_eq!(fx.repos.main(), fx.repos.base);
         assert_eq!(fx.repos.mirror_main(), fx.repos.base);
         assert_eq!(fx.fake.merged(7), None);
+        // A fresh attempt must also be refused before any staging.
+        let fx = Fx::new();
+        fx.fake.set(|r| r.set_labels(7, &["hold"]));
+        let result = merge(&fx.forge(), &fx.target(7), &fx.repos.base)
+            .await
+            .unwrap();
+        assert!(matches!(result, Merge::Refused { why, stop: None } if why.contains("hold label")));
+        assert!(fx.repos.staged(7).is_none());
     }
 }
 

@@ -52,7 +52,13 @@ async fn retained(
     to: &Seat,
 ) -> Result<Option<Summary>, StoreError> {
     let id = ReceiptGeneration::Delivery(seq).message_id(to);
-    let Some(r) = bus.retained_note(Some(to), seq, &id).await? else {
+    let retained = if job.is_full_suite() {
+        bus.retained_note_on(&to.builder_subject(), seq, &id)
+            .await?
+    } else {
+        bus.retained_note(Some(to), seq, &id).await?
+    };
+    let Some(r) = retained else {
         return Ok(None);
     };
     // Protected subjects passed the bus's builder check. Before signing a

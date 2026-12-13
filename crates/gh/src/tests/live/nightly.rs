@@ -6,6 +6,7 @@ use crate::testutil::forgejo::Fixture;
 use hgl_ai_bus::scheduler::{BusSchedulerBackend, SchedulerEngine};
 use hgl_ai_bus::timers::TimerStore;
 use hgl_ai_config::Fleet;
+use hgl_ai_proto::build::ReceiptGeneration;
 use hgl_ai_proto::timer::secs_to_stamp;
 
 const DUE: i64 = 20_833 * DAY + 2 * 3600;
@@ -160,13 +161,13 @@ async fn nightly_failure_and_missing_result_each_alert_once() {
         if lane.platform == Platform::Linux {
             run.status = BuildStatus::Fail;
             run.ended_at = Some(secs_to_stamp(DUE + 2));
-            store::publish_receipt(
+            store::publish_job_receipt(
                 &b,
                 &lane.inbox,
                 &r.job.reply_to,
                 &run,
-                0,
-                Some(ReceiptGeneration::Delivery(r.delivery.unwrap())),
+                &r.job,
+                r.delivery.unwrap(),
             )
             .await
             .unwrap();
@@ -182,6 +183,25 @@ async fn nightly_failure_and_missing_result_each_alert_once() {
     assert_eq!(notes.len(), 2);
     assert!(notes[1].contains("macos: missing result"));
     assert_eq!(check(&b, &fx.s, DUE + DAY + 1).await, notes);
+
+    let r = &batch.requests[1];
+    let mut late = store::run_get(&b, &r.job.id).await.unwrap().unwrap();
+    late.status = BuildStatus::Fail;
+    late.ended_at = Some(secs_to_stamp(DUE + DAY + 2));
+    store::publish_job_receipt(
+        &b,
+        &lanes[1].inbox,
+        &r.job.reply_to,
+        &late,
+        &r.job,
+        r.delivery.unwrap(),
+    )
+    .await
+    .unwrap();
+    let notes = check(&b, &fx.s, DUE + DAY + 3).await;
+    assert_eq!(notes.len(), 3, "{notes:?}");
+    assert!(notes[2].contains("macos: failed"));
+    assert_eq!(check(&b, &fx.s, DUE + DAY + 4).await, notes);
 }
 
 #[tokio::test]
@@ -199,15 +219,13 @@ async fn a_pass_needs_its_own_delivery_and_a_queued_job_has_no_start() {
         run.started_at = secs_to_stamp(DUE + 1);
         run.ended_at = Some(secs_to_stamp(DUE + 2));
         // Only the first job owns this generation.
-        store::publish_receipt(
+        store::publish_job_receipt(
             &b,
             &lane.inbox,
             &r.job.reply_to,
             &run,
-            0,
-            Some(ReceiptGeneration::Delivery(
-                batch.requests[0].delivery.unwrap(),
-            )),
+            &r.job,
+            batch.requests[0].delivery.unwrap(),
         )
         .await
         .unwrap();
@@ -219,6 +237,100 @@ async fn a_pass_needs_its_own_delivery_and_a_queued_job_has_no_start() {
     let (saved, _) = Batch::load(&b, DUE).await.unwrap().unwrap();
     assert_eq!(saved.requests[0].status, BuildStatus::Pass);
     assert_eq!(saved.requests[1].status, BuildStatus::Queued);
+    let r = &saved.requests[1];
+    let mut late = request::queued(&r.job, &lanes[1]);
+    late.status = BuildStatus::NotRun;
+    store::publish_job_receipt(
+        &b,
+        &lanes[1].inbox,
+        &r.job.reply_to,
+        &late,
+        &r.job,
+        r.delivery.unwrap(),
+    )
+    .await
+    .unwrap();
+    let notes = check(&b, &fx.s, DUE + DAY + 1).await;
+    assert_eq!(notes.len(), 2, "{notes:?}");
+    assert!(notes[1].contains("macos: not-run"));
+    assert_eq!(check(&b, &fx.s, DUE + DAY + 2).await, notes);
+}
+
+#[tokio::test]
+async fn nightly_ignores_ordinary_replies_and_reads_past_invalid_protected_replies() {
+    let h = hub().unwrap();
+    let b = bus(&h).await;
+    let (fx, rev, lanes) = setup(&b).await;
+    fx.run(round(&b, &fx.s, DUE)).await.unwrap();
+    let (batch, _) = Batch::load(&b, DUE).await.unwrap().unwrap();
+    for (r, lane) in batch.requests.iter().zip(&lanes) {
+        let mut run = request::queued(&r.job, lane);
+        run.status = BuildStatus::Fail;
+        run.recipe_rev = Some(rev);
+        let to = &r.job.reply_to;
+        let seq = r.delivery.unwrap();
+        if lane.platform == Platform::Linux {
+            store::publish_receipt(
+                &b,
+                &lane.inbox,
+                to,
+                &run,
+                0,
+                Some(ReceiptGeneration::Delivery(seq)),
+            )
+            .await
+            .unwrap();
+        } else {
+            let mut note = hgl_ai_proto::Note::new(
+                lane.inbox.clone(),
+                to.clone(),
+                hgl_ai_proto::Kind::Receipt,
+                store::receipt_body(&run),
+            );
+            note.repo = Some(r.job.repo.clone());
+            note.head = Some(r.job.head.clone());
+            for i in 0..32 {
+                b.send_builder_receipt(&note, &format!("invalid-{i}"))
+                    .await
+                    .unwrap();
+            }
+            store::publish_job_receipt(&b, &lane.inbox, to, &run, &r.job, seq)
+                .await
+                .unwrap();
+        }
+    }
+    let notes = check(&b, &fx.s, DUE + 1).await;
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].contains("macos: failed"));
+    let (saved, _) = Batch::load(&b, DUE).await.unwrap().unwrap();
+    assert_eq!(saved.requests[0].status, BuildStatus::Queued);
+}
+
+#[tokio::test]
+async fn nightly_skips_unwatched_repositories_and_rejects_cross_subject_duplicates() {
+    let h = hub().unwrap();
+    let b = bus(&h).await;
+    let (mut fx, _, lanes) = setup(&b).await;
+    let batch = fx
+        .run(async {
+            let forge = forge::for_repo(&fx.gh, &fx.s, REPO).unwrap();
+            Batch::pin(&b, &fx.s, DUE, &forge).await.unwrap()
+        })
+        .await;
+    batch.save(&b, 0).await.unwrap();
+    fx.s.repos.clear();
+    assert!(check(&b, &fx.s, DUE + 1).await.is_empty());
+    assert!(check(&b, &fx.s, DUE + DAY).await.is_empty());
+    assert_eq!(Batch::load(&b, DUE).await.unwrap().unwrap().0, batch);
+    fx.s.repos.push(REPO.into());
+    let job = &batch.requests[0].job;
+    let other = request::note(fx.s.coord_seat.clone(), &lanes[1], job).unwrap();
+    b.send_with_id(&other, &format!("nightly-{}", job.id))
+        .await
+        .unwrap();
+    let err = fx.run(round(&b, &fx.s, DUE)).await.unwrap_err();
+    assert!(err.to_string().contains("reconciliation"), "{err}");
+    assert_eq!(Batch::load(&b, DUE).await.unwrap().unwrap().0, batch);
 }
 
 #[tokio::test]

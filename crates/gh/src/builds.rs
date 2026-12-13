@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use hgl_ai_build::request;
+use hgl_ai_build::request::{self, live_builders};
 use hgl_ai_build::store;
 use hgl_ai_bus::{Bus, BusError};
 use hgl_ai_proto::build::{
@@ -742,7 +742,7 @@ pub(crate) async fn observe(
             _ => of("not run", asked),
         });
     }
-    let builders = request::live_builders(bus).await?;
+    let builders = live_builders(bus).await?;
     if status.is_none_or(|s| !s.is_final())
         && builders
             .iter()
@@ -1007,7 +1007,7 @@ async fn pending_legacy(
 }
 
 pub(crate) async fn free_builders(bus: &Bus, names: &[String]) -> Result<Vec<BuilderRecord>> {
-    let live = request::live_builders(bus).await?;
+    let live = live_builders(bus).await?;
     let mut free = Vec::new();
     for platform in names
         .iter()
@@ -1137,7 +1137,7 @@ async fn resolve(
             dispatch = Some(d);
         }
     }
-    let builders = request::live_builders(bus).await?;
+    let builders = live_builders(bus).await?;
     if value.is_none() && dispatch.is_none() && entry.is_none() {
         dispatch = pending_legacy(bus, w, &builders).await?;
     }

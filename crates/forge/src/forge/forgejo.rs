@@ -429,6 +429,7 @@ pub fn parse_pr(v: &Value) -> Result<PullRequest> {
         merge_commit,
         url: str_at(v, "/html_url").unwrap_or_default(),
         review_tier: super::label_tier(v),
+        held: super::pull_held(v)?,
         merged_at: str_at(v, "/merged_at")
             .as_deref()
             .and_then(super::parse_time),
@@ -2510,6 +2511,7 @@ impl Forge for ForgejoForge<'_> {
                 e => e,
             })?;
         Ok(LandingPullSnapshot {
+            held: super::pull_held(&pr)?,
             number: pr["number"].as_u64().unwrap_or(0),
             open: pr["state"] == "open",
             draft: pr["draft"] != false,

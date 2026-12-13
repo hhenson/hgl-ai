@@ -2398,6 +2398,7 @@ run = 'test -f "$HGL_AI_BUILD_DIR/prepared" && rm "$HGL_AI_BUILD_DIR/prepared"'
         let mut cmd = hgl_ai();
         cmd.args(["--json", "build", "run", "demo", "--recipe"])
             .arg(&recipe)
+            .args(["--steps", "prepare,integration"])
             .arg("--build-dir")
             .arg(dir.0.join("build"))
             .arg("--log-dir")
@@ -2406,9 +2407,15 @@ run = 'test -f "$HGL_AI_BUILD_DIR/prepared" && rm "$HGL_AI_BUILD_DIR/prepared"'
             .env("HGL_AI_CONFIG", dir.0.join("none.toml"))
             .env_remove("HGL_AI_TASK_DIR")
             .env_remove("HGL_AI_TURN")
-            .env("GITHUB_EVENT_NAME", event)
-            .env("GITHUB_REF", git_ref)
+            .env_remove("GITHUB_EVENT_NAME")
+            .env_remove("GITHUB_REF")
             .env("GIT_LITERAL_PATHSPECS", "1");
+        if !event.is_empty() {
+            cmd.env("GITHUB_EVENT_NAME", event);
+        }
+        if !git_ref.is_empty() {
+            cmd.env("GITHUB_REF", git_ref);
+        }
         if let Some(base) = base {
             cmd.args(["--pr-base", base]);
         }
@@ -2423,9 +2430,12 @@ run = 'test -f "$HGL_AI_BUILD_DIR/prepared" && rm "$HGL_AI_BUILD_DIR/prepared"'
     assert_eq!(step["selection"], "unrelated");
     assert!(step.get("log").is_none());
     assert_eq!(unrelated["steps"][0]["status"], "skipped");
+    let explicit_base = run("", "", Some(&base));
+    assert_eq!(explicit_base["steps"][1]["selection"], "unrelated");
 
     let missing = "0".repeat(40);
     for (event, git_ref, pr_base, reason) in [
+        ("", "refs/tags/v1.0", None, "release-tag"),
         ("push", "refs/tags/v1.0", Some(base.as_str()), "release-tag"),
         ("push", "refs/heads/main", Some(base.as_str()), "full"),
         (

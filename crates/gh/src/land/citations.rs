@@ -449,7 +449,10 @@ async fn check_target(forge: &impl Forge, repo: &str, pr: u64, head: &str) -> Re
             "refused: {repo}#{pr} no longer open onto main at {head}"
         )));
     }
-    forge::check_landing_hold(&pull.labels)
+    if pull.labels.iter().any(|name| forge::is_landing_hold(name)) {
+        return Err(invalid(forge::LANDING_HOLD));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

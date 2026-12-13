@@ -178,6 +178,7 @@ pub struct PullRequest {
     pub merge_commit: Option<String>,
     pub url: String,
     pub review_tier: Option<u8>,
+    pub held: bool,
     pub merged_at: Option<DateTime<Utc>>,
 }
 
@@ -446,6 +447,7 @@ impl LandingTarget {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LandingPullSnapshot {
     pub number: u64,
+    pub held: bool,
     pub open: bool,
     pub draft: bool,
     pub base: String,
@@ -767,13 +769,22 @@ pub struct LandPull {
 }
 
 /// A controller hold follows the PR across pushes until explicitly cleared.
-pub fn check_landing_hold(labels: &[String]) -> Result<()> {
-    if labels.iter().any(|l| l.trim().eq_ignore_ascii_case("hold")) {
-        return Err(crate::invalid(
-            "landing refused: pull request has the hold label",
-        ));
+pub const LANDING_HOLD: &str = "pull request has the hold label";
+
+pub fn is_landing_hold(name: &str) -> bool {
+    name.trim().eq_ignore_ascii_case("hold")
+}
+
+fn pull_held(pr: &serde_json::Value) -> Result<bool> {
+    let Some(labels) = pr.get("labels") else {
+        return Ok(false);
+    };
+    let unreadable = || crate::invalid("unreadable landing labels");
+    let mut held = false;
+    for label in labels.as_array().ok_or_else(unreadable)? {
+        held |= is_landing_hold(label["name"].as_str().ok_or_else(unreadable)?);
     }
-    Ok(())
+    Ok(held)
 }
 
 /// The fleet-wide reads of the coordinator, the backlog and intake (FORGE-2, 2b). A provider

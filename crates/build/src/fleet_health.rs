@@ -22,6 +22,35 @@ const HEARTBEAT_LIMIT: TimeDelta = TimeDelta::minutes(5);
 const DRAIN_LIMIT: TimeDelta = TimeDelta::minutes(30);
 const REQUEUE_WINDOW: TimeDelta = TimeDelta::hours(1);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NightlyProblem {
+    Failed,
+    NotRun,
+    MissingStart,
+    MissingResult,
+}
+
+impl NightlyProblem {
+    fn class(self) -> &'static str {
+        match self {
+            Self::Failed => "failed",
+            Self::NotRun => "not-run",
+            Self::MissingStart | Self::MissingResult => "missing",
+        }
+    }
+}
+
+impl fmt::Display for NightlyProblem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::MissingStart => "missing start after 24 hours",
+            Self::MissingResult => "missing result after 24 hours",
+            _ => self.class(),
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Finding {
@@ -30,7 +59,7 @@ pub enum Finding {
         platform: hgl_ai_proto::build::Platform,
         head: Option<String>,
         build_id: Option<String>,
-        problem: &'static str,
+        problem: NightlyProblem,
         refusal: Option<String>,
     },
     MissingBridge {
@@ -118,7 +147,14 @@ impl Finding {
     pub fn incident_key(&self) -> String {
         let clean = |s: &str| single_line(s, 100);
         match self {
-            Self::Nightly { due, platform, .. } => format!("nightly:{due}:{platform}"),
+            Self::Nightly {
+                due,
+                platform,
+                problem,
+                ..
+            } => {
+                format!("nightly:{due}:{platform}:{}", problem.class())
+            }
             Self::MissingBridge { host, .. } => format!("missing-bridge:{}", clean(host)),
             Self::StaleBridge { host, .. } => format!("stale-bridge:{}", clean(host)),
             Self::StuckBridge { host, instance, .. } => {

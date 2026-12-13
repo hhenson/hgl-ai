@@ -242,7 +242,7 @@ the open ask at that head and requires the validated tree even for an ask with n
 
 For a confirmed serious regression the controller lists affected PRs on the
 issue, labels them `hold` and withdraws open asks. Leave fixes and unrelated
-work moving. Each ask, operator verification and final Forgejo merge check
+work moving. Each ask, operator verification, gate and final merge check
 reads live PR labels and refuses a hold. Clear the label only after recording
 verified recovery on the issue.
 

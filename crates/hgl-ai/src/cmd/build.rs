@@ -420,9 +420,14 @@ fn initialize_task_submodules(src: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn local_trigger(base: Option<String>, clean: bool) -> Trigger {
+fn local_trigger(base: Option<String>, clean: bool, named: bool) -> Trigger {
     let event = std::env::var("GITHUB_EVENT_NAME").ok();
-    if std::env::var("GITHUB_REF").is_ok_and(|r| r.starts_with("refs/tags/")) {
+    let git_ref = std::env::var("GITHUB_REF").ok();
+    // Hosted jobs use --steps to partition the recipe across CI workers.
+    if named && base.is_none() && event.is_none() && git_ref.is_none() {
+        return Trigger::Manual;
+    }
+    if git_ref.is_some_and(|r| r.starts_with("refs/tags/")) {
         return Trigger::ReleaseTag;
     }
     match event.as_deref() {
@@ -1127,12 +1132,14 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         admission: None,
         only: revision_steps(a.steps.clone(), a.recipe_rev, &recipe, Platform::current())?,
         keep_going: a.keep_going,
-        trigger: if a.steps.is_some() {
-            Trigger::Manual
-        } else if a.recipe_rev.is_some() {
-            Trigger::Full
+        trigger: if a.recipe_rev.is_some() {
+            if a.steps.is_some() {
+                Trigger::Manual
+            } else {
+                Trigger::Full
+            }
         } else {
-            local_trigger(a.pr_base, status.as_deref() == Some(""))
+            local_trigger(a.pr_base, status.as_deref() == Some(""), a.steps.is_some())
         },
         gate: false,
         env: driver::build_env(&id, &ws),
