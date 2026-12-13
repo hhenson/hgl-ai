@@ -150,6 +150,7 @@ fn parse(text: &str, template: &Case, list: bool) -> Result<Cases> {
     let mut harness: Option<Case> = None;
     let mut count = 0;
     let mut summaries = 0;
+    let mut complete = false;
     let mut output_of = None;
     for line in text.lines() {
         if line.starts_with("{\"reason\":\"compiler-artifact\"") {
@@ -207,7 +208,11 @@ fn parse(text: &str, template: &Case, list: bool) -> Result<Cases> {
                 .map(|name| format!("doc:{name}"))
         };
         if let Some(key) = key {
-            ensure!(harness.is_none(), "unfinished harness {harness:?}");
+            ensure!(
+                harness.is_none() || complete,
+                "unfinished harness {harness:?}"
+            );
+            complete = false;
             harness = Some(
                 targets
                     .get(&key)
@@ -231,7 +236,13 @@ fn parse(text: &str, template: &Case, list: bool) -> Result<Cases> {
         if let Some(n) = summary {
             ensure!(n == count, "{case:?}: summary {n}, observed {count}");
             summaries += 1;
-            harness = None;
+            // Rustdoc reports merged examples and compile-fail examples in
+            // separate libtest batches under the same Cargo header.
+            complete = true;
+            count = 0;
+            if !case.target.starts_with("doc:") {
+                harness = None;
+            }
             continue;
         }
         let (name, status) = if list {
@@ -243,6 +254,11 @@ fn parse(text: &str, template: &Case, list: bool) -> Result<Cases> {
             .strip_prefix("test ")
             .and_then(|s| s.rsplit_once(" ... "))
         {
+            let name = if case.target.starts_with("doc:") {
+                name.strip_suffix(" - compile fail").unwrap_or(name)
+            } else {
+                name
+            };
             (name, status)
         } else {
             continue;
@@ -256,9 +272,10 @@ fn parse(text: &str, template: &Case, list: bool) -> Result<Cases> {
             status,
         )?;
         count += 1;
+        complete = false;
     }
     ensure!(
-        harness.is_none() && summaries > 0,
+        complete && summaries > 0,
         "missing libtest summary {harness:?}"
     );
     ensure!(!cases.is_empty(), "empty test selection");
@@ -652,6 +669,14 @@ mod tests {
         assert!(list("works: test\n").is_err());
         let expected = list("works: test\n1 test, 0 benchmarks\n   Doc-tests demo\nlib.rs - f (line 1): test\n1 test, 0 benchmarks").unwrap();
         assert_eq!(expected.len(), 2);
+        let mixed = list("0 tests, 0 benchmarks\n   Doc-tests demo\na: test\n1 test, 0 benchmarks\nb: test\n1 test, 0 benchmarks").unwrap();
+        let summary = "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured;";
+        let run = format!(
+            "{header}test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured;\n   Doc-tests demo\ntest a ... ok\n{summary}\ntest b - compile fail ... ok"
+        );
+        assert!(parse(&run, &case(), false).is_err());
+        let actual = parse(&format!("{run}\n{summary}"), &case(), false).unwrap();
+        assert_eq!(reconcile(mixed, Some(actual)).unwrap().len(), 2);
         assert!(reconcile(expected, Some(Cases::new())).is_err());
         for status in ["ok", "ignored", "FAILED"] {
             let result = Cases::from([(case(), status.into())]);
