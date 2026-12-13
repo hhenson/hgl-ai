@@ -1104,6 +1104,16 @@ pub(crate) struct BuildPosition<'a> {
 }
 
 impl<'a> BuildPosition<'a> {
+    #[cfg(all(test, feature = "integration-tests"))]
+    pub(crate) fn synthetic(base: &'a str, url: &'a str) -> Self {
+        Self {
+            base,
+            url,
+            prefix: None,
+            synthetic: true,
+        }
+    }
+
     pub(crate) fn projected_url(self) -> Option<&'a str> {
         self.synthetic.then_some(self.url)
     }

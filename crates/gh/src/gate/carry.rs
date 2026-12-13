@@ -6,7 +6,7 @@ use std::path::Path;
 use hgl_ai_proto::Verdict;
 
 use super::{FileList, RECEIPT_CARRY_REPO, matches_update, moved_in};
-use crate::train::history::{fetch_commits, predict_in, run};
+use crate::train::history::{GitRead, fetch_commits_as, predict_in, run};
 
 type Proof<T> = Result<T, String>;
 
@@ -58,9 +58,32 @@ pub(super) async fn from_remote_declared(
     policy: Policy,
     generated: &[String],
 ) -> Proof<Option<Chain>> {
+    from_remote_declared_as(
+        url,
+        head,
+        bases,
+        verdicts,
+        GitRead::Github(token),
+        policy,
+        generated,
+    )
+    .await
+}
+
+/// [`from_remote_declared`] fetching with `auth`: another forge's profile header for
+/// HTTP(S), transport credentials for SSH, or GitHub's credential (hgl-ai#1898).
+pub(super) async fn from_remote_declared_as(
+    url: &str,
+    head: &str,
+    bases: &[&str],
+    verdicts: &BTreeMap<&str, Verdict>,
+    auth: GitRead<'_>,
+    policy: Policy,
+    generated: &[String],
+) -> Proof<Option<Chain>> {
     let mut wanted = vec![head];
     wanted.extend_from_slice(bases);
-    let scratch = fetch_commits(url, &wanted, token)
+    let scratch = fetch_commits_as(url, &wanted, auth)
         .await
         .map_err(|e| e.to_string())?;
     let git = scratch.path();

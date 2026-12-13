@@ -114,7 +114,7 @@ impl Candidates {
             repo,
             main: Ok(main.into()),
             git: Ok(git.path()),
-            trees: LandingTrees::new(url, forge.git_read_token()),
+            trees: LandingTrees::for_repo(s, repo, forge.git_read_token()),
             evidence: &evidence,
             rules,
         };
@@ -127,7 +127,9 @@ impl Candidates {
                     "{repo} #{pr}: head changed during land check"
                 )));
             }
-            let facts = Box::pin(gather.facts(pr, Some(p.head.clone()), Ok(pull), false)).await?;
+            let facts =
+                Box::pin(gather.facts(pr, Some(p.head.clone()), Ok(pull), FactsScope::Ahead))
+                    .await?;
             if let Some(seq) = ahead_sequence(&facts, &shared) {
                 let author = self
                     .notes

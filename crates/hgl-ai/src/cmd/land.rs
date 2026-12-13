@@ -185,11 +185,16 @@ pub(super) async fn check_note(
     note: &hgl_ai_proto::Note,
     bus: Option<&Bus>,
 ) -> anyhow::Result<()> {
-    let Some((ask, ids)) =
-        citations::from_note(note, &cfg.controller()?).map_err(super::gh::lift)?
+    let Some(parsed) = citations::from_note(note, &cfg.controller()?).map_err(super::gh::lift)?
     else {
         return Ok(());
     };
+    let settings = Settings::from_config(cfg)?;
+    citations::check_builds_line(&settings, &parsed).map_err(super::gh::lift)?;
+    let rules = settings.gate_rules(&parsed.ask.repo);
+    if rules.verdicts.is_empty() && parsed.ids.is_empty() {
+        return Ok(());
+    }
     let connection;
     let bus = match bus {
         Some(bus) => bus,
@@ -198,8 +203,17 @@ pub(super) async fn check_note(
             &connection
         }
     };
-    let report = verify(cfg, bus, &ask.repo, ask.pr, &ask.head, &ids).await?;
-    tracing::info!("{}", report.text());
+    let gh = super::gh::repo_gh(cfg, &settings, &parsed.ask.repo, GhLaunch::Operator)?;
+    let forge =
+        hgl_ai_gh::forge::for_repo(&gh, &settings, &parsed.ask.repo).map_err(super::gh::lift)?;
+    let forge =
+        hgl_ai_gh::forge::Guarded::new(&forge, hgl_ai_gh::guard::Guard::new(Some(bus), None));
+    if let Some(report) = Box::pin(citations::verify_ask(&forge, &settings, bus, &parsed))
+        .await
+        .map_err(super::gh::lift)?
+    {
+        tracing::info!("{}", report.text());
+    }
     Ok(())
 }
 

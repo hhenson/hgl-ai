@@ -21,6 +21,7 @@ const NEXT_MERGE: &str = "5555555555555555555555555555555555555555";
 
 struct Pause {
     path: &'static str,
+    skip: usize,
     entered: tokio::sync::oneshot::Sender<()>,
     resume: tokio::sync::oneshot::Receiver<()>,
 }
@@ -61,11 +62,20 @@ pub(super) async fn serve(fixture: Arc<Fixture>) -> String {
                 let mut line = String::new();
                 socket.read_line(&mut line).await.unwrap();
                 let path = line.split_whitespace().nth(1).unwrap();
-                let pause = fixture
-                    .pause
-                    .lock()
-                    .unwrap()
-                    .take_if(|p| path.ends_with(p.path));
+                let pause = {
+                    let mut guard = fixture.pause.lock().unwrap();
+                    match guard.as_mut() {
+                        Some(p) if path.ends_with(p.path) => {
+                            if p.skip > 0 {
+                                p.skip -= 1;
+                                None
+                            } else {
+                                guard.take()
+                            }
+                        }
+                        _ => None,
+                    }
+                };
                 if let Some(pause) = pause {
                     pause.entered.send(()).unwrap();
                     pause.resume.await.unwrap();
@@ -80,7 +90,13 @@ pub(super) async fn serve(fixture: Arc<Fixture>) -> String {
                     Some(fixture.parent.lock().unwrap().clone())
                 } else if path.starts_with("/api/v1/repos/example/alpha/pulls?state=open") {
                     let pulls = fixture.pulls.lock().unwrap();
-                    Some(json!(pulls.get(&77).into_iter().collect::<Vec<_>>()))
+                    Some(json!(
+                        pulls
+                            .iter()
+                            .filter(|&(&number, p)| number >= 77 && p["state"] == "open")
+                            .map(|(_, p)| p)
+                            .collect::<Vec<_>>()
+                    ))
                 } else if path.ends_with("/branches/main") {
                     fixture
                         .main
@@ -88,7 +104,7 @@ pub(super) async fn serve(fixture: Arc<Fixture>) -> String {
                         .unwrap()
                         .as_ref()
                         .map(|sha| json!({"commit":{"id":sha}}))
-                } else if path.contains("/pulls/77/reviews?") {
+                } else if path.contains("/pulls/") && path.contains("/reviews?") {
                     Some(json!([]))
                 } else if path.contains("/commits/") && path.contains("/status?") {
                     Some(json!({}))

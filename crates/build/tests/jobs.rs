@@ -7,6 +7,8 @@
 
 #![cfg(feature = "integration-tests")]
 
+#[path = "jobs/replay.rs"]
+mod replay;
 #[path = "support/short.rs"]
 mod short;
 
@@ -206,7 +208,10 @@ impl Rig {
     }
 
     async fn start_with(o: Opts) -> Option<Rig> {
-        let n = nats();
+        Self::start_on(o, nats()).await
+    }
+
+    async fn start_on(o: Opts, n: Nats) -> Option<Rig> {
         let bus = Arc::new(
             Bus::connect_url(n.url(), Some(n.token().to_string()))
                 .await
@@ -392,11 +397,34 @@ impl Rig {
     async fn receipt(&self, id: &str) -> hgl_ai_proto::build::Summary {
         let n = self
             .bus
-            .reply_wait(&reply_seat(id).unwrap(), Duration::from_secs(60))
+            .reply_wait(&reply_seat(id).unwrap(), WATCHDOG)
             .await
             .unwrap()
             .unwrap_or_else(|| panic!("no receipt for {id}: the lane is stuck"));
         store::parse_receipt(&n, id).unwrap()
+    }
+
+    /// Every write to `key` of `bucket` from now on (hgl-ai#1939). Start it before the
+    /// action whose writes it judges.
+    async fn watch(&self, bucket: &str, key: &str) -> KeyWatch {
+        let client = async_nats::ConnectOptions::with_token(self._nats.token().to_string())
+            .connect(self._nats.url())
+            .await
+            .unwrap();
+        let kv = async_nats::jetstream::new(client)
+            .get_key_value(bucket)
+            .await
+            .unwrap();
+        KeyWatch(kv.watch_with_history(key).await.unwrap())
+    }
+
+    /// [`Rig::watch`] on the run record of `id`.
+    async fn watch_run(&self, id: &str) -> KeyWatch {
+        self.watch(
+            hgl_ai_proto::build::KV_BUILD,
+            &hgl_ai_proto::build::run_key(id),
+        )
+        .await
     }
 
     /// Stream sequence of the last note to `seat`, if any.
@@ -1782,19 +1810,23 @@ async fn no_other_build_displaces_a_judged_verdict() {
         &r.heads[1],
         mine(),
     );
+    // While it builds: `running`, bounded by the step's limit and the margin. Each value
+    // written from before the send is judged, so a `running` that `pass` soon replaces
+    // is still seen (hgl-ai#1939).
+    let (key, _) = verdict(&r, &r.heads[1], &r.heads[0]).await;
+    let mut verdicts = r.watch(hgl_ai_proto::KV_STATE, &key).await;
     send_pr(&r, &honest).await;
-    // While it builds: `running`, bounded by the step's limit and the margin.
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let running = loop {
-        if let (_, Some(v)) = verdict(&r, &r.heads[1], &r.heads[0]).await {
-            let p = hgl_ai_proto::build::VerdictValue::parse(&v).unwrap();
-            if p.word == hgl_ai_proto::build::VerdictWord::Running {
-                break p;
-            }
-        }
-        assert!(Instant::now() < deadline, "no running verdict");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    };
+    let running = verdicts
+        .until("no running verdict", |value| {
+            let v = std::str::from_utf8(value).unwrap();
+            let p = hgl_ai_proto::build::VerdictValue::parse(v).unwrap();
+            assert!(
+                p.word != hgl_ai_proto::build::VerdictWord::Pass,
+                "the build passed with no running verdict"
+            );
+            (p.word == hgl_ai_proto::build::VerdictWord::Running).then_some(p)
+        })
+        .await;
     assert_eq!(running.recipe, Some(recipe_rev(&r).await));
     let until = running.until.unwrap();
     let lo = hgl_ai_proto::utc_stamp(chrono::Utc::now() + chrono::Duration::minutes(16));
@@ -2515,7 +2547,9 @@ async fn a_finished_id_is_not_replayed_for_another_request() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reply_and_notify_share_one_verdict_event() {
-    let Some(r) = Rig::start().await else { return };
+    let Some(mut r) = Rig::start().await else {
+        return;
+    };
     let mut job = r.job("20261127-110100-aaaaaa", &r.heads[0]);
     job.notify = Some(Seat::new("w5").unwrap());
     let pause = r
@@ -2523,9 +2557,7 @@ async fn reply_and_notify_share_one_verdict_event() {
         .pause_write_fixture(&job.notify.as_ref().unwrap().subject(), 0);
     r.send(&job).await;
     assert_eq!(r.receipt(&job.id).await.status, BuildStatus::Pass);
-    tokio::time::timeout(Duration::from_secs(60), pause.wait())
-        .await
-        .unwrap();
+    pause.wait().await;
     assert_eq!(store::trim(&r.bus, 0).await.unwrap(), 1);
     service::prune_logs(&r.lane.logs, 0);
     let dir = r.lane.logs.join(&job.id);
@@ -2534,10 +2566,9 @@ async fn reply_and_notify_share_one_verdict_event() {
         "notify still pending"
     );
     pause.wait().await;
-    until("notify receipt", || async {
-        r.last_seq("w5").await.is_some() && r.inbox_counts().await.0 == 0
-    })
-    .await;
+    r.halt().await;
+    assert!(r.last_seq("w5").await.is_some());
+    assert_eq!(r.inbox_counts().await.0, 0);
     service::prune_logs(&r.lane.logs, 0);
     assert!(!dir.exists(), "published results can be pruned");
     let events = r
@@ -2555,7 +2586,6 @@ async fn reply_and_notify_share_one_verdict_event() {
     assert_eq!(event.pr, None);
     assert_eq!(event.progress.as_deref(), Some(job.id.as_str()));
     assert!(!event.id.contains("w5") && !event.id.contains("r-"));
-    r.stop().await;
 }
 
 /// Finding 5: a second builder for the same label (a second `builder run`) refuses to
@@ -2566,19 +2596,9 @@ async fn one_builder_per_label() {
     let slow = "repo = \"demo\"\n[[step]]\nname = \"check\"\nrun = \"sleep 3 && test -f f.txt\"\nmemcap_gb = 1\ntime = \"2m\"\n";
     store::recipe_put(&r.bus, slow, None).await.unwrap();
     let job = r.job("20261127-130000-aaaaaa", &r.heads[0]);
+    let mut run = r.watch_run(&job.id).await;
     r.send(&job).await;
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        let running = store::run_get(&r.bus, &job.id)
-            .await
-            .unwrap()
-            .is_some_and(|s| s.steps.iter().any(|x| x.status.as_str() == "running"));
-        if running {
-            break;
-        }
-        assert!(Instant::now() < deadline, "the step did not start");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    run.step_running().await;
     let (tx, second) = r.second();
     let ended = tokio::time::timeout(Duration::from_secs(15), second).await;
     let _ = tx.send(true);
@@ -2609,23 +2629,19 @@ time = "2m"
     store::recipe_put(&r.bus, recipe, None).await.unwrap();
     let running = r.job("20261205-160000-aaaaaa", &r.heads[0]);
     let waiting = r.job("20261205-160001-bbbbbb", &r.heads[1]);
+    let mut run = r.watch_run(&running.id).await;
     r.send(&running).await;
-    // The job checks out in its build slot.
+    // The job checks out in its build slot, the lane's only one so far: the step runs
+    // once the checkout is done (hgl-ai#1939).
+    run.step_running().await;
     let slots = r.root.join("work/builder/cargo-cache").join(mine());
     let build = || {
         std::fs::read_dir(&slots)
             .ok()?
             .flatten()
+            .next()
             .map(|e| e.path().join("build"))
-            .find(|b| b.join("trace").exists())
     };
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while build().is_none() {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .expect("the step did not start");
     // One slot: the second job waits in the inbox while the first runs.
     r.send(&waiting).await;
     r.drain.send(true).unwrap();
@@ -2639,9 +2655,13 @@ time = "2m"
         .unwrap();
     let receipt = r.receipt(&running.id).await;
     assert_eq!(receipt.status, BuildStatus::Pass, "{receipt:?}");
+    // With its slot busy the lane may already hold the job, shown queued, when it sees
+    // the drain; it hands it back unstarted (hgl-ai#1939).
+    let left = store::run_get(&r.bus, &waiting.id).await.unwrap();
     assert!(
-        store::run_get(&r.bus, &waiting.id).await.unwrap().is_none(),
-        "the draining builder took a new job"
+        left.as_ref()
+            .is_none_or(|s| s.status == BuildStatus::Queued),
+        "the draining builder took a new job: {left:?}"
     );
     // The waiting job needs no release.
     let plain = "repo = \"demo\"\n[[step]]\nname = \"check\"\nrun = \"test -f f.txt\"\nmemcap_gb = 1\ntime = \"2m\"\n";
@@ -3485,12 +3505,56 @@ time = "2m"
 
 /// Wait for `cond` with a generous watchdog (no timing assertion).
 async fn until<F: std::future::Future<Output = bool>>(what: &str, mut cond: impl FnMut() -> F) {
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + WATCHDOG;
     while !cond().await {
         assert!(Instant::now() < deadline, "{what}");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
+
+/// The writes to one hub key, each judged as delivered and in order: a value a later write
+/// replaces before the test looks is still seen (hgl-ai#1939).
+struct KeyWatch(async_nats::jetstream::kv::Watch);
+
+impl KeyWatch {
+    /// The first value written that `judge` accepts (`Some`). A checkout and a step's
+    /// process run at the host's pace, so the wait keeps the rig's [`WATCHDOG`], as a
+    /// receipt does; `judge` panics on a value that rules the wait out.
+    async fn until<T>(&mut self, what: &str, mut judge: impl FnMut(&[u8]) -> Option<T>) -> T {
+        use futures::StreamExt as _;
+        let seen = async {
+            while let Some(entry) = self.0.next().await {
+                let entry = entry.unwrap();
+                if entry.operation != async_nats::jetstream::kv::Operation::Put {
+                    continue;
+                }
+                if let Some(found) = judge(&entry.value) {
+                    return found;
+                }
+            }
+            panic!("{what}: the watch ended");
+        };
+        tokio::time::timeout(WATCHDOG, seen)
+            .await
+            .unwrap_or_else(|_| panic!("{what}"))
+    }
+
+    /// The first run record whose step is running; a run that ends first fails at once.
+    async fn step_running(&mut self) {
+        self.until("the step did not start", |value| {
+            let s: hgl_ai_proto::build::Summary = serde_json::from_slice(value).unwrap();
+            if s.steps.iter().any(|x| x.status.as_str() == "running") {
+                return Some(());
+            }
+            assert!(!s.status.is_final(), "the run ended first: {s:?}");
+            None
+        })
+        .await;
+    }
+}
+
+/// The rig's watchdog for a wait on the builder: a receipt, a condition, a run record.
+const WATCHDOG: Duration = Duration::from_secs(60);
 
 /// The recipe of the handover tests: `long` waits for a file, `quick` does not; both
 /// log the SDK prefix the builder gives them and the build id, one line per run.

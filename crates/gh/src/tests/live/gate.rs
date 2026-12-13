@@ -271,7 +271,7 @@ async fn the_same_tree_after_a_landing_ahead_reuses_the_verdict() {
     assert_eq!(r.state(None, &car, &m2).await, VerdictState::Missing(None));
     let url = r._tmp.path().join("origin.git").display().to_string();
     let state = async |builds: Option<&crate::builds::GateBuilds>, main: &str| {
-        let trees = LandingTrees::new(url.clone(), None);
+        let trees = LandingTrees::local(url.clone());
         verdict_state_with(
             Some(b),
             Requests::Landing(builds),
@@ -471,9 +471,11 @@ async fn a_lost_running_with_a_queued_replacement_is_asked_once() {
         // Rounds later the old value is still there and the replacement still queued:
         // waited for, never asked again.
         for _ in 0..4 {
-            assert_eq!(
-                r.state(Some(&builds), &r.head, &main).await,
-                VerdictState::Building(format!("asked {id} of parked"))
+            let state = r.state(Some(&builds), &r.head, &main).await;
+            assert!(
+                matches!(&state, VerdictState::Building(s)
+                    if s.starts_with(&format!("asked {id} of parked ("))),
+                "{state:?}"
             );
         }
         let queued = hgl_ai_build::store::run_get(&r.b, &id)
@@ -667,6 +669,188 @@ async fn verdict_uses_newer_matching_nonfinal_copy() {
     r.stop().await;
 }
 
+/// A parked builder with a free slot, on which the changes of pull requests `warm` are
+/// warm.
+#[cfg(feature = "integration-tests")]
+async fn idle_holder(r: &GateRig, warm: &[u64]) -> hgl_ai_proto::build::BuilderRecord {
+    let mut holder = super::train::parked_builder(r).await;
+    holder.busy = 0;
+    holder.change_slots = warm
+        .iter()
+        .map(|pr| hgl_ai_proto::build::ChangeSlot::of("demo", *pr, &r.head))
+        .collect();
+    r.b.builder_put(&holder).await.unwrap();
+    holder
+}
+
+/// `holder` under another label, with nothing warm.
+#[cfg(feature = "integration-tests")]
+async fn idle_peer(
+    r: &GateRig,
+    holder: &hgl_ai_proto::build::BuilderRecord,
+    label: &str,
+) -> hgl_ai_proto::build::BuilderRecord {
+    let mut peer = holder.clone();
+    peer.label = label.into();
+    peer.inbox = hgl_ai_proto::build::builder_inbox(label).unwrap();
+    peer.change_slots.clear();
+    r.b.builder_put(&peer).await.unwrap();
+    peer
+}
+
+/// What the gate says of `pr`'s verdict, on another `main` for each so each is its own
+/// request.
+#[cfg(feature = "integration-tests")]
+async fn building(r: &GateRig, pr: u64) -> String {
+    use crate::builds::{VerdictState, verdict_state};
+    let state = verdict_state(
+        Some(&r.b),
+        Some(&controller_builds()),
+        "demo",
+        pr,
+        r.name,
+        &r.head,
+        &pr.to_string().repeat(40),
+    )
+    .await
+    .unwrap();
+    let VerdictState::Building(why) = state else {
+        panic!("{state:?}")
+    };
+    why
+}
+
+/// hgl-ai#1928: `build run --platform` sends its job without a run record; until the
+/// builder takes it, it fills a slot all the same. A job moved away, or one whose record
+/// was trimmed after it ended, fills none.
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn a_sent_job_without_a_run_record_fills_a_builders_slot() {
+    use hgl_ai_build::{request, store};
+    use hgl_ai_proto::build::{BuildStatus, new_build_id, reply_seat};
+    let Some(r) = GateRig::start(false).await else {
+        return;
+    };
+    let holder = idle_holder(&r, &[7]).await;
+    let submit = async |lane: &hgl_ai_proto::build::BuilderRecord| {
+        let id = new_build_id();
+        let job = BuildJob {
+            at_ready: false,
+            train_base: Vec::new(),
+            worktree_trigger: None,
+            v: hgl_ai_proto::build::BUILD_VERSION,
+            id: id.clone(),
+            repo: "demo".into(),
+            head: r.head.clone(),
+            base: None,
+            issue: 7,
+            steps: None,
+            recipe_rev: None,
+            keep_going: false,
+            cold: false,
+            worktree: false,
+            source: None,
+            verdict: None,
+            full: false,
+            reply_to: reply_seat(&id).unwrap(),
+            notify: None,
+            requester: "alpha".into(),
+        };
+        let sender = Seat::new("alpha").unwrap();
+        request::send(&r.b, sender, lane, &job).await.unwrap();
+        assert!(store::run_get(&r.b, &job.id).await.unwrap().is_none());
+        job
+    };
+    let sent = submit(&holder).await;
+    idle_peer(&r, &holder, "spare").await;
+    let first = building(&r, 7).await;
+    assert!(
+        first.ends_with("of spare (free capacity, load 0/1; slot holder parked cannot start now)"),
+        "{first}"
+    );
+    // Moved off `parked`: its delivery there is no load.
+    let moved = request::BuildMove {
+        through: u64::MAX,
+        job: sent.clone(),
+        from: Some("parked".into()),
+        to: None,
+    };
+    r.b.state_put(
+        &request::move_key(&sent.id),
+        &serde_json::to_string(&moved).unwrap(),
+    )
+    .await
+    .unwrap();
+    let second = building(&r, 8).await;
+    assert!(
+        second.ends_with("of parked (free capacity, load 0/1)"),
+        "{second}"
+    );
+    // Ended and trimmed with its delivery still unacknowledged: no load.
+    let third = idle_peer(&r, &holder, "third").await;
+    let ended = submit(&third).await;
+    let mut run = request::queued(&ended, &third);
+    run.status = BuildStatus::Pass;
+    store::run_put(&r.b, &run).await.unwrap();
+    store::trim(&r.b, 0).await.unwrap();
+    assert!(store::run_get(&r.b, &ended.id).await.unwrap().is_none());
+    let last = building(&r, 9).await;
+    assert!(
+        last.ends_with("of third (free capacity, load 0/1)"),
+        "{last}"
+    );
+    r.stop().await;
+}
+
+/// hgl-ai#1928: a gate job sent and not yet started fills the holder's one slot, though
+/// its heartbeat still says idle: the next job goes to the idle peer and says why. With
+/// both full it queues on the holder.
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn a_gate_job_passes_a_builder_whose_queue_fills_it() {
+    let Some(r) = GateRig::start(false).await else {
+        return;
+    };
+    // Both changes this test asks for are warm there.
+    let mut holder = idle_holder(&r, &[7, 8, 9]).await;
+    let first = building(&r, 7).await;
+    assert!(
+        first.ends_with("of parked (free capacity, load 0/1; holds the change's build slot)"),
+        "{first}"
+    );
+    let mut peer = idle_peer(&r, &holder, "spare").await;
+    let second = building(&r, 8).await;
+    assert!(
+        second.ends_with("of spare (free capacity, load 0/1; slot holder parked cannot start now)"),
+        "{second}"
+    );
+    // A later reader is told the same.
+    assert_eq!(building(&r, 8).await, second);
+    let third = building(&r, 9).await;
+    assert!(
+        third.ends_with(
+            "of parked (queue fallback, no eligible builder can start now, load 1/1; \
+             holds the change's build slot)"
+        ),
+        "{third}"
+    );
+    // Both drain: the queued jobs still count, so a change warm on neither goes to the
+    // shorter queue.
+    for lane in [&mut holder, &mut peer] {
+        lane.state = "draining".into();
+        r.b.builder_put(lane).await.unwrap();
+    }
+    let fourth = building(&r, 6).await;
+    assert!(
+        fourth.ends_with(
+            "of spare (queue fallback, no active builder can serve it and this one is \
+             draining, load 1/1)"
+        ),
+        "{fourth}"
+    );
+    r.stop().await;
+}
+
 /// Independent gate clients race on one parked builder, then observe scripted
 /// queue transitions without a worker, real-time waits or expired leases.
 #[tokio::test]
@@ -738,7 +922,7 @@ async fn gate_queue_attaches_cancels_and_recovers_without_a_heartbeat() {
     builder.updated_at = "20000101T000000Z".into();
     r.b.builder_put(&builder).await.unwrap();
     assert!(
-        matches!(request(&other, 7).await, VerdictState::Building(s) if s.contains("is gone") && s.ends_with("of spare"))
+        matches!(request(&other, 7).await, VerdictState::Building(s) if s.contains("is gone") && s.contains(" of spare ("))
     );
     assert_eq!(store::runs(&r.b, None, false, 10).await.unwrap().len(), 3);
 
@@ -756,7 +940,7 @@ async fn gate_queue_attaches_cancels_and_recovers_without_a_heartbeat() {
     builder.updated_at = hgl_ai_proto::utc_now_stamp();
     r.b.builder_put(&builder).await.unwrap();
     assert!(
-        matches!(request(&other, 7).await, VerdictState::Building(s) if s.ends_with("of parked"))
+        matches!(request(&other, 7).await, VerdictState::Building(s) if s.contains(" of parked ("))
     );
 }
 
@@ -921,7 +1105,7 @@ async fn missing_sdk_retry(first: Option<&str>, gone: Option<(Gone, &str)>) {
     // Its stale record now claims the key: the build goes there and does not run.
     parked.sdks = keys(&["hgraph-sdks"]);
     r.b.builder_put(&parked).await.unwrap();
-    assert!(matches!(request().await, VerdictState::Building(s) if s.ends_with("of parked")));
+    assert!(matches!(request().await, VerdictState::Building(s) if s.contains(" of parked (")));
     let not_run = async |host: &str| {
         let reason = match first {
             Some(first) => first.to_string(),
@@ -957,7 +1141,7 @@ async fn missing_sdk_retry(first: Option<&str>, gone: Option<(Gone, &str)>) {
     unknown.sdks = None;
     r.b.builder_put(&unknown).await.unwrap();
     r.b.builder_put(&spare).await.unwrap();
-    assert!(matches!(request().await, VerdictState::Building(s) if s.ends_with("of spare")));
+    assert!(matches!(request().await, VerdictState::Building(s) if s.contains(" of spare (")));
     // The retry did not run either: no third ask.
     let mut runs = 2;
     match gone {
@@ -1055,7 +1239,7 @@ async fn selected_keys_retry(gone: Option<Gone>) {
             .unwrap()
     };
     // No builder covers every soft key: the least busy takes it.
-    assert!(matches!(request().await, VerdictState::Building(s) if s.ends_with("of parked")));
+    assert!(matches!(request().await, VerdictState::Building(s) if s.contains(" of parked (")));
     // The spare is now idle, the third busier.
     r.b.builder_put(&lane("spare", 0, &["b", "c"]))
         .await
@@ -1084,7 +1268,7 @@ async fn selected_keys_retry(gone: Option<Gone>) {
             .unwrap();
         let state = request().await;
         assert!(
-            matches!(&state, VerdictState::Building(s) if s.ends_with("of full")),
+            matches!(&state, VerdictState::Building(s) if s.contains(" of full (")),
             "{state:?}"
         );
         return;
@@ -1101,7 +1285,7 @@ async fn selected_keys_retry(gone: Option<Gone>) {
     store::run_put(&r.b, &run).await.unwrap();
     let state = request().await;
     assert!(
-        matches!(&state, VerdictState::Building(s) if s.ends_with("of third")),
+        matches!(&state, VerdictState::Building(s) if s.contains(" of third (")),
         "{state:?}"
     );
 }
@@ -1127,7 +1311,7 @@ async fn path_filtered_and_main_only_sdk_steps_do_not_refuse_a_gate_build() {
         .await
         .unwrap();
     assert!(
-        matches!(&state, VerdictState::Building(s) if s.ends_with("of parked")),
+        matches!(&state, VerdictState::Building(s) if s.contains(" of parked (")),
         "{state:?}"
     );
 }

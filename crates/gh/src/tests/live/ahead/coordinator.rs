@@ -276,6 +276,16 @@ async fn only_the_current_tree_can_fail_and_the_next_receipt_readmits_it() {
     let inbox = notes().await.unwrap().0;
     assert_eq!(inbox.len(), 1);
     assert!(inbox[0].note.body.contains(&jobs[3].id));
+    let expected_on = format!(
+        "on main {} + #7 {}",
+        crate::short(&t.main),
+        crate::short(&t.r.head)
+    );
+    assert!(
+        inbox[0].note.body.contains(&expected_on),
+        "{}",
+        inbox[0].note.body
+    );
     t.review(9, &t.c, Verdict::Clean).await;
     t.reconcile(&mut coord, false).await.unwrap();
     assert_eq!(t.snapshot().await["positions"], second["positions"]);
@@ -604,6 +614,178 @@ async fn verify(
     .await
 }
 
+async fn verify_ask(
+    fx: &Fixture,
+    bus: &Bus,
+    pr: u64,
+    head: &str,
+    body: String,
+) -> crate::Result<Option<crate::land::citations::Verified>> {
+    let mut note = Note::new(
+        fx.s.controller.clone(),
+        Seat::new("operator").unwrap(),
+        Kind::Note,
+        body,
+    );
+    note.repo = Some("demo".into());
+    note.issue = pr;
+    note.head = Some(head.into());
+    let parsed =
+        crate::land::citations::from_note(&note, &fx.s.controller)?.expect("Land ask parses");
+    fx.run(async {
+        let forge = crate::forge::for_repo(&fx.gh, &fx.s, "demo")?;
+        Box::pin(crate::land::citations::verify_ask(
+            &forge, &fx.s, bus, &parsed,
+        ))
+        .await
+    })
+    .await
+}
+
+#[tokio::test]
+async fn follower_failure_notes_name_main_and_all_preceding_prs_while_leader_stays_short() {
+    let t = Rig::start(false).await;
+    let mut coord = Coordinator::default();
+    let bus = &t.r.b;
+    let author = Seat::new("w1").unwrap();
+    for (pr, head) in [(7, &t.r.head), (9, &t.c)] {
+        let mut ready = Note::new(
+            author.clone(),
+            t.s.controller.clone(),
+            Kind::Ready,
+            "[codex] Ready",
+        );
+        ready.repo = Some("demo".into());
+        ready.issue = pr;
+        ready.head = Some(head.clone());
+        bus.send(&ready).await.unwrap();
+    }
+    for (pr, head) in [(7, &t.r.head), (8, &t.b), (9, &t.c)] {
+        t.review(pr, head, Verdict::Clean).await;
+    }
+    t.reconcile(&mut coord, false).await.unwrap();
+    let snap = t.snapshot().await;
+    let jobs = t.jobs().await;
+    // Fail the 2nd follower (#9, behind #7 and #8) first, then the leader (#7).
+    t.finish(&jobs[2], &snap["positions"][2]["tree"], BuildStatus::Fail)
+        .await;
+    t.reconcile(&mut coord, false).await.unwrap();
+    t.finish(&jobs[0], &snap["positions"][0]["tree"], BuildStatus::Fail)
+        .await;
+    t.reconcile(&mut coord, false).await.unwrap();
+    let inbox = bus
+        .read_page(std::slice::from_ref(&author), 1, 10)
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(inbox.len(), 2);
+    let leader_note = inbox
+        .iter()
+        .find(|n| n.note.issue == 7)
+        .expect("leader note");
+    assert!(
+        leader_note
+            .note
+            .body
+            .contains(&format!("on {}).", crate::short(&t.main))),
+        "{}",
+        leader_note.note.body
+    );
+    assert!(
+        !leader_note.note.body.contains("on main "),
+        "{}",
+        leader_note.note.body
+    );
+    let follower_note = inbox
+        .iter()
+        .find(|n| n.note.issue == 9)
+        .expect("follower note");
+    let expected = format!(
+        "on main {} + #7 {}, #8 {}).",
+        crate::short(&t.main),
+        crate::short(&t.r.head),
+        crate::short(&t.b)
+    );
+    assert!(
+        follower_note.note.body.contains(&expected),
+        "{}",
+        follower_note.note.body
+    );
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn delayed_failure_from_an_earlier_projection_names_its_main_and_ahead() {
+    let mut t = Rig::start(false).await;
+    let mut coord = Coordinator::default();
+    let bus = &t.r.b;
+    let author = Seat::new("w1").unwrap();
+    let mut ready = Note::new(
+        author.clone(),
+        t.s.controller.clone(),
+        Kind::Ready,
+        "[codex] Ready",
+    );
+    ready.repo = Some("demo".into());
+    ready.issue = 8;
+    ready.head = Some(t.b.clone());
+    bus.send(&ready).await.unwrap();
+
+    let h7_first = t.r.head.clone();
+    t.review(7, &h7_first, Verdict::Clean).await;
+    t.review(8, &t.b, Verdict::Clean).await;
+    t.reconcile(&mut coord, false).await.unwrap();
+    let snap1 = t.snapshot().await;
+    let b1 = snap1["positions"][1]["base"].as_str().unwrap().to_owned();
+    let tree = snap1["positions"][1]["tree"].as_str().unwrap().to_owned();
+    let jobs = t.jobs().await;
+    assert_eq!(jobs.len(), 2);
+    let mut run = t.run(&jobs[1]).await;
+    run.status = BuildStatus::Running;
+    runs::run_put(bus, &run).await.unwrap();
+
+    // #7 pushes an empty commit (same tree, new head) so #8 moves to a new
+    // projected base B2 while keeping the exact same landing tree.
+    git(&t.r.seed, &["checkout", &h7_first]);
+    git(&t.r.seed, &["commit", "--allow-empty", "-m", "retrigger"]);
+    git(&t.r.seed, &["push", "origin", "HEAD:refs/heads/feature"]);
+    t.r.head = git(&t.r.seed, &["rev-parse", "HEAD"]);
+    t.review(7, &t.r.head, Verdict::Clean).await;
+    t.review(8, &t.b, Verdict::Clean).await;
+    t.reconcile(&mut coord, false).await.unwrap();
+    let snap2 = t.snapshot().await;
+    let b2 = snap2["positions"][1]["base"].as_str().unwrap().to_owned();
+    assert_ne!(b1, b2);
+    assert_eq!(snap2["positions"][1]["tree"].as_str().unwrap(), tree);
+
+    // The earlier job on B1 now fails; tree_verdicts picks it up.
+    t.finish(&jobs[1], &json!(tree), BuildStatus::Fail).await;
+    t.reconcile(&mut coord, false).await.unwrap();
+    let snap3 = t.snapshot().await;
+    assert_eq!(
+        snap3["targets"].as_array().unwrap().len(),
+        1,
+        "snap3={snap3}"
+    );
+    let inbox = bus
+        .read_page(std::slice::from_ref(&author), 1, 10)
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(inbox.len(), 1);
+    let expected = format!(
+        "on main {} + #7 {}).",
+        crate::short(&t.main),
+        crate::short(&h7_first)
+    );
+    assert!(
+        inbox[0].note.body.contains(&expected),
+        "{}",
+        inbox[0].note.body
+    );
+    t.r.stop().await;
+}
+
 #[tokio::test]
 async fn land_citations_require_the_live_merge_tree_and_accept_a_projected_base() {
     let mut t = Rig::start(false).await;
@@ -657,10 +839,213 @@ async fn land_citations_require_the_live_merge_tree_and_accept_a_projected_base(
         assert!(err.contains(expected), "{err}");
     }
     assert!(!err.contains(&good));
-    let ids = [good].into_iter().collect();
+    let ids = [good.clone()].into_iter().collect();
     let verified = verify(&fx, bus, 8, &t.b, &ids).await.unwrap();
     assert_eq!(verified.tree, pos.tree);
     assert!(verified.text().contains(&format!("base_sha {}", pos.base)));
+
+    // End-to-end ask verification refuses prose-only asks and unskipped `Builds: none`,
+    // accepts `Builds: none` when verdicts_skip_paths covers the PR, and accepts `Builds:`.
+    let prose_ask = format!(
+        "Land: demo#8 head {}\nBuilds 2333a1 and 1c9cff passed.\n",
+        t.b
+    );
+    assert!(
+        verify_ask(&fx, bus, 8, &t.b, prose_ask)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("Builds:")
+    );
+    let mut skipped_fx = t.queue_forge(true);
+    skipped_fx.api.set(|r| {
+        r.change_file(8, "b.txt", "before\n", "b\n");
+    });
+    skipped_fx
+        .s
+        .gates
+        .get_mut("demo")
+        .unwrap()
+        .verdicts_skip_paths = vec![r"^docs/".into()];
+    assert!(
+        verify_ask(
+            &skipped_fx,
+            bus,
+            8,
+            &t.b,
+            format!("Land: demo#8 head {}\nBuilds: none\n", t.b)
+        )
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("verdicts_skip_paths")
+    );
+    skipped_fx
+        .s
+        .gates
+        .get_mut("demo")
+        .unwrap()
+        .verdicts_skip_paths = vec![r"^b\.txt$".into()];
+    assert!(
+        verify_ask(
+            &skipped_fx,
+            bus,
+            8,
+            &t.b,
+            format!("Land: demo#8 head {}\nBuilds: none\n", t.b)
+        )
+        .await
+        .unwrap()
+        .is_some()
+    );
+    let valid_ask = format!(
+        "Land: demo#8 head {} onto main {}\nBuilds: {} {good}\n",
+        t.b, t.main, t.r.name
+    );
+    assert!(
+        verify_ask(&fx, bus, 8, &t.b, valid_ask)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // A Builds: none check must fail if main moves between the skip read and completion.
+    let mut moved_skip = t.queue_forge(true);
+    moved_skip.api.set(|r| {
+        r.change_file(8, "b.txt", "before\n", "b\n");
+    });
+    moved_skip
+        .s
+        .gates
+        .get_mut("demo")
+        .unwrap()
+        .verdicts_skip_paths = vec![r"^b\.txt$".into()];
+    let changed = t.c.clone();
+    moved_skip
+        .api
+        .change_on_read("branches/main", 2, move |r| r.main = changed);
+    assert!(
+        verify_ask(
+            &moved_skip,
+            bus,
+            8,
+            &t.b,
+            format!("Land: demo#8 head {}\nBuilds: none\n", t.b)
+        )
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("main moved")
+    );
+
+    // When the gate requires multiple verdicts, citing only one or using a
+    // non-gate completion for the missing platform is refused.
+    let other = if t.r.name == "linux" { "mac" } else { "linux" };
+    let mut multi_fx = t.queue_forge(true);
+    multi_fx
+        .s
+        .gates
+        .get_mut("demo")
+        .unwrap()
+        .verdicts
+        .push(other.into());
+    assert!(
+        verify_ask(
+            &multi_fx,
+            bus,
+            8,
+            &t.b,
+            format!("Land: demo#8 head {}\nBuilds: {} {good}\n", t.b, t.r.name)
+        )
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains(&format!("missing gate verdict citations for: {other}"))
+    );
+    let other_platform = if other == "mac" {
+        hgl_ai_proto::build::Platform::Macos
+    } else {
+        hgl_ai_proto::build::Platform::Linux
+    };
+    let mut nongate_job = jobs[1].clone();
+    nongate_job.id = "20261212-100000-445566".into();
+    nongate_job.reply_to = hgl_ai_proto::build::reply_seat(&nongate_job.id).unwrap();
+    nongate_job.verdict = None;
+    let mut nongate_run = projected.clone();
+    nongate_run.id.clone_from(&nongate_job.id);
+    nongate_run.platform = other_platform;
+    let completion = write_completion(bus, &nongate_job, &nongate_run, 91).await;
+    let nongate_record = hgl_ai_proto::build::RunRecord {
+        summary: nongate_run.clone(),
+        completion: Some(completion),
+        handoff: None,
+    };
+    bus.build_put(
+        &hgl_ai_proto::build::run_key(&nongate_run.id),
+        &serde_json::to_vec(&nongate_record).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        verify_ask(
+            &multi_fx,
+            bus,
+            8,
+            &t.b,
+            format!(
+                "Land: demo#8 head {}\nBuilds: {} {good}, {other} {}\n",
+                t.b, t.r.name, nongate_run.id
+            )
+        )
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains(&format!("missing gate verdict citations for: {other}"))
+    );
+    let mut other_job = jobs[1].clone();
+    other_job.id = "20261212-100000-778899".into();
+    other_job.verdict = Some(other.into());
+    let mut other_run = projected.clone();
+    other_run.id.clone_from(&other_job.id);
+    other_run.platform = other_platform;
+    runs::run_put(bus, &other_run).await.unwrap();
+    runs::verdict_put(bus, &other_job, &other_run, None)
+        .await
+        .unwrap();
+    // A full ID for the other platform in prose only (omitted from Builds:)
+    // is still verified, but does not satisfy the Builds: verdict coverage check.
+    assert!(
+        verify_ask(
+            &multi_fx,
+            bus,
+            8,
+            &t.b,
+            format!(
+                "Land: demo#8 head {}\nEvidence {}\nBuilds: {} {good}\n",
+                t.b, other_run.id, t.r.name
+            )
+        )
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains(&format!("missing gate verdict citations for: {other}"))
+    );
+    assert!(
+        verify_ask(
+            &multi_fx,
+            bus,
+            8,
+            &t.b,
+            format!(
+                "Land: demo#8 head {}\nBuilds: {} {good}, {other} {}\n",
+                t.b, t.r.name, other_run.id
+            )
+        )
+        .await
+        .unwrap()
+        .is_some()
+    );
+
     let moved = t.queue_forge(true);
     let changed = t.c.clone();
     moved
