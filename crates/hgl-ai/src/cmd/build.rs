@@ -351,7 +351,8 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             check_build_id(&id)?;
             let (cfg, bus) = connect(ctx).await?;
             let caller = sender(&cfg)?;
-            let run = store::cancel(&bus, &id, |s| {
+            let reason = format!("cancelled by {caller}");
+            let run = store::cancel(&bus, &id, Some(&reason), |s| {
                 may_cancel(&cfg, &caller, s.requester.as_deref())
             })
             .await?;
@@ -1237,12 +1238,12 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     });
     let (driven, requested) = match &bus {
         Some(b) => Box::pin(store::cancellable(b, &id, &cancel, &renewed, drive)).await,
-        None => (drive.await, false),
+        None => (drive.await, None),
     };
     let _ = fwd.await;
     let mut s = driven.context("the build stopped")?.summary;
-    if requested {
-        s = driver::cancelled(s);
+    if let Some(reason) = requested {
+        s = driver::cancelled(s, &reason);
     } else if in_turn {
         let state = signal_state.lock().unwrap_or_else(|e| e.into_inner());
         mark_turn_interruption(&mut s, &state);
@@ -1868,7 +1869,9 @@ async fn wait_remote(
                     | BuildStatus::Fail
                     | BuildStatus::NotRun
                     | BuildStatus::Cancelled
-            ) || hgl_ai_build::orphan::is_orphan_stop(&s))
+            ) || hgl_ai_build::orphan::is_orphan_stop(&s)
+                || s.status == BuildStatus::Stopped
+                    && s.reason.as_deref().is_some_and(store::requested_stop))
         {
             return Ok(Some(s));
         }

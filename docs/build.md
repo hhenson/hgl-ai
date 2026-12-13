@@ -597,10 +597,11 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     is reconciled. Until the pass succeeds the record's `reason` (shown by `builder list`)
     says what is left. The requester, configured controller or a configured operator
     can run `hgl-ai build cancel ID`. A queued build becomes `not-run` atomically.
-    For a running build the command records `cancellation requested` on its run.
+    For a running build the command records the request and the caller on its run.
     The owner watches the run, signals the active step process groups and waits for
-    cleanup. It then publishes `cancelled` (gate verdict `not-run`) and releases
-    the slot. Use `build wait ID` for the final result.
+    cleanup. It then publishes `cancelled` (gate verdict `not-run`) with reason
+    `cancelled by <seat>` and releases the slot. An earlier failed step preserves
+    the `fail` result. Use `build wait ID` for the final result.
     On the host that ran a foreground or native builder job, use
     `hgl-ai build stop --stale ID` to close a confirmed orphan without waiting for
     a sweep. Pass `--log-dir DIR` for a legacy foreground run with retained custom

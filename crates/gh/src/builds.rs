@@ -747,6 +747,7 @@ pub(crate) async fn observe(
                 .is_some_and(|r| !request::summary_missing_sdks(r).is_empty());
         let sdk_retry = sdk_missing && !dispatch.as_ref().is_some_and(|d| d.asked.sdk_retried);
         return Ok(match reason.as_deref() {
+            Some(why) if store::requested_stop(why) => Observed::missing(),
             Some(store::CARGO_CACHE_MISS | store::ABANDONED | store::CANCELLED) => {
                 Observed::missing()
             }
@@ -1243,6 +1244,7 @@ async fn resolve(
                 }
                 store::CARGO_CACHE_MISS => avoid = Some(label),
                 store::ABANDONED | store::CANCELLED => {}
+                why if store::requested_stop(why) => {}
                 _ if moved || train || memory.as_ref().is_some_and(|a| a.id == id) => {
                     return Ok(VerdictState::NotRun(reason));
                 }

@@ -566,7 +566,8 @@ async fn cancel_obsolete(ports: &impl Ports, bus: &Bus, s: &Settings) -> Result<
         }
         let result = async {
             ports.before_cancel().await?;
-            store::cancel(bus, &id, |current: &Summary| {
+            let reason = moved.then(|| format!("superseded by head {}", &pull.head[..12]));
+            store::cancel(bus, &id, reason.as_deref(), |current: &Summary| {
                 current.builder_job
                     && !current.worktree
                     && current.repo == run.repo

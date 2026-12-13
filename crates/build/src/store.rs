@@ -323,13 +323,28 @@ pub(crate) async fn run_update_revision(
 
 /// Internal queue management must never interrupt a job that won the claim.
 pub async fn cancel_queued(bus: &Bus, id: &str) -> Result<Summary, StoreError> {
-    cancel(bus, id, |s| s.status != BuildStatus::Running).await
+    cancel(bus, id, None, |_| true).await
 }
 
-const CANCELLING: &str = "cancellation requested";
+const CANCELLING: &str = "cancellation requested: ";
+
+/// Accept only known, bounded stop reasons from the mutable run record.
+pub fn requested_stop(reason: &str) -> bool {
+    reason
+        .strip_prefix("cancelled by ")
+        .is_some_and(|s| Seat::new(s).is_ok())
+        || reason
+            .strip_prefix("superseded by head ")
+            .is_some_and(|h| h.len() == 12 && h.bytes().all(|c| c.is_ascii_hexdigit()))
+}
+
+pub fn stop_reason(s: &Summary) -> Option<&str> {
+    let reason = s.reason.as_deref()?.strip_prefix(CANCELLING)?;
+    (s.status == BuildStatus::Running && requested_stop(reason)).then_some(reason)
+}
 
 pub fn cancelling(s: &Summary) -> bool {
-    s.status == BuildStatus::Running && s.reason.as_deref() == Some(CANCELLING)
+    stop_reason(s).is_some()
 }
 
 /// Wait for the execution to unwind after signalling it. Dropping a
@@ -340,23 +355,28 @@ pub async fn cancellable<T>(
     stop: &crate::exec::Cancel,
     renewed: &tokio::sync::Notify,
     execution: impl Future<Output = T>,
-) -> (T, bool) {
+) -> (T, Option<String>) {
     tokio::pin!(execution);
     // Rearm a broken subscription on the next successful delivery renewal
     // or foreground progress write. The first event includes the latest value.
     let requested = async {
-        while let Err(e) = bus.wait_run(id, cancelling).await {
-            tracing::warn!(id, "watching cancellation: {e}");
-            renewed.notified().await;
+        loop {
+            match bus.wait_run(id, cancelling).await {
+                Ok(s) => break stop_reason(&s).map(str::to_owned),
+                Err(e) => {
+                    tracing::warn!(id, "watching cancellation: {e}");
+                    renewed.notified().await;
+                }
+            }
         }
     };
     tokio::select! {
         biased;
-        () = Box::pin(requested) => {
+        reason = Box::pin(requested) => {
             stop.cancel();
-            (execution.await, true)
+            (execution.await, reason)
         }
-        result = &mut execution => (result, false),
+        result = &mut execution => (result, None),
     }
 }
 
@@ -366,6 +386,7 @@ pub async fn cancellable<T>(
 pub async fn cancel(
     bus: &Bus,
     id: &str,
+    running_reason: Option<&str>,
     allowed: impl Fn(&Summary) -> bool,
 ) -> Result<Summary, StoreError> {
     const CONFLICTS: usize = 16;
@@ -381,9 +402,14 @@ pub async fn cancel(
         if cancelling(&s) || s.status == BuildStatus::Cancelled {
             return Ok(s);
         }
-        let result = if s.status == BuildStatus::Running {
+        let result = if s.status == BuildStatus::Running
+            && let Some(reason) = running_reason
+        {
+            if !requested_stop(reason) {
+                return Err(StoreError::Other("invalid build stop reason".into()));
+            }
             let mut pending = s;
-            pending.reason = Some(CANCELLING.into());
+            pending.reason = Some(format!("{CANCELLING}{reason}"));
             run_update(bus, &pending, revision).await.map(|()| pending)
         } else {
             cancel_queued_revision(bus, s, revision).await

@@ -132,16 +132,24 @@ pub fn not_run(mut s: Summary, reason: impl Into<String>) -> Summary {
     s
 }
 
-/// Only after the executor has reaped its workers. A cancellation never
-/// judges the gate, even if an iteration had an earlier failing step.
-pub fn cancelled(mut s: Summary) -> Summary {
+/// Only after the executor has reaped its workers. An earlier failure
+/// still judges the head, as at the handover deadline.
+pub fn cancelled(mut s: Summary, reason: &str) -> Summary {
     for step in &mut s.steps {
         if step.status == hgl_ai_proto::build::StepStatus::Running {
             step.status = hgl_ai_proto::build::StepStatus::Stopped;
         }
     }
-    s.status = BuildStatus::Cancelled;
-    s.reason = Some("cancelled while running".into());
+    s.status = if s
+        .steps
+        .iter()
+        .any(|step| step.status == hgl_ai_proto::build::StepStatus::Fail)
+    {
+        BuildStatus::Fail
+    } else {
+        BuildStatus::Cancelled
+    };
+    s.reason = Some(reason.into());
     s.not_run_cause = None;
     s.ended_at.get_or_insert_with(utc_now_stamp);
     s

@@ -2661,7 +2661,10 @@ async fn cancellation_follows_a_racing_claim_and_survives_progress_before_subscr
         store::run_put(&r.bus, &run).await.unwrap();
         pause.wait().await;
     };
-    let (request, ()) = tokio::join!(store::cancel(&r.bus, &job.id, |_| true), claim);
+    let (request, ()) = tokio::join!(
+        store::cancel(&r.bus, &job.id, Some("cancelled by w1"), |_| true),
+        claim
+    );
     assert!(store::cancelling(&request.unwrap()));
     assert!(!store::run_put_claimed(&r.bus, &run, &job, 1).await.unwrap());
     let stop = Cancel::default();
@@ -2670,7 +2673,7 @@ async fn cancellation_follows_a_racing_claim_and_survives_progress_before_subscr
     let _hook = stop.hook(move || signal.notify_one());
     let ((), requested) =
         store::cancellable(&r.bus, &job.id, &stop, &Default::default(), wake.notified()).await;
-    assert!(requested);
+    assert_eq!(requested.as_deref(), Some("cancelled by w1"));
     r.stop().await;
 }
 
@@ -2704,14 +2707,21 @@ time = "2m"
     send_pr(&r, &job).await;
     run.step_running().await;
     r.send(&next).await;
-    assert!(store::cancel(&r.bus, &job.id, |_| false).await.is_err());
+    assert!(
+        store::cancel(&r.bus, &job.id, Some("cancelled by w1"), |_| false)
+            .await
+            .is_err()
+    );
     assert!(store::cancel_queued(&r.bus, &job.id).await.is_err());
-    let pending = store::cancel(&r.bus, &job.id, |s| s.requester.as_deref() == Some("w1"))
-        .await
-        .unwrap();
+    let pending = store::cancel(&r.bus, &job.id, Some("cancelled by w1"), |s| {
+        s.requester.as_deref() == Some("w1")
+    })
+    .await
+    .unwrap();
     assert!(store::cancelling(&pending));
     let done = r.receipt(&job.id).await;
     assert_eq!(done.status, BuildStatus::Cancelled, "{done:?}");
+    assert_eq!(done.reason.as_deref(), Some("cancelled by w1"));
     assert_eq!(done.steps[0].status, StepStatus::Stopped);
     assert_eq!(done.steps[1].status, StepStatus::Stopped);
     assert_eq!(

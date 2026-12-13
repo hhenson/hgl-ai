@@ -2657,9 +2657,9 @@ async fn run_job(
                     // active recipe read below can authorize a builder verdict.
                     s0.recipe_rev = previous.recipe_rev;
                 }
-                if store::cancelling(previous) {
+                if let Some(reason) = store::stop_reason(previous) {
                     // The request survived a shutdown or a lost claim response.
-                    return JobOutcome::Publish(Box::new(driver::cancelled(s0)));
+                    return JobOutcome::Publish(Box::new(driver::cancelled(s0, reason)));
                 }
                 if previous.status.is_final() {
                     return JobOutcome::Recover;
@@ -2771,8 +2771,8 @@ async fn run_job(
     ));
     let (result, requested) =
         Box::pin(store::cancellable(bus, &job.id, &execution, renewed, work)).await;
-    if requested {
-        return JobOutcome::Publish(Box::new(driver::cancelled(result.unwrap_or(s0))));
+    if let Some(reason) = requested {
+        return JobOutcome::Publish(Box::new(driver::cancelled(result.unwrap_or(s0), &reason)));
     }
     match result {
         Some(summary) => JobOutcome::Publish(Box::new(summary)),
@@ -5232,6 +5232,18 @@ mod tests {
         assert_eq!(s.status, BuildStatus::Stopped);
         assert_eq!(s.steps[0].status, StepStatus::Stopped);
         assert!(s.ended_at.is_some());
+    }
+
+    #[test]
+    fn a_requested_stop_keeps_an_earlier_failure() {
+        let run = summary(vec![
+            step("failed", StepStatus::Fail, Some(1)),
+            step("busy", StepStatus::Running, None),
+        ]);
+        let end = driver::cancelled(run, "cancelled by w1");
+        assert_eq!(end.status, BuildStatus::Fail);
+        assert_eq!(end.steps[1].status, StepStatus::Stopped);
+        assert_eq!(end.reason.as_deref(), Some("cancelled by w1"));
     }
 
     #[test]
