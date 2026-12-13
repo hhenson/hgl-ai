@@ -69,7 +69,13 @@ hgl-ai server install --listen <tailnet-address>
 - They run as their own [configured OS user](install-profiles.md#service-identities).
 - Run it as yourself. It shows each root step and asks before running it.
   `--print-root-steps` prints them instead.
-- It asks for the coordinator's forge token (`[github] token_file`). See [credentials](install.md#credentials).
+- For a Forgejo profile, pass `--keep-token` to skip the installer's legacy
+  GitHub coordinator token prompt, and set `[github.profile_tokens].<profile>`
+  to the path to the coordinator's mode-0600 token file (Forgejo ignores
+  `[github] token_file`; see [Forge setup](install-profiles.md#forge-hub-host)
+  and [credentials](install.md#credentials)). For a legacy GitHub profile, omit
+  `--keep-token` and enter the token value when prompted (or press Enter to keep
+  the current one); the installer writes it to `[github] token_file`.
 - It prints the client command to use next.
 - Preview with `--dry-run`.
 
@@ -370,10 +376,9 @@ Rules: [landing gates](owner.md#landing-gates).
   Cars go in Ready order unless `gh train order` sets another; the console
   Landings tab shows each train's real order.
 - **Our builders decide.** The forge runs no hosted checks: each repository's
-  gate builds (`hgl-ai build run REPO --platform P --head SHA --base main --issue PR`,
-  judged as in ROLE-20) are its checks, and a failure on
-  `main` is fixed forward ([ROLE-20](roles.md#2-gates)). GitHub's hosted checks
-  gate a release instead.
+  gate builds (`hgl-ai build gate REPO PR`, judged as in ROLE-20) are its checks,
+  and a failure on `main` is fixed forward ([ROLE-20](roles.md#2-gates)).
+  GitHub's hosted checks gate a release instead.
 - **Specification owner bar** (`hgl_spec`, `hgl_core`): the architect's sign-off
   or your exact-head approval, an independent review (Astra high, else Carbon
   high), and no open owner question or owner-question label (such as
@@ -404,24 +409,38 @@ the check prints each problem with its fix.
 
 Versions are `YEAR.MONTH.COUNT`, for example `2026.11.1`.
 
-For automatic verification and optional tap landing, follow
-[Cut a release](install.md#cut-a-release) from the start. The manual procedure has three steps.
+Follow the operator release procedure in [Cut a release](install.md#cut-a-release)
+for automatic verification, release-back publication and optional tap landing.
 
-1. Open a pull request to set the [next version](design.md#8-release).
-2. After it lands, push the tag.
+- **Release-back repositories** (working origin on Forgejo, public release target
+  on GitHub under `[release.repos.<repo>]`): run `hgl-ai gh bump REPO` for the
+  start-to-finish release (it opens and lands the version-bump PR on the working
+  forge, publishes release commit `R` to GitHub, and pushes the GitHub version tag
+  at `R`). Use `hgl-ai gh release publish REPO` to publish or resume publication
+  after the version-bump PR has already landed on the working forge
+  ([Cut a release](install.md#cut-a-release) and
+  [version publication](release-back-install.md#version-publication)). Do not tag
+  and push working `origin/main` by hand: on a Forgejo origin that pushes the tag
+  to Forgejo rather than GitHub and does not trigger GitHub Actions.
+- **Direct-release repositories** (where `origin` is GitHub directly, not a
+  Forgejo working fork): the manual tagging procedure has three steps:
+  1. Open a pull request to set the [next version](design.md#8-release).
+  2. After it lands on GitHub, tag the exact verified version-bump merge commit
+     and push the tag directly to GitHub (never tag `origin/main` blindly, as
+     another pull request may have landed after the bump):
 
-```sh
-git fetch origin main
-git tag YEAR.MONTH.COUNT origin/main && git push origin YEAR.MONTH.COUNT
-```
+     ```sh
+     git fetch origin main
+     git tag YEAR.MONTH.COUNT <version-bump-merge-sha> && git push origin YEAR.MONTH.COUNT
+     ```
 
-3. GitHub, the release target, builds with GitHub Actions, publishes the release
-   and opens the Homebrew formula pull request in the public tap. Review the
-   formula and any bottle stanza against the release assets. Once checks pass,
-   merge the PR on GitHub so `brew` sees the new version.
+  3. GitHub, the release target, builds with GitHub Actions, publishes the
+     release and opens the Homebrew formula pull request in the public tap.
+     Review the formula and any bottle stanza against the release assets. Once
+     checks pass, merge the PR on GitHub so `brew` sees the new version.
 
-Never run `gh release create` by hand. If a run fails, see
-[cut a release](install.md#cut-a-release).
+In both flows, never run `gh release create` by hand. If a run fails or a tag
+points to the wrong commit, see [Cut a release](install.md#cut-a-release).
 
 ## Common problems
 
