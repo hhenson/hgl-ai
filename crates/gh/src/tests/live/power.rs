@@ -192,13 +192,28 @@ async fn power_expiry_restarts_after_freeze_and_release_and_fences_old_worker() 
 
 #[tokio::test]
 async fn power_expired_build_reasks_the_exact_envelope_once_or_reports_not_run() {
+    use hgl_ai_proto::build::{StepStatus, StepSummary};
+    #[derive(Clone, Copy, PartialEq)]
+    enum Case {
+        NoSpare,
+        Stop,
+        FailedStop,
+        Sealed,
+        Reoffer,
+    }
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
     let settings = settings();
     let old = builder("mobile");
     let replacement = builder("spare");
-    for available in [false, true] {
-        if available {
+    for case in [
+        Case::NoSpare,
+        Case::Stop,
+        Case::FailedStop,
+        Case::Sealed,
+        Case::Reoffer,
+    ] {
+        if case != Case::NoSpare {
             b.builder_put(&replacement).await.unwrap();
         }
         let lease = b.lock_acquire("builder.mobile", "first").await.unwrap();
@@ -246,10 +261,95 @@ async fn power_expired_build_reasks_the_exact_envelope_once_or_reports_not_run()
             .await
             .unwrap();
         assert!(request::movement(&b, &id).await.unwrap().is_none());
+        let retained = if matches!(case, Case::Stop | Case::FailedStop | Case::Sealed) {
+            let mut run = request::queued(&job, &old);
+            run.status = BuildStatus::Running;
+            if case == Case::FailedStop {
+                run.steps.push(StepSummary::new("check", StepStatus::Fail));
+            }
+            assert!(builds::run_put_claimed(&b, &run, &job, seq).await.unwrap());
+            if case == Case::Sealed {
+                run.status = BuildStatus::Pass;
+                assert!(
+                    builds::begin_publication(&b, &job, seq, &run, false)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+                assert!(
+                    builds::cancel(&b, &id, Some("cancelled by controller"), |_| true)
+                        .await
+                        .is_err()
+                );
+            } else {
+                builds::cancel(&b, &id, Some("cancelled by controller"), |_| true)
+                    .await
+                    .unwrap();
+                run = hgl_ai_build::driver::cancelled(run, "cancelled by controller");
+            }
+            Some((builds::run_revision(&b, &id).await.unwrap().unwrap(), run))
+        } else {
+            None
+        };
         crate::power::reconcile(&b, &settings, end).await.unwrap();
         crate::power::reconcile(&b, &settings, end + 1)
             .await
             .unwrap();
+        assert!(
+            b.power_event(&incarnation, p, PowerEvent::Wake)
+                .await
+                .is_err()
+        );
+        if let Some((before, result)) = retained {
+            // Expiry releases the lease. Neither recovery nor a subsequent
+            // trim can displace this delivery or synthesize an expiry reply.
+            builds::trim(&b, 0).await.unwrap();
+            assert_eq!(
+                builds::run_revision(&b, &id).await.unwrap().unwrap(),
+                before
+            );
+            assert!(request::movement(&b, &id).await.unwrap().is_none());
+            assert!(
+                b.next_build_reply(&reply, 0, Duration::ZERO)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                b.read_notes(
+                    std::slice::from_ref(&replacement.inbox),
+                    1,
+                    10,
+                    Duration::ZERO
+                )
+                .await
+                .unwrap()
+                .is_empty()
+            );
+            if case == Case::Sealed {
+                assert!(
+                    b.build_get(&format!("completion.pending.{seq}"))
+                        .await
+                        .unwrap()
+                        .is_some()
+                );
+            }
+            assert!(
+                builds::run_put_claimed(&b, &result, &job, seq)
+                    .await
+                    .unwrap()
+            );
+            let expected = match case {
+                Case::FailedStop => BuildStatus::Fail,
+                Case::Sealed => BuildStatus::Pass,
+                _ => BuildStatus::Stopped,
+            };
+            assert_eq!(
+                builds::run_get(&b, &id).await.unwrap().unwrap().status,
+                expected
+            );
+            continue;
+        }
         let m = request::movement(&b, &id).await.unwrap().unwrap();
         assert_eq!((m.through, &m.job), (seq, &job));
         assert!(
@@ -258,7 +358,7 @@ async fn power_expired_build_reasks_the_exact_envelope_once_or_reports_not_run()
                 .unwrap(),
             "old delivery cannot overwrite the recovered summary"
         );
-        if available {
+        if case == Case::Reoffer {
             assert_eq!(m.to, Some("spare".into()));
             let notes = b
                 .read_notes(
@@ -275,16 +375,15 @@ async fn power_expired_build_reasks_the_exact_envelope_once_or_reports_not_run()
             assert!(moved.check(&notes[0].note).is_ok());
         } else {
             assert!(m.to.is_none());
-            assert_eq!(
-                builds::run_get(&b, &id).await.unwrap().unwrap().status,
-                BuildStatus::NotRun
-            );
+            let run = builds::run_get(&b, &id).await.unwrap().unwrap();
+            assert_eq!(run.status, BuildStatus::NotRun);
             let (receipt, msg_id) = b
                 .next_build_reply(&reply, 0, Duration::ZERO)
                 .await
                 .unwrap()
                 .unwrap();
             let summary = builds::parse_receipt(&receipt.note, &id).unwrap();
+            assert_eq!(summary, run);
             assert!(builds::current_receipt(
                 &m,
                 &receipt,
@@ -294,11 +393,6 @@ async fn power_expired_build_reasks_the_exact_envelope_once_or_reports_not_run()
             let notes = b.read_notes(&[reply], 1, 10, Duration::ZERO).await.unwrap();
             assert_eq!(notes.len(), 1);
         }
-        assert!(
-            b.power_event(&incarnation, p, PowerEvent::Wake)
-                .await
-                .is_err()
-        );
     }
 }
 

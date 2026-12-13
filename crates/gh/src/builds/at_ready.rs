@@ -14,13 +14,12 @@
 //!   again by whichever coordinator looks next, whatever the Ready cursor says. A Ready at
 //!   a head the pull request no longer has asks for nothing (PC-1).
 //! - **A build the pull request has left is cancelled by a look, not by a record.** Each
-//!   look reads the dispatch intents marked `at_ready` whose run is still queued and reads
+//!   look reads the dispatch intents marked `at_ready` whose run is queued or running and reads
 //!   the pull request of each: a build of a head it has left (closed, or at another head) is
 //!   cancelled, though a claim may still name that head. The intent is written before the
 //!   build is sent, so a build is found whoever sent it and whenever its sender stopped. A
 //!   cancellation that failed is tried again by the next look. It never stops a build a
-//!   landing asked for (a landing marks the pair its own before it sends), and none that has
-//!   started: a builder cannot yet be told to stop a running build (a limit, hgl-ai#1806).
+//!   landing asked for. A landing marks the pair its own before it sends.
 //! - **A failed build goes to the author** as one note with its summary, whatever the
 //!   review says: the verdict is read by its key, so a build another command asked for
 //!   counts as well.
@@ -78,15 +77,9 @@ pub trait Ports {
     /// Called with a build's dispatch read and not yet fenced ([`cancel_obsolete`]). It does
     /// nothing; a test scripts the rest of the world here.
     async fn after_read(&self, _id: &str) {}
-    /// Cancel the queued build `id` (`hgl-ai build cancel`).
-    async fn cancel(&self, bus: &Bus, id: &str) -> Result<()> {
-        store::cancel_queued(bus, id)
-            .await
-            .map(drop)
-            .map_err(|e| match e {
-                store::StoreError::Bus(b) => Error::Bus(b),
-                other => invalid(other.to_string()),
-            })
+    /// Test hook for a race or an unavailable hub just before cancellation.
+    async fn before_cancel(&self) -> Result<()> {
+        Ok(())
     }
 }
 
@@ -346,7 +339,7 @@ async fn serve(
     // Claims whose ask was not finished, whatever the cursor says: the coordinator that
     // made one may have stopped, and the Ready that made it is already behind the cursor.
     resume(&at, s, &mut ledger, &mut revision).await?;
-    cancel_obsolete(&at).await?;
+    Box::pin(cancel_obsolete(&at)).await?;
     check(bus, s, clock, deferred, &mut ledger, &mut revision).await
 }
 
@@ -493,27 +486,41 @@ async fn resume<P: Ports>(
     Ok(())
 }
 
-/// Cancel the queued builds asked at Ready for a head their pull request has left (closed,
-/// or at another head), whether or not a claim still names that head. Found by what the hub
+fn ready_run(d: &Dispatch, run: &hgl_ai_proto::build::Summary) -> bool {
+    d.at_ready
+        && !d.asked_ahead
+        && !d.ahead_priority
+        && run.builder_job
+        && !run.worktree
+        && d.repo.as_ref() == Some(&run.repo)
+        && run.issue == d.pr
+        && run.head.as_ref() == Some(&d.asked.head)
+        && run.base.as_ref() == Some(&d.asked.main)
+        && !run
+            .requester
+            .as_deref()
+            .is_some_and(|r| r.ends_with(", ahead"))
+}
+
+/// Cancel queued and running Ready builds for a superseded head. A closure alone
+/// cancels only queued Ready builds. Found by what the hub
 /// and the forge show now, not by a record of an event, so a build is stopped whoever sent
 /// it and whenever its sender stopped (its dispatch intent is written before the send).
 ///
 /// Reads per look: one listing of `gate.build.`, one run read per at-Ready dispatch, one
-/// forge read per pull request with such a build still queued, and, per build to cancel,
-/// one dispatch read and one compare-and-swap write of it. A cancellation that failed is left for the next look; a build started,
-/// ended or not yet made is left.
+/// forge read per pull request with such a build, and a dispatch read, CAS and forge recheck
+/// per cancellation. A cancellation that failed is left for the next look.
 ///
 /// A landing's job is never cancelled. A landing takes a pair over by writing the dispatch
 /// marker (`at_ready` false) before it sends, and one that finds the pair's intent unsent
-/// may adopt a queued run its sender left. So before a cancel this look reads the run, then
-/// the dispatch, and writes the dispatch back as sent (a compare-and-swap on the revision it
-/// read), and only then cancels. Whichever write comes first wins: a takeover first makes
-/// the swap fail and the look leaves the build; the swap first makes the landing's marker
-/// write fail, and a landing that reads the intent again finds an at-Ready build already
-/// sent and queued, which it cancels and asks for again as its own, never adopts.
+/// may adopt a queued run its sender left. Fence the dispatch without changing its send
+/// state until the forge confirms the head. For an unsent intent a second CAS then
+/// prevents adoption. A landing that already took over wins that CAS, and one that
+/// follows sees a sent Ready job and asks for its own.
 async fn cancel_obsolete<P: Ports>(at: &Look<'_, P>) -> Result<()> {
-    // `<repo>#<pr>` to the (dispatch key, head, build id) queued and asked at Ready.
-    let mut owed: BTreeMap<String, Vec<(String, String, String)>> = BTreeMap::new();
+    // `<repo>#<pr>` to the (dispatch key, head, build id) asked at Ready.
+    type Outstanding = (String, String, String, BuildStatus);
+    let mut owed: BTreeMap<String, Vec<Outstanding>> = BTreeMap::new();
     for dispatch_key in at.bus.state_keys("gate.build.").await? {
         let Some(e) = at.bus.state_get(&dispatch_key).await? else {
             continue;
@@ -525,11 +532,13 @@ async fn cancel_obsolete<P: Ports>(at: &Look<'_, P>) -> Result<()> {
             continue;
         };
         if let Ok(Some(run)) = store::run_get(at.bus, &d.asked.id).await
-            && run.status == BuildStatus::Queued
+            && matches!(run.status, BuildStatus::Queued | BuildStatus::Running)
+            && !store::cancelling(&run)
+            && ready_run(&d, &run)
         {
-            let build = (dispatch_key, d.asked.head, d.asked.id);
+            let build = (dispatch_key, d.asked.head, d.asked.id, run.status);
             let list = owed.entry(key(repo, pr)).or_default();
-            if !list.iter().any(|(_, _, id)| *id == build.2) {
+            if !list.iter().any(|(_, _, id, _)| *id == build.2) {
                 list.push(build);
             }
         }
@@ -543,8 +552,10 @@ async fn cancel_obsolete<P: Ports>(at: &Look<'_, P>) -> Result<()> {
                 continue;
             }
         };
-        for (dispatch_key, head, id) in builds {
-            if pull.open && pull.head == head {
+        for (dispatch_key, head, id, status) in builds {
+            let moved =
+                pull.open && hgl_ai_proto::check_head(&pull.head).is_ok() && pull.head != head;
+            if !moved && (pull.open || status != BuildStatus::Queued) {
                 continue;
             }
             // Still the build asked at Ready, and fenced against a landing's takeover.
@@ -554,21 +565,47 @@ async fn cancel_obsolete<P: Ports>(at: &Look<'_, P>) -> Result<()> {
             let Ok(mut d) = serde_json::from_str::<Dispatch>(&e.value) else {
                 continue;
             };
-            if !d.at_ready || d.asked.id != id {
+            if !d.at_ready
+                || d.asked.id != id
+                || d.asked.head != head
+                || d.repo.as_deref() != Some(repo)
+                || d.pr != Some(pr)
+            {
                 continue;
             }
             at.ports.after_read(&id).await;
-            d.sent = true;
-            match save_dispatch(at.bus, &dispatch_key, &d, e.revision, None).await {
-                Ok(_) => {}
+            let fence = match save_dispatch(at.bus, &dispatch_key, &d, e.revision, None).await {
+                Ok(revision) => revision,
                 // A landing, or the sender, wrote first: the next look reads it as it is.
                 Err(err) if conflict(&err) => continue,
                 Err(err) => {
                     tracing::info!(repo, pr, id, "obsolete gate build not fenced: {err}");
                     continue;
                 }
+            };
+            let result = async {
+                at.ports.before_cancel().await?;
+                let current = at.ports.pull(repo, pr).await?;
+                if current.open != pull.open || current.head != pull.head {
+                    return Ok(());
+                }
+                if !d.sent {
+                    // A landing (including an older client) must see a sent
+                    // Ready job. If we die before the run CAS, a resumed
+                    // Ready still checks for the note and sends the same ID.
+                    d.sent = true;
+                    d.recover_send = true;
+                    save_dispatch(at.bus, &dispatch_key, &d, fence, None).await?;
+                }
+                let reason =
+                    moved.then(|| format!("superseded by a Ready at {}", &pull.head[..12]));
+                store::cancel(at.bus, &id, reason.as_deref(), |run| ready_run(&d, run))
+                    .await
+                    .map(drop)
+                    .map_err(super::store_err)
             }
-            if let Err(e) = at.ports.cancel(at.bus, &id).await {
+            .await;
+            if let Err(e) = result {
                 tracing::info!(repo, pr, id, "obsolete gate build not cancelled: {e}");
             }
         }

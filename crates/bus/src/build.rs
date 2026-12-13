@@ -70,6 +70,49 @@ impl Bus {
         Ok(live_entry_at(store, &self.url, key).await?.map(entry))
     }
 
+    /// Observe the current run and subsequent changes without a read/subscribe gap.
+    pub async fn wait_run(&self, id: &str, matches: impl Fn(&Summary) -> bool) -> Result<Summary> {
+        use crate::reader;
+        use async_nats::jetstream::consumer::{AckPolicy, pull};
+
+        let key = run_key(id);
+        check_kv_key(&key)?;
+        let store = self.build_store().await?;
+        // Role accounts import the consumer's pull service. A KV push
+        // consumer's delivery inbox would be on the hub account.
+        let config = pull::Config {
+            filter_subject: format!("{}{key}", store.prefix),
+            deliver_policy: DeliverPolicy::LastPerSubject,
+            ack_policy: AckPolicy::None,
+            inactive_threshold: reader::READER_IDLE,
+            memory_storage: true,
+            ..Default::default()
+        };
+        let consumer = reader::open(&store.stream, config)
+            .await
+            .map_err(|e| nats("opening build run reader", e))?;
+        let mut watch = consumer
+            .stream()
+            .max_messages_per_batch(8)
+            .heartbeat(Duration::from_secs(1))
+            .expires(Duration::from_secs(4))
+            .messages()
+            .await
+            .map_err(|e| nats("watching build run", e))?;
+        while let Some(change) = watch.next().await {
+            let entry = change.map_err(|e| nats("watching build run", e))?;
+            if !kv_read::is_put(entry.headers.as_ref()) {
+                break;
+            }
+            let run: Summary = serde_json::from_slice(&entry.payload)
+                .map_err(|_| BusError::Undecodable { key: key.clone() })?;
+            if run.id == id && matches(&run) {
+                return Ok(run);
+            }
+        }
+        Err(nats("watching build run", "watch ended"))
+    }
+
     /// The value of `key` at `revision`, if that revision is still kept and is a write.
     pub async fn build_get_revision(&self, key: &str, revision: u64) -> Result<Option<BuildEntry>> {
         check_kv_key(key)?;

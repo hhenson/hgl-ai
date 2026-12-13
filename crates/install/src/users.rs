@@ -1234,6 +1234,7 @@ mod tests {
         assert_eq!(
             writes(Role::Console),
             [
+                "$KV.HGL_BUILD.run.>",
                 "$KV.HGL_CAPS.>",
                 "$KV.HGL_CONSOLE.>",
                 "$KV.HGL_LOCKS.sequence-start.*",
@@ -2432,7 +2433,12 @@ mod tests {
             assert_eq!(allows_hub(probe_ordinary_note), notes_writer, "{role}");
             let run_writer = matches!(
                 role,
-                Role::Seat | Role::Lander | Role::Controller | Role::Coord | Role::Builder
+                Role::Seat
+                    | Role::Lander
+                    | Role::Controller
+                    | Role::Coord
+                    | Role::Builder
+                    | Role::Console
             );
             assert_eq!(allows_hub(probe_run), run_writer, "{role}");
             let build_reader = notes_writer;
@@ -2505,7 +2511,12 @@ mod tests {
             );
             let run_writer = matches!(
                 role,
-                Role::Seat | Role::Lander | Role::Controller | Role::Coord | Role::Builder
+                Role::Seat
+                    | Role::Lander
+                    | Role::Controller
+                    | Role::Coord
+                    | Role::Builder
+                    | Role::Console
             );
             assert_eq!(permits(probe_run), run_writer, "{role} run.>");
             assert_eq!(
