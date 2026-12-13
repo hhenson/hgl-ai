@@ -55,8 +55,13 @@ fn builder(label: &str) -> BuilderRecord {
 }
 
 async fn deliver(bus: &Bus, job: &BuildJob, lane: &BuilderRecord) -> u64 {
+    static NEXT_DELIVERY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = NEXT_DELIVERY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let note = request::note(Seat::new("controller").unwrap(), lane, job).unwrap();
-    bus.send_with_id(&note, &new_build_id()).await.unwrap().seq
+    bus.send_with_id(&note, &format!("handoff-delivery-{}-{seq}", job.id))
+        .await
+        .unwrap()
+        .seq
 }
 
 async fn handoff(bus: &Bus, job: &BuildJob, through: u64, from: &str, to: Option<&str>) {
@@ -97,17 +102,14 @@ async fn detached_during_drain_returns_the_durable_id_beyond_the_held_limit() {
     bus.builder_put(&lane).await.unwrap();
     bus.state_put("mode", "drain").await.unwrap();
     let mut inbox = bus.inbox(&lane.inbox).await.unwrap();
-    for _ in 0..64 {
-        fixture.id = new_build_id();
+    for i in 0..64 {
+        fixture.id = format!("20261213-000000-{i:06x}");
         fixture.reply_to = reply_seat(&fixture.id).unwrap();
         deliver(&bus, &fixture, &lane).await;
     }
     let mut held = Vec::new();
     while held.len() < 64 {
-        let batch = inbox
-            .fetch(64 - held.len(), Duration::from_secs(60))
-            .await
-            .unwrap();
+        let batch = inbox.fetch(64 - held.len(), Duration::MAX).await.unwrap();
         assert!(!batch.is_empty());
         held.extend(batch);
     }

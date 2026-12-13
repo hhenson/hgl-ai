@@ -201,7 +201,7 @@ sleep	crates/release/src/release_back/tests/promote.rs	1	present when the ratche
 sleep	crates/roles/src/fake.rs	4	present when the ratchet started (hgl-ai#1941)
 poll	crates/roles/src/fake.rs	2	present when the ratchet started (hgl-ai#1941)
 timeout	crates/roles/src/reclaim.rs	1	present when the ratchet started (hgl-ai#1941)
-sleep	crates/roles/src/screen/tests.rs	4	present when the ratchet started (hgl-ai#1941)
+sleep	crates/roles/src/screen/tests.rs	3	present when the ratchet started (hgl-ai#1941)
 poll	crates/roles/src/screen/tests.rs	2	present when the ratchet started (hgl-ai#1941)
 timeout	crates/roles/src/screen/tests.rs	4	present when the ratchet started (hgl-ai#1941)
 sleep	crates/roles/src/soft_limit.rs	15	present when the ratchet started (hgl-ai#1941)

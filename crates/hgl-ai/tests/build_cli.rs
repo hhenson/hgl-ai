@@ -1861,7 +1861,9 @@ fn turn_term_build(
     };
     let step = if interrupt_first {
         // The wait builtin can run the trap even if only the shell receives TERM.
-        "trap 'trap - TERM; echo cancelled; exec sleep 60' TERM; sleep 60 & echo started; wait"
+        // Loop wait so a child killed before the shell handles TERM cannot let the
+        // shell exit before running its trap (hgl-ai#1961).
+        "bg=; trap 'trap - TERM; echo cancelled; case $bg in ?*) kill $bg 2>/dev/null;; esac; exec sleep 60' TERM; echo started; while :; do sleep 60 >/dev/null 2>&1 & bg=$!; wait $bg; done"
     } else {
         "echo started; sleep 60"
     };
