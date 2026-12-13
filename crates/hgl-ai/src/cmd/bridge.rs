@@ -13,11 +13,11 @@ use hgl_ai_config::{Config, SeatConfig};
 use hgl_ai_gh::Settings;
 use hgl_ai_gh::exec::{GhCli, GhLaunch};
 use hgl_ai_gh::forge::{self, BranchPulls, Forge};
-use hgl_ai_gh::task_pr::{branch_pr_head, merged_branch, task_branch_head};
+use hgl_ai_gh::task_pr::{branch_pr_head, merged_branch, posted_ready, task_branch_head};
 use hgl_ai_install::service::{Service, Slot, daemon_pair};
 use hgl_ai_install::{DryRun, Os, RealSystem, System};
 use hgl_ai_proto::Seat;
-use hgl_ai_roles::{Deps, IssueTitle, Service as Roles};
+use hgl_ai_roles::{Deps, IssueTitle, PostedReady, Service as Roles};
 use hgl_ai_tree::{Git, Trees};
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -867,6 +867,29 @@ impl IssueTitle for GhTitle {
     ) -> std::result::Result<Option<String>, String> {
         self.lookup(repo, async |forge, owner| {
             branch_pr_head(forge, owner, repo, branch, BranchPulls::Open, None).await
+        })
+    }
+
+    fn posted_ready(
+        &self,
+        repo: &str,
+        branch: &str,
+        head: &str,
+        seat: &str,
+        since: &str,
+    ) -> std::result::Result<Option<PostedReady>, String> {
+        let authors = self
+            .settings
+            .as_ref()
+            .map_err(Clone::clone)?
+            .note_authors
+            .clone();
+        self.lookup(repo, async move |forge, _| {
+            Ok(
+                posted_ready(forge, &authors, repo, branch, head, seat, since)
+                    .await?
+                    .map(|(pr, head)| PostedReady { pr, head }),
+            )
         })
     }
 }

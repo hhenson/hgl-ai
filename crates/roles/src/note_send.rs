@@ -32,6 +32,8 @@ pub struct TurnContext {
     pub model: String,
     pub runtime: String,
     pub controller: Seat,
+    /// Configured coordinator seat for routed `ready` and `receipt` handoffs.
+    pub coord: Option<Seat>,
     /// Whether the turn's seat is triage (high-priority assignments).
     pub triage: bool,
     pub land_check: Option<std::sync::Arc<dyn LandCheck>>,
@@ -62,6 +64,16 @@ impl TurnContext {
         draft: Draft,
         assignments: Option<(&hgl_ai_config::Config, AssignmentPublisher)>,
     ) -> Result<Sent, String> {
+        self.publish_for_task(bus, None, draft, assignments).await
+    }
+
+    pub(crate) async fn publish_for_task<B: BusApi>(
+        &self,
+        bus: &B,
+        task_override: Option<&TaskFile>,
+        draft: Draft,
+        assignments: Option<(&hgl_ai_config::Config, AssignmentPublisher)>,
+    ) -> Result<Sent, String> {
         let mut note = Note::new(
             self.seat.clone(),
             draft.to.clone(),
@@ -76,11 +88,12 @@ impl TurnContext {
             note.review = draft.review.clone();
         }
         // A review set's receipt names its member; that member's tree is its header.
-        let task = match &self.task {
+        let base_task = task_override.or(self.task.as_ref());
+        let task = match base_task {
             Some(task) if task.review && draft.kind == Kind::Receipt => {
                 Some(set_member(&draft.body, &self.set).unwrap_or(task))
             }
-            task => task.as_ref(),
+            task => task,
         };
         match task {
             Some(task) => {
@@ -138,7 +151,7 @@ impl TurnContext {
         if note.sender == self.controller
             && note.recipient.as_str() == "operator"
             && note.kind == Kind::Note
-            && note.body.starts_with("Land:")
+            && note.body.trim_start().starts_with("Land:")
         {
             self.land_check
                 .as_ref()
@@ -157,7 +170,7 @@ impl TurnContext {
                 .await
                 .map_err(|e| refusal(format!("the hub refused the note: {e}")))?
         };
-        if hands_on(&note, &self.controller) {
+        if hands_on(&note, &self.controller, self.coord.as_ref()) {
             self.handed_on.store(true, Ordering::Relaxed);
         }
         if let Some(event) = hgl_ai_proto::Event::for_note(&note) {
@@ -196,14 +209,15 @@ impl TurnContext {
 }
 
 /// Whether `note` hands its task on or resolves it, so someone else now acts: it gives a
-/// seat work, or it takes the task back to the controller. Forge handoffs are of kind
-/// `note` and name themselves on the first line. Any other note only informs.
-fn hands_on(note: &Note, controller: &Seat) -> bool {
+/// seat work, or it takes the task back to the controller (or the coordinator for routed
+/// `ready` and `receipt` notes). Forge handoffs are of kind `note` and name themselves on
+/// the first line. Any other note only informs.
+fn hands_on(note: &Note, controller: &Seat, coord: Option<&Seat>) -> bool {
+    let to_coord = coord.is_some_and(|c| note.recipient == *c);
     match note.kind {
         Kind::Assign | Kind::Review | Kind::Sendback | Kind::Approved => true,
-        Kind::Ready | Kind::Blocked | Kind::Done | Kind::Receipt | Kind::Question => {
-            note.recipient == *controller
-        }
+        Kind::Ready | Kind::Receipt => note.recipient == *controller || to_coord,
+        Kind::Blocked | Kind::Done | Kind::Question => note.recipient == *controller,
         Kind::Note => note.recipient == *controller && names_a_handoff(&note.body),
         _ => false,
     }
@@ -367,6 +381,7 @@ mod tests {
             model: "gpt-6.2-sol".into(),
             runtime: "codex".into(),
             controller: seat("controller"),
+            coord: None,
             triage: false,
             land_check: None,
             handed_on: AtomicBool::default(),
@@ -393,8 +408,14 @@ mod tests {
             (Kind::Note, "[codex] Ready: demo#1 head abc"),
             (Kind::Note, "[claude] (architect) Signoff: demo#1"),
         ] {
-            assert!(hands_on(&note("controller", kind, body), &boss), "{body}");
-            assert!(!hands_on(&note("w2", kind, body), &boss), "w2: {body}");
+            assert!(
+                hands_on(&note("controller", kind, body), &boss, None),
+                "{body}"
+            );
+            assert!(
+                !hands_on(&note("w2", kind, body), &boss, None),
+                "w2: {body}"
+            );
         }
         for (kind, body) in [
             (Kind::Note, "the disk is filling"),
@@ -406,9 +427,28 @@ mod tests {
             (Kind::Note, "progress\nReady: not the first line"),
             (Kind::Answer, "Ready: an answer"),
         ] {
-            assert!(!hands_on(&note("controller", kind, body), &boss), "{body}");
+            assert!(
+                !hands_on(&note("controller", kind, body), &boss, None),
+                "{body}"
+            );
         }
-        assert!(hands_on(&note("w2", Kind::Assign, "take it"), &boss));
+        let coord = seat("coord");
+        assert!(hands_on(
+            &note("coord", Kind::Ready, "x"),
+            &boss,
+            Some(&coord)
+        ));
+        assert!(hands_on(
+            &note("coord", Kind::Receipt, "x"),
+            &boss,
+            Some(&coord)
+        ));
+        assert!(!hands_on(
+            &note("coord", Kind::Note, "Ready: x"),
+            &boss,
+            Some(&coord)
+        ));
+        assert!(hands_on(&note("w2", Kind::Assign, "take it"), &boss, None));
     }
 
     #[tokio::test]
@@ -467,6 +507,7 @@ mod tests {
             model: "claude-opus-5-5".into(),
             runtime: "claude".into(),
             controller: seat("controller"),
+            coord: None,
             triage: false,
             land_check: None,
             handed_on: AtomicBool::default(),
@@ -512,6 +553,7 @@ mod tests {
             model: "claude-opus-5-5".into(),
             runtime: "claude".into(),
             controller: seat("controller"),
+            coord: None,
             triage: false,
             land_check: None,
             handed_on: AtomicBool::default(),
@@ -551,6 +593,7 @@ mod tests {
             model: "model".into(),
             runtime: "codex".into(),
             controller: seat("controller"),
+            coord: None,
             triage: false,
             land_check: Some(std::sync::Arc::new(Stale)),
             handed_on: AtomicBool::default(),
@@ -570,6 +613,46 @@ mod tests {
         assert!(bus.events_published().is_empty());
     }
 
+    /// hgl-ai#1944: a Land ask whose body head disagrees with the stamped task head is
+    /// refused before publishing, even without a live LandCheck.
+    #[tokio::test]
+    async fn a_land_ask_disagreeing_with_a_stamped_head_is_refused() {
+        let stale = "6d027623".repeat(5);
+        let fresh = "4e888802".repeat(5);
+        let mut task = task_file(true, "review/pr", Some(stale.clone()), &stale);
+        task.repo = "hgl-ai".into();
+        task.issue = 1872;
+        let ctx = TurnContext {
+            seat: seat("controller"),
+            task: Some(task),
+            set: Vec::new(),
+            checkout: PathBuf::new(),
+            git: Git::default(),
+            family: "claude".into(),
+            model: "model".into(),
+            runtime: "claude".into(),
+            controller: seat("controller"),
+            coord: None,
+            triage: false,
+            land_check: None,
+            handed_on: AtomicBool::default(),
+        };
+        let mut draft = ready_draft();
+        draft.kind = Kind::Note;
+        draft.to = seat("operator");
+        draft.repo = Some("hgl-ai".into());
+        draft.issue = Some(1872);
+        draft.head = Some(fresh.clone());
+        draft.body = format!("Land: hgl-ai#1872 head {fresh}, clean receipt\n");
+        let bus = FakeBus::default();
+        let err = ctx.send(&bus, draft).await.unwrap_err();
+        assert!(
+            err.contains(&fresh) && err.contains(&stale),
+            "should refuse naming both heads: {err}"
+        );
+        assert!(bus.sent().is_empty());
+    }
+
     /// hgl-ai#1709 (hgl_std#9, hgl-ai#1696): a re-review asked for in a prose note left
     /// the reviewer's task at the earlier head, so the typed receipt at the new head was
     /// refused. The bridge refuses that note, names `--kind review`, and publishes nothing.
@@ -587,6 +670,7 @@ mod tests {
             model: "claude-opus-5-5".into(),
             runtime: "claude".into(),
             controller: seat("controller"),
+            coord: None,
             triage: false,
             land_check: None,
             handed_on: AtomicBool::default(),
@@ -663,6 +747,7 @@ mod tests {
             model: "claude-opus-5-5".into(),
             runtime: "claude".into(),
             controller: seat("controller"),
+            coord: None,
             triage: false,
             land_check: None,
             handed_on: AtomicBool::default(),
@@ -712,6 +797,7 @@ mod tests {
             model: "claude-opus-5-5".into(),
             runtime: "claude".into(),
             controller: seat("controller"),
+            coord: None,
             triage: false,
             land_check: None,
             handed_on: AtomicBool::default(),
@@ -822,6 +908,7 @@ mod tests {
             model: "claude-opus-5-5".into(),
             runtime: "claude".into(),
             controller: seat("controller"),
+            coord: None,
             triage: false,
             land_check: None,
             handed_on: AtomicBool::default(),

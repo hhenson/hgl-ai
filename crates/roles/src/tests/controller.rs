@@ -147,3 +147,90 @@ async fn a_headless_controller_turn_per_trigger_carries_runbook_and_policy() {
     assert!(!c.stdin.contains("built-in fallback"));
     stop(tx, j).await;
 }
+
+/// hgl-ai#1944: a headless controller turn never binds to an existing task tree on disk,
+/// so explicit `--repo`, `--issue` and `--head` headers on outgoing notes (such as a Land
+/// ask at a newer head or a sendback for another issue) are kept intact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_headless_controller_turn_never_binds_to_a_stale_task_tree() {
+    let h = harness();
+    let cfg = controller_config(&h);
+    let stale = "6d027623".repeat(5);
+    let fresh = "4e888802".repeat(5);
+    // Seed a stale review tree for controller on demo#1872.
+    let stale_dir = h.work().join("claude/demo-1872-review");
+    std::fs::create_dir_all(stale_dir.join("src")).unwrap();
+    let stale_task: hgl_ai_tree::TaskFile = serde_json::from_value(serde_json::json!({
+        "seat": "claude",
+        "repo": "demo",
+        "issue": 1872,
+        "review": true,
+        "head": stale,
+        "branch": "review/pr",
+        "base": "origin/main",
+        "start": stale,
+        "created_at": "20261213T000000Z",
+    }))
+    .unwrap();
+    hgl_ai_tree::write_task(&stale_dir, &stale_task).unwrap();
+
+    // Send two notes through the turn's bridge endpoint: one for demo#1872 at `fresh`,
+    // and one for another issue demo#999.
+    let send = |to: &str, kind: &str, issue: u64, head: &str, body: &str| {
+        format!(
+            r#"bash -c 'exec 3<>"/dev/tcp/${{HGL_AI_NOTE_ENDPOINT%:*}}/${{HGL_AI_NOTE_ENDPOINT#*:}}" || exit 1
+printf "{{\"token\":\"%s\",\"draft\":{{\"to\":\"{to}\",\"kind\":\"{kind}\",\"repo\":\"demo\",\"issue\":{issue},\"head\":\"{head}\",\"body\":\"{body}\"}}}}\n" "$HGL_AI_NOTE_TOKEN" >&3
+read -r reply <&3; case $reply in *\"ok\"*) ;; *) echo "$reply" >&2; exit 1;; esac'"#
+        )
+    };
+    let script = format!(
+        "{} && {} && cat '{}'",
+        send(
+            "w1",
+            "sendback",
+            1872,
+            &fresh,
+            &format!("[claude] Sendback at {fresh}"),
+        ),
+        send("w1", "closed", 999, &fresh, "[claude] Closed demo#999"),
+        fixture("codex-ok.jsonl"),
+    );
+    h.script("codex", &script);
+    let (tx, j) = h.start_with(&cfg, &["claude"]);
+
+    let mut receipt = Note::new(
+        seat("r1"),
+        seat("claude"),
+        Kind::Receipt,
+        format!(r#"{{"repo":"demo","pr":1872,"head":"{fresh}","verdict":"clean"}}"#),
+    );
+    receipt.repo = Some("demo".into());
+    receipt.issue = 1872;
+    receipt.head = Some(fresh.clone());
+    let id = h.bus.push("claude", receipt);
+    h.bus.wait_events(id, &[Ev::Ack]).await;
+
+    let calls = h.calls("codex");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0].cwd,
+        h.work().join("claude/_inbox").display().to_string(),
+        "controller turn must run in _inbox, never in a stale task tree"
+    );
+    let sent = h.bus.sent();
+    let sendback = sent
+        .iter()
+        .find(|n| n.kind == Kind::Sendback)
+        .expect("sendback sent");
+    assert_eq!(sendback.repo.as_deref(), Some("demo"));
+    assert_eq!(sendback.issue, 1872);
+    assert_eq!(sendback.head.as_deref(), Some(fresh.as_str()));
+    let closed = sent
+        .iter()
+        .find(|n| n.kind == Kind::Closed)
+        .expect("closed sent");
+    assert_eq!(closed.repo.as_deref(), Some("demo"));
+    assert_eq!(closed.issue, 999);
+    assert_eq!(closed.head.as_deref(), Some(fresh.as_str()));
+    stop(tx, j).await;
+}

@@ -465,26 +465,71 @@ static SIGNED: LazyLock<Regex> = LazyLock::new(|| {
         .unwrap()
 });
 
+/// The standing `Ready` comment at `head`, walked in creation order with the same
+/// clearing rules as [`ready_mark`] (hgl-ai#1945).
+pub fn standing_ready<'a>(comments: &'a [Comment], head: &str) -> Option<&'a Comment> {
+    let mut notes: Vec<(&'a Comment, NoteState, Option<&str>)> = comments
+        .iter()
+        .filter_map(|c| {
+            let first = c.body.lines().next()?.trim();
+            Some((c, note_line(first)?, declared_head(first)))
+        })
+        .collect();
+    notes.sort_by(|a, b| {
+        let ta = chrono::DateTime::parse_from_rfc3339(&a.0.created_at)
+            .ok()
+            .map(|t| t.with_timezone(&chrono::Utc));
+        let tb = chrono::DateTime::parse_from_rfc3339(&b.0.created_at)
+            .ok()
+            .map(|t| t.with_timezone(&chrono::Utc));
+        match (ta, tb) {
+            (Some(ta), Some(tb)) => ta.cmp(&tb),
+            _ => a.0.created_at.cmp(&b.0.created_at),
+        }
+    });
+    let mut standing = None;
+    for (comment, st, declared) in notes {
+        let at_head = declared.is_some_and(|d| names_head(d, head));
+        let keeps = match st {
+            NoteState::Ready if at_head && declared.is_some_and(|d| d.len() >= READY_HEAD_MIN) => {
+                standing = Some(comment);
+                continue;
+            }
+            NoteState::Approved => declared.is_none() || at_head,
+            _ => false,
+        };
+        if !keeps {
+            standing = None;
+        }
+    }
+    standing
+}
+
+/// The seat that signed a `Ready` comment as `[runtime] (seat)` or `[runtime] (worker N)`.
+pub fn ready_signer(comment: &Comment) -> Option<String> {
+    let first = comment.body.lines().next().unwrap_or("").trim();
+    if !NOTE_LINE
+        .captures(first)
+        .is_some_and(|m| m[1].eq_ignore_ascii_case("ready"))
+    {
+        return None;
+    }
+    let m = SIGNED.captures(first)?;
+    match (m.get(1), m.get(2)) {
+        (Some(n), _) => Some(format!("w{}", n.as_str())),
+        (None, Some(s)) => Some(s.as_str().to_ascii_lowercase()),
+        _ => None,
+    }
+}
+
 /// Seats that signed a `Ready` comment as `[runtime] (seat)` or `[runtime] (worker N)`.
 pub fn ready_signers(comments: &[Comment]) -> Vec<String> {
     let mut out = Vec::new();
     for c in comments {
-        let first = c.body.lines().next().unwrap_or("").trim();
-        if !NOTE_LINE
-            .captures(first)
-            .is_some_and(|m| m[1].eq_ignore_ascii_case("ready"))
+        if let Some(seat) = ready_signer(c)
+            && !out.contains(&seat)
         {
-            continue;
-        }
-        if let Some(m) = SIGNED.captures(first) {
-            let seat = match (m.get(1), m.get(2)) {
-                (Some(n), _) => format!("w{}", n.as_str()),
-                (None, Some(s)) => s.as_str().to_ascii_lowercase(),
-                _ => continue,
-            };
-            if !out.contains(&seat) {
-                out.push(seat);
-            }
+            out.push(seat);
         }
     }
     out

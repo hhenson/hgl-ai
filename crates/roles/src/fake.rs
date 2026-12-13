@@ -63,6 +63,7 @@ type BuildEntries = HashMap<String, Vec<(u64, Vec<u8>)>>;
 struct Inner {
     queues: Mutex<HashMap<Seat, VecDeque<Queued>>>,
     notify: Notify,
+    settled_notify: Notify,
     sent: Mutex<Vec<Note>>,
     sent_ids: Mutex<std::collections::HashSet<String>>,
     /// Every `send_with_id` attempt (message id, note) in call order, including retries.
@@ -730,6 +731,17 @@ impl FakeBus {
             .map(|(_, e)| e.clone())
             .filter(|e| *e != Ev::Progress)
             .collect()
+    }
+
+    #[cfg(feature = "integration-tests")]
+    pub async fn wait_events(&self, seq: u64, want: &[Ev]) {
+        loop {
+            let notified = self.0.settled_notify.notified();
+            if self.events(seq) == want {
+                return;
+            }
+            notified.await;
+        }
     }
 
     #[cfg(feature = "integration-tests")]
@@ -1765,6 +1777,7 @@ pub struct FakeDelivery {
 impl FakeDelivery {
     fn record(&self, e: Ev) {
         g(&self.bus.0.events).push((self.seq, e));
+        self.bus.0.settled_notify.notify_waiters();
     }
 }
 

@@ -1340,3 +1340,155 @@ read -r reply <&3; case $reply in *\"ok\"*) ;; *) echo "$reply" >&2; exit 1;; es
         stop(tx, j).await;
     }
 }
+
+/// hgl-ai#1945: an implementor turn that pushes its branch and posts a Ready comment on
+/// the PR without sending a handoff note delivers that Ready to the controller at turn
+/// end (across runtimes), or fails naming the missing send if publication fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_turn_that_posts_ready_on_pr_without_note_delivers_it_or_fails_naming_send() {
+    type ReadyQuery = (String, String, String, String);
+    struct ReadyOnPr {
+        pr: u64,
+        asked: Arc<std::sync::Mutex<Vec<ReadyQuery>>>,
+    }
+    impl crate::IssueTitle for ReadyOnPr {
+        fn issue_title(&self, _: &str, issue: u64) -> Result<String, String> {
+            Ok(format!("issue-{issue}"))
+        }
+        fn posted_ready(
+            &self,
+            repo: &str,
+            branch: &str,
+            head: &str,
+            seat: &str,
+            since: &str,
+        ) -> Result<Option<crate::PostedReady>, String> {
+            assert!(
+                chrono::DateTime::parse_from_rfc3339(since).is_ok(),
+                "expected RFC 3339 timestamp, got {since:?}"
+            );
+            self.asked.lock().unwrap().push((
+                repo.to_string(),
+                branch.to_string(),
+                head.to_string(),
+                seat.to_string(),
+            ));
+            Ok(Some(crate::PostedReady {
+                pr: self.pr,
+                head: head.to_string(),
+            }))
+        }
+    }
+
+    let push_and = |fixture_name: &str| {
+        format!(
+            "echo done > work.txt && git add work.txt && git commit -q -m work && \
+             git push -q origin HEAD && cat '{}'",
+            fixture(fixture_name)
+        )
+    };
+
+    // 1. Claude turn pushes and posts Ready on PR #1943, sends no note -> bridge delivers
+    //    Kind::Ready and the turn finishes clean.
+    {
+        let mut h = harness();
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        h.title = Arc::new(ReadyOnPr {
+            pr: 1943,
+            asked: asked.clone(),
+        });
+        h.cfg.seats[0].binding = h.cfg.seats[1].binding.clone();
+        h.cfg.seats[0].fallback.clear();
+        h.script("claude", &push_and("claude-ok.jsonl"));
+        let (tx, j) = h.start(&["w1"]);
+        let a = h.bus.push("w1", note(Kind::Assign, "w1", 1941, "Work"));
+        h.bus.wait_events(a, &[Ev::Ack]).await;
+        assert!(
+            h.bus.failed_events().is_empty(),
+            "unexpected failure: {:?}",
+            h.bus.failed_events()
+        );
+        let ready: Vec<_> = h
+            .bus
+            .sent()
+            .into_iter()
+            .filter(|n| n.kind == Kind::Ready)
+            .collect();
+        assert_eq!(ready.len(), 1, "expected bridge-sent Ready: {ready:?}");
+        let sent = &ready[0];
+        let pushed_head = asked.lock().unwrap()[0].2.clone();
+        assert_eq!(sent.sender, seat("w1"));
+        assert_eq!(sent.recipient, seat("claude"));
+        assert_eq!(sent.repo.as_deref(), Some("demo"));
+        assert_eq!(sent.issue, 1941);
+        assert_eq!(sent.head.as_deref(), Some(pushed_head.as_str()));
+        assert!(sent.body.contains("demo#1943"), "{}", sent.body);
+        assert!(sent.body.contains(&pushed_head), "{}", sent.body);
+        assert!(sent.ready_authors.is_some());
+        stop(tx, j).await;
+    }
+
+    // 2. When publishing that missing Ready note fails, the turn fails explicitly naming
+    //    the PR, head, and failed Ready send.
+    {
+        let mut h = harness();
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        h.title = Arc::new(ReadyOnPr {
+            pr: 1943,
+            asked: asked.clone(),
+        });
+        h.cfg.seats[0].binding = h.cfg.seats[1].binding.clone();
+        h.cfg.seats[0].fallback.clear();
+        h.script("claude", &push_and("claude-ok.jsonl"));
+        h.bus.fail_sends(Kind::Ready, 1);
+        let (tx, j) = h.start(&["w1"]);
+        let a = h.bus.push("w1", note(Kind::Assign, "w1", 1942, "Work"));
+        h.bus.wait_events(a, &[Ev::Ack]).await;
+        let pushed_head = asked.lock().unwrap()[0].2.clone();
+        let failed = h.bus.failed_events();
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        match &failed[0].ending {
+            Some(hgl_ai_proto::EventEnding::Crashed {
+                exit: None,
+                why: Some(why),
+            }) => {
+                assert!(
+                    why.contains("demo#1943")
+                        && why.contains(&pushed_head[..8])
+                        && why.contains("Ready handoff note failed"),
+                    "failure should name PR, head, and missing send: {why}"
+                );
+            }
+            other => panic!("unexpected ending: {other:?}"),
+        }
+        stop(tx, j).await;
+    }
+
+    // 3. Non-Claude (Codex) turns also deliver a posted Ready comment at turn end.
+    {
+        let mut h = harness();
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        h.title = Arc::new(ReadyOnPr {
+            pr: 1944,
+            asked: asked.clone(),
+        });
+        h.script("codex", &push_and("codex-ok.jsonl"));
+        let (tx, j) = h.start(&["w1"]);
+        let a = h.bus.push("w1", note(Kind::Assign, "w1", 1945, "Work"));
+        h.bus.wait_events(a, &[Ev::Ack]).await;
+        assert!(h.bus.failed_events().is_empty());
+        let ready: Vec<_> = h
+            .bus
+            .sent()
+            .into_iter()
+            .filter(|n| n.kind == Kind::Ready)
+            .collect();
+        assert_eq!(ready.len(), 1, "codex turn should also deliver Ready");
+        assert_eq!(ready[0].issue, 1945);
+        assert_eq!(
+            ready[0].head.as_deref(),
+            Some(asked.lock().unwrap()[0].2.as_str())
+        );
+        stop(tx, j).await;
+    }
+}

@@ -275,6 +275,10 @@ impl Service {
             target: Target::Inbox,
             create: None,
         };
+        // Controller turns are always inbox turns, never bound to a task tree (hgl-ai#1944).
+        if seat.role == Role::Controller {
+            return inbox;
+        }
         let Some(task) = n.task() else { return inbox };
         let tree = |review| Target::Tree {
             task: task.clone(),
@@ -1050,6 +1054,9 @@ impl<B: BusApi> Execution<'_, B> {
             Ok(controller) => controller,
             Err(e) => return Outcome::PrepFailed(format!("github.controller: {e}")),
         };
+        let coord = Seat::new(&self.cfg.github.coord_seat)
+            .ok()
+            .filter(|coord| !coord.is_reserved() && *coord != controller_seat);
         let turn_send = crate::note_send::TurnContext {
             seat: name.clone(),
             task: file.clone(),
@@ -1060,6 +1067,7 @@ impl<B: BusApi> Execution<'_, B> {
             model: r.model.clone(),
             runtime: r.runtime.as_str().to_string(),
             controller: controller_seat,
+            coord,
             land_check: self.land_check.clone(),
             triage: seat.config().role == Role::Triage,
             handed_on: Default::default(),
@@ -1085,6 +1093,17 @@ impl<B: BusApi> Execution<'_, B> {
         // A previous turn's audit lines must never be read as this turn's actions.
         record::reset_audit(&dir);
         let before = if added_author { clean_head(&cwd) } else { None };
+        let turn_started = chrono::Utc::now();
+        let turn_started =
+            chrono::Timelike::with_nanosecond(&turn_started, 0).unwrap_or(turn_started);
+        let latest_trigger = job
+            .notes
+            .iter()
+            .filter_map(|(_, _, n)| hgl_ai_proto::parse_stamp(&n.created_at))
+            .max();
+        let ready_since = latest_trigger
+            .map_or(turn_started, |t| t.max(turn_started))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         // Running from here: the task is valid, its tree ready and its lock ours (hgl-ai#173).
         let _running = self.host.mark_turn(
             &job.seat,
@@ -1237,7 +1256,8 @@ impl<B: BusApi> Execution<'_, B> {
         draft.set_captured(captured);
         draft.add_audit(record::read_audit(&dir));
         // Tracked beside the audit, which is bounded for display (hgl-ai#1864).
-        let handed_off = turn_send.handed_on.load(Ordering::Relaxed) || record::left_pending(&dir);
+        let mut handed_off =
+            turn_send.handed_on.load(Ordering::Relaxed) || record::left_pending(&dir);
         if seat.config().headless
             && !matches!(run.ended, Ended::CannotStart(_) | Ended::SpawnFailed(_))
         {
@@ -1383,6 +1403,141 @@ impl<B: BusApi> Execution<'_, B> {
         {
             tracing::warn!(dir = %dir.display(), "saving the session id: {e}");
         }
+        // A turn that owes its task an answer (hgl-ai#1864).
+        let owes = seat.config().role == Role::Implementor
+            && matches!(job.target, Target::Tree { review: false, .. })
+            && (!job.resolved_receipts.is_empty()
+                || job
+                    .notes
+                    .iter()
+                    .any(|(_, _, n)| matches!(n.kind, Kind::Assign | Kind::Sendback)));
+        // hgl-ai#1945: if an implementor turn posted a standing Ready comment on its PR
+        // at the pushed head without sending the handoff note, send the Ready note now so
+        // it is routed instead of failing as a silent ending.
+        let mut ready_send_error: Option<String> = None;
+        if run.reaped
+            && matches!(run.ended, Ended::Exited(_))
+            && parsed.success(exited_ok)
+            && rollback_error.is_none()
+            && !handed_off
+            && job.hold.is_none()
+            && seat.config().role == Role::Implementor
+            && let (
+                Some(f),
+                Target::Tree {
+                    task,
+                    review: false,
+                },
+            ) = (file.as_ref(), &job.target)
+            && let Ok(head) = turn_send.tree_head().await
+            && turn_send.check_ready(f, &head).await.is_ok()
+            && let Some(branch) = f.branch.clone().filter(|b| !b.is_empty())
+        {
+            let lookup = self.deps.title.clone();
+            let repo = task.repo.clone();
+            let head_for_lookup = head.clone();
+            let seat_name = name.as_str().to_string();
+            let since = ready_since.clone();
+            let found = tokio::task::spawn_blocking(move || {
+                lookup.posted_ready(&repo, &branch, &head_for_lookup, &seat_name, &since)
+            })
+            .await;
+            match found {
+                Ok(Ok(Some(posted))) => {
+                    let to = self.ready_recipient(&task.repo, &turn_send.controller);
+                    let body = format!(
+                        "[{}] ({}) Ready: {}#{} at {} (family {}, model {})\n\
+                         Ready comment posted on {}#{} at {} (task #{}); handoff note sent by \
+                         bridge at turn end.",
+                        r.runtime,
+                        name,
+                        task.repo,
+                        posted.pr,
+                        posted.head,
+                        r.family,
+                        r.model,
+                        task.repo,
+                        posted.pr,
+                        posted.head,
+                        task.issue,
+                    );
+                    let draft = hgl_ai_bridge::note_send::Draft {
+                        over_cap: None,
+                        second_task: None,
+                        to,
+                        kind: Kind::Ready,
+                        priority: hgl_ai_proto::NotePriority::Normal,
+                        body,
+                        class: None,
+                        branch: None,
+                        base: None,
+                        repo: None,
+                        issue: None,
+                        head: None,
+                        from: None,
+                        review: None,
+                    };
+                    match turn_send
+                        .publish_for_task(self.bus, Some(f), draft, None)
+                        .await
+                    {
+                        Ok(sent) => {
+                            tracing::info!(
+                                seat = %name,
+                                task = %task,
+                                pr = posted.pr,
+                                head = %posted.head,
+                                seq = sent.seq,
+                                "turn end: sent missing Ready handoff note for PR comment"
+                            );
+                            handed_off = true;
+                        }
+                        Err(e) => {
+                            ready_send_error = Some(format!(
+                                "no handoff: PR {}#{} has a Ready comment at {}, but sending the \
+                                 Ready handoff note failed: {}",
+                                task.repo,
+                                posted.pr,
+                                &posted.head[..8.min(posted.head.len())],
+                                single_line(&e, 240),
+                            ));
+                        }
+                    }
+                }
+                Ok(Ok(None)) => {}
+                Ok(Err(e)) => {
+                    tracing::warn!(
+                        seat = %name,
+                        task = %task,
+                        head = %head,
+                        error = %single_line(&e, 240),
+                        "turn end: could not check for a posted Ready comment"
+                    );
+                    if owes {
+                        ready_send_error = Some(format!(
+                            "no handoff: no handoff note was sent and checking for a posted Ready \
+                             comment at {} failed: {}",
+                            &head[..8.min(head.len())],
+                            single_line(&e, 240),
+                        ));
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        seat = %name,
+                        task = %task,
+                        "turn end: posted Ready check failed: {e}"
+                    );
+                    if owes {
+                        ready_send_error = Some(format!(
+                            "no handoff: no handoff note was sent and checking for a posted Ready \
+                             comment failed: {}",
+                            single_line(&e.to_string(), 240),
+                        ));
+                    }
+                }
+            }
+        }
         if !run.reaped {
             tracing::error!(seat = %name, "a process of the turn survived; the turn lock stays held by it");
         }
@@ -1448,13 +1603,6 @@ impl<B: BusApi> Execution<'_, B> {
             }))
         };
         // A Claude turn that ends well can still leave its task with nobody (hgl-ai#1864).
-        let owes = seat.config().role == Role::Implementor
-            && matches!(job.target, Target::Tree { review: false, .. })
-            && (!job.resolved_receipts.is_empty()
-                || job
-                    .notes
-                    .iter()
-                    .any(|(_, _, n)| matches!(n.kind, Kind::Assign | Kind::Sendback)));
         let silent = (hgl_ai_bridge::adapter::leaves_background_tasks(r.runtime) && !handed_off)
             .then(|| silent_ending(owes, &run.stderr_tail))
             .flatten();
@@ -1485,10 +1633,15 @@ impl<B: BusApi> Execution<'_, B> {
             Ended::Exited(_) if rollback_error.is_some() => {
                 Outcome::PrepFailed(rollback_error.unwrap())
             }
-            Ended::Exited(_) if parsed.success(exited_ok) => match silent {
-                Some(why) => fail(why.into(), Ending::NoHandoff { why: why.into() }, None),
-                None => Outcome::Clean,
-            },
+            Ended::Exited(_) if parsed.success(exited_ok) => {
+                if let Some(why) = ready_send_error {
+                    fail(why.clone(), Ending::NoHandoff { why }, None)
+                } else if let Some(why) = silent {
+                    fail(why.into(), Ending::NoHandoff { why: why.into() }, None)
+                } else {
+                    Outcome::Clean
+                }
+            }
             Ended::Exited(code) if quota => {
                 // A vendor rate limit is a passing cause when a written rule says so;
                 // otherwise the refusal keeps today's fallback path (until hgl-ai#1028).
@@ -1531,6 +1684,19 @@ impl<B: BusApi> Execution<'_, B> {
                 )
             }
         }
+    }
+
+    /// The recipient for a turn-end Ready note: the coordinator when `repo` routes
+    /// notes automatically, otherwise the controller (matching `routing::redirect`).
+    fn ready_recipient(&self, repo: &str, controller: &Seat) -> Seat {
+        if self.cfg.github.routes_notes(repo)
+            && let Ok(coord) = Seat::new(&self.cfg.github.coord_seat)
+            && !coord.is_reserved()
+            && coord != *controller
+        {
+            return coord;
+        }
+        controller.clone()
     }
 
     /// The rule a passing cause is retried by, if the configuration writes one
@@ -2081,5 +2247,107 @@ mod tests {
         assert_eq!(seq, 5);
         assert_eq!(branch, "current");
         assert_eq!(verdict_heads, ["b".repeat(40), "a".repeat(40)]);
+    }
+
+    /// hgl-ai#1944: controller turns are never bound to a task tree, even when a stale
+    /// review or implementor tree exists on disk or an assign/review note arrives.
+    #[test]
+    fn controller_turns_always_plan_for_inbox_even_with_existing_task_trees() {
+        struct NoPulls;
+        impl hgl_ai_tree::clean::GitHubPulls for NoPulls {
+            fn pulls_with(&self, _: &str, _: &str) -> Option<Vec<hgl_ai_tree::clean::Pull>> {
+                None
+            }
+            fn pr_state(&self, _: &str, _: u64) -> Option<hgl_ai_tree::clean::PrState> {
+                None
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = hgl_ai_tree::Layout::new(tmp.path().to_path_buf()).unwrap();
+        let cfg = Config::new("h");
+        let trees = hgl_ai_tree::Trees::with(layout, "h", &cfg.github, hgl_ai_tree::Git::default());
+        let task = TaskKey {
+            repo: "demo".into(),
+            issue: 1872,
+        };
+        let seat_cfg = |name: &str, role: Role| SeatConfig {
+            name: Seat::new(name).unwrap(),
+            role,
+            binding: hgl_ai_config::Binding {
+                profile: None,
+                runtime: Runtime::Claude,
+                family: None,
+                tier: Some(hgl_ai_proto::Tier::Frontier),
+                model: None,
+                effort: None,
+            },
+            cost: None,
+            qualities: Vec::new(),
+            fallback: Vec::new(),
+            memcap_gb: None,
+            headless: role == Role::Controller,
+        };
+        let controller = seat_cfg("controller", Role::Controller);
+        let reviewer = seat_cfg("r1", Role::Reviewer);
+        // Seed stale review and implementor task directories for controller, plus a review
+        // directory for r1, without spawning git.
+        let head = "6d027623".repeat(5);
+        for (seat_name, review) in [
+            (&controller.name, true),
+            (&controller.name, false),
+            (&reviewer.name, true),
+        ] {
+            let dir = trees.layout().task_dir(seat_name, &task, review).unwrap();
+            std::fs::create_dir_all(&dir).unwrap();
+            let file: hgl_ai_tree::TaskFile = serde_json::from_value(serde_json::json!({
+                "seat": seat_name.as_str(),
+                "repo": "demo",
+                "issue": 1872,
+                "review": review,
+                "head": head,
+                "branch": "review/pr",
+                "base": "origin/main",
+                "start": head,
+                "created_at": "20261213T000000Z",
+            }))
+            .unwrap();
+            hgl_ai_tree::write_task(&dir, &file).unwrap();
+        }
+        let svc = Service::new(
+            trees,
+            Deps {
+                closed: Arc::new(|_: &str, _: u64, _: bool| Some(false)),
+                pr: Arc::new(NoPulls),
+                title: Arc::new(|_: &str, _: u64| Ok("t".into())),
+            },
+        );
+        for kind in [
+            Kind::Note,
+            Kind::Receipt,
+            Kind::Ready,
+            Kind::Review,
+            Kind::Assign,
+        ] {
+            let mut n = Note::new(Seat::new("r1").unwrap(), controller.name.clone(), kind, "x");
+            n.repo = Some("demo".into());
+            n.issue = 1872;
+            n.head = Some("4e888802".repeat(5));
+            let plan = svc.plan(&controller, &n);
+            assert_eq!(plan.target, Target::Inbox, "controller {kind}");
+            assert!(plan.create.is_none(), "controller {kind}");
+        }
+        // Reviewers with an existing review tree still route to that tree.
+        let mut follow = Note::new(
+            controller.name.clone(),
+            reviewer.name.clone(),
+            Kind::Note,
+            "x",
+        );
+        follow.repo = Some("demo".into());
+        follow.issue = 1872;
+        assert_eq!(
+            svc.plan(&reviewer, &follow).target,
+            Target::Tree { task, review: true }
+        );
     }
 }
