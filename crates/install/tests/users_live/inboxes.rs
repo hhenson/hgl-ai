@@ -44,18 +44,6 @@ async fn no_user_sees_another_users_replies() {
                 "{who} may subscribe to {w}: {got:?}"
             );
         }
-        // Its own prefix works.
-        let probe = if who == "hub-slack" {
-            "$JS.API.STREAM.INFO.KV_HGL_SLACK"
-        } else {
-            "$JS.API.INFO"
-        };
-        let r = c.request(probe, "".into()).await.unwrap();
-        assert!(
-            !String::from_utf8_lossy(&r.payload).contains("\"error\""),
-            "{who}: {:?}",
-            r.payload
-        );
         spies.push((who, c, subs));
     }
 
@@ -70,9 +58,22 @@ async fn no_user_sees_another_users_replies() {
         let m = seat_bus.state_get("mode").await.unwrap().unwrap();
         assert_eq!(m.value, SECRET);
     }
-    for (who, _c, subs) in &mut spies {
-        for sub in subs {
-            sub.drain().await.unwrap();
+    for (who, c, subs) in spies {
+        // A round trip on this connection follows all the reads above.
+        // Closing the receivers still leaves any queued replies to inspect.
+        let probe = if who == "hub-slack" {
+            "$JS.API.STREAM.INFO.KV_HGL_SLACK"
+        } else {
+            "$JS.API.INFO"
+        };
+        let r = c.request(probe, "".into()).await.unwrap();
+        assert!(
+            !String::from_utf8_lossy(&r.payload).contains("\"error\""),
+            "{who}: {:?}",
+            r.payload
+        );
+        for mut sub in subs {
+            sub.unsubscribe().await.unwrap();
             assert!(sub.next().await.is_none(), "{who} saw a reply");
         }
     }
@@ -88,7 +89,8 @@ async fn no_user_sees_another_users_replies() {
     s.flush().await.unwrap();
     let got = refusals(&mut rx, 1).await;
     assert!(got.iter().any(|e| e.contains(&into)), "{got:?}");
-    own.drain().await.unwrap();
+    c.request("$JS.API.INFO", "".into()).await.unwrap();
+    own.unsubscribe().await.unwrap();
     assert!(own.next().await.is_none(), "the forged reply arrived");
 
     // A client on the shared `_INBOX` (one that predates this) gets no replies.

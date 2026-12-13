@@ -365,16 +365,16 @@ async fn the_viewer_sees_no_other_clients_replies() {
             .await
             .unwrap();
     }
-    for sub in [&mut spy, &mut all] {
-        sub.drain().await.unwrap();
-        assert!(sub.next().await.is_none(), "the viewer saw a reply");
-    }
-    // Its own prefix works.
+    // Its own prefix works. Use that round trip to fence the earlier reads.
     let r = v
         .request("$JS.API.STREAM.INFO.KV_HGL_HOSTS", "".into())
         .await
         .unwrap();
     assert!(String::from_utf8_lossy(&r.payload).contains("KV_HGL_HOSTS"));
+    for sub in [&mut spy, &mut all] {
+        sub.unsubscribe().await.unwrap();
+        assert!(sub.next().await.is_none(), "the viewer saw a reply");
+    }
 }
 
 /// Create a writable scratch directory under `$TMPDIR` with a wrapper Vitest config so
