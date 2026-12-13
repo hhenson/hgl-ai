@@ -4301,6 +4301,21 @@ const PUBLISHING: &str = "publishing";
 /// under the same retention limit as a run with a summary.
 const PUBLISHED: &str = "published";
 
+/// Run the real publication path with a lane that has lost its sleep lease.
+#[cfg(feature = "integration-tests")]
+pub async fn retry_after_expiry_fixture(
+    bus: &Bus,
+    lane: &Lane,
+    job: &BuildJob,
+    s: &Summary,
+    seq: u64,
+) -> bool {
+    matches!(
+        finish(bus, lane, job, s, &Cancel::default(), seq).await,
+        Settlement::Retry
+    )
+}
+
 /// Keep the summary (log directory first, then a gate build's verdict, then the hub) and
 /// send the receipts. A local save failure alone must not discard the in-memory
 /// result. After the first receipt the hub also has a copy for recovery.
@@ -4352,6 +4367,19 @@ async fn finish(
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
         pause = (pause * 2).clamp(Duration::from_secs(1), Duration::from_secs(30));
+        // Expiry can make the wake check fail permanently. Save the steps
+        // before that wait, even when this incarnation can no longer publish.
+        // Redelivery rechecks ownership and applies any stop to the backup.
+        if !saved && !sealed && lane.sleep_grace.is_some() {
+            match store::stage_candidate(bus, job, seq, s).await {
+                Ok(()) => saved = true,
+                Err(e) if transient(&e) => {
+                    tracing::warn!("staging {} before wake: {e}; retrying", s.id);
+                    continue;
+                }
+                Err(e) => return Settlement::Lost(format!("staging result before wake: {e}")),
+            }
+        }
         // The verdict before the final run: a requester that sees the run ended finds its
         // verdict written (or refused).
         if !lane.await_wake(bus, cancel).await {

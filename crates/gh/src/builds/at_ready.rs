@@ -589,26 +589,20 @@ async fn cancel_obsolete<P: Ports>(at: &Look<'_, P>) -> Result<()> {
                 if current.open != pull.open || current.head != pull.head {
                     return Ok(());
                 }
-                let marked = if !d.sent {
+                if !d.sent {
+                    // A landing (including an older client) must see a sent
+                    // Ready job. If we die before the run CAS, a resumed
+                    // Ready still checks for the note and sends the same ID.
                     d.sent = true;
-                    Some(save_dispatch(at.bus, &dispatch_key, &d, fence, None).await?)
-                } else {
-                    None
-                };
+                    d.recover_send = true;
+                    save_dispatch(at.bus, &dispatch_key, &d, fence, None).await?;
+                }
                 let reason =
                     moved.then(|| format!("superseded by a Ready at {}", &pull.head[..12]));
-                let result =
-                    store::cancel(at.bus, &id, reason.as_deref(), |run| ready_run(&d, run))
-                        .await
-                        .map(drop)
-                        .map_err(super::store_err);
-                if result.is_err()
-                    && let Some(rev) = marked
-                {
-                    d.sent = false;
-                    save_dispatch(at.bus, &dispatch_key, &d, rev, None).await?;
-                }
-                result
+                store::cancel(at.bus, &id, reason.as_deref(), |run| ready_run(&d, run))
+                    .await
+                    .map(drop)
+                    .map_err(super::store_err)
             }
             .await;
             if let Err(e) = result {

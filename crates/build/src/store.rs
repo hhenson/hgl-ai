@@ -370,6 +370,25 @@ fn candidate_key(seq: u64) -> String {
     format!("completion.pending.{seq}")
 }
 
+/// A delivery-bound backup only. A later stop still applies to these steps.
+pub(crate) async fn stage_candidate(
+    bus: &Bus,
+    job: &BuildJob,
+    seq: u64,
+    result: &Summary,
+) -> Result<(), StoreError> {
+    let candidate = BuildCompletion {
+        v: BUILD_COMPLETION_VERSION,
+        delivery: seq,
+        job: job.clone(),
+        summary: bounded(result),
+    };
+    candidate.check().map_err(StoreError::Other)?;
+    let bytes = serde_json::to_vec(&candidate).map_err(|e| StoreError::Other(e.to_string()))?;
+    bus.build_put(&candidate_key(seq), &bytes).await?;
+    Ok(())
+}
+
 /// Retire the temporary copy before acknowledging the delivery, including
 /// a replay that recovered a local summary or an already terminal run.
 pub(crate) async fn retire_candidate(bus: &Bus, seq: u64) -> Result<(), StoreError> {
@@ -427,16 +446,7 @@ pub async fn begin_publication(
         // A stop already owns the run revision. It needs the same durable
         // fallback as an ordinary publication if the local save failed.
         if !saved {
-            let candidate = BuildCompletion {
-                v: BUILD_COMPLETION_VERSION,
-                delivery: seq,
-                job: job.clone(),
-                summary: bounded(resolved.as_ref().unwrap_or(result)),
-            };
-            candidate.check().map_err(StoreError::Other)?;
-            let bytes =
-                serde_json::to_vec(&candidate).map_err(|e| StoreError::Other(e.to_string()))?;
-            bus.build_put(&candidate_key(seq), &bytes).await?;
+            stage_candidate(bus, job, seq, resolved.as_ref().unwrap_or(result)).await?;
         }
         if resolved.is_none() {
             run.reason = Some(FINISHING.into());

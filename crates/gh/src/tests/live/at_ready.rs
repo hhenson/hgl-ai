@@ -1024,6 +1024,38 @@ async fn queued_unsent(t: &Rig) -> (String, Fixture) {
 }
 
 #[tokio::test]
+async fn restart_between_the_adoption_fence_and_cancellation_recovers_the_send() {
+    let Some(t) = Rig::start().await else { return };
+    let (key, moved) = queued_unsent(&t).await;
+    let intent = async || {
+        serde_json::from_str::<serde_json::Value>(
+            &t.r.b.state_get(&key).await.unwrap().unwrap().value,
+        )
+        .unwrap()
+    };
+    let id = intent().await["asked"]["id"].as_str().unwrap().to_owned();
+    let pause =
+        t.r.b
+            .pause_write_fixture(&hgl_ai_proto::build::run_key(&id), 0);
+    tokio::select! {
+        _ = pause.wait() => {}
+        () = t.look(&moved) => panic!("look missed the cancellation barrier"),
+    }
+    assert_eq!(intent().await["sent"], true);
+    assert!(t.jobs().await.is_empty());
+    let restored = t.forge(&t.r.head, &t.r.m1);
+    t.clock.advance(TimeDelta::seconds(61));
+    t.look(&restored).await;
+    t.look(&restored).await;
+    let jobs = t.jobs().await;
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].0.id, id);
+    assert!(jobs[0].0.at_ready && queued(&jobs[0].1));
+    assert!(intent().await.get("recover_send").is_none());
+    t.r.stop().await;
+}
+
+#[tokio::test]
 async fn restoring_the_head_after_the_dispatch_fence_spares_its_job() {
     let Some(t) = Rig::start().await else { return };
     let (key, fx) = queued_unsent(&t).await;

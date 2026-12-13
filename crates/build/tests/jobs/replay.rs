@@ -306,10 +306,24 @@ async fn a_handoff_during_publication_retires_the_old_delivery() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stop_winning_with_no_local_progress_or_summary_replays_the_failed_gate() {
+    stopped_gate_replay(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_expired_sleep_lease_and_refused_local_writes_preserve_the_failed_gate() {
+    stopped_gate_replay(true).await;
+}
+
+async fn stopped_gate_replay(expired: bool) {
     use hgl_ai_proto::build::{
         BuildCompletion, StepStatus, StepSummary, VerdictValue, VerdictWord,
     };
-    let Some(mut r) = Rig::start().await else {
+    let Some(mut r) = Rig::start_with(Opts {
+        can_sleep: expired,
+        ..Default::default()
+    })
+    .await
+    else {
         return;
     };
     r.halt().await;
@@ -333,19 +347,50 @@ async fn a_stop_winning_with_no_local_progress_or_summary_replays_the_failed_gat
     run.checkout_sha = Some(job.head.clone());
     run.tree = Some("a".repeat(40));
     run.steps.push(StepSummary::new("check", StepStatus::Fail));
-    let result = store::begin_publication(&r.bus, &job, d.seq, &run, false)
-        .await
-        .unwrap()
-        .unwrap();
+    let dir = r.lane.logs.join(&job.id);
+    run.ended_at = Some("20261213T080008Z".into());
+    let result = hgl_ai_build::driver::cancelled(run.clone(), reason);
+    if expired {
+        // The old lane has lost its lease. Neither local write works.
+        use hgl_ai_bus::power::PowerEvent;
+        assert!(matches!(
+            r.lane.power_event(&r.bus, PowerEvent::Heartbeat).await,
+            Err(hgl_ai_bus::BusError::LeaseLost { .. })
+        ));
+        std::fs::create_dir_all(dir.join("summary.json.tmp")).unwrap();
+        std::fs::write(dir.join("request.json"), serde_json::to_vec(&job).unwrap()).unwrap();
+        std::fs::create_dir(dir.join("status.json.tmp")).unwrap();
+        assert!(store::write_status(&dir, &run).is_err());
+        assert!(service::retry_after_expiry_fixture(&r.bus, &r.lane, &job, &run, d.seq).await);
+        assert!(store::cancelling(
+            &store::run_get(&r.bus, &job.id).await.unwrap().unwrap()
+        ));
+        assert!(
+            store::completion_result(&r.bus, &r.lane.label, &job, d.seq)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        std::fs::remove_dir(dir.join("summary.json.tmp")).unwrap();
+        std::fs::remove_dir(dir.join("status.json.tmp")).unwrap();
+    } else {
+        assert_eq!(
+            store::begin_publication(&r.bus, &job, d.seq, &run, false)
+                .await
+                .unwrap()
+                .unwrap(),
+            result
+        );
+    }
     let key = format!("completion.pending.{}", d.seq);
     let staged: BuildCompletion =
         serde_json::from_slice(&r.bus.build_get(&key).await.unwrap().unwrap().value).unwrap();
-    assert_eq!(staged.summary, result);
+    assert_eq!(staged.summary, if expired { run } else { result.clone() });
     assert_eq!(result.reason.as_deref(), Some(reason));
     assert_eq!(result.status, BuildStatus::Fail);
     // Crash before the verdict. The restarted owner can save locally.
-    let dir = r.lane.logs.join(&job.id);
-    assert!(!dir.exists());
+    assert!(!dir.join(store::SUMMARY_FILE).exists());
+    assert!(!dir.join("status.json").exists());
     d.nak(Duration::ZERO).await.unwrap();
     let (stop, svc) = r.second();
     r.stop = stop;

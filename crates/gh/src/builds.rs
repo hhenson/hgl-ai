@@ -86,6 +86,10 @@ impl Asked {
 struct Dispatch {
     asked: Asked,
     sent: bool,
+    /// Cancellation fenced an unsent Ready job against landing adoption.
+    /// Until the run is cancelled a Ready retry must still verify delivery.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    recover_send: bool,
     #[serde(default)]
     exhausted: bool,
     #[serde(default)]
@@ -998,6 +1002,7 @@ async fn pending_legacy(
                         why: String::new(),
                     },
                     sent: true,
+                    recover_send: false,
                     exhausted: false,
                     pr: Some(job.issue),
                     name: job.verdict,
@@ -1316,12 +1321,19 @@ async fn resolve(
                     expected: revision,
                 }));
             }
-            if !d.sent && !moved && matches!(requests, Requests::InspectAhead) {
+            // A running job already proves delivery. A landing waits for
+            // it without taking over the coordinator's dispatch.
+            let unsent = !d.sent
+                || d.recover_send
+                    && run
+                        .as_ref()
+                        .is_some_and(|s| s.status == BuildStatus::Queued);
+            if unsent && !moved && matches!(requests, Requests::InspectAhead) {
                 // Recover by the same ID even if the builder is still live.
                 // dispatch() checks whether the publish actually made it.
                 return Ok(VerdictState::Missing(None));
             }
-            if !d.sent
+            if unsent
                 && !moved
                 && let Some(builds) = builds
             {
@@ -1369,6 +1381,7 @@ async fn resolve(
                     d.ahead_priority = job.at_ready;
                 }
                 d.sent = true;
+                d.recover_send = false;
                 save_dispatch(bus, pair, &d, revision, lock).await?;
                 return Ok(VerdictState::Building(d.asked.report()));
             }
@@ -1379,6 +1392,7 @@ async fn resolve(
                     let promoted = Dispatch {
                         asked: d.asked.clone(),
                         sent: true,
+                        recover_send: false,
                         exhausted: false,
                         pr: Some(origin.pr),
                         name: Some(origin.name.into()),
@@ -1527,6 +1541,7 @@ async fn resolve(
         pr: Some(w.pr),
         name: Some(w.name.into()),
         sent: false,
+        recover_send: false,
         exhausted: false,
         at_ready: builds.at_ready && !matches!(requests, Requests::Ahead(..)),
         asked_ahead: matches!(requests, Requests::Ahead(..)),

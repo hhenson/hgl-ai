@@ -608,10 +608,11 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     If a stop or publication has won the run revision, sleep grace expiry
     releases the lease and leaves the delivery in its original inbox. The result
     waits for that builder lane to resume. Only the builder can settle its steps.
-    The builder saves the result locally or, if that fails, stages the outcome
-    including any accepted stop in `completion.pending.<delivery>`. The builder
-    removes that temporary copy before acknowledging the delivery, including
-    on replay. Once publication wins the run revision, later stops are refused.
+    The builder saves the result locally or, if that fails, stages it in
+    `completion.pending.<delivery>`. A sleep-capable builder makes that backup
+    before checking for wake. Replay applies any accepted stop to the saved steps.
+    The builder removes the temporary copy before acknowledging the delivery,
+    including on replay. Once publication wins the run revision, later stops are refused.
     Use `build wait ID` for the result.
     Foreground builds stop with their turn or a signal.
     On the host that ran a foreground or native builder job, use
@@ -746,7 +747,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     with a compare-and-set before cancellation, so a takeover wins or the landing
     asks for its own job. After that fence the coordinator rechecks the PR
     head and open state before each stop. If either changes, an unsent job
-    remains recoverable under its original ID. The next look retries failed cancellations.
+    remains recoverable under its original ID. If the coordinator exits between
+    blocking adoption and stopping the run, `recover_send` tells the next Ready
+    attempt to check for the note and send it if missing.
     A builder starts the jobs it holds that are not `at_ready`
     first, so a landing's build is never behind one asked at Ready; a landing that finds
     the pair's build queued as `at_ready` cancels it and asks as its own, and waits for
