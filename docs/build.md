@@ -571,22 +571,29 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   commit the gate read, to a ready builder of the platform the name stands for (`linux`,
   `macos` or `mac`, `windows`). The gate waits while it builds, is blocked by a `fail` or
   a `not-run`, and asks again when `main` moves or the recipe changes. Dry runs only
-  read. hgl-ai runs Linux CI on pull requests and `main`; its default gate requires a
-  macOS fleet verdict unless every changed path matches `verdicts_skip_paths`.
-  An exempt car still needs its review and hosted checks. Following cars build on
-  their proposed main. Release tags (`YEAR.MONTH.COUNT`) also run macOS lint and tests (HPH,
-  2026-11-29, "only run a full set of platform builds when we do a release, and then
-  run just linux builds for normal checkins. We can enforce full platform builds on
-  our side", hgl-ai#342). Manual CI runs also include macOS. The recipe runs on
-  Linux and macOS.
+  read. On the forge, no hosted checks run; the applicable configured `[github.gate.<repo>]
+  verdicts` (unless every changed path matches `verdicts_skip_paths`) are the pull
+  request's checks, and an exempt pull request or car still needs its review
+  (`docs/roles.md` ROLE-11) and mergeability on current forge `main` (`docs/roles.md`
+  ROLE-20). Following cars build on their proposed main. Under the legacy GitHub PR gate
+  and public release workflows, `hgl-ai` runs Linux GitHub Actions CI on pull requests
+  and `main` (while release tags `YEAR.MONTH.COUNT` and manual `workflow_dispatch` CI runs
+  also include macOS lint and tests; HPH, 2026-11-29, "only run a full set of platform
+  builds when we do a release, and then run just linux builds for normal checkins. We can
+  enforce full platform builds on our side", hgl-ai#342), and the legacy GitHub `hgl-ai`
+  gate defaults to requiring a macOS fleet verdict unless every changed path matches
+  `verdicts_skip_paths` (an exempt car under that GitHub gate still needs its review and
+  hosted checks). The recipe runs on Linux and macOS.
   - **On the forge.** `hgl-ai build gate REPO PR` (and `hgl-ai build gate REPO --ahead PR...`
     for queued clean pull requests on successive projected bases) reads the repository
     through its configured `[forge]` profile with no GitHub sign-in (hgl-ai#1894), asks
     builders for every applicable verdict named in `[github.gate.<repo>] verdicts` on
     current forge `main` under the active recipe (skipping all verdicts when every changed
     path matches `verdicts_skip_paths`), and judges the resulting `HGL_VERDICTS` keys
-    (reusing a passing verdict for an identical landing merge-tree under the same recipe).
-    `hgl-ai build recipe check` verifies that the active hub recipe matches forge `main`.
+    (reusing a passing verdict for an identical landing merge-tree under the same recipe);
+    with no hosted checks on Forgejo, those configured verdicts are the pull request's
+    checks (`docs/roles.md` ROLE-20). `hgl-ai build recipe check` verifies that the active
+    hub recipe matches forge `main`.
   - The builder refuses a verdict for another platform, a job without a pull request, a
     `base` that is not a commit, one limited to some steps, or one pinned to a recipe
     revision. It merges the head onto `base`, runs the current recipe with its path
