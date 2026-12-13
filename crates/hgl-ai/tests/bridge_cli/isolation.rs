@@ -247,10 +247,14 @@ fn setup(root: &Path, url: &str, ordinary: &str, release: &str, writer: Option<&
 
 // Persist an outstanding decision with the outgoing lease and then serve it
 // through the actual replacement bridge. The outgoing connection stays live.
-async fn handoff(admin: &Bus, authority: &Bus, path: &Path, generation: u64, reload: bool) {
-    let dir = path.parent().unwrap();
-    let root = dir.parent().unwrap();
-    let mut cfg = Config::load(path).unwrap();
+async fn stage(
+    admin: &Bus,
+    authority: &Bus,
+    path: &Path,
+    generation: u64,
+    with_notice: bool,
+) -> (InboxRelease, u64) {
+    let cfg = Config::load(path).unwrap();
     let seat = cfg.controller().unwrap();
     let lock = hgl_ai_proto::seat_lock_key(&seat);
     let lease = admin.lock_acquire(&lock, "previous").await.unwrap();
@@ -264,7 +268,7 @@ async fn handoff(admin: &Bus, authority: &Bus, path: &Path, generation: u64, rel
         .await
         .unwrap()
         .seq;
-    let pending = InboxRelease {
+    let mut pending = InboxRelease {
         fence: Some(ReleaseFence {
             generation,
             lease_token: lease.record().token.clone(),
@@ -279,12 +283,54 @@ async fn handoff(admin: &Bus, authority: &Bus, path: &Path, generation: u64, rel
         .into(),
         ..Default::default()
     };
+    if with_notice {
+        let notice = hgl_ai_bus::PendingNotice {
+            id: hgl_ai_proto::dead_letter_notice_id(&seat, seq),
+            reason: hgl_ai_bus::NoticeReason::DeadLetter,
+            wait_for: [seq].into(),
+            after_seq: seq,
+            from: seat.clone(),
+            task: None,
+            body: "[bridge] Dead letter: rotation".into(),
+            created_at: chrono::Utc::now(),
+        };
+        let slot_rev = authority
+            .inbox_release_notice_put(&seat, 0, 0, &notice)
+            .await
+            .unwrap();
+        pending
+            .notices
+            .insert(notice.id.clone(), notice.meta(0, slot_rev));
+    }
     let (_, rev) = authority.inbox_release_get(&seat).await.unwrap();
     let rev = authority
         .inbox_release_update(&seat, &pending, rev)
         .await
         .unwrap();
     assert!(lease.release().await.unwrap());
+    (pending, rev)
+}
+
+async fn handoff(admin: &Bus, authority: &Bus, path: &Path, generation: u64, reload: bool) {
+    let staged = stage(admin, authority, path, generation, false).await;
+    serve(admin, authority, path, staged, reload).await;
+}
+
+async fn serve(
+    admin: &Bus,
+    authority: &Bus,
+    path: &Path,
+    (pending, rev): (InboxRelease, u64),
+    reload: bool,
+) {
+    let dir = path.parent().unwrap();
+    let root = dir.parent().unwrap();
+    let mut cfg = Config::load(path).unwrap();
+    let seat = cfg.controller().unwrap();
+    let lock = hgl_ai_proto::seat_lock_key(&seat);
+    let generation = pending.fence.as_ref().unwrap().generation;
+    let seq = *pending.decisions.keys().next().unwrap();
+    let notice = pending.notices.keys().next();
     let key = hgl_ai_bus::inbox_release_key(&seat);
     let mut changes = admin.state_watch(&[&key]).await.unwrap();
     let mut bridge = Daemon(
@@ -298,14 +344,30 @@ async fn handoff(admin: &Bus, authority: &Bus, path: &Path, generation: u64, rel
         .lines()
         .map(Result::unwrap);
     // Adoption and settlement each persist one index revision.
-    for _ in 0..2 {
+    // Notice publication and payload cleanup each persist another.
+    for _ in 0..if notice.is_some() { 4 } else { 2 } {
         assert_eq!(changes.next().await.unwrap().unwrap(), key);
     }
     let (settled, revision) = authority.inbox_release_get(&seat).await.unwrap();
     assert!(settled.is_empty());
     let fence = settled.fence.unwrap();
     assert_eq!(fence.generation, generation + 1);
-    assert_eq!(admin.inbox_settled_through(&seat).await.unwrap(), Some(seq));
+    if let Some(id) = notice {
+        let sent = admin
+            .retained_note(Some(&seat), seq + 1, id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            admin
+                .retained_note(Some(&seat), sent.seq + 1, id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    } else {
+        assert_eq!(admin.inbox_settled_through(&seat).await.unwrap(), Some(seq));
+    }
     assert!(matches!(
         admin.lock_acquire(&lock, "previous").await,
         Err(BusError::Held { .. })
@@ -348,7 +410,22 @@ async fn handoff(admin: &Bus, authority: &Bus, path: &Path, generation: u64, rel
         1,
         "{lines:?}"
     );
-    assert!(!codex_home(dir).join("prompts").exists());
+    if notice.is_some() {
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("previous release key at startup") && l.contains("used=true")),
+            "{lines:?}"
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|l| l.contains("ignoring unauthenticated inbox release")),
+            "{lines:?}"
+        );
+    } else {
+        assert!(!codex_home(dir).join("prompts").exists());
+    }
     assert!(admin.lock_get(&lock).await.unwrap().is_none());
 }
 
@@ -370,7 +447,7 @@ async fn move_back_out_move_again_then_rekey() {
             Some(&Seat::new("claude").unwrap()),
         )
         .unwrap();
-    let mut hub = start(root, &users);
+    let hub = start(root, &users);
     let admin = Bus::connect_with(&hub.url, parse_credential(&admin_key).unwrap())
         .await
         .unwrap();
@@ -408,30 +485,129 @@ async fn move_back_out_move_again_then_rekey() {
     std::fs::remove_file(&shared_release).unwrap();
 
     // Only after the rollback window closes do we change the signing key.
-    drop((authority, admin));
-    hub.inner.stop_graceful();
+    let staged = stage(&admin, &authority, &new, 7, true).await;
+    let old_public = users.get("release").unwrap().nkey.clone();
     let replacement = users
         .issue("release", HubRole::ControllerBridge, true)
         .unwrap();
-    let hub = start(root, &users);
-    let admin = Bus::connect_with(&hub.url, parse_credential(&admin_key).unwrap())
+    let new_public = &users.get("release").unwrap().nkey;
+    let conf = hub.inner.conf_path();
+    let text = std::fs::read_to_string(conf).unwrap();
+    std::fs::write(conf, text.replace(&old_public, new_public)).unwrap();
+
+    let Some(hgl_ai_bus::Credential::Nkey { seed, .. }) = parse_credential(&original).unwrap()
+    else {
+        panic!()
+    };
+    let (tx, mut disconnected) = tokio::sync::mpsc::unbounded_channel();
+    let old = async_nats::ConnectOptions::with_nkey(seed.clone())
+        .max_reconnects(0)
+        .event_callback(move |event| {
+            let tx = tx.clone();
+            async move {
+                if matches!(event, async_nats::Event::Closed) {
+                    let _ = tx.send(());
+                }
+            }
+        })
+        .connect(hub.url.clone())
         .await
         .unwrap();
-    let authority = Bus::connect_with(&hub.url, parse_credential(&replacement).unwrap())
-        .await
-        .unwrap();
+    assert!(
+        Command::new("kill")
+            .args(["-HUP", &hub.pid().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    disconnected.recv().await.unwrap();
+    let seat = retired.controller().unwrap();
+    let subject = format!(
+        "$KV.{}.{}",
+        hgl_ai_proto::KV_STATE,
+        hgl_ai_bus::inbox_release_key(&seat)
+    );
+    assert!(old.publish(subject, "stale".into()).await.is_err());
     assert!(
         Bus::connect_with(&hub.url, parse_credential(&original).unwrap())
             .await
             .is_err()
     );
-    let new = setup(
-        &root.join("private"),
-        &hub.url,
-        &ordinary,
-        &replacement,
-        Some(&writer),
-    );
-    handoff(&admin, &authority, &new, 7, false).await;
+    let current = Bus::connect_with(&hub.url, parse_credential(&replacement).unwrap())
+        .await
+        .unwrap();
+    use hgl_ai_install::Hub as _;
+    let through = hgl_ai_install::BusHub
+        .state_sequence(&retired, parse_credential(&admin_key).unwrap().unwrap())
+        .await
+        .unwrap();
+    assert!(through >= staged.1);
+    std::fs::write(&release, &replacement).unwrap();
+    let pin = hgl_ai_bus::release_pin_path(&release);
+    let meta = staged.0.notices.values().next().unwrap();
+    let read = async |bus: &Bus| {
+        let (index, rev) = bus.inbox_release_get(&seat).await.unwrap();
+        assert_eq!(rev, staged.1);
+        let (notice, slot_rev) = bus
+            .inbox_release_notice_get(&seat, meta.slot, &meta.id)
+            .await
+            .unwrap();
+        assert_eq!(slot_rev, meta.slot_rev);
+        (index, notice)
+    };
+    for third in [None, admin.nkey_public()] {
+        if let Some(key) = third {
+            std::fs::write(&pin, format!("{key} {through}")).unwrap();
+        }
+        let other = Bus::connect_with(&hub.url, parse_credential(&replacement).unwrap())
+            .await
+            .unwrap()
+            .with_release_predecessor(&release)
+            .unwrap();
+        assert_eq!(read(&other).await, (InboxRelease::default(), None));
+    }
+    std::fs::write(&pin, format!("{old_public} {through}")).unwrap();
+    let pinned = Bus::connect_with(&hub.url, parse_credential(&replacement).unwrap())
+        .await
+        .unwrap()
+        .with_release_predecessor(&release)
+        .unwrap();
+    let (index, notice) = read(&pinned).await;
+    assert_eq!(index, staged.0);
+    let notice = notice.unwrap();
+    serve(&admin, &current, &new, staged.clone(), false).await;
+    assert_eq!(pinned.release_pin_used(&seat).await.unwrap(), Some(false));
     assert!(!shared_release.exists());
+
+    // Replay as an authorized transport with the obsolete signer. Both
+    // revisions are server-assigned above the pin even with valid signatures.
+    let replay = admin.with_release_signer_seed(&seed).unwrap();
+    let (_, rev) = current.inbox_release_get(&seat).await.unwrap();
+    let (_, slot_rev) = current.inbox_release_notice_state(&seat, 0).await.unwrap();
+    assert!(
+        replay
+            .inbox_release_notice_put(&seat, 0, slot_rev, &notice)
+            .await
+            .unwrap()
+            > through
+    );
+    assert!(
+        replay
+            .inbox_release_update(&seat, &staged.0, rev)
+            .await
+            .unwrap()
+            > through
+    );
+    assert_eq!(
+        pinned.inbox_release_get(&seat).await.unwrap().0,
+        InboxRelease::default()
+    );
+    assert!(
+        pinned
+            .inbox_release_notice_get(&seat, 0, &notice.id)
+            .await
+            .unwrap()
+            .0
+            .is_none()
+    );
 }

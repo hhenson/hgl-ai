@@ -43,7 +43,7 @@ pub trait Hub {
             let hub = connect_as(cfg, Some(admin)).await?;
             let stream = hub
                 .js
-                .get_stream(format!("KV_{}", hgl_ai_bus::KV_STATE))
+                .get_stream(format!("KV_{KV_STATE}"))
                 .await
                 .map_err(|e| e.to_string())?;
             Ok(stream.cached_info().state.last_sequence)

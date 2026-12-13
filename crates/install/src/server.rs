@@ -1106,10 +1106,21 @@ pub async fn user_add_for_seat(
     }
     let (_registry, cfg, srv, data_dir, mut reg) = locked_for_change(sys)?;
     let env = sys.env();
+    // Fail before rotating if the administrator cannot read the cutoff.
     let predecessor = reg
         .get(name)
         .filter(|u| rotate && nkey.is_none() && role == Role::ControllerBridge && u.role == role)
-        .map(|u| u.nkey.clone());
+        .filter(|_| !sys.dry_run() && srv.auth == HubAuth::Users)
+        .map(|u| -> Result<_> {
+            let path = users::cred_path(&env.config_dir(), &format!("{}-admin", cfg.host));
+            let admin = token::read_credential(sys, &path)?
+                .filter(|c| c.role() == Some("admin"))
+                .ok_or_else(|| {
+                    other("release rotation needs the hub admin credential for its pin")
+                })?;
+            Ok((u.nkey.clone(), admin))
+        })
+        .transpose()?;
     let cred = match nkey {
         Some(k) => {
             if matches!(role, Role::ScreenRules | Role::PrecheckRules)
@@ -1174,19 +1185,22 @@ pub async fn user_add_for_seat(
     reg.save(sys, &data_dir)?;
     let applied = apply_users(sys, &cfg, &srv, &reg)?;
     confirmed(sys, &data_dir, &mut reg, applied)?;
-    if let (Some(public), Some(path)) = (predecessor, &cred)
+    if let (Some((public, admin)), Some(path)) = (predecessor, &cred)
         && applied != UsersApplied::NotApplied
     {
-        let admin = users::cred_path(&env.config_dir(), &format!("{}-admin", cfg.host));
-        let admin = token::read_credential(sys, &admin)?
-            .ok_or_else(|| other("release key rotated but missing hub admin credential for pin"))?;
+        // Query exactly the server that answered the reload probe.
+        let mut local = cfg;
+        local.hub.url = local_url(&srv.listen, srv.port);
         let through = hub
-            .state_sequence(&cfg, admin)
+            .state_sequence(&local, admin)
             .await
             .map_err(|e| other(format!("release key rotated but cannot pin {public}: {e}")))?;
         let pin = hgl_ai_bus::release_pin_path(path);
         users::write_cred(sys, &pin, &format!("{public} {through}\n"))?;
-        sys.say(&format!("copy {} beside the new credential before bridge handover. Remove after startup reports used=false and always before replacing HGL_STATE.",env.contract(&pin)));
+        sys.say(&format!(
+            "copy {} beside the new credential before bridge handover. Remove after startup reports used=false and always before replacing HGL_STATE.",
+            env.contract(&pin)
+        ));
     }
     Ok(UserAdded {
         cred,
