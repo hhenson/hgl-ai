@@ -459,6 +459,19 @@ impl Rig {
         .await
     }
 
+    /// Current revision of `key` in `bucket`, or zero when absent.
+    async fn kv_revision(&self, bucket: &str, key: &str) -> u64 {
+        let client = async_nats::ConnectOptions::with_token(self._nats.token().to_string())
+            .connect(self._nats.url())
+            .await
+            .unwrap();
+        let kv = async_nats::jetstream::new(client)
+            .get_key_value(bucket)
+            .await
+            .unwrap();
+        kv.entry(key).await.unwrap().map_or(0, |e| e.revision)
+    }
+
     /// Stream sequence of the last note to `seat`, if any.
     async fn last_seq(&self, seat: &str) -> Option<u64> {
         let client = async_nats::ConnectOptions::with_token(self._nats.token().to_string())
@@ -1385,12 +1398,31 @@ async fn an_explicit_cold_gate_verdict_sits_beside_the_warm_one() {
         r.lane.record().change_slots.contains(&expected),
         "the cold build preserved the warm slot"
     );
+    let builder_key = hgl_ai_proto::build::builder_key("lab1");
     let mut builder = r.watch_builder("lab1").await;
-    builder
-        .builder("the builder record did not advertise the warm slot", |b| {
-            b.change_slots.contains(&expected).then_some(())
-        })
+    let after_cold = r.kv_revision(hgl_ai_proto::KV_HOSTS, &builder_key).await;
+    // Wait for two builder heartbeats published strictly after `after_cold`: the first
+    // may have sampled `lane.record()` while the cold build was finishing; the second
+    // reflects the post-cold state published to the hub.
+    let mut seen = 0u8;
+    let published = builder
+        .until_entry(
+            "the builder did not publish a post-cold record",
+            |rev, value| {
+                if rev <= after_cold {
+                    return None;
+                }
+                seen += 1;
+                (seen >= 2).then(|| {
+                    serde_json::from_slice::<hgl_ai_proto::build::BuilderRecord>(value).unwrap()
+                })
+            },
+        )
         .await;
+    assert!(
+        published.change_slots.contains(&expected),
+        "the cold build preserved the warm slot on the hub: {published:?}"
+    );
 }
 
 /// A proposed recipe removes the required check and claims success. Only an exact
@@ -3560,10 +3592,12 @@ async fn watchdog<T>(what: &str, fut: impl std::future::Future<Output = T>) -> T
 struct KeyWatch(async_nats::jetstream::kv::Watch);
 
 impl KeyWatch {
-    /// The first value written that `judge` accepts (`Some`). A checkout and a step's
-    /// process run at the host's pace, so the wait keeps the rig's [`WATCHDOG`], as a
-    /// receipt does; `judge` panics on a value that rules the wait out.
-    async fn until<T>(&mut self, what: &str, mut judge: impl FnMut(&[u8]) -> Option<T>) -> T {
+    /// The first `Put` entry accepted by `judge`, receiving its KV revision and value.
+    async fn until_entry<T>(
+        &mut self,
+        what: &str,
+        mut judge: impl FnMut(u64, &[u8]) -> Option<T>,
+    ) -> T {
         use futures::StreamExt as _;
         let seen = async {
             while let Some(entry) = self.0.next().await {
@@ -3571,13 +3605,20 @@ impl KeyWatch {
                 if entry.operation != async_nats::jetstream::kv::Operation::Put {
                     continue;
                 }
-                if let Some(found) = judge(&entry.value) {
+                if let Some(found) = judge(entry.revision, &entry.value) {
                     return found;
                 }
             }
             panic!("{what}: the watch ended");
         };
         watchdog(what, seen).await
+    }
+
+    /// The first value written that `judge` accepts (`Some`). A checkout and a step's
+    /// process run at the host's pace, so the wait keeps the rig's [`WATCHDOG`], as a
+    /// receipt does; `judge` panics on a value that rules the wait out.
+    async fn until<T>(&mut self, what: &str, mut judge: impl FnMut(&[u8]) -> Option<T>) -> T {
+        self.until_entry(what, |_, value| judge(value)).await
     }
 
     /// The first run record whose step is running; a run that ends first fails at once.
@@ -3591,19 +3632,6 @@ impl KeyWatch {
             None
         })
         .await;
-    }
-
-    /// The first builder record accepted by `judge`.
-    async fn builder<T>(
-        &mut self,
-        what: &str,
-        mut judge: impl FnMut(&hgl_ai_proto::build::BuilderRecord) -> Option<T>,
-    ) -> T {
-        self.until(what, |value| {
-            let b: hgl_ai_proto::build::BuilderRecord = serde_json::from_slice(value).unwrap();
-            judge(&b)
-        })
-        .await
     }
 
     /// The first run summary accepted by `judge`.

@@ -16,7 +16,8 @@ use hgl_ai_proto::build::{
 use hgl_ai_proto::{KV_HOSTS, Kind, Note, STREAM_NOTES, Seat};
 
 use super::{
-    Bus, BusError, Result, check_kv_key, keys, kv_read, list_json_where, live_entry, missing, nats,
+    Bus, BusError, Result, check_kv_key, is_unreachable_request, keys, kv_read, list_json_where,
+    live_entry, live_entry_at, missing, nats,
 };
 
 /// Revisions kept per `HGL_BUILD` key: a recipe's history (`recipe show --rev N`).
@@ -56,7 +57,7 @@ impl Bus {
     pub async fn build_get(&self, key: &str) -> Result<Option<BuildEntry>> {
         check_kv_key(key)?;
         let store = self.build_store().await?;
-        Ok(live_entry(store, key).await?.map(entry))
+        Ok(live_entry_at(store, &self.url, key).await?.map(entry))
     }
 
     /// The value of `key` at `revision`, if that revision is still kept and is a write.
@@ -84,6 +85,10 @@ impl Bus {
             }
             Ok(_) => Ok(None),
             Err(e) if e.kind() == RawMessageErrorKind::NoMessageFound => Ok(None),
+            Err(e) if is_unreachable_request(&e) => Err(BusError::Unreachable {
+                url: self.url.clone(),
+                reason: format!("reading {key} at revision {revision}: {e}"),
+            }),
             Err(e) => Err(nats(&format!("reading {key} at revision {revision}"), e)),
         }
     }
