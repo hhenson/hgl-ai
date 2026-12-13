@@ -64,16 +64,15 @@ impl hgl_ai_bus::Deadline for Scripted {
 }
 
 /// A lookup that fits while `fit` lookups have not yet run; the next passes the deadline
-/// and never answers, so only the deadline ends it. Counts every lookup started.
+/// and yields. The deadline must cut it there: resumed, it fails the test. Counts every
+/// lookup started.
 async fn lookup_past(deadline: &Scripted, started: &AtomicUsize, fit: usize) {
     if started.fetch_add(1, SeqCst) >= fit {
         deadline.pass();
-        std::future::pending::<()>().await;
+        tokio::task::yield_now().await;
+        panic!("a lookup outlived the deadline");
     }
 }
-
-/// A generous watchdog: a lookup the deadline failed to cut would hang the check.
-const WATCHDOG: Duration = Duration::from_secs(60);
 
 fn minutes(m: i64) -> chrono::Duration {
     chrono::Duration::minutes(m)
@@ -707,11 +706,7 @@ async fn owed_evidence_survives_a_listing_out_of_time() {
         async || {},
         async || lookup_past(&deadline, &started, 1).await,
     );
-    let note = tokio::time::timeout(WATCHDOG, read)
-        .await
-        .expect("a lookup outlived the deadline")
-        .unwrap()
-        .unwrap();
+    let note = read.await.unwrap().unwrap();
     assert_eq!((note.seq, note.known), (unread, true));
     assert_eq!(
         started.load(SeqCst),
@@ -803,11 +798,7 @@ async fn no_lookup_outlives_the_budget() {
         async || {},
         async || lookup_past(&deadline, &started, 1).await,
     );
-    let note = tokio::time::timeout(WATCHDOG, read)
-        .await
-        .expect("a lookup outlived the deadline")
-        .unwrap()
-        .unwrap();
+    let note = read.await.unwrap().unwrap();
     assert_eq!((note.seq, note.known), (first, true));
     // Neither the listing nor the newest-note fallback started a lookup after it.
     assert_eq!(started.load(SeqCst), 2, "no lookup after the deadline");

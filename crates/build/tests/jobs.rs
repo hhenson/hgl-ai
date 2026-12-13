@@ -399,47 +399,27 @@ impl Rig {
         store::parse_receipt(&n, id).unwrap()
     }
 
-    /// The run record of `id` once `cond` holds, read from a watch of its `HGL_BUILD` key
-    /// rather than by polling (hgl-ai#1939). A checkout and a step's process run at the
-    /// host's pace, so the wait keeps the rig's [`WATCHDOG`], as a receipt does. A run that
-    /// ends before `cond` holds fails at once.
-    async fn run_when(
-        &self,
-        id: &str,
-        what: &str,
-        cond: impl Fn(&hgl_ai_proto::build::Summary) -> bool,
-    ) -> hgl_ai_proto::build::Summary {
-        use futures::StreamExt as _;
+    /// Every write to `key` of `bucket` from now on (hgl-ai#1939). Start it before the
+    /// action whose writes it judges.
+    async fn watch(&self, bucket: &str, key: &str) -> KeyWatch {
         let client = async_nats::ConnectOptions::with_token(self._nats.token().to_string())
             .connect(self._nats.url())
             .await
             .unwrap();
         let kv = async_nats::jetstream::new(client)
-            .get_key_value(hgl_ai_proto::build::KV_BUILD)
+            .get_key_value(bucket)
             .await
             .unwrap();
-        // The current value first, then every later write.
-        let mut changes = kv
-            .watch_with_history(hgl_ai_proto::build::run_key(id))
-            .await
-            .unwrap();
-        let seen = async {
-            while let Some(entry) = changes.next().await {
-                let entry = entry.unwrap();
-                if entry.operation != async_nats::jetstream::kv::Operation::Put {
-                    continue;
-                }
-                let s: hgl_ai_proto::build::Summary = serde_json::from_slice(&entry.value).unwrap();
-                if cond(&s) {
-                    return s;
-                }
-                assert!(!s.status.is_final(), "{what}: the run ended first: {s:?}");
-            }
-            panic!("{what}: the watch ended");
-        };
-        tokio::time::timeout(WATCHDOG, seen)
-            .await
-            .unwrap_or_else(|_| panic!("{what}"))
+        KeyWatch(kv.watch_with_history(key).await.unwrap())
+    }
+
+    /// [`Rig::watch`] on the run record of `id`.
+    async fn watch_run(&self, id: &str) -> KeyWatch {
+        self.watch(
+            hgl_ai_proto::build::KV_BUILD,
+            &hgl_ai_proto::build::run_key(id),
+        )
+        .await
     }
 
     /// Stream sequence of the last note to `seat`, if any.
@@ -1825,28 +1805,23 @@ async fn no_other_build_displaces_a_judged_verdict() {
         &r.heads[1],
         mine(),
     );
-    // While it builds: `running`, bounded by the step's limit and the margin. Watched
-    // from before the send, so no write is missed (hgl-ai#1939).
+    // While it builds: `running`, bounded by the step's limit and the margin. Each value
+    // written from before the send is judged, so a `running` that `pass` soon replaces
+    // is still seen (hgl-ai#1939).
     let (key, _) = verdict(&r, &r.heads[1], &r.heads[0]).await;
-    let mut changes = r.bus.state_watch(&[&key]).await.unwrap();
+    let mut verdicts = r.watch(hgl_ai_proto::KV_STATE, &key).await;
     send_pr(&r, &honest).await;
-    let running = tokio::time::timeout(WATCHDOG, async {
-        loop {
-            if let (_, Some(v)) = verdict(&r, &r.heads[1], &r.heads[0]).await {
-                let p = hgl_ai_proto::build::VerdictValue::parse(&v).unwrap();
-                if p.word == hgl_ai_proto::build::VerdictWord::Running {
-                    break p;
-                }
-                assert!(
-                    p.word != hgl_ai_proto::build::VerdictWord::Pass,
-                    "the build passed with no running verdict"
-                );
-            }
-            changes.next().await.expect("the watch ended").unwrap();
-        }
-    })
-    .await
-    .expect("no running verdict");
+    let running = verdicts
+        .until("no running verdict", |value| {
+            let v = std::str::from_utf8(value).unwrap();
+            let p = hgl_ai_proto::build::VerdictValue::parse(v).unwrap();
+            assert!(
+                p.word != hgl_ai_proto::build::VerdictWord::Pass,
+                "the build passed with no running verdict"
+            );
+            (p.word == hgl_ai_proto::build::VerdictWord::Running).then_some(p)
+        })
+        .await;
     assert_eq!(running.recipe, Some(recipe_rev(&r).await));
     let until = running.until.unwrap();
     let lo = hgl_ai_proto::utc_stamp(chrono::Utc::now() + chrono::Duration::minutes(16));
@@ -2618,11 +2593,9 @@ async fn one_builder_per_label() {
     let slow = "repo = \"demo\"\n[[step]]\nname = \"check\"\nrun = \"sleep 3 && test -f f.txt\"\nmemcap_gb = 1\ntime = \"2m\"\n";
     store::recipe_put(&r.bus, slow, None).await.unwrap();
     let job = r.job("20261127-130000-aaaaaa", &r.heads[0]);
+    let mut run = r.watch_run(&job.id).await;
     r.send(&job).await;
-    r.run_when(&job.id, "the step did not start", |s| {
-        s.steps.iter().any(|x| x.status.as_str() == "running")
-    })
-    .await;
+    run.step_running().await;
     let (tx, second) = r.second();
     let ended = tokio::time::timeout(Duration::from_secs(15), second).await;
     let _ = tx.send(true);
@@ -2653,13 +2626,11 @@ time = "2m"
     store::recipe_put(&r.bus, recipe, None).await.unwrap();
     let running = r.job("20261205-160000-aaaaaa", &r.heads[0]);
     let waiting = r.job("20261205-160001-bbbbbb", &r.heads[1]);
+    let mut run = r.watch_run(&running.id).await;
     r.send(&running).await;
     // The job checks out in its build slot, the lane's only one so far: the step runs
     // once the checkout is done (hgl-ai#1939).
-    r.run_when(&running.id, "the step did not start", |s| {
-        s.steps.iter().any(|x| x.status.as_str() == "running")
-    })
-    .await;
+    run.step_running().await;
     let slots = r.root.join("work/builder/cargo-cache").join(mine());
     let build = || {
         std::fs::read_dir(&slots)
@@ -3535,6 +3506,47 @@ async fn until<F: std::future::Future<Output = bool>>(what: &str, mut cond: impl
     while !cond().await {
         assert!(Instant::now() < deadline, "{what}");
         tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// The writes to one hub key, each judged as delivered and in order: a value a later write
+/// replaces before the test looks is still seen (hgl-ai#1939).
+struct KeyWatch(async_nats::jetstream::kv::Watch);
+
+impl KeyWatch {
+    /// The first value written that `judge` accepts (`Some`). A checkout and a step's
+    /// process run at the host's pace, so the wait keeps the rig's [`WATCHDOG`], as a
+    /// receipt does; `judge` panics on a value that rules the wait out.
+    async fn until<T>(&mut self, what: &str, mut judge: impl FnMut(&[u8]) -> Option<T>) -> T {
+        use futures::StreamExt as _;
+        let seen = async {
+            while let Some(entry) = self.0.next().await {
+                let entry = entry.unwrap();
+                if entry.operation != async_nats::jetstream::kv::Operation::Put {
+                    continue;
+                }
+                if let Some(found) = judge(&entry.value) {
+                    return found;
+                }
+            }
+            panic!("{what}: the watch ended");
+        };
+        tokio::time::timeout(WATCHDOG, seen)
+            .await
+            .unwrap_or_else(|_| panic!("{what}"))
+    }
+
+    /// The first run record whose step is running; a run that ends first fails at once.
+    async fn step_running(&mut self) {
+        self.until("the step did not start", |value| {
+            let s: hgl_ai_proto::build::Summary = serde_json::from_slice(value).unwrap();
+            if s.steps.iter().any(|x| x.status.as_str() == "running") {
+                return Some(());
+            }
+            assert!(!s.status.is_final(), "the run ended first: {s:?}");
+            None
+        })
+        .await;
     }
 }
 
