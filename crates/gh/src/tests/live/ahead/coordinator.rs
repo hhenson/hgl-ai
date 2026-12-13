@@ -715,6 +715,78 @@ async fn follower_failure_notes_name_main_and_all_preceding_prs_while_leader_sta
 }
 
 #[tokio::test]
+async fn delayed_failure_from_an_earlier_projection_names_its_main_and_ahead() {
+    let mut t = Rig::start(false).await;
+    let mut coord = Coordinator::default();
+    let bus = &t.r.b;
+    let author = Seat::new("w1").unwrap();
+    let mut ready = Note::new(
+        author.clone(),
+        t.s.controller.clone(),
+        Kind::Ready,
+        "[codex] Ready",
+    );
+    ready.repo = Some("demo".into());
+    ready.issue = 8;
+    ready.head = Some(t.b.clone());
+    bus.send(&ready).await.unwrap();
+
+    let h7_first = t.r.head.clone();
+    t.review(7, &h7_first, Verdict::Clean).await;
+    t.review(8, &t.b, Verdict::Clean).await;
+    t.reconcile(&mut coord, false).await.unwrap();
+    let snap1 = t.snapshot().await;
+    let b1 = snap1["positions"][1]["base"].as_str().unwrap().to_owned();
+    let tree = snap1["positions"][1]["tree"].as_str().unwrap().to_owned();
+    let jobs = t.jobs().await;
+    assert_eq!(jobs.len(), 2);
+    let mut run = t.run(&jobs[1]).await;
+    run.status = BuildStatus::Running;
+    runs::run_put(bus, &run).await.unwrap();
+
+    // #7 pushes an empty commit (same tree, new head) so #8 moves to a new
+    // projected base B2 while keeping the exact same landing tree.
+    git(&t.r.seed, &["checkout", &h7_first]);
+    git(&t.r.seed, &["commit", "--allow-empty", "-m", "retrigger"]);
+    git(&t.r.seed, &["push", "origin", "HEAD:refs/heads/feature"]);
+    t.r.head = git(&t.r.seed, &["rev-parse", "HEAD"]);
+    t.review(7, &t.r.head, Verdict::Clean).await;
+    t.review(8, &t.b, Verdict::Clean).await;
+    t.reconcile(&mut coord, false).await.unwrap();
+    let snap2 = t.snapshot().await;
+    let b2 = snap2["positions"][1]["base"].as_str().unwrap().to_owned();
+    assert_ne!(b1, b2);
+    assert_eq!(snap2["positions"][1]["tree"].as_str().unwrap(), tree);
+
+    // The earlier job on B1 now fails; tree_verdicts picks it up.
+    t.finish(&jobs[1], &json!(tree), BuildStatus::Fail).await;
+    t.reconcile(&mut coord, false).await.unwrap();
+    let snap3 = t.snapshot().await;
+    assert_eq!(
+        snap3["targets"].as_array().unwrap().len(),
+        1,
+        "snap3={snap3}"
+    );
+    let inbox = bus
+        .read_page(std::slice::from_ref(&author), 1, 10)
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(inbox.len(), 1);
+    let expected = format!(
+        "on main {} + #7 {}).",
+        crate::short(&t.main),
+        crate::short(&h7_first)
+    );
+    assert!(
+        inbox[0].note.body.contains(&expected),
+        "{}",
+        inbox[0].note.body
+    );
+    t.r.stop().await;
+}
+
+#[tokio::test]
 async fn land_citations_require_the_live_merge_tree_and_accept_a_projected_base() {
     let mut t = Rig::start(false).await;
     let report = t.ask("7 8").await;
@@ -835,6 +907,125 @@ async fn land_citations_require_the_live_merge_tree_and_accept_a_projected_base(
             .await
             .unwrap()
             .is_some()
+    );
+
+    // A Builds: none check must fail if main moves between the skip read and completion.
+    let mut moved_skip = t.queue_forge(true);
+    moved_skip.api.set(|r| {
+        r.change_file(8, "b.txt", "before\n", "b\n");
+    });
+    moved_skip
+        .s
+        .gates
+        .get_mut("demo")
+        .unwrap()
+        .verdicts_skip_paths = vec![r"^b\.txt$".into()];
+    let changed = t.c.clone();
+    moved_skip
+        .api
+        .change_on_read("branches/main", 2, move |r| r.main = changed);
+    assert!(
+        verify_ask(
+            &moved_skip,
+            bus,
+            8,
+            &t.b,
+            format!("Land: demo#8 head {}\nBuilds: none\n", t.b)
+        )
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("main moved")
+    );
+
+    // When the gate requires multiple verdicts, citing only one or using a
+    // non-gate completion for the missing platform is refused.
+    let other = if t.r.name == "linux" { "mac" } else { "linux" };
+    let mut multi_fx = t.queue_forge(true);
+    multi_fx
+        .s
+        .gates
+        .get_mut("demo")
+        .unwrap()
+        .verdicts
+        .push(other.into());
+    assert!(
+        verify_ask(
+            &multi_fx,
+            bus,
+            8,
+            &t.b,
+            format!("Land: demo#8 head {}\nBuilds: {} {good}\n", t.b, t.r.name)
+        )
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains(&format!("missing gate verdict citations for: {other}"))
+    );
+    let other_platform = if other == "mac" {
+        hgl_ai_proto::build::Platform::Macos
+    } else {
+        hgl_ai_proto::build::Platform::Linux
+    };
+    let mut nongate_job = jobs[1].clone();
+    nongate_job.id = "20261212-100000-445566".into();
+    nongate_job.reply_to = hgl_ai_proto::build::reply_seat(&nongate_job.id).unwrap();
+    nongate_job.verdict = None;
+    let mut nongate_run = projected.clone();
+    nongate_run.id.clone_from(&nongate_job.id);
+    nongate_run.platform = other_platform;
+    let completion = write_completion(bus, &nongate_job, &nongate_run, 91).await;
+    let nongate_record = hgl_ai_proto::build::RunRecord {
+        summary: nongate_run.clone(),
+        completion: Some(completion),
+        handoff: None,
+    };
+    bus.build_put(
+        &hgl_ai_proto::build::run_key(&nongate_run.id),
+        &serde_json::to_vec(&nongate_record).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        verify_ask(
+            &multi_fx,
+            bus,
+            8,
+            &t.b,
+            format!(
+                "Land: demo#8 head {}\nBuilds: {} {good}, {other} {}\n",
+                t.b, t.r.name, nongate_run.id
+            )
+        )
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains(&format!("missing gate verdict citations for: {other}"))
+    );
+    let mut other_job = jobs[1].clone();
+    other_job.id = "20261212-100000-778899".into();
+    other_job.verdict = Some(other.into());
+    let mut other_run = projected.clone();
+    other_run.id.clone_from(&other_job.id);
+    other_run.platform = other_platform;
+    runs::run_put(bus, &other_run).await.unwrap();
+    runs::verdict_put(bus, &other_job, &other_run, None)
+        .await
+        .unwrap();
+    assert!(
+        verify_ask(
+            &multi_fx,
+            bus,
+            8,
+            &t.b,
+            format!(
+                "Land: demo#8 head {}\nBuilds: {} {good}, {other} {}\n",
+                t.b, t.r.name, other_run.id
+            )
+        )
+        .await
+        .unwrap()
+        .is_some()
     );
 
     let moved = t.queue_forge(true);

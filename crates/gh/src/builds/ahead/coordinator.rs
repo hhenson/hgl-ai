@@ -30,6 +30,11 @@ struct Snapshot {
     live_bases: BTreeMap<u64, String>,
     #[serde(default)]
     live_positions: Vec<Position>,
+    /// Parts for every projected base whose tree is still active, so
+    /// delayed failures from earlier projections can still name main and
+    /// the preceding PR heads.
+    #[serde(default)]
+    bases: BTreeMap<String, BaseParts>,
     names: Vec<String>,
     skip_paths: Vec<String>,
     queue_revision: u64,
@@ -47,6 +52,33 @@ struct Failure {
     head: String,
     through: u64,
     seen: BTreeSet<String>,
+}
+
+#[derive(Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct BaseParts {
+    trees: BTreeSet<String>,
+    main: String,
+    ahead: Vec<Part>,
+}
+
+fn record_bases(bases: &mut BTreeMap<String, BaseParts>, positions: &[Position]) {
+    for pos in positions {
+        let Some(main) = &pos.base_main else {
+            continue;
+        };
+        if pos.ahead.is_empty() {
+            continue;
+        }
+        let entry = bases.entry(pos.base.clone()).or_insert_with(|| BaseParts {
+            trees: BTreeSet::new(),
+            main: main.clone(),
+            ahead: pos.ahead.clone(),
+        });
+        entry.trees.insert(pos.tree.clone());
+        entry.main.clone_from(main);
+        entry.ahead.clone_from(&pos.ahead);
+    }
 }
 
 #[derive(Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -235,8 +267,11 @@ impl Replacement<'_> {
                 .collect(),
             queue_revision: old.queue_revision,
             failed: old.failed.clone(),
+            bases: old.bases.clone(),
             ..Snapshot::default()
         };
+        record_bases(&mut next.bases, &old.positions);
+        record_bases(&mut next.bases, &old.live_positions);
         for &pr in old.failed.keys() {
             if !round.list.iter().any(|c| c.pr == pr) {
                 let p = forge.land_pull(repo, pr).await?;
@@ -305,6 +340,8 @@ impl Replacement<'_> {
                 // builders and exact-pair failures after the first PR lands.
                 report.positions = old.positions.iter().skip(1).cloned().collect();
             }
+            record_bases(&mut next.bases, &report.positions);
+            record_bases(&mut next.bases, &next.live_positions);
             let mut retry = false;
             let mut evict = None;
             for target in &next.targets {
@@ -321,6 +358,7 @@ impl Replacement<'_> {
                         pos,
                         next.live_bases.get(&pr).map(String::as_str),
                         live,
+                        &next.bases,
                         &mut retry,
                     ))
                     .await?
@@ -408,6 +446,16 @@ impl Replacement<'_> {
             for p in &mut next.positions {
                 p.states.clear();
             }
+            let active_trees: BTreeSet<&str> = next
+                .positions
+                .iter()
+                .chain(&next.live_positions)
+                .map(|p| p.tree.as_str())
+                .collect();
+            for b in next.bases.values_mut() {
+                b.trees.retain(|t| active_trees.contains(t.as_str()));
+            }
+            next.bases.retain(|_, b| !b.trees.is_empty());
             return Ok(next);
         }
     }
@@ -419,6 +467,7 @@ impl Replacement<'_> {
         pos: &Position,
         live_base: Option<&str>,
         live: Option<&Position>,
+        bases: &BTreeMap<String, BaseParts>,
         retry: &mut bool,
     ) -> Result<BTreeMap<String, Notice>> {
         let mut notices = BTreeMap::new();
@@ -447,6 +496,10 @@ impl Replacement<'_> {
                         (pos.base_main.clone(), pos.ahead.clone())
                     } else if let Some(lp) = live.filter(|lp| v.main == lp.base) {
                         (lp.base_main.clone(), lp.ahead.clone())
+                    } else if let Some(bp) =
+                        bases.get(&v.main).filter(|bp| bp.trees.contains(&pos.tree))
+                    {
+                        (Some(bp.main.clone()), bp.ahead.clone())
                     } else {
                         (None, Vec::new())
                     };

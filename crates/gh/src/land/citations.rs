@@ -151,24 +151,8 @@ pub async fn verify_ask(
     if rules.verdicts.is_empty() && parsed.ids.is_empty() {
         return Ok(None);
     }
-    if !rules.verdicts.is_empty() && parsed.builds == BuildsLine::None {
-        let main = forge.main_head(&parsed.ask.repo).await?;
-        let skipped = crate::gate::skip_local_verdicts_with_forge(
-            forge,
-            &parsed.ask.repo,
-            &main,
-            &parsed.ask.head,
-            &rules.verdicts_skip_paths,
-        )
-        .await?;
-        if !skipped {
-            return Err(invalid(format!(
-                "refused: {}#{} requires gate build verdicts on a `Builds:` line (`Builds: none` is accepted only when every changed path matches `verdicts_skip_paths`)",
-                parsed.ask.repo, parsed.ask.pr
-            )));
-        }
-    }
-    Box::pin(verify(
+    let verdicts_needed = (!rules.verdicts.is_empty()).then_some(&rules);
+    Box::pin(verify_inner(
         forge,
         s,
         bus,
@@ -176,6 +160,8 @@ pub async fn verify_ask(
         parsed.ask.pr,
         &parsed.ask.head,
         &parsed.ids,
+        parsed.builds == BuildsLine::None,
+        verdicts_needed,
     ))
     .await
     .map(Some)
@@ -224,11 +210,12 @@ fn sha(value: Option<&str>) -> &str {
 /// A seat may write run summaries. Use the summary to find the builder's
 /// protected verdict and bind the pass, tree and build ID to that evidence.
 /// The job can originate on another PR or a projected base.
-async fn verdict_confirms(bus: &Bus, run: &Summary) -> Result<bool> {
+async fn confirmed_verdicts(bus: &Bus, run: &Summary) -> Result<BTreeSet<String>> {
+    let mut confirmed = BTreeSet::new();
     let (Some(pr), Some(head), Some(base), Some(recipe)) =
         (run.issue, &run.head, &run.base, run.recipe_rev)
     else {
-        return Ok(false);
+        return Ok(confirmed);
     };
     let alias = (run.platform == Platform::Macos).then_some("mac");
     for name in std::iter::once(run.platform.as_str()).chain(alias) {
@@ -248,11 +235,12 @@ async fn verdict_confirms(bus: &Bus, run: &Summary) -> Result<bool> {
                 && v.recipe == Some(recipe)
                 && v.tree == run.tree
             {
-                return Ok(true);
+                confirmed.insert(name.to_owned());
+                break;
             }
         }
     }
-    Ok(false)
+    Ok(confirmed)
 }
 
 /// Non-gate jobs need no verdict. Follow the winning run's provenance to
@@ -301,11 +289,44 @@ pub async fn verify(
     head: &str,
     ids: &BTreeSet<String>,
 ) -> Result<Verified> {
+    Box::pin(verify_inner(
+        forge, s, bus, repo, pr, head, ids, false, None,
+    ))
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn verify_inner(
+    forge: &impl Forge,
+    s: &Settings,
+    bus: &Bus,
+    repo: &str,
+    pr: u64,
+    head: &str,
+    ids: &BTreeSet<String>,
+    builds_none: bool,
+    gate_rules: Option<&crate::GateRules>,
+) -> Result<Verified> {
     check_head(head).map_err(|_| invalid("give a full 40-hex head"))?;
     if pr == 0 {
         return Err(invalid("give the PR number"));
     }
     let main = forge.main_head(repo).await?;
+    if builds_none
+        && let Some(rules) = gate_rules
+        && !crate::gate::skip_local_verdicts_with_forge(
+            forge,
+            repo,
+            &main,
+            head,
+            &rules.verdicts_skip_paths,
+        )
+        .await?
+    {
+        return Err(invalid(format!(
+            "refused: {repo}#{pr} requires gate build verdicts on a `Builds:` line (`Builds: none` is accepted only when every changed path matches `verdicts_skip_paths`)"
+        )));
+    }
     let auth = forge::fetch_auth(forge.git_read_token(), s, repo)?;
     let dir =
         history::fetch_commits_as(&s.clone_url_for(repo), &[&main, head], auth.git_read()).await?;
@@ -319,6 +340,7 @@ pub async fn verify(
     };
     let mut builds = Vec::new();
     let mut errors = Vec::new();
+    let mut confirmed = BTreeSet::new();
     for id in ids {
         let id = match resolve(id, &keys) {
             Ok(full) => full,
@@ -351,14 +373,18 @@ pub async fn verify(
             || run.dirty
         {
             errors.push(detail);
-        } else if !Box::pin(completion_confirms(bus, &record, entry.revision)).await?
-            && !Box::pin(verdict_confirms(bus, run)).await?
-        {
-            errors.push(format!(
-                "{detail} no matching builder verdict or completion"
-            ));
         } else {
-            builds.push(detail);
+            let verdicts = Box::pin(confirmed_verdicts(bus, run)).await?;
+            if !verdicts.is_empty() {
+                confirmed.extend(verdicts);
+                builds.push(detail);
+            } else if Box::pin(completion_confirms(bus, &record, entry.revision)).await? {
+                builds.push(detail);
+            } else {
+                errors.push(format!(
+                    "{detail} no matching builder verdict or completion"
+                ));
+            }
         }
     }
     if !errors.is_empty() {
@@ -366,6 +392,29 @@ pub async fn verify(
             "refused: expected tree {tree} on main {main}, stale or unverified builds: {}",
             errors.join(", ")
         )));
+    }
+    if !builds_none && let Some(rules) = gate_rules {
+        let missing: Vec<_> = rules
+            .verdicts
+            .iter()
+            .filter(|name| !confirmed.contains(name.as_str()))
+            .map(String::as_str)
+            .collect();
+        if !missing.is_empty()
+            && !crate::gate::skip_local_verdicts_with_forge(
+                forge,
+                repo,
+                &main,
+                head,
+                &rules.verdicts_skip_paths,
+            )
+            .await?
+        {
+            return Err(invalid(format!(
+                "refused: {repo}#{pr} on main {main} missing gate verdict citations for: {}",
+                missing.join(", ")
+            )));
+        }
     }
     let pull = forge.land_pull(repo, pr).await?;
     if pull.merged || pull.state != "open" || pull.base != "main" || pull.head != head {
