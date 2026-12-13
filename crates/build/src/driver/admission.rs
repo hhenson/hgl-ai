@@ -6,6 +6,10 @@ use std::sync::{Arc, Mutex};
 
 type Wake = Arc<dyn Fn() + Send + Sync>;
 
+pub(crate) fn cores_per_build(cores: usize, slots: u32) -> usize {
+    (cores / slots as usize).max(1)
+}
+
 #[derive(Default)]
 struct State {
     reserved: u64,
@@ -93,7 +97,7 @@ impl Host {
         Arc::new(Self {
             total,
             share: total / u64::from(slots),
-            cores_per_build: (cores / slots as usize).max(1),
+            cores_per_build: cores_per_build(cores, slots),
             revisions,
             allows_slices,
             state: Mutex::default(),
@@ -192,7 +196,11 @@ impl BuildAdmission {
 
     pub(super) fn bound_jobs(&self, env: &mut Vec<(String, String)>) {
         let max = self.host.cores_per_build / self.width;
-        for name in ["CARGO_BUILD_JOBS", "CMAKE_BUILD_PARALLEL_LEVEL"] {
+        for name in [
+            "CARGO_BUILD_JOBS",
+            "CMAKE_BUILD_PARALLEL_LEVEL",
+            "RUST_TEST_THREADS",
+        ] {
             let jobs = env
                 .iter()
                 .rev()

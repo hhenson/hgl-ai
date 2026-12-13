@@ -103,7 +103,7 @@ use reader::READER_IDLE;
 
 mod build;
 pub use build::{
-    BUILD_HISTORY, current_legacy_receipt, validate_build_recovery_completion_ref,
+    BUILD_HISTORY, BuildActivity, current_legacy_receipt, validate_build_recovery_completion_ref,
     validate_build_recovery_expired, validate_legacy_ordinary_receipt,
     validate_protected_builder_receipt_delivery,
 };
@@ -405,6 +405,7 @@ pub struct Bus {
     api_prefix: &'static str,
     uses_nkey: bool,
     cred_role: Option<String>,
+    note_sender: Option<Seat>,
     note_signer: Option<Box<nkeys::KeyPair>>,
     /// Dedicated `controller-bridge` hub connection for durable release decisions (hgl-ai#764).
     release_authority: Option<Arc<Bus>>,
@@ -546,6 +547,12 @@ impl Bus {
             opts = opts.custom_inbox_prefix(p);
         }
         let uses_nkey = matches!(cred, Some(Credential::Nkey { .. }));
+        let note_sender = match &cred {
+            Some(Credential::Nkey {
+                user: Some(user), ..
+            }) => Seat::new(user.clone()).ok(),
+            _ => None,
+        };
         let cred_role = cred.as_ref().and_then(Credential::role).map(str::to_string);
         let note_signer = match &cred {
             Some(Credential::Nkey { seed, .. }) => Some(
@@ -572,6 +579,7 @@ impl Bus {
             api_prefix: DEFAULT_API_PREFIX,
             uses_nkey,
             cred_role,
+            note_sender,
             note_signer,
             release_authority: None,
             release_signer: None,
@@ -662,6 +670,12 @@ impl Bus {
     /// The public NKey of this connection's hub credential, if connected via NKey.
     pub fn nkey_public(&self) -> Option<String> {
         self.note_signer.as_deref().map(nkeys::KeyPair::public_key)
+    }
+
+    /// Ordinary note sender for this client. This is a name, not proof of
+    /// authorship. Restricted receivers verify the signature independently.
+    pub fn note_sender(&self) -> Option<&Seat> {
+        self.note_sender.as_ref()
     }
 
     /// The configured coordinator seat accepted on `hgl.notes.build-recovery.*`.
@@ -755,7 +769,7 @@ impl Bus {
         expected: Option<NoteFence<'_>>,
         origin: Option<(&Seat, &str)>,
     ) -> Result<SendReceipt> {
-        self.publish_tracked(note, msg_id, expected, origin)
+        self.publish_tracked(note, note.subject(), msg_id, expected, origin)
             .await
             .map_err(NoteSendError::into_error)
     }
@@ -765,18 +779,28 @@ impl Bus {
         &self,
         note: &Note,
     ) -> std::result::Result<SendReceipt, NoteSendError> {
-        self.publish_tracked(note, &note.msg_id(), None, None).await
+        self.publish_tracked(note, note.subject(), &note.msg_id(), None, None)
+            .await
+    }
+
+    /// Publish a terminal receipt under the builder role's grant. Never fall
+    /// back to an ordinary subject if that grant is missing.
+    pub async fn send_builder_receipt(&self, note: &Note, msg_id: &str) -> Result<SendReceipt> {
+        hgl_ai_proto::build::validate_protected_builder_receipt(note).map_err(BusError::Nats)?;
+        self.publish_tracked(note, note.recipient.builder_subject(), msg_id, None, None)
+            .await
+            .map_err(NoteSendError::into_error)
     }
 
     async fn publish_tracked(
         &self,
         note: &Note,
+        subject: String,
         msg_id: &str,
         expected: Option<NoteFence<'_>>,
         origin: Option<(&Seat, &str)>,
     ) -> std::result::Result<SendReceipt, NoteSendError> {
         let payload = encode_note(note)?;
-        let subject = note.subject();
         let mut publish = Publish::build().message_id(msg_id);
         if let Some(key) = &self.note_signer {
             publish = publish.header(

@@ -99,6 +99,322 @@ impl Rig {
 }
 
 #[tokio::test]
+async fn full_first_builder_keeps_queued_and_running_trees_on_the_second_tick() {
+    use hgl_ai_proto::build::Platform;
+    let mut t = Rig::start(false).await;
+    let bus = &t.r.b;
+    let mut first = super::super::train::parked_builder(&t.r).await;
+    first.busy = 0;
+    bus.builder_put(&first).await.unwrap();
+    t.review(7, &t.r.head, Verdict::Clean).await;
+    t.review(8, &t.b, Verdict::Clean).await;
+    t.reconcile(&mut Coordinator::default(), false)
+        .await
+        .unwrap();
+    let jobs = t.jobs().await;
+    assert_eq!(jobs.len(), 2);
+    let before = t.snapshot().await;
+    let mut run = t.run(&jobs[1]).await;
+    run.status = BuildStatus::Running;
+    run.tree = Some(before["positions"][1]["tree"].as_str().unwrap().into());
+    runs::run_put(bus, &run).await.unwrap();
+    let mut spare = first.clone();
+    first.busy = first.slots;
+    bus.builder_put(&first).await.unwrap();
+    spare.label = "spare".into();
+    spare.inbox = builder_inbox("spare").unwrap();
+    bus.builder_put(&spare).await.unwrap();
+    let mut other = spare.clone();
+    other.label = "other".into();
+    other.inbox = builder_inbox("other").unwrap();
+    other.platform = if first.platform == Platform::Linux {
+        Platform::Macos
+    } else {
+        Platform::Linux
+    };
+    bus.builder_put(&other).await.unwrap();
+    t.s.gates
+        .get_mut("demo")
+        .unwrap()
+        .verdicts
+        .push(other.platform.to_string());
+
+    // Both exact keys change without changing either tree. The queued
+    // leader has no checkout yet, so only the projection knows its tree.
+    git(&t.r.seed, &["checkout", "main"]);
+    git(&t.r.seed, &["commit", "--allow-empty", "-m", "advance"]);
+    git(&t.r.seed, &["push", "origin", "main"]);
+    t.main = git(&t.r.seed, &["rev-parse", "HEAD"]);
+    t.reconcile(&mut Coordinator::default(), false)
+        .await
+        .unwrap();
+    let after = t.snapshot().await;
+    for i in [0, 1] {
+        assert_ne!(
+            before["positions"][i]["base"],
+            after["positions"][i]["base"]
+        );
+        assert_eq!(
+            before["positions"][i]["tree"],
+            after["positions"][i]["tree"]
+        );
+    }
+    t.reconcile(&mut Coordinator::default(), false)
+        .await
+        .unwrap();
+    assert!(
+        bus.read_page(&[spare.inbox], 1, 10)
+            .await
+            .unwrap()
+            .0
+            .is_empty()
+    );
+    assert_eq!(t.jobs().await.len(), 2);
+    assert_eq!(
+        bus.read_page(&[other.inbox], 1, 10).await.unwrap().0.len(),
+        2
+    );
+    assert_eq!(t.run(&jobs[0]).await.status, BuildStatus::Queued);
+    assert_eq!(t.run(&jobs[1]).await.status, BuildStatus::Running);
+    // A terminal cancellation frees just its own platform and tree.
+    runs::cancel_queued(bus, &jobs[0].id).await.unwrap();
+    t.reconcile(&mut Coordinator::default(), false)
+        .await
+        .unwrap();
+    let retry = bus
+        .read_page(&[builder_inbox("spare").unwrap()], 1, 10)
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(retry.len(), 1);
+    assert_eq!(retry[0].note.issue, 7);
+    // A vanished lane is lost under BUILD-15. Only the follower needs
+    // replacement, because the leader has already moved.
+    bus.builder_del(&first.label).await.unwrap();
+    t.reconcile(&mut Coordinator::default(), false)
+        .await
+        .unwrap();
+    let jobs = bus
+        .read_page(&[builder_inbox("spare").unwrap()], 1, 10)
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs[1].note.issue, 8);
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn an_unreachable_queue_and_expired_run_fail_over_to_a_spare() {
+    let t = Rig::start(false).await;
+    let bus = &t.r.b;
+    let mut coord = Coordinator::default();
+    t.review(7, &t.r.head, Verdict::Clean).await;
+    t.review(8, &t.b, Verdict::Clean).await;
+    t.reconcile(&mut coord, false).await.unwrap();
+    let jobs = t.jobs().await;
+    let mut run = t.run(&jobs[1]).await;
+    run.status = BuildStatus::Running;
+    runs::run_put(bus, &run).await.unwrap();
+    runs::verdict_put(bus, &jobs[1], &run, Some("20000101T000000Z".into()))
+        .await
+        .unwrap();
+    let mut first = super::super::train::parked_builder(&t.r).await;
+    let mut spare = first.clone();
+    first.reachable = false;
+    bus.builder_put(&first).await.unwrap();
+    spare.busy = 0;
+    spare.label = "spare".into();
+    spare.inbox = builder_inbox("spare").unwrap();
+    bus.builder_put(&spare).await.unwrap();
+    t.reconcile(&mut coord, false).await.unwrap();
+    t.reconcile(&mut coord, false).await.unwrap();
+    let replacements = bus.read_page(&[spare.inbox], 1, 10).await.unwrap().0;
+    assert_eq!(
+        replacements
+            .iter()
+            .map(|n| n.note.issue)
+            .collect::<Vec<_>>(),
+        [7, 8]
+    );
+    assert_eq!(t.run(&jobs[0]).await.status, BuildStatus::NotRun);
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn stale_and_retired_builders_release_ready_and_ahead_jobs() {
+    let t = Rig::start(false).await;
+    let bus = &t.r.b;
+    let mut coord = Coordinator::default();
+    let builds = crate::builds::GateBuilds::at_ready(t.s.coord_seat.clone(), "ready");
+    crate::builds::verdict_state(
+        Some(bus),
+        Some(&builds),
+        "demo",
+        7,
+        t.r.name,
+        &t.r.head,
+        &t.main,
+    )
+    .await
+    .unwrap();
+    t.review(7, &t.r.head, Verdict::Clean).await;
+    t.review(8, &t.b, Verdict::Clean).await;
+    t.reconcile(&mut coord, false).await.unwrap();
+    let jobs = t.jobs().await;
+    assert_eq!(jobs.len(), 2);
+    let mut first = super::super::train::parked_builder(&t.r).await;
+    let mut spare = first.clone();
+    first.updated_at = "20000101T000000Z".into();
+    bus.builder_put(&first).await.unwrap();
+    spare.label = "spare".into();
+    spare.inbox = builder_inbox("spare").unwrap();
+    bus.builder_put(&spare).await.unwrap();
+    t.reconcile(&mut coord, false).await.unwrap();
+    assert_eq!(
+        bus.read_page(std::slice::from_ref(&spare.inbox), 1, 10)
+            .await
+            .unwrap()
+            .0
+            .len(),
+        2
+    );
+    for job in &jobs {
+        assert_eq!(t.run(job).await.status, BuildStatus::NotRun);
+    }
+    spare.state = "retired".into();
+    bus.builder_put(&spare).await.unwrap();
+    super::super::train::parked_builder(&t.r).await;
+    t.reconcile(&mut coord, false).await.unwrap();
+    assert_eq!(t.jobs().await.len(), 4);
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn identical_trees_on_distinct_pairs_need_each_prs_verdict() {
+    let mut t = Rig::start(false).await;
+    t.b.clone_from(&t.r.head);
+    let mut coord = Coordinator::default();
+    t.review(7, &t.r.head, Verdict::Clean).await;
+    t.review(8, &t.b, Verdict::Clean).await;
+    t.reconcile(&mut coord, false).await.unwrap();
+    let positions = &t.snapshot().await["positions"];
+    assert_eq!(positions[0]["tree"], positions[1]["tree"]);
+    assert_ne!(positions[0]["base"], positions[1]["base"]);
+    let jobs = t.jobs().await;
+    assert_eq!(jobs.len(), 2);
+    t.review(9, &t.c, Verdict::Clean).await;
+    t.reconcile(&mut coord, false).await.unwrap();
+    assert_eq!(t.jobs().await.len(), 3);
+    assert_eq!(t.run(&jobs[0]).await.status, BuildStatus::Queued);
+    assert_eq!(t.run(&jobs[1]).await.status, BuildStatus::Queued);
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn closure_stops_ready_promoted_and_superseded_deliveries_by_id() {
+    let t = Rig::start(false).await;
+    let bus = &t.r.b;
+    let mut coord = Coordinator::default();
+    let builds = crate::builds::GateBuilds::at_ready(t.s.coord_seat.clone(), "ready");
+    crate::builds::verdict_state(Some(bus), Some(&builds), "demo", 8, t.r.name, &t.b, &t.main)
+        .await
+        .unwrap();
+    t.review(7, &t.r.head, Verdict::Clean).await;
+    t.review(8, &t.b, Verdict::Clean).await;
+    t.reconcile(&mut coord, false).await.unwrap();
+    let jobs = t.jobs().await;
+    assert_eq!(jobs.len(), 3);
+    let mut earlier = jobs[1].clone();
+    earlier.id = "20261213-080000-bbbbbb".into();
+    earlier.reply_to = hgl_ai_proto::build::reply_seat(&earlier.id).unwrap();
+    let first = super::super::train::parked_builder(&t.r).await;
+    hgl_ai_build::request::send_recorded(bus, t.s.coord_seat.clone(), &first, &earlier)
+        .await
+        .unwrap();
+    let mut expected = Vec::new();
+    for job in jobs.iter().chain([&earlier]) {
+        let mut run = t.run(job).await;
+        run.status = BuildStatus::Running;
+        runs::run_put(bus, &run).await.unwrap();
+        expected.push(job.id.clone());
+    }
+    assert!(matches!(
+        t.gate(&t.main, 7).await,
+        VerdictState::Building(_)
+    ));
+    let fx = t.queue_forge(false);
+    fx.api.set(|r| {
+        r.issue(7).closed = true;
+        r.issue(8).closed = true;
+    });
+    t.look(&mut coord, &fx).await.unwrap();
+    expected.sort();
+    assert_eq!(t.snapshot().await["stopping"], json!(expected));
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn empty_queue_tracks_superseded_ids_through_heartbeat_loss_and_completion() {
+    let t = Rig::start(false).await;
+    let bus = &t.r.b;
+    let mut coord = Coordinator::default();
+    t.review(7, &t.r.head, Verdict::Clean).await;
+    t.review(8, &t.b, Verdict::Clean).await;
+    t.reconcile(&mut coord, false).await.unwrap();
+    let jobs = t.jobs().await;
+    let mut run = t.run(&jobs[1]).await;
+    run.status = BuildStatus::Running;
+    runs::run_put(bus, &run).await.unwrap();
+    t.review(7, &t.r.head, Verdict::Findings).await;
+    t.review(8, &t.b, Verdict::Findings).await;
+    t.reconcile(&mut coord, false).await.unwrap();
+    assert_eq!(t.snapshot().await["targets"], json!([]));
+    bus.builder_del("parked").await.unwrap();
+    let fx = t.queue_forge(false);
+    fx.api.set(|r| r.issue(8).closed = true);
+    t.look(&mut Coordinator::default(), &fx).await.unwrap();
+    assert_eq!(t.snapshot().await["stopping"], json!([run.id]));
+    run.status = BuildStatus::Stopped;
+    runs::run_put(bus, &run).await.unwrap();
+    t.look(&mut coord, &fx).await.unwrap();
+    let record: Value = serde_json::from_str(
+        &bus.state_get("gate.ahead.demo")
+            .await
+            .unwrap()
+            .unwrap()
+            .value,
+    )
+    .unwrap();
+    assert_eq!(record["running"], json!({}));
+    assert_eq!(t.snapshot().await["stopping"], json!([]));
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn landing_cancels_the_queued_leader_and_closure_stops_the_running_survivor() {
+    let mut t = Rig::start(false).await;
+    let mut coord = Coordinator::default();
+    t.review(7, &t.r.head, Verdict::Clean).await;
+    t.review(8, &t.b, Verdict::Clean).await;
+    t.reconcile(&mut coord, false).await.unwrap();
+    let jobs = t.jobs().await;
+    let mut run = t.run(&jobs[1]).await;
+    run.status = BuildStatus::Running;
+    runs::run_put(&t.r.b, &run).await.unwrap();
+    t.main = t.land(&t.main, &t.r.head);
+    t.reconcile(&mut coord, true).await.unwrap();
+    assert_eq!(t.run(&jobs[0]).await.status, BuildStatus::NotRun);
+    assert_eq!(t.run(&jobs[1]).await.status, BuildStatus::Running);
+    let fx = t.queue_forge(true);
+    fx.api.set(|r| r.issue(8).closed = true);
+    t.look(&mut coord, &fx).await.unwrap();
+    assert_eq!(t.snapshot().await["stopping"], json!([jobs[1].id]));
+    assert_eq!(t.jobs().await.len(), 2);
+    t.r.stop().await;
+}
+
+#[tokio::test]
 async fn same_patch_review_admits_the_leader_and_builds_its_follower_only_after_a_pass() {
     let mut t = Rig::start(false).await;
     let seed = &t.r.seed;
@@ -1132,7 +1448,9 @@ async fn a_passing_gate_completion_cannot_override_another_runs_final_failure() 
         .unwrap_err()
         .to_string();
     assert!(
-        error.contains(&job.id) && error.contains("no matching builder verdict"),
+        error.contains(&job.id)
+            && error.contains("no matching builder verdict")
+            && error.contains("completion carries a job verdict"),
         "{error}"
     );
     t.r.stop().await;
@@ -1169,14 +1487,114 @@ async fn a_non_gate_citation_needs_the_winning_unfenced_builder_completion() {
     bus.build_put(&key, &serde_json::to_vec(&record).unwrap())
         .await
         .unwrap();
-    assert!(check().await.is_err());
+    let err = check().await.unwrap_err().to_string();
+    assert!(err.contains("no completion proof"), "{err}");
+
     let mut wrong = proof.clone();
     wrong.digest = "0".repeat(64);
     record.completion = Some(wrong);
     bus.build_put(&key, &serde_json::to_vec(&record).unwrap())
         .await
         .unwrap();
-    assert!(check().await.is_err());
+    let err = check().await.unwrap_err().to_string();
+    assert!(err.contains("completion digest mismatch"), "{err}");
+
+    let mut rev_zero = proof.clone();
+    rev_zero.completion_rev = 0;
+    record.completion = Some(rev_zero);
+    bus.build_put(&key, &serde_json::to_vec(&record).unwrap())
+        .await
+        .unwrap();
+    let err = check().await.unwrap_err().to_string();
+    assert!(err.contains("completion_rev is 0"), "{err}");
+
+    let mut missing_rev = proof.clone();
+    missing_rev.completion_rev = 1;
+    record.completion = Some(missing_rev);
+    bus.build_put(&key, &serde_json::to_vec(&record).unwrap())
+        .await
+        .unwrap();
+    let err = check().await.unwrap_err().to_string();
+    assert!(err.contains("missing completion proof"), "{err}");
+
+    let mut bad_delivery = proof.clone();
+    bad_delivery.delivery = delivery + 1;
+    let bad_del_rev = bus
+        .build_put(
+            &hgl_ai_proto::build::completion_delivery_key(bad_delivery.delivery),
+            &bus.build_get_revision(
+                &hgl_ai_proto::build::completion_delivery_key(delivery),
+                proof.completion_rev,
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .value,
+        )
+        .await
+        .unwrap();
+    bad_delivery.completion_rev = bad_del_rev;
+    record.completion = Some(bad_delivery);
+    bus.build_put(&key, &serde_json::to_vec(&record).unwrap())
+        .await
+        .unwrap();
+    let err = check().await.unwrap_err().to_string();
+    assert!(err.contains("completion delivery mismatch"), "{err}");
+
+    let invalid_json_rev = bus
+        .build_put(
+            &hgl_ai_proto::build::completion_delivery_key(delivery + 2),
+            b"not-json",
+        )
+        .await
+        .unwrap();
+    record.completion = Some(hgl_ai_proto::build::CompletionProvenance {
+        delivery: delivery + 2,
+        completion_rev: invalid_json_rev,
+        digest: hgl_ai_proto::build::completion_digest(b"not-json"),
+    });
+    bus.build_put(&key, &serde_json::to_vec(&record).unwrap())
+        .await
+        .unwrap();
+    let err = check().await.unwrap_err().to_string();
+    assert!(err.contains("invalid completion record JSON"), "{err}");
+
+    let mut summary_diff = record.summary.clone();
+    summary_diff.wall_ms += 1;
+    let diff_proof = write_completion(bus, &job, &summary_diff, delivery + 3).await;
+    record.completion = Some(diff_proof);
+    bus.build_put(&key, &serde_json::to_vec(&record).unwrap())
+        .await
+        .unwrap();
+    let err = check().await.unwrap_err().to_string();
+    assert!(
+        err.contains("completion summary differs from run record"),
+        "{err}"
+    );
+
+    let mut rev_above = proof.clone();
+    rev_above.completion_rev = u64::MAX;
+    record.completion = Some(rev_above);
+    bus.build_put(&key, &serde_json::to_vec(&record).unwrap())
+        .await
+        .unwrap();
+    let err = check().await.unwrap_err().to_string();
+    assert!(err.contains("not below run revision"), "{err}");
+
+    record.completion = Some(proof.clone());
+    record.handoff = Some(BuildMove {
+        through: delivery,
+        job: job.clone(),
+        from: Some(record.summary.host.clone()),
+        to: Some("spare".into()),
+    });
+    bus.build_put(&key, &serde_json::to_vec(&record).unwrap())
+        .await
+        .unwrap();
+    let err = check().await.unwrap_err().to_string();
+    assert!(err.contains("run record has a pending handoff"), "{err}");
+    record.handoff = None;
+
     record.completion = Some(proof);
     bus.build_put(&key, &serde_json::to_vec(&record).unwrap())
         .await
@@ -1194,12 +1612,206 @@ async fn a_non_gate_citation_needs_the_winning_unfenced_builder_completion() {
     )
     .await
     .unwrap();
+    let err = check().await.unwrap_err().to_string();
     assert!(
-        check()
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("no matching builder verdict or completion")
+        err.contains("no matching builder verdict or completion")
+            && err.contains("movement does not own delivery"),
+        "{err}"
     );
+    t.r.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn land_accepts_a_finished_recipe_run_without_a_gate_verdict() {
+    use hgl_ai_proto::build::{BUILD_VERSION, new_build_id, reply_seat};
+
+    let t = Rig::start(true).await;
+    let mut fx = t.queue_forge(false);
+    fx.s.gates.get_mut("demo").unwrap().verdicts.clear();
+    let bus = &t.r.b;
+    let builder = bus.builders().await.unwrap().remove(0);
+    let id = new_build_id();
+    let job = BuildJob {
+        v: BUILD_VERSION,
+        id: id.clone(),
+        repo: "demo".into(),
+        head: t.r.head.clone(),
+        base: Some(t.main.clone()),
+        issue: 7,
+        steps: None,
+        recipe_rev: Some(t.r.rev().await),
+        keep_going: false,
+        cold: false,
+        worktree: false,
+        worktree_trigger: None,
+        source: None,
+        verdict: None,
+        full: false,
+        at_ready: false,
+        train_base: Vec::new(),
+        reply_to: reply_seat(&id).unwrap(),
+        notify: None,
+        requester: "w1".into(),
+    };
+    let mut replies = bus.inbox(&job.reply_to).await.unwrap();
+    hgl_ai_build::request::send(bus, Seat::new("w1").unwrap(), &builder, &job)
+        .await
+        .unwrap();
+    let reply = replies
+        .fetch(1, Duration::MAX)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let run = runs::parse_receipt(&reply.note, &id).unwrap();
+    assert_eq!(run.status, BuildStatus::Pass, "{run:?}");
+    assert_eq!(
+        t.r.state(None, &t.r.head, &t.main).await,
+        VerdictState::Missing(None)
+    );
+
+    let ask = format!(
+        "Land: demo#7 head {} onto main {}\nBuilds: {} {id}\n",
+        t.r.head, t.main, t.r.name
+    );
+    let verified = verify_ask(&fx, bus, 7, &t.r.head, ask)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(Some(verified.tree), run.tree);
+    assert_eq!(verified.builds.len(), 1);
+    assert!(verified.builds[0].contains(&id));
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn a_passing_nongate_repo_build_verifies_via_builder_completion_and_names_missing_proof() {
+    let t = Rig::start(false).await;
+    let report = t.ask("7").await;
+    let bus = &t.r.b;
+    let mut job = t.jobs().await.remove(0);
+    job.verdict = None;
+    job.at_ready = false;
+    let mut summary = t.run(&job).await;
+    summary.status = BuildStatus::Pass;
+    summary.tree = Some(report.positions[0].tree.clone());
+    summary.base_sha.clone_from(&job.base);
+    summary.executor = "local".into();
+
+    // Repository with no configured local verdicts (like hgraph).
+    let mut fx = t.queue_forge(false);
+    fx.s.gates.get_mut("demo").unwrap().verdicts.clear();
+
+    // Without builder completion provenance (what refused 20261213-030516-0d1c0e,
+    // 20261213-030516-20d042 and 20261213-030517-aa5c1d), verify_ask refuses and names why.
+    runs::run_put(bus, &summary).await.unwrap();
+    let ask = format!(
+        "Land: demo#7 head {} onto main {}\nBuilds: {} {}\n",
+        t.r.head, t.main, t.r.name, job.id
+    );
+    let err = verify_ask(&fx, bus, 7, &t.r.head, ask.clone())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains(&job.id) && err.contains("no completion proof") && !err.contains("foreground"),
+        "{err}"
+    );
+
+    // A foreground run and a native builder both use the local executor.
+    let mut foreground = summary.clone();
+    foreground.builder_job = false;
+    foreground.issue = None;
+    foreground.base = None;
+    foreground.base_sha = None;
+    foreground.tree = Some(git(
+        &t.r.seed,
+        &["rev-parse", &format!("{}^{{tree}}", t.r.head)],
+    ));
+    assert_ne!(foreground.tree, summary.tree);
+    runs::run_put(bus, &foreground).await.unwrap();
+    let err = verify_ask(&fx, bus, 7, &t.r.head, ask.clone())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains(&job.id)
+            && err.contains("foreground run has no builder job")
+            && err.contains(&format!(
+                "hgl-ai build run demo --platform {} --head {} --base {} --issue 7",
+                foreground.platform, t.r.head, t.main
+            )),
+        "{err}"
+    );
+
+    // When published through the builder's claimed run writer (`run_put_claimed`),
+    // builder completion evidence is written and the passing build verifies.
+    assert!(
+        runs::run_put_claimed(bus, &summary, &job, 99)
+            .await
+            .unwrap()
+    );
+    let verified = verify_ask(&fx, bus, 7, &t.r.head, ask)
+        .await
+        .unwrap()
+        .expect("ask with cited build ID verifies");
+    assert_eq!(verified.tree, report.positions[0].tree);
+    assert_eq!(verified.builds.len(), 1);
+    assert!(verified.builds[0].contains(&job.id));
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn foreground_citations_recommend_gate_only_for_required_builds() {
+    let mut t = Rig::start(false).await;
+    t.r.head = commit_on(&t.r.seed, "feature", &t.main, "g.txt", "g\n");
+    let report = t.ask("7").await;
+    let bus = &t.r.b;
+    let job = t.jobs().await.remove(0);
+    let mut run = t.run(&job).await;
+    run.id = "20261212-100000-2333a1".into();
+    run.builder_job = false;
+    run.executor = "local".into();
+    run.issue = None;
+    run.base = None;
+    run.status = BuildStatus::Pass;
+    run.tree = Some(report.positions[0].tree.clone());
+    runs::run_put(bus, &run).await.unwrap();
+
+    // The PR head already includes this base, so a clean run has the merge tree.
+    let mut fx = t.queue_forge(false);
+    fx.api.set(|r| r.change_file(7, "g.txt", "", "g\n"));
+    let ask = format!("Land: demo#7 head {}\nBuilds: {}\n", t.r.head, run.id);
+    let gate = "hgl-ai build gate demo 7";
+    let build = format!(
+        "hgl-ai build run demo --platform {} --head {} --base {} --issue 7",
+        run.platform, t.r.head, t.main
+    );
+    let err = verify_ask(&fx, bus, 7, &t.r.head, ask.clone())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains(gate) && !err.contains(&build), "{err}");
+
+    t.finish(&job, &json!(run.tree), BuildStatus::Pass).await;
+    run.dirty = true;
+    run.tree = None;
+    runs::run_put(bus, &run).await.unwrap();
+    let prose = format!(
+        "Land: demo#7 head {}\nBuilds: {}\nAlso ran {}\n",
+        t.r.head, job.id, run.id
+    );
+    let err = verify_ask(&fx, bus, 7, &t.r.head, prose)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains(&build) && !err.contains(gate), "{err}");
+
+    fx.s.gates.get_mut("demo").unwrap().verdicts_skip_paths = vec![r"^g\.txt$".into()];
+    let err = verify_ask(&fx, bus, 7, &t.r.head, ask)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains(&build) && !err.contains(gate), "{err}");
     t.r.stop().await;
 }

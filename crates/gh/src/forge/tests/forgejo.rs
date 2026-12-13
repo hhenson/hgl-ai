@@ -808,12 +808,11 @@ async fn pr_stats(
     pr_stats_with(files, totals, None).await
 }
 
-/// As [`pr_stats`], with an unchanged root `.gitattributes` in both trees.
-async fn pr_stats_with(
+fn pr_stats_script(
     files: &[PrFileCase<'_>],
     totals: (u64, u64),
     attributes: Option<&str>,
-) -> (Result<Vec<DiffFileStat>>, Vec<String>) {
+) -> Scripted {
     let mut p = pr(7, HEAD);
     p["changed_files"] = json!(files.len());
     p["additions"] = json!(totals.0);
@@ -872,7 +871,16 @@ async fn pr_stats_with(
     for (id, text) in &blobs {
         s = s.ok(&format!("{R}/git/blobs/{id}"), &blob(id, text.as_bytes()));
     }
-    let fx = forgejo(s);
+    s
+}
+
+/// As [`pr_stats`], with an unchanged root `.gitattributes` in both trees.
+async fn pr_stats_with(
+    files: &[PrFileCase<'_>],
+    totals: (u64, u64),
+    attributes: Option<&str>,
+) -> (Result<Vec<DiffFileStat>>, Vec<String>) {
+    let fx = forgejo(pr_stats_script(files, totals, attributes));
     let got = fx.f.pull_diff_stats("alpha", 7, MOVED_MAIN, HEAD).await;
     (got, fx.t.calls())
 }
@@ -941,7 +949,7 @@ async fn pr_diff_stats_are_git_default_counts_per_file() {
         [("big.rs", 299, 299), ("src/lib.rs", 33, 9)]
     );
 
-    // Two such files cannot be separated: refused.
+    // Two such files cannot be separated: pull_diff_stats refuses naming both files.
     let (got, _) = pr_stats(
         &[
             ("big.rs", Some(&up), Some(&down), (299, 299)),
@@ -951,8 +959,50 @@ async fn pr_diff_stats_are_git_default_counts_per_file() {
     )
     .await;
     assert!(
-        matches!(got, Err(Error::IncompleteComparison(_))),
+        matches!(
+            &got,
+            Err(Error::IncompleteComparison(why))
+                if why.contains("big.rs") && why.contains("big2.rs")
+        ),
         "{got:?}"
+    );
+
+    // hgl-ai#1990: two large files (>4,000 kept lines each, >16M N*M cells) with edits
+    // inside xdiff's exact cost get exact Git default line counts under Myers' search.
+    let make_large = |tag: &str| {
+        let old: Vec<String> = (0..4500).map(|i| format!("{tag}_line_{i}\n")).collect();
+        let mut new = old.clone();
+        new[10] = format!("{tag}_top_change\n");
+        new.insert(2250, format!("{tag}_mid_insert\n"));
+        new[4490] = format!("{tag}_bot_change\n");
+        (old.concat(), new.concat())
+    };
+    let (large_a_old, large_a_new) = make_large("service");
+    let (large_b_old, large_b_new) = make_large("jobs");
+    let (got, _) = pr_stats(
+        &[
+            (
+                "crates/build/src/service.rs",
+                Some(&large_a_old),
+                Some(&large_a_new),
+                (3, 2),
+            ),
+            (
+                "crates/build/tests/jobs.rs",
+                Some(&large_b_old),
+                Some(&large_b_new),
+                (3, 2),
+            ),
+        ],
+        (6, 4),
+    )
+    .await;
+    assert_eq!(
+        counts(&got.unwrap()),
+        [
+            ("crates/build/src/service.rs", 3, 2),
+            ("crates/build/tests/jobs.rs", 3, 2),
+        ]
     );
 
     // Exact counts that do not add up to Git's totals: refused, not adjusted.
@@ -965,6 +1015,93 @@ async fn pr_diff_stats_are_git_default_counts_per_file() {
         matches!(got, Err(Error::IncompleteComparison(_))),
         "{got:?}"
     );
+}
+
+/// hgl-ai#1990: `pull_tier_diff` preserves proven lower bounds when more than one file
+/// lacks exact Git default line counts (or when `.gitattributes` applies alongside an
+/// uncounted file), while still refusing inconsistent PR totals.
+#[tokio::test]
+async fn pr_tier_diff_keeps_proven_bounds_when_multiple_files_lack_default_counts() {
+    use crate::forge::LineCountBound;
+    let lines = |n: usize, tag: &str| (0..n).map(|i| format!("{tag}{i}\n")).collect::<String>();
+    let up = lines(300, "l");
+    let down: String = (0..300).rev().map(|i| format!("l{i}\n")).collect();
+
+    // Two files past MAX_EXACT_COST: both carry `AtLeast(511)` plus Git's exact PR total.
+    let fx = forgejo(pr_stats_script(
+        &[
+            ("big.rs", Some(&up), Some(&down), (299, 299)),
+            ("big2.rs", Some(&up), Some(&down), (299, 299)),
+        ],
+        (598, 598),
+        None,
+    ));
+    let diff =
+        fx.f.pull_tier_diff("alpha", 7, MOVED_MAIN, HEAD)
+            .await
+            .unwrap();
+    assert_eq!(diff.total_changes, Some(1196));
+    assert_eq!(
+        diff.files
+            .iter()
+            .map(|f| (f.path.as_str(), f.counts))
+            .collect::<Vec<_>>(),
+        vec![
+            ("big.rs", LineCountBound::AtLeast(511)),
+            ("big2.rs", LineCountBound::AtLeast(511)),
+        ]
+    );
+
+    // Uncounted file alongside `-diff` attribute: `total_changes` is `None`, bounds preserved.
+    let dist = "crates/console/web/dist/** linguist-generated -diff\n";
+    let fx = forgejo(pr_stats_script(
+        &[
+            ("big.rs", Some(&up), Some(&down), (299, 299)),
+            (
+                "crates/console/web/dist/assets/index.js",
+                Some(&lines(41, "a")),
+                Some(&lines(41, "b")),
+                (41, 41),
+            ),
+        ],
+        (340, 340),
+        Some(dist),
+    ));
+    let diff =
+        fx.f.pull_tier_diff("alpha", 7, MOVED_MAIN, HEAD)
+            .await
+            .unwrap();
+    assert_eq!(diff.total_changes, None);
+    assert_eq!(
+        diff.files
+            .iter()
+            .map(|f| (f.path.as_str(), f.counts))
+            .collect::<Vec<_>>(),
+        vec![
+            ("big.rs", LineCountBound::AtLeast(511)),
+            (
+                "crates/console/web/dist/assets/index.js",
+                LineCountBound::Exact {
+                    additions: 0,
+                    deletions: 0,
+                }
+            ),
+        ]
+    );
+
+    // Server totals smaller than the proven lower bounds: still refused as inconsistent.
+    let fx = forgejo(pr_stats_script(
+        &[
+            ("big.rs", Some(&up), Some(&down), (299, 299)),
+            ("big2.rs", Some(&up), Some(&down), (299, 299)),
+        ],
+        (100, 100),
+        None,
+    ));
+    assert!(matches!(
+        fx.f.pull_tier_diff("alpha", 7, MOVED_MAIN, HEAD).await,
+        Err(Error::IncompleteComparison(_))
+    ));
 }
 
 /// r16 6011: a type change between a blob and a submodule counts the blob's lines on its

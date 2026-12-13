@@ -483,11 +483,11 @@ impl<B: BusApi> Bridge<B> {
                     task: task.clone(),
                     review: false,
                 })
-            && live(r.start)
+            && live(r.start.max(r.assign))
         {
-            // The same assignment in a running turn was already coalesced.
-            // A follow-up may still be registering a local-only completion.
-            if r.start == Some(seq) {
+            // The same assignment in a running turn (or interrupted in this tree
+            // while a follow-up runs ahead of its replay) must wait, not drop.
+            if r.start == Some(seq) || r.assign == Some(seq) {
                 return Err(BridgeError::Invalid("assignment tree in use".into()));
             }
             return Ok(Some(format!(
@@ -508,7 +508,10 @@ impl<B: BusApi> Bridge<B> {
         }
         let recs = self.bus.trees().await?;
         let records = recs.iter().filter(|r| {
-            r.seat == *seat.name() && r.task == *task && !r.review && live(r.handoff_seq.max(r.seq))
+            r.seat == *seat.name()
+                && r.task == *task
+                && !r.review
+                && live(r.handoff_seq.max(r.assign_seq).max(r.seq))
         });
         let shared = self.bus.assign_done_get(seat.name(), task).await?;
         // A task file that exists but cannot be read may need its own
@@ -520,12 +523,14 @@ impl<B: BusApi> Bridge<B> {
             for rec in records.clone().filter(|r| {
                 r.host != self.cfg.host
                     && r.assign_done_seq < Some(seq)
-                    && (r.seq == Some(seq) || r.handoff_seq == Some(seq))
+                    && (r.seq == Some(seq)
+                        || r.assign_seq == Some(seq)
+                        || r.handoff_seq == Some(seq))
             }) {
                 self.bus.repair_tree_assignment(rec, seq).await?;
             }
         }
-        if let Some(file) = file.filter(|f| live(f.handoff_seq.max(f.seq))) {
+        if let Some(file) = file.filter(|f| live(f.handoff_seq.max(f.assign_seq).max(f.seq))) {
             let local = file.assign_done_seq.is_some_and(|done| done >= seq);
             let registered = records.clone().any(|r| {
                 r.host == self.cfg.host
@@ -537,7 +542,12 @@ impl<B: BusApi> Bridge<B> {
             // local tree alone cannot authorize a rerun on this host (#1613).
             let completed =
                 shared == Some(seq) || records.clone().any(|r| r.assign_done_seq >= Some(seq));
-            if local || (completed && (file.seq == Some(seq) || file.handoff_seq == Some(seq))) {
+            if local
+                || (completed
+                    && (file.seq == Some(seq)
+                        || file.assign_seq == Some(seq)
+                        || file.handoff_seq == Some(seq)))
+            {
                 if !local || !registered {
                     self.roles
                         .mark_assign_done(
@@ -554,9 +564,13 @@ impl<B: BusApi> Bridge<B> {
                     seq
                 )));
             }
-            if file.seq != Some(seq) {
+            if file.seq != Some(seq)
+                && file.assign_seq != Some(seq)
+                && file.handoff_seq != Some(seq)
+            {
                 let held = file
                     .handoff_seq
+                    .max(file.assign_seq)
                     .max(file.seq)
                     .map(|s| format!(" from seq {s}"))
                     .unwrap_or_default();
@@ -581,9 +595,10 @@ impl<B: BusApi> Bridge<B> {
                     rec.host
                 )));
             }
-            if rec.seq != Some(seq) {
+            if rec.seq != Some(seq) && rec.assign_seq != Some(seq) && rec.handoff_seq != Some(seq) {
                 let held = rec
                     .handoff_seq
+                    .max(rec.assign_seq)
                     .max(rec.seq)
                     .map(|s| format!(" from seq {s}"))
                     .unwrap_or_default();
@@ -868,7 +883,10 @@ impl<B: BusApi> Bridge<B> {
                 .task_dir(seat.name(), &task, review)
                 .filter(|p| p.exists())
             {
-                let start = self.roles.read_removal(&dir).and_then(|f| f.seq);
+                let start = self
+                    .roles
+                    .read_removal(&dir)
+                    .and_then(|f| f.effective_seq());
                 if !ends(start) {
                     tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), seq = end, ?start, %target, "a tree made after this end; left alone");
                     continue;
@@ -1047,10 +1065,7 @@ impl<B: BusApi> Bridge<B> {
                     || file.as_ref().is_some_and(|f| {
                         // A tree a newer assignment reused keeps its own `seq`; its newer
                         // handoff or completed assign proves it (hgl-ai#872).
-                        [f.seq, f.handoff_seq, f.assign_done_seq]
-                            .into_iter()
-                            .flatten()
-                            .any(|seq| seq > o.end)
+                        f.effective_seq().is_some_and(|seq| seq > o.end)
                     })
                 {
                     lock(&seat.cleanup).settle(&task, o.review);

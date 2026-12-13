@@ -3012,11 +3012,15 @@ pub async fn request_review<G: crate::exec::Gh>(
             let (notes, last) = bus.read_note_history_page_with_ids(from, 1000).await?;
             routed = notes.iter().any(|(item, _)| {
                 let n = &item.note;
-                n.kind == Kind::Review
-                    && (n.sender == settings.controller || n.sender == settings.coord_seat)
-                    && n.repo.as_deref() == Some(repo)
+                n.repo.as_deref() == Some(repo)
                     && n.issue == car.pr
                     && n.head.as_deref() == Some(car.head.as_str())
+                    && ((n.kind == Kind::Review
+                        && (n.sender == settings.controller || n.sender == settings.coord_seat))
+                        || (n.kind == Kind::Note
+                            && n.sender == settings.controller
+                            && n.recipient == settings.controller
+                            && n.body.contains("Review handoff:")))
             });
             match last {
                 Some(seq) => from = seq + 1,
@@ -3028,29 +3032,53 @@ pub async fn request_review<G: crate::exec::Gh>(
             write(bus, repo, lock, snapshot).await?;
             return Ok(());
         }
-        let receipt = receipts
-            .iter()
-            .rev()
-            .find(|r| {
-                r.receipt.head == car.own
-                    && r.sender == r.receipt.reviewer.as_str()
-                    && r.receipt.verdict == Verdict::Clean
-                    && !authors.contains(&r.receipt.family)
-                    && crate::state::reviewer_family_matches(&hosts, &r.receipt) == Some(true)
-            })
-            .ok_or_else(|| {
-                Error::Invalid("no independent authenticated clean receipt at original head".into())
-            })?;
-        let body = format!(
-            "[{}] Review: {}#{} at {}\n\nReview only the merge and its resolution since {}.\n",
-            settings.controller_runtime, repo, car.pr, car.head, car.own
-        );
-        let mut note = Note::new(
-            settings.controller.clone(),
-            receipt.receipt.reviewer.clone(),
-            Kind::Review,
-            body,
-        );
+        let routable = receipts.iter().rev().find(|r| {
+            r.receipt.head == car.own
+                && r.sender == r.receipt.reviewer.as_str()
+                && r.receipt.verdict == Verdict::Clean
+                && !authors.contains(&r.receipt.family)
+                && crate::state::reviewer_family_matches(&hosts, &r.receipt) == Some(true)
+        });
+        let (recipient, kind, body) = if let Some(receipt) = routable {
+            (
+                receipt.receipt.reviewer.clone(),
+                Kind::Review,
+                format!(
+                    "[{}] Review: {}#{} at {}\n\nReview only the merge and its resolution since {}.\n",
+                    settings.controller_runtime, repo, car.pr, car.head, car.own
+                ),
+            )
+        } else {
+            let accepted = receipts
+                .iter()
+                .rev()
+                .find(|r| {
+                    r.receipt.head == car.own
+                        && r.sender == r.receipt.reviewer.as_str()
+                        && r.receipt.verdict == Verdict::Clean
+                        && !authors.contains(&r.receipt.family)
+                        && crate::state::reviewer_family_matches(&hosts, &r.receipt) != Some(false)
+                })
+                .ok_or_else(|| {
+                    Error::Invalid("no independent clean receipt at original head".into())
+                })?;
+            (
+                settings.controller.clone(),
+                Kind::Note,
+                format!(
+                    "[{}] Review handoff: {}#{} at {}\n\nOriginal reviewer {} for {} cannot be routed; route a full review at {} when the receiving reviewer is new to the PR (round 1), or a merge-only review of changes since {} if the prior reviewer becomes available.\n",
+                    settings.controller_runtime,
+                    repo,
+                    car.pr,
+                    car.head,
+                    accepted.receipt.reviewer,
+                    car.own,
+                    car.head,
+                    car.own,
+                ),
+            )
+        };
+        let mut note = Note::new(settings.controller.clone(), recipient, kind, body);
         note.repo = Some(repo.to_string());
         note.issue = car.pr;
         note.head = Some(car.head.clone());
@@ -4449,6 +4477,26 @@ async fn settle_pending(
     .into())
 }
 
+async fn needs_merge_review_before_leave<I: Inspect>(
+    url: &str,
+    token: Option<&str>,
+    car: &Car,
+    ahead: &str,
+    failure: GateFailure,
+    inspector: &I,
+) -> Result<bool> {
+    if !matches!(failure, GateFailure::BuildFailed | GateFailure::BuildNotRun)
+        || car.merge != Some(MergeKind::Author)
+        || car.review_asked.as_deref() == Some(car.head.as_str())
+    {
+        return Ok(false);
+    }
+    Ok(matches!(
+        Box::pin(history::predict_position(url, &car.head, ahead, token)).await?,
+        history::Prediction::Contained | history::Prediction::Clean(_)
+    ) && !inspector.receipt_carries(car, ahead).await?)
+}
+
 /// Advance existing cars from front to back. Returns after a durable action so the
 /// next invocation first reconciles its read-back. It never lands a car.
 #[allow(clippy::too_many_arguments)]
@@ -4691,8 +4739,36 @@ pub async fn step_existing<G: crate::exec::Gh, I: Inspect>(
             break;
         };
         let gate = inspector.inspect(&car, &ahead).await?;
-        // A non-retryable gate failure removes a car before any branch build.
-        if matches!(gate, CarGate::Failed(_)) {
+        // A non-retryable gate failure removes a car before any branch build, after
+        // fulfilling any deferred merge-only review on BuildFailed or BuildNotRun.
+        if let CarGate::Failed(failure) = gate {
+            if Box::pin(needs_merge_review_before_leave(
+                url,
+                gh.git_read_token(),
+                &car,
+                &ahead,
+                failure,
+                inspector,
+            ))
+            .await?
+            {
+                if !dry_run {
+                    Box::pin(request_review(
+                        gh, settings, bus, repo, lock, snapshot, index,
+                    ))
+                    .await?;
+                }
+                lines.push(format!(
+                    "#{}: {} merge-only review",
+                    car.pr,
+                    if dry_run {
+                        "would request"
+                    } else {
+                        "requested"
+                    }
+                ));
+                break;
+            }
             if dry_run {
                 lines.push(format!("#{}: would leave after gate failure", car.pr));
             } else {
@@ -5262,7 +5338,9 @@ async fn step_pass<G: crate::exec::Gh>(
     {
         return Ok(Pass::default());
     }
-    if dry_run {
+    // Keep the dry run's temporaries off the live pass stack. Removing a failed
+    // car re-enters gate evaluation all the way down to the builder inventory.
+    let preview = async || {
         let gate = GateAdapter {
             gh,
             settings,
@@ -5470,8 +5548,21 @@ async fn step_pass<G: crate::exec::Gh>(
             if index == 0 && verdict == CarGate::Ready {
                 ready_front = Some(car.pr);
             }
-            if matches!(verdict, CarGate::Failed(_)) {
-                lines.push(format!("#{}: would leave after gate failure", car.pr));
+            if let CarGate::Failed(failure) = verdict {
+                if Box::pin(needs_merge_review_before_leave(
+                    url,
+                    gh.git_read_token(),
+                    &car,
+                    base,
+                    failure,
+                    &gate,
+                ))
+                .await?
+                {
+                    lines.push(format!("#{}: would request merge-only review", car.pr));
+                } else {
+                    lines.push(format!("#{}: would leave after gate failure", car.pr));
+                }
                 stopped_at = Some(index);
                 break;
             }
@@ -5634,7 +5725,10 @@ async fn step_pass<G: crate::exec::Gh>(
                 lines.push(format!("#{pr}: waiting for car ahead"));
             }
         }
-        return Ok(lines.into());
+        Ok(lines.into())
+    };
+    if dry_run {
+        return Box::pin(preview()).await;
     }
     let lock = LandLock::acquire(bus, repo, &holder(settings, "train"), Duration::ZERO).await?;
     let result = async {

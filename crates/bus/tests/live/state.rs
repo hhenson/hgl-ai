@@ -123,6 +123,7 @@ async fn hosts_and_trees_round_trip(layout: Layout) {
         class_seq: None,
         seq: None,
         handoff_seq: None,
+        assign_seq: None,
         assign_done_seq: None,
         sequence_start: None,
     };
@@ -287,6 +288,7 @@ async fn concurrent_tree_merges_lose_nothing(layout: Layout) {
         class_seq: None,
         seq: Some(1),
         handoff_seq: None,
+        assign_seq: None,
         assign_done_seq: None,
         sequence_start: None,
     };
@@ -570,6 +572,7 @@ async fn coordination_reads_use_granted_subjects(layout: Layout) {
         class_seq: None,
         seq: None,
         handoff_seq: None,
+        assign_seq: None,
         assign_done_seq: None,
         sequence_start: None,
     };

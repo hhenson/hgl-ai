@@ -189,6 +189,111 @@ async fn refresh(
 }
 
 #[tokio::test]
+async fn fresh_capacity_ignores_settled_history_without_end_markers() {
+    use crate::forge::{RateLimit, RepoRound, Round};
+    let Some(hub) = hub() else { return };
+    let bus = bus(&hub).await;
+    let mut s = crate::testutil::settings();
+    s.open_pr_caps.insert("demo".into(), 2);
+    let fx = Fixture::with_settings(s, &["demo"]);
+    let forge = crate::forge::by_repo(&fx.gh, &fx.s, &bus);
+    let round = Round {
+        repos: vec![RepoRound {
+            repo: "demo".into(),
+            complete: true,
+            pulls: Some(vec![]),
+            ..Default::default()
+        }],
+        missing: vec![],
+        allowance: RateLimit::unmetered(),
+    };
+    let worker = Seat::new("worker").unwrap();
+    let mut inbox = bus.inbox(&worker).await.unwrap();
+    let mut note = Note::new(fx.s.controller.clone(), worker, Kind::Assign, "work");
+    note.repo = Some("demo".into());
+    for issue in [42, 341, 839] {
+        note.issue = issue;
+        bus.send(&note).await.unwrap();
+    }
+    let deliveries = inbox.fetch(3, Duration::ZERO).await.unwrap();
+    assert_eq!(deliveries.len(), 3);
+    for delivery in &deliveries {
+        delivery.ack().await.unwrap();
+    }
+
+    let mut history = crate::cap::History::default();
+    let cadence = Duration::from_secs(60);
+    let (first, _) = fx
+        .run(history.publish(&forge, &bus, &fx.s, &round, cadence))
+        .await
+        .unwrap();
+    assert_eq!(first.repos["demo"].count, 0);
+    assert!(first.pending.is_empty());
+
+    // A new assignment on the same inbox reserves a slot until settled.
+    note.issue = 900;
+    bus.send(&note).await.unwrap();
+    let delivery = inbox.fetch(1, Duration::ZERO).await.unwrap().pop().unwrap();
+    let (next, _) = fx
+        .run(history.publish(&forge, &bus, &fx.s, &round, cadence))
+        .await
+        .unwrap();
+    assert_eq!(next.repos["demo"].tasks, [900]);
+    delivery.ack().await.unwrap();
+    let (read, work) = refresh(&fx, &bus, &[]).await.unwrap();
+    assert_eq!(read.repos["demo"].count, 0);
+    assert!(work.pending.is_empty());
+
+    // An admitted tree still counts independently of the settled note.
+    bus.tree_put(
+        &serde_json::from_value(json!({
+            "host":"test","seat":"worker","task":note.task(),"seq":delivery.seq,
+            "path":"unused","branch":"work","created_at":"20260401T080000Z"
+        }))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let (admitted, work) = fx
+        .run(history.publish(&forge, &bus, &fx.s, &round, cadence))
+        .await
+        .unwrap();
+    assert_eq!(admitted.repos["demo"].tasks, [900]);
+    assert!(work.pending.is_empty());
+
+    // Losing the tree after publication must not turn the bridge's earlier
+    // acknowledgement into an end. Only a matching end releases this slot.
+    let tree = &work.trees[0];
+    bus.tree_del(&tree.key()).await.unwrap();
+    let (held, work) = refresh(&fx, &bus, &[]).await.unwrap();
+    assert_eq!(held.repos["demo"].tasks, [900]);
+    assert_eq!(work.pending.len(), 1);
+    bus.ended_put(&tree.seat, &tree.task, delivery.seq)
+        .await
+        .unwrap();
+    let (released, work) = refresh(&fx, &bus, &[]).await.unwrap();
+    assert!(released.repos["demo"].tasks.is_empty());
+    assert!(work.pending.is_empty());
+
+    // A legacy tree may have no note sequence at all.
+    let mut legacy = tree.clone();
+    legacy.task.issue = 901;
+    legacy.seq = None;
+    bus.tree_put(&legacy).await.unwrap();
+    fx.run(history.publish(&forge, &bus, &fx.s, &round, cadence))
+        .await
+        .unwrap();
+    bus.tree_del(&legacy.key()).await.unwrap();
+    let (held, _) = refresh(&fx, &bus, &[]).await.unwrap();
+    assert_eq!(held.repos["demo"].tasks, [901]);
+    note.issue = 901;
+    note.kind = Kind::Closed;
+    bus.send(&note).await.unwrap();
+    let (closed, _) = refresh(&fx, &bus, &[]).await.unwrap();
+    assert!(closed.repos["demo"].tasks.is_empty());
+}
+
+#[tokio::test]
 async fn capacity_round_includes_pending_assignments_recovers_and_drops_incomplete_lists() {
     use crate::forge::{RateLimit, RepoRound, Round};
     let Some(hub) = hub() else {

@@ -329,7 +329,8 @@ mod tests {
 
     #[test]
     fn terminal_cleanup_removes_only_the_jobs_own_staged_bundle() {
-        let tmp = tempfile::tempdir().unwrap();
+        // stage publishes the canonical source even when the scratch directory is a link.
+        let tmp = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
         let mut job: BuildJob = serde_json::from_value(serde_json::json!({
             "v": 3, "id": "20261207-120000-abcdef", "repo": "demo",
             "head": "a".repeat(40), "issue": 7, "worktree": true,

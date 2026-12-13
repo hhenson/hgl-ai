@@ -55,8 +55,13 @@ fn builder(label: &str) -> BuilderRecord {
 }
 
 async fn deliver(bus: &Bus, job: &BuildJob, lane: &BuilderRecord) -> u64 {
+    static NEXT_DELIVERY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = NEXT_DELIVERY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let note = request::note(Seat::new("controller").unwrap(), lane, job).unwrap();
-    bus.send_with_id(&note, &new_build_id()).await.unwrap().seq
+    bus.send_with_id(&note, &format!("handoff-delivery-{}-{seq}", job.id))
+        .await
+        .unwrap()
+        .seq
 }
 
 async fn handoff(bus: &Bus, job: &BuildJob, through: u64, from: &str, to: Option<&str>) {
@@ -97,17 +102,14 @@ async fn detached_during_drain_returns_the_durable_id_beyond_the_held_limit() {
     bus.builder_put(&lane).await.unwrap();
     bus.state_put("mode", "drain").await.unwrap();
     let mut inbox = bus.inbox(&lane.inbox).await.unwrap();
-    for _ in 0..64 {
-        fixture.id = new_build_id();
+    for i in 0..64 {
+        fixture.id = format!("20261213-000000-{i:06x}");
         fixture.reply_to = reply_seat(&fixture.id).unwrap();
         deliver(&bus, &fixture, &lane).await;
     }
     let mut held = Vec::new();
     while held.len() < 64 {
-        let batch = inbox
-            .fetch(64 - held.len(), Duration::from_secs(60))
-            .await
-            .unwrap();
+        let batch = inbox.fetch(64 - held.len(), Duration::MAX).await.unwrap();
         assert!(!batch.is_empty());
         held.extend(batch);
     }
@@ -566,4 +568,58 @@ async fn builder_commits_final_run_before_publishing_reply_or_notify() {
             .len(),
         2
     );
+}
+
+#[tokio::test]
+async fn auto_places_across_platforms_counts_pending_and_preserves_a_pin() {
+    use hgl_ai_proto::build::Platform;
+    let (hub, bus, fixture) = setup("auto-platform").await;
+    store::recipe_put(
+        &bus,
+        "repo='demo'\n[[step]]\nname='check'\nrun='true'\nplatforms=['linux','macos']\n",
+        None,
+    )
+    .await
+    .unwrap();
+    let mut full = builder("first");
+    full.platform = Platform::Linux;
+    let mut free = builder("second");
+    free.platform = Platform::Macos;
+    for lane in [&full, &free] {
+        bus.builder_put(lane).await.unwrap();
+    }
+    // Scripted drain holds both inboxes for inspection without a worker.
+    bus.state_put("mode", "drain").await.unwrap();
+    deliver(&bus, &fixture, &full).await;
+    for (args, expected) in [(vec![], &free), (vec!["--builder", "first"], &full)] {
+        let mut cmd = vec![
+            "--json",
+            "build",
+            "run",
+            "demo",
+            "--platform",
+            "auto",
+            "--steps",
+            "check",
+            "--head",
+            &fixture.head,
+            "--detach",
+        ];
+        cmd.extend(args);
+        let out = hub.run(&cmd);
+        assert!(out.status.success(), "{}", text(&out));
+        let sent: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(sent["builder"], expected.label);
+        let job = request::load(&bus, expected.clone())
+            .await
+            .unwrap()
+            .queued
+            .into_iter()
+            .find(|q| q.job.id == sent["id"])
+            .unwrap();
+        assert_eq!(job.automatic, expected.label == free.label);
+    }
+    let out = hub.run(&["build", "list", "--limit", "1"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains("linux 2, macos 1"), "{}", text(&out));
 }

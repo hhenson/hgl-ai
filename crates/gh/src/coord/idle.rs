@@ -278,6 +278,7 @@ mod tests {
             class_seq: None,
             seq: Some(seq),
             handoff_seq: None,
+            assign_seq: None,
             assign_done_seq: None,
             sequence_start: None,
         }
