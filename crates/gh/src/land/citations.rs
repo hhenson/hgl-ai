@@ -257,39 +257,66 @@ async fn confirmed_verdicts(bus: &Bus, run: &Summary) -> Result<BTreeSet<String>
 
 /// Non-gate jobs need no verdict. Follow the winning run's provenance to
 /// the exact builder-written bytes and reject displaced deliveries.
-async fn completion_confirms(bus: &Bus, record: &RunRecord, revision: u64) -> Result<bool> {
+async fn completion_confirms(
+    bus: &Bus,
+    record: &RunRecord,
+    revision: u64,
+) -> Result<std::result::Result<(), String>> {
     let Some(proof) = &record.completion else {
-        return Ok(false);
+        return Ok(Err("no completion proof".into()));
     };
-    if record.handoff.is_some() || proof.completion_rev == 0 || proof.completion_rev >= revision {
-        return Ok(false);
+    if record.handoff.is_some() {
+        return Ok(Err("run record has a pending handoff".into()));
+    }
+    if proof.completion_rev == 0 {
+        return Ok(Err("completion_rev is 0".into()));
+    }
+    if proof.completion_rev >= revision {
+        return Ok(Err(format!(
+            "completion_rev {} is not below run revision {revision}",
+            proof.completion_rev
+        )));
     }
     let key = completion_delivery_key(proof.delivery);
     let Some(entry) = bus.build_get_revision(&key, proof.completion_rev).await? else {
-        return Ok(false);
+        return Ok(Err(format!(
+            "missing completion proof at {key} rev {}",
+            proof.completion_rev
+        )));
     };
     if completion_digest(&entry.value) != proof.digest {
-        return Ok(false);
+        return Ok(Err("completion digest mismatch".into()));
     }
     let Ok(completion) = serde_json::from_slice::<BuildCompletion>(&entry.value) else {
-        return Ok(false);
+        return Ok(Err("invalid completion record JSON".into()));
     };
     // A gate job can finish successfully after losing the verdict write.
     // Only the recorded verdict can confirm such a job.
-    if completion.job.verdict.is_some()
-        || completion.check().is_err()
-        || completion.delivery != proof.delivery
-        || completion.summary != record.summary
-    {
-        return Ok(false);
+    if completion.job.verdict.is_some() {
+        return Ok(Err("completion carries a job verdict".into()));
+    }
+    if let Err(why) = completion.check() {
+        return Ok(Err(format!("invalid completion record: {why}")));
+    }
+    if completion.delivery != proof.delivery {
+        return Ok(Err("completion delivery mismatch".into()));
+    }
+    if completion.summary != record.summary {
+        return Ok(Err("completion summary differs from run record".into()));
     }
     let run = &completion.summary;
     if let Some(movement) = bus.build_movement(&run.id).await?
         && !movement.owns_delivery(&completion.job, &run.host, completion.delivery)
     {
-        return Ok(false);
+        return Ok(Err("movement does not own delivery".into()));
     }
-    Ok(bus.build_revision(&run_key(&run.id)).await? == revision)
+    let current = bus.build_revision(&run_key(&run.id)).await?;
+    if current != revision {
+        return Ok(Err(format!(
+            "run record revised after completion proof ({revision} -> {current})"
+        )));
+    }
+    Ok(Ok(()))
 }
 
 pub async fn verify(
@@ -393,12 +420,13 @@ async fn verify_inner(
                     confirmed.extend(verdicts);
                 }
                 builds.push(detail);
-            } else if Box::pin(completion_confirms(bus, &record, entry.revision)).await? {
-                builds.push(detail);
             } else {
-                errors.push(format!(
-                    "{detail} no matching builder verdict or completion"
-                ));
+                match Box::pin(completion_confirms(bus, &record, entry.revision)).await? {
+                    Ok(()) => builds.push(detail),
+                    Err(why) => errors.push(format!(
+                        "{detail} no matching builder verdict or completion: {why}"
+                    )),
+                }
             }
         }
     }
