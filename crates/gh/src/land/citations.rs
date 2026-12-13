@@ -381,6 +381,7 @@ async fn verify_inner(
     let mut builds = Vec::new();
     let mut errors = Vec::new();
     let mut confirmed = BTreeSet::new();
+    let mut foreground_needs_gate = None;
     for raw_id in ids {
         let id = match resolve(raw_id, &keys) {
             Ok(full) => full,
@@ -408,18 +409,51 @@ async fn verify_inner(
         );
         if run.repo != repo {
             errors.push(format!("{detail} wrong repository"));
-        } else if run.tree.as_deref() != Some(tree.as_str())
-            || run.status != BuildStatus::Pass
-            || run.dirty
-        {
-            errors.push(detail);
         } else {
-            let verdicts = Box::pin(confirmed_verdicts(bus, run)).await?;
+            let clean_pass = run.tree.as_deref() == Some(tree.as_str())
+                && run.status == BuildStatus::Pass
+                && !run.dirty;
+            let verdicts = if clean_pass {
+                Box::pin(confirmed_verdicts(bus, run)).await?
+            } else {
+                BTreeSet::new()
+            };
             if !verdicts.is_empty() {
                 if builds_ids.is_none_or(|cited| cited.contains(raw_id)) {
                     confirmed.extend(verdicts);
                 }
                 builds.push(detail);
+            } else if !run.builder_job && record.completion.is_none() {
+                let on_builds_line = builds_ids.is_some_and(|cited| cited.contains(raw_id));
+                if on_builds_line
+                    && foreground_needs_gate.is_none()
+                    && let Some(rules) = gate_rules
+                {
+                    foreground_needs_gate = Some(
+                        !crate::gate::skip_local_verdicts_with_forge(
+                            forge,
+                            repo,
+                            &main,
+                            head,
+                            &rules.verdicts_skip_paths,
+                        )
+                        .await?,
+                    );
+                }
+                let advice = if on_builds_line && foreground_needs_gate == Some(true) {
+                    format!("Use `hgl-ai build gate {repo} {pr}` and cite the required gate builds")
+                } else {
+                    format!(
+                        "Use `hgl-ai build run {repo} --platform {} --head {head} --base {main} \
+                         --issue {pr}` and cite the resulting build ID",
+                        run.platform
+                    )
+                };
+                errors.push(format!(
+                    "{detail} foreground run has no builder job. {advice}"
+                ));
+            } else if !clean_pass {
+                errors.push(detail);
             } else {
                 match Box::pin(completion_confirms(bus, &record, entry.revision)).await? {
                     Ok(()) => builds.push(detail),
