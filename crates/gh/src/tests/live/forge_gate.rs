@@ -583,19 +583,82 @@ async fn forgejo_gate_precheck_and_land_check_read_landing_tree_with_profile_hea
             "landing gate read the landing tree from the forge remote"
         );
 
-        // 2. Projected local URL on a Forgejo repo: reads locally with no HTTP header.
-        let before = remote.seen().len();
-        let local = crate::builds::LandingTrees::for_repo_or_local(
-            &fx.s,
-            "demo",
-            forge.git_read_token(),
-            Some(bare.to_str().unwrap()),
+        // 2. Train gate with a synthetic projected base that exists only in the local
+        // projection (not in `origin.git`): `Need::Verdicts` forwards the projected URL and
+        // reuses the ahead pass without hitting the HTTP remote.
+        let proj_dir = tempfile::tempdir().unwrap();
+        let proj = proj_dir.path().join("projected.git");
+        git(
+            proj_dir.path(),
+            &[
+                "clone",
+                "--quiet",
+                "--bare",
+                bare.to_str().unwrap(),
+                "projected.git",
+            ],
         );
-        assert_eq!(local.of(&b, &landed).await, Some(expected_tree.clone()));
+        let landed_tree = git(&proj, &["rev-parse", &format!("{landed}^{{tree}}")]);
+        let synth_base = git(
+            &proj,
+            &[
+                "commit-tree",
+                &landed_tree,
+                "-p",
+                &main,
+                "-m",
+                "synthetic projected base only in local projection",
+            ],
+        );
+        // Confirm `synth_base` is absent from `origin.git` so only the local projection can read it.
+        assert!(
+            !std::process::Command::new("git")
+                .current_dir(&bare)
+                .args(["cat-file", "-e", &synth_base])
+                .status()
+                .unwrap()
+                .success(),
+            "synthetic base must exist only in the local projection"
+        );
+        let before = remote.seen().len();
+        let pr_train = crate::gate::fetch_pr(&fx.gh, &fx.s, "demo", 8)
+            .await
+            .unwrap();
+        let train_outcome = Box::pin(crate::gate::evaluate_train(
+            &fx.gh,
+            &fx.s,
+            &r.b,
+            "demo",
+            8,
+            &b,
+            pr_train,
+            crate::train::BuildPosition::synthetic(&synth_base, proj.to_str().unwrap()),
+            None,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            train_outcome.kind(),
+            crate::gate::Kind::WouldMerge,
+            "train gate should reuse ahead pass from local projection: {}",
+            train_outcome.line
+        );
         assert_eq!(
             remote.seen().len(),
             before,
-            "projected local URL does not fetch the HTTP remote"
+            "train gate with projected local URL must not fetch the HTTP remote"
+        );
+
+        // Non-HTTP Forgejo clone URLs (such as SSH or file://) skip the HTTP header rather
+        // than being rejected by `header_config`.
+        let mut non_http = fx.s.clone();
+        non_http.resolved_repos.get_mut("demo").unwrap().clone_url =
+            format!("file://{}", bare.display());
+        let non_http_trees =
+            crate::builds::LandingTrees::for_repo(&non_http, "demo", forge.git_read_token());
+        assert_eq!(
+            non_http_trees.of(&b, &landed).await,
+            Some(expected_tree.clone())
         );
 
         // 3. Precheck (`PC-2`): overlapping crate behind main reuses the ahead pass.
@@ -682,6 +745,164 @@ async fn forgejo_gate_precheck_and_land_check_read_landing_tree_with_profile_hea
         assert!(
             remote.seen().len() > before,
             "land check current_facts read the landing tree from the forge remote"
+        );
+    })
+    .await;
+
+    let seen = remote.seen();
+    assert!(!seen.is_empty());
+    assert!(
+        seen.iter().all(|a| a.as_deref() == Some(header.as_str())),
+        "{seen:?}"
+    );
+    r.stop().await;
+}
+
+/// hgl-ai#1898: on a Forgejo HTTP remote requiring the profile `Authorization` header,
+/// a generated-file-only commit atop a reviewed commit reaches both `Need::GeneratedCarry`
+/// (`carry::from_remote_declared_as`) and `Need::GeneratedProof` (`LandingTrees::for_repo_or_local`)
+/// using the profile header, with zero `gh` calls.
+#[tokio::test]
+async fn forgejo_generated_carry_and_proof_fetch_with_profile_header() {
+    use crate::testutil::forgejo::Fixture;
+    use hgl_ai_proto::build::{StepStatus, StepSummary};
+    use hgl_ai_proto::{Family, ReceiptKind, ReviewReceipt, Seat, Verdict};
+
+    let r = GateRig::start_with_slots(0).await.unwrap();
+    super::train::parked_builder(&r).await;
+    let bare = r._tmp.path().join("origin.git");
+    git(&bare, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+
+    // Declare `gen.txt` as checked by step `check` in the hub's recipe.
+    let recipe_text =
+        format!("{GATE_RECIPE}[[generated]]\nstep = \"check\"\npaths = [\"gen.txt\"]\n");
+    hgl_ai_build::store::recipe_put(&r.b, &recipe_text, None)
+        .await
+        .unwrap();
+
+    let mut fx = Fixture::new(&["demo"]);
+    let owner = fx.s.owner_for("demo").to_owned();
+    let header = crate::forge::git_read_header(&fx.s, "demo").unwrap();
+    let remote = GitHttp::serve(&bare, &format!("{owner}/demo.git"), header.clone()).await;
+    fx.s.resolved_repos.get_mut("demo").unwrap().clone_url = remote.url.clone();
+    fx.s.gates.entry("demo".into()).or_default().verdicts = vec![r.name.into()];
+
+    // Commit `reviewed` changes `code.txt`; `gen_head` atop it changes only declared `gen.txt`.
+    let reviewed = commit_on(&r.seed, "gen-pr", &r.m1, "code.txt", "v1\n");
+    let gen_head = commit_on(&r.seed, "gen-pr", &reviewed, "gen.txt", "generated\n");
+    let main = r.m1.clone();
+    let expected_tree = merge_tree(&r.seed, &main, &gen_head);
+
+    fx.api.set(|repo| {
+        repo.main = main.clone();
+        repo.commit(&reviewed, &main);
+        repo.commit(&gen_head, &reviewed);
+        repo.file(&main, "a.txt", "a");
+        repo.file(&reviewed, "a.txt", "a");
+        repo.file(&reviewed, "code.txt", "v1\n");
+        repo.file(&gen_head, "a.txt", "a");
+        repo.file(&gen_head, "code.txt", "v1\n");
+        repo.file(&gen_head, "gen.txt", "generated\n");
+        let p9 = repo.pull(9, &gen_head);
+        p9.branch = Some("codex/9-gen".into());
+        p9.base = Some(main.clone());
+    });
+
+    // Author family (Gpt) for PR #9 and a clean review receipt (Claude) at `reviewed`.
+    r.b.state_put(&crate::authors::key("demo", 9), "family gpt\ntask 9\n")
+        .await
+        .unwrap();
+
+    let receipt = ReviewReceipt {
+        kind: ReceiptKind::Review,
+        review_base: None,
+        repo: "demo".into(),
+        pr: 9,
+        head: reviewed.clone(),
+        main: main.clone(),
+        reviewer: Seat::new("r1").unwrap(),
+        family: Family::Claude,
+        model: "claude-test".into(),
+        verdict: Verdict::Clean,
+        evidence: "reviewed code.txt".into(),
+        limitations: "unit".into(),
+        findings: Vec::new(),
+        disputes: Default::default(),
+    };
+    let mut receipt_note = Note::new(
+        Seat::new("r1").unwrap(),
+        fx.s.controller.clone(),
+        Kind::Receipt,
+        serde_json::to_string(&receipt).unwrap(),
+    );
+    receipt_note.repo = Some("demo".into());
+    receipt_note.issue = 9;
+    receipt_note.head = Some(reviewed.clone());
+    r.b.send(&receipt_note).await.unwrap();
+
+    // Dispatch a build for PR #9 at `gen_head` on `main`, then mark it Pass with `check` passed
+    // on `expected_tree`.
+    let builds = controller_builds();
+    fx.run(async {
+        let forge = crate::forge::for_repo(&fx.gh, &fx.s, "demo").unwrap();
+        let target: Target = "9".parse().unwrap();
+        let report =
+            Box::pin(Queue::default().poll(&forge, &fx.s, &r.b, &builds, "demo", &[target]))
+                .await
+                .unwrap();
+        assert_eq!(report.stopped, None);
+        let inbox = builder_inbox("parked").unwrap();
+        let job: BuildJob =
+            r.b.read_page(&[inbox], 1, 100)
+                .await
+                .unwrap()
+                .0
+                .into_iter()
+                .filter(|i| i.note.kind == Kind::Build)
+                .map(|i| serde_json::from_str(&i.note.body).unwrap())
+                .next()
+                .unwrap();
+        let mut run = runs::run_get(&r.b, &job.id).await.unwrap().unwrap();
+        run.base_sha.clone_from(&job.base);
+        run.status = BuildStatus::Pass;
+        run.tree = Some(expected_tree.clone());
+        run.steps = vec![StepSummary::new("check", StepStatus::Pass)];
+        runs::verdict_put(&r.b, &job, &run, None).await.unwrap();
+        runs::run_put(&r.b, &run).await.unwrap();
+
+        let before = remote.seen().len();
+        let pr = crate::gate::fetch_pr(&fx.gh, &fx.s, "demo", 9)
+            .await
+            .unwrap();
+        let outcome = Box::pin(crate::gate::evaluate(
+            &fx.gh,
+            &fx.s,
+            Some(&r.b),
+            "demo",
+            9,
+            &gen_head,
+            pr,
+            &Default::default(),
+            false,
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            outcome.kind(),
+            crate::gate::Kind::WouldMerge,
+            "generated carry + proof should pass on header-required Forgejo remote: {}",
+            outcome.line
+        );
+        assert!(
+            outcome.line.contains("over generated files gen.txt"),
+            "expected generated-file carry evidence in gate line: {}",
+            outcome.line
+        );
+        assert!(
+            remote.seen().len() > before,
+            "generated carry and proof must fetch over the Forgejo remote"
         );
     })
     .await;

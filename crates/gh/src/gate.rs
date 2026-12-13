@@ -2182,22 +2182,26 @@ async fn fill<F: Forge>(
             } else {
                 s.clone_url_for(repo)
             };
-            let chain = carry::from_remote_declared(
-                &url,
-                &head,
-                &[main],
-                &carry_verdicts(f),
-                forge.git_read_token(),
-                carry::Policy::Review,
-                &paths,
-            )
-            .await
-            .map(|chain| {
-                // A chain that relies on no declared file carries, or not, by the other rules.
-                chain
-                    .filter(|c| !c.generated.is_empty())
-                    .map(|c| generated::GeneratedCarry::new(&f.declared, c.ancestors, &c.generated))
-            });
+            let chain =
+                match crate::builds::remote_fetch_auth(s, repo, forge.git_read_token(), &url) {
+                    Ok(auth) => carry::from_remote_declared_as(
+                        &url,
+                        &head,
+                        &[main],
+                        &carry_verdicts(f),
+                        auth.git_read(),
+                        carry::Policy::Review,
+                        &paths,
+                    )
+                    .await
+                    .map(|chain| {
+                        // A chain that relies on no declared file carries, or not, by the other rules.
+                        chain.filter(|c| !c.generated.is_empty()).map(|c| {
+                            generated::GeneratedCarry::new(&f.declared, c.ancestors, &c.generated)
+                        })
+                    }),
+                    Err(e) => Err(e.to_string()),
+                };
             f.generated_carry = Some(chain);
         }
         Need::GeneratedProof => {
