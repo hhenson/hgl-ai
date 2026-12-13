@@ -263,13 +263,6 @@ async fn completion_confirms(
     revision: u64,
 ) -> Result<std::result::Result<(), String>> {
     let Some(proof) = &record.completion else {
-        let run = &record.summary;
-        if !run.builder_job && run.executor == "local" {
-            return Ok(Err(format!(
-                "foreground run has no builder proof. Use `hgl-ai build run --platform {}` and cite the resulting build ID",
-                run.platform
-            )));
-        }
         return Ok(Err("no completion proof".into()));
     };
     if record.handoff.is_some() {
@@ -427,6 +420,12 @@ async fn verify_inner(
                     confirmed.extend(verdicts);
                 }
                 builds.push(detail);
+            } else if !run.builder_job && record.completion.is_none() {
+                errors.push(format!(
+                    "{detail} foreground run has no builder job. Use `hgl-ai build run {repo} \
+                     --platform {} --head {head} --base {main} --issue {pr}` and cite the resulting build ID",
+                    run.platform
+                ));
             } else {
                 match Box::pin(completion_confirms(bus, &record, entry.revision)).await? {
                     Ok(()) => builds.push(detail),

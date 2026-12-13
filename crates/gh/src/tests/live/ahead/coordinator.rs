@@ -1731,10 +1731,10 @@ async fn a_passing_nongate_repo_build_verifies_via_builder_completion_and_names_
         .to_string();
     assert!(
         err.contains(&job.id)
-            && err.contains("foreground run")
+            && err.contains("foreground run has no builder job")
             && err.contains(&format!(
-                "hgl-ai build run --platform {}",
-                foreground.platform
+                "hgl-ai build run demo --platform {} --head {} --base {} --issue 7",
+                foreground.platform, t.r.head, t.main
             )),
         "{err}"
     );
