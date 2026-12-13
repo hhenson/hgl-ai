@@ -1339,7 +1339,7 @@ mod scripted {
             let mut restarted = resume(rec, rev);
             if conclusion == "failure" {
                 assert_eq!(restarted.attempt().state, AttemptState::Failed);
-                assert_eq!(accepted_mains(&restarted.rec), [p.clone()]);
+                assert_eq!(accepted_mains(&restarted.rec), std::slice::from_ref(&p));
             } else {
                 assert_eq!(restarted.attempt().state, AttemptState::Promoting);
                 assert_eq!(accepted_mains(&restarted.rec), [p.clone(), r.clone()]);
@@ -1361,7 +1361,7 @@ mod scripted {
                 );
                 let (rec, _) = store.load_record("demo").await.unwrap().unwrap();
                 assert_eq!(rec.tag_handoffs.len(), 1);
-                assert_eq!(accepted_mains(&rec), [r.clone()]);
+                assert_eq!(accepted_mains(&rec), std::slice::from_ref(&r));
                 assert_eq!(rec.attempt.unwrap().owed, Some(OwedSteps::default()));
             }
             lease.release().await.unwrap();

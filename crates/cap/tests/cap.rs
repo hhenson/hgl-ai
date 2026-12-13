@@ -1,7 +1,7 @@
 //! Process tests of the cap. The rlimit fallback is tested everywhere; the
-//! systemd scope only where `systemd-run --user --scope` works (else skipped
-//! with the reason printed). Memory hogs are this test binary re-run as a
-//! helper (`HGL_AI_CAP_TEST_HELPER`). The tests that go over a cap on purpose
+//! Linux systemd scope only where `systemd-run --user --scope` works (else
+//! skipped with the reason printed on Linux). Memory hogs re-run this binary
+//! as a helper (`HGL_AI_CAP_TEST_HELPER`). Tests that go over a cap on purpose
 //! (the kernel or the watchdog kills them, which a desktop reports as an
 //! out-of-memory kill) run only with `HGL_AI_OOM_TESTS=1`, as CI sets it.
 
@@ -112,7 +112,7 @@ fn methods() -> Vec<Method> {
     let mut m = vec![Method::Rlimit];
     if Method::detect() == Method::Scope {
         m.push(Method::Scope);
-    } else {
+    } else if cfg!(target_os = "linux") {
         eprintln!("scope path skipped: systemd-run --user --scope is not available here");
     }
     m

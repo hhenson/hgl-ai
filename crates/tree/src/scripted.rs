@@ -6,8 +6,10 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+type Reply = (String, i32, String);
+
 #[derive(Debug, Clone, Default)]
-pub(crate) struct Script(Arc<Mutex<VecDeque<(String, i32, String)>>>);
+pub(crate) struct Script(Arc<Mutex<VecDeque<Reply>>>);
 
 impl Script {
     pub(crate) fn next(&self, args: &[std::ffi::OsString]) -> std::process::Output {
