@@ -895,6 +895,11 @@ async fn exercise_responder(scenario: Scenario) {
     let mut started = tree.clone();
     started.branch = Some("codex/q7-start-sequence-item-b".into());
     started.seq = Some(start.seq);
+    started.sequence_start = Some(Box::new(hgl_ai_proto::SequenceAdmission {
+        seq: start.seq,
+        message_id: start.msg_id.clone().unwrap(),
+        ordinal: 1,
+    }));
     bus.tree_put(&started).await.unwrap();
     assert_eq!(
         responder.pass(false).await,
@@ -1177,10 +1182,7 @@ async fn eligibility_ages_a_heartbeat_after_the_predecessor_read() {
 async fn binding_fences_a_stalled_publisher_and_keeps_an_accepted_start() {
     for sent in [false, true] {
         let mut f = transfer_fixture(false).await;
-        f.record["plan"]["seat"] = json!("w2");
-        f.record["intent"]["recipient"] = json!("w2");
-        f.record["intent"]["message_id"] = json!("sequence-start/fixture/g1/B/w2");
-        f.record["intent"]["start"] = json!("note");
+        f.use_existing_tree();
         f.fixture.pull(42, NEXT, None);
         let key = hgl_ai_gh::sequence::key(&f.responder.task);
         f.bus
@@ -1345,6 +1347,13 @@ async fn publication_gates_after_reservation_preserve_one_recoverable_start() {
 }
 
 impl TransferFixture {
+    fn use_existing_tree(&mut self) {
+        self.record["plan"]["seat"] = json!("w2");
+        self.record["intent"]["recipient"] = json!("w2");
+        self.record["intent"]["message_id"] = json!("sequence-start/fixture/g1/B/w2");
+        self.record["intent"]["start"] = json!("note");
+    }
+
     async fn bind(&self, revision: u64) -> Output {
         run(
             &self.hub,
@@ -1596,6 +1605,65 @@ async fn a_successor_pr_preempts_queue_expiry_and_explicit_retry() {
         assert_eq!(saved["intent"]["delivery"]["state"], "admitted");
         assert!(inbox(&f.bus, "w1").await.is_empty());
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn old_watermarks_cannot_admit_an_unread_start_on_a_recreated_stream() {
+    let mut f = transfer_fixture(false).await;
+    let js = nats_for(&f.hub, &f.admin).await;
+    let key = hgl_ai_gh::sequence::key(&f.responder.task);
+    let mut old = Note::new(
+        Seat::new("controller").unwrap(),
+        f.tree.seat.clone(),
+        Kind::Assign,
+        "Take alpha#7",
+    );
+    old.repo = Some(f.tree.task.repo.clone());
+    old.issue = f.tree.task.issue;
+    f.tree.seq = Some(f.bus.send(&old).await.unwrap().seq);
+    let through = f.bus.send_with_id(&old, "later-handoff").await.unwrap().seq;
+    f.tree.handoff_seq = Some(through);
+    f.bus.tree_put(&f.tree).await.unwrap();
+    let mut host = f.bus.hosts().await.unwrap().pop().unwrap();
+    let seat = host
+        .seats
+        .iter_mut()
+        .find(|s| s.seat == f.tree.seat)
+        .unwrap();
+    seat.turn = Some(
+        serde_json::from_value(json!({
+            "task": f.tree.task, "through": through, "started_at": "20261207T180000Z"
+        }))
+        .unwrap(),
+    );
+
+    js.delete_stream(STREAM_NOTES).await.unwrap();
+    f.bus.provision().await.unwrap();
+    f.use_existing_tree();
+    f.bus
+        .state_create(&key, &f.record.to_string())
+        .await
+        .unwrap();
+    let queued = f.responder.pass(false).await;
+    let Outcome::Queued { seq, .. } = queued else {
+        panic!("{queued:?}")
+    };
+    assert_eq!(f.tree.seq, Some(seq));
+    assert!(through > seq);
+    assert_eq!(f.responder.pass(false).await, queued, "reused tree");
+
+    // Deliver the old heartbeat after publication, with no tree evidence.
+    f.bus.tree_del(&f.tree.key()).await.unwrap();
+    f.bus.host_put(&host).await.unwrap();
+    assert_eq!(f.responder.pass(false).await, queued, "delayed turn");
+    js.get_stream(STREAM_NOTES)
+        .await
+        .unwrap()
+        .delete_message(seq)
+        .await
+        .unwrap();
+    assert!(matches!(f.responder.pass(false).await,
+        Outcome::Blocked { ref codes, .. } if codes == &["delivery_ambiguous"]));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

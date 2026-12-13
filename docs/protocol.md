@@ -327,8 +327,8 @@ Recreating the stream and reusing the sequence cannot reproduce the marker ID.
 Recovery, transfers and manual binds close the position before reading it,
 advancing an idle stream with another marker. A different message proves the send lost only on
 the original stream. A matching recipient and ID, even on a legacy claim, become
-`queued` with its broker sequence, then `admitted` when a tree or turn takes the
-note or the item's PR is bound. The responder binds the PR from the coordinator's
+`queued` with its broker sequence, then `admitted` when the bridge records the
+start or the item's PR is bound. The responder binds the PR from the coordinator's
 `# taskpr` row.
 
 A seat change or a bind with an outstanding start takes the delivery lease.
@@ -341,9 +341,10 @@ hub time at claim and lookup completion. A missing legacy claim has no reliable
 age and also blocks. The bridge records the latest admitted sequence start's
 message ID, sequence and per-tree admission counter in `task.json` and
 `HGL_TREES`. Reports merge by that counter across stream recreations.
-A tree or turn watermark alone counts only while the queued ID remains
-at that position. With missing history, admission needs the exact ID and
-sequence or a validated successor PR. Check the original seat before
+Before advertising a turn the bridge registers the start in its tree.
+Admission requires the exact message ID and sequence there or a validated
+successor PR. Tree and turn watermarks lack a stream identity and can
+outlive `HGL_NOTES`. Check the original seat before
 switching the responder on again to retry. Both recovery and retry try to bind
 an existing successor PR before declaring expiry or sending a fresh generation.
 

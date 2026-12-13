@@ -314,11 +314,6 @@ enum ClaimStop {
     Changed,
 }
 
-enum AdmissionProof {
-    Exact(String),
-    Watermark(String),
-}
-
 impl<F: Forge> TaskSequence<'_, F> {
     async fn load(&self) -> Result<Option<(Sequence, u64)>> {
         let (entry, revision) = self.bus.state_last(&key(self.task)).await?;
@@ -789,13 +784,18 @@ impl<F: Forge> TaskSequence<'_, F> {
             }
             _ => return Ok(adopted),
         };
-        let evidence = self
+        if let Some(evidence) = self
             .admission(intent, seq, sequence.binding.as_ref())
-            .await?;
-        // A watermark may come from a replacement stream. Verify the
-        // queued ID *after* reading it, even on the first pass after expiry.
-        if !matches!(evidence, Some(AdmissionProof::Exact(_)))
-            && matches!(intent.delivery, Delivery::Queued { .. })
+            .await?
+        {
+            intent.delivery = Delivery::Admitted {
+                seq,
+                at: utc_stamp(now),
+                evidence,
+            };
+            return Ok(true);
+        }
+        if matches!(intent.delivery, Delivery::Queued { .. })
             && self
                 .bus
                 .note_id_at(seq, &intent.recipient, &intent.message_id)
@@ -809,42 +809,26 @@ impl<F: Forge> TaskSequence<'_, F> {
             };
             return Ok(true);
         }
-        if let Some(AdmissionProof::Exact(evidence) | AdmissionProof::Watermark(evidence)) =
-            evidence
-        {
-            intent.delivery = Delivery::Admitted {
-                seq,
-                at: utc_stamp(now),
-                evidence,
-            };
-            return Ok(true);
-        }
         Ok(adopted)
     }
 
-    /// Evidence that the seat's bridge took the queued start: a tree made or handed off by
-    /// it, a turn admitting it, or the item's bound pull request.
+    /// The bridge registers the exact start in the tree before advertising
+    /// the turn. Tree and turn watermarks lack a stream identity and can
+    /// predate even a retained note after HGL_NOTES is recreated.
     async fn admission(
         &self,
         started: &Intent,
         seq: u64,
         binding: Option<&Binding>,
-    ) -> Result<Option<AdmissionProof>> {
+    ) -> Result<Option<String>> {
         if let Some(binding) = binding {
-            return Ok(Some(AdmissionProof::Exact(format!(
-                "PR #{} bound",
-                binding.pr
-            ))));
+            return Ok(Some(format!("PR #{} bound", binding.pr)));
         }
-        // An ordinary assignment can take the exact slot, even for this task
-        // and seat. Neither a tree sequence nor a turn watermark identifies it.
-        let ambiguous = matches!(started.delivery, Delivery::Ambiguous { .. });
-        let trees = if ambiguous {
+        let trees = if matches!(started.delivery, Delivery::Ambiguous { .. }) {
             self.bus.trees_strict().await?
         } else {
             self.bus.trees().await?
         };
-        let mut watermark = None;
         for tree in trees.iter().filter(|tree| {
             tree.seat == started.recipient && tree.task == *self.task && !tree.review
         }) {
@@ -853,38 +837,13 @@ impl<F: Forge> TaskSequence<'_, F> {
                 .as_ref()
                 .is_some_and(|start| start.seq == seq && start.message_id == started.message_id)
             {
-                return Ok(Some(AdmissionProof::Exact(format!(
+                return Ok(Some(format!(
                     "HGL_TREES {}/{} admitted {} at note #{seq}",
                     tree.host, tree.seat, started.message_id
-                ))));
-            }
-            if !ambiguous && let Some(n) = tree.seq.max(tree.handoff_seq).filter(|n| *n >= seq) {
-                watermark = Some(AdmissionProof::Watermark(format!(
-                    "HGL_TREES {}/{} at note #{n}",
-                    tree.host, tree.seat
                 )));
             }
         }
-        if ambiguous || watermark.is_some() {
-            return Ok(watermark);
-        }
-        Ok(self
-            .bus
-            .hosts()
-            .await?
-            .iter()
-            .flat_map(|host| &host.seats)
-            .filter(|seat| seat.seat == started.recipient)
-            .filter_map(|seat| seat.turn.as_ref())
-            .find(|turn| {
-                turn.task.as_ref() == Some(self.task) && !turn.review && turn.through >= Some(seq)
-            })
-            .map(|turn| {
-                AdmissionProof::Watermark(format!(
-                    "turn through note #{}",
-                    turn.through.expect("compared above")
-                ))
-            }))
+        Ok(None)
     }
 
     /// Bind the started item's pull request from the coordinator's PR table (`# taskpr`),
