@@ -1422,6 +1422,23 @@ fn tiered(repo: &str, branch: &str) -> bool {
     repo.eq_ignore_ascii_case(tier::LANDING_REPO) || branch.starts_with("release-bump/")
 }
 
+#[derive(Clone, Copy)]
+enum FactsScope {
+    Land,
+    Ahead,
+    Capacity,
+}
+
+impl FactsScope {
+    fn include_gate(self) -> bool {
+        !matches!(self, Self::Ahead)
+    }
+
+    fn include_carry(self) -> bool {
+        !matches!(self, Self::Capacity)
+    }
+}
+
 /// Everything about one pull request but the shared reads.
 struct Gather<'a, F> {
     forge: &'a F,
@@ -1442,7 +1459,7 @@ impl<F: Forge> Gather<'_, F> {
         pr: u64,
         asked: Option<String>,
         pull: Read<LandPull>,
-        include_gate: bool,
+        scope: FactsScope,
     ) -> Result<Facts> {
         let repo = self.repo;
         let head = asked
@@ -1486,8 +1503,9 @@ impl<F: Forge> Gather<'_, F> {
 
         let carry = match (&self.git, &self.main, head.as_deref()) {
             (Ok(dir), Ok(main), Some(head))
-                if evidence.reviews.iter().any(|r| r.clean && r.head != head)
-                    || evidence.signoffs.iter().any(|s| s.typed && s.head != head) =>
+                if scope.include_carry()
+                    && (evidence.reviews.iter().any(|r| r.clean && r.head != head)
+                        || evidence.signoffs.iter().any(|s| s.typed && s.head != head)) =>
             {
                 Box::pin(carry::main_merge(
                     dir,
@@ -1508,7 +1526,8 @@ impl<F: Forge> Gather<'_, F> {
             .map(|m| m.parent.as_str());
         let same_patch = match (&self.git, &self.main, head.as_deref(), &authors) {
             (Ok(dir), Ok(main), Some(head), Ok(authors))
-                if self.rules.carry_same_patch
+                if scope.include_carry()
+                    && self.rules.carry_same_patch
                     && !self.rules.verdicts.is_empty()
                     && !authors.is_empty()
                     && evidence.reviews.iter().any(|r| r.clean && r.head != head) =>
@@ -1567,12 +1586,12 @@ impl<F: Forge> Gather<'_, F> {
         let owner_question = Box::pin(self.owner_question(&pull)).await;
         // The ahead queue skips item 5, but trial E needs landing-tree passes
         // to establish the carried review in item 2.
-        let verdicts = if include_gate || patch.is_some() {
+        let verdicts = if scope.include_gate() || patch.is_some() {
             self.verdicts(pr, head.as_deref(), &changes).await
         } else {
             Err("gate not requested".into())
         };
-        let rest = if include_gate {
+        let rest = if scope.include_gate() {
             Box::pin(self.rest(pr, head.as_deref(), &pull)).await
         } else {
             Rest::default()
@@ -1805,8 +1824,13 @@ pub(crate) async fn current_facts(
         trees: LandingTrees::new(s.clone_url_for(repo), forge.git_read_token()),
     };
     let current = gather.pull(pull.number).await;
-    let mut facts =
-        Box::pin(gather.facts(pull.number, Some(pull.head.clone()), current, true)).await?;
+    let mut facts = Box::pin(gather.facts(
+        pull.number,
+        Some(pull.head.clone()),
+        current,
+        FactsScope::Capacity,
+    ))
+    .await?;
     if pull.release.as_ref().is_some_and(|r| r.skipped_verdicts) {
         facts.verdicts = Ok(Verdicts::Skipped);
     }
@@ -1865,7 +1889,10 @@ pub(crate) async fn round_facts(
         .filter(|p| commits.contains(&p.head) && !p.draft)
     {
         let pull = gather.pull(p.number).await;
-        facts.push(Box::pin(gather.facts(p.number, Some(p.head.clone()), pull, true)).await?);
+        facts.push(
+            Box::pin(gather.facts(p.number, Some(p.head.clone()), pull, FactsScope::Capacity))
+                .await?,
+        );
     }
     Ok((shared, facts))
 }
@@ -1968,7 +1995,9 @@ pub async fn check<F: Forge>(
         evidence: &evidence,
         rules,
     };
-    let facts = gather.facts(pr, asked, Ok(target), true).await?;
+    let facts = gather
+        .facts(pr, asked, Ok(target), FactsScope::Land)
+        .await?;
     let others = match open {
         Err(e) => Err(e),
         Ok(open) if open.len() >= OPEN_LIST_PAGE => Err(format!(
@@ -1979,7 +2008,11 @@ pub async fn check<F: Forge>(
             let mut others = Vec::new();
             for other in open.iter().filter(|o| o.number != pr) {
                 let pull = gather.pull(other.number).await;
-                others.push(gather.facts(other.number, None, pull, true).await?);
+                others.push(
+                    gather
+                        .facts(other.number, None, pull, FactsScope::Land)
+                        .await?,
+                );
             }
             Ok(others)
         }

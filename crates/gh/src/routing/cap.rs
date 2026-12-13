@@ -58,6 +58,20 @@ impl<'a> Dispatch<'a> {
 /// A missing build is an ordinary wait. A failed read is not evidence that no build
 /// failed. Let land check decide which families, delta bases and findings qualify.
 pub(crate) fn counted(f: &Facts, shared: &Shared) -> (bool, String) {
+    // ROLE-26: capacity frees only on an eligible clean review at the current head.
+    let current;
+    let f = if f.carry.as_ref().is_ok_and(Option::is_none)
+        && f.same_patch.as_ref().is_ok_and(Option::is_none)
+    {
+        f
+    } else {
+        current = Facts {
+            carry: Ok(None),
+            same_patch: Ok(None),
+            ..f.clone()
+        };
+        &current
+    };
     let lines = check::judge(f, shared);
     let head = f.head().unwrap_or_default();
     let reason = if let Some(why) = mutable_failure(f, shared, &lines) {
@@ -432,34 +446,43 @@ impl History {
     }
 }
 
-/// Collect mutable Land evidence. Confirm candidate releases only once the
-/// other slow decision inputs (including legacy Ready evidence) are available.
-pub(crate) async fn observe<F: Forge>(
-    forge_for: &impl Fn(&str) -> Result<F>,
+struct NoteDelta {
+    changes: BTreeMap<(String, u64), check::Evidence>,
+    pending_changed: bool,
+    closed: BTreeSet<(String, u64)>,
+}
+
+async fn scan_notes(
     bus: &Bus,
     s: &Settings,
     hosts: &[HostRecord],
-    repo: &str,
-) -> Result<(Snapshot, Work, Releases)> {
-    let mut snapshot = bus
-        .state_get(KEY)
-        .await?
-        .and_then(|v| Snapshot::read(&v.value, UtcClock.now_secs()))
-        .unwrap_or_default();
-
+    snapshot: &mut Snapshot,
+) -> Result<NoteDelta> {
     let mut tail = Vec::new();
-    let before = snapshot.pending.clone();
+    let mut pending_changed = false;
+    let mut closed = BTreeSet::new();
     while let (page, Some(last)) = bus
         .read_note_history_page(snapshot.through + 1, 1000)
         .await?
     {
         for n in page {
+            if matches!(n.note.kind, Kind::Assign | Kind::Sendback | Kind::Closed)
+                && let Some(task) = n.note.task()
+            {
+                pending_changed = true;
+                if n.note.kind == Kind::Closed {
+                    closed.insert((repo_key(&task.repo), task.issue));
+                }
+            }
             fold(&mut snapshot.pending, n.seq, &n.note);
             if n.note.kind == Kind::Receipt && hgl_ai_proto::build::is_build_address(&n.note.sender)
             {
                 if let Ok(b) = serde_json::from_str::<hgl_ai_proto::build::Summary>(&n.note.body)
                     && b.status == hgl_ai_proto::build::BuildStatus::Fail
-                    && let Some(row) = snapshot.repos.get_mut(&b.repo)
+                    && let Some((_, row)) = snapshot
+                        .repos
+                        .iter_mut()
+                        .find(|(name, _)| name.eq_ignore_ascii_case(&b.repo))
                     && b.base_sha == row.main
                     && let Some(pr) = row.pulls.iter_mut().find(|p| {
                         p.clean && Some(p.number) == b.issue && Some(&p.head) == b.head.as_ref()
@@ -474,23 +497,81 @@ pub(crate) async fn observe<F: Forge>(
         }
         snapshot.through = last;
     }
-    let work = Work::read(bus, hosts, &mut snapshot.pending).await?;
     let changes = check::evidence(
         tail,
         &s.owner,
         &s.controller,
         &check::Seats::from_hosts(hosts),
     );
+    Ok(NoteDelta {
+        changes,
+        pending_changed,
+        closed,
+    })
+}
+
+fn review_invalidated(
+    changes: &BTreeMap<(String, u64), check::Evidence>,
+    repo: &str,
+    p: &Pull,
+) -> bool {
+    changes.get(&(repo_key(repo), p.number)).is_some_and(|e| {
+        e.reviews.iter().any(|r| r.head == p.head && !r.clean)
+            || e.objections.iter().any(|r| r.head == p.head)
+            || e.signoffs.iter().any(|r| r.head == p.head)
+            || e.unread
+                .iter()
+                .any(|h| h.as_deref().is_none_or(|h| h.eq_ignore_ascii_case(&p.head)))
+    })
+}
+
+/// Collect mutable Land evidence. Confirm candidate releases only once the
+/// other slow decision inputs (including legacy Ready evidence) are available.
+pub(crate) async fn observe<F: Forge>(
+    forge_for: &impl Fn(&str) -> Result<F>,
+    bus: &Bus,
+    s: &Settings,
+    hosts: &[HostRecord],
+    repo: &str,
+) -> Result<(Snapshot, Work, Releases)> {
+    let (snapshot, work, releases, _) = observe_with_prior(forge_for, bus, s, hosts, repo).await?;
+    Ok((snapshot, work, releases))
+}
+
+async fn observe_with_prior<F: Forge>(
+    forge_for: &impl Fn(&str) -> Result<F>,
+    bus: &Bus,
+    s: &Settings,
+    hosts: &[HostRecord],
+    repo: &str,
+) -> Result<(Snapshot, Work, Releases, BTreeMap<String, Vec<u64>>)> {
+    let mut snapshot = bus
+        .state_get(KEY)
+        .await?
+        .and_then(|v| Snapshot::read(&v.value, UtcClock.now_secs()))
+        .unwrap_or_default();
+
+    let before = snapshot.pending.clone();
+    let delta = scan_notes(bus, s, hosts, &mut snapshot).await?;
+    let work = Work::read(bus, hosts, &mut snapshot.pending).await?;
     let mut unavailable = Vec::new();
     let mut releases = Releases::default();
+    let mut prior_tasks = BTreeMap::new();
     for (name, row) in &mut snapshot.repos {
         if name != repo && !work.trees.iter().any(|t| t.task.repo == *name) {
             continue;
         }
         let capped = name == repo && s.open_pr_caps.contains_key(name);
         if capped || row.pulls.iter().any(|p| p.clean) {
-            let Ok(checked) =
-                Box::pin(refresh_inventory(forge_for, bus, s, name, row, &changes)).await
+            let Ok(checked) = Box::pin(refresh_inventory(
+                forge_for,
+                bus,
+                s,
+                name,
+                row,
+                &delta.changes,
+            ))
+            .await
             else {
                 // A failed inventory read cannot prove even an apparently empty repository free.
                 unavailable.push(name.clone());
@@ -505,24 +586,72 @@ pub(crate) async fn observe<F: Forge>(
         // the note fold, HGL_ENDED and the current tree-to-PR binding.
         let prior = std::mem::take(&mut row.tasks);
         work.recount(s, hosts, name, row);
-        row.tasks.extend(prior.into_iter().filter(|&issue| {
-            !before
-                .iter()
-                .any(|a| a.task.repo == *name && a.task.issue == issue)
-                && !work
-                    .trees
+        let kept: Vec<u64> = prior
+            .into_iter()
+            .filter(|&issue| {
+                !before
                     .iter()
-                    .any(|t| t.task.repo.eq_ignore_ascii_case(name) && t.task.issue == issue)
-                && !row.pulls.iter().any(|p| p.number == issue)
-        }));
+                    .any(|a| a.task.repo == *name && a.task.issue == issue)
+                    && !work
+                        .trees
+                        .iter()
+                        .any(|t| t.task.repo.eq_ignore_ascii_case(name) && t.task.issue == issue)
+                    && !row.pulls.iter().any(|p| p.number == issue)
+            })
+            .collect();
+        row.tasks.extend(kept.iter().copied());
         row.tasks.sort_unstable();
         row.tasks.dedup();
         row.count = row.total();
+        prior_tasks.insert(name.clone(), kept);
     }
     for name in unavailable {
         snapshot.repos.remove(&name);
+        prior_tasks.remove(&name);
     }
-    Ok((snapshot, work, releases))
+    Ok((snapshot, work, releases, prior_tasks))
+}
+
+async fn reconcile_notes(
+    bus: &Bus,
+    s: &Settings,
+    hosts: &[HostRecord],
+    snapshot: &mut Snapshot,
+    work: &mut Work,
+    prior_tasks: &mut BTreeMap<String, Vec<u64>>,
+) -> Result<()> {
+    let delta = scan_notes(bus, s, hosts, snapshot).await?;
+    if delta.pending_changed {
+        *work = Work::read(bus, hosts, &mut snapshot.pending).await?;
+    }
+    for (name, row) in &mut snapshot.repos {
+        let Some(kept) = prior_tasks.get_mut(name) else {
+            continue;
+        };
+        for p in row.pulls.iter_mut().filter(|p| p.clean) {
+            if review_invalidated(&delta.changes, name, p) {
+                p.clean = false;
+                p.reason = format!("review changed at {}", p.head);
+            }
+        }
+        if delta.pending_changed {
+            let key = repo_key(name);
+            kept.retain(|issue| {
+                !delta.closed.contains(&(key.clone(), *issue))
+                    && !work
+                        .trees
+                        .iter()
+                        .any(|t| t.task.repo.eq_ignore_ascii_case(name) && t.task.issue == *issue)
+                    && !row.pulls.iter().any(|p| p.number == *issue)
+            });
+            work.recount(s, hosts, name, row);
+            row.tasks.extend(kept.iter().copied());
+            row.tasks.sort_unstable();
+            row.tasks.dedup();
+        }
+        row.count = row.total();
+    }
+    Ok(())
 }
 
 /// A local branch can bind a tree. A fork still has an independent PR identity.
@@ -577,13 +706,7 @@ async fn refresh_inventory<F: Forge>(
     }
     let main = forge.main_head(repo).await?;
     for p in row.pulls.iter_mut().filter(|p| p.clean) {
-        let changed = changes.get(&(repo_key(repo), p.number)).is_some_and(|e| {
-            e.reviews.iter().any(|r| r.head == p.head && !r.clean)
-                || e.objections.iter().any(|r| r.head == p.head)
-                || e.signoffs.iter().any(|r| r.head == p.head)
-                || !e.unread.is_empty()
-        });
-        let why = if changed {
+        let why = if review_invalidated(changes, repo, p) {
             Some("review changed")
         } else if row.main.as_ref() != Some(&main) {
             Some("main moved")
@@ -885,32 +1008,45 @@ impl Dispatch<'_> {
             if let Some(reason) = recheck.await? {
                 return Ok(Admission::Refused(reason));
             }
-            if let Preflight::Pending(check) = preflight {
-                let Pending {
-                    repo,
-                    mut snapshot,
-                    work,
-                    releases,
-                } = *check;
-                let ready = releases.confirm(&forge_for, &mut snapshot).await?;
-                if let Some(why) =
-                    repo_refusal(self.settings, &hosts, &snapshot, &repo, note, over_cap)
-                {
-                    return Ok(Admission::Refused(refused(why)));
-                }
-                if second_task.is_none()
-                    && let Some(why) = crate::routing::worker::assign_limit(
+            if let Preflight::Pending(mut check) = preflight {
+                let ready = check
+                    .releases
+                    .confirm(&forge_for, &mut check.state.snapshot)
+                    .await?;
+                if let Err(why) = check
+                    .state
+                    .recheck_and_admit(
+                        self.bus,
                         self.settings,
-                        &note.recipient,
-                        &snapshot,
-                        &work,
-                        ready,
+                        &hosts,
+                        note,
+                        over_cap,
+                        second_task,
+                        &ready,
                     )
+                    .await?
                 {
                     return Ok(Admission::Refused(refused(why)));
                 }
-            }
-            if let Some(reason) = hub_gates.await? {
+                if let Some(reason) = hub_gates.await? {
+                    return Ok(Admission::Refused(reason));
+                }
+                if let Err(why) = check
+                    .state
+                    .recheck_and_admit(
+                        self.bus,
+                        self.settings,
+                        &hosts,
+                        note,
+                        over_cap,
+                        second_task,
+                        &ready,
+                    )
+                    .await?
+                {
+                    return Ok(Admission::Refused(refused(why)));
+                }
+            } else if let Some(reason) = hub_gates.await? {
                 return Ok(Admission::Refused(reason));
             }
             if !reasons.is_empty() {
@@ -956,10 +1092,86 @@ enum Preflight {
 }
 
 struct Pending {
+    state: PendingState,
+    releases: Releases,
+}
+
+struct PendingState {
     repo: String,
     snapshot: Snapshot,
     work: Work,
-    releases: Releases,
+    prior_tasks: BTreeMap<String, Vec<u64>>,
+}
+
+impl PendingState {
+    #[allow(clippy::too_many_arguments)]
+    async fn recheck_and_admit(
+        &mut self,
+        bus: &Bus,
+        s: &Settings,
+        hosts: &[HostRecord],
+        note: &Note,
+        over_cap: Option<&str>,
+        second_task: Option<&str>,
+        ready: &BTreeSet<(&str, &str)>,
+    ) -> Result<std::result::Result<(), String>> {
+        reconcile_notes(
+            bus,
+            s,
+            hosts,
+            &mut self.snapshot,
+            &mut self.work,
+            &mut self.prior_tasks,
+        )
+        .await?;
+        Ok(check_admission(
+            s,
+            hosts,
+            &self.snapshot,
+            &self.work,
+            &self.repo,
+            note,
+            over_cap,
+            second_task,
+            ready,
+        ))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_admission(
+    s: &Settings,
+    hosts: &[HostRecord],
+    snapshot: &Snapshot,
+    work: &Work,
+    repo: &str,
+    note: &Note,
+    over_cap: Option<&str>,
+    second_task: Option<&str>,
+    ready: &BTreeSet<(&str, &str)>,
+) -> std::result::Result<(), String> {
+    if let Some(task) = note.task()
+        && let Some(a) = work
+            .pending
+            .iter()
+            .find(|a| a.task.issue == task.issue && a.task.repo == repo)
+        && a.seat != note.recipient
+    {
+        return Err(format!(
+            "task {repo}#{} is already held by {}",
+            task.issue, a.seat
+        ));
+    }
+    if let Some(why) = repo_refusal(s, hosts, snapshot, repo, note, over_cap) {
+        return Err(why);
+    }
+    if second_task.is_none()
+        && let Some(why) =
+            crate::routing::worker::assign_limit(s, &note.recipient, snapshot, work, ready.clone())
+    {
+        return Err(why);
+    }
+    Ok(())
 }
 
 async fn assignment<F: Forge>(
@@ -995,7 +1207,8 @@ async fn assignment<F: Forge>(
     }
     let repo = repo_key(&task.repo);
 
-    let (snapshot, work, mut releases) = observe(forge_for, bus, s, hosts, &repo).await?;
+    let (snapshot, work, mut releases, prior_tasks) =
+        observe_with_prior(forge_for, bus, s, hosts, &repo).await?;
     if let Some(a) = work
         .pending
         .iter()
@@ -1025,9 +1238,12 @@ async fn assignment<F: Forge>(
         .await?;
     }
     Ok(Preflight::Pending(Box::new(Pending {
-        repo,
-        snapshot,
-        work,
+        state: PendingState {
+            repo,
+            snapshot,
+            work,
+            prior_tasks,
+        },
         releases,
     })))
 }

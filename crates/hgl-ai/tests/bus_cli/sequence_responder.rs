@@ -24,10 +24,21 @@ impl Responder {
         path: &'static str,
         change: impl Future<Output = ()>,
     ) -> Outcome {
+        self.during_nth(fixture, path, 0, change).await
+    }
+
+    async fn during_nth(
+        &self,
+        fixture: &Fixture,
+        path: &'static str,
+        skip: usize,
+        change: impl Future<Output = ()>,
+    ) -> Outcome {
         let (entered, wait) = tokio::sync::oneshot::channel();
         let (resume, paused) = tokio::sync::oneshot::channel();
         *fixture.pause.lock().unwrap() = Some(Pause {
             path,
+            skip,
             entered,
             resume: paused,
         });
@@ -120,10 +131,16 @@ async fn manual_binding_supersedes_an_unsent_sequence_claim() {
     Box::pin(exercise_responder(Scenario::Bind)).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn findings_receipt_during_final_forge_reads_refuses_cap_and_clean_seat() {
+    Box::pin(exercise_responder(Scenario::Findings)).await;
+}
+
 enum Scenario {
     Lifecycle,
     Race,
     Bind,
+    Findings,
 }
 
 async fn exercise_responder(scenario: Scenario) {
@@ -182,7 +199,7 @@ async fn exercise_responder(scenario: Scenario) {
     }
     let settings = hgl_ai_gh::Settings::from_config(&cfg).unwrap();
     let controller_seat = settings.controller.clone();
-    let responder = Responder {
+    let mut responder = Responder {
         bus: Bus::connect_with(&hub.url, parse_credential(&coord).unwrap())
             .await
             .unwrap(),
@@ -257,10 +274,16 @@ async fn exercise_responder(scenario: Scenario) {
     )
     .await);
     let host: HostRecord = serde_json::from_value(json!({
-        "host":"test-host","seats":[{
-            "seat":"w1","role":"implementor","runtime":"claude","family":"claude",
-            "model":"test-fable","profile":"test-profile"
-        }],
+        "host":"test-host","seats":[
+            {
+                "seat":"w1","role":"implementor","runtime":"claude","family":"claude",
+                "model":"test-fable","profile":"test-profile"
+            },
+            {
+                "seat":"r1","role":"reviewer","runtime":"claude","family":"claude",
+                "model":"test-fable","profile":"test-profile"
+            }
+        ],
         "memcap_gb":32,"work_root_free_gb":100,"updated_at":utc_now_stamp()
     }))
     .unwrap();
@@ -353,6 +376,116 @@ async fn exercise_responder(scenario: Scenario) {
     assert_eq!(told.len(), 2, "{told:?}");
     assert!(told[1].contains("item B") && told[1].contains("dispatch.hold #1"));
     bus.state_put("dispatch.hold", "{}").await.unwrap();
+
+    if matches!(scenario, Scenario::Findings) {
+        *fixture.main.lock().unwrap() = Some(MERGE.into());
+        let post_findings = |pr: u64, head: &str| {
+            let mut note = Note::new(
+                Seat::new("r1").unwrap(),
+                controller_seat.clone(),
+                Kind::Receipt,
+                json!({
+                    "repo": "alpha",
+                    "pr": pr,
+                    "head": head,
+                    "main": MERGE,
+                    "reviewer": "r1",
+                    "family": "claude",
+                    "model": "test-fable",
+                    "verdict": "findings",
+                    "evidence": "P2 finding during final forge read",
+                    "limitations": "test"
+                })
+                .to_string(),
+            );
+            note.repo = Some("alpha".into());
+            note.issue = pr;
+            note.head = Some(head.into());
+            note
+        };
+        let add_clean_pr = |pr: u64, head: &str, branch: &str, owner: &str, cap: u32| {
+            fixture.pulls.lock().unwrap().insert(
+                pr,
+                json!({
+                    "number":pr,"state":"open","merged":false,"draft":false,"labels":[],
+                    "head":{"ref":branch,"sha":head,"repo":{"full_name":"example/alpha"}},
+                    "base":{"ref":"main","repo":{"full_name":"example/alpha"}}
+                }),
+            );
+            let mut covered = tree.clone();
+            covered.seat = Seat::new(owner).unwrap();
+            covered.task.issue = pr;
+            covered.branch = Some(branch.into());
+            covered.families = vec![hgl_ai_proto::Family::Gpt];
+            let snap = json!({
+                "observed":chrono::Utc::now().timestamp(),"cadence_secs":300,"through":end,"pending":[],
+                "repos":{"alpha":{"main":MERGE,"count":0,"cap":cap,"pulls":[{
+                    "number":pr,"head":head,"branch":branch,"draft":false,"ready":true,
+                    "clean":true,"exempt":false,"reason":"clean",
+                    "release":{"authors":["gpt"],"skipped_verdicts":false}
+                }],"tasks":[]}}
+            });
+            (covered, snap)
+        };
+
+        // 1) Repo cap = 1: PR #77 is clean in caps; a findings receipt arrives during
+        // releases.confirm's final /branches/main read with PR #77 and main unchanged.
+        let (covered, snap) = add_clean_pr(77, REVIEWED, "covered", "w3", 1);
+        bus.tree_put(&covered).await.unwrap();
+        bus.state_put("caps", &snap.to_string()).await.unwrap();
+        let cap_refused = responder
+            .during_nth(&fixture, "/branches/main", 1, async {
+                bus.send(&post_findings(77, REVIEWED)).await.unwrap();
+            })
+            .await;
+        assert!(
+            matches!(&cap_refused, Outcome::Blocked { codes, .. } if codes == &["dispatch_capacity"]),
+            "{cap_refused:?}"
+        );
+        let detail = status().await["recorded"]["reasons"][0]["detail"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(detail.contains("cap reached: alpha 1 of 1"), "{detail}");
+        assert!(detail.contains("review changed"), "{detail}");
+        assert!(
+            inbox(&bus, "w1")
+                .await
+                .iter()
+                .all(|n| n.note.kind != Kind::Assign)
+        );
+
+        // 2) Seat free_when = "clean": repo cap = 2 is open, w1 holds clean PR #78;
+        // a findings receipt arrives during releases.confirm's final /branches/main read.
+        bus.tree_del_of(&covered).await.unwrap();
+        fixture.pulls.lock().unwrap().remove(&77);
+        responder.settings.open_pr_caps.insert("alpha".into(), 2);
+        let (owned, snap) = add_clean_pr(78, NEXT, "covered-78", "w1", 2);
+        bus.tree_put(&owned).await.unwrap();
+        bus.state_put("caps", &snap.to_string()).await.unwrap();
+        let seat_refused = responder
+            .during_nth(&fixture, "/branches/main", 1, async {
+                bus.send(&post_findings(78, NEXT)).await.unwrap();
+            })
+            .await;
+        assert!(
+            matches!(&seat_refused, Outcome::Blocked { codes, .. } if codes == &["dispatch_capacity"]),
+            "{seat_refused:?}"
+        );
+        let detail = status().await["recorded"]["reasons"][0]["detail"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(detail.contains("w1: holds alpha#78"), "{detail}");
+        assert!(detail.contains("review changed"), "{detail}");
+        assert!(
+            inbox(&bus, "w1")
+                .await
+                .iter()
+                .all(|n| n.note.kind != Kind::Assign)
+        );
+        return;
+    }
 
     if race_assign {
         let snapshot = json!({"observed":chrono::Utc::now().timestamp(),"cadence_secs":300,
