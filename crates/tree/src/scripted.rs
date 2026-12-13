@@ -68,7 +68,7 @@ pub(crate) fn fixture() -> Fixture {
         git,
     );
     let file: TaskFile =
-        serde_json::from_value(serde_json::json!({"seat":"w1","repo":"demo","issue":7,
+        serde_json::from_value(serde_json::json!({"seat":"worker","repo":"demo","issue":7,
         "branch":"topic","base":"main","start":"a".repeat(40),"created_at":"start"}))
         .unwrap();
     let dir = trees
