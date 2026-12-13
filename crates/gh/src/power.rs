@@ -365,6 +365,16 @@ pub(crate) async fn prepare_handoff(
     if original.first().is_some_and(|n| n.seq == active.seq) && !verified {
         return Err(invalid("displaced build differs from retained envelope"));
     }
+    // Only the owning delivery can settle an accepted stop (including
+    // earlier failed steps) or a sealed result. Release the sleep lease,
+    // leaving the inbox and publication evidence intact for redelivery.
+    // A stop or seal after this read makes the handoff CAS below fail.
+    if run
+        .as_ref()
+        .is_some_and(|s| store::cancelling(s) || store::finishing(s))
+    {
+        return Ok(None);
+    }
     if replay.is_none()
         && let Some(done) = run.filter(|s| s.status.is_final())
     {

@@ -87,6 +87,16 @@ pub enum BuildStatus {
     Stopped,
 }
 
+/// The bounded, non-judging reasons a running build may be asked to stop for.
+pub fn requested_stop(reason: &str) -> bool {
+    reason
+        .strip_prefix("cancelled by ")
+        .is_some_and(|s| Seat::new(s).is_ok())
+        || reason
+            .strip_prefix("superseded by a Ready at ")
+            .is_some_and(|h| h.len() == 12 && h.bytes().all(|c| c.is_ascii_hexdigit()))
+}
+
 impl BuildStatus {
     pub fn as_str(self) -> &'static str {
         match self {

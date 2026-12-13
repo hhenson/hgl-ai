@@ -508,17 +508,15 @@ fn ready_run(d: &Dispatch, run: &hgl_ai_proto::build::Summary) -> bool {
 /// it and whenever its sender stopped (its dispatch intent is written before the send).
 ///
 /// Reads per look: one listing of `gate.build.`, one run read per at-Ready dispatch, one
-/// forge read per pull request with such a build, and one dispatch read and CAS per
-/// cancellation. A cancellation that failed is left for the next look.
+/// forge read per pull request with such a build, and a dispatch read, CAS and forge recheck
+/// per cancellation. A cancellation that failed is left for the next look.
 ///
 /// A landing's job is never cancelled. A landing takes a pair over by writing the dispatch
 /// marker (`at_ready` false) before it sends, and one that finds the pair's intent unsent
-/// may adopt a queued run its sender left. So before a cancel this look reads the run, then
-/// the dispatch, and writes the dispatch back as sent (a compare-and-swap on the revision it
-/// read), and only then cancels. Whichever write comes first wins: a takeover first makes
-/// the swap fail and the look leaves the build; the swap first makes the landing's marker
-/// write fail, and a landing that reads the intent again finds an at-Ready build already
-/// sent and queued, which it cancels and asks for again as its own, never adopts.
+/// may adopt a queued run its sender left. Fence the dispatch without changing its send
+/// state until the forge confirms the head. For an unsent intent a second CAS then
+/// prevents adoption. A landing that already took over wins that CAS, and one that
+/// follows sees a sent Ready job and asks for its own.
 async fn cancel_obsolete<P: Ports>(at: &Look<'_, P>) -> Result<()> {
     // `<repo>#<pr>` to the (dispatch key, head, build id) asked at Ready.
     type Outstanding = (String, String, String, BuildStatus);
@@ -576,22 +574,34 @@ async fn cancel_obsolete<P: Ports>(at: &Look<'_, P>) -> Result<()> {
                 continue;
             }
             at.ports.after_read(&id).await;
-            d.sent = true;
-            match save_dispatch(at.bus, &dispatch_key, &d, e.revision, None).await {
-                Ok(_) => {}
+            let fence = match save_dispatch(at.bus, &dispatch_key, &d, e.revision, None).await {
+                Ok(revision) => revision,
                 // A landing, or the sender, wrote first: the next look reads it as it is.
                 Err(err) if conflict(&err) => continue,
                 Err(err) => {
                     tracing::info!(repo, pr, id, "obsolete gate build not fenced: {err}");
                     continue;
                 }
-            }
+            };
             let result = async {
                 at.ports.before_cancel().await?;
+                let current = at.ports.pull(repo, pr).await?;
+                if current.open != pull.open || current.head != pull.head {
+                    return Ok(());
+                }
+                if !d.sent {
+                    // A landing (including an older client) must see a sent
+                    // Ready job. If we die before the run CAS, a resumed
+                    // Ready still checks for the note and sends the same ID.
+                    d.sent = true;
+                    d.recover_send = true;
+                    save_dispatch(at.bus, &dispatch_key, &d, fence, None).await?;
+                }
                 let reason =
                     moved.then(|| format!("superseded by a Ready at {}", &pull.head[..12]));
                 store::cancel(at.bus, &id, reason.as_deref(), |run| ready_run(&d, run))
                     .await
+                    .map(drop)
                     .map_err(super::store_err)
             }
             .await;

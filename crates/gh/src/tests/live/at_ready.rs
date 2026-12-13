@@ -407,8 +407,17 @@ async fn a_failed_cancellation_is_retried_and_a_started_build_is_signalled() {
     let h3 = commit_on(&t.r.seed, "feature", &m1, "g.txt", "three\n");
     let mut run = jobs[1].1.clone().unwrap();
     run.status = BuildStatus::Running;
+    // An old owner does not advertise running stops. The coordinator
+    // leaves the run untouched until an upgraded owner claims it.
     hgl_ai_build::store::run_put(&t.r.b, &run).await.unwrap();
     t.ready(&h3, "[codex] Ready three").await;
+    t.look(&t.forge(&h3, &m1)).await;
+    assert_eq!(t.jobs().await[1].1.as_ref(), Some(&run));
+    assert!(
+        hgl_ai_build::store::run_put_claimed(&t.r.b, &run, &jobs[1].0, 1)
+            .await
+            .unwrap()
+    );
     t.look(&t.forge(&h3, &m1)).await;
     let jobs = t.jobs().await;
     assert_eq!(jobs.len(), 3);
@@ -864,7 +873,7 @@ async fn a_look_reads_the_forge_once_for_a_queued_build_and_leaves_an_open_head(
     // Nothing queued is left: no read.
     let closed = t.closed_forge(&h1);
     t.look(&closed).await;
-    assert_eq!(pulls_read(&closed), 1);
+    assert_eq!(pulls_read(&closed), 2, "confirm after fencing the dispatch");
     assert_eq!(
         t.jobs().await[0].1.as_ref().unwrap().status,
         BuildStatus::NotRun
@@ -997,19 +1006,89 @@ async fn a_ledger_with_a_stopping_list_loads() {
     t.r.stop().await;
 }
 
-/// An at-Ready sender made its run and stopped before it marked the intent sent: the pair
-/// is queued and unsent, and the pull request has moved on. Returns the rig, the intent's key,
-/// and a forge showing the pull request elsewhere.
+/// Drop the sender between queuing the run and publishing the build note.
 async fn queued_unsent(t: &Rig) -> (String, Fixture) {
     let (h1, m1) = (t.r.head.clone(), t.r.m1.clone());
     t.ready(&h1, "[codex] Ready").await;
-    t.look(&t.forge(&h1, &m1)).await;
+    let fx = t.forge(&h1, &m1);
+    let pause =
+        t.r.b
+            .pause_write_fixture(&builder_inbox("parked").unwrap().subject(), 0);
+    tokio::select! {
+        _ = pause.wait() => {}
+        () = t.look(&fx) => panic!("sender missed the publish barrier"),
+    }
+    assert!(t.jobs().await.is_empty());
     let key = t.r.b.state_keys("gate.build.").await.unwrap().remove(0);
-    let e = t.r.b.state_get(&key).await.unwrap().unwrap();
-    let mut d: serde_json::Value = serde_json::from_str(&e.value).unwrap();
-    d["sent"] = false.into();
-    t.r.b.state_put(&key, &d.to_string()).await.unwrap();
     (key, t.forge(&"2".repeat(40), &m1))
+}
+
+#[tokio::test]
+async fn restart_between_the_adoption_fence_and_cancellation_recovers_the_send() {
+    let Some(t) = Rig::start().await else { return };
+    let (key, moved) = queued_unsent(&t).await;
+    let intent = async || {
+        serde_json::from_str::<serde_json::Value>(
+            &t.r.b.state_get(&key).await.unwrap().unwrap().value,
+        )
+        .unwrap()
+    };
+    let id = intent().await["asked"]["id"].as_str().unwrap().to_owned();
+    let pause =
+        t.r.b
+            .pause_write_fixture(&hgl_ai_proto::build::run_key(&id), 0);
+    tokio::select! {
+        _ = pause.wait() => {}
+        () = t.look(&moved) => panic!("look missed the cancellation barrier"),
+    }
+    assert_eq!(intent().await["sent"], true);
+    assert!(t.jobs().await.is_empty());
+    let restored = t.forge(&t.r.head, &t.r.m1);
+    t.clock.advance(TimeDelta::seconds(61));
+    t.look(&restored).await;
+    t.look(&restored).await;
+    let jobs = t.jobs().await;
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].0.id, id);
+    assert!(jobs[0].0.at_ready && queued(&jobs[0].1));
+    assert!(intent().await.get("recover_send").is_none());
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn restoring_the_head_after_the_dispatch_fence_spares_its_job() {
+    let Some(t) = Rig::start().await else { return };
+    let (key, fx) = queued_unsent(&t).await;
+    let ports = OnPull::new(TestPorts {
+        fx: &fx,
+        s: &t.s,
+        cancel_fails: &t.cancel_fails,
+        before: Mutex::new(None),
+    });
+    *ports.on_cancel.lock().unwrap() = Some(Box::new(|| {
+        Box::pin(async {
+            fx.api.set(|r| {
+                r.pull(7, &t.r.head);
+            });
+        })
+    }));
+    at_ready::look(&ports, &t.r.b, &t.s, &t.s.coord_seat, &t.clock)
+        .await
+        .unwrap();
+    let d: serde_json::Value =
+        serde_json::from_str(&t.r.b.state_get(&key).await.unwrap().unwrap().value).unwrap();
+    assert_eq!(d["sent"], false);
+    assert!(t.jobs().await.is_empty());
+    assert!(matches!(
+        t.landing(&t.r.head, &t.r.m1).await,
+        VerdictState::Building(_)
+    ));
+    let jobs = t.jobs().await;
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].0.id, d["asked"]["id"]);
+    assert!(queued(&jobs[0].1));
+    drop(ports);
+    t.r.stop().await;
 }
 
 /// hgl-ai#1810, review 8720: a landing takes the unsent pair over, adopting the queued run,
@@ -1047,14 +1126,14 @@ async fn a_takeover_after_the_look_read_the_dispatch_leaves_the_adopted_job() {
     t.r.stop().await;
 }
 
-/// The other order: the look fences the intent (as sent) first, and the landing that comes
-/// after finds an at-Ready build sent and queued: it cancels that one and asks as its own,
-/// and its job stays queued.
+/// A landing after the fence of a sent job cancels it and asks for its own.
 #[tokio::test]
 async fn a_takeover_after_the_look_fenced_the_dispatch_asks_its_own_job() {
     let Some(t) = Rig::start().await else { return };
     let (h1, m1) = (t.r.head.clone(), t.r.m1.clone());
-    let (_key, fx) = queued_unsent(&t).await;
+    t.ready(&h1, "[codex] Ready").await;
+    t.look(&t.forge(&h1, &m1)).await;
+    let fx = t.forge(&"2".repeat(40), &m1);
     let t_ref = &t;
     let ports = OnPull::new(TestPorts {
         fx: &fx,
