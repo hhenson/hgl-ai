@@ -1561,6 +1561,23 @@ async fn queued_reoffer_respects_drain_last_slot_pins_and_a_concurrent_claim() {
         request::queue_depth(b, &lanes).await.unwrap()[&old.platform],
         2
     );
+    // Visibility is independent of eligibility for placement. One job
+    // has a recorded rank and the pinned one is still in the inbox.
+    let mut hidden = [old.clone(), peer.clone()];
+    hidden[0].state = "retired".into();
+    hidden[1].state = "comparison".into();
+    assert_eq!(
+        request::queue_depth(b, &hidden).await.unwrap()[&old.platform],
+        2
+    );
+    hidden[1].power = hgl_ai_proto::Power::Sleeping {
+        since: 1,
+        grace_until: 2,
+    };
+    assert_eq!(
+        request::queue_depth(b, &hidden).await.unwrap()[&old.platform],
+        2
+    );
     store::run_put(b, &request::queued(&pinned, &peer))
         .await
         .unwrap();
@@ -1634,6 +1651,17 @@ async fn queued_reoffer_moves_an_unrecorded_iteration_and_recovers_a_late_drain(
     let q = &source.queued[0];
     assert_eq!(q.revision, 0);
     assert!(reoffer::commit(b, &source, q, &peer).await.unwrap());
+    // Simulate stream expiry between the CAS and restart without waiting
+    // for retention. Neither inbox now has the job, but the run counts.
+    let js = async_nats::jetstream::new(async_nats::connect(&r.h.url).await.unwrap());
+    let stream = js.get_stream(hgl_ai_proto::STREAM_NOTES).await.unwrap();
+    assert!(stream.delete_message(q.seq).await.unwrap());
+    assert_eq!(
+        request::queue_depth(b, &b.builders().await.unwrap())
+            .await
+            .unwrap()[&first.platform],
+        1
+    );
     b.state_put(&hgl_ai_build::service::gate_key(&peer.label), "drain")
         .await
         .unwrap();
@@ -1641,6 +1669,13 @@ async fn queued_reoffer_moves_an_unrecorded_iteration_and_recovers_a_late_drain(
     b.builder_put(&first).await.unwrap();
     let restart = bus(&r.h).await;
     reoffer::sweep(&restart, &sender).await.unwrap();
+    assert!(b.state_get("reoffer.pending").await.unwrap().is_none());
+    let delivery = b
+        .retained_note(Some(&peer.inbox), q.seq, &format!("reoffer-{id}-{}", q.seq))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(delivery.note.created_at, note.created_at);
     let run = store::run_get(b, &id).await.unwrap().unwrap();
     assert_eq!(run.host, first.label);
     assert_eq!(run.reoffered_from.as_ref(), Some(&peer.label));

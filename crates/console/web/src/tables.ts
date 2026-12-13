@@ -830,7 +830,9 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
     const executorRaw = preferLive ? (live.proxy ? `${live.executor} via ${live.proxy}` : live.executor) : (snap ? (snap.proxy ? `${snap.executor} via ${snap.proxy}` : snap.executor) : "");
     const toolObj = ((preferLive ? live.toolchains : snap?.toolchains ?? live?.toolchains) ?? {}) as Record<string, string>;
     const tools = Object.entries(toolObj).map(([k, t]) => `${k} ${t}`);
-    const queueDepth = Math.max(snap?.queue_depth ?? 0, queuedCountByHost.get(label) ?? 0);
+    // activeRunsById already merged snapshot-only deliveries with the live
+    // owner of each run. A stale per-host total would count a move twice.
+    const queueDepth = queuedCountByHost.get(label) ?? 0;
     out.builders.push({
       id: `builder.${label}`,
       builder: label,

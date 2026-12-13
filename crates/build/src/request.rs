@@ -259,7 +259,7 @@ fn sdk_refusal(
 
 /// Automatic placement needs a nonempty plan. Include every potentially
 /// matched path, but not steps excluded by the trigger.
-pub fn eligible(recipe: &Recipe, job: &BuildJob, b: &BuilderRecord) -> bool {
+fn runnable(recipe: &Recipe, job: &BuildJob, b: &BuilderRecord) -> bool {
     use hgl_ai_proto::build::StepSelection;
     if !job.train_base.is_empty() && !b.projected_bases {
         return false;
@@ -275,17 +275,44 @@ pub fn eligible(recipe: &Recipe, job: &BuildJob, b: &BuilderRecord) -> bool {
             continue;
         }
         any = true;
-        for need in step.needs() {
-            match need {
-                Need::Tool(tool) if b.missing_toolchains.contains(&tool) => return false,
-                Need::Sdk(key) if !b.sdks.as_ref().is_some_and(|keys| keys.contains(&key)) => {
-                    return false;
-                }
-                _ => {}
-            }
+        if step
+            .needs()
+            .iter()
+            .any(|n| matches!(n, Need::Tool(t) if b.missing_toolchains.contains(t)))
+        {
+            return false;
         }
     }
     any
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Coverage {
+    All,
+    Hard,
+    Unknown,
+}
+
+fn coverage(recipe: &Recipe, job: &BuildJob, b: &BuilderRecord) -> Option<Coverage> {
+    if !runnable(recipe, job, b) {
+        return None;
+    }
+    let needs = sdk_needs(recipe, b.platform, job);
+    let all = needs.all();
+    if all.is_empty() || serves(b, &all) == Some(true) {
+        return Some(Coverage::All);
+    }
+    match serves(b, &needs.hard) {
+        Some(true) => Some(Coverage::Hard),
+        None => Some(Coverage::Unknown),
+        Some(false) => None,
+    }
+}
+
+/// Only re-offer a queued request to a peer known to cover all its SDKs.
+/// In particular a handoff must not undo an SDK retry.
+pub fn eligible(recipe: &Recipe, job: &BuildJob, b: &BuilderRecord) -> bool {
+    coverage(recipe, job, b) == Some(Coverage::All)
 }
 
 /// Non-gating jobs can choose across platforms. A warm cache only breaks
@@ -303,17 +330,19 @@ pub fn least_loaded<'a>(
                 && b.reachable
                 && (b.state == "active" || b.state == "draining" && b.image_digest.is_none())
         })
-        .filter(|b| eligible(recipe, job, b))
-        .min_by_key(|b| {
+        .filter_map(|b| coverage(recipe, job, b).map(|sdk| (b, sdk)))
+        .min_by_key(|(b, sdk)| {
             (
                 b.state == "draining",
                 !b.ready(),
                 b.takeover_pending,
+                *sdk,
                 u64::from(b.busy) * (1 << 32) / u64::from(b.slots.max(1)),
                 !change.is_some_and(|slot| b.change_slots.contains(slot)),
                 &b.label,
             )
         })
+        .map(|(b, _)| b)
 }
 
 /// The SDK keys a finished build's own plan selected (hgl-ai#1690 r22): those of every
@@ -573,6 +602,7 @@ needs = ["sdk:linux-sdk"]
         lanes[1].busy = 3;
         assert_eq!(pick(&lanes, &j), Some(Platform::Linux));
         j.steps = Some(vec!["compiler".into()]);
+        lanes[1].sdks = Some(keys(&[]));
         assert_eq!(pick(&lanes, &j), None);
         lanes[1].sdks = Some(keys(&["hgraph-sdks"]));
         assert_eq!(pick(&lanes, &j), Some(Platform::Macos));
@@ -587,6 +617,30 @@ needs = ["sdk:linux-sdk"]
         assert_eq!(pick(&lanes, &j), Some(Platform::Linux));
         j.steps = Some(vec!["missing".into()]);
         assert_eq!(pick(&lanes, &j), None);
+    }
+
+    #[test]
+    fn iteration_prefers_a_ready_lane_before_optional_sdk_coverage() {
+        let mut j = job();
+        j.issue = 7;
+        let mut lanes = [
+            builder("all", 4, Some(&["runtime", "hgraph-sdks"])),
+            builder("hard", 1, Some(&["runtime"])),
+            builder("unknown", 0, None),
+        ];
+        let pick = |lanes: &[BuilderRecord]| {
+            least_loaded(lanes, &recipe(), &j, None).map(|b| b.label.clone())
+        };
+        assert_eq!(pick(&lanes).as_deref(), Some("hard"));
+        lanes[0].state = "draining".into();
+        assert_eq!(pick(&lanes).as_deref(), Some("hard"));
+        lanes[1].sdks = Some(keys(&["hgraph-sdks"]));
+        assert_eq!(pick(&lanes).as_deref(), Some("unknown"));
+        lanes[0].state = "active".into();
+        assert_eq!(pick(&lanes).as_deref(), Some("unknown"));
+        assert_eq!(pick(&lanes[1..2]), None);
+        lanes[0].busy = 2;
+        assert_eq!(pick(&lanes).as_deref(), Some("all"));
     }
 
     fn not_run(host: &str, reason: &str) -> Summary {

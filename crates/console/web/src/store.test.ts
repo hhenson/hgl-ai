@@ -656,7 +656,12 @@ describe("builders and seat waiting telemetry", () => {
             running: [],
           },
         ],
-        queued: [],
+        queued: ["linux192", "linux192", "mac192"].map((host, i) => ({
+          id: `20261128-171900-abcde${i}`, host, platform: i === 2 ? "macos" : "linux",
+          repo: "alpha", status: "queued", started_at: "20261128T095900Z",
+          issue: null, pr: null, title: null, head: null, base: null, requester: null,
+          current_step: null, step_index: null, total_steps: null,
+        })),
       },
     });
     // Live progress supersedes the snapshot; a later step has already finished.

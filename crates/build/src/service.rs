@@ -1598,15 +1598,23 @@ async fn lane_loop(
                 // a long time. Release retired deliveries within this same
                 // maintenance budget so they stop occupying inbox credit.
                 let mut retired = Vec::new();
-                for (&seq, h) in &held {
+                for (&seq, h) in &mut held {
                     if !crate::request::automatic(&h.job.id, h.d.msg_id.as_deref()) {
                         continue;
                     }
                     let owner = crate::request::owns_delivery(&bus, &h.job, &lane.label, seq);
                     match tokio::time::timeout_at(by, owner).await {
                         Ok(Ok(false)) => {
-                            let _ = tokio::time::timeout_at(by, h.d.ack()).await;
-                            retired.push(seq);
+                            // Keep accounting for a renewed delivery until
+                            // the broker confirms it has left the inbox.
+                            if let Ok(Ok(())) = tokio::time::timeout_at(by, h.d.ack()).await {
+                                publication_ended(&lane, &h.job, seq, false);
+                                retired.push(seq);
+                            } else {
+                                // The ACK may have landed without a reply.
+                                // Settle it before counting pending credit.
+                                h.replay = true;
+                            }
                         }
                         Err(_) => break,
                         _ => {}
@@ -2564,6 +2572,7 @@ async fn run_job(
                         _ => crate::request::queued(job, &lane.record()),
                     };
                     queued.recipe_rev = queued.recipe_rev.or(s0.recipe_rev);
+                    queued.reoffered_from.clone_from(&s0.reoffered_from);
                     if let Err(e) = store::run_update_revision(bus, &queued, claimed).await {
                         tracing::warn!("returning build {} to the queue: {e}", job.id);
                     }
@@ -2595,6 +2604,7 @@ async fn run_job(
     {
         lane.note_queue(ms);
     }
+    let reoffered_from = meta.reoffered_from.clone();
     match Box::pin(execute_job(
         bus, lane, settings, job, cancel, budget, meta, s0, seq, run, submission,
     ))
@@ -2610,6 +2620,7 @@ async fn run_job(
             mark_requeued(&log_dir);
             if submission.share.is_some() {
                 let mut queued = crate::request::queued(job, &lane.record());
+                queued.reoffered_from = reoffered_from;
                 queued.reason = Some("waiting for readmission".into());
                 let _ = budget
                     .run(store::run_put_claimed(bus, &queued, job, seq))

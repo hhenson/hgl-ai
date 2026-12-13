@@ -10,13 +10,14 @@ use hgl_ai_build::{
 };
 use hgl_ai_bus::{Bus, BusError};
 use hgl_ai_proto::{
-    Kind, Seat,
+    Kind, Note, Seat,
     build::{BuildStatus, BuilderRecord, RunRecord, builder_inbox, run_key, verdict_platform},
 };
 use serde::{Deserialize, Serialize};
 
-// One coordinator publication at a time. This small restart cursor is written
-// before the run CAS. It never authorizes a job or supplies its envelope.
+// Freeze the validated dispatch before the run CAS. The source note can
+// expire while we are down. Only a matching committed handoff authorizes
+// publication, and an uncommitted cursor is discarded on recovery.
 const PENDING: &str = "reoffer.pending";
 
 #[derive(Serialize, Deserialize)]
@@ -24,6 +25,8 @@ struct Pending {
     id: String,
     revision: u64,
     through: u64,
+    from: String,
+    note: Note,
 }
 
 /// Finish a committed move even if the destination has since filled or
@@ -51,7 +54,7 @@ pub(crate) async fn recover(bus: &Bus, sender: &Seat) -> Result<()> {
                 && m.job.id == pending.id
                 && m.to.as_ref() == Some(&current.summary.host)
             {
-                Box::pin(publish(bus, sender, &m)).await?;
+                Box::pin(publish(bus, sender, &m, pending)).await?;
             }
         }
     }
@@ -59,27 +62,19 @@ pub(crate) async fn recover(bus: &Bus, sender: &Seat) -> Result<()> {
     Ok(())
 }
 
-async fn publish(bus: &Bus, sender: &Seat, m: &BuildMove) -> Result<()> {
+async fn publish(bus: &Bus, sender: &Seat, m: &BuildMove, pending: Pending) -> Result<()> {
     let (Some(from), Some(to)) = (&m.from, &m.to) else {
         return Err(invalid("incomplete build re-offer"));
     };
-    let inbox = builder_inbox(from)?;
-    let (original, _) = bus
-        .read_page_with_ids(std::slice::from_ref(&inbox), m.through, 1)
-        .await?;
-    let Some((item, msg)) = original.into_iter().next() else {
-        return Err(invalid("missing original delivery for build re-offer"));
-    };
-    let mut note = item.note;
-    if item.seq != m.through
-        || note.recipient != inbox
+    let mut note = pending.note;
+    if pending.from != *from
+        || note.recipient != builder_inbox(to)?
         || note.kind != Kind::Build
-        || !request::automatic(&m.job.id, msg.as_deref())
         || m.job.worktree
         || m.job.check(&note).is_err()
         || serde_json::from_str(&note.body).ok().as_ref() != Some(&m.job)
     {
-        return Err(invalid("re-offer differs from retained automatic request"));
+        return Err(invalid("re-offer differs from committed automatic request"));
     }
     let key = request::move_key(&m.job.id);
     let (previous, rev) = bus.state_last(&key).await?;
@@ -95,7 +90,6 @@ async fn publish(bus: &Bus, sender: &Seat, m: &BuildMove) -> Result<()> {
         bus.state_replace(&key, &value, rev).await?;
     }
     note.sender = sender.clone();
-    note.recipient = builder_inbox(to)?;
     let msg_id = format!("reoffer-{}-{}", m.job.id, m.through);
     if bus
         .retained_note(Some(&note.recipient), m.through, &msg_id)
@@ -209,10 +203,32 @@ pub(crate) async fn commit(
     } else {
         q.revision
     };
+    // Re-read the original before committing. A missing or changed
+    // envelope cannot create a move. After the CAS we no longer need it.
+    let (original, _) = bus
+        .read_page_with_ids(std::slice::from_ref(&old.inbox), q.seq, 1)
+        .await?;
+    let Some((item, msg)) = original.into_iter().next() else {
+        return Ok(false);
+    };
+    if item.seq != q.seq
+        || item.note.recipient != old.inbox
+        || item.note.kind != Kind::Build
+        || !request::automatic(&job.id, msg.as_deref())
+        || job.check(&item.note).is_err()
+        || serde_json::from_str(&item.note.body).ok().as_ref() != Some(job)
+        || dest.inbox != builder_inbox(&dest.label)?
+    {
+        return Ok(false);
+    }
+    let mut note = request::note(item.note.sender, dest, job).map_err(build_err)?;
+    note.created_at = item.note.created_at;
     let pending = Pending {
         id: job.id.clone(),
         revision,
         through: q.seq,
+        from: old.label.clone(),
+        note,
     };
     let text = serde_json::to_string(&pending).map_err(|_| invalid("encoding re-offer cursor"))?;
     let cursor = bus.state_create(PENDING, &text).await?;

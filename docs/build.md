@@ -337,9 +337,11 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   returns the summary as a `receipt`. The agent's own host need not have that platform.
   - `--platform auto` selects across platforms for iteration and pre-Ready checks
     (hgl-ai#1657). The plan must include a runnable step, support all requested
-    names, advertise the SDKs that could be needed and have no known missing
-    tool. Among ready builders the lowest fraction of slots committed wins.
-    A warm slot breaks ties. With no free slot, prefer an active queue to a
+    names and have no known missing tool or required SDK. Ready builders
+    take priority. Within that set, prefer those advertising all possible
+    SDKs, then those covering the required keys, then older builders that
+    report no keys. Within each group the lowest fraction of slots committed
+    wins. A warm slot breaks ties. With no free slot, prefer an active queue to a
     draining one. A named platform limits the search to that platform.
     `--builder LABEL` pins a job. Landing still requires each configured platform.
   - Builders advertise in `HGL_HOSTS/builder.<label>` (platform, reachable, active,
@@ -359,13 +361,15 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     SDK, tool and projected-base constraints. The coordinator leaves shared
     admission ranks together. Explicit pins, host-local snapshots and unmarked
     older CLI requests stay on their builder.
-    The coordinator records the source revision and delivery in
-    `HGL_STATE/reoffer.pending` before comparing and setting the queued
+    The coordinator verifies the original delivery and saves the replacement
+    envelope with the source revision and sequence in `HGL_STATE/reoffer.pending`.
+    It then compares and sets the queued
     `run.<id>`. A start or cancellation that won the revision ends the attempt.
     A winning move fences the original delivery in that same write. Recovery
     copies the fence to `moved.build.<id>` and publishes the verified job
     once with the same ID, notification, reply address, original enqueue time
-    and gate context. The destination checks drain at claim as usual. If it
+    and gate context even if the source note has expired. The destination
+    checks drain at claim as usual. If it
     fills or drains, a later pass can move the still-queued job again.
     `reoffered_from` explains a capacity move in the summary, the build list
     and the console. The build list, builder list, fleet health and console
@@ -378,8 +382,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     step selection, its trigger's `on` exclusions and the steps a running step needs. A
     gate build's path-filtered steps may be skipped by the change, which the sender cannot
     compare: their keys only prefer a builder, never refuse one, and a ready builder comes
-    before that preference. A builder that reports no
-    keys (an older one) is taken only when none advertises them. With none, the request is
+    before that preference. Gate requests use an older builder that reports no
+    keys only when none advertises them. With none, the request is
     refused at submit time naming the missing key. A build that
     still does not run for a missing SDK (on any step) is asked again once, on another
     builder that advertises every key of the steps that build selected: by the gate, and by a waiting `build run --platform` without

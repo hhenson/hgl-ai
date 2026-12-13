@@ -125,14 +125,16 @@ pub async fn queue_depth(
     builders: &[BuilderRecord],
 ) -> Result<BTreeMap<Platform, u32>, StoreError> {
     let mut depth = BTreeMap::<Platform, u32>::new();
-    let mut seen = BTreeSet::new();
+    let mut activity = bus.build_activity(builders).await?;
     for lane in builders {
         let count = depth.entry(lane.platform).or_default();
-        let snapshot = load(bus, lane.clone()).await?;
-        for q in snapshot.queued {
-            if seen.insert(q.job.id) {
-                *count += 1;
-            }
+        if let Some(jobs) = activity.pending.remove(&lane.label) {
+            *count += jobs.len() as u32;
+        }
+    }
+    for run in activity.runs {
+        if run.status == BuildStatus::Queued {
+            *depth.entry(run.platform).or_default() += 1;
         }
     }
     Ok(depth)
