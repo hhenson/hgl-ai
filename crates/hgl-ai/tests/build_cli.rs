@@ -1908,9 +1908,37 @@ fn turn_term_build(
     } else {
         ""
     };
+    let _hold_fifo = if interrupt_first {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let path = src.join("hold.fifo");
+        let cpath = CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `cpath` is a valid NUL-terminated path for `mkfifo`.
+        assert_eq!(
+            unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) },
+            0,
+            "mkfifo {}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        );
+        // Keep the FIFO open read+write so `cat < hold.fifo` blocks on the FIFO event
+        // without sleeping and unblocks automatically if the test unwinds (hgl-ai#1961).
+        Some(
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .unwrap(),
+        )
+    } else {
+        None
+    };
     let step = if interrupt_first {
-        // The wait builtin can run the trap even if only the shell receives TERM.
-        "trap 'trap - TERM; echo cancelled; exec sleep 60' TERM; sleep 60 & echo started; wait"
+        // Ignore TERM before forking `cat < hold.fifo` so the background child inherits
+        // SIG_IGN atomically and cannot exit from cancellation's SIGTERM before the
+        // shell's `wait` runs its TERM trap (hgl-ai#1961).
+        "trap '' TERM; cat < hold.fifo >/dev/null 2>&1 & bg=$!; trap 'trap - TERM; kill -9 $bg 2>/dev/null; echo cancelled; exec cat < hold.fifo' TERM; echo started; wait $bg"
     } else {
         "echo started; sleep 60"
     };

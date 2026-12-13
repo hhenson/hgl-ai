@@ -1346,6 +1346,11 @@ fn signal_tree(
     if let Some(dir) = cgroup {
         pids.extend(cgroup_procs(dir));
     }
+    // Signal the root before its children so a parent that traps SIGTERM receives it
+    // before a child's death can race the trap (hgl-ai#1961).
+    if Some(root) != spare && pids.remove(&root) {
+        send(root, sig);
+    }
     for pid in pids {
         if Some(pid) != spare {
             send(pid, sig);
