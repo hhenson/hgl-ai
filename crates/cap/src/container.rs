@@ -139,7 +139,17 @@ pub fn step_slices_supported() -> bool {
     crate::Method::detect() == crate::Method::Scope && slice_cgroup("app.slice").is_some()
 }
 
-/// A memory reservation covers the entire slice, including nested scopes. Its
+/// Anonymous resident bytes of this step and its nested scopes. The kernel
+/// accounts shared pages once and excludes reclaimable file cache.
+pub fn step_rss(name: &str) -> Option<u64> {
+    let dir = container_cgroup(name, None)?;
+    std::fs::read_to_string(dir.join("memory.stat"))
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("anon ")?.parse().ok())
+}
+
+/// A memory limit covers the entire slice, including nested scopes. Its
 /// limit stays installed until the kernel reports that the subtree is empty.
 pub struct StepSlice {
     name: String,

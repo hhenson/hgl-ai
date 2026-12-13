@@ -527,6 +527,9 @@ impl Local {
         let mut launch = self.launcher.start("step", &roots)?;
         if step.limit_slice {
             launch.limit_slice(&spec)?;
+            if let Some(nonce) = launch.nonce() {
+                let _ = step.slice.set(hgl_ai_cap::container::record_slice(nonce));
+            }
         }
         let cmd = cmd(launch.nonce())?;
         Ok(launch.run(&cmd, spec, log, cancel))
@@ -1405,6 +1408,7 @@ impl Executor for Local {
 cargo fetch --offline --locked --target "$host""#;
         let step = StepSpec {
             limit_slice: false,
+            slice: Default::default(),
             scratch: None,
             name: "cargo-preflight".into(),
             cwd: ".".into(),
@@ -2570,6 +2574,7 @@ mod tests {
         std::fs::create_dir(&tmp).unwrap();
         let step = StepSpec {
             limit_slice: false,
+            slice: Default::default(),
             scratch: None,
             name: "env".into(),
             cwd: ".".into(),
@@ -2642,6 +2647,7 @@ touch "$TMPDIR/proof""#
         };
         let step = StepSpec {
             limit_slice: false,
+            slice: Default::default(),
             scratch: None,
             cargo: Some(CargoPaths::Task {
                 home: root.join("cargo-home"),

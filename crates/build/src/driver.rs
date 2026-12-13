@@ -15,6 +15,7 @@ use crate::recipe::{Need, Recipe};
 use crate::selection;
 pub(crate) mod admission;
 pub use admission::BuildAdmission;
+mod capacity;
 mod schedule;
 mod step;
 use step::StepContext;

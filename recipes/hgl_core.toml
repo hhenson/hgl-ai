@@ -18,7 +18,7 @@
 repo = "hgl_core"
 env = { CARGO_TERM_COLOR = "never", HGL_NATIVE_CACHE = "$HGL_AI_BUILD_DIR/native-cache" }
 
-# Concurrent steps (hgl-ai#1555, as #1522) reserve the caps below.
+# Linux steps may overlap once their dependencies pass.
 # Caps round up twice the measured peak, with a 2 GiB floor for small checks.
 # Each step has its own cargo_group, so that none waits on the
 # default group; only `compiler` uses Cargo, in a target of its own. The
@@ -52,6 +52,8 @@ python3 -B scripts/check_rule_heads.py
 platforms = ["linux"]
 paths = ["spec/**", "scripts/check_rule_heads.py", "scripts/test_check_rule_heads.py"]
 cargo_group = "rule-heads"
+parallel_safe = true
+memory_per_job_mib = 256
 memcap_gb = 2
 time = "10m"
 parser = "lines"
@@ -78,6 +80,8 @@ paths = [
   "recipes/**",
 ]
 cargo_group = "conformance-map"
+parallel_safe = true
+memory_per_job_mib = 256
 memcap_gb = 2
 time = "10m"
 parser = "lines"
@@ -132,6 +136,8 @@ sdk="$HGL_SDK_HGRAPH_SDKS/hgraph-sdk-$tag"
 platforms = ["linux", "macos"]
 paths = ["hgl/**", "native/**", "tests/**/*.hgl", "scripts/check_core_bodies.py", "scripts/known_redirectable_calls.json", "recipes/**"]
 cargo_group = "compiler"
+parallel_safe = true
+memory_per_job_mib = 512
 memcap_gb = 8
 time = "30m"
 parser = "lines"
@@ -152,6 +158,8 @@ python3 -B scripts/check_core_bodies.py --hgl "$hgl"
 platforms = ["linux"]
 paths = ["hgl/**", "scripts/check_core_bodies.py", "scripts/known_redirectable_calls.json", "recipes/**"]
 cargo_group = "core-bodies"
+parallel_safe = true
+memory_per_job_mib = 256
 memcap_gb = 2
 time = "10m"
 parser = "lines"
@@ -174,6 +182,8 @@ paths = [
   "recipes/**",
 ]
 cargo_group = "conformance-rejections"
+parallel_safe = true
+memory_per_job_mib = 256
 memcap_gb = 2
 time = "20m"
 parser = "hgl-test"
@@ -192,6 +202,8 @@ hgl=$(sed -n 's/^HGL_BIN=//p' "$env_file" | head -n 1)
 platforms = ["linux"]
 paths = ["hgl/**", "tests/core_conformance/**/*.hgl", "recipes/**"]
 cargo_group = "core-conformance-rejections"
+parallel_safe = true
+memory_per_job_mib = 256
 memcap_gb = 2
 time = "20m"
 parser = "hgl-test"
@@ -223,6 +235,8 @@ paths = [
 # hgl-ai#1722: one CMake job at a time.
 env = { CXX = "g++-15", CMAKE_BUILD_PARALLEL_LEVEL = "1", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", LD_LIBRARY_PATH = "$HGL_SDK_HGRAPH_DEPS/lib" }
 cargo_group = "conformance-cpp"
+parallel_safe = true
+memory_per_job_mib = 1280
 memcap_gb = 16
 time = "40m"
 parser = "hgl-test"
@@ -296,8 +310,11 @@ PY
 '''
 platforms = ["linux"]
 paths = ["hgl/**", "native/**", "tests/core_conformance/**/*.hgl", "recipes/**"]
-env = { CXX = "g++-15", CMAKE_BUILD_PARALLEL_LEVEL = "4", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", LD_LIBRARY_PATH = "$HGL_SDK_HGRAPH_DEPS/lib" }
+env = { CXX = "g++-15", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", LD_LIBRARY_PATH = "$HGL_SDK_HGRAPH_DEPS/lib" }
 cargo_group = "core-conformance-cpp"
+parallel_safe = true
+memory_per_job_mib = 1280
+job_budget_mib = 15360
 memcap_gb = 20
 time = "40m"
 parser = "hgl-test"
@@ -328,8 +345,11 @@ paths = [
   "scripts/test_check_run_output.py",
   "recipes/**",
 ]
-env = { CXX = "g++-15", CMAKE_BUILD_PARALLEL_LEVEL = "4", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", LD_LIBRARY_PATH = "$HGL_SDK_HGRAPH_DEPS/lib" }
+env = { CXX = "g++-15", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", LD_LIBRARY_PATH = "$HGL_SDK_HGRAPH_DEPS/lib" }
 cargo_group = "core-run-output"
+parallel_safe = true
+memory_per_job_mib = 1280
+job_budget_mib = 15360
 memcap_gb = 20
 time = "30m"
 parser = "lines"

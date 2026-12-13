@@ -3026,7 +3026,7 @@ async fn execute_job(
         }
         let mut env = driver::build_env(&job.id, &ws);
         // Native lanes without a memory pool still share CPUs between builds.
-        // Pooled lanes also divide by step width, after applying recipe settings.
+        // Pooled lanes size jobs at dispatch, after applying recipe settings.
         if lane.step_pool.is_none() && lane.exec.kind() == "local" {
             let cores = std::thread::available_parallelism().map_or(1, usize::from);
             let threads = driver::admission::cores_per_build(cores, lane.slots);
@@ -3037,10 +3037,7 @@ async fn execute_job(
             if job.cold { "1" } else { "0" }.into(),
         ));
         let opts = Options {
-            admission: lane
-                .step_pool
-                .as_ref()
-                .map(|pool| pool.build(&job.repo, stored.revision)),
+            admission: lane.step_pool.as_ref().map(|pool| pool.build()),
             only: job.steps.clone(),
             keep_going: job.keep_going,
             // A full PR verdict still skips main/release-only steps while running every
@@ -4474,8 +4471,7 @@ where
         if let Some(gib) = cfg.builder.step_memory_gib {
             let pool = driver::admission::Host::native(
                 gib,
-                cfg.builder.concurrency,
-                cfg.builder.parallel_revisions.clone(),
+                cfg.builder.step_reserve_gib.unwrap_or(24),
                 lane.runs.dir(),
             )
             .map_err(|e| err(&e))?;

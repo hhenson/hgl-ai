@@ -221,11 +221,13 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
 - The hgl-ai workspace test step logs libtest case names. When Cargo reuses a test
   executable it compares one reused harness's test list with a cold build, and fails
   on a difference.
-- For hgl-ai, enable overlap on a native Linux builder by setting `hgl-ai` under
-  `[builder.parallel_revisions]` to the exact revision reported by the lander
-  after import. Check the step pool and cgroup support first. To run the first
-  four steps together allow 64 GiB and 16 cores per build. Leave macOS serial.
-  Recheck this audit before advancing the revision.
+- Set `parallel_safe = true` only after checking shared outputs and declaring
+  step dependencies. A selected step without this opt-in runs alone in recipe
+  order. The native Linux pool can run up to eight opted-in steps per build,
+  one per Cargo group, as their prerequisites pass. `[builder.parallel_revisions]`
+  is accepted for compatibility and no longer controls overlap. Deploy updated
+  recipe readers before importing the new fields.
+- The hgl-ai recipe separates outputs as follows.
   - `test`, `clippy`, `web` and `fmt` use distinct groups. Formatting reads
     sources. Web installs and builds in step scratch and only compares tracked
     dist. Scans share `checks`. The filtered role image builds in `role-image`.
@@ -520,16 +522,18 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     `<work_root>/builder/jobs/` without one, from its clone in `clones/<repo>`
     (submodules too), runs the recipe, and removes the checkout, or a slot's `build`
     and `tmp` (cleanup is part of done). One build at a time unless `[builder] concurrency = N`.
-    A native builder can set `[builder] step_memory_gib` to the usable GiB after
-    reserving RAM for the OS, other services and any enclosing limit. The pool
-    also leaves at least one eighth of physical RAM free. All builds on the lane
-    reserve each running step's full cap until the executor returns. During a
-    handover the incoming builder takes jobs at once, up to `concurrency` less the
-    outgoing builder's running builds (hgl-ai#1530). Each pool publishes what it
-    holds in `logs/<label>.live/.pool.<pid>.<n>` (held with `flock`) and counts what
-    the other process's pool holds there, so a step waits for the bytes the outgoing
-    builds hold, not for them to end. A process with no pool, or a builder older than
-    this, publishes nothing: then the incoming pool counts only its own steps.
+    On a native builder, `[builder] step_memory_gib` enables the step pool and
+    bounds its size. Linux admission reads `MemAvailable` less `step_reserve_gib`
+    (default 24 GiB). The pool counts each step's anonymous resident bytes
+    across its cgroup subtree, with a one-job floor while it starts. Only the
+    unconsumed part of that floor reduces live available memory. A step's
+    `memcap_gb` remains its kill limit. Smaller jobs may pass a blocked request.
+    A single job above the pool maximum yields `not-run`. Pooled steps report
+    `admission_wait_ms` from their first capacity request through dispatch.
+    During handover the incoming builder takes jobs up to `concurrency` less
+    the outgoing builder's running builds (hgl-ai#1530). The pools publish
+    one-job charges in `logs/<label>.live/.pool.<pid>.<n>` (held with `flock`).
+    Each conservatively deducts its peers' charges alongside live host usage.
     The ledger fails closed: each check and write is made under the registry's
     `.gate`, a reservation counts only once written, and a gate, directory, read or
     parse error, or a held file with no byte count, admits no step until it clears. A
@@ -538,26 +542,17 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     record first, under the gate, before it reads the others', so two torn pools recover. An
     idle pool does the same each heartbeat, so a peer is not stopped on a record its owner
     tore and left.
-    A pool smaller than the sum of the caps of the steps its builds run at once
-    serialises the lane: with production caps of 32-64 GiB, `step_memory_gib = 128`
-    runs about two steps at a time however many slots are free. Set it to at least
-    `concurrency` times the largest step cap the lane runs, or leave it unset.
-    `[builder.parallel_revisions]` maps repository names to audited imported
-    revision numbers. Removing an entry restores sequential execution for that
-    repository. Concurrent steps require a native Linux builder with a recorded
-    cgroup slice. Each reserved cap covers its nested scopes, and the kernel must
-    report the subtree empty before the builder returns the reservation. Native
-    session lanes (including macOS) share reservations across builds and run one
-    step per build. Local CLI, container and SSH builds also run sequentially. Deploy compatible readers before importing recipes
-    with new fields.
-    Each build's ordinary share is the pool divided by build slots. A larger
-    step can run alone in its build when the pool can fund it. Idle builds queue
-    in arrival order. A cap above the pool maximum yields `not-run`. An audited
-    build gets one step per four cores in its CPU share, from one to eight.
-    The lane divides that CPU share among step slots for `CARGO_BUILD_JOBS`
-    and `CMAKE_BUILD_PARALLEL_LEVEL`, and sets `RUST_TEST_THREADS` the same way,
-    preserving smaller recipe settings. Native builders without a pool also
-    default libtest to the build's CPU share. The hgl-ai workspace runner
+    Concurrent steps require recorded Linux cgroup slices. Each slice covers
+    nested scopes and stays charged until its subtree is empty. Session lanes
+    run one step per build. macOS uses the configured pool and one-job charges.
+    Local CLI, container and SSH builds also run sequentially.
+    At dispatch Linux sizes `CARGO_BUILD_JOBS`, `CMAKE_BUILD_PARALLEL_LEVEL` and
+    `RUST_TEST_THREADS` from free cores (available CPUs less other runnable
+    tasks, minimum one) and free bytes divided by `memory_per_job_mib` (in MiB,
+    default 1024). A recipe may bound inner jobs' working memory with
+    `job_budget_mib` to leave room for linkers or concurrent test processes.
+    Smaller explicit environment settings still apply. Unpooled local runs
+    also size jobs for steps declaring an estimate. The hgl-ai workspace runner
     divides the smaller of available CPUs, Cargo jobs and libtest threads
     among up to four simultaneous harnesses, at most eight threads each.
     Doctests run separately. The web step uses the thread limit for Vitest.

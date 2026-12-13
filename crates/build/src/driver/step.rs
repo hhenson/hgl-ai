@@ -130,10 +130,11 @@ impl StepContext<'_> {
             });
         env.push((CHANGED_ENV.into(), under));
         env.push((CHANGED_ALL_ENV.into(), all));
-        if let Some(admission) = &self.opts.admission {
-            admission.bound_jobs(&mut env);
+        if self.opts.admission.is_none() {
+            super::capacity::unpooled(step, exec.kind() == "local", &mut env);
         }
         Ok(StepSpec {
+            slice: Default::default(),
             limit_slice: self
                 .opts
                 .admission

@@ -217,6 +217,9 @@ pub struct StepSummary {
     pub exit: Option<i32>,
     #[serde(default)]
     pub wall_ms: u64,
+    /// Time spent awaiting step admission after prerequisites were satisfied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission_wait_ms: Option<u64>,
     /// User and system time of the step's process tree, where measured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_ms: Option<u64>,
@@ -266,6 +269,7 @@ impl StepSummary {
             index: None,
             exit: None,
             wall_ms: 0,
+            admission_wait_ms: None,
             cpu_ms: None,
             peak_bytes: None,
             cap_bytes: None,

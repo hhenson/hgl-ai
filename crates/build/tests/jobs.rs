@@ -131,7 +131,7 @@ fn fake_ssh() -> PathBuf {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn native_lane_applies_its_budget_to_sequential_revisions() {
+async fn native_lane_rejects_an_impossible_job_estimate() {
     let Some(r) = Rig::start_with(Opts {
         step_memory_gib: Some(1),
         ..Opts::default()
@@ -140,7 +140,7 @@ async fn native_lane_applies_its_budget_to_sequential_revisions() {
     else {
         return;
     };
-    let recipe = "repo='demo'\n[[step]]\nname='large'\nrun='exit 42'\nmemcap_gb=2\n";
+    let recipe = "repo='demo'\n[[step]]\nname='large'\nrun='exit 42'\nmemcap_gb=8\nmemory_per_job_mib=2048\n";
     store::recipe_put(&r.bus, recipe, None).await.unwrap();
     let job = r.job(&hgl_ai_proto::build::new_build_id(), &r.heads[0]);
     r.send(&job).await;
@@ -270,6 +270,7 @@ impl Rig {
         cfg.builder.rust = o.rust;
         cfg.builder.dedupe = o.dedupe;
         cfg.builder.step_memory_gib = o.step_memory_gib;
+        cfg.builder.step_reserve_gib = o.step_memory_gib.map(|_| 0);
         if let Some(concurrency) = o.concurrency {
             cfg.builder.concurrency = concurrency;
         }
