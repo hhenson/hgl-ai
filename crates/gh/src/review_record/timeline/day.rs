@@ -175,6 +175,8 @@ impl DayReport {
                 .median_admission_wait_ms
                 .map_or_else(|| "unknown".into(), |n| format!("{n} ms"));
             write!(out, "\nThe builder recorded {} runs with “host out of memory”. Median step admission wait was {wait}.", stats.host_oom).expect("a string");
+        } else {
+            out.push_str("\nBuilder admission metrics unavailable.");
         }
         if self.small + self.rest == 0 {
             out.push('\n');

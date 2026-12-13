@@ -217,8 +217,9 @@ pub async fn day<F: Forge>(
         return Err(invalid("no pull request of that day could be read"));
     }
     let mut report = table::report(day, zone.name(), &timelines, unread);
-    report.admission =
-        Some(hgl_ai_build::store::admission_stats(bus, |at| zone.date(at) == day).await?);
+    report.admission = hgl_ai_build::store::admission_stats(bus, |at| zone.date(at) == day)
+        .await
+        .ok();
     Ok(report)
 }
 

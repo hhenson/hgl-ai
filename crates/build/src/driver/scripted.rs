@@ -993,7 +993,6 @@ fn compiler_gate_starts_seven_groups_before_any_worker_returns() {
         .summary;
     assert!(released);
     assert_eq!(statuses(&summary), [StepStatus::Pass; 12]);
-    assert!(summary.steps.iter().all(|s| s.start_offset_ms.is_some()));
     assert!(summary.steps.iter().all(|s| s.admission_wait_ms.is_some()));
     assert!(crate::summary::render(&summary).contains(" admission "));
 }
@@ -1060,8 +1059,38 @@ fn failure_delivered_in_progress_prevents_the_next_launch() {
         .summary;
     assert_eq!(statuses(&summary), [StepStatus::Fail, StepStatus::Skipped]);
     assert_eq!(summary.steps[1].reason.as_deref(), Some("earlier failure"));
-    assert!(summary.steps[0].start_offset_ms.is_some());
     assert!(summary.steps[1].start_offset_ms.is_none());
+}
+
+#[test]
+fn a_sibling_failure_during_worker_setup_fences_process_launch() {
+    let mut build = Build::new(&[("preparing", &[]), ("fails", &[])]);
+    build.opts.gate = true;
+    let ready = Gate::new();
+    let exec = Script(|step: &StepSpec, _: &Path, cancel: &Cancel| {
+        if step.name == "fails" {
+            ready.wait();
+            return StepRun {
+                exit: Some(1),
+                limit: Some("time"),
+                ..Default::default()
+            };
+        }
+        let stopped = Gate::new();
+        let tx = stopped.tx.clone();
+        let _hook = cancel.hook(move || tx.send(()).unwrap());
+        ready.open();
+        stopped.wait();
+        let launch = cancel.launch(|| Ok::<_, ()>(((), || {}))).unwrap();
+        assert!(launch.is_none());
+        StepRun {
+            stopped: true,
+            ..Default::default()
+        }
+    });
+    let s = build.run::<2>(&exec, &Cancel::default(), |_| {}).summary;
+    assert_eq!(statuses(&s), [StepStatus::Stopped, StepStatus::Fail]);
+    assert!(s.steps[0].start_offset_ms.is_none());
 }
 
 #[test]

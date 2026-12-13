@@ -693,8 +693,10 @@ fn drive_at_width<const WIDTH: usize>(
         }
     };
     let context = StepContext {
+        started,
         exec,
         ws,
+        build_stop: cancel,
         recipe,
         opts,
         build_env,

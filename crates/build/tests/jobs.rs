@@ -1644,7 +1644,9 @@ time = "2m"
     let step = |name: &str| s.steps.iter().find(|x| x.name == name).unwrap();
     assert_eq!(step("break").status, StepStatus::Fail);
     assert_eq!(step("break").exit, Some(1));
+    assert!(step("break").start_offset_ms.is_some());
     for name in ["dependent", "independent"] {
+        assert!(step(name).start_offset_ms.is_none());
         assert_eq!(step(name).status, StepStatus::Skipped);
         assert_eq!(step(name).reason.as_deref(), Some("earlier failure"));
         assert_eq!(step(name).exit, None);

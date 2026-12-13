@@ -527,10 +527,8 @@ impl Local {
         let mut launch = self.launcher.start("step", &roots)?;
         if step.limit_slice {
             launch.limit_slice(&spec)?;
-            if let (Some(registration), Some(nonce)) = (&step.slice, launch.nonce()) {
-                registration.set(hgl_ai_cap::container::record_slice(nonce))?;
-            }
         }
+        launch.registration = step.slice.clone();
         #[cfg(target_os = "macos")]
         if step.track_profile {
             let registration = step

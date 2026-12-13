@@ -193,8 +193,16 @@ impl StepSlice {
     /// Read the enclosing slice before reap. The inner scope's reporter
     /// can itself be killed, or finish before the kernel counts the kill.
     pub(crate) fn memory(&self) -> (String, Option<u64>) {
-        let events = crate::read_limited(self.dir.join("memory.events"), crate::SMALL_READ)
+        let mut events = crate::read_limited(self.dir.join("memory.events"), crate::SMALL_READ)
             .unwrap_or_default();
+        if let Ok(local) =
+            crate::read_limited(self.dir.join("memory.events.local"), crate::SMALL_READ)
+        {
+            for line in local.lines() {
+                events.push_str("\nlocal ");
+                events.push_str(line);
+            }
+        }
         let peak = crate::read_limited(self.dir.join("memory.peak"), crate::SMALL_READ)
             .ok()
             .and_then(|s| s.trim().parse().ok());

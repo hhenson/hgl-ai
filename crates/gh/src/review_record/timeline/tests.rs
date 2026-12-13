@@ -614,6 +614,7 @@ fn the_day_table_groups_by_size_and_names_the_slowest() {
     );
     let text = report.render();
     assert!(text.starts_with("### Landing times · 2026-12-01 (UTC)\n"));
+    assert!(text.contains("Builder admission metrics unavailable."));
     assert!(text.contains("Without a line count: 1. Not readable: alpha#9."));
     assert!(text.contains("| pull request open to merged | 3 | 20m | 1.0h | 1 | 10.0h | 10.0h |"));
     assert!(text.contains("| Ready | 0 | unknown | unknown | 0 | unknown | unknown |"));

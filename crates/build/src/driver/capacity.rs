@@ -7,6 +7,7 @@ use std::time::Duration;
 pub(super) struct CpuWindow {
     sample: Option<(Duration, u64, u64)>,
     idle: Option<usize>,
+    pub since: Option<Duration>,
 }
 
 impl CpuWindow {
@@ -34,6 +35,7 @@ impl CpuWindow {
                 let fraction = u128::from(idle.saturating_sub(prev_idle)) * cores as u128
                     / u128::from(total - before);
                 self.idle = Some((fraction as usize).min(cores));
+                self.since = Some(since);
             }
         }
         self.sample = Some((now, total, idle));
@@ -45,6 +47,8 @@ impl CpuWindow {
 pub(super) struct Capacity {
     pub bytes: u64,
     pub cores: usize,
+    /// Only jobs launched before the start of this window are fully reflected in idle.
+    pub since: Option<Duration>,
 }
 
 impl Capacity {
@@ -59,14 +63,17 @@ impl Capacity {
         Ok(Self {
             bytes: available.saturating_sub(reserve),
             cores,
+            since: None,
         })
     }
 
     /// Each step charges its greater of expected peak and resident bytes.
     /// MemAvailable already excludes the latter, so deduct only future growth.
-    pub fn deduct(&mut self, pool: &mut u64, expected: u64, rss: u64, jobs: usize) {
-        *pool = pool.saturating_sub(expected.max(rss));
-        self.bytes = self.bytes.saturating_sub(expected.saturating_sub(rss));
+    pub fn deduct(&mut self, pool: &mut u64, expected: u64, before: u64, after: u64, jobs: usize) {
+        *pool = pool.saturating_sub(expected.max(before).max(after));
+        self.bytes = self
+            .bytes
+            .saturating_sub(expected.saturating_sub(before.min(after)));
         self.cores = self.cores.saturating_sub(jobs);
     }
 
@@ -134,6 +141,7 @@ mod tests {
         assert_eq!(read(&mut cpu, 0, "cpu  20 0 0 80"), 128);
         assert_eq!(read(&mut cpu, 1, "cpu  120 0 0 80"), 128);
         assert_eq!(read(&mut cpu, 3, "cpu  170 0 0 130 0 0 0 0 200"), 32);
+        assert_eq!(cpu.since, Some(Duration::ZERO));
         assert_eq!(read(&mut cpu, 4, "cpu  170 0 0 230"), 32);
     }
 
@@ -141,9 +149,9 @@ mod tests {
     fn live_capacity_counts_rss_once_and_leaves_headroom() {
         let mut free = Capacity::linux(112, 24 << 30, "MemAvailable:   117440512 kB").unwrap();
         let mut pool = 160 << 30;
-        free.deduct(&mut pool, 27 << 30, 21 << 30, 20);
+        free.deduct(&mut pool, 27 << 30, 21 << 30, 21 << 30, 20);
         assert_eq!((pool, free.bytes, free.cores), (133 << 30, 82 << 30, 92));
-        free.deduct(&mut pool, 2 << 30, 4 << 30, 8);
+        free.deduct(&mut pool, 2 << 30, 4 << 30, 4 << 30, 8);
         assert_eq!((pool, free.bytes), (129 << 30, 82 << 30));
         assert_eq!(
             Capacity::linux(8, 4096, "MemAvailable: 1 kB")
