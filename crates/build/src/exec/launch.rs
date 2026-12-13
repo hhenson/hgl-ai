@@ -55,7 +55,7 @@ pub struct Launch {
     slice: Option<container::StepSlice>,
     #[cfg(target_os = "macos")]
     tree: Option<hgl_ai_cap::procs::macos::StepTree>,
-    pub(super) registration: Option<crate::driver::SliceRegistration>,
+    pub(crate) registration: Option<crate::driver::SliceRegistration>,
 }
 
 /// What a takeover found in the records of former holders.
@@ -426,6 +426,10 @@ impl Launch {
         #[cfg(not(target_os = "macos"))]
         let profiled = false;
         let before = (!profiled).then(children_cpu);
+        let slice = self
+            .slice
+            .as_ref()
+            .and_then(|_| self.nonce().map(container::record_slice));
         let ((child, started), _hook) = match cancel.launch(|| {
             self.spawn(cmd, spec, stdout, stderr).map(|child| {
                 let stopper = child.stopper();
@@ -454,10 +458,6 @@ impl Launch {
         };
         r.launched = Some(started);
         if let Some(registration) = &self.registration {
-            let slice = self
-                .slice
-                .as_ref()
-                .and_then(|_| self.nonce().map(container::record_slice));
             registration.started(slice);
         }
         #[cfg(target_os = "macos")]

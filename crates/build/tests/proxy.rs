@@ -590,6 +590,8 @@ fn windows_checkout_imports_proxy_objects_and_checks_each_stage() {
         &w.root.join("unacknowledged.log"),
         &Cancel::default(),
     );
+    assert_eq!(result.launched, None);
+    assert_eq!(result.wall, Duration::ZERO);
     assert!(
         matches!(&result.error, Some(why)
         if why.contains("starting remote step") && why.contains("startup deadline")),
@@ -610,6 +612,7 @@ fn windows_checkout_imports_proxy_objects_and_checks_each_stage() {
         (result.exit, result.limit, result.error),
         (Some(0), None, None)
     );
+    assert!(result.launched.is_some());
     assert_eq!(std::fs::read(&log).unwrap(), b"");
     ex.cleanup(&ws).unwrap();
     conn.close();

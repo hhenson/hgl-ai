@@ -692,5 +692,18 @@ fn daily_count_includes_host_oom_even_without_a_merged_pull() {
     assert_eq!(stats.median_admission_wait_ms, Some(50));
     let mut report = day::report(date, "UTC", &[], Vec::new());
     report.admission = Some(stats);
-    assert!(report.render().contains("host out of memory"));
+    let text = report.render();
+    assert!(text.contains("host out of memory"));
+    assert!(text.contains("Builder admission metrics are incomplete"));
+    assert_eq!(
+        serde_json::to_value(&report).unwrap()["admission"]["incomplete"],
+        true
+    );
+
+    report.admission = Some(hgl_ai_build::store::AdmissionSamples::default().finish());
+    assert!(
+        report
+            .render()
+            .contains("Builder admission metrics are incomplete")
+    );
 }
