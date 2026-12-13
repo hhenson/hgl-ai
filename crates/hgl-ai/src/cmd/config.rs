@@ -5,6 +5,7 @@
 //! binary swap never have to land at the same moment by hand.
 
 use super::{Ctx, EXIT_FAIL, EXIT_OK};
+use hgl_ai_proto::capacity;
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -18,10 +19,14 @@ enum Cmd {
     Path { key: PathKey },
     /// Check one configuration file: parse and validate it with this binary's
     /// schema, and report the deployment values its checks need but it lacks.
-    /// Exits non-zero on any problem.
+    /// Warn about open-PR limits that differ from the coordinator's fresh snapshot.
+    /// Only validation errors affect the exit status.
     Check {
         /// The configuration file to check.
         file: std::path::PathBuf,
+        /// Compare caps offline against this coordinator configuration instead.
+        #[arg(long)]
+        coordinator: Option<std::path::PathBuf>,
     },
 }
 
@@ -43,18 +48,71 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             println!("{}", path.display());
             Ok(EXIT_OK)
         }
-        Cmd::Check { file } => check(ctx, &file),
+        Cmd::Check { file, coordinator } => {
+            let coordinator = coordinator
+                .as_deref()
+                .map(hgl_ai_config::Config::load)
+                .transpose()?;
+            let Some(cfg) = check(ctx, &file)? else {
+                return Ok(EXIT_FAIL);
+            };
+            check_caps(ctx, &cfg, coordinator.as_ref()).await;
+            Ok(EXIT_OK)
+        }
     }
 }
 
-fn check(ctx: &Ctx, file: &std::path::Path) -> anyhow::Result<i32> {
+async fn check_caps(
+    ctx: &Ctx,
+    cfg: &hgl_ai_config::Config,
+    coordinator: Option<&hgl_ai_config::Config>,
+) {
+    let warn = |repo: &str, cap| {
+        if let Some(why) = capacity::cap_mismatch(repo, cfg.fleet.open_prs.get(repo).copied(), cap)
+        {
+            eprintln!("WARN [fleet.open_prs] {why}");
+        }
+    };
+    if let Some(other) = coordinator {
+        let repos: std::collections::BTreeSet<_> = cfg
+            .fleet
+            .open_prs
+            .keys()
+            .chain(other.fleet.open_prs.keys())
+            .collect();
+        for repo in repos {
+            warn(repo, other.fleet.open_prs.get(repo).copied());
+        }
+        return;
+    }
+
+    // A staged file must never choose where the active credentials are sent.
+    // Deploy checks can run offline, before a hub or its first round exists.
+    if (!cfg.fleet.open_prs.is_empty() || !cfg.github.repos.is_empty())
+        && let Ok(active) = ctx.load_config()
+        && active.hub.url == cfg.hub.url
+        && let Ok(bus) = hgl_ai_bus::Bus::connect(&active).await
+        && let Ok(Some(entry)) = bus.state_get(capacity::KEY).await
+        && let Some(snapshot) =
+            capacity::Snapshot::read(&entry.value, chrono::Utc::now().timestamp())
+    {
+        for (repo, row) in snapshot.repos {
+            if cfg.fleet.open_prs.contains_key(&repo) || cfg.github.repos.contains(&repo) {
+                warn(&repo, row.cap);
+            }
+        }
+    }
+}
+
+fn check(ctx: &Ctx, file: &std::path::Path) -> anyhow::Result<Option<hgl_ai_config::Config>> {
     let mut problems: Vec<String> = Vec::new();
-    match hgl_ai_config::Config::load(file) {
+    let config = hgl_ai_config::Config::load(file);
+    match &config {
         Ok(cfg) => {
             for m in cfg.missing_deployment_values() {
                 problems.push(format!("missing {}: {}; fix: {}", m.name, m.detail, m.fix));
             }
-            problems.extend(snapshot_reach(&cfg));
+            problems.extend(snapshot_reach(cfg));
         }
         Err(e) => problems.push(e.to_string()),
     }
@@ -67,11 +125,7 @@ fn check(ctx: &Ctx, file: &std::path::Path) -> anyhow::Result<i32> {
             println!("FAIL {p}");
         }
     }
-    Ok(if problems.is_empty() {
-        EXIT_OK
-    } else {
-        EXIT_FAIL
-    })
+    Ok(config.ok().filter(|_| problems.is_empty()))
 }
 
 /// hgl-ai#1926: `[builder] worktree = true` with a separate builder user needs that user
@@ -138,7 +192,7 @@ bottle_tag = "arm64"
 anchor = "here"
 "#;
         std::fs::write(&path, base).unwrap();
-        assert_eq!(check(&ctx, &path).unwrap(), EXIT_OK);
+        assert!(check(&ctx, &path).unwrap().is_some());
         for (key, text) in [
             (
                 "github.repos",
@@ -179,7 +233,7 @@ anchor = "here"
             std::fs::write(&path, text).unwrap();
             let error = hgl_ai_config::Config::load(&path).unwrap_err().to_string();
             assert!(error.contains(key), "expected {key} in {error}");
-            assert_eq!(check(&ctx, &path).unwrap(), EXIT_FAIL, "{key}");
+            assert!(check(&ctx, &path).unwrap().is_none(), "{key}");
         }
     }
 
@@ -211,7 +265,7 @@ clone_url = "http://127.0.0.1:3000/{owner}/{repo}.git"
             ),
         )
         .unwrap();
-        assert_eq!(check(&ctx, &valid).unwrap(), EXIT_OK);
+        assert!(check(&ctx, &valid).unwrap().is_some());
 
         for bad in ["complexity:huge", "risk:low-risk", "complexity:any"] {
             let path = dir.path().join(format!("{}.toml", bad.replace(':', "_")));
@@ -220,9 +274,8 @@ clone_url = "http://127.0.0.1:3000/{owner}/{repo}.git"
                 format!("{base}\n[forge.labels.\"{bad}\"]\ncolor = \"#c2e0c6\"\n"),
             )
             .unwrap();
-            assert_eq!(
-                check(&ctx, &path).unwrap(),
-                EXIT_FAIL,
+            assert!(
+                check(&ctx, &path).unwrap().is_none(),
                 "expected `config check` to reject {bad:?}"
             );
         }

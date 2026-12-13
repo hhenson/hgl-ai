@@ -4176,13 +4176,47 @@ esac
     assert_eq!(missing.status.code(), Some(3), "{}", err(&missing));
     assert!(err(&missing).contains("cap not read: demo"));
     let head = "a".repeat(40);
-    let row = serde_json::json!({
+    let mut row = serde_json::json!({
         "observed":chrono::Utc::now().timestamp(), "cadence_secs":300, "through":0, "pending":[],
         "repos":{"demo":{"cap":8, "count":1, "main":head, "tasks":[],
             "pulls":[{"number":101, "head":head, "branch":"work", "ready":false,
                      "clean":false, "exempt":false, "reason":"draft"}]}}
     });
+    let check = || hub.run(&["--json", "config", "check", hub.config.to_str().unwrap()]);
+    for (cap, reason) in [
+        (None, "coordinator has no cap for demo (local cap 8)"),
+        (
+            Some(4),
+            "cap mismatch for demo (coordinator cap 4, local cap 8)",
+        ),
+    ] {
+        row["repos"]["demo"]["cap"] = serde_json::json!(cap);
+        bus.state_put("caps", &row.to_string()).await.unwrap();
+        let refused = assign(1, &[]);
+        assert_eq!(refused.status.code(), Some(3));
+        assert!(err(&refused).contains(reason), "{}", err(&refused));
+        let warning = check();
+        assert_eq!(ok(&warning).trim(), "[]");
+        assert!(err(&warning).contains(reason), "{}", err(&warning));
+    }
+    row["repos"]["demo"]["cap"] = serde_json::json!(8);
     bus.state_put("caps", &row.to_string()).await.unwrap();
+    let matched = check();
+    ok(&matched);
+    assert!(!err(&matched).contains("[fleet.open_prs]"));
+    let staged = hub.dir.0.join("coordinator.toml");
+    cfg.fleet.open_prs = [("other".into(), 2)].into();
+    cfg.save(&staged).unwrap();
+    let offline = hub.run(&[
+        "config",
+        "check",
+        hub.config.to_str().unwrap(),
+        "--coordinator",
+        staged.to_str().unwrap(),
+    ]);
+    ok(&offline);
+    assert!(err(&offline).contains("coordinator has no cap for demo"));
+    assert!(err(&offline).contains("no local cap for other"));
     for i in 1..=7 {
         ok(&assign(i, &[]));
     }

@@ -145,8 +145,7 @@ fn implementor(hosts: &[HostRecord], seat: &Seat) -> bool {
         .filter(|r| r.seat == *seat)
         .peekable();
     if records.peek().is_none() {
-        // A disappearing heartbeat is not a withdrawal. Keep a reservation
-        // until an explicit end, tree or known non-implementor role supersedes it.
+        // A disappearing heartbeat does not withdraw an in-flight assignment.
         return true;
     }
     records.any(|r| r.role == Role::Implementor)
@@ -171,7 +170,7 @@ fn fold(pending: &mut Vec<Assignment>, seq: u64, note: &Note) {
     let Some(mut task) = note.task() else { return };
     task.repo = repo_key(&task.repo);
     match note.kind {
-        Kind::Assign | Kind::Sendback => {
+        Kind::Assign | Kind::Sendback if !note.recipient.is_broadcast() => {
             pending.retain(|a| a.task != task);
             pending.push(Assignment {
                 task,
@@ -184,7 +183,7 @@ fn fold(pending: &mut Vec<Assignment>, seq: u64, note: &Note) {
         Kind::Closed => pending.retain(|a| {
             a.task != task || !(note.recipient.is_broadcast() || a.seat == note.recipient)
         }),
-        // Ready and Done do not end a task. Only a tree or an explicit end supersedes it.
+        // Ready and Done do not end a task.
         _ => {}
     }
 }
@@ -198,6 +197,19 @@ pub(crate) struct Work {
 impl Work {
     /// Prefer the current tree after a transfer. Ignore leftovers with a newer end.
     async fn read(bus: &Bus, hosts: &[HostRecord], pending: &mut Vec<Assignment>) -> Result<Self> {
+        // Retained notes outlive their reservations, including assignments from
+        // before HGL_ENDED. Read each inbox once, before the trees: the bridge
+        // can admit work and acknowledge the note during this observation.
+        if !pending.is_empty() {
+            let (_, first, _) = bus.notes_window().await?;
+            pending.retain(|a| a.seq >= first && !a.seat.is_broadcast());
+            let mut settled: BTreeMap<_, _> = pending.iter().map(|a| (a.seat.clone(), 0)).collect();
+            for (seat, floor) in &mut settled {
+                // A seat without an inbox receives retained unicast on first use.
+                *floor = bus.inbox_settled_through(seat).await?.unwrap_or(0);
+            }
+            pending.retain(|a| a.seq > settled[&a.seat]);
+        }
         let trees = bus.trees_strict().await?;
         let mut live = Vec::new();
         for t in trees
@@ -909,9 +921,12 @@ impl Releases {
 }
 
 fn decision(snapshot: &Snapshot, repo: &str, limit: u32) -> std::result::Result<String, String> {
-    let Some(row) = snapshot.repos.get(repo).filter(|r| r.cap == Some(limit)) else {
-        return Err(format!("cap not read: {repo}"));
+    let Some(row) = snapshot.repos.get(repo) else {
+        return Err(format!("cap not read: {repo} (no current capacity row)"));
     };
+    if let Some(why) = hgl_ai_proto::capacity::cap_mismatch(repo, Some(limit), row.cap) {
+        return Err(why);
+    }
     if row.available() {
         return Ok(format!("cap: {} of {limit}", row.count));
     }
@@ -1344,7 +1359,15 @@ mod tests {
             decision(&Snapshot::read(&encoded, 160).unwrap(), "demo", 2).unwrap(),
             "cap: 0 of 2"
         );
-        assert!(decision(&snapshot, "demo", 3).is_err());
+        assert_eq!(
+            decision(&snapshot, "demo", 3).unwrap_err(),
+            "cap mismatch for demo (coordinator cap 2, local cap 3)"
+        );
+        snapshot.repos.get_mut("demo").unwrap().cap = None;
+        assert_eq!(
+            decision(&snapshot, "demo", 3).unwrap_err(),
+            "coordinator has no cap for demo (local cap 3)"
+        );
         snapshot.repos.get_mut("demo").unwrap().tasks.push(1);
         assert!(Snapshot::read(&serde_json::to_string(&snapshot).unwrap(), 105).is_none());
     }

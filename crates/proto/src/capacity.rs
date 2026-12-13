@@ -5,6 +5,20 @@ use std::collections::BTreeMap;
 
 pub const KEY: &str = "caps";
 
+/// Explain a policy disagreement the same way in dispatch and config check.
+pub fn cap_mismatch(repo: &str, local: Option<u32>, coordinator: Option<u32>) -> Option<String> {
+    match (local, coordinator) {
+        (Some(limit), None) => Some(format!(
+            "coordinator has no cap for {repo} (local cap {limit})"
+        )),
+        (None, Some(cap)) => Some(format!("no local cap for {repo} (coordinator cap {cap})")),
+        (Some(limit), Some(cap)) if limit != cap => Some(format!(
+            "cap mismatch for {repo} (coordinator cap {cap}, local cap {limit})"
+        )),
+        _ => None,
+    }
+}
+
 #[derive(Default, Serialize, Deserialize)]
 pub struct Snapshot {
     pub observed: i64,
