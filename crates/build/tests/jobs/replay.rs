@@ -305,6 +305,87 @@ async fn a_handoff_during_publication_retires_the_old_delivery() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn committed_stop_beats_a_stale_saved_pass_on_replay() {
+    replay_stale_pass(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn committed_stop_beats_a_stale_saved_pass_after_run_trimming() {
+    replay_stale_pass(true).await;
+}
+
+async fn replay_stale_pass(trim: bool) {
+    use hgl_ai_proto::build::{StepStatus, StepSummary, VerdictValue, VerdictWord};
+    let Some(mut r) = Rig::start().await else {
+        return;
+    };
+    r.halt().await;
+    let job = gate_job(&r, "20261213-080008-aaaaaa", &r.heads[1], mine());
+    send_pr(&r, &job).await;
+    let d = take_as_former(&r, &job.id).await;
+    let mut run = hgl_ai_build::request::queued(&job, &r.lane.record());
+    run.status = BuildStatus::Running;
+    run.recipe_rev = Some(recipe_rev(&r).await);
+    run.base_sha = job.base.clone();
+    run.checkout_sha = Some(job.head.clone());
+    run.tree = Some("a".repeat(40));
+    assert!(
+        store::run_put_claimed(&r.bus, &run, &job, d.seq)
+            .await
+            .unwrap()
+    );
+
+    // The last step passed and finish saved it before checking for a stop.
+    let dir = r.lane.logs.join(&job.id);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("request.json"), serde_json::to_vec(&job).unwrap()).unwrap();
+    run.status = BuildStatus::Pass;
+    run.ended_at = Some("20261213T080009Z".into());
+    run.steps.push(StepSummary::new("check", StepStatus::Pass));
+    store::write_final(&dir, &run).unwrap();
+    let reason = "cancelled by w1";
+    store::cancel(&r.bus, &job.id, Some(reason), |_| true)
+        .await
+        .unwrap();
+    let stopped = store::begin_publication(&r.bus, &job, d.seq, &run, true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stopped.status, BuildStatus::Stopped);
+    assert_eq!(stopped.reason.as_deref(), Some(reason));
+    std::fs::create_dir(dir.join("summary.json.tmp")).unwrap();
+    assert!(store::write_final(&dir, &stopped).is_err());
+    assert!(
+        store::verdict_put_claimed(&r.bus, &job, &stopped, None, d.seq)
+            .await
+            .unwrap()
+    );
+    assert!(
+        store::run_put_claimed(&r.bus, &stopped, &job, d.seq)
+            .await
+            .unwrap()
+    );
+    if trim {
+        assert_eq!(store::trim(&r.bus, 0).await.unwrap(), 1);
+    }
+
+    // Restart before the receipt and ack, with only the stale pass on disk.
+    std::fs::remove_dir(dir.join("summary.json.tmp")).unwrap();
+    d.nak(Duration::ZERO).await.unwrap();
+    let (stop, svc) = r.second();
+    r.stop = stop;
+    r.svc = Some(svc);
+    let receipt = r.receipt(&job.id).await;
+    r.halt().await;
+    let (_, raw) = verdict(&r, &r.heads[1], &r.heads[0]).await;
+    let verdict = VerdictValue::parse(&raw.unwrap()).unwrap();
+    assert_eq!(verdict.word, VerdictWord::NotRun);
+    assert_eq!(verdict.reason, stopped.reason);
+    assert_eq!(receipt, stopped);
+    assert_eq!(store::read_status(&dir), Some(stopped));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stop_winning_with_no_local_progress_or_summary_replays_the_failed_gate() {
     stopped_gate_replay(false).await;
 }

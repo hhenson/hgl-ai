@@ -424,8 +424,17 @@ pub async fn begin_publication(
     result: &Summary,
     saved: bool,
 ) -> Result<Option<Summary>, StoreError> {
-    let Some((mut run, revision)) = run_revision(bus, &job.id).await? else {
-        return Ok(None);
+    let Some((mut run, revision)) = run_revision(bus, &job.id)
+        .await?
+        .filter(|(run, _)| !run.status.is_final())
+    else {
+        // The stop may have won after the local save, and rewriting that
+        // file may have failed. The delivery's completion survives run
+        // trimming. Keep the full local summary when the outcome agrees.
+        return Ok(completion_result(bus, &result.host, job, seq)
+            .await?
+            .map(|(committed, _)| committed)
+            .filter(|s| s.status != result.status || s.reason != result.reason));
     };
     if run.status != BuildStatus::Running
         || run.host != result.host
