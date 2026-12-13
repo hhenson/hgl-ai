@@ -1129,7 +1129,7 @@ async fn older_deregistration_not_suppressed_by_newer_owed_generation_after_rest
         .unwrap();
     let mut file_b = hgl_ai_tree::read_task(&dir).unwrap();
     file_b.created_at = "20990101T000000Z".into();
-    file_b.seq = Some(a1 + 10);
+    file_b.seq = Some(a1);
     hgl_ai_tree::write_task(&dir, &file_b).unwrap();
 
     let owed_path = h.root.join("data/bridge/cleanup/w1.json");
@@ -1141,7 +1141,7 @@ async fn older_deregistration_not_suppressed_by_newer_owed_generation_after_rest
             "repo": "demo",
             "issue": 52,
             "review": false,
-            "end": a1 + 15,
+            "end": a1,
             "error": "salvage failed",
             "tries": 1
         }]))
@@ -1173,7 +1173,15 @@ async fn older_deregistration_not_suppressed_by_newer_owed_generation_after_rest
     let (tx, j) = h.start(&["w1"]);
     h.bus
         .wait_until(|| {
-            h.bus.events(c2) == [Ev::Ack] && !dir.exists() && !h.bus.trees().contains_key(key)
+            h.bus.events(c2) == [Ev::Ack]
+                && !dir.exists()
+                && !h.bus.trees().contains_key(key)
+                && !h
+                    .bus
+                    .sent_containing(
+                        "settled deregistration of removed generation for build-1.w1.demo-52",
+                    )
+                    .is_empty()
         })
         .await;
 
