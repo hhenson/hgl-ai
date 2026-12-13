@@ -1192,9 +1192,14 @@ impl<B: BusApi> Bridge<B> {
                         .into_iter()
                         .partition(|(_, at)| *at <= now);
                     st.deferred = later;
+                    let mut hold_drain = false;
                     for (d, _) in ready {
-                        if d.note().kind.ends_task() && (!caught_up || !rx.is_empty()) {
+                        if !hold_drain && d.note().kind.ends_task() && (!caught_up || !rx.is_empty())
+                        {
+                            hold_drain = true;
                             let _ = sync_tx.send(());
+                        }
+                        if hold_drain {
                             st.deferred
                                 .push((d, Instant::now() + self.opts.fetch_wait));
                             continue;
